@@ -2052,3 +2052,13 @@ focused checks, each with CARGO_BUILD_JOBS=3 inside nix develop:
 
 Formatter check and warnings-denied Clippy passed again after these corrections.
 All five findings were fixed; no runtime follow-up was filed.
+
+## Pants collector comparison
+
+The workspace's [MMTk report](../../../docs/mmtk-results.md) records the fixed
+original-collector baseline and comparison protocol. From the workspace root,
+`bb benchmarks/mmtk-compare.bb --help` runs this harness alongside generated
+compiler projects and Penpot. `bench --no-warmup --rounds 1` supports a harness
+that owns process warmups; `gc --workers N` now selects the measured worker count.
+`BBP_GC_DIAGNOSTICS=1` emits per-collection pause/destruction JSON after releasing
+the world, for separate diagnostic runs only.

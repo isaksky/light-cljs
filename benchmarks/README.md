@@ -162,3 +162,7 @@ macro/analysis/definition costs, retained/released generations, replacement
 captures, callback GC, and equivalent fresh native CLI programs. Run
 `run_interpreter_types.py` to retain raw timing/allocation/GC data, source and
 fixture hashes, binaries and unchanged-fixture baseline comparisons.
+
+The [Pants collector report](../docs/mmtk-results.md) fixes the original-collector
+baseline and the MMTk comparison protocol. Run `bb benchmarks/mmtk-compare.bb --help`
+for repeatable baseline/current configurations and report regeneration.
