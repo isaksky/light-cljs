@@ -491,6 +491,7 @@ impl ConsumerKind {
 /// form and one executable, each parked at its need. Every `Probe` field is
 /// a difference of the probe across one phase.
 pub struct Memory {
+    pub heap: big_boy_pants_js::HeapStats,
     pub kind: ConsumerKind,
     pub consumers: usize,
     pub width: usize,
@@ -529,6 +530,16 @@ pub struct Memory {
 /// Measure [`Memory`] in a fresh runtime. `probe` reads the harness's
 /// allocator counters (tests pass one returning zeros). The consumer fixture
 /// is compiled inside the measured code phase so its bytes are counted.
+pub fn measured_runtime() -> Runtime {
+    Runtime::with_heap_policy(
+        big_boy_pants_js::VmLimits::default(),
+        big_boy_pants_js::HeapPolicy {
+            hard_limit_bytes: Some(4_000_000_000),
+            ..Default::default()
+        },
+    )
+}
+
 pub fn memory(
     kind: ConsumerKind,
     consumers: usize,
@@ -536,7 +547,7 @@ pub fn memory(
     probe: &dyn Fn() -> Probe,
 ) -> Memory {
     const DEF: u64 = 1;
-    let rt = Runtime::new();
+    let rt = measured_runtime();
     let def = num(&rt, DEF as f64);
     let one = num(&rt, 1.0);
     let indices: Vec<Rooted> = (0..consumers)
@@ -602,6 +613,7 @@ pub fn memory(
     let p6 = probe();
     black_box((&form, &expected, &tasks));
     Memory {
+        heap: rt.heap_stats(),
         kind,
         consumers,
         width,

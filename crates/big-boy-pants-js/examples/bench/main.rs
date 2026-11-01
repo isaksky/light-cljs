@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use big_boy_pants_js::Runtime;
-use workloads::{ConsumerKind, Fixtures, Probe};
+use workloads::{ConsumerKind, Fixtures, Probe, measured_runtime};
 
 // ---------------------------------------------------------------------------
 // Counting allocator.
@@ -121,6 +121,7 @@ struct Options {
     workers: usize,
     groups: Vec<String>,
     node_kernels: bool,
+    warmup: bool,
 }
 
 const GROUPS: [&str; 11] = [
@@ -141,6 +142,7 @@ fn options() -> Result<Options, String> {
     let mut o = Options {
         quick: false,
         node_kernels: false,
+        warmup: true,
         rounds: 0,
         workers: 2,
         groups: Vec::new(),
@@ -156,6 +158,7 @@ fn options() -> Result<Options, String> {
         match a.as_str() {
             "--node-kernels" => o.node_kernels = true,
             "--quick" => o.quick = true,
+            "--no-warmup" => o.warmup = false,
             "--rounds" => o.rounds = value("--rounds")?,
             "--workers" => o.workers = value("--workers")?,
             g if GROUPS.contains(&g) => o.groups.push(g.to_string()),
@@ -240,8 +243,9 @@ fn environment(o: &Options) {
             .unwrap_or_else(|| "n/a".into()),
     );
     println!(
-        "  mode: {}; rounds: 1 warmup + {} measured per row; executor workers: {}",
+        "  mode: {}; rounds: {} warmup + {} measured per row; executor workers: {}",
         if o.quick { "quick" } else { "full" },
+        usize::from(o.warmup),
         o.rounds,
         o.workers
     );
@@ -259,7 +263,9 @@ fn environment(o: &Options) {
 /// Run `f` once as warmup (result discarded), then `--rounds` times, and
 /// return the measured rounds' results.
 fn rounds<T>(o: &Options, mut f: impl FnMut() -> T) -> Vec<T> {
-    std::hint::black_box(f());
+    if o.warmup {
+        std::hint::black_box(f());
+    }
     (0..o.rounds).map(|_| f()).collect()
 }
 
@@ -291,13 +297,32 @@ fn header(title: &str) {
     println!("\n{title}");
 }
 
+fn heap_summary(stats: &big_boy_pants_js::HeapStats) {
+    println!(
+        "mmtk-stats {{\"collections\":{},\"pause_total_ns\":{},\"pause_max_ns\":{},\"rendezvous_total_ns\":{},\"stopped_thread_total_ns\":{},\"admitted_bytes\":{},\"managed_bytes\":{},\"live_bytes\":{}}}",
+        stats.collections,
+        stats.pause_total.as_nanos(),
+        stats.pause_max.as_nanos(),
+        stats.rendezvous_total.as_nanos(),
+        stats.stopped_total.as_nanos(),
+        stats.admitted_bytes_total,
+        stats.managed_bytes,
+        stats.last_live_bytes
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Groups.
 
 fn startup(o: &Options, fx: &Fixtures) {
     header("task startup: spawn N tasks of identity.js, then run each to completion");
     let n = o.size(20_000, 2_000);
-    let rs = rounds(o, || workloads::startup(&Runtime::new(), fx, n));
+    let rs = rounds(o, || {
+        let rt = measured_runtime();
+        let result = workloads::startup(&rt, fx, n);
+        heap_summary(&rt.heap_stats());
+        result
+    });
     let param = format!("n={n}");
     let n = n as u64;
     row(
@@ -355,7 +380,12 @@ fn reads(o: &Options, fx: &Fixtures) {
 fn park(o: &Options, fx: &Fixtures) {
     header("suspension and wake-up: one task needs N pending cells in turn, host completes each");
     let n = o.size(100_000, 10_000);
-    let rs = rounds(o, || workloads::park_cycles(&Runtime::new(), fx, 1, n));
+    let rs = rounds(o, || {
+        let rt = measured_runtime();
+        let result = workloads::park_cycles(&rt, fx, 1, n);
+        heap_summary(&rt.heap_stats());
+        result
+    });
     let param = format!("cycles={n}");
     row(
         "park.full_cycle",
@@ -554,6 +584,7 @@ fn memory_table(kind: ConsumerKind, width: usize, counts: &[usize]) {
             );
         }
         assert_eq!(m.waiting, n, "every consumer parked");
+        heap_summary(&m.heap);
     }
 }
 
@@ -726,17 +757,18 @@ fn gc_pauses(o: &Options) {
         "function churn(n) { let v = []; for (let i = 0; i < n; i++) { v = [i]; } return v[0]; }",
     )
     .unwrap();
-    for workers in [1, 8] {
+    for workers in [o.workers] {
         let mut total = Vec::new();
         let mut max = Vec::new();
         let mut collections = Vec::new();
         let mut live = Vec::new();
         let n = if o.quick { 4_000 } else { 40_000 };
-        for round in 0..=o.rounds {
+        for round in usize::from(!o.warmup)..=o.rounds {
             let rt = Runtime::with_heap_policy(
                 VmLimits::default(),
                 HeapPolicy {
                     allocation_threshold: Some(1_024),
+                    hard_limit_bytes: Some(4_000_000_000),
                     ..Default::default()
                 },
             );
@@ -760,6 +792,17 @@ fn gc_pauses(o: &Options) {
                 }
             });
             let stats = rt.heap_stats();
+            println!(
+                "mmtk-stats {{\"collections\":{},\"pause_total_ns\":{},\"pause_max_ns\":{},\"rendezvous_total_ns\":{},\"stopped_thread_total_ns\":{},\"admitted_bytes\":{},\"managed_bytes\":{},\"live_bytes\":{}}}",
+                stats.collections,
+                stats.pause_total.as_nanos(),
+                stats.pause_max.as_nanos(),
+                stats.rendezvous_total.as_nanos(),
+                stats.stopped_total.as_nanos(),
+                stats.admitted_bytes_total,
+                stats.managed_bytes,
+                stats.last_live_bytes
+            );
             assert!(stats.collections > 0);
             if round != 0 {
                 total.push(stats.pause_total.as_secs_f64() * 1_000.0);

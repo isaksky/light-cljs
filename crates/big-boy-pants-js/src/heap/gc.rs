@@ -1546,14 +1546,42 @@ impl Heap {
         world.gc.pause_total += pause;
         world.gc.pause_max = world.gc.pause_max.max(pause);
         drop(world);
+        // Opt-in diagnostics only: keep formatting, allocation and I/O outside
+        // the stopped world. Disabled collections pay one cached flag read.
+        static DIAGNOSTICS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let diagnostic =
+            *DIAGNOSTICS.get_or_init(|| std::env::var_os("BBP_GC_DIAGNOSTICS").is_some());
+        let destruction_start = diagnostic.then(std::time::Instant::now);
         // Reclaimed payloads and possibly-last source references are dropped
         // with no heap lock held, so their destructors cannot deadlock.
         drop((garbage, retired, retired_symbols, sources));
+        let destruction = destruction_start.map(|start| start.elapsed());
         // Collected regex cells leave the registrations of tasks still
         // running (`crate::regexp::shared`).
         self.prune_regex_task_state();
         self.byte_budget.collection_finished(byte_volume);
         self.notify_observers(&report);
+        if let Some(destruction) = destruction {
+            // Best-effort diagnostics must not turn a closed stderr pipe into
+            // a runtime panic. Concurrent collections may print out of order;
+            // number is collection order, and heap disambiguates runtimes.
+            use std::io::Write;
+            let snapshot = self.stats();
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "bbp-gc {{\"heap\":\"{self:p}\",\"number\":{},\"pause_ns\":{},\"destruction_ns\":{},\"rendezvous_total_ns\":{},\"stopped_thread_total_ns\":{},\"admitted_bytes\":{},\"managed_bytes\":{},\"live_bytes\":{},\"live_objects\":{},\"reclaimed\":{}}}",
+                report.number,
+                pause.as_nanos(),
+                destruction.as_nanos(),
+                snapshot.rendezvous_total.as_nanos(),
+                snapshot.stopped_total.as_nanos(),
+                snapshot.admitted_bytes_total,
+                snapshot.managed_bytes,
+                snapshot.last_live_bytes,
+                stats.live,
+                stats.reclaimed
+            );
+        }
         stats
     }
 
