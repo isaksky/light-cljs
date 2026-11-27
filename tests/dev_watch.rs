@@ -4017,6 +4017,67 @@ fn cljs_test_suites_run_at_startup_and_after_a_step() {
     assert_eq!(watch.now_and_fresh(), [failing.clone(), failing]);
 }
 
+#[cfg(light_v8)]
+/// Adding `[cljs.pprint]` to a test namespace under a running `watch` switches
+/// `(empty-env :cljs.test/pprint)` from the `pr-str` fallback to multi-line
+/// `cljs.pprint/pprint` output without recompiling `cljs.test`.
+#[test]
+fn cljs_test_pprint_reporter_switches_when_watch_step_adds_pprint() {
+    let suite = r#"(ns app.map-test
+  (:require [cljs.test :as t :refer [deftest is]]))
+
+(deftest nested-map
+  (is (= {:alpha 1 :beta 2 :gamma {:delta [1 2 3 4 5 6 7 8 9 10] :epsilon "a fairly long string value here"}}
+         {:alpha 1 :beta 99 :gamma {:delta [1 2 3 4 5 6 7 8 9 10] :epsilon "a fairly long string value here"}})))
+
+(defn run []
+  (with-out-str (t/run-tests (t/empty-env ::t/pprint) 'app.map-test)))
+"#;
+    let mut watch = Watch::start_with("dev-watch-cljs-test-pprint", |src| {
+        fs::write(src.join("app/map_test.cljs"), suite).unwrap();
+        let view = fs::read_to_string(src.join("app/view.cljs")).unwrap();
+        let view = view
+            .replace(
+                "[app.state :as state]",
+                "[app.state :as state]\n            [app.map-test :as mt]",
+            )
+            .replace(
+                "(js/console.log (describe card))",
+                "(js/console.log (mt/run))",
+            );
+        fs::write(src.join("app/view.cljs"), view).unwrap();
+    });
+    let [now_before, fresh_before] = watch.now_and_fresh();
+    assert_eq!(now_before, fresh_before);
+    assert!(
+        now_before.contains(
+            r#"expected: (= {:alpha 1, :beta 2, :gamma {:delta [1 2 3 4 5 6 7 8 9 10], :epsilon \"a fairly long string value here\"}}"#
+        ),
+        "expected single-line pr-str fallback before requiring cljs.pprint:\n{now_before}"
+    );
+
+    let edited = suite.replace(
+        "(:require [cljs.test :as t :refer [deftest is]])",
+        "(:require [cljs.test :as t :refer [deftest is]]\n            [cljs.pprint])",
+    );
+    let (lines, step) = watch.save("app/map_test.cljs", &edited);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.contains("app.map-test")
+            && step.contains("cljs.pprint")
+            && !step.contains("cljs.test"),
+        "expected step to compile app.map-test and cljs.pprint without cljs.test: {step}"
+    );
+    let [now_after, fresh_after] = watch.now_and_fresh();
+    assert_eq!(now_after, fresh_after);
+    assert!(
+        now_after.contains(
+            r#"(=\n {:alpha 1,\n  :beta 2,\n  :gamma\n  {:delta [1 2 3 4 5 6 7 8 9 10],\n   :epsilon \"a fairly long string value here\"}}\n"#
+        ) && now_after.contains(r#"expected: nil\n(not\n (=\n"#),
+        "expected multi-line pprint output after adding cljs.pprint:\n{now_after}"
+    );
+}
+
 /// examples/testing: a `:node-test` and a `:browser-test` build of
 /// `cljs.test` suites (docs/build-configuration.md, "Test builds").
 const TESTING: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/testing");

@@ -9545,7 +9545,7 @@ impl Analyzer<'_> {
         {
             return self.var_form(id, &[symbol], context);
         }
-        let resolved = self.existence_target(symbol)?;
+        let resolved = self.resolve_target(symbol)?;
         let value = if let ExprKind::Local(local) = resolved {
             let (line, column) = self
                 .source_line_column(self.program.locals[local.0].span.start)
@@ -9620,15 +9620,34 @@ impl Analyzer<'_> {
         ))
     }
 
-    fn existence_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
-        let name = self.spelling(node).to_owned();
+    /// Target of `(resolve 'sym)`: probes for a local or Var without falling
+    /// back to a host `JsGlobal` under `warning_mode`, and suppresses
+    /// `undeclared-ns`, `undeclared-var`, and `private-var-access` warnings
+    /// (matching upstream `resolve` and Var literals `#'ns/private`), while
+    /// preserving non-probe warnings such as `js-shadowed-by-local`.
+    fn resolve_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
         let saved_warning_mode = self.options.warning_mode;
         let warnings_len = self.warnings.len();
         self.options.warning_mode = false;
-        let resolved = self.resolve(node, &name);
+        let resolved = self.existence_target(node);
         self.options.warning_mode = saved_warning_mode;
-        self.warnings.truncate(warnings_len);
-        match resolved {
+        let mut kept = warnings_len;
+        for i in warnings_len..self.warnings.len() {
+            if !matches!(
+                self.warnings[i].kind,
+                "undeclared-ns" | "undeclared-var" | "private-var-access"
+            ) {
+                self.warnings.swap(kept, i);
+                kept += 1;
+            }
+        }
+        self.warnings.truncate(kept);
+        resolved
+    }
+
+    fn existence_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
+        let name = self.spelling(node).to_owned();
+        match self.resolve(node, &name) {
             Ok(value) => Ok(value),
             Err(AnalysisError {
                 kind: AnalysisErrorKind::UnresolvedSymbol(_),

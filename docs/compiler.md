@@ -1745,7 +1745,13 @@ getter while replacing metadata. `cljs.core/Var.`, its public fields and
 `isMacro`, `var?`, `hash`, `deref`, invocation and `test` are supported.
 `resolve` requires a quoted symbol and handles namespaces, aliases and locals;
 its runtime existence check can observe later definitions. Unknown-at-analysis
-names retain nil metadata. Core argument lists and docs come from the pinned data
+names retain nil metadata. Unlike ordinary references and `exists?` (which under
+`--warnings` fall back to host globals for unloaded namespaces and emit
+`undeclared-ns` / `undeclared-var` warnings), `resolve` is a quiet ClojureScript
+binding probe: it never falls back to a host global for an unloaded namespace
+and suppresses `undeclared-ns`, `undeclared-var`, and `private-var-access`
+warnings (matching upstream `resolve` and Var literals `#'ns/private`), while
+keeping other warnings such as `js-shadowed-by-local`. Core argument lists and docs come from the pinned data
 table and do not load an external cljs.core in generated programs. Unused
 definition metadata does not pull the collection runtime into primitive-only
 output.
@@ -3338,8 +3344,11 @@ static operand diagnostics; `array_checks: analyzer::CheckedArrays::Warn` or
 `Error` additionally selects runtime validation. Each diagnostic contains a kind,
 message, source index, and byte span. Diagnostics already collected remain
 available when a later error stops compilation. Warning collection includes
-undeclared Vars, private Var access (Var literals bypass that warning),
-JavaScript local shadowing, declared/defined argument lists, function and record
+undeclared Vars and namespaces (`resolve` suppresses `undeclared-ns` and
+`undeclared-var` as a quiet binding probe without falling back to host globals,
+matching upstream, whereas `exists?` warns and falls back as ordinary references
+do), private Var access (Var literals and `resolve` bypass that warning),
+JavaScript local shadowing (including in `exists?` and `resolve`), declared/defined argument lists, function and record
 arities, non-dynamic earmuffed names, arithmetic operand types, checked array
 access, single-segment namespaces, the reserved `js` namespace alias,
 `extend-type`, `extend-protocol` and `specify!` methods named again under their
