@@ -502,6 +502,19 @@ fn pprint_reporter_formats_nested_map_failures_and_falls_back_without_pprint() {
 (t/run-tests (t/empty-env ::t/pprint) 'app.map-test)
 ",
     );
+    // Requires cljs.pprint BEFORE cljs.test so resolve binds the declared
+    // global directly and cache keys observe cljs.pprint as loaded.
+    write(
+        &root,
+        "app/pprint_first.cljs",
+        "(ns app.pprint-first
+  (:require [app.print]
+            [cljs.pprint]
+            [cljs.test :as t]
+            [app.map-test]))
+(t/run-tests (t/empty-env ::t/pprint) 'app.map-test)
+",
+    );
     // Same suite with the default reporter (output must stay single-line pr-str).
     write(
         &root,
@@ -653,9 +666,30 @@ Ran 1 tests containing 1 assertions.
             expected_default,
             "fallback {level}"
         );
+
+        let js_pprint_first = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                "app.pprint-first",
+                "--source-root",
+                root_text,
+                "--no-cache",
+                "--optimize",
+                level,
+            ],
+            "",
+        ));
+        assert_eq!(
+            run_node(&js_pprint_first, &root),
+            expected_pprint,
+            "pprint-first {level}"
+        );
     }
 
-    // Persistent cache reuse across builds without and with cljs.pprint (both orders).
+    // Persistent cache reuse across builds without and with cljs.pprint (both
+    // require orders and both cache directions).
     let cache_a = dir.join("cache-a");
     let cache_a_text = cache_a.to_str().unwrap();
     for (entry, expected) in [
@@ -698,6 +732,98 @@ Ran 1 tests containing 1 assertions.
             "",
         ));
         assert_eq!(run_node(&js, &root), expected, "cache-b {entry}");
+    }
+    // cljs.pprint loaded before cljs.test: cached WITH cljs.pprint first, then
+    // rebuilt with entries lacking cljs.pprint, and the reverse direction.
+    let cache_c = dir.join("cache-c");
+    let cache_c_text = cache_c.to_str().unwrap();
+    for (entry, expected) in [
+        ("app.pprint-first", expected_pprint),
+        ("app.default-reporter", expected_default),
+        ("app.without-pprint", expected_default),
+    ] {
+        let js = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                entry,
+                "--source-root",
+                root_text,
+                "--cache-dir",
+                cache_c_text,
+            ],
+            "",
+        ));
+        assert_eq!(run_node(&js, &root), expected, "cache-c {entry}");
+    }
+    let cache_d = dir.join("cache-d");
+    let cache_d_text = cache_d.to_str().unwrap();
+    for (entry, expected) in [
+        ("app.default-reporter", expected_default),
+        ("app.pprint-first", expected_pprint),
+        ("app.without-pprint", expected_default),
+    ] {
+        let js = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                entry,
+                "--source-root",
+                root_text,
+                "--cache-dir",
+                cache_d_text,
+            ],
+            "",
+        ));
+        assert_eq!(run_node(&js, &root), expected, "cache-d {entry}");
+    }
+    // Parallel compilation (--jobs 4), clean and cached, across both require orders.
+    let cache_par = dir.join("cache-par");
+    let cache_par_text = cache_par.to_str().unwrap();
+    for (entry, expected) in [
+        ("app.pprint-first", expected_pprint),
+        ("app.with-pprint", expected_pprint),
+        ("app.default-reporter", expected_default),
+        ("app.without-pprint", expected_default),
+    ] {
+        let js_clean = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--jobs",
+                "4",
+                "--entry",
+                entry,
+                "--source-root",
+                root_text,
+                "--no-cache",
+            ],
+            "",
+        ));
+        assert_eq!(run_node(&js_clean, &root), expected, "jobs-4 clean {entry}");
+
+        let js_cached = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--jobs",
+                "4",
+                "--entry",
+                entry,
+                "--source-root",
+                root_text,
+                "--cache-dir",
+                cache_par_text,
+            ],
+            "",
+        ));
+        assert_eq!(
+            run_node(&js_cached, &root),
+            expected,
+            "jobs-4 cached {entry}"
+        );
     }
 
     // Interactive REPL: require cljs.test first, then require cljs.pprint later.

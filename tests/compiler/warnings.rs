@@ -637,13 +637,108 @@ fn extend_type_warns_of_ungrouped_method_arities() {
     }
 }
 
-/// `exists?` and `resolve` probe bindings without emitting `undeclared-ns` or
-/// `undeclared-var` warnings under `warning_mode`, and reserve unloaded
-/// qualified symbols as ClojureScript globals rather than host globals so
-/// `(resolve 'unloaded.ns/sym)` does not fail `var requires a global binding`.
+/// `exists?` preserves master's warning-mode host-global fallback and warnings:
+/// under `--warnings` and reloadable dev builds, `(exists? ext.lib/f)` checks
+/// `globalThis.ext.lib.f`, and `exists?` on unloaded namespaces, undeclared
+/// Vars, and shadowed `js/` locals keeps emitting its warnings.
 #[test]
-fn exists_and_resolve_probe_unloaded_namespaces_without_warnings() {
-    let source = "(pr-str [(exists? missing.ns/value) (resolve 'missing.ns/value) (exists? missing-local) (resolve 'missing-local)])";
+fn exists_preserves_warning_mode_host_fallback_and_warnings() {
+    use std::{fs, process::Command};
+
+    let host_probe = "(enable-console-print!) \
+                      (set! js/globalThis.ext #js {:lib #js {:f 1}}) \
+                      (prn (exists? ext.lib/f))";
+    let dir = TempDir::new("warnings-exists-host");
+    let warn_compile = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(dir.path())
+        .args(["--warnings", "--compile", "--text", host_probe])
+        .output()
+        .unwrap();
+    assert!(
+        warn_compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warn_compile.stderr)
+    );
+    let warn_stderr = String::from_utf8_lossy(&warn_compile.stderr);
+    assert!(
+        warn_stderr.contains("undeclared-ns") && warn_stderr.contains("undeclared-var"),
+        "expected undeclared-ns and undeclared-var warnings on exists? host probe: {warn_stderr}"
+    );
+    let js = String::from_utf8(warn_compile.stdout).unwrap();
+    assert_eq!(crate::canonical_json::node_stdout(&js), "true\n");
+
+    // Reloadable dev build (which uses warning mode) must also return true.
+    let src = dir.join("src");
+    let out = dir.join("out");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(
+        src.join("app/main.cljs"),
+        format!("(ns app.main)\n{host_probe}\n"),
+    )
+    .unwrap();
+    let reloadable = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(dir.path())
+        .args([
+            "--compile",
+            "--reloadable",
+            "--entry",
+            "app.main",
+            "--source-root",
+            src.to_str().unwrap(),
+            "--no-cache",
+            "--out-dir",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reloadable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reloadable.stderr)
+    );
+    let dev_run = Command::new("node")
+        .current_dir(&out)
+        .args([
+            "-e",
+            "require('./index.js'); globalThis.__lightDevLoaded.catch(e => { console.error(e); process.exit(1); });",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dev_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dev_run.stderr)
+    );
+    assert_eq!(String::from_utf8(dev_run.stdout).unwrap(), "true\n");
+
+    let kinds = |source: &str| -> Vec<&'static str> {
+        warnings(source, false)
+            .into_iter()
+            .map(|w| w.kind)
+            .collect()
+    };
+    assert_eq!(
+        kinds("(exists? app.utlis/x)"),
+        ["undeclared-ns", "undeclared-var"]
+    );
+    assert_eq!(kinds("(exists? typo)"), ["undeclared-var"]);
+    assert_eq!(
+        kinds("(let [x 1] (exists? js/x))"),
+        ["js-shadowed-by-local"]
+    );
+}
+
+/// `(resolve 'sym)` is a quiet ClojureScript binding probe: under warning mode
+/// it never falls back to a host `JsGlobal` for unloaded namespaces and
+/// suppresses `undeclared-ns`, `undeclared-var`, and `private-var-access`
+/// warnings (matching upstream `resolve` and Var literals `#'ns/private`),
+/// while retaining non-probe warnings such as `js-shadowed-by-local`.
+#[test]
+fn resolve_probes_quietly_without_host_fallback_and_keeps_shadow_warnings() {
+    use std::fs;
+
+    let source = "(do (set! js/globalThis.ext #js {:lib #js {:f 1}}) \
+                  (pr-str [(resolve 'ext.lib/f) (resolve 'missing.ns/value) (resolve 'missing-local)]))";
     let mut diagnostics = Vec::new();
     let program = analyze_with_warnings(
         source,
@@ -664,7 +759,7 @@ fn exists_and_resolve_probe_unloaded_namespaces_without_warnings() {
             evaluator
                 .string(evaluator.evaluate(&program).unwrap())
                 .unwrap(),
-            "[false nil false nil]"
+            "[nil nil nil]"
         );
     }
     let js = light_cljs::prepare_application(
@@ -674,6 +769,41 @@ fn exists_and_resolve_probe_unloaded_namespaces_without_warnings() {
     .emit_js();
     assert_eq!(
         crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
-        "[false nil false nil]\n"
+        "[nil nil nil]\n"
+    );
+
+    // Private Var access via resolve suppresses private-var-access, matching #'ns/private.
+    let root = TempDir::new("warnings-resolve-private");
+    fs::create_dir_all(root.join("priv")).unwrap();
+    fs::write(
+        root.join("priv/a.cljs"),
+        "(ns priv.a)\n(defn- secret [] 42)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("priv/b.cljs"),
+        "(ns priv.b (:require [priv.a]))\n(defn read-secret [] ((deref (resolve 'priv.a/secret))))\n",
+    )
+    .unwrap();
+    let mut priv_diags = Vec::new();
+    light_cljs::compiler::compile_namespace_with_warnings(
+        "priv.b",
+        std::slice::from_ref(root.path()),
+        AnalysisOptions {
+            warning_mode: true,
+            ..AnalysisOptions::default()
+        },
+        &mut priv_diags,
+    )
+    .unwrap();
+    assert!(priv_diags.is_empty(), "{priv_diags:?}");
+
+    // Non-probe warnings like js-shadowed-by-local are still emitted by resolve.
+    assert_eq!(
+        warnings("(let [x 1] (resolve 'js/x))", false)
+            .into_iter()
+            .map(|w| w.kind)
+            .collect::<Vec<_>>(),
+        ["js-shadowed-by-local"]
     );
 }

@@ -380,7 +380,7 @@ Decision rule: require `cljs.pprint` unconditionally from `cljs.test` only if do
 - **Baseline binary (`cljs.test` as-is):** release V8 build at commit `efa5c99e` (`SHA-256 9d53d1d994c62373...`).
 - **Temporary unconditional-require binary:** release V8 build at commit `efa5c99e` with `[cljs.pprint :as pprint]` added to `cljs.test`'s `:require` and `:formatter pprint/pprint` (`SHA-256 bd39046455da1f18...`).
 - **Other tools and machine:** Node.js `v26.12.1`, Babashka `v1.13.230`, macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
-- **Unreserved:** peer worker active; 1-minute load average `6.44` to `6.93` across runs (recorded per row). 10 alternated runs per scenario after one untimed warm-up; watch runs used a copy of `examples/testing` with `:fs-watch {:loop-wait 20}`, one warm-up edit and one timed atomic edit to `test/example/cart_test.cljs` per session. Tables show median with `(min-max)` range.
+- **Unreserved:** peer worker active; 1-minute load average was sampled before every run (`sysctl -n vm.loadavg`), ranging from `6.44` to `6.93` across runs (within each ~1-3 s `light-cljs test` burst, macOS's ~5 s load-average update interval did not tick, so min and max match at `6.81` and `6.75`). 10 alternated runs per scenario after one untimed warm-up; watch runs used a copy of `examples/testing` with `:fs-watch {:loop-wait 20}`, one warm-up edit and one timed atomic edit to `test/example/cart_test.cljs` per session. Tables show median with `(min-max)` range.
 
 ### `light-cljs test` on `examples/testing` (unreserved)
 
