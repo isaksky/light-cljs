@@ -472,3 +472,255 @@ fn macros_reject_malformed_calls() {
          \"Async tests require fixtures to be specified as maps.  Testing aborted.\" :ran]\n"
     );
 }
+
+#[test]
+fn pprint_reporter_formats_nested_map_failures_and_falls_back_without_pprint() {
+    let dir = TempDir::new("cljs-test-pprint-reporter");
+    let root = dir.join("src");
+    let map_test = r#"(ns app.map-test
+  (:require [cljs.test :refer [deftest is]]))
+
+(deftest nested-map
+  (is (= {:alpha 1 :beta 2 :gamma {:delta [1 2 3 4 5 6 7 8 9 10] :epsilon "a fairly long string value here"}}
+         {:alpha 1 :beta 99 :gamma {:delta [1 2 3 4 5 6 7 8 9 10] :epsilon "a fairly long string value here"}})))
+"#;
+    write(&root, "app/map_test.cljs", map_test);
+    write(
+        &root,
+        "app/print.cljs",
+        "(ns app.print) (enable-console-print!)",
+    );
+    // Requires cljs.test before cljs.pprint and runs with the ::pprint reporter.
+    write(
+        &root,
+        "app/with_pprint.cljs",
+        "(ns app.with-pprint
+  (:require [app.print]
+            [cljs.test :as t]
+            [cljs.pprint]
+            [app.map-test]))
+(t/run-tests (t/empty-env ::t/pprint) 'app.map-test)
+",
+    );
+    // Same suite with the default reporter (output must stay single-line pr-str).
+    write(
+        &root,
+        "app/default_reporter.cljs",
+        "(ns app.default-reporter
+  (:require [app.print]
+            [cljs.test :as t]
+            [app.map-test]))
+(t/run-tests 'app.map-test)
+",
+    );
+    // Uses ::pprint without requiring cljs.pprint: falls back to pr-str.
+    write(
+        &root,
+        "app/without_pprint.cljs",
+        "(ns app.without-pprint
+  (:require [app.print]
+            [cljs.test :as t]
+            [app.map-test]))
+(t/run-tests (t/empty-env ::t/pprint) 'app.map-test)
+",
+    );
+    let expected_pprint = r#"
+Testing app.map-test
+
+FAIL in (nested-map) (SRC/app/map_test.cljs:5:3)
+(=
+ {:alpha 1,
+  :beta 2,
+  :gamma
+  {:delta [1 2 3 4 5 6 7 8 9 10],
+   :epsilon "a fairly long string value here"}}
+ {:alpha 1,
+  :beta 99,
+  :gamma
+  {:delta [1 2 3 4 5 6 7 8 9 10],
+   :epsilon "a fairly long string value here"}})
+
+expected: nil
+(not
+ (=
+  {:alpha 1,
+   :beta 2,
+   :gamma
+   {:delta [1 2 3 4 5 6 7 8 9 10],
+    :epsilon "a fairly long string value here"}}
+  {:alpha 1,
+   :beta 99,
+   :gamma
+   {:delta [1 2 3 4 5 6 7 8 9 10],
+    :epsilon "a fairly long string value here"}}))
+
+  actual: nil
+
+Ran 1 tests containing 1 assertions.
+1 failures, 0 errors.
+"#;
+    let expected_default = r#"
+Testing app.map-test
+
+FAIL in (nested-map) (SRC/app/map_test.cljs:5:3)
+expected: (= {:alpha 1, :beta 2, :gamma {:delta [1 2 3 4 5 6 7 8 9 10], :epsilon "a fairly long string value here"}} {:alpha 1, :beta 99, :gamma {:delta [1 2 3 4 5 6 7 8 9 10], :epsilon "a fairly long string value here"}})
+  actual: (not (= {:alpha 1, :beta 2, :gamma {:delta [1 2 3 4 5 6 7 8 9 10], :epsilon "a fairly long string value here"}} {:alpha 1, :beta 99, :gamma {:delta [1 2 3 4 5 6 7 8 9 10], :epsilon "a fairly long string value here"}}))
+
+Ran 1 tests containing 1 assertions.
+1 failures, 0 errors.
+"#;
+
+    let root_text = root.to_str().unwrap();
+    for level in ["none", "prepare", "advanced"] {
+        let js_pprint = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                "app.with-pprint",
+                "--source-root",
+                root_text,
+                "--no-cache",
+                "--optimize",
+                level,
+            ],
+            "",
+        ));
+        assert_eq!(
+            run_node(&js_pprint, &root),
+            expected_pprint,
+            "pprint {level}"
+        );
+
+        let js_default = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                "app.default-reporter",
+                "--source-root",
+                root_text,
+                "--no-cache",
+                "--optimize",
+                level,
+            ],
+            "",
+        ));
+        assert_eq!(
+            run_node(&js_default, &root),
+            expected_default,
+            "default {level}"
+        );
+        if level == "advanced" {
+            for forbidden in [
+                "pretty-writer",
+                "simple-dispatch",
+                "code-dispatch",
+                "write-out",
+                "vigintillion",
+                "*print-right-margin*",
+                "Not enough arguments for format",
+            ] {
+                assert!(
+                    !js_default.contains(forbidden),
+                    "advanced default-reporter build unexpectedly kept {forbidden:?}"
+                );
+            }
+            assert!(
+                js_default.len() + 50_000 < js_pprint.len(),
+                "expected default-reporter advanced output ({}) to be at least 50 KB smaller than ::pprint ({})",
+                js_default.len(),
+                js_pprint.len()
+            );
+        }
+
+        let js_fallback = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                "app.without-pprint",
+                "--source-root",
+                root_text,
+                "--no-cache",
+                "--optimize",
+                level,
+            ],
+            "",
+        ));
+        assert_eq!(
+            run_node(&js_fallback, &root),
+            expected_default,
+            "fallback {level}"
+        );
+    }
+
+    // Persistent cache reuse across builds without and with cljs.pprint (both orders).
+    let cache_a = dir.join("cache-a");
+    let cache_a_text = cache_a.to_str().unwrap();
+    for (entry, expected) in [
+        ("app.default-reporter", expected_default),
+        ("app.with-pprint", expected_pprint),
+        ("app.without-pprint", expected_default),
+    ] {
+        let js = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                entry,
+                "--source-root",
+                root_text,
+                "--cache-dir",
+                cache_a_text,
+            ],
+            "",
+        ));
+        assert_eq!(run_node(&js, &root), expected, "cache-a {entry}");
+    }
+    let cache_b = dir.join("cache-b");
+    let cache_b_text = cache_b.to_str().unwrap();
+    for (entry, expected) in [
+        ("app.with-pprint", expected_pprint),
+        ("app.default-reporter", expected_default),
+    ] {
+        let js = stdout(light_cljs(
+            dir.path(),
+            &[
+                "--compile",
+                "--entry",
+                entry,
+                "--source-root",
+                root_text,
+                "--cache-dir",
+                cache_b_text,
+            ],
+            "",
+        ));
+        assert_eq!(run_node(&js, &root), expected, "cache-b {entry}");
+    }
+
+    // Interactive REPL: require cljs.test first, then require cljs.pprint later.
+    // The embedded V8 REPL writes *print-fn* directly to stdout (unlike
+    // enable-console-print!'s console.log, which adds an extra newline after
+    // pprint's trailing newline).
+    let expected_pprint_repl = expected_pprint
+        .replace("})\n\nexpected: nil\n", "})\nexpected: nil\n")
+        .replace("}))\n\n  actual: nil\n", "}))\n  actual: nil\n");
+    let repl_session = "(require '[cljs.test :as t] '[app.map-test])\n\
+(t/run-tests (t/empty-env ::t/pprint) 'app.map-test)\n\
+(require 'cljs.pprint)\n\
+(t/run-tests (t/empty-env ::t/pprint) 'app.map-test)\n";
+    let repl_out = relative(
+        stdout(light_cljs(
+            dir.path(),
+            &["--repl", "--source-root", root_text],
+            repl_session,
+        )),
+        &root,
+    );
+    assert_eq!(
+        repl_out,
+        format!("nil\n{expected_default}nil\nnil\n{expected_pprint_repl}nil\n")
+    );
+}

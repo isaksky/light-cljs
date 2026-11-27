@@ -2140,7 +2140,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"no tests\")
              nil",
         )],
-        ceilings: [994_000, 936_000, 200],
+        ceilings: [995_000, 937_000, 200],
         removed: [0, 40, 77],
         printed: "no tests\nnull\n",
     },

@@ -636,3 +636,44 @@ fn extend_type_warns_of_ungrouped_method_arities() {
         );
     }
 }
+
+/// `exists?` and `resolve` probe bindings without emitting `undeclared-ns` or
+/// `undeclared-var` warnings under `warning_mode`, and reserve unloaded
+/// qualified symbols as ClojureScript globals rather than host globals so
+/// `(resolve 'unloaded.ns/sym)` does not fail `var requires a global binding`.
+#[test]
+fn exists_and_resolve_probe_unloaded_namespaces_without_warnings() {
+    let source = "(pr-str [(exists? missing.ns/value) (resolve 'missing.ns/value) (exists? missing-local) (resolve 'missing-local)])";
+    let mut diagnostics = Vec::new();
+    let program = analyze_with_warnings(
+        source,
+        &parse(source).unwrap(),
+        AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: false,
+            ..AnalysisOptions::default()
+        },
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    #[cfg(light_v8)]
+    {
+        let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
+        assert_eq!(
+            evaluator
+                .string(evaluator.evaluate(&program).unwrap())
+                .unwrap(),
+            "[false nil false nil]"
+        );
+    }
+    let js = light_cljs::prepare_application(
+        &program,
+        light_cljs::ApplicationOptions::new(light_cljs::OptimizationLevel::Prepare),
+    )
+    .emit_js();
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[false nil false nil]\n"
+    );
+}

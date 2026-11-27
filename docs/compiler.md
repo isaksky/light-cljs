@@ -1030,8 +1030,15 @@ general capabilities:
 - Assertions report the `:file`, `:line` and `:column` of the asserted form's
   metadata, or else of the `is` call from `&env`, and an exception outside an
   assertion reports the test's definition; `do-report` reads no JavaScript
-  stack, so an event a custom method reports without a location prints none. `:formatter` is `pr-str`, and the `::pprint` reporter is
-  the default one until `cljs.pprint` is bundled.
+  stack, so an event a custom method reports without a location prints none.
+  `:formatter` defaults to `pr-str`. Unlike upstream, `cljs.test` does not
+  require `cljs.pprint` unconditionally: `(empty-env :cljs.test/pprint)` sets
+  `:formatter` to `cljs.pprint/pprint` (through `(resolve 'cljs.pprint/pprint)`)
+  when the program also requires `cljs.pprint`, and falls back to `pr-str`
+  otherwise, so a suite wanting pretty-printed failure reports requires
+  `cljs.pprint`. `print-comparison` matches upstream's
+  `(println "expected:" (formatter-fn ...))` and
+  `(println "  actual:" (formatter-fn ...))` calls.
 - `deftest` defines a function that calls `(test-var (var name))`. When
   `(light.build/config :light-cljs/load-tests)` is `false`, which
   `:compiler-options {:load-tests false}`, `--no-load-tests` and `release`'s
