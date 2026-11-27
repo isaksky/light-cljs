@@ -9622,7 +9622,13 @@ impl Analyzer<'_> {
 
     fn existence_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
         let name = self.spelling(node).to_owned();
-        match self.resolve(node, &name) {
+        let saved_warning_mode = self.options.warning_mode;
+        let warnings_len = self.warnings.len();
+        self.options.warning_mode = false;
+        let resolved = self.resolve(node, &name);
+        self.options.warning_mode = saved_warning_mode;
+        self.warnings.truncate(warnings_len);
+        match resolved {
             Ok(value) => Ok(value),
             Err(AnalysisError {
                 kind: AnalysisErrorKind::UnresolvedSymbol(_),

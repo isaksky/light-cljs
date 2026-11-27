@@ -12,7 +12,8 @@
 ;;; cljs.analyzer.api at macro time, this file emits ns-interns and var
 ;;; reflection or asks light.build; assertion locations come from the
 ;;; form's metadata and &env instead of JavaScript stack strings, and the
-;;; ::pprint reporter prints with pr-str until cljs.pprint is bundled.
+;;; ::pprint reporter formats with cljs.pprint/pprint when cljs.pprint is
+;;; loaded in the program, falling back to pr-str otherwise.
 
 (ns
   ^{:author "Stuart Sierra, with contributions and suggestions by
@@ -72,8 +73,7 @@
 (defn empty-env
   "Generates a testing environment with a reporter.
    (empty-env) - uses the :cljs.test/default reporter.
-   (empty-env :cljs.test/pprint) - the default reporter; it prints data
-                                   with pr-str until cljs.pprint is bundled.
+   (empty-env :cljs.test/pprint) - pretty prints when cljs.pprint is required.
    (empty-env reporter) - uses a reporter of your choosing.
 
    To create your own reporter see cljs.test/report"
@@ -85,7 +85,9 @@
             :formatter pr-str
             :reporter reporter}
      (= ::pprint reporter) (assoc :reporter ::default
-                                  :formatter pr-str))))
+                                  :formatter (if-let [v (resolve 'cljs.pprint/pprint)]
+                                               @v
+                                               pr-str)))))
 
 (def ^:dynamic *current-env* nil)
 

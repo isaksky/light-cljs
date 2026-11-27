@@ -368,3 +368,40 @@ At `2d303398`, `cljs.pprint` adds `+109.2 ms` to uncached `prepare` vs. `+52.6 m
 - **General compiler slownesses observed (recorded, not changed here):**
   - **`cljs.core/hash-map` and `cljs.core/dotimes` are V8 core macros, not native core macros:** `hash-map` and `dotimes` are listed in `src/compiler_names.rs::core_macro` but absent from `src/native_core_macros.rs`. Replacing `(defdirectives ...)` alone still left `get-directive-table` as a V8-host unit until `(hash-map ...)` (34 entries) was replaced by a map literal `{...}` and `dotimes` by `loop`, which dropped `get-directive-table` from `11.1 ms` (`host=1`, `112` engine calls) to `1.5 ms` (`host=0`, `0` engine calls) in `--stats-file`.
   - **Fixed V8 macro-host startup cost (`trace.drain-ms` / `trace.drain.bookkeeping-ms`):** any compilation that invokes at least one non-native macro pays `~25-30 ms` of fixed V8 macro-host startup and drain bookkeeping (measured at `26.8 ms` / `30.2 ms` for `pprint-only` and `25.3 ms` / `26.1 ms` for `prn-test` at `prepare` on `2d303398`), whereas macro-free builds like `prn` skip V8 startup entirely (`11.8 ms` total, `14.4 MB` peak memory).
+
+---
+
+## `cljs.test` `::pprint` dependency decision (`light-cljs-1173`)
+
+Decision rule: require `cljs.pprint` unconditionally from `cljs.test` only if doing so adds less than `5%` to the median wall time of `light-cljs test` on `examples/testing` (uncached and cached) and to a `watch node-test` step; otherwise keep `cljs.test` free of the dependency and resolve `cljs.pprint/pprint` only when the program also requires `cljs.pprint`.
+
+### Setup (2026-11-27, unreserved)
+
+- **Baseline binary (`cljs.test` as-is):** release V8 build at commit `efa5c99e` (`SHA-256 9d53d1d994c62373...`).
+- **Temporary unconditional-require binary:** release V8 build at commit `efa5c99e` with `[cljs.pprint :as pprint]` added to `cljs.test`'s `:require` and `:formatter pprint/pprint` (`SHA-256 bd39046455da1f18...`).
+- **Other tools and machine:** Node.js `v26.12.1`, Babashka `v1.13.230`, macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
+- **Unreserved:** peer worker active; 1-minute load average `6.44` to `6.93` across runs (recorded per row). 10 alternated runs per scenario after one untimed warm-up; watch runs used a copy of `examples/testing` with `:fs-watch {:loop-wait 20}`, one warm-up edit and one timed atomic edit to `test/example/cart_test.cljs` per session. Tables show median with `(min-max)` range.
+
+### `light-cljs test` on `examples/testing` (unreserved)
+
+| Mode | Variant | Wall time | Processor time (user + system) | Peak memory | 1-minute load before |
+|---|---|---:|---:|---:|---:|
+| uncached (`--no-cache`) | `cljs.test` as-is (no `cljs.pprint`) | 108.2 ms (106.5-114.5) | 120.0 ms (120.0-120.0) | 76.3 MB (69.1-82.2) | 6.81-6.81 |
+| uncached (`--no-cache`) | `cljs.test` requires `cljs.pprint` | 187.4 ms (185.3-193.6) | 210.0 ms (200.0-220.0) | 115.6 MB (111.5-119.6) | 6.81-6.81 |
+| warm cached | `cljs.test` as-is (no `cljs.pprint`) | 54.2 ms (50.2-76.9) | 40.0 ms (40.0-70.0) | 48.5 MB (45.3-51.4) | 6.75-6.75 |
+| warm cached | `cljs.test` requires `cljs.pprint` | 79.8 ms (70.5-95.8) | 70.0 ms (60.0-80.0) | 64.3 MB (60.2-68.7) | 6.75-6.75 |
+
+Unconditional require adds **+79.1 ms (+73.1%)** uncached (non-overlapping ranges; `+39.3 MB` peak memory) and **+25.6 ms (+47.3%)** warm cached (`+15.8 MB` peak memory; one high baseline outlier at `76.9 ms` overlaps the unconditional minimum `70.5 ms`, while the other 9 baseline runs were `50.2-57.3 ms`).
+
+### `light-cljs watch node-test` step on `examples/testing` (unreserved)
+
+| Variant | Compiler step | Node.js autorun (`tests passed`) | Compiler step + Node.js autorun | Edit-to-`tests passed` | Watch peak memory | 1-minute load before |
+|---|---:|---:|---:|---:|---:|---:|
+| `cljs.test` as-is (no `cljs.pprint`) | 8.2 ms (7.9-11.1) | 90.2 ms (83.9-97.4) | 99.1 ms (92.1-105.4) | 114.1 ms (107.1-142.2) | 72.0 MB (69.4-79.2) | 6.44-6.93 |
+| `cljs.test` requires `cljs.pprint` | 8.7 ms (8.0-10.7) | 97.8 ms (94.5-109.5) | 106.7 ms (102.5-118.6) | 123.1 ms (106.0-135.6) | 91.5 MB (88.8-120.5) | 6.56-6.93 |
+
+Unconditional require adds **+0.5 ms (+6.1%)** to the compiler step, **+7.7 ms (+8.5%)** to Node.js autorun, **+7.6 ms (+7.7%)** combined, and **+9.0 ms (+7.9%)** edit-to-`tests passed` (plus `+19.5 MB` watch peak memory), with overlapping timing ranges across all four watch columns where `5%` cannot be separated from noise.
+
+### Branch taken
+
+**Keep `cljs.test` free of requiring `cljs.pprint`.** Requiring `cljs.pprint` unconditionally exceeds the `5%` rule by wide margins on `light-cljs test` (`+73.1%` uncached, `+47.3%` cached) and also has medians above `5%` with overlapping ranges on `watch node-test` (`+6.1%` compiler step, `+7.7%` step + autorun, `+7.9%` edit-to-`tests passed`). `(empty-env :cljs.test/pprint)` resolves `cljs.pprint/pprint` through `(resolve 'cljs.pprint/pprint)` when the program requires `cljs.pprint` and falls back to `pr-str` otherwise.
