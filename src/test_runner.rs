@@ -463,18 +463,7 @@ pub fn run_script(
         .install_host_function("lightCljsTestErr", HostArity::Exact(1), printer(err))
         .map_err(message)?;
     let install = engine
-        .evaluate_js(
-            "(out, err) => {
-  const text = args => args.map(value => { try { return String(value); } catch { return Object.prototype.toString.call(value); } }).join(' ') + '\\n';
-  const to = sink => (...args) => { sink(text(args)); };
-  const none = () => {};
-  globalThis.console = {log: to(out), info: to(out), dir: to(out), group: to(out), groupCollapsed: to(out),
-    error: to(err), warn: to(err), debug: to(err), trace: to(err),
-    assert: (ok, ...args) => { if (!ok) to(err)('Assertion failed:', ...args); },
-    groupEnd: none, time: none, timeEnd: none, timeLog: none, count: none, countReset: none, table: to(out)};
-  return null;
-}",
-        )
+        .evaluate_js(crate::evaluator::CONSOLE_INSTALL)
         .map_err(message)?;
     let installed = engine.call(install, &[print, print_err]).map_err(message)?;
     for id in [installed, install, print, print_err] {

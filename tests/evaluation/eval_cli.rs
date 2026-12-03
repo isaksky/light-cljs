@@ -352,14 +352,159 @@ fn repl_eof_reports_incomplete_input_once_and_errors_do_not_shift_history() {
     ok(run(&["--eval", "--text", "42"], ""), "42\n");
 }
 
+#[cfg(light_v8)]
+#[test]
+fn script_arguments_follow_the_input_as_command_line_args() {
+    let dir = Directory::new();
+    let script = dir.write("args.cljs", "(vec *command-line-args*)");
+    let script = script.to_str().unwrap();
+    ok(run(&["--eval", script, "42", "3"], ""), "[\"42\" \"3\"]\n");
+    ok(run(&["--eval", script], ""), "[]\n");
+    // Flags after the input are still the command's, up to `--`.
+    ok(
+        run(&["--eval", script, "a", "--print-length", "1", "b"], ""),
+        "[\"a\" ...]\n",
+    );
+    ok(
+        run(&["--eval", script, "a", "--", "--print-length", "-"], ""),
+        "[\"a\" \"--print-length\" \"-\"]\n",
+    );
+    ok(
+        run(
+            &[
+                "--eval",
+                "--text",
+                "(vec *command-line-args*)",
+                "x",
+                "--",
+                "-y",
+            ],
+            "",
+        ),
+        "[\"x\" \"-y\"]\n",
+    );
+    ok(
+        run(&["--eval", "-", "x"], "(first *command-line-args*)"),
+        "\"x\"\n",
+    );
+    // `--` before the input: the first argument is the input.
+    ok(run(&["--eval", "--", script, "-z"], ""), "[\"-z\"]\n");
+}
+
+#[cfg(light_v8)]
+#[test]
+fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
+    let dir = Directory::new();
+    dir.write(
+        "app.cljs",
+        "(ns app)\n\
+         (defn -main [& args] (println :main (vec args) (vec *command-line-args*)) :unprinted)\n\
+         (defn run [a b] (js/console.log (+ (js/Number a) (js/Number b))))\n\
+         (defn ^:async later [] (await nil) (println :later))\n\
+         (defn ^:async fails [] (await nil) (throw (ex-info \"boom\" {})))\n",
+    );
+    let root = dir.0.to_str().unwrap();
+    let main = |args: &[&str]| {
+        let mut invocation = vec!["--eval", "--source-root", root];
+        invocation.extend(args);
+        run(&invocation, "")
+    };
+    ok(
+        main(&["--main", "app", "x", "--", "-y"]),
+        ":main [x -y] [x -y]\n",
+    );
+    ok(main(&["-m", "app/run", "40", "2"]), "42\n");
+    ok(main(&["--main", "app/later"]), ":later\n");
+    for (args, expected) in [
+        (vec!["--main", "app/fails"], "boom"),
+        (vec!["--main", "app/missing"], "missing"),
+        (vec!["--main", "absent"], "absent"),
+        (vec!["--main", "app b"], "NAMESPACE or NAMESPACE/FUNCTION"),
+        (vec!["--main", "app/"], "NAMESPACE or NAMESPACE/FUNCTION"),
+        (vec!["--main"], "requires a value"),
+        (
+            vec!["--text", "1", "--main", "app"],
+            "unexpected evaluation option",
+        ),
+    ] {
+        let output = main(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = run(&["--repl", "--main", "app"], "");
+    assert!(!output.status.success());
+}
+
+#[cfg(light_v8)]
+#[test]
+fn console_writes_lines_to_the_standard_streams() {
+    let script = "(js/console.log \"a\" [1 2] :k) (js/console.info 1) \
+                  (js/console.error \"e\" 2) (js/console.warn :w) (println :p) 7";
+    for mode in ["--eval", "--repl"] {
+        let output = run(&[mode], script);
+        assert!(output.status.success(), "{mode}");
+        let out = String::from_utf8(output.stdout).unwrap();
+        assert!(out.starts_with("a [1 2] :k\n"), "{mode}: {out}");
+        assert!(out.contains("\n1\n") && out.contains(":p\n") && out.ends_with("7\n"));
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "e 2\n:w\n",
+            "{mode}"
+        );
+    }
+    // A console line counts toward the output limit, as a printed one does.
+    let output = run(
+        &[
+            "--eval",
+            "--output-limit",
+            "2",
+            "--text",
+            "(js/console.log \"abc\")",
+        ],
+        "",
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("output"));
+}
+
+#[cfg(light_v8)]
+#[test]
+fn a_script_is_not_bound_by_the_repl_macro_limits_unless_a_flag_sets_them() {
+    // More macro calls than a session's default of 1024 expansions.
+    let source: String = (0..1500)
+        .map(|n| format!("(defn f{n} [] {n})\n"))
+        .chain(["(f1499)".to_owned()])
+        .collect();
+    ok(run(&["--eval"], &source), "1499\n");
+    for (flag, expected) in [
+        ("--macro-expansions", "macro expansion limit exceeded"),
+        ("--macro-nodes", "macro generated-node limit exceeded"),
+    ] {
+        let output = run(&["--eval", flag, "10"], &source);
+        assert!(!output.status.success(), "{flag}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn evaluation_options_are_validated_and_help_lists_both_families() {
     for args in [
         vec!["--eval", "--text"],
         vec!["--eval", "--fuel", "-1"],
         vec!["--eval", "--fuel", "18446744073709551616"],
-        vec!["--eval", "--text", "1", "extra"],
+        vec!["--eval", "--macro-expansions"],
+        vec!["--eval", "--macro-nodes", "many"],
         vec!["--repl", "file.cljs"],
+        vec!["--repl", "--", "argument"],
         vec!["--repl", "--text", "1"],
         vec!["--eval", "--source-root"],
         vec!["--eval", "--compile"],
@@ -382,6 +527,8 @@ fn evaluation_options_are_validated_and_help_lists_both_families() {
         "--memory-limit",
         "--stack-limit",
         "--timeout-ms",
+        "--macro-expansions",
+        "--macro-nodes",
     ] {
         assert!(help.contains(flag));
     }
