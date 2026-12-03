@@ -62,6 +62,23 @@ pub(crate) const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// isolates (light-cljs-441).
 pub(crate) const WORKER_SHARE: usize = 64 << 20;
 
+/// A JavaScript function of two host functions of one string each that
+/// makes `globalThis.console` write a line per call, its arguments as
+/// `String` gives them with a space between: `log`, `info`, `dir`, `table`
+/// and the group openers through the first, `error`, `warn`, `debug`,
+/// `trace` and a failed `assert` through the second. The timers and counters
+/// do nothing.
+pub(crate) const CONSOLE_INSTALL: &str = "(out, err) => {
+  const text = args => args.map(value => { try { return String(value); } catch { return Object.prototype.toString.call(value); } }).join(' ') + '\\n';
+  const to = sink => (...args) => { sink(text(args)); };
+  const none = () => {};
+  globalThis.console = {log: to(out), info: to(out), dir: to(out), group: to(out), groupCollapsed: to(out),
+    error: to(err), warn: to(err), debug: to(err), trace: to(err),
+    assert: (ok, ...args) => { if (!ok) to(err)('Assertion failed:', ...args); },
+    groupEnd: none, time: none, timeEnd: none, timeLog: none, count: none, countReset: none, table: to(out)};
+  return null;
+}";
+
 #[derive(Clone, Debug)]
 pub struct EvaluatorOptions {
     pub memory_limit: usize,

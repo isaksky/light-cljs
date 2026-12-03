@@ -16,19 +16,29 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const USAGE: &str = "Compiled JavaScript evaluation:
-  light-cljs --eval [OPTIONS] [FILE|-]
-  light-cljs --eval [OPTIONS] --text SOURCE
+  light-cljs --eval [OPTIONS] [FILE|-] [ARG ...]
+  light-cljs --eval [OPTIONS] --text SOURCE [ARG ...]
+  light-cljs --eval [OPTIONS] --main NAMESPACE[/FUNCTION] [ARG ...]
   light-cljs --repl [OPTIONS]
   light-cljs --repl --connect HOST:PORT [--print-length N] [--print-level N]
 
+  --main, -m NAME    Require NAMESPACE from the source roots and call its
+                     -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
   --source-root DIR  Explicit .cljs/.cljc namespace roots (.cljs first)
   --engine NAME      JavaScript engine for the session (v8)
-  --poll-budget N    Cooperative engine/compiler polls per operation (1000000)
-  --memory-limit N   JavaScript heap bytes (67108864)
+  --poll-budget N    Cooperative engine/compiler polls per operation
+                     (--repl: 1000000; --eval: unlimited)
+  --memory-limit N   JavaScript heap bytes (--repl: 67108864; --eval: 4294967296)
   --stack-limit N    JavaScript stack bytes (1048576)
-  --timeout-ms N     Operation deadline in milliseconds (10000)
+  --timeout-ms N     Operation deadline in milliseconds
+                     (--repl: 10000; --eval: none)
+  --macro-expansions N  Macro expansions per compilation
+                     (--repl: 1024; --eval: unlimited)
+  --macro-nodes N    Form nodes macro expansions may generate per compilation
+                     (--repl: 100000; --eval: unlimited)
   --source-limit N   Source bytes per input (4194304)
-  --output-limit N   UTF-8 emitted/rendered bytes per operation (1048576)
+  --output-limit N   UTF-8 emitted/rendered bytes per operation
+                     (--repl: 1048576; --eval: unlimited)
   --print-length N   Collection result length (100)
   --print-level N    Collection result depth (20)
   --elide-asserts    Compile without assert and fn :pre/:post checks
@@ -36,6 +46,13 @@ pub const USAGE: &str = "Compiled JavaScript evaluation:
                      warnings, printed to stderr, as with --compile --warnings
 
 --eval prints the final value only after success; program output is immediate.
+Each ARG after the input is a string of *command-line-args*; write -- before
+arguments that start with a dash. --main calls the function with the ARGs, as
+cljs.main -m and a shadow-cljs :node-script :main do, and prints no result.
+A script runs to its end, as node FILE does: no deadline, poll budget, macro
+expansion count or output limit stops it by default, only its heap limit.
+js/console.log and console.info write to stdout, console.error and
+console.warn to stderr.
 --repl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.
 --repl --connect evaluates in the runtimes of a --watch --serve dev server at
 HOST:PORT instead: the server compiles each form with the watch's program, the
@@ -57,6 +74,8 @@ enum Input {
     Stdin,
     File(PathBuf),
     Text(String),
+    /// `--main NAMESPACE[/FUNCTION]`: the function to call with the arguments.
+    Main(String),
 }
 struct Options {
     input: Input,
@@ -67,17 +86,35 @@ struct Options {
     /// The first flag given that only the embedded engine takes.
     local: Option<String>,
 }
-impl Default for Options {
-    fn default() -> Self {
+/// The heap of a script without `--memory-limit`.
+const SCRIPT_MEMORY_LIMIT: usize = 4 << 30;
+/// The deadline of a script without `--timeout-ms`: none it can reach, and
+/// short enough to add to the session's clock.
+const NO_DEADLINE: Duration = Duration::from_nanos(u64::MAX / 2);
+impl Options {
+    /// The options before any flag. The REPL keeps the session's limits, so
+    /// a runaway form ends and the prompt returns. A script is a program run
+    /// to its end, as `node FILE` runs one: no deadline, poll budget, count
+    /// of macro expansions or output limit stops it unless a flag sets one.
+    fn new(repl: bool) -> Self {
+        let mut eval = EvalOptions {
+            print: print_defaults(),
+            ..Default::default()
+        };
+        if !repl {
+            eval.engine.timeout = NO_DEADLINE;
+            eval.engine.poll_budget = u64::MAX;
+            eval.engine.memory_limit = SCRIPT_MEMORY_LIMIT;
+            eval.compiler.expansions = usize::MAX;
+            eval.compiler.generated_nodes = usize::MAX;
+            eval.max_output_bytes = usize::MAX;
+        }
         Self {
             input: Input::Stdin,
             roots: Vec::new(),
             connect: None,
             local: None,
-            eval: EvalOptions {
-                print: print_defaults(),
-                ..Default::default()
-            },
+            eval,
         }
     }
 }
@@ -120,7 +157,7 @@ fn size(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<usize> 
     usize::try_from(number(args, flag)?).map_err(|_| format!("{flag} value is too large").into())
 }
 fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
-    let mut options = Options::default();
+    let mut options = Options::new(repl);
     let mut has_input = false;
     let mut positional = false;
     while let Some(arg) = args.next() {
@@ -172,6 +209,14 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     options.eval.engine.timeout = Duration::from_millis(number(&mut args, flag)?);
                     continue;
                 }
+                "--macro-expansions" => {
+                    options.eval.compiler.expansions = size(&mut args, flag)?;
+                    continue;
+                }
+                "--macro-nodes" => {
+                    options.eval.compiler.generated_nodes = size(&mut args, flag)?;
+                    continue;
+                }
                 "--source-limit" => {
                     options.eval.max_source_bytes = size(&mut args, flag)?;
                     continue;
@@ -211,6 +256,15 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     }));
                     continue;
                 }
+                "--main" | "-m" if !repl && !has_input => {
+                    options.input = Input::Main(
+                        argument(&mut args, flag)?
+                            .into_string()
+                            .map_err(|_| "--main requires NAMESPACE or NAMESPACE/FUNCTION")?,
+                    );
+                    has_input = true;
+                    continue;
+                }
                 "--text" if !repl && !has_input => {
                     options.input = Input::Text(
                         argument(&mut args, flag)?
@@ -226,12 +280,20 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                 _ => (),
             }
         }
-        if repl || has_input {
+        if repl {
             return Err(format!(
                 "unexpected input argument: {}\n{USAGE}",
                 arg.to_string_lossy()
             )
             .into());
+        }
+        // What follows a script's input is the script's.
+        if has_input {
+            options.eval.arguments.push(
+                arg.into_string()
+                    .map_err(|_| "script arguments must be valid UTF-8")?,
+            );
+            continue;
         }
         options.input = if arg == "-" {
             Input::Stdin
@@ -258,10 +320,12 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
     if let Some(address) = &options.connect {
         return crate::repl_connect::run(address, &options.eval.print);
     }
+    let main = matches!(options.input, Input::Main(_));
     let source = if repl {
         None
     } else {
         let (name, text) = match options.input {
+            Input::Main(target) => ("<main>.cljc".to_owned(), main_source(&target)?),
             Input::Text(text) => ("<text>.cljc".to_owned(), text),
             Input::File(path) => {
                 if path.extension().is_some_and(|s| s == "clj") {
@@ -326,9 +390,34 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
         .eval_source(&source)
         .map_err(|e| diagnostic(&e))?
         .value;
+    // A main function's value is not a result, as with `cljs.main -m`.
+    if main {
+        session.release(value)?;
+        return Ok(());
+    }
     let rendered = session.print(value).map_err(|e| diagnostic(&e))?;
     session.release(value)?;
     write_result(&rendered)
+}
+/// The script of `--main TARGET`: require the namespace, then apply its
+/// `-main`, or the function `TARGET` names after a slash, to the arguments.
+fn main_source(target: &str) -> Result<String> {
+    let (namespace, function) = target.split_once('/').unwrap_or((target, "-main"));
+    let symbol = |text: &str| {
+        !text.is_empty()
+            && !text.starts_with(|c: char| c.is_ascii_digit() || c == ':')
+            && !text
+                .chars()
+                .any(|c| c.is_whitespace() || "()[]{}\"'`~@^;,#\\/".contains(c))
+    };
+    if !symbol(namespace) || !symbol(function) {
+        return Err(
+            format!("--main requires NAMESPACE or NAMESPACE/FUNCTION, got {target}").into(),
+        );
+    }
+    Ok(format!(
+        "(require '{namespace})\n(apply {namespace}/{function} *command-line-args*)\n"
+    ))
 }
 fn bind_file(session: &mut EvalSession, file: &str) -> Result<()> {
     let value = session.value(&Datum::new(DatumKind::String(

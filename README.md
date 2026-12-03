@@ -51,6 +51,9 @@ light-cljs --eval --source-root examples/native examples/native/demo.cljs
 # Hello from compiled JavaScript
 # {:squares [1 4 9 16 25], :sum 15}
 
+# Call a namespace's -main (or NAMESPACE/FUNCTION) with arguments
+light-cljs --eval --source-root src --main app.main 42 3
+
 light-cljs --repl
 ```
 
@@ -196,7 +199,7 @@ flowchart LR
 - **Macros** must be in `.cljs`/`.cljc` files (`.clj` companions are never loaded) and run in JavaScript.
 - **Release optimizer (`--optimize advanced`)** is still being built ([docs/advanced-optimization.md](docs/advanced-optimization.md)). Typical sizes today: `(js/console.log (+ 1 2))` is ~150 B, a small record/protocol program ~6 KB, printing pulls in the printer (~21 KB), and generic sequence operations ~30–50 KB.
 - **Collection performance:** vectors, hash maps, hash sets, and transients use persistent 32-way / HAMT tries matching upstream asymptotic complexity (except `rseq` on vectors copies); some lazy-seq and seq-probing paths are still slower than upstream (~1.8× on `map`/`filter`/`partition` pipelines in Node). See [benchmarks/compiler.md](benchmarks/compiler.md).
-- **Embedded V8 environment:** `--eval`, `--repl`, and macro isolates provide ECMAScript intrinsics only—no DOM, Node APIs, filesystem, network, or timers unless supplied by the host (`NamePolicy` restricts resolution, not sandboxing). In `--eval`/`--repl`, promise microtasks drain after each top-level form rather than at end of file; compiled output uses the host event loop (`^:async`/`await` supported).
+- **Embedded V8 environment:** `--eval`, `--repl`, and macro isolates provide ECMAScript intrinsics only (plus a `console` that writes to stdout and stderr under `--eval` and `--repl`)—no DOM, Node APIs, filesystem, network, or timers unless supplied by the host (`NamePolicy` restricts resolution, not sandboxing). In `--eval`/`--repl`, promise microtasks drain after each top-level form rather than at end of file; compiled output uses the host event loop (`^:async`/`await` supported).
 
 Deliberate behavioral differences from upstream ClojureScript are documented in [docs/compiler.md](docs/compiler.md).
 

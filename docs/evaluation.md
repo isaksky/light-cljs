@@ -242,8 +242,11 @@ and `Math.random`; a clock returns finite milliseconds and random returns
 default, with a maximum of 1024 accepted events per drain. Emitted programs can
 inject `rt.core.configureHostHooks({clock, random, tapSchedule, maxPendingTaps})`;
 the scheduler owns admission and delivery timing. Dynamic `*exec-tap-fn*` can
-also supply scheduling. Console printing requires a supplied host console;
-process arguments remain explicit `EvalOptions.arguments`. Clock and random options
+also supply scheduling. A session given `EvalOptions.output` or
+`error_output` has a `console` that writes a line per call, `log` and `info`
+to the output and `error` and `warn` to the error output, as the CLI's does
+to stdout and stderr; without either the engine's own `console` prints
+nothing. Process arguments remain explicit `EvalOptions.arguments`. Clock and random options
 configure the application heap; the macro-expansion heap has its own host
 environment.
 
@@ -415,16 +418,48 @@ makes the first one the error of the form, or of `run_jobs`, with its
 
 | Flag | Default | Unit/behavior |
 | --- | ---: | --- |
-| `--poll-budget N` | 1000000 | Cooperative engine/compiler polls per operation |
-| `--memory-limit N` | 67108864 | JavaScript heap and backing store bytes, minimum 16777216 for V8 startup |
+| `--poll-budget N` | `--repl` 1000000, `--eval` unlimited | Cooperative engine/compiler polls per operation |
+| `--memory-limit N` | `--repl` 67108864, `--eval` 4294967296 | JavaScript heap and backing store bytes, minimum 16777216 for V8 startup |
 | `--stack-limit N` | 1048576 | JS engine stack bytes |
-| `--timeout-ms N` | 10000 | Deadline per operation in milliseconds |
+| `--timeout-ms N` | `--repl` 10000, `--eval` none | Deadline per operation in milliseconds |
+| `--macro-expansions N` | `--repl` 1024, `--eval` unlimited | Macro expansions per compilation |
+| `--macro-nodes N` | `--repl` 100000, `--eval` unlimited | Form nodes macro expansions may generate per compilation |
 | `--source-limit N` | 4194304 | UTF-8 bytes per source/input window |
-| `--output-limit N` | 1048576 | UTF-8 emitted/rendered bytes per operation |
+| `--output-limit N` | `--repl` 1048576, `--eval` unlimited | UTF-8 emitted/rendered bytes per operation |
 | `--print-length N` | 100 | Result collection item bound |
 | `--print-level N` | 20 | Result collection depth bound |
 | `--elide-asserts` | off | Compile without `assert` and `fn` `:pre`/`:post` checks |
 | `--warnings` | off | Warning mode; warnings go to stderr |
+
+`--eval` runs a script to its end, as `node FILE` does: without a flag it has
+no deadline, poll budget, macro expansion count or output limit to run out
+of, only its heap limit, so a large program needs no flags. The REPL keeps the session's
+limits, so a runaway form ends and the prompt returns; raise them with the
+flags to load a large program there. `EvalOptions::default()`, which an
+embedder starts from, is unchanged.
+
+What follows the input of `--eval` is the script's: each `ARG` is a string of
+`*command-line-args*`, as `EvalOptions::arguments` gives an embedder. Flags
+after the input are still read as the command's, so write `--` before
+arguments that start with a dash:
+
+```sh
+light-cljs --eval --source-root src run.cljs 42 3
+light-cljs --eval --text '(vec *command-line-args*)' a -- --b
+# ["a" "--b"]
+```
+
+`--main NAMESPACE` (or `-m`) takes the place of the input: it requires the
+namespace from the source roots and applies its `-main` to the arguments, as
+`cljs.main -m` does, and `--main NAMESPACE/FUNCTION` applies that function,
+as a shadow-cljs `:node-script` build's `:main` names one. The arguments are
+`*command-line-args*` too. The function's value is not printed; a promise it
+returns is run to its end, and a rejection nothing handles fails the command.
+
+```sh
+light-cljs --eval --source-root src --main app.main 42 3
+light-cljs --eval --source-root src -m app.tool/run --verbose
+```
 
 `--warnings` analyzes in warning mode, as `--compile --warnings` does
 (light-cljs-284): undeclared Vars and conflicting arities are warnings and

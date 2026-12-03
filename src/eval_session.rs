@@ -84,6 +84,10 @@ pub struct EvalOptions {
     pub file_provider: Option<FileProvider>,
     pub clock: Option<NumberSource>,
     pub random: Option<NumberSource>,
+    /// Where `println` writes. With it or [`EvalOptions::error_output`] the
+    /// application heap also gets a `console`: `log` and `info` write a line
+    /// here, `error` and `warn` to the error output. Without either the heap
+    /// keeps the engine's own `console`, which prints nothing.
     pub output: Option<Output>,
     pub error_output: Option<Output>,
     pub input: Option<Input>,
@@ -817,10 +821,14 @@ impl EvalSession {
             self.release(value)?;
         }
 
-        for (name, output) in [
+        let mut sinks = [None, None];
+        for (sink, (name, output)) in [
             ("printFn", self.options.output.clone()),
             ("printErrFn", self.options.error_output.clone()),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if let Some(output) = output {
                 let used = self.output_bytes.clone();
                 let limit = self.options.max_output_bytes;
@@ -840,7 +848,26 @@ impl EvalSession {
                     self.engine
                         .install_host_function(name, HostArity::Exact(1), callback)?;
                 self.engine.bind(name, value, true)?;
-                self.engine.release(value)?;
+                sinks[sink] = Some(value);
+            }
+        }
+        if sinks.iter().any(Option::is_some) {
+            // A heap whose host takes its output has a console that writes
+            // there: `log` and `info` where `println` goes, `error` and
+            // `warn` where `*print-err-fn*` does, through the same functions,
+            // so its lines count toward the output limit too. A sink the
+            // host did not give drops its lines.
+            let install = self.engine.evaluate_js(crate::evaluator::CONSOLE_INSTALL)?;
+            let mut held = vec![install];
+            for sink in sinks {
+                held.push(match sink {
+                    Some(value) => value,
+                    None => self.engine.evaluate_js("() => {}")?,
+                });
+            }
+            held.push(self.engine.call(install, &held[1..])?);
+            for id in held {
+                self.engine.release(id)?;
             }
         }
         if let Some(input) = self.options.input.clone() {
