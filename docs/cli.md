@@ -78,10 +78,10 @@ Any REPL connected to a `watch` (nREPL or `--repl --connect`) starts bound to th
 
 Flags placed *after* the build IDs override `light-cljs.edn` for every named build:
 
-- `compile` accepts `--compile --reloadable` flags; `watch` accepts `--watch` flags (`--serve PORT` binds that exact port or fails; `--no-nrepl` acts like `:nrepl false`); `release` accepts `--compile` flags (plus `--warnings`, `--checked-arrays-warn`, `--checked-arrays-error`).
+- `compile` accepts `--compile --reloadable` flags; `watch` accepts `--watch` flags (`--serve PORT` binds that exact port or fails; `--no-nrepl` acts like `:nrepl false`); `release` accepts `--compile` flags (plus `--warnings`, `--checked-arrays-warn`, `--checked-arrays-error`). All three also accept `--no-elide-asserts` and `--warnings`.
 - `--source-paths DIR` replaces `:source-paths`; `--config KEY=EDN` overrides one `:config` key; `--cache-dir DIR` enables and sets the cache store; `--no-cache` disables caching; `--cache-blocker NS` appends to blockers; `--cache-retention N` overrides top-level `:cache-retention`.
 - `--config-merge DATA` (repeatable) deep-merges an EDN map (inline text starting with `{`, or a file path) over each build after its `:dev` / `:release` overrides.
-- `--entry` and `--out-dir` require a single build ID; `--esm` and source-map flags are rejected on subcommands; watch-only flags are accepted only by `watch`.
+- `--entry` and `--out-dir` require a single build ID; `--esm` and source-map flags are rejected on `light-cljs.edn` builds; watch-only flags are accepted only by `watch`.
 - **`--print-config`** prints the fully merged configuration EDN for each build—with `;` comments showing each value's origin—without compiling or writing files:
 
 ```sh
@@ -93,6 +93,44 @@ light-cljs release features --optimize none --print-config
 #    :compiler-options {:optimizations :none           ; --optimize none, over the release default :advanced
 #    :build-options {:cache-level :all}}}}             ; default
 ```
+
+---
+
+## Flag-defined builds (`compile`, `release`, `watch` with `--entry`)
+
+When `compile`, `release`, or `watch` is given `--entry NAMESPACE` with **no build ID**, it reads no `light-cljs.edn` (even if one exists in the current or a parent directory) and takes every setting from flags and defaults. Relative paths resolve against the current working directory.
+
+```sh
+light-cljs compile --entry app.main --source-paths src                 # whole program to stdout, dev defaults
+light-cljs compile --entry app.main --source-paths src --out-dir out   # reloadable dev build
+light-cljs release --entry app.main --source-paths src --out-dir out   # chunked release build
+light-cljs release --entry app.main --source-paths src                 # single-file release program to stdout
+light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 8080
+```
+
+- **Defaults:**
+  - `compile --entry ...` keeps dev defaults (`--optimize prepare` for stdout builds, asserts kept, `deftest` loaded). Adding `--out-dir DIR` writes a reloadable dev build into `DIR` (at `none` semantics with source maps and warning mode, refusing `--esm`, `--optimize`, `--size-report`, `--pseudo-names`, `--runtime-key`, `--define`, `--source-map*`, and `--checked-arrays-*`).
+  - `release --entry ...` uses release defaults (`--optimize advanced`, `--elide-asserts`, `--no-load-tests`). Every default can be undone with `--optimize none|prepare`, `--no-elide-asserts`, or `--load-tests`. With `--out-dir DIR` it writes chunked ES modules + `chunks.json` (refusing source-map flags); without `--out-dir` it writes a single-file program (or ES module with `--esm`) to stdout.
+  - `watch --entry ...` requires `--source-paths DIR` and `--out-dir DIR`, accepts all `--watch` flags plus `--no-elide-asserts` and `--warnings`, and starts the HTTP server only when `--serve PORT` is passed.
+- **Refused flags:** `--reloadable`, `--config-merge`, and `--print-config` are rejected on flag-defined builds. Passing neither a build ID nor `--entry` stays the `requires one or more build ids (or --entry NAMESPACE)` error.
+
+### Mapping from `--compile` / `--watch` to flag-defined subcommands
+
+| Old invocation | New invocation |
+| --- | --- |
+| `light-cljs --compile --entry NS --source-paths DIR` | `light-cljs compile --entry NS --source-paths DIR` |
+| `light-cljs --compile --entry NS --source-paths DIR --esm` | `light-cljs compile --entry NS --source-paths DIR --esm` |
+| `light-cljs --compile --entry NS --source-paths DIR --source-map MAP` | `light-cljs compile --entry NS --source-paths DIR --source-map MAP` |
+| `light-cljs --compile --entry NS --source-paths DIR --optimize none\|prepare\|advanced` | `light-cljs compile --entry NS --source-paths DIR --optimize none\|prepare\|advanced` |
+| `light-cljs --compile --entry NS --source-paths DIR --optimize advanced --elide-asserts --no-load-tests` | `light-cljs release --entry NS --source-paths DIR` |
+| `light-cljs --compile --entry NS --source-paths DIR --reloadable --out-dir OUT` | `light-cljs compile --entry NS --source-paths DIR --out-dir OUT` |
+| `light-cljs --compile --entry NS --source-paths DIR --optimize advanced --elide-asserts --no-load-tests --out-dir OUT` | `light-cljs release --entry NS --source-paths DIR --out-dir OUT` |
+| `light-cljs --compile --entry NS --source-paths DIR --optimize advanced --out-dir OUT` | `light-cljs release --entry NS --source-paths DIR --out-dir OUT --no-elide-asserts --load-tests` |
+| `light-cljs --compile --entry NS --source-paths DIR --out-dir OUT` | `light-cljs release --entry NS --source-paths DIR --out-dir OUT --optimize prepare --no-elide-asserts --load-tests` |
+| `light-cljs --warnings --compile --entry NS --source-paths DIR ...` | `light-cljs compile --entry NS --source-paths DIR --warnings ...` |
+| `light-cljs --checked-arrays-warn --compile --entry NS --source-paths DIR ...` | `light-cljs compile --entry NS --source-paths DIR --checked-arrays-warn ...` (or `release ... --checked-arrays-warn`) |
+| `light-cljs --checked-arrays-error --compile --entry NS --source-paths DIR ...` | `light-cljs compile --entry NS --source-paths DIR --checked-arrays-error ...` (or `release ... --checked-arrays-error`) |
+| `light-cljs --watch --entry NS --source-paths DIR --out-dir OUT [WATCH_FLAGS]` | `light-cljs watch --entry NS --source-paths DIR --out-dir OUT [WATCH_FLAGS]` |
 
 ---
 
@@ -231,15 +269,15 @@ See [Application preparation](compiler.md#application-preparation).
 | `--pseudo-names` | Keeps `advanced` output human-readable (compiler names, intact runtime comments, indented layout). |
 | `--size-report` | Prints embedded runtime units (with sizes and first-demanding expressions) and constant-table size to stderr. |
 | `--define ns/NAME=VALUE` | Repeatable. Overrides a `(goog-define NAME default)` Var at every optimization level; dead branches are eliminated at `advanced`. |
-| `--elide-asserts` | Omits all `assert` and `fn` `:pre`/`:post` checks at every level (and binds `*assert*` to `false` during macro expansion). `--define cljs.core/*assert*=false` is rejected. |
+| `--elide-asserts`, `--no-elide-asserts` | Whether `assert` and `fn` `:pre`/`:post` checks are omitted at every level (and `*assert*` bound to `false`/`true` during macro expansion). Asserts are kept by default; `release` elides them unless `--no-elide-asserts` or `:compiler-options {:elide-asserts false}`. The last of the two flags wins. `--define cljs.core/*assert*=false` is rejected. |
 | `--load-tests`, `--no-load-tests` | Whether `cljs.test/deftest` defines its test: `--no-load-tests` makes every `deftest` expand to `nil`, as upstream's `:load-tests false` does. Tests load by default; `release` omits them unless `--load-tests` or `:compiler-options {:load-tests true}`. With `--compile`, `--watch` and the `compile`, `watch` and `release` commands; the last of the two flags wins. |
-| `--config KEY=EDN` | Repeatable (with `--compile --entry`, `--reloadable`, `--watch`). Exposes build config values to macros via `(light.build/config :KEY)`. Keys are written without a leading colon; values are finite EDN literals (no symbols or tagged literals; duplicate keys are an error). See [Compile-time services](compiler.md#compile-time-services-lightbuild). |
+| `--config KEY=EDN` | Repeatable (with `--compile --entry`, `--reloadable`, `--watch`, `compile`, `release`, `watch`). Exposes build config values to macros via `(light.build/config :KEY)`. Keys are written without a leading colon; values are finite EDN literals (no symbols or tagged literals; duplicate keys are an error). See [Compile-time services](compiler.md#compile-time-services-lightbuild). |
 | `--runtime-key KEY` | Derives the build's runtime isolation key from `KEY` so two builds of the same program can coexist on one page. Rejected on dev builds. |
 | `--source-map PATH` | Writes a Source Map v3 to `PATH` (at any `--optimize` level, including `--esm`) and appends `//# sourceMappingURL=`. Maps expressions, macro expansions (to the call site), renamed `advanced` symbols, and runtime frames (`light-cljs/js_runtime.js`). Paths are relative to `PATH`'s directory. |
 | `--source-map-inline` | Embeds the source map as a data URL comment (paths relative to cwd). |
 | `--source-map-include-sources` | Embeds source text inside the source map. |
-| `--warnings` | Place before the mode flag (`--warnings --compile ...`) to report undeclared Vars and arity conflicts as warnings rather than errors. |
-| `--checked-arrays-warn` / `--checked-arrays-error` | Warn or error on unchecked array operands. |
+| `--warnings` | Report undeclared Vars and arity conflicts as warnings rather than errors. Pass as an ordinary flag on `compile`, `release`, `watch`, `debug analyze`, `debug compile`, `--eval`, and `--repl` (or before `--compile --entry`). |
+| `--checked-arrays-warn` / `--checked-arrays-error` | Warn or error on unchecked array operands. Pass as an ordinary flag on `release`, flag-defined `compile` without `--out-dir`, `debug analyze`, and `debug compile` (or before `--compile --entry`). |
 
 Source map example:
 

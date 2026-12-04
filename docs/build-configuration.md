@@ -322,7 +322,7 @@ conditional, and no discard that hides a duplicate key.
 | `--define NS/NAME=VALUE` | `:closure-defines {NS/NAME VALUE}`, or under `:compiler-options` | build | release |
 | `--pseudo-names` | `:compiler-options {:pseudo-names true}` | build | release (ignored in dev) |
 | `--runtime-key KEY` | `:compiler-options {:runtime-key "KEY"}` | build | release (ignored in dev) |
-| `--elide-asserts` | `:compiler-options {:elide-asserts true}` | build | both (release elides by default; `{:elide-asserts false}` keeps asserts) |
+| `--elide-asserts`, `--no-elide-asserts` | `:compiler-options {:elide-asserts true\|false}` | build | both (release elides by default; `--no-elide-asserts` or `{:elide-asserts false}` keeps asserts) |
 | `--load-tests`, `--no-load-tests` | `:compiler-options {:load-tests true\|false}` | build | both (release omits tests by default) |
 | `--checked-arrays-warn`, `--checked-arrays-error` | `:compiler-options {:checked-arrays :warn\|:error}` | build | release |
 | `--warnings` | `:compiler-options {:cljs-warnings true}` | build | release (dev implies it) |

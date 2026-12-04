@@ -227,6 +227,23 @@ pub(crate) fn run(
     while let Some(arg) = args.next_if(|arg| !arg.to_string_lossy().starts_with('-')) {
         typed.push(arg.to_string_lossy().into_owned());
     }
+    if typed.is_empty() {
+        let rest: Vec<OsString> = args.collect();
+        if rest.iter().any(|arg| arg == "--entry") {
+            return run_flag_build(command, rest);
+        }
+        let words = command.name();
+        let environment = |name: &str| std::env::var(name).ok();
+        let (path, file) = discover(words, &environment)?;
+        let names = defined(&file);
+        return Err(failure(
+            words,
+            format!(
+                "requires one or more build ids (or --entry NAMESPACE); {} defines {names}",
+                path.display()
+            ),
+        ));
+    }
     let mut words = command.name().to_owned();
     for id in &typed {
         words.push(' ');
@@ -236,16 +253,6 @@ pub(crate) fn run(
 
     let environment = |name: &str| std::env::var(name).ok();
     let (path, file) = discover(words, &environment)?;
-    let names = defined(&file);
-    if typed.is_empty() {
-        return Err(failure(
-            words,
-            format!(
-                "requires one or more build ids; {} defines {names}",
-                path.display()
-            ),
-        ));
-    }
     let mut builds: Vec<BuildId> = Vec::new();
     for id in &typed {
         let build = find_build(&file, &path, id, words)?;
@@ -360,6 +367,119 @@ pub(crate) fn run(
         }
     }
     Ok(())
+}
+
+/// Run `compile`, `watch` or `release` with no build id and `--entry`,
+/// taking every setting from flags and defaults without reading
+/// `light-cljs.edn`.
+fn run_flag_build(command: Command, args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
+    let words = command.name();
+    if command == Command::Watch {
+        return crate::dev_watch::run_flag_watch(args.into_iter())
+            .map_err(|error| failure(words, error));
+    }
+
+    let release = command == Command::Release;
+    let mut namespace = NamespaceFlags::default();
+    let mut compile = CompileFlags::default();
+    let mut options = AnalysisOptions::default();
+    let mut checked_arrays: Option<CheckedArrays> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.to_str() else {
+            return Err(failure(
+                words,
+                format!("{} is not a flag of {words}", arg.to_string_lossy()),
+            ));
+        };
+        match flag {
+            "--help" | "-h" => {
+                crate::print_help();
+                return Ok(());
+            }
+            "--reloadable" => {
+                return Err(refused(
+                    words,
+                    flag,
+                    &mut args,
+                    "the command chooses the build: compile --entry ... --out-dir DIR writes the \
+                     dev build, as --reloadable does, and release --entry ... --out-dir DIR the \
+                     optimized chunks; give no --reloadable",
+                ));
+            }
+            "--config-merge" | "--print-config" => {
+                return Err(failure(
+                    words,
+                    format!(
+                        "{flag} requires a build id from light-cljs.edn; flag-defined builds \
+                         read no light-cljs.edn"
+                    ),
+                ));
+            }
+            flag if WATCH_FLAGS.contains(&flag) => {
+                return Err(refused(
+                    words,
+                    flag,
+                    &mut args,
+                    format!(
+                        "{flag} is a flag of light-cljs watch, which serves and watches the \
+                         build; {words} builds once"
+                    ),
+                ));
+            }
+            "--warnings" => options.warning_mode = true,
+            "--checked-arrays-warn" => checked_arrays = Some(CheckedArrays::Warn),
+            "--checked-arrays-error" => checked_arrays = Some(CheckedArrays::Error),
+            flag => {
+                let accepted = namespace
+                    .accept(flag, &mut args)
+                    .and_then(|accepted| Ok(accepted || compile.accept(flag, &mut args)?))
+                    .map_err(|error| failure(words, error))?;
+                if !accepted {
+                    return Err(failure(
+                        words,
+                        format!("{flag} is not a flag of {words}; see light-cljs --help"),
+                    ));
+                }
+            }
+        }
+    }
+
+    if !release && namespace.out_dir.is_some() {
+        if let Some(checks) = checked_arrays {
+            let flag = match checks {
+                CheckedArrays::Warn => "--checked-arrays-warn",
+                CheckedArrays::Error => "--checked-arrays-error",
+                CheckedArrays::Off => unreachable!(),
+            };
+            return Err(failure(
+                words,
+                format!(
+                    "{flag} applies to non-reloadable builds; compile --entry ... --out-dir DIR \
+                     writes a reloadable dev build at none semantics"
+                ),
+            ));
+        }
+        namespace.reloadable = true;
+    } else if let Some(checks) = checked_arrays {
+        options.warning_mode = true;
+        options.checked_arrays = true;
+        options.array_checks = checks;
+    }
+
+    if release {
+        if !compile.optimize {
+            compile.level = light_cljs::OptimizationLevel::Advanced;
+        }
+        if compile.elide_asserts.is_none() {
+            compile.elide_asserts = Some(true);
+        }
+        if compile.load_tests.is_none() {
+            compile.load_tests = Some(false);
+        }
+    }
+
+    build_namespace(namespace, options, compile).map_err(|error| failure(words, error))
 }
 
 /// The configuration file, found by walking up from the current directory,
@@ -1008,11 +1128,15 @@ fn apply_flags(
             settings.set_by_flag(Setting::CheckedArrays, named(name), flag);
         }
     }
-    if user.elide_asserts {
+    if let Some(elide) = user.elide_asserts {
         settings.set_by_flag(
             Setting::ElideAsserts,
-            ValueKind::Boolean(true),
-            "--elide-asserts",
+            ValueKind::Boolean(elide),
+            if elide {
+                "--elide-asserts"
+            } else {
+                "--no-elide-asserts"
+            },
         );
     }
     if let Some(load) = user.load_tests {
@@ -1268,7 +1392,7 @@ fn watch_options(
         roots: namespace.roots,
         out_dir: namespace.out_dir.ok_or("the build has no :output-dir")?,
         poll: std::time::Duration::from_millis(poll),
-        assertions: !compile.elide_asserts,
+        assertions: !compile.elide_asserts.unwrap_or(false),
         serve: Some(serve),
         port_rule,
         serve_host: Some(
@@ -1634,7 +1758,9 @@ fn translate(
             options.array_checks = checks;
         }
     }
-    compile.elide_asserts = user.elide_asserts || boolean(settings, Setting::ElideAsserts);
+    compile.elide_asserts = user
+        .elide_asserts
+        .or_else(|| Some(boolean(settings, Setting::ElideAsserts)));
 
     let limits = &user.macro_limits;
     let usize_count = |setting| count(settings, setting).map(|n| n as usize);
