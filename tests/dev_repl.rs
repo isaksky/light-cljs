@@ -1479,3 +1479,76 @@ fn cljs_repl_connect_multi_build_requires_id_and_binds_by_address() {
         "expected migration hint in stderr, got: {stderr:?}"
     );
 }
+
+/// `cljs-repl --connect` bounds its open request so connecting to a listener
+/// that accepts and never replies (such as an nREPL port) fails with a clear
+/// timeout error instead of hanging forever.
+#[test]
+fn cljs_repl_connect_times_out_when_server_never_replies() {
+    let dir = TempDir::new("dev-repl-connect-timeout");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (done_tx, done_rx) = channel();
+    let accept = std::thread::spawn(move || {
+        let _accepted = listener.accept();
+        let _ = done_rx.recv();
+    });
+    let result = run_in(&dir, &["cljs-repl", "--connect", &address], None, "");
+    let _ = done_tx.send(());
+    let _ = accept.join();
+    assert_eq!(
+        result,
+        (
+            Some(1),
+            String::new(),
+            format!("light-cljs cljs-repl: no light-cljs dev server answered at {address}\n"),
+        )
+    );
+}
+
+/// `cljs-repl --connect` rejects a repeated `--connect` flag, a missing port,
+/// and an unresolvable host with clear errors.
+#[test]
+fn cljs_repl_connect_address_and_flag_errors() {
+    let dir = TempDir::new("dev-repl-connect-errors");
+    assert_eq!(
+        run_in(
+            &dir,
+            &[
+                "cljs-repl",
+                "--connect",
+                "127.0.0.1:1",
+                "--connect",
+                "127.0.0.1:2",
+            ],
+            None,
+            "",
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl: --connect may only be given once\n".to_owned(),
+        )
+    );
+    let (code, stdout, stderr) = run_in(&dir, &["cljs-repl", "--connect", "127.0.0.1"], None, "");
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with("light-cljs cljs-repl: cannot open a REPL session at 127.0.0.1: "),
+        "unexpected missing-port error: {stderr:?}"
+    );
+    let (code, stdout, stderr) = run_in(
+        &dir,
+        &["cljs-repl", "--connect", "nonexistent.invalid:9630"],
+        None,
+        "",
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with(
+            "light-cljs cljs-repl: cannot open a REPL session at nonexistent.invalid:9630: "
+        ),
+        "unexpected unknown-host error: {stderr:?}"
+    );
+}

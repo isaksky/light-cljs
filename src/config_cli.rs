@@ -20,8 +20,6 @@
 //! builds and `:cache-root`, and connects the REPL client to the running
 //! watch's port. `cljs-repl [ID] --connect HOST:PORT` connects directly to a
 //! watch serving at `HOST:PORT` without reading `light-cljs.edn`.
-//! the running watch whose port is in `<:cache-root>/http.port`, bound to
-//! build ID.
 //!
 //! Every relative path, in the file and in the flags after the command,
 //! resolves against the project directory, the file's.
@@ -582,6 +580,9 @@ pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                 }
                 "--connect" => {
                     let words = cljs_repl_words(&typed);
+                    if connect.is_some() {
+                        return Err(failure(&words, "--connect may only be given once"));
+                    }
                     let value = args
                         .next()
                         .ok_or_else(|| failure(&words, "--connect requires HOST:PORT"))?
@@ -632,12 +633,18 @@ pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                 ));
             }
         };
-        let mut connection = crate::repl_connect::Connection::open(&address).map_err(|error| {
-            failure(
-                words,
-                format!("cannot open a REPL session at {address}: {error}"),
-            )
-        })?;
+        let mut connection = match crate::repl_connect::Connection::open(&address) {
+            Ok(connection) => connection,
+            Err(error @ crate::repl_connect::OpenError::Timeout(_)) => {
+                return Err(failure(words, error.to_string()));
+            }
+            Err(error) => {
+                return Err(failure(
+                    words,
+                    format!("cannot open a REPL session at {address}: {error}"),
+                ));
+            }
+        };
         if let Some(name) = build_name {
             if let Err(error) = connection.bind(name, &print) {
                 connection.close();
@@ -713,6 +720,9 @@ pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<
             if error.kind() == std::io::ErrorKind::ConnectionRefused =>
         {
             return Err(not_running());
+        }
+        Err(error @ crate::repl_connect::OpenError::Timeout(_)) => {
+            return Err(failure(words, error.to_string()));
         }
         Err(error) => {
             return Err(failure(

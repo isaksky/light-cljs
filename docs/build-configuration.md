@@ -226,7 +226,7 @@ Shadow-cljs's shape, subcommands with build ids:
 | `light-cljs compile ID [ID ...] [FLAGS]` | dev | `--compile --reloadable --entry NS --source-paths ... --out-dir DIR` |
 | `light-cljs watch ID [ID ...] [FLAGS]` | dev | `--watch --entry NS --source-paths ... --out-dir DIR --serve PORT` |
 | `light-cljs release ID [ID ...] [FLAGS]` | release | `--compile --optimize advanced --elide-asserts --no-load-tests --entry NS --source-paths ... --out-dir DIR` |
-| `light-cljs cljs-repl ID [FLAGS]` (Phase 3) | - | `--repl --connect 127.0.0.1:PORT`, PORT the running watch's, then `(light.dev/repl :ID)` |
+| `light-cljs cljs-repl ID [FLAGS]` (Phase 3) | - | `cljs-repl ID --connect 127.0.0.1:PORT`, PORT the running watch's |
 
 **Why subcommands, not flags.** e05a164 chose `--watch --build app` to fit
 the flag CLI. Shadow-cljs's shape wins here because nothing compelling
@@ -1779,7 +1779,7 @@ Checked by a Node driver, not in a browser.
   app`, the id without its colon. Any other failure to open the session is
   `--repl --connect`'s message under the command's words. The host is
   127.0.0.1, as designed, whatever `:http :host` says: a watch bound to
-  another interface alone is reachable with `--repl --connect HOST:PORT`.
+  another interface alone is reachable with `cljs-repl --connect HOST:PORT`.
 - **Binding.** The client opens a session on `/repl` (the first build's
   endpoint, as `--repl --connect` does; the session is the server's and
   goes to the build it is bound to, light-cljs-407) and posts

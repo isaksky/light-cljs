@@ -62,7 +62,7 @@ light-cljs cljs-repl worker    # terminal 2, from the same project
 # 42
 ```
 
-To connect directly by address—for a flag-defined `watch --entry ... --serve PORT` or a non-loopback watch—pass `--connect HOST:PORT` (which reads no `light-cljs.edn`):
+To connect directly by address—for a flag-defined `watch --entry ... --serve PORT` or a non-loopback watch—pass `--connect HOST:PORT` (bracket IPv6 addresses, e.g. `[::1]:9630`; reads no `light-cljs.edn`):
 
 ```sh
 light-cljs cljs-repl --connect 127.0.0.1:9630

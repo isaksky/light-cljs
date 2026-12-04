@@ -41,7 +41,7 @@ opens `http://localhost:9630/`, edits `src/app/view.cljs`, saves, and sees
 the page update with its application state intact. In another terminal,
 
 ```sh
-light-cljs --repl --connect localhost:9630
+light-cljs cljs-repl --connect localhost:9630
 app.main=> (swap! state assoc :count 0)
 ```
 
