@@ -3496,6 +3496,22 @@ fn debug_subcommand_and_removed_legacy_modes() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "3\n");
+        // Files named after subcommands run as scripts via `./NAME`.
+        for name in ["compile", "repl"] {
+            std::fs::write(dir.join(name), "(+ 1 2)\n").unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+                .current_dir(dir.path())
+                .arg(format!("./{name}"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "./{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), "3\n", "./{name}");
+        }
     }
     let no_args = light_cljs(&[]);
     assert!(!no_args.status.success());

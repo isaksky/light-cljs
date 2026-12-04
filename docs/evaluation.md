@@ -442,15 +442,18 @@ limits, so a runaway form ends and the prompt returns; raise them with the
 flags to load a large program there. `EvalOptions::default()`, which an
 embedder starts from, is unchanged.
 
-What follows the input (`-e EXPR`, `-m NAME`, `FILE`, `-`) is the script's: each `ARG` is a string of
-`*command-line-args*`, as `EvalOptions::arguments` gives an embedder. Flags
-after the input are still read as the command's, so write `--` before
-arguments that start with a dash:
+All `light-cljs` options must come before the input (`-e EXPR`, `-m NAME`,
+`FILE`, `-`). `-e` may be repeated before any other input to evaluate
+expressions in order as one program. Once the input has been seen, every
+remaining argument is a string of `*command-line-args*` (dropping only the
+first `--`), as `EvalOptions::arguments` gives an embedder:
 
 ```sh
 light-cljs --source-paths src run.cljs 42 3
 light-cljs -e '(vec *command-line-args*)' a -- --b
 # ["a" "--b"]
+light-cljs run.cljs --verbose
+# ["--verbose"]
 ```
 
 `-m NAMESPACE` takes the place of the input: it requires the

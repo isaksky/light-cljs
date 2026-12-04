@@ -17,18 +17,19 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const USAGE: &str = "Running code in the embedded V8 engine:
-  light-cljs [OPTIONS] -e EXPR [ARG ...]
+  light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]
   light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
   light-cljs [OPTIONS] FILE [ARG ...]
   light-cljs [OPTIONS] - [ARG ...]
   light-cljs repl [OPTIONS]
 
-  -e EXPR            Evaluate EXPR and print its final value
+  -e EXPR            Evaluate EXPR and print its final value (repeatable
+                     before any other input, evaluated in order)
   -m NAME            Require NAMESPACE from the source paths and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
   --source-paths DIR Explicit .cljs/.cljc namespace roots (.cljs first;
                      repeatable, one DIR each; replaces light-cljs.edn
-                     :source-paths)
+                     :source-paths and skips reading light-cljs.edn)
   --engine NAME      JavaScript engine for the session (v8)
   --poll-budget N    Cooperative engine/compiler polls per operation
                      (repl: 1000000; scripts: unlimited)
@@ -50,12 +51,14 @@ pub const USAGE: &str = "Running code in the embedded V8 engine:
                      warnings, printed to stderr, as compile --warnings does
 
 -e, FILE and - print the final value only after success; program output is
-immediate. Each ARG after the input is a string of *command-line-args*; write
--- before arguments that start with a dash. -m calls the function with the ARGs,
-as cljs.main -m and a shadow-cljs :node-script :main do, and prints no result.
+immediate. All light-cljs options must come before the input; once the input
+(-e, -m, FILE or -) has been seen, every remaining argument becomes a string of
+*command-line-args* (dropping only the first --, so a -- --b gives [\"a\" \"--b\"]).
+-m calls the function with the ARGs, as cljs.main -m and a shadow-cljs
+:node-script :main do, and prints no result.
 When light-cljs.edn is found in the current or a parent directory and
 --source-paths is not given, its :source-paths are used (resolved against the
-file's directory).
+file's directory); an invalid light-cljs.edn fails unless --source-paths is given.
 A script runs to its end, as node FILE does: no deadline, poll budget, macro
 expansion count or output limit stops it by default, only its heap limit.
 js/console.log and console.info write to stdout, console.error and
@@ -150,11 +153,51 @@ fn size(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<usize> 
 }
 fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let mut options = Options::new(repl);
-    let mut has_input = false;
-    let mut positional = false;
+    let mut script_args = false;
+    let mut dropped_dash_dash = false;
+    let mut positional_before_input = false;
     while let Some(arg) = args.next() {
+        if script_args {
+            if !dropped_dash_dash && arg == "--" {
+                dropped_dash_dash = true;
+                continue;
+            }
+            options.eval.arguments.push(
+                arg.into_string()
+                    .map_err(|_| "script arguments must be valid UTF-8")?,
+            );
+            continue;
+        }
         let flag = arg.to_str().unwrap_or("");
-        if !positional {
+        if let Some(Input::Text(ref mut text)) = options.input {
+            match flag {
+                "-e" => {
+                    let expr = argument(&mut args, flag)?
+                        .into_string()
+                        .map_err(|_| "source must be valid UTF-8")?;
+                    text.push('\n');
+                    text.push_str(&expr);
+                    continue;
+                }
+                "-m" => {
+                    return Err("only one of -e, -m, FILE or - may be given".into());
+                }
+                "--" => {
+                    script_args = true;
+                    dropped_dash_dash = true;
+                    continue;
+                }
+                _ => {
+                    script_args = true;
+                    options.eval.arguments.push(
+                        arg.into_string()
+                            .map_err(|_| "script arguments must be valid UTF-8")?,
+                    );
+                    continue;
+                }
+            }
+        }
+        if !positional_before_input {
             match flag {
                 "--help" | "-h" => {
                     println!("{USAGE}");
@@ -167,7 +210,8 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     );
                 }
                 "--" => {
-                    positional = true;
+                    positional_before_input = true;
+                    dropped_dash_dash = true;
                     continue;
                 }
                 "--source-paths" => {
@@ -237,22 +281,21 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     }));
                     continue;
                 }
-                "-m" if !repl && !has_input => {
+                "-m" if !repl => {
                     options.input = Some(Input::Main(
                         argument(&mut args, flag)?
                             .into_string()
                             .map_err(|_| "-m requires NAMESPACE or NAMESPACE/FUNCTION")?,
                     ));
-                    has_input = true;
+                    script_args = true;
                     continue;
                 }
-                "-e" if !repl && !has_input => {
+                "-e" if !repl => {
                     options.input = Some(Input::Text(
                         argument(&mut args, flag)?
                             .into_string()
                             .map_err(|_| "source must be valid UTF-8")?,
                     ));
-                    has_input = true;
                     continue;
                 }
                 _ if flag.starts_with('-') && flag != "-" => {
@@ -268,20 +311,12 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
             )
             .into());
         }
-        // What follows a script's input is the script's.
-        if has_input {
-            options.eval.arguments.push(
-                arg.into_string()
-                    .map_err(|_| "script arguments must be valid UTF-8")?,
-            );
-            continue;
-        }
         options.input = Some(if arg == "-" {
             Input::Stdin
         } else {
             Input::File(arg.into())
         });
-        has_input = true;
+        script_args = true;
     }
     if !repl && options.input.is_none() {
         return Err(
