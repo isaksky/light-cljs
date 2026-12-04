@@ -1674,7 +1674,7 @@ impl<'a> HostCall<'a, '_> {
     }
 }
 /// The JavaScript engine of an interactive session ([`crate::EvalSession`],
-/// `--eval`, `--repl`).
+/// `-e`/`-m`/scripts, `repl`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EvalEngine {
     /// A V8 isolate.

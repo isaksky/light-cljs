@@ -60,21 +60,12 @@ impl Directory {
 #[cfg(light_v8)]
 #[test]
 fn eval_text_stdin_empty_and_unicode_need_only_the_embedded_binary() {
-    ok(
-        run(&["--eval", "--text", "(let [λ 40] (+ λ 2))"], ""),
-        "42\n",
-    );
-    ok(
-        run(&["--eval", "-"], "(ns café) ::résultat"),
-        ":café/résultat\n",
-    );
-    ok(run(&["--eval"], "(+ 10 20)\n(+ 2 3)"), "5\n");
-    ok(run(&["--eval"], ""), "nil\n");
-    ok(run(&["--eval"], "; just a comment\n#_ :discarded"), "nil\n");
-    ok(
-        run(&["--eval", "--text", "\"\\uD800\""], ""),
-        "\"\\ud800\"\n",
-    );
+    ok(run(&["-e", "(let [λ 40] (+ λ 2))"], ""), "42\n");
+    ok(run(&["-"], "(ns café) ::résultat"), ":café/résultat\n");
+    ok(run(&["-"], "(+ 10 20)\n(+ 2 3)"), "5\n");
+    ok(run(&["-"], ""), "nil\n");
+    ok(run(&["-"], "; just a comment\n#_ :discarded"), "nil\n");
+    ok(run(&["-e", "\"\\uD800\""], ""), "\"\\ud800\"\n");
 }
 
 #[cfg(light_v8)]
@@ -82,8 +73,7 @@ fn eval_text_stdin_empty_and_unicode_need_only_the_embedded_binary() {
 fn script_output_and_final_result_are_distinct() {
     let output = run(
         &[
-            "--eval",
-            "--text",
+            "-e",
             "(println \"hello\") (binding [*print-fn* *print-err-fn*] (print \"warning\")) 41 (+ 1 2)",
         ],
         "",
@@ -95,8 +85,7 @@ fn script_output_and_final_result_are_distinct() {
     ok(
         run(
             &[
-                "--eval",
-                "--text",
+                "-e",
                 "[(with-out-str (print \"hello\")) (with-in-str \"foo\" (read-line))]",
             ],
             "",
@@ -114,21 +103,21 @@ fn file_execution_handles_utf8_paths_file_binding_and_runtime_stdin() {
         "(println (read-line)) (vector (= *file* (first (list *file*))) 42)",
     );
     ok(
-        run(&["--eval", file.to_str().unwrap()], "héllo λ\n"),
+        run(&[file.to_str().unwrap()], "héllo λ\n"),
         "héllo λ\n[true 42]\n",
     );
     let file = dir.write("file.cljs", "*file*");
-    let output = command().args(["--eval"]).arg(&file).output().unwrap();
+    let output = command().arg(&file).output().unwrap();
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!("{:?}\n", file.to_str().unwrap())
     );
     ok(
-        run(&["--eval", "--text", "(read-line)"], "compiled input\n"),
+        run(&["-e", "(read-line)"], "compiled input\n"),
         "\"compiled input\"\n",
     );
-    ok(run(&["--eval"], "(read-line)"), "nil\n");
+    ok(run(&["-"], "(read-line)"), "nil\n");
 }
 
 #[cfg(light_v8)]
@@ -146,14 +135,14 @@ fn isolated_copy_loads_only_explicit_cljs_and_cljc_roots() {
         .env_clear()
         .env("PATH", "")
         .current_dir(&dir.0)
-        .args(["--eval", "--source-paths", ".", "main.cljs"])
+        .args(["--source-paths", ".", "main.cljs"])
         .output()
         .unwrap();
     ok(output, "loaded\n42\n");
     let output = Command::new(&binary)
         .env_clear()
         .current_dir(&dir.0)
-        .args(["--eval", "main.cljs"])
+        .args(["main.cljs"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -163,10 +152,9 @@ fn isolated_copy_loads_only_explicit_cljs_and_cljc_roots() {
     ok(
         run(
             &[
-                "--eval",
                 "--source-paths",
                 dir.0.to_str().unwrap(),
-                "--text",
+                "-e",
                 "(require 'helper) helper/n",
             ],
             "",
@@ -183,17 +171,13 @@ fn script_failures_keep_output_and_never_print_a_success_result() {
         ("42\n(do \"λ\" missing)", "unresolved symbol: missing"),
         ("42\n(throw (ex-info \"oops\" {:n 1}))", "oops"),
     ] {
-        let output = run(&["--eval", "--text", source], "");
+        let output = run(&["-e", source], "");
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
     }
     let output = run(
-        &[
-            "--eval",
-            "--text",
-            "(println \"before\") 99 unknown (println \"after\")",
-        ],
+        &["-e", "(println \"before\") 99 unknown (println \"after\")"],
         "",
     );
     assert!(!output.status.success());
@@ -205,31 +189,29 @@ fn script_failures_keep_output_and_never_print_a_success_result() {
 fn runtime_and_rendering_limits_fail_without_partial_results() {
     for (args, expected) in [
         (
-            vec!["--poll-budget", "1000", "--text", "(loop [] (recur))"],
+            vec!["--poll-budget", "1000", "-e", "(loop [] (recur))"],
             "poll budget",
         ),
-        (vec!["--memory-limit", "1", "--text", "[1 2 3]"], "memory"),
-        (vec!["--output-limit", "2", "--text", "[1 2 3]"], "output"),
-        (vec!["--timeout-ms", "0", "--text", "1"], "deadline"),
+        (vec!["--memory-limit", "1", "-e", "[1 2 3]"], "memory"),
+        (vec!["--output-limit", "2", "-e", "[1 2 3]"], "output"),
+        (vec!["--timeout-ms", "0", "-e", "1"], "deadline"),
         // A promise job that loops (light-cljs-295).
         (
             vec![
                 "--timeout-ms",
                 "100",
-                "--text",
+                "-e",
                 "(.then (js/Promise.resolve) #(loop [] (recur))) 1",
             ],
             "deadline",
         ),
         (
-            vec!["--source-limit", "1", "--text", "[1 2 3]"],
+            vec!["--source-limit", "1", "-e", "[1 2 3]"],
             "source byte limit",
         ),
     ] {
-        let mut invocation = vec!["--eval"];
-        invocation.extend(args);
-        let output = run(&invocation, "");
-        assert!(!output.status.success(), "{invocation:?}");
+        let output = run(&args, "");
+        assert!(!output.status.success(), "{args:?}");
         assert!(output.stdout.is_empty());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(expected),
@@ -238,21 +220,14 @@ fn runtime_and_rendering_limits_fail_without_partial_results() {
         );
     }
     ok(
-        run(&["--eval", "--print-length", "3", "--text", "(range)"], ""),
+        run(&["--print-length", "3", "-e", "(range)"], ""),
         "(0 1 2 ...)\n",
     );
     ok(
-        run(&["--eval", "--print-level", "1", "--text", "[1 [2 3]]"], ""),
+        run(&["--print-level", "1", "-e", "[1 [2 3]]"], ""),
         "[1 #]\n",
     );
-    let output = run(
-        &[
-            "--eval",
-            "--text",
-            "(lazy-seq (throw (ex-info \"render\" {})))",
-        ],
-        "",
-    );
+    let output = run(&["-e", "(lazy-seq (throw (ex-info \"render\" {})))"], "");
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("render"));
@@ -263,13 +238,13 @@ fn runtime_and_rendering_limits_fail_without_partial_results() {
 fn repl_retains_history_definitions_namespace_and_current_reader_context() {
     ok(
         run(
-            &["--repl"],
+            &["repl"],
             "1\n2\n3\n[*1 *2 *3]\n(def n 40)\n(ns café)\n::x\n(clojure.core/+ cljs.user/n 2)\n[*1 *2]\n",
         ),
         "1\n2\n3\n[3 2 1]\n40\nnil\n:café/x\n42\n[42 :café/x]\n",
     );
     ok(
-        run(&["--repl"], "(ns café) ::x (ns cljs.user) ::x\n"),
+        run(&["repl"], "(ns café) ::x (ns cljs.user) ::x\n"),
         "nil\n:café/x\nnil\n:cljs.user/x\n",
     );
 }
@@ -279,21 +254,21 @@ fn repl_retains_history_definitions_namespace_and_current_reader_context() {
 fn repl_multiline_uses_parser_rules_and_preserves_single_execution() {
     ok(
         run(
-            &["--repl"],
+            &["repl"],
             "(def n (atom 0))\n[(swap! n inc)\n  (str \"a)\n[b\")\n  @n]\n'\n#?(:cljs :kept)\n#_\n(println :discarded)\n(+ 20\n  22)",
         ),
         "#object[cljs.core.Atom {:val 0}]\n[1 \"a)\\n[b\" 1]\n:kept\n42\n",
     );
-    ok(run(&["--repl"], " ; comment\n#_ :ignored\n"), "");
-    ok(run(&["--repl"], ""), "");
-    ok(run(&["--repl"], "42"), "42\n");
+    ok(run(&["repl"], " ; comment\n#_ :ignored\n"), "");
+    ok(run(&["repl"], ""), "");
+    ok(run(&["repl"], "42"), "42\n");
 }
 
 #[cfg(light_v8)]
 #[test]
 fn repl_continues_after_reader_analysis_execution_and_print_errors() {
     let output = run(
-        &["--repl"],
+        &["repl"],
         "1\n2\n3\n] :discarded\nmissing\n(:phase (ex-data *e))\n(throw (ex-info \"original\" {:tag :kept}))\n(ex-data *e)\n[*1 *2 *3]\n(+ 20 22)\n(lazy-seq (throw (ex-info \"render\" {})))\n:recovered\n",
     );
     assert!(
@@ -316,16 +291,16 @@ fn repl_continues_after_reader_analysis_execution_and_print_errors() {
 #[test]
 fn repl_shares_the_language_input_cursor_and_recovers_runtime_reads() {
     ok(
-        run(&["--repl"], "(read) 41\n(+ 1 *1)\n(read-line)tail\n:done\n"),
+        run(&["repl"], "(read) 41\n(+ 1 *1)\n(read-line)tail\n:done\n"),
         "41\n42\n\"tail\"\n:done\n",
     );
-    let output = run(&["--repl"], "(read) ]\n:after\n");
+    let output = run(&["repl"], "(read) ]\n:after\n");
     assert!(output.status.success());
     assert_eq!(output.stdout, b":after\n");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Unsupported reader syntax"));
     ok(
         run(
-            &["--repl"],
+            &["repl"],
             "(require '[clojure.edn :as edn]) (try (edn/read) (catch :default e :caught)) ]\n:after\n",
         ),
         "nil\n:caught\n:after\n",
@@ -335,21 +310,18 @@ fn repl_shares_the_language_input_cursor_and_recovers_runtime_reads() {
 #[cfg(light_v8)]
 #[test]
 fn repl_eof_reports_incomplete_input_once_and_errors_do_not_shift_history() {
-    let output = run(&["--repl"], "41\n[1\n");
+    let output = run(&["repl"], "41\n[1\n");
     assert!(output.status.success());
     assert_eq!(output.stdout, b"41\n");
     let error = String::from_utf8_lossy(&output.stderr);
     assert_eq!(error.matches("light-cljs:").count(), 1);
     assert!(error.contains("unexpected end of input"));
     assert!(error.contains("opened at <stdin>.cljc:2:1"));
-    let output = run(
-        &["--repl", "--poll-budget", "1000"],
-        "(loop [] (recur))\n42\n",
-    );
+    let output = run(&["repl", "--poll-budget", "1000"], "(loop [] (recur))\n42\n");
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("poll budget"));
-    ok(run(&["--eval", "--text", "42"], ""), "42\n");
+    ok(run(&["-e", "42"], ""), "42\n");
 }
 
 #[cfg(light_v8)]
@@ -358,37 +330,31 @@ fn script_arguments_follow_the_input_as_command_line_args() {
     let dir = Directory::new();
     let script = dir.write("args.cljs", "(vec *command-line-args*)");
     let script = script.to_str().unwrap();
-    ok(run(&["--eval", script, "42", "3"], ""), "[\"42\" \"3\"]\n");
-    ok(run(&["--eval", script], ""), "[]\n");
+    ok(run(&[script, "42", "3"], ""), "[\"42\" \"3\"]\n");
+    ok(run(&[script], ""), "[]\n");
     // Flags after the input are still the command's, up to `--`.
     ok(
-        run(&["--eval", script, "a", "--print-length", "1", "b"], ""),
+        run(&[script, "a", "--print-length", "1", "b"], ""),
         "[\"a\" ...]\n",
     );
     ok(
-        run(&["--eval", script, "a", "--", "--print-length", "-"], ""),
+        run(&[script, "a", "--", "--print-length", "-"], ""),
         "[\"a\" \"--print-length\" \"-\"]\n",
     );
     ok(
-        run(
-            &[
-                "--eval",
-                "--text",
-                "(vec *command-line-args*)",
-                "x",
-                "--",
-                "-y",
-            ],
-            "",
-        ),
+        run(&["-e", "(vec *command-line-args*)", "x", "--", "-y"], ""),
         "[\"x\" \"-y\"]\n",
     );
     ok(
-        run(&["--eval", "-", "x"], "(first *command-line-args*)"),
+        run(&["-e", "(vec *command-line-args*)", "a", "--", "--b"], ""),
+        "[\"a\" \"--b\"]\n",
+    );
+    ok(
+        run(&["-", "x"], "(first *command-line-args*)"),
         "\"x\"\n",
     );
     // `--` before the input: the first argument is the input.
-    ok(run(&["--eval", "--", script, "-z"], ""), "[\"-z\"]\n");
+    ok(run(&["--", script, "-z"], ""), "[\"-z\"]\n");
 }
 
 #[cfg(light_v8)]
@@ -405,27 +371,24 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
     );
     let root = dir.0.to_str().unwrap();
     let main = |args: &[&str]| {
-        let mut invocation = vec!["--eval", "--source-paths", root];
+        let mut invocation = vec!["--source-paths", root];
         invocation.extend(args);
         run(&invocation, "")
     };
     ok(
-        main(&["--main", "app", "x", "--", "-y"]),
+        main(&["-m", "app", "x", "--", "-y"]),
         ":main [x -y] [x -y]\n",
     );
     ok(main(&["-m", "app/run", "40", "2"]), "42\n");
-    ok(main(&["--main", "app/later"]), ":later\n");
+    ok(main(&["-m", "app/later"]), ":later\n");
     for (args, expected) in [
-        (vec!["--main", "app/fails"], "boom"),
-        (vec!["--main", "app/missing"], "missing"),
-        (vec!["--main", "absent"], "absent"),
-        (vec!["--main", "app b"], "NAMESPACE or NAMESPACE/FUNCTION"),
-        (vec!["--main", "app/"], "NAMESPACE or NAMESPACE/FUNCTION"),
-        (vec!["--main"], "requires a value"),
-        (
-            vec!["--text", "1", "--main", "app"],
-            "unexpected evaluation option",
-        ),
+        (vec!["-m", "app/fails"], "boom"),
+        (vec!["-m", "app/missing"], "missing"),
+        (vec!["-m", "absent"], "absent"),
+        (vec!["-m", "app b"], "NAMESPACE or NAMESPACE/FUNCTION"),
+        (vec!["-m", "app/"], "NAMESPACE or NAMESPACE/FUNCTION"),
+        (vec!["-m"], "requires a value"),
+        (vec!["-e", "1", "-m", "app"], "unknown flag"),
     ] {
         let output = main(&args);
         assert!(!output.status.success(), "{args:?}");
@@ -435,7 +398,7 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let output = run(&["--repl", "--main", "app"], "");
+    let output = run(&["repl", "-m", "app"], "");
     assert!(!output.status.success());
 }
 
@@ -444,7 +407,7 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
 fn console_writes_lines_to_the_standard_streams() {
     let script = "(js/console.log \"a\" [1 2] :k) (js/console.info 1) \
                   (js/console.error \"e\" 2) (js/console.warn :w) (println :p) 7";
-    for mode in ["--eval", "--repl"] {
+    for mode in ["-", "repl"] {
         let output = run(&[mode], script);
         assert!(output.status.success(), "{mode}");
         let out = String::from_utf8(output.stdout).unwrap();
@@ -458,13 +421,7 @@ fn console_writes_lines_to_the_standard_streams() {
     }
     // A console line counts toward the output limit, as a printed one does.
     let output = run(
-        &[
-            "--eval",
-            "--output-limit",
-            "2",
-            "--text",
-            "(js/console.log \"abc\")",
-        ],
+        &["--output-limit", "2", "-e", "(js/console.log \"abc\")"],
         "",
     );
     assert!(!output.status.success());
@@ -479,12 +436,12 @@ fn a_script_is_not_bound_by_the_repl_macro_limits_unless_a_flag_sets_them() {
         .map(|n| format!("(defn f{n} [] {n})\n"))
         .chain(["(f1499)".to_owned()])
         .collect();
-    ok(run(&["--eval"], &source), "1499\n");
+    ok(run(&["-"], &source), "1499\n");
     for (flag, expected) in [
         ("--macro-expansions", "macro expansion limit exceeded"),
         ("--macro-nodes", "macro generated-node limit exceeded"),
     ] {
-        let output = run(&["--eval", flag, "10"], &source);
+        let output = run(&[flag, "10", "-"], &source);
         assert!(!output.status.success(), "{flag}");
         assert!(output.stdout.is_empty());
         assert!(
@@ -498,38 +455,47 @@ fn a_script_is_not_bound_by_the_repl_macro_limits_unless_a_flag_sets_them() {
 #[test]
 fn evaluation_options_are_validated_and_help_lists_both_families() {
     for args in [
-        vec!["--eval", "--text"],
-        vec!["--eval", "--fuel", "-1"],
-        vec!["--eval", "--fuel", "18446744073709551616"],
-        vec!["--eval", "--macro-expansions"],
-        vec!["--eval", "--macro-nodes", "many"],
-        vec!["--repl", "file.cljs"],
-        vec!["--repl", "--", "argument"],
-        vec!["--repl", "--text", "1"],
-        vec!["--eval", "--source-paths"],
-        vec!["--eval", "--compile"],
+        vec!["-e"],
+        vec!["--fuel", "-1", "-e", "1"],
+        vec!["--fuel", "18446744073709551616", "-e", "1"],
+        vec!["--macro-expansions"],
+        vec!["--macro-nodes", "many", "-e", "1"],
+        vec!["repl", "file.cljs"],
+        vec!["repl", "--", "argument"],
+        vec!["repl", "-e", "1"],
+        vec!["--source-paths"],
+        vec!["--compile"],
+        vec!["--warnings"],
+        vec!["--"],
     ] {
         let output = run(&args, "");
         assert!(!output.status.success(), "{args:?}");
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
     }
-    let output = run(&["--help"], "");
-    assert!(output.status.success());
-    let help = String::from_utf8(output.stdout).unwrap();
-    for flag in [
-        "compile",
-        "debug",
-        "--eval",
-        "--repl",
-        "--poll-budget",
-        "--memory-limit",
-        "--stack-limit",
-        "--timeout-ms",
-        "--macro-expansions",
-        "--macro-nodes",
-    ] {
-        assert!(help.contains(flag));
+    for help_flag in ["--help", "-h"] {
+        let output = run(&[help_flag], "");
+        assert!(output.status.success(), "{help_flag}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for token in [
+            "compile",
+            "watch",
+            "release",
+            "cljs-repl",
+            "test",
+            "repl",
+            "debug",
+            "-e",
+            "-m",
+            "--poll-budget",
+            "--memory-limit",
+            "--stack-limit",
+            "--timeout-ms",
+            "--macro-expansions",
+            "--macro-nodes",
+        ] {
+            assert!(help.contains(token), "{help_flag} missing {token}");
+        }
     }
 }
 
@@ -537,7 +503,7 @@ fn evaluation_options_are_validated_and_help_lists_both_families() {
 #[test]
 fn invalid_utf8_repl_input_is_a_fatal_host_read_error() {
     let mut child = command()
-        .arg("--repl")
+        .arg("repl")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -563,11 +529,11 @@ fn invalid_utf8_repl_input_is_a_fatal_host_read_error() {
 #[test]
 fn repl_compacts_consumed_lines_and_preserves_original_locations() {
     ok(
-        run(&["--repl", "--source-limit", "16"], &"42\n".repeat(300)),
+        run(&["repl", "--source-limit", "16"], &"42\n".repeat(300)),
         &"42\n".repeat(300),
     );
     let output = run(
-        &["--repl"],
+        &["repl"],
         &format!(
             "{}(throw (js/Error. \"boom\"))\n:after\n",
             "42\n".repeat(20)
@@ -580,12 +546,11 @@ fn repl_compacts_consumed_lines_and_preserves_original_locations() {
 #[cfg(light_v8)]
 #[test]
 fn number_js_macros_and_clj_migration_are_explicit() {
-    ok(run(&["--eval", "--text", "(/ 1 2)"], ""), "0.5\n");
+    ok(run(&["-e", "(/ 1 2)"], ""), "0.5\n");
     ok(
         run(
             &[
-                "--eval",
-                "--text",
+                "-e",
                 "(defmacro double-it [x] (* x 2)) [(double-it 21) (js/Math.sqrt 81)]",
             ],
             "",
@@ -598,11 +563,11 @@ fn number_js_macros_and_clj_migration_are_explicit() {
         "--call-depth",
         "--evaluation-depth",
     ] {
-        let output = run(&["--eval", flag, "1", "--text", "1"], "");
+        let output = run(&[flag, "1", "-e", "1"], "");
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("is retired; use"));
     }
-    let output = run(&["--eval", "old.clj"], "");
+    let output = run(&["old.clj"], "");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("rename/adapt"));
 }
@@ -611,8 +576,8 @@ fn number_js_macros_and_clj_migration_are_explicit() {
 #[test]
 fn default_eval_and_repl_expand_macros() {
     let source = "(defmacro answer [] 42)\n(answer)\n";
-    ok(run(&["--eval"], source), "42\n");
-    ok(run(&["--repl"], source), "nil\n42\n");
+    ok(run(&["-"], source), "42\n");
+    ok(run(&["repl"], source), "nil\n42\n");
 }
 #[cfg(light_v8)]
 #[test]
@@ -622,10 +587,9 @@ fn imported_macro_helpers_run_script_initializers_once() {
     ok(
         run(
             &[
-                "--eval",
                 "--source-paths",
                 dir.0.to_str().unwrap(),
-                "--text",
+                "-e",
                 "(ns app (:require [helper :as h :refer [doubled]])) [(doubled 21) (h/twice 21) @h/hits]",
             ],
             "",
@@ -638,14 +602,11 @@ fn imported_macro_helpers_run_script_initializers_once() {
 #[test]
 fn definition_metadata_uses_text_file_and_incremental_repl_locations() {
     let probe = "(def ^{:file \"fake\" :line 0 :column 0} x 1) [(:file (meta #'x)) (:line (meta #'x)) (:column (meta #'x))]";
-    ok(
-        run(&["--eval", "--text", probe], ""),
-        "[\"<text>.cljc\" 1 1]\n",
-    );
+    ok(run(&["-e", probe], ""), "[\"<text>.cljc\" 1 1]\n");
     let directory = Directory::new();
     let path = directory.write("source.cljs", &format!("\n  {probe}"));
     ok(
-        run(&["--eval", path.to_str().unwrap()], ""),
+        run(&[path.to_str().unwrap()], ""),
         &format!("[{:?} 2 3]\n", path.to_str().unwrap()),
     );
     for args in [
@@ -667,7 +628,7 @@ fn definition_metadata_uses_text_file_and_incremental_repl_locations() {
         assert_eq!(evaluator.string(result).unwrap(), expected);
     }
     let out = run(
-        &["--repl"],
+        &["repl"],
         "\n(def ^{:file \"fake\"} x 1)\n\n[(:file (meta #'x)) (:line (meta #'x)) (:column (meta #'x))]\n(def ^{:file \"fake\"} y 2)\n[(:file (meta #'y)) (:line (meta #'y)) (:column (meta #'y))]\n",
     );
     assert!(
@@ -689,7 +650,6 @@ fn original_raw_nsstar_source_executes_with_explicit_roots() {
     ok(
         run(
             &[
-                "--eval",
                 "--source-paths",
                 sources.to_str().unwrap(),
                 source.to_str().unwrap(),
@@ -700,7 +660,7 @@ fn original_raw_nsstar_source_executes_with_explicit_roots() {
     );
     ok(
         run(
-            &["--eval", "--source-paths", sources.to_str().unwrap(), "-"],
+            &["--source-paths", sources.to_str().unwrap(), "-"],
             include_str!("../fixtures/compiler-nsstar/syntax/nsstar.cljs"),
         ),
         "\"true\"\n",
@@ -709,29 +669,26 @@ fn original_raw_nsstar_source_executes_with_explicit_roots() {
 
 #[cfg(light_v8)]
 /// `time` prints its line through the session's `*print-fn*`, stdout, before
-/// the result under `--eval` and `--repl` (light-cljs-260). A program clock
+/// the result under `-e` and `repl` (light-cljs-260). A program clock
 /// for `system-time` makes the line exact; the engine's own clock gives its
 /// shape, quoted with six decimals as upstream's `prn` prints it.
 #[test]
 fn time_prints_elapsed_milliseconds_under_eval_and_repl() {
     let clock = r#"(do (set! (.-performance js/globalThis) (js-obj "now" (let [t (atom 10)] (fn [] (swap! t + 2.25))))) nil)"#;
     ok(
-        run(
-            &["--eval", "--text", &format!("{clock} (time (+ 1 2))")],
-            "",
-        ),
+        run(&["-e", &format!("{clock} (time (+ 1 2))")], ""),
         "\"Elapsed time: 2.250000 msecs\"\n3\n",
     );
     ok(
         run(
-            &["--repl"],
+            &["repl"],
             &format!("{clock}\n(time (+ 1 2))\n(time :k)\n"),
         ),
         "nil\n\"Elapsed time: 2.250000 msecs\"\n3\n\"Elapsed time: 2.250000 msecs\"\n:k\n",
     );
     for (args, input) in [
-        (&["--eval", "--text", "(time (+ 1 2))"][..], ""),
-        (&["--repl"][..], "(time (+ 1 2))\n"),
+        (&["-e", "(time (+ 1 2))"][..], ""),
+        (&["repl"][..], "(time (+ 1 2))\n"),
     ] {
         let output = run(args, input);
         assert!(output.status.success(), "{args:?}");
@@ -752,7 +709,7 @@ fn time_prints_elapsed_milliseconds_under_eval_and_repl() {
 }
 
 #[cfg(light_v8)]
-/// `^:async` functions under `--eval` and `--repl` (light-cljs-261). A call's
+/// `^:async` functions under `-e` and `repl` (light-cljs-261). A call's
 /// value is a Promise. The session runs promise jobs after each top-level
 /// form (light-cljs-295), so its reactions and the rest of the body after an
 /// `await` have run by the next form, and output they print comes before the
@@ -765,19 +722,16 @@ fn async_functions_return_promises_under_eval_and_repl() {
         (def p (f (js/Promise.resolve 1)))
         [(instance? js/Promise p) (identical? p p) (= p (f 1)) p]";
     ok(
-        run(&["--eval", "--text", program], ""),
+        run(&["-e", program], ""),
         "[true true false #object[Promise [object Promise]]]\n",
     );
     let program = "(def r (atom []))
         (defn ^:async f [x] (swap! r conj (inc (await x))) (println :resumed) :done)
         (.then (f (js/Promise.resolve 1)) #(swap! r conj %))
         @r";
-    ok(
-        run(&["--eval", "--text", program], ""),
-        ":resumed\n[2 :done]\n",
-    );
+    ok(run(&["-e", program], ""), ":resumed\n[2 :done]\n");
     let output = run(
-        &["--repl"],
+        &["repl"],
         "(defn ^:async f [] (println :resumed (await (js/Promise.resolve 2))) 3)\n\
          (.then (f) prn)\n\
          :next\n",
@@ -791,7 +745,7 @@ fn async_functions_return_promises_under_eval_and_repl() {
     // An exception that leaves a job is the form's error and its `*e`; a
     // failed form keeps its own `*e` while its jobs evaluate.
     let output = run(
-        &["--repl"],
+        &["repl"],
         "(js/queueMicrotask #(throw (ex-info \"job\" {:tag :kept})))\n\
          (ex-data *e)\n\
          (do (.then (js/Promise.resolve) (fn [_] (eval 42))) (throw (ex-info \"original\" {:tag :form})))\n\
@@ -807,7 +761,7 @@ fn async_functions_return_promises_under_eval_and_repl() {
         stderr.starts_with("light-cljs: Error: job") && stderr.contains("Error: original"),
         "{stderr}"
     );
-    let output = run(&["--eval", "--text", "(await (js/Promise.resolve 1))"], "");
+    let output = run(&["-e", "(await (js/Promise.resolve 1))"], "");
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert_eq!(
@@ -815,7 +769,7 @@ fn async_functions_return_promises_under_eval_and_repl() {
         "light-cljs: <text>.cljc:1:1: macro expansion: Assert failed: await can only be used in async contexts\n(:async &env) (bytes 0..30)\n"
     );
     let output = run(
-        &["--repl"],
+        &["repl"],
         "(defn ^:async f [] (await (js/Promise.resolve 2)))\n(await (f))\n(instance? js/Promise (f))\n",
     );
     assert!(output.status.success());
@@ -831,8 +785,8 @@ fn async_functions_return_promises_under_eval_and_repl() {
 
 #[cfg(light_v8)]
 /// A promise left rejected with no handler attached once a form's jobs ran
-/// out is a warning on stderr after the form's result under `--repl`, which
-/// goes on, as in Node's REPL, and the script's error under `--eval`, as in
+/// out is a warning on stderr after the form's result under `repl`, which
+/// goes on, as in Node's REPL, and the script's error under `-e`, as in
 /// Node. One that a job handles later in the same drain is not reported.
 #[test]
 fn unhandled_rejections_warn_in_the_repl_and_fail_a_script() {
@@ -841,7 +795,7 @@ fn unhandled_rejections_warn_in_the_repl_and_fail_a_script() {
                    (.then (js/Promise.resolve) (fn [_] (.catch p (fn [_] nil)))) :handled)";
     let warning = "light-cljs: WARNING: unhandled promise rejection: #error {:message \"boom\", :data {:at :main}}\n";
     let input = format!("{main}\n(main)\n{handled}\n:next\n");
-    let output = run(&["--repl"], &input);
+    let output = run(&["repl"], &input);
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
@@ -853,7 +807,7 @@ fn unhandled_rejections_warn_in_the_repl_and_fail_a_script() {
     let path = directory.0.join("repl.log");
     let log = fs::File::create(&path).unwrap();
     let mut child = command()
-        .arg("--repl")
+        .arg("repl")
         .stdin(Stdio::piped())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -870,32 +824,25 @@ fn unhandled_rejections_warn_in_the_repl_and_fail_a_script() {
         fs::read_to_string(&path).unwrap(),
         format!("#object[Function]\n#object[Promise [object Promise]]\n{warning}:handled\n:next\n")
     );
-    let output = run(
-        &[
-            "--eval",
-            "--text",
-            &format!("{main} (main) (println :not-run)"),
-        ],
-        "",
-    );
+    let output = run(&["-e", &format!("{main} (main) (println :not-run)")], "");
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         "light-cljs: unhandled promise rejection: #error {:message \"boom\", :data {:at :main}}\n"
     );
-    ok(run(&["--eval", "--text", handled], ""), ":handled\n");
+    ok(run(&["-e", handled], ""), ":handled\n");
 }
 
 #[cfg(light_v8)]
-/// `--warnings` turns warning mode on for `--eval` and `--repl`: a use of a
+/// `--warnings` turns warning mode on for `-e` and `repl`: a use of a
 /// Var defined later compiles and runs as upstream's would, and its warning
 /// goes to stderr as `compile --warnings` prints it, located, before the
 /// form runs. Without it the analysis is strict, as before.
 #[test]
 fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {
     let script = "(println :a) (defn f [] (g 1)) (println :b) (defn g [x] (inc x)) (f)";
-    let output = run(&["--eval", "--warnings", "--text", script], "");
+    let output = run(&["--warnings", "-e", script], "");
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), ":a\n:b\n2\n");
     assert_eq!(
@@ -903,7 +850,7 @@ fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {
         "WARNING: <text>.cljc:1:26: Use of undeclared Var cljs.user/g [undeclared-var] \
          (bytes 25..26)\n"
     );
-    let output = run(&["--eval", "--text", script], "");
+    let output = run(&["-e", script], "");
     assert!(!output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), ":a\n");
     assert!(
@@ -912,7 +859,7 @@ fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {
             .contains("unresolved symbol: g"),
     );
     let output = run(
-        &["--repl", "--warnings"],
+        &["repl", "--warnings"],
         "(defn f [] (g 1))\n(defn g [x] (inc x))\n(f)\n(ns app (:require [\"react\"]))\n",
     );
     assert!(output.status.success());
@@ -933,14 +880,14 @@ fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {
 }
 
 #[cfg(light_v8)]
-/// The files of examples/dev load through `require` in `--repl`, with every
+/// The files of examples/dev load through `require` in `repl`, with every
 /// clause of their `ns` forms, and reload: a `require :reload` of
 /// `app.view` and a `[app.state :reload true]` keep the `defonce` state.
 #[test]
 fn examples_dev_loads_and_reloads_through_require_in_the_repl() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/dev");
     let output = run(
-        &["--repl", "--warnings", "--source-paths", example],
+        &["repl", "--warnings", "--source-paths", example],
         "(set! js/console (js-obj \"log\" println))\n\
          (require 'app.main)\n\
          (app.main/start)\n\
@@ -974,10 +921,7 @@ fn v8_keeps_the_repl_and_eval_contract() {
     let stdout = "41\n42\n43\n1\n\"typed\"\n#object[cljs.core.Atom {:val nil}]\n\
                   #object[Promise [object Promise]]\n5\n#object[Promise [object Promise]]\n\
                   :after\n#object[Function]\nnil\n2\n#js {:k [1 {:a #{2}}]}\n";
-    let output = run(
-        &["--repl", "--engine", "v8", "--timeout-ms", "2000"],
-        transcript,
-    );
+    let output = run(&["repl", "--engine", "v8", "--timeout-ms", "2000"], transcript);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{stderr}");
     assert_eq!(
@@ -996,27 +940,26 @@ fn v8_keeps_the_repl_and_eval_contract() {
         "light-cljs: WARNING: unhandled promise rejection: #error {:message \"lost\", :data {}}"
     );
     assert!(
-        lines[2].contains("deadline exceeded; start a fresh --repl command"),
+        lines[2].contains("deadline exceeded; start a fresh repl command"),
         "{stderr}"
     );
     ok(
         run(
             &[
-                "--eval",
                 "--engine",
                 "v8",
-                "--text",
+                "-e",
                 "(def a 1) (println :out) (+ a 1)",
             ],
             "",
         ),
         ":out\n2\n",
     );
-    let output = run(&["--eval", "--engine", "spidermonkey", "--text", "1"], "");
+    let output = run(&["--engine", "spidermonkey", "-e", "1"], "");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown engine spidermonkey"));
     let output = run(
-        &["--repl", "--connect", "127.0.0.1:1", "--engine", "v8"],
+        &["repl", "--connect", "127.0.0.1:1", "--engine", "v8"],
         "",
     );
     assert!(!output.status.success());
@@ -1028,5 +971,119 @@ fn v8_keeps_the_repl_and_eval_contract() {
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("--engine is not a flag of cljs-repl")
+    );
+}
+
+#[cfg(light_v8)]
+#[test]
+fn light_cljs_edn_source_paths_are_discovered_and_overridden_by_flag() {
+    let dir = Directory::new();
+    fs::create_dir_all(dir.0.join("src/app")).unwrap();
+    fs::create_dir_all(dir.0.join("alt/app")).unwrap();
+    fs::create_dir_all(dir.0.join("sub/nested")).unwrap();
+    dir.write(
+        "light-cljs.edn",
+        "{:source-paths [\"src\"]\n :builds {:app {:target :esm :output-dir \"out\" :modules {:main {:entries [app.main]}}}}}\n",
+    );
+    dir.write(
+        "src/app/main.cljs",
+        "(ns app.main)\n(defn -main [a b] (println (+ (js/Number a) (js/Number b))))\n",
+    );
+    dir.write(
+        "src/app/tool.cljs",
+        "(ns app.tool)\n(def origin :edn)\n(defn run [x] (println :tool x))\n",
+    );
+    dir.write(
+        "alt/app/tool.cljs",
+        "(ns app.tool)\n(def origin :flag)\n(defn run [x] (println :alt x))\n",
+    );
+    let script = dir.write(
+        "sub/nested/check.cljs",
+        "(ns check (:require [app.tool :as t])) t/origin\n",
+    );
+    let nested = dir.0.join("sub/nested");
+    let run_in = |cwd: &std::path::Path, args: &[&str], input: &str| {
+        let mut child = command()
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    ok(run_in(&nested, &["-m", "app.main", "42", "3"], ""), "45\n");
+    ok(run_in(&nested, &["-m", "app.tool/run", "x"], ""), ":tool x\n");
+    ok(
+        run_in(&nested, &["-e", "(require 'app.tool) app.tool/origin"], ""),
+        ":edn\n",
+    );
+    ok(
+        run_in(&nested, &[script.to_str().unwrap()], ""),
+        ":edn\n",
+    );
+    ok(
+        run_in(&nested, &["-"], "(require 'app.tool) app.tool/origin\n"),
+        ":edn\n",
+    );
+    ok(
+        run_in(&nested, &["repl"], "(require 'app.tool)\napp.tool/origin\n"),
+        "nil\n:edn\n",
+    );
+    // `--source-paths` replaces light-cljs.edn's `:source-paths`.
+    let alt = dir.0.join("alt");
+    ok(
+        run_in(
+            &nested,
+            &["--source-paths", alt.to_str().unwrap(), "-m", "app.tool/run", "x"],
+            "",
+        ),
+        ":alt x\n",
+    );
+    let missing = run_in(
+        &nested,
+        &["--source-paths", alt.to_str().unwrap(), "-m", "app.main", "1", "2"],
+        "",
+    );
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("app.main"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
+fn removed_eval_repl_text_main_flags_and_prefix_flags_are_rejected() {
+    for args in [
+        vec!["--eval", "-e", "1"],
+        vec!["--eval", "--text", "1"],
+        vec!["--repl"],
+        vec!["--text", "(+ 1 2)"],
+        vec!["--main", "app.main"],
+        vec!["--checked-arrays-warn", "-e", "1"],
+        vec!["--checked-arrays-error", "-e", "1"],
+    ] {
+        let output = run(&args, "");
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("unknown flag"), "{args:?}: {err}");
+    }
+    let output = run(&["--warnings", "repl"], "");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--warnings belongs after `repl`, not before it"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

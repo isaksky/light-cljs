@@ -1999,7 +1999,7 @@ pub(crate) fn evaluate(
             };
             cursor = form.cursor;
             site.set_session_namespace(session, &form.namespace);
-            // A form that fails leaves the next to run, as under `--repl`;
+            // A form that fails leaves the next to run, as under `repl`;
             // one that does not read moves the cursor to the end.
             let result = run(site, build, session, &form, file, text, print);
             if matches!(&result.outcome, Err(error) if error.phase == "interrupted") {

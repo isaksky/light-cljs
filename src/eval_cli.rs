@@ -1,5 +1,6 @@
 //! Compiler-backed scripts and incremental REPL with explicit standard streams.
 use light_cljs::compiler_data::{Datum, DatumKind, Name};
+use light_cljs::config_file::{ConfigFile, Setting, Value, ValueKind};
 use light_cljs::eval_session::PrintOptions;
 use light_cljs::evaluator::{EvalError, ValueId};
 use light_cljs::source_provider::{FileSourceProvider, SourceInput};
@@ -10,50 +11,56 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufRead, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-pub const USAGE: &str = "Compiled JavaScript evaluation:
-  light-cljs --eval [OPTIONS] [FILE|-] [ARG ...]
-  light-cljs --eval [OPTIONS] --text SOURCE [ARG ...]
-  light-cljs --eval [OPTIONS] --main NAMESPACE[/FUNCTION] [ARG ...]
-  light-cljs --repl [OPTIONS]
+pub const USAGE: &str = "Running code in the embedded V8 engine:
+  light-cljs [OPTIONS] -e EXPR [ARG ...]
+  light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
+  light-cljs [OPTIONS] FILE [ARG ...]
+  light-cljs [OPTIONS] - [ARG ...]
+  light-cljs repl [OPTIONS]
 
-  --main, -m NAME    Require NAMESPACE from the source roots and call its
+  -e EXPR            Evaluate EXPR and print its final value
+  -m NAME            Require NAMESPACE from the source paths and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
   --source-paths DIR Explicit .cljs/.cljc namespace roots (.cljs first;
-                     repeatable, one DIR each)
+                     repeatable, one DIR each; replaces light-cljs.edn
+                     :source-paths)
   --engine NAME      JavaScript engine for the session (v8)
   --poll-budget N    Cooperative engine/compiler polls per operation
-                     (--repl: 1000000; --eval: unlimited)
-  --memory-limit N   JavaScript heap bytes (--repl: 67108864; --eval: 4294967296)
+                     (repl: 1000000; scripts: unlimited)
+  --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)
   --stack-limit N    JavaScript stack bytes (1048576)
   --timeout-ms N     Operation deadline in milliseconds
-                     (--repl: 10000; --eval: none)
+                     (repl: 10000; scripts: none)
   --macro-expansions N  Macro expansions per compilation
-                     (--repl: 1024; --eval: unlimited)
+                     (repl: 1024; scripts: unlimited)
   --macro-nodes N    Form nodes macro expansions may generate per compilation
-                     (--repl: 100000; --eval: unlimited)
+                     (repl: 100000; scripts: unlimited)
   --source-limit N   Source bytes per input (4194304)
   --output-limit N   UTF-8 emitted/rendered bytes per operation
-                     (--repl: 1048576; --eval: unlimited)
+                     (repl: 1048576; scripts: unlimited)
   --print-length N   Collection result length (100)
   --print-level N    Collection result depth (20)
   --elide-asserts    Compile without assert and fn :pre/:post checks
   --warnings         Warning mode: undeclared Vars and conflicting arities are
                      warnings, printed to stderr, as compile --warnings does
 
---eval prints the final value only after success; program output is immediate.
-Each ARG after the input is a string of *command-line-args*; write -- before
-arguments that start with a dash. --main calls the function with the ARGs, as
-cljs.main -m and a shadow-cljs :node-script :main do, and prints no result.
+-e, FILE and - print the final value only after success; program output is
+immediate. Each ARG after the input is a string of *command-line-args*; write
+-- before arguments that start with a dash. -m calls the function with the ARGs,
+as cljs.main -m and a shadow-cljs :node-script :main do, and prints no result.
+When light-cljs.edn is found in the current or a parent directory and
+--source-paths is not given, its :source-paths are used (resolved against the
+file's directory).
 A script runs to its end, as node FILE does: no deadline, poll budget, macro
 expansion count or output limit stops it by default, only its heap limit.
 js/console.log and console.info write to stdout, console.error and
 console.warn to stderr.
---repl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.
+repl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.
 Terminal prompts go to stderr. Terminal engine limits/cancellation exit nonzero.
 Legacy --fuel/--allocation-limit/--call-depth/--evaluation-depth are rejected.
 .clj inputs are retired: rename/adapt to .cljs or .cljc with :cljs conditionals.
@@ -61,17 +68,15 @@ Numbers use JavaScript semantics; ECMAScript intrinsics work. No Node/JVM proces
 Package requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"]
 at each use; no package is loaded, so supply the registry first, for example with
 (set! js/lightCljsPackages (js-obj \"react\" ...)).";
-#[derive(Default)]
 enum Input {
-    #[default]
     Stdin,
     File(PathBuf),
     Text(String),
-    /// `--main NAMESPACE[/FUNCTION]`: the function to call with the arguments.
+    /// `-m NAMESPACE[/FUNCTION]`: the function to call with the arguments.
     Main(String),
 }
 struct Options {
-    input: Input,
+    input: Option<Input>,
     roots: Vec<PathBuf>,
     eval: EvalOptions,
 }
@@ -99,7 +104,7 @@ impl Options {
             eval.max_output_bytes = usize::MAX;
         }
         Self {
-            input: Input::Stdin,
+            input: None,
             roots: Vec::new(),
             eval,
         }
@@ -157,7 +162,7 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                 }
                 "--connect" if repl => {
                     return Err(
-                        "--repl --connect was replaced by light-cljs cljs-repl --connect HOST:PORT"
+                        "repl --connect is not supported; use light-cljs cljs-repl --connect HOST:PORT"
                             .into(),
                     );
                 }
@@ -232,26 +237,26 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     }));
                     continue;
                 }
-                "--main" | "-m" if !repl && !has_input => {
-                    options.input = Input::Main(
+                "-m" if !repl && !has_input => {
+                    options.input = Some(Input::Main(
                         argument(&mut args, flag)?
                             .into_string()
-                            .map_err(|_| "--main requires NAMESPACE or NAMESPACE/FUNCTION")?,
-                    );
+                            .map_err(|_| "-m requires NAMESPACE or NAMESPACE/FUNCTION")?,
+                    ));
                     has_input = true;
                     continue;
                 }
-                "--text" if !repl && !has_input => {
-                    options.input = Input::Text(
+                "-e" if !repl && !has_input => {
+                    options.input = Some(Input::Text(
                         argument(&mut args, flag)?
                             .into_string()
                             .map_err(|_| "source must be valid UTF-8")?,
-                    );
+                    ));
                     has_input = true;
                     continue;
                 }
                 _ if flag.starts_with('-') && flag != "-" => {
-                    return Err(format!("unexpected evaluation option: {flag}\n{USAGE}").into());
+                    return Err(format!("unknown flag: {flag}\n{USAGE}").into());
                 }
                 _ => (),
             }
@@ -271,12 +276,15 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
             );
             continue;
         }
-        options.input = if arg == "-" {
+        options.input = Some(if arg == "-" {
             Input::Stdin
         } else {
             Input::File(arg.into())
-        };
+        });
         has_input = true;
+    }
+    if !repl && options.input.is_none() {
+        return Err(format!("expected -e EXPR, -m NAMESPACE[/FUNCTION], FILE, or -\n{USAGE}").into());
     }
     Ok(Some(options))
 }
@@ -285,11 +293,11 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
     let Some(mut options) = options(repl, args)? else {
         return Ok(());
     };
-    let main = matches!(options.input, Input::Main(_));
+    let main = matches!(options.input, Some(Input::Main(_)));
     let source = if repl {
         None
     } else {
-        let (name, text) = match options.input {
+        let (name, text) = match options.input.expect("validated input") {
             Input::Main(target) => ("<main>.cljc".to_owned(), main_source(&target)?),
             Input::Text(text) => ("<text>.cljc".to_owned(), text),
             Input::File(path) => {
@@ -337,6 +345,22 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
             .and_then(|_| err.flush())
             .map_err(|e| EvalError(e.to_string()))
     }));
+    if options.roots.is_empty() {
+        let start = std::env::current_dir()?;
+        if let Some(path) = ConfigFile::discover(&start) {
+            let environment = |name: &str| std::env::var(name).ok();
+            let file = ConfigFile::read(&path, &environment).map_err(|error| error.to_string())?;
+            if let Some(ValueKind::Vector(values) | ValueKind::Set(values)) =
+                file.setting(Setting::SourcePaths).map(|value| &value.kind)
+            {
+                options.roots = values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|root| file.resolve(Path::new(root)))
+                    .collect();
+            }
+        }
+    }
     if !options.roots.is_empty() {
         options.eval.source_provider = Some(Rc::new(FileSourceProvider::new(options.roots)));
     }
@@ -364,7 +388,7 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
     session.release(value)?;
     write_result(&rendered)
 }
-/// The script of `--main TARGET`: require the namespace, then apply its
+/// The script of `-m TARGET`: require the namespace, then apply its
 /// `-main`, or the function `TARGET` names after a slash, to the arguments.
 fn main_source(target: &str) -> Result<String> {
     let (namespace, function) = target.split_once('/').unwrap_or((target, "-main"));
@@ -377,7 +401,7 @@ fn main_source(target: &str) -> Result<String> {
     };
     if !symbol(namespace) || !symbol(function) {
         return Err(
-            format!("--main requires NAMESPACE or NAMESPACE/FUNCTION, got {target}").into(),
+            format!("-m requires NAMESPACE or NAMESPACE/FUNCTION, got {target}").into(),
         );
     }
     Ok(format!(
@@ -503,14 +527,14 @@ fn repl_loop(session: &mut EvalSession, continuation: Rc<Cell<bool>>, prompt: bo
             Err(error) => {
                 if error.message.contains("Maximum call stack size exceeded") {
                     return Err(
-                        format!("{}; start a fresh --repl command", diagnostic(&error)).into(),
+                        format!("{}; start a fresh repl command", diagnostic(&error)).into(),
                     );
                 }
                 // Sticky engine failure cannot be repaired by catching a language exception.
                 session
                     .control()
                     .poll()
-                    .map_err(|e| format!("{e}; start a fresh --repl command"))?;
+                    .map_err(|e| format!("{e}; start a fresh repl command"))?;
                 eprintln!("light-cljs: {}", diagnostic(&error));
                 remember_error(session, &error, runtime)?;
             }
