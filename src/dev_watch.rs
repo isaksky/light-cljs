@@ -89,8 +89,8 @@ const SYNOPSIS: &str = "Watch:
 
 pub const OPTIONS_HELP: &str = "Write the reloadable dev build into DIR, then poll the .cljs
 and .cljc files under the source roots, and every file a light.build
-resource was looked for at, every N milliseconds (100), comparing
-modification times and sizes. A changed namespace is compiled again against
+resource was looked for at, every N milliseconds (--poll-ms N, default 100),
+comparing modification times and sizes. A changed namespace is compiled again against
 the program the watch keeps, and its unit, source map and manifest.json are
 rewritten; so is every namespace whose macro expansions may have changed:
 one that uses a macro of a recompiled namespace, or a macro whose namespace
@@ -283,7 +283,7 @@ pub(crate) fn poll_value(text: &std::ffi::OsStr) -> Result<u64> {
         .ok_or_else(|| "--poll-ms requires a positive integer".into())
 }
 
-fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
+fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     let (mut entry, mut roots, mut out_dir) = (None, Vec::new(), None);
     let mut poll = Duration::from_millis(100);
     let mut assertions = true;
@@ -304,10 +304,6 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Option<Option
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
         match flag {
-            "--help" | "-h" => {
-                println!("{SYNOPSIS}\n\n{OPTIONS_HELP}");
-                return Ok(None);
-            }
             "--entry" if entry.is_none() => {
                 entry = Some(
                     value()?
@@ -408,7 +404,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Option<Option
     if let Some(load) = load_tests {
         crate::apply_load_tests(&mut configuration, load);
     }
-    Ok(Some(Options {
+    Ok(Options {
         entry,
         roots,
         out_dir,
@@ -430,7 +426,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Option<Option
         cache_retention,
         macro_limits,
         test: None,
-    }))
+    })
 }
 
 /// A file's modification time and size, which saving it changes.
@@ -704,9 +700,7 @@ enum Failure {
 
 /// Run `light-cljs watch --entry ...` without reading `light-cljs.edn`.
 pub(crate) fn run_flag_watch(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let Some(options) = options_for(args)? else {
-        return Ok(());
-    };
+    let options = options_for(args)?;
     run_builds(vec![options], None).map_err(|(_, error)| error)
 }
 
@@ -2515,11 +2509,7 @@ mod tests {
             .chain(flags)
             .map(OsString::from)
             .collect::<Vec<_>>();
-            options_for(args.into_iter())
-                .unwrap()
-                .unwrap()
-                .configuration
-                .text()
+            options_for(args.into_iter()).unwrap().configuration.text()
         };
         assert_eq!(configuration(&[]), "{}");
         assert_eq!(configuration(&["--load-tests"]), "{}");
