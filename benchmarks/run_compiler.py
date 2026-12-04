@@ -194,7 +194,7 @@ def main():
                   ('collections',['debug','compile',FIXTURES/'value.cljs'],['--compile',FIXTURES/'value.cljs'],{'$vector':[{'$vector':[1,2]},{'$vector':[1,2,3]},kw('pair'),True,6]},'value.cljs'),
                   ('expanded-macro',['debug','compile','-e','[1 2 3]'],['--compile','--text','[1 2 3]'],{'$vector':[1,2,3]},'[1 2 3]')]
     for entry in ['bench.single','bench.main','bench.macro','bench.macro-main']:
-        entry_cmd = ['--compile','--entry',entry,'--source-paths',FIXTURES]
+        entry_cmd = ['compile','--entry',entry,'--source-paths',FIXTURES]
         baseline_entry_cmd = ['--compile','--entry',entry,'--source-root',FIXTURES]
         scenarios.append((entry,entry_cmd,baseline_entry_cmd,6,entry))
     outputs, expected, sizes = {}, {}, []

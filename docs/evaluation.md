@@ -41,7 +41,7 @@ Evaluated definitions live in the heap's application registry,
 each use, so a redefinition is seen by every caller the next time it runs; a
 page's writer puts its dev build's key for the placeholder `$LKEY`
 (docs/value-layout.md, section 1), which the session's own heap keeps. A dev
-build (`--compile --entry NS --source-paths DIR --reloadable --out-dir DIR`,
+build (`compile --entry NS --source-paths DIR --out-dir DIR`,
 [Dev builds](compiler.md#dev-builds)) emits a program's namespaces as units of
 the same shape over the same registry, so reloading a namespace there
 redefines as the session does.
@@ -71,7 +71,7 @@ assert!(matches!(&actions[..], [Action::Invoke(_), Action::Invoke(_)]));
 `policy`. `form` and `source` compile as a REPL evaluates: each top-level form
 in turn, the next read after the previous one compiled. `load_file` compiles
 a file's text as a loaded file, and `load_namespace_file` the file of a given
-namespace, read from its first form in that namespace, as `--compile` reads a
+namespace, read from its first form in that namespace, as `compile` reads a
 namespace source, so a `::` keyword in its `ns` form names it (a watch step).
 `namespace` is the current namespace and `read_forms` reads in it; `loaded`,
 `requires` and `declares_macros` say whether the session has loaded a
@@ -85,7 +85,7 @@ one defined later, as a file saved before the one defining it has) and
 conflicting arities are a `Warnings` action, and the code runs as upstream's
 would, reading the Var at each use, where strict analysis rejects the form
 and the reload with it. Warning mode also warns of a single-segment `ns`
-name and allows `[lib :as js]`, as `--compile --warnings` does.
+name and allows `[lib :as js]`, as `compile --warnings` does.
 `DevSession::set_warning_mode(false)` gives the strict analysis an
 `EvalSession` has unless `EvalOptions::warning_mode` turns warning mode on.
 Each returns the actions in order:
@@ -192,13 +192,13 @@ Sources load only through the explicit provider. `ns` and `require` use ordinary
 `cljs.reader` and `cljs.test` sources are bundled. No ambient filesystem, npm, Node, DOM or JVM is introduced.
 
 An `ns` form goes through the compiler's namespace analysis, as `ns*` does
-and as a source file's header does under `--compile` (light-cljs-284), so
-every clause `--compile` accepts behaves the same in the session: name
+and as a source file's header does under `compile` (light-cljs-284), so
+every clause `compile` accepts behaves the same in the session: name
 metadata, a docstring and an attribute map; `:require` with `:as`,
 `:as-alias`, `:refer`, `:rename` and package strings; `:use` with `:only` and
 `:rename`; `:import`; `:refer-clojure` with `:exclude` and `:rename`;
 `:require-global` and `:refer-global`. Each clause kind appears once, reader
-conditionals of a `.cljc` source are selected first, and a clause `--compile`
+conditionals of a `.cljc` source are selected first, and a clause `compile`
 rejects is the same located error. One difference: the name may be any
 symbol without a namespace (`js` excepted), as `in-ns` takes it, where a
 source file's must be ASCII. An `ns` form declares all of its namespace's
@@ -208,11 +208,11 @@ replaces the namespace's aliases, refers and exclusions with its own (the
 now name another namespace and one it drops is gone. `ns*` and `require` add
 to them. A `goog.*` library that the source provider does not provide (or
 any, without a provider) is a JavaScript host namespace, in an `ns`, `ns*`
-or `require` as in `--compile`: nothing loads, and `goog`, the namespace,
+or `require` as in `compile`: nothing loads, and `goog`, the namespace,
 its alias and its refers name host paths, so `(gstr/format ...)` after
 `[goog.string :as gstr]` reads `goog.string.format` from the global object
 (light-cljs-361). A missing `clojure.x` falls back to `cljs.x` in
-`--compile` alone; the session asks its source provider for it. A `require` reloads with the flag `:reload` or
+`compile` alone; the session asks its source provider for it. A `require` reloads with the flag `:reload` or
 `:reload-all` anywhere among its arguments (`(require :reload 'lib)` too),
 for every library it names, or with the libspec option `[lib :reload true]`
 or `[lib :reload-all true]` for that library. A reload compiles the text the
@@ -329,7 +329,7 @@ conditionals. Stdin and text use the portable CLJS dialect with conditionals.
 Explicit source roots search `.cljs` before `.cljc`, reject ambiguous candidates
 of the selected extension and never discover the script/current directory.
 Bundled libraries need no root; a root's own file for a bundled namespace
-(`clojure/string.cljs`, say) wins over it, as under `--compile`
+(`clojure/string.cljs`, say) wins over it, as under `compile`
 (light-cljs-285). Missing external sources report the namespace
 and the requesting form. ECMAScript Math, strings, objects and RegExp are available;
 Node/DOM/JVM/filesystem/network/process capabilities are not supplied implicitly.
@@ -461,11 +461,11 @@ light-cljs --eval --source-paths src --main app.main 42 3
 light-cljs --eval --source-paths src -m app.tool/run --verbose
 ```
 
-`--warnings` analyzes in warning mode, as `--compile --warnings` does
+`--warnings` analyzes in warning mode, as `compile --warnings` does
 (light-cljs-284): undeclared Vars and conflicting arities are warnings and
 the code runs as upstream's would, so a namespace that uses a Var another
 file defines later still loads and reloads. Each warning goes to stderr as
-the compiler produces it, before its form runs, one line as `--compile
+the compiler produces it, before its form runs, one line as `compile
 --warnings` prints it but located in its file: `WARNING: <stdin>.cljc:1:13:
 Use of undeclared Var cljs.user/g [undeclared-var] (bytes 12..13)`. Package
 requires that bind nothing, single-segment `ns` names and `[lib :as js]`
@@ -487,11 +487,11 @@ The CLI is tested by `tests/evaluation/eval_cli.rs` (subprocess runs, Rust only)
 
 ## Watch
 
-`light-cljs --watch --entry NS --source-paths DIR [--source-paths DIR ...]
+`light-cljs watch --entry NS --source-paths DIR [--source-paths DIR ...]
 --out-dir DIR` (light-cljs-285; the design is "The watch loop" in
 [dev-workflow.md](dev-workflow.md#the-watch-loop)) writes the
-[dev build](compiler.md#dev-builds) of `--compile --entry NS --reloadable
---out-dir DIR` and keeps it current as the sources change. After the build, a
+[dev build](compiler.md#dev-builds) of `compile --entry NS --out-dir DIR`
+and keeps it current as the sources change. After the build, a
 `DevSession` loads the same program (a `require` of the entry through the
 source roots), and the watch polls the `.cljs` and `.cljc` files under the
 roots, comparing each one's modification time and size; hidden files are
@@ -499,7 +499,7 @@ left out. One poll is one step: every file saved since the last poll is in
 it.
 
 ```sh
-light-cljs --watch --entry app.main --source-paths src --out-dir dev
+light-cljs watch --entry app.main --source-paths src --out-dir dev
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 # light-cljs: recompiled app.view in 4.1 ms
 ```
@@ -530,7 +530,7 @@ a reader sees the old text or the new. Namespaces are compiled in load order, so
   will not load it again;
 - a require that closes a cycle through namespaces already loaded, which the
   session would not notice, fails the step as `namespace dependency cycle:
-  app.macros -> app.view -> app.macros`, as `--compile` refuses it.
+  app.macros -> app.view -> app.macros`, as `compile` refuses it.
 
 A rewritten namespace's value is its last form's, or nil when that is a
 directive, as in the first build.
@@ -558,8 +558,8 @@ units itself, as `tests/support/dev_execution.mjs` does; with it, the
 
 | Flag | Default | Meaning |
 | --- | ---: | --- |
-| `--entry NS` | required | The entry namespace, as `--compile --entry` |
-| `--source-paths DIR` | required | A source root, as `--compile`; repeatable |
+| `--entry NS` | required | The entry namespace, as `compile --entry` |
+| `--source-paths DIR` | required | A source root, as `compile`; repeatable |
 | `--out-dir DIR` | required | The dev build directory, created when missing |
 | `--poll-ms N` | 100 | Milliseconds between polls, at least 1 |
 | `--elide-asserts` | off | Compile without `assert` and `fn` `:pre`/`:post` checks |
@@ -572,19 +572,19 @@ build fails or a file of the build cannot be written. Startup compiles the progr
 once for the build and once in the session, which is what the steps compile
 against. A save that keeps both a file's size and its modification time,
 possible only on a file system with coarse timestamps, is not seen.
-`tests/dev_watch.rs` runs `--watch` on a copy of `examples/dev` and applies
+`tests/dev_watch.rs` runs `watch` on a copy of `examples/dev` and applies
 the rewritten units to the running first build through the Node driver.
 
 ## Serve
 
-`--watch ... --serve PORT [--serve-host HOST] [--reload-dependents]`
+`watch ... --serve PORT [--serve-host HOST] [--reload-dependents]`
 (light-cljs-286 and 287; the design is
 "The server and the client" in
 [dev-workflow.md](dev-workflow.md#the-server-and-the-client)) also serves the
 dev build over HTTP and pushes each step to the pages running it:
 
 ```sh
-light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630
+light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 ```
@@ -738,7 +738,7 @@ once they are. Replacing a package object later is seen by code compiled
 earlier. The server serves the directories it is given and does not look in
 `node_modules`.
 
-`tests/dev_server.rs` runs `--watch --serve 0` on a copy of `examples/dev`
+`tests/dev_server.rs` runs `watch --serve 0` on a copy of `examples/dev`
 with Node runtimes: the driver with `--connect`, whose build's `client.js`
 reads the stream. It also runs the reload fixtures
 (tests/support/reload_fixtures.rs: functions, `defonce`, records, protocols,
@@ -850,7 +850,7 @@ well as, on loopback, a request for a non-loopback `Host`.
 `(+ 1 2)` takes 0.7-1.0 ms from the line typed to the value printed (median
 0.8 ms over 50, release CLI, headless Chrome running examples/dev, load 2.5),
 and 1.1-3.3 ms (median 1.4 ms over 20) in `tests/dev_repl.rs`, debug CLI with
-a Node runtime. `tests/dev_repl.rs` runs `--watch --serve 0` on a copy of
+a Node runtime. `tests/dev_repl.rs` runs `watch --serve 0` on a copy of
 `examples/dev`, Node runtimes (the driver with `--connect`) and the client:
 round trips, history and the application's state; references; a REPL
 definition seen by a reloaded namespace and a reloaded definition seen at
@@ -861,13 +861,13 @@ could send.
 
 ## nREPL
 
-`light-cljs --watch ... --serve PORT [--nrepl PORT]` (light-cljs-289; the
+`light-cljs watch ... --serve PORT [--nrepl PORT]` (light-cljs-289; the
 design is "The connected REPL" in
 [dev-workflow.md](dev-workflow.md#the-connected-repl)) also serves nREPL, the
 protocol editors speak, to the same runtimes as `cljs-repl`:
 
 ```sh
-light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630 --nrepl 0
+light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630 --nrepl 0
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: nREPL at 127.0.0.1:52411, its port in /work/.nrepl-port
 ```
@@ -949,7 +949,7 @@ runtimes read no input, so there is no `stdin`.
 
 `(+ 1 2)` takes 0.9-3.7 ms from the message sent to its `done` (median 1.3
 ms over 20) in `tests/dev_nrepl.rs`, debug CLI with a Node runtime.
-`tests/dev_nrepl.rs` runs `--watch --serve 0 --nrepl 0` on a copy of
+`tests/dev_nrepl.rs` runs `watch --serve 0 --nrepl 0` on a copy of
 `examples/dev` with a Node runtime and a Node bencode client
 (tests/support/nrepl_client.mjs): every operation above; `eval` with `ns`,
 history, errors, warnings and a reader error; completions and lookups of

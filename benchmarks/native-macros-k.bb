@@ -93,7 +93,7 @@
         out (str (fs/path (:output o) (format "%s-n%d-r%d.js" name n run)))
         begun (System/nanoTime)
         r (p/shell {:out out :err :string :continue true :shutdown nil}
-                   bin "--compile" "--entry" "k.churn" "--source-paths" (str root)
+                   bin "compile" "--entry" "k.churn" "--source-paths" (str root)
                    "--jobs" "1" "--no-cache" "--optimize" "none" "--stats"
                    "--macro-timeout-ms" "60000" "--macro-poll-budget" "100000000")
         wall (/ (- (System/nanoTime) begun) 1e6)

@@ -98,7 +98,7 @@
   []
   (let [out (str (fs/path output "dev"))
         _ (fs/delete-tree out)
-        proc (process/process (concat [binary "--watch" "--entry" entry "--source-paths" root
+        proc (process/process (concat [binary "watch" "--entry" entry "--source-paths" root
                                        "--out-dir" out "--stats" "--poll-ms" "60000"]
                                       (if cache? ["--cache-dir" cache] no-cache))
                               {:err :pipe :out :inherit})

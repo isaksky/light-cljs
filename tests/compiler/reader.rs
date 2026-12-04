@@ -1025,7 +1025,7 @@ fn discarded_and_unselected_ratio_literals_are_never_lowered() {
     }
     let cli_dup = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "bad-set-0",

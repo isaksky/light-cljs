@@ -86,15 +86,8 @@ pub const USAGE: &str = "Watch:
              [--macro-memory-limit N] [--macro-poll-budget N]
              [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
              [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]
-  light-cljs --watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
-             [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
-             [--stats] [--config KEY=EDN ...]
-             [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
-             [--macro-memory-limit N] [--macro-poll-budget N]
-             [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
-             [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]
 
-Write the dev build of --compile --reloadable into DIR, then poll the .cljs
+Write the reloadable dev build into DIR, then poll the .cljs
 and .cljc files under the source roots, and every file a light.build
 resource was looked for at, every N milliseconds (100), comparing
 modification times and sizes. A changed namespace is compiled again against
@@ -109,7 +102,7 @@ Each step prints one line to stderr with the namespaces recompiled and the
 time taken; a form that fails prints its error with file, line and column,
 and the namespace keeps its previous unit. Runs until interrupted.
 
-With --stats, print the --compile --stats report of the startup build before
+With --stats, print the compile --stats report of the startup build before
 that build's line, with the time the watch's session took to load the
 program as time.session-load-ms, and after each step's line a line
 light-cljs: live artifacts=N engines=N engine-handles=N bridge-payloads=N
@@ -119,17 +112,17 @@ roots for the compiler.
 
 With --macro-expansions N, --macro-nodes N, --macro-timeout-ms N,
 --macro-memory-limit N and --macro-poll-budget N, raise the macro limits as
---compile does (defaults 1024, 100000, 10000, 67108864 and 1000000), for the
+compile does (defaults 1024, 100000, 10000, 67108864 and 1000000), for the
 startup build and for the watch's session. Each step gets an expansion and
 generated-node budget shared by all namespaces it recompiles. The session
 gets a fresh deadline and poll budget for its load at startup and for each
-namespace it recompiles. As with --compile, macros see stub JavaScript
+namespace it recompiles. As with compile, macros see stub JavaScript
 packages, which only the application has.
 
 With --config KEY=EDN, repeatable, give light.build/config the value EDN for
-the keyword KEY in the build and in every step, as --compile does.
+the keyword KEY in the build and in every step, as compile does.
 
-Start from the persistent compiler cache that --compile keeps, in
+Start from the persistent compiler cache that compile keeps, in
 .light-cljs/cache under the current directory or in DIR with --cache-dir
 DIR: the startup build runs once, in the engine
 of the watch's session, installing each namespace whose artifact is current
@@ -143,12 +136,12 @@ session loads the program again. With --stats, the report adds the cache.*
 lines.
 
 With --cache-blocker NS, repeatable, keep NS and every namespace whose
-compilation depends on it out of the persistent compiler cache, as --compile
+compilation depends on it out of the persistent compiler cache, as compile
 does. A blocker never makes a step compile a namespace whose retained unit
 is still valid.
 
 With --cache-retention N, a positive integer, keep N artifacts per namespace
-(three by default) when the startup build trims the cache, as --compile
+(three by default) when the startup build trims the cache, as compile
 does.
 
 With --serve PORT (0 for any free port), also serve the build over HTTP on
@@ -290,10 +283,7 @@ pub(crate) fn poll_value(text: &std::ffi::OsStr) -> Result<u64> {
         .ok_or_else(|| "--poll-ms requires a positive integer".into())
 }
 
-fn options_for(
-    prefix: Option<&str>,
-    mut args: impl Iterator<Item = OsString>,
-) -> Result<Option<Options>> {
+fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let (mut entry, mut roots, mut out_dir) = (None, Vec::new(), None);
     let mut poll = Duration::from_millis(100);
     let mut assertions = true;
@@ -331,15 +321,15 @@ fn options_for(
             "--poll-ms" => poll = Duration::from_millis(poll_value(&value()?)?),
             "--elide-asserts" => assertions = false,
             "--no-elide-asserts" => assertions = true,
-            "--warnings" if prefix.is_none() => {}
-            "--reloadable" if prefix.is_none() => {
+            "--warnings" => {}
+            "--reloadable" => {
                 return Err(
                     "the command chooses the build: watch --entry ... --out-dir DIR writes and \
-                     watches the dev build, as --reloadable does; give no --reloadable"
+                     watches the dev build; give no --reloadable"
                         .into(),
                 );
             }
-            "--config-merge" | "--print-config" if prefix.is_none() => {
+            "--config-merge" | "--print-config" => {
                 return Err(format!(
                     "{flag} requires a build id from light-cljs.edn; flag-defined builds read no \
                      light-cljs.edn"
@@ -381,15 +371,11 @@ fn options_for(
             _ => return Err(format!("unexpected watch option: {flag}\n{USAGE}").into()),
         }
     }
-    let require = |what: &str| match prefix {
-        Some(prefix) => format!("{prefix} requires {what}"),
-        None => format!("requires {what}"),
-    };
-    let entry = entry.ok_or_else(|| require("--entry NAMESPACE"))?;
+    let entry = entry.ok_or("requires --entry NAMESPACE")?;
     if roots.is_empty() {
-        return Err(require("--source-paths DIR").into());
+        return Err("requires --source-paths DIR".into());
     }
-    let out_dir = out_dir.ok_or_else(|| require("--out-dir DIR"))?;
+    let out_dir = out_dir.ok_or("requires --out-dir DIR")?;
     if serve_host.is_some() && serve.is_none() {
         return Err("--serve-host requires --serve PORT".into());
     }
@@ -708,16 +694,9 @@ enum Failure {
     Output(Box<dyn Error>),
 }
 
-pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let Some(options) = options_for(Some("--watch"), args)? else {
-        return Ok(());
-    };
-    run_builds(vec![options], None).map_err(|(_, error)| error)
-}
-
 /// Run `light-cljs watch --entry ...` without reading `light-cljs.edn`.
 pub(crate) fn run_flag_watch(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let Some(options) = options_for(None, args)? else {
+    let Some(options) = options_for(args)? else {
         return Ok(());
     };
     run_builds(vec![options], None).map_err(|(_, error)| error)
@@ -2528,7 +2507,7 @@ mod tests {
             .chain(flags)
             .map(OsString::from)
             .collect::<Vec<_>>();
-            options_for(Some("--watch"), args.into_iter())
+            options_for(args.into_iter())
                 .unwrap()
                 .unwrap()
                 .configuration

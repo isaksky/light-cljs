@@ -159,7 +159,7 @@ fn namespace_boundaries_retain_file_spans_and_emit_no_partial_javascript() {
         assert!(error.message.contains(message), "{id}: {error}");
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args([
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--entry",
                 "boundary",

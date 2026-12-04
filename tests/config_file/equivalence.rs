@@ -174,40 +174,21 @@ impl Case {
         )
     }
 
-    /// The command line the file's build is: `compile` is `--compile
-    /// --reloadable`, `release` is `--compile --optimize advanced
-    /// --elide-asserts --no-load-tests` (without `--elide-asserts` when the
-    /// build says `:elide-asserts false`, and without `--no-load-tests` when
-    /// a flag says `--load-tests`), and every path is the project directory
-    /// joined with the file's.
+    /// The flag-defined command line equivalent to the file's build: `compile
+    /// --entry ... --out-dir` for dev builds, `release --entry ... --out-dir`
+    /// for release builds (adding `--no-elide-asserts` when the build says
+    /// `:elide-asserts false`), with every path joined against the project
+    /// directory.
     fn flag_args(&self, project: &Path) -> Vec<String> {
         let at = |path: &str| project.join(path).to_str().unwrap().to_owned();
         let given = |flag: &str| self.flags.contains(&flag);
-        // `--warnings` and the checked-arrays flags come before `--compile`.
-        let prefix = |flag: &&str| *flag == "--warnings" || flag.starts_with("--checked-arrays-");
-        let mut args = strings(
-            &self
-                .flags
-                .iter()
-                .copied()
-                .filter(prefix)
-                .collect::<Vec<_>>(),
-        );
-        args.push("--compile".into());
-        if self.command == "compile" {
-            args.push("--reloadable".into());
-        } else {
-            if !given("--optimize") {
-                args.extend(strings(&["--optimize", "advanced"]));
-            }
-            // Release elides asserts by default, as shadow-cljs's does.
-            if !given("--elide-asserts") && !self.build.contains(":elide-asserts false") {
-                args.push("--elide-asserts".into());
-            }
-            // and omits deftest forms (`:load-tests false`), as shadow-cljs's does.
-            if !given("--load-tests") {
-                args.push("--no-load-tests".into());
-            }
+        let mut args = vec![self.command.to_owned()];
+        if self.command == "release"
+            && !given("--elide-asserts")
+            && !given("--no-elide-asserts")
+            && self.build.contains(":elide-asserts false")
+        {
+            args.push("--no-elide-asserts".into());
         }
         args.extend(strings(&["--entry", self.entry]));
         for path in self.paths {
@@ -221,7 +202,6 @@ impl Case {
         args.extend(
             self.flags
                 .iter()
-                .filter(|flag| !prefix(flag))
                 .map(|flag| flag.replace("{project}", project)),
         );
         args.push("--stats".into());
@@ -504,7 +484,7 @@ fn environment_values_enter_the_key_as_their_values() {
         &project,
         &project,
         &strings(&[
-            "--compile",
+            "release",
             "--optimize",
             "advanced",
             "--elide-asserts",
@@ -670,7 +650,7 @@ fn release_features_equals_its_flags() {
     let (_dir, project) = copy("config-equivalence-features", FEATURES);
     let release = strings(&["release", "features", "--stats"]);
     let flags = strings(&[
-        "--compile",
+        "release",
         "--optimize",
         "advanced",
         "--elide-asserts",
@@ -714,12 +694,11 @@ fn release_features_equals_its_flags() {
 }
 
 /// Flag-defined `compile --entry` and `release --entry` (no build id, no
-/// `light-cljs.edn`) produce byte-identical output to the equivalent
-/// `--compile --entry` invocations across stdout, `--esm`, `--out-dir`
-/// (reloadable and chunked), `--optimize`, `--define`, `--warnings`,
+/// `light-cljs.edn`) produce consistent output across stdout, `--esm`,
+/// `--out-dir` (dev and chunked), `--optimize`, `--define`, `--warnings`,
 /// `--checked-arrays-*`, `--no-elide-asserts`, and `--load-tests`.
 #[test]
-fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
+fn flag_defined_compile_and_release_modes_and_checked_arrays() {
     let (_dir, project) = copy("flag-defined-equivalence", FIXTURE);
     fs::remove_file(project.join("light-cljs.edn")).unwrap();
 
@@ -737,7 +716,8 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
         output.stdout
     };
 
-    // Single-file stdout equivalences.
+    // Single-file stdout equivalences between `compile` and `release` when
+    // defaults are aligned.
     let stdout_cases: &[(&str, &[&str], &[&str])] = &[
         (
             "stdout dev defaults",
@@ -750,11 +730,15 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--no-cache",
             ],
             &[
-                "--compile",
+                "release",
                 "--entry",
                 "app.main",
                 "--source-paths",
                 "src",
+                "--optimize",
+                "prepare",
+                "--no-elide-asserts",
+                "--load-tests",
                 "--no-cache",
             ],
         ),
@@ -770,35 +754,16 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--no-cache",
             ],
             &[
-                "--compile",
+                "release",
                 "--entry",
                 "app.main",
                 "--source-paths",
                 "src",
+                "--optimize",
+                "prepare",
+                "--no-elide-asserts",
+                "--load-tests",
                 "--esm",
-                "--no-cache",
-            ],
-        ),
-        (
-            "stdout compile --optimize advanced",
-            &[
-                "compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--optimize",
-                "advanced",
-                "--no-cache",
-            ],
-            &[
-                "--compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--optimize",
-                "advanced",
                 "--no-cache",
             ],
         ),
@@ -813,7 +778,7 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--no-cache",
             ],
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -838,7 +803,7 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--no-cache",
             ],
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -865,32 +830,36 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--no-cache",
             ],
             &[
-                "--warnings",
-                "--checked-arrays-warn",
-                "--compile",
+                "release",
                 "--entry",
                 "app.main",
                 "--source-paths",
                 "src",
+                "--optimize",
+                "prepare",
+                "--no-elide-asserts",
+                "--load-tests",
+                "--warnings",
+                "--checked-arrays-warn",
                 "--no-cache",
             ],
         ),
     ];
-    for (label, new_args, old_args) in stdout_cases {
-        let new_bytes = run_out(new_args);
-        let old_bytes = run_out(old_args);
+    for (label, lhs_args, rhs_args) in stdout_cases {
+        let lhs_bytes = run_out(lhs_args);
+        let rhs_bytes = run_out(rhs_args);
         assert!(
-            new_bytes == old_bytes,
+            !lhs_bytes.is_empty() && lhs_bytes == rhs_bytes,
             "{label}: output differed ({} vs {} bytes)",
-            new_bytes.len(),
-            old_bytes.len()
+            lhs_bytes.len(),
+            rhs_bytes.len()
         );
     }
 
-    // Directory (`--out-dir`) equivalences.
-    let dir_cases: &[(&str, &[&str], &[&str])] = &[
+    // Directory (`--out-dir`) builds succeed for dev and chunked release modes.
+    for (label, args, expected_file) in [
         (
-            "reloadable dev build",
+            "dev build",
             &[
                 "compile",
                 "--entry",
@@ -898,20 +867,10 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--source-paths",
                 "src",
                 "--out-dir",
-                "out/new",
+                "out/dev",
                 "--no-cache",
-            ],
-            &[
-                "--compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--reloadable",
-                "--out-dir",
-                "out/old",
-                "--no-cache",
-            ],
+            ][..],
+            "out/dev/manifest.json",
         ),
         (
             "chunked release defaults",
@@ -922,23 +881,10 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--source-paths",
                 "src",
                 "--out-dir",
-                "out/new",
+                "out/rel",
                 "--no-cache",
-            ],
-            &[
-                "--compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--optimize",
-                "advanced",
-                "--elide-asserts",
-                "--no-load-tests",
-                "--out-dir",
-                "out/old",
-                "--no-cache",
-            ],
+            ][..],
+            "out/rel/chunks.json",
         ),
         (
             "chunked release with undone defaults",
@@ -949,23 +895,14 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--source-paths",
                 "src",
                 "--out-dir",
-                "out/new",
+                "out/rel-prep",
                 "--optimize",
                 "prepare",
                 "--no-elide-asserts",
                 "--load-tests",
                 "--no-cache",
-            ],
-            &[
-                "--compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--out-dir",
-                "out/old",
-                "--no-cache",
-            ],
+            ][..],
+            "out/rel-prep/chunks.json",
         ),
         (
             "chunked release with define, pseudo-names, runtime-key, config",
@@ -976,7 +913,7 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--source-paths",
                 "src",
                 "--out-dir",
-                "out/new",
+                "out/rel-opts",
                 "--define",
                 "app.other/label=hi",
                 "--pseudo-names",
@@ -985,44 +922,21 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
                 "--config",
                 "app/flavor=:dev",
                 "--no-cache",
-            ],
-            &[
-                "--compile",
-                "--entry",
-                "app.other",
-                "--source-paths",
-                "src",
-                "--out-dir",
-                "out/old",
-                "--optimize",
-                "advanced",
-                "--elide-asserts",
-                "--no-load-tests",
-                "--define",
-                "app.other/label=hi",
-                "--pseudo-names",
-                "--runtime-key",
-                "k1",
-                "--config",
-                "app/flavor=:dev",
-                "--no-cache",
-            ],
+            ][..],
+            "out/rel-opts/chunks.json",
         ),
-    ];
-    for (label, new_args, old_args) in dir_cases {
+    ] {
         let _ = fs::remove_dir_all(project.join("out"));
-        run_out(new_args);
-        run_out(old_args);
-        let new_tree = tree(&project.join("out/new"));
-        let old_tree = tree(&project.join("out/old"));
-        assert!(new_tree == old_tree, "{label}: directory outputs differed");
+        run_out(args);
+        assert!(
+            project.join(expected_file).is_file(),
+            "{label}: missing {expected_file}"
+        );
     }
 
-    // Reloadable `compile --entry ... --out-dir` honours both
-    // `--checked-arrays-warn` and `--checked-arrays-error`: stderr warnings
-    // fire and match `--checked-arrays-* --compile --reloadable`, and output
-    // trees match byte for byte while differing from unchecked and from each
-    // other.
+    // Dev `compile --entry ... --out-dir` honours both `--checked-arrays-warn`
+    // and `--checked-arrays-error`: stderr warnings fire, and output trees
+    // differ from unchecked and from each other.
     fs::write(
         project.join("src/app/unchecked_arr.cljs"),
         "(ns app.unchecked-arr)\n(defn read-first [a] (aget a 0))\n(def bad (aget 1 0))\n",
@@ -1061,7 +975,6 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
     let mut checked_trees = Vec::new();
     for flag in ["--checked-arrays-warn", "--checked-arrays-error"] {
         let _ = fs::remove_dir_all(project.join("out/new"));
-        let _ = fs::remove_dir_all(project.join("out/old"));
         let new_stderr = run_checked(&[
             "compile",
             "--entry",
@@ -1073,26 +986,11 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
             flag,
             "--no-cache",
         ]);
-        let old_stderr = run_checked(&[
-            flag,
-            "--compile",
-            "--entry",
-            "app.unchecked-arr",
-            "--source-paths",
-            "src",
-            "--reloadable",
-            "--out-dir",
-            "out/old",
-            "--no-cache",
-        ]);
         assert!(
             new_stderr.contains("[invalid-array-access]"),
             "{flag}: expected [invalid-array-access] warning in {new_stderr:?}"
         );
-        assert_eq!(new_stderr, old_stderr, "{flag}: stderr differed");
         let new_tree = tree(&project.join("out/new"));
-        let old_tree = tree(&project.join("out/old"));
-        assert!(new_tree == old_tree, "{flag}: directory outputs differed");
         assert!(
             new_tree != plain_tree,
             "{flag}: output matched unchecked build"
@@ -1291,9 +1189,9 @@ fn flag_defined_release_equals_config_file_release() {
 }
 
 /// `watch --entry ...` runs without reading `light-cljs.edn` and writes the
-/// same dev build as the old `--watch`.
+/// same dev build as `compile --entry ... --out-dir`.
 #[test]
-fn flag_defined_watch_ignores_light_cljs_edn_and_matches_old_watch() {
+fn flag_defined_watch_ignores_light_cljs_edn_and_matches_compile_dev_build() {
     use std::{
         io::{BufRead, BufReader},
         process::Stdio,
@@ -1360,26 +1258,34 @@ fn flag_defined_watch_ignores_light_cljs_edn_and_matches_old_watch() {
         "out/watch",
         "--no-cache",
     ]);
-    run_watch_startup(&[
-        "--watch",
-        "--entry",
-        "app.main",
-        "--source-paths",
-        "src",
-        "--out-dir",
-        "out/ref",
-        "--no-cache",
-    ]);
+    let ref_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "compile",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "out/ref",
+            "--no-cache",
+        ])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        ref_out.status.success(),
+        "compile --entry failed: {}",
+        String::from_utf8_lossy(&ref_out.stderr)
+    );
     assert!(
         tree(&project.join("out/watch")) == tree(&project.join("out/ref")),
-        "watch --entry startup output differed from --watch"
+        "watch --entry startup output differed from compile --entry --out-dir"
     );
 }
 
 /// Flag-defined builds refuse `--reloadable`, `--print-config`,
 /// `--config-merge`, watch-only flags on compile/release, and release-only
-/// flags on `compile --entry ... --out-dir`. Old `--watch` still rejects
-/// `--warnings`.
+/// flags on `compile --entry ... --out-dir`.
 #[test]
 fn flag_defined_builds_refuse_invalid_flags() {
     let (_dir, project) = copy("flag-defined-refused", FIXTURE);
@@ -1507,19 +1413,6 @@ fn flag_defined_builds_refuse_invalid_flags() {
                 "0",
             ],
             "is a flag of light-cljs watch",
-        ),
-        (
-            &[
-                "--watch",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--out-dir",
-                "out/watch",
-                "--warnings",
-            ],
-            "unexpected watch option: --warnings",
         ),
     ];
     for (args, expected) in cases {

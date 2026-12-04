@@ -28,7 +28,7 @@
 (def frontend (if-let [f (System/getenv "PENPOT_FRONTEND")] (fs/absolutize f) (fs/path repo "research/penpot/frontend")))
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY")
                 (str (fs/path repo "target/release/light-cljs"))))
-(def common [binary "--compile" "--esm"
+(def common [binary "compile" "--esm"
              "--macro-expansions" "100000000" "--macro-nodes" "4000000000"
              "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
              "--macro-poll-budget" "1000000000000"])

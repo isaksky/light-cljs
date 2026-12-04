@@ -120,7 +120,7 @@ impl Watch {
     fn spawn(dir: &Path, args: &[&str]) -> (Child, Receiver<String>) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
-            .args(["--watch", "--entry", "app.main", "--source-paths"])
+            .args(["watch", "--entry", "app.main", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -247,14 +247,13 @@ impl Watch {
         let _ = fs::remove_dir_all(&fresh);
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args([
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--entry",
                 "app.main",
                 "--source-paths",
             ])
             .arg(self.dir.join("src"))
-            .arg("--reloadable")
             .arg("--out-dir")
             .arg(&fresh)
             .output()
@@ -1470,7 +1469,7 @@ fn a_unit_that_cannot_be_written_ends_the_watch() {
     assert!(!status.success());
     assert!(
         lines.len() == 1
-            && lines[0].starts_with("light-cljs: cannot write ")
+            && lines[0].starts_with("light-cljs watch: cannot write ")
             && lines[0].contains("app.view.js"),
         "{lines:#?}"
     );
@@ -1593,7 +1592,7 @@ fn the_macro_limit_flags_raise_the_startup_build_and_the_steps_limits() {
     many_expansions(&dir.join("src"));
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--watch",
+            "watch",
             "--no-cache",
             "--entry",
             "app.main",
@@ -1727,7 +1726,7 @@ fn each_macro_limit_flag_bounds_the_startup_build() {
         for cached in [false, true] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
             command
-                .args(["--watch", "--entry", "app.main", "--source-paths", EXAMPLE])
+                .args(["watch", "--entry", "app.main", "--source-paths", EXAMPLE])
                 .arg("--out-dir")
                 .arg(&out)
                 .args([flag, value]);
@@ -1755,7 +1754,7 @@ fn watch_rejects_a_heap_below_the_v8_minimum_before_writing_a_macro_free_build()
     fs::write(root.join("app/main.cljs"), "(ns app.main)\n").unwrap();
     let out = dir.join("dev");
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--watch", "--entry", "app.main", "--source-paths"])
+        .args(["watch", "--entry", "app.main", "--source-paths"])
         .arg(root)
         .arg("--out-dir")
         .arg(&out)
@@ -1782,15 +1781,15 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
     for (args, message) in [
         (
             &["--source-paths", EXAMPLE, "--out-dir", out][..],
-            "--watch requires --entry NAMESPACE",
+            "pass --entry NAMESPACE for a flag-defined build",
         ),
         (
             &["--entry", "app.main", "--out-dir", out][..],
-            "--watch requires --source-paths DIR",
+            "requires --source-paths DIR",
         ),
         (
             &["--entry", "app.main", "--source-paths", EXAMPLE][..],
-            "--watch requires --out-dir DIR",
+            "requires --out-dir DIR",
         ),
         (
             &[
@@ -1870,7 +1869,7 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .arg("--watch")
+            .arg("watch")
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -1878,7 +1877,7 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success()
-                && stderr.starts_with("light-cljs: ")
+                && stderr.starts_with("light-cljs")
                 && stderr.contains(message),
             "{args:?}: {stderr}"
         );
@@ -2398,7 +2397,7 @@ fn a_watch_starts_from_the_default_cache_directory() {
     let start = |extra: &[&str]| -> Vec<String> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .current_dir(&*dir)
-            .args(["--watch", "--entry", "app.main", "--source-paths", "src"])
+            .args(["watch", "--entry", "app.main", "--source-paths", "src"])
             .args(["--out-dir", "dev", "--poll-ms", "20", "--stats"])
             .args(extra)
             .stdin(Stdio::null())
@@ -2627,7 +2626,7 @@ fn namespaces_compiled_in_one_step_share_the_expansion_limit() {
 
     let clean = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "app.main",
@@ -2636,7 +2635,6 @@ fn namespaces_compiled_in_one_step_share_the_expansion_limit() {
         .arg(watch.dir.join("src"))
         .arg("--out-dir")
         .arg(watch.dir.join("fresh"))
-        .arg("--reloadable")
         .args(limit)
         .output()
         .unwrap();
@@ -2827,7 +2825,7 @@ fn watch_id_compiles_what_its_equivalent_watch_flags_compile() {
     let store = project.join(".light-cljs/cache");
     let flags = run(
         &[
-            "--watch",
+            "watch",
             "--entry",
             "app.main",
             "--source-paths",

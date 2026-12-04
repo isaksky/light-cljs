@@ -94,7 +94,7 @@ light-cljs release features    # optimized code-split release build (:advanced)
 light-cljs debug compile examples/closure.cljs | node --print 'eval(require("fs").readFileSync(0, "utf8"))'
 
 # Namespace entry -> ES module for a bundler (--esm) or code-split chunks (--out-dir)
-light-cljs --compile --optimize advanced --entry app.main \
+light-cljs release --entry app.main \
   --source-paths examples/features --out-dir /tmp/light-features
 node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
 ```

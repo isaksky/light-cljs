@@ -306,7 +306,7 @@ fn two_runtime_namespaces_use_cljs_macros_through_api_and_cli() {
     );
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "demo.main",
@@ -1312,7 +1312,7 @@ fn unsupported_generated_collection_program_forms_keep_file_macro_and_callsite_d
         );
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args([
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--entry",
                 "bad.main",
@@ -3590,13 +3590,7 @@ fn ordinary_dual_use_require_executes_exact_tools_example_through_api_and_cli() 
         }
     }
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "--compile",
-            "--no-cache",
-            "--entry",
-            "app",
-            "--source-paths",
-        ])
+        .args(["compile", "--no-cache", "--entry", "app", "--source-paths"])
         .arg(s.0.path())
         .output()
         .unwrap();

@@ -81,7 +81,7 @@ fn cljs_test_with_deftest_compiles_under_tight_limits_uncached_and_cached_at_one
     let mut uncached_stats = Vec::new();
     for (jobs, memory_limit) in [("1", None), ("4", Some("268435456"))] {
         let mut args = vec![
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -155,7 +155,7 @@ fn cljs_test_with_deftest_compiles_under_tight_limits_uncached_and_cached_at_one
     let cold = light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -185,7 +185,7 @@ fn cljs_test_with_deftest_compiles_under_tight_limits_uncached_and_cached_at_one
         let warm = light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -222,7 +222,7 @@ fn cljs_test_with_deftest_compiles_under_tight_limits_uncached_and_cached_at_one
         let warm_all = light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -273,7 +273,7 @@ fn user_namespace_exceeding_macro_limit_fails_at_users_call() {
     let warm = light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -302,7 +302,7 @@ fn user_namespace_exceeding_macro_limit_fails_at_users_call() {
     ] {
         for jobs in ["1", "4"] {
             let mut args = vec![
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -340,7 +340,7 @@ fn user_namespace_exceeding_macro_limit_fails_at_users_call() {
     let node_fail = light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -378,7 +378,7 @@ fn user_source_root_overriding_clojure_template_is_charged() {
     let ok = light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -415,7 +415,7 @@ fn user_source_root_overriding_clojure_template_is_charged() {
     let warm = light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -438,7 +438,7 @@ fn user_source_root_overriding_clojure_template_is_charged() {
     ] {
         for jobs in ["1", "4"] {
             let mut args = vec![
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",

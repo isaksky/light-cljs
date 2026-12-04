@@ -125,7 +125,7 @@ fn main() -> std::io::Result<()> {
                             ["--entry" entry "--source-paths" (fs/path sources fixture) "--no-cache"]
                             [(fs/path sources (str fixture ".cljs"))])]]
         (apply process/shell {:out (fs/file (outputs side)) :dir (str dir)}
-               (str (binary (targets side))) "--compile"
+               (str (binary (targets side))) "compile"
                (map str (concat input ["--optimize" level]))))
       (compare-files! log-dir id load (outputs :master) (outputs :branch)))
     (let [project (fs/path branch "research/todomvc-port")
@@ -313,7 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             :let [id (str (name side) "-" run)
                   project (fs/path dir id)
                   roots (mapcat #(vector "--source-paths" (fs/path project %)) ["src" "vendor" "compat"])
-                  cmd (concat [(binary (targets side)) "--watch" "--entry" "todomvc.core"
+                  cmd (concat [(binary (targets side)) "watch" "--entry" "todomvc.core"
                                "--out-dir" (fs/path project "out") "--cache-dir" (fs/path project "cache")
                                "--poll-ms" "20" "--stats"] roots macro-limits)
                   edited (fs/file project "src/todomvc/views.cljs")]]
@@ -355,9 +355,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "--cache-dir" (fs/path project cache-name) "--stats"]
                     sample (case mode
                              :clean (measure project id project
-                                             (into [bin "--compile" "--reloadable"] common))
+                                             (into [bin "compile"] common))
                              :watch (watch-sample! project id project
-                                                   (into [bin "--watch"] common) nil))
+                                                   (into [bin "watch"] common) nil))
                     report (slurp (fs/file project (str id ".err")))
                     actual-hits (integer-stat report "cache.hits")]]
         (when-not (= hits actual-hits)

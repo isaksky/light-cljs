@@ -661,7 +661,7 @@ Scope: fix the semantics and get numbers before writing compiler code.
   empty for a program that never calls it). `tests/support/chunked_execution.rs` (`run_modules`)
   writes the files to a fresh temporary directory and runs the driver;
   `tests/compiler/features_example.rs` runs the example at every level. By
-  hand, into an empty directory `DIR`: `cargo run --quiet -- --compile --entry
+  hand, into an empty directory `DIR`: `cargo run --quiet -- release --entry
   app.main --source-paths examples/features --esm > DIR/app.main.js`, then
   `node tests/support/chunked_execution.mjs DIR app.main.js`. Each feature
   logs its own result line. Until `light.lazy` existed, `app.main/start`
@@ -934,13 +934,13 @@ Phase 3 splits them.
     is a link error; and each name an import line names is in the export
     lines of the chunk it names, after terse renaming too.
 - **As built (light-cljs-275): `--out-dir` and `chunks.json`.**
-  `--compile --entry NS --out-dir DIR` writes the files of `emit_chunks`
+  `release --entry NS --out-dir DIR` writes the files of `emit_chunks`
   and `chunks.json` into `DIR` (docs/compiler.md, "Chunked builds", which
   documents the manifest's shape and the loading API):
   - `--out-dir` implies `--esm`, creates `DIR` and writes only the files
     the manifest names. It works at every level; `--size-report` prints the
     single file's one report, and the source map flags are refused. With
-    `--reloadable` it names the dev build's directory instead
+    `compile --entry`, `--out-dir` names the dev build's directory instead
     (light-cljs-282).
   - The manifest is a method, `ChunkedOutput::manifest()`, rather than a
     stored field, so it always describes the files. `ChunkFile` gained
@@ -1035,8 +1035,8 @@ Phase 3 splits them.
 - **Output.** `PreparedApplication::emit_chunks() -> ChunkedOutput { files:
   Vec<ChunkFile { name, source, imports, namespaces, roots }>, manifest }`,
   with the manifest as JSON (chunks, files, imports, member namespaces, root
-  namespaces, loadable sites, bytes). CLI: `--out-dir DIR` after `--compile
-  --entry`, which implies `--esm`, writes the files and `chunks.json`; without
+  namespaces, loadable sites, bytes). CLI: `release --entry NS --out-dir DIR`,
+  which implies `--esm`, writes the files and `chunks.json`; without
   it the output stays one file with every loadable resident, so nothing
   existing changes. Library callers and the playground get the files as
   values.
@@ -1591,7 +1591,7 @@ runtime units toward their first readers; per-chunk runtime factories.
     within the 99 bytes the user accepted for this pellet. The readable
     runtime, which `none` and `prepare` embed, is 266 bytes smaller.
   - examples/features at `advanced`, terse, raw / `gzip -9 -n` bytes, with
-    `light-cljs --compile --optimize advanced --entry app.main
+    `light-cljs release --entry app.main
     --source-paths examples/features --out-dir OUT`, on master `26027d0`
     and after:
 
@@ -1879,7 +1879,7 @@ without changing `site/build.bb`:
 test ! -e site/dist   # with a built site/dist, stage under it and remove only the staged files
 mkdir -p site/dist && cp site/index.html site/dist/
 for level in none prepare advanced; do
-  cargo run --quiet -- --compile --optimize $level --entry app.main \
+  cargo run --quiet -- release --optimize $level --entry app.main \
     --source-paths examples/features --out-dir site/dist/features/$level
   cp examples/features/index.html site/dist/features/$level/
 done
@@ -1906,7 +1906,7 @@ throwaway server on 127.0.0.1 that sends `.js` as `text/javascript`, as
 ```sh
 dir=$(mktemp -d)
 for level in none prepare advanced; do
-  cargo run --quiet -- --compile --optimize $level --entry app.main \
+  cargo run --quiet -- release --optimize $level --entry app.main \
     --source-paths examples/features --out-dir "$dir/$level"
   cp examples/features/index.html "$dir/$level/"
 done

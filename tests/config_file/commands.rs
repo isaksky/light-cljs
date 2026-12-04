@@ -246,9 +246,11 @@ fn optimize_after_release_replaces_the_advanced_default() {
         succeeds(
             &project,
             &[
-                "--compile",
+                "release",
                 "--optimize",
                 level,
+                "--no-elide-asserts",
+                "--load-tests",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -650,7 +652,7 @@ fn a_watch_flag_after_release_is_refused_as_after_compile() {
     let flags = light(
         &project,
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -872,7 +874,7 @@ fn release_omits_deftests_unless_load_tests_is_true() {
             &project,
             &[
                 &[
-                    "--compile",
+                    "compile",
                     "--entry",
                     "app.core",
                     "--source-paths",

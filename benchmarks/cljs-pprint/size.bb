@@ -108,7 +108,7 @@
         (let [bin (light-binary opts)]
           (doseq [{:keys [id ns]} (rest programs)]
             (println (str "\n### light-cljs --size-report: " id))
-            (let [r (sh! {} bin "--compile" "--optimize" "advanced" "--size-report"
+            (let [r (sh! {} bin "compile" "--optimize" "advanced" "--size-report"
                          "--entry" ns "--source-paths" "src" "--no-cache")]
               (println (str/trim (:err r))))))))))
 

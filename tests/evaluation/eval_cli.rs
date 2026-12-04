@@ -518,7 +518,7 @@ fn evaluation_options_are_validated_and_help_lists_both_families() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     for flag in [
-        "--compile",
+        "compile",
         "debug",
         "--eval",
         "--repl",

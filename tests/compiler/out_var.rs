@@ -337,7 +337,7 @@ fn out_works_in_cli_compile_eval_and_repl() {
         let js = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--optimize",
                 level,

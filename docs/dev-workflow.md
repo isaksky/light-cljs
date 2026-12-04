@@ -34,7 +34,7 @@ protocol. Each phase has a measurable exit criterion.
 A developer runs
 
 ```sh
-light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630
+light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630
 ```
 
 opens `http://localhost:9630/`, edits `src/app/view.cljs`, saves, and sees
@@ -192,14 +192,14 @@ code-splitting.md:
     server-sent events, and replies are plain POSTs. A WebSocket or a
     watcher crate is a decision to take later with a reason, not a default.
 19. **Warn in dev, refuse in builds.** Dev compilation uses warning mode so
-    the order in which files are saved never blocks a reload; `--compile`
+    the order in which files are saved never blocks a reload; `compile`
     keeps its strict contract.
 
 ## The model
 
 ### The dev build
 
-`--compile --entry NS --source-paths DIR --out-dir DIR --reloadable` writes a
+`compile --entry NS --source-paths DIR --out-dir DIR` writes a
 directory instead of one expression:
 
 ```text
@@ -300,7 +300,7 @@ another process never makes the compiler wait.
 
 ### The watch loop
 
-`--watch` holds the `DevSession` after the initial dev build and polls the
+`watch` holds the `DevSession` after the initial dev build and polls the
 source roots' files (the manifest's file-per-namespace map plus a directory
 scan for new files) for modification time changes. Each poll stamps every
 file, but lists a directory again only when its own stamp changed since a
@@ -365,7 +365,7 @@ resolved at run time through the registry. A failing unit stops the load,
 reports the error with its location, and leaves later units unloaded.
 
 As built (light-cljs-287; the load is in [Serve](evaluation.md#serve)): a
-`--watch` step computes the set from what it wrote (the changed namespaces,
+`watch` step computes the set from what it wrote (the changed namespaces,
 the requirers of a changed macro namespace, which it recompiled, and the
 namespaces a changed `ns` form loaded), in the manifest's load order, which
 puts each namespace after those it requires. `^:dev/once` and `^:dev/always`
@@ -441,7 +441,7 @@ order:
   again, so the consumers it gains compile in the same step.
 
 A disk bypass does not invalidate memory: `^:light-cljs/no-cache` and
-`--watch --cache-blocker NS` (repeatable, given to the policy evaluator and
+`watch --cache-blocker NS` (repeatable, given to the policy evaluator and
 to the startup build's cache) only keep a namespace out of the persistent
 cache, so they add nothing to a step. Runtime-only requirers are reloaded, not recompiled, only with
 `--reload-dependents`, as before.
@@ -601,7 +601,7 @@ by hand, with no watch loop and no server.
 - **Loader.** Return the require graph from `analyze_namespace_entry_with_provider`
   (`namespace_requires` by source index, which code-splitting Phase 1 also
   wants) and which namespaces declare macros.
-- **CLI.** `--reloadable --out-dir DIR` after `--compile --entry`.
+- **CLI.** `compile --entry ... --out-dir DIR`.
 - **Example.** `examples/dev`: `app.state` (a `defonce` atom), `app.macros`
   (a macro and a helper), `app.view` (a record, a protocol extended to it,
   a function using the macro, a function that renders state to a string
@@ -1036,7 +1036,7 @@ form, `(app.view/explode)` added by a save to `src/app/view.cljs:25:10`, a
 ## Dev-mode contract
 
 The deliberate differences between a dev build (and the session) and a
-`--compile` build of the same program:
+`compile` build of the same program:
 
 - Definitions are registry properties read at each use, so a redefinition
   is seen by every caller the next time it runs; functions saved in data
@@ -1091,7 +1091,7 @@ The deliberate differences between a dev build (and the session) and a
   so all three paths agree (light-cljs-287: tests/support/reload_fixtures.rs;
   the server test applies the step's rewritten units with the driver too,
   which is the watch path).
-- Subprocess tests for `--watch`, `--serve` and `--repl --connect` with
+- Subprocess tests for `watch`, `--serve` and `cljs-repl --connect` with
   Node runtimes and clients, no browser; browser checks by hand on the
   example before closing a phase, recorded in the pellet.
 - Timing rows of the Goal table measured in the subprocess tests and
@@ -1106,7 +1106,7 @@ Decided on 2026-10-15, before any phase started. A pellet does not reopen
 these; a finding that contradicts one goes under "Open questions".
 
 - **Flag names.** Mode flags consistent with the existing CLI:
-  `--reloadable` and `--out-dir` on `--compile --entry`, `--watch`,
+  `--out-dir` on `compile --entry`, `watch`,
   `--serve PORT` with `--serve-host`, `--reload-dependents`, `--repl
   --connect HOST:PORT` and `--nrepl PORT`. No `dev` subcommand and no
   configuration file; flags are the only configuration until a second
@@ -1147,7 +1147,7 @@ these; a finding that contradicts one goes under "Open questions".
   and session loading only, by Phase 4 of the cache design
   ([compiler-cache.md](compiler-cache.md)). A watch step still recompiles
   against the retained program; the cache does not replace retained
-  in-memory state. As built (light-cljs-327): `--watch --cache-dir DIR`
+  in-memory state. As built (light-cljs-327): `watch --cache-dir DIR`
   compiles its startup build once, in the session's engine, with the cache,
   and the session starts from that build (`DevSession::compile_entry`);
   steps neither read nor write the cache. Since light-cljs-328 the cache is

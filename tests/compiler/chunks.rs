@@ -2522,9 +2522,10 @@ fn a_program_reaching_reflection_keeps_a_chunk_of_no_code() {
     }
 }
 
-/// `args` with `--no-cache` after `--compile` when they compile namespaces
-/// and name no cache, so the default cache directory (`.light-cljs/cache`
-/// under the current directory) carries nothing from one test to the next.
+/// `args` with `--no-cache` after `compile`/`release` when they compile
+/// namespaces and name no cache, so the default cache directory
+/// (`.light-cljs/cache` under the current directory) carries nothing from one
+/// test to the next.
 fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut args = args.to_vec();
     let named = args
@@ -2532,7 +2533,9 @@ fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
         .any(|arg| *arg == "--cache-dir" || *arg == "--no-cache");
     if args.contains(&"--entry")
         && !named
-        && let Some(at) = args.iter().position(|arg| *arg == "--compile")
+        && let Some(at) = args
+            .iter()
+            .position(|arg| *arg == "compile" || *arg == "release")
     {
         args.insert(at + 1, "--no-cache");
     }
@@ -2588,9 +2591,11 @@ fn out_dir_writes_the_features_example_chunks_and_manifest_at_every_level() {
             fs::write(out.join("notes.txt"), "kept").unwrap();
         }
         let args = [
-            "--compile",
+            "release",
             "--optimize",
             level.name(),
+            "--no-elide-asserts",
+            "--load-tests",
             "--entry",
             "app.main",
             "--source-paths",
@@ -2670,9 +2675,11 @@ fn out_dir_of_a_program_without_loadables_is_its_esm_file() {
         let out = dir.join(level.name());
         let out = out.to_str().unwrap();
         let base = [
-            "--compile",
+            "release",
             "--optimize",
             level.name(),
+            "--no-elide-asserts",
+            "--load-tests",
             "--size-report",
             "--entry",
             "demo.main",
@@ -2729,7 +2736,7 @@ fn out_dir_refuses_the_source_map_flags() {
         &["--source-map-include-sources"],
     ] {
         let args = [
-            &["--compile"][..],
+            &["release"][..],
             flags,
             &[
                 "--entry",
@@ -2753,7 +2760,7 @@ fn out_dir_refuses_the_source_map_flags() {
     }
     let (success, _, stderr) = cli(&["debug", "compile", "-e", "1", "--out-dir", out]);
     assert!(
-        !success && stderr.contains("--out-dir is a namespace build flag; use --compile --entry"),
+        !success && stderr.contains("--out-dir is a namespace build flag; use compile --entry"),
         "{stderr}"
     );
     assert_eq!(listing(&dir), Vec::<String>::new());
@@ -3378,9 +3385,11 @@ fn the_size_report_lists_each_chunk_s_units() {
     let out = dir.join("out");
     let root = fixture_root("features");
     let (success, stdout, report) = cli(&[
-        "--compile",
+        "release",
         "--optimize",
         "advanced",
+        "--no-elide-asserts",
+        "--load-tests",
         "--size-report",
         "--entry",
         "app.main",
@@ -4256,9 +4265,11 @@ fn matrix(name: &str) {
     let dir = TempDir::new("chunks-matrix");
     for level in OptimizationLevel::ALL {
         let base = [
-            "--compile",
+            "release",
             "--optimize",
             level.name(),
+            "--no-elide-asserts",
+            "--load-tests",
             "--entry",
             "app.main",
             "--source-paths",

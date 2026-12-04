@@ -225,7 +225,7 @@ fn compile_runs_suites_at_every_level_uncached_and_cached() {
         let js = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -243,7 +243,7 @@ fn compile_runs_suites_at_every_level_uncached_and_cached() {
         let output = light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -390,7 +390,7 @@ fn assert_expr_methods_extend_is_from_namespaces_loaded_before_it_expands() {
     let js = stdout(light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -437,7 +437,7 @@ fn macros_reject_malformed_calls() {
         let error = stderr(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -588,7 +588,7 @@ Ran 1 tests containing 1 assertions.
         let js_pprint = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.with-pprint",
                 "--source-paths",
@@ -608,7 +608,7 @@ Ran 1 tests containing 1 assertions.
         let js_default = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.default-reporter",
                 "--source-paths",
@@ -650,7 +650,7 @@ Ran 1 tests containing 1 assertions.
         let js_fallback = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.without-pprint",
                 "--source-paths",
@@ -670,7 +670,7 @@ Ran 1 tests containing 1 assertions.
         let js_pprint_first = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.pprint-first",
                 "--source-paths",
@@ -700,7 +700,7 @@ Ran 1 tests containing 1 assertions.
         let js = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 entry,
                 "--source-paths",
@@ -721,7 +721,7 @@ Ran 1 tests containing 1 assertions.
         let js = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 entry,
                 "--source-paths",
@@ -745,7 +745,7 @@ Ran 1 tests containing 1 assertions.
         let js = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 entry,
                 "--source-paths",
@@ -767,7 +767,7 @@ Ran 1 tests containing 1 assertions.
         let js = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 entry,
                 "--source-paths",
@@ -791,7 +791,7 @@ Ran 1 tests containing 1 assertions.
         let js_clean = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--jobs",
                 "4",
                 "--entry",
@@ -807,7 +807,7 @@ Ran 1 tests containing 1 assertions.
         let js_cached = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--jobs",
                 "4",
                 "--entry",

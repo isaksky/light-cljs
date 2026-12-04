@@ -679,8 +679,7 @@ fn exists_preserves_warning_mode_host_fallback_and_warnings() {
     let reloadable = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(dir.path())
         .args([
-            "--compile",
-            "--reloadable",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",

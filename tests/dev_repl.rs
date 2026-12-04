@@ -134,7 +134,7 @@ impl Watch {
     fn spawn(dir: &Path, port: &str, args: &[String]) -> (Process, Receiver<String>, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
-            .args(["--watch", "--entry", "app.main", "--source-paths"])
+            .args(["watch", "--entry", "app.main", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -148,14 +148,14 @@ impl Watch {
             .unwrap();
         let lines = lines(child.stderr.take().unwrap());
         let process = Process(child);
-        let (_, serving) = until(&lines, "light-cljs: serving ", "--watch");
+        let (_, serving) = until(&lines, "light-cljs: serving ", "watch");
         let address = serving
             .rsplit_once(" at http://")
             .and_then(|(_, url)| url.strip_suffix('/'))
             .unwrap_or_else(|| panic!("no address in {serving:?}"))
             .to_owned();
         assert!(address.starts_with("127.0.0.1:"), "{serving}");
-        until(&lines, "light-cljs: built ", "--watch");
+        until(&lines, "light-cljs: built ", "watch");
         (process, lines, address)
     }
 
@@ -176,7 +176,7 @@ impl Watch {
         let temporary = path.with_file_name(".saving");
         fs::write(&temporary, text).unwrap();
         fs::rename(&temporary, &path).unwrap();
-        until(&self.lines, "light-cljs: recompiled ", "--watch")
+        until(&self.lines, "light-cljs: recompiled ", "watch")
     }
 
     /// Append `text` to the source file `file` and save it; the line the

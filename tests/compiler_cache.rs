@@ -1,4 +1,4 @@
-//! The persistent compiler cache of `--compile --entry --cache-dir`, across
+//! The persistent compiler cache of `compile --entry --cache-dir`, across
 //! processes (docs/compiler-cache.md, "Loading, diagnostics, and storage"
 //! and "Validation and performance gates"). Each test runs the compiler
 //! binary: a cache-off build as the oracle, a populating build, then warm
@@ -82,7 +82,7 @@ impl Project {
     fn command(&self, entry: &str, extra: &[&str], cached: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command
-            .args(["--compile", "--entry", entry, "--source-paths"])
+            .args(["compile", "--entry", entry, "--source-paths"])
             .arg(self.dir.join("src"))
             .arg("--stats");
         if cached {
@@ -1010,7 +1010,7 @@ fn the_cache_is_on_by_default_under_the_current_directory() {
     let build = |extra: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .current_dir(&*project.dir)
-            .args(["--compile", "--entry", "main", "--source-paths", "src"])
+            .args(["compile", "--entry", "main", "--source-paths", "src"])
             .arg("--stats")
             .args(extra)
             .output()
@@ -1039,7 +1039,7 @@ fn the_cache_is_on_by_default_under_the_current_directory() {
     assert_eq!(objects(), before);
     // A dev build keeps its own artifacts in the same default directory.
     let dev = project.dir.join("dev");
-    let reloadable = build(&["--reloadable", "--out-dir", dev.to_str().unwrap()]);
+    let reloadable = build(&["--out-dir", dev.to_str().unwrap()]);
     assert_eq!(
         reloadable.stat("cache.published"),
         5,
@@ -1049,13 +1049,7 @@ fn the_cache_is_on_by_default_under_the_current_directory() {
     assert!(objects() > before);
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(&*project.dir)
-        .args([
-            "--compile",
-            "--no-cache",
-            "--entry",
-            "main",
-            "--source-paths",
-        ])
+        .args(["compile", "--no-cache", "--entry", "main", "--source-paths"])
         .args(["src", "--cache-dir", "elsewhere"])
         .output()
         .unwrap();

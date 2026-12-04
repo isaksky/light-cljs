@@ -1,5 +1,5 @@
 //! The dev build (docs/dev-workflow.md, "The dev build" and "Phase 0"):
-//! `--compile --entry NS --source-paths DIR --reloadable --out-dir DIR`, run in
+//! `compile --entry NS --source-paths DIR --out-dir DIR`, run in
 //! Node by tests/support/dev_execution.mjs, the driver that also runs its
 //! `--optimize none` oracle and applies replaced units with the hook protocol.
 //! The phase oracles check the dev builds of their programs as well
@@ -41,7 +41,7 @@ const EXAMPLE_MANIFEST: &str = r#"{
 }
 "#;
 
-/// `args` with `--no-cache` after `--compile` when they compile namespaces
+/// `args` with `--no-cache` after `compile` when they compile namespaces
 /// and name no cache, so the default cache directory (`.light-cljs/cache`
 /// under the current directory) carries nothing from one test to the next.
 fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
@@ -51,7 +51,7 @@ fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
         .any(|arg| *arg == "--cache-dir" || *arg == "--no-cache");
     if args.contains(&"--entry")
         && !named
-        && let Some(at) = args.iter().position(|arg| *arg == "--compile")
+        && let Some(at) = args.iter().position(|arg| *arg == "compile")
     {
         args.insert(at + 1, "--no-cache");
     }
@@ -76,17 +76,14 @@ fn light_cljs(args: &[&str]) -> String {
 fn dev_build(root: &Path, out: &Path) {
     let [root, out] = [root, out].map(|path| path.to_str().unwrap());
     let args = [
-        "--compile",
+        "compile",
         "--no-cache",
         "--entry",
         "app.main",
         "--source-paths",
         root,
     ];
-    assert_eq!(
-        light_cljs(&[&args[..], &["--reloadable", "--out-dir", out]].concat()),
-        ""
-    );
+    assert_eq!(light_cljs(&[&args[..], &["--out-dir", out]].concat()), "");
 }
 
 /// A copy of examples/dev in `dir` whose app/view.cljs is `view`.
@@ -119,7 +116,7 @@ fn example_dev_build_prints_what_the_none_build_prints() {
     fs::write(
         &none,
         light_cljs(&[
-            "--compile",
+            "compile",
             "--optimize",
             "none",
             "--entry",
@@ -426,14 +423,14 @@ fn namespaces_named_like_build_files_keep_their_own_unit_files() {
     let out = dir.join("cli");
     let build = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "index",
             "--source-paths",
         ])
         .arg(&root)
-        .args(["--reloadable", "--out-dir"])
+        .args(["--out-dir"])
         .arg(&out)
         .output()
         .unwrap();
@@ -643,7 +640,7 @@ fn dev_builds_analyze_in_warning_mode() {
     let root = root.to_str().unwrap();
     let out = dir.join("dev");
     let base = [
-        "--compile",
+        "compile",
         "--no-cache",
         "--entry",
         "app.main",
@@ -661,7 +658,7 @@ fn dev_builds_analyze_in_warning_mode() {
     );
     let dev = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args(base)
-        .args(["--reloadable", "--out-dir", out.to_str().unwrap()])
+        .args(["--out-dir", out.to_str().unwrap()])
         .output()
         .unwrap();
     let stderr = String::from_utf8(dev.stderr).unwrap();
@@ -814,16 +811,15 @@ fn dev_unit_parenthesizes_define_function_and_preserves_replay_match() {
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "42");
 }
 
-/// `--reloadable` requires `--out-dir`, and a dev build takes none of the
-/// flags of a single-file build. `--out-dir` alone writes a chunked build
-/// (tests/compiler/chunks.rs).
+/// A dev build (`compile --entry ... --out-dir`) takes none of the flags of a
+/// single-file or release build.
 #[test]
 fn reloadable_flags_are_checked() {
     let dir = TempDir::new("dev-flags");
     let out = dir.join("dev");
     let out = out.to_str().unwrap();
     let base = [
-        "--compile",
+        "compile",
         "--no-cache",
         "--entry",
         "app.main",
@@ -831,13 +827,9 @@ fn reloadable_flags_are_checked() {
         EXAMPLE,
     ];
     for (extra, message) in [
-        (&["--reloadable"][..], "--reloadable requires --out-dir DIR"),
+        (&["--out-dir", out, "--esm"][..], "it excludes --esm"),
         (
-            &["--reloadable", "--out-dir", out, "--esm"][..],
-            "it excludes --esm",
-        ),
-        (
-            &["--optimize", "none", "--reloadable", "--out-dir", out][..],
+            &["--optimize", "none", "--out-dir", out][..],
             "it excludes --esm, --optimize",
         ),
     ] {
@@ -979,13 +971,12 @@ fn parallel_dev_build_matches_single_slot_byte_for_byte() {
     for (jobs, out) in [("1", &cli_out_1), ("8", &cli_out_8)] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args([
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--entry",
                 "app.main",
                 "--source-paths",
                 root.to_str().unwrap(),
-                "--reloadable",
                 "--out-dir",
                 out.to_str().unwrap(),
                 "--jobs",
@@ -1064,13 +1055,12 @@ fn parallel_dev_build_preserves_accepted_nesting() {
     for (jobs, out) in [("1", &out_1), ("8", &out_8)] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args([
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--entry",
                 "app.main",
                 "--source-paths",
                 root.to_str().unwrap(),
-                "--reloadable",
                 "--out-dir",
                 out.to_str().unwrap(),
                 "--jobs",
@@ -1182,7 +1172,7 @@ fn streaming_dev_build_propagates_namespace_write_errors() {
     }
 }
 
-/// Dev (`--reloadable`) builds at `--jobs 1, 2, 4, 8` and cold cached dev builds
+/// Dev (`compile --out-dir`) builds at `--jobs 1, 2, 4, 8` and cold cached dev builds
 /// (`--cache-dir`, where artifact capture disables `ParallelTopLevel`) emit
 /// byte-identical output and never submit 1-unit per-form `warning_mode` drains
 /// to `UnitPool`.
@@ -1218,12 +1208,11 @@ fn dev_build_and_cached_warning_mode_avoid_single_unit_pool_ping_pong() {
 
     let run_cli = |extra: &[&str], out: &Path| -> String {
         let mut args = vec![
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
             root.to_str().unwrap(),
-            "--reloadable",
             "--out-dir",
             out.to_str().unwrap(),
             "--stats",

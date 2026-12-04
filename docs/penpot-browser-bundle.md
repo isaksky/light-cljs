@@ -23,8 +23,8 @@ each defect found filed as a pellet rather than fixed in the same change.
 ## Where things stand
 
 - Penpot `app.main` builds unmodified (no overlay of the port's `vendor/`) in
-  every mode: `--compile --esm` at `none` and `advanced`, `--warnings`,
-  `--compile --reloadable --out-dir` and `--watch` with and without
+  every mode: `compile --entry ... --esm` at `none` and `advanced`, `--warnings`,
+  `compile --entry ... --out-dir` and `watch --entry ...` with and without
   `--cache-dir`, since light-cljs-360, light-cljs-361 and light-cljs-364
   ([benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md)). The build
   covers 922 namespaces, the lazy module entries included.

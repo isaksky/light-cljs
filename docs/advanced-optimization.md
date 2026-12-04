@@ -283,8 +283,8 @@ retention report covers runtime units. Later phases plug in here:
   escape (Phase 2 steps 6 and 7), so its output is `Prepare` output minus
   those definitions, reading `rt$<binding>` instead of `rt.<export>`, with a
   smaller runtime factory.
-- **CLI.** `--optimize` is parsed in `src/main.rs` for single-file `--compile`
-  and `--compile --entry`, with or without `--esm`. Namespace builds go through
+- **CLI.** `--optimize` is parsed for `debug compile`, `compile --entry`
+  (without `--out-dir`), and `release`, with or without `--esm`. Namespace builds go through
   `compiler::analyze_namespace_entry` and `prepare_application`, so the CLI
   holds the `PreparedApplication`; level-dependent reports go next to it, as
   `--size-report` (the retention report, on stderr) does. `--eval` and
@@ -500,7 +500,7 @@ Step 2 is implemented (light-cljs-203) in `src/runtime_slice.rs`:
   emission order, then the namespace registration), each embedded unit with
   its body bytes, and the index of the first root whose closure reaches it
   (`RuntimeManifest::reached_by`), so a later root lists only the units it
-  adds. Its `Display` is the table `--compile --size-report` prints to
+  adds. Its `Display` is the table `--size-report` prints to
   stderr: a summary line, a root table (units and bytes each root adds,
   demanding expression as source index and byte span) and a unit table.
   Below `Advanced` it lists the whole runtime and attributes what the roots
@@ -3699,7 +3699,7 @@ and call shapes, which therefore see the simplified program. `None` and
   `:closure-defines` do at `:none` too; a define that names no `goog-define`
   or has another kind is ignored and listed by
   `PreparedApplication::rejected_defines`. `--define NS/NAME=VALUE` (repeatable,
-  after `--compile`, for text and `--entry` builds) reads the value as the
+  on `debug compile`, `compile --entry`, and `release`) reads the value as the
   default's kind with `Define::parse` and rejects what does not fit. At
   `Advanced` folding then substitutes the value, so `(when DEBUG ...)` folds
   away with everything only it reads.

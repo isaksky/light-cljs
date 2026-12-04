@@ -254,7 +254,7 @@
 ;; Scenarios
 
 (defn run-dev-compile [bin runs]
-  (log "== Scenario: warm dev compile (light-cljs --reloadable vs shadow-cljs compile)")
+  (log "== Scenario: warm dev compile (light-cljs compile --out-dir vs shadow-cljs compile)")
   (let [cache-dir (str (fs/path here "out/.bench-cache-dev"))]
     (fs/delete-tree cache-dir)
     (fs/delete-tree (fs/path here ".shadow-cljs"))
@@ -262,7 +262,7 @@
     (doseq [{:keys [id ns]} twin-programs]
       (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))]
         (fs/delete-tree out-dir)
-        (sh! {} bin "--compile" "--reloadable" "--entry" ns "--source-paths" "src"
+        (sh! {} bin "compile" "--entry" ns "--source-paths" "src"
              "--cache-dir" cache-dir "--out-dir" out-dir)
         (write-light-dev-runner! out-dir))
       (sh! {} "clojure" "-M:shadow" "compile" id))
@@ -273,7 +273,7 @@
         (doseq [tool tools {:keys [id ns]} progs]
           (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))
                 cmd (case tool
-                      :light [bin "--compile" "--reloadable" "--entry" ns "--source-paths" "src"
+                      :light [bin "compile" "--entry" ns "--source-paths" "src"
                               "--cache-dir" cache-dir "--stats" "--out-dir" out-dir]
                       :shadow ["clojure" "-M:shadow" "compile" id])
                 {:keys [sample]} (timed-run here cmd)]
@@ -298,7 +298,7 @@
     (doseq [{:keys [id ns]} twin-programs]
       (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))]
         (fs/delete-tree out-dir)
-        (sh! {} bin "--compile" "--reloadable" "--entry" ns "--source-paths" "src"
+        (sh! {} bin "compile" "--entry" ns "--source-paths" "src"
              "--cache-dir" cache-dir "--out-dir" out-dir)
         (write-light-dev-runner! out-dir))
       (sh! {} "clojure" "-M:shadow" "compile" id)
@@ -339,9 +339,9 @@
     (fs/delete-tree cache-adv)
     ;; Warm caches before edits
     (doseq [{:keys [id ns]} twin-programs]
-      (sh! {} bin "--compile" "--optimize" "prepare" "--entry" ns "--source-paths" "src"
+      (sh! {} bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--entry" ns "--source-paths" "src"
            "--cache-dir" cache-prep "--out-dir" (str (fs/path here (str "out/bench-leaf-prep-" id))))
-      (sh! {} bin "--compile" "--optimize" "advanced" "--entry" ns "--source-paths" "src"
+      (sh! {} bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns "--source-paths" "src"
            "--cache-dir" cache-adv "--out-dir" (str (fs/path here (str "out/bench-leaf-adv-" id))))
       (sh! {} "clojure" "-M:shadow" "compile" id))
     (with-all-restored files
@@ -358,10 +358,10 @@
                           [:shadow-compile :light-advanced :light-prepare])]
               (doseq [mode modes {:keys [id ns]} progs]
                 (let [cmd (case mode
-                            :light-prepare [bin "--compile" "--optimize" "prepare" "--entry" ns
+                            :light-prepare [bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--entry" ns
                                             "--source-paths" "src" "--cache-dir" cache-prep "--stats"
                                             "--out-dir" (str (fs/path here (str "out/bench-leaf-prep-" id)))]
-                            :light-advanced [bin "--compile" "--optimize" "advanced" "--entry" ns
+                            :light-advanced [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
                                              "--source-paths" "src" "--cache-dir" cache-adv "--stats"
                                              "--out-dir" (str (fs/path here (str "out/bench-leaf-adv-" id)))]
                             :shadow-compile ["clojure" "-M:shadow" "compile" id])
@@ -431,7 +431,7 @@
           {:results rows :process sample})))))
 
 (defn run-uncached-prepare [bin runs]
-  (log "== Scenario: uncached --compile --optimize prepare (--no-cache --stats)")
+  (log "== Scenario: uncached release --optimize prepare (--no-cache --stats)")
   (let [progs (conj (mapv #(assoc % :root "src") twin-programs)
                     (assoc (first test-programs) :root "test"))
         acc (atom {})
@@ -440,7 +440,7 @@
             :let [order (if (even? r) progs (vec (rseq progs)))]]
       (doseq [{:keys [id ns root]} order]
         (let [out-dir (str (fs/path here (str "out/bench-prep-" id)))
-              cmd [bin "--compile" "--optimize" "prepare" "--entry" ns
+              cmd [bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--entry" ns
                    "--source-paths" root "--no-cache" "--stats" "--out-dir" out-dir]
               {:keys [sample stats-raw]} (timed-run here cmd)]
           (swap! last-stats assoc id stats-raw)
@@ -464,7 +464,7 @@
         (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))
               _ (when (= tool :light) (fs/delete-tree out-dir))
               cmd (case tool
-                    :light [bin "--compile" "--optimize" "advanced" "--entry" ns
+                    :light [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
                             "--source-paths" "src" "--no-cache" "--stats" "--out-dir" out-dir]
                     :shadow ["clojure" "-M:shadow" "release" id])
               {:keys [sample stats-raw]} (timed-run here cmd)]
@@ -483,7 +483,7 @@
       (doseq [r (range runs)]
         (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))
               _ (fs/delete-tree out-dir)
-              cmd [bin "--compile" "--optimize" "advanced" "--entry" ns
+              cmd [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
                    "--source-paths" "test" "--no-cache" "--stats" "--out-dir" out-dir]
               {:keys [sample stats-raw]} (timed-run here cmd)]
           (swap! last-stats assoc id stats-raw)
@@ -495,7 +495,7 @@
   (doseq [{:keys [id ns]} twin-programs]
     (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))]
       (fs/delete-tree out-dir)
-      (sh! {} bin "--compile" "--optimize" "advanced" "--entry" ns
+      (sh! {} bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
            "--source-paths" "src" "--no-cache" "--out-dir" out-dir)
       (write-light-adv-runner! out-dir ns))
     (fs/delete-if-exists (fs/path here (str "out/shadow-" id ".js")))
@@ -543,7 +543,7 @@
       (fn [original]
         (let [lines (atom [])
               proc (process/process {:dir (str here) :out :stream :err :stream}
-                                    bin "--watch" "--entry" ns "--source-paths" "src"
+                                    bin "watch" "--entry" ns "--source-paths" "src"
                                     "--out-dir" out-dir "--cache-dir" cache-dir
                                     "--poll-ms" "50")
               pid (.pid ^Process (:proc proc))
@@ -608,7 +608,7 @@
                 (process/sh "kill" "-KILL" (str pid))))))))))
 
 (defn run-watch [bin runs]
-  (log "== Scenario: light-cljs --watch step after editing calling namespace")
+  (log "== Scenario: light-cljs watch step after editing calling namespace")
   (into {}
         (for [prog twin-programs]
           (let [res (run-watch-for bin prog runs)]
@@ -648,7 +648,7 @@
   (println "\n=== Environment ===")
   (pp/pprint environment)
   (when uncached-prepare
-    (println "\n### Uncached --compile --optimize prepare (--no-cache --stats)")
+    (println "\n### Uncached release --optimize prepare (--no-cache --stats)")
     (println "| Program | Wall time | CPU (user+sys) | Peak memory | Load 1m |")
     (println "|---|---:|---:|---:|---:|")
     (doseq [id ["prn" "pprint-only" "prn-test"]
@@ -668,7 +668,7 @@
                        (fmt-s (:wall-s s)) (fmt-s (:cpu-s s))
                        (fmt-mb (:peak-memory-mb s)) (fmt-load (:load-1m s))))))
   (when dev-compile
-    (println "\n### Warm dev compile (nothing changed: light-cljs --reloadable vs shadow-cljs compile)")
+    (println "\n### Warm dev compile (nothing changed: light-cljs compile --out-dir vs shadow-cljs compile)")
     (println "| Program | Compiler | Wall time | CPU (user+sys) | Peak memory | Load 1m |")
     (println "|---|---|---:|---:|---:|---:|")
     (doseq [id ["prn" "pprint-only"]
@@ -701,7 +701,7 @@
       (println (format "| %s | `%s` | %s | %s | %s |"
                        label id (fmt-ms (:wall-s s)) (fmt-ms (:cpu-s s)) (fmt-load (:load-1m s))))))
   (when watch
-    (println "\n### light-cljs --watch step after editing calling namespace (library not recompiled)")
+    (println "\n### light-cljs watch step after editing calling namespace (library not recompiled)")
     (println "| Program | Compiler step | Edit-to-log | Watch peak memory | Load 1m |")
     (println "|---|---:|---:|---:|---:|")
     (doseq [id ["prn" "pprint-only"]
