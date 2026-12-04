@@ -712,3 +712,607 @@ fn release_features_equals_its_flags() {
         assert!(*output == outputs[0], "the outputs differ");
     }
 }
+
+/// Flag-defined `compile --entry` and `release --entry` (no build id, no
+/// `light-cljs.edn`) produce byte-identical output to the equivalent
+/// `--compile --entry` invocations across stdout, `--esm`, `--out-dir`
+/// (reloadable and chunked), `--optimize`, `--define`, `--warnings`,
+/// `--checked-arrays-*`, `--no-elide-asserts`, and `--load-tests`.
+#[test]
+fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
+    let (_dir, project) = copy("flag-defined-equivalence", FIXTURE);
+    fs::remove_file(project.join("light-cljs.edn")).unwrap();
+
+    let run_out = |args: &[&str]| -> Vec<u8> {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+
+    // Single-file stdout equivalences.
+    let stdout_cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "stdout dev defaults",
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--no-cache",
+            ],
+        ),
+        (
+            "stdout --esm",
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--esm",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--esm",
+                "--no-cache",
+            ],
+        ),
+        (
+            "stdout compile --optimize advanced",
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--optimize",
+                "advanced",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--optimize",
+                "advanced",
+                "--no-cache",
+            ],
+        ),
+        (
+            "stdout release defaults",
+            &[
+                "release",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--optimize",
+                "advanced",
+                "--elide-asserts",
+                "--no-load-tests",
+                "--no-cache",
+            ],
+        ),
+        (
+            "stdout release --esm --source-map-inline",
+            &[
+                "release",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--esm",
+                "--source-map-inline",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--optimize",
+                "advanced",
+                "--elide-asserts",
+                "--no-load-tests",
+                "--esm",
+                "--source-map-inline",
+                "--no-cache",
+            ],
+        ),
+        (
+            "stdout compile --warnings --checked-arrays-warn",
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--warnings",
+                "--checked-arrays-warn",
+                "--no-cache",
+            ],
+            &[
+                "--warnings",
+                "--checked-arrays-warn",
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--no-cache",
+            ],
+        ),
+    ];
+    for (label, new_args, old_args) in stdout_cases {
+        let new_bytes = run_out(new_args);
+        let old_bytes = run_out(old_args);
+        assert!(
+            new_bytes == old_bytes,
+            "{label}: output differed ({} vs {} bytes)",
+            new_bytes.len(),
+            old_bytes.len()
+        );
+    }
+
+    // Directory (`--out-dir`) equivalences.
+    let dir_cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "reloadable dev build",
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/new",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--reloadable",
+                "--out-dir",
+                "out/old",
+                "--no-cache",
+            ],
+        ),
+        (
+            "chunked release defaults",
+            &[
+                "release",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/new",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--optimize",
+                "advanced",
+                "--elide-asserts",
+                "--no-load-tests",
+                "--out-dir",
+                "out/old",
+                "--no-cache",
+            ],
+        ),
+        (
+            "chunked release with undone defaults",
+            &[
+                "release",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/new",
+                "--optimize",
+                "prepare",
+                "--no-elide-asserts",
+                "--load-tests",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/old",
+                "--no-cache",
+            ],
+        ),
+        (
+            "chunked release with define, pseudo-names, runtime-key, config",
+            &[
+                "release",
+                "--entry",
+                "app.other",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/new",
+                "--define",
+                "app.other/label=hi",
+                "--pseudo-names",
+                "--runtime-key",
+                "k1",
+                "--config",
+                "app/flavor=:dev",
+                "--no-cache",
+            ],
+            &[
+                "--compile",
+                "--entry",
+                "app.other",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/old",
+                "--optimize",
+                "advanced",
+                "--elide-asserts",
+                "--no-load-tests",
+                "--define",
+                "app.other/label=hi",
+                "--pseudo-names",
+                "--runtime-key",
+                "k1",
+                "--config",
+                "app/flavor=:dev",
+                "--no-cache",
+            ],
+        ),
+    ];
+    for (label, new_args, old_args) in dir_cases {
+        let _ = fs::remove_dir_all(project.join("out"));
+        run_out(new_args);
+        run_out(old_args);
+        let new_tree = tree(&project.join("out/new"));
+        let old_tree = tree(&project.join("out/old"));
+        assert!(new_tree == old_tree, "{label}: directory outputs differed");
+    }
+}
+
+/// `release --entry ...` and `compile --entry ...` run in a directory
+/// containing `light-cljs.edn` (valid or malformed) do not read it.
+#[test]
+fn flag_defined_builds_do_not_read_light_cljs_edn() {
+    let (_dir, project) = copy("flag-defined-no-config-read", FIXTURE);
+    // Baseline with no light-cljs.edn.
+    fs::remove_file(project.join("light-cljs.edn")).unwrap();
+    let run_stdout = |args: &[&str]| -> Vec<u8> {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let release_args = [
+        "release",
+        "--entry",
+        "app.main",
+        "--source-paths",
+        "src",
+        "--no-cache",
+    ];
+    let compile_args = [
+        "compile",
+        "--entry",
+        "app.main",
+        "--source-paths",
+        "src",
+        "--no-cache",
+    ];
+    let expected_release = run_stdout(&release_args);
+    let expected_compile = run_stdout(&compile_args);
+
+    // Malformed light-cljs.edn in the working directory must be ignored.
+    fs::write(project.join("light-cljs.edn"), "{:broken [unclosed").unwrap();
+    assert!(run_stdout(&release_args) == expected_release);
+    assert!(run_stdout(&compile_args) == expected_compile);
+
+    // Valid light-cljs.edn with conflicting :config must also be ignored.
+    fs::write(
+        project.join("light-cljs.edn"),
+        config_file(":from-config-file"),
+    )
+    .unwrap();
+    assert!(run_stdout(&release_args) == expected_release);
+    assert!(run_stdout(&compile_args) == expected_compile);
+}
+
+/// `--no-elide-asserts` keeps assertions in `release` (both flag-defined and
+/// config-file builds), and the last of `--elide-asserts` and
+/// `--no-elide-asserts` wins.
+#[test]
+fn no_elide_asserts_undoes_release_default() {
+    let (_dir, project) = copy("flag-defined-no-elide-asserts", FIXTURE);
+    fs::write(
+        project.join("src/app/check.cljs"),
+        "(ns app.check)\n(defn run [x] (assert x \"boom-sentinel\") x)\n(run true)\n",
+    )
+    .unwrap();
+
+    let run_str = |args: &[&str]| -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let elided = run_str(&[
+        "release",
+        "--entry",
+        "app.check",
+        "--source-paths",
+        "src",
+        "--no-cache",
+    ]);
+    assert!(
+        !elided.contains("boom-sentinel"),
+        "release default should elide asserts"
+    );
+
+    let kept = run_str(&[
+        "release",
+        "--entry",
+        "app.check",
+        "--source-paths",
+        "src",
+        "--no-elide-asserts",
+        "--no-cache",
+    ]);
+    assert!(
+        kept.contains("boom-sentinel"),
+        "--no-elide-asserts should keep asserts in release"
+    );
+
+    let last_elide = run_str(&[
+        "release",
+        "--entry",
+        "app.check",
+        "--source-paths",
+        "src",
+        "--no-elide-asserts",
+        "--elide-asserts",
+        "--no-cache",
+    ]);
+    assert!(!last_elide.contains("boom-sentinel"));
+
+    let last_keep = run_str(&[
+        "release",
+        "--entry",
+        "app.check",
+        "--source-paths",
+        "src",
+        "--elide-asserts",
+        "--no-elide-asserts",
+        "--no-cache",
+    ]);
+    assert!(last_keep.contains("boom-sentinel"));
+
+    // Config-file `release ID --no-elide-asserts --print-config` reflects it too.
+    let printed = run_str(&["release", "app", "--no-elide-asserts", "--print-config"]);
+    assert!(
+        printed.contains(":elide-asserts false") && printed.contains("--no-elide-asserts"),
+        "{printed}"
+    );
+}
+
+/// `watch --entry ...` runs without reading `light-cljs.edn` and writes the
+/// same dev build as `--compile --reloadable`.
+#[test]
+fn flag_defined_watch_ignores_light_cljs_edn_and_matches_dev_build() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+
+    let (_dir, project) = copy("flag-defined-watch", FIXTURE);
+    // Malformed light-cljs.edn must not be read by `watch --entry ...`.
+    fs::write(project.join("light-cljs.edn"), "{:broken [unclosed").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "watch",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "out/watch",
+            "--no-cache",
+        ])
+        .current_dir(&project)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let mut ready = false;
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.contains("built ") {
+            ready = true;
+            break;
+        }
+        line.clear();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ready, "watch did not finish startup build: {line}");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "--compile",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--reloadable",
+            "--out-dir",
+            "out/ref",
+            "--no-cache",
+        ])
+        .current_dir(&project)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        tree(&project.join("out/watch")) == tree(&project.join("out/ref")),
+        "watch --entry startup output differed from --compile --reloadable"
+    );
+}
+
+/// Flag-defined builds refuse `--reloadable`, `--print-config`,
+/// `--config-merge`, watch-only flags on compile/release, and
+/// `--checked-arrays-*` on reloadable `compile --entry ... --out-dir`.
+#[test]
+fn flag_defined_builds_refuse_invalid_flags() {
+    let (_dir, project) = copy("flag-defined-refused", FIXTURE);
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--reloadable",
+            ],
+            "give no --reloadable",
+        ),
+        (
+            &[
+                "release",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--reloadable",
+            ],
+            "give no --reloadable",
+        ),
+        (
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--print-config",
+            ],
+            "flag-defined builds read no light-cljs.edn",
+        ),
+        (
+            &[
+                "release",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--config-merge",
+                "{}",
+            ],
+            "flag-defined builds read no light-cljs.edn",
+        ),
+        (
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/dev",
+                "--checked-arrays-warn",
+            ],
+            "--checked-arrays-warn applies to non-reloadable builds",
+        ),
+        (
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--serve",
+                "0",
+            ],
+            "is a flag of light-cljs watch",
+        ),
+    ];
+    for (args, expected) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(*args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(expected),
+            "{args:?}: expected {expected:?} in {stderr:?}"
+        );
+    }
+}

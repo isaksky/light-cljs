@@ -476,15 +476,15 @@ fn command_errors_have_exact_messages() {
         (
             &["release"],
             format!(
-                "light-cljs release: requires one or more build ids; {file} defines :app, \
-                 :broken, :other"
+                "light-cljs release: requires one or more build ids (or --entry NAMESPACE); \
+                 {file} defines :app, :broken, :other"
             ),
         ),
         (
             &["release", "--optimize", "none"],
             format!(
-                "light-cljs release: requires one or more build ids; {file} defines :app, \
-                 :broken, :other"
+                "light-cljs release: requires one or more build ids (or --entry NAMESPACE); \
+                 {file} defines :app, :broken, :other"
             ),
         ),
         (
@@ -1100,8 +1100,8 @@ fn watch_errors_have_exact_messages() {
         (
             &["watch"],
             format!(
-                "light-cljs watch: requires one or more build ids; {file} defines :app, \
-                 :broken, :other"
+                "light-cljs watch: requires one or more build ids (or --entry NAMESPACE); \
+                 {file} defines :app, :broken, :other"
             ),
         ),
         (

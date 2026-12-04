@@ -79,9 +79,16 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub const USAGE: &str = "Watch:
+  light-cljs watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
+             [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
+             [--warnings] [--stats] [--config KEY=EDN ...]
+             [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
+             [--macro-memory-limit N] [--macro-poll-budget N]
+             [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
+             [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]
   light-cljs --watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
-             [--poll-ms N] [--elide-asserts] [--load-tests | --no-load-tests]
-             [--stats] [--config KEY=EDN ...]
+             [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
+             [--warnings] [--stats] [--config KEY=EDN ...]
              [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
              [--macro-memory-limit N] [--macro-poll-budget N]
              [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
@@ -283,7 +290,10 @@ pub(crate) fn poll_value(text: &std::ffi::OsStr) -> Result<u64> {
         .ok_or_else(|| "--poll-ms requires a positive integer".into())
 }
 
-fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
+fn options_for(
+    prefix: Option<&str>,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Option<Options>> {
     let (mut entry, mut roots, mut out_dir) = (None, Vec::new(), None);
     let mut poll = Duration::from_millis(100);
     let mut assertions = true;
@@ -320,6 +330,8 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
             "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
             "--poll-ms" => poll = Duration::from_millis(poll_value(&value()?)?),
             "--elide-asserts" => assertions = false,
+            "--no-elide-asserts" => assertions = true,
+            "--warnings" => {}
             "--load-tests" => load_tests = Some(true),
             "--no-load-tests" => load_tests = Some(false),
             "--serve" => serve = Some(port_value(flag, &value()?)?),
@@ -355,11 +367,15 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
             _ => return Err(format!("unexpected watch option: {flag}\n{USAGE}").into()),
         }
     }
-    let entry = entry.ok_or("--watch requires --entry NAMESPACE")?;
+    let require = |what: &str| match prefix {
+        Some(prefix) => format!("{prefix} requires {what}"),
+        None => format!("requires {what}"),
+    };
+    let entry = entry.ok_or_else(|| require("--entry NAMESPACE"))?;
     if roots.is_empty() {
-        return Err("--watch requires --source-paths DIR".into());
+        return Err(require("--source-paths DIR").into());
     }
-    let out_dir = out_dir.ok_or("--watch requires --out-dir DIR")?;
+    let out_dir = out_dir.ok_or_else(|| require("--out-dir DIR"))?;
     if serve_host.is_some() && serve.is_none() {
         return Err("--serve-host requires --serve PORT".into());
     }
@@ -679,7 +695,15 @@ enum Failure {
 }
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let Some(options) = options(args)? else {
+    let Some(options) = options_for(Some("--watch"), args)? else {
+        return Ok(());
+    };
+    run_builds(vec![options], None).map_err(|(_, error)| error)
+}
+
+/// Run `light-cljs watch --entry ...` without reading `light-cljs.edn`.
+pub(crate) fn run_flag_watch(args: impl Iterator<Item = OsString>) -> Result<()> {
+    let Some(options) = options_for(None, args)? else {
         return Ok(());
     };
     run_builds(vec![options], None).map_err(|(_, error)| error)
@@ -2490,7 +2514,7 @@ mod tests {
             .chain(flags)
             .map(OsString::from)
             .collect::<Vec<_>>();
-            options(args.into_iter())
+            options_for(Some("--watch"), args.into_iter())
                 .unwrap()
                 .unwrap()
                 .configuration
