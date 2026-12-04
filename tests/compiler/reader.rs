@@ -1005,7 +1005,7 @@ fn discarded_and_unselected_ratio_literals_are_never_lowered() {
     assert_eq!(run(&js), "[1 2 3]\n");
 
     // Discarded duplicate sets in .cljc still fail with "duplicate set member",
-    // both via compile_namespace and via the --compile --entry CLI.
+    // both via compile_namespace and via the compile --entry CLI.
     for (i, dup_set) in ["#_#{1 1} 2", "#_#_#{1 1} 3 2", "#_[1 #_#{1 1} 2] 3"]
         .into_iter()
         .enumerate()
@@ -1034,11 +1034,11 @@ fn discarded_and_unselected_ratio_literals_are_never_lowered() {
         .arg(root.path())
         .output()
         .unwrap();
-    assert!(!cli_dup.status.success(), "--compile accepted bad-set-0");
+    assert!(!cli_dup.status.success(), "compile accepted bad-set-0");
     let stderr = String::from_utf8(cli_dup.stderr).unwrap();
     assert!(
         stderr.contains("duplicate set member"),
-        "--compile bad-set-0: {stderr}"
+        "compile bad-set-0: {stderr}"
     );
 
     // Runtime read-string / cljs.reader still reads ratios as JS Numbers and drops #_ ratios.
@@ -1061,7 +1061,7 @@ fn discarded_and_unselected_ratio_literals_are_never_lowered() {
         light_cljs::compile_namespace("runtime-ratio", std::slice::from_ref(root.path())).unwrap();
     assert_eq!(run(&js), "[0.8 2 [1 2] [1 2]]\n");
 
-    // CLI --compile and --eval for discarded and unselected ratio literals.
+    // CLI compile and --eval for discarded and unselected ratio literals.
     for (args, expected) in [
         (&["--eval", "--text", "[1 #_4/5 2]"][..], "[1 2]\n"),
         (
@@ -1156,7 +1156,7 @@ fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_litera
         );
     }
 
-    // --compile CLI rejects both direct and reader-expanded undiscarded ratios
+    // compile CLI rejects both direct and reader-expanded undiscarded ratios
     // with a located message naming the literal, never Lower(NumericOverflow).
     for (source, literal, col) in [
         ("(+ 1 4/5)", "4/5", 6),
@@ -1167,7 +1167,7 @@ fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_litera
             .args(["debug", "compile", "-e", source])
             .output()
             .unwrap();
-        assert!(!output.status.success(), "--compile accepted {source}");
+        assert!(!output.status.success(), "compile accepted {source}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
             stderr.contains(&format!("1:{col}:"))
@@ -1175,7 +1175,7 @@ fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_litera
                 && stderr.contains(literal)
                 && stderr.contains("is not a valid ClojureScript constant")
                 && !stderr.contains("NumericOverflow"),
-            "--compile {source}: {stderr}"
+            "compile {source}: {stderr}"
         );
     }
 }

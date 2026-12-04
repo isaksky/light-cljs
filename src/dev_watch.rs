@@ -1,5 +1,5 @@
-//! `--watch` (docs/dev-workflow.md, "The watch loop"): write the dev build of
-//! `--reloadable`, keep a `DevSession` that has loaded the same program,
+//! `watch` (docs/dev-workflow.md, "The watch loop"): write the dev build of
+//! `compile --out-dir`, keep a `DevSession` that has loaded the same program,
 //! then poll the source roots and rewrite the unit of each namespace whose
 //! file changed, compiled against the session's retained program.
 //!
@@ -42,7 +42,7 @@
 //! (and `light-cljs.edn` for `light-cljs watch ID ...`) and sends every
 //! build the files that changed, each build's manifest deciding which are
 //! its own (docs/build-configuration.md, "Several builds in one process").
-//! `--watch` is one such build, at `/` of its server.
+//! `watch` is one such build, at `/` of its server.
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::cache_policy::{self, CacheSettings};
 use light_cljs::compile_stats::CompileStats;
@@ -182,7 +182,7 @@ pub(crate) enum PortRule {
     Strict,
 }
 
-/// The options of `--watch`, and of `light-cljs watch ID`, which
+/// The options of `watch`, and of `light-cljs watch ID`, which
 /// translates a build of `light-cljs.edn` into them (`crate::config_cli`).
 pub(crate) struct Options {
     pub(crate) entry: String,
@@ -206,10 +206,10 @@ pub(crate) struct Options {
     /// project directory of `light-cljs watch ID`.
     pub(crate) nrepl_port_dir: PathBuf,
     /// `light-cljs watch ID`'s `<:cache-root>/http.port`, which holds the
-    /// server's port while the watch runs; none for `--watch`.
+    /// server's port while the watch runs; none for `watch`.
     pub(crate) http_port_file: Option<PathBuf>,
     /// The build id of `light-cljs watch ID`, the server's mount name, which
-    /// serves the build under `/ID/` and at `/`; none for `--watch`, whose
+    /// serves the build under `/ID/` and at `/`; none for `watch`, whose
     /// one mount is at `/` alone.
     pub(crate) mount: Option<String>,
     /// `--stats`: report the startup build (`light_cljs::compile_stats`).
@@ -231,7 +231,7 @@ pub(crate) struct Options {
     /// its runner, whose root is the last of `roots`, is written before the
     /// build starts and again when a step finds the test namespaces
     /// changed, and with `:autorun` the build runs in Node after its
-    /// startup build and each step that compiles. None for `--watch`.
+    /// startup build and each step that compiles. None for `watch`.
     pub(crate) test: Option<light_cljs::test_runner::TestBuild>,
 }
 
@@ -643,7 +643,7 @@ struct Watch {
     /// The build's mount of the dev server of `--serve`.
     server: Option<DevMount>,
     /// `[:ID] ` for a build of `light-cljs.edn`, which begins its lines on
-    /// stderr and its messages to the overlay; empty for `--watch`.
+    /// stderr and its messages to the overlay; empty for `watch`.
     tag: String,
     /// With a server, the text of each namespace's unit as written.
     units: HashMap<String, std::sync::Arc<str>>,
@@ -704,7 +704,7 @@ pub(crate) fn run_flag_watch(args: impl Iterator<Item = OsString>) -> Result<()>
 
 /// `[:ID] ` for a build of `light-cljs.edn`, which begins its lines on stderr
 /// and its messages to the overlay, as shadow-cljs's `[:app] Build
-/// completed.` names the build; empty for `--watch`.
+/// completed.` names the build; empty for `watch`.
 fn tag(options: &Options) -> String {
     options
         .mount
@@ -713,7 +713,7 @@ fn tag(options: &Options) -> String {
 }
 
 /// How a build's status lines begin: its tag, or `light-cljs: ` for
-/// `--watch`.
+/// `watch`.
 fn lead(tag: &str) -> &str {
     if tag.is_empty() { "light-cljs: " } else { tag }
 }
@@ -814,7 +814,7 @@ fn start(
             let mut host = MacroHost::new();
             host.set_assertions(options.assertions);
             host.set_build_configuration(options.configuration.clone());
-            // Macros see stub packages, as with --compile.
+            // Macros see stub packages, as with compile.
             host.opaque_packages = true;
             options
                 .macro_limits
@@ -999,7 +999,7 @@ struct Worker {
     thread: Option<JoinHandle<std::result::Result<(), String>>>,
 }
 
-/// How deep a build's thread analyzes: as deep as `--compile` on the main
+/// How deep a build's thread analyzes: as deep as `compile --entry` on the main
 /// thread, which has 8 MiB.
 const BUILD_STACK: usize = 8 << 20;
 
@@ -1007,7 +1007,7 @@ const BUILD_STACK: usize = 8 << 20;
 /// watch starts.
 const STARTUP_WAKE: Duration = Duration::from_millis(20);
 
-/// Build, serve and watch each of `builds` (one for `--watch`; those named
+/// Build, serve and watch each of `builds` (one for `watch`; those named
 /// for `light-cljs watch ID ...`, docs/build-configuration.md, "Several
 /// builds in one process"), until interrupted, or a startup build fails, or
 /// a step cannot write its build.
@@ -1976,7 +1976,7 @@ impl Watch {
         let mut seen = HashSet::new();
         entered.retain(|name| seen.insert(*name));
         // A require the session does not refuse, of a namespace it has
-        // loaded, can close a cycle, which `--compile` refuses.
+        // loaded, can close a cycle, which `compile --entry` refuses.
         if error.is_none()
             && let Some(cycle) = self.cycle(namespace)
         {
@@ -2489,7 +2489,7 @@ impl Watch {
 mod tests {
     use super::*;
 
-    /// `--watch` takes `--load-tests` and `--no-load-tests` as `--compile`
+    /// `watch` takes `--load-tests` and `--no-load-tests` as `compile --entry`
     /// does: the last one given, recorded in the configuration only when it
     /// omits tests or overrides a `--config` of the key (light-cljs-1162).
     #[test]

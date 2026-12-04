@@ -66,7 +66,7 @@ fn count_flag(
         .ok_or_else(|| format!("{flag} requires a positive integer, got {value}").into())
 }
 
-/// The value of `--cache-retention N`, of `--compile` and `--watch`: the
+/// The value of `--cache-retention N`, of `compile`, `release` and `watch`: the
 /// artifacts the compiler cache keeps per namespace, a positive integer.
 fn cache_retention(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
@@ -95,7 +95,7 @@ fn optimization_level(
     Ok(level.to_string_lossy().parse()?)
 }
 
-/// The macro limit flags `--compile` and `--watch` accept:
+/// The macro limit flags `compile`, `release` and `watch` accept:
 /// `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms`,
 /// `--macro-memory-limit` and `--macro-poll-budget`. Each one not given
 /// keeps its default.
@@ -156,7 +156,7 @@ impl MacroLimitFlags {
     }
 }
 
-/// The application options `--compile` collects: `--optimize`,
+/// The application options `compile`/`release` collect: `--optimize`,
 /// `--size-report`, `--pseudo-names`, `--define`, `--elide-asserts` and the
 /// source map flags.
 #[derive(Default)]
@@ -221,7 +221,7 @@ fn apply_load_tests(configuration: &mut light_cljs::BuildConfiguration, load: bo
     }
 }
 
-/// The emission options of a `--compile --entry` build, owned.
+/// The emission options of a `compile --entry` / `release --entry` build, owned.
 struct EmissionSettings {
     application: ApplicationOptions,
     layout: OutputLayout,
@@ -700,9 +700,9 @@ fn build_namespace_into(
         return Err("--no-cache and --cache-dir exclude each other".into());
     }
     if reloadable && out_dir.is_none() {
-        return Err("--reloadable requires --out-dir DIR".into());
+        return Err("dev build requires --out-dir DIR".into());
     }
-    // Without --reloadable, --out-dir writes a chunked build, ES modules
+    // Outside dev builds, --out-dir writes a chunked build, ES modules
     // without source maps.
     if !reloadable && out_dir.is_some() {
         if flags.source_map.is_some() || flags.source_map_inline || flags.include_sources {
@@ -721,7 +721,7 @@ fn build_namespace_into(
             || flags.source_map_inline
             || flags.include_sources
         {
-            return Err("--reloadable writes the dev build at none semantics with source maps; it excludes --esm, --optimize, --size-report, --pseudo-names, --runtime-key, --define and the --source-map flags".into());
+            return Err("dev build writes at none semantics with source maps; it excludes --esm, --optimize, --size-report, --pseudo-names, --runtime-key, --define and the --source-map flags".into());
         }
         // Dev compilation reports undeclared Vars and arity conflicts as
         // warnings (docs/dev-workflow.md, "Dev-mode contract").
@@ -908,7 +908,7 @@ fn build_namespace_into(
 }
 
 /// Analyze `entry` from `roots`, recording `stats` when given (`--stats`),
-/// and the dependency manifest into `manifest` when given (`--watch`).
+/// and the dependency manifest into `manifest` when given (`watch`).
 ///
 /// Until the cache store exists (docs/compiler-cache.md, "Implementation
 /// sequence"), the environment variable `LIGHT_CLJS_CAPTURE_ARTIFACTS`

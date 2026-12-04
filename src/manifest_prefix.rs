@@ -261,7 +261,7 @@ impl ManifestPrefix {
 
     /// The whole compilation's [`DependencyManifest`] from these records,
     /// once every namespace is in, with the `lazy` references its loader
-    /// followed as `(source, target)`: the manifest `--watch` revises when
+    /// followed as `(source, target)`: the manifest `watch` revises when
     /// its startup build used the persistent cache, where installed
     /// namespaces observe nothing and their stored records stand in.
     pub fn to_manifest(&self, lazy: &[(u32, String)]) -> DependencyManifest {

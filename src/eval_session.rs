@@ -95,7 +95,7 @@ pub struct EvalOptions {
     pub assertions: bool,
     pub policy: NamePolicy,
     pub unhandled_rejections: UnhandledRejections,
-    /// Analyze in warning mode, as `--compile --warnings` does: undeclared
+    /// Analyze in warning mode, as `compile --warnings` does: undeclared
     /// Vars and conflicting arities are warnings, and the code runs as
     /// upstream's would. Off by default, so the session's analysis is strict;
     /// a [`DevSession`] analyzes in warning mode whatever this says
@@ -109,7 +109,7 @@ pub struct EvalOptions {
     /// compile ([`crate::BuildConfiguration`]), as `--config` gives a build.
     pub configuration: crate::BuildConfiguration,
     /// Give the compile-time heaps the opaque package registry of
-    /// [`crate::MacroHost::opaque_packages`], as `--compile` and `--watch`
+    /// [`crate::MacroHost::opaque_packages`], as `compile --entry` and `watch`
     /// do. Off by default.
     pub opaque_packages: bool,
 }

@@ -1,4 +1,4 @@
-//! The dev server of `--watch --serve` (docs/dev-workflow.md, "The server
+//! The dev server of `watch --serve` (docs/dev-workflow.md, "The server
 //! and the client"): a subset of HTTP/1.1 on `std::net`, one thread per
 //! connection, that serves a dev build to the runtimes running it.
 //!

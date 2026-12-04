@@ -134,7 +134,7 @@ pub struct CompileStats {
     pub deferred_units: DeferredUnitCounts,
     /// What the parse queue's pool did, when it had workers.
     pub parse_pool: Option<crate::scheduler::PoolCounts>,
-    /// `--watch`: loading the program into the watch's development session
+    /// `watch`: loading the program into the watch's development session
     /// after the startup build.
     pub session_load: Option<Duration>,
     /// When namespace artifacts were captured
@@ -285,7 +285,7 @@ pub fn live_counts() -> LiveCounts {
 
 impl LiveCounts {
     /// `artifacts=N engines=N engine-handles=N bridge-payloads=N`, as a
-    /// `--watch --stats` step prints them.
+    /// `watch --stats` step prints them.
     pub fn summary(&self) -> String {
         format!(
             "artifacts={} engines={} engine-handles={} bridge-payloads={}",
@@ -345,7 +345,7 @@ pub struct CacheCounts {
     pub decode_time: Duration,
     /// Encoding and writing artifacts and indexes.
     pub write_time: Duration,
-    /// What a `--compile --entry` build did with whole outputs, when it
+    /// What a `compile --entry` build did with whole outputs, when it
     /// consulted them ([`crate::compile_cache::OutputCache`]).
     pub output: Option<OutputCounts>,
 }

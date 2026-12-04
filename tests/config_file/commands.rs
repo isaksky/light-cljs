@@ -642,7 +642,7 @@ fn command_errors_have_exact_messages() {
     );
 }
 
-/// `release app --serve 0` fails as `--compile --serve` does: refused,
+/// `release app --serve 0` fails as `compile --serve` does: refused,
 /// before anything compiles.
 #[test]
 fn a_watch_flag_after_release_is_refused_as_after_compile() {
@@ -1095,8 +1095,8 @@ fn build_configuration_set_replaces_a_value() {
 }
 
 /// `watch`'s errors, each exact and before anything compiles: two ids refuse
-/// `--entry` and `--out-dir`, and the flags `--watch` does not take, as
-/// `compile` refuses them, while the watch's own flags are read as `--watch`
+/// `--entry` and `--out-dir`, and the flags `watch` does not take, as
+/// `compile` refuses them, while the watch's own flags are read as `watch`
 /// reads them; `compile` and `release` refuse `--no-nrepl` as a watch flag.
 #[test]
 fn watch_errors_have_exact_messages() {

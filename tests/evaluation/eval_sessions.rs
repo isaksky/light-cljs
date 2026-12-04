@@ -1171,7 +1171,7 @@ fn macroexpand_seed_preserves_pending_reader_declarations() {
     assert_eq!(printed(&mut s, "(macroexpand '(+ 1 2))"), "(+ 1 2)");
     assert_eq!(printed(&mut s, "(probe)"), "cljs.user/map");
 }
-/// A session's macros read its build configuration, as `--watch --config`
+/// A session's macros read its build configuration, as `watch --config`
 /// gives the watch's session.
 #[test]
 fn session_macros_read_the_build_configuration() {

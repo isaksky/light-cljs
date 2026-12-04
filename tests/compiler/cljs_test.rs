@@ -1,6 +1,6 @@
 //! The bundled `cljs.test`, required as `cljs.test` and as `clojure.test`:
 //! assertions, contexts, `are`, map and function fixtures, `async` and
-//! `^:async` tests, `test-ns-hook` and `run-all-tests`, in `--compile`
+//! `^:async` tests, `test-ns-hook` and `run-all-tests`, in `compile --entry`
 //! builds at every optimization level (uncached and cached), `--eval` and
 //! `--repl`, with custom `assert-expr` methods and the macros' errors.
 use crate::temp_dir::TempDir;

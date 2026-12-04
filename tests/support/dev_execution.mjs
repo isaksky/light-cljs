@@ -23,7 +23,7 @@
 // hook ends the run as the outcome, and later units stay unapplied.
 //
 // With --connect, the build's dev client (client.js) reads the event stream
-// of a dev server (`--watch --serve`) at URL instead, and applies its loads
+// of a dev server (`watch --serve`) at URL instead, and applies its loads
 // with the same hook protocol, until it has handled N messages after `hello`.
 // A message whose handling fails (a unit that throws) counts, and the run goes
 // on, as the client does. The client's lines, and one line per message it

@@ -1,4 +1,4 @@
-//! The nREPL server of `--watch --serve` (docs/dev-workflow.md, "The
+//! The nREPL server of `watch --serve` (docs/dev-workflow.md, "The
 //! connected REPL"; docs/evaluation.md, "nREPL"): the editor's path to the
 //! connected REPL. It speaks bencode over TCP, on the server's own port (a
 //! connection whose first byte opens a dictionary) and on the port of

@@ -4,7 +4,7 @@
 //! host calls `start`, then when the reload's `^:dev/after-load` hook shows
 //! the state again. The rows run through the Phase 0 driver, which applies
 //! the units of a fresh dev build of the edited sources to the running build
-//! of the first ones (tests/compiler/dev_build.rs), and through `--watch
+//! of the first ones (tests/compiler/dev_build.rs), and through `watch
 //! --serve`, whose client loads the step the edit makes and whose rewritten
 //! units the driver applies too (tests/dev_server.rs): all paths print the
 //! same.

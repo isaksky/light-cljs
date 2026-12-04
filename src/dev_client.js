@@ -7,7 +7,7 @@
 // reload) replaces the record and runs again.
 //
 // `connect(url, options)` reads the event stream of a dev server
-// (`--watch --serve`) at `url` with `fetch`, so it works in a page and in
+// (`watch --serve`) at `url` with `fetch`, so it works in a page and in
 // Node, and interprets its messages, JSON objects with an `op` field:
 //
 // - `hello`: the server's ID for this runtime.

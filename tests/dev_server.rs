@@ -1,4 +1,4 @@
-//! `--watch --serve` (docs/dev-workflow.md, "The server and the client" and
+//! `watch --serve` (docs/dev-workflow.md, "The server and the client" and
 //! "Phase 3: server, client and reload policy"), run as a subprocess on a
 //! copy of examples/dev and bound to 127.0.0.1. The runtime is the Phase 0
 //! driver (tests/support/dev_execution.mjs) with `--connect`: it loads a dev
@@ -86,7 +86,7 @@ fn until(lines: &Receiver<String>, prefix: &str, what: &str) -> (Vec<String>, St
     }
 }
 
-/// A `--watch --serve 0` process, on a copy of examples/dev unless a test
+/// A `watch --serve 0` process, on a copy of examples/dev unless a test
 /// writes other sources, killed when dropped.
 struct Watch {
     dir: TempDir,
@@ -686,7 +686,7 @@ fn an_invoke_replies_with_the_printed_value() {
     // The session loads app.state to compile against it; the runtime
     // already runs it.
     session.source(&SourceInput::new("<repl>", "(require 'app.state)"));
-    // The key of the page's build, `--compile --entry app.main` of no build
+    // The key of the page's build, `compile --entry app.main` of no build
     // of light-cljs.edn, for the placeholder of the session's units.
     let key = light_cljs::dev_build::dev_key(None, "app.main");
     let unit = |text: &str| -> Unit {
@@ -1371,7 +1371,7 @@ fn repeated_steps_find_the_hooks_of_the_changed_definitions() {
 }
 
 #[cfg(light_v8)]
-/// The reload fixtures (tests/support/reload_fixtures.rs) through `--watch
+/// The reload fixtures (tests/support/reload_fixtures.rs) through `watch
 /// --serve`: a runtime running the first build of a row's sources loads the
 /// step its edit makes, which names the namespaces the row reloads, and
 /// prints the row's output; so does the Phase 0 driver given the units the
@@ -2402,7 +2402,7 @@ fn a_listen_gives_way_to_the_next_port_and_can_refuse_nrepl() {
 /// `light-cljs watch features` binds `:http`'s port, and when the test holds
 /// it the next free one upward, saying so, unless `:strict true`, which
 /// fails with the bind's error; `--serve PORT` binds that port or fails, as
-/// `--watch --serve PORT` does today. No failed watch leaves an `http.port`.
+/// `watch --serve PORT` does today. No failed watch leaves an `http.port`.
 #[test]
 fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
     let (_dir, project) = file_watch::features("dev-server-file-ports");
@@ -2468,7 +2468,7 @@ fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
 }
 
 #[cfg(light_v8)]
-/// A flag-only `--watch --serve` never reads `light-cljs.edn`, even one
+/// A flag-only `watch --serve` never reads `light-cljs.edn`, even one
 /// that fails to validate, and writes no `http.port`: from such a
 /// directory it serves as it does from one without the file.
 #[test]

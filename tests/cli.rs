@@ -419,7 +419,7 @@ fn define_replaces_goog_define_defaults_at_every_level() {
     }
 }
 
-/// The warning-mode builds, `--warnings --compile` and `--reloadable`, let a
+/// The warning-mode builds, `--warnings compile` and `compile --out-dir`, let a
 /// macro call a helper its namespace declares first and defines after the
 /// macro's use, as cuerdas.core's `unsafe-concat` calls its `repeat` in
 /// Penpot.
@@ -465,8 +465,8 @@ fn warning_mode_builds_let_macros_call_later_definitions_of_their_namespace() {
 }
 
 /// `--config KEY=EDN` gives `light.build/config` its values in a namespace
-/// compile and a `--reloadable` build; a malformed flag, value or a key
-/// given twice is an error, in `--watch` too.
+/// compile and a `compile --out-dir` build; a malformed flag, value or a key
+/// given twice is an error, in `watch` too.
 #[test]
 fn config_gives_macros_build_configuration_values() {
     let root = TempDir::new("cljs-cli-config");
@@ -2748,7 +2748,7 @@ fn a_build_stopped_at_its_deadline_writes_no_output_at_any_job_count() {
     }
 }
 
-/// Flag-started commands (`--compile`, `--watch`, `--eval`), `cljs-repl --connect`,
+/// Flag-started commands (`compile --entry`, `watch`, `--eval`), `cljs-repl --connect`,
 /// and `debug` commands never read `light-cljs.edn`
 /// (docs/build-configuration.md, principle 23): from a directory holding one
 /// that would fail to validate, they print, exit and write byte for byte what
@@ -3017,7 +3017,7 @@ fn cache_retention_keeps_n_artifacts_per_namespace() {
     assert_eq!(candidates(&kept), [3, 3]);
 }
 
-/// `--cache-retention`'s errors, exact, after `--compile` and `--watch`.
+/// `--cache-retention`'s errors, exact, after `compile --entry` and `watch`.
 #[test]
 fn cache_retention_requires_a_positive_integer() {
     let out = TempDir::new("cli-retention-errors");
