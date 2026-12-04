@@ -26,7 +26,8 @@ const SYNOPSIS: &str = "Running code in the embedded V8 engine:
 pub const OPTIONS_HELP: &str =
     "  -e EXPR            Evaluate EXPR and print its final value (repeatable
                      before any other input, evaluated in order)
-  -m NAME            Require NAMESPACE from the source paths and call its
+  -m NAMESPACE[/FUNCTION]
+                     Require NAMESPACE from the source paths and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
   --source-paths DIR Explicit .cljs/.cljc namespace roots (.cljs first;
                      repeatable, one DIR each; replaces light-cljs.edn

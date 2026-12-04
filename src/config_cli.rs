@@ -213,7 +213,16 @@ pub(crate) fn run(
     command: Command,
     args: impl Iterator<Item = OsString>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut args = args.peekable();
+    let args: Vec<OsString> = args.collect();
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
+    {
+        crate::print_help();
+        return Ok(());
+    }
+    let mut args = args.into_iter().peekable();
     let mut typed = Vec::new();
     while let Some(arg) = args.next_if(|arg| !arg.to_string_lossy().starts_with('-')) {
         typed.push(arg.to_string_lossy().into_owned());

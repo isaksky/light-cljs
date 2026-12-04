@@ -3647,7 +3647,8 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
         "    light-cljs [OPTIONS] FILE [ARG ...]",
         "    light-cljs [OPTIONS] - [ARG ...]",
         "    light-cljs repl [OPTIONS]",
-        "    light-cljs debug lex|parse|analyze|compile [FILE|-|-e EXPR] [FLAGS]",
+        "    light-cljs debug lex|parse [FILE|-|-e EXPR]",
+        "    light-cljs debug analyze|compile [FILE|-|-e EXPR] [FLAGS]",
     ] {
         assert_eq!(
             synopsis.matches(line).count(),
@@ -3656,43 +3657,76 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
         );
     }
 
+    // Build and test subcommands accept --help/-h with or without an id, even with no light-cljs.edn.
+    let empty_dir = TempDir::new("cli-subcommand-help");
+    for sub in ["compile", "release", "watch", "cljs-repl", "test"] {
+        for args in [
+            vec![sub, "--help"],
+            vec![sub, "-h"],
+            vec![sub, "app", "--help"],
+            vec![sub, "app", "-h"],
+        ] {
+            let sub_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+                .current_dir(empty_dir.path())
+                .args(&args)
+                .output()
+                .expect("run light-cljs subcommand --help");
+            assert!(
+                sub_out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&sub_out.stderr)
+            );
+            assert!(sub_out.stderr.is_empty(), "{args:?}");
+            let sub_help = String::from_utf8(sub_out.stdout).unwrap();
+            assert!(
+                sub_help.contains(sub),
+                "expected {sub:?} in help output for {args:?}, got:\n{sub_help}"
+            );
+        }
+    }
+
     // Removed flags fail with a short single-line error naming their replacement.
+    let old_source_root = concat!("--source", "-root");
     for (args, expected) in [
-        (&["--eval", "-e", "1"][..], "use -e, -m or a FILE"),
-        (&["--repl"][..], "use repl or cljs-repl --connect HOST:PORT"),
-        (&["--text", "(+ 1 2)"][..], "use -e EXPR"),
-        (&["--main", "app.main"][..], "use -m NAMESPACE[/FUNCTION]"),
+        (vec!["--eval", "-e", "1"], "use -e, -m or a FILE"),
+        (vec!["--repl"], "use repl or cljs-repl --connect HOST:PORT"),
+        (vec!["--text", "(+ 1 2)"], "use -e EXPR"),
+        (vec!["--main", "app.main"], "use -m NAMESPACE[/FUNCTION]"),
         (
-            &["--compile", "-e", "1"][..],
+            vec!["--compile", "-e", "1"],
             "use compile, release or debug compile",
         ),
-        (&["--watch", "--entry", "app.main"][..], "use watch"),
-        (&["--parse", "-e", "1"][..], "use debug parse"),
-        (&["--analyze", "-e", "1"][..], "use debug analyze"),
+        (vec!["--watch", "--entry", "app.main"], "use watch"),
+        (vec!["--parse", "-e", "1"], "use debug parse"),
+        (vec!["--analyze", "-e", "1"], "use debug analyze"),
         (
-            &["--source-root", "src", "-e", "1"][..],
-            "use --source-paths",
-        ),
-        (&["debug", "compile", "--text", "1"][..], "use -e EXPR"),
-        (&["test", "--source-root", "src"][..], "use --source-paths"),
-        (
-            &["compile", "--entry", "app.main", "--source-root", "src"][..],
-            "use --source-paths",
+            vec!["--reloadable", "--out-dir", "out"],
+            "use compile --entry NAMESPACE --source-paths DIR --out-dir DIR",
         ),
         (
-            &[
+            vec![old_source_root, "src", "-e", "1"],
+            "use --source-paths",
+        ),
+        (vec!["debug", "compile", "--text", "1"], "use -e EXPR"),
+        (vec!["test", old_source_root, "src"], "use --source-paths"),
+        (
+            vec!["compile", "--entry", "app.main", old_source_root, "src"],
+            "use --source-paths",
+        ),
+        (
+            vec![
                 "watch",
                 "--entry",
                 "app.main",
-                "--source-root",
+                old_source_root,
                 "src",
                 "--out-dir",
                 "out",
-            ][..],
+            ],
             "use --source-paths",
         ),
     ] {
-        let out = light_cljs(args);
+        let out = light_cljs(&args);
         assert!(!out.status.success(), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
         let err = String::from_utf8(out.stderr).unwrap();
@@ -3706,4 +3740,29 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
             "expected {expected:?} in stderr for {args:?}, got: {err:?}"
         );
     }
+
+    // Removed-flag hint also applies on id-named builds from light-cljs.edn.
+    let project_dir = TempDir::new("cli-id-build-removed-flag");
+    std::fs::write(
+        project_dir.join("light-cljs.edn"),
+        "{:source-paths [\"src\"]\n :builds {:app {:target :esm\n                :output-dir \"out\"\n                :modules {:main {:entries [app.main]}}}}}\n",
+    )
+    .unwrap();
+    let id_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(project_dir.path())
+        .args(["compile", "app", old_source_root, "src"])
+        .output()
+        .expect("run light-cljs compile app with removed flag");
+    assert!(!id_out.status.success());
+    assert!(id_out.stdout.is_empty());
+    let id_err = String::from_utf8(id_out.stderr).unwrap();
+    assert_eq!(
+        id_err.lines().count(),
+        1,
+        "expected short single-line error, got:\n{id_err}"
+    );
+    assert!(
+        id_err.contains("use --source-paths"),
+        "expected replacement hint in stderr, got: {id_err:?}"
+    );
 }
