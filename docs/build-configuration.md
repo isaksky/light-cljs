@@ -1777,11 +1777,11 @@ Checked by a Node driver, not in a browser.
   whose connection is refused are all `light-cljs cljs-repl app: no watch
   is running for /work/site/light-cljs.edn; start one with light-cljs watch
   app`, the id without its colon. Any other failure to open the session is
-  `--repl --connect`'s message under the command's words. The host is
+  `cljs-repl --connect`'s message under the command's words. The host is
   127.0.0.1, as designed, whatever `:http :host` says: a watch bound to
   another interface alone is reachable with `cljs-repl --connect HOST:PORT`.
 - **Binding.** The client opens a session on `/repl` (the first build's
-  endpoint, as `--repl --connect` does; the session is the server's and
+  endpoint, as `cljs-repl --connect` does; the session is the server's and
   goes to the build it is bound to, light-cljs-407) and posts
   `(light.dev/repl :ID)` before reading stdin, printing nothing for it; its
   error is the command's, the server's own text: `light-cljs cljs-repl test:
