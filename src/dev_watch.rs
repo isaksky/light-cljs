@@ -159,7 +159,7 @@ the source roots, a built-in page at / when DIR has no index.html, and at
 the build's client.js loads into the page between the ^:dev/before-load and
 ^:dev/after-load hooks, and its warnings and errors, which it draws over
 the page. A page that connects late catches up with the build. The server
-also answers light-cljs --repl --connect 127.0.0.1:PORT, whose forms it
+also answers light-cljs cljs-repl --connect 127.0.0.1:PORT, whose forms it
 compiles with the program the watch keeps and runs in a connected runtime,
 and nREPL clients (editors), whose sessions are such REPLs: the operations
 clone, close, describe, eval, load-file, interrupt, completions, lookup and

@@ -20,7 +20,6 @@ pub const USAGE: &str = "Compiled JavaScript evaluation:
   light-cljs --eval [OPTIONS] --text SOURCE [ARG ...]
   light-cljs --eval [OPTIONS] --main NAMESPACE[/FUNCTION] [ARG ...]
   light-cljs --repl [OPTIONS]
-  light-cljs --repl --connect HOST:PORT [--print-length N] [--print-level N]
 
   --main, -m NAME    Require NAMESPACE from the source roots and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
@@ -55,13 +54,6 @@ expansion count or output limit stops it by default, only its heap limit.
 js/console.log and console.info write to stdout, console.error and
 console.warn to stderr.
 --repl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.
---repl --connect evaluates in the runtimes of a --watch --serve dev server at
-HOST:PORT instead: the server compiles each form with the watch's program, the
-most recently connected page or Node runtime (or the one (light.dev/select! ID)
-chose; (light.dev/runtimes) lists them) runs it and prints the value, which
-comes back as text, and the runtime keeps *1/*2/*3/*e. A value that is not
-finite data also comes back as a reference, ;; ref N on stderr, which
-(light.dev/ref N) returns and (light.dev/inspect N) describes.
 Terminal prompts go to stderr. Terminal engine limits/cancellation exit nonzero.
 Legacy --fuel/--allocation-limit/--call-depth/--evaluation-depth are rejected.
 .clj inputs are retired: rename/adapt to .cljs or .cljc with :cljs conditionals.
@@ -82,10 +74,6 @@ struct Options {
     input: Input,
     roots: Vec<PathBuf>,
     eval: EvalOptions,
-    /// `--repl --connect HOST:PORT`: the dev server to evaluate on.
-    connect: Option<String>,
-    /// The first flag given that only the embedded engine takes.
-    local: Option<String>,
 }
 /// The heap of a script without `--memory-limit`.
 const SCRIPT_MEMORY_LIMIT: usize = 4 << 30;
@@ -113,8 +101,6 @@ impl Options {
         Self {
             input: Input::Stdin,
             roots: Vec::new(),
-            connect: None,
-            local: None,
             eval,
         }
     }
@@ -164,27 +150,16 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
     while let Some(arg) = args.next() {
         let flag = arg.to_str().unwrap_or("");
         if !positional {
-            if repl
-                && flag.starts_with('-')
-                && !matches!(
-                    flag,
-                    "--connect" | "--print-length" | "--print-level" | "--help" | "-h"
-                )
-            {
-                options.local.get_or_insert_with(|| flag.to_owned());
-            }
             match flag {
                 "--help" | "-h" => {
                     println!("{USAGE}");
                     return Ok(None);
                 }
                 "--connect" if repl => {
-                    options.connect = Some(
-                        argument(&mut args, flag)?
-                            .into_string()
-                            .map_err(|_| "--connect requires HOST:PORT")?,
+                    return Err(
+                        "--repl --connect was replaced by light-cljs cljs-repl --connect HOST:PORT"
+                            .into(),
                     );
-                    continue;
                 }
                 "--" => {
                     positional = true;
@@ -303,14 +278,6 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
         };
         has_input = true;
     }
-    if options.connect.is_some()
-        && let Some(flag) = &options.local
-    {
-        return Err(format!(
-            "{flag} does not apply to --repl --connect, which compiles on the dev server and evaluates in its runtimes; it takes --print-length and --print-level"
-        )
-        .into());
-    }
     Ok(Some(options))
 }
 
@@ -318,9 +285,6 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
     let Some(mut options) = options(repl, args)? else {
         return Ok(());
     };
-    if let Some(address) = &options.connect {
-        return crate::repl_connect::run(address, &options.eval.print);
-    }
     let main = matches!(options.input, Input::Main(_));
     let source = if repl {
         None
