@@ -180,7 +180,7 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     continue;
                 }
                 "-m" => {
-                    return Err("only one of -e, -m, FILE or - may be given".into());
+                    return Err("-e and -m cannot be combined".into());
                 }
                 "--" => {
                     script_args = true;
@@ -211,7 +211,6 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                 }
                 "--" => {
                     positional_before_input = true;
-                    dropped_dash_dash = true;
                     continue;
                 }
                 "--source-paths" => {

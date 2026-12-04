@@ -346,6 +346,18 @@ fn script_arguments_follow_the_input_as_command_line_args() {
         run(&["-e", "(vec *command-line-args*)", "--help"], ""),
         "[\"--help\"]\n",
     );
+    ok(
+        run(
+            &[
+                "-e",
+                "[(vec *command-line-args*) (vec (range 5))]",
+                "--print-length",
+                "3",
+            ],
+            "",
+        ),
+        "[[\"--print-length\" \"3\"] [0 1 2 3 4]]\n",
+    );
     // Drop only the first `--` after the input.
     ok(
         run(&[script, "a", "--", "--print-length", "-"], ""),
@@ -386,8 +398,9 @@ fn script_arguments_follow_the_input_as_command_line_args() {
         "[\"-m\" \"app\"]\n",
     );
     ok(run(&["-", "x"], "(first *command-line-args*)"), "\"x\"\n");
-    // `--` before the input: the first argument is the input.
+    // `--` before the input: the first argument is the input, and the first `--` after it is dropped.
     ok(run(&["--", script, "-z"], ""), "[\"-z\"]\n");
+    ok(run(&["--", script, "--", "y"], ""), "[\"y\"]\n");
 }
 
 #[cfg(light_v8)]
@@ -425,10 +438,7 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
         (vec!["-m", "app b"], "NAMESPACE or NAMESPACE/FUNCTION"),
         (vec!["-m", "app/"], "NAMESPACE or NAMESPACE/FUNCTION"),
         (vec!["-m"], "requires a value"),
-        (
-            vec!["-e", "1", "-m", "app"],
-            "only one of -e, -m, FILE or - may be given",
-        ),
+        (vec!["-e", "1", "-m", "app"], "-e and -m cannot be combined"),
     ] {
         let output = main(&args);
         assert!(!output.status.success(), "{args:?}");
