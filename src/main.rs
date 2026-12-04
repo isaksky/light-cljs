@@ -526,7 +526,7 @@ fn print_size_report(prepared: &light_cljs::PreparedApplication) -> io::Result<(
     write!(io::stderr().lock(), "{}", prepared.retention())
 }
 
-/// Write the dev build of `program` (`--reloadable`) into `out_dir`.
+/// Write the dev build of `program` (`compile --entry ... --out-dir`) into `out_dir`.
 /// `sources` are the program's source files by source index. `build` is the
 /// build of light-cljs.edn it is, if any, part of its identity
 /// ([`light_cljs::dev_build::write_dev_build_on`]). With `phases`
@@ -589,7 +589,7 @@ fn write_dev_build_on(
     Ok(())
 }
 
-/// Write the files of a chunked build (`--out-dir` without `--reloadable`)
+/// Write the files of a chunked build (`release --entry ... --out-dir`)
 /// into `out_dir`, created when missing: each chunk file and `chunks.json`,
 /// its manifest, as names and texts. Other files in `out_dir` stay as they
 /// are.

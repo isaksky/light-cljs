@@ -2834,6 +2834,10 @@ fn flag_and_debug_commands_never_read_the_configuration_file() {
         ],
         &[
             "release",
+            "--optimize",
+            "advanced",
+            "--no-elide-asserts",
+            "--load-tests",
             "--entry",
             "app.main",
             "--source-paths",

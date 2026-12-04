@@ -986,13 +986,13 @@ fn external_input(fingerprint: &mut Fingerprint, input: &ExternalInput) {
 /// How the output is laid out, beside the [`ApplicationOptions`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OutputLayout {
-    /// One script (the default `--compile` output).
+    /// One script (the default `compile --entry` output).
     Script,
     /// One ES module (`--esm`).
     Module,
-    /// Chunked ES modules (`--out-dir`).
+    /// Chunked ES modules (`release --entry ... --out-dir`).
     Chunks,
-    /// A dev build (`--reloadable --out-dir`).
+    /// A dev build (`compile --entry ... --out-dir`).
     Reloadable,
 }
 

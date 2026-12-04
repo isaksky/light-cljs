@@ -472,8 +472,8 @@ fn command_errors_have_exact_messages() {
     let file = file.display();
     let writes_release = "release writes a chunked build into :output-dir, as --out-dir does: \
                           ES modules without source maps";
-    let writes_dev = "compile writes the dev build into :output-dir, as --reloadable does, with \
-                      a source map per namespace";
+    let writes_dev = "compile writes the dev build into :output-dir with a source map per \
+                      namespace";
     let rows: Vec<(&[&str], String)> = vec![
         (
             &["release"],
@@ -559,27 +559,25 @@ fn command_errors_have_exact_messages() {
         (
             &["compile", "app", "--optimize", "advanced"],
             "light-cljs compile app --optimize advanced: --optimize applies to release builds; \
-             compile writes the dev build at none semantics, as --compile --reloadable does"
+             compile writes the dev build at none semantics"
                 .into(),
         ),
         (
             &["watch", "app", "--runtime-key", "x"],
             "light-cljs watch app --runtime-key x: --runtime-key applies to release builds; \
-             watch writes the dev build at none semantics, as --watch does"
+             watch writes the dev build at none semantics"
                 .into(),
         ),
         (
             &["compile", "app", "--checked-arrays-warn"],
             "light-cljs compile app --checked-arrays-warn: --checked-arrays-warn applies to \
-             release builds; compile writes the dev build at none semantics, as --compile \
-             --reloadable does"
+             release builds; compile writes the dev build at none semantics"
                 .into(),
         ),
         (
             &["release", "app", "--reloadable"],
             "light-cljs release app --reloadable: the command chooses the build: compile writes \
-             the dev build, as --reloadable does, and release the optimized chunks; give no \
-             --reloadable"
+             the dev build and release the optimized chunks; give no --reloadable"
                 .into(),
         ),
         (
@@ -1105,8 +1103,8 @@ fn watch_errors_have_exact_messages() {
     let (_dir, project) = copy("config-commands-watch-errors", FIXTURE);
     let file = project.join("light-cljs.edn");
     let file = file.display();
-    let writes_watch = "watch writes the dev build into :output-dir, as --watch does, with a \
-                        source map per namespace";
+    let writes_watch = "watch writes the dev build into :output-dir with a source map per \
+                        namespace";
     let rows: Vec<(&[&str], String)> = vec![
         (
             &["watch"],
@@ -1137,13 +1135,13 @@ fn watch_errors_have_exact_messages() {
         (
             &["watch", "app", "--optimize", "advanced"],
             "light-cljs watch app --optimize advanced: --optimize applies to release builds; \
-             watch writes the dev build at none semantics, as --watch does"
+             watch writes the dev build at none semantics"
                 .into(),
         ),
         (
             &["watch", "app", "--define", "app.other/label=x"],
             "light-cljs watch app --define app.other/label=x: --define applies to release \
-             builds; watch writes the dev build at none semantics, as --watch does"
+             builds; watch writes the dev build at none semantics"
                 .into(),
         ),
         (
@@ -1153,8 +1151,7 @@ fn watch_errors_have_exact_messages() {
         (
             &["watch", "app", "--reloadable"],
             "light-cljs watch app --reloadable: the command chooses the build: compile writes \
-             the dev build, as --reloadable does, and release the optimized chunks; give no \
-             --reloadable"
+             the dev build and release the optimized chunks; give no --reloadable"
                 .into(),
         ),
         (

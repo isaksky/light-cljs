@@ -768,6 +768,31 @@ fn flag_defined_compile_and_release_modes_and_checked_arrays() {
             ],
         ),
         (
+            "stdout compile --optimize advanced",
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--optimize",
+                "advanced",
+                "--no-cache",
+            ],
+            &[
+                "release",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--optimize",
+                "advanced",
+                "--no-elide-asserts",
+                "--load-tests",
+                "--no-cache",
+            ],
+        ),
+        (
             "stdout release defaults",
             &[
                 "release",
@@ -856,22 +881,9 @@ fn flag_defined_compile_and_release_modes_and_checked_arrays() {
         );
     }
 
-    // Directory (`--out-dir`) builds succeed for dev and chunked release modes.
-    for (label, args, expected_file) in [
-        (
-            "dev build",
-            &[
-                "compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--out-dir",
-                "out/dev",
-                "--no-cache",
-            ][..],
-            "out/dev/manifest.json",
-        ),
+    // Directory (`--out-dir`) equivalences: whole output trees compared byte
+    // for byte.
+    let dir_cases: &[(&str, &[&str], &[&str])] = &[
         (
             "chunked release defaults",
             &[
@@ -881,28 +893,23 @@ fn flag_defined_compile_and_release_modes_and_checked_arrays() {
                 "--source-paths",
                 "src",
                 "--out-dir",
-                "out/rel",
+                "out/lhs",
                 "--no-cache",
-            ][..],
-            "out/rel/chunks.json",
-        ),
-        (
-            "chunked release with undone defaults",
+            ],
             &[
                 "release",
                 "--entry",
                 "app.main",
                 "--source-paths",
                 "src",
-                "--out-dir",
-                "out/rel-prep",
                 "--optimize",
-                "prepare",
-                "--no-elide-asserts",
-                "--load-tests",
+                "advanced",
+                "--elide-asserts",
+                "--no-load-tests",
+                "--out-dir",
+                "out/rhs",
                 "--no-cache",
-            ][..],
-            "out/rel-prep/chunks.json",
+            ],
         ),
         (
             "chunked release with define, pseudo-names, runtime-key, config",
@@ -913,7 +920,7 @@ fn flag_defined_compile_and_release_modes_and_checked_arrays() {
                 "--source-paths",
                 "src",
                 "--out-dir",
-                "out/rel-opts",
+                "out/lhs",
                 "--define",
                 "app.other/label=hi",
                 "--pseudo-names",
@@ -922,17 +929,118 @@ fn flag_defined_compile_and_release_modes_and_checked_arrays() {
                 "--config",
                 "app/flavor=:dev",
                 "--no-cache",
-            ][..],
-            "out/rel-opts/chunks.json",
+            ],
+            &[
+                "release",
+                "--entry",
+                "app.other",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/rhs",
+                "--optimize",
+                "advanced",
+                "--elide-asserts",
+                "--no-load-tests",
+                "--define",
+                "app.other/label=hi",
+                "--pseudo-names",
+                "--runtime-key",
+                "k1",
+                "--config",
+                "app/flavor=:dev",
+                "--no-cache",
+            ],
         ),
-    ] {
+    ];
+    for (label, lhs_args, rhs_args) in dir_cases {
         let _ = fs::remove_dir_all(project.join("out"));
-        run_out(args);
+        run_out(lhs_args);
+        run_out(rhs_args);
+        let lhs_tree = tree(&project.join("out/lhs"));
+        let rhs_tree = tree(&project.join("out/rhs"));
         assert!(
-            project.join(expected_file).is_file(),
-            "{label}: missing {expected_file}"
+            !lhs_tree.is_empty() && lhs_tree == rhs_tree,
+            "{label}: directory outputs differed"
         );
     }
+
+    // Undoing release defaults produces a different chunked tree than default
+    // release (prepare + asserts kept + tests loaded).
+    let _ = fs::remove_dir_all(project.join("out"));
+    run_out(&[
+        "release",
+        "--entry",
+        "app.main",
+        "--source-paths",
+        "src",
+        "--out-dir",
+        "out/default",
+        "--no-cache",
+    ]);
+    run_out(&[
+        "release",
+        "--entry",
+        "app.main",
+        "--source-paths",
+        "src",
+        "--out-dir",
+        "out/undone",
+        "--optimize",
+        "prepare",
+        "--no-elide-asserts",
+        "--load-tests",
+        "--no-cache",
+    ]);
+    let default_tree = tree(&project.join("out/default"));
+    let undone_tree = tree(&project.join("out/undone"));
+    assert!(
+        project.join("out/undone/chunks.json").is_file() && undone_tree != default_tree,
+        "chunked release with undone defaults matched default release"
+    );
+
+    // Flag-defined dev `compile --entry ... --out-dir` matches `compile app`
+    // from a `light-cljs.edn` with the same entry, paths and output directory
+    // (modulo the dev key identity).
+    let (_dev_dir, dev_project) = copy("flag-defined-dev-equivalence", FIXTURE);
+    fs::write(
+        dev_project.join("light-cljs.edn"),
+        "{:source-paths [\"src\"]\n \
+         :builds\n \
+         {:app {:target :esm\n        \
+         :output-dir \"out/cfg\"\n        \
+         :modules {:main {:entries [app.main]}}}}}\n",
+    )
+    .unwrap();
+    for args in [
+        &["compile", "app", "--no-cache"][..],
+        &[
+            "compile",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "out/flags",
+            "--no-cache",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .current_dir(&dev_project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        without_identity(tree(&dev_project.join("out/cfg")))
+            == without_identity(tree(&dev_project.join("out/flags"))),
+        "flag-defined dev compile differed from light-cljs.edn compile"
+    );
 
     // Dev `compile --entry ... --out-dir` honours both `--checked-arrays-warn`
     // and `--checked-arrays-error`: stderr warnings fire, and output trees
