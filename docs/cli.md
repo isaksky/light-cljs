@@ -244,7 +244,7 @@ See [Application preparation](compiler.md#application-preparation).
 Source map example:
 
 ```sh
-light-cljs --compile --optimize advanced app.cljs --source-map app.js.map > app.js
+light-cljs debug compile --optimize advanced app.cljs --source-map app.js.map > app.js
 node --enable-source-maps app.js
 ```
 
@@ -301,13 +301,14 @@ See [docs/compiler-concurrency.md](compiler-concurrency.md#the-scheduler).
 
 ## Developer tools (`debug`, internal)
 
-Internal compiler pipeline tools for tests and compiler debugging. Each subcommand reads UTF-8 from `FILE`, `-` (or stdin when omitted), or `-e EXPR`:
+Internal compiler pipeline tools for tests and compiler debugging. Each subcommand reads UTF-8 from `FILE`, `-` (or stdin when omitted), or `-e EXPR` (pass a file whose name starts with `-` as `./-x`):
 
 ```sh
 light-cljs debug lex     -e '(+ 1 2)'                  # raw tokens with byte spans
 light-cljs debug parse   -e '(+ 1 2)'                  # syntax arena
 light-cljs debug analyze -e '(let* [x 10] x)'          # resolved Program IR
-light-cljs debug compile examples/closure.cljs \       # single JS expression returning the last form
+# Single JS expression returning the last form
+light-cljs debug compile examples/closure.cljs \
   | node --print 'eval(require("fs").readFileSync(0, "utf8"))'
 light-cljs debug compile -e '(+ 1 2)'
 ```

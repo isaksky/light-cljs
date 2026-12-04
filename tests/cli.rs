@@ -2758,15 +2758,15 @@ fn a_build_stopped_at_its_deadline_writes_no_output_at_any_job_count() {
     }
 }
 
-/// A command that starts with a flag never reads `light-cljs.edn`
+/// Flag-started commands (`--compile`, `--watch`, `--eval`, `--repl --connect`)
+/// and `debug` commands never read `light-cljs.edn`
 /// (docs/build-configuration.md, principle 23): from a directory holding one
-/// that would fail to validate, `--compile`, `--watch`'s startup and
-/// `--eval` and `--repl --connect` print, exit and write byte for byte
-/// what they do from a directory without it. The one changed spelling, a
-/// FILE named `compile`, `watch`, `release` or `cljs-repl`, is still lexed
-/// when written `./compile`.
+/// that would fail to validate, they print, exit and write byte for byte what
+/// they do from a directory without it, including `debug lex` and
+/// `debug compile` on files named after build subcommands (`./compile`,
+/// `./watch`, `./release`, `./cljs-repl`).
 #[test]
-fn flag_only_commands_never_read_the_configuration_file() {
+fn flag_and_debug_commands_never_read_the_configuration_file() {
     use std::io::{BufRead, BufReader};
 
     let base = TempDir::new("cli-config-ground-rule");
@@ -3512,8 +3512,64 @@ fn debug_subcommand_and_removed_legacy_modes() {
         }
     }
 
-    // Single-file `--compile` without `--entry` is rejected.
-    let out = light_cljs(&["--compile", "--text", "(+ 1 2)"]);
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
+    // Single-file `--compile` without namespace flags points to `debug compile`.
+    for args in [
+        vec!["--compile", "--text", "(+ 1 2)"],
+        vec!["--compile", file.to_str().unwrap()],
+        vec!["--compile", "-"],
+        vec!["--compile", "--optimize", "none", "--text", "1"],
+    ] {
+        let out = light_cljs(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("single-file compile moved to `light-cljs debug compile FILE|-|-e EXPR`"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // `--compile --help` and `--compile -h` print help and exit 0.
+    for flag in ["--help", "-h"] {
+        let out = light_cljs(&["--compile", flag]);
+        assert!(out.status.success(), "{flag}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("Usage: light-cljs"), "{flag}: {stdout}");
+    }
+
+    // Prefix warning/checked-array flags before a subcommand tell the user to put them after.
+    for (args, expected) in [
+        (
+            &["--warnings", "debug", "compile", "-e", "1"][..],
+            "--warnings belongs after `debug`, not before it",
+        ),
+        (
+            &["--checked-arrays-warn", "release", "app"][..],
+            "--checked-arrays-warn belongs after `release`, not before it",
+        ),
+    ] {
+        let out = light_cljs(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+
+    // Two inputs to a `debug` subcommand are rejected.
+    for args in [
+        vec!["debug", "lex", "-e", "1", file.to_str().unwrap()],
+        vec!["debug", "lex", file.to_str().unwrap(), "-"],
+    ] {
+        let out = light_cljs(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("accepts at most one input"), "{args:?}: {err}");
+    }
+
+    // `debug compile -e -1` treats `-1` as the inline source, not a flag.
+    let neg_js = compiled(&["debug", "compile", "-e", "-1"]);
+    let neg_result = node::print(&neg_js).unwrap();
+    assert!(neg_result.status.success());
+    assert_eq!(neg_result.stdout, b"-1\n");
 }
