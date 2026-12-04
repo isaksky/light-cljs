@@ -7,7 +7,7 @@
 //! An nREPL session is a session of the connected REPL
 //! ([`crate::dev_server`]): its forms compile with the watch's session in
 //! its namespace and run in its runtime, which prints their values, as for
-//! `--repl --connect`. `completions` and `lookup` are answered from the
+//! `cljs-repl`. `completions` and `lookup` are answered from the
 //! retained program's definitions and their metadata, on the compiler's
 //! thread, without a runtime round trip. `interrupt` stops the wait for the
 //! runtime's reply; the runtime finishes what it was sent.
@@ -1427,7 +1427,7 @@ fn run(site: &Site, job: Job) {
     }
 }
 
-/// A diagnostic as `FILE:LINE:COLUMN: MESSAGE`, as `--repl --connect`
+/// A diagnostic as `FILE:LINE:COLUMN: MESSAGE`, as `cljs-repl`
 /// prints it.
 fn located(diagnostic: &crate::dev_server::Diagnostic) -> String {
     let mut parts = Vec::new();
@@ -1443,7 +1443,7 @@ fn located(diagnostic: &crate::dev_server::Diagnostic) -> String {
     }
 }
 
-/// A form's error as `--repl --connect` prints it: located, with the stack
+/// A form's error as `cljs-repl` prints it: located, with the stack
 /// in place of the message when it names it, and the data.
 fn error_text(error: &FormError) -> String {
     let mut text = located(&error.diagnostic);

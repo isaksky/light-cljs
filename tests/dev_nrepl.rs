@@ -518,7 +518,7 @@ fn nrepl_operations_round_trip_through_a_node_runtime() {
         client.eval(&session, "(in-ns 'app.main) (str *ns*)", ""),
         ["nil @ app.main", "\"app.main\" @ app.main", "status: done"]
     );
-    // Errors as --repl --connect prints them, each with an `ex`; a form that
+    // Errors as `cljs-repl` prints them, each with an `ex`; a form that
     // fails leaves the next to run; warnings go to `err`.
     let thrown = client.eval(
         &session,
