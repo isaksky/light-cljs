@@ -319,15 +319,19 @@ arbitrary-precision integers. See the runnable
 
 ## Script and REPL commands
 
-`light-cljs --eval [OPTIONS] [FILE|-]`, `--eval --text SOURCE`, and
-`--repl [OPTIONS]` compile each form with Rust and execute emitted JavaScript in
+`light-cljs [OPTIONS] FILE|-`, `light-cljs [OPTIONS] -e EXPR`,
+`light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION]`, and `light-cljs repl [OPTIONS]`
+compile each form with Rust and execute emitted JavaScript in
 embedded V8. No
 Node/JVM is needed. `.clj` files receive a migration
 error; use `.cljs` or `.cljc`, ordinary `:require` for helpers/macros, and `:cljs`
-conditionals. Stdin and text use the portable CLJS dialect with conditionals.
+conditionals. Stdin and `-e` use the portable CLJS dialect with conditionals.
 
-Explicit source roots search `.cljs` before `.cljc`, reject ambiguous candidates
-of the selected extension and never discover the script/current directory.
+When `light-cljs.edn` is found walking up from the current directory and
+`--source-paths` is not given, its `:source-paths` are used (resolved against
+the file's directory); `--source-paths` replaces them. Source roots search
+`.cljs` before `.cljc`, reject ambiguous candidates of the selected extension
+and never implicitly add the script's own directory.
 Bundled libraries need no root; a root's own file for a bundled namespace
 (`clojure/string.cljs`, say) wins over it, as under `compile`
 (light-cljs-285). Missing external sources report the namespace
@@ -359,7 +363,7 @@ available source location. Success preserves `*e`. Definitions return their CLJS
 initializer value.
 
 Promise jobs run after each top-level form (light-cljs-295), as an event
-loop runs them after a script. Once a form of `--eval`, `--repl`,
+loop runs them after a script. Once a form of `-e`/`-m`/`FILE`/`-`, `repl`,
 `eval_string`, `eval_source` or `eval_form` has run, whether or not it threw,
 the session runs the pending jobs of its heap until none is left: `.then`
 callbacks, `js/queueMicrotask` callbacks and the rest of an `^:async` function
@@ -374,7 +378,7 @@ session loads or of a `load_file` file, each of which runs as one script, so
 its jobs run after the form that loaded it (`load_file`'s after its last
 form). **Difference:** compiled output runs a whole file as one script, so
 there a form does not see the reactions of an earlier form of the same file;
-under `--eval` it does. Jobs run in the operation of the form that queued
+under `-e`/`FILE`/`-` it does. Jobs run in the operation of the form that queued
 them, under its deadline, poll budget and memory limit, and each job costs a
 poll: a job that loops, an endless chain of jobs or unbounded allocation
 ends the operation like any loop, and the session needs `reset` (the CLI
@@ -397,18 +401,18 @@ its printed reason: `unhandled promise rejection: #error {:message "boom",
 `*e`). The session tracks rejections in the V8 heap and forgets one when
 a handler is attached first, so a rejection that a
 `.catch`, an `await` or a job of the same drain handles is not reported, while
-a handler that a later form attaches comes too late. Under `--repl` each is a
+a handler that a later form attaches comes too late. Under `repl` each is a
 warning on stderr after the form's printed result or error, `light-cljs:
 WARNING: unhandled promise rejection: ...`, leaving `*1` and `*e` as they are,
 and the REPL goes on, as Node's REPL prints `Uncaught` and a browser logs
-`Uncaught (in promise)`. Under `--eval` the first is the script's error, as
+`Uncaught (in promise)`. In scripts (`-e`, `-m`, `FILE`, `-`) the first is the script's error, as
 an unhandled rejection ends a Node script: its reason becomes the last
 exception, the forms after it do not run, and the CLI exits nonzero.
 **Difference:** Node checks for unhandled rejections once the whole script
 and its jobs have run, so there a handler that a later form of the script
-attaches still counts; under `--eval` the check follows each form's jobs. A
-form's own error and an exception that leaves a job come first; under
-`--eval` the form's rejections are then dropped. An embedder chooses with
+attaches still counts; in light-cljs scripts the check follows each form's jobs. A
+form's own error and an exception that leaves a job come first; in scripts
+the form's rejections are then dropped. An embedder chooses with
 `EvalOptions::unhandled_rejections`: `UnhandledRejections::Report`, the
 default, keeps the reports of the latest `eval_string`, `eval_source`,
 `eval_form`, `load_file` or `run_jobs` for
@@ -418,47 +422,47 @@ makes the first one the error of the form, or of `run_jobs`, with its
 
 | Flag | Default | Unit/behavior |
 | --- | ---: | --- |
-| `--poll-budget N` | `--repl` 1000000, `--eval` unlimited | Cooperative engine/compiler polls per operation |
-| `--memory-limit N` | `--repl` 67108864, `--eval` 4294967296 | JavaScript heap and backing store bytes, minimum 16777216 for V8 startup |
+| `--poll-budget N` | `repl` 1000000, scripts unlimited | Cooperative engine/compiler polls per operation |
+| `--memory-limit N` | `repl` 67108864, scripts 4294967296 | JavaScript heap and backing store bytes, minimum 16777216 for V8 startup |
 | `--stack-limit N` | 1048576 | JS engine stack bytes |
-| `--timeout-ms N` | `--repl` 10000, `--eval` none | Deadline per operation in milliseconds |
-| `--macro-expansions N` | `--repl` 1024, `--eval` unlimited | Macro expansions per compilation |
-| `--macro-nodes N` | `--repl` 100000, `--eval` unlimited | Form nodes macro expansions may generate per compilation |
+| `--timeout-ms N` | `repl` 10000, scripts none | Deadline per operation in milliseconds |
+| `--macro-expansions N` | `repl` 1024, scripts unlimited | Macro expansions per compilation |
+| `--macro-nodes N` | `repl` 100000, scripts unlimited | Form nodes macro expansions may generate per compilation |
 | `--source-limit N` | 4194304 | UTF-8 bytes per source/input window |
-| `--output-limit N` | `--repl` 1048576, `--eval` unlimited | UTF-8 emitted/rendered bytes per operation |
+| `--output-limit N` | `repl` 1048576, scripts unlimited | UTF-8 emitted/rendered bytes per operation |
 | `--print-length N` | 100 | Result collection item bound |
 | `--print-level N` | 20 | Result collection depth bound |
 | `--elide-asserts` | off | Compile without `assert` and `fn` `:pre`/`:post` checks |
 | `--warnings` | off | Warning mode; warnings go to stderr |
 
-`--eval` runs a script to its end, as `node FILE` does: without a flag it has
+Scripts (`-e`, `-m`, `FILE`, `-`) run to their end, as `node FILE` does: without a flag they have
 no deadline, poll budget, macro expansion count or output limit to run out
-of, only its heap limit, so a large program needs no flags. The REPL keeps the session's
+of, only their heap limit, so a large program needs no flags. `repl` keeps the session's
 limits, so a runaway form ends and the prompt returns; raise them with the
 flags to load a large program there. `EvalOptions::default()`, which an
 embedder starts from, is unchanged.
 
-What follows the input of `--eval` is the script's: each `ARG` is a string of
+What follows the input (`-e EXPR`, `-m NAME`, `FILE`, `-`) is the script's: each `ARG` is a string of
 `*command-line-args*`, as `EvalOptions::arguments` gives an embedder. Flags
 after the input are still read as the command's, so write `--` before
 arguments that start with a dash:
 
 ```sh
-light-cljs --eval --source-paths src run.cljs 42 3
-light-cljs --eval --text '(vec *command-line-args*)' a -- --b
+light-cljs --source-paths src run.cljs 42 3
+light-cljs -e '(vec *command-line-args*)' a -- --b
 # ["a" "--b"]
 ```
 
-`--main NAMESPACE` (or `-m`) takes the place of the input: it requires the
-namespace from the source roots and applies its `-main` to the arguments, as
-`cljs.main -m` does, and `--main NAMESPACE/FUNCTION` applies that function,
+`-m NAMESPACE` takes the place of the input: it requires the
+namespace from the source paths and applies its `-main` to the arguments, as
+`cljs.main -m` does, and `-m NAMESPACE/FUNCTION` applies that function,
 as a shadow-cljs `:node-script` build's `:main` names one. The arguments are
 `*command-line-args*` too. The function's value is not printed; a promise it
 returns is run to its end, and a rejection nothing handles fails the command.
 
 ```sh
-light-cljs --eval --source-paths src --main app.main 42 3
-light-cljs --eval --source-paths src -m app.tool/run --verbose
+light-cljs --source-paths src -m app.main 42 3
+light-cljs --source-paths src -m app.tool/run -- --verbose
 ```
 
 `--warnings` analyzes in warning mode, as `compile --warnings` does
@@ -766,7 +770,7 @@ app.main=> (swap! app.state/state update :clicks inc)
 {:clicks 2, :card #app.view.Card{:label "clicks", :clicks 1}}
 ```
 
-The client reads forms from stdin as `--repl` does (prompts and `...=>`
+The client reads forms from stdin as `repl` does (prompts and `...=>`
 continuation prompts on stderr at a terminal, several forms on a line, EOF
 ends it) and posts the text it has read up to the end of its last complete
 form, with its line and column, to the server. The server reads the forms
@@ -777,10 +781,10 @@ steps share one program: a definition made at the
 REPL is seen by a namespace a save reloads, and a definition a reload makes
 is seen at the REPL. Each connection has its own current namespace, the
 entry namespace to begin with, which the prompt shows; `in-ns`, `ns` and
-`require` work as under `--repl`. The runtime runs the form's unit in that
+`require` work as under `repl`. The runtime runs the form's unit in that
 namespace and prints the value with `pr-str` under the print options the
 client sends (`--print-length` 100 and `--print-level` 20 unless given, as
-`--repl`), and the client prints that text on stdout. `cljs-repl`
+`repl`), and the client prints that text on stdout. `cljs-repl`
 takes no other evaluation option, since nothing runs in the client.
 
 - **History.** The runtime keeps each session's `*1`, `*2`, `*3` and `*e`:
@@ -798,7 +802,7 @@ takes no other evaluation option, since nothing runs in the client.
   `light.dev` functions in every runtime, and the watch declares them, so
   they need no `require`.
 - **Errors.** A form that does not read is reported by the client, which
-  discards the rest of the text it has read, as `--repl` does: `light-cljs:
+  discards the rest of the text it has read, as `repl` does: `light-cljs:
   <stdin>.cljc:4:1: unexpected closing delimiter )`. Analysis errors and
   warnings come from the server, located in the input: `WARNING:
   <stdin>.cljc:5:2: Use of undeclared Var app.main/f [undeclared-var]`,
@@ -833,7 +837,7 @@ The protocol is `POST /repl` with a JSON object, sent as
 `application/json`: `{"op": "open"}` answers `{"session", "namespace", "builds"}`;
 `{"op": "eval", "session", "code", "file", "line", "column", "print"}`
 answers `{"namespace", "results"}`, a result per form of `code` (a form that
-fails to compile or to run leaves the next to run, as under `--repl`; one
+fails to compile or to run leaves the next to run, as under `repl`; one
 that does not read ends them), each `{"warnings", "value", "ref"}` or `{"warnings",
 "error": {"phase", "diagnostic", "stack", "data"}}` with `phase` one of
 `compile`, `command` and `runtime`; `{"op": "close", "session"}` forgets the

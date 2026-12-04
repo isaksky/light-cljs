@@ -287,8 +287,8 @@ retention report covers runtime units. Later phases plug in here:
   (without `--out-dir`), and `release`, with or without `--esm`. Namespace builds go through
   `compiler::analyze_namespace_entry` and `prepare_application`, so the CLI
   holds the `PreparedApplication`; level-dependent reports go next to it, as
-  `--size-report` (the retention report, on stderr) does. `--eval` and
-  `--repl` have no level.
+  `--size-report` (the retention report, on stderr) does. Scripts (`-e`/`-m`/`FILE`/`-`) and
+  `repl` have no level.
 - **Ratchet.** `tests/support/ratchet_fixtures.rs` holds `FIXTURES`: the five
   Targets rows, `(+ 1 2)`, `(fn [& xs] xs)`, a keyword `case`, a
   `defrecord` with a protocol call, unused pure definitions and retained

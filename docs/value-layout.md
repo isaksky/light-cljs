@@ -3226,7 +3226,7 @@ This table describes the profiles considered during the migration.
 | release (`:advanced` and the other levels' output) | classes | per build | none |
 | dev builds (and the target-side REPL, hot reload) | classes | per build, stable across reloads | none |
 | macro host, compile-time runtime (V8 build) | classes | fixed (`$LKEY`) | per-load private field |
-| evaluator: `--eval`, `--repl`, folding (V8 build) | classes | fixed | per-load private field |
+| evaluator: `-e`/`-m`/scripts, `repl`, folding (V8 build) | classes | fixed | per-load private field |
 | QuickJS reference (`lightCljsWeakMapStores`) | classes | fixed | per-load `WeakSet` |
 
 **Release and dev builds** adopt the class layout and nothing else: after

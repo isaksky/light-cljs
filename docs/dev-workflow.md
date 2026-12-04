@@ -13,7 +13,7 @@ and a REPL whose forms evaluate in that same application, from the terminal
 and from an editor. No bundler, no JVM, no new crate dependency.
 
 The design builds on two things the project already has. The embedded
-session (`--repl`, `--eval`, `EvalSession`) compiles one form at a time
+session (`repl`, `-e`/`-m`/`FILE`, `EvalSession`) compiles one form at a time
 against a retained program and stores every definition in a registry that
 later code reads at each use, which is exactly the storage model reloading
 needs. And the compiler is fast enough that a watch loop can start by

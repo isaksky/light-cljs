@@ -284,7 +284,9 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
         has_input = true;
     }
     if !repl && options.input.is_none() {
-        return Err(format!("expected -e EXPR, -m NAMESPACE[/FUNCTION], FILE, or -\n{USAGE}").into());
+        return Err(
+            format!("expected -e EXPR, -m NAMESPACE[/FUNCTION], FILE, or -\n{USAGE}").into(),
+        );
     }
     Ok(Some(options))
 }
@@ -400,9 +402,7 @@ fn main_source(target: &str) -> Result<String> {
                 .any(|c| c.is_whitespace() || "()[]{}\"'`~@^;,#\\/".contains(c))
     };
     if !symbol(namespace) || !symbol(function) {
-        return Err(
-            format!("-m requires NAMESPACE or NAMESPACE/FUNCTION, got {target}").into(),
-        );
+        return Err(format!("-m requires NAMESPACE or NAMESPACE/FUNCTION, got {target}").into());
     }
     Ok(format!(
         "(require '{namespace})\n(apply {namespace}/{function} *command-line-args*)\n"

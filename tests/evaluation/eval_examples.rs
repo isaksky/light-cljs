@@ -89,7 +89,6 @@ fn every_compiled_example_runs_fresh_without_java_node_or_project_files() {
             .env("PATH", "")
             .current_dir(&dir)
             .args([
-                "--eval",
                 "--source-paths",
                 ".",
                 "--poll-budget",

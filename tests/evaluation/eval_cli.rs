@@ -317,7 +317,10 @@ fn repl_eof_reports_incomplete_input_once_and_errors_do_not_shift_history() {
     assert_eq!(error.matches("light-cljs:").count(), 1);
     assert!(error.contains("unexpected end of input"));
     assert!(error.contains("opened at <stdin>.cljc:2:1"));
-    let output = run(&["repl", "--poll-budget", "1000"], "(loop [] (recur))\n42\n");
+    let output = run(
+        &["repl", "--poll-budget", "1000"],
+        "(loop [] (recur))\n42\n",
+    );
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("poll budget"));
@@ -349,10 +352,7 @@ fn script_arguments_follow_the_input_as_command_line_args() {
         run(&["-e", "(vec *command-line-args*)", "a", "--", "--b"], ""),
         "[\"a\" \"--b\"]\n",
     );
-    ok(
-        run(&["-", "x"], "(first *command-line-args*)"),
-        "\"x\"\n",
-    );
+    ok(run(&["-", "x"], "(first *command-line-args*)"), "\"x\"\n");
     // `--` before the input: the first argument is the input.
     ok(run(&["--", script, "-z"], ""), "[\"-z\"]\n");
 }
@@ -680,10 +680,7 @@ fn time_prints_elapsed_milliseconds_under_eval_and_repl() {
         "\"Elapsed time: 2.250000 msecs\"\n3\n",
     );
     ok(
-        run(
-            &["repl"],
-            &format!("{clock}\n(time (+ 1 2))\n(time :k)\n"),
-        ),
+        run(&["repl"], &format!("{clock}\n(time (+ 1 2))\n(time :k)\n")),
         "nil\n\"Elapsed time: 2.250000 msecs\"\n3\n\"Elapsed time: 2.250000 msecs\"\n:k\n",
     );
     for (args, input) in [
@@ -921,7 +918,10 @@ fn v8_keeps_the_repl_and_eval_contract() {
     let stdout = "41\n42\n43\n1\n\"typed\"\n#object[cljs.core.Atom {:val nil}]\n\
                   #object[Promise [object Promise]]\n5\n#object[Promise [object Promise]]\n\
                   :after\n#object[Function]\nnil\n2\n#js {:k [1 {:a #{2}}]}\n";
-    let output = run(&["repl", "--engine", "v8", "--timeout-ms", "2000"], transcript);
+    let output = run(
+        &["repl", "--engine", "v8", "--timeout-ms", "2000"],
+        transcript,
+    );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{stderr}");
     assert_eq!(
@@ -945,12 +945,7 @@ fn v8_keeps_the_repl_and_eval_contract() {
     );
     ok(
         run(
-            &[
-                "--engine",
-                "v8",
-                "-e",
-                "(def a 1) (println :out) (+ a 1)",
-            ],
+            &["--engine", "v8", "-e", "(def a 1) (println :out) (+ a 1)"],
             "",
         ),
         ":out\n2\n",
@@ -958,10 +953,7 @@ fn v8_keeps_the_repl_and_eval_contract() {
     let output = run(&["--engine", "spidermonkey", "-e", "1"], "");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown engine spidermonkey"));
-    let output = run(
-        &["repl", "--connect", "127.0.0.1:1", "--engine", "v8"],
-        "",
-    );
+    let output = run(&["repl", "--connect", "127.0.0.1:1", "--engine", "v8"], "");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cljs-repl --connect"));
     let output = run(
@@ -1020,15 +1012,15 @@ fn light_cljs_edn_source_paths_are_discovered_and_overridden_by_flag() {
         child.wait_with_output().unwrap()
     };
     ok(run_in(&nested, &["-m", "app.main", "42", "3"], ""), "45\n");
-    ok(run_in(&nested, &["-m", "app.tool/run", "x"], ""), ":tool x\n");
+    ok(
+        run_in(&nested, &["-m", "app.tool/run", "x"], ""),
+        ":tool x\n",
+    );
     ok(
         run_in(&nested, &["-e", "(require 'app.tool) app.tool/origin"], ""),
         ":edn\n",
     );
-    ok(
-        run_in(&nested, &[script.to_str().unwrap()], ""),
-        ":edn\n",
-    );
+    ok(run_in(&nested, &[script.to_str().unwrap()], ""), ":edn\n");
     ok(
         run_in(&nested, &["-"], "(require 'app.tool) app.tool/origin\n"),
         ":edn\n",
@@ -1042,14 +1034,27 @@ fn light_cljs_edn_source_paths_are_discovered_and_overridden_by_flag() {
     ok(
         run_in(
             &nested,
-            &["--source-paths", alt.to_str().unwrap(), "-m", "app.tool/run", "x"],
+            &[
+                "--source-paths",
+                alt.to_str().unwrap(),
+                "-m",
+                "app.tool/run",
+                "x",
+            ],
             "",
         ),
         ":alt x\n",
     );
     let missing = run_in(
         &nested,
-        &["--source-paths", alt.to_str().unwrap(), "-m", "app.main", "1", "2"],
+        &[
+            "--source-paths",
+            alt.to_str().unwrap(),
+            "-m",
+            "app.main",
+            "1",
+            "2",
+        ],
         "",
     );
     assert!(!missing.status.success());

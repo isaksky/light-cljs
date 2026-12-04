@@ -767,7 +767,7 @@ output.
   - A target namespace only lazy references reach runs after the entry, so
     `@l` during the synchronous startup reads a Var not yet defined (`nil`)
     where a chunked build would throw; `load` resolves after it either way.
-    Under `--eval` and `--repl` the session runs promise jobs after each
+    In scripts and `repl` the session runs promise jobs after each
     top-level form (light-cljs-295), so there a `load` Promise's reactions
     have run by the next form.
 - **As built (light-cljs-272).** The Preparation bullet below, the stubs'

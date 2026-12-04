@@ -5,7 +5,7 @@
 //! asynchronous tests (including rejected awaits and `done` called twice),
 //! the persistent cache of test namespaces, and `--optimize advanced`
 //! removing tests nothing runs. Every program runs in Node at `none` and
-//! `advanced` and, where it needs no timers, in the embedded V8 of `--eval`.
+//! `advanced` and, where it needs no timers, in the embedded V8 of `-e`.
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -63,7 +63,7 @@ fn compile(dir: &Path, root: &Path, entry: &str, level: &str) -> String {
 /// What `entry` prints in Node when built at `none` and at `advanced`,
 /// asserted equal, and, when `embedded`, what requiring the namespace
 /// `entry_ns` (which loads `entry`'s namespaces without enabling console
-/// printing) prints in `--eval`.
+/// printing) prints in `-e`.
 fn run_everywhere(dir: &Path, root: &Path, entry: &str, embedded: Option<&str>) -> String {
     let none = relative(
         crate::canonical_json::node_stdout(&compile(dir, root, entry, "none")),
@@ -79,16 +79,15 @@ fn run_everywhere(dir: &Path, root: &Path, entry: &str, embedded: Option<&str>) 
             stdout(light_cljs(
                 dir,
                 &[
-                    "--eval",
                     "--source-paths",
                     root.to_str().unwrap(),
-                    "--text",
+                    "-e",
                     &format!("(require '{entry_ns})"),
                 ],
             )),
             root,
         );
-        assert_eq!(format!("{none}nil\n"), evaluated, "--eval differs");
+        assert_eq!(format!("{none}nil\n"), evaluated, "-e differs");
     }
     none
 }

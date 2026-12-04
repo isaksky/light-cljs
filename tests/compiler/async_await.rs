@@ -256,7 +256,7 @@ fn static_method_values_stay_detached_when_inlined() {
 
 /// `await` in the body of anything but an `^:async` function is upstream's
 /// failed assertion, located at the `await`: at the top level (also under
-/// `--eval`, where upstream has no top-level `await` either), in a plain
+/// `-e`, where upstream has no top-level `await` either), in a plain
 /// `fn`, and in a function nested in an `^:async` one, including the
 /// functions `#()`, `delay`, `lazy-seq`, `for` and type methods make.
 #[test]

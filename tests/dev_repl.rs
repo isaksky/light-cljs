@@ -1471,12 +1471,19 @@ fn cljs_repl_connect_multi_build_requires_id_and_binds_by_address() {
             "light-cljs cljs-repl app worker: takes one build id, the build the session is bound to; (light.dev/repl :ID) binds it to another\n".to_owned(),
         )
     );
-    let (code, stdout, stderr) = run_in(&outside, &["--repl", "--connect", &address], None, "");
+    let (code, stdout, stderr) = run_in(&outside, &["repl", "--connect", &address], None, "");
     assert_eq!(code, Some(1));
     assert_eq!(stdout, "");
     assert!(
         stderr.contains("cljs-repl --connect HOST:PORT"),
         "expected migration hint in stderr, got: {stderr:?}"
+    );
+    let (code, stdout, stderr) = run_in(&outside, &["--repl", "--connect", &address], None, "");
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("unknown flag: --repl"),
+        "expected unknown flag in stderr, got: {stderr:?}"
     );
 }
 

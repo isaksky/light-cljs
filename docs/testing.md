@@ -39,7 +39,7 @@ LIGHT_CLJS_UPDATE_CORE_OPERATIONS=1 cargo test --test compiler core_operations::
 Integration tests are grouped into a small number of binaries so they build and link once:
 
 - `compiler` (`tests/compiler/`)
-- `evaluation` (`tests/evaluation/` — evaluator, `--eval` CLI, and SCI reference suites)
+- `evaluation` (`tests/evaluation/` — evaluator, script/`repl` CLI, and SCI reference suites)
 - `frontend` (`tests/frontend/` — tokenizer, parser, analyzer, namespaces)
 - `execution`, `cli`, `provenance`, `benchmark_variants`
 
