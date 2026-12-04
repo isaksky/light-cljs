@@ -62,13 +62,21 @@ light-cljs cljs-repl worker    # terminal 2, from the same project
 # 42
 ```
 
-- Discovers the watch via `<:cache-root>/http.port` on `127.0.0.1` and binds the session to `ID` in its entry namespace (as if starting with `(light.dev/repl :ID)`).
+To connect directly by address—for a flag-defined `watch --entry ... --serve PORT` or a non-loopback watch—pass `--connect HOST:PORT` (which reads no `light-cljs.edn`):
+
+```sh
+light-cljs cljs-repl --connect 127.0.0.1:9630
+light-cljs cljs-repl worker --connect 127.0.0.1:9630   # required when the watch runs several builds
+```
+
+- Without `--connect`, discovers the watch via `<:cache-root>/http.port` on `127.0.0.1` and binds the session to `ID` in its entry namespace (as if starting with `(light.dev/repl :ID)`).
+- With `--connect HOST:PORT` and no `ID`, binds to the watch's only build; if the server runs several builds, an `ID` is required and the error lists the active builds.
 - Accepts `--print-length N` and `--print-level N`.
 - Never auto-starts a watch; if none is running or `ID` is not watched, it exits with an error listing the active builds.
 
 ### Switching builds inside a watch REPL
 
-Any REPL connected to a `watch` (nREPL or `--repl --connect`) starts bound to the first watched build in its entry namespace:
+An nREPL session connected to a `watch` starts bound to the first watched build in its entry namespace, and any connected REPL (`cljs-repl` or nREPL) can switch builds:
 
 - `(light.dev/repl :worker)` switches the session to another watched build (returns `[:selected :worker]`).
 - `(light.dev/runtimes)` lists connected runtimes across all builds, each tagged with `:build`.
@@ -236,7 +244,7 @@ light-cljs --watch --entry app.main --source-paths examples/dev --out-dir /tmp/l
   - Starts from the persistent cache (`.light-cljs/cache` or `--cache-dir DIR`) in a single V8 macro host; with `--no-cache`, writes the startup build before loading the watch session. Only startup reads or writes the cache; deleting the cache directory leaves a running watch intact.
   - Accepts `--cache-blocker NS` (repeatable) and the macro limit flags (`--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms`, `--macro-memory-limit`, `--macro-poll-budget`). Expansion and node budgets reset per watch step; deadline and poll budget reset per namespace reload. Macros see stub JS packages.
 - **`--serve PORT [--serve-host HOST] [--reload-dependents]`** serves the build at `http://127.0.0.1:PORT/` (default fallback console page at `/` if no `index.html` exists), serves source-mapped files, and pushes reload events over SSE. `client.js` runs `^:dev/before-load` and `^:dev/after-load` hooks, preserves `defonce` state, skips `^:dev/once` namespaces on reload, displays an error/warning overlay with locations, catches up late connections, and reconnects across restarts. `--reload-dependents` reloads all downstream namespaces (shadow-cljs `:full` strategy). Note: connected pages execute pushed code, so bind non-loopback hosts only on trusted networks.
-- **`--repl --connect HOST:PORT`** connects a terminal REPL to a running dev server: compiles forms in the watch's program, evaluates them in the most recently connected browser or Node runtime, maps runtime stack traces to source locations, preserves `*1`/`*2`/`*3`/`*e`, and returns non-finite values as numbered references (`;; ref 1` on stderr) inspectable with `(light.dev/ref 1)` and `(light.dev/inspect 1)`.
+- **`cljs-repl [ID] --connect HOST:PORT`** connects a terminal REPL to a running dev server without reading `light-cljs.edn`: compiles forms in the watch's program, evaluates them in the most recently connected browser or Node runtime, maps runtime stack traces to source locations, preserves `*1`/`*2`/`*3`/`*e`, and returns non-finite values as numbered references (`;; ref 1` on stderr) inspectable with `(light.dev/ref 1)` and `(light.dev/inspect 1)`. With no `ID`, binds to the watch's only build (requiring an `ID` if the watch runs several builds).
 - **nREPL (`--nrepl PORT`, `--no-nrepl`):** editors can connect over nREPL on the HTTP port (unless `--no-nrepl`) or on `--nrepl PORT` (`0` picks a free port and writes `.nrepl-port`). Supports `clone`, `close`, `describe`, `eval` (with `ns`), `load-file`, `interrupt`, `completions`, `lookup`, and `ls-sessions`; completions and lookups are answered directly from the watch's compiler metadata.
 
 See [docs/evaluation.md](evaluation.md#watch) for full watch, serve, connected REPL, and nREPL details.

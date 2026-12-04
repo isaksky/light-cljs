@@ -482,7 +482,9 @@ client runs in a page and in Node, where the test driver connects it.
 
 ### The connected REPL
 
-`--repl --connect HOST:PORT` is a thin client: it reads forms as today,
+`light-cljs cljs-repl [ID] --connect HOST:PORT` (and `light-cljs cljs-repl ID`,
+which reads the port from `<:cache-root>/http.port`) is a thin client: it reads
+forms as today,
 posts their text to the server, and prints what comes back. The server
 compiles with its `DevSession`, so REPL definitions and watch recompiles
 share one program and one current namespace per connection. Printing
@@ -536,8 +538,10 @@ finishes the form it was sent. A `load-file` evaluates the file's text as
 
 As built (light-cljs-407; [build-configuration.md](build-configuration.md),
 "Several builds in one process"): a watch of several builds, `light-cljs
-watch app worker`, has one REPL for all of them. A session, of nREPL on
-either port or of `--repl --connect`, starts bound to the first build named;
+watch app worker`, has one REPL for all of them. An nREPL session on
+either port starts bound to the first build named, and `cljs-repl ID`
+(or `cljs-repl ID --connect HOST:PORT`, required when the watch runs several
+builds) starts bound to `:ID`;
 `(light.dev/repl :worker)`, as shadow-cljs's `(shadow.cljs.devtools.api/repl
 :worker)`, binds it to the worker: its forms, completions and lookups go to
 the worker's thread as `ReplRequest`s, its units to the worker's runtimes,

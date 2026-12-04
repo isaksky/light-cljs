@@ -749,15 +749,19 @@ edited sources (tests/compiler/dev_build.rs).
 
 ## Connected REPL
 
-`light-cljs --repl --connect HOST:PORT [--print-length N] [--print-level N]`
-(light-cljs-288; the design is "The connected REPL" in
+`light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]`
+(light-cljs-288, light-cljs-1183; the design is "The connected REPL" in
 [dev-workflow.md](dev-workflow.md#the-connected-repl)) is a REPL whose forms
-run in the pages and Node runtimes of a `--watch --serve` dev server:
+run in the pages and Node runtimes of a running watch's dev server (without
+reading `light-cljs.edn`; `light-cljs cljs-repl ID` connects via
+`<:cache-root>/http.port` instead). With `--connect` and no `ID`, it binds to
+the watch's only build; if the server runs several builds, an `ID` is required
+and the error lists them:
 
 ```sh
-light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630
+light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630
 # in another terminal, with the page open:
-light-cljs --repl --connect localhost:9630
+light-cljs cljs-repl --connect localhost:9630
 app.main=> (swap! app.state/state update :clicks inc)
 {:clicks 2, :card #app.view.Card{:label "clicks", :clicks 1}}
 ```
@@ -776,7 +780,7 @@ entry namespace to begin with, which the prompt shows; `in-ns`, `ns` and
 `require` work as under `--repl`. The runtime runs the form's unit in that
 namespace and prints the value with `pr-str` under the print options the
 client sends (`--print-length` 100 and `--print-level` 20 unless given, as
-`--repl`), and the client prints that text on stdout. `--repl --connect`
+`--repl`), and the client prints that text on stdout. `cljs-repl`
 takes no other evaluation option, since nothing runs in the client.
 
 - **History.** The runtime keeps each session's `*1`, `*2`, `*3` and `*e`:
@@ -826,7 +830,7 @@ takes no other evaluation option, since nothing runs in the client.
   the runtime's console, not to the terminal.
 
 The protocol is `POST /repl` with a JSON object, sent as
-`application/json`: `{"op": "open"}` answers `{"session", "namespace"}`;
+`application/json`: `{"op": "open"}` answers `{"session", "namespace", "builds"}`;
 `{"op": "eval", "session", "code", "file", "line", "column", "print"}`
 answers `{"namespace", "results"}`, a result per form of `code` (a form that
 fails to compile or to run leaves the next to run, as under `--repl`; one
@@ -860,7 +864,7 @@ could send.
 `light-cljs --watch ... --serve PORT [--nrepl PORT]` (light-cljs-289; the
 design is "The connected REPL" in
 [dev-workflow.md](dev-workflow.md#the-connected-repl)) also serves nREPL, the
-protocol editors speak, to the same runtimes as `--repl --connect`:
+protocol editors speak, to the same runtimes as `cljs-repl`:
 
 ```sh
 light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630 --nrepl 0
@@ -885,7 +889,7 @@ An nREPL session is a connected REPL's session: its forms compile with the
 watch's session in its namespace, run in its runtime (the most recently
 connected one, until `(light.dev/select! ID)`), which prints the value under
 the default print options and keeps `*1`, `*2`, `*3` and `*e`, exactly as
-under `--repl --connect`. The operations, each answered with the request's
+under `cljs-repl`. The operations, each answered with the request's
 `id` and `session` and a last response whose `status` has `done`:
 
 - **`clone`** opens a session, in the namespace and with the runtime choice
@@ -900,7 +904,7 @@ under `--repl --connect`. The operations, each answered with the request's
   `file` (`<nrepl>` by default), after making `ns` the session's namespace
   when given. Each form answers `value`, the printed value, and `ns`, the
   namespace after it; a form that fails answers `err` with the text
-  `--repl --connect` prints for it (located, a runtime error with its mapped
+  `cljs-repl` prints for it (located, a runtime error with its mapped
   stack and an `ex-info`'s data) and then `ex` and `root-ex`
   (`light-cljs/compile-error`, `light-cljs/runtime-error` or
   `light-cljs/command-error`) with `status` `eval-error`, and the next form

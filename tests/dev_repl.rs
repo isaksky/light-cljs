@@ -1,4 +1,4 @@
-//! `--repl --connect` (docs/dev-workflow.md, "The connected REPL" and
+//! `cljs-repl --connect` (docs/dev-workflow.md, "The connected REPL" and
 //! "Phase 4: connected REPL and nREPL"), run as subprocesses: a `--watch
 //! --serve 0` process on a copy of examples/dev bound to 127.0.0.1, Node
 //! runtimes (the Phase 0 driver, tests/support/dev_execution.mjs, with
@@ -227,7 +227,7 @@ impl Watch {
 
 /// A terminal client connected to the server at `address`, with `flags`.
 fn connect(address: &str, flags: &[&str]) -> Repl {
-    let mut args = vec!["--repl", "--connect", address];
+    let mut args = vec!["cljs-repl", "--connect", address];
     args.extend(flags);
     client(&args, |_| {})
 }
@@ -274,7 +274,7 @@ struct Runtime {
     _lines: Receiver<String>,
 }
 
-/// A `--repl --connect` client.
+/// A `cljs-repl` client.
 struct Repl {
     _process: Process,
     stdin: ChildStdin,
@@ -758,7 +758,7 @@ fn pages_cannot_evaluate() {
 
 /// `light-cljs watch features` on a temporary copy of examples/features
 /// (docs/build-configuration.md, "Several builds in one process"): a
-/// `--repl --connect` session starts bound to `:features`, in its entry,
+/// `cljs-repl --connect` session starts bound to `:features`, in its entry,
 /// `(light.dev/repl :features)` binds it there again, and an id the watch
 /// does not run, or an argument that is not one keyword, is an exact error
 /// that leaves the session as it was. A runtime of the build is listed with
@@ -858,7 +858,7 @@ const MULTI: &str = concat!(
 
 #[cfg(light_v8)]
 /// `light-cljs watch app worker` on a temporary copy of the multi fixture:
-/// a `--repl --connect` session evaluates in the app's runtime, then after
+/// a `cljs-repl app --connect` session evaluates in the app's runtime, then after
 /// `(light.dev/repl :worker)` in the worker's, in its entry namespace, then
 /// back in the app's, with a form after the command in the same input,
 /// each reading a Var only its build defines and its runtime's process ID.
@@ -884,7 +884,7 @@ fn connected_repl_switches_between_app_and_worker() {
     };
     let (app, worker) = (runtime("app"), runtime("worker"));
     let (app_pid, worker_pid) = (app.child.id(), worker.child.id());
-    let mut repl = connect(&address, &[]);
+    let mut repl = connect(&address, &["app"]);
     assert_eq!(
         repl.value("[app.build-info/built-by (.-pid js/process)]"),
         format!("[\"light-cljs\" {app_pid}]")
@@ -1182,7 +1182,7 @@ fn cljs_repl_errors() {
         (
             &["cljs-repl", "features", "--engine", "v8"],
             None,
-            "light-cljs cljs-repl features: --engine is not a flag of cljs-repl, which connects to a running watch; it takes --print-length and --print-level\n".to_owned(),
+            "light-cljs cljs-repl features: --engine is not a flag of cljs-repl, which connects to a running watch; it takes --connect, --print-length and --print-level\n".to_owned(),
         ),
         (
             &["cljs-repl", "features", "--print-level", "x"],
@@ -1300,5 +1300,182 @@ fn repl_requires_cljs_pprint_and_pp_prints_star_1() {
     assert_eq!(
         repl.value("(with-out-str (binding [pp/*print-right-margin* 20] (pp)))"),
         "\"{:alpha [1 2 3],\\n :beta [4 5 6]}\\n\""
+    );
+}
+
+#[cfg(light_v8)]
+/// A flag-defined `watch` started on a port (no `light-cljs.edn`) can be
+/// reached with `cljs-repl --connect 127.0.0.1:PORT` and evaluates forms in
+/// its runtime, accepting `--print-length` and `--print-level`. Passing a
+/// build id against an unnamed watch reports that the watch runs no named
+/// builds.
+#[test]
+fn cljs_repl_connect_reaches_flag_defined_watch() {
+    let dir = TempDir::new("dev-repl-connect-flag-watch");
+    fs::create_dir_all(dir.join("src/app")).unwrap();
+    fs::write(
+        dir.join("src/app/main.cljs"),
+        "(ns app.main)\n(defn greet [] \"from-flag-watch\")\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["watch", "--entry", "app.main", "--source-paths"])
+        .arg(dir.join("src"))
+        .arg("--out-dir")
+        .arg(dir.join("dev"))
+        .args(["--poll-ms", "20", "--serve", "0", "--no-cache"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let watch_lines = lines(child.stderr.take().unwrap());
+    let _watch = Process(child);
+    let (_, serving) = until(&watch_lines, "light-cljs: serving ", "watch");
+    let address = serving
+        .rsplit_once(" at http://")
+        .and_then(|(_, url)| url.strip_suffix('/'))
+        .unwrap_or_else(|| panic!("no address in {serving:?}"))
+        .to_owned();
+    assert!(address.starts_with("127.0.0.1:"), "{serving}");
+    until(&watch_lines, "light-cljs: built ", "watch");
+
+    let mut runtime = file_watch::node_runtime(
+        &dir.join("dev"),
+        &format!("http://{address}/events"),
+        1_000_000,
+    );
+    runtime.until("message hello ");
+
+    assert_eq!(
+        run_in(
+            &dir,
+            &[
+                "cljs-repl",
+                "--connect",
+                &address,
+                "--print-length",
+                "2",
+                "--print-level",
+                "2",
+            ],
+            None,
+            "(+ 1 2)\n(greet)\n(vec (range 5))\n",
+        ),
+        (
+            Some(0),
+            "3\n\"from-flag-watch\"\n[0 1 ...]\n".to_owned(),
+            ";; ref 1\n".to_owned(),
+        )
+    );
+    assert_eq!(
+        run_in(
+            &dir,
+            &["cljs-repl", "app", "--connect", &address],
+            None,
+            "(+ 1 2)\n",
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl app: the watch runs no named builds: light.dev/repl switches between the builds of light-cljs watch ID ...\n".to_owned(),
+        )
+    );
+}
+
+#[cfg(light_v8)]
+/// Against a watch running several builds, `cljs-repl --connect HOST:PORT`
+/// without a build id refuses and lists the builds the watch runs; with a
+/// build id (before or after `--connect`, with or without its colon) it binds
+/// directly to that build without reading `light-cljs.edn`.
+#[test]
+fn cljs_repl_connect_multi_build_requires_id_and_binds_by_address() {
+    let (_dir, project) = file_watch::project("dev-repl-connect-multi", Path::new(MULTI));
+    let mut watch = file_watch::Light::spawn(
+        &project,
+        &["watch", "app", "worker"],
+        Some("{:http {:port 0} :nrepl false}"),
+    );
+    let (address, _, _) = watch.serving();
+    watch.until("[:app] built ");
+    watch.until("[:worker] built ");
+    let mut worker = file_watch::node_runtime(
+        &project.join("out/worker"),
+        &format!("http://{address}/worker/events"),
+        1_000_000,
+    );
+    worker.until("message load replay ");
+
+    // Run from an unrelated directory containing an invalid light-cljs.edn to
+    // prove --connect never reads the file.
+    let outside = TempDir::new("dev-repl-connect-outside");
+    fs::write(outside.join("light-cljs.edn"), "{:broken").unwrap();
+
+    assert_eq!(
+        run_in(
+            &outside,
+            &["cljs-repl", "--connect", &address],
+            None,
+            "(+ 1 2)\n"
+        ),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "light-cljs cljs-repl: the watch at {address} runs several builds (:app, :worker); pass a build id\n"
+            ),
+        )
+    );
+    for args in [
+        vec!["cljs-repl", "worker", "--connect", &address],
+        vec!["cljs-repl", "--connect", &address, ":worker"],
+    ] {
+        assert_eq!(
+            run_in(&outside, &args, None, "[(str *ns*) (jobs/run 2)]\n"),
+            (Some(0), "[\"app.worker\" 42]\n".to_owned(), String::new()),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        run_in(&outside, &["cljs-repl", "--connect"], None, ""),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl: --connect requires HOST:PORT\n".to_owned(),
+        )
+    );
+    assert_eq!(
+        run_in(
+            &outside,
+            &["cljs-repl", ":", "--connect", &address],
+            None,
+            ""
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl :: build id cannot be empty\n".to_owned(),
+        )
+    );
+    assert_eq!(
+        run_in(
+            &outside,
+            &["cljs-repl", "app", "worker", "--connect", &address],
+            None,
+            ""
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl app worker: takes one build id, the build the session is bound to; (light.dev/repl :ID) binds it to another\n".to_owned(),
+        )
+    );
+    let (code, stdout, stderr) = run_in(&outside, &["--repl", "--connect", &address], None, "");
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("cljs-repl --connect HOST:PORT"),
+        "expected migration hint in stderr, got: {stderr:?}"
     );
 }

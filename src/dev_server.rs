@@ -18,7 +18,7 @@
 //!   `invoke` with its request ID and its runtime ID, and hands it to the
 //!   requester when that runtime was the one asked (`409 Conflict` when
 //!   another was, and the request still waits).
-//! - `POST /repl` is the connected REPL's (`--repl --connect`): it opens
+//! - `POST /repl` is the connected REPL's (`cljs-repl`): it opens
 //!   sessions, each with its namespace and chosen runtime, and evaluates
 //!   their forms, compiled by the thread that owns the watch's session
 //!   ([`DevServer::serve_repl`], [`crate::dev_repl`]) and run by a runtime.
@@ -1717,7 +1717,9 @@ fn respond_json(stream: &mut TcpStream, status: &str, json: &str) -> io::Result<
 
 /// `POST /repl`: a connected REPL's request, a JSON object with an `op`:
 ///
-/// - `open`: start a session; `{"session", "namespace"}`.
+/// - `open`: start a session; `{"session", "namespace", "builds"}`, where
+///   `builds` lists the server's named build ids in watch order (empty for a
+///   flag-defined watch).
 /// - `eval`: evaluate `code`, the text of forms that start at `line` and
 ///   `column` of `file`, in the session's namespace on its runtime, printed
 ///   under `print`; `{"namespace", "results"}`, a result per form; a form that does
@@ -1770,7 +1772,19 @@ fn repl(stream: &mut TcpStream, site: &Site, home: MountId, request: &Request) -
             json_string(&mut body, &id);
             body.push_str(",\"namespace\":");
             json_string(&mut body, &namespace);
-            body.push('}');
+            body.push_str(",\"builds\":[");
+            for (index, name) in site
+                .mounts
+                .iter()
+                .filter_map(|mount| mount.name.as_deref())
+                .enumerate()
+            {
+                if index > 0 {
+                    body.push(',');
+                }
+                json_string(&mut body, name);
+            }
+            body.push_str("]}");
             respond_json(stream, "200 OK", &body)
         }
         Some("close") => {

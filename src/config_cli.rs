@@ -17,7 +17,9 @@
 //! flags.
 //!
 //! `cljs-repl ID` ([`cljs_repl`]) runs no build: it reads the file for its
-//! builds and `:cache-root`, and connects `--repl --connect`'s client to
+//! builds and `:cache-root`, and connects the REPL client to the running
+//! watch's port. `cljs-repl [ID] --connect HOST:PORT` connects directly to a
+//! watch serving at `HOST:PORT` without reading `light-cljs.edn`.
 //! the running watch whose port is in `<:cache-root>/http.port`, bound to
 //! build ID.
 //!
@@ -548,23 +550,114 @@ fn find_build(
     })
 }
 
-/// `light-cljs cljs-repl ID [--print-length N] [--print-level N]`: the
-/// `--repl --connect 127.0.0.1:PORT` client on the port the running watch
-/// wrote to `<:cache-root>/http.port`, its session bound to build ID before
-/// the first form is read, as `(light.dev/repl :ID)` binds it
-/// (docs/build-configuration.md, "Commands"). It never starts a watch.
-pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let mut args = args.peekable();
-    let mut typed = Vec::new();
-    while let Some(arg) = args.next_if(|arg| !arg.to_string_lossy().starts_with('-')) {
-        typed.push(arg.to_string_lossy().into_owned());
-    }
+fn cljs_repl_words(typed: &[String]) -> String {
     let mut words = "cljs-repl".to_owned();
-    for id in &typed {
+    for id in typed {
         words.push(' ');
         words.push_str(id);
     }
+    words
+}
+
+/// `light-cljs cljs-repl ID [--print-length N] [--print-level N]` or
+/// `light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]`:
+/// connects the terminal REPL client either to the running watch that wrote
+/// `<:cache-root>/http.port` (binding to build `ID`), or directly to `HOST:PORT`
+/// without reading `light-cljs.edn` (binding to the watch's sole build when no
+/// `ID` is given, or requiring an `ID` if the watch runs several builds). It
+/// never starts a watch.
+pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let mut args = args.peekable();
+    let mut typed = Vec::new();
+    let mut connect: Option<String> = None;
+    let mut print = crate::eval_cli::print_defaults();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text.starts_with('-') {
+            let flag = text.into_owned();
+            match flag.as_str() {
+                "--help" | "-h" => {
+                    crate::print_help();
+                    return Ok(());
+                }
+                "--connect" => {
+                    let words = cljs_repl_words(&typed);
+                    let value = args
+                        .next()
+                        .ok_or_else(|| failure(&words, "--connect requires HOST:PORT"))?
+                        .into_string()
+                        .map_err(|_| failure(&words, "--connect requires HOST:PORT"))?;
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(failure(&words, "--connect requires HOST:PORT"));
+                    }
+                    connect = Some(value);
+                }
+                _ => {
+                    let words = cljs_repl_words(&typed);
+                    if !crate::eval_cli::print_flag(&flag, &mut args, &mut print)
+                        .map_err(|error| failure(&words, error))?
+                    {
+                        return Err(failure(
+                            &words,
+                            format!(
+                                "{flag} is not a flag of cljs-repl, which connects to a running watch; it \
+                                 takes --connect, --print-length and --print-level"
+                            ),
+                        ));
+                    }
+                }
+            }
+        } else {
+            typed.push(text.into_owned());
+        }
+    }
+    let words = cljs_repl_words(&typed);
     let words = words.as_str();
+
+    if let Some(address) = connect {
+        let build_name = match &typed[..] {
+            [] => None,
+            [id] => {
+                let name = id.strip_prefix(':').unwrap_or(id);
+                if name.is_empty() {
+                    return Err(failure(words, "build id cannot be empty"));
+                }
+                Some(name)
+            }
+            _ => {
+                return Err(failure(
+                    words,
+                    "takes one build id, the build the session is bound to; (light.dev/repl :ID) \
+                     binds it to another",
+                ));
+            }
+        };
+        let mut connection = crate::repl_connect::Connection::open(&address).map_err(|error| {
+            failure(
+                words,
+                format!("cannot open a REPL session at {address}: {error}"),
+            )
+        })?;
+        if let Some(name) = build_name {
+            if let Err(error) = connection.bind(name, &print) {
+                connection.close();
+                return Err(failure(words, error));
+            }
+        } else if connection.builds().len() > 1 {
+            let names = connection
+                .builds()
+                .iter()
+                .map(|name| format!(":{name}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            connection.close();
+            return Err(failure(
+                words,
+                format!("the watch at {address} runs several builds ({names}); pass a build id"),
+            ));
+        }
+        return crate::repl_connect::repl(connection, &print);
+    }
 
     let environment = |name: &str| std::env::var(name).ok();
     let (path, file) = discover(words, &environment)?;
@@ -589,21 +682,6 @@ pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<
         }
     };
     let build = find_build(&file, &path, id, words)?;
-    let mut print = crate::eval_cli::print_defaults();
-    while let Some(arg) = args.next() {
-        let flag = arg.to_string_lossy().into_owned();
-        if !crate::eval_cli::print_flag(&flag, &mut args, &mut print)
-            .map_err(|error| failure(words, error))?
-        {
-            return Err(failure(
-                words,
-                format!(
-                    "{flag} is not a flag of cljs-repl, which connects to a running watch; it \
-                     takes --print-length and --print-level"
-                ),
-            ));
-        }
-    }
 
     // The watch writes `http.port` under the file's `:cache-root` of its
     // dev settings (layers 1-5), which no flag moves; the build's output

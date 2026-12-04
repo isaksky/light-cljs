@@ -1020,5 +1020,13 @@ fn v8_keeps_the_repl_and_eval_contract() {
         "",
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--engine does not apply"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cljs-repl --connect"));
+    let output = run(
+        &["cljs-repl", "--connect", "127.0.0.1:1", "--engine", "v8"],
+        "",
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--engine is not a flag of cljs-repl")
+    );
 }

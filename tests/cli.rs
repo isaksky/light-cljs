@@ -2758,7 +2758,7 @@ fn a_build_stopped_at_its_deadline_writes_no_output_at_any_job_count() {
     }
 }
 
-/// Flag-started commands (`--compile`, `--watch`, `--eval`, `--repl --connect`)
+/// Flag-started commands (`--compile`, `--watch`, `--eval`), `cljs-repl --connect`,
 /// and `debug` commands never read `light-cljs.edn`
 /// (docs/build-configuration.md, principle 23): from a directory holding one
 /// that would fail to validate, they print, exit and write byte for byte what
@@ -2867,7 +2867,7 @@ fn flag_and_debug_commands_never_read_the_configuration_file() {
         &["--compile", "--entry", "app.missing", "--source-paths", "."],
         &["--eval", "(+ 1 2)"],
         // Port 1 refuses the connection.
-        &["--repl", "--connect", "127.0.0.1:1"],
+        &["cljs-repl", "--connect", "127.0.0.1:1"],
         &[
             "--watch",
             "--entry",
