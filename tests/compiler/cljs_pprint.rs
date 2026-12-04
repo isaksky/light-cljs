@@ -4,7 +4,7 @@
 //! `pprint-logical-block` / `print-length-loop` / `pprint-newline` /
 //! `pprint-indent`, and public utilities across `--compile` (`none`, `prepare`,
 //! `advanced`), cached builds, `--eval`, `--repl`, macro-time `cl-format`, and
-//! `--source-root` override (light-cljs-1169).
+//! `--source-paths` override (light-cljs-1169).
 use crate::temp_dir::TempDir;
 use light_cljs::compiler::analyze_namespace_entry_with_dependencies;
 use light_cljs::dependency_manifest::{RequireForm, RequireTarget, SourceOrigin};
@@ -364,7 +364,7 @@ fn compile_pprint_surface_across_optimization_levels() {
                 level,
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root_text,
                 "--no-cache",
             ],
@@ -447,7 +447,7 @@ fn clojure_pprint_fallback_and_private_surface() {
                 "--compile",
                 "--entry",
                 "app.bad",
-                "--source-root",
+                "--source-paths",
                 root.to_str().unwrap(),
                 "--no-cache",
             ],
@@ -501,7 +501,7 @@ fn cached_build_and_macro_time_cl_format() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root_text,
             "--no-cache",
         ],
@@ -517,7 +517,7 @@ fn cached_build_and_macro_time_cl_format() {
                 "--compile",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root_text,
                 "--cache-dir",
                 cache.to_str().unwrap(),
@@ -620,7 +620,7 @@ fn an_explicit_source_root_overrides_bundled_cljs_pprint() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root_text,
             "--no-cache",
         ],
@@ -638,7 +638,7 @@ fn an_explicit_source_root_overrides_bundled_cljs_pprint() {
         assert_eq!(
             stdout(light_cljs(
                 dir.path(),
-                &[mode, "--source-root", root_text],
+                &[mode, "--source-paths", root_text],
                 &input
             )),
             expected_mode,
@@ -708,7 +708,7 @@ fn pprint_set_array_and_pqueue_match_original_format_strings() {
                 level,
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root_text,
                 "--no-cache",
             ],

@@ -176,7 +176,7 @@ const VALUED: [&str; 10] = [
 /// The flags after the build ids: layer 6 of "Precedence".
 #[derive(Default)]
 struct CommandFlags {
-    /// `--entry`, `--source-root` and `--out-dir`.
+    /// `--entry`, `--source-paths` and `--out-dir`.
     namespace: NamespaceFlags,
     /// Every flag `--compile` collects.
     compile: CompileFlags,
@@ -874,7 +874,7 @@ fn check_directories(
             .namespace
             .roots
             .iter()
-            .map(|root| given(root, "--source-root"))
+            .map(|root| given(root, "--source-paths"))
             .collect()
     };
     if let Some(root) = roots.iter().find(|root| root.path == out.path) {
@@ -926,7 +926,7 @@ fn apply_flags(
     if !roots.is_empty() {
         let typed = roots
             .iter()
-            .map(|root| format!("--source-root {}", root.display()))
+            .map(|root| format!("--source-paths {}", root.display()))
             .collect::<Vec<_>>()
             .join(" ");
         let paths = roots

@@ -262,7 +262,7 @@
     (doseq [{:keys [id ns]} twin-programs]
       (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))]
         (fs/delete-tree out-dir)
-        (sh! {} bin "--compile" "--reloadable" "--entry" ns "--source-root" "src"
+        (sh! {} bin "--compile" "--reloadable" "--entry" ns "--source-paths" "src"
              "--cache-dir" cache-dir "--out-dir" out-dir)
         (write-light-dev-runner! out-dir))
       (sh! {} "clojure" "-M:shadow" "compile" id))
@@ -273,7 +273,7 @@
         (doseq [tool tools {:keys [id ns]} progs]
           (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))
                 cmd (case tool
-                      :light [bin "--compile" "--reloadable" "--entry" ns "--source-root" "src"
+                      :light [bin "--compile" "--reloadable" "--entry" ns "--source-paths" "src"
                               "--cache-dir" cache-dir "--stats" "--out-dir" out-dir]
                       :shadow ["clojure" "-M:shadow" "compile" id])
                 {:keys [sample]} (timed-run here cmd)]
@@ -298,7 +298,7 @@
     (doseq [{:keys [id ns]} twin-programs]
       (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))]
         (fs/delete-tree out-dir)
-        (sh! {} bin "--compile" "--reloadable" "--entry" ns "--source-root" "src"
+        (sh! {} bin "--compile" "--reloadable" "--entry" ns "--source-paths" "src"
              "--cache-dir" cache-dir "--out-dir" out-dir)
         (write-light-dev-runner! out-dir))
       (sh! {} "clojure" "-M:shadow" "compile" id)
@@ -339,9 +339,9 @@
     (fs/delete-tree cache-adv)
     ;; Warm caches before edits
     (doseq [{:keys [id ns]} twin-programs]
-      (sh! {} bin "--compile" "--optimize" "prepare" "--entry" ns "--source-root" "src"
+      (sh! {} bin "--compile" "--optimize" "prepare" "--entry" ns "--source-paths" "src"
            "--cache-dir" cache-prep "--out-dir" (str (fs/path here (str "out/bench-leaf-prep-" id))))
-      (sh! {} bin "--compile" "--optimize" "advanced" "--entry" ns "--source-root" "src"
+      (sh! {} bin "--compile" "--optimize" "advanced" "--entry" ns "--source-paths" "src"
            "--cache-dir" cache-adv "--out-dir" (str (fs/path here (str "out/bench-leaf-adv-" id))))
       (sh! {} "clojure" "-M:shadow" "compile" id))
     (with-all-restored files
@@ -359,10 +359,10 @@
               (doseq [mode modes {:keys [id ns]} progs]
                 (let [cmd (case mode
                             :light-prepare [bin "--compile" "--optimize" "prepare" "--entry" ns
-                                            "--source-root" "src" "--cache-dir" cache-prep "--stats"
+                                            "--source-paths" "src" "--cache-dir" cache-prep "--stats"
                                             "--out-dir" (str (fs/path here (str "out/bench-leaf-prep-" id)))]
                             :light-advanced [bin "--compile" "--optimize" "advanced" "--entry" ns
-                                             "--source-root" "src" "--cache-dir" cache-adv "--stats"
+                                             "--source-paths" "src" "--cache-dir" cache-adv "--stats"
                                              "--out-dir" (str (fs/path here (str "out/bench-leaf-adv-" id)))]
                             :shadow-compile ["clojure" "-M:shadow" "compile" id])
                       {:keys [sample stats-raw]} (timed-run here cmd)]
@@ -441,7 +441,7 @@
       (doseq [{:keys [id ns root]} order]
         (let [out-dir (str (fs/path here (str "out/bench-prep-" id)))
               cmd [bin "--compile" "--optimize" "prepare" "--entry" ns
-                   "--source-root" root "--no-cache" "--stats" "--out-dir" out-dir]
+                   "--source-paths" root "--no-cache" "--stats" "--out-dir" out-dir]
               {:keys [sample stats-raw]} (timed-run here cmd)]
           (swap! last-stats assoc id stats-raw)
           (log (format "  uncached-prepare r=%d %s wall=%.3fs peak=%.1fMB load=%.2f"
@@ -465,7 +465,7 @@
               _ (when (= tool :light) (fs/delete-tree out-dir))
               cmd (case tool
                     :light [bin "--compile" "--optimize" "advanced" "--entry" ns
-                            "--source-root" "src" "--no-cache" "--stats" "--out-dir" out-dir]
+                            "--source-paths" "src" "--no-cache" "--stats" "--out-dir" out-dir]
                     :shadow ["clojure" "-M:shadow" "release" id])
               {:keys [sample stats-raw]} (timed-run here cmd)]
           (when (= tool :light)
@@ -484,7 +484,7 @@
         (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))
               _ (fs/delete-tree out-dir)
               cmd [bin "--compile" "--optimize" "advanced" "--entry" ns
-                   "--source-root" "test" "--no-cache" "--stats" "--out-dir" out-dir]
+                   "--source-paths" "test" "--no-cache" "--stats" "--out-dir" out-dir]
               {:keys [sample stats-raw]} (timed-run here cmd)]
           (swap! last-stats assoc id stats-raw)
           (swap! acc update [:light id] (fnil conj []) sample))))
@@ -496,7 +496,7 @@
     (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))]
       (fs/delete-tree out-dir)
       (sh! {} bin "--compile" "--optimize" "advanced" "--entry" ns
-           "--source-root" "src" "--no-cache" "--out-dir" out-dir)
+           "--source-paths" "src" "--no-cache" "--out-dir" out-dir)
       (write-light-adv-runner! out-dir ns))
     (fs/delete-if-exists (fs/path here (str "out/shadow-" id ".js")))
     (sh! {} "clojure" "-M:shadow" "release" id)
@@ -543,7 +543,7 @@
       (fn [original]
         (let [lines (atom [])
               proc (process/process {:dir (str here) :out :stream :err :stream}
-                                    bin "--watch" "--entry" ns "--source-root" "src"
+                                    bin "--watch" "--entry" ns "--source-paths" "src"
                                     "--out-dir" out-dir "--cache-dir" cache-dir
                                     "--poll-ms" "50")
               pid (.pid ^Process (:proc proc))
@@ -624,7 +624,7 @@
     (doseq [r (range runs)
             :let [progs (if (even? r) test-programs (vec (rseq test-programs)))]]
       (doseq [{:keys [id ns]} progs]
-        (let [cmd [bin "test" ns "--source-root" "test" "--no-cache" "--stats"]
+        (let [cmd [bin "test" ns "--source-paths" "test" "--no-cache" "--stats"]
               {:keys [sample]} (timed-run here cmd)]
           (log (format "  test-uncached r=%d %s wall=%.3fs peak=%.1fMB load=%.2f"
                        r id (:wall-s sample) (:peak-memory-mb sample) (first (:load sample))))
@@ -632,11 +632,11 @@
     ;; Cached (warm once)
     (fs/delete-tree cache-dir)
     (doseq [{:keys [ns]} test-programs]
-      (sh! {} bin "test" ns "--source-root" "test" "--cache-dir" cache-dir))
+      (sh! {} bin "test" ns "--source-paths" "test" "--cache-dir" cache-dir))
     (doseq [r (range runs)
             :let [progs (if (even? r) test-programs (vec (rseq test-programs)))]]
       (doseq [{:keys [id ns]} progs]
-        (let [cmd [bin "test" ns "--source-root" "test" "--cache-dir" cache-dir "--stats"]
+        (let [cmd [bin "test" ns "--source-paths" "test" "--cache-dir" cache-dir "--stats"]
               {:keys [sample]} (timed-run here cmd)]
           (log (format "  test-cached r=%d %s wall=%.3fs peak=%.1fMB load=%.2f"
                        r id (:wall-s sample) (:peak-memory-mb sample) (first (:load sample))))

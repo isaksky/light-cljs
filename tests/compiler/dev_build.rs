@@ -1,5 +1,5 @@
 //! The dev build (docs/dev-workflow.md, "The dev build" and "Phase 0"):
-//! `--compile --entry NS --source-root DIR --reloadable --out-dir DIR`, run in
+//! `--compile --entry NS --source-paths DIR --reloadable --out-dir DIR`, run in
 //! Node by tests/support/dev_execution.mjs, the driver that also runs its
 //! `--optimize none` oracle and applies replaced units with the hook protocol.
 //! The phase oracles check the dev builds of their programs as well
@@ -80,7 +80,7 @@ fn dev_build(root: &Path, out: &Path) {
         "--no-cache",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root,
     ];
     assert_eq!(
@@ -124,7 +124,7 @@ fn example_dev_build_prints_what_the_none_build_prints() {
             "none",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             EXAMPLE,
         ]),
     )
@@ -430,7 +430,7 @@ fn namespaces_named_like_build_files_keep_their_own_unit_files() {
             "--no-cache",
             "--entry",
             "index",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(&root)
         .args(["--reloadable", "--out-dir"])
@@ -647,7 +647,7 @@ fn dev_builds_analyze_in_warning_mode() {
         "--no-cache",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root,
     ];
     let strict = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
@@ -827,7 +827,7 @@ fn reloadable_flags_are_checked() {
         "--no-cache",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         EXAMPLE,
     ];
     for (extra, message) in [
@@ -983,7 +983,7 @@ fn parallel_dev_build_matches_single_slot_byte_for_byte() {
                 "--no-cache",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root.to_str().unwrap(),
                 "--reloadable",
                 "--out-dir",
@@ -1068,7 +1068,7 @@ fn parallel_dev_build_preserves_accepted_nesting() {
                 "--no-cache",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root.to_str().unwrap(),
                 "--reloadable",
                 "--out-dir",
@@ -1221,7 +1221,7 @@ fn dev_build_and_cached_warning_mode_avoid_single_unit_pool_ping_pong() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root.to_str().unwrap(),
             "--reloadable",
             "--out-dir",

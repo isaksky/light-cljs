@@ -31,7 +31,7 @@ struct Build {
 fn build(dir: &Path) -> Build {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(dir)
-        .args(["--compile", "--entry", "app.main", "--source-root", "src"])
+        .args(["--compile", "--entry", "app.main", "--source-paths", "src"])
         .args(["--stats", "--cache-dir", "cache"])
         .output()
         .unwrap();

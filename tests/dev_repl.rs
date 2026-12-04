@@ -134,7 +134,7 @@ impl Watch {
     fn spawn(dir: &Path, port: &str, args: &[String]) -> (Process, Receiver<String>, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
-            .args(["--watch", "--entry", "app.main", "--source-root"])
+            .args(["--watch", "--entry", "app.main", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))

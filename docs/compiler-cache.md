@@ -64,7 +64,7 @@ test that contradicts one is recorded under a new "Open questions" section.
     accepts `{:namespace sym}` and `{:provider token :fingerprint string}`.
   - `(b/depend-on! :namespaces)` depends on a broad view: `:namespaces`,
     `:declarations` or `:config`.
-  - Paths resolve like namespaces, across every `--source-root`, and a path
+  - Paths resolve like namespaces, across every `--source-paths`, and a path
     found in two roots is an error. A path starting with `./` or `../` resolves
     against the file of the namespace being compiled, the expansion site, as
     `shadow.resource/inline` does.

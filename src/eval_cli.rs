@@ -24,7 +24,7 @@ pub const USAGE: &str = "Compiled JavaScript evaluation:
 
   --main, -m NAME    Require NAMESPACE from the source roots and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
-  --source-root DIR  Explicit .cljs/.cljc namespace roots (.cljs first)
+  --source-paths DIR Explicit .cljs/.cljc namespace roots (.cljs first)
   --engine NAME      JavaScript engine for the session (v8)
   --poll-budget N    Cooperative engine/compiler polls per operation
                      (--repl: 1000000; --eval: unlimited)
@@ -189,7 +189,7 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     positional = true;
                     continue;
                 }
-                "--source-root" => {
+                "--source-paths" => {
                     options.roots.push(argument(&mut args, flag)?.into());
                     continue;
                 }

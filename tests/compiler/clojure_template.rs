@@ -1,6 +1,6 @@
 //! The bundled `clojure.template`: `apply-template` and `do-template` called
 //! directly and from user macros, in `--compile` builds (uncached and cached),
-//! `--eval` and `--repl`, and overridden by an explicit `--source-root`.
+//! `--eval` and `--repl`, and overridden by an explicit `--source-paths`.
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -97,7 +97,7 @@ fn compile_runs_templates_directly_and_in_user_macros_uncached_and_cached() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root,
             "--no-cache",
         ],
@@ -112,7 +112,7 @@ fn compile_runs_templates_directly_and_in_user_macros_uncached_and_cached() {
                 "--compile",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root,
                 "--cache-dir",
                 cache.to_str().unwrap(),
@@ -171,7 +171,7 @@ fn eval_and_repl_require_the_bundled_template() {
             dir.path(),
             &[
                 "--eval",
-                "--source-root",
+                "--source-paths",
                 root,
                 "--text",
                 "(require 'app.main) @app.main/log",
@@ -183,7 +183,7 @@ fn eval_and_repl_require_the_bundled_template() {
     assert_eq!(
         stdout(light_cljs(
             dir.path(),
-            &["--repl", "--source-root", root],
+            &["--repl", "--source-paths", root],
             "(require '[app.macros :refer [swapped]])\n\
              (swapped 1 2 3 4)\n",
         )),
@@ -216,7 +216,7 @@ fn an_explicit_source_root_overrides_the_bundled_template() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root,
             "--no-cache",
         ],
@@ -227,7 +227,7 @@ fn an_explicit_source_root_overrides_the_bundled_template() {
         assert_eq!(
             stdout(light_cljs(
                 dir.path(),
-                &[mode, "--source-root", root],
+                &[mode, "--source-paths", root],
                 &format!("(require '[clojure.template :as t])\n{program}\n"),
             )),
             if mode == "--eval" {

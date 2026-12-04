@@ -251,7 +251,7 @@ fn optimize_after_release_replaces_the_advanced_default() {
                 level,
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root,
                 "--out-dir",
                 out.to_str().unwrap(),
@@ -308,7 +308,7 @@ fn config_after_the_command_replaces_a_config_key() {
     );
 }
 
-/// `--source-root` replaces `:source-paths`, resolved against the project
+/// `--source-paths` replaces `:source-paths`, resolved against the project
 /// directory, and `--out-dir` with one build id replaces `:output-dir`.
 #[test]
 fn source_root_and_out_dir_replace_the_files_values() {
@@ -328,7 +328,7 @@ fn source_root_and_out_dir_replace_the_files_values() {
             "app",
             "--optimize",
             "none",
-            "--source-root",
+            "--source-paths",
             "alt",
         ],
     );
@@ -644,7 +644,7 @@ fn a_watch_flag_after_release_is_refused_as_after_compile() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             "src",
             "--out-dir",
             "out/app",
@@ -866,7 +866,7 @@ fn release_omits_deftests_unless_load_tests_is_true() {
                     "--compile",
                     "--entry",
                     "app.core",
-                    "--source-root",
+                    "--source-paths",
                     "src",
                     "--optimize",
                     "advanced",
@@ -1017,9 +1017,9 @@ fn command_flags_are_applied_before_output_validation() {
              mode (:other's from --out-dir, :app's from light-cljs.edn:7:21)",
         ),
         (
-            &["release", "app", "--source-root", "out/app"],
+            &["release", "app", "--source-paths", "out/app"],
             "light-cljs release app: build :app writes out/app in release mode \
-             (light-cljs.edn:7:21), the source path \"out/app\" (--source-root); give it a \
+             (light-cljs.edn:7:21), the source path \"out/app\" (--source-paths); give it a \
              directory of its own",
         ),
         (

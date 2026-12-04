@@ -17,13 +17,13 @@ fn write(root: &Path, path: &str, source: &str) {
     fs::write(path, source).unwrap();
 }
 
-/// The standard output of `light-cljs ARGS --source-root ROOT` given
+/// The standard output of `light-cljs ARGS --source-paths ROOT` given
 /// `input`, which must succeed without diagnostics.
 fn run(root: &Path, args: &[&str], input: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .env("PATH", "")
         .args(args)
-        .arg("--source-root")
+        .arg("--source-paths")
         .arg(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -82,7 +82,7 @@ impl Project {
     fn command(&self, entry: &str, extra: &[&str], cached: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command
-            .args(["--compile", "--entry", entry, "--source-root"])
+            .args(["--compile", "--entry", entry, "--source-paths"])
             .arg(self.dir.join("src"))
             .arg("--stats");
         if cached {
@@ -1010,7 +1010,7 @@ fn the_cache_is_on_by_default_under_the_current_directory() {
     let build = |extra: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .current_dir(&*project.dir)
-            .args(["--compile", "--entry", "main", "--source-root", "src"])
+            .args(["--compile", "--entry", "main", "--source-paths", "src"])
             .arg("--stats")
             .args(extra)
             .output()
@@ -1054,7 +1054,7 @@ fn the_cache_is_on_by_default_under_the_current_directory() {
             "--no-cache",
             "--entry",
             "main",
-            "--source-root",
+            "--source-paths",
         ])
         .args(["src", "--cache-dir", "elsewhere"])
         .output()
@@ -1236,7 +1236,7 @@ fn cached_optional_resource_absence_becoming_directory() {
     fs::create_dir_all(&other).unwrap();
     project.write("data.txt", "one");
     fs::write(other.join("data.txt"), "two").unwrap();
-    let roots = ["--source-root", other.to_str().unwrap()];
+    let roots = ["--source-paths", other.to_str().unwrap()];
     let oracle = Project::finish(project.command("main", &roots, false).output().unwrap());
     assert_eq!(oracle.run(), "failed\n");
     assert_eq!(project.cached("main", &roots).js, oracle.js);

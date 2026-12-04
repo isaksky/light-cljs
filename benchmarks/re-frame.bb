@@ -368,7 +368,7 @@
   (let [entry (-> (edn/read-string (slurp (fs/file (port-dir app) "port-report.edn"))) :builds :client first)
         r (apply process/sh {:dir (str port) :err :string :out :string}
                  binary "--compile" "--optimize" "advanced" "--entry" (str entry)
-                 "--source-root" "src" "--source-root" "vendor" "--source-root" "compat" "--esm" "--no-cache"
+                 "--source-paths" "src" "--source-paths" "vendor" "--source-paths" "compat" "--esm" "--no-cache"
                  "--source-map" (str light-js ".map")
                  (concat flags macro-limits))]
     (when-not (zero? (:exit r)) (throw (ex-info (:err r) {})))

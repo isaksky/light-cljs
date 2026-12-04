@@ -141,7 +141,7 @@ impl Project {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command.args(["--compile", "--entry", entry]);
         for root in self.roots() {
-            command.arg("--source-root").arg(root);
+            command.arg("--source-paths").arg(root);
         }
         command.arg("--stats");
         if cached {

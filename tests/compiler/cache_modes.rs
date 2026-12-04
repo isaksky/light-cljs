@@ -314,7 +314,7 @@ impl Project {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command
             .current_dir(&self.dir)
-            .args(["--compile", "--entry", "app.main", "--source-root", "src"])
+            .args(["--compile", "--entry", "app.main", "--source-paths", "src"])
             .arg("--stats")
             .args(flags);
         if cached {

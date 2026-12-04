@@ -113,7 +113,7 @@ fn strings(args: &[&str]) -> Vec<String> {
 struct Case {
     command: &'static str,
     entry: &'static str,
-    /// `:source-paths`, and as many `--source-root`s.
+    /// `:source-paths`, and as many `--source-paths`.
     paths: &'static [&'static str],
     /// More top-level keys, and more keys of build `:app`.
     top: &'static str,
@@ -211,7 +211,7 @@ impl Case {
         }
         args.extend(strings(&["--entry", self.entry]));
         for path in self.paths {
-            args.extend(["--source-root".into(), at(path)]);
+            args.extend(["--source-paths".into(), at(path)]);
         }
         args.extend(["--out-dir".into(), at("out/app")]);
         if !given("--cache-dir") && !given("--no-cache") {
@@ -511,7 +511,7 @@ fn environment_values_enter_the_key_as_their_values() {
             "--no-load-tests",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             project.join("src").to_str().unwrap(),
             "--out-dir",
             project.join("out/app").to_str().unwrap(),
@@ -677,7 +677,7 @@ fn release_features_equals_its_flags() {
         "--no-load-tests",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         ".",
         "--out-dir",
         "out/release",

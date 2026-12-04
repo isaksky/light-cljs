@@ -118,7 +118,7 @@ impl Watch {
                 "--no-cache",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 "src",
             ])
             .args(["--out-dir", "dev", "--poll-ms", "20", "--serve", "0"])

@@ -127,13 +127,13 @@ calls altogether.
 
 ```sh
 bb benchmarks/concurrency/run.bb OUTPUT-DIR [--binary PATH] [--entry NS] \
-   [--source-root DIR]... [--sample] [-- EXTRA-COMPILER-ARGS...]
+   [--source-paths DIR]... [--sample] [-- EXTRA-COMPILER-ARGS...]
 ```
 
 It runs one cold build with `LIGHT_NS_PROBE=1` under `/usr/bin/time -l`, with
 the flags and limits of `benchmarks/penpot.bb` and `--optimize none`. The
 binary is `--binary`, else `LIGHT_CLJS_BINARY`, else `target/release/light-cljs`.
-Without `--source-root` it uses the five Penpot port roots under
+Without `--source-paths` it uses the five Penpot port roots under
 `research/penpot-light`; the entry defaults to `app.main`. It writes
 `ENTRY.js` and `ENTRY.probe.tsv` (the same format as `main-probe.tsv`) into
 OUTPUT-DIR, which belongs outside the repository, and prints the `dag.bb`

@@ -1029,7 +1029,7 @@ fn discarded_and_unselected_ratio_literals_are_never_lowered() {
             "--no-cache",
             "--entry",
             "bad-set-0",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(root.path())
         .output()

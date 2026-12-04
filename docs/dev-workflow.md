@@ -34,7 +34,7 @@ protocol. Each phase has a measurable exit criterion.
 A developer runs
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630
+light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630
 ```
 
 opens `http://localhost:9630/`, edits `src/app/view.cljs`, saves, and sees
@@ -199,7 +199,7 @@ code-splitting.md:
 
 ### The dev build
 
-`--compile --entry NS --source-root DIR --out-dir DIR --reloadable` writes a
+`--compile --entry NS --source-paths DIR --out-dir DIR --reloadable` writes a
 directory instead of one expression:
 
 ```text
@@ -780,7 +780,7 @@ unit on disk in under 20 ms after the poll detects it, measured in the test
 and recorded in the Goal table.
 
 Status (light-cljs-285, October 15, 2026): done. `--watch --entry NS
---source-root DIR --out-dir DIR [--poll-ms N]` ([Watch](evaluation.md#watch))
+--source-paths DIR --out-dir DIR [--poll-ms N]` ([Watch](evaluation.md#watch))
 writes the dev build, then a `DevSession` loads the same program through the
 source roots (a `require` of the entry: startup compiles twice, 279-290 ms for
 the example with the release CLI), and the poll compares the modification

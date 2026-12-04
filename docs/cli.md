@@ -17,7 +17,7 @@ light-cljs compile features   # dev build in out/dev, once
 light-cljs watch features     # dev build in out/dev, watched and served
 ```
 
-Build IDs can be written with or without a leading colon (`features` or `:features`). A command that begins with a flag never reads `light-cljs.edn`. To tokenize a file literally named `compile`, `watch`, `release`, `cljs-repl`, or `test`, pass `./compile`. `light-cljs test` (below) also finds `light-cljs.edn` this way when it is given no `--source-root`.
+Build IDs can be written with or without a leading colon (`features` or `:features`). A command that begins with a flag never reads `light-cljs.edn`. To tokenize a file literally named `compile`, `watch`, `release`, `cljs-repl`, or `test`, pass `./compile`. `light-cljs test` (below) also finds `light-cljs.edn` this way when it is given no `--source-paths`.
 
 ### `compile` and `release`
 
@@ -79,7 +79,7 @@ Any REPL connected to a `watch` (nREPL or `--repl --connect`) starts bound to th
 Flags placed *after* the build IDs override `light-cljs.edn` for every named build:
 
 - `compile` accepts `--compile --reloadable` flags; `watch` accepts `--watch` flags (`--serve PORT` binds that exact port or fails; `--no-nrepl` acts like `:nrepl false`); `release` accepts `--compile` flags (plus `--warnings`, `--checked-arrays-warn`, `--checked-arrays-error`).
-- `--source-root DIR` replaces `:source-paths`; `--config KEY=EDN` overrides one `:config` key; `--cache-dir DIR` enables and sets the cache store; `--no-cache` disables caching; `--cache-blocker NS` appends to blockers; `--cache-retention N` overrides top-level `:cache-retention`.
+- `--source-paths DIR` replaces `:source-paths`; `--config KEY=EDN` overrides one `:config` key; `--cache-dir DIR` enables and sets the cache store; `--no-cache` disables caching; `--cache-blocker NS` appends to blockers; `--cache-retention N` overrides top-level `:cache-retention`.
 - `--config-merge DATA` (repeatable) deep-merges an EDN map (inline text starting with `{`, or a file path) over each build after its `:dev` / `:release` overrides.
 - `--entry` and `--out-dir` require a single build ID; `--esm` and source-map flags are rejected on subcommands; watch-only flags are accepted only by `watch`.
 - **`--print-config`** prints the fully merged configuration EDN for each build—with `;` comments showing each value's origin—without compiling or writing files:
@@ -101,7 +101,7 @@ light-cljs release features --optimize none --print-config
 ```sh
 light-cljs --eval --text '(/ 1 2)'
 # 0.5
-light-cljs --eval --source-root examples/native examples/native/demo.cljs
+light-cljs --eval --source-paths examples/native examples/native/demo.cljs
 # Hello from compiled JavaScript
 # {:squares [1 4 9 16 25], :sum 15}
 printf '(+ 20\n 22)\n(* *1 2)\n' | light-cljs --repl
@@ -110,11 +110,11 @@ printf '(+ 20\n 22)\n(* *1 2)\n' | light-cljs --repl
 ```
 
 - **`--eval`** accepts a `.cljs`/`.cljc` file, `-` (stdin), or `--text SOURCE`. Standard output streams immediately; the printed final value is emitted only on success.
-- **`--main NAMESPACE[/FUNCTION]`** (or `-m`) takes the place of the input: it requires the namespace from the `--source-root`s and calls its `-main`, or the function named after the slash, with the arguments that follow, printing no result: `light-cljs --eval --source-root src --main app.main 42 3`.
+- **`--main NAMESPACE[/FUNCTION]`** (or `-m`) takes the place of the input: it requires the namespace from the `--source-paths` and calls its `-main`, or the function named after the slash, with the arguments that follow, printing no result: `light-cljs --eval --source-paths src --main app.main 42 3`.
 - **Console:** `js/console.log` and `console.info` write a line to stdout, `console.error` and `console.warn` to stderr, under `--eval` and `--repl`.
 - **Script arguments:** what follows the input of `--eval` is `*command-line-args*`, a sequence of strings: `light-cljs --eval run.cljs 42 3`. Write `--` before arguments that start with a dash.
 - **`--repl`** preserves definitions, namespaces, and `*1`/`*2`/`*3`/`*e`, supports multiline input, recovers from reader and language errors, and prints prompts to stderr.
-- **Namespaces:** loaded only from explicit `--source-root DIR` flags (`.cljs` preferred over `.cljc`; `.clj` files are rejected).
+- **Namespaces:** loaded only from explicit `--source-paths DIR` flags (`.cljs` preferred over `.cljc`; `.clj` files are rejected).
 - **Resource & print limits:** `--poll-budget`, `--memory-limit`, `--stack-limit`, `--timeout-ms`, `--macro-expansions`, `--macro-nodes`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. The V8 heap requires at least 16 MiB (`16777216` bytes) at startup. `--eval` runs a script to its end: by default it has no deadline, poll budget, macro expansion count or output limit to run out of, and a 4 GiB heap limit. `--repl` keeps a 10 s deadline per form, a 64 MiB heap, a 1 MiB output limit per form and the macro limits of `--compile`.
 - **`--warnings`** prints undeclared Vars and arity conflicts to stderr instead of rejecting the form, allowing `(require 'app.view :reload)` when a file references a Var defined later.
 - **`--elide-asserts`** strips `assert` and `fn` `:pre`/`:post` checks in `--eval` and `--repl` too.
@@ -129,14 +129,14 @@ See [docs/evaluation.md](evaluation.md#script-and-repl-commands) for details.
 `light-cljs test` discovers the test namespaces of the source roots, compiles a runner for them, and runs it in an embedded V8 isolate. No runner namespace, Node, or JVM is needed:
 
 ```sh
-light-cljs test --source-root src --source-root test    # every namespace ending in -test
+light-cljs test --source-paths src --source-paths test    # every namespace ending in -test
 light-cljs test                                         # :source-paths of light-cljs.edn
 light-cljs test app.math-test app.util-test             # just these namespaces
 light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
 ```
 
 - **Selection:** a `NAMESPACE` argument runs that namespace and must name a `.cljs`/`.cljc` file under a root. `--ns-regexp REGEX`, named after shadow-cljs's `:ns-regexp`, also runs every namespace whose name REGEX finds a match in. REGEX is a JavaScript regular expression, the dialect of `#"..."`. With neither, the pattern is `-test$`. A namespace's name comes from its path, as `require` resolves it: `app/math_test.cljs` is `app.math-test`. Hidden entries, entries whose name has a hyphen (which no `require` resolves), and directories reached through a symbolic link are skipped. If nothing matches, the command reports the pattern and the roots, and exits nonzero.
-- **Source roots:** `--source-root DIR` (repeatable, relative to the current directory). Without it, the command finds `light-cljs.edn` the way `compile` does and uses its top-level `:source-paths`, `:cache-root`, `:cache-retention` and `:cache-blockers`. It never reads a build.
+- **Source roots:** `--source-paths DIR` (repeatable, relative to the current directory). Without it, the command finds `light-cljs.edn` the way `compile` does and uses its top-level `:source-paths`, `:cache-root`, `:cache-retention` and `:cache-blockers`. It never reads a build.
 - **Runner:** the command writes two namespaces under `.light-cljs/test-runner` in the current directory, or `<:cache-root>/test-runner` when the roots come from `light-cljs.edn`. It does so even with `--cache-dir` or `--no-cache`, and two runs in one project at once share these files. `light-cljs.test-console` turns on console printing before any test namespace loads. `light-cljs.test-runner` requires the selected namespaces, records the result through a `(defmethod cljs.test/report [:cljs.test/default :end-run-tests] ...)`, and calls `(cljs.test/run-tests ...)` on them. The entry is compiled like `--compile --entry` at the default `prepare` level, with the persistent compiler cache (`.light-cljs/cache`, or `<:cache-root>/cache` from the file). On a warm rerun, unchanged namespaces are installed from the cache.
 - **Run and exit status:** `cljs.test`'s report goes to stdout as the tests run. `console.error` and `console.warn` go to stderr. The command exits 0 only when `(cljs.test/successful? summary)` holds. Any of the following makes it exit nonzero: a failed assertion, an error in a test, an exception while a namespace loads, a promise rejection with no handler, or a compile error.
 - **What runs:** synchronous tests, and promise-based tests (`^:async deftest` with `await`, or `async` with a `done` that a promise chain calls). The isolate's promise jobs are drained after the program runs. The isolate is ECMAScript only, with a `console` but no timers (`js/setTimeout`), DOM, or Node APIs. A test that calls one fails with that name's `ReferenceError`. If the run ends while a test still waits on something other than a promise, the command reports that the run did not finish. A promise rejection with no handler is reported in place of `tests failed`, with the same nonzero status. Tests that need timers, the DOM, Node, or npm packages belong in a Node or browser test build.
@@ -153,9 +153,9 @@ light-cljs --compile examples/closure.cljs \
 # 10
 
 # Entry namespace and its dependencies from explicit source roots
-light-cljs --compile --entry demo.main --source-root examples/namespaces | node
+light-cljs --compile --entry demo.main --source-paths examples/namespaces | node
 # 4
-light-cljs --compile --entry demo.main --source-root examples/macros | node
+light-cljs --compile --entry demo.main --source-paths examples/macros | node
 # 12
 ```
 
@@ -174,7 +174,7 @@ Adding `--out-dir DIR` to `--compile --entry` splits a program at its `light.laz
 
 ```sh
 light-cljs --compile --optimize advanced --entry app.main \
-  --source-root examples/features --out-dir /tmp/light-features
+  --source-paths examples/features --out-dir /tmp/light-features
 node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
 ```
 
@@ -185,7 +185,7 @@ See [Chunked builds](compiler.md#chunked-builds) and [docs/code-splitting.md](co
 Writes a reloadable build into `DIR`: `runtime.js`, `client.js`, one unit + source map per namespace in dependency order, `manifest.json`, and `index.js` (loads via `<script>` in browsers or `require` in Node). Definitions live in a registry read on each call, so re-evaluating a namespace unit updates definitions while preserving `defonce` state.
 
 ```sh
-light-cljs --compile --entry app.main --source-root examples/dev \
+light-cljs --compile --entry app.main --source-paths examples/dev \
   --reloadable --out-dir /tmp/light-dev
 node -e 'require("/tmp/light-dev/index.js"); __lightDevLoaded.then(start => start())'
 ```
@@ -195,7 +195,7 @@ See [Dev builds](compiler.md#dev-builds) and [docs/dev-workflow.md](dev-workflow
 ### Flag-only `--watch`, `--serve`, connected REPL, and nREPL
 
 ```sh
-light-cljs --watch --entry app.main --source-root examples/dev --out-dir /tmp/light-dev --serve 9630 --nrepl 0
+light-cljs --watch --entry app.main --source-paths examples/dev --out-dir /tmp/light-dev --serve 9630 --nrepl 0
 ```
 
 - **`--watch [--poll-ms N]`** writes a reloadable dev build and polls sources (default `100` ms). Recompiles changed namespaces incrementally against the live program, adds newly required units, recompiles dependents of modified macro namespaces or `light.build`-read files, recompiles `^:dev/always` namespaces and their dependents on every step, and preserves the previous unit on compile errors. Prints one status line per step to stderr.
@@ -255,7 +255,7 @@ node --enable-source-maps app.js
 
 ### Macro limits
 
-Default limits per compilation: `--macro-expansions 1024`, `--macro-nodes 100000`, `--macro-timeout-ms 10000`, `--macro-memory-limit 67108864` (64 MiB), `--macro-poll-budget 1000000`. Raise these flags on `--compile` or `--watch` for macro-heavy programs. Expansions while compiling compiler-owned bundled libraries (`cljs.test`, `clojure.string`, `clojure.template`, and the rest) do not count against `--macro-expansions` or `--macro-nodes` (they remain subject to the nesting depth limit, deadline, memory limit, and poll budget), and `--stats` still counts every executed expansion. A namespace of the same name supplied by an explicit `--source-root` is user source and is charged normally.
+Default limits per compilation: `--macro-expansions 1024`, `--macro-nodes 100000`, `--macro-timeout-ms 10000`, `--macro-memory-limit 67108864` (64 MiB), `--macro-poll-budget 1000000`. Raise these flags on `--compile` or `--watch` for macro-heavy programs. Expansions while compiling compiler-owned bundled libraries (`cljs.test`, `clojure.string`, `clojure.template`, and the rest) do not count against `--macro-expansions` or `--macro-nodes` (they remain subject to the nesting depth limit, deadline, memory limit, and poll budget), and `--stats` still counts every executed expansion. A namespace of the same name supplied by an explicit `--source-paths` is user source and is charged normally.
 
 ---
 

@@ -108,7 +108,7 @@ fn classify_answers_every_kind_in_a_clean_compilation() {
 fn compile(root: &Path, cached: bool, extra: &[&str]) -> (String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
     command
-        .args(["--compile", "--entry", "probe.main", "--source-root"])
+        .args(["--compile", "--entry", "probe.main", "--source-paths"])
         .arg(root.join("src"))
         .arg("--stats");
     if cached {

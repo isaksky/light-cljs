@@ -166,7 +166,7 @@ pub struct DevSession {
 pub struct EntryStart<'a> {
     /// The entry namespace.
     pub entry: &'a str,
-    /// The source roots, as `--source-root` names them.
+    /// The source roots, as `--source-paths` names them.
     pub roots: &'a [std::path::PathBuf],
     /// The persistent cache (`--cache-dir`), if any.
     pub cache: Option<&'a crate::compile_cache::CacheOptions>,

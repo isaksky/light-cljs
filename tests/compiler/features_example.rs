@@ -19,7 +19,7 @@ pub(crate) fn compile_features(level: OptimizationLevel, esm: bool) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
     command
         .args(["--compile", "--no-cache", "--optimize", level.name()])
-        .args(["--entry", "app.main", "--source-root"])
+        .args(["--entry", "app.main", "--source-paths"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/features"));
     if esm {
         command.arg("--esm");

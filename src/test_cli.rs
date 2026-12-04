@@ -3,7 +3,7 @@
 //! persistent compiler cache), and run it in an embedded V8 heap, exiting
 //! nonzero unless every test passed (docs/cli.md, "light-cljs test").
 //!
-//! The source roots are the `--source-root DIR` flags, relative to the
+//! The source roots are the `--source-paths DIR` flags, relative to the
 //! current directory, or without them the top-level `:source-paths` of
 //! `light-cljs.edn`, found as `compile` finds it, whose `:cache-root`,
 //! `:cache-retention` and `:cache-blockers` the run takes too. The runner's
@@ -28,7 +28,7 @@ use light_cljs::test_runner::{self, RunOutcome};
 use crate::{CompileFlags, NamespaceFlags, build_namespace_into, count_flag};
 
 pub(crate) const USAGE: &str =
-    "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-root DIR ...] [FLAGS]
+    "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]
 
 Discover the cljs.test namespaces of the source roots, compile a runner of them
 with the persistent compiler cache, and run it in an embedded V8 heap. Test
@@ -38,7 +38,7 @@ output goes to stdout; the exit status is 0 only when every test passed.
   --ns-regexp REGEX   Also run each namespace whose name REGEX, a JavaScript
                       regular expression, finds a match in; -test$ when
                       neither this nor a NAMESPACE is given
-  --source-root DIR   Source root, repeatable; without one, the :source-paths
+  --source-paths DIR  Source root, repeatable; without one, the :source-paths
                       of light-cljs.edn, whose :cache-root, :cache-retention
                       and :cache-blockers apply too
   --cache-dir DIR | --no-cache, --cache-blocker NS, --cache-retention N,
@@ -115,8 +115,8 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
                         .map_err(|_| "--ns-regexp must be valid UTF-8")?,
                 );
             }
-            "--source-root" => flags.roots.push(PathBuf::from(
-                args.next().ok_or("--source-root requires a directory")?,
+            "--source-paths" => flags.roots.push(PathBuf::from(
+                args.next().ok_or("--source-paths requires a directory")?,
             )),
             "--timeout-ms" => {
                 flags.limits.timeout = Duration::from_millis(count_flag(&text, &mut args)?);
@@ -141,12 +141,12 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
 }
 
 /// The top-level settings of `light-cljs.edn` the run takes, when no
-/// `--source-root` is given: the roots, and the directory of the cache root.
+/// `--source-paths` is given: the roots, and the directory of the cache root.
 fn configured(flags: &mut TestFlags) -> Result<PathBuf, Box<dyn Error>> {
     let start = std::env::current_dir()?;
     let path = ConfigFile::discover(&start).ok_or_else(|| {
         format!(
-            "test requires --source-root DIR or a {FILE_NAME} with :source-paths in {} or a parent directory",
+            "test requires --source-paths DIR or a {FILE_NAME} with :source-paths in {} or a parent directory",
             start.display()
         )
     })?;
