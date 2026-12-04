@@ -335,14 +335,36 @@ fn script_arguments_follow_the_input_as_command_line_args() {
     let script = script.to_str().unwrap();
     ok(run(&[script, "42", "3"], ""), "[\"42\" \"3\"]\n");
     ok(run(&[script], ""), "[]\n");
-    // Flags after the input are still the command's, up to `--`.
+    // Once the input has been seen, every remaining argument goes to the script.
     ok(
         run(&[script, "a", "--print-length", "1", "b"], ""),
-        "[\"a\" ...]\n",
+        "[\"a\" \"--print-length\" \"1\" \"b\"]\n",
     );
+    ok(run(&[script, "--verbose"], ""), "[\"--verbose\"]\n");
+    ok(run(&[script, "--help"], ""), "[\"--help\"]\n");
+    ok(
+        run(&["-e", "(vec *command-line-args*)", "--help"], ""),
+        "[\"--help\"]\n",
+    );
+    // Drop only the first `--` after the input.
     ok(
         run(&[script, "a", "--", "--print-length", "-"], ""),
         "[\"a\" \"--print-length\" \"-\"]\n",
+    );
+    ok(
+        run(
+            &[
+                "-e",
+                "(vec *command-line-args*)",
+                "a",
+                "--",
+                "--b",
+                "--",
+                "--c",
+            ],
+            "",
+        ),
+        "[\"a\" \"--b\" \"--\" \"--c\"]\n",
     );
     ok(
         run(&["-e", "(vec *command-line-args*)", "x", "--", "-y"], ""),
@@ -351,6 +373,17 @@ fn script_arguments_follow_the_input_as_command_line_args() {
     ok(
         run(&["-e", "(vec *command-line-args*)", "a", "--", "--b"], ""),
         "[\"a\" \"--b\"]\n",
+    );
+    // Repeated `-e` before any other input evaluates in order as one program;
+    // a non-flag argument or `--` ends the `-e` sequence.
+    ok(run(&["-e", "(def x 40)", "-e", "(+ x 2)"], ""), "42\n");
+    ok(
+        run(&["-e", "(vec *command-line-args*)", "a", "-e", "b"], ""),
+        "[\"a\" \"-e\" \"b\"]\n",
+    );
+    ok(
+        run(&["-e", "(vec *command-line-args*)", "--", "-m", "app"], ""),
+        "[\"-m\" \"app\"]\n",
     );
     ok(run(&["-", "x"], "(first *command-line-args*)"), "\"x\"\n");
     // `--` before the input: the first argument is the input.
@@ -379,6 +412,10 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
         main(&["-m", "app", "x", "--", "-y"]),
         ":main [x -y] [x -y]\n",
     );
+    ok(
+        main(&["-m", "app", "--source-paths", "d"]),
+        ":main [--source-paths d] [--source-paths d]\n",
+    );
     ok(main(&["-m", "app/run", "40", "2"]), "42\n");
     ok(main(&["-m", "app/later"]), ":later\n");
     for (args, expected) in [
@@ -388,7 +425,10 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
         (vec!["-m", "app b"], "NAMESPACE or NAMESPACE/FUNCTION"),
         (vec!["-m", "app/"], "NAMESPACE or NAMESPACE/FUNCTION"),
         (vec!["-m"], "requires a value"),
-        (vec!["-e", "1", "-m", "app"], "unknown flag"),
+        (
+            vec!["-e", "1", "-m", "app"],
+            "only one of -e, -m, FILE or - may be given",
+        ),
     ] {
         let output = main(&args);
         assert!(!output.status.success(), "{args:?}");
@@ -1091,4 +1131,43 @@ fn removed_eval_repl_text_main_flags_and_prefix_flags_are_rejected() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(light_v8)]
+#[test]
+fn invalid_light_cljs_edn_fails_unless_source_paths_is_given() {
+    let dir = Directory::new();
+    let invalid = dir.write(
+        "light-cljs.edn",
+        "{:source-paths [\"src\"] :builds {:app {:target :browser}}} :extra\n",
+    );
+    let run_in = |args: &[&str], input: &str| {
+        let mut child = command()
+            .current_dir(&dir.0)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for (args, input) in [(&["-e", "(+ 1 2)"][..], ""), (&["repl"][..], "(+ 1 2)\n")] {
+        let out = run_in(args, input);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(invalid.file_name().unwrap().to_str().unwrap()),
+            "{args:?}: {err}"
+        );
+    }
+    ok(run_in(&["--source-paths", ".", "-e", "(+ 1 2)"], ""), "3\n");
+    ok(run_in(&["repl", "--source-paths", "."], "(+ 1 2)\n"), "3\n");
 }
