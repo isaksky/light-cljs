@@ -88,7 +88,7 @@ pub const USAGE: &str = "Watch:
              [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]
   light-cljs --watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
              [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
-             [--warnings] [--stats] [--config KEY=EDN ...]
+             [--stats] [--config KEY=EDN ...]
              [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
              [--macro-memory-limit N] [--macro-poll-budget N]
              [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
@@ -331,7 +331,21 @@ fn options_for(
             "--poll-ms" => poll = Duration::from_millis(poll_value(&value()?)?),
             "--elide-asserts" => assertions = false,
             "--no-elide-asserts" => assertions = true,
-            "--warnings" => {}
+            "--warnings" if prefix.is_none() => {}
+            "--reloadable" if prefix.is_none() => {
+                return Err(
+                    "the command chooses the build: watch --entry ... --out-dir DIR writes and \
+                     watches the dev build, as --reloadable does; give no --reloadable"
+                        .into(),
+                );
+            }
+            "--config-merge" | "--print-config" if prefix.is_none() => {
+                return Err(format!(
+                    "{flag} requires a build id from light-cljs.edn; flag-defined builds read no \
+                     light-cljs.edn"
+                )
+                .into());
+            }
             "--load-tests" => load_tests = Some(true),
             "--no-load-tests" => load_tests = Some(false),
             "--serve" => serve = Some(port_value(flag, &value()?)?),

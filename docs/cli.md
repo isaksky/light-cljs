@@ -109,7 +109,7 @@ light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 808
 ```
 
 - **Defaults:**
-  - `compile --entry ...` keeps dev defaults (`--optimize prepare` for stdout builds, asserts kept, `deftest` loaded). Adding `--out-dir DIR` writes a reloadable dev build into `DIR` (at `none` semantics with source maps and warning mode, refusing `--esm`, `--optimize`, `--size-report`, `--pseudo-names`, `--runtime-key`, `--define`, `--source-map*`, and `--checked-arrays-*`).
+  - `compile --entry ...` keeps dev defaults (`--optimize prepare` for stdout builds, asserts kept, `deftest` loaded). Adding `--out-dir DIR` writes a reloadable dev build into `DIR` (at `none` semantics with source maps and warning mode, refusing `--esm`, `--optimize`, `--size-report`, `--pseudo-names`, `--runtime-key`, `--define`, and `--source-map*`).
   - `release --entry ...` uses release defaults (`--optimize advanced`, `--elide-asserts`, `--no-load-tests`). Every default can be undone with `--optimize none|prepare`, `--no-elide-asserts`, or `--load-tests`. With `--out-dir DIR` it writes chunked ES modules + `chunks.json` (refusing source-map flags); without `--out-dir` it writes a single-file program (or ES module with `--esm`) to stdout.
   - `watch --entry ...` requires `--source-paths DIR` and `--out-dir DIR`, accepts all `--watch` flags plus `--no-elide-asserts` and `--warnings`, and starts the HTTP server only when `--serve PORT` is passed.
 - **Refused flags:** `--reloadable`, `--config-merge`, and `--print-config` are rejected on flag-defined builds. Passing neither a build ID nor `--entry` stays the `requires one or more build ids (or --entry NAMESPACE)` error.
@@ -130,6 +130,7 @@ light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 808
 | `light-cljs --warnings --compile --entry NS --source-paths DIR ...` | `light-cljs compile --entry NS --source-paths DIR --warnings ...` |
 | `light-cljs --checked-arrays-warn --compile --entry NS --source-paths DIR ...` | `light-cljs compile --entry NS --source-paths DIR --checked-arrays-warn ...` (or `release ... --checked-arrays-warn`) |
 | `light-cljs --checked-arrays-error --compile --entry NS --source-paths DIR ...` | `light-cljs compile --entry NS --source-paths DIR --checked-arrays-error ...` (or `release ... --checked-arrays-error`) |
+| `light-cljs --checked-arrays-warn --compile --entry NS --source-paths DIR --reloadable --out-dir OUT` | `light-cljs compile --entry NS --source-paths DIR --out-dir OUT --checked-arrays-warn` (same for `--checked-arrays-error`) |
 | `light-cljs --watch --entry NS --source-paths DIR --out-dir OUT [WATCH_FLAGS]` | `light-cljs watch --entry NS --source-paths DIR --out-dir OUT [WATCH_FLAGS]` |
 
 ---
@@ -277,7 +278,7 @@ See [Application preparation](compiler.md#application-preparation).
 | `--source-map-inline` | Embeds the source map as a data URL comment (paths relative to cwd). |
 | `--source-map-include-sources` | Embeds source text inside the source map. |
 | `--warnings` | Report undeclared Vars and arity conflicts as warnings rather than errors. Pass as an ordinary flag on `compile`, `release`, `watch`, `debug analyze`, `debug compile`, `--eval`, and `--repl` (or before `--compile --entry`). |
-| `--checked-arrays-warn` / `--checked-arrays-error` | Warn or error on unchecked array operands. Pass as an ordinary flag on `release`, flag-defined `compile` without `--out-dir`, `debug analyze`, and `debug compile` (or before `--compile --entry`). |
+| `--checked-arrays-warn` / `--checked-arrays-error` | Warn or error on unchecked array operands. Pass as an ordinary flag on `release`, flag-defined `compile`, `debug analyze`, and `debug compile` (or before `--compile --entry`). |
 
 Source map example:
 
