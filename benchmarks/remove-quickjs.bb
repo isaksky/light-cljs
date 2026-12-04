@@ -121,12 +121,12 @@ fn main() -> std::io::Result<()> {
                   outputs (into {} (for [side [:master :branch]]
                                      [side (fs/path dir (str id "-" (name side) ".js"))]))]]
       (doseq [side [:master :branch]
-              :let [input (if entry
-                            ["--entry" entry "--source-paths" (fs/path sources fixture) "--no-cache"]
-                            [(fs/path sources (str fixture ".cljs"))])]]
+              :let [cmd (if entry
+                          ["compile" "--entry" entry "--source-paths" (fs/path sources fixture) "--no-cache"]
+                          ["debug" "compile" (fs/path sources (str fixture ".cljs"))])]]
         (apply process/shell {:out (fs/file (outputs side)) :dir (str dir)}
-               (str (binary (targets side))) "compile"
-               (map str (concat input ["--optimize" level]))))
+               (str (binary (targets side)))
+               (map str (concat cmd ["--optimize" level]))))
       (compare-files! log-dir id load (outputs :master) (outputs :branch)))
     (let [project (fs/path branch "research/todomvc-port")
           load (load-average)]

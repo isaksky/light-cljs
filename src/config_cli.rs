@@ -8,8 +8,9 @@
 //! command's mode ([`ConfigFile::settings`], layers 1-5), and translates the
 //! result into the flags' own structures, [`NamespaceFlags`] and
 //! [`CompileFlags`], before the flags after the command write over it
-//! (layer 6). Each build then runs as `--compile --entry` runs: `compile` as
-//! `--reloadable --out-dir`, `release` as `--out-dir` at `:optimizations`,
+//! (layer 6). Each build then runs through the shared build path: `compile`
+//! as a dev build (`compile --entry ... --out-dir`), `release` as chunked
+//! release output (`release --entry ... --out-dir` at `:optimizations`),
 //! one after another in the order named, stopping at the first failure.
 //! `watch` translates each build into the watch's `Options` instead
 //! (`crate::dev_watch`), which runs them in one process, a thread each,
@@ -45,9 +46,9 @@ use crate::{CompileFlags, NamespaceFlags, build_namespace};
 /// A command that runs builds of the configuration file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Command {
-    /// `compile ID...`: the dev build of each, once (`--reloadable`).
+    /// `compile ID...`: the dev build of each, once.
     Compile,
-    /// `watch ID...`: the dev build of each, watched and served (`--watch`).
+    /// `watch ID...`: the dev build of each, watched and served.
     Watch,
     /// `release ID...`: the release build of each, at `:optimizations`.
     Release,
@@ -79,25 +80,14 @@ impl Command {
         }
     }
 
-    /// The flag-only command it runs as: for a dev build's messages.
-    fn runs_as(self) -> &'static str {
-        match self {
-            Self::Compile => "--compile --reloadable",
-            Self::Watch => "--watch",
-            Self::Release => "--compile",
-        }
-    }
-
     /// What the command writes, for refusing an output flag it does not take.
     fn writes(self) -> &'static str {
         match self {
             Self::Compile => {
-                "compile writes the dev build into :output-dir, as --reloadable does, with a \
-                 source map per namespace"
+                "compile writes the dev build into :output-dir with a source map per namespace"
             }
             Self::Watch => {
-                "watch writes the dev build into :output-dir, as --watch does, with a source map \
-                 per namespace"
+                "watch writes the dev build into :output-dir with a source map per namespace"
             }
             Self::Release => {
                 "release writes a chunked build into :output-dir, as --out-dir does: ES modules \
@@ -125,7 +115,7 @@ fn failure(words: &str, message: impl fmt::Display) -> Box<dyn Error> {
     Box::new(CommandError(format!("light-cljs {words}: {message}")))
 }
 
-/// Flags of `--watch` alone, which serve and watch the build.
+/// Flags of `watch` alone, which serve and watch the build.
 const WATCH_FLAGS: [&str; 6] = [
     "--serve",
     "--serve-host",
@@ -135,12 +125,13 @@ const WATCH_FLAGS: [&str; 6] = [
     "--reload-dependents",
 ];
 
-/// Flags `--compile` takes that `--watch` does not: the watch's session
+/// Flags `compile`/`release` take that `watch` does not: the watch's session
 /// compiles on one slot and reports no trace file.
 const NOT_WATCH_FLAGS: [&str; 2] = ["--jobs", "--stats-file"];
 
-/// Flags `--compile` takes that `--reloadable` refuses: they shape release
-/// output, or, for the checked-arrays flags, no dev build takes them.
+/// Flags `release` takes that dev builds (`compile ID` / `watch ID`) refuse:
+/// they shape release output, or, for the checked-arrays flags, no config-file
+/// dev build takes them.
 const RELEASE_FLAGS: [&str; 7] = [
     "--optimize",
     "--size-report",
@@ -417,8 +408,8 @@ fn run_flag_build(command: Command, args: Vec<OsString>) -> Result<(), Box<dyn E
                     flag,
                     &mut args,
                     "the command chooses the build: compile --entry ... --out-dir DIR writes the \
-                     dev build, as --reloadable does, and release --entry ... --out-dir DIR the \
-                     optimized chunks; give no --reloadable",
+                     dev build, and release --entry ... --out-dir DIR the optimized chunks; give \
+                     no --reloadable",
                 ));
             }
             "--config-merge" | "--print-config" => {
@@ -849,8 +840,8 @@ fn command_flags(
                     words,
                     flag,
                     &mut args,
-                    "the command chooses the build: compile writes the dev build, as \
-                     --reloadable does, and release the optimized chunks; give no --reloadable",
+                    "the command chooses the build: compile writes the dev build and release the \
+                     optimized chunks; give no --reloadable",
                 ));
             }
             flag if command != Command::Release && RELEASE_FLAGS.contains(&flag) => {
@@ -860,9 +851,8 @@ fn command_flags(
                     &mut args,
                     format!(
                         "{flag} applies to release builds; {} writes the dev build at none \
-                         semantics, as {} does",
+                         semantics",
                         command.name(),
-                        command.runs_as()
                     ),
                 ));
             }
@@ -1436,7 +1426,8 @@ fn define_value(text: &str) -> Value {
 }
 
 /// The watch's `Options` for the dev build of `settings`, from what
-/// [`translate`] made of it for `--compile --reloadable` and the watch's own
+/// [`translate`] made of it for a dev build (`compile --entry ... --out-dir`)
+/// and the watch's own
 /// settings, each under its flag: `:http` as `--serve` and `--serve-host`
 /// (the server always starts; a port in use gives way to the next unless
 /// `:strict true` or `--serve`), `:nrepl {:port N}` as `--nrepl N` with

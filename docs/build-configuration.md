@@ -1220,22 +1220,21 @@ Names are decisions for review; the structure is a sketch.
     off, else the store is `<:cache-root>/cache`. Blockers are the build's
     (the top level's already unioned in) followed by each `--cache-blocker`
     not among them.
-- **Flags after the ids.** `compile` takes what `--compile --reloadable` takes
-  plus `--warnings` (which dev mode implies); `release` takes what
-  `--compile` takes plus `--warnings`, `--checked-arrays-warn` and
+- **Flags after the ids.** `compile` takes dev-build flags (`compile --entry ... --out-dir`)
+  plus `--warnings` (which dev mode implies); `release` takes release-build
+  flags plus `--warnings`, `--checked-arrays-warn` and
   `--checked-arrays-error`; both take `--config-merge DATA`. Refused, each
   with the flag (and its value) in the message's prefix:
   `--esm` and the source map flags (`light-cljs release app --esm: release
   writes a chunked build into :output-dir, as --out-dir does: ES modules
   without source maps; it takes no --esm`; `compile` says it writes the dev
-  build, as `--reloadable` does, with a source map per namespace);
-  `--watch`'s flags (`light-cljs release app --serve 0: --serve is a flag of
+  build into `:output-dir` with a source map per namespace);
+  watch-only flags (`light-cljs release app --serve 0: --serve is a flag of
   light-cljs watch, which serves and watches the build; release builds
-  once`, where `--compile --serve` prints the usage text); `--reloadable`
-  (the command chooses the build); in `compile`, `--optimize`,
-  `--size-report`, `--pseudo-names`, `--define` and the checked-arrays flags
-  (`--optimize applies to release builds; compile writes the dev build at
-  none semantics, as --compile --reloadable does`), since dev builds take no
+  once`); `--reloadable` (the command chooses the build); in `compile`,
+  `--optimize`, `--size-report`, `--pseudo-names`, `--define` and the
+  checked-arrays flags (`--optimize applies to release builds; compile writes
+  the dev build at none semantics`), since config-file dev builds take no
   checked arrays (the user's decision); `--entry` and `--out-dir` with more
   than one id; and anything else (`--frobnicate is not a flag of release;
   see light-cljs --help`). `--no-cache --cache-dir` is refused as before.
@@ -1264,9 +1263,9 @@ Names are decisions for review; the structure is a sketch.
 
 - **Every row.** `tests/config_file/equivalence.rs` writes a `light-cljs.edn`
   over a copy of `tests/fixtures/build-configuration/commands` per case and
-  runs `ID --stats` and the equivalent flags, `--compile --reloadable` for
-  `compile` and `--compile --optimize advanced` for `release`, with the
-  project directory joined to every path (`--source-paths`, `--out-dir`,
+  runs `ID --stats` and the equivalent flag-defined build (`compile --entry ...
+  --out-dir` for `compile`, `release --entry ... --out-dir` for `release`),
+  with the project directory joined to every path (`--source-paths`, `--out-dir`,
   `--cache-dir <project>/.light-cljs/cache`). Each pair runs in both orders,
   each order from an empty store. All four runs write the same bytes into
   `out/app`, and the second of each order has `cache.misses 0` and
@@ -1413,16 +1412,14 @@ Names are decisions for review; the structure is a sketch.
   `--jobs` and `--stats-file` (`--jobs is not a flag of watch; see
   light-cljs --help`), plus `--serve`, `--serve-host`, `--nrepl`,
   `--no-nrepl`, `--poll-ms` and `--reload-dependents`, read with
-  `--watch`'s own messages (`dev_watch::port_value`, `poll_value`). The
+  `watch`'s own messages (`dev_watch::port_value`, `poll_value`). The
   release-only flags are refused as `compile` refuses them (`--optimize
-  applies to release builds; watch writes the dev build at none semantics, as
-  --watch does`), and so are `--esm`, the source map flags and
-  `--reloadable`. `compile` and `release` refuse `--no-nrepl` with the other
-  watch flags.
+  applies to release builds; watch writes the dev build at none semantics`),
+  and so are `--esm`, the source map flags and `--reloadable`. `compile` and
+  `release` refuse `--no-nrepl` with the other watch flags.
 - **Translation.** `config_cli::watch_options` builds the watch's `Options`
-  (now `pub(crate)` in `src/dev_watch.rs`, whose `run` parses the flags and
-  calls `dev_watch::watch(options)`) from what `translate` makes of the build
-  for `--compile --reloadable` (entry, roots, output directory, `:config`,
+  (now `pub(crate)` in `src/dev_watch.rs`) from what `translate` makes of a
+  dev build (entry, roots, output directory, `:config`,
   `:elide-asserts`, macro limits, cache store and blockers, with the flags
   already over them) and the watch's settings: `:http :port` (default 9630)
   as `--serve`, `:http :host` as `--serve-host`, `:fs-watch :loop-wait` as

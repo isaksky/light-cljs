@@ -51,7 +51,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-/// Where `--compile --entry`, `--reloadable` and `--watch` keep the cache
+/// Where `compile`, `release` and `watch` keep the cache
 /// without `--cache-dir` or `--no-cache`: `.light-cljs/cache` under the
 /// current directory (light-cljs-328).
 pub const DEFAULT_DIR: &str = ".light-cljs/cache";
