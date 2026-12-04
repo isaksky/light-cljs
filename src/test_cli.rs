@@ -129,6 +129,9 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
                 flags.compile.accept(flag, &mut args)?;
             }
             flag if flag.starts_with('-') => {
+                if let Some(hint) = crate::removed_flag_replacement(flag) {
+                    return Err(format!("{flag} is not a flag of test ({hint})").into());
+                }
                 return Err(format!("{flag} is not a flag of test\n\n{USAGE}").into());
             }
             _ => flags.names.push(text),

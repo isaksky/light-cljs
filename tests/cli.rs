@@ -419,7 +419,7 @@ fn define_replaces_goog_define_defaults_at_every_level() {
     }
 }
 
-/// The warning-mode builds, `--warnings compile` and `compile --out-dir`, let a
+/// The warning-mode builds, `compile --warnings` and `compile --out-dir`, let a
 /// macro call a helper its namespace declares first and defines after the
 /// macro's use, as cuerdas.core's `unsafe-concat` calls its `repeat` in
 /// Penpot.
@@ -3593,4 +3593,117 @@ fn debug_subcommand_and_removed_legacy_modes() {
     let neg_result = node::print(&neg_js).unwrap();
     assert!(neg_result.status.success());
     assert_eq!(neg_result.stdout, b"-1\n");
+}
+
+#[test]
+fn help_presents_one_design_and_removed_flags_point_to_replacements() {
+    let out = light_cljs(&["--help"]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let help = String::from_utf8(out.stdout).unwrap();
+
+    // Opens with the target shape in order: builds, flag-defined builds, running code, internal debug.
+    let headings = [
+        "Builds (light-cljs.edn):",
+        "Builds defined by flags (reads no light-cljs.edn):",
+        "Running code (embedded V8 engine):",
+        "Internal pipeline tools (tests, compiler debugging):",
+    ];
+    let mut prev = 0;
+    for heading in headings {
+        let pos = help
+            .find(heading)
+            .unwrap_or_else(|| panic!("--help missing heading {heading:?}"));
+        assert!(pos >= prev, "--help heading out of order: {heading:?}");
+        prev = pos;
+    }
+
+    // No duplicate synopsis sections from sub-usages.
+    for duplicate in [
+        "Usage: light-cljs debug",
+        "Running code in the embedded V8 engine:",
+        "Watch:\n  light-cljs watch --entry",
+    ] {
+        assert!(
+            !help.contains(duplicate),
+            "--help unexpectedly repeats {duplicate:?}"
+        );
+    }
+
+    // Each subcommand appears once in the top usage block.
+    let synopsis = help.split("\n\nWith debug lex").next().unwrap();
+    for line in [
+        "    light-cljs compile ID [ID ...] [FLAGS] [--print-config]",
+        "    light-cljs watch ID [ID ...] [FLAGS] [--print-config]",
+        "    light-cljs release ID [ID ...] [FLAGS] [--print-config]",
+        "    light-cljs cljs-repl ID [--print-length N] [--print-level N]",
+        "    light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]",
+        "    light-cljs compile --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]",
+        "    light-cljs release --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]",
+        "    light-cljs watch --entry NAMESPACE --source-paths DIR [...] --out-dir DIR [WATCH_FLAGS]",
+        "    light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]",
+        "    light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]",
+        "    light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]",
+        "    light-cljs [OPTIONS] FILE [ARG ...]",
+        "    light-cljs [OPTIONS] - [ARG ...]",
+        "    light-cljs repl [OPTIONS]",
+        "    light-cljs debug lex|parse|analyze|compile [FILE|-|-e EXPR] [FLAGS]",
+    ] {
+        assert_eq!(
+            synopsis.matches(line).count(),
+            1,
+            "expected {line:?} once in synopsis"
+        );
+    }
+
+    // Removed flags fail with a short single-line error naming their replacement.
+    for (args, expected) in [
+        (&["--eval", "-e", "1"][..], "use -e, -m or a FILE"),
+        (&["--repl"][..], "use repl or cljs-repl --connect HOST:PORT"),
+        (&["--text", "(+ 1 2)"][..], "use -e EXPR"),
+        (&["--main", "app.main"][..], "use -m NAMESPACE[/FUNCTION]"),
+        (
+            &["--compile", "-e", "1"][..],
+            "use compile, release or debug compile",
+        ),
+        (&["--watch", "--entry", "app.main"][..], "use watch"),
+        (&["--parse", "-e", "1"][..], "use debug parse"),
+        (&["--analyze", "-e", "1"][..], "use debug analyze"),
+        (
+            &["--source-root", "src", "-e", "1"][..],
+            "use --source-paths",
+        ),
+        (&["debug", "compile", "--text", "1"][..], "use -e EXPR"),
+        (&["test", "--source-root", "src"][..], "use --source-paths"),
+        (
+            &["compile", "--entry", "app.main", "--source-root", "src"][..],
+            "use --source-paths",
+        ),
+        (
+            &[
+                "watch",
+                "--entry",
+                "app.main",
+                "--source-root",
+                "src",
+                "--out-dir",
+                "out",
+            ][..],
+            "use --source-paths",
+        ),
+    ] {
+        let out = light_cljs(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            err.lines().count(),
+            1,
+            "expected short single-line error for {args:?}, got:\n{err}"
+        );
+        assert!(
+            err.contains(expected),
+            "expected {expected:?} in stderr for {args:?}, got: {err:?}"
+        );
+    }
 }

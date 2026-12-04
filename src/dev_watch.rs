@@ -78,16 +78,16 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub const USAGE: &str = "Watch:
+const SYNOPSIS: &str = "Watch:
   light-cljs watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
              [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
              [--warnings] [--stats] [--config KEY=EDN ...]
              [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
              [--macro-memory-limit N] [--macro-poll-budget N]
              [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
-             [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]
+             [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]";
 
-Write the reloadable dev build into DIR, then poll the .cljs
+pub const OPTIONS_HELP: &str = "Write the reloadable dev build into DIR, then poll the .cljs
 and .cljc files under the source roots, and every file a light.build
 resource was looked for at, every N milliseconds (100), comparing
 modification times and sizes. A changed namespace is compiled again against
@@ -305,7 +305,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Option<Option
         };
         match flag {
             "--help" | "-h" => {
-                println!("{USAGE}");
+                println!("{SYNOPSIS}\n\n{OPTIONS_HELP}");
                 return Ok(None);
             }
             "--entry" if entry.is_none() => {
@@ -368,7 +368,15 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Option<Option
             "--no-cache" => no_cache = true,
             "--cache-retention" => cache_retention = Some(crate::cache_retention(&mut args)?),
             _ if macro_limits.accept(flag, &mut args)? => {}
-            _ => return Err(format!("unexpected watch option: {flag}\n{USAGE}").into()),
+            _ => {
+                if let Some(hint) = crate::removed_flag_replacement(flag) {
+                    return Err(format!("unexpected watch option: {flag} ({hint})").into());
+                }
+                return Err(format!(
+                    "unexpected watch option: {flag}\n{SYNOPSIS}\n\n{OPTIONS_HELP}"
+                )
+                .into());
+            }
         }
     }
     let entry = entry.ok_or("requires --entry NAMESPACE")?;
