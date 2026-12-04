@@ -914,32 +914,6 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
             ],
         ),
         (
-            "reloadable dev build with --checked-arrays-warn",
-            &[
-                "compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--out-dir",
-                "out/new",
-                "--checked-arrays-warn",
-                "--no-cache",
-            ],
-            &[
-                "--checked-arrays-warn",
-                "--compile",
-                "--entry",
-                "app.main",
-                "--source-paths",
-                "src",
-                "--reloadable",
-                "--out-dir",
-                "out/old",
-                "--no-cache",
-            ],
-        ),
-        (
             "chunked release defaults",
             &[
                 "release",
@@ -1043,6 +1017,92 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
         let old_tree = tree(&project.join("out/old"));
         assert!(new_tree == old_tree, "{label}: directory outputs differed");
     }
+
+    // Reloadable `compile --entry ... --out-dir` honours both
+    // `--checked-arrays-warn` and `--checked-arrays-error`: stderr warnings
+    // fire and match `--checked-arrays-* --compile --reloadable`, and output
+    // trees match byte for byte while differing from unchecked and from each
+    // other.
+    fs::write(
+        project.join("src/app/unchecked_arr.cljs"),
+        "(ns app.unchecked-arr)\n(defn read-first [a] (aget a 0))\n(def bad (aget 1 0))\n",
+    )
+    .unwrap();
+    let run_checked = |args: &[&str]| -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let _ = fs::remove_dir_all(project.join("out"));
+    let plain_stderr = run_checked(&[
+        "compile",
+        "--entry",
+        "app.unchecked-arr",
+        "--source-paths",
+        "src",
+        "--out-dir",
+        "out/plain",
+        "--no-cache",
+    ]);
+    assert!(
+        !plain_stderr.contains("[invalid-array-access]"),
+        "unchecked build unexpectedly warned: {plain_stderr}"
+    );
+    let plain_tree = tree(&project.join("out/plain"));
+
+    let mut checked_trees = Vec::new();
+    for flag in ["--checked-arrays-warn", "--checked-arrays-error"] {
+        let _ = fs::remove_dir_all(project.join("out/new"));
+        let _ = fs::remove_dir_all(project.join("out/old"));
+        let new_stderr = run_checked(&[
+            "compile",
+            "--entry",
+            "app.unchecked-arr",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "out/new",
+            flag,
+            "--no-cache",
+        ]);
+        let old_stderr = run_checked(&[
+            flag,
+            "--compile",
+            "--entry",
+            "app.unchecked-arr",
+            "--source-paths",
+            "src",
+            "--reloadable",
+            "--out-dir",
+            "out/old",
+            "--no-cache",
+        ]);
+        assert!(
+            new_stderr.contains("[invalid-array-access]"),
+            "{flag}: expected [invalid-array-access] warning in {new_stderr:?}"
+        );
+        assert_eq!(new_stderr, old_stderr, "{flag}: stderr differed");
+        let new_tree = tree(&project.join("out/new"));
+        let old_tree = tree(&project.join("out/old"));
+        assert!(new_tree == old_tree, "{flag}: directory outputs differed");
+        assert!(
+            new_tree != plain_tree,
+            "{flag}: output matched unchecked build"
+        );
+        checked_trees.push(new_tree);
+    }
+    assert!(
+        checked_trees[0] != checked_trees[1],
+        "--checked-arrays-warn and --checked-arrays-error produced identical output"
+    );
 }
 
 /// `release --entry ...` and `compile --entry ...` run in a directory
