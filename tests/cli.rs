@@ -290,14 +290,14 @@ fn optimize_selects_the_application_level_for_text_and_namespace_compiles() {
                 name,
                 "--entry",
                 "demo.main",
-                "--source-root",
+                "--source-paths",
                 root,
             ],
             [
                 "--compile",
                 "--entry",
                 "demo.main",
-                "--source-root",
+                "--source-paths",
                 root,
                 "--optimize",
                 name,
@@ -355,7 +355,7 @@ fn define_replaces_goog_define_defaults_at_every_level() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root_arg,
             "--define",
             "app.main/DEBUG=true",
@@ -431,7 +431,7 @@ fn warning_mode_builds_let_macros_call_later_definitions_of_their_namespace() {
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
-    let namespace = ["--entry", "app.text", "--source-root", root_arg];
+    let namespace = ["--entry", "app.text", "--source-paths", root_arg];
     for flags in [&["--compile"][..], &["--warnings", "--compile"]] {
         let output = light_cljs(&[flags, &namespace[..], &["--esm"]].concat());
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -481,7 +481,7 @@ fn config_gives_macros_build_configuration_values() {
         "--compile",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root_arg,
     ];
     let flags = [
@@ -521,7 +521,7 @@ fn config_gives_macros_build_configuration_values() {
         "--watch",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root_arg,
         "--out-dir",
         out_arg,
@@ -647,7 +647,7 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
                     "--size-report",
                     "--entry",
                     "demo.main",
-                    "--source-root",
+                    "--source-paths",
                     root,
                     "--optimize",
                     name,
@@ -774,7 +774,7 @@ fn elide_asserts_omits_assertions_at_every_level() {
             if elide {
                 args.push("--elide-asserts");
             }
-            args.extend(["--entry", "app.main", "--source-root", root_arg]);
+            args.extend(["--entry", "app.main", "--source-paths", root_arg]);
             node(&compiled(&args))
         };
         assert!(!entry(false).status.success(), "{level}");
@@ -859,7 +859,7 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
         let flag = if elide { &["--elide-asserts"][..] } else { &[] };
         for input in [
             &["--text", &text][..],
-            &["--entry", "app.main", "--source-root", root_arg],
+            &["--entry", "app.main", "--source-paths", root_arg],
         ] {
             let args = [&["--compile"][..], flag, input].concat();
             assert_eq!(node(&compiled(&args)), expected, "{args:?}");
@@ -1116,7 +1116,7 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
             name,
             "--entry",
             "app.pick",
-            "--source-root",
+            "--source-paths",
             &pick_root,
             "--esm",
             "--source-map",
@@ -1144,7 +1144,7 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
             name,
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             &source_root,
             "--esm",
         ];
@@ -1311,7 +1311,7 @@ fn stats_file_preserves_early_compile_error() {
             "--compile",
             "--entry",
             "app.missing",
-            "--source-root",
+            "--source-paths",
             root.to_str().unwrap(),
             "--stats-file",
             file.to_str().unwrap(),
@@ -1335,7 +1335,7 @@ fn stats_file_preserves_compile_error_when_unwritable() {
         "--compile",
         "--entry",
         "main",
-        "--source-root",
+        "--source-paths",
         sources.path().to_str().unwrap(),
         "--stats-file",
         sources.path().to_str().unwrap(),
@@ -1378,7 +1378,7 @@ fn stats_report_a_failed_build_up_to_its_failure() {
         "--compile",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root,
         "--stats",
         "--stats-file",
@@ -1427,7 +1427,7 @@ fn stats_failed_warning_build_counts_drained_units() {
         let output = light_cljs(&[
             "--warnings",
             "--compile",
-            "--source-root",
+            "--source-paths",
             sources.path().to_str().unwrap(),
             "--entry",
             "app.main",
@@ -1467,7 +1467,7 @@ fn stats_failed_build_reports_cache_work() {
     let cache = sources.join("cache");
     let args = [
         "--compile",
-        "--source-root",
+        "--source-paths",
         sources.path().to_str().unwrap(),
         "--cache-dir",
         cache.to_str().unwrap(),
@@ -1547,7 +1547,7 @@ fn stats_file_reports_finish_error() {
         "--compile",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         sources.path().to_str().unwrap(),
         "--no-cache",
         "--stats",
@@ -1608,7 +1608,7 @@ fn stats_reports_phase_times_and_macro_calls_on_stderr_without_changing_output()
     );
     let root = sources.path().to_str().unwrap();
     let entry = "app.main";
-    let plain = light_cljs(&["--compile", "--entry", entry, "--source-root", root]);
+    let plain = light_cljs(&["--compile", "--entry", entry, "--source-paths", root]);
     assert!(plain.status.success());
     assert!(plain.stderr.is_empty());
     // Before or after the namespace options.
@@ -1618,14 +1618,14 @@ fn stats_reports_phase_times_and_macro_calls_on_stderr_without_changing_output()
             "--stats",
             "--entry",
             entry,
-            "--source-root",
+            "--source-paths",
             root,
         ][..],
         &[
             "--compile",
             "--entry",
             entry,
-            "--source-root",
+            "--source-paths",
             root,
             "--stats",
         ][..],
@@ -1679,7 +1679,7 @@ fn stats_reports_phase_times_and_macro_calls_on_stderr_without_changing_output()
         "--compile",
         "--entry",
         entry,
-        "--source-root",
+        "--source-paths",
         root,
         "--reloadable",
         "--out-dir",
@@ -1735,7 +1735,7 @@ fn stats_reports_peak_rss_parsed_trees_and_queued_unit_ir_at_any_job_count() {
          (show)",
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["--compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
     // Give a worker its own isolate so it can expand pushed's dotimes macro.
@@ -1841,7 +1841,7 @@ fn stats_queued_ir_peaks_drop_test_units_their_definitions_appended() {
         ),
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["--compile", "--entry", "app.main", "--source-paths", root];
     for jobs in ["1", "4"] {
         let output = light_cljs(&[&args[..], &["--stats", "--jobs", jobs]].concat());
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1890,7 +1890,7 @@ fn stats_parsed_tree_peaks_exclude_trees_released_before_a_lazy_load() {
     );
     write("c.cljs", "(ns app.c) (defn start [] (js/console.log 1))");
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["--compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
     for jobs in ["1", "4"] {
@@ -1951,7 +1951,7 @@ fn stats_file_traces_exclusive_stages_and_demand_edges() {
         "(ns app.main (:require [app.macros :as m :refer [bump]])) (js/console.log (bump 1) m/bumped m/plain)",
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["--compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
     let file = sources.join("trace.tsv");
@@ -2212,7 +2212,7 @@ fn stats_file_traces_prepared_and_bundle_root_reads() {
         "--compile",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root,
         "--stats-file",
         file.to_str().unwrap(),
@@ -2350,7 +2350,7 @@ fn codec_measurement_reports_sizes_without_changing_output() {
         "(ns app.main (:require [app.macros :refer [bump]])) (js/console.log (bump 41))",
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["--compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
@@ -2426,7 +2426,7 @@ fn jobs_reuses_fully_cached_artifacts_from_a_build_with_a_large_macro() {
         "--compile",
         "--entry",
         "main",
-        "--source-root",
+        "--source-paths",
         sources.path().to_str().unwrap(),
         "--cache-dir",
         cache.to_str().unwrap(),
@@ -2465,7 +2465,7 @@ fn jobs_reuses_fully_cached_artifacts_from_a_build_with_a_large_macro() {
 #[test]
 fn jobs_counts_work_slots_without_changing_output() {
     let root = "examples/namespaces";
-    let entry = ["--compile", "--entry", "demo.main", "--source-root", root];
+    let entry = ["--compile", "--entry", "demo.main", "--source-paths", root];
     let serial = compiled(&entry);
     for jobs in ["1", "4"] {
         // Before or after the namespace options, and with a cache.
@@ -2553,7 +2553,7 @@ fn worker_isolates_match_a_fresh_isolate_per_unit() {
         "--compile",
         "--entry",
         "main",
-        "--source-root",
+        "--source-paths",
         root_arg,
         "--macro-memory-limit",
         ONE_WORKER_ENGINE,
@@ -2609,7 +2609,7 @@ fn jobs_stats_report_the_unit_pool_scheduler() {
     body.push_str("(js/console.log (twice (f3 1)))\n");
     std::fs::write(root.join("main.cljs"), body).unwrap();
     let root_arg = root.to_str().unwrap();
-    let entry = ["--compile", "--entry", "main", "--source-root", root_arg];
+    let entry = ["--compile", "--entry", "main", "--source-paths", root_arg];
     let limit = ["--macro-memory-limit", "268435456", "--stats"];
     let output = light_cljs(&[&entry[..], &["--jobs", "4"], &limit[..]].concat());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -2687,7 +2687,7 @@ fn a_build_stopped_at_its_deadline_writes_no_output_at_any_job_count() {
                 "--no-cache",
                 "--entry",
                 "main",
-                "--source-root",
+                "--source-paths",
                 root.to_str().unwrap(),
                 "--out-dir",
                 out.to_str().unwrap(),
@@ -2792,14 +2792,14 @@ fn flag_only_commands_never_read_the_configuration_file() {
         (output.status.code(), output.stdout, output.stderr)
     };
     let commands: [&[&str]; 13] = [
-        &["--compile", "--entry", "app.main", "--source-root", "."],
+        &["--compile", "--entry", "app.main", "--source-paths", "."],
         &[
             "--compile",
             "--cache-retention",
             "1",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             ".",
         ],
         &[
@@ -2808,7 +2808,7 @@ fn flag_only_commands_never_read_the_configuration_file() {
             "advanced",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             ".",
             "--out-dir",
             "out/release",
@@ -2817,14 +2817,14 @@ fn flag_only_commands_never_read_the_configuration_file() {
             "--compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             ".",
             "--reloadable",
             "--out-dir",
             "out/dev",
             "--no-cache",
         ],
-        &["--compile", "--entry", "app.missing", "--source-root", "."],
+        &["--compile", "--entry", "app.missing", "--source-paths", "."],
         &["--eval", "(+ 1 2)"],
         // Port 1 refuses the connection.
         &["--repl", "--connect", "127.0.0.1:1"],
@@ -2832,7 +2832,7 @@ fn flag_only_commands_never_read_the_configuration_file() {
             "--watch",
             "--entry",
             "app.missing",
-            "--source-root",
+            "--source-paths",
             ".",
             "--out-dir",
             "out/watch",
@@ -2861,7 +2861,7 @@ fn flag_only_commands_never_read_the_configuration_file() {
     // the dev build it writes.
     let startup = |dir: &Path| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--watch", "--entry", "app.main", "--source-root", "."])
+            .args(["--watch", "--entry", "app.main", "--source-paths", "."])
             .args(["--out-dir", "out/watched", "--poll-ms", "20", "--no-cache"])
             .current_dir(dir)
             .env_remove("LIGHT_CLJS")
@@ -2918,7 +2918,7 @@ fn flag_only_commands_never_read_the_configuration_file() {
 #[test]
 fn cache_retention_keeps_n_artifacts_per_namespace() {
     let root = "examples/namespaces";
-    let entry = ["--compile", "--entry", "demo.main", "--source-root", root];
+    let entry = ["--compile", "--entry", "demo.main", "--source-paths", root];
     let namespaces = ["demo.main", "demo.math"];
     let configs = ["app/n=1", "app/n=2", "app/n=3", "app/n=4", "app/n=5"];
     let build = |dir: &str, config: &str, extra: &[&str]| {
@@ -2995,7 +2995,7 @@ fn cache_retention_requires_a_positive_integer() {
         "--watch",
         "--entry",
         "demo.main",
-        "--source-root",
+        "--source-paths",
         "examples/namespaces",
         "--out-dir",
         out,
@@ -3032,7 +3032,7 @@ fn cache_retention_requires_a_positive_integer() {
                 "--compile",
                 "--entry",
                 "demo.main",
-                "--source-root",
+                "--source-paths",
                 "examples/namespaces",
                 "--cache-retention",
                 "0",
@@ -3149,7 +3149,7 @@ Ran 4 tests containing 4 assertions.
 fn test_command_runs_passing_suites_with_async_tests_in_embedded_v8() {
     let dir = TempDir::new("test-command-pass");
     passing_suite(&dir.join("src"));
-    let (ok, stdout, stderr) = test_command(&dir, &["--source-root", "src"]);
+    let (ok, stdout, stderr) = test_command(&dir, &["--source-paths", "src"]);
     assert!(ok, "{stderr}");
     assert_eq!(stdout, PASSING_OUTPUT);
     assert_eq!(stderr, "");
@@ -3169,7 +3169,7 @@ fn test_command_exits_nonzero_on_failures_errors_and_compile_errors() {
     let dir = TempDir::new("test-command-fail");
     let root = dir.join("src");
     passing_suite(&root);
-    let run = || test_command(&dir, &["--source-root", "src", "--no-cache"]);
+    let run = || test_command(&dir, &["--source-paths", "src", "--no-cache"]);
     write_source(
         &root,
         "app/bad_test.cljs",
@@ -3229,7 +3229,7 @@ fn test_command_selects_namespaces_by_name_and_ns_regexp() {
     let dir = TempDir::new("test-command-filter");
     passing_suite(&dir.join("src"));
     let named = |args: &[&str]| {
-        let mut all = vec!["--source-root", "src", "--no-cache"];
+        let mut all = vec!["--source-paths", "src", "--no-cache"];
         all.extend_from_slice(args);
         test_command(&dir, &all)
     };
@@ -3308,12 +3308,12 @@ fn test_command_reads_source_paths_and_cache_root_from_light_cljs_edn() {
             .is_file()
     );
 
-    // Without a file or --source-root, there are no roots to search.
+    // Without a file or --source-paths, there are no roots to search.
     let bare = TempDir::new("test-command-bare");
     let (ok, _, stderr) = test_command(&bare, &[]);
     assert!(!ok);
     assert!(
-        stderr.starts_with("light-cljs: test requires --source-root DIR or a light-cljs.edn"),
+        stderr.starts_with("light-cljs: test requires --source-paths DIR or a light-cljs.edn"),
         "{stderr}"
     );
 }
@@ -3324,7 +3324,7 @@ fn test_command_reruns_from_the_warm_compiler_cache() {
     let root = dir.join("src");
     passing_suite(&root);
     let run = || {
-        let (ok, stdout, stderr) = test_command(&dir, &["--source-root", "src", "--stats"]);
+        let (ok, stdout, stderr) = test_command(&dir, &["--source-paths", "src", "--stats"]);
         assert!(ok, "{stderr}");
         let installed = stderr
             .lines()
@@ -3355,7 +3355,7 @@ fn test_command_reruns_from_the_warm_compiler_cache() {
 fn test_command_reports_a_run_that_waits_on_a_timer() {
     let dir = TempDir::new("test-command-timer");
     let root = dir.join("src");
-    let run = || test_command(&dir, &["--source-root", "src", "--no-cache"]);
+    let run = || test_command(&dir, &["--source-paths", "src", "--no-cache"]);
     write_source(
         &root,
         "app/timer_test.cljs",

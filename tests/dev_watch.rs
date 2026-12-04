@@ -120,7 +120,7 @@ impl Watch {
     fn spawn(dir: &Path, args: &[&str]) -> (Child, Receiver<String>) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
-            .args(["--watch", "--entry", "app.main", "--source-root"])
+            .args(["--watch", "--entry", "app.main", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -251,7 +251,7 @@ impl Watch {
                 "--no-cache",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
             ])
             .arg(self.dir.join("src"))
             .arg("--reloadable")
@@ -1597,7 +1597,7 @@ fn the_macro_limit_flags_raise_the_startup_build_and_the_steps_limits() {
             "--no-cache",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(dir.join("src"))
         .arg("--out-dir")
@@ -1727,7 +1727,7 @@ fn each_macro_limit_flag_bounds_the_startup_build() {
         for cached in [false, true] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
             command
-                .args(["--watch", "--entry", "app.main", "--source-root", EXAMPLE])
+                .args(["--watch", "--entry", "app.main", "--source-paths", EXAMPLE])
                 .arg("--out-dir")
                 .arg(&out)
                 .args([flag, value]);
@@ -1755,7 +1755,7 @@ fn watch_rejects_a_heap_below_the_v8_minimum_before_writing_a_macro_free_build()
     fs::write(root.join("app/main.cljs"), "(ns app.main)\n").unwrap();
     let out = dir.join("dev");
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--watch", "--entry", "app.main", "--source-root"])
+        .args(["--watch", "--entry", "app.main", "--source-paths"])
         .arg(root)
         .arg("--out-dir")
         .arg(&out)
@@ -1781,22 +1781,22 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
     let cache = cache.to_str().unwrap();
     for (args, message) in [
         (
-            &["--source-root", EXAMPLE, "--out-dir", out][..],
+            &["--source-paths", EXAMPLE, "--out-dir", out][..],
             "--watch requires --entry NAMESPACE",
         ),
         (
             &["--entry", "app.main", "--out-dir", out][..],
-            "--watch requires --source-root DIR",
+            "--watch requires --source-paths DIR",
         ),
         (
-            &["--entry", "app.main", "--source-root", EXAMPLE][..],
+            &["--entry", "app.main", "--source-paths", EXAMPLE][..],
             "--watch requires --out-dir DIR",
         ),
         (
             &[
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 EXAMPLE,
                 "--out-dir",
                 out,
@@ -1809,7 +1809,7 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
             &[
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 EXAMPLE,
                 "--out-dir",
                 out,
@@ -1821,7 +1821,7 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
             &[
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 EXAMPLE,
                 "--out-dir",
                 out,
@@ -1833,7 +1833,7 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
             &[
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 EXAMPLE,
                 "--out-dir",
                 out,
@@ -1849,7 +1849,7 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
                 cache,
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 EXAMPLE,
                 "--out-dir",
                 out,
@@ -1861,7 +1861,7 @@ fn watch_refuses_missing_options_and_a_failing_first_build() {
             &[
                 "--entry",
                 "app.missing",
-                "--source-root",
+                "--source-paths",
                 EXAMPLE,
                 "--out-dir",
                 out,
@@ -2398,7 +2398,7 @@ fn a_watch_starts_from_the_default_cache_directory() {
     let start = |extra: &[&str]| -> Vec<String> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .current_dir(&*dir)
-            .args(["--watch", "--entry", "app.main", "--source-root", "src"])
+            .args(["--watch", "--entry", "app.main", "--source-paths", "src"])
             .args(["--out-dir", "dev", "--poll-ms", "20", "--stats"])
             .args(extra)
             .stdin(Stdio::null())
@@ -2631,7 +2631,7 @@ fn namespaces_compiled_in_one_step_share_the_expansion_limit() {
             "--no-cache",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(watch.dir.join("src"))
         .arg("--out-dir")
@@ -2830,7 +2830,7 @@ fn watch_id_compiles_what_its_equivalent_watch_flags_compile() {
             "--watch",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             src.to_str().unwrap(),
             "--out-dir",
             out.to_str().unwrap(),

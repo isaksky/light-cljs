@@ -337,7 +337,7 @@ fn units_without_a_heap_reload_a_running_dev_build_in_node() {
             "--no-cache",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             EXAMPLE,
         ])
         .arg("--reloadable")

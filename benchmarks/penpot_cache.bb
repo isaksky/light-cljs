@@ -40,7 +40,7 @@
 (def limits ["--macro-expansions" "100000000" "--macro-nodes" "4000000000"
              "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
              "--macro-poll-budget" "1000000000000"])
-(def roots (mapcat #(vector "--source-root" (str (fs/path port %)))
+(def roots (mapcat #(vector "--source-paths" (str (fs/path port %)))
                    ["frontend/src" "common/src" "vendor" "generated" "shims"]))
 (def no-cache (if (str/includes? (:out (process/sh binary "--help")) "--no-cache") ["--no-cache"] []))
 (def scenarios (or (seq (drop 2 *command-line-args*))
@@ -188,7 +188,7 @@
     (when (selected "macro")
       (with-edit macro (append-comment round) #(run "macro" {:cache (clone warm edit)})))
     (when (selected "resource")
-      (let [options {:cache (clone warm edit) :entry "light-cljs-bench.main" :roots-extra ["--source-root" fixture]}]
+      (let [options {:cache (clone warm edit) :entry "light-cljs-bench.main" :roots-extra ["--source-paths" fixture]}]
         (write-fixture "first")
         (run "resource-prime" options)
         (write-fixture (str "edited in round " round))

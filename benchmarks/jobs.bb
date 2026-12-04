@@ -163,7 +163,7 @@
 (defn run-fixture [scenario binary args dir]
   (let [root (write-fixture scenario)
         js (fs/path dir (str scenario ".js"))
-        command (concat ["/usr/bin/time" "-l" binary "--compile" "--esm" "--source-root" root
+        command (concat ["/usr/bin/time" "-l" binary "--compile" "--esm" "--source-paths" root
                          "--entry" (fixture-entries scenario) "--optimize" "none"
                          "--macro-expansions" "100000000" "--macro-nodes" "4000000000"
                          "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"

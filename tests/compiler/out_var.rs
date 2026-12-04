@@ -343,7 +343,7 @@ fn out_works_in_cli_compile_eval_and_repl() {
                 level,
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 src.to_str().unwrap(),
             ],
             "",

@@ -146,7 +146,7 @@ fn isolated_copy_loads_only_explicit_cljs_and_cljc_roots() {
         .env_clear()
         .env("PATH", "")
         .current_dir(&dir.0)
-        .args(["--eval", "--source-root", ".", "main.cljs"])
+        .args(["--eval", "--source-paths", ".", "main.cljs"])
         .output()
         .unwrap();
     ok(output, "loaded\n42\n");
@@ -164,7 +164,7 @@ fn isolated_copy_loads_only_explicit_cljs_and_cljc_roots() {
         run(
             &[
                 "--eval",
-                "--source-root",
+                "--source-paths",
                 dir.0.to_str().unwrap(),
                 "--text",
                 "(require 'helper) helper/n",
@@ -405,7 +405,7 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
     );
     let root = dir.0.to_str().unwrap();
     let main = |args: &[&str]| {
-        let mut invocation = vec!["--eval", "--source-root", root];
+        let mut invocation = vec!["--eval", "--source-paths", root];
         invocation.extend(args);
         run(&invocation, "")
     };
@@ -506,7 +506,7 @@ fn evaluation_options_are_validated_and_help_lists_both_families() {
         vec!["--repl", "file.cljs"],
         vec!["--repl", "--", "argument"],
         vec!["--repl", "--text", "1"],
-        vec!["--eval", "--source-root"],
+        vec!["--eval", "--source-paths"],
         vec!["--eval", "--compile"],
     ] {
         let output = run(&args, "");
@@ -624,7 +624,7 @@ fn imported_macro_helpers_run_script_initializers_once() {
         run(
             &[
                 "--eval",
-                "--source-root",
+                "--source-paths",
                 dir.0.to_str().unwrap(),
                 "--text",
                 "(ns app (:require [helper :as h :refer [doubled]])) [(doubled 21) (h/twice 21) @h/hits]",
@@ -691,7 +691,7 @@ fn original_raw_nsstar_source_executes_with_explicit_roots() {
         run(
             &[
                 "--eval",
-                "--source-root",
+                "--source-paths",
                 sources.to_str().unwrap(),
                 source.to_str().unwrap(),
             ],
@@ -701,7 +701,7 @@ fn original_raw_nsstar_source_executes_with_explicit_roots() {
     );
     ok(
         run(
-            &["--eval", "--source-root", sources.to_str().unwrap(), "-"],
+            &["--eval", "--source-paths", sources.to_str().unwrap(), "-"],
             include_str!("../fixtures/compiler-nsstar/syntax/nsstar.cljs"),
         ),
         "\"true\"\n",
@@ -941,7 +941,7 @@ fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {
 fn examples_dev_loads_and_reloads_through_require_in_the_repl() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/dev");
     let output = run(
-        &["--repl", "--warnings", "--source-root", example],
+        &["--repl", "--warnings", "--source-paths", example],
         "(set! js/console (js-obj \"log\" println))\n\
          (require 'app.main)\n\
          (app.main/start)\n\

@@ -57,7 +57,7 @@ fn acceptance_program_prints_four_from_api_and_cli() {
             "--no-cache",
             "--entry",
             "demo.main",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(root)
         .output()
@@ -139,9 +139,9 @@ fn namespace_paths_munge_hyphens_and_multiple_roots_are_explicit() {
         "5\n"
     );
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "--no-cache", "--source-root"])
+        .args(["--compile", "--no-cache", "--source-paths"])
         .arg(entry.0.path())
-        .args(["--entry", "my-app.main", "--source-root"])
+        .args(["--entry", "my-app.main", "--source-paths"])
         .arg(deps.0.path())
         .output()
         .unwrap();
@@ -362,13 +362,13 @@ fn namespace_cli_rejects_bad_flags_without_partial_javascript() {
     for (args, expected) in [
         (vec!["--compile", "--entry"], "--entry requires a namespace"),
         (vec!["--compile", "--entry", "demo"], "explicit source root"),
-        (vec!["--compile", "--source-root", "."], "requires --entry"),
+        (vec!["--compile", "--source-paths", "."], "requires --entry"),
         (
             vec!["--compile", "--entry", "demo", "--entry", "other"],
             "only be specified once",
         ),
         (
-            vec!["--compile", "--entry", "demo", "--source-root"],
+            vec!["--compile", "--entry", "demo", "--source-paths"],
             "requires a directory",
         ),
         (vec!["--analyze", "--entry", "demo"], "require --compile"),
@@ -563,7 +563,7 @@ fn shared_primitive_selection_preserves_reader_context_and_matches_cli() {
             "--no-cache",
             "--entry",
             "main",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(s.0.path())
         .output()

@@ -47,12 +47,12 @@ Interactive sessions and custom compiler data readers require V8.)*
 light-cljs --eval --text '(/ 1 2)'
 # 0.5
 
-light-cljs --eval --source-root examples/native examples/native/demo.cljs
+light-cljs --eval --source-paths examples/native examples/native/demo.cljs
 # Hello from compiled JavaScript
 # {:squares [1 4 9 16 25], :sum 15}
 
 # Call a namespace's -main (or NAMESPACE/FUNCTION) with arguments
-light-cljs --eval --source-root src --main app.main 42 3
+light-cljs --eval --source-paths src --main app.main 42 3
 
 light-cljs --repl
 ```
@@ -60,7 +60,7 @@ light-cljs --repl
 ### Run `cljs.test` suites (embedded V8)
 
 ```sh
-light-cljs test --source-root src --source-root test   # every namespace ending in -test
+light-cljs test --source-paths src --source-paths test   # every namespace ending in -test
 light-cljs test app.math-test                          # one namespace; :source-paths from light-cljs.edn
 ```
 
@@ -95,7 +95,7 @@ light-cljs --compile examples/closure.cljs | node --print 'eval(require("fs").re
 
 # Namespace entry -> ES module for a bundler (--esm) or code-split chunks (--out-dir)
 light-cljs --compile --optimize advanced --entry app.main \
-  --source-root examples/features --out-dir /tmp/light-features
+  --source-paths examples/features --out-dir /tmp/light-features
 node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
 ```
 
@@ -194,7 +194,7 @@ flowchart LR
 ## Known boundaries
 
 - **Numbers** are JavaScript Numbers everywhere, including during macro expansion. `N`/`M` literals and integral ratios (`4/2`) become Numbers (large integers round); non-integral ratios (`1/3`) are rejected.
-- **Bundled libraries:** only `cljs.core` (supported subset), `clojure.string`, `clojure.set`, `clojure.walk`, `clojure.template`, `clojure.edn`, `cljs.reader`, `cljs.test` (also required as `clojure.test`), `cljs.pprint` (also required as `clojure.pprint`), and `light.lazy` are bundled. There is no Google Closure Library (`goog.*`), `core.async`, or `test.check`. A custom `cljs.test/assert-expr` method runs while `is` expands, so it must be a top-level `defmethod` analyzed before the `is` calls that use it, in a required namespace or earlier in the same one (see [docs/compiler.md](docs/compiler.md#compiler-owned-standard-libraries-and-stream-reading)). Other namespaces are supplied as source via `--source-root` / `:source-paths`.
+- **Bundled libraries:** only `cljs.core` (supported subset), `clojure.string`, `clojure.set`, `clojure.walk`, `clojure.template`, `clojure.edn`, `cljs.reader`, `cljs.test` (also required as `clojure.test`), `cljs.pprint` (also required as `clojure.pprint`), and `light.lazy` are bundled. There is no Google Closure Library (`goog.*`), `core.async`, or `test.check`. A custom `cljs.test/assert-expr` method runs while `is` expands, so it must be a top-level `defmethod` analyzed before the `is` calls that use it, in a required namespace or earlier in the same one (see [docs/compiler.md](docs/compiler.md#compiler-owned-standard-libraries-and-stream-reading)). Other namespaces are supplied as source via `--source-paths` / `:source-paths`.
 - **No npm resolution:** light-cljs never reads `node_modules` or `package.json` and does no CommonJS conversion. String libspecs like `["react" :as r]` read `globalThis.lightCljsPackages["react"]`, or become static ES `import`s with `--esm` / `--out-dir` for an external bundler (Vite, esbuild, Rollup).
 - **Macros** must be in `.cljs`/`.cljc` files (`.clj` companions are never loaded) and run in JavaScript.
 - **Release optimizer (`--optimize advanced`)** is still being built ([docs/advanced-optimization.md](docs/advanced-optimization.md)). Typical sizes today: `(js/console.log (+ 1 2))` is ~150 B, a small record/protocol program ~6 KB, printing pulls in the printer (~21 KB), and generic sequence operations ~30–50 KB.

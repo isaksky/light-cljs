@@ -683,7 +683,7 @@ fn exists_preserves_warning_mode_host_fallback_and_warnings() {
             "--reloadable",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             src.to_str().unwrap(),
             "--no-cache",
             "--out-dir",

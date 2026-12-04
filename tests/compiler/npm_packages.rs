@@ -130,7 +130,7 @@ fn unbundled_output_reads_the_registry_at_each_use() {
             "--no-cache",
             "--entry",
             "npm.alias",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(&root)
         .output()
@@ -235,7 +235,7 @@ fn bundler_module_imports_only_surviving_package_references() {
             "--esm",
             "--entry",
             "npm.bundle",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(&root)
         .output()
@@ -294,7 +294,7 @@ fn bundler_modules_run_at_every_optimization_level() {
                 "--optimize",
                 level.name(),
             ])
-            .args(["--entry", "npm.bundle", "--source-root"])
+            .args(["--entry", "npm.bundle", "--source-paths"])
             .arg(&root)
             .output()
             .unwrap();
@@ -357,7 +357,7 @@ fn bundler_chunks_import_packages_only_in_the_feature_chunk() {
                 "--entry",
                 entry,
             ])
-            .arg("--source-root")
+            .arg("--source-paths")
             .arg(&root)
             .args(output)
             .output()
@@ -476,7 +476,7 @@ fn string_libspecs_without_bindings_warn_instead_of_failing() {
             "--no-cache",
             "--entry",
             "main",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(dir.0.path())
         .output()

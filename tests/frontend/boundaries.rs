@@ -160,7 +160,7 @@ fn namespace_boundaries_retain_file_spans_and_emit_no_partial_javascript() {
                 "--no-cache",
                 "--entry",
                 "boundary",
-                "--source-root",
+                "--source-paths",
             ])
             .arg(sources.path())
             .output()

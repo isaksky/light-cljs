@@ -4,10 +4,10 @@
 ;; with instrumentation.patch (and conc_probe.rs) applied; see README.md.
 ;;
 ;; Usage: bb benchmarks/concurrency/run.bb OUTPUT-DIR [--binary PATH] [--entry NS]
-;;          [--source-root DIR]... [--sample] [-- EXTRA-COMPILER-ARGS...]
+;;          [--source-paths DIR]... [--sample] [-- EXTRA-COMPILER-ARGS...]
 ;;
 ;; The binary is --binary, else LIGHT_CLJS_BINARY, else target/release/light-cljs.
-;; Without --source-root the five Penpot port roots of benchmarks/penpot.bb are used.
+;; Without --source-paths the five Penpot port roots of benchmarks/penpot.bb are used.
 ;; The entry defaults to app.main. Writes ENTRY.js (stdout), ENTRY.probe.tsv (probe
 ;; lines plus `/usr/bin/time -l`) and, with --sample, ENTRY.sample.txt and the
 ;; main thread's call tree in ENTRY.main-thread-sample.txt.
@@ -21,7 +21,7 @@
 (defn usage! [message]
   (binding [*out* *err*]
     (println message)
-    (println "Usage: bb benchmarks/concurrency/run.bb OUTPUT-DIR [--binary PATH] [--entry NS] [--source-root DIR]... [--sample] [-- EXTRA-COMPILER-ARGS...]"))
+    (println "Usage: bb benchmarks/concurrency/run.bb OUTPUT-DIR [--binary PATH] [--entry NS] [--source-paths DIR]... [--sample] [-- EXTRA-COMPILER-ARGS...]"))
   (System/exit 2))
 
 (defn parse-args [args]
@@ -31,12 +31,12 @@
         (empty? args) options
         (= flag "--") (assoc options :extra (vec (rest args)))
         (= flag "--sample") (recur (rest args) (assoc options :sample true))
-        (#{"--binary" "--entry" "--source-root"} flag)
+        (#{"--binary" "--entry" "--source-paths"} flag)
         (do (when-not value (usage! (str flag " needs a value")))
             (recur more (case flag
                           "--binary" (assoc options :binary value)
                           "--entry" (assoc options :entry value)
-                          "--source-root" (update options :roots conj value))))
+                          "--source-paths" (update options :roots conj value))))
         (str/starts-with? flag "-") (usage! (str "Unknown option " flag))
         (:output options) (usage! (str "Unexpected argument " flag))
         :else (recur (rest args) (assoc options :output flag))))))
@@ -62,7 +62,7 @@
                       "--macro-expansions" "100000000" "--macro-nodes" "4000000000"
                       "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
                       "--macro-poll-budget" "1000000000000"]
-                     (mapcat #(vector "--source-root" %) roots)
+                     (mapcat #(vector "--source-paths" %) roots)
                      ["--entry" entry "--optimize" "none"]
                      ;; A cold build: --no-cache where the cache is on by default.
                      (when (str/includes? (:out (process/sh binary "--help")) "--no-cache") ["--no-cache"])

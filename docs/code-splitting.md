@@ -662,7 +662,7 @@ Scope: fix the semantics and get numbers before writing compiler code.
   writes the files to a fresh temporary directory and runs the driver;
   `tests/compiler/features_example.rs` runs the example at every level. By
   hand, into an empty directory `DIR`: `cargo run --quiet -- --compile --entry
-  app.main --source-root examples/features --esm > DIR/app.main.js`, then
+  app.main --source-paths examples/features --esm > DIR/app.main.js`, then
   `node tests/support/chunked_execution.mjs DIR app.main.js`. Each feature
   logs its own result line. Until `light.lazy` existed, `app.main/start`
   called both features directly; since light-cljs-271 it holds
@@ -1592,7 +1592,7 @@ runtime units toward their first readers; per-chunk runtime factories.
     runtime, which `none` and `prepare` embed, is 266 bytes smaller.
   - examples/features at `advanced`, terse, raw / `gzip -9 -n` bytes, with
     `light-cljs --compile --optimize advanced --entry app.main
-    --source-root examples/features --out-dir OUT`, on master `26027d0`
+    --source-paths examples/features --out-dir OUT`, on master `26027d0`
     and after:
 
     | File | Before | After |
@@ -1880,7 +1880,7 @@ test ! -e site/dist   # with a built site/dist, stage under it and remove only t
 mkdir -p site/dist && cp site/index.html site/dist/
 for level in none prepare advanced; do
   cargo run --quiet -- --compile --optimize $level --entry app.main \
-    --source-root examples/features --out-dir site/dist/features/$level
+    --source-paths examples/features --out-dir site/dist/features/$level
   cp examples/features/index.html site/dist/features/$level/
 done
 bb -e '(require (quote org.httpkit.server))
@@ -1907,7 +1907,7 @@ throwaway server on 127.0.0.1 that sends `.js` as `text/javascript`, as
 dir=$(mktemp -d)
 for level in none prepare advanced; do
   cargo run --quiet -- --compile --optimize $level --entry app.main \
-    --source-root examples/features --out-dir "$dir/$level"
+    --source-paths examples/features --out-dir "$dir/$level"
   cp examples/features/index.html "$dir/$level/"
 done
 (cd "$dir" && npm init -y >/dev/null && npm install --prefer-offline --silent vite@8.0.8 &&

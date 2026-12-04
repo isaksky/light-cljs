@@ -41,7 +41,7 @@ Evaluated definitions live in the heap's application registry,
 each use, so a redefinition is seen by every caller the next time it runs; a
 page's writer puts its dev build's key for the placeholder `$LKEY`
 (docs/value-layout.md, section 1), which the session's own heap keeps. A dev
-build (`--compile --entry NS --source-root DIR --reloadable --out-dir DIR`,
+build (`--compile --entry NS --source-paths DIR --reloadable --out-dir DIR`,
 [Dev builds](compiler.md#dev-builds)) emits a program's namespaces as units of
 the same shape over the same registry, so reloading a namespace there
 redefines as the session does.
@@ -444,7 +444,7 @@ after the input are still read as the command's, so write `--` before
 arguments that start with a dash:
 
 ```sh
-light-cljs --eval --source-root src run.cljs 42 3
+light-cljs --eval --source-paths src run.cljs 42 3
 light-cljs --eval --text '(vec *command-line-args*)' a -- --b
 # ["a" "--b"]
 ```
@@ -457,8 +457,8 @@ as a shadow-cljs `:node-script` build's `:main` names one. The arguments are
 returns is run to its end, and a rejection nothing handles fails the command.
 
 ```sh
-light-cljs --eval --source-root src --main app.main 42 3
-light-cljs --eval --source-root src -m app.tool/run --verbose
+light-cljs --eval --source-paths src --main app.main 42 3
+light-cljs --eval --source-paths src -m app.tool/run --verbose
 ```
 
 `--warnings` analyzes in warning mode, as `--compile --warnings` does
@@ -487,7 +487,7 @@ The CLI is tested by `tests/evaluation/eval_cli.rs` (subprocess runs, Rust only)
 
 ## Watch
 
-`light-cljs --watch --entry NS --source-root DIR [--source-root DIR ...]
+`light-cljs --watch --entry NS --source-paths DIR [--source-paths DIR ...]
 --out-dir DIR` (light-cljs-285; the design is "The watch loop" in
 [dev-workflow.md](dev-workflow.md#the-watch-loop)) writes the
 [dev build](compiler.md#dev-builds) of `--compile --entry NS --reloadable
@@ -499,7 +499,7 @@ left out. One poll is one step: every file saved since the last poll is in
 it.
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev
+light-cljs --watch --entry app.main --source-paths src --out-dir dev
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 # light-cljs: recompiled app.view in 4.1 ms
 ```
@@ -559,7 +559,7 @@ units itself, as `tests/support/dev_execution.mjs` does; with it, the
 | Flag | Default | Meaning |
 | --- | ---: | --- |
 | `--entry NS` | required | The entry namespace, as `--compile --entry` |
-| `--source-root DIR` | required | A source root, as `--compile`; repeatable |
+| `--source-paths DIR` | required | A source root, as `--compile`; repeatable |
 | `--out-dir DIR` | required | The dev build directory, created when missing |
 | `--poll-ms N` | 100 | Milliseconds between polls, at least 1 |
 | `--elide-asserts` | off | Compile without `assert` and `fn` `:pre`/`:post` checks |
@@ -584,7 +584,7 @@ the rewritten units to the running first build through the Node driver.
 dev build over HTTP and pushes each step to the pages running it:
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630
+light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 ```
@@ -755,7 +755,7 @@ edited sources (tests/compiler/dev_build.rs).
 run in the pages and Node runtimes of a `--watch --serve` dev server:
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630
+light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630
 # in another terminal, with the page open:
 light-cljs --repl --connect localhost:9630
 app.main=> (swap! app.state/state update :clicks inc)
@@ -863,7 +863,7 @@ design is "The connected REPL" in
 protocol editors speak, to the same runtimes as `--repl --connect`:
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630 --nrepl 0
+light-cljs --watch --entry app.main --source-paths src --out-dir dev --serve 9630 --nrepl 0
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: nREPL at 127.0.0.1:52411, its port in /work/.nrepl-port
 ```

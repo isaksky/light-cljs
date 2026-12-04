@@ -142,7 +142,7 @@
         map-file (fs/path work "out.map") trace-file (fs/path work "trace.tsv")
         _ (doseq [file [map-file trace-file]] (fs/delete-if-exists file))
         _ (fs/create-dirs dir)
-        args [(:binary backend) "--compile" "--entry" (:entry fixture) "--source-root" source-root
+        args [(:binary backend) "--compile" "--entry" (:entry fixture) "--source-paths" source-root
               "--jobs" (str jobs) "--no-cache" "--optimize" "none"
               "--macro-timeout-ms" "60000" "--macro-poll-budget" "100000000"
               "--stats-file" (str trace-file) "--source-map" (str map-file) "--source-map-include-sources"]

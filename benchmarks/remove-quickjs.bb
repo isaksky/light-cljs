@@ -122,7 +122,7 @@ fn main() -> std::io::Result<()> {
                                      [side (fs/path dir (str id "-" (name side) ".js"))]))]]
       (doseq [side [:master :branch]
               :let [input (if entry
-                            ["--entry" entry "--source-root" (fs/path sources fixture) "--no-cache"]
+                            ["--entry" entry "--source-paths" (fs/path sources fixture) "--no-cache"]
                             [(fs/path sources (str fixture ".cljs"))])]]
         (apply process/shell {:out (fs/file (outputs side)) :dir (str dir)}
                (str (binary (targets side))) "--compile"
@@ -312,7 +312,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     (doseq [[run side] (alternated runs)
             :let [id (str (name side) "-" run)
                   project (fs/path dir id)
-                  roots (mapcat #(vector "--source-root" (fs/path project %)) ["src" "vendor" "compat"])
+                  roots (mapcat #(vector "--source-paths" (fs/path project %)) ["src" "vendor" "compat"])
                   cmd (concat [(binary (targets side)) "--watch" "--entry" "todomvc.core"
                                "--out-dir" (fs/path project "out") "--cache-dir" (fs/path project "cache")
                                "--poll-ms" "20" "--stats"] roots macro-limits)
@@ -350,7 +350,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                [:watch :cold "watch" 0] [:watch :warm "watch" 2]
                [:clean :cross "watch" 0] [:watch :cross "clean" 0]]
               :let [id (str (name mode) "-" (name phase))
-                    common ["--entry" "app.main" "--source-root" (fs/path dir "src")
+                    common ["--entry" "app.main" "--source-paths" (fs/path dir "src")
                             "--out-dir" (fs/path project (str "out-" (name mode)))
                             "--cache-dir" (fs/path project cache-name) "--stats"]
                     sample (case mode

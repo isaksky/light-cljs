@@ -79,7 +79,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub const USAGE: &str = "Watch:
-  light-cljs --watch --entry NAMESPACE --source-root DIR [--source-root DIR ...] --out-dir DIR
+  light-cljs --watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
              [--poll-ms N] [--elide-asserts] [--load-tests | --no-load-tests]
              [--stats] [--config KEY=EDN ...]
              [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
@@ -316,7 +316,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
                 );
             }
             "--entry" => return Err("--entry may only be specified once".into()),
-            "--source-root" => roots.push(PathBuf::from(value()?)),
+            "--source-paths" => roots.push(PathBuf::from(value()?)),
             "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
             "--poll-ms" => poll = Duration::from_millis(poll_value(&value()?)?),
             "--elide-asserts" => assertions = false,
@@ -357,7 +357,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
     }
     let entry = entry.ok_or("--watch requires --entry NAMESPACE")?;
     if roots.is_empty() {
-        return Err("--watch requires --source-root DIR".into());
+        return Err("--watch requires --source-paths DIR".into());
     }
     let out_dir = out_dir.ok_or("--watch requires --out-dir DIR")?;
     if serve_host.is_some() && serve.is_none() {
@@ -2481,7 +2481,7 @@ mod tests {
             let args = [
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 "src",
                 "--out-dir",
                 "out",

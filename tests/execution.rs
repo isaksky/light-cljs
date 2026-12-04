@@ -1644,7 +1644,7 @@ fn collection_namespace_macros_execute_typed_results_once_with_fresh_runtime_sta
                     "--no-cache",
                     "--entry",
                     "batch.main",
-                    "--source-root",
+                    "--source-paths",
                 ])
                 .arg(&example);
             command

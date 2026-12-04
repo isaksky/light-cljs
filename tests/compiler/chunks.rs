@@ -2593,7 +2593,7 @@ fn out_dir_writes_the_features_example_chunks_and_manifest_at_every_level() {
             level.name(),
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root,
             "--out-dir",
             out.to_str().unwrap(),
@@ -2676,7 +2676,7 @@ fn out_dir_of_a_program_without_loadables_is_its_esm_file() {
             "--size-report",
             "--entry",
             "demo.main",
-            "--source-root",
+            "--source-paths",
             root,
         ];
         let (success, esm, report) = cli(&[&base[..], &["--esm"]].concat());
@@ -2734,7 +2734,7 @@ fn out_dir_refuses_the_source_map_flags() {
             &[
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root,
                 "--out-dir",
                 out,
@@ -3381,7 +3381,7 @@ fn the_size_report_lists_each_chunk_s_units() {
         "--size-report",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root.to_str().unwrap(),
         "--out-dir",
         out.to_str().unwrap(),
@@ -4258,7 +4258,7 @@ fn matrix(name: &str) {
             level.name(),
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root,
         ];
         let (success, single, stderr) = cli(&[&base[..], &["--esm"]].concat());

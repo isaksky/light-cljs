@@ -102,7 +102,7 @@ key, value and behavior.
 ## Goal
 
 - One file says how to build the project, so a command names builds
-  instead of repeating `--entry`, `--source-root`, `--out-dir`, `--config`,
+  instead of repeating `--entry`, `--source-paths`, `--out-dir`, `--config`,
   `--serve` and the macro limits.
 - A shadow-cljs user reads the file and the commands without a glossary.
 - Every existing flag-only command keeps working unchanged. A command that
@@ -209,7 +209,7 @@ directory is the **project directory**.
 - **The project directory is the working directory.** As shadow-cljs runs
   its JVM there, every relative path resolves against it: paths in the
   file, and paths in flags after a subcommand (`--out-dir`,
-  `--source-root`, `--cache-dir`, `--config-merge FILE`). `.nrepl-port` is
+  `--source-paths`, `--cache-dir`, `--config-merge FILE`). `.nrepl-port` is
   written there.
 - **Not found** is an error naming where it looked: `light-cljs release
   app: no light-cljs.edn in /work/site/src or any parent directory; create
@@ -223,9 +223,9 @@ Shadow-cljs's shape, subcommands with build ids:
 
 | Command | Mode | Today's equivalent, per build |
 |---|---|---|
-| `light-cljs compile ID [ID ...] [FLAGS]` | dev | `--compile --reloadable --entry NS --source-root ... --out-dir DIR` |
-| `light-cljs watch ID [ID ...] [FLAGS]` | dev | `--watch --entry NS --source-root ... --out-dir DIR --serve PORT` |
-| `light-cljs release ID [ID ...] [FLAGS]` | release | `--compile --optimize advanced --elide-asserts --no-load-tests --entry NS --source-root ... --out-dir DIR` |
+| `light-cljs compile ID [ID ...] [FLAGS]` | dev | `--compile --reloadable --entry NS --source-paths ... --out-dir DIR` |
+| `light-cljs watch ID [ID ...] [FLAGS]` | dev | `--watch --entry NS --source-paths ... --out-dir DIR --serve PORT` |
+| `light-cljs release ID [ID ...] [FLAGS]` | release | `--compile --optimize advanced --elide-asserts --no-load-tests --entry NS --source-paths ... --out-dir DIR` |
 | `light-cljs cljs-repl ID [FLAGS]` (Phase 3) | - | `--repl --connect 127.0.0.1:PORT`, PORT the running watch's, then `(light.dev/repl :ID)` |
 
 **Why subcommands, not flags.** e05a164 chose `--watch --build app` to fit
@@ -315,7 +315,7 @@ conditional, and no discard that hides a duplicate key.
 
 | Flag | Key | Where | Modes |
 |---|---|---|---|
-| `--source-root DIR` | `:source-paths ["DIR" ...]` | top level | both |
+| `--source-paths DIR` | `:source-paths ["DIR" ...]` | top level | both |
 | `--entry NS` | `:modules {:main {:entries [NS]}}` | build | both |
 | `--out-dir DIR` | `:output-dir "DIR"` | build | both |
 | `--optimize LEVEL` | `:compiler-options {:optimizations :none\|:prepare\|:advanced}` | build | release (ignored in dev, as shadow-cljs ignores it) |
@@ -361,7 +361,7 @@ They are listed under "Names for review".
 
 - `:source-paths` is the search path of every build, as in shadow-cljs: a
   test build's namespaces sit in a path every build can resolve, and only
-  what an entry requires is read. `--source-root` replaces the list.
+  what an entry requires is read. `--source-paths` replaces the list.
 - `:cache-root` is light-cljs's state directory, as `.shadow-cljs` is
   shadow-cljs's. The store under it is content-addressed by its keys
   ([compiler-cache.md](compiler-cache.md)), so every build and mode share
@@ -621,7 +621,7 @@ setting each:
 | Flag | Effect |
 |---|---|
 | Scalar flags (`--entry`, `--out-dir`, `--optimize`, `--jobs`, `--cache-retention`, `--poll-ms`, `--serve`, the macro limits, ...) | Replace the value |
-| `--source-root` (repeated) | The list replaces `:source-paths` |
+| `--source-paths` (repeated) | The list replaces `:source-paths` |
 | `--config K=V`, `--define NS/NAME=V` | Set that key; the flag naming one key twice is still an error |
 | `--cache-dir DIR` | Names the store, and turns the cache on over `:cache-level :off`; `--no-cache` turns it off |
 | `--cache-blocker NS` | Unioned with the file's blockers |
@@ -859,7 +859,7 @@ merged settings with the new ones:
   example
 
   ```sh
-  light-cljs --watch --entry app.main --source-root examples/dev \
+  light-cljs --watch --entry app.main --source-paths examples/dev \
     --out-dir /tmp/light-dev --serve 9630 --nrepl 0
   ```
 
@@ -969,7 +969,7 @@ on `js/setTimeout`; `tests/config_file/test_builds.rs` and
 
 `light-cljs release features --optimize none` compiles it at `none` into
 the same directory. The release output is what `--compile --optimize
-advanced --entry app.main --source-root examples/features --out-dir
+advanced --entry app.main --source-paths examples/features --out-dir
 examples/features/out/release` writes today, byte for byte;
 `examples/features/out/` joins `.gitignore` with the file. `index.html`
 stays where it is; as its own comment says, it is served beside the
@@ -1177,7 +1177,7 @@ Names are decisions for review; the structure is a sketch.
   build's `ConfigFile::settings` is computed, `ConfigFile::check_outputs`
   compares them, and every build is translated, all before anything compiles.
   When a flag replaces an output directory, the source roots or the cache
-  store (`--out-dir`, `--source-root`, `--cache-dir`, `--no-cache`), the
+  store (`--out-dir`, `--source-paths`, `--cache-dir`, `--no-cache`), the
   builds' settings come from `ConfigFile::settings_before_flags`, which skips
   the output comparison, and the command compares the directories each build
   will use instead: its output directory against the other builds' (as the
@@ -1186,7 +1186,7 @@ Names are decisions for review; the structure is a sketch.
   :app and :other both write out/app in release mode (:other's from
   --out-dir, :app's from light-cljs.edn:7:21)`; `build :app writes out/app in
   release mode (light-cljs.edn:7:21), the source path "out/app"
-  (--source-root); give it a directory of its own`). So a flag can move a
+  (--source-paths); give it a directory of its own`). So a flag can move a
   build out of a conflict a merge made, and cannot move it into one.
   Without such a flag, `settings` checks as light-cljs-399 built it.
   The builds then run in the order named; a repeated id is built once. A
@@ -1199,7 +1199,7 @@ Names are decisions for review; the structure is a sketch.
   the ids are read once with those two parsers into a separate pair, and each
   build's values are taken from them where given, else from the settings:
   - Paths go through `ConfigFile::resolve`, the project directory joined with
-    the path and normalized by name: source paths, `--source-root`,
+    the path and normalized by name: source paths, `--source-paths`,
     `:output-dir`, `--out-dir`, `--cache-dir`, `--stats-file` and the store
     `<:cache-root>/cache`. So a command from a subdirectory gets the same
     roots and keys; a flag-only build still spells them as typed.
@@ -1270,7 +1270,7 @@ Names are decisions for review; the structure is a sketch.
   over a copy of `tests/fixtures/build-configuration/commands` per case and
   runs `ID --stats` and the equivalent flags, `--compile --reloadable` for
   `compile` and `--compile --optimize advanced` for `release`, with the
-  project directory joined to every path (`--source-root`, `--out-dir`,
+  project directory joined to every path (`--source-paths`, `--out-dir`,
   `--cache-dir <project>/.light-cljs/cache`). Each pair runs in both orders,
   each order from an empty store. All four runs write the same bytes into
   `out/app`, and the second of each order has `cache.misses 0` and
@@ -1314,7 +1314,7 @@ Names are decisions for review; the structure is a sketch.
   files in the new directory).
 - **The exit criterion is met.** In a copy of examples/features, `light-cljs
   release features --stats` and `light-cljs --compile --optimize advanced
-  --entry app.main --source-root . --out-dir out/release --stats`, run in
+  --entry app.main --source-paths . --out-dir out/release --stats`, run in
   the same directory with the default `.light-cljs/cache`, write the same
   five files byte for byte (`app.editor+app.reports.js`, `app.editor.js`,
   `app.main.js`, `app.reports.js`, `chunks.json`) in either order; the first
@@ -1347,7 +1347,7 @@ Names are decisions for review; the structure is a sketch.
   over "out/app" at light-cljs.edn:7:21`, `--cache-blocker app.util, added
   to #{app.macros} at light-cljs.edn:4:18`, or the flag alone over nothing.
   `config_cli::apply_flags` maps the flags as `translate` applies them;
-  `translate` is unchanged. The flags: `--source-root` (the list), `--entry`
+  `translate` is unchanged. The flags: `--source-paths` (the list), `--entry`
   (the file's module id kept), `--out-dir`, `--optimize`, `--pseudo-names`,
   `--define` (a boolean or decimal number as itself, anything else a string,
   each giving `--define` its text back), `--warnings`, the checked-arrays

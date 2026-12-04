@@ -152,7 +152,7 @@ impl Watch {
     fn spawn(dir: &Path, port: &str, flags: &[&str]) -> (Child, Receiver<String>, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
-            .args(["--watch", "--entry", "app.main", "--source-root"])
+            .args(["--watch", "--entry", "app.main", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -643,7 +643,7 @@ fn example_build(dir: &Path) -> PathBuf {
             "--no-cache",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             EXAMPLE,
         ])
         .arg("--reloadable")
@@ -1646,7 +1646,7 @@ fn two_mounts_serve_their_own_builds_steps_and_repl() {
             "--entry",
             "app.main",
         ])
-        .arg("--source-root")
+        .arg("--source-paths")
         .arg(dir.join("src"))
         .arg("--out-dir")
         .arg(dir.join("app"))
@@ -2079,7 +2079,7 @@ fn a_features_build_is_served_at_its_prefix_and_at_the_root() {
             "--entry",
             "app.main",
         ])
-        .arg("--source-root")
+        .arg("--source-paths")
         .arg(&features)
         .arg("--out-dir")
         .arg(&out)
@@ -2460,7 +2460,7 @@ fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
                 "--watch",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 ".",
                 "--out-dir",
                 "out/flags",
@@ -2500,7 +2500,7 @@ fn a_flag_only_watch_reads_no_configuration_file_and_writes_no_port_file() {
             "--watch",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             "src",
             "--out-dir",
             "dev",

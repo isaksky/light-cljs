@@ -194,7 +194,7 @@ def main():
                   ('collections',[FIXTURES/'value.cljs'],{'$vector':[{'$vector':[1,2]},{'$vector':[1,2,3]},kw('pair'),True,6]},'value.cljs'),
                   ('expanded-macro',['--text','[1 2 3]'],{'$vector':[1,2,3]},'[1 2 3]')]
     for entry in ['bench.single','bench.main','bench.macro','bench.macro-main']:
-        scenarios.append((entry,['--entry',entry,'--source-root',FIXTURES],6,entry))
+        scenarios.append((entry,['--entry',entry,'--source-paths',FIXTURES],6,entry))
     outputs, expected, sizes = {}, {}, []
     for name,command,value,source in scenarios:
         labels = [('current',cli)] + ([('baseline',baseline_cli)] if baseline_cli and name in PRIMITIVES else [])

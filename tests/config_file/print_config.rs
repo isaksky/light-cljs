@@ -258,7 +258,7 @@ fn two_ids_print_a_block_each() {
 
 const COMMANDS_FLAGS: &str = "\
 ;; build :app, release mode, from PROJECT/light-cljs.edn
-{:source-paths [\"src\" \"alt\"]                         ; --source-root src --source-root alt, over [\"src\"] at light-cljs.edn:3:16
+{:source-paths [\"src\" \"alt\"]                         ; --source-paths src --source-paths alt, over [\"src\"] at light-cljs.edn:3:16
  :cache-root \"tmp\"                                   ; --cache-dir tmp/cache, over the default \".light-cljs\"
  :cache-blockers #{app.macros}                       ; light-cljs.edn:4:18
  :compile-threads 2                                  ; --jobs 2, over the default 1
@@ -325,9 +325,9 @@ fn flags_print_as_the_origin_of_their_settings() {
             "out/x",
             "--entry",
             "app.other",
-            "--source-root",
+            "--source-paths",
             "src",
-            "--source-root",
+            "--source-paths",
             "alt",
             "--macro-nodes",
             "5",
@@ -544,7 +544,7 @@ fn the_printed_configuration_reads_back_as_the_same_settings() {
                 "--elide-asserts",
                 "--jobs",
                 "3",
-                "--source-root",
+                "--source-paths",
                 "alt",
             ],
             &[],

@@ -1760,14 +1760,14 @@ output.
 
 ```sh
 cargo run --quiet -- --compile --entry demo.main \
-  --source-root examples/namespaces > /tmp/light-demo.js
+  --source-paths examples/namespaces > /tmp/light-demo.js
 node /tmp/light-demo.js
 # 4
 ```
 
 The library entry point is
 `compile_namespace(entry: &str, source_roots: &[PathBuf])`. At least one explicit
-root is required; CLI `--source-root DIR` may be repeated after `--entry NS`.
+root is required; CLI `--source-paths DIR` may be repeated after `--entry NS`.
 Every root must exist as a directory. Namespace dots become directories and
 hyphens become underscores. `.cljs` takes precedence over `.cljc` across all
 explicit roots, matching upstream extension precedence. Canonical duplicate
@@ -2002,7 +2002,7 @@ That is bundler behavior, not compiler behavior; bind such a package with
 
 ### Chunked builds
 
-Add `--out-dir DIR` to `--compile --entry NS --source-root DIR` (library:
+Add `--out-dir DIR` to `--compile --entry NS --source-paths DIR` (library:
 `PreparedApplication::emit_chunks`) to write a chunked build into `DIR`
 instead of printing one module: one ES module per chunk, which
 `light.lazy/loadable` sites load with `import()`, and `chunks.json`, which
@@ -2029,7 +2029,7 @@ a dev build instead (Dev builds, below).
 
 ```sh
 cargo run --quiet -- --compile --optimize advanced --entry app.main \
-  --source-root examples/features --out-dir /tmp/light-features
+  --source-paths examples/features --out-dir /tmp/light-features
 node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
 # menu: Editor | Reports
 # editor: 4 documents, first Introduction, ids #{:api :faq :intro :setup}
@@ -2195,7 +2195,7 @@ listed under [Code-splitting contract](#code-splitting-contract).
 
 ### Dev builds
 
-Add `--reloadable --out-dir DIR` to `--compile --entry NS --source-root DIR`
+Add `--reloadable --out-dir DIR` to `--compile --entry NS --source-paths DIR`
 (library: `dev_build::emit_dev_build`) to write a dev build into `DIR` instead
 of printing one expression: a directory whose namespaces a running
 application can replace one at a time (docs/dev-workflow.md, "The dev build").
@@ -2297,7 +2297,7 @@ reach load after the entry, and their loadables are resident, as in a single
 file.
 
 ```sh
-cargo run --quiet -- --compile --entry app.main --source-root examples/dev \
+cargo run --quiet -- --compile --entry app.main --source-paths examples/dev \
   --reloadable --out-dir /tmp/light-dev
 node -e 'require("/tmp/light-dev/index.js"); __lightDevLoaded.then(start => start())'
 # start
@@ -2339,7 +2339,7 @@ runtime is initialized before all three.
 
 ```sh
 cargo run --locked --quiet -- --compile --entry batch.main \
-  --source-root examples/collections > /tmp/light-cljs-collections.js
+  --source-paths examples/collections > /tmp/light-cljs-collections.js
 node --check /tmp/light-cljs-collections.js
 node -e 'const run=eval(require("fs").readFileSync("/tmp/light-cljs-collections.js","utf8")); const result=run(x=>x); if(result==null) throw Error("missing result");'
 ```
@@ -2532,7 +2532,7 @@ silently call the core implementation from a macro body.
 Run the complete two-runtime-namespace example:
 
 ```sh
-cargo run --quiet -- --compile --entry demo.main --source-root examples/macros > /tmp/macros.js
+cargo run --quiet -- --compile --entry demo.main --source-paths examples/macros > /tmp/macros.js
 node /tmp/macros.js
 # 12
 ```
@@ -2887,7 +2887,7 @@ and a new value recompiles what uses it:
 ```
 
 ```sh
-light-cljs --compile --entry app.main --source-root src \
+light-cljs --compile --entry app.main --source-paths src \
   --config "app/built-at=\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
 ```
 
@@ -3334,7 +3334,7 @@ invalid-overload errors. `--checked-arrays-warn` also enables receiver/index
 diagnostics and runtime validation for direct `aget` and `aset` calls. Invalid
 runtime accesses report through `*print-err-fn*` and continue.
 `--checked-arrays-error` throws instead. These flags work with namespace
-compilation through `--entry` and `--source-root`.
+compilation through `--entry` and `--source-paths`.
 
 Embedding callers can use `analyzer::analyze_with_warnings`,
 `analyzer::analyze_with_macro_warnings`, or
