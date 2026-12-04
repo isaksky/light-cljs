@@ -1,5 +1,30 @@
 # Command-line reference
 
+```sh
+# Builds (light-cljs.edn)
+light-cljs compile ID [ID ...] [FLAGS] [--print-config]
+light-cljs watch ID [ID ...] [FLAGS] [--print-config]
+light-cljs release ID [ID ...] [FLAGS] [--print-config]
+light-cljs cljs-repl ID [--print-length N] [--print-level N]
+light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]
+
+# Builds defined by flags (reads no light-cljs.edn)
+light-cljs compile --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]
+light-cljs release --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]
+light-cljs watch --entry NAMESPACE --source-paths DIR [...] --out-dir DIR [WATCH_FLAGS]
+light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]
+
+# Running code (embedded V8 engine)
+light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]
+light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
+light-cljs [OPTIONS] FILE [ARG ...]
+light-cljs [OPTIONS] - [ARG ...]
+light-cljs repl [OPTIONS]
+
+# Internal pipeline tools (tests, compiler debugging)
+light-cljs debug lex|parse|analyze|compile [FILE|-|-e EXPR] [FLAGS]
+```
+
 Run `light-cljs --help` (or `cargo run -- --help`) for the built-in option summary.
 
 If you have not installed the binary (`cargo install --path .`), replace `light-cljs` in the commands below with `cargo run --quiet --` or `target/release/light-cljs`.
@@ -17,7 +42,7 @@ light-cljs compile features   # dev build in out/dev, once
 light-cljs watch features     # dev build in out/dev, watched and served
 ```
 
-Build IDs can be written with or without a leading colon (`features` or `:features`). A command that begins with a flag never reads `light-cljs.edn`. To tokenize a file literally named `compile`, `watch`, `release`, `cljs-repl`, or `test`, pass `./compile`. `light-cljs test` (below) also finds `light-cljs.edn` this way when it is given no `--source-paths`.
+Build IDs can be written with or without a leading colon (`features` or `:features`). Flag-defined builds (`compile|watch|release --entry`), `cljs-repl --connect`, and `debug` never read `light-cljs.edn`. To run a script literally named `compile`, `watch`, `release`, `cljs-repl`, `test`, `repl`, or `debug`, pass `./compile`. `light-cljs test` and running code (`-e`, `-m`, `FILE`, `-`, `repl`) also find `light-cljs.edn` this way when given no `--source-paths`.
 
 ### `compile` and `release`
 
@@ -215,7 +240,7 @@ node -e 'require("/tmp/light-dev/index.js"); __lightDevLoaded.then(start => star
 
 See [Dev builds](compiler.md#dev-builds) and [docs/dev-workflow.md](dev-workflow.md).
 
-### Flag-only `watch`, `--serve`, connected REPL, and nREPL
+### Flag-defined `watch`, `--serve`, connected REPL, and nREPL
 
 ```sh
 light-cljs watch --entry app.main --source-paths examples/dev --out-dir /tmp/light-dev --serve 9630 --nrepl 0

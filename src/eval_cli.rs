@@ -16,14 +16,15 @@ use std::{
     time::Duration,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-pub const USAGE: &str = "Running code in the embedded V8 engine:
+const SYNOPSIS: &str = "Running code in the embedded V8 engine:
   light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]
   light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
   light-cljs [OPTIONS] FILE [ARG ...]
   light-cljs [OPTIONS] - [ARG ...]
-  light-cljs repl [OPTIONS]
+  light-cljs repl [OPTIONS]";
 
-  -e EXPR            Evaluate EXPR and print its final value (repeatable
+pub const OPTIONS_HELP: &str =
+    "  -e EXPR            Evaluate EXPR and print its final value (repeatable
                      before any other input, evaluated in order)
   -m NAME            Require NAMESPACE from the source paths and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
@@ -200,7 +201,7 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
         if !positional_before_input {
             match flag {
                 "--help" | "-h" => {
-                    println!("{USAGE}");
+                    println!("{SYNOPSIS}\n\n{OPTIONS_HELP}");
                     return Ok(None);
                 }
                 "--connect" if repl => {
@@ -298,14 +299,19 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     continue;
                 }
                 _ if flag.starts_with('-') && flag != "-" => {
-                    return Err(format!("unknown flag: {flag}\n{USAGE}").into());
+                    if let Some(hint) = crate::removed_flag_replacement(flag) {
+                        return Err(format!("unknown flag: {flag} ({hint})").into());
+                    }
+                    return Err(
+                        format!("unknown flag: {flag}\n{SYNOPSIS}\n\n{OPTIONS_HELP}").into(),
+                    );
                 }
                 _ => (),
             }
         }
         if repl {
             return Err(format!(
-                "unexpected input argument: {}\n{USAGE}",
+                "unexpected input argument: {}\n{SYNOPSIS}\n\n{OPTIONS_HELP}",
                 arg.to_string_lossy()
             )
             .into());
@@ -318,9 +324,10 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
         script_args = true;
     }
     if !repl && options.input.is_none() {
-        return Err(
-            format!("expected -e EXPR, -m NAMESPACE[/FUNCTION], FILE, or -\n{USAGE}").into(),
-        );
+        return Err(format!(
+            "expected -e EXPR, -m NAMESPACE[/FUNCTION], FILE, or -\n{SYNOPSIS}\n\n{OPTIONS_HELP}"
+        )
+        .into());
     }
     Ok(Some(options))
 }

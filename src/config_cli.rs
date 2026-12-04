@@ -441,6 +441,12 @@ fn run_flag_build(command: Command, args: Vec<OsString>) -> Result<(), Box<dyn E
                     .and_then(|accepted| Ok(accepted || compile.accept(flag, &mut args)?))
                     .map_err(|error| failure(words, error))?;
                 if !accepted {
+                    if let Some(hint) = crate::removed_flag_replacement(flag) {
+                        return Err(failure(
+                            words,
+                            format!("{flag} is not a flag of {words} ({hint})"),
+                        ));
+                    }
                     return Err(failure(
                         words,
                         format!("{flag} is not a flag of {words}; see light-cljs --help"),
@@ -868,6 +874,12 @@ fn command_flags(
                     .and_then(|accepted| Ok(accepted || flags.compile.accept(flag, &mut args)?))
                     .map_err(|error| failure(words, error))?;
                 if !accepted {
+                    if let Some(hint) = crate::removed_flag_replacement(flag) {
+                        return Err(failure(
+                            words,
+                            format!("{flag} is not a flag of {} ({hint})", command.name()),
+                        ));
+                    }
                     return Err(failure(
                         words,
                         format!(
