@@ -121,10 +121,10 @@ pub type WarningOutput = Rc<dyn Fn(&EvalDiagnostic) -> Result<(), EvalError>>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnhandledRejections {
     /// Keep a report of it for [`EvalSession::take_unhandled_rejections`],
-    /// as a browser logs "Uncaught (in promise)" and goes on (`--repl`).
+    /// as a browser logs "Uncaught (in promise)" and goes on (`repl`).
     #[default]
     Report,
-    /// Fail the form with it, as Node fails a script (`--eval`).
+    /// Fail the form with it, as Node fails a script (`-e`, `-m`, `FILE`, `-`).
     Fail,
 }
 impl Default for EvalOptions {
