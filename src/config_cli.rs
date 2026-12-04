@@ -229,12 +229,26 @@ pub(crate) fn run(
     }
     if typed.is_empty() {
         let rest: Vec<OsString> = args.collect();
+        // Any flag may precede `--entry`; matching a flag's value is harmless because
+        // `run_flag_build` still parses flags normally and rejects a missing `--entry`.
         if rest.iter().any(|arg| arg == "--entry") {
             return run_flag_build(command, rest);
         }
         let words = command.name();
         let environment = |name: &str| std::env::var(name).ok();
-        let (path, file) = discover(words, &environment)?;
+        let start = std::env::current_dir().map_err(|error| failure(words, error))?;
+        let path = ConfigFile::discover(&start).ok_or_else(|| {
+            failure(
+                words,
+                format!(
+                    "no {FILE_NAME} in {} or any parent directory; create one \
+                     (docs/build-configuration.md); or pass --entry NAMESPACE for a flag-defined \
+                     build",
+                    start.display()
+                ),
+            )
+        })?;
+        let file = ConfigFile::read(&path, &environment).map_err(|error| failure(words, error))?;
         let names = defined(&file);
         return Err(failure(
             words,
@@ -445,26 +459,31 @@ fn run_flag_build(command: Command, args: Vec<OsString>) -> Result<(), Box<dyn E
         }
     }
 
-    if !release && namespace.out_dir.is_some() {
-        if let Some(checks) = checked_arrays {
-            let flag = match checks {
-                CheckedArrays::Warn => "--checked-arrays-warn",
-                CheckedArrays::Error => "--checked-arrays-error",
-                CheckedArrays::Off => unreachable!(),
-            };
-            return Err(failure(
-                words,
-                format!(
-                    "{flag} applies to non-reloadable builds; compile --entry ... --out-dir DIR \
-                     writes a reloadable dev build at none semantics"
-                ),
-            ));
-        }
-        namespace.reloadable = true;
-    } else if let Some(checks) = checked_arrays {
+    if let Some(checks) = checked_arrays {
         options.warning_mode = true;
         options.checked_arrays = true;
         options.array_checks = checks;
+    }
+
+    if !release && namespace.out_dir.is_some() {
+        if namespace.esm
+            || compile.optimize
+            || compile.size_report
+            || compile.pseudo_names
+            || compile.runtime_key.is_some()
+            || !compile.defines.is_empty()
+            || compile.source_map.is_some()
+            || compile.source_map_inline
+            || compile.include_sources
+        {
+            return Err(failure(
+                words,
+                "compile --entry ... --out-dir DIR writes the dev build at none semantics with \
+                 source maps; it excludes --esm, --optimize, --size-report, --pseudo-names, \
+                 --runtime-key, --define and the --source-map flags",
+            ));
+        }
+        namespace.reloadable = true;
     }
 
     if release {

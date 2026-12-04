@@ -914,6 +914,32 @@ fn flag_defined_compile_and_release_match_old_compile_byte_for_byte() {
             ],
         ),
         (
+            "reloadable dev build with --checked-arrays-warn",
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/new",
+                "--checked-arrays-warn",
+                "--no-cache",
+            ],
+            &[
+                "--checked-arrays-warn",
+                "--compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--reloadable",
+                "--out-dir",
+                "out/old",
+                "--no-cache",
+            ],
+        ),
+        (
             "chunked release defaults",
             &[
                 "release",
@@ -1158,75 +1184,142 @@ fn no_elide_asserts_undoes_release_default() {
     );
 }
 
-/// `watch --entry ...` runs without reading `light-cljs.edn` and writes the
-/// same dev build as `--compile --reloadable`.
+/// A flag-defined `release --entry ...` produces the same directory tree,
+/// byte for byte, as an equivalent `light-cljs.edn` `release ID`.
 #[test]
-fn flag_defined_watch_ignores_light_cljs_edn_and_matches_dev_build() {
+fn flag_defined_release_equals_config_file_release() {
+    let (_dir, project) = copy("flag-defined-equals-config", FIXTURE);
+    fs::write(
+        project.join("light-cljs.edn"),
+        "{:source-paths [\"src\"]\n \
+         :builds\n \
+         {:app {:target :esm\n        \
+         :output-dir \"out/cfg\"\n        \
+         :modules {:main {:entries [app.main]}}}}}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["release", "app", "--no-cache"][..],
+        &[
+            "release",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "out/new",
+            "--no-cache",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    assert!(
+        tree(&project.join("out/cfg")) == tree(&project.join("out/new")),
+        "flag-defined release differed from light-cljs.edn release"
+    );
+}
+
+/// `watch --entry ...` runs without reading `light-cljs.edn` and writes the
+/// same dev build as the old `--watch`.
+#[test]
+fn flag_defined_watch_ignores_light_cljs_edn_and_matches_old_watch() {
     use std::{
         io::{BufRead, BufReader},
         process::Stdio,
+        sync::mpsc,
+        time::{Duration, Instant},
     };
 
     let (_dir, project) = copy("flag-defined-watch", FIXTURE);
     // Malformed light-cljs.edn must not be read by `watch --entry ...`.
     fs::write(project.join("light-cljs.edn"), "{:broken [unclosed").unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "watch",
-            "--entry",
-            "app.main",
-            "--source-paths",
-            "src",
-            "--out-dir",
-            "out/watch",
-            "--no-cache",
-        ])
-        .current_dir(&project)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
-    let mut ready = false;
-    while reader.read_line(&mut line).unwrap() > 0 {
-        if line.contains("built ") {
-            ready = true;
-            break;
-        }
-        line.clear();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(ready, "watch did not finish startup build: {line}");
+    let run_watch_startup = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .current_dir(&project)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let reader = std::thread::spawn(move || {
+            let mut buf = BufReader::new(stderr);
+            let mut line = String::new();
+            while buf.read_line(&mut line).unwrap_or(0) > 0 {
+                if tx.send(std::mem::take(&mut line)).is_err() {
+                    break;
+                }
+            }
+        });
 
-    let status = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "--compile",
-            "--entry",
-            "app.main",
-            "--source-paths",
-            "src",
-            "--reloadable",
-            "--out-dir",
-            "out/ref",
-            "--no-cache",
-        ])
-        .current_dir(&project)
-        .status()
-        .unwrap();
-    assert!(status.success());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ready = false;
+        let mut seen = String::new();
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    seen.push_str(&line);
+                    if line.contains("built ") {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout)
+                | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(rx);
+        let _ = reader.join();
+        assert!(ready, "{args:?} did not finish startup build:\n{seen}");
+    };
+
+    run_watch_startup(&[
+        "watch",
+        "--entry",
+        "app.main",
+        "--source-paths",
+        "src",
+        "--out-dir",
+        "out/watch",
+        "--no-cache",
+    ]);
+    run_watch_startup(&[
+        "--watch",
+        "--entry",
+        "app.main",
+        "--source-paths",
+        "src",
+        "--out-dir",
+        "out/ref",
+        "--no-cache",
+    ]);
     assert!(
         tree(&project.join("out/watch")) == tree(&project.join("out/ref")),
-        "watch --entry startup output differed from --compile --reloadable"
+        "watch --entry startup output differed from --watch"
     );
 }
 
 /// Flag-defined builds refuse `--reloadable`, `--print-config`,
-/// `--config-merge`, watch-only flags on compile/release, and
-/// `--checked-arrays-*` on reloadable `compile --entry ... --out-dir`.
+/// `--config-merge`, watch-only flags on compile/release, and release-only
+/// flags on `compile --entry ... --out-dir`. Old `--watch` still rejects
+/// `--warnings`.
 #[test]
 fn flag_defined_builds_refuse_invalid_flags() {
     let (_dir, project) = copy("flag-defined-refused", FIXTURE);
@@ -1249,6 +1342,19 @@ fn flag_defined_builds_refuse_invalid_flags() {
                 "app.main",
                 "--source-paths",
                 "src",
+                "--reloadable",
+            ],
+            "give no --reloadable",
+        ),
+        (
+            &[
+                "watch",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/watch",
                 "--reloadable",
             ],
             "give no --reloadable",
@@ -1278,6 +1384,33 @@ fn flag_defined_builds_refuse_invalid_flags() {
         ),
         (
             &[
+                "watch",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/watch",
+                "--print-config",
+            ],
+            "flag-defined builds read no light-cljs.edn",
+        ),
+        (
+            &[
+                "watch",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/watch",
+                "--config-merge",
+                "{}",
+            ],
+            "flag-defined builds read no light-cljs.edn",
+        ),
+        (
+            &[
                 "compile",
                 "--entry",
                 "app.main",
@@ -1285,9 +1418,23 @@ fn flag_defined_builds_refuse_invalid_flags() {
                 "src",
                 "--out-dir",
                 "out/dev",
-                "--checked-arrays-warn",
+                "--esm",
             ],
-            "--checked-arrays-warn applies to non-reloadable builds",
+            "compile --entry ... --out-dir DIR writes the dev build",
+        ),
+        (
+            &[
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/dev",
+                "--optimize",
+                "none",
+            ],
+            "compile --entry ... --out-dir DIR writes the dev build",
         ),
         (
             &[
@@ -1300,6 +1447,19 @@ fn flag_defined_builds_refuse_invalid_flags() {
                 "0",
             ],
             "is a flag of light-cljs watch",
+        ),
+        (
+            &[
+                "--watch",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out/watch",
+                "--warnings",
+            ],
+            "unexpected watch option: --warnings",
         ),
     ];
     for (args, expected) in cases {
@@ -1314,5 +1474,14 @@ fn flag_defined_builds_refuse_invalid_flags() {
             stderr.contains(expected),
             "{args:?}: expected {expected:?} in {stderr:?}"
         );
+        if args.first() == Some(&"compile")
+            && args.contains(&"--out-dir")
+            && !args.contains(&"--reloadable")
+        {
+            assert!(
+                !stderr.contains("--reloadable"),
+                "{args:?}: unexpected mention of --reloadable in {stderr:?}"
+            );
+        }
     }
 }

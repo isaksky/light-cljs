@@ -616,6 +616,15 @@ fn command_errors_have_exact_messages() {
             empty.display()
         )
     );
+    assert_eq!(
+        fails(&empty, &["release"]),
+        format!(
+            "light-cljs release: no light-cljs.edn in {} or any parent directory; create \
+             one (docs/build-configuration.md); or pass --entry NAMESPACE for a flag-defined \
+             build\n",
+            empty.display()
+        )
+    );
     assert_eq!(listing(&empty), Vec::<String>::new());
 
     // The file is validated before anything else, and its errors name it.
