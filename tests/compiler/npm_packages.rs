@@ -126,7 +126,7 @@ fn unbundled_output_reads_the_registry_at_each_use() {
     // The CLI writes the same bare expression without --esm.
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "npm.alias",
@@ -230,7 +230,7 @@ fn bundler_module_imports_only_surviving_package_references() {
     }
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--esm",
             "--entry",
@@ -287,13 +287,7 @@ fn bundler_modules_run_at_every_optimization_level() {
     write_bundle_packages(&dir);
     for level in OptimizationLevel::ALL {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args([
-                "--compile",
-                "--no-cache",
-                "--esm",
-                "--optimize",
-                level.name(),
-            ])
+            .args(["compile", "--no-cache", "--esm", "--optimize", level.name()])
             .args(["--entry", "npm.bundle", "--source-paths"])
             .arg(&root)
             .output()
@@ -348,15 +342,14 @@ fn bundler_chunks_import_packages_only_in_the_feature_chunk() {
     write_bundle_packages(&dir);
     dir.write("package.json", "{\"type\": \"module\"}\n");
     let compile = |level: OptimizationLevel, entry: &str, output: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args([
-                "--compile",
-                "--no-cache",
-                "--optimize",
-                level.name(),
-                "--entry",
-                entry,
-            ])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        if output.contains(&"--out-dir") {
+            command.args(["release", "--no-elide-asserts", "--load-tests"]);
+        } else {
+            command.arg("compile");
+        }
+        let output = command
+            .args(["--no-cache", "--optimize", level.name(), "--entry", entry])
             .arg("--source-paths")
             .arg(&root)
             .args(output)
@@ -471,8 +464,8 @@ fn string_libspecs_without_bindings_warn_instead_of_failing() {
     assert!(module.starts_with("export default "));
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
+            "compile",
             "--warnings",
-            "--compile",
             "--no-cache",
             "--entry",
             "main",

@@ -358,8 +358,8 @@ fn compile_pprint_surface_across_optimization_levels() {
         let output = light_cljs(
             dir.path(),
             &[
+                "compile",
                 "--warnings",
-                "--compile",
                 "--optimize",
                 level,
                 "--entry",
@@ -444,7 +444,7 @@ fn clojure_pprint_fallback_and_private_surface() {
         let err = stderr_on_err(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.bad",
                 "--source-paths",
@@ -498,7 +498,7 @@ fn cached_build_and_macro_time_cl_format() {
     let uncached = stdout(light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -514,7 +514,7 @@ fn cached_build_and_macro_time_cl_format() {
         let output = light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -617,7 +617,7 @@ fn an_explicit_source_root_overrides_bundled_cljs_pprint() {
     let js = stdout(light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -703,7 +703,7 @@ fn pprint_set_array_and_pqueue_match_original_format_strings() {
         let js = stdout(light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--optimize",
                 level,
                 "--entry",

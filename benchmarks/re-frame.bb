@@ -367,7 +367,7 @@
   (fs/create-dirs (fs/parent light-js))
   (let [entry (-> (edn/read-string (slurp (fs/file (port-dir app) "port-report.edn"))) :builds :client first)
         r (apply process/sh {:dir (str port) :err :string :out :string}
-                 binary "--compile" "--optimize" "advanced" "--entry" (str entry)
+                 binary "compile" "--optimize" "advanced" "--entry" (str entry)
                  "--source-paths" "src" "--source-paths" "vendor" "--source-paths" "compat" "--esm" "--no-cache"
                  "--source-map" (str light-js ".map")
                  (concat flags macro-limits))]

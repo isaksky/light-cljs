@@ -48,7 +48,7 @@ fn compile(dir: &Path, root: &Path, entry: &str, level: &str) -> String {
     stdout(light_cljs(
         dir,
         &[
-            "--compile",
+            "compile",
             "--entry",
             entry,
             "--source-paths",
@@ -657,7 +657,7 @@ fn are_rejects_values_that_do_not_fill_its_argument_vector() {
         let output = light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -727,7 +727,7 @@ fn cached_builds_reuse_test_namespaces_and_follow_the_namespace_inventory() {
         let output = light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",

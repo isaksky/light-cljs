@@ -152,7 +152,7 @@ impl Watch {
     fn spawn(dir: &Path, port: &str, flags: &[&str]) -> (Child, Receiver<String>, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
-            .args(["--watch", "--entry", "app.main", "--source-paths"])
+            .args(["watch", "--entry", "app.main", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -165,14 +165,14 @@ impl Watch {
             .spawn()
             .unwrap();
         let lines = lines(child.stderr.take().unwrap());
-        let (_, serving) = until(&lines, "light-cljs: serving ", "--watch");
+        let (_, serving) = until(&lines, "light-cljs: serving ", "watch");
         let address = serving
             .rsplit_once(" at http://")
             .and_then(|(_, url)| url.strip_suffix('/'))
             .unwrap_or_else(|| panic!("no address in {serving:?}"))
             .to_owned();
         assert!(address.starts_with("127.0.0.1:"), "{serving}");
-        until(&lines, "light-cljs: built ", "--watch");
+        until(&lines, "light-cljs: built ", "watch");
         (child, lines, address)
     }
 
@@ -203,7 +203,7 @@ impl Watch {
         let temporary = path.with_file_name(".saving");
         fs::write(&temporary, text).unwrap();
         fs::rename(&temporary, &path).unwrap();
-        until(&self.lines, "light-cljs: recompiled ", "--watch")
+        until(&self.lines, "light-cljs: recompiled ", "watch")
     }
 
     fn source(&self, file: &str) -> String {
@@ -639,14 +639,13 @@ fn example_build(dir: &Path) -> PathBuf {
     let out = dir.join("dev");
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "app.main",
             "--source-paths",
             EXAMPLE,
         ])
-        .arg("--reloadable")
         .arg("--out-dir")
         .arg(&out)
         .output()
@@ -1639,13 +1638,7 @@ fn two_mounts_serve_their_own_builds_steps_and_repl() {
     let dir = TempDir::new("dev-server-mounts");
     copy_example(&dir.join("src"));
     let compiled = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "--compile",
-            "--no-cache",
-            "--reloadable",
-            "--entry",
-            "app.main",
-        ])
+        .args(["compile", "--no-cache", "--entry", "app.main"])
         .arg("--source-paths")
         .arg(dir.join("src"))
         .arg("--out-dir")
@@ -2072,13 +2065,7 @@ fn a_features_build_is_served_at_its_prefix_and_at_the_root() {
     fs::copy(example.join("index.html"), features.join("index.html")).unwrap();
     let out = features.join("out/dev");
     let compiled = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "--compile",
-            "--no-cache",
-            "--reloadable",
-            "--entry",
-            "app.main",
-        ])
+        .args(["compile", "--no-cache", "--entry", "app.main"])
         .arg("--source-paths")
         .arg(&features)
         .arg("--out-dir")
@@ -2457,7 +2444,7 @@ fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
         ),
         (
             vec![
-                "--watch",
+                "watch",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -2468,7 +2455,7 @@ fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
                 &held_text,
             ],
             None,
-            format!("light-cljs: cannot serve on 127.0.0.1:{held}: {error}"),
+            format!("light-cljs watch: cannot serve on 127.0.0.1:{held}: {error}"),
         ),
     ];
     for (args, merged, message) in failures {
@@ -2497,7 +2484,7 @@ fn a_flag_only_watch_reads_no_configuration_file_and_writes_no_port_file() {
     let mut watch = file_watch::Light::spawn(
         &dir,
         &[
-            "--watch",
+            "watch",
             "--entry",
             "app.main",
             "--source-paths",

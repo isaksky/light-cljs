@@ -12,7 +12,7 @@
 //! only changes emission (`--optimize`, `--esm`, `--out-dir`, `--define`,
 //! `--pseudo-names`, `--runtime-key` and the source map flags) reuses the
 //! artifacts a build in another mode published: every namespace hits. An
-//! option analysis reads (`--elide-asserts`, and `--reloadable`, which
+//! option analysis reads (`--elide-asserts`, and `compile --out-dir`, which
 //! turns on the warning mode) is in the front-end key and misses once.
 
 use crate::chunked_execution::run_directory;
@@ -129,7 +129,9 @@ impl Build {
         };
         let report = &self.stderr[start..];
         let end = report
-            .find("\nlight-cljs: ")
+            .find("\nlight-cljs compile: ")
+            .or_else(|| report.find("\nlight-cljs release: "))
+            .or_else(|| report.find("\nlight-cljs: "))
             .map_or(report.len(), |at| at + 1);
         format!("{}{}", &self.stderr[..start], &report[end..])
     }
@@ -311,10 +313,14 @@ impl Project {
             fs::remove_dir_all(&out).unwrap();
         }
         fs::create_dir_all(&out).unwrap();
+        let (subcommand, flags) = match flags.split_first() {
+            Some((&"release", rest)) => ("release", rest),
+            _ => ("compile", flags),
+        };
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command
             .current_dir(&self.dir)
-            .args(["--compile", "--entry", "app.main", "--source-paths", "src"])
+            .args([subcommand, "--entry", "app.main", "--source-paths", "src"])
             .arg("--stats")
             .args(flags);
         if cached {
@@ -530,7 +536,15 @@ fn chunked_builds_reuse_the_artifacts_of_a_script_build() {
     project.populate();
     for level in ["none", "prepare", "advanced"] {
         let mode = format!("chunks {level}");
-        let flags = ["--optimize", level, "--out-dir", "out"];
+        let flags = [
+            "release",
+            "--optimize",
+            level,
+            "--no-elide-asserts",
+            "--load-tests",
+            "--out-dir",
+            "out",
+        ];
         project.check_hits(&mode, &flags, Layout::Chunks, PRINTED);
         let chunked = project.build(&flags, true);
         assert!(
@@ -565,11 +579,7 @@ const ANALYSIS_MODES: &[(&str, &[&str], Layout)] = &[
         &["--elide-asserts", "--optimize", "advanced"],
         Layout::Script,
     ),
-    (
-        "dev build",
-        &["--reloadable", "--out-dir", "out"],
-        Layout::Dev,
-    ),
+    ("dev build", &["--out-dir", "out"], Layout::Dev),
 ];
 
 /// Over the artifacts of a script build, the first build in each analysis
@@ -653,9 +663,23 @@ fn analysis_modes_are_byte_identical_from_their_own_cache() {
 #[test]
 fn hits_do_not_skip_target_validation_or_preparation() {
     let script: &[&str] = NONE;
-    let dev: &[&str] = &["--reloadable", "--out-dir", "out"];
+    let dev: &[&str] = &["--out-dir", "out"];
     for (populate, failing) in [
-        (script, &[script, &["--out-dir", "out"]][..]),
+        (
+            script,
+            &[
+                script,
+                &[
+                    "release",
+                    "--optimize",
+                    "prepare",
+                    "--no-elide-asserts",
+                    "--load-tests",
+                    "--out-dir",
+                    "out",
+                ],
+            ][..],
+        ),
         (dev, &[dev][..]),
     ] {
         let project = Project::new();
@@ -736,7 +760,15 @@ fn emission_modes_leave_the_published_artifacts_alone() {
             "--source-map-inline",
             "--source-map-include-sources",
         ],
-        &["--out-dir", "out"],
+        &[
+            "release",
+            "--optimize",
+            "prepare",
+            "--no-elide-asserts",
+            "--load-tests",
+            "--out-dir",
+            "out",
+        ],
         &["--define", "app.config/DEBUG=true"],
     ] {
         let warm = project.build(flags, true);
@@ -789,7 +821,15 @@ fn unchanged_builds_reuse_the_stored_output() {
         ),
         (
             "chunks advanced",
-            &["--optimize", "advanced", "--out-dir", "out"],
+            &[
+                "release",
+                "--optimize",
+                "advanced",
+                "--no-elide-asserts",
+                "--load-tests",
+                "--out-dir",
+                "out",
+            ],
             Layout::Chunks,
         ),
     ];
@@ -882,7 +922,15 @@ fn stored_outputs_do_not_suppress_size_reports() {
     };
     for flags in [
         &["--optimize", "advanced"][..],
-        &["--optimize", "advanced", "--out-dir", "out"],
+        &[
+            "release",
+            "--optimize",
+            "advanced",
+            "--no-elide-asserts",
+            "--load-tests",
+            "--out-dir",
+            "out",
+        ],
     ] {
         project.build(flags, true);
         let warm = project.build(flags, true);

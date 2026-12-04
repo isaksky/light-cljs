@@ -14,7 +14,7 @@ and reverted afterwards. Only `dag_test.bb` runs under `cargo test`
 The compiler measured is commit `b51af6a` ("Reduce compiler retention and
 accelerate native macros with V8"), checked out under `87f5d0e`, which adds
 only `docs/compiler-cache.md` and two README lines on top of it. The build was
-a cold `--compile --esm --optimize none` of Penpot `app.main` from the five
+a cold `compile --esm --optimize none` of Penpot `app.main` from the five
 port roots of [benchmarks/penpot.bb](../penpot.bb), with the same macro limits.
 A release binary with
 `instrumentation.patch` applied produced `main-probe.tsv`; output stayed

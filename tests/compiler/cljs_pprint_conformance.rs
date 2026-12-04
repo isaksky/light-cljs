@@ -56,8 +56,8 @@ fn run_upstream_pprint_suite_at_level(level: &str) {
     let output = light_cljs(
         dir.path(),
         &[
+            "compile",
             "--warnings",
-            "--compile",
             "--optimize",
             level,
             "--entry",
@@ -170,8 +170,8 @@ fn run_differential_corpus_at_level(level: &str) {
     let output = light_cljs(
         dir.path(),
         &[
+            "compile",
             "--warnings",
-            "--compile",
             "--optimize",
             level,
             "--entry",
@@ -272,8 +272,8 @@ fn ideref_code_dispatch_preserves_class_names_across_optimization_levels() {
         let output = light_cljs(
             dir.path(),
             &[
+                "compile",
                 "--warnings",
-                "--compile",
                 "--optimize",
                 level,
                 "--entry",

@@ -222,7 +222,7 @@ the former boolean (`false` is `None`, `true` is `Prepare`).
 source generations. Exports are retention roots; this API does not add a
 JavaScript module export wrapper. For namespaces,
 `compiler::analyze_namespace_entry` returns the combined program to prepare at a
-chosen level; the CLI's `--compile --entry` (with or without `--esm`) and
+chosen level; the CLI's `compile --entry` (with or without `--esm`) and
 `debug compile` both accept `--optimize LEVEL`. The REPL, `--eval`,
 macro expansion and deferred units never enter this boundary and always share
 the full runtime.
@@ -362,14 +362,14 @@ compiler names inside one of its comments), or whose raw text the lexer may
 read otherwise than an engine (a byte outside ASCII outside its string
 literals, an HTML-like comment, a `/` after `}`), keeps its layout, with
 names after the hygiene prefix.
-`ApplicationOptions::pseudo_names` (`--compile --pseudo-names`) keeps the
+`ApplicationOptions::pseudo_names` (`--pseudo-names`) keeps the
 readable output instead. Terse output changes engine-generated error
 messages and function names, as the Advanced-mode contract says.
 
 `PreparedApplication::retention()` reports what was embedded: each
 runtime name the output reads with the expression (source index and byte span)
 that first demanded it, and each embedded unit with its byte size and the first
-of those names whose dependencies reach it. `--compile --size-report` prints
+of those names whose dependencies reach it. `--size-report` prints
 that report as a table on stderr, for single files and `--entry` builds, at any
 level; a root the output only calls prints as `rt$add(...)`, and a dispatcher
 kept for an `extend-type` prints in parentheses. At `Advanced` the line under
@@ -663,7 +663,7 @@ as a Source Map v3 (ECMA-426) against the program's sources by source index;
 `compiler::analyze_namespace_entry_with_sources` returns those for a namespace
 build (paths and texts in dependency order), and `source_map::data_url` makes
 an inline `sourceMappingURL`. Generated and original columns count UTF-16 code
-units. `--compile` writes the map with `--source-map PATH` or
+units. `compile`/`release` writes the map with `--source-map PATH` or
 `--source-map-inline`, and `--source-map-include-sources` adds
 `sourcesContent` (see the README's "Compile to JavaScript").
 
@@ -1709,7 +1709,7 @@ other level. `(goog-define name default)` defines such a constant whose
 default is a string, number or boolean literal and whose value a build may
 replace, at every level: `ApplicationOptions::defines` takes `Define { name:
 "ns/name", value }` with a `DefineValue` of the default's kind, and
-`--define ns/name=value` after `--compile` reads `true`/`false`, a number or
+`--define ns/name=value` on `compile`/`release`/`debug compile` reads `true`/`false`, a number or
 the text as written, by the default's kind. A define that names no
 `goog-define` of the program or has another kind is an error at the CLI and
 is listed by `PreparedApplication::rejected_defines()` in the API, which
@@ -1759,7 +1759,7 @@ output.
 ## Namespace loading
 
 ```sh
-cargo run --quiet -- --compile --entry demo.main \
+cargo run --quiet -- compile --entry demo.main \
   --source-paths examples/namespaces > /tmp/light-demo.js
 node /tmp/light-demo.js
 # 4
@@ -1816,8 +1816,8 @@ reader-only alias and does not load a source. A `clojure.X` require that no sour
 provides resolves to `cljs.X` when a source provides it, or when `cljs.X` is a
 bundled library and `clojure.X` is not (so `clojure.reader` loads the bundled
 `cljs.reader`); both qualifiers then name `cljs.X`. An explicit `clojure.X`
-source on a root always wins. `--compile`, cached builds, `--eval`, `--repl`
-and `--watch` resolve it alike, in `ns`, `ns*` and `require`.
+source on a root always wins. `compile`/`release`, cached builds, `--eval`, `--repl`
+and `watch` resolve it alike, in `ns`, `ns*` and `require`.
 `:import` binds actual host constructors and `:require-global` binds supplied host
 globals; string libspecs bind host-supplied [JavaScript packages](#javascript-packages). Top-level quoted require/use/import and macro equivalents,
 `refer-clojure`, and `refer-global` retain their namespace effects. Explicit
@@ -1966,7 +1966,7 @@ rejected.
 
 #### Bundler ES modules
 
-Add `--esm` to `--compile --entry NS` (library: `compiler::compile_namespace_esm`
+Add `--esm` to `compile --entry NS` (library: `compiler::compile_namespace_esm`
 or `emitter::emit_esm`) to emit one ES module for Vite, esbuild, Rollup or
 webpack instead of the bare expression. Without the flag the output is
 unchanged.
@@ -2002,7 +2002,7 @@ That is bundler behavior, not compiler behavior; bind such a package with
 
 ### Chunked builds
 
-Add `--out-dir DIR` to `--compile --entry NS --source-paths DIR` (library:
+Add `--out-dir DIR` to `release --entry NS --source-paths DIR` (library:
 `PreparedApplication::emit_chunks`) to write a chunked build into `DIR`
 instead of printing one module: one ES module per chunk, which
 `light.lazy/loadable` sites load with `import()`, and `chunks.json`, which
@@ -2024,11 +2024,11 @@ it; any of these may name another chunk's file; below
 `advanced` startup embeds the whole runtime and `--size-report` prints the
 single file's report. The source map flags are refused, since chunks have no
 source maps yet. Without `--out-dir` the output stays one file in which every
-loadable is resident. With `--reloadable`, `--out-dir` names the directory of
+loadable is resident. With `compile --entry`, `--out-dir` names the directory of
 a dev build instead (Dev builds, below).
 
 ```sh
-cargo run --quiet -- --compile --optimize advanced --entry app.main \
+cargo run --quiet -- release --entry app.main \
   --source-paths examples/features --out-dir /tmp/light-features
 node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
 # menu: Editor | Reports
@@ -2195,7 +2195,7 @@ listed under [Code-splitting contract](#code-splitting-contract).
 
 ### Dev builds
 
-Add `--reloadable --out-dir DIR` to `--compile --entry NS --source-paths DIR`
+Add `--out-dir DIR` to `compile --entry NS --source-paths DIR`
 (library: `dev_build::emit_dev_build`) to write a dev build into `DIR` instead
 of printing one expression: a directory whose namespaces a running
 application can replace one at a time (docs/dev-workflow.md, "The dev build").
@@ -2204,7 +2204,7 @@ application can replace one at a time (docs/dev-workflow.md, "The dev build").
 DIR/
   runtime.js           globalThis.__lightRuntime$KEY = (factory)(); the whole runtime, once
   client.js            the dev client: globalThis.__lightDev$KEY.define, and in a page
-                         served by --watch --serve the reader of its event stream
+                         served by watch --serve the reader of its event stream
   app.state.js         one unit per namespace, in dependency order,
   app.state.js.map       each with its source map
   ...
@@ -2297,23 +2297,22 @@ reach load after the entry, and their loadables are resident, as in a single
 file.
 
 ```sh
-cargo run --quiet -- --compile --entry app.main --source-paths examples/dev \
-  --reloadable --out-dir /tmp/light-dev
+cargo run --quiet -- compile --entry app.main --source-paths examples/dev \
+  --out-dir /tmp/light-dev
 node -e 'require("/tmp/light-dev/index.js"); __lightDevLoaded.then(start => start())'
 # start
 # clicks: [1]
 ```
 
 A dev build takes none of `--esm`, `--optimize`, `--size-report`,
-`--pseudo-names`, `--runtime-key`, `--define` and the source map flags, and `--reloadable`
-requires `--out-dir` (which without `--reloadable` writes a chunked build,
-above). The Node driver `tests/support/dev_execution.mjs`
+`--pseudo-names`, `--runtime-key`, `--define` and the source map flags (use
+`release --entry ... --out-dir` for a chunked build, above). The Node driver `tests/support/dev_execution.mjs`
 runs a dev build or a single-file build, calls a start function, and applies
 replacement units with the hook protocol (the before-load functions in
 reverse order, the units, then the after-load functions); the dev builds of
 the phase oracles, the size ratchet fixtures, examples/dev and
 examples/features print through it what their `--optimize none` builds print
-(`tests/compiler/dev_build.rs`). `--watch` writes the same build and then
+(`tests/compiler/dev_build.rs`). `watch` writes the same build and then
 rewrites a saved namespace's unit, its map and the manifest, whose hook lists
 each step that succeeds finds again in the program it compiled
 ([Watch](evaluation.md#watch)); a rewritten unit is
@@ -2321,7 +2320,7 @@ each step that succeeds finds again in the program it compiled
 the same `define` call around an interactive unit that registers the
 namespace once (the first in load order every namespace of the build), makes
 it current and runs each form's statements in turn, each in a scope of its
-own. `--watch --serve PORT` also serves the build and pushes the units of each
+own. `watch --serve PORT` also serves the build and pushes the units of each
 step's reload set (its namespaces, which include the `^:dev/always` ones and
 their compilation consumers that every step recompiles, never `^:dev/once`
 ones, and with `--reload-dependents` those downstream) to the pages running
@@ -2338,7 +2337,7 @@ exactly once. The macro-generated map prints `data`, followed by the `ops` and
 runtime is initialized before all three.
 
 ```sh
-cargo run --locked --quiet -- --compile --entry batch.main \
+cargo run --locked --quiet -- compile --entry batch.main \
   --source-paths examples/collections > /tmp/light-cljs-collections.js
 node --check /tmp/light-cljs-collections.js
 node -e 'const run=eval(require("fs").readFileSync("/tmp/light-cljs-collections.js","utf8")); const result=run(x=>x); if(result==null) throw Error("missing result");'
@@ -2532,7 +2531,7 @@ silently call the core implementation from a macro body.
 Run the complete two-runtime-namespace example:
 
 ```sh
-cargo run --quiet -- --compile --entry demo.main --source-paths examples/macros > /tmp/macros.js
+cargo run --quiet -- compile --entry demo.main --source-paths examples/macros > /tmp/macros.js
 node /tmp/macros.js
 # 12
 ```
@@ -2635,7 +2634,7 @@ functions they call while expanding and configured data readers can choose
 whether to generate checks. It is a compilation setting, not an emitted runtime
 toggle.
 The default CLI and convenience compilation functions enable it. The CLI's
-`--elide-asserts` (after `--compile`, or with `--eval`/`--repl`, where it sets
+`--elide-asserts` (on `compile`/`release`/`watch`/`debug compile`, or with `--eval`/`--repl`, where it sets
 `EvalOptions::assertions`) disables it for the whole build, at every
 optimization level, as upstream's `:elide-asserts` does. An omitted assertion
 analyzes to `nil`, which `none` and `prepare` emit as a `null;` statement and
@@ -2762,7 +2761,7 @@ explicit inputs that a compiler cache can key on
   the application also loads can test `(exists? js/lightCljsBuild)`.
 - **Build configuration.** `(b/config :app/flavor)` returns the value the
   build gave the key with `--config app/flavor=:dev` (repeatable, with
-  `--compile --entry`, `--reloadable` and `--watch`), or nil when the key is
+  `compile`, `release`, and `watch`), or nil when the key is
   unset. KEY is a keyword written without its colon. EDN is read with the
   compiler's reader and must be keywords, decimal integer and floating-point
   numbers, strings, booleans, nil and lists, vectors, maps and sets of them;
@@ -2887,7 +2886,7 @@ and a new value recompiles what uses it:
 ```
 
 ```sh
-light-cljs --compile --entry app.main --source-paths src \
+light-cljs compile --entry app.main --source-paths src \
   --config "app/built-at=\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
 ```
 
@@ -2899,7 +2898,7 @@ only a build that passes the same time can reuse its artifacts.
 
 Syntax-quote `x#`, `#()` parameters, `binding` and destructuring locals and
 `gensym` give fresh names, which a macro may rely on being distinct, never on
-their numbers. In a `--compile --entry` build each namespace, and each unit
+their numbers. In a `compile --entry` build each namespace, and each unit
 it registers, numbers in a scope of its own: a name spells a digest of the
 namespace's name and source, the unit, and a count of the scope's own
 (`x__D_N__auto__`, `G__D_K_N`; docs/compiler-concurrency.md, "Generated
@@ -3326,7 +3325,7 @@ upstream ClojureScript. Public `pr-str*`, `StringBufferWriter`, and
 
 ## Compiler warnings
 
-Pass `--warnings` to `debug compile` or `debug analyze` (or prefix a `--compile --entry` command with `--warnings`) to emit located warnings on stderr,
+Pass `--warnings` to `debug compile`, `debug analyze`, `compile`, `release`, or `watch` to emit located warnings on stderr,
 for example `light-cljs debug compile --warnings source.cljs`. This mode permits
 undeclared Vars/namespaces and diagnosed function overloads to proceed through
 analysis; ordinary commands retain their strict unresolved-symbol and

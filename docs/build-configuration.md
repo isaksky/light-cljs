@@ -86,7 +86,7 @@ key, value and behavior.
 | `:dependencies`, `:deps`, `:js-options`, `classpath:` | none | The compiler resolves no dependencies and has no classpath: library sources are source paths, and JavaScript packages are host- or bundler-supplied (compiler.md, "JavaScript packages") |
 | `:dev-http`, `:asset-path` | none: the `:http` dev server serves each build's `:output-dir` | One server serves builds, events and REPL on one port (dev-workflow.md, "The server and the client"); chunks import one another by relative URL |
 | `:build-hooks`, `:devtools` `:before-load`/`:after-load` symbols | none; `^:dev/before-load` and `^:dev/after-load` metadata, which shadow-cljs also reads | No user code runs outside macros, whose inputs the cache contract governs |
-| `:closure-defines` and `:checked-arrays` apply in dev | an error when they reach dev mode, permanently | The dev build takes no `--define` (`--reloadable` refuses it) and the watch no checked-arrays flag; an error, not a dev build that silently differs. The user decided on 2026-10-20 that dev builds do not gain either, so this is a lasting deviation, not a gap to close ("Settled questions") |
+| `:closure-defines` and `:checked-arrays` apply in dev | an error when they reach dev mode, permanently | The dev build takes no `--define` (`compile --out-dir` refuses it) and the watch no checked-arrays flag; an error, not a dev build that silently differs. The user decided on 2026-10-20 that dev builds do not gain either, so this is a lasting deviation, not a gap to close ("Settled questions") |
 | nREPL on its own port, starting in a Clojure REPL, `.shadow-cljs/nrepl.port` | nREPL always on the `:http` port, sessions in ClojureScript from the start; `:nrepl {:port N}` adds a listener and writes `.nrepl-port` | There is no JVM or Clojure runtime to start in (dev-workflow.md, "The connected REPL") |
 | `server`, `start`, `stop`, commands that connect to a running server; about twenty actions | `compile`, `watch`, `release` and `cljs-repl` | No JVM startup to amortize, so no server mode; `--repl` and `--eval` are flags already, and `classpath`, `pom`, `npm-deps` and `clj-*` have no counterpart |
 | `cljs-repl ID` starts a server and the build when none is running | `cljs-repl ID` connects to a running `watch` and is an error without one | There is no server mode to start in the background; the watch is the server |
@@ -186,9 +186,9 @@ Citations are into `research/shadow-cljs/src/main/shadow/`.
     under the map shadow-cljs would put it in.
 22. **Flags win.** A flag on the command line overrides every layer for its
     setting. Cache blockers accumulate instead (see "Precedence").
-23. **A subcommand reads the file; a flag-only command never does.**
-    `light-cljs --compile --entry ...` with a `light-cljs.edn` present
-    behaves exactly as today.
+23. **Build IDs read the file; flag-defined builds never do.**
+    `light-cljs compile --entry ...` (with no build ID) reads no `light-cljs.edn`,
+    even when one is present in the current or a parent directory.
 24. **Strict and located.** The key sets are closed. Every error names the
     file, line and column, the build and the mode, and what would be valid.
     The whole file is validated each time it is read.
@@ -221,21 +221,19 @@ directory is the **project directory**.
 
 Shadow-cljs's shape, subcommands with build ids:
 
-| Command | Mode | Today's equivalent, per build |
+| Command | Mode | Flag-defined equivalent, per build |
 |---|---|---|
-| `light-cljs compile ID [ID ...] [FLAGS]` | dev | `--compile --reloadable --entry NS --source-paths ... --out-dir DIR` |
-| `light-cljs watch ID [ID ...] [FLAGS]` | dev | `--watch --entry NS --source-paths ... --out-dir DIR --serve PORT` |
-| `light-cljs release ID [ID ...] [FLAGS]` | release | `--compile --optimize advanced --elide-asserts --no-load-tests --entry NS --source-paths ... --out-dir DIR` |
+| `light-cljs compile ID [ID ...] [FLAGS]` | dev | `compile --entry NS --source-paths ... --out-dir DIR` |
+| `light-cljs watch ID [ID ...] [FLAGS]` | dev | `watch --entry NS --source-paths ... --out-dir DIR --serve PORT` |
+| `light-cljs release ID [ID ...] [FLAGS]` | release | `release --entry NS --source-paths ... --out-dir DIR` |
 | `light-cljs cljs-repl ID [FLAGS]` (Phase 3) | - | `cljs-repl ID --connect 127.0.0.1:PORT`, PORT the running watch's |
 
-**Why subcommands, not flags.** e05a164 chose `--watch --build app` to fit
-the flag CLI. Shadow-cljs's shape wins here because nothing compelling
-argues against it: several build ids read naturally as positional
+**Why subcommands, not flags.** Shadow-cljs's shape wins here because nothing
+compelling argues against it: several build ids read naturally as positional
 arguments (`watch app worker`); the mode is the command, so `release` can
-default to `:advanced` as shadow-cljs's does without changing what
-`--compile` means; and principle 23 gets a visible boundary, a subcommand
-reads the file and a leading flag never does. The flag CLI stays exactly as
-it is, as the scripting and test interface.
+default to `:advanced` as shadow-cljs's does while `compile` keeps dev
+defaults; and principle 23 gets a visible boundary, a build ID reads the file
+and a flag-defined build (`--entry` with no build ID) never does.
 
 The one spelling that changes: today a first argument that is not a flag
 is a FILE to tokenize, so `light-cljs compile` lexes a file named
@@ -250,13 +248,12 @@ Parsing:
   as shadow-cljs drops it (`release :app`). No id is an error, as in
   shadow-cljs: `light-cljs release: requires one or more build ids;
   /work/site/light-cljs.edn defines :app, :test, :worker`.
-- **Flags after the ids** are today's flags for that mode, and override the
-  file for every build named: `compile` takes what `--compile --reloadable`
-  takes, `watch` what `--watch` takes, `release` what `--compile` takes,
-  plus `--warnings` and `--checked-arrays-*` (today's prefix flags) where
-  they apply. `--entry` and `--out-dir` are refused with more than one id,
-  since two builds cannot share them. `--source-map*` and `--esm` are
-  refused, as `--out-dir` refuses them today.
+- **Flags after the ids** are the flags for that mode, and override the
+  file for every build named: `compile` takes dev-build flags, `watch` takes
+  watch flags, `release` takes release-build flags, plus `--warnings` and
+  `--checked-arrays-*` where they apply. `--entry` and `--out-dir` are refused
+  with more than one id, since two builds cannot share them. `--source-map*`
+  and `--esm` are refused, as `--out-dir` refuses them.
 - **New flags**, valid after any command: `--config-merge DATA`
   (shadow-cljs's, see "Environment values and --config-merge") and
   `--print-config`. `release` also takes `--pseudo-names`, which exists.
@@ -338,7 +335,6 @@ conditional, and no discard that hides a duplicate key.
 | `--nrepl PORT` | `:nrepl {:port PORT}` | top level | `watch` |
 | `--no-nrepl` | `:nrepl false` | top level | `watch` |
 | `--reload-dependents` | `:devtools {:reload-strategy :full}` | build | `watch` |
-| `--compile`, `--reloadable`, `--watch` | the command: `compile`, `watch`, `release` | - | - |
 
 Keys light-cljs adds, because shadow-cljs has no word for them:
 `:compiler-options` `:cljs-warnings`, `:runtime-key` (light-cljs-1018) and the five `:macro-*` limits, the
@@ -386,7 +382,7 @@ They are listed under "Names for review".
   process"). Once bound, `watch` writes the port to
   `<:cache-root>/http.port` and removes the file when it exits, as
   shadow-cljs writes `.shadow-cljs/http.port` (`cljs/devtools/server.clj:148`);
-  `cljs-repl` reads it. A flag-only `--watch` writes no such file.
+  `cljs-repl` reads it. A flag-only `watch --entry` writes no such file.
 - `:nrepl {:port N}` adds the separate nREPL listener of `--nrepl` and
   writes `.nrepl-port`; `false` turns nREPL off on the `:http` port too.
 
@@ -491,7 +487,7 @@ Release mode elides asserts by default, as shadow-cljs's release mode does
 after gzip in the re-frame examples (benchmarks/re-frame-vs-shadow.md).
 `:compiler-options {:elide-asserts false}`, shadow-cljs's name, in the
 build, its `:release` map, `LIGHT_CLJS` or a `--config-merge` keeps them.
-Dev builds and the flag CLI (`--compile` at every `--optimize` level) keep
+Dev builds and flag-defined `compile` (at every `--optimize` level) keep
 asserts unless `--elide-asserts` or `:elide-asserts true` says otherwise.
 
 Release mode also omits tests by default, as shadow-cljs's release mode
@@ -500,8 +496,8 @@ does (light-cljs-1162): `:load-tests` defaults to false there, so every
 tests adds nothing to the release output. `:compiler-options {:load-tests
 true}` or `--load-tests` keeps them; `{:load-tests false}` or
 `--no-load-tests` omits them from a dev build too, and the flag after the
-command wins over the file. Dev builds and the flag CLI (`--compile`,
-`--watch`) load tests unless `{:load-tests false}` or `--no-load-tests`
+command wins over the file. Dev builds and flag-defined `compile`/`watch`
+load tests unless `{:load-tests false}` or `--no-load-tests`
 says otherwise. The setting reaches `deftest` as the configuration key
 `:light-cljs/load-tests`, which `light.build/config` answers: it is set to
 `false` when tests are omitted, and to the option's value when a flag or
@@ -631,7 +627,7 @@ blocker declares impure macros and dropping it could reuse a stale
 artifact. Shadow-cljs's set union already behaves so.
 
 **Exclusions are checked after merging**, with both origins in the
-message: `release app --serve 0` fails as `--compile --serve` does today,
+message: `release app --serve 0` fails as `release --entry ... --serve 0` does,
 and `:devtools` outside a build fails at its line. Two flags that exclude
 each other (`--no-cache --cache-dir`) still do; a flag and a file value
 never conflict, since the flag wins.
@@ -806,7 +802,7 @@ gives the builds' `BuildId`s the same order). `DevServer::mounts()` and
 `mount(id)` hand out a `DevMount` per build, which a build's thread keeps to
 `publish`, `invoke` and `serve_repl` on its own mount; `DevServer`'s methods of
 the same names act on the first mount. `DevServer::start`, which the
-flag-only `--watch` still calls, is one unnamed mount at `/` alone, so its
+flag-only `watch --entry` still calls, is one unnamed mount at `/` alone, so its
 responses are unchanged. Choices the design left open:
 
 - A mount's name is one URL path segment (the build id without its colon);
@@ -859,7 +855,7 @@ merged settings with the new ones:
   example
 
   ```sh
-  light-cljs --watch --entry app.main --source-paths examples/dev \
+  light-cljs watch --entry app.main --source-paths examples/dev \
     --out-dir /tmp/light-dev --serve 9630 --nrepl 0
   ```
 
@@ -968,9 +964,9 @@ on `js/setTimeout`; `tests/config_file/test_builds.rs` and
 ```
 
 `light-cljs release features --optimize none` compiles it at `none` into
-the same directory. The release output is what `--compile --optimize
-advanced --entry app.main --source-paths examples/features --out-dir
-examples/features/out/release` writes today, byte for byte;
+the same directory. The release output is what `release --entry app.main
+--source-paths examples/features --out-dir examples/features/out/release`
+writes, byte for byte;
 `examples/features/out/` joins `.gitignore` with the file. `index.html`
 stays where it is; as its own comment says, it is served beside the
 chunks, now those in `out/release`.

@@ -94,7 +94,7 @@ fn compile_runs_templates_directly_and_in_user_macros_uncached_and_cached() {
     let uncached = stdout(light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",
@@ -109,7 +109,7 @@ fn compile_runs_templates_directly_and_in_user_macros_uncached_and_cached() {
         let output = light_cljs(
             dir.path(),
             &[
-                "--compile",
+                "compile",
                 "--entry",
                 "app.main",
                 "--source-paths",
@@ -213,7 +213,7 @@ fn an_explicit_source_root_overrides_the_bundled_template() {
     let js = stdout(light_cljs(
         dir.path(),
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
             "--source-paths",

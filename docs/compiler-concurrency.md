@@ -1167,7 +1167,7 @@ callback row and the `compiler_reader.rs` row above are resolved; the
   `CatalogView`. `CompilationSession` is the coordinator's view; a worker
   installs them with a view of its own. The catalog behind it is
   thread-safe since light-cljs-335 (below).
-- **V8 starts first.** `--compile` initializes the V8 platform at the start
+- **V8 starts first.** `compile`/`release` initializes the V8 platform at the start
   of `analyze_entry`, before the load pool's threads start
   (`v8_evaluator::initialize_platform`). An evaluator made elsewhere still
   initializes it on first use.
@@ -1582,7 +1582,7 @@ about the compiler:
 - *CLI.* `--jobs N` is parsed in `CompileFlags::accept` and is threaded to
   the compile entry as `EntryRecorders::slots` (and to
   `analyze_namespace_entry_cached`). It is accepted with every
-  `--compile` and defaults to 1. The parse queue is the first phase to use
+  `compile`/`release` and defaults to 1. The parse queue is the first phase to use
   more than one slot (light-cljs-337, under "Source discovery and
   readiness").
 

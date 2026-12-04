@@ -114,7 +114,7 @@ impl Watch {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
             .args([
-                "--watch",
+                "watch",
                 "--no-cache",
                 "--entry",
                 "app.main",
@@ -131,13 +131,13 @@ impl Watch {
             .unwrap();
         let lines = lines(child.stderr.take().unwrap());
         let process = Process(child);
-        let (_, serving) = until(&lines, "light-cljs: serving ", "--watch");
+        let (_, serving) = until(&lines, "light-cljs: serving ", "watch");
         let address = serving
             .rsplit_once(" at http://")
             .and_then(|(_, url)| url.strip_suffix('/'))
             .unwrap_or_else(|| panic!("no address in {serving:?}"))
             .to_owned();
-        let (_, nrepl) = until(&lines, "light-cljs: nREPL at ", "--watch");
+        let (_, nrepl) = until(&lines, "light-cljs: nREPL at ", "watch");
         let nrepl = nrepl["light-cljs: nREPL at ".len()..]
             .split_once(',')
             .unwrap_or_else(|| panic!("no address in {nrepl:?}"))
@@ -147,7 +147,7 @@ impl Watch {
             nrepl.starts_with("127.0.0.1:") && nrepl != address,
             "{nrepl}"
         );
-        until(&lines, "light-cljs: built ", "--watch");
+        until(&lines, "light-cljs: built ", "watch");
         Self {
             dir,
             process,
@@ -164,7 +164,7 @@ impl Watch {
         let temporary = path.with_file_name(".saving");
         fs::write(&temporary, text).unwrap();
         fs::rename(&temporary, &path).unwrap();
-        let (step, summary) = until(&self.lines, "light-cljs: recompiled ", "--watch");
+        let (step, summary) = until(&self.lines, "light-cljs: recompiled ", "watch");
         assert!(
             !summary.contains("failed") && !step.iter().any(|line| line.contains("WARNING")),
             "{step:#?}\n{summary}"

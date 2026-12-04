@@ -1,5 +1,5 @@
 #!/usr/bin/env bb
-;; One cold `--compile --optimize none` build with the concurrency probes on,
+;; One cold `compile --optimize none` build with the concurrency probes on,
 ;; optionally stack-sampled. It applies no patch: point it at a binary built
 ;; with instrumentation.patch (and conc_probe.rs) applied; see README.md.
 ;;
@@ -58,7 +58,7 @@
   (when-not (fs/directory? root) (usage! (str "Missing source root " root))))
 
 ;; The same limits as benchmarks/penpot.bb, so the probe build is the benchmark build.
-(def command (concat ["/usr/bin/time" "-l" binary "--compile" "--esm"
+(def command (concat ["/usr/bin/time" "-l" binary "compile" "--esm"
                       "--macro-expansions" "100000000" "--macro-nodes" "4000000000"
                       "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
                       "--macro-poll-budget" "1000000000000"]

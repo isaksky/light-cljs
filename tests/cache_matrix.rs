@@ -1,5 +1,5 @@
 //! The cache contract matrix of docs/compiler-cache.md, "Validation and
-//! performance gates", against the real `--compile --cache-dir` path, one
+//! performance gates", against the real `compile --entry --cache-dir` path, one
 //! process per build. Each test is named after its row: it populates the
 //! cache in one process, changes one input, builds again in another and
 //! asserts the hits, misses and bypasses `--stats` reports with their
@@ -139,7 +139,7 @@ impl Project {
 
     fn command(&self, entry: &str, extra: &[&str], cached: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
-        command.args(["--compile", "--entry", entry]);
+        command.args(["compile", "--entry", entry]);
         for root in self.roots() {
             command.arg("--source-paths").arg(root);
         }
@@ -1660,7 +1660,7 @@ fn lowered_limits() {
 /// (`compile_stats::live_counts`), and every warm build makes the same
 /// program. The counts are the process's, so this test compiles here while
 /// every other test in this binary compiles in child processes. A captured
-/// artifact counts while it is held, and `--compile --stats` reports the
+/// artifact counts while it is held, and `compile --entry --stats` reports the
 /// counts at its end, all zero.
 #[test]
 fn repeated_builds_and_teardown() {
