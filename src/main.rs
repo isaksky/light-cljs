@@ -50,7 +50,8 @@ const USAGE: &str = "Usage:
     light-cljs repl [OPTIONS]
 
   Internal pipeline tools (tests, compiler debugging):
-    light-cljs debug lex|parse|analyze|compile [FILE|-|-e EXPR] [FLAGS]
+    light-cljs debug lex|parse [FILE|-|-e EXPR]
+    light-cljs debug analyze|compile [FILE|-|-e EXPR] [FLAGS]
 
 With debug lex, print raw tokens and byte spans from FILE, stdin, or -e EXPR.
 With debug parse, print syntax nodes, child IDs, spans, and source text.
@@ -1526,6 +1527,7 @@ pub(crate) fn removed_flag_replacement(flag: &str) -> Option<&'static str> {
         "--watch" => Some("use watch"),
         "--parse" => Some("use debug parse"),
         "--analyze" => Some("use debug analyze"),
+        "--reloadable" => Some("use compile --entry NAMESPACE --source-paths DIR --out-dir DIR"),
         "--source-root" => Some("use --source-paths"),
         _ => None,
     }

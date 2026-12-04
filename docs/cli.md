@@ -22,7 +22,8 @@ light-cljs [OPTIONS] - [ARG ...]
 light-cljs repl [OPTIONS]
 
 # Internal pipeline tools (tests, compiler debugging)
-light-cljs debug lex|parse|analyze|compile [FILE|-|-e EXPR] [FLAGS]
+light-cljs debug lex|parse [FILE|-|-e EXPR]
+light-cljs debug analyze|compile [FILE|-|-e EXPR] [FLAGS]
 ```
 
 Run `light-cljs --help` (or `cargo run -- --help`) for the built-in option summary.

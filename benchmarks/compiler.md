@@ -594,8 +594,8 @@ Every unit there is attributed to `rt.core.add`, the first runtime read.
 Reproduce it with:
 
 ```sh
-cargo run --quiet -- --compile --optimize advanced --size-report \
-  --text '(js/console.log (+ 1 2))' 2>&1 >/dev/null
+cargo run --quiet -- debug compile --optimize advanced --size-report \
+  -e '(js/console.log (+ 1 2))' 2>&1 >/dev/null
 ```
 
 ## Generated dead-code baseline — October 12, 2026
