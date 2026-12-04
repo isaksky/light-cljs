@@ -45,7 +45,7 @@ pub(crate) trait CompilerEvaluator: MacroEvaluator {
     fn headroom_held(&self) -> usize {
         0
     }
-    /// Request a full collection between operations (`--watch --stats`).
+    /// Request a full collection between operations (`watch --stats`).
     fn collect_garbage(&self) {}
     /// The values the engine's private registry roots for their `ValueId`s
     /// until they are released: bridge roots the process-wide

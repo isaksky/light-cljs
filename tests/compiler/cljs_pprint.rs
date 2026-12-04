@@ -2,7 +2,7 @@
 //! `pprint`, `write`, `write-out`, `cl-format`, `formatter`, `formatter-out`,
 //! `print-table`, `code-dispatch`, custom dispatch built from
 //! `pprint-logical-block` / `print-length-loop` / `pprint-newline` /
-//! `pprint-indent`, and public utilities across `--compile` (`none`, `prepare`,
+//! `pprint-indent`, and public utilities across `compile --entry` (`none`, `prepare`,
 //! `advanced`), cached builds, `--eval`, `--repl`, macro-time `cl-format`, and
 //! `--source-paths` override (light-cljs-1169).
 use crate::temp_dir::TempDir;

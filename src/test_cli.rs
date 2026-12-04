@@ -1,5 +1,5 @@
 //! `light-cljs test`: discover the `cljs.test` namespaces of the source
-//! roots, compile a runner of them as `--compile --entry` does (with the
+//! roots, compile a runner of them as `compile --entry` does (with the
 //! persistent compiler cache), and run it in an embedded V8 heap, exiting
 //! nonzero unless every test passed (docs/cli.md, "light-cljs test").
 //!
@@ -45,7 +45,7 @@ output goes to stdout; the exit status is 0 only when every test passed.
   --macro-expansions N, --macro-nodes N, --macro-timeout-ms N,
   --macro-memory-limit N, --macro-poll-budget N, --config KEY=EDN,
   --elide-asserts, --jobs N, --stats
-                      As for --compile --entry
+                      As for compile --entry
   --timeout-ms N      Deadline of the run in milliseconds (10000)
   --memory-limit N    JavaScript heap bytes of the run (67108864)
 
@@ -63,7 +63,7 @@ struct TestFlags {
     limits: EvaluatorOptions,
 }
 
-/// The `--compile` flags `test` accepts: the cache, macro limit,
+/// The `compile` flags `test` accepts: the cache, macro limit,
 /// configuration, assertion, job and stats flags, not the output's.
 const COMPILE_FLAGS: &[&str] = &[
     "--cache-dir",

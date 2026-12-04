@@ -965,7 +965,7 @@ fn parallel_dev_build_matches_single_slot_byte_for_byte() {
     emitted_sorted.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(lib_files_1, emitted_sorted);
 
-    // 2. CLI end-to-end: --compile --reloadable --jobs 1 vs --jobs 8 (with --stats).
+    // 2. CLI end-to-end: compile --entry ... --out-dir --jobs 1 vs --jobs 8 (with --stats).
     let cli_out_1 = dir.join("cli-j1");
     let cli_out_8 = dir.join("cli-j8");
     for (jobs, out) in [("1", &cli_out_1), ("8", &cli_out_8)] {

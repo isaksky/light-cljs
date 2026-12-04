@@ -164,7 +164,7 @@ struct Compiled {
 }
 
 /// Load the program's entry namespace and its dependencies from a temporary
-/// source root, as `--compile --entry` does.
+/// source root, as `compile --entry` does.
 pub(super) fn analyze(program: &NamespaceProgram, sources: &[(String, String)]) -> Program {
     let root = Sources::new();
     for (path, source) in sources {

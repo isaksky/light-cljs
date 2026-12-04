@@ -169,7 +169,7 @@ const VALUED: [&str; 10] = [
 struct CommandFlags {
     /// `--entry`, `--source-paths` and `--out-dir`.
     namespace: NamespaceFlags,
-    /// Every flag `--compile` collects.
+    /// Every flag `compile --entry` collects.
     compile: CompileFlags,
     /// Whether `--jobs` was given, which [`CompileFlags`] does not record.
     jobs: bool,

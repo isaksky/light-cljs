@@ -548,7 +548,7 @@ impl InteractiveCompiler {
     /// of the file before its first form expands, so a macro can call a
     /// function the file defines after the macro's use (`(declare f)`, a
     /// macro calling `f`, a use, then `(defn f ...)`, as in cuerdas.core).
-    /// Their top-level forms are analyzed as one program, as `--compile`
+    /// Their top-level forms are analyzed as one program, as `compile --entry`
     /// analyzes a namespace before completing its units, and the units they
     /// register stay in the compile-time catalog unanalyzed: a unit is
     /// analyzed only if a macro calls its definition, as upstream's Clojure
@@ -793,7 +793,7 @@ impl InteractiveCompiler {
 
 /// The symbol an `ns` form declares, with the metadata of its name, its
 /// docstring and its attribute map, and its docstring, which macros read in
-/// `&env` as `--compile` gives them (`prepare_source`); `None` when the form
+/// `&env` as `compile --entry` gives them (`prepare_source`); `None` when the form
 /// has none of the three.
 fn namespace_symbol(form: &Form) -> Result<Option<(Datum, Option<Datum>)>, String> {
     let children = form.children();
@@ -983,13 +983,13 @@ impl InteractiveCompiler {
     ///
     /// `ns` and `ns*` go through the compiler's namespace analysis, as a
     /// namespace source's header and its top-level `ns*` forms do under
-    /// `--compile`, and are staged until their loads finish. `ns` enters its
+    /// `compile --entry`, and are staged until their loads finish. `ns` enters its
     /// namespace and replaces the namespace's requires; `ns*` adds to them.
     ///
     /// A require of a `goog.*` namespace for which `hosted` says that no
     /// source provides it, given the request the directive would make,
     /// binds a JavaScript host namespace and requests nothing, as
-    /// `--compile` binds it. A require of a `clojure.X` namespace that `hosted`
+    /// `compile --entry` binds it. A require of a `clojure.X` namespace that `hosted`
     /// says no source provides requests `cljs.X` instead when `hosted` says
     /// a source provides that, or it is bundled and `clojure.X` is not
     /// (`crate::compiler::clojure_fallback`).
@@ -1255,7 +1255,7 @@ impl InteractiveCompiler {
     }
     /// Bind `import`, a `require` of a `goog.*` namespace that no source
     /// provides, as a JavaScript host namespace, as an `ns` form binds one
-    /// (`NamespaceSource::bind_host_namespace` in `--compile`): `goog`, the
+    /// (`NamespaceSource::bind_host_namespace` in `compile --entry`): `goog`, the
     /// namespace, its alias and its refers name host paths. As with the
     /// other interactive bindings, a later binding of the same name wins.
     fn bind_host_namespace(&mut self, import: crate::MacroImport) {

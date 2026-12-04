@@ -1,5 +1,5 @@
 //! `cljs-repl --connect` (docs/dev-workflow.md, "The connected REPL" and
-//! "Phase 4: connected REPL and nREPL"), run as subprocesses: a `--watch
+//! "Phase 4: connected REPL and nREPL"), run as subprocesses: a `watch
 //! --serve 0` process on a copy of examples/dev bound to 127.0.0.1, Node
 //! runtimes (the Phase 0 driver, tests/support/dev_execution.mjs, with
 //! `--connect`), and the terminal client reading forms from its stdin. The
@@ -88,14 +88,14 @@ impl Drop for Process {
     }
 }
 
-/// A `--watch --serve 0` process on a copy of examples/dev.
+/// A `watch --serve 0` process on a copy of examples/dev.
 struct Watch {
     dir: TempDir,
     process: Process,
     lines: Receiver<String>,
     /// `127.0.0.1:PORT`.
     address: String,
-    /// The further `--watch` options it runs with.
+    /// The further `watch` options it runs with.
     args: Vec<String>,
 }
 
@@ -822,7 +822,7 @@ fn watch_features_binds_its_sessions_with_light_dev_repl() {
 }
 
 #[cfg(light_v8)]
-/// A flag-only `--watch` runs one unnamed build: `(light.dev/repl ...)` is
+/// A flag-only `watch` runs one unnamed build: `(light.dev/repl ...)` is
 /// an exact error saying so, and `light.dev/runtimes` names no build.
 #[test]
 fn a_flag_only_watch_runs_no_named_builds() {
@@ -1210,7 +1210,7 @@ fn cljs_repl_errors() {
 #[cfg(light_v8)]
 /// In a watch's REPL, a `clojure.X` require that no source provides loads
 /// `cljs.X`, a source root's or a bundled library's, which both qualifiers
-/// name, as `--compile` resolves it.
+/// name, as `compile --entry` resolves it.
 #[test]
 fn repl_requires_fall_back_from_clojure_to_cljs_namespaces() {
     let watch = Watch::start("dev-repl-clojure-fallback");

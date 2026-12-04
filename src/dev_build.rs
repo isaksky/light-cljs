@@ -546,7 +546,7 @@ pub fn client_file(key: &RuntimeKey) -> String {
 
 /// What `manifest.json` of a dev build says: the entry namespace, the
 /// namespaces in load order and the hook functions. A watch step
-/// (`--watch`) changes it as namespaces change and are added.
+/// (`watch`) changes it as namespaces change and are added.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevManifest {
     /// The namespace whose value is the program's value.

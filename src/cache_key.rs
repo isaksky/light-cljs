@@ -279,7 +279,7 @@ impl KeyEnvironment {
     ///
     /// - every [`AnalysisOptions`] field, the warning mode among them;
     /// - whether assertions are on (`--elide-asserts`);
-    /// - [`MacroHost::opaque_packages`], true for `--compile` and false in
+    /// - [`MacroHost::opaque_packages`], true for `compile --entry` and false in
     ///   watch;
     /// - the reader features, which are `:cljs` alone;
     /// - the source of each compiler data reader and of the default one: a

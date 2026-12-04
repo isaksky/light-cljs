@@ -43,7 +43,7 @@ pub const USAGE: &str = "Compiled JavaScript evaluation:
   --print-level N    Collection result depth (20)
   --elide-asserts    Compile without assert and fn :pre/:post checks
   --warnings         Warning mode: undeclared Vars and conflicting arities are
-                     warnings, printed to stderr, as with --compile --warnings
+                     warnings, printed to stderr, as compile --warnings does
 
 --eval prints the final value only after success; program output is immediate.
 Each ARG after the input is a string of *command-line-args*; write -- before

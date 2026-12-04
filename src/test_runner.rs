@@ -433,7 +433,7 @@ pub enum RunOutcome {
 pub type TextOutput = Rc<dyn Fn(&str) -> Result<(), String>>;
 
 /// Run `js`, a compiled program written as one JavaScript expression (the
-/// output of `--compile --entry` without `--esm`) whose entry is a runner of
+/// output of `compile --entry` without `--esm`) whose entry is a runner of
 /// [`runner_sources`], in a fresh V8 heap under `limits`, then run its
 /// promise jobs to their end, and say whether the tests passed. An exception
 /// the program or a job throws, a limit it reaches and a promise rejected

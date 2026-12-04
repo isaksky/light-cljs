@@ -1,6 +1,6 @@
 //! nREPL from the dev server (docs/dev-workflow.md, "The connected REPL"
 //! and "Phase 4: connected REPL and nREPL"), run as subprocesses: a
-//! `--watch --serve 0 --nrepl 0` process on a copy of examples/dev bound to
+//! `watch --serve 0 --nrepl 0` process on a copy of examples/dev bound to
 //! 127.0.0.1, a Node runtime (the Phase 0 driver,
 //! tests/support/dev_execution.mjs, with `--connect`), and a Node nREPL
 //! client speaking bencode over TCP (tests/support/nrepl_client.mjs), as an
@@ -90,7 +90,7 @@ impl Drop for Process {
     }
 }
 
-/// A `--watch --serve 0 --nrepl 0` process on a copy of examples/dev, run
+/// A `watch --serve 0 --nrepl 0` process on a copy of examples/dev, run
 /// in its directory.
 struct Watch {
     dir: TempDir,

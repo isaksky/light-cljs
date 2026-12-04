@@ -1,4 +1,4 @@
-//! Source Map v3 (ECMA-426) for `--compile` output.
+//! Source Map v3 (ECMA-426) for `compile --entry` output.
 //!
 //! Emission records marks ([`Marks`]): byte offsets of the output where the
 //! text of a source expression starts, written as the emitter writes, moved

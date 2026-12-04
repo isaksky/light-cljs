@@ -978,7 +978,7 @@ pub(crate) struct SessionNamespaceDirective {
     /// form does, instead of adding to it, as `ns*` does.
     pub replaces: bool,
     /// The warnings about the directive's header and libspecs, as
-    /// `--compile` reports them before a namespace's body.
+    /// `compile --entry` reports them before a namespace's body.
     pub warnings: Vec<AnalysisWarning>,
     /// The namespace's symbol with its metadata (name metadata, docstring
     /// and attribute map) and its docstring, which macros read in `&env`,
@@ -1088,16 +1088,16 @@ fn session_located<T>(
     Ok((value, staged))
 }
 
-/// A session's `ns` form, read as `--compile` reads a namespace source's
+/// A session's `ns` form, read as `compile --entry` reads a namespace source's
 /// header: its name (with metadata), docstring, attribute map and clauses,
 /// each clause once, from a fresh context, since an `ns` form declares all
 /// of its namespace's requires, as upstream's replaces them. The name may be
 /// any symbol without a namespace, as `in-ns` takes, where a source file's
 /// is ASCII. Returns the declared namespace and the staged directive. With
 /// `warning_mode`, `[lib :as js]` is a warning, and so is a single-segment
-/// name, as in `--compile --warnings`. `namespace` is the current one.
+/// name, as in `compile --warnings`. `namespace` is the current one.
 /// A `goog.*` libspec for which `hosted` says that no source provides it
-/// binds a host namespace and imports nothing, as `--compile` binds it.
+/// binds a host namespace and imports nothing, as `compile --entry` binds it.
 pub(crate) fn session_ns(
     form: &crate::compiler_data::Form,
     namespace: &str,
@@ -2173,7 +2173,7 @@ pub fn compile_namespace_esm_with_warnings(
 /// [`compile_namespace`], but return the combined program instead of emitting
 /// it, so the caller picks the optimization level and output format:
 /// `prepare_application(&program, ApplicationOptions::new(level))` followed by
-/// `emit_js()` or `emit_esm()`. The `--compile --entry` CLI uses this.
+/// `emit_js()` or `emit_esm()`. The `compile --entry` CLI uses this.
 pub fn analyze_namespace_entry(
     entry: &str,
     source_roots: &[PathBuf],

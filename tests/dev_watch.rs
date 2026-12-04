@@ -1,4 +1,4 @@
-//! `--watch` (docs/dev-workflow.md, "The watch loop" and "Phase 2: watch"),
+//! `watch` (docs/dev-workflow.md, "The watch loop" and "Phase 2: watch"),
 //! run as a subprocess on a copy of examples/dev: a saved change to a
 //! namespace rewrites its unit and the manifest, which the Phase 0 driver
 //! (tests/support/dev_execution.mjs) applies to the running build made before
@@ -58,7 +58,7 @@ fn json(text: &str) -> String {
     out
 }
 
-/// A `--watch` process on a copy of examples/dev, killed when dropped.
+/// A `watch` process on a copy of examples/dev, killed when dropped.
 struct Watch {
     dir: TempDir,
     child: Child,
@@ -83,7 +83,7 @@ impl Watch {
         Self::start_with_args(label, &[], setup)
     }
 
-    /// [`Self::start_with`], also passing `args` to `--watch`.
+    /// [`Self::start_with`], also passing `args` to `watch`.
     fn start_with_args(label: &str, args: &[&str], setup: impl FnOnce(&Path)) -> Self {
         let dir = TempDir::new(label);
         fs::create_dir_all(dir.join("src/app")).unwrap();
@@ -104,7 +104,7 @@ impl Watch {
         watch
     }
 
-    /// Stop the watch and start `--watch` again with `args` on the same
+    /// Stop the watch and start `watch` again with `args` on the same
     /// sources and output directory, as a developer restarts it: with
     /// `--cache-dir`, it finds the artifacts the last run published.
     fn restart(&mut self, args: &[&str]) {
@@ -115,7 +115,7 @@ impl Watch {
         self.started();
     }
 
-    /// A `--watch` process with `args` on the sources of `dir`, and its
+    /// A `watch` process with `args` on the sources of `dir`, and its
     /// stderr lines.
     fn spawn(dir: &Path, args: &[&str]) -> (Child, Receiver<String>) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
@@ -184,7 +184,7 @@ impl Watch {
                     panic!("no line {prefix:?} in {TIMEOUT:?}; got {before:#?}")
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    panic!("--watch exited before a line {prefix:?}; got {before:#?}")
+                    panic!("watch exited before a line {prefix:?}; got {before:#?}")
                 }
             }
         }
@@ -241,7 +241,7 @@ impl Watch {
     }
 
     /// The driver's records of the build as it is now and of a fresh
-    /// `--reloadable` build of the sources as they are now, both started.
+    /// `compile --out-dir` build of the sources as they are now, both started.
     fn now_and_fresh(&self) -> [String; 2] {
         let fresh = self.dir.join("fresh");
         let _ = fs::remove_dir_all(&fresh);
@@ -275,7 +275,7 @@ impl Watch {
         loop {
             match self.lines.recv_timeout(TIMEOUT) {
                 Ok(line) => lines.push(line),
-                Err(RecvTimeoutError::Timeout) => panic!("--watch still runs; got {lines:#?}"),
+                Err(RecvTimeoutError::Timeout) => panic!("watch still runs; got {lines:#?}"),
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -719,7 +719,7 @@ fn a_new_require_adds_a_unit() {
 
 #[cfg(light_v8)]
 /// A require that closes a cycle through namespaces the session has loaded
-/// is refused, as `--compile` refuses it, so a macro namespace and the
+/// is refused, as `compile --entry` refuses it, so a macro namespace and the
 /// namespace that uses it never recompile each other without end; saving
 /// the file without the cycle compiles both.
 #[test]
@@ -889,7 +889,7 @@ fn the_first_namespace_rewritten_registers_every_namespace() {
 
 #[cfg(light_v8)]
 /// A changed file is read from its first form in its own namespace, as
-/// `--compile` reads it, whichever namespace the step before compiled: a
+/// `compile --entry` reads it, whichever namespace the step before compiled: a
 /// `::` keyword in its `ns` form names it.
 #[test]
 fn a_file_is_read_in_its_own_namespace() {
@@ -1646,7 +1646,7 @@ fn the_macro_limit_flags_raise_the_startup_build_and_the_steps_limits() {
 /// A macro whose expansion demands a helper of a namespace that extends a
 /// protocol to a type a JavaScript package exports, as cognitect.transit
 /// does in Penpot: the watch's macros see stub packages, as with
-/// `--compile`, in the startup build and in the steps, cold and from the
+/// `compile --entry`, in the startup build and in the steps, cold and from the
 /// persistent cache.
 #[test]
 fn macros_see_stub_packages_at_startup_and_in_steps() {
@@ -2771,7 +2771,7 @@ fn watch_flags_write_over_the_files_watch_settings() {
 }
 
 #[cfg(light_v8)]
-/// `watch app` compiles what its equivalent `--watch` flags compile, at
+/// `watch app` compiles what its equivalent `watch` flags compile, at
 /// startup and after a save: the commands fixture's `:config` and top-level
 /// `:cache-blockers`, and from `LIGHT_CLJS` `:elide-asserts`, a macro limit
 /// and a build blocker, with `--config app/size=2` after the id over the
@@ -3913,7 +3913,7 @@ fn cache_retention_applies_at_startup_and_after_a_reread() {
 #[cfg(light_v8)]
 /// A `clojure.X` require that no source provides resolves to `cljs.X`, a
 /// source root's or a bundled library's, in the startup build and in a
-/// step, as `--compile` resolves it, and both qualifiers name it.
+/// step, as `compile --entry` resolves it, and both qualifiers name it.
 #[test]
 fn clojure_requires_fall_back_to_cljs_namespaces_at_startup_and_in_steps() {
     let mut watch = Watch::start_with("dev-watch-clojure-fallback", |src| {
@@ -4215,7 +4215,7 @@ fn a_browser_test_page_runs_the_tests_again_after_a_reload() {
 }
 
 #[cfg(light_v8)]
-/// `--watch` builds a project requiring `cljs.pprint` with default limits, and
+/// `watch` builds a project requiring `cljs.pprint` with default limits, and
 /// editing a namespace that calls `pprint` recompiles only that namespace and
 /// reloads its updated pretty-printed output.
 #[test]

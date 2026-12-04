@@ -143,7 +143,7 @@ fn a_require_loads_each_namespace_once_in_dependency_order() {
     let engine = Evaluator::new(Default::default()).unwrap();
     let actions = dev.source(&input("(require 'b) b/z"));
     // The session analyzes in warning mode, which warns of single-segment
-    // namespaces, as `--compile --warnings` does.
+    // namespaces, as `compile --warnings` does.
     assert_eq!(
         shape(&actions),
         [
@@ -282,7 +282,7 @@ fn a_failing_form_after_a_successful_one_ends_with_its_error() {
     dev.set_warning_mode(false);
     let engine = Evaluator::new(Default::default()).unwrap();
     let actions = dev.source(&input("(def ok 1)\n(undeclared ok)\n(def never 2)"));
-    // Strict analysis warns of the undeclared Var, as `--compile` does,
+    // Strict analysis warns of the undeclared Var, as `compile --entry` does,
     // before it fails.
     assert_eq!(
         shape(&actions),
@@ -390,7 +390,7 @@ fn units_without_a_heap_reload_a_running_dev_build_in_node() {
         ]
     );
     // The script names the dev build's globals and keyed names with the
-    // build's key (docs/value-layout.md, section 1): `--compile --entry
+    // build's key (docs/value-layout.md, section 1): `compile --entry
     // app.main` of no build of light-cljs.edn.
     let key = light_cljs::dev_build::dev_key(None, "app.main").units();
     let load_script = script(&actions);
@@ -536,7 +536,7 @@ fn a_unit_that_throws_while_a_namespace_loads_stops_the_load_until_a_retry() {
     assert_eq!(printed(s, "[other/after (str *ns*)]"), "[2 \"app\"]");
 }
 
-/// A namespace whose `ns` form uses every clause `--compile` accepts: name
+/// A namespace whose `ns` form uses every clause `compile --entry` accepts: name
 /// metadata, a docstring, an attribute map, `:refer-clojure` with `:exclude`
 /// and `:rename`, `:require` with `:as`, `:refer`, `:rename`, `:as-alias`
 /// and package strings (with `:as`, `:refer`, `:rename`, `:default`, and one
@@ -566,7 +566,7 @@ const PACKAGES: &str = "globalThis.lightCljsPackages = {pkg: {tag: 'pkg', pkgFn:
                         default: () => 'dflt'}}";
 
 /// The units of an `ns` with every clause, compiled by a `DevSession`, print
-/// what `--compile` output of the same namespace prints, and so does an
+/// what `compile --entry` output of the same namespace prints, and so does an
 /// `EvalSession`; the only warning is the package that binds nothing.
 #[test]
 fn an_ns_form_with_every_clause_behaves_as_in_compile() {
@@ -632,7 +632,7 @@ const GOOG_HOST: &str = "globalThis.goog = {string: {format: (f, x) => f.replace
 
 /// A `goog.*` library that the source provider does not provide is a
 /// JavaScript host namespace in an `ns`, an `ns*` and a `require`, as in
-/// `--compile`: the session asks the provider for it once and loads
+/// `compile --entry`: the session asks the provider for it once and loads
 /// nothing, and the units read the host's functions through the alias, the
 /// renamed refer, a refer and the namespace's own name, as the compiled
 /// namespace does.
@@ -731,7 +731,7 @@ fn goog_source_resolution_preserves_request_metadata() {
 /// An `ns` form declares all of its namespace's requires, as upstream's
 /// does, so evaluating it again (a reloaded file whose `ns` changed) may
 /// point an alias at another namespace; its clauses are checked as
-/// `--compile` checks them, reader conditionals of a `.cljc` source
+/// `compile --entry` checks them, reader conditionals of a `.cljc` source
 /// selected, and a name need not be ASCII, as `in-ns` takes it.
 #[test]
 fn an_ns_form_replaces_its_namespace_requires() {
@@ -1053,7 +1053,7 @@ fn units_carry_source_maps_of_their_forms() {
 }
 
 /// The name metadata, docstring and attribute map of an `ns` form reach the
-/// macro environment, as under `--compile`
+/// macro environment, as under `compile --entry`
 /// (`namespace_metadata_and_docstrings_reach_the_macro_environment_and_refresh_on_reuse`
 /// in tests/compiler/macros.rs), and an `ns` form without them forgets them;
 /// metadata on the `ns` form itself is not a clause.
@@ -1128,7 +1128,7 @@ fn supplied_ns_forms_use_their_data() {
 }
 
 /// Warning mode applies to `ns*` as to `ns`: `[lib :as js]` is the warning
-/// `--compile --warnings` gives, where strict analysis rejects it.
+/// `compile --warnings` gives, where strict analysis rejects it.
 #[test]
 fn nsstar_honors_warning_mode_for_a_reserved_alias() {
     let dev = dev_session(&[], Rc::default());

@@ -403,7 +403,7 @@ fn cached_core_definitions_keep_rejection_checks() {
     }
 }
 
-/// `light-cljs --compile FILE` with core macros and no namespace.
+/// `light-cljs compile FILE` with core macros and no namespace.
 #[test]
 fn compile_file_expands_core_macros_outside_a_namespace() {
     let root = crate::temp_dir::TempDir::new("unscoped-core-macros");

@@ -398,7 +398,7 @@ impl DependencyManifest {
         self.forward.targets.len()
     }
 
-    /// The manifest of the same program after a running session (`--watch`)
+    /// The manifest of the same program after a running session (`watch`)
     /// compiled some of its namespaces again: the namespaces in `order`, load
     /// order, dependencies first; `revised` gives, by name, what the session
     /// knows of each one it compiled again, and `declares_macros` whether a
@@ -1102,7 +1102,7 @@ pub(crate) fn build(
 /// [`NamespaceId`], each to an earlier namespace) and the `lazy` references
 /// the loader followed, as `(source, target)`: what
 /// [`crate::manifest_prefix::ManifestPrefix`] assembles one namespace at a
-/// time, made whole once its compilation ends (`--watch` with
+/// time, made whole once its compilation ends (`watch` with
 /// `--cache-dir`). The records keep their inputs, and each input read while
 /// helper units of the namespaces `helper_inputs` names ran goes, as
 /// [`build`] gives it, to those namespaces and their reverse closures,

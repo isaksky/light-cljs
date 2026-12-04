@@ -1189,9 +1189,9 @@ Names are decisions for review; the structure is a sketch.
   failure stops the command with status 1, so a later build's directory is
   never created.
 - **Translation** (layer 6) builds a `NamespaceFlags` and a `CompileFlags`
-  per build, the structures `--compile --entry` fills (its argument loop is
-  now `NamespaceFlags::accept` and `CompileFlags::accept`, then
-  `build_namespace`, so a flag-only build runs the same code). The flags after
+  per build, the structures `compile --entry` / `release --entry` fill (the
+  shared `NamespaceFlags::accept` and `CompileFlags::accept`, then
+  `build_namespace`, so a flag-defined build runs the same code). The flags after
   the ids are read once with those two parsers into a separate pair, and each
   build's values are taken from them where given, else from the settings:
   - Paths go through `ConfigFile::resolve`, the project directory joined with
@@ -1206,7 +1206,7 @@ Names are decisions for review; the structure is a sketch.
     NS/NAME=TEXT`, a string by its characters; a `--define` of the same name
     replaces it, and two `--define`s of one name are an error (`--define
     app.other/label=b: the define app.other/label is given twice`; a
-    flag-only `--compile` still lets the last one win). `:cljs-warnings` and `:checked-arrays` set the analysis
+    flag-defined `compile`/`release` still lets the last one win). `:cljs-warnings` and `:checked-arrays` set the analysis
     options as `--warnings` and `--checked-arrays-*` do, and those flags after
     the ids win.
   - `:config` goes through `BuildConfiguration::insert`, then each `--config`
@@ -1250,7 +1250,7 @@ Names are decisions for review; the structure is a sketch.
   PATH` and `[:app] Build completed.`: `light-cljs - config: PATH` once,
   then `[:ID] Compiling ...` and `[:ID] Build completed in N ms: DIR` per
   build, DIR the absolute output directory. `--stats`, `--size-report` and
-  warnings print between them as for `--compile`.
+  warnings print between them as for `compile --entry` / `release --entry`.
 - **Flag-only commands** run no new code before their own: the dispatch
   looks at the first argument only. Their output, messages, status, written
   files and cache keys are unchanged, but for `USAGE`, which now lists the
@@ -1282,8 +1282,8 @@ Names are decisions for review; the structure is a sketch.
   `:closure-defines` under `:release` and under its `:compiler-options`, as
   `--define`; `:pseudo-names`; `:checked-arrays` `:warn` and `:error`; and
   `:cljs-warnings`, as `--warnings` on a namespace that fails without it.
-  `--warnings` and the checked-arrays flags go before `--compile`, where the
-  flag CLI takes them.
+  `--warnings` and the checked-arrays flags are passed as ordinary flags on
+  `compile --entry` and `release --entry`.
 - **Two roots that both hold a required namespace** are `ambiguous
   namespace app.main: ROOT/alt/app/main.cljs, ROOT/src/app/main.cljs`, from
   the file as from the flags; the order of `:source-paths` does not pick

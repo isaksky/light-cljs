@@ -1,6 +1,6 @@
 //! A `clojure.X` require that no source provides resolves to `cljs.X`, a
 //! source's or a bundled library's, and both qualifiers name it
-//! (docs/compiler.md, "Namespaces"), in clean and cached `--compile`
+//! (docs/compiler.md, "Namespaces"), in clean and cached `compile --entry`
 //! builds. An explicit `clojure.X` source still wins.
 use crate::temp_dir::TempDir;
 use light_cljs::compiler::analyze_namespace_entry_with_dependencies;
@@ -27,7 +27,7 @@ struct Build {
     misses: u64,
 }
 
-/// A `--compile` of `app.main` in `dir`, with the cache in `dir/cache`.
+/// A `compile --entry` of `app.main` in `dir`, with the cache in `dir/cache`.
 fn build(dir: &Path) -> Build {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(dir)

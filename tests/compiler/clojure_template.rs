@@ -1,5 +1,5 @@
 //! The bundled `clojure.template`: `apply-template` and `do-template` called
-//! directly and from user macros, in `--compile` builds (uncached and cached),
+//! directly and from user macros, in `compile --entry` builds (uncached and cached),
 //! `--eval` and `--repl`, and overridden by an explicit `--source-paths`.
 use crate::temp_dir::TempDir;
 use std::{

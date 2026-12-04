@@ -1,4 +1,4 @@
-//! The persistent compiler cache of a `--compile --entry` build
+//! The persistent compiler cache of a `compile --entry` build
 //! (`--cache-dir DIR`, docs/compiler-cache.md, "Loading, diagnostics, and
 //! storage"): it joins the store ([`crate::artifact_store`]), the keys
 //! ([`crate::cache_key`]), the policy ([`crate::cache_policy`]), the codec

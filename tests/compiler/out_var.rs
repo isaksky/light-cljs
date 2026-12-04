@@ -1,7 +1,7 @@
 //! `cljs.core/*out*` dynamic Var: root nil value, `binding` with
 //! `StringBufferWriter` and `reify` `IWriter`, `set!` inside `binding`,
 //! `(var *out*)`, independence from core printing (`print`/`println`/`pr`/
-//! `prn`/`with-out-str`), macro computations, `--compile` at every `--optimize`
+//! `prn`/`with-out-str`), macro computations, `compile --entry` at every `--optimize`
 //! level, reloadable dev builds, `--eval`, and `--repl` (light-cljs-1167).
 
 use super::optimization::{execute, readable};
@@ -332,7 +332,7 @@ fn out_works_in_cli_compile_eval_and_repl() {
     )
     .unwrap();
 
-    // `--compile` at every `--optimize` level.
+    // `compile --entry` at every `--optimize` level.
     for level in ["none", "prepare", "advanced"] {
         let js = stdout(light_cljs(
             dir.path(),
@@ -351,7 +351,7 @@ fn out_works_in_cli_compile_eval_and_repl() {
         assert_eq!(
             execute(&js).trim(),
             EXPECTED_CONTRACT,
-            "CLI --compile --optimize {level}"
+            "CLI compile --optimize {level}"
         );
     }
 

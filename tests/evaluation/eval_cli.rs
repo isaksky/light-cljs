@@ -890,7 +890,7 @@ fn unhandled_rejections_warn_in_the_repl_and_fail_a_script() {
 #[cfg(light_v8)]
 /// `--warnings` turns warning mode on for `--eval` and `--repl`: a use of a
 /// Var defined later compiles and runs as upstream's would, and its warning
-/// goes to stderr as `--compile --warnings` prints it, located, before the
+/// goes to stderr as `compile --warnings` prints it, located, before the
 /// form runs. Without it the analysis is strict, as before.
 #[test]
 fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {

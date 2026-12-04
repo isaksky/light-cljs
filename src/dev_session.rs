@@ -216,7 +216,7 @@ impl DevSession {
         crate::v8_evaluator::V8Evaluator::validate_memory_limit(limit).map_err(EvalDiagnostic::from)
     }
     /// A session [`Self::new`] makes that has loaded `start.entry` and its
-    /// dependencies from `start.roots`, compiled once as `--compile --entry`
+    /// dependencies from `start.roots`, compiled once as `compile --entry`
     /// compiles them, in the session's own macro host and engine, with the
     /// persistent cache when `start.cache` is given (docs/compiler-cache.md,
     /// "Development sessions and engine boundaries"), and the program and
@@ -226,7 +226,7 @@ impl DevSession {
     /// bindings and macros reach the session's host, and its compile-time
     /// units its compilation session, prepared, to run in the session's
     /// engine when a later expansion demands them, as they do for a
-    /// `--compile` that installs it. The session then takes the build's
+    /// `compile --entry` that installs it. The session then takes the build's
     /// program as its retained program, marks every namespace of it loaded,
     /// and applies each namespace's top-level directives (`ns`, `ns*`,
     /// `require`, `in-ns`) in order, which set
@@ -237,7 +237,7 @@ impl DevSession {
     /// build registers, every namespace's reader context and definitions.
     ///
     /// The build's warnings go to `warnings`; `start.stats`, when given, is
-    /// filled as `--compile --stats` fills it, with
+    /// filled as `compile --stats` fills it, with
     /// [`crate::compile_stats::CompileStats::session_load`] the time taken
     /// to install the session's state; `start.manifest` receives the
     /// build's dependency manifest.
@@ -628,7 +628,7 @@ impl DevSession {
         })
     }
     /// [`Self::load_file`] of `source`, the file of `namespace`, read from
-    /// its first form in `namespace`, as `--compile` reads a namespace's
+    /// its first form in `namespace`, as `compile --entry` reads a namespace's
     /// source: a `::` keyword in its `ns` form names `namespace`, whatever
     /// namespace is current before. A watch step compiles a changed file so.
     /// The step starts the shared budget with [`Self::reset_expansion_budget`]
@@ -693,14 +693,14 @@ impl DevSession {
         self.control.clone()
     }
     /// Request a full collection of the session's compile-time engines, as
-    /// `--watch --stats` does before sampling [`crate::compile_stats::live_counts`].
+    /// `watch --stats` does before sampling [`crate::compile_stats::live_counts`].
     /// V8 can hold temporary roots through a collection.
     pub fn collect_garbage(&self) {
         self.compiler.borrow().host.collect_garbage();
     }
     /// The values the session's macro engine roots for their `ValueId`s
     /// until they are released, which the process-wide live counts do not
-    /// see; `--watch --stats` prints them after each step.
+    /// see; `watch --stats` prints them after each step.
     pub fn value_roots(&self) -> Result<usize, EvalDiagnostic> {
         self.begin()?;
         Ok(self.compiler.borrow().host.value_roots()?)
@@ -937,7 +937,7 @@ impl DevSession {
     /// reached, the session registers ahead the definitions of the rest of
     /// the file, up to its next directive
     /// ([`InteractiveCompiler::define_ahead`]), and analyzes the form again,
-    /// as `--compile` completes a namespace's units at its end
+    /// as `compile --entry` completes a namespace's units at its end
     /// (light-cljs-360). A file that compiles form by form is analyzed once,
     /// as before.
     fn analyze_loaded(
@@ -1198,7 +1198,7 @@ impl DevSession {
     /// namespace a directive requires, or the `cljs.*` namespace of a
     /// `clojure.*` one, is one the session has not loaded and the source
     /// provider does not provide for this request: a `goog.*` one is a
-    /// JavaScript host namespace, which `--compile` binds instead of loading
+    /// JavaScript host namespace, which `compile --entry` binds instead of loading
     /// (`NamespaceSource::bind_host_namespace`), and a `clojure.*` one may
     /// resolve to its `cljs.*` one (`crate::compiler::clojure_fallback`,
     /// which asks the bundled libraries itself). A provider that fails
@@ -1265,7 +1265,7 @@ impl DevSession {
                 continue;
             }
             // The source provider first, then the bundled libraries, as
-            // `--compile` looks in its source roots before them: a source
+            // `compile --entry` looks in its source roots before them: a source
             // root may supply its own `clojure.string`.
             let provided = match &self.source_provider {
                 Some(provider) => provider

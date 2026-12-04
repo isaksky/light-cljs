@@ -1,6 +1,6 @@
 //! `--eval` and `--repl` resolve a `clojure.X` require that no source
 //! provides to `cljs.X`, a source root's or a bundled library's, as
-//! `--compile` does (tests/compiler/clojure_fallback.rs): in `ns`, `ns*` and
+//! `compile --entry` does (tests/compiler/clojure_fallback.rs): in `ns`, `ns*` and
 //! `require`, with both qualifiers naming it. An explicit `clojure.X`
 //! source still wins.
 use crate::temp_dir::TempDir;

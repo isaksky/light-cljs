@@ -380,7 +380,7 @@ const RELEASE: &[Case] = &[
         &["--pseudo-names"],
     ),
     // Release elides asserts by default; shadow-cljs's `false` keeps them,
-    // which is `--compile` without `--elide-asserts`.
+    // which is `compile --entry` without `--elide-asserts`.
     Case::new("release", "app.other").keys(
         "",
         ":release {:compiler-options {:elide-asserts false}}",
@@ -1036,9 +1036,10 @@ fn flag_defined_compile_and_release_modes_and_checked_arrays() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let cfg_tree = without_identity(tree(&dev_project.join("out/cfg")));
+    let flags_tree = without_identity(tree(&dev_project.join("out/flags")));
     assert!(
-        without_identity(tree(&dev_project.join("out/cfg")))
-            == without_identity(tree(&dev_project.join("out/flags"))),
+        !cfg_tree.is_empty() && cfg_tree == flags_tree,
         "flag-defined dev compile differed from light-cljs.edn compile"
     );
 
@@ -1391,7 +1392,7 @@ fn flag_defined_watch_ignores_light_cljs_edn_and_matches_compile_dev_build() {
     );
 }
 
-/// Flag-defined builds refuse `--reloadable`, `--print-config`,
+/// Flag-defined builds refuse `compile --out-dir`, `--print-config`,
 /// `--config-merge`, watch-only flags on compile/release, and release-only
 /// flags on `compile --entry ... --out-dir`.
 #[test]
