@@ -651,7 +651,7 @@ fn exists_preserves_warning_mode_host_fallback_and_warnings() {
     let dir = TempDir::new("warnings-exists-host");
     let warn_compile = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(dir.path())
-        .args(["--warnings", "--compile", "--text", host_probe])
+        .args(["debug", "compile", "--warnings", "-e", host_probe])
         .output()
         .unwrap();
     assert!(

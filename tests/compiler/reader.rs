@@ -1095,8 +1095,9 @@ fn discarded_and_unselected_ratio_literals_are_never_lowered() {
     }
     let compile_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
-            "--text",
+            "debug",
+            "compile",
+            "-e",
             "(pr-str [1 #_4/5 #_(foo 314159/100000) 2])",
         ])
         .output()
@@ -1163,7 +1164,7 @@ fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_litera
         ("(defmacro m [] 4/5) (m)", "4/5", 16),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--compile", "--text", source])
+            .args(["debug", "compile", "-e", source])
             .output()
             .unwrap();
         assert!(!output.status.success(), "--compile accepted {source}");

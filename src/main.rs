@@ -28,7 +28,9 @@ mod eval_cli;
 mod repl_connect;
 mod test_cli;
 
-const USAGE: &str = "Usage: light-cljs [--parse|--analyze|--compile] [FILE|-]\n       light-cljs [--parse|--analyze|--compile] --text SOURCE\n       light-cljs --compile --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] [--esm] (repeatable, one DIR each)\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... --out-dir DIR\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... --reloadable --out-dir DIR\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... --stats [--stats-file PATH]\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]\n       light-cljs --compile --jobs N [--cache-blocker NS ...] ...\n       light-cljs --compile --optimize none|prepare|advanced [--size-report] [--pseudo-names] [--runtime-key KEY] [--define NS/NAME=VALUE ...] [--elide-asserts] [--load-tests | --no-load-tests] [--source-map PATH | --source-map-inline] [--source-map-include-sources] ...\n       light-cljs compile ID [ID ...] [FLAGS] [--print-config]\n       light-cljs watch ID [ID ...] [FLAGS] [--print-config]\n       light-cljs release ID [ID ...] [FLAGS] [--print-config]\n       light-cljs cljs-repl ID [--print-length N] [--print-level N]\n       light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]\n\nRead UTF-8 from FILE or stdin. By default print raw tokens and byte spans.\nWith --parse, print syntax nodes, child IDs, spans, and source text.\nWith --analyze, print resolved expressions and binding IDs.\nWith --compile, emit a JavaScript expression evaluating to the last form.\nWith --optimize LEVEL after --compile, choose application optimization: none emits every definition as analyzed, prepare (the default) removes unused inert definitions and specializes calls, and advanced is the release mode, which also embeds only the runtime units the program reaches.\nWith --define NS/NAME=VALUE after --compile, replace the default of the goog-define NS/NAME at every level: true or false for a boolean, a number for a number, and the text as written for a string; at advanced, code only a define's other value runs is removed.\nWith --elide-asserts after --compile, omit every assert and fn :pre/:post check at every level, as upstream's :elide-asserts does; it is the only switch, since --define names only goog-define Vars, and --compile keeps asserts without it at every level (release elides them by default).\nWith --no-load-tests after --compile, make every cljs.test/deftest expand to nil, as upstream's :load-tests false does, so tests written next to application code define nothing; --load-tests loads them, the default but in release, which omits them unless :compiler-options {:load-tests true} or --load-tests, and the last of the two flags wins.\nWith --macro-expansions N, --macro-nodes N, --macro-timeout-ms N, --macro-memory-limit N and --macro-poll-budget N after --compile (and in --watch, for its startup build and its session), raise the macro session limits for a large program: the expansions and generated form nodes allowed per compilation (1024 and 100000; compiler-owned bundled libraries are not charged against these two, while user overrides from source roots are), its deadline in milliseconds (10000), its heap in bytes (67108864) and its poll budget (1000000).\nWith --source-map PATH after --compile, also write a Source Map v3 of the output to PATH, at every level, and end the output with a //# sourceMappingURL comment naming the map's file, for JavaScript written next to it; source paths in the map are relative to its directory. With --source-map-inline the comment embeds the map instead, with paths relative to the current directory. With --source-map-include-sources the map also holds the text of every source.\nWith --stats after --compile --entry (with --reloadable too), also print to stderr what the build did: a light-cljs-stats 1 line, then one key value line per counter (the milliseconds of source resolution and parsing, analysis with macro expansion, deferred units, application preparation, emission and writing; the namespaces compiled, the macro calls executed, the peak of generated form nodes and the deferred units registered, analyzed, prepared and executed), then the trace.* lines of the exclusive-stage trace, then the memory.* lines (peak resident set, parsed trees and queued unit IR, and memory.live.* counting what the process still holds once the build is done: artifacts, engines, engine handles and bridge payloads), then [macro-calls-by-namespace] and the 20 namespaces with the most macro calls, one NAMESPACE COUNT line each. With --stats-file PATH (which implies --stats) also write that trace to PATH as tab-separated rows: a light-cljs-trace 2 line, then stage, namespace, unit, execute and read rows (times in microseconds), each kind described by a # header row, for benchmarks/concurrency/dag.bb.\nWith --config KEY=EDN after --compile --entry (with --reloadable too, and in --watch), give light.build/config the value EDN for the keyword KEY, written without its colon: --config app/flavor=:dev --config app/n=3. EDN is keywords, numbers, strings, booleans, nil and collections of them; a malformed value or a key given twice is an error, and an unset key reads as nil.\nWith --compile --entry (with --reloadable, --esm and --out-dir too, at every --optimize level, and in --watch, whose session starts from it), keep a persistent compiler cache in .light-cljs/cache under the current directory, or in DIR with --cache-dir DIR, created when missing: a namespace whose source, resolution, dependencies' keys, light.build inputs, options, configuration and compiler are unchanged is installed from its artifact instead of analyzed, so its macro calls do not run again, and every other namespace is analyzed and stored; a build whose every namespace has an artifact stores its output too, and a build of the same artifacts and emission options, chunked or one file without a source map or --size-report, writes that output instead of preparing and emitting the application. Output matches an uncached build for macros that follow the cache contract in docs/compiler-cache.md; with --no-cache nothing reads or writes a cache, a fresh uncached build. The directory is disposable and bounded (three artifacts per namespace and three outputs, or N of each with --cache-retention N, a positive integer, and 1 GiB of artifacts), and not for version control; --stats adds cache.* lines (cache.output.* saying whether the output was reused or stored) and a [cache-misses-and-bypasses] table. With --cache-blocker NS (repeatable), NS and every namespace whose compilation depends on it neither read nor write the cache, as do namespaces marked ^:light-cljs/no-cache (that namespace only) or ^:dev/always (with its compilation consumers).\nWith --jobs N after --compile (experimental), allow the compilation N CPU work slots, the calling thread's included, so at most N-1 worker threads; the default is 1, since the speedup measured on a large program did not meet the design's gate (docs/compiler-concurrency.md). Sources are read and parsed on that pool, and deferred units are analyzed on it, by workers in V8 isolates of their own whose compile-time state the others do not see, as far as --macro-memory-limit allows, and by workers without an engine, which take only units that expand no JavaScript macro. With --stats the report adds pool.* lines on what the pool did: its workers, those with an engine and the units the others analyzed, time and utilization, jobs, claims, steals, parks, peak queue depth and lock contention. Warnings and errors do not depend on N: a failed build reports the first failing unit's error in source order, cancels the workers' other work and writes nothing, and --macro-expansions and --macro-nodes fail in the unit one job names. --macro-memory-limit is one budget for all the isolates together: the calling thread's keeps what one job has at the default limit (67108864, or the whole limit when it is lower), so a build that fits the default at one job fits it at every N, and a worker gets an isolate for each 64 MiB beyond that, none at the default; an isolate that cannot take what it needs from what the others left fails the build. --macro-timeout-ms is one deadline for the build and --macro-poll-budget counts per isolate; a timeout or memory failure depends on scheduling, so its message may differ between job counts. Output does not depend on N but for a macro effect in one namespace's definitions observed from another; declare its provider with --cache-blocker NS (repeatable, with or without --cache-dir), and NS and every namespace requiring it, transitively, or naming it in a symbol analyze their definitions on the calling thread's isolate in source order, as with one job. ^:light-cljs/no-cache gives no such affinity, and an undeclared provider is treated as pure. Every other phase still runs on the calling thread (docs/compiler-concurrency.md).\nWith --size-report after --compile, also print to stderr which runtime units the output embeds, with their bytes and the source expression that first demanded each.\nWith --pseudo-names after --compile, keep advanced output readable for debugging: the compiler's own names, the keyed protocol and field names whole, the runtime with its comments and the emitter's layout, instead of short names and no whitespace.\nWith --runtime-key KEY after --compile, a nonempty string, derive the output's runtime key from KEY as well as from its text and level, so that two builds of one program keep their values apart on one page and two different outputs whose keys collide can be loaded side by side (docs/value-layout.md, section 1); a dev build refuses it.\nWith --entry, compile the namespace and its dependencies from explicit source roots.\nJavaScript package requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"], supplied by the host.\nWith --esm, emit one ES module for a bundler instead: packages become static imports and the entry value is the default export.\nWith --out-dir DIR, write a chunked build into DIR (created when missing) instead: ES modules as with --esm, the startup chunk NAMESPACE.js, whose default export is the entry value, and one chunk per group of namespaces only light.lazy/loadable targets reach, which light.lazy/load imports; and chunks.json, which describes them. Other files in DIR are left alone. It works at every --optimize level; at advanced each chunk embeds the runtime units only its roots need, and --size-report lists per chunk its bytes, definitions, constants and runtime units with what first demanded each; the source map flags are refused; a program without loadables is one file, its --esm output.\nWith --reloadable --out-dir DIR, write a dev build into DIR instead: runtime.js (the runtime, once), client.js, one NAMESPACE.js unit with its source map per namespace in dependency order, manifest.json and index.js, which loads them in order. Definitions live in a registry, so a unit evaluated again replaces its namespace for every caller; the build runs at none semantics, with warnings for undeclared Vars and arity conflicts.\nWith compile, watch or release first, run the builds ID ... (each written with or without its colon) of light-cljs.edn, the configuration file in the current directory or the nearest parent, whose directory every relative path in the file and in the flags resolves against (docs/build-configuration.md): compile writes each build's dev build, as --compile --reloadable --out-dir does, and release its chunked release build at its :optimizations, :advanced by default, as --compile --out-dir does, with asserts elided as shadow-cljs's release mode does unless :compiler-options {:elide-asserts false}, one build after another in the order named, stopping at the first failure; watch writes each build's dev build and watches it as --watch does, each build on a thread of its own in one process, their startup builds one after another in the order named, always serving them, as shadow-cljs does, from one server on :http's host and port (127.0.0.1 and 9630 by default, 0 for any free port; a port in use gives way to the next one upward unless :http {:strict true}), each build under /ID/ and the first also at /, polling the shared :source-paths once for every build and naming the build at the start of its lines on stderr and of its messages in the overlay ([:ID] recompiled ...), answering nREPL there unless :nrepl false, with :nrepl {:port N} as --nrepl N (.nrepl-port goes in the project directory), :fs-watch {:loop-wait N} as --poll-ms N and :devtools {:reload-strategy :full} as --reload-dependents, and writes the bound port into http.port in :cache-root (.light-cljs by default) while it runs; it reads light-cljs.edn again when the file is saved: an invalid file is reported, on stderr and in the overlays, and the builds keep running, a change of a build's settings restarts that build in the same process, a top-level change every build, from the cache, with connected pages reconnecting, and a change of :http, :nrepl or :fs-watch is reported as applying once the watch starts again. Flags after the ids override the file for every build named: compile takes the flags --compile --reloadable takes, watch those --watch takes (--serve PORT binds that port or fails, and --no-nrepl is :nrepl false), release those --compile takes; --warnings (and for release --checked-arrays-warn and --checked-arrays-error) too; --source-paths replaces :source-paths, --config sets its key of :config, --cache-dir names the store and turns the cache on, --no-cache turns it off, --cache-blocker adds to the file's blockers, and --cache-retention N replaces the top-level :cache-retention N. With --config-merge DATA (repeatable), EDN text starting with { or a file, its map of build keys is deep-merged over each build after its :dev or :release map. With --print-config, print each build's configuration instead of building it, as EDN a light-cljs.edn could hold: the top-level settings the command reads and the build, merged, flags included, each value with its origin in a ; comment (light-cljs.edn:LINE:COLUMN, (:release) for a mode map, from VARIABLE for #light-cljs/env, LIGHT_CLJS:LINE:COLUMN, --config-merge N:LINE:COLUMN, the flag and what it replaced, or default), one block per id headed ;; build :ID, MODE mode, from PATH; nothing compiles, is written or opens the cache. --entry and --out-dir take one build id; --esm and the source map flags are refused, and so are --watch's flags but by watch.\nWith cljs-repl ID first, evaluate forms read from stdin in the runtimes of build ID of the running light-cljs watch of light-cljs.edn, found as the commands above find it: the client of --repl --connect, connected to 127.0.0.1 on the port the watch wrote into http.port in :cache-root, with its session bound to the build as if its first form were (light.dev/repl :ID), in the build's entry namespace; it takes --print-length and --print-level, and never starts a watch: without one running for the file, or when the watch runs no build ID, it is an error. A build with :target :node-test or :browser-test takes no :modules: its entry is a cljs.test runner light-cljs generates for the namespaces under :source-paths whose name the JavaScript regular expression :ns-regexp finds a match in (-test$ by default); with :autorun true a :node-test build runs in Node after compile and release, which fail when its tests do, and after each watch step that compiles, and a :browser-test page runs its tests again after each reload (docs/build-configuration.md, Test builds). A command that starts with a flag never reads light-cljs.edn; a FILE named compile, watch, release, cljs-repl or test is read when written ./compile.\nWith test first, discover the cljs.test namespaces of the --source-paths DIRs (or of the :source-paths of light-cljs.edn, found as the commands above find it), those named and those whose name the JavaScript regular expression of --ns-regexp finds a match in (-test$ when neither is given), compile a runner of them with the persistent compiler cache as --compile --entry does, and run it in an embedded V8 heap with console but no timers, DOM or Node APIs, draining its promise jobs, so synchronous and promise-based tests run; the report goes to stdout, and the exit status is nonzero unless every test passed (light-cljs test --help).\nErrors cause a nonzero exit status; diagnostics include line/byte-column.";
+const USAGE: &str = "Usage: light-cljs debug lex|parse|analyze|compile [FILE|-|-e EXPR] [FLAGS]\n       light-cljs --compile --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] [--esm] (repeatable, one DIR each)\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... --out-dir DIR\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... --reloadable --out-dir DIR\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... --stats [--stats-file PATH]\n       light-cljs --compile --entry NAMESPACE --source-paths DIR ... [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]\n       light-cljs --compile --jobs N [--cache-blocker NS ...] ...\n       light-cljs --compile --optimize none|prepare|advanced [--size-report] [--pseudo-names] [--runtime-key KEY] [--define NS/NAME=VALUE ...] [--elide-asserts] [--load-tests | --no-load-tests] [--source-map PATH | --source-map-inline] [--source-map-include-sources] ...\n       light-cljs compile ID [ID ...] [FLAGS] [--print-config]\n       light-cljs watch ID [ID ...] [FLAGS] [--print-config]\n       light-cljs release ID [ID ...] [FLAGS] [--print-config]\n       light-cljs cljs-repl ID [--print-length N] [--print-level N]\n       light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]\n\nWith debug lex, print raw tokens and byte spans from FILE, stdin, or -e EXPR.\nWith debug parse, print syntax nodes, child IDs, spans, and source text.\nWith debug analyze, print resolved expressions and binding IDs.\nWith debug compile, emit a JavaScript expression evaluating to the last form.\nWith --optimize LEVEL after --compile, choose application optimization: none emits every definition as analyzed, prepare (the default) removes unused inert definitions and specializes calls, and advanced is the release mode, which also embeds only the runtime units the program reaches.\nWith --define NS/NAME=VALUE after --compile, replace the default of the goog-define NS/NAME at every level: true or false for a boolean, a number for a number, and the text as written for a string; at advanced, code only a define's other value runs is removed.\nWith --elide-asserts after --compile, omit every assert and fn :pre/:post check at every level, as upstream's :elide-asserts does; it is the only switch, since --define names only goog-define Vars, and --compile keeps asserts without it at every level (release elides them by default).\nWith --no-load-tests after --compile, make every cljs.test/deftest expand to nil, as upstream's :load-tests false does, so tests written next to application code define nothing; --load-tests loads them, the default but in release, which omits them unless :compiler-options {:load-tests true} or --load-tests, and the last of the two flags wins.\nWith --macro-expansions N, --macro-nodes N, --macro-timeout-ms N, --macro-memory-limit N and --macro-poll-budget N after --compile (and in --watch, for its startup build and its session), raise the macro session limits for a large program: the expansions and generated form nodes allowed per compilation (1024 and 100000; compiler-owned bundled libraries are not charged against these two, while user overrides from source roots are), its deadline in milliseconds (10000), its heap in bytes (67108864) and its poll budget (1000000).\nWith --source-map PATH after --compile, also write a Source Map v3 of the output to PATH, at every level, and end the output with a //# sourceMappingURL comment naming the map's file, for JavaScript written next to it; source paths in the map are relative to its directory. With --source-map-inline the comment embeds the map instead, with paths relative to the current directory. With --source-map-include-sources the map also holds the text of every source.\nWith --stats after --compile --entry (with --reloadable too), also print to stderr what the build did: a light-cljs-stats 1 line, then one key value line per counter (the milliseconds of source resolution and parsing, analysis with macro expansion, deferred units, application preparation, emission and writing; the namespaces compiled, the macro calls executed, the peak of generated form nodes and the deferred units registered, analyzed, prepared and executed), then the trace.* lines of the exclusive-stage trace, then the memory.* lines (peak resident set, parsed trees and queued unit IR, and memory.live.* counting what the process still holds once the build is done: artifacts, engines, engine handles and bridge payloads), then [macro-calls-by-namespace] and the 20 namespaces with the most macro calls, one NAMESPACE COUNT line each. With --stats-file PATH (which implies --stats) also write that trace to PATH as tab-separated rows: a light-cljs-trace 2 line, then stage, namespace, unit, execute and read rows (times in microseconds), each kind described by a # header row, for benchmarks/concurrency/dag.bb.\nWith --config KEY=EDN after --compile --entry (with --reloadable too, and in --watch), give light.build/config the value EDN for the keyword KEY, written without its colon: --config app/flavor=:dev --config app/n=3. EDN is keywords, numbers, strings, booleans, nil and collections of them; a malformed value or a key given twice is an error, and an unset key reads as nil.\nWith --compile --entry (with --reloadable, --esm and --out-dir too, at every --optimize level, and in --watch, whose session starts from it), keep a persistent compiler cache in .light-cljs/cache under the current directory, or in DIR with --cache-dir DIR, created when missing: a namespace whose source, resolution, dependencies' keys, light.build inputs, options, configuration and compiler are unchanged is installed from its artifact instead of analyzed, so its macro calls do not run again, and every other namespace is analyzed and stored; a build whose every namespace has an artifact stores its output too, and a build of the same artifacts and emission options, chunked or one file without a source map or --size-report, writes that output instead of preparing and emitting the application. Output matches an uncached build for macros that follow the cache contract in docs/compiler-cache.md; with --no-cache nothing reads or writes a cache, a fresh uncached build. The directory is disposable and bounded (three artifacts per namespace and three outputs, or N of each with --cache-retention N, a positive integer, and 1 GiB of artifacts), and not for version control; --stats adds cache.* lines (cache.output.* saying whether the output was reused or stored) and a [cache-misses-and-bypasses] table. With --cache-blocker NS (repeatable), NS and every namespace whose compilation depends on it neither read nor write the cache, as do namespaces marked ^:light-cljs/no-cache (that namespace only) or ^:dev/always (with its compilation consumers).\nWith --jobs N after --compile (experimental), allow the compilation N CPU work slots, the calling thread's included, so at most N-1 worker threads; the default is 1, since the speedup measured on a large program did not meet the design's gate (docs/compiler-concurrency.md). Sources are read and parsed on that pool, and deferred units are analyzed on it, by workers in V8 isolates of their own whose compile-time state the others do not see, as far as --macro-memory-limit allows, and by workers without an engine, which take only units that expand no JavaScript macro. With --stats the report adds pool.* lines on what the pool did: its workers, those with an engine and the units the others analyzed, time and utilization, jobs, claims, steals, parks, peak queue depth and lock contention. Warnings and errors do not depend on N: a failed build reports the first failing unit's error in source order, cancels the workers' other work and writes nothing, and --macro-expansions and --macro-nodes fail in the unit one job names. --macro-memory-limit is one budget for all the isolates together: the calling thread's keeps what one job has at the default limit (67108864, or the whole limit when it is lower), so a build that fits the default at one job fits it at every N, and a worker gets an isolate for each 64 MiB beyond that, none at the default; an isolate that cannot take what it needs from what the others left fails the build. --macro-timeout-ms is one deadline for the build and --macro-poll-budget counts per isolate; a timeout or memory failure depends on scheduling, so its message may differ between job counts. Output does not depend on N but for a macro effect in one namespace's definitions observed from another; declare its provider with --cache-blocker NS (repeatable, with or without --cache-dir), and NS and every namespace requiring it, transitively, or naming it in a symbol analyze their definitions on the calling thread's isolate in source order, as with one job. ^:light-cljs/no-cache gives no such affinity, and an undeclared provider is treated as pure. Every other phase still runs on the calling thread (docs/compiler-concurrency.md).\nWith --size-report after --compile, also print to stderr which runtime units the output embeds, with their bytes and the source expression that first demanded each.\nWith --pseudo-names after --compile, keep advanced output readable for debugging: the compiler's own names, the keyed protocol and field names whole, the runtime with its comments and the emitter's layout, instead of short names and no whitespace.\nWith --runtime-key KEY after --compile, a nonempty string, derive the output's runtime key from KEY as well as from its text and level, so that two builds of one program keep their values apart on one page and two different outputs whose keys collide can be loaded side by side (docs/value-layout.md, section 1); a dev build refuses it.\nWith --entry, compile the namespace and its dependencies from explicit source roots.\nJavaScript package requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"], supplied by the host.\nWith --esm, emit one ES module for a bundler instead: packages become static imports and the entry value is the default export.\nWith --out-dir DIR, write a chunked build into DIR (created when missing) instead: ES modules as with --esm, the startup chunk NAMESPACE.js, whose default export is the entry value, and one chunk per group of namespaces only light.lazy/loadable targets reach, which light.lazy/load imports; and chunks.json, which describes them. Other files in DIR are left alone. It works at every --optimize level; at advanced each chunk embeds the runtime units only its roots need, and --size-report lists per chunk its bytes, definitions, constants and runtime units with what first demanded each; the source map flags are refused; a program without loadables is one file, its --esm output.\nWith --reloadable --out-dir DIR, write a dev build into DIR instead: runtime.js (the runtime, once), client.js, one NAMESPACE.js unit with its source map per namespace in dependency order, manifest.json and index.js, which loads them in order. Definitions live in a registry, so a unit evaluated again replaces its namespace for every caller; the build runs at none semantics, with warnings for undeclared Vars and arity conflicts.\nWith compile, watch or release first, run the builds ID ... (each written with or without its colon) of light-cljs.edn, the configuration file in the current directory or the nearest parent, whose directory every relative path in the file and in the flags resolves against (docs/build-configuration.md): compile writes each build's dev build, as --compile --reloadable --out-dir does, and release its chunked release build at its :optimizations, :advanced by default, as --compile --out-dir does, with asserts elided as shadow-cljs's release mode does unless :compiler-options {:elide-asserts false}, one build after another in the order named, stopping at the first failure; watch writes each build's dev build and watches it as --watch does, each build on a thread of its own in one process, their startup builds one after another in the order named, always serving them, as shadow-cljs does, from one server on :http's host and port (127.0.0.1 and 9630 by default, 0 for any free port; a port in use gives way to the next one upward unless :http {:strict true}), each build under /ID/ and the first also at /, polling the shared :source-paths once for every build and naming the build at the start of its lines on stderr and of its messages in the overlay ([:ID] recompiled ...), answering nREPL there unless :nrepl false, with :nrepl {:port N} as --nrepl N (.nrepl-port goes in the project directory), :fs-watch {:loop-wait N} as --poll-ms N and :devtools {:reload-strategy :full} as --reload-dependents, and writes the bound port into http.port in :cache-root (.light-cljs by default) while it runs; it reads light-cljs.edn again when the file is saved: an invalid file is reported, on stderr and in the overlays, and the builds keep running, a change of a build's settings restarts that build in the same process, a top-level change every build, from the cache, with connected pages reconnecting, and a change of :http, :nrepl or :fs-watch is reported as applying once the watch starts again. Flags after the ids override the file for every build named: compile takes the flags --compile --reloadable takes, watch those --watch takes (--serve PORT binds that port or fails, and --no-nrepl is :nrepl false), release those --compile takes; --warnings (and for release --checked-arrays-warn and --checked-arrays-error) too; --source-paths replaces :source-paths, --config sets its key of :config, --cache-dir names the store and turns the cache on, --no-cache turns it off, --cache-blocker adds to the file's blockers, and --cache-retention N replaces the top-level :cache-retention N. With --config-merge DATA (repeatable), EDN text starting with { or a file, its map of build keys is deep-merged over each build after its :dev or :release map. With --print-config, print each build's configuration instead of building it, as EDN a light-cljs.edn could hold: the top-level settings the command reads and the build, merged, flags included, each value with its origin in a ; comment (light-cljs.edn:LINE:COLUMN, (:release) for a mode map, from VARIABLE for #light-cljs/env, LIGHT_CLJS:LINE:COLUMN, --config-merge N:LINE:COLUMN, the flag and what it replaced, or default), one block per id headed ;; build :ID, MODE mode, from PATH; nothing compiles, is written or opens the cache. --entry and --out-dir take one build id; --esm and the source map flags are refused, and so are --watch's flags but by watch.\nWith cljs-repl ID first, evaluate forms read from stdin in the runtimes of build ID of the running light-cljs watch of light-cljs.edn, found as the commands above find it: the client of --repl --connect, connected to 127.0.0.1 on the port the watch wrote into http.port in :cache-root, with its session bound to the build as if its first form were (light.dev/repl :ID), in the build's entry namespace; it takes --print-length and --print-level, and never starts a watch: without one running for the file, or when the watch runs no build ID, it is an error. A build with :target :node-test or :browser-test takes no :modules: its entry is a cljs.test runner light-cljs generates for the namespaces under :source-paths whose name the JavaScript regular expression :ns-regexp finds a match in (-test$ by default); with :autorun true a :node-test build runs in Node after compile and release, which fail when its tests do, and after each watch step that compiles, and a :browser-test page runs its tests again after each reload (docs/build-configuration.md, Test builds). A command that starts with a flag never reads light-cljs.edn; a FILE named compile, watch, release, cljs-repl or test is read when written ./compile.\nWith test first, discover the cljs.test namespaces of the --source-paths DIRs (or of the :source-paths of light-cljs.edn, found as the commands above find it), those named and those whose name the JavaScript regular expression of --ns-regexp finds a match in (-test$ when neither is given), compile a runner of them with the persistent compiler cache as --compile --entry does, and run it in an embedded V8 heap with console but no timers, DOM or Node APIs, draining its promise jobs, so synchronous and promise-based tests run; the report goes to stdout, and the exit status is nonzero unless every test passed (light-cljs test --help).\nErrors cause a nonzero exit status; diagnostics include line/byte-column.";
+
+const DEBUG_USAGE: &str = "Usage: light-cljs debug lex     [FILE|-|-e EXPR]\n       light-cljs debug parse   [FILE|-|-e EXPR]\n       light-cljs debug analyze [FILE|-|-e EXPR] [--warnings] [--checked-arrays-warn|--checked-arrays-error]\n       light-cljs debug compile [FILE|-|-e EXPR] [--warnings] [--checked-arrays-warn|--checked-arrays-error] [COMPILE_FLAGS]\n\nInternal compiler pipeline tools. Read UTF-8 from FILE, stdin (- or omitted), or -e EXPR.\n  lex      Print raw tokens and byte spans.\n  parse    Print syntax nodes, child IDs, spans, and source text.\n  analyze  Print resolved expressions and binding IDs.\n  compile  Emit a JavaScript expression evaluating to the last form.";
 
 fn print_warnings(warnings: &[AnalysisWarning]) {
     print_tagged_warnings("", warnings);
@@ -1194,20 +1196,311 @@ fn report_stats(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebugMode {
+    Lex,
+    Parse,
+    Analyze,
+    Compile,
+}
+
+impl DebugMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lex => "lex",
+            Self::Parse => "parse",
+            Self::Analyze => "analyze",
+            Self::Compile => "compile",
+        }
+    }
+}
+
+enum DebugInput {
+    Stdin,
+    File(PathBuf),
+    Text(String),
+}
+
+fn is_compile_only_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--optimize"
+            | "--size-report"
+            | "--stats"
+            | "--stats-file"
+            | "--pseudo-names"
+            | "--runtime-key"
+            | "--define"
+            | "--elide-asserts"
+            | "--load-tests"
+            | "--no-load-tests"
+            | "--source-map"
+            | "--source-map-inline"
+            | "--source-map-include-sources"
+            | "--config"
+            | "--cache-dir"
+            | "--no-cache"
+            | "--cache-blocker"
+            | "--cache-retention"
+            | "--jobs"
+            | "--macro-expansions"
+            | "--macro-nodes"
+            | "--macro-timeout-ms"
+            | "--macro-memory-limit"
+            | "--macro-poll-budget"
+    )
+}
+
+fn is_namespace_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--entry" | "--source-paths" | "--esm" | "--reloadable" | "--out-dir"
+    )
+}
+
+fn run_debug(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
+    let subcommand = args.next();
+    let mode = match subcommand.as_deref().and_then(|arg| arg.to_str()) {
+        Some("--help" | "-h") => {
+            println!("{DEBUG_USAGE}");
+            return Ok(());
+        }
+        Some("lex") => DebugMode::Lex,
+        Some("parse") => DebugMode::Parse,
+        Some("analyze") => DebugMode::Analyze,
+        Some("compile") => DebugMode::Compile,
+        Some(other) => {
+            return Err(format!(
+                "unknown debug subcommand {other:?}; expected one of: lex, parse, analyze, compile"
+            )
+            .into());
+        }
+        None => {
+            return Err(
+                "debug requires a subcommand: lex, parse, analyze, compile (see debug --help)"
+                    .into(),
+            );
+        }
+    };
+
+    let mut input: Option<DebugInput> = None;
+    let mut options = AnalysisOptions::default();
+    let mut flags = CompileFlags::default();
+
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("{DEBUG_USAGE}");
+                return Ok(());
+            }
+            Some("-e") => {
+                if input.is_some() {
+                    return Err(format!("debug {} accepts at most one input", mode.name()).into());
+                }
+                let text = args
+                    .next()
+                    .ok_or("-e requires a source string")?
+                    .into_string()
+                    .map_err(|_| "source must be valid UTF-8")?;
+                input = Some(DebugInput::Text(text));
+            }
+            Some("-") => {
+                if input.is_some() {
+                    return Err(format!("debug {} accepts at most one input", mode.name()).into());
+                }
+                input = Some(DebugInput::Stdin);
+            }
+            Some("--warnings") if matches!(mode, DebugMode::Analyze | DebugMode::Compile) => {
+                options.warning_mode = true;
+            }
+            Some("--checked-arrays-warn")
+                if matches!(mode, DebugMode::Analyze | DebugMode::Compile) =>
+            {
+                options.warning_mode = true;
+                options.checked_arrays = true;
+                options.array_checks = light_cljs::analyzer::CheckedArrays::Warn;
+            }
+            Some("--checked-arrays-error")
+                if matches!(mode, DebugMode::Analyze | DebugMode::Compile) =>
+            {
+                options.warning_mode = true;
+                options.checked_arrays = true;
+                options.array_checks = light_cljs::analyzer::CheckedArrays::Error;
+            }
+            Some(flag @ ("--warnings" | "--checked-arrays-warn" | "--checked-arrays-error")) => {
+                return Err(format!("{flag} requires debug analyze or debug compile").into());
+            }
+            Some(flag) if mode == DebugMode::Compile && flags.accept(flag, &mut args)? => {}
+            Some(flag) if is_compile_only_flag(flag) => {
+                return Err(format!("{flag} requires debug compile").into());
+            }
+            Some(flag) if is_namespace_flag(flag) => {
+                return Err("namespace options require --compile".into());
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag {flag} for debug {} (see debug --help)",
+                    mode.name()
+                )
+                .into());
+            }
+            _ => {
+                if input.is_some() {
+                    return Err(format!("debug {} accepts at most one input", mode.name()).into());
+                }
+                input = Some(DebugInput::File(PathBuf::from(arg)));
+            }
+        }
+    }
+
+    if flags.stats {
+        return Err(
+            "--stats reports a namespace compilation; it requires --entry NAMESPACE".into(),
+        );
+    }
+    if flags.cache_dir.is_some() || !flags.cache_blockers.is_empty() {
+        return Err(
+            "--cache-dir and --cache-blocker cache namespaces; they require --entry NAMESPACE"
+                .into(),
+        );
+    }
+    if flags.cache_retention.is_some() {
+        return Err(
+            "--cache-retention bounds the cache of namespaces; it requires --entry NAMESPACE"
+                .into(),
+        );
+    }
+
+    let (source_name, source) = match input.unwrap_or(DebugInput::Stdin) {
+        DebugInput::Text(text) => ("<text>.cljc".to_owned(), text),
+        DebugInput::File(path) => (
+            path.to_string_lossy().into_owned(),
+            fs::read_to_string(&path)?,
+        ),
+        DebugInput::Stdin => {
+            let mut source = String::new();
+            io::stdin().read_to_string(&mut source)?;
+            ("<stdin>.cljc".to_owned(), source)
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    if mode == DebugMode::Lex {
+        let mut has_errors = false;
+        for token in Tokenizer::new(&source) {
+            has_errors |= matches!(token.kind, TokenKind::Error(_));
+            writeln!(
+                out,
+                "{:?}\t{}..{}\t{:?}",
+                token.kind,
+                token.span.start,
+                token.span.end,
+                &source[token.span.clone()]
+            )?;
+        }
+        out.flush()?;
+        if has_errors {
+            return Err("lexical errors encountered; see token spans above".into());
+        }
+        return Ok(());
+    }
+
+    let tree = parse(&source).map_err(|error| {
+        let lines = LineIndex::new(&source);
+        let (line, column) = lines.line_column(error.span.start).unwrap();
+        let mut message = format!(
+            "{line}:{column}: {error} (bytes {}..{})",
+            error.span.start, error.span.end
+        );
+        if let Some(span) = error.related {
+            let (line, column) = lines.line_column(span.start).unwrap();
+            message.push_str(&format!(
+                "; opened at {line}:{column} (bytes {}..{})",
+                span.start, span.end
+            ));
+        }
+        message
+    })?;
+    if mode == DebugMode::Parse {
+        writeln!(out, "roots: {:?}", tree.roots)?;
+        for (id, node) in tree.nodes.iter().enumerate() {
+            writeln!(
+                out,
+                "{id}\t{:?}\t{}..{}\t{:?}",
+                node.kind,
+                node.span.start,
+                node.span.end,
+                &source[node.span.clone()]
+            )?;
+        }
+        out.flush()?;
+        return Ok(());
+    }
+
+    let mut warnings = Vec::new();
+    let program = analyze_named_with_macro_warnings(
+        &source_name,
+        &source,
+        &tree,
+        &mut flags.host(),
+        options,
+        &mut warnings,
+    );
+    print_warnings(&warnings);
+    let program = program.map_err(|error| {
+        let (line, column) = LineIndex::new(&source)
+            .line_column(error.span.start)
+            .unwrap();
+        format!(
+            "{line}:{column}: {error} (bytes {}..{})",
+            error.span.start, error.span.end
+        )
+    })?;
+    if mode == DebugMode::Compile {
+        let options = flags.options(&program)?;
+        let prepared = prepare_owned_application_with_slots(program, options, flags.jobs);
+        let sources = [(Path::new(&source_name), source.as_str())];
+        let (output, map) = flags.output(&prepared, false, &sources)?;
+        flags.write_map(map)?;
+        write!(out, "{output}")?;
+        if flags.size_report {
+            out.flush()?;
+            print_size_report(&prepared)?;
+        }
+    } else {
+        writeln!(out, "{program:#?}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let mut first = args.next();
+    if matches!(
+        first.as_deref().and_then(|arg| arg.to_str()),
+        Some("--help" | "-h")
+    ) {
+        println!(
+            "{USAGE}\n\n{DEBUG_USAGE}\n\nPrepend --warnings for ClojureScript warning-compatible analysis (undeclared Vars and conflicting arities are warnings).\nPrepend --checked-arrays-warn or --checked-arrays-error for array operand diagnostics and runtime warning/error checks.\n\n{}\n\n{}",
+            eval_cli::USAGE,
+            dev_watch::USAGE
+        );
+        return Ok(());
+    }
     // `compile`, `watch` and `release` run builds of light-cljs.edn, and
     // `cljs-repl` connects to a running watch of one; a command that starts
-    // with a flag never reads it, and a FILE of that name is read as
-    // `./compile`.
+    // with a flag never reads it.
     if first.as_deref().and_then(|arg| arg.to_str()) == Some("cljs-repl") {
         return config_cli::cljs_repl(args);
     }
-    // `test` runs the cljs.test namespaces of the source roots (a FILE
-    // named `test` is read as `./test`).
+    // `test` runs the cljs.test namespaces of the source roots.
     if first.as_deref().and_then(|arg| arg.to_str()) == Some("test") {
         return test_cli::run(args);
+    }
+    if first.as_deref().and_then(|arg| arg.to_str()) == Some("debug") {
+        return run_debug(args);
     }
     if let Some(command) = first
         .as_deref()
@@ -1240,190 +1533,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     if first.as_deref().and_then(|arg| arg.to_str()) == Some("--watch") {
         return dev_watch::run(args);
     }
-    let mode = match first.as_deref().and_then(|arg| arg.to_str()) {
-        Some("--parse") => "parse",
-        Some("--analyze") => "analyze",
-        Some("--compile") => "compile",
-        _ => "tokens",
-    };
-    if mode != "tokens" {
-        first = args.next();
+    if first.as_deref().and_then(|arg| arg.to_str()) == Some("--compile") {
+        return run_namespace(args, options, CompileFlags::default());
     }
-    let mut flags = CompileFlags::default();
-    while let Some(
-        flag @ ("--optimize"
-        | "--size-report"
-        | "--stats"
-        | "--stats-file"
-        | "--pseudo-names"
-        | "--runtime-key"
-        | "--define"
-        | "--elide-asserts"
-        | "--load-tests"
-        | "--no-load-tests"
-        | "--source-map"
-        | "--source-map-inline"
-        | "--source-map-include-sources"
-        | "--config"
-        | "--cache-dir"
-        | "--no-cache"
-        | "--cache-blocker"
-        | "--cache-retention"
-        | "--jobs"),
-    ) = first.as_deref().and_then(|arg| arg.to_str())
-    {
-        if mode != "compile" {
-            return Err(format!("{flag} requires --compile").into());
-        }
-        flags.accept(flag, &mut args)?;
-        first = args.next();
-    }
-    if matches!(
-        first.as_deref().and_then(|arg| arg.to_str()),
-        Some("--entry" | "--source-paths" | "--esm" | "--reloadable" | "--out-dir")
-    ) {
-        if mode != "compile" {
-            return Err("namespace options require --compile".into());
-        }
-        return run_namespace(first.into_iter().chain(args), options, flags);
-    }
-    let source_name = match first.as_deref() {
-        Some(arg) if arg == "--text" => "<text>.cljc".to_owned(),
-        Some(arg) if arg != "-" => arg.to_string_lossy().into_owned(),
-        _ => "<stdin>.cljc".to_owned(),
-    };
-    let source = match first.as_deref() {
-        Some(arg) if arg == "--help" || arg == "-h" => {
-            println!(
-                "{USAGE}\nPrepend --warnings for ClojureScript warning-compatible analysis (undeclared Vars and conflicting arities are warnings).\nPrepend --checked-arrays-warn or --checked-arrays-error for array operand diagnostics and runtime warning/error checks.\n\n{}\n\n{}",
-                eval_cli::USAGE,
-                dev_watch::USAGE
-            );
-            return Ok(());
-        }
-        Some(arg) if arg == "--text" => args
-            .next()
-            .ok_or("--text requires a source string")?
-            .into_string()
-            .map_err(|_| "source must be valid UTF-8")?,
-        Some(arg) if arg != "-" => fs::read_to_string(arg)?,
-        _ => {
-            let mut source = String::new();
-            io::stdin().read_to_string(&mut source)?;
-            source
-        }
-    };
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some(flag) if mode == "compile" && flags.accept(flag, &mut args)? => {}
-            _ => return Err(USAGE.into()),
-        }
-    }
-    if flags.stats {
-        return Err(
-            "--stats reports a namespace compilation; it requires --entry NAMESPACE".into(),
-        );
-    }
-    if flags.cache_dir.is_some() || !flags.cache_blockers.is_empty() {
-        return Err(
-            "--cache-dir and --cache-blocker cache namespaces; they require --entry NAMESPACE"
+    match first {
+        Some(arg) => Err(format!(
+            "unknown command {:?}; expected one of: compile, watch, release, cljs-repl, test, debug (see --help)",
+            arg.to_string_lossy()
+        )
+        .into()),
+        None => Err(
+            "expected a command: compile, watch, release, cljs-repl, test, debug (see --help)"
                 .into(),
-        );
+        ),
     }
-    if flags.cache_retention.is_some() {
-        return Err(
-            "--cache-retention bounds the cache of namespaces; it requires --entry NAMESPACE"
-                .into(),
-        );
-    }
-
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
-    if mode != "tokens" {
-        let tree = parse(&source).map_err(|error| {
-            let lines = LineIndex::new(&source);
-            let (line, column) = lines.line_column(error.span.start).unwrap();
-            let mut message = format!(
-                "{line}:{column}: {error} (bytes {}..{})",
-                error.span.start, error.span.end
-            );
-            if let Some(span) = error.related {
-                let (line, column) = lines.line_column(span.start).unwrap();
-                message.push_str(&format!(
-                    "; opened at {line}:{column} (bytes {}..{})",
-                    span.start, span.end
-                ));
-            }
-            message
-        })?;
-        if mode != "parse" {
-            let mut warnings = Vec::new();
-            let program = analyze_named_with_macro_warnings(
-                &source_name,
-                &source,
-                &tree,
-                &mut flags.host(),
-                options,
-                &mut warnings,
-            );
-            print_warnings(&warnings);
-            let program = program.map_err(|error| {
-                let (line, column) = LineIndex::new(&source)
-                    .line_column(error.span.start)
-                    .unwrap();
-                format!(
-                    "{line}:{column}: {error} (bytes {}..{})",
-                    error.span.start, error.span.end
-                )
-            })?;
-            if mode == "compile" {
-                let options = flags.options(&program)?;
-                let prepared = prepare_owned_application_with_slots(program, options, flags.jobs);
-                let sources = [(Path::new(&source_name), source.as_str())];
-                let (output, map) = flags.output(&prepared, false, &sources)?;
-                flags.write_map(map)?;
-                write!(out, "{output}")?;
-                if flags.size_report {
-                    out.flush()?;
-                    print_size_report(&prepared)?;
-                }
-            } else {
-                writeln!(out, "{program:#?}")?;
-            }
-            out.flush()?;
-            return Ok(());
-        }
-        writeln!(out, "roots: {:?}", tree.roots)?;
-        for (id, node) in tree.nodes.iter().enumerate() {
-            writeln!(
-                out,
-                "{id}\t{:?}\t{}..{}\t{:?}",
-                node.kind,
-                node.span.start,
-                node.span.end,
-                &source[node.span.clone()]
-            )?;
-        }
-        out.flush()?;
-        return Ok(());
-    }
-    let mut has_errors = false;
-    for token in Tokenizer::new(&source) {
-        has_errors |= matches!(token.kind, TokenKind::Error(_));
-        writeln!(
-            out,
-            "{:?}\t{}..{}\t{:?}",
-            token.kind,
-            token.span.start,
-            token.span.end,
-            &source[token.span.clone()]
-        )?;
-    }
-    out.flush()?;
-    if has_errors {
-        return Err("lexical errors encountered; see token spans above".into());
-    }
-    Ok(())
 }
 
 fn main() -> ExitCode {

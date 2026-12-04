@@ -32,9 +32,9 @@ emitted bytes and runtime operation costs.
 constructs a separate `Program`; `emit_js(&program)` prepares an application in
 Rust, then recursively writes one JavaScript expression into a `String`.
 `compile(source)` composes these stages and distinguishes parser errors from
-analysis errors. `--compile` accepts files, stdin, or `--text`, and
+analysis errors. `debug compile` accepts files, stdin, or `-e EXPR`, and
 `--optimize none|prepare|advanced` selects the [application
-preparation](#application-preparation) level; `--analyze` prints the resolved
+preparation](#application-preparation) level; `debug analyze` prints the resolved
 representation.
 
 `Program` owns an `Arena<Expr>`, lexical/global binding records, JavaScript paths, and
@@ -223,7 +223,7 @@ source generations. Exports are retention roots; this API does not add a
 JavaScript module export wrapper. For namespaces,
 `compiler::analyze_namespace_entry` returns the combined program to prepare at a
 chosen level; the CLI's `--compile --entry` (with or without `--esm`) and
-single-file `--compile` both accept `--optimize LEVEL`. The REPL, `--eval`,
+`debug compile` both accept `--optimize LEVEL`. The REPL, `--eval`,
 macro expansion and deferred units never enter this boundary and always share
 the full runtime.
 
@@ -3326,8 +3326,8 @@ upstream ClojureScript. Public `pr-str*`, `StringBufferWriter`, and
 
 ## Compiler warnings
 
-Prefix a compiler command with `--warnings` to emit located warnings on stderr,
-for example `light-cljs --warnings --compile source.cljs`. This mode permits
+Pass `--warnings` to `debug compile` or `debug analyze` (or prefix a `--compile --entry` command with `--warnings`) to emit located warnings on stderr,
+for example `light-cljs debug compile --warnings source.cljs`. This mode permits
 undeclared Vars/namespaces and diagnosed function overloads to proceed through
 analysis; ordinary commands retain their strict unresolved-symbol and
 invalid-overload errors. `--checked-arrays-warn` also enables receiver/index

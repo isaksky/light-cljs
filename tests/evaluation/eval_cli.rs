@@ -519,8 +519,7 @@ fn evaluation_options_are_validated_and_help_lists_both_families() {
     let help = String::from_utf8(output.stdout).unwrap();
     for flag in [
         "--compile",
-        "--parse",
-        "--analyze",
+        "debug",
         "--eval",
         "--repl",
         "--poll-budget",
@@ -650,14 +649,14 @@ fn definition_metadata_uses_text_file_and_incremental_repl_locations() {
         &format!("[{:?} 2 3]\n", path.to_str().unwrap()),
     );
     for args in [
-        vec!["--compile", "--text", probe],
-        vec!["--compile", path.to_str().unwrap()],
+        vec!["debug", "compile", "-e", probe],
+        vec!["debug", "compile", path.to_str().unwrap()],
     ] {
         let output = run(&args, "");
         assert!(output.status.success());
         let js = String::from_utf8(output.stdout).unwrap();
         let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
-        let expected = if args[1] == "--text" {
+        let expected = if args[2] == "-e" {
             "[\"<text>.cljc\" 1 1]".to_owned()
         } else {
             format!("[{:?} 2 3]", path.to_str().unwrap())

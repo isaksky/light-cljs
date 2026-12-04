@@ -20,7 +20,7 @@ use temp_dir::TempDir;
 #[test]
 fn prints_example() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--text", "(+ 1 2)"])
+        .args(["debug", "lex", "-e", "(+ 1 2)"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -33,6 +33,7 @@ fn prints_example() {
 #[test]
 fn reads_stdin_and_escapes_text() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["debug", "lex"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -57,7 +58,7 @@ fn reads_stdin_and_escapes_text() {
 #[test]
 fn rejects_missing_text() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .arg("--text")
+        .args(["debug", "lex", "-e"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -71,7 +72,7 @@ fn rejects_missing_text() {
 #[test]
 fn reports_lexical_errors_with_spans_and_nonzero_status() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--text", "[\"λ"])
+        .args(["debug", "lex", "-e", "[\"λ"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -89,7 +90,7 @@ fn reports_lexical_errors_with_spans_and_nonzero_status() {
 #[test]
 fn prints_parser_nodes_and_reports_locations() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--parse", "--text", "(+ 1 2)"])
+        .args(["debug", "parse", "-e", "(+ 1 2)"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -102,7 +103,7 @@ fn prints_parser_nodes_and_reports_locations() {
         )
     );
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--parse", "--text", "(λ\n ]"])
+        .args(["debug", "parse", "-e", "(λ\n ]"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -118,7 +119,7 @@ fn compiles_files_and_stdin_to_executable_javascript() {
     let path = dir.join("program.cljs");
     std::fs::write(&path, "(let* [x 10 f (fn* [] x)] (let* [x 20] (f)))").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .arg("--compile")
+        .args(["debug", "compile"])
         .arg(&path)
         .output()
         .unwrap();
@@ -133,7 +134,7 @@ fn compiles_files_and_stdin_to_executable_javascript() {
     assert_eq!(result.stdout, b"10\n");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "-"])
+        .args(["debug", "compile", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -155,7 +156,7 @@ fn compiles_files_and_stdin_to_executable_javascript() {
 #[test]
 fn analysis_cli_shows_ids_and_compile_errors_never_emit_partial_javascript() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--analyze", "--text", "(let* [x 1] x)"])
+        .args(["debug", "analyze", "-e", "(let* [x 1] x)"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -174,7 +175,7 @@ fn analysis_cli_shows_ids_and_compile_errors_never_emit_partial_javascript() {
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--compile", "--text", source])
+            .args(["debug", "compile", "-e", source])
             .output()
             .unwrap();
         assert!(!output.status.success());
@@ -186,7 +187,7 @@ fn analysis_cli_shows_ids_and_compile_errors_never_emit_partial_javascript() {
 #[test]
 fn vector_keyword_acceptance_compiles_and_executes_from_cli() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "--text", "(let [v [:demo/x 1]] (count v))"])
+        .args(["debug", "compile", "-e", "(let [v [:demo/x 1]] (count v))"])
         .output()
         .unwrap();
     assert!(
@@ -274,8 +275,8 @@ fn optimize_selects_the_application_level_for_text_and_namespace_compiles() {
         );
         // The flag may come before or after the input.
         for args in [
-            ["--compile", "--optimize", name, "--text", source],
-            ["--compile", "--text", source, "--optimize", name],
+            ["debug", "compile", "--optimize", name, "-e", source],
+            ["debug", "compile", "-e", source, "--optimize", name],
         ] {
             assert_eq!(compiled(&args), expected, "{args:?}");
         }
@@ -307,7 +308,7 @@ fn optimize_selects_the_application_level_for_text_and_namespace_compiles() {
         }
     }
     assert_eq!(
-        compiled(&["--compile", "--text", source]),
+        compiled(&["debug", "compile", "-e", source]),
         prepare_application(&program, ApplicationOptions::default()).emit_js(),
         "prepare is the default"
     );
@@ -346,9 +347,9 @@ fn define_replaces_goog_define_defaults_at_every_level() {
                 "x y!\n",
             ),
         ] {
-            let mut args = vec!["--compile", "--optimize", name];
+            let mut args = vec!["debug", "compile", "--optimize", name];
             args.extend_from_slice(defines);
-            args.extend(["--text", source]);
+            args.extend(["-e", source]);
             assert_eq!(node(&compiled(&args)), expected, "{args:?}");
         }
         let js = compiled(&[
@@ -366,42 +367,45 @@ fn define_replaces_goog_define_defaults_at_every_level() {
     }
     for (args, message) in [
         (
-            &["--compile", "--define", "DEBUG=true", "--text", source][..],
+            &["debug", "compile", "--define", "DEBUG=true", "-e", source][..],
             "--define requires NAMESPACE/NAME=VALUE",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--define",
                 "cljs.user/MISSING=1",
-                "--text",
+                "-e",
                 source,
             ][..],
             "no goog-define named cljs.user/MISSING in the program",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--define",
                 "cljs.user/DEBUG=yes",
-                "--text",
+                "-e",
                 source,
             ][..],
             "define cljs.user/DEBUG requires a boolean value, got \"yes\"",
         ),
         (
-            &["--compile", "--text", source, "--define"][..],
+            &["debug", "compile", "-e", source, "--define"][..],
             "--define requires NS/NAME=VALUE",
         ),
         (
             &[
-                "--parse",
+                "debug",
+                "parse",
                 "--define",
                 "cljs.user/DEBUG=true",
-                "--text",
+                "-e",
                 source,
             ][..],
-            "--define requires --compile",
+            "--define requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -564,11 +568,11 @@ fn config_gives_macros_build_configuration_values() {
 fn optimize_rejects_unknown_levels_and_non_compile_modes() {
     for (args, message) in [
         (
-            &["--compile", "--optimize", "fast", "--text", "1"][..],
+            &["debug", "compile", "--optimize", "fast", "-e", "1"][..],
             "unknown optimization level \"fast\": expected none, prepare or advanced",
         ),
         (
-            &["--compile", "--text", "1", "--optimize"][..],
+            &["debug", "compile", "-e", "1", "--optimize"][..],
             "--optimize requires a level: none, prepare or advanced",
         ),
         (
@@ -582,12 +586,12 @@ fn optimize_rejects_unknown_levels_and_non_compile_modes() {
             "unknown optimization level \"ADVANCED\"",
         ),
         (
-            &["--parse", "--optimize", "none", "--text", "1"][..],
-            "--optimize requires --compile",
+            &["debug", "parse", "--optimize", "none", "-e", "1"][..],
+            "--optimize requires debug compile",
         ),
         (
-            &["--analyze", "--text", "1", "--optimize", "none"][..],
-            "Usage:",
+            &["debug", "analyze", "-e", "1", "--optimize", "none"][..],
+            "--optimize requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -621,19 +625,21 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
         for (args, prepared) in [
             (
                 &[
-                    "--compile",
+                    "debug",
+                    "compile",
                     "--optimize",
                     name,
                     "--size-report",
-                    "--text",
+                    "-e",
                     source,
                 ][..],
                 &text,
             ),
             (
                 &[
-                    "--compile",
-                    "--text",
+                    "debug",
+                    "compile",
+                    "-e",
                     source,
                     "--size-report",
                     "--optimize",
@@ -685,17 +691,17 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
         }
     }
     // `+` is bytes 17..18 of the source and the first runtime read.
-    let report = light_cljs(&["--compile", "--size-report", "--text", source]).stderr;
+    let report = light_cljs(&["debug", "compile", "--size-report", "-e", source]).stderr;
     let report = String::from_utf8(report).unwrap();
     let root = report.lines().nth(3).unwrap();
     assert!(root.starts_with("rt.core.add "), "{report}");
     assert!(root.ends_with(" source 0, bytes 17..18"), "{report}");
-    let output = light_cljs(&["--parse", "--size-report", "--text", "1"]);
+    let output = light_cljs(&["debug", "parse", "--size-report", "-e", "1"]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("--size-report requires --compile")
+            .contains("--size-report requires debug compile")
     );
 }
 
@@ -719,33 +725,35 @@ fn elide_asserts_omits_assertions_at_every_level() {
         let name = level.name();
         // `none` and `prepare` emit the `nil` statement an elided assertion
         // leaves; `advanced` drops it.
-        let expected = compiled(&["--compile", "--optimize", name, "--text", nil]);
+        let expected = compiled(&["debug", "compile", "--optimize", name, "-e", nil]);
         if level == OptimizationLevel::Advanced {
             assert_eq!(
                 expected,
-                compiled(&["--compile", "--optimize", name, "--text", plain])
+                compiled(&["debug", "compile", "--optimize", name, "-e", plain])
             );
         }
         assert!(
-            compiled(&["--compile", "--optimize", name, "--text", asserting]).len()
+            compiled(&["debug", "compile", "--optimize", name, "-e", asserting]).len()
                 > expected.len(),
             "{level}: assertions are kept by default"
         );
         // The flag may come before or after the input.
         for args in [
             [
-                "--compile",
+                "debug",
+                "compile",
                 "--elide-asserts",
                 "--optimize",
                 name,
-                "--text",
+                "-e",
                 asserting,
             ],
             [
-                "--compile",
+                "debug",
+                "compile",
                 "--optimize",
                 name,
-                "--text",
+                "-e",
                 asserting,
                 "--elide-asserts",
             ],
@@ -753,7 +761,14 @@ fn elide_asserts_omits_assertions_at_every_level() {
             assert_eq!(compiled(&args), expected, "{args:?}");
         }
 
-        let failing = node(&compiled(&["--compile", "--optimize", name, "--text", pre]));
+        let failing = node(&compiled(&[
+            "debug",
+            "compile",
+            "--optimize",
+            name,
+            "-e",
+            pre,
+        ]));
         assert!(!failing.status.success(), "{level}");
         assert!(
             String::from_utf8_lossy(&failing.stderr).contains("Assert failed"),
@@ -761,11 +776,12 @@ fn elide_asserts_omits_assertions_at_every_level() {
             String::from_utf8_lossy(&failing.stderr)
         );
         let elided = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--elide-asserts",
-            "--text",
+            "-e",
             pre,
         ]);
         assert_eq!(node(&elided).stdout, b"-2\n", "{level}");
@@ -802,15 +818,16 @@ fn elide_asserts_omits_assertions_at_every_level() {
     // The flag is the only switch: `*assert*` is no `goog-define`.
     for (args, message) in [
         (
-            &["--parse", "--elide-asserts", "--text", pre][..],
-            "--elide-asserts requires --compile",
+            &["debug", "parse", "--elide-asserts", "-e", pre][..],
+            "--elide-asserts requires debug compile",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--define",
                 "cljs.core/*assert*=false",
-                "--text",
+                "-e",
                 pre,
             ][..],
             "no goog-define named cljs.core/*assert* in the program",
@@ -857,11 +874,14 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
         (true, "[false false false]\n"),
     ] {
         let flag = if elide { &["--elide-asserts"][..] } else { &[] };
-        for input in [
-            &["--text", &text][..],
-            &["--entry", "app.main", "--source-paths", root_arg],
+        for (prefix, input) in [
+            (&["debug", "compile"][..], &["-e", &text][..]),
+            (
+                &["--compile"][..],
+                &["--entry", "app.main", "--source-paths", root_arg],
+            ),
         ] {
-            let args = [&["--compile"][..], flag, input].concat();
+            let args = [prefix, flag, input].concat();
             assert_eq!(node(&compiled(&args)), expected, "{args:?}");
         }
         #[cfg(light_v8)]
@@ -968,9 +988,10 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     for level in OptimizationLevel::ALL {
         let name = level.name();
         let map = path(&format!("out/app-{name}.js.map"));
-        let plain = compiled(&["--compile", "--optimize", name, &path("app.cljs")]);
+        let plain = compiled(&["debug", "compile", "--optimize", name, &path("app.cljs")]);
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             &path("app.cljs"),
@@ -1011,7 +1032,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         let map = path(&format!("out/local-{name}.js.map"));
         let script = path(&format!("out/local-{name}.js"));
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--source-map",
@@ -1035,7 +1057,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         let map = path(&format!("out/raw-{name}.js.map"));
         let script = path(&format!("out/raw-{name}.js"));
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--source-map",
@@ -1057,7 +1080,7 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
             let map = path(&format!("out/protocol-{name}-{}.js.map", pseudo.len()));
             let script = path(&format!("out/protocol-{name}-{}.js", pseudo.len()));
             let args = [
-                &["--compile", "--optimize", name][..],
+                &["debug", "compile", "--optimize", name][..],
                 pseudo,
                 &["--source-map", &map, &source],
             ]
@@ -1091,7 +1114,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         let map = path(&format!("out/pick-{name}.js.map"));
         let script = path(&format!("out/pick-{name}.js"));
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--source-map",
@@ -1173,7 +1197,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
 
     // A `:` in a file name is no URL scheme.
     let mapped = compiled(&[
-        "--compile",
+        "debug",
+        "compile",
         &path("app.cljs"),
         "--source-map",
         &path("out/app:dev.js.map"),
@@ -1192,7 +1217,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(&root)
         .args([
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             "advanced",
             "--source-map-inline",
@@ -1206,7 +1232,13 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     let (code, url) = inline.split_once("//# sourceMappingURL=").unwrap();
     assert_eq!(
         code,
-        compiled(&["--compile", "--optimize", "advanced", &path("app.cljs")])
+        compiled(&[
+            "debug",
+            "compile",
+            "--optimize",
+            "advanced",
+            &path("app.cljs")
+        ])
     );
     assert!(url.starts_with("data:application/json;charset=utf-8;base64,"));
     let script = path("inline.js");
@@ -1221,7 +1253,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     // at `advanced`, where `app.cljs` no longer does (light-cljs-1023).
     let map = path("out/sources.js.map");
     compiled(&[
-        "--compile",
+        "debug",
+        "compile",
         "--optimize",
         "advanced",
         &path("pick.cljs"),
@@ -1239,27 +1272,34 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
 
     for (args, message) in [
         (
-            &["--compile", "--text", "1", "--source-map-include-sources"][..],
+            &[
+                "debug",
+                "compile",
+                "-e",
+                "1",
+                "--source-map-include-sources",
+            ][..],
             "--source-map-include-sources requires --source-map PATH or --source-map-inline",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--source-map",
                 "x.map",
                 "--source-map-inline",
-                "--text",
+                "-e",
                 "1",
             ][..],
             "--source-map and --source-map-inline exclude each other",
         ),
         (
-            &["--compile", "--text", "1", "--source-map"][..],
+            &["debug", "compile", "-e", "1", "--source-map"][..],
             "--source-map requires a path",
         ),
         (
-            &["--parse", "--source-map-inline", "--text", "1"][..],
-            "--source-map-inline requires --compile",
+            &["debug", "parse", "--source-map-inline", "-e", "1"][..],
+            "--source-map-inline requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -1695,7 +1735,7 @@ fn stats_reports_phase_times_and_macro_calls_on_stderr_without_changing_output()
     );
     assert!(out_dir.join("manifest.json").exists());
     // A single source is no namespace compilation.
-    let output = light_cljs(&["--compile", "--stats", "--text", "1"]);
+    let output = light_cljs(&["debug", "compile", "--stats", "-e", "1"]);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -2160,9 +2200,9 @@ fn stats_file_traces_exclusive_stages_and_demand_edges() {
         assert!(parts <= value("trace.engine-ms") + 0.16, "{stderr}");
     }
     // `--stats-file` needs a path, and a namespace compilation.
-    let output = light_cljs(&["--compile", "--text", "1", "--stats-file"]);
+    let output = light_cljs(&["debug", "compile", "-e", "1", "--stats-file"]);
     assert!(!output.status.success());
-    let output = light_cljs(&["--compile", "--stats-file", "x.tsv", "--text", "1"]);
+    let output = light_cljs(&["debug", "compile", "--stats-file", "x.tsv", "-e", "1"]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)
@@ -2488,25 +2528,25 @@ fn jobs_counts_work_slots_without_changing_output() {
     assert_eq!(compiled(&limited), serial);
     // A single source has one namespace; the flag is accepted there too.
     assert_eq!(
-        compiled(&["--compile", "--jobs", "8", "--text", "(+ 1 2)"]),
-        compiled(&["--compile", "--text", "(+ 1 2)"])
+        compiled(&["debug", "compile", "--jobs", "8", "-e", "(+ 1 2)"]),
+        compiled(&["debug", "compile", "-e", "(+ 1 2)"])
     );
     for (args, message) in [
         (
-            &["--compile", "--jobs", "0", "--text", "1"][..],
+            &["debug", "compile", "--jobs", "0", "-e", "1"][..],
             "--jobs requires a positive integer, got 0",
         ),
         (
-            &["--compile", "--text", "1", "--jobs", "many"][..],
+            &["debug", "compile", "-e", "1", "--jobs", "many"][..],
             "--jobs requires a positive integer, got many",
         ),
         (
-            &["--compile", "--text", "1", "--jobs"][..],
+            &["debug", "compile", "-e", "1", "--jobs"][..],
             "--jobs requires a number",
         ),
         (
-            &["--parse", "--jobs", "2", "--text", "1"][..],
-            "--jobs requires --compile",
+            &["debug", "parse", "--jobs", "2", "-e", "1"][..],
+            "--jobs requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -2837,18 +2877,18 @@ fn flag_only_commands_never_read_the_configuration_file() {
             "--out-dir",
             "out/watch",
         ],
-        &["./compile"],
-        &["./release"],
-        &["./watch"],
-        &["./cljs-repl"],
-        &["--compile", "./compile"],
+        &["debug", "lex", "./compile"],
+        &["debug", "lex", "./release"],
+        &["debug", "lex", "./watch"],
+        &["debug", "lex", "./cljs-repl"],
+        &["debug", "compile", "./compile"],
     ];
     for args in commands {
         let [with, without] = [&dirs[0], &dirs[1]].map(|dir| run(dir, args));
         assert_eq!(with, without, "{args:?}");
         assert_eq!(files(&dirs[0]), files(&dirs[1]), "{args:?}");
     }
-    let (status, stdout, _) = run(&dirs[0], &["./compile"]);
+    let (status, stdout, _) = run(&dirs[0], &["debug", "lex", "./compile"]);
     assert_eq!(status, Some(0));
     assert_eq!(
         String::from_utf8(stdout).unwrap(),
@@ -3003,29 +3043,29 @@ fn cache_retention_requires_a_positive_integer() {
     let watching = |extra: &[&'static str]| [&watch[..], extra].concat();
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
-            vec!["--compile", "--text", "1", "--cache-retention"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention"],
             "light-cljs: --cache-retention requires a number\n",
         ),
         (
-            vec!["--compile", "--cache-retention", "0", "--text", "1"],
+            vec!["debug", "compile", "--cache-retention", "0", "-e", "1"],
             "light-cljs: --cache-retention requires a positive integer, got 0\n",
         ),
         (
-            vec!["--compile", "--text", "1", "--cache-retention", "many"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention", "many"],
             "light-cljs: --cache-retention requires a positive integer, got many\n",
         ),
         (
-            vec!["--compile", "--text", "1", "--cache-retention", "-1"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention", "-1"],
             "light-cljs: --cache-retention requires a positive integer, got -1\n",
         ),
         (
-            vec!["--compile", "--text", "1", "--cache-retention", "2"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention", "2"],
             "light-cljs: --cache-retention bounds the cache of namespaces; it requires \
              --entry NAMESPACE\n",
         ),
         (
-            vec!["--parse", "--cache-retention", "2", "--text", "1"],
-            "light-cljs: --cache-retention requires --compile\n",
+            vec!["debug", "parse", "--cache-retention", "2", "-e", "1"],
+            "light-cljs: --cache-retention requires debug compile\n",
         ),
         (
             vec![
@@ -3396,4 +3436,84 @@ fn old_source_root_flag_is_rejected() {
         .output()
         .expect("run light-cljs --compile");
     assert!(!compile_out.status.success());
+}
+
+#[test]
+fn debug_subcommand_and_removed_legacy_modes() {
+    // Acceptance criterion 1: `debug compile -e '(+ 1 2)'` emits the compiled expression.
+    let js = compiled(&["debug", "compile", "-e", "(+ 1 2)"]);
+    let program = analyze("(+ 1 2)", &parse("(+ 1 2)").unwrap()).unwrap();
+    assert_eq!(
+        js,
+        prepare_application(&program, ApplicationOptions::default()).emit_js()
+    );
+    let result = node::print(&js).unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"3\n");
+
+    // `debug analyze --warnings` accepts --warnings as an ordinary flag.
+    let warn_analyze = light_cljs(&["debug", "analyze", "--warnings", "-e", "unknown-var"]);
+    assert!(
+        warn_analyze.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warn_analyze.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&warn_analyze.stderr).contains("undeclared-var"),
+        "{}",
+        String::from_utf8_lossy(&warn_analyze.stderr)
+    );
+    // `debug lex --warnings` rejects analysis-only flags.
+    let bad_lex = light_cljs(&["debug", "lex", "--warnings", "-e", "1"]);
+    assert!(!bad_lex.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_lex.stderr)
+            .contains("--warnings requires debug analyze or debug compile")
+    );
+
+    // `debug --help` prints usage and exits 0.
+    let help = light_cljs(&["debug", "--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for sub in ["lex", "parse", "analyze", "compile"] {
+        assert!(help_text.contains(sub), "{help_text}");
+    }
+
+    // Missing or unknown debug subcommand fails clearly.
+    for args in [&["debug"][..], &["debug", "bogus"][..]] {
+        let out = light_cljs(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("lex, parse, analyze, compile"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // Acceptance criterion 2: unknown/bare first arguments are no longer lexed,
+    // and removed single-file mode flags fail.
+    let dir = TempDir::new("debug-no-bare-lex");
+    let file = dir.join("script.cljs");
+    std::fs::write(&file, "(+ 1 2)\n").unwrap();
+    for args in [
+        vec![file.to_str().unwrap()],
+        vec![],
+        vec!["--parse", "-e", "(+ 1 2)"],
+        vec!["--analyze", "-e", "(+ 1 2)"],
+        vec!["--text", "(+ 1 2)"],
+    ] {
+        let out = light_cljs(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        for sub in ["compile", "watch", "release", "cljs-repl", "test", "debug"] {
+            assert!(err.contains(sub), "{args:?}: {err}");
+        }
+    }
+
+    // Single-file `--compile` without `--entry` is rejected.
+    let out = light_cljs(&["--compile", "--text", "(+ 1 2)"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
 }
