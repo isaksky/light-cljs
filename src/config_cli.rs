@@ -214,6 +214,7 @@ pub(crate) fn run(
     args: impl Iterator<Item = OsString>,
 ) -> Result<(), Box<dyn Error>> {
     let args: Vec<OsString> = args.collect();
+    // Accepted edge case: a flag value of `-h`/`--help` (e.g. `--out-dir -h`) also prints help.
     if args
         .iter()
         .take_while(|arg| *arg != "--")
