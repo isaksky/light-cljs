@@ -2751,8 +2751,8 @@ fn out_dir_refuses_the_source_map_flags() {
             "{flags:?}: {stderr}"
         );
     }
-    let (success, _, stderr) = cli(&["--compile", "--text", "1", "--out-dir", out]);
-    assert!(!success && stderr.contains("Usage:"), "{stderr}");
+    let (success, _, stderr) = cli(&["debug", "compile", "-e", "1", "--out-dir", out]);
+    assert!(!success && stderr.contains("require --compile"), "{stderr}");
     assert_eq!(listing(&dir), Vec::<String>::new());
 }
 

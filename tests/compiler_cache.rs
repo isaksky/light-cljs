@@ -990,7 +990,7 @@ fn two_concurrent_compiles_share_one_cache_directory() {
 #[test]
 fn cache_flags_require_an_entry_and_change_nothing_without_one() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "--cache-dir", "x", "--text", "1"])
+        .args(["debug", "compile", "--cache-dir", "x", "-e", "1"])
         .output()
         .unwrap();
     assert!(!output.status.success());

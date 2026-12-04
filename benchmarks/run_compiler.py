@@ -189,17 +189,19 @@ def main():
 
     scenarios = []
     for name,row in current_rows.items():
-        scenarios.append((name,['--text',row[1]],json.loads(row[2]),row[1]))
-    scenarios += [('empty',['--text',''],None,''),
-                  ('collections',[FIXTURES/'value.cljs'],{'$vector':[{'$vector':[1,2]},{'$vector':[1,2,3]},kw('pair'),True,6]},'value.cljs'),
-                  ('expanded-macro',['--text','[1 2 3]'],{'$vector':[1,2,3]},'[1 2 3]')]
+        scenarios.append((name,['debug','compile','-e',row[1]],['--compile','--text',row[1]],json.loads(row[2]),row[1]))
+    scenarios += [('empty',['debug','compile','-e',''],['--compile','--text',''],None,''),
+                  ('collections',['debug','compile',FIXTURES/'value.cljs'],['--compile',FIXTURES/'value.cljs'],{'$vector':[{'$vector':[1,2]},{'$vector':[1,2,3]},kw('pair'),True,6]},'value.cljs'),
+                  ('expanded-macro',['debug','compile','-e','[1 2 3]'],['--compile','--text','[1 2 3]'],{'$vector':[1,2,3]},'[1 2 3]')]
     for entry in ['bench.single','bench.main','bench.macro','bench.macro-main']:
-        scenarios.append((entry,['--entry',entry,'--source-paths',FIXTURES],6,entry))
+        entry_cmd = ['--compile','--entry',entry,'--source-paths',FIXTURES]
+        baseline_entry_cmd = ['--compile','--entry',entry,'--source-root',FIXTURES]
+        scenarios.append((entry,entry_cmd,baseline_entry_cmd,6,entry))
     outputs, expected, sizes = {}, {}, []
-    for name,command,value,source in scenarios:
-        labels = [('current',cli)] + ([('baseline',baseline_cli)] if baseline_cli and name in PRIMITIVES else [])
-        for label,binary in labels:
-            js_result = capture([binary,'--compile',*command])
+    for name,command,baseline_command,value,source in scenarios:
+        labels = [('current',cli,command)] + ([('baseline',baseline_cli,baseline_command)] if baseline_cli and name in PRIMITIVES else [])
+        for label,binary,cmd in labels:
+            js_result = capture([binary,*cmd])
             if js_result.stderr:
                 raise RuntimeError(js_result.stderr)
             js = js_result.stdout
@@ -228,8 +230,8 @@ def main():
 
     print('Measuring fresh processes, validating every result', flush=True)
     process_rows = []
-    jobs = [(label,binary,name,command) for name,command,_,_ in scenarios
-            for label,binary in [('current',cli)] + ([('baseline',baseline_cli)] if baseline_cli and name in PRIMITIVES else [])]
+    jobs = [(label,binary,name,cmd) for name,command,baseline_command,_,_ in scenarios
+            for label,binary,cmd in [('current',cli,command)] + ([('baseline',baseline_cli,baseline_command)] if baseline_cli and name in PRIMITIVES else [])]
     # Equal two fresh-process warmups per compiler and scenario.
     for sample in range(-1,args.samples+1):
         order = jobs[sample % len(jobs):] + jobs[:sample % len(jobs)]
@@ -237,7 +239,7 @@ def main():
             order.reverse()
         for label,binary,name,command in order:
             start = time.perf_counter_ns()
-            compiled = capture([binary,'--compile',*command])
+            compiled = capture([binary,*command])
             elapsed = time.perf_counter_ns() - start
             if compiled.stdout != outputs[label,name] or compiled.stderr:
                 raise RuntimeError('fresh CLI output mismatch')
@@ -255,7 +257,7 @@ def main():
     result['fresh-process'] = summarize(process_rows,['elapsed_ns'])
 
     operations_js = out/'emitted/operations.js'
-    operations_compile = capture([cli,'--compile',FIXTURES/'operations.cljs'])
+    operations_compile = capture([cli,'debug','compile',FIXTURES/'operations.cljs'])
     if operations_compile.stderr:
         raise RuntimeError(operations_compile.stderr)
     operations_js.write_text(operations_compile.stdout)

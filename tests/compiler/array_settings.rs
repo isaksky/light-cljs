@@ -313,7 +313,7 @@ fn cli_array_check_modes_execute_the_compiled_program() {
         ),
     ] {
         let compiled = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args([flag, "--compile", "--text", source])
+            .args(["debug", "compile", flag, "-e", source])
             .output()
             .unwrap();
         assert!(

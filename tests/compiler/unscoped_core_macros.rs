@@ -414,7 +414,7 @@ fn compile_file_expands_core_macros_outside_a_namespace() {
     )
     .unwrap();
     let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .arg("--compile")
+        .args(["debug", "compile"])
         .arg(&file)
         .output()
         .unwrap();

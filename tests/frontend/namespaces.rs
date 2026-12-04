@@ -371,7 +371,10 @@ fn namespace_cli_rejects_bad_flags_without_partial_javascript() {
             vec!["--compile", "--entry", "demo", "--source-paths"],
             "requires a directory",
         ),
-        (vec!["--analyze", "--entry", "demo"], "require --compile"),
+        (
+            vec!["debug", "analyze", "--entry", "demo"],
+            "require --compile",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args(&args)

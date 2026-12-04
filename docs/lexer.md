@@ -104,9 +104,9 @@ or reader context, and never executes reader evaluation.
 ## Inspect tokens
 
 ```sh
-cargo run -- --text '(+ 1 2)'
-cargo run -- tests/fixtures/reader_forms.cljs
-printf '(café,λ)' | cargo run --quiet
+cargo run -- debug lex -e '(+ 1 2)'
+cargo run -- debug lex tests/fixtures/reader_forms.cljs
+printf '(café,λ)' | cargo run --quiet -- debug lex
 ```
 
 ```text
@@ -117,7 +117,7 @@ Atom        5..6   "2"
 CloseParen  6..7   ")"
 ```
 
-The CLI reads a UTF-8 file, `-`, or stdin, then prints tab-separated kinds, byte
+`light-cljs debug lex` reads a UTF-8 file, `-` (or stdin), or `-e EXPR`, then prints tab-separated kinds, byte
 spans, and escaped source text. It owns the input buffer; the scanner borrows it.
 Lexical errors are printed as tokens and cause a nonzero exit status, as do
 invalid UTF-8 and I/O errors.

@@ -60,13 +60,16 @@ fn expression_boundaries_retain_exact_diagnostics_in_unselected_branches() {
             );
             assert!(error.to_string().contains(message), "{id}: {error}");
             assert_eq!(compile(&source), Err(CompileError::Analysis(error)), "{id}");
-            for flag in ["--compile", "--analyze"] {
+            for subcommand in ["compile", "analyze"] {
                 let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-                    .args([flag, "--text", &source])
+                    .args(["debug", subcommand, "-e", &source])
                     .output()
                     .unwrap();
-                assert!(!output.status.success(), "{id}: {flag}");
-                assert!(output.stdout.is_empty(), "{id}: partial output from {flag}");
+                assert!(!output.status.success(), "{id}: debug {subcommand}");
+                assert!(
+                    output.stdout.is_empty(),
+                    "{id}: partial output from debug {subcommand}"
+                );
                 let diagnostic = String::from_utf8(output.stderr).unwrap();
                 assert!(
                     diagnostic.contains(&format!("2:{column}: ")),

@@ -74,7 +74,7 @@ if args.sequences:
         'sequence-pipeline': ('(reduce + (take 100 (map inc (filter even? (range)))))', 10000),
         'comprehension': ('(reduce + (for [x (range 10) y (range 10) :when (odd? y)] (+ x y)))', 475)})
 for name, (source, expected) in programs.items():
-    javascript = subprocess.check_output([str(binary), '--compile', '--text', source], cwd=ROOT)
+    javascript = subprocess.check_output([str(binary), 'debug', 'compile', '-e', source], cwd=ROOT)
     emitted = args.output / (name + '.js')
     emitted.write_bytes(javascript)
     script = '''const fs = require('node:fs'), vm = require('node:vm');

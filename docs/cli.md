@@ -147,11 +147,6 @@ light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
 ## Direct compilation (`--compile`)
 
 ```sh
-# Single file, stdin, or --text: emits one JS expression returning the last form
-light-cljs --compile examples/closure.cljs \
-  | node --print 'eval(require("fs").readFileSync(0, "utf8"))'
-# 10
-
 # Entry namespace and its dependencies from explicit source roots
 light-cljs --compile --entry demo.main --source-paths examples/namespaces | node
 # 4
@@ -213,7 +208,7 @@ See [docs/evaluation.md](evaluation.md#watch) for full watch, serve, connected R
 
 ### `--optimize none|prepare|advanced`
 
-Applies to `--compile` (single files, `--entry`, `--esm`, and `--out-dir`):
+Applies to `--compile` (`--entry`, `--esm`, and `--out-dir`) and `debug compile`:
 
 - **`none`** — emits every definition as analyzed.
 - **`prepare`** *(default)* — removes unused inert definitions and specializes top-level calls.
@@ -304,10 +299,17 @@ See [docs/compiler-concurrency.md](compiler-concurrency.md#the-scheduler).
 
 ---
 
-## Inspecting intermediate stages
+## Developer tools (`debug`, internal)
+
+Internal compiler pipeline tools for tests and compiler debugging. Each subcommand reads UTF-8 from `FILE`, `-` (or stdin when omitted), or `-e EXPR`:
 
 ```sh
-light-cljs --text '(+ 1 2)'                  # raw tokens with byte spans
-light-cljs --parse --text '(+ 1 2)'          # syntax arena
-light-cljs --analyze --text '(let* [x 10] x)' # resolved Program IR
+light-cljs debug lex     -e '(+ 1 2)'                  # raw tokens with byte spans
+light-cljs debug parse   -e '(+ 1 2)'                  # syntax arena
+light-cljs debug analyze -e '(let* [x 10] x)'          # resolved Program IR
+light-cljs debug compile examples/closure.cljs \       # single JS expression returning the last form
+  | node --print 'eval(require("fs").readFileSync(0, "utf8"))'
+light-cljs debug compile -e '(+ 1 2)'
 ```
+
+`debug analyze` and `debug compile` accept `--warnings`, `--checked-arrays-warn`, and `--checked-arrays-error` as ordinary flags. `debug compile` also accepts single-file compile flags (`--optimize`, `--define`, `--elide-asserts`, `--load-tests`/`--no-load-tests`, `--size-report`, `--pseudo-names`, `--runtime-key`, `--source-map`, `--source-map-inline`, `--source-map-include-sources`, `--config`, `--jobs`, and `--macro-*`).
