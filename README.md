@@ -91,7 +91,7 @@ light-cljs release features    # optimized code-split release build (:advanced)
 
 ```sh
 # Single file -> JS expression evaluating to the last form
-light-cljs --compile examples/closure.cljs | node --print 'eval(require("fs").readFileSync(0, "utf8"))'
+light-cljs debug compile examples/closure.cljs | node --print 'eval(require("fs").readFileSync(0, "utf8"))'
 
 # Namespace entry -> ES module for a bundler (--esm) or code-split chunks (--out-dir)
 light-cljs --compile --optimize advanced --entry app.main \

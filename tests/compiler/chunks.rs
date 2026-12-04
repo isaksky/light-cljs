@@ -2752,7 +2752,10 @@ fn out_dir_refuses_the_source_map_flags() {
         );
     }
     let (success, _, stderr) = cli(&["debug", "compile", "-e", "1", "--out-dir", out]);
-    assert!(!success && stderr.contains("require --compile"), "{stderr}");
+    assert!(
+        !success && stderr.contains("--out-dir is a namespace build flag; use --compile --entry"),
+        "{stderr}"
+    );
     assert_eq!(listing(&dir), Vec::<String>::new());
 }
 

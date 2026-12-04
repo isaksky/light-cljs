@@ -516,7 +516,7 @@ Release's default omits tests whatever `:config` says.
 |---|---|
 | `--stats`, `--stats-file`, `--size-report` | They report on one run and change no output |
 | `--source-map`, `--source-map-inline`, `--source-map-include-sources`, `--esm` | Builds from the file write directories, which refuse source maps and imply ES modules; a key arrives with chunk source maps |
-| `--parse`, `--analyze`, `--text`, FILE, `--eval`, `--repl` | Not builds |
+| `debug lex|parse|analyze|compile`, `--eval`, `--repl` | Not builds |
 
 ### A full illustration
 
