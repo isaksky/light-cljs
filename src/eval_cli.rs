@@ -24,7 +24,8 @@ pub const USAGE: &str = "Compiled JavaScript evaluation:
 
   --main, -m NAME    Require NAMESPACE from the source roots and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
-  --source-paths DIR Explicit .cljs/.cljc namespace roots (.cljs first)
+  --source-paths DIR Explicit .cljs/.cljc namespace roots (.cljs first;
+                     repeatable, one DIR each)
   --engine NAME      JavaScript engine for the session (v8)
   --poll-budget N    Cooperative engine/compiler polls per operation
                      (--repl: 1000000; --eval: unlimited)

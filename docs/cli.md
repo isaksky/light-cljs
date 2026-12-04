@@ -129,7 +129,7 @@ See [docs/evaluation.md](evaluation.md#script-and-repl-commands) for details.
 `light-cljs test` discovers the test namespaces of the source roots, compiles a runner for them, and runs it in an embedded V8 isolate. No runner namespace, Node, or JVM is needed:
 
 ```sh
-light-cljs test --source-paths src --source-paths test    # every namespace ending in -test
+light-cljs test --source-paths src --source-paths test  # every namespace ending in -test
 light-cljs test                                         # :source-paths of light-cljs.edn
 light-cljs test app.math-test app.util-test             # just these namespaces
 light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
