@@ -3390,7 +3390,7 @@ output changes once, when stage A lands.
 | Driver | `std::thread::scope` pool, one mutex, two condvars, phase and per-worker deques, batch claims and stealing, critical-path priority, in-order merge, completion accounting, panic and shutdown handling; `--jobs N`, default 1 until the gates below pass |
 | Stage C | Program view over prefix and overlays, fragment relocation and interned-table canonicalization at commit, closure-based visibility (shared with cache Phase 2) |
 
-Interactive sessions, `--eval`/`--repl` and the WebAssembly playground stay
+Interactive sessions, scripts/`repl` and the WebAssembly playground stay
 single-threaded; QuickJS-only builds (before their removal) have the pool
 since light-cljs-436. `DevSession` reloads are a later consumer.
 

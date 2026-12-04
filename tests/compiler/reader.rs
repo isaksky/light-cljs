@@ -1061,22 +1061,16 @@ fn discarded_and_unselected_ratio_literals_are_never_lowered() {
         light_cljs::compile_namespace("runtime-ratio", std::slice::from_ref(root.path())).unwrap();
     assert_eq!(run(&js), "[0.8 2 [1 2] [1 2]]\n");
 
-    // CLI compile and --eval for discarded and unselected ratio literals.
+    // CLI compile and -e for discarded and unselected ratio literals.
     for (args, expected) in [
-        (&["--eval", "--text", "[1 #_4/5 2]"][..], "[1 2]\n"),
+        (&["-e", "[1 #_4/5 2]"][..], "[1 2]\n"),
+        (&["-e", "[1 #_(foo 314159/100000) 2]"][..], "[1 2]\n"),
+        (&["-e", "#_4/5 1"][..], "1\n"),
         (
-            &["--eval", "--text", "[1 #_(foo 314159/100000) 2]"][..],
+            &["-e", "[1 #?(:clj 4/5 :cljs 2) #?(:clj 3/4)]"][..],
             "[1 2]\n",
         ),
-        (&["--eval", "--text", "#_4/5 1"][..], "1\n"),
-        (
-            &["--eval", "--text", "[1 #?(:clj 4/5 :cljs 2) #?(:clj 3/4)]"][..],
-            "[1 2]\n",
-        ),
-        (
-            &["--eval", "--text", "[4/2 +4/2 -4/2 0/5 -0/5]"][..],
-            "[2 2 -2 0 0]\n",
-        ),
+        (&["-e", "[4/2 +4/2 -4/2 0/5 -0/5]"][..], "[2 2 -2 0 0]\n"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args(args)
@@ -1135,24 +1129,24 @@ fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_litera
         assert_eq!(err.span.text(), literal, "{source}");
     }
 
-    // --eval CLI gives a located error naming the literal, not Lower(NumericOverflow).
+    // -e CLI gives a located error naming the literal, not Lower(NumericOverflow).
     for (source, literal, col) in [
         ("(+ 1 4/5)", "4/5", 6),
         ("'4/5", "4/5", 2),
         ("[#_1 314159/100000]", "314159/100000", 6),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--eval", "--text", source])
+            .args(["-e", source])
             .output()
             .unwrap();
-        assert!(!output.status.success(), "--eval accepted {source}");
+        assert!(!output.status.success(), "-e accepted {source}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
             stderr.contains(&format!("1:{col}:"))
                 && stderr.contains("non-integral ratio literal")
                 && stderr.contains(literal)
                 && !stderr.contains("NumericOverflow"),
-            "--eval {source}: {stderr}"
+            "-e {source}: {stderr}"
         );
     }
 

@@ -88,7 +88,7 @@ key, value and behavior.
 | `:build-hooks`, `:devtools` `:before-load`/`:after-load` symbols | none; `^:dev/before-load` and `^:dev/after-load` metadata, which shadow-cljs also reads | No user code runs outside macros, whose inputs the cache contract governs |
 | `:closure-defines` and `:checked-arrays` apply in dev | an error when they reach dev mode, permanently | The dev build takes no `--define` (`compile --out-dir` refuses it) and the watch no checked-arrays flag; an error, not a dev build that silently differs. The user decided on 2026-10-20 that dev builds do not gain either, so this is a lasting deviation, not a gap to close ("Settled questions") |
 | nREPL on its own port, starting in a Clojure REPL, `.shadow-cljs/nrepl.port` | nREPL always on the `:http` port, sessions in ClojureScript from the start; `:nrepl {:port N}` adds a listener and writes `.nrepl-port` | There is no JVM or Clojure runtime to start in (dev-workflow.md, "The connected REPL") |
-| `server`, `start`, `stop`, commands that connect to a running server; about twenty actions | `compile`, `watch`, `release` and `cljs-repl` | No JVM startup to amortize, so no server mode; `--repl` and `--eval` are flags already, and `classpath`, `pom`, `npm-deps` and `clj-*` have no counterpart |
+| `server`, `start`, `stop`, commands that connect to a running server; about twenty actions | `compile`, `watch`, `release`, `cljs-repl` and `repl` | No JVM startup to amortize, so no server mode; `repl` and `-e`/`-m`/`FILE` run code directly, and `classpath`, `pom`, `npm-deps` and `clj-*` have no counterpart |
 | `cljs-repl ID` starts a server and the build when none is running | `cljs-repl ID` connects to a running `watch` and is an error without one | There is no server mode to start in the background; the watch is the server |
 | `~/.shadow-cljs/config.edn`; `#env` beside `#shadow/env` | none; `#light-cljs/env` only | The user file exists for per-user dependencies and nREPL middleware, which light-cljs has none of; EDN reserves unqualified tags such as `#env` |
 | `release --source-maps`, `--debug` | refused | Chunked output has no source maps yet (`--out-dir` refuses the source map flags) |
@@ -291,9 +291,9 @@ Parsing:
 - **`light-cljs cljs-repl ID`** (Phase 3) is shadow-cljs's command for a
   REPL into a running watch's build. It reads the file for `:cache-root`
   and the build ids, reads the port the running watch wrote to
-  `<:cache-root>/http.port` (see `:http`), and runs today's `--repl
+  `<:cache-root>/http.port` (see `:http`), and runs the `cljs-repl
   --connect 127.0.0.1:PORT` client with its session bound to build ID, as
-  if its first form were `(light.dev/repl :ID)`. It takes the `--repl`
+  if its first form were `(light.dev/repl :ID)`. It takes the connected
   client's flags (`--print-length`, `--print-level`). Errors: an id the
   file does not define (the unknown-id message of "Errors"); no port file
   or a refused connection, `light-cljs cljs-repl app: no watch is running
@@ -512,7 +512,7 @@ Release's default omits tests whatever `:config` says.
 |---|---|
 | `--stats`, `--stats-file`, `--size-report` | They report on one run and change no output |
 | `--source-map`, `--source-map-inline`, `--source-map-include-sources`, `--esm` | Builds from the file write directories, which refuse source maps and imply ES modules; a key arrives with chunk source maps |
-| `debug lex|parse|analyze|compile`, `--eval`, `--repl` | Not builds |
+| `debug lex|parse|analyze|compile`, `-e`/`-m`/`FILE`/`-`, `repl` | Not builds |
 
 ### A full illustration
 
@@ -790,7 +790,7 @@ named, stopping at the first failure with a nonzero status.
   bound to the first build named. `(light.dev/repl :worker)` rebinds a
   session, as shadow-cljs's `(shadow.cljs.devtools.api/repl :worker)` does,
   and `light.dev/runtimes` lists each runtime with its build. A REPL
-  request goes to its session's build's thread. `--repl --connect` sessions
+  request goes to its session's build's thread. `cljs-repl --connect` sessions
   behave the same.
 - **Failures stay in their build.** A compile error in one build is that
   build's overlay and stderr; the other keeps stepping.

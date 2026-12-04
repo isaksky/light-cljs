@@ -153,12 +153,12 @@ fn main() -> std::io::Result<()> {
                        (str "(def v" i " (vec (range 50)))\n"
                             "(reduce + (map inc v" i "))\n"))))
     (doseq [[workload args input lines last-result]
-            [[:startup ["--eval" "--text" "(+ 1 2)"] nil 1 "3"]
-             [:libraries ["--eval" "--text"
+            [[:startup ["-e" "(+ 1 2)"] nil 1 "3"]
+             [:libraries ["-e"
                           "(require 'clojure.string 'clojure.set 'clojure.walk 'clojure.edn 'cljs.reader) :loaded"]
               nil 1 ":loaded"]
-             [:macros (concat ["--eval"] limits [macro-script]) nil 1 "160000"]
-             [:repl (into ["--repl"] limits) repl-input 6000 "1275"]]
+             [:macros (concat limits [macro-script]) nil 1 "160000"]
+             [:repl (into ["repl"] limits) repl-input 6000 "1275"]]
             [run side] (alternated runs)
             :let [id (str (name workload) "-" (name side) "-" run)
                   out (fs/path dir (str id ".out"))

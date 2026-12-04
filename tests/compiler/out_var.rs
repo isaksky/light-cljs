@@ -2,7 +2,7 @@
 //! `StringBufferWriter` and `reify` `IWriter`, `set!` inside `binding`,
 //! `(var *out*)`, independence from core printing (`print`/`println`/`pr`/
 //! `prn`/`with-out-str`), macro computations, `compile --entry` at every `--optimize`
-//! level, reloadable dev builds, `--eval`, and `--repl` (light-cljs-1167).
+//! level, reloadable dev builds, `-e`, and `repl` (light-cljs-1167).
 
 use super::optimization::{execute, readable};
 use crate::dev_execution::none_and_dev;
@@ -355,15 +355,11 @@ fn out_works_in_cli_compile_eval_and_repl() {
         );
     }
 
-    // `--eval`
-    let eval_out = stdout(light_cljs(
-        dir.path(),
-        &["--eval", "--text", OUT_CONTRACT_BODY],
-        "",
-    ));
+    // `-e`
+    let eval_out = stdout(light_cljs(dir.path(), &["-e", OUT_CONTRACT_BODY], ""));
     assert_eq!(eval_out.trim(), EXPECTED_CONTRACT);
 
-    // `--repl` across multiple forms, including top-level `set!` and restore.
+    // `repl` across multiple forms, including top-level `set!` and restore.
     let repl_input = r#"*out*
 (let [sb #js {:text "" :append (fn [s] (this-as this (set! (.-text this) (str (.-text this) s)) this))}] [(binding [*out* (StringBufferWriter. sb)] (-write *out* "x") (.-text sb)) *out*])
 (let [log (atom []) w (reify IWriter (-write [this s] (swap! log conj s) this) (-flush [_] (swap! log conj :flush) nil))] (binding [*out* w] (-write *out* "a") (-flush *out*) (set! *out* nil) [*out* @log]))
@@ -373,7 +369,7 @@ fn out_works_in_cli_compile_eval_and_repl() {
 (set! *out* nil)
 *out*
 "#;
-    let repl_out = stdout(light_cljs(dir.path(), &["--repl"], repl_input));
+    let repl_out = stdout(light_cljs(dir.path(), &["repl"], repl_input));
     assert_eq!(
         repl_out,
         "nil\n[\"x\" nil]\n[nil [\"a\" :flush]]\n[true true nil]\n:custom\n[:custom :custom \"ok\"]\nnil\nnil\n"

@@ -9,7 +9,7 @@ self-contained JavaScript expression. Macros (both first-party core macros and
 user `defmacro`s) are compiled by the same pipeline. The V8 build runs them
 in a JavaScript isolate. In WebAssembly, the embedder runs macros through
 a `host_evaluator::ScriptHost` ([browser macros](browser-macros.md)). Evaluation
-sessions and `--eval`/`--repl` require V8. See [evaluation](evaluation.md)
+sessions, scripts (`-e`/`-m`/`FILE`/`-`), and `repl` require V8. See [evaluation](evaluation.md)
 and the [synchronous evaluator](evaluator.md).
 
 Supported today: lexical closures, multi-arity/variadic functions, mutable
@@ -223,7 +223,7 @@ source generations. Exports are retention roots; this API does not add a
 JavaScript module export wrapper. For namespaces,
 `compiler::analyze_namespace_entry` returns the combined program to prepare at a
 chosen level; the CLI's `compile --entry` (with or without `--esm`) and
-`debug compile` both accept `--optimize LEVEL`. The REPL, `--eval`,
+`debug compile` both accept `--optimize LEVEL`. `repl`, scripts (`-e`/`-m`/`FILE`/`-`),
 macro expansion and deferred units never enter this boundary and always share
 the full runtime.
 
@@ -857,7 +857,7 @@ it. It emits JavaScript `(await x)`.
 function boundary clears that, as upstream's `fn*` sets `:async` from its own
 metadata: a plain `fn`, `#()`, the thunks of `delay`, `lazy-seq` and `for`,
 and `reify`, `deftype`, `defrecord` and `extend-type` methods. Elsewhere,
-including at the top level of a file, `--eval` and `--repl` (upstream has no
+including at the top level of a file, `-e` and `repl` (upstream has no
 top-level `await` either), it is upstream's failed assertion, a located
 analysis error: `Assert failed: await can only be used in async contexts`.
 A source macro expanded in an `^:async` body sees `:async true` in `&env`, as
@@ -892,12 +892,12 @@ inlined body: other code runs while it waits, and could change what the body
 reads first. Folding treats `await` as an effect. Terse emission renames
 names only and keeps `async`/`await` as written.
 
-Under `--eval` and `--repl` the session runs promise jobs after each
+In scripts (`-e`, `-m`, `FILE`, `-`) and `repl` the session runs promise jobs after each
 top-level form ([evaluation](evaluation.md#script-and-repl-commands)), so by
 the next form an async call has run the rest of its body after each `await`
 and its Promise's reactions have run; a call whose Promise then stays
-rejected with no handler is a warning under `--repl` and the script's error
-under `--eval`. Compiled output runs in the host's
+rejected with no handler is a warning under `repl` and the script's error
+in scripts. Compiled output runs in the host's
 event loop at every level and with `--esm`. `tests/compiler/async_await.rs` runs upstream's
 `async_await_test.cljs` there, with `clojure.test`'s `deftest`/`is` and
 `goog.object/equals` supplied as small sources, and its `cljs.test`
@@ -1816,7 +1816,7 @@ reader-only alias and does not load a source. A `clojure.X` require that no sour
 provides resolves to `cljs.X` when a source provides it, or when `cljs.X` is a
 bundled library and `clojure.X` is not (so `clojure.reader` loads the bundled
 `cljs.reader`); both qualifiers then name `cljs.X`. An explicit `clojure.X`
-source on a root always wins. `compile`/`release`, cached builds, `--eval`, `--repl`
+source on a root always wins. `compile`/`release`, cached builds, scripts (`-e`/`-m`/`FILE`/`-`), `repl`
 and `watch` resolve it alike, in `ns`, `ns*` and `require`.
 `:import` binds actual host constructors and `:require-global` binds supplied host
 globals; string libspecs bind host-supplied [JavaScript packages](#javascript-packages). Top-level quoted require/use/import and macro equivalents,
@@ -1912,7 +1912,7 @@ its parameters take any argument. A namespace target needs no root, since a
 namespace's top-level forms are roots however the namespace is reached. A target namespace that only lazy
 references reach runs after the entry, so during that synchronous startup
 `@l` reads its Var before the definition has run (`nil`); `load` always
-resolves after it. Under `--eval` and `--repl` the session runs promise jobs
+resolves after it. In scripts and `repl` the session runs promise jobs
 after each top-level form, so a `load` Promise's reactions have run by the
 next form.
 
@@ -2634,7 +2634,7 @@ functions they call while expanding and configured data readers can choose
 whether to generate checks. It is a compilation setting, not an emitted runtime
 toggle.
 The default CLI and convenience compilation functions enable it. The CLI's
-`--elide-asserts` (on `compile`/`release`/`watch`/`debug compile`, or with `--eval`/`--repl`, where it sets
+`--elide-asserts` (on `compile`/`release`/`watch`/`debug compile`, or with `-e`/`-m`/`FILE`/`-`/`repl`, where it sets
 `EvalOptions::assertions`) disables it for the whole build, at every
 optimization level, as upstream's `:elide-asserts` does. An omitted assertion
 analyzes to `nil`, which `none` and `prepare` emit as a `null;` statement and

@@ -44,17 +44,17 @@ Interactive sessions and custom compiler data readers require V8.)*
 ### Run scripts or a REPL (embedded V8)
 
 ```sh
-light-cljs --eval --text '(/ 1 2)'
+light-cljs -e '(/ 1 2)'
 # 0.5
 
-light-cljs --eval --source-paths examples/native examples/native/demo.cljs
+light-cljs --source-paths examples/native examples/native/demo.cljs
 # Hello from compiled JavaScript
 # {:squares [1 4 9 16 25], :sum 15}
 
 # Call a namespace's -main (or NAMESPACE/FUNCTION) with arguments
-light-cljs --eval --source-paths src --main app.main 42 3
+light-cljs --source-paths src -m app.main 42 3
 
-light-cljs --repl
+light-cljs repl
 ```
 
 ### Run `cljs.test` suites (embedded V8)
@@ -179,7 +179,7 @@ flowchart LR
     Analyze --> Prep
 
     Emit --> JS["JavaScript Output"]
-    Emit --> Run["Embedded V8 (--eval / --repl)"]
+    Emit --> Run["Embedded V8 (-e / -m / FILE / repl)"]
 ```
 
 | Stage | What it does | Entry points |
@@ -189,7 +189,7 @@ flowchart LR
 | **Analyzer** | Resolves bindings into a `Program` arena, expands binding/destructuring macros in Rust, and tracks core op types, purity, and runtime units. | `src/analyzer.rs`, `src/core_operations.tsv` |
 | **Macros** | Hot core macros (`cond`, `when`, `and`, `->`, `case`, `for`, `doseq`, …) expand natively in Rust; `defmacro`s compile through the same pipeline and run in V8 (or the browser host in WASM). | `src/native_core_macros.rs`, `src/macro_host.rs` |
 | **Optimizer & Emitter** | Dead-code elimination, type inference, specialization/inlining, code splitting, and JS emission with only the reachable slice of `js_runtime.js`. | `src/application.rs`, `src/emitter.rs`, `src/js_runtime.js` |
-| **Evaluation** | Incremental compilation and execution in a persistent embedded V8 isolate for `--eval` and `--repl`. | `src/eval_session.rs`, `src/v8_session.rs` |
+| **Evaluation** | Incremental compilation and execution in a persistent embedded V8 isolate for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.rs`, `src/v8_session.rs` |
 
 ## Known boundaries
 
@@ -199,7 +199,7 @@ flowchart LR
 - **Macros** must be in `.cljs`/`.cljc` files (`.clj` companions are never loaded) and run in JavaScript.
 - **Release optimizer (`--optimize advanced`)** is still being built ([docs/advanced-optimization.md](docs/advanced-optimization.md)). Typical sizes today: `(js/console.log (+ 1 2))` is ~150 B, a small record/protocol program ~6 KB, printing pulls in the printer (~21 KB), and generic sequence operations ~30–50 KB.
 - **Collection performance:** vectors, hash maps, hash sets, and transients use persistent 32-way / HAMT tries matching upstream asymptotic complexity (except `rseq` on vectors copies); some lazy-seq and seq-probing paths are still slower than upstream (~1.8× on `map`/`filter`/`partition` pipelines in Node). See [benchmarks/compiler.md](benchmarks/compiler.md).
-- **Embedded V8 environment:** `--eval`, `--repl`, and macro isolates provide ECMAScript intrinsics only (plus a `console` that writes to stdout and stderr under `--eval` and `--repl`)—no DOM, Node APIs, filesystem, network, or timers unless supplied by the host (`NamePolicy` restricts resolution, not sandboxing). In `--eval`/`--repl`, promise microtasks drain after each top-level form rather than at end of file; compiled output uses the host event loop (`^:async`/`await` supported).
+- **Embedded V8 environment:** scripts (`-e`, `-m`, `FILE`, `-`), `repl`, and macro isolates provide ECMAScript intrinsics only (plus a `console` that writes to stdout and stderr in scripts and `repl`)—no DOM, Node APIs, filesystem, network, or timers unless supplied by the host (`NamePolicy` restricts resolution, not sandboxing). In scripts and `repl`, promise microtasks drain after each top-level form rather than at end of file; compiled output uses the host event loop (`^:async`/`await` supported).
 
 Deliberate behavioral differences from upstream ClojureScript are documented in [docs/compiler.md](docs/compiler.md).
 
@@ -221,7 +221,7 @@ with `bb site/build.bb build` and `bb site/build.bb serve`.
 | [examples/collections](examples/collections) | Multi-namespace collection processing |
 | [examples/features](examples/features) | `light-cljs.edn` project with code splitting (`light.lazy/loadable`) |
 | [examples/dev](examples/dev) | Dev workflow: `defonce`, macros, records, and reload hooks |
-| [examples/native](examples/native) | Standalone scripts for `--eval` |
+| [examples/native](examples/native) | Standalone scripts for `light-cljs FILE` |
 | [examples/embedding.rs](examples/embedding.rs), [examples/evaluator.rs](examples/evaluator.rs) | Rust embedding API |
 
 ## Testing
@@ -246,7 +246,7 @@ oracles, reference ClojureScript comparisons, and benchmarks.
   - [docs/build-configuration.md](docs/build-configuration.md) — `light-cljs.edn` schema and `compile`/`watch`/`release`/`cljs-repl`
   - [docs/dev-workflow.md](docs/dev-workflow.md) — reloadable builds, watch server, overlays, and nREPL
   - [docs/code-splitting.md](docs/code-splitting.md) — `light.lazy/loadable` and chunked ES module builds
-  - [docs/evaluation.md](docs/evaluation.md) — `EvalSession` Rust embedding API, `--eval`, and `--repl`
+  - [docs/evaluation.md](docs/evaluation.md) — `EvalSession` Rust embedding API, scripts (`-e`/`-m`/`FILE`), and `repl`
 - **Compiler internals**
   - [docs/compiler.md](docs/compiler.md) — pipeline, supported forms, runtime semantics, macros, interop, and differences
   - [docs/advanced-optimization.md](docs/advanced-optimization.md) — `--optimize advanced` passes and design

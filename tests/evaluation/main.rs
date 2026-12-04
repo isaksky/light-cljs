@@ -1,4 +1,4 @@
-//! Evaluator, `EvalSession`, `--eval`/`--repl` and SCI-reference integration tests,
+//! Evaluator, `EvalSession`, `-e`/`-m`/script/`repl` and SCI-reference integration tests,
 //! linked into a single test binary. Add a suite as `tests/evaluation/<name>.rs` and
 //! register it below.
 

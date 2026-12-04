@@ -691,7 +691,7 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
 
 /// `--elide-asserts` omits assertions while compiling, as upstream's
 /// `:elide-asserts` does: at every level, for text and namespace compiles and
-/// for `--eval`, an `assert` compiles to the same bytes as `nil` in its place
+/// for `-e`, an `assert` compiles to the same bytes as `nil` in its place
 /// (at `advanced`, as the program without it), and a failing `:pre` condition
 /// no longer throws.
 #[test]
@@ -783,14 +783,14 @@ fn elide_asserts_omits_assertions_at_every_level() {
 
     #[cfg(light_v8)]
     {
-        let output = light_cljs(&["--eval", "--text", pre]);
+        let output = light_cljs(&["-e", pre]);
         assert!(!output.status.success());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("Assert failed"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let output = light_cljs(&["--eval", "--elide-asserts", "--text", pre]);
+        let output = light_cljs(&["--elide-asserts", "-e", pre]);
         assert!(
             output.status.success(),
             "{}",
@@ -828,7 +828,7 @@ fn elide_asserts_omits_assertions_at_every_level() {
 /// `--elide-asserts` is also the `*assert*` that source macros read while
 /// expanding, under each of its names, as upstream's `:elide-asserts` binds
 /// `clojure.core/*assert*` while compiling: for text and namespace compiles
-/// (a macro required from another namespace) and for `--eval`.
+/// (a macro required from another namespace) and for `-e`.
 #[test]
 fn elide_asserts_reaches_the_assert_source_macros_read() {
     let flags = "[*assert* clojure.core/*assert* cljs.core/*assert*]";
@@ -870,7 +870,7 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
         }
         #[cfg(light_v8)]
         {
-            let args = [&["--eval"][..], flag, &["--text", &eval]].concat();
+            let args = [flag, &["-e", &eval]].concat();
             assert_eq!(compiled(&args), expected, "{args:?}");
         }
     }
@@ -2748,7 +2748,8 @@ fn a_build_stopped_at_its_deadline_writes_no_output_at_any_job_count() {
     }
 }
 
-/// Flag-started commands (`compile --entry`, `watch`, `--eval`), `cljs-repl --connect`,
+/// Flag-defined builds (`compile --entry`, `watch --entry`), `-e` with
+/// explicit `--source-paths`, `cljs-repl --connect`,
 /// and `debug` commands never read `light-cljs.edn`
 /// (docs/build-configuration.md, principle 23): from a directory holding one
 /// that would fail to validate, they print, exit and write byte for byte what
@@ -2856,7 +2857,7 @@ fn flag_and_debug_commands_never_read_the_configuration_file() {
             "--no-cache",
         ],
         &["compile", "--entry", "app.missing", "--source-paths", "."],
-        &["--eval", "(+ 1 2)"],
+        &["--source-paths", ".", "-e", "(+ 1 2)"],
         // Port 1 refuses the connection.
         &["cljs-repl", "--connect", "127.0.0.1:1"],
         &[
@@ -3482,31 +3483,46 @@ fn debug_subcommand_and_removed_legacy_modes() {
         );
     }
 
-    // Acceptance criterion 2: unknown/bare first arguments are no longer lexed,
-    // and removed single-file mode flags fail.
+    // Bare FILE runs as a script (not lexed); no arguments fails listing subcommands.
     let dir = TempDir::new("debug-no-bare-lex");
     let file = dir.join("script.cljs");
     std::fs::write(&file, "(+ 1 2)\n").unwrap();
+    #[cfg(light_v8)]
+    {
+        let out = light_cljs(&[file.to_str().unwrap()]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "3\n");
+    }
+    let no_args = light_cljs(&[]);
+    assert!(!no_args.status.success());
+    assert!(no_args.stdout.is_empty());
+    let no_args_err = String::from_utf8(no_args.stderr).unwrap();
+    for sub in [
+        "compile",
+        "watch",
+        "release",
+        "cljs-repl",
+        "test",
+        "repl",
+        "debug",
+    ] {
+        assert!(no_args_err.contains(sub), "{no_args_err}");
+    }
+
+    // Removed mode flags report unknown flag errors.
     for args in [
-        vec![file.to_str().unwrap()],
-        vec![],
         vec!["--parse", "-e", "(+ 1 2)"],
         vec!["--analyze", "-e", "(+ 1 2)"],
         vec!["--text", "(+ 1 2)"],
-    ] {
-        let out = light_cljs(&args);
-        assert!(!out.status.success(), "{args:?}");
-        assert!(out.stdout.is_empty(), "{args:?}");
-        let err = String::from_utf8(out.stderr).unwrap();
-        for sub in ["compile", "watch", "release", "cljs-repl", "test", "debug"] {
-            assert!(err.contains(sub), "{args:?}: {err}");
-        }
-    }
-
-    // Removed `--compile` and `--watch` modes report unknown command/flag errors.
-    for args in [
+        vec!["--eval", "-e", "(+ 1 2)"],
+        vec!["--repl"],
+        vec!["--main", "app.main"],
         vec!["--compile", "--entry", "app.main", "--source-paths", "src"],
-        vec!["--compile", "--text", "(+ 1 2)"],
+        vec!["--compile", "-e", "(+ 1 2)"],
         vec!["--compile", file.to_str().unwrap()],
         vec!["--compile", "-"],
         vec![
@@ -3523,7 +3539,7 @@ fn debug_subcommand_and_removed_legacy_modes() {
         assert!(!out.status.success(), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
         let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.contains("unknown command"), "{args:?}: {err}");
+        assert!(err.contains("unknown flag"), "{args:?}: {err}");
     }
 
     // Prefix warning/checked-array flags before a subcommand tell the user to put them after.

@@ -1,8 +1,8 @@
 //! The bundled `cljs.test`, required as `cljs.test` and as `clojure.test`:
 //! assertions, contexts, `are`, map and function fixtures, `async` and
 //! `^:async` tests, `test-ns-hook` and `run-all-tests`, in `compile --entry`
-//! builds at every optimization level (uncached and cached), `--eval` and
-//! `--repl`, with custom `assert-expr` methods and the macros' errors.
+//! builds at every optimization level (uncached and cached), `-e` and
+//! `repl`, with custom `assert-expr` methods and the macros' errors.
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -302,13 +302,7 @@ fn eval_and_repl_run_suites_and_assertions() {
         relative(
             stdout(light_cljs(
                 dir.path(),
-                &[
-                    "--eval",
-                    "--source-paths",
-                    root_text,
-                    "--text",
-                    "(require 'app.runner)",
-                ],
+                &["--source-paths", root_text, "-e", "(require 'app.runner)",],
                 "",
             )),
             &root
@@ -319,7 +313,7 @@ fn eval_and_repl_run_suites_and_assertions() {
         relative(
             stdout(light_cljs(
                 dir.path(),
-                &["--repl", "--source-paths", root_text],
+                &["repl", "--source-paths", root_text],
                 "(require 'app.runner)\n",
             )),
             &root
@@ -342,7 +336,7 @@ fn eval_and_repl_run_suites_and_assertions() {
 (deftest loose (throw (js/Error. \"loose\")))
 (t/run-all-tests)
 ";
-    let output = light_cljs(dir.path(), &["--repl"], session);
+    let output = light_cljs(dir.path(), &["repl"], session);
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         "Unable to resolve missing to a test function.\n"
@@ -466,7 +460,7 @@ fn macros_reject_malformed_calls() {
  (attempt [(fn [f] (f))] nil [#'later])
  (attempt [{:before identity}] nil [#'later])]";
     assert_eq!(
-        stdout(light_cljs(dir.path(), &["--eval", "--text", runs], "")),
+        stdout(light_cljs(dir.path(), &["-e", runs], "")),
         "[\"Assert failed: Fixtures may not be of mixed types\\n(not-any? nil? types)\" \
          \"Assert failed: fixtures specified in :once and :each must be of the same type\\n(> 2 (count types))\" \
          \"Async tests require fixtures to be specified as maps.  Testing aborted.\" :ran]\n"
@@ -840,7 +834,7 @@ Ran 1 tests containing 1 assertions.
     let repl_out = relative(
         stdout(light_cljs(
             dir.path(),
-            &["--repl", "--source-paths", root_text],
+            &["repl", "--source-paths", root_text],
             repl_session,
         )),
         &root,

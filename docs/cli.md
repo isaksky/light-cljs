@@ -127,25 +127,25 @@ light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 808
 ## Script evaluation and REPL (embedded V8)
 
 ```sh
-light-cljs --eval --text '(/ 1 2)'
+light-cljs -e '(/ 1 2)'
 # 0.5
-light-cljs --eval --source-paths examples/native examples/native/demo.cljs
+light-cljs --source-paths examples/native examples/native/demo.cljs
 # Hello from compiled JavaScript
 # {:squares [1 4 9 16 25], :sum 15}
-printf '(+ 20\n 22)\n(* *1 2)\n' | light-cljs --repl
+printf '(+ 20\n 22)\n(* *1 2)\n' | light-cljs repl
 # 42
 # 84
 ```
 
-- **`--eval`** accepts a `.cljs`/`.cljc` file, `-` (stdin), or `--text SOURCE`. Standard output streams immediately; the printed final value is emitted only on success.
-- **`--main NAMESPACE[/FUNCTION]`** (or `-m`) takes the place of the input: it requires the namespace from the `--source-paths` and calls its `-main`, or the function named after the slash, with the arguments that follow, printing no result: `light-cljs --eval --source-paths src --main app.main 42 3`.
-- **Console:** `js/console.log` and `console.info` write a line to stdout, `console.error` and `console.warn` to stderr, under `--eval` and `--repl`.
-- **Script arguments:** what follows the input of `--eval` is `*command-line-args*`, a sequence of strings: `light-cljs --eval run.cljs 42 3`. Write `--` before arguments that start with a dash.
-- **`--repl`** preserves definitions, namespaces, and `*1`/`*2`/`*3`/`*e`, supports multiline input, recovers from reader and language errors, and prints prompts to stderr.
-- **Namespaces:** loaded only from explicit `--source-paths DIR` flags (`.cljs` preferred over `.cljc`; `.clj` files are rejected).
-- **Resource & print limits:** `--poll-budget`, `--memory-limit`, `--stack-limit`, `--timeout-ms`, `--macro-expansions`, `--macro-nodes`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. The V8 heap requires at least 16 MiB (`16777216` bytes) at startup. `--eval` runs a script to its end: by default it has no deadline, poll budget, macro expansion count or output limit to run out of, and a 4 GiB heap limit. `--repl` keeps a 10 s deadline per form, a 64 MiB heap, a 1 MiB output limit per form and the macro limits of `compile`.
+- **Scripts (`-e`, `FILE`, `-`)** accept `-e EXPR`, a `.cljs`/`.cljc` file, or `-` (stdin). Standard output streams immediately; the printed final value is emitted only on success. A file literally named like a subcommand is run as `./compile`.
+- **`-m NAMESPACE[/FUNCTION]`** takes the place of the input: it requires the namespace from the source paths and calls its `-main`, or the function named after the slash, with the arguments that follow, printing no result: `light-cljs --source-paths src -m app.main 42 3` (or `light-cljs -m app.main 42 3` when `light-cljs.edn` provides `:source-paths`).
+- **Console:** `js/console.log` and `console.info` write a line to stdout, `console.error` and `console.warn` to stderr, in scripts and `repl`.
+- **Script arguments:** what follows the input (`-e EXPR`, `-m NAME`, `FILE`, `-`) is `*command-line-args*`, a sequence of strings: `light-cljs run.cljs 42 3`. Write `--` before arguments that start with a dash: `light-cljs -e '(vec *command-line-args*)' a -- --b`.
+- **`repl`** preserves definitions, namespaces, and `*1`/`*2`/`*3`/`*e`, supports multiline input, recovers from reader and language errors, and prints prompts to stderr.
+- **Namespaces:** when `light-cljs.edn` is found walking up from the current directory and `--source-paths` is not given, its `:source-paths` are used (resolved against the file's directory); `--source-paths DIR` replaces them (`.cljs` preferred over `.cljc`; `.clj` files are rejected). The script's own directory is not added implicitly.
+- **Resource & print limits:** `--poll-budget`, `--memory-limit`, `--stack-limit`, `--timeout-ms`, `--macro-expansions`, `--macro-nodes`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. The V8 heap requires at least 16 MiB (`16777216` bytes) at startup. Scripts (`-e`, `-m`, `FILE`, `-`) run to their end: by default they have no deadline, poll budget, macro expansion count or output limit to run out of, and a 4 GiB heap limit. `repl` keeps a 10 s deadline per form, a 64 MiB heap, a 1 MiB output limit per form and the macro limits of `compile`.
 - **`--warnings`** prints undeclared Vars and arity conflicts to stderr instead of rejecting the form, allowing `(require 'app.view :reload)` when a file references a Var defined later.
-- **`--elide-asserts`** strips `assert` and `fn` `:pre`/`:post` checks in `--eval` and `--repl` too.
+- **`--elide-asserts`** strips `assert` and `fn` `:pre`/`:post` checks in scripts and `repl` too.
 - **`--engine`** accepts only `v8` (legacy `--engine quickjs` reports that QuickJS was removed).
 
 See [docs/evaluation.md](evaluation.md#script-and-repl-commands) for details.
@@ -266,7 +266,7 @@ See [Application preparation](compiler.md#application-preparation).
 | `--source-map PATH` | Writes a Source Map v3 to `PATH` (at any `--optimize` level, including `--esm`) and appends `//# sourceMappingURL=`. Maps expressions, macro expansions (to the call site), renamed `advanced` symbols, and runtime frames (`light-cljs/js_runtime.js`). Paths are relative to `PATH`'s directory. |
 | `--source-map-inline` | Embeds the source map as a data URL comment (paths relative to cwd). |
 | `--source-map-include-sources` | Embeds source text inside the source map. |
-| `--warnings` | Report undeclared Vars and arity conflicts as warnings rather than errors. Pass as an ordinary flag on `compile`, `release`, `watch`, `debug analyze`, `debug compile`, `--eval`, and `--repl`. |
+| `--warnings` | Report undeclared Vars and arity conflicts as warnings rather than errors. Pass as an ordinary flag on `compile`, `release`, `watch`, `debug analyze`, `debug compile`, `-e`/`-m`/`FILE`/`-`, and `repl`. |
 | `--checked-arrays-warn` / `--checked-arrays-error` | Warn or error on unchecked array operands. Pass as an ordinary flag on `release`, flag-defined `compile`, `debug analyze`, and `debug compile`. |
 
 Source map example:

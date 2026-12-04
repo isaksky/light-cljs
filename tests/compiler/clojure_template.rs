@@ -1,6 +1,6 @@
 //! The bundled `clojure.template`: `apply-template` and `do-template` called
 //! directly and from user macros, in `compile --entry` builds (uncached and cached),
-//! `--eval` and `--repl`, and overridden by an explicit `--source-paths`.
+//! `-e` and `repl`, and overridden by an explicit `--source-paths`.
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -149,13 +149,13 @@ fn eval_and_repl_require_the_bundled_template() {
          (macroexpand '(t/do-template [x y] (+ y x) 2 4 3 5))
          (try (t/apply-template '(x) 'x [1]) :accepted (catch :default _ :rejected))]";
     assert_eq!(
-        stdout(light_cljs(dir.path(), &["--eval", "--text", direct], "")),
+        stdout(light_cljs(dir.path(), &["-e", direct], "")),
         "[(+ 1 2 [1]) 14 (do (+ 4 2) (+ 5 3)) :rejected]\n"
     );
     assert_eq!(
         stdout(light_cljs(
             dir.path(),
-            &["--repl"],
+            &["repl"],
             "(require '[clojure.template :refer [do-template apply-template]])\n\
              (do-template [n v] (def n v) one 1 two 2)\n\
              [one two (apply-template '[x] '(* x x) [3])]\n",
@@ -170,10 +170,9 @@ fn eval_and_repl_require_the_bundled_template() {
         stdout(light_cljs(
             dir.path(),
             &[
-                "--eval",
                 "--source-paths",
                 root,
-                "--text",
+                "-e",
                 "(require 'app.main) @app.main/log",
             ],
             "",
@@ -183,7 +182,7 @@ fn eval_and_repl_require_the_bundled_template() {
     assert_eq!(
         stdout(light_cljs(
             dir.path(),
-            &["--repl", "--source-paths", root],
+            &["repl", "--source-paths", root],
             "(require '[app.macros :refer [swapped]])\n\
              (swapped 1 2 3 4)\n",
         )),
@@ -223,19 +222,21 @@ fn an_explicit_source_root_overrides_the_bundled_template() {
         "",
     ));
     assert_eq!(run_js(&js), expected);
-    for mode in ["--eval", "--repl"] {
+    for (args, expected_mode) in [
+        (&["--source-paths", root, "-"][..], format!("{expected}\n")),
+        (
+            &["repl", "--source-paths", root][..],
+            format!("nil\n{expected}\n"),
+        ),
+    ] {
         assert_eq!(
             stdout(light_cljs(
                 dir.path(),
-                &[mode, "--source-paths", root],
+                args,
                 &format!("(require '[clojure.template :as t])\n{program}\n"),
             )),
-            if mode == "--eval" {
-                format!("{expected}\n")
-            } else {
-                format!("nil\n{expected}\n")
-            },
-            "{mode}"
+            expected_mode,
+            "{args:?}"
         );
     }
 }

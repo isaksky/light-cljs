@@ -1,4 +1,4 @@
-//! `--eval` and `--repl` resolve a `clojure.X` require that no source
+//! `-e`, script files and `repl` resolve a `clojure.X` require that no source
 //! provides to `cljs.X`, a source root's or a bundled library's, as
 //! `compile --entry` does (tests/compiler/clojure_fallback.rs): in `ns`, `ns*` and
 //! `require`, with both qualifiers naming it. An explicit `clojure.X`
@@ -55,7 +55,7 @@ fn eval_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
     let main = dir.join("main.cljs");
     fs::write(&main, MAIN).unwrap();
     assert_eq!(
-        run(&root, &["--eval", main.to_str().unwrap()], ""),
+        run(&root, &[main.to_str().unwrap()], ""),
         "[{:a 1} [2] :k 3 41 41 41 41]\n"
     );
     // A quoted `require` and an `ns*` take the same fallback, which may
@@ -64,8 +64,7 @@ fn eval_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
         run(
             &root,
             &[
-                "--eval",
-                "--text",
+                "-e",
                 "(require '[clojure.reader :as r] '[clojure.foo :refer [v]])
                  (ns* (:require '[clojure.reader :as r2] '[clojure.reader :as r]))
                  [(r/read-string \"{:b 2}\") (r2/read-string \"4\") (r/read-string \"6\") (clojure.reader/read-string \"5\") v clojure.foo/v]",
@@ -80,8 +79,7 @@ fn eval_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
         run(
             &root,
             &[
-                "--eval",
-                "--text",
+                "-e",
                 "(ns app (:require [clojure.foo :as f])) [f/v clojure.foo/v]",
             ],
             "",
@@ -99,7 +97,7 @@ fn repl_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
     assert_eq!(
         run(
             &root,
-            &["--repl"],
+            &["repl"],
             "(require '[clojure.reader :as r] '[clojure.foo :refer [v]])\n\
              [(r/read-string \"{:b 2}\") (clojure.reader/read-string \"3\") (cljs.reader/read-string \"4\") v]\n\
              (ns x (:require [clojure.foo :as ff]))\n\
@@ -116,7 +114,7 @@ fn repl_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
     assert_eq!(
         run(
             &root,
-            &["--repl"],
+            &["repl"],
             "(require '[clojure.reader :as r])\n[(r/read-string \"1\") (clojure.reader/read-string \"2\")]\n",
         ),
         "nil\n[\"own 1\" \"own 2\"]\n"

@@ -3,7 +3,7 @@
 //! `print-table`, `code-dispatch`, custom dispatch built from
 //! `pprint-logical-block` / `print-length-loop` / `pprint-newline` /
 //! `pprint-indent`, and public utilities across `compile --entry` (`none`, `prepare`,
-//! `advanced`), cached builds, `--eval`, `--repl`, macro-time `cl-format`, and
+//! `advanced`), cached builds, `-e`, `repl`, macro-time `cl-format`, and
 //! `--source-paths` override (light-cljs-1169).
 use crate::temp_dir::TempDir;
 use light_cljs::compiler::analyze_namespace_entry_with_dependencies;
@@ -566,7 +566,7 @@ fn eval_and_repl_pprint_and_pp() {
          (with-out-str (print-table [:k :v] [{:k :x :v 1}]))\n\
          (with-out-str (with-pprint-dispatch code-dispatch (pprint '(defn f [x] (inc x)))))]";
     assert_eq!(
-        stdout(light_cljs(dir.path(), &["--eval", "--text", eval_code], "")),
+        stdout(light_cljs(dir.path(), &["-e", eval_code], "")),
         "[\"{:a 1,\\n :b [2 3]}\\n\" \"Bob is third\" \"\\n| :k | :v |\\n|----+----|\\n| :x |  1 |\\n\" \"(defn f [x] (inc x))\\n\"]\n"
     );
 
@@ -574,7 +574,7 @@ fn eval_and_repl_pprint_and_pp() {
                       (sorted-map :alpha [1 2 3] :beta [4 5 6])\n\
                       (binding [pp/*print-right-margin* 20] (pp))\n\
                       (cpp/cl-format nil \"~@r\" 9)\n";
-    let repl_out = light_cljs(dir.path(), &["--repl"], repl_input);
+    let repl_out = light_cljs(dir.path(), &["repl"], repl_input);
     assert!(
         repl_out.stderr.is_empty(),
         "unexpected REPL stderr:\n{}",
@@ -628,21 +628,18 @@ fn an_explicit_source_root_overrides_bundled_cljs_pprint() {
     ));
     assert_eq!(run_node(&js), expected);
 
-    for mode in ["--eval", "--repl"] {
+    for (args, expected_mode) in [
+        (&["--source-paths", root_text, "-"][..], expected.to_owned()),
+        (
+            &["repl", "--source-paths", root_text][..],
+            format!("nil\n{expected}"),
+        ),
+    ] {
         let input = format!("(require '[cljs.pprint :as pp] '[clojure.pprint])\n{expr}\n");
-        let expected_mode = if mode == "--eval" {
-            expected.to_owned()
-        } else {
-            format!("nil\n{expected}")
-        };
         assert_eq!(
-            stdout(light_cljs(
-                dir.path(),
-                &[mode, "--source-paths", root_text],
-                &input
-            )),
+            stdout(light_cljs(dir.path(), args, &input)),
             expected_mode,
-            "{mode}"
+            "{args:?}"
         );
     }
 }
