@@ -3379,3 +3379,21 @@ fn test_command_reports_a_run_that_waits_on_a_timer() {
     assert!(!ok);
     assert!(stderr.contains("the test run did not finish"), "{stderr}");
 }
+
+#[test]
+fn old_source_root_flag_is_rejected() {
+    let old_flag = concat!("--source", "-root");
+    let test_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["test", old_flag, "src"])
+        .output()
+        .expect("run light-cljs test");
+    assert!(!test_out.status.success());
+    let stderr = String::from_utf8_lossy(&test_out.stderr);
+    assert!(stderr.contains("is not a flag of test"), "{stderr}");
+
+    let compile_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["--compile", "--entry", "x", old_flag, "src"])
+        .output()
+        .expect("run light-cljs --compile");
+    assert!(!compile_out.status.success());
+}

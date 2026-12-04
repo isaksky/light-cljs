@@ -61,7 +61,7 @@ light-cljs --repl
 
 ```sh
 light-cljs test --source-paths src --source-paths test   # every namespace ending in -test
-light-cljs test app.math-test                          # one namespace; :source-paths from light-cljs.edn
+light-cljs test app.math-test                            # one namespace; :source-paths from light-cljs.edn
 ```
 
 `light-cljs test` discovers the test namespaces, compiles a runner with the
