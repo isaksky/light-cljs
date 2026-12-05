@@ -280,6 +280,15 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                     contains_rust_test(include_str!("compiler/clojure_data.rs"), id),
                     "unknown clojure.data test: {id}"
                 ),
+                "tests/fixtures/clojure-datafy/clojure/datafy_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-datafy/clojure/datafy_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.datafy upstream test: {id}"
+                ),
+                "tests/compiler/clojure_datafy.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/clojure_datafy.rs"), id),
+                    "unknown clojure.datafy test: {id}"
+                ),
                 "tests/compiler/reader.rs" => assert!(
                     contains_rust_test(include_str!("compiler/reader.rs"), id),
                     "unknown compiler reader test: {id}"
