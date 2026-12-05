@@ -3516,7 +3516,31 @@ under `js*` below.
   `(re-pattern s)` calls stay effectful roots and preserve load-time
   `SyntaxError`s. Like other host-backed operations, the proof assumes the
   host's global `RegExp` constructor is unmodified (`rt$rePattern` calls
-  `new RegExp`). Other `throws` and
+  `new RegExp`). Since light-cljs-1200, `Advanced` also treats four further
+  classes of pure top-level initializers as inert: (1) reads of the standard
+  non-writable, non-configurable ECMAScript numeric constants on `Math` (`E`,
+  `LN10`, `LN2`, `LOG2E`, `LOG10E`, `PI`, `SQRT1_2`, `SQRT2`) and `Number`
+  (`EPSILON`, `MAX_SAFE_INTEGER`, `MAX_VALUE`, `MIN_SAFE_INTEGER`, `MIN_VALUE`,
+  `NEGATIVE_INFINITY`, `POSITIVE_INFINITY`, `NaN`) while the program does not
+  mutate or delete that host global; (2) fresh `ArrayBuffer` and numeric
+  TypedArray (`Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`,
+  `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`, `Float64Array`)
+  construction with provably valid constant sizes and aligned offsets up to
+  65,536 bytes (while the host constructor is unmodified), plus single-index
+  numeric `aset` writes and `aget` reads on such fresh local views (in-bounds
+  constant indices yield `number`, others `number|nil`); (3) reads of earlier
+  single-definition, non-dynamic, non-host-path top-level `def`/`defonce`
+  bindings whose inert initializer produced an immutable scalar (propagating
+  `Retained::pinned` if changeable); and (4) non-recursive calls (capped at
+  depth 8 and 512 helper expression steps per top-level initializer) to
+  earlier single-definition top-level `fn` helpers or direct `fn` literals
+  whose body is inert for the argument shapes and constants, including
+  `assert` forms whose condition evaluates to a provably truthy constant and
+  `if` forms with a constant test. Mutated host globals (tracked in
+  `ProgramFacts`), invalid or unbounded buffer sizes, misaligned views,
+  non-fresh buffers, BigInt typed arrays, non-numeric `aset` indices/values,
+  failing or unknown `assert`s, recursion, loops, async helpers, and calls
+  exceeding the budget stay effectful roots. Other `throws` and
   `effect` rows, calls outside a row's domain, other global reads, `map->T`
   and everything else stay effectful. Since
   light-cljs-210, element-wise `invoke` rows are inert when their function

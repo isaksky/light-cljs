@@ -1,10 +1,10 @@
 //! Conservative, optional application preparation over Rust semantic IR.
 //! Compile-time unit emission never enters this boundary.
-use crate::analyzer::{CoreFnId, ExprId, ExprKind, GlobalId, Program};
+use crate::analyzer::{CoreFnId, ExprId, ExprKind, GlobalId, JsGlobalId, Program};
 use crate::call_shapes::{CallShapes, FunctionShape};
 use crate::compiler_data::CompilerLiteralKind;
 use crate::core_operations::{Calls, Purity, Type};
-use crate::inference::{Definition, Inference, ProgramFacts, TypeRole};
+use crate::inference::{Definition, Inference, ProgramFacts, TypeRole, host_builtin_bit};
 use crate::program_fragment::visit_children;
 use std::collections::HashMap;
 
@@ -1037,12 +1037,15 @@ fn retain(prepared: &mut PreparedApplication, exports: &[GlobalId]) -> Retained 
         } = program.exprs[id.0].kind
         {
             definitions[global.0].push(id);
-            let inert = match init {
+            let inert_init = match init {
                 _ if !level.prepares() || result || test.is_some() => None,
-                None => Some(false),
+                None => Some((Shape::of_const(Type::NIL, KnownConst::Nil), false)),
                 Some(init) => inert.initializer(init, position),
             };
-            if let Some(changeable) = inert {
+            if let Some((shape, changeable)) = inert_init {
+                if init.is_some() {
+                    inert.record_scalar_def(id, global, position, shape, changeable);
+                }
                 candidates[id.0] = true;
                 pinned[id.0] = changeable;
                 continue;
@@ -1164,17 +1167,82 @@ fn flatten(program: &Program, id: ExprId, result: bool, out: &mut Vec<(ExprId, b
         out.push((id, result));
     }
 }
+/// Largest `ArrayBuffer` or typed-array byte size treated as guaranteed
+/// allocation-safe in inert initializers (never throws `RangeError` or OOM).
+const MAX_INERT_ARRAY_BUFFER_BYTES: usize = 65_536;
+
+/// Maximum nested pure helper call depth during inertness checking.
+const MAX_INERT_CALL_DEPTH: usize = 8;
+
+/// Maximum expression evaluations spent inside pure helper calls per top-level
+/// initializer, keeping compile time bounded on deep or branching call graphs.
+const MAX_INERT_CALL_STEPS: usize = 512;
+
+/// Compile-time scalar constant tracked by [`Inert`] so provably-true `assert`
+/// guards, constant `if` tests, and constant typed-array sizes/indices can be
+/// decided soundly.
+#[derive(Clone, Copy)]
+enum KnownConst {
+    Nil,
+    Bool(bool),
+    Number(f64),
+}
+
+impl KnownConst {
+    fn truthy(self) -> bool {
+        match self {
+            Self::Nil => false,
+            Self::Bool(b) => b,
+            Self::Number(_) => true,
+        }
+    }
+
+    fn to_folding(self) -> crate::folding::Constant {
+        match self {
+            Self::Nil => crate::folding::Constant::Nil,
+            Self::Bool(b) => crate::folding::Constant::Bool(b),
+            Self::Number(n) => crate::folding::Constant::Number(n),
+        }
+    }
+
+    fn from_folding(constant: crate::folding::Constant) -> Option<Self> {
+        match constant {
+            crate::folding::Constant::Nil => Some(Self::Nil),
+            crate::folding::Constant::Bool(b) => Some(Self::Bool(b)),
+            crate::folding::Constant::Number(n) => Some(Self::Number(n)),
+            _ => None,
+        }
+    }
+}
+
+/// Ownership of a value freshly allocated inside the initializer currently
+/// being examined, which has not escaped to external state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreshObject {
+    None,
+    /// A freshly created `fn` literal (writing its `cljs$lang$test` slot
+    /// mutates nothing outside this initializer).
+    Fn,
+    /// A freshly allocated `ArrayBuffer` of exact byte length.
+    ArrayBuffer(usize),
+    /// A freshly allocated numeric TypedArray of exact element length backed by
+    /// a fresh buffer.
+    TypedArray(usize),
+}
+
 /// What an inert expression evaluates to, as far as the calls that consume it
 /// need to know: its type in the core operation lattice, whether it is *plain
 /// data* (see `crate::core_operations`), which `dispatch` operations hash,
-/// compare and traverse without running program code, and for a literal
-/// collection the type of its elements, which `invoke` operations pass to
-/// their function argument.
+/// compare and traverse without running program code, for a literal collection
+/// the type of its elements, and when known its compile-time scalar constant or
+/// local freshness.
 #[derive(Clone, Copy)]
 struct Shape {
     ty: Type,
     plain: bool,
     elements: Type,
+    constant: Option<KnownConst>,
+    fresh: FreshObject,
 }
 impl Shape {
     /// A value of type `ty`, plain when every value of that type is a scalar.
@@ -1183,6 +1251,17 @@ impl Shape {
             ty,
             plain: SCALAR.contains(ty),
             elements: Type::ANY,
+            constant: None,
+            fresh: FreshObject::None,
+        }
+    }
+    fn of_const(ty: Type, constant: KnownConst) -> Self {
+        Self {
+            ty,
+            plain: SCALAR.contains(ty),
+            elements: Type::ANY,
+            constant: Some(constant),
+            fresh: FreshObject::None,
         }
     }
     fn opaque(ty: Type) -> Self {
@@ -1190,6 +1269,35 @@ impl Shape {
             ty,
             plain: false,
             elements: Type::ANY,
+            constant: None,
+            fresh: FreshObject::None,
+        }
+    }
+    fn fresh_fn() -> Self {
+        Self {
+            ty: Type::FN,
+            plain: false,
+            elements: Type::ANY,
+            constant: None,
+            fresh: FreshObject::Fn,
+        }
+    }
+    fn fresh_array_buffer(bytes: usize) -> Self {
+        Self {
+            ty: Type::HOST,
+            plain: false,
+            elements: Type::ANY,
+            constant: None,
+            fresh: FreshObject::ArrayBuffer(bytes),
+        }
+    }
+    fn fresh_typed_array(len: usize) -> Self {
+        Self {
+            ty: Type::HOST,
+            plain: false,
+            elements: Type::ANY,
+            constant: None,
+            fresh: FreshObject::TypedArray(len),
         }
     }
     /// A collection of type `ty` with elements of type `elements`.
@@ -1198,7 +1306,18 @@ impl Shape {
             ty,
             plain,
             elements,
+            constant: None,
+            fresh: FreshObject::None,
         }
+    }
+    fn without_fresh(self) -> Self {
+        Self {
+            fresh: FreshObject::None,
+            ..self
+        }
+    }
+    fn known_truth(self) -> Option<bool> {
+        self.constant.map(KnownConst::truthy)
     }
 }
 const SCALAR: Type = Type::NIL
@@ -1220,25 +1339,33 @@ struct Constructor {
 }
 
 /// Decides which discarded top-level initializers are inert: evaluating them
-/// has no observable effect, cannot throw and runs no program code, so removing
-/// an unread definition is unobservable.
+/// has no observable effect, cannot throw and runs no program code (outside
+/// provably pure, bounded local helpers), so removing an unread definition is
+/// unobservable.
 ///
 /// `Prepare` accepts primitive literals, functions, core values, lists and
 /// vectors of inert values, and maps and sets with scalar keys. `Advanced`
 /// (Phase 2 step 6 of docs/advanced-optimization.md) also accepts local reads,
-/// reads of a global that an earlier top-level `def` of a `fn` literal
-/// defines once and nothing assigns, whose name is no host path (an alias,
-/// `(def f other/g)`, since light-cljs-421), `let`, `if` and `do` over inert parts, metadata on inert values through the
-/// `with-meta` row, calls of core operations whose row in
+/// reads of a global that an earlier top-level `def` of a `fn` literal or of
+/// an inert immutable scalar defines once and nothing assigns, whose name is
+/// no host path (light-cljs-421, light-cljs-1200), standard immutable
+/// ECMAScript `Math` and `Number` constant property reads when unmodified,
+/// freshly allocated `ArrayBuffer` and numeric TypedArray construction with
+/// provably valid sizes/offsets plus local numeric element reads and writes
+/// that do not escape, `let`, `if`, `do`, `BooleanHint`, and `assert` with a
+/// provably truthy constant condition over inert parts, metadata on inert
+/// values through the `with-meta` row, calls of core operations whose row in
 /// `src/core_operations.tsv` is `pure` or `allocates` for the argument types
 /// and whose arguments run no code (`-` calls, or `dispatch` over plain data),
-/// element-wise `invoke` calls (`mapv`, `filterv`, `every?`, ...) of a `fn`
-/// literal or core operation that is inert on the elements of plain
-/// collections, regex literals and `re-pattern` calls on a constant string
-/// literal whose JavaScript pattern and inline flags are syntactically proven
-/// valid (when `re-pattern` is not replaced, light-cljs-1176), and `new` or
-/// `->T` of a [`Constructor`] after its definition. `throws` and `effect` rows
-/// stay effectful.
+/// bounded non-recursive calls to earlier top-level single-definition `fn`
+/// helpers (and direct `fn` literals) whose body is inert for the argument
+/// shapes/constants, element-wise `invoke` calls (`mapv`, `filterv`,
+/// `every?`, ...) of a `fn` literal or core operation that is inert on the
+/// elements of plain collections, regex literals and `re-pattern` calls on a
+/// constant string literal whose JavaScript pattern and inline flags are
+/// syntactically proven valid (when `re-pattern` is not replaced,
+/// light-cljs-1176), and `new` or `->T` of a [`Constructor`] after its
+/// definition. `throws` and `effect` rows stay effectful.
 ///
 /// The core rows hold under the program-wide conditions of the
 /// `crate::core_operations` module docs, checked here: a core operation that
@@ -1258,21 +1385,32 @@ struct Inert<'p> {
     program: &'p Program,
     advanced: bool,
     core_calls: bool,
+    equiv_by_name: bool,
+    mutated_host_builtins: u16,
     /// Core operations the program may replace, by table row.
     replaced: Vec<bool>,
     constructors: Vec<Option<Constructor>>,
+    /// By global: the sole initialized `Def` expression when nothing assigns
+    /// the global, it is not `^:dynamic`, and its name is no host path.
+    sole_defs: Vec<Option<ExprId>>,
     /// By global: the index in the flattened top level of its sole initialized
-    /// definition, when that is a `def` of a `fn` literal (ignoring bare
-    /// uninitialized `declare` forms), nothing assigns it, and its name is no
-    /// host path.
-    functions: Vec<Option<usize>>,
-    /// The shape of each `let` binding examined so far; every local has one
-    /// binding site.
+    /// definition and its unwrapped `fn` literal expression, when that is a
+    /// `def` of a `fn` literal (ignoring bare uninitialized `declare` forms),
+    /// nothing assigns it, it is not `^:dynamic`, and its name is no host path.
+    functions: Vec<Option<(usize, ExprId)>>,
+    /// By global: `(position, shape, changeable)` for earlier top-level
+    /// single-definition `def`/`defonce` bindings whose inert initializer
+    /// produced an immutable scalar value.
+    scalar_globals: Vec<Option<(usize, Shape, bool)>>,
+    /// The shape of each active `let` or parameter binding; saved and restored
+    /// around every `let` and helper call.
     locals: Vec<Option<Shape>>,
-    /// By local: whether its one binding is a `fn` literal, a function the
-    /// initializer creates, so setting a property of it changes nothing else.
-    /// Only `let` sets it, and each local has one binding site.
-    fresh: Vec<bool>,
+    /// Active `fn` expressions on the current helper call stack (prevents
+    /// recursion and caps depth at [`MAX_INERT_CALL_DEPTH`]).
+    active_fns: Vec<ExprId>,
+    /// Remaining expression steps allowed inside helper calls for the current
+    /// top-level form.
+    call_steps_left: usize,
     /// Index in the flattened top level of the definition being examined.
     position: usize,
     /// Whether the initializer examined so far read a core value that may
@@ -1285,11 +1423,16 @@ impl<'p> Inert<'p> {
             program,
             advanced: facts.is_some(),
             core_calls: false,
+            equiv_by_name: false,
+            mutated_host_builtins: 0,
             replaced: Vec::new(),
             constructors: Vec::new(),
+            sole_defs: Vec::new(),
             functions: Vec::new(),
+            scalar_globals: Vec::new(),
             locals: Vec::new(),
-            fresh: Vec::new(),
+            active_fns: Vec::new(),
+            call_steps_left: MAX_INERT_CALL_STEPS,
             position: 0,
             changeable: false,
         };
@@ -1300,26 +1443,38 @@ impl<'p> Inert<'p> {
             .into_iter()
             .map(|core| facts.replaced(core))
             .collect();
+        inert.equiv_by_name = facts.equiv_by_name();
+        inert.mutated_host_builtins = facts.mutated_host_builtins();
         inert.locals = vec![None; program.locals.len()];
-        inert.fresh = vec![false; program.locals.len()];
         inert.constructors = vec![None; program.globals.len()];
+        inert.sole_defs = vec![None; program.globals.len()];
         inert.functions = vec![None; program.globals.len()];
+        inert.scalar_globals = vec![None; program.globals.len()];
         for global in 0..program.globals.len() {
-            if let Definition::Def(definition) = facts.definition(GlobalId(global))
+            let gid = GlobalId(global);
+            if let Definition::Def(definition) = facts.definition(gid)
                 && !program.globals[global].name.contains('.')
-                && let ExprKind::Def {
+                && !dynamic(program, gid)
+            {
+                inert.sole_defs[global] = Some(definition);
+                if let ExprKind::Def {
                     init: Some(init), ..
                 } = program.exprs[definition.0].kind
-                && matches!(program.exprs[init.0].kind, ExprKind::Fn { .. })
-            {
-                inert.functions[global] = facts.top_position(definition);
+                {
+                    let unwrapped = unwrap_do(program, init);
+                    if matches!(program.exprs[unwrapped.0].kind, ExprKind::Fn { .. })
+                        && let Some(position) = facts.top_position(definition)
+                    {
+                        inert.functions[global] = Some((position, unwrapped));
+                    }
+                }
             }
             if let Definition::Type {
                 definition,
                 role: role @ (TypeRole::Constructor | TypeRole::Factory),
                 record,
                 ..
-            } = facts.definition(GlobalId(global))
+            } = facts.definition(gid)
                 && let Some(position) = facts.top_position(definition)
             {
                 inert.constructors[global] = Some(Constructor {
@@ -1333,14 +1488,36 @@ impl<'p> Inert<'p> {
         inert
     }
 
+    /// Record an earlier sole top-level `def`/`defonce` whose inert
+    /// initializer produced an immutable scalar, so later top-level
+    /// initializers (and pure helpers they call) may read its shape/constant.
+    fn record_scalar_def(
+        &mut self,
+        definition: ExprId,
+        global: GlobalId,
+        position: usize,
+        shape: Shape,
+        changeable: bool,
+    ) {
+        if self.advanced
+            && self.sole_defs.get(global.0).copied().flatten() == Some(definition)
+            && SCALAR.contains(shape.ty)
+        {
+            self.scalar_globals[global.0] = Some((position, shape.without_fresh(), changeable));
+        }
+    }
+
     /// When the initializer of the definition at `position` in the flattened
-    /// top level is inert, whether it reads a core value that may change while
-    /// the program runs (always false below `Advanced`).
-    fn initializer(&mut self, init: ExprId, position: usize) -> Option<bool> {
+    /// top level is inert, returns its [`Shape`] and whether it read a core
+    /// value that may change while the program runs (always false below
+    /// `Advanced`).
+    fn initializer(&mut self, init: ExprId, position: usize) -> Option<(Shape, bool)> {
         self.position = position;
         self.changeable = false;
-        self.shape(init)?;
-        Some(self.changeable)
+        self.call_steps_left = MAX_INERT_CALL_STEPS;
+        debug_assert!(self.active_fns.is_empty());
+        let shape = self.shape(init)?;
+        Some((shape, self.changeable))
     }
 
     /// When the top-level form `id` at `position` in the flattened top level
@@ -1374,17 +1551,25 @@ impl<'p> Inert<'p> {
             return None;
         }
         self.position = position;
+        self.call_steps_left = MAX_INERT_CALL_STEPS;
+        debug_assert!(self.active_fns.is_empty());
         self.shape(*dispatch)?.plain.then_some(global)
     }
 
     /// The shape of `id` when it is inert.
     fn shape(&mut self, id: ExprId) -> Option<Shape> {
         use ExprKind::*;
+        if !self.active_fns.is_empty() {
+            if self.call_steps_left == 0 {
+                return None;
+            }
+            self.call_steps_left -= 1;
+        }
         let program = self.program;
         Some(match &program.exprs[id.0].kind {
-            Nil => Shape::of(Type::NIL),
-            Bool(_) => Shape::of(Type::BOOLEAN),
-            Number(_) => Shape::of(Type::NUMBER),
+            Nil => Shape::of_const(Type::NIL, KnownConst::Nil),
+            Bool(value) => Shape::of_const(Type::BOOLEAN, KnownConst::Bool(*value)),
+            Number(value) => Shape::of_const(Type::NUMBER, KnownConst::Number(*value)),
             String(_) => Shape::of(Type::STRING),
             Keyword(_) => Shape::of(Type::KEYWORD),
             Symbol(_) => Shape::of(Type::SYMBOL),
@@ -1393,9 +1578,9 @@ impl<'p> Inert<'p> {
                 Shape::opaque(core.operation().value)
             }
             LoadableType => Shape::opaque(Type::FN),
-            Fn { .. } => Shape::opaque(Type::FN),
+            Fn { .. } => Shape::fresh_fn(),
             Do(items) => {
-                let mut last = Shape::of(Type::NIL);
+                let mut last = Shape::of_const(Type::NIL, KnownConst::Nil);
                 for item in items {
                     last = self.shape(*item)?;
                 }
@@ -1439,49 +1624,146 @@ impl<'p> Inert<'p> {
             // Non-scalar hashing, reader literals, metadata and unknown operations
             // may throw or dispatch user code and are deliberately not pure here.
             _ if !self.advanced => return None,
-            // An alias of a function defined once, by an earlier top-level
-            // `def` of a `fn` literal that nothing assigns (light-cljs-421):
-            // the read sees that function wherever the definition runs. A
-            // name with a dot is a host path, a property of an object that
-            // may have changed.
-            Global(global)
-                if self.functions[global.0].is_some_and(|at| at < self.position)
-                    && !program.globals[global.0].name.contains('.') =>
-            {
-                Shape::opaque(Type::FN)
+            BooleanHint(inner) => {
+                let mut shape = self.shape(*inner)?;
+                if matches!(shape.constant, Some(KnownConst::Number(n)) if n == 0.0 || n.is_nan()) {
+                    shape.constant = None;
+                }
+                shape
+            }
+            JsGlobal(js_global) => self.builtin_constant_global(*js_global)?,
+            Property { receiver, property } => {
+                let JsGlobal(js_global) = program.exprs[receiver.0].kind else {
+                    return None;
+                };
+                let [root] = program.js_globals[js_global.0].path.as_slice() else {
+                    return None;
+                };
+                self.builtin_constant(root, property)?
+            }
+            // An alias of a function defined once by an earlier top-level `def`
+            // of a `fn` literal (light-cljs-421), or an earlier single-def
+            // top-level `def`/`defonce` holding an immutable scalar
+            // (light-cljs-1200): the read sees that value wherever it runs. A
+            // name with a dot is a host path that may have changed.
+            Global(global) => {
+                if self.functions[global.0].is_some_and(|(at, _)| at < self.position)
+                    && !program.globals[global.0].name.contains('.')
+                {
+                    Shape::opaque(Type::FN)
+                } else if let Some((at, shape, changeable)) = self.scalar_globals[global.0]
+                    && at < self.position
+                {
+                    self.changeable |= changeable;
+                    shape
+                } else {
+                    return None;
+                }
             }
             Local(local) => self.locals[local.0].unwrap_or(Shape::opaque(Type::ANY)),
             Let { bindings, body } => {
-                for (local, init) in bindings {
-                    self.locals[local.0] = Some(self.shape(*init)?);
-                    self.fresh[local.0] = matches!(program.exprs[init.0].kind, Fn { .. });
+                let mut saved = Vec::with_capacity(bindings.len());
+                let mut result = None;
+                let mut ok = true;
+                for &(local, init) in bindings {
+                    match self.shape(init) {
+                        Some(shape) => {
+                            saved.push((local, self.locals[local.0]));
+                            self.locals[local.0] = Some(shape);
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
-                self.shape(*body)?
+                if ok {
+                    result = self.shape(*body);
+                }
+                for (local, prev) in saved.into_iter().rev() {
+                    self.locals[local.0] = prev;
+                }
+                return result;
             }
-            // A definition's `:test` metadata: an inert test function set on
-            // the fresh function the definition's value is (light-cljs-1161),
-            // so an unread `deftest` is removed with its body. Only that
-            // property: a function's own `name` or `length` would throw.
-            SetGlobal { target, value }
+            // A definition's `:test` metadata on a fresh `fn` (light-cljs-1161),
+            // or a single-index numeric write to a freshly allocated numeric
+            // TypedArray (light-cljs-1200): neither escapes or throws.
+            SetGlobal { target, value } => match &program.exprs[target.0].kind {
+                Property { receiver, property }
+                    if &**property == "cljs$lang$test"
+                        && matches!(
+                            program.exprs[receiver.0].kind,
+                            Local(local)
+                                if self.locals[local.0]
+                                    .is_some_and(|shape| shape.fresh == FreshObject::Fn)
+                        ) =>
+                {
+                    self.shape(*value)?
+                }
+                JsIndex { receiver, indices } if indices.len() == 1 => {
+                    let recv = self.shape(*receiver)?;
+                    if !matches!(recv.fresh, FreshObject::TypedArray(_)) {
+                        return None;
+                    }
+                    let index = self.shape(indices[0])?;
+                    if index.ty != Type::NUMBER {
+                        return None;
+                    }
+                    let val = self.shape(*value)?;
+                    if val.ty != Type::NUMBER {
+                        return None;
+                    }
+                    val.without_fresh()
+                }
+                _ => return None,
+            },
+            // Single-index numeric read of a freshly allocated numeric
+            // TypedArray: cannot throw or invoke getters; in-bounds integer
+            // indices always yield a number, others yield number or undefined.
+            JsIndex { receiver, indices } => {
+                let [index] = indices.as_slice() else {
+                    return None;
+                };
+                let recv = self.shape(*receiver)?;
+                let FreshObject::TypedArray(len) = recv.fresh else {
+                    return None;
+                };
+                let index = self.shape(*index)?;
+                if index.ty != Type::NUMBER {
+                    return None;
+                }
                 if matches!(
-                    &program.exprs[target.0].kind,
-                    Property { receiver, property }
-                        if &**property == "cljs$lang$test"
-                            && matches!(program.exprs[receiver.0].kind,
-                                        Local(local) if self.fresh[local.0])
-                ) =>
-            {
-                self.shape(*value)?
+                    index.constant,
+                    Some(KnownConst::Number(k))
+                        if k.is_finite() && k >= 0.0 && k.fract() == 0.0 && k < len as f64
+                ) {
+                    Shape::of(Type::NUMBER)
+                } else {
+                    Shape::of(Type::NUMBER.union(Type::NIL))
+                }
             }
             DefinitionTest { value, .. } => self.shape(*value)?,
             If { test, yes, no } => {
-                self.shape(*test)?;
+                let test_shape = self.shape(*test)?;
+                if let Some(truth) = test_shape.known_truth() {
+                    return self.shape(if truth { *yes } else { *no });
+                }
                 let (yes, no) = (self.shape(*yes)?, self.shape(*no)?);
                 Shape::collection(
                     yes.ty.union(no.ty),
                     yes.plain && no.plain,
                     yes.elements.union(no.elements),
                 )
+            }
+            // An `assert` whose condition is provably truthy never evaluates
+            // its message, never throws, and yields `nil`.
+            Assert { test, .. } => {
+                let test_shape = self.shape(*test)?;
+                if test_shape.known_truth() == Some(true) {
+                    Shape::of_const(Type::NIL, KnownConst::Nil)
+                } else {
+                    return None;
+                }
             }
             WithMeta { value, metadata } => {
                 let arguments = [self.shape(*value)?, self.shape(*metadata)?];
@@ -1502,7 +1784,18 @@ impl<'p> Inert<'p> {
                     .collect::<Option<Vec<_>>>()?;
                 match program.exprs[callee.0].kind {
                     CoreFn(core) => self.core_call_shape(core, args, &arguments)?,
-                    Global(global) => Shape::opaque(self.construct(global, true)?),
+                    Global(global) => {
+                        if let Some(instance) = self.construct(global, true) {
+                            Shape::opaque(instance)
+                        } else if let Some((at, fn_expr)) = self.functions[global.0]
+                            && at < self.position
+                        {
+                            self.invoke_fn(fn_expr, &arguments)?
+                        } else {
+                            return None;
+                        }
+                    }
+                    Fn { .. } => self.invoke_fn(*callee, &arguments)?,
                     _ => return None,
                 }
             }
@@ -1511,18 +1804,127 @@ impl<'p> Inert<'p> {
             {
                 self.multimethod(args)?
             }
-            Construct { callee, args } => {
-                let Global(global) = program.exprs[callee.0].kind else {
-                    return None;
-                };
-                let instance = self.construct(global, false)?;
-                for arg in args {
-                    self.shape(*arg)?;
+            Construct { callee, args } => match program.exprs[callee.0].kind {
+                Global(global) => {
+                    let instance = self.construct(global, false)?;
+                    for arg in args {
+                        self.shape(*arg)?;
+                    }
+                    Shape::opaque(instance)
                 }
-                Shape::opaque(instance)
-            }
+                JsGlobal(js_global) => self.construct_typed_array(js_global, args)?,
+                _ => return None,
+            },
             _ => return None,
         })
+    }
+
+    /// Standard immutable (`writable: false, configurable: false`) ECMAScript
+    /// numeric constant property on `Math` or `Number`, when the host global
+    /// has not been mutated by the program.
+    fn builtin_constant(&self, root: &str, property: &str) -> Option<Shape> {
+        let bit = host_builtin_bit(root)?;
+        if (self.mutated_host_builtins & bit) != 0 {
+            return None;
+        }
+        let known = match root {
+            "Math" => matches!(
+                property,
+                "E" | "LN10" | "LN2" | "LOG2E" | "LOG10E" | "PI" | "SQRT1_2" | "SQRT2"
+            ),
+            "Number" => matches!(
+                property,
+                "EPSILON"
+                    | "MAX_SAFE_INTEGER"
+                    | "MAX_VALUE"
+                    | "MIN_SAFE_INTEGER"
+                    | "MIN_VALUE"
+                    | "NEGATIVE_INFINITY"
+                    | "POSITIVE_INFINITY"
+                    | "NaN"
+            ),
+            _ => false,
+        };
+        known.then_some(Shape::of(Type::NUMBER))
+    }
+
+    fn builtin_constant_global(&self, js_global: JsGlobalId) -> Option<Shape> {
+        let [root, property] = self.program.js_globals[js_global.0].path.as_slice() else {
+            return None;
+        };
+        self.builtin_constant(root, property)
+    }
+
+    /// Fresh `ArrayBuffer` or numeric TypedArray construction with provably
+    /// valid constant sizes/offsets and unmodified host constructor.
+    fn construct_typed_array(&mut self, js_global: JsGlobalId, args: &[ExprId]) -> Option<Shape> {
+        let [name] = self.program.js_globals[js_global.0].path.as_slice() else {
+            return None;
+        };
+        let bit = host_builtin_bit(name)?;
+        if (self.mutated_host_builtins & bit) != 0 {
+            return None;
+        }
+        let non_neg_int = |shape: Shape, max: usize| -> Option<usize> {
+            let Some(KnownConst::Number(n)) = shape.constant else {
+                return None;
+            };
+            (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= max as f64).then_some(n as usize)
+        };
+        if name == "ArrayBuffer" {
+            return match args {
+                [] => Some(Shape::fresh_array_buffer(0)),
+                [len] => {
+                    let bytes = non_neg_int(self.shape(*len)?, MAX_INERT_ARRAY_BUFFER_BYTES)?;
+                    Some(Shape::fresh_array_buffer(bytes))
+                }
+                _ => None,
+            };
+        }
+        let elem_size: usize = match name.as_str() {
+            "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => 1,
+            "Int16Array" | "Uint16Array" => 2,
+            "Int32Array" | "Uint32Array" | "Float32Array" => 4,
+            "Float64Array" => 8,
+            _ => return None,
+        };
+        match args {
+            [] => Some(Shape::fresh_typed_array(0)),
+            [arg0] => {
+                let s0 = self.shape(*arg0)?;
+                if let FreshObject::ArrayBuffer(bytes) = s0.fresh {
+                    (bytes.is_multiple_of(elem_size))
+                        .then_some(Shape::fresh_typed_array(bytes / elem_size))
+                } else {
+                    let count = non_neg_int(s0, MAX_INERT_ARRAY_BUFFER_BYTES / elem_size)?;
+                    Some(Shape::fresh_typed_array(count))
+                }
+            }
+            [arg0, arg1] => {
+                let s0 = self.shape(*arg0)?;
+                let FreshObject::ArrayBuffer(bytes) = s0.fresh else {
+                    return None;
+                };
+                let offset = non_neg_int(self.shape(*arg1)?, bytes)?;
+                let remaining = bytes - offset;
+                (offset.is_multiple_of(elem_size) && remaining.is_multiple_of(elem_size))
+                    .then_some(Shape::fresh_typed_array(remaining / elem_size))
+            }
+            [arg0, arg1, arg2] => {
+                let s0 = self.shape(*arg0)?;
+                let FreshObject::ArrayBuffer(bytes) = s0.fresh else {
+                    return None;
+                };
+                let offset = non_neg_int(self.shape(*arg1)?, bytes)?;
+                let length = non_neg_int(self.shape(*arg2)?, bytes / elem_size)?;
+                let end = length
+                    .checked_mul(elem_size)
+                    .and_then(|span| offset.checked_add(span))?;
+                (offset.is_multiple_of(elem_size) && end <= bytes)
+                    .then_some(Shape::fresh_typed_array(length))
+            }
+            _ => None,
+        }
     }
 
     /// Whether the value of the core value `core` may change while the
@@ -1564,7 +1966,23 @@ impl<'p> Inert<'p> {
         let types: Vec<_> = arguments.iter().map(|shape| shape.ty).collect();
         let call = core.operation().call(&types);
         if call.calls != Calls::Invoke {
-            return Some(Shape::of(self.core_call(core, arguments)?));
+            let returns = self.core_call(core, arguments)?;
+            let constant = if call.purity == Purity::Pure
+                && !(matches!(core, CoreFnId::Equal | CoreFnId::NotEqual) && self.equiv_by_name)
+            {
+                arguments
+                    .iter()
+                    .map(|shape| shape.constant.map(KnownConst::to_folding))
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|consts| crate::folding::evaluate(self.program, core, &consts))
+                    .and_then(KnownConst::from_folding)
+            } else {
+                None
+            };
+            return Some(match constant {
+                Some(constant) => Shape::of_const(returns, constant),
+                None => Shape::of(returns),
+            });
         }
         let element_wise = matches!(
             core,
@@ -1608,9 +2026,7 @@ impl<'p> Inert<'p> {
 
     /// The shape of what calling `function`, a `fn` literal or a core
     /// operation, on arguments of these shapes returns, when the call is
-    /// inert. A `fn` with one fixed method takes any number of arguments
-    /// (missing ones are nil); one with several needs a fixed method of that
-    /// many, since a mismatch throws (variadic methods are not followed).
+    /// inert.
     fn invoke(&mut self, function: ExprId, arguments: &[Shape]) -> Option<Shape> {
         let program = self.program;
         match &program.exprs[function.0].kind {
@@ -1621,29 +2037,54 @@ impl<'p> Inert<'p> {
                 }
                 Some(Shape::of(self.core_call(*core, arguments)?))
             }
-            ExprKind::Fn { methods, .. } if !program.macro_functions.contains(&function) => {
-                let method = match methods.as_slice() {
-                    [method] if method.rest.is_none() => method,
-                    _ => methods.iter().find(|method| {
-                        method.rest.is_none() && method.params.len() == arguments.len()
-                    })?,
-                };
-                // A call of an `^:async` method returns a Promise.
-                if method.asynchronous {
-                    return None;
-                }
-                for (index, param) in method.params.iter().enumerate() {
-                    self.locals[param.0] = Some(
-                        arguments
-                            .get(index)
-                            .copied()
-                            .unwrap_or(Shape::of(Type::NIL)),
-                    );
-                }
-                self.shape(method.body)
-            }
+            ExprKind::Fn { .. } => self.invoke_fn(function, arguments),
             _ => None,
         }
+    }
+
+    /// Evaluate a non-recursive, depth- and step-bounded call to a `fn`
+    /// literal `function` on `arguments`. A `fn` with one fixed method takes
+    /// any number of arguments (missing ones are nil); one with several needs
+    /// a fixed method of that many, since a mismatch throws (variadic methods
+    /// are not followed).
+    fn invoke_fn(&mut self, function: ExprId, arguments: &[Shape]) -> Option<Shape> {
+        let program = self.program;
+        let ExprKind::Fn { methods, .. } = &program.exprs[function.0].kind else {
+            return None;
+        };
+        if program.macro_functions.contains(&function)
+            || self.active_fns.len() >= MAX_INERT_CALL_DEPTH
+            || self.active_fns.contains(&function)
+        {
+            return None;
+        }
+        let method = match methods.as_slice() {
+            [method] if method.rest.is_none() => method,
+            _ => methods
+                .iter()
+                .find(|method| method.rest.is_none() && method.params.len() == arguments.len())?,
+        };
+        // A call of an `^:async` method returns a Promise.
+        if method.asynchronous {
+            return None;
+        }
+        let mut saved = Vec::with_capacity(method.params.len());
+        for (index, &param) in method.params.iter().enumerate() {
+            saved.push((param, self.locals[param.0]));
+            let arg = arguments
+                .get(index)
+                .copied()
+                .unwrap_or(Shape::of_const(Type::NIL, KnownConst::Nil))
+                .without_fresh();
+            self.locals[param.0] = Some(arg);
+        }
+        self.active_fns.push(function);
+        let result = self.shape(method.body);
+        self.active_fns.pop();
+        for (param, prev) in saved.into_iter().rev() {
+            self.locals[param.0] = prev;
+        }
+        result
     }
 
     /// A `hash-map` call that its compiler macro expanded: the `array` calls
@@ -1700,7 +2141,7 @@ impl<'p> Inert<'p> {
                 self.changeable |= self.changes(op);
                 true
             }
-            Global(global) => self.functions[global.0].is_some_and(|at| at < self.position),
+            Global(global) => self.functions[global.0].is_some_and(|(at, _)| at < self.position),
             _ => false,
         };
         let global_hierarchy = matches!(kind(hierarchy),
@@ -2646,6 +3087,11 @@ mod tests {
             let light = ProgramFacts::new_light(&p, &top_ids);
             assert_eq!(light.replaced_names(), full.replaced_names(), "{source}");
             assert_eq!(
+                light.mutated_host_builtins(),
+                full.mutated_host_builtins(),
+                "{source}"
+            );
+            assert_eq!(
                 light.core_protocols_intact(),
                 full.core_protocols_intact(),
                 "{source}"
@@ -2820,5 +3266,278 @@ mod tests {
             0xD800,
             u16::from(b']')
         ]));
+    }
+
+    /// Standard immutable ECMAScript `Math` and `Number` constant property
+    /// reads are inert at `Advanced` when their host global is not mutated;
+    /// unknown/writable properties, unknown globals, and mutated host globals
+    /// stay effectful (light-cljs-1200).
+    #[test]
+    fn advanced_inertness_handles_builtin_math_and_number_constants() {
+        // Pure immutable constants are dropped at Advanced, kept at Prepare.
+        assert_eq!(
+            removed(
+                "(def a Math/E) (def b Math/PI) (def c Math/LN2) (def d Math/SQRT2) \
+                 (def e (.-PI js/Math)) (def f Number/MAX_VALUE) (def g Number/EPSILON) \
+                 (def h (.-MIN_SAFE_INTEGER js/Number)) 42"
+            ),
+            [0, 8]
+        );
+        // Unrelated globalThis writes do not block Math/Number constants.
+        assert_eq!(
+            removed("(set! js/globalThis.myFlag 1) (def a Math/E) (def b Number/PI_NOPE) 42"),
+            [0, 1]
+        );
+        // Non-constant, writable, or unknown host properties stay roots.
+        for source in [
+            "(def a Math/sin) 42",
+            "(def a Math/customProp) 42",
+            "(def a Number/prototype) 42",
+            "(def a Number/isNaN) 42",
+            "(def a js/UnknownGlobal) 42",
+            "(def a js/UnknownGlobal.prop) 42",
+            "(def a (.-foo js/Object)) 42",
+        ] {
+            assert_eq!(removed(source), [0, 0], "{source}");
+        }
+        // Any program mutation or deletion of Math/Number (directly or through
+        // globalThis / Object / Reflect / js* hole) keeps the read as a root.
+        for source in [
+            "(set! js/Math nil) (def a Math/E) 42",
+            "(set! js/globalThis.Math nil) (def a Math/E) 42",
+            "(set! (.-Math js/globalThis) nil) (def a Math/E) 42",
+            "(aset js/globalThis \"Math\" nil) (def a Math/E) 42",
+            "(let [k \"Math\"] (aset js/globalThis k nil)) (def a Math/E) 42",
+            "(js-delete js/globalThis \"Math\") (def a Math/E) 42",
+            "(.defineProperty js/Object js/globalThis \"Math\" #js {:value nil}) (def a Math/E) 42",
+            "(js/Object.defineProperty js/globalThis \"Math\" #js {:value nil}) (def a Math/E) 42",
+            "(js/Object.assign js/globalThis #js {:Math nil}) (def a Math/E) 42",
+            "(js/Reflect.deleteProperty js/globalThis \"Math\") (def a Math/E) 42",
+            "(js* \"~{}\" js/Math) (def a Math/E) 42",
+            "(set! js/Number nil) (def a Number/MAX_VALUE) 42",
+        ] {
+            assert_eq!(removed(source), [0, 0], "{source}");
+        }
+    }
+
+    /// Freshly allocated `ArrayBuffer` and numeric TypedArray construction,
+    /// non-escaping local numeric writes (`aset`), and local numeric reads
+    /// (`aget`) are inert at `Advanced`; invalid sizes/offsets, non-fresh
+    /// buffers, BigInt typed arrays, non-numeric keys/values, and mutated
+    /// constructors stay roots (light-cljs-1200).
+    #[test]
+    fn advanced_inertness_handles_fresh_typed_arrays_and_rejects_impure_or_throwing() {
+        // Pure constructions, aligned views, local writes and reads.
+        assert_eq!(
+            removed(
+                "(def a (js/ArrayBuffer.)) \
+                 (def b (js/ArrayBuffer. 16)) \
+                 (def c (js/Int8Array. 4)) \
+                 (def d (js/Uint8Array.)) \
+                 (def e (js/Uint8ClampedArray. 4)) \
+                 (def f (js/Int16Array. 4)) \
+                 (def g (js/Uint16Array. 4)) \
+                 (def h (js/Int32Array. 4)) \
+                 (def i (js/Uint32Array. 4)) \
+                 (def j (js/Float32Array. 4)) \
+                 (def k (js/Float64Array. 4)) 42"
+            ),
+            [0, 11]
+        );
+        assert_eq!(
+            removed(
+                "(def v1 (let [a (js/ArrayBuffer. 8)] (js/Uint32Array. a))) \
+                 (def v2 (let [a (js/ArrayBuffer. 8)] (js/Uint32Array. a 4))) \
+                 (def v3 (let [a (js/ArrayBuffer. 12)] (js/Uint32Array. a 4 2))) \
+                 (def v4 (let [a (js/ArrayBuffer. 8) \
+                               f (js/Float64Array. a) \
+                               i (js/Uint32Array. a)] \
+                           (aset i 0 1) \
+                           (aset i 1 2) \
+                           (+ 1 (aget f 0)))) \
+                 (def v5 (let [u (js/Uint8Array. 4)] (zero? (aget u 99)))) \
+                 42"
+            ),
+            [0, 5]
+        );
+        // Possibly-throwing or impure cases MUST stay roots.
+        for source in [
+            // Invalid / unbounded / dynamic ArrayBuffer lengths or options.
+            "(def a (js/ArrayBuffer. -1)) 42",
+            "(def a (js/ArrayBuffer. 1.5)) 42",
+            "(def a (js/ArrayBuffer. ##NaN)) 42",
+            "(def a (js/ArrayBuffer. ##Inf)) 42",
+            "(def a (js/ArrayBuffer. 100000)) 42",
+            "(def a (js/ArrayBuffer. 4 #js {:maxByteLength 8})) 42",
+            "(def a (js/ArrayBuffer. \"4\")) 42",
+            // Misaligned or out-of-range TypedArray views.
+            "(def a (let [b (js/ArrayBuffer. 3)] (js/Uint32Array. b))) 42",
+            "(def a (let [b (js/ArrayBuffer. 8)] (js/Uint32Array. b 2))) 42",
+            "(def a (let [b (js/ArrayBuffer. 8)] (js/Uint32Array. b 12))) 42",
+            "(def a (let [b (js/ArrayBuffer. 8)] (js/Uint32Array. b 4 2))) 42",
+            "(def a (let [b (js/ArrayBuffer. 8)] (js/Uint32Array. b -4))) 42",
+            // Excessive TypedArray length.
+            "(def a (js/Float64Array. 20000)) 42",
+            // BigInt typed arrays reject number writes and return BigInt.
+            "(def a (js/BigInt64Array. 4)) 42",
+            "(def a (js/BigUint64Array. 4)) 42",
+            // Non-fresh external buffer or typed array (mutation/read observes/affects shared state).
+            "(def g (js/ArrayBuffer. 8)) (def a (js/Uint32Array. g)) 42",
+            "(def g (js/Uint32Array. 2)) (def a (aset g 0 1)) 42",
+            "(def g (js/Uint32Array. 2)) (def a (aget g 0)) 42",
+            "(defn mutate [t] (aset t 0 1)) (def g (js/Uint32Array. 2)) (def a (mutate g)) 42",
+            // Non-numeric index or value in aset (can throw or call valueOf).
+            "(def a (let [t (js/Uint32Array. 2)] (aset t \"length\" 99) t)) 42",
+            "(def a (let [t (js/Uint32Array. 2)] (aset t 0 #js {:valueOf (fn [] 1)}) t)) 42",
+            "(def a (let [t (js/Uint32Array. 2)] (aset t 0 (js/Symbol. \"x\")) t)) 42",
+            // Multi-index aset/aget throws TypeError.
+            "(def a (let [t (js/Uint32Array. 2)] (aset t 0 0 1) t)) 42",
+            "(def a (let [t (js/Uint32Array. 2)] (aget t 0 0))) 42",
+            // Out-of-bounds aget yields number|nil, not number, so `+` is rejected.
+            "(def a (let [t (js/Float64Array. 1)] (+ 1 (aget t 5)))) 42",
+            // Mutated constructor disables typed-array purity.
+            "(set! js/ArrayBuffer nil) (def a (js/ArrayBuffer. 4)) 42",
+            "(set! js/Uint32Array nil) (def a (js/Uint32Array. 4)) 42",
+        ] {
+            assert_eq!(removed(source), [0, 0], "{source}");
+        }
+    }
+
+    /// Earlier single-definition scalar globals, pure local helper calls,
+    /// provably-true `assert`s, and constant `if` branches are inert at
+    /// `Advanced`; failing/unknown asserts, recursion, loops, side effects,
+    /// mutable/dynamic globals, and budget overflows stay roots (light-cljs-1200).
+    #[test]
+    fn advanced_inertness_handles_scalar_defs_pure_helpers_and_asserts() {
+        // Pure scalar defs + chained pure helper calls + passing assert + fresh buffers.
+        assert_eq!(
+            removed(
+                "(def lo-bound -1022) \
+                 (def hi-bound 1023) \
+                 (defn probe [] \
+                   (let [a (js/ArrayBuffer. 4) \
+                         i (js/Uint32Array. a) \
+                         b (js/Uint8Array. a)] \
+                     (aset i 0 0x33221100) \
+                     (zero? (aget b 0)))) \
+                 (defonce little-endian? (probe)) \
+                 (def hi (if little-endian? 1 0)) \
+                 (def lo (- 1 hi)) \
+                 (defn pack [h l] \
+                   (let [a (js/ArrayBuffer. 8) \
+                         f (js/Float64Array. a) \
+                         i (js/Uint32Array. a)] \
+                     (aset i lo l) \
+                     (aset i hi h) \
+                     (aget f 0))) \
+                 (defn checked-pow [n] \
+                   (assert (and (>= n lo-bound) (<= n hi-bound))) \
+                   (pack (bit-and (bit-shift-left (+ n 1023) 20) 0x7FF00000) 0)) \
+                 (def up (checked-pow 512)) \
+                 (def down (checked-pow -512)) \
+                 42"
+            ),
+            [0, 10]
+        );
+        // Direct fn literal IIFE, constant-branch if skipping a throw,
+        // repeated calls with distinct arguments (no stale parameter state),
+        // and `BooleanHint` on a truthy boolean return.
+        assert_eq!(
+            removed(
+                "(def a ((fn [x] (+ x 1)) 5)) \
+                 (defn safe-div [x] (if (> x 0) x (throw (js/Error. \"neg\")))) \
+                 (def b (safe-div 5)) \
+                 (defn pos-only [x] (assert (pos? x)) x) \
+                 (def c [(pos-only 1) (pos-only 2)]) \
+                 (defn ^boolean always-true [] true) \
+                 (def d (if (always-true) 1 (throw (js/Error. \"dead\")))) \
+                 42"
+            ),
+            [0, 7]
+        );
+        // Failing assert, unknown assert, second call failing, BooleanHint on 0,
+        // recursion, loops, side effects, dynamic/reassigned/forward globals,
+        // arity mismatch, async, and depth cap MUST stay roots in `Inert`
+        // (tested with `no_inlining` and `no_folding` so single-use wrappers or
+        // constant globals are not simplified before `Inert` rejects them).
+        let removed_inert_only = |source: &str| {
+            let p = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
+            let mut options = ApplicationOptions::new(OptimizationLevel::Advanced);
+            options.no_inlining = true;
+            options.no_folding = true;
+            prepare_application(&p, options).stats().removed_definitions
+        };
+        for source in [
+            "(defn f [n] (assert (and (>= n -10) (<= n 10))) n) (def a (f 20)) 42",
+            "(defn f [x] (assert (pos? x)) x) (def a [(f 1) (f -1)]) 42",
+            "(defn f [x] (assert (pos? x)) x) \
+             (def a (f (if (zero? (aget (js/Uint8Array. 1) 0)) 1 -1))) 42",
+            "(defn ^boolean zero-val [] 0) (def a (assert (zero-val))) 42",
+            "(defn inf [x] (inf x)) (def a (inf 1)) 42",
+            "(declare g) (defn f [x] (g x)) (defn g [x] (f x)) (def a (f 1)) 42",
+            "(defn loopy [n] (loop [i n] (if (pos? i) (recur (dec i)) 0))) (def a (loopy 5)) 42",
+            "(defn noisy [x] (js/console.log x) x) (def a (noisy 1)) 42",
+            "(declare f) (def a (f 1)) (defn f [x] x) 42",
+            "(defn f ([x] x) ([x y] (+ x y))) (def a (f 1 2 3)) 42",
+            "(defn ^:async f [x] x) (def a (f 1)) 42",
+            "(declare x) (def a (+ x 1)) (def x 10) 42",
+            "(def x 10) (set! x \"s\") (def a (+ x 1)) 42",
+            "(def ^:dynamic *x* 10) (def a (+ *x* 1)) 42",
+            "(def x 10) (def x 20) (def a (+ x 1)) 42",
+            // Exceeding MAX_INERT_CALL_DEPTH (8) stays conservative.
+            "(defn f0 [x] x) (defn f1 [x] (f0 x)) (defn f2 [x] (f1 x)) \
+             (defn f3 [x] (f2 x)) (defn f4 [x] (f3 x)) (defn f5 [x] (f4 x)) \
+             (defn f6 [x] (f5 x)) (defn f7 [x] (f6 x)) (defn f8 [x] (f7 x)) \
+             (def a (f8 1)) 42",
+            // Exceeding MAX_INERT_CALL_STEPS (512) inside branching pure calls stays conservative.
+            "(defn b0 [x] (+ x 1)) \
+             (defn b1 [x] (+ (b0 x) (b0 x) (b0 x))) \
+             (defn b2 [x] (+ (b1 x) (b1 x) (b1 x))) \
+             (defn b3 [x] (+ (b2 x) (b2 x) (b2 x))) \
+             (defn b4 [x] (+ (b3 x) (b3 x) (b3 x))) \
+             (def a (b4 1)) 42",
+        ] {
+            assert_eq!(removed_inert_only(source), 0, "{source}");
+        }
+        // Within MAX_INERT_CALL_DEPTH (8), a pure call chain is dropped by `Inert` alone.
+        assert_eq!(
+            removed_inert_only(
+                "(defn f0 [x] x) (defn f1 [x] (f0 x)) (defn f2 [x] (f1 x)) \
+                 (defn f3 [x] (f2 x)) (defn f4 [x] (f3 x)) (defn f5 [x] (f4 x)) \
+                 (defn f6 [x] (f5 x)) (defn f7 [x] (f6 x)) \
+                 (def a (f7 1)) 42"
+            ),
+            9
+        );
+        // Reading an earlier scalar def that itself read a changeable core var
+        // (`*print-fn*`) is removable when unread, and stays pinned (not movable)
+        // when retained for chunked builds.
+        let p = crate::analyze(
+            "(def a (boolean *print-fn*)) (def b (not a)) b",
+            &crate::parse("(def a (boolean *print-fn*)) (def b (not a)) b").unwrap(),
+        )
+        .unwrap();
+        let prepared =
+            prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Advanced));
+        let mut top = Vec::new();
+        flatten(prepared.program(), prepared.program().root, true, &mut top);
+        let def_b = top
+            .iter()
+            .map(|(id, _)| *id)
+            .find(|id| {
+                matches!(
+                    prepared.program().exprs[id.0].kind,
+                    ExprKind::Def { global, .. } if prepared.program().globals[global.0].name == "b"
+                )
+            })
+            .expect("retained def b");
+        assert!(
+            !prepared.movable(def_b),
+            "def b read changeable scalar def a and must stay pinned"
+        );
+        assert_eq!(
+            removed("(def a (boolean *print-fn*)) (def b (not a)) 42"),
+            [0, 2]
+        );
     }
 }

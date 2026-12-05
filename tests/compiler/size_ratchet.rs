@@ -668,3 +668,77 @@ fn cljs_math_sqrt_and_floor_div_drops_bit_twiddling_and_unused_functions() {
         bit_twiddling.len()
     );
 }
+
+/// light-cljs-1200: at `Advanced`, an unused `(:require [cljs.math])` or
+/// `(:require [clojure.math])` drops all unused top-level defs (`E`, `PI`,
+/// `little-endian?`, `HI`/`LO`, `Zero`, `power-of-two` calls, etc.) through
+/// general purity rules, matching the no-require baseline byte-for-byte.
+#[test]
+fn cljs_math_unused_require_drops_all_top_level_defs() {
+    let baseline_fixture = NamespaceFixture {
+        name: "unused-math-baseline",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (js/console.log 1)
+             nil",
+        )],
+        ceilings: [0, 0, 0],
+        removed: [0, 0, 0],
+        printed: "",
+    };
+    let baseline = emit(
+        &namespace_program(&baseline_fixture),
+        OptimizationLevel::Advanced,
+    );
+    for (req, files) in [
+        (
+            "cljs.math",
+            &[(
+                "app/main.cljs",
+                "(ns app.main (:require [cljs.math]))\n(js/console.log 1)\nnil",
+            )][..],
+        ),
+        (
+            "clojure.math",
+            &[(
+                "app/main.cljs",
+                "(ns app.main (:require [clojure.math]))\n(js/console.log 1)\nnil",
+            )][..],
+        ),
+    ] {
+        let fixture = NamespaceFixture {
+            name: req,
+            entry: "app.main",
+            files,
+            ceilings: [0, 0, 0],
+            removed: [0, 0, 0],
+            printed: "",
+        };
+        let js = emit(&namespace_program(&fixture), OptimizationLevel::Advanced);
+        for forbidden in [
+            "Math",
+            "ArrayBuffer",
+            "Uint32Array",
+            "Float64Array",
+            "Uint8Array",
+            "Assert failed",
+            "857870592",
+            "2146435072",
+        ] {
+            assert!(
+                !js.contains(forbidden),
+                "unused {req} require at advanced unexpectedly kept {forbidden:?}: {js}"
+            );
+        }
+        assert_eq!(
+            js.len(),
+            baseline.len(),
+            "unused {req} require ({} B) should match baseline ({} B): {js}",
+            js.len(),
+            baseline.len()
+        );
+        assert_eq!(printed(&js), "1\nnull\n", "{req}");
+    }
+}

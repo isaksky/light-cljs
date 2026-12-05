@@ -2173,7 +2173,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              nil",
         )],
         ceilings: [1_394_000, 1_394_000, 199_000],
-        removed: [0, 0, 224],
+        removed: [0, 0, 227],
         printed: "{:a 1,\n :b [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19],\n :c #{:y :z :x}, \n :d (foo bar baz)}\n\nnull\n",
     },
     NamespaceFixture {
@@ -2186,14 +2186,15 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (cl-format true \"~a is ~:r: ~{~d~^, ~}~%\" \"Bob\" 3 [10 20 30])
              nil",
         )],
-        ceilings: [1_394_000, 1_394_000, 257_000],
+        ceilings: [1_394_000, 1_394_000, 256_000],
         removed: [0, 0, 111],
         printed: "Bob is third: 10, 20, 30\n\nnull\n",
     },
     // A program that requires bundled `cljs.math` (via the `clojure.math`
-    // fallback) and calls only `sqrt` and `floor-div` (light-cljs-1196): at
-    // `advanced`, the top-level endianness probe and private constants stay
-    // small and do not keep the bit-twiddling functions alive.
+    // fallback) and calls only `sqrt` and `floor-div` (light-cljs-1196,
+    // light-cljs-1200): at `advanced`, general purity rules also drop the
+    // unused top-level `Math` constants, fresh typed-array initializers, and
+    // pure helper calls (`E`, `PI`, `little-endian?`, `Zero`, `power-of-two`).
     NamespaceFixture {
         name: "cljs-math-basic",
         entry: "app.main",
@@ -2204,8 +2205,24 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (prn (m/sqrt 9) (m/floor-div 7 2))
              nil",
         )],
-        ceilings: [948_000, 910_000, 30_000],
-        removed: [0, 53, 62],
+        ceilings: [948_000, 910_000, 29_000],
+        removed: [0, 53, 77],
         printed: "3 3\nnull\n",
+    },
+    // A program that requires bundled `cljs.math` and uses none of it
+    // (light-cljs-1200): at `advanced`, general purity rules drop every unused
+    // top-level def, leaving only the entry form.
+    NamespaceFixture {
+        name: "cljs-math-require",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [cljs.math]))
+             (js/console.log 1)
+             nil",
+        )],
+        ceilings: [948_000, 908_000, 200],
+        removed: [0, 56, 79],
+        printed: "1\nnull\n",
     },
 ];
