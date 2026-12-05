@@ -1985,8 +1985,16 @@ fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
 
     // Hooks in the compile-time half appear once each in manifest.json.
     let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
-    assert_eq!(manifest.matches("\"app.two/cljc-before\"").count(), 1, "{manifest}");
-    assert_eq!(manifest.matches("\"app.two/cljc-after\"").count(), 1, "{manifest}");
+    assert_eq!(
+        manifest.matches("\"app.two/cljc-before\"").count(),
+        1,
+        "{manifest}"
+    );
+    assert_eq!(
+        manifest.matches("\"app.two/cljc-after\"").count(),
+        1,
+        "{manifest}"
+    );
 
     // Var :file metadata and runtime output.
     let node_bin = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
@@ -2003,8 +2011,16 @@ fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{stdout}");
     assert_eq!(lines[0], "CLJC_MARKER_TOKEN macro:LCLJS_MARKER_TOKEN");
-    assert!(lines[1].ends_with("app/two.cljc"), "Var :file for cljc-val: {}", lines[1]);
-    assert!(lines[2].ends_with("app/two.lcljs"), "Var :file for lcljs-val: {}", lines[2]);
+    assert!(
+        lines[1].ends_with("app/two.cljc"),
+        "Var :file for cljc-val: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].ends_with("app/two.lcljs"),
+        "Var :file for lcljs-val: {}",
+        lines[2]
+    );
 
     // Node --enable-source-maps stack traces name the right half and line.
     let key = light_cljs::dev_build::dev_key(None, "app.main");

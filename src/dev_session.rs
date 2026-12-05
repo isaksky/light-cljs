@@ -1720,7 +1720,7 @@ fn is_directive(text: &str, nodes: &[crate::parser::Node], root: crate::parser::
             let NodeKind::Collection { children, .. } = &nodes[branches.0].kind else {
                 return false;
             };
-            children.chunks_exact(2).any(|pair| {
+            children.as_chunks::<2>().0.iter().any(|pair| {
                 let expr = pair[1];
                 if *splicing {
                     let NodeKind::Collection { children, .. } = &nodes[expr.0].kind else {

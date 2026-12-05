@@ -865,7 +865,10 @@ fn revise_tracks_two_file_compile_half_transitions() {
     let a_cljs = manifest.record(id(&manifest, "a")).source.file.clone();
     let a_cljc = a_cljs.strip_suffix(".cljs").unwrap().to_owned() + ".cljc";
     let a_lcljs = a_cljs.strip_suffix(".cljs").unwrap().to_owned() + ".lcljs";
-    assert_eq!(manifest.record(id(&manifest, "a")).source.compile_half, None);
+    assert_eq!(
+        manifest.record(id(&manifest, "a")).source.compile_half,
+        None
+    );
 
     // 1. Add `a.cljc` beside `a.cljs`: becomes a two-file namespace.
     let add_cljc: HashMap<String, Revision> = [(
@@ -883,7 +886,10 @@ fn revise_tracks_two_file_compile_half_transitions() {
     assert_eq!(rec.source.file, a_cljs);
     assert_eq!(rec.source.kind, SourceKind::Cljs);
     assert_eq!(
-        rec.source.compile_half.as_deref().map(|h| (h.file.as_str(), h.kind)),
+        rec.source
+            .compile_half
+            .as_deref()
+            .map(|h| (h.file.as_str(), h.kind)),
         Some((a_cljc.as_str(), SourceKind::Cljc))
     );
     let lookup = two_file.lookup(rec.source.lookup);
@@ -909,7 +915,10 @@ fn revise_tracks_two_file_compile_half_transitions() {
     assert_eq!(rec.source.file, a_lcljs);
     assert_eq!(rec.source.kind, SourceKind::Lcljs);
     assert_eq!(
-        rec.source.compile_half.as_deref().map(|h| (h.file.as_str(), h.kind)),
+        rec.source
+            .compile_half
+            .as_deref()
+            .map(|h| (h.file.as_str(), h.kind)),
         Some((a_cljc.as_str(), SourceKind::Cljc))
     );
     let lookup = lcljs_two_file.lookup(rec.source.lookup);
@@ -974,7 +983,10 @@ fn revise_tracks_two_file_compile_half_transitions() {
     assert_eq!(rec.source.file, "extra.lcljs");
     assert_eq!(rec.source.kind, SourceKind::Lcljs);
     assert_eq!(
-        rec.source.compile_half.as_deref().map(|h| (h.file.as_str(), h.kind)),
+        rec.source
+            .compile_half
+            .as_deref()
+            .map(|h| (h.file.as_str(), h.kind)),
         Some(("extra.cljc", SourceKind::Cljc))
     );
     let lookup = with_extra.lookup(rec.source.lookup);

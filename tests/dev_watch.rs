@@ -4272,7 +4272,11 @@ fn watch_deleting_lcljs_with_cljs_fallback_recompiles_from_cljs() {
 #[cfg(light_v8)]
 /// Resolve zero-based `(gen_line, gen_col)` through Source Map v3 `mappings`
 /// into `(source_url, orig_line_0based, orig_col_0based)`.
-fn resolve_source_map(map_json: &str, gen_line: usize, gen_col: usize) -> Option<(String, u32, u32)> {
+fn resolve_source_map(
+    map_json: &str,
+    gen_line: usize,
+    gen_col: usize,
+) -> Option<(String, u32, u32)> {
     let map = light_cljs::dev_server::Json::parse(map_json).ok()?;
     let mappings = map.get("mappings")?.as_str()?;
     let light_cljs::dev_server::Json::Array(sources) = map.get("sources")? else {
@@ -4382,8 +4386,16 @@ fn watch_two_file_edit_each_half_macro_propagation_hooks_and_source_maps() {
         ]
     );
     let manifest = watch.read("manifest.json");
-    assert_eq!(manifest.matches("\"app.macros/cljc-before\"").count(), 1, "{manifest}");
-    assert_eq!(manifest.matches("\"app.macros/cljc-after\"").count(), 1, "{manifest}");
+    assert_eq!(
+        manifest.matches("\"app.macros/cljc-before\"").count(),
+        1,
+        "{manifest}"
+    );
+    assert_eq!(
+        manifest.matches("\"app.macros/cljc-after\"").count(),
+        1,
+        "{manifest}"
+    );
     let map = watch.read("app.macros.js.map");
     assert!(
         map.contains("app/macros.cljc") && map.contains("app/macros.lcljs"),
@@ -4475,7 +4487,9 @@ fn watch_two_file_edit_each_half_macro_propagation_hooks_and_source_maps() {
     // Applying a single reload step runs the `.cljc` hooks once, not once per half.
     assert_eq!(
         watch.reload(&["app.macros.js", "app.view.js"]),
-        record("start\nCLJC_V1:clicks=[1]\nreloading\nCLJC_V3:clicks-><2>LCLJS_V3\n[:before :after]\n")
+        record(
+            "start\nCLJC_V1:clicks=[1]\nreloading\nCLJC_V3:clicks-><2>LCLJS_V3\n[:before :after]\n"
+        )
     );
     let _ = dir;
 }
@@ -4944,12 +4958,14 @@ fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
         .unwrap();
     let report = String::from_utf8(run_out.stdout).unwrap();
     assert!(
-        report.contains("FAIL in (runtime-half-check)")
-            && report.contains("app/two_test.lcljs:"),
+        report.contains("FAIL in (runtime-half-check)") && report.contains("app/two_test.lcljs:"),
         "expected cljs.test failure report to name app/two_test.lcljs, got:\n{report}"
     );
     // Also fail the assertion inside `app/two_test.cljc` and verify `:file` names `.cljc`.
-    file_watch::save(&cljc_path, &cljc_orig.replace("(is (= 1 1))", "(is (= 1 2))"));
+    file_watch::save(
+        &cljc_path,
+        &cljc_orig.replace("(is (= 1 1))", "(is (= 1 2))"),
+    );
     node_watch.until("[:node-test] tests failed");
     let run_out = Command::new(&node_bin)
         .arg(project.join("out/node-test/index.js"))
@@ -4957,8 +4973,7 @@ fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
         .unwrap();
     let report = String::from_utf8(run_out.stdout).unwrap();
     assert!(
-        report.contains("FAIL in (cljc-half-check)")
-            && report.contains("app/two_test.cljc:"),
+        report.contains("FAIL in (cljc-half-check)") && report.contains("app/two_test.cljc:"),
         "expected cljs.test failure report to name app/two_test.cljc, got:\n{report}"
     );
     file_watch::save(&cljc_path, &cljc_orig);
@@ -4974,7 +4989,10 @@ fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
         file_watch::node_runtime(&out, &format!("http://{address}/browser-test/events"), 2);
     runtime.until("message load replay");
 
-    file_watch::save(&cljc_path, &cljc_orig.replace("(is (= 1 1))", "(is (= 1 2))"));
+    file_watch::save(
+        &cljc_path,
+        &cljc_orig.replace("(is (= 1 1))", "(is (= 1 2))"),
+    );
     let (_, step) = browser_watch.until("[:browser-test] recompiled ");
     assert!(
         step.starts_with("[:browser-test] recompiled app.two-test, light-cljs.test-runner in "),
