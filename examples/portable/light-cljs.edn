@@ -1,0 +1,12 @@
+;; Portable-source example: a two-file namespace (app.format), a :lcljs reader
+;; conditional branch, and a .lcljs override (vendor.clock) in a separate source
+;; root. From this directory or below it:
+;;   light-cljs release portable   optimized build in out/release
+;;   light-cljs compile portable   reloadable dev build in out/dev
+{:source-paths ["src" "overrides" "vendor"]
+ :builds
+ {:portable
+  {:target :esm
+   :output-dir "out/release"
+   :modules {:main {:entries [app.main]}}
+   :dev {:output-dir "out/dev"}}}}
