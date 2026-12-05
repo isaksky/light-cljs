@@ -6,6 +6,10 @@
 ;   the terms of this license.
 ;   You must not remove this notice, or any other, from this software.
 
+;;; Adapted for light-cljs from ClojureScript's clojure/data.cljs; departure:
+;;; diff-associative wraps (keys a) and (keys b) with `set` before calling
+;;; clojure.set/union, because the bundled clojure.set rejects non-set seqs.
+
 (ns 
   ^{:author "Stuart Halloway",
     :doc "Non-core data functions."}

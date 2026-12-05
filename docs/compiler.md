@@ -1002,11 +1002,13 @@ works on both compilers stays in the `:cljs` branch.
 
 ## Compiler-owned standard libraries and stream reading
 
-`clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.template`, `cljs.reader`,
-`clojure.edn`, `cljs.test`, `cljs.pprint`, `light.lazy` and `light.build` are embedded first-party sources (`src/compiler_libraries/`) compiled by the
-ordinary namespace resolver. Explicit source roots take precedence, as for other
-namespaces. Runtime imports, aliases, refers and unmarked macro helpers use the
-same sources and JavaScript runtime.
+`clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`,
+`clojure.template`, `cljs.reader`, `clojure.edn`, `cljs.test`, `cljs.pprint`,
+`light.lazy` and `light.build` are embedded first-party sources
+(`src/compiler_libraries/`) compiled by the ordinary namespace resolver.
+Explicit source roots take precedence, as for other namespaces. Runtime imports,
+aliases, refers and unmarked macro helpers use the same sources and JavaScript
+runtime.
 
 `clojure.string` includes all 20 public functions, with UTF-16 text and JavaScript
 regular expressions. Set projection drops relation metadata, retains row metadata
