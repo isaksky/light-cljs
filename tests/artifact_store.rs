@@ -160,6 +160,7 @@ fn publish_all(store: &Store, built: &Built) {
                 manifest: &built.manifest,
                 id,
                 text: &built.files[id.0 as usize].1,
+                compile_half_text: None,
                 sources: &built.provider,
             },
         );
@@ -309,6 +310,7 @@ fn child() {
                             manifest: &built.manifest,
                             id,
                             text: &built.files[id.0 as usize].1,
+                            compile_half_text: None,
                             sources: &built.provider,
                         },
                     ) {
@@ -1322,6 +1324,7 @@ fn a_required_source_that_becomes_invalid_utf8_refuses_publication() {
             manifest: &built.manifest,
             id: main_id,
             text: &built.files[main_id.0 as usize].1,
+            compile_half_text: None,
             sources: &built.provider,
         },
     );

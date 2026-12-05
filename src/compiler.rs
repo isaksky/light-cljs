@@ -2070,6 +2070,16 @@ fn found_file(loaded: &Result<Option<SourceInput>, LoadError>) -> Option<String>
         .and_then(|input| input.as_ref().map(|input| input.file.clone()))
 }
 
+/// The compile-time `.cljc` half a provider's answer names, for a manifest
+/// lookup.
+fn found_compile_half(loaded: &Result<Option<SourceInput>, LoadError>) -> Option<String> {
+    loaded.as_ref().ok().and_then(|input| {
+        input
+            .as_ref()
+            .and_then(|input| input.compile_half.as_deref().map(|(file, _)| file.clone()))
+    })
+}
+
 /// A require of a parsed source for the manifest: as written, its target,
 /// its form and the job-numbered lookups that resolved it.
 type ParsedRequire = (
@@ -2310,6 +2320,7 @@ struct JobLookup {
     namespace: String,
     candidates: Vec<crate::dependency_manifest::Candidate>,
     found: Option<String>,
+    compile_half_found: Option<String>,
 }
 
 /// The build generation of each pooled load phase, so that a completion
@@ -2379,6 +2390,7 @@ fn run_parse_job(
                 namespace: namespace.to_owned(),
                 candidates,
                 found: found_file(&loaded),
+                compile_half_found: found_compile_half(&loaded),
             });
             loaded
         } else {
@@ -2572,6 +2584,7 @@ impl Loader<'_> {
                     requester: requesting,
                     candidates,
                     found: found_file(&loaded),
+                    compile_half_found: found_compile_half(&loaded),
                 });
                 loaded
             }
@@ -2752,6 +2765,7 @@ impl Loader<'_> {
                                 requester: requester.clone(),
                                 candidates: lookup.candidates,
                                 found: lookup.found,
+                                compile_half_found: lookup.compile_half_found,
                             }
                         }));
                 }
@@ -2811,6 +2825,12 @@ impl Loader<'_> {
                     kind: SourceKind::from_path(&file.path),
                     origin,
                     lookup: LookupId(base + lookup),
+                    compile_half: file.compile_half.as_deref().map(|cljc| {
+                        Box::new(crate::dependency_manifest::CompileHalfIdentity {
+                            file: cljc.path_display.clone(),
+                            kind: SourceKind::from_path(&cljc.path),
+                        })
+                    }),
                     requires,
                 });
         }
@@ -3393,10 +3413,14 @@ fn key_pending_capture(
     cache: &mut crate::compile_cache::CompileCache,
 ) -> Result<Option<crate::compile_cache::Publication>, NamespaceCompileError> {
     let file = &ordered[capture.index];
+    let compile_half_text = file
+        .compile_half
+        .as_deref()
+        .map(|cljc| cljc.source.as_str());
     if !deferred.looked_up {
         let cancelled = || macros.halted(control).is_some();
         let cached = cache
-            .lookup(record, &file.source, sources, &cancelled)
+            .lookup(record, &file.source, compile_half_text, sources, &cancelled)
             .map_err(|message| {
                 NamespaceCompileError::new(format!("loading {}: {message}", file.name))
             })?;
@@ -3411,6 +3435,7 @@ fn key_pending_capture(
             source_index: capture.index,
             source_name: deferred.source_name.as_deref().unwrap_or(&file.name),
             text: &file.source,
+            compile_half_text,
             forms: &deferred.forms,
             units_end: capture.units.end,
             registrations_end: capture.registrations,
@@ -3447,6 +3472,7 @@ fn key_pending_capture(
     Ok(cache.analyzed(
         record,
         &file.source,
+        compile_half_text,
         macros,
         analysis.program_namespaces(),
         declarations,
@@ -3595,7 +3621,17 @@ fn merge_namespace(
     match (cache, publication) {
         (Some(cache), PendingPublication::Keyed(publication)) => {
             if let Some(publication) = publication {
-                cache.publish(*publication, &file.source, sources, capture.artifact);
+                let compile_half_text = file
+                    .compile_half
+                    .as_deref()
+                    .map(|cljc| cljc.source.as_str());
+                cache.publish(
+                    *publication,
+                    &file.source,
+                    compile_half_text,
+                    sources,
+                    capture.artifact,
+                );
             }
         }
         _ => {
@@ -3707,11 +3743,6 @@ fn analyze_entry(
     analysis.unit_slots = parse_slots(slots);
     if let Some(cache) = cache.as_deref_mut() {
         cache.set_slots(analysis.unit_slots);
-        for file in &loader.ordered {
-            if file.compile_half.is_some() {
-                cache.note_two_file(&file.name);
-            }
-        }
     }
     #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
     let fresh_isolates = perturbation.as_ref().is_some_and(|p| p.fresh_isolates);
@@ -3936,13 +3967,6 @@ fn analyze_entry(
                 })?;
             }
             compile_stats::add(&mut lazy_parse, started);
-            if let Some(cache) = cache.as_deref_mut() {
-                for file in &loader.ordered[loaded..] {
-                    if file.compile_half.is_some() {
-                        cache.note_two_file(&file.name);
-                    }
-                }
-            }
             if let Some(trees) = &mut trees {
                 trees.loaded(&loader.ordered);
             }
@@ -4126,7 +4150,16 @@ fn analyze_entry(
                             build_control.as_ref().is_some_and(|c| c.check().is_err())
                                 || session_control.as_ref().is_some_and(|c| c.check().is_err())
                         });
-                    let text_of = |i: usize| loader.ordered[i].source.as_str();
+                    let text_of = |i: usize| {
+                        let source = &loader.ordered[i];
+                        (
+                            source.source.as_str(),
+                            source
+                                .compile_half
+                                .as_deref()
+                                .map(|cljc| cljc.source.as_str()),
+                        )
+                    };
                     cache
                         .lookup_batched(record, index, &text_of, sources, cancelled)
                         .map_err(|message| {
@@ -4140,6 +4173,10 @@ fn analyze_entry(
             let installed = if let Some(artifact) = cached {
                 let started = compile_stats::start(timed);
                 let path = file.path.to_string_lossy();
+                let compile_half = file
+                    .compile_half
+                    .as_deref()
+                    .map(|cljc| (cljc.path_display.as_str(), cljc.source.as_str()));
                 let globals_before = analysis.globals_len();
                 let has_patches = !artifact.patches.is_empty();
                 let outcome = analysis.install_validated(
@@ -4148,6 +4185,7 @@ fn analyze_entry(
                         namespace: &file.name,
                         path: &path,
                         text: &file.source,
+                        compile_half,
                         entry: index == entry_index,
                         options,
                         control,
@@ -4190,6 +4228,10 @@ fn analyze_entry(
             } else if let Some(artifact) = install.and_then(|lookup| lookup(&file.name)) {
                 let started = compile_stats::start(timed);
                 let path = file.path.to_string_lossy();
+                let compile_half = file
+                    .compile_half
+                    .as_deref()
+                    .map(|cljc| (cljc.path_display.as_str(), cljc.source.as_str()));
                 let globals_before = analysis.globals_len();
                 let outcome = analysis.install(
                     artifact,
@@ -4197,6 +4239,7 @@ fn analyze_entry(
                         namespace: &file.name,
                         path: &path,
                         text: &file.source,
+                        compile_half,
                         entry: index == entry_index,
                         options,
                         control,
@@ -4425,6 +4468,10 @@ fn analyze_entry(
                             namespace: &file.name,
                             path: &path,
                             source_length: file.source.len(),
+                            compile_half: file
+                                .compile_half
+                                .as_deref()
+                                .map(|cljc| (cljc.path_display.as_str(), cljc.source.len())),
                             entry: index == entry_index,
                             resolution: &resolution,
                             aliases: &file.aliases,

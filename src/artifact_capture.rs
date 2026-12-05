@@ -115,6 +115,9 @@ pub(crate) struct CaptureInput<'a> {
     pub namespace: &'a str,
     pub path: &'a str,
     pub source_length: usize,
+    /// Optional compile-time `.cljc` half `(path, byte_length)` for two-file
+    /// namespaces.
+    pub compile_half: Option<(&'a str, usize)>,
     pub entry: bool,
     pub resolution: &'a NamespaceResolution,
     pub aliases: &'a [(String, String)],
@@ -245,6 +248,7 @@ pub(crate) fn finish(
                 span: bytes(&expr.span),
                 context: expr.context,
                 source: c.source(expr.source_index),
+                compile_half: expr.compile_half,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -324,6 +328,7 @@ pub(crate) fn finish(
             message: warning.message.clone(),
             span: bytes(&warning.span),
             source: c.source(warning.source_index),
+            compile_half: warning.compile_half,
         })
         .collect();
     let mut declarations = declarations;
@@ -341,7 +346,15 @@ pub(crate) fn finish(
             namespace: input.namespace.to_owned(),
             path: input.path.to_owned(),
             source_length: input.source_length as u32,
-            cljc: input.resolution.reader_conditionals,
+            extension: SourceExtension::from_path(input.path),
+            reader_conditionals: input.resolution.reader_conditionals,
+            compile_half: input.compile_half.map(|(path, len)| {
+                Box::new(CompileHalfHeader {
+                    path: path.to_owned(),
+                    source_length: len as u32,
+                    extension: SourceExtension::from_path(path),
+                })
+            }),
             source_name: input.resolution.source_name.clone(),
             entry: input.entry,
             root,
@@ -557,6 +570,7 @@ pub(crate) fn finish_bodies(
                 span: bytes(&expr.span),
                 context: expr.context,
                 source: c.source(expr.source_index),
+                compile_half: expr.compile_half,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -634,6 +648,7 @@ pub(crate) fn finish_bodies(
             message: warning.message.clone(),
             span: bytes(&warning.span),
             source: SourceRef::Own,
+            compile_half: warning.compile_half,
         })
         .collect();
     let ir = SemanticIr {
@@ -1791,6 +1806,7 @@ mod tests {
                 namespace: "lib.refused",
                 path: "lib/refused.cljs",
                 source_length: 0,
+                compile_half: None,
                 entry: false,
                 resolution: &resolution,
                 aliases: &[],

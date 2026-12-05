@@ -143,6 +143,9 @@ pub(crate) struct InstallSource<'a> {
     pub namespace: &'a str,
     pub path: &'a str,
     pub text: &'a str,
+    /// Optional compile-time `.cljc` half `(path, text)` for two-file
+    /// namespaces.
+    pub compile_half: Option<(&'a str, &'a str)>,
     pub entry: bool,
     /// The compilation's analysis options, which must be the artifact's.
     pub options: ir::AnalysisOptions,
@@ -350,6 +353,7 @@ pub(crate) fn install_bodies(
         namespace: &artifact.header.namespace,
         path: &artifact.header.path,
         text: "",
+        compile_half: None,
         entry: artifact.header.entry,
         options: Default::default(),
         control: None,
@@ -486,8 +490,22 @@ fn resolve(
             header.namespace, source.namespace
         ));
     }
-    if header.path != source.path || header.source_length as usize != source.text.len() {
+    let expected_ext = SourceExtension::from_path(source.path);
+    let expected_rc = matches!(expected_ext, SourceExtension::Cljc | SourceExtension::Lcljs);
+    if header.path != source.path
+        || header.source_length as usize != source.text.len()
+        || header.extension != expected_ext
+        || header.reader_conditionals != expected_rc
+    {
         return Err("the artifact describes another source file".into());
+    }
+    match (&header.compile_half, source.compile_half) {
+        (None, None) => {}
+        (Some(half), Some((compile_path, compile_text)))
+            if half.path == compile_path
+                && half.source_length as usize == compile_text.len()
+                && half.extension == SourceExtension::from_path(compile_path) => {}
+        _ => return Err("the artifact describes another compile-time half".into()),
     }
     if header.entry != source.entry {
         return Err("the artifact was captured with another entry namespace".into());
@@ -618,15 +636,21 @@ fn resolve(
             return Err(format!("{key} is bound differently at compile time"));
         }
         let (start, end) = declaration.definition.bytes;
-        if start > end || end as usize > source.text.len() {
-            return Err(format!(
-                "macro {} has no place in its source",
-                declaration.name
-            ));
-        }
-        if declaration.definition.source != source.path {
+        let def_len = if declaration.definition.source == source.path {
+            source.text.len()
+        } else if let Some((compile_path, compile_text)) = source.compile_half
+            && declaration.definition.source == compile_path
+        {
+            compile_text.len()
+        } else {
             return Err(format!(
                 "macro {} was defined in another source",
+                declaration.name
+            ));
+        };
+        if start > end || end as usize > def_len {
+            return Err(format!(
+                "macro {} has no place in its source",
                 declaration.name
             ));
         }
@@ -1343,7 +1367,7 @@ impl Installer<'_> {
                 span: span(expr.span),
                 context: expr.context,
                 source_index: self.source_index(expr.source),
-                compile_half: false,
+                compile_half: expr.compile_half,
             });
         }
         self.program.exprs.extend(exprs);
@@ -1429,19 +1453,30 @@ impl Installer<'_> {
         // The namespace's warnings, for its drain point, which reports
         // those its analysis would have reported (light-cljs-395).
         let source_index = self.resolved.source_index;
+        let two_file_paths = self
+            .source
+            .compile_half
+            .map(|(compile_path, _)| (compile_path, self.source.path));
         for (warning, &kind) in artifact
             .diagnostics
             .warnings
             .iter()
             .zip(&self.resolved.warning_kinds)
         {
+            let file = two_file_paths.map(|(compile, runtime)| {
+                if warning.compile_half {
+                    compile.to_owned()
+                } else {
+                    runtime.to_owned()
+                }
+            });
             self.warnings.push(ir::AnalysisWarning {
                 kind,
                 message: warning.message.clone(),
                 span: span(warning.span),
                 source_index,
-                file: None,
-                compile_half: false,
+                file,
+                compile_half: warning.compile_half,
             });
         }
         Ok(root)
@@ -1595,7 +1630,7 @@ impl Installer<'_> {
                         span: span(expr.span),
                         context: expr.context,
                         source_index: rel.source_index(expr.source),
-                        compile_half: false,
+                        compile_half: expr.compile_half,
                     });
                     count += 1;
                 }
@@ -1684,19 +1719,30 @@ impl Installer<'_> {
         self.declare(macro_host, &views, &reader_contexts_before, had_own_before)?;
         self.check(macro_host)?;
         let source_index = self.resolved.source_index;
+        let two_file_paths = self
+            .source
+            .compile_half
+            .map(|(compile_path, _)| (compile_path, self.source.path));
         for (warning, &kind) in artifact
             .diagnostics
             .warnings
             .iter()
             .zip(&self.resolved.warning_kinds)
         {
+            let file = two_file_paths.map(|(compile, runtime)| {
+                if warning.compile_half {
+                    compile.to_owned()
+                } else {
+                    runtime.to_owned()
+                }
+            });
             self.warnings.push(ir::AnalysisWarning {
                 kind,
                 message: warning.message.clone(),
                 span: span(warning.span),
                 source_index,
-                file: None,
-                compile_half: false,
+                file,
+                compile_half: warning.compile_half,
             });
         }
         Ok(root)
@@ -1819,7 +1865,7 @@ impl Installer<'_> {
                     span: span(expr.span),
                     context: expr.context,
                     source_index: rel.source_index(expr.source),
-                    compile_half: false,
+                    compile_half: expr.compile_half,
                 }));
             self.program.exprs.spill_flat_tail();
         }
@@ -2376,13 +2422,25 @@ impl Installer<'_> {
                 (None, None) => Ok(()),
             }?;
         }
-        // Every macro was defined in this source (checked by `resolve`).
+        // Every macro was defined in this namespace's runtime or compile-time
+        // half (checked by `resolve`).
         let file = (!declarations.macros.is_empty())
             .then(|| crate::compiler_data::Source::new(self.source.path, self.source.text));
+        let compile_file = (!declarations.macros.is_empty())
+            .then(|| {
+                self.source
+                    .compile_half
+                    .map(|(path, text)| crate::compiler_data::Source::new(path, text))
+            })
+            .flatten();
         for declaration in &declarations.macros {
-            let Some(span) = file
-                .as_ref()
-                .and_then(|file| file.span(span(declaration.definition.bytes)))
+            let defining = if declaration.definition.source == self.source.path {
+                file.as_ref()
+            } else {
+                compile_file.as_ref()
+            };
+            let Some(span) =
+                defining.and_then(|file| file.span(span(declaration.definition.bytes)))
             else {
                 continue;
             };
@@ -2544,7 +2602,9 @@ mod tests {
                 namespace: "other.ns".to_owned(),
                 path: "other.cljs".to_owned(),
                 source_length: 0,
-                cljc: false,
+                extension: SourceExtension::Cljs,
+                reader_conditionals: false,
+                compile_half: None,
                 source_name: None,
                 entry: false,
                 root: ExprRef(0),
@@ -2557,6 +2617,7 @@ mod tests {
                     span: (0, 0),
                     context: ExprContext::Value,
                     source: SourceRef::Own,
+                    compile_half: false,
                 }],
                 ..SemanticIr::default()
             },
@@ -2581,6 +2642,7 @@ mod tests {
             namespace: "expected.ns",
             path: "expected.cljs",
             text: "(ns expected.ns)",
+            compile_half: None,
             entry: false,
             options: ir::AnalysisOptions::default(),
             control: Some(&control),

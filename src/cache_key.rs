@@ -338,25 +338,41 @@ pub struct NamespaceKeys {
 
 impl NamespaceKeys {
     /// The key of every namespace of `manifest`, whose sources are `files`
-    /// by source index, `entry` being the entry namespace.
+    /// by source index (followed by one compile-time `.cljc` half entry per
+    /// two-file namespace, in source order), `entry` being the entry namespace.
     pub fn compute(
         environment: &KeyEnvironment,
         manifest: &DependencyManifest,
         files: &[(PathBuf, String)],
         entry: &str,
     ) -> Self {
+        let count = manifest.namespaces.len();
+        let two_file_count = manifest
+            .namespaces
+            .iter()
+            .filter(|record| record.source.compile_half.is_some())
+            .count();
         assert_eq!(
             files.len(),
-            manifest.namespaces.len(),
-            "a source per namespace"
+            count + two_file_count,
+            "a source per namespace (plus one compile-time half per two-file namespace)"
         );
         let mut keys = Self::default();
-        for (index, (_, text)) in files.iter().enumerate() {
-            keys.push(
+        let mut next_compile_half = count;
+        for (index, record) in manifest.namespaces.iter().enumerate() {
+            let compile_half_text = if record.source.compile_half.is_some() {
+                let text = files[next_compile_half].1.as_str();
+                next_compile_half += 1;
+                Some(text)
+            } else {
+                None
+            };
+            keys.push_with_compile_half(
                 environment,
                 manifest,
                 NamespaceId(index as u32),
-                text,
+                &files[index].1,
+                compile_half_text,
                 entry,
             );
         }
@@ -403,7 +419,22 @@ impl NamespaceKeys {
         text: &str,
         entry: &str,
     ) -> &FrontEndKey {
-        let key = self.next(environment, manifest, id, text, entry);
+        self.push_with_compile_half(environment, manifest, id, text, None, entry)
+    }
+
+    /// [`Self::push`] with the optional compile-time `.cljc` half text for a
+    /// two-file namespace.
+    pub fn push_with_compile_half(
+        &mut self,
+        environment: &KeyEnvironment,
+        manifest: &(impl NamespaceRecords + ?Sized),
+        id: NamespaceId,
+        text: &str,
+        compile_half_text: Option<&str>,
+        entry: &str,
+    ) -> &FrontEndKey {
+        let key =
+            self.next_with_compile_half(environment, manifest, id, text, compile_half_text, entry);
         self.append(manifest.record(id), key)
     }
 
@@ -446,6 +477,12 @@ impl NamespaceKeys {
             .flag(record.source.kind.allows_reader_conditionals())
             .flag(record.source.origin == SourceOrigin::Bundled)
             .flag(record.coarse);
+        if let Some(compile_half) = &record.source.compile_half {
+            declared
+                .present()
+                .text(&compile_half.file)
+                .number(compile_half.kind.tag());
+        }
         match &record.declarations {
             None => declared.absent().digest(&key.digest),
             Some(view) => {
@@ -491,6 +528,12 @@ impl NamespaceKeys {
             .flag(src.kind.allows_reader_conditionals())
             .flag(src.origin == SourceOrigin::Bundled)
             .flag(fields.coarse);
+        if let Some(compile_half) = &src.compile_half {
+            declared
+                .present()
+                .text(&compile_half.file)
+                .number(compile_half.kind.tag());
+        }
         match &fields.declarations {
             None => declared.absent().digest(&key.digest),
             Some(view) => {
@@ -505,6 +548,12 @@ impl NamespaceKeys {
                             .flag(src.kind.allows_reader_conditionals())
                             .flag(src.origin == SourceOrigin::Bundled)
                             .digest(prefix);
+                        if let Some(compile_half) = &src.compile_half {
+                            decl_key
+                                .present()
+                                .text(&compile_half.file)
+                                .number(compile_half.kind.tag());
+                        }
                         for component in Component::ALL {
                             if component != Component::Source {
                                 decl_key.digest(&key.components[component as usize]);
@@ -622,6 +671,11 @@ impl NamespaceKeys {
                     .text(&src.file)
                     .flag(src.kind.allows_reader_conditionals())
                     .flag(src.origin == SourceOrigin::Bundled);
+                if let Some(compile_half) = &src.compile_half {
+                    inv.present()
+                        .text(&compile_half.file)
+                        .number(compile_half.kind.tag());
+                }
             }
             view.digest(&inv.finish());
         }
@@ -664,21 +718,46 @@ impl NamespaceKeys {
         text: &str,
         entry: &str,
     ) -> FrontEndKey {
+        self.next_with_compile_half(environment, manifest, id, text, None, entry)
+    }
+
+    /// [`Self::next`] with the optional compile-time `.cljc` half text for a
+    /// two-file namespace.
+    pub fn next_with_compile_half(
+        &self,
+        environment: &KeyEnvironment,
+        manifest: &(impl NamespaceRecords + ?Sized),
+        id: NamespaceId,
+        text: &str,
+        compile_half_text: Option<&str>,
+        entry: &str,
+    ) -> FrontEndKey {
         assert_eq!(
             id.0 as usize,
             self.keys.len(),
             "keys are computed in source order"
         );
         let record = manifest.record(id);
-        let mut source = Fingerprint::new("light-cljs source");
-        source
-            .text(&record.name)
-            .flag(record.name == entry)
-            .text(&record.source.file)
-            .flag(record.source.kind.allows_reader_conditionals())
-            .flag(record.source.origin == SourceOrigin::Bundled)
-            .digest(&digest(text.as_bytes()));
-        let source_digest = source.finish();
+        debug_assert_eq!(
+            record.source.compile_half.is_some(),
+            compile_half_text.is_some(),
+            "two-file namespace key must supply compile-time half text"
+        );
+        let compile_half = record
+            .source
+            .compile_half
+            .as_deref()
+            .zip(compile_half_text)
+            .map(|(half, text)| (half.file.as_str(), half.kind, text));
+        let source_digest = source_digest_parts(
+            &record.name,
+            &record.source.file,
+            record.source.kind,
+            record.source.origin,
+            text,
+            compile_half,
+            entry,
+        );
 
         let mut resolution = Fingerprint::new("light-cljs resolution");
         lookup(&mut resolution, manifest, record.source.lookup);
@@ -807,6 +886,7 @@ pub(crate) fn source_digest_parts(
     kind: SourceKind,
     origin: SourceOrigin,
     text: &str,
+    compile_half: Option<(&str, SourceKind, &str)>,
     entry: &str,
 ) -> Digest {
     let mut source = Fingerprint::new("light-cljs source");
@@ -817,6 +897,13 @@ pub(crate) fn source_digest_parts(
         .flag(kind.allows_reader_conditionals())
         .flag(origin == SourceOrigin::Bundled)
         .digest(&digest(text.as_bytes()));
+    if let Some((compile_file, compile_kind, compile_text)) = compile_half {
+        source
+            .present()
+            .text(compile_file)
+            .number(compile_kind.tag())
+            .digest(&digest(compile_text.as_bytes()));
+    }
     source.finish()
 }
 
@@ -835,6 +922,9 @@ pub(crate) fn resolution_digest_from_loader(
         fingerprint.text(&lookup.namespace).text(&lookup.requester);
         candidates(fingerprint, &lookup.candidates);
         fingerprint.optional_text(lookup.found.as_deref());
+        if let Some(compile_half) = &lookup.compile_half_found {
+            fingerprint.present().text(compile_half);
+        }
     };
     hash_lookup(&mut resolution, source_rec.lookup);
     resolution.count(source_rec.requires.len());
@@ -875,6 +965,12 @@ pub(crate) fn inventory(namespaces: &[crate::dependency_manifest::NamespaceRecor
             .text(&record.source.file)
             .flag(record.source.kind.allows_reader_conditionals())
             .flag(record.source.origin == SourceOrigin::Bundled);
+        if let Some(compile_half) = &record.source.compile_half {
+            inventory
+                .present()
+                .text(&compile_half.file)
+                .number(compile_half.kind.tag());
+        }
     }
     inventory.finish()
 }
@@ -902,6 +998,12 @@ pub(crate) fn declaration_key(
         .flag(record.source.kind.allows_reader_conditionals())
         .flag(record.source.origin == SourceOrigin::Bundled)
         .digest(prefix);
+    if let Some(compile_half) = &record.source.compile_half {
+        fingerprint
+            .present()
+            .text(&compile_half.file)
+            .number(compile_half.kind.tag());
+    }
     for component in Component::ALL {
         if component != Component::Source {
             fingerprint.digest(&key.components[component as usize]);
@@ -919,6 +1021,9 @@ fn lookup(
     fingerprint.text(&lookup.namespace).text(&lookup.requester);
     candidates(fingerprint, &lookup.candidates);
     fingerprint.optional_text(lookup.found.as_deref());
+    if let Some(compile_half) = &lookup.compile_half_found {
+        fingerprint.present().text(compile_half);
+    }
 }
 
 fn candidates(fingerprint: &mut Fingerprint, candidates: &[crate::dependency_manifest::Candidate]) {
@@ -1146,6 +1251,7 @@ fn revalidate_parts<'a>(
     require_lookups: impl IntoIterator<Item = &'a crate::dependency_manifest::Lookup>,
     external_inputs: impl IntoIterator<Item = &'a ExternalInput>,
     text: &str,
+    compile_half_text: Option<&str>,
     sources: &dyn SourceProvider,
 ) -> Result<(), Mismatch> {
     let request_for = |lookup: &crate::dependency_manifest::Lookup| LoadRequest {
@@ -1167,12 +1273,25 @@ fn revalidate_parts<'a>(
         let request = request_for(own);
         let mut tried = Vec::new();
         let loaded = sources.load_traced(&request, &mut tried).ok().flatten();
+        let loaded_compile_half_file = loaded
+            .as_ref()
+            .and_then(|input| input.compile_half.as_deref().map(|(file, _)| file.as_str()));
         let unchanged = tried == own.candidates
-            && loaded.as_ref().map(|input| input.file.as_str()) == own.found.as_deref();
+            && loaded.as_ref().map(|input| input.file.as_str()) == own.found.as_deref()
+            && loaded_compile_half_file == own.compile_half_found.as_deref();
         if !unchanged {
             return Err(Mismatch::Resolution);
         }
-        if loaded.is_none_or(|input| input.source.as_bytes() != text.as_bytes()) {
+        let Some(input) = loaded else {
+            return Err(Mismatch::Source);
+        };
+        if input.source.as_bytes() != text.as_bytes()
+            || input
+                .compile_half
+                .as_deref()
+                .map(|(_, source)| source.as_bytes())
+                != compile_half_text.map(str::as_bytes)
+        {
             return Err(Mismatch::Source);
         }
     } else if !locate_unchanged(own) {
@@ -1201,6 +1320,18 @@ pub fn revalidate(
     text: &str,
     sources: &dyn SourceProvider,
 ) -> Result<(), Mismatch> {
+    revalidate_with_compile_half(manifest, id, text, None, sources)
+}
+
+/// [`revalidate`] with the optional compile-time `.cljc` half text for a
+/// two-file namespace.
+pub fn revalidate_with_compile_half(
+    manifest: &(impl NamespaceRecords + ?Sized),
+    id: NamespaceId,
+    text: &str,
+    compile_half_text: Option<&str>,
+    sources: &dyn SourceProvider,
+) -> Result<(), Mismatch> {
     let record = manifest.record(id);
     let own = manifest.lookup(record.source.lookup);
     revalidate_parts(
@@ -1217,6 +1348,7 @@ pub fn revalidate(
             .iter()
             .map(|&input| manifest.input(input)),
         text,
+        compile_half_text,
         sources,
     )
 }
@@ -1225,6 +1357,7 @@ pub fn revalidate(
 pub(crate) fn revalidate_owned(
     inputs: &RevalidateInputs,
     text: &str,
+    compile_half_text: Option<&str>,
     sources: &dyn SourceProvider,
 ) -> Result<(), Mismatch> {
     revalidate_parts(
@@ -1233,6 +1366,7 @@ pub(crate) fn revalidate_owned(
         inputs.require_lookups.iter(),
         inputs.external_inputs.iter(),
         text,
+        compile_half_text,
         sources,
     )
 }

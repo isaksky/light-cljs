@@ -4947,11 +4947,17 @@ impl NamespaceAnalysis {
                             .iter()
                             .any(|(existing, _, _)| *existing == target.namespace)
                         {
-                            let (start, end) = bodies.ir.exprs[target.site.0 as usize].span;
+                            let site = &bodies.ir.exprs[target.site.0 as usize];
+                            let (start, end) = site.span;
+                            let half = if site.compile_half {
+                                SourceHalf::CompileTime
+                            } else {
+                                SourceHalf::Runtime
+                            };
                             lazy.push((
                                 target.namespace.clone(),
                                 start as usize..end as usize,
-                                SourceHalf::Runtime,
+                                half,
                             ));
                         }
                     }

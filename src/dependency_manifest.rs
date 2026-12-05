@@ -114,9 +114,10 @@ pub struct Candidate {
 
 /// One question to the source provider: the namespace, every candidate
 /// tried in order (for explicit roots, each root at `.lcljs`, then each root
-/// at `.cljs`, then each root at `.cljc` until a file is present), and the
-/// file it answered. A provider other than source roots reports no candidates,
-/// only its answer.
+/// at `.cljs`, then each root at `.cljc` until a runtime file is present, and
+/// when a runtime half is present, each root at `.cljc` for its compile-time
+/// half), and the file(s) it answered. A provider other than source roots
+/// reports no candidates, only its answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lookup {
     pub namespace: String,
@@ -125,6 +126,9 @@ pub struct Lookup {
     pub requester: String,
     pub candidates: Vec<Candidate>,
     pub found: Option<String>,
+    /// The resolved compile-time `.cljc` half when the lookup returned a
+    /// two-file namespace; `None` for single-file and absent lookups.
+    pub compile_half_found: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +160,21 @@ impl SourceKind {
     pub(crate) fn allows_reader_conditionals(self) -> bool {
         matches!(self, Self::Lcljs | Self::Cljc)
     }
+
+    pub(crate) fn tag(self) -> u64 {
+        match self {
+            Self::Cljs => 0,
+            Self::Cljc => 1,
+            Self::Lcljs => 2,
+        }
+    }
+}
+
+/// The compile-time half (`.cljc`) of a two-file namespace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileHalfIdentity {
+    pub file: String,
+    pub kind: SourceKind,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,6 +197,9 @@ pub struct SourceIdentity {
     /// The provider lookup of the name, absent candidates included, which
     /// a bundled source followed.
     pub lookup: LookupId,
+    /// Present only for two-file namespaces (compile-time `.cljc` half plus
+    /// runtime half).
+    pub compile_half: Option<Box<CompileHalfIdentity>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -461,7 +483,7 @@ impl DependencyManifest {
         for (at, &name) in order.iter().enumerate() {
             let observer = at as u32;
             let old = self.id(name).map(|id| (id, self.record(id)));
-            let (file, kind, origin, lookup) = match old {
+            let (file, kind, origin, lookup, compile_half) = match old {
                 Some((_, record)) => match revised.get(name).filter(|r| !r.file.is_empty()) {
                     Some(revision) if revision.file != record.source.file => {
                         loader.lookups.push(Lookup {
@@ -469,6 +491,7 @@ impl DependencyManifest {
                             requester: name.to_owned(),
                             candidates: Vec::new(),
                             found: Some(revision.file.clone()),
+                            compile_half_found: None,
                         });
                         let lookup = LookupId(loader.lookups.len() as u32 - 1);
                         (
@@ -476,6 +499,7 @@ impl DependencyManifest {
                             SourceKind::from_name(&revision.file),
                             SourceOrigin::Provider,
                             lookup,
+                            None,
                         )
                     }
                     _ => (
@@ -483,6 +507,7 @@ impl DependencyManifest {
                         record.source.kind,
                         record.source.origin,
                         record.source.lookup,
+                        record.source.compile_half.clone(),
                     ),
                 },
                 None => {
@@ -495,10 +520,11 @@ impl DependencyManifest {
                         requester: name.to_owned(),
                         candidates: Vec::new(),
                         found: Some(file.clone()),
+                        compile_half_found: None,
                     });
                     let kind = SourceKind::from_name(&file);
                     let lookup = LookupId(loader.lookups.len() as u32 - 1);
-                    (file, kind, SourceOrigin::Provider, lookup)
+                    (file, kind, SourceOrigin::Provider, lookup, None)
                 }
             };
             let mut requires = Vec::new();
@@ -611,6 +637,7 @@ impl DependencyManifest {
                 kind,
                 origin,
                 lookup,
+                compile_half,
                 requires,
             });
         }
@@ -953,6 +980,7 @@ pub(crate) struct LoadedSource {
     pub kind: SourceKind,
     pub origin: SourceOrigin,
     pub lookup: LookupId,
+    pub compile_half: Option<Box<CompileHalfIdentity>>,
     /// Requires with target names, resolved to ids once all are loaded.
     pub requires: Vec<(String, String, RequireForm, Vec<LookupId>)>,
 }
@@ -1020,6 +1048,7 @@ pub(crate) fn build(
                 kind: source.kind,
                 origin: source.origin,
                 lookup: source.lookup,
+                compile_half: source.compile_half,
             },
             requires,
             absent: Vec::new(),

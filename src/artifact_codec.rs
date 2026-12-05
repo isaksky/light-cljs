@@ -66,7 +66,7 @@ use std::sync::OnceLock;
 
 pub const MAGIC: [u8; 8] = *b"LCLJSART";
 /// The encoding's version. Bump it with any change to the bytes written.
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 const BYTE_ORDER: u32 = 0x0102_0304;
 const PREFIX: usize = 20;
 const MANIFEST_START: usize = PREFIX + 32;
@@ -197,7 +197,9 @@ pub struct Manifest {
     pub namespace: String,
     pub path: String,
     pub source_length: u32,
-    pub cljc: bool,
+    pub extension: SourceExtension,
+    pub reader_conditionals: bool,
+    pub compile_half: Option<Box<CompileHalfHeader>>,
     pub entry: bool,
     /// The digest of the compiler's core-operation table, which gives
     /// `CoreFnId` tags their meaning.
@@ -335,6 +337,26 @@ pub fn core_table() -> [u8; 32] {
 // ---------------------------------------------------------------------------
 // Encoding
 
+fn extension_bits(extension: SourceExtension) -> u8 {
+    match extension {
+        SourceExtension::Cljs => 0,
+        SourceExtension::Cljc => 1,
+        SourceExtension::Lcljs => 2,
+    }
+}
+
+fn decode_extension(bits: u8, what: &'static str) -> Result<SourceExtension, DecodeError> {
+    match bits {
+        0 => Ok(SourceExtension::Cljs),
+        1 => Ok(SourceExtension::Cljc),
+        2 => Ok(SourceExtension::Lcljs),
+        tag => Err(DecodeError::Tag {
+            what,
+            tag: tag.into(),
+        }),
+    }
+}
+
 /// Encode `artifact` with `fields` in its manifest. Fails only for reader
 /// data nested deeper than the default [`DecodeLimits::max_depth`], which no
 /// decoder would accept.
@@ -357,7 +379,9 @@ pub fn encode(artifact: &NamespaceArtifact, fields: &ManifestFields) -> Result<V
         namespace,
         path,
         source_length,
-        cljc,
+        extension,
+        reader_conditionals,
+        compile_half,
         source_name,
         entry,
         root,
@@ -481,7 +505,17 @@ pub fn encode(artifact: &NamespaceArtifact, fields: &ManifestFields) -> Result<V
     put_str(&mut manifest, namespace);
     put_str(&mut manifest, path);
     varint(&mut manifest, u64::from(*source_length));
-    manifest.push(u8::from(*cljc) | u8::from(*entry) << 1);
+    let mut identity = u8::from(*reader_conditionals)
+        | (u8::from(*entry) << 1)
+        | (extension_bits(*extension) << 2);
+    if let Some(half) = compile_half.as_deref() {
+        identity |= (1 << 4) | (extension_bits(half.extension) << 5);
+    }
+    manifest.push(identity);
+    if let Some(half) = compile_half.as_deref() {
+        put_str(&mut manifest, &half.path);
+        varint(&mut manifest, u64::from(half.source_length));
+    }
     manifest.extend_from_slice(&fields.front_end_key.digest);
     for component in &fields.front_end_key.components {
         manifest.extend_from_slice(component);
@@ -1418,12 +1452,14 @@ impl Writer<'_> {
                 span,
                 context,
                 source,
+                compile_half,
             } = expr;
-            out.u8(match context {
+            let context_tag = match context {
                 ExprContext::Value => 0,
                 ExprContext::Discard => 1,
                 ExprContext::Return => 2,
-            });
+            };
+            out.u8(context_tag | (u8::from(*compile_half) << 2));
             out.bytes_range(*span);
             out.source(*source);
             out.kind(kind);
@@ -1951,11 +1987,16 @@ impl Writer<'_> {
                 message,
                 span,
                 source,
+                compile_half,
             } = warning;
             out.str(kind);
             out.str(message);
             out.bytes_range(*span);
-            out.source(*source);
+            let base = match *source {
+                SourceRef::Own => 0u64,
+                SourceRef::Namespace(index) => u64::from(index) + 1,
+            };
+            out.uint((base << 1) | u64::from(*compile_half));
         });
         self.list(expansions, |out, expansion| {
             let MacroExpansion {
@@ -2142,12 +2183,36 @@ fn read_manifest_charged(
     let path = input.utf8_charged(budget)?;
     let source_length = input.u32()?;
     let identity = input.byte()?;
-    if identity > 3 {
+    if identity & 0x80 != 0 {
         return Err(DecodeError::Tag {
             what: "identity flags",
             tag: identity.into(),
         });
     }
+    let reader_conditionals = identity & 1 != 0;
+    let entry = identity & 2 != 0;
+    let extension = decode_extension((identity >> 2) & 0b11, "source extension")?;
+    let has_compile_half = identity & (1 << 4) != 0;
+    let compile_half_ext_bits = (identity >> 5) & 0b11;
+    let compile_half = if has_compile_half {
+        let compile_extension = decode_extension(compile_half_ext_bits, "compile-half extension")?;
+        let compile_path = input.utf8_charged(budget)?;
+        let compile_length = input.u32()?;
+        budget.charge(std::mem::size_of::<CompileHalfHeader>() as u64)?;
+        Some(Box::new(CompileHalfHeader {
+            path: compile_path,
+            source_length: compile_length,
+            extension: compile_extension,
+        }))
+    } else {
+        if compile_half_ext_bits != 0 {
+            return Err(DecodeError::Tag {
+                what: "identity flags",
+                tag: identity.into(),
+            });
+        }
+        None
+    };
     let front_end_digest = input.hash()?;
     let mut components = [[0; 32]; crate::cache_key::Component::ALL.len()];
     for component in &mut components {
@@ -2213,8 +2278,10 @@ fn read_manifest_charged(
         namespace,
         path,
         source_length,
-        cljc: identity & 1 != 0,
-        entry: identity & 2 != 0,
+        extension,
+        reader_conditionals,
+        compile_half,
+        entry,
         core_table,
         requires,
         references,
@@ -2482,12 +2549,25 @@ fn decode_inner_with_budget(
     let registry = r.registry()?;
     r.input.end()?;
 
+    let compile_half = match &manifest.compile_half {
+        Some(half) => {
+            budget.charge(std::mem::size_of::<CompileHalfHeader>() as u64)?;
+            Some(Box::new(CompileHalfHeader {
+                path: budget.copy_str(&half.path)?,
+                source_length: half.source_length,
+                extension: half.extension,
+            }))
+        }
+        None => None,
+    };
     let artifact = NamespaceArtifact {
         header: Header {
             namespace: budget.copy_str(&manifest.namespace)?,
             path: budget.copy_str(&manifest.path)?,
             source_length: manifest.source_length,
-            cljc: manifest.cljc,
+            extension: manifest.extension,
+            reader_conditionals: manifest.reader_conditionals,
+            compile_half,
             source_name,
             entry: manifest.entry,
             root,
@@ -3254,17 +3334,20 @@ impl<'a> Reader<'a> {
             })
         })?;
         let exprs = self.list(|r| {
-            let context = match r.byte()? {
+            let flags = r.byte()?;
+            let compile_half = flags & 4 != 0;
+            let context = match flags & !4 {
                 0 => ExprContext::Value,
                 1 => ExprContext::Discard,
                 2 => ExprContext::Return,
-                tag => return Err(r.tag("expression context", tag)),
+                _ => return Err(r.tag("expression context", flags)),
             };
             Ok(Expr {
                 span: r.bytes_range()?,
                 source: r.source()?,
                 kind: r.kind()?,
                 context,
+                compile_half,
             })
         })?;
         Ok(SemanticIr {
@@ -3579,11 +3662,24 @@ impl<'a> Reader<'a> {
     fn diagnostics(&mut self) -> Result<Diagnostics, DecodeError> {
         Ok(Diagnostics {
             warnings: self.list(|r| {
+                let kind = r.string()?;
+                let message = r.string()?;
+                let span = r.bytes_range()?;
+                let raw = r.uint()?;
+                let compile_half = raw & 1 != 0;
+                let source = match raw >> 1 {
+                    0 => SourceRef::Own,
+                    index => SourceRef::Namespace(
+                        u32::try_from(index - 1)
+                            .map_err(|_| DecodeError::Overflow(r.input.part))?,
+                    ),
+                };
                 Ok(Warning {
-                    kind: r.string()?,
-                    message: r.string()?,
-                    span: r.bytes_range()?,
-                    source: r.source()?,
+                    kind,
+                    message,
+                    span,
+                    source,
+                    compile_half,
                 })
             })?,
             expansions: self.list(|r| {
@@ -3938,6 +4034,7 @@ mod tests {
                     } else {
                         SourceRef::Own
                     },
+                    compile_half: false,
                 })
                 .collect(),
             locals: vec![
@@ -3998,7 +4095,9 @@ mod tests {
                 namespace: "app.core".into(),
                 path: "/src/app/core.cljs".into(),
                 source_length: 1234,
-                cljc: true,
+                extension: SourceExtension::Cljc,
+                reader_conditionals: true,
+                compile_half: None,
                 source_name: Some("app/core.cljs".into()),
                 entry: true,
                 root: ExprRef(count - 1),
@@ -4159,6 +4258,7 @@ mod tests {
                     message: "Use of undeclared Var app.core/q".into(),
                     span: (20, 21),
                     source: SourceRef::Own,
+                    compile_half: false,
                 }],
                 expansions: vec![MacroExpansion {
                     macro_namespace: "lib.a".into(),
@@ -4234,12 +4334,14 @@ mod tests {
                             span: (5, 9),
                             context: ExprContext::Value,
                             source: SourceRef::Namespace(0),
+                            compile_half: false,
                         },
                         Expr {
                             kind: ExprKind::Do(vec![ExprRef(0)]),
                             span: (1, 9),
                             context: ExprContext::Return,
                             source: SourceRef::Own,
+                            compile_half: false,
                         },
                     ],
                     strings: vec![units("body")],
@@ -4440,7 +4542,9 @@ mod tests {
         assert_eq!(manifest.source_length, 1234);
         assert_eq!(manifest.requires, ["lib.a", "lib.b"]);
         assert_eq!(manifest.references, ["lib.a"]);
-        assert!(manifest.cljc && manifest.entry);
+        assert_eq!(manifest.extension, SourceExtension::Cljc);
+        assert!(manifest.reader_conditionals && manifest.entry);
+        assert!(manifest.compile_half.is_none());
         assert_eq!(manifest.core_table, core_table());
         assert_eq!(manifest.length, bytes.len() as u64);
         // Interned: each text once.
@@ -4452,10 +4556,36 @@ mod tests {
         let mut artifact = artifact;
         artifact.accounting = None;
         artifact.header.source_name = None;
-        artifact.header.cljc = false;
+        artifact.header.extension = SourceExtension::Cljs;
+        artifact.header.reader_conditionals = false;
         assert_eq!(
             decoded(&encode(&artifact, &ManifestFields::default()).unwrap()).unwrap(),
             artifact
+        );
+        // `.lcljs` and two-file headers, plus `Expr::compile_half` and `Warning::compile_half`.
+        artifact.header.extension = SourceExtension::Lcljs;
+        artifact.header.reader_conditionals = true;
+        artifact.header.compile_half = Some(Box::new(CompileHalfHeader {
+            path: "/src/app/core.cljc".into(),
+            source_length: 456,
+            extension: SourceExtension::Cljc,
+        }));
+        artifact.ir.exprs[1].compile_half = true;
+        artifact.bodies.as_mut().unwrap().ir.exprs[1].compile_half = true;
+        artifact.diagnostics.warnings[0].compile_half = true;
+        let two_file_bytes = encode(&artifact, &fields()).unwrap();
+        let (two_file_manifest, two_file_back) =
+            decode(&two_file_bytes, &DecodeLimits::default(), &|| false).unwrap();
+        assert_eq!(two_file_back, artifact);
+        assert_eq!(two_file_manifest.extension, SourceExtension::Lcljs);
+        assert!(two_file_manifest.reader_conditionals);
+        assert_eq!(
+            two_file_manifest.compile_half.as_deref(),
+            Some(&CompileHalfHeader {
+                path: "/src/app/core.cljc".into(),
+                source_length: 456,
+                extension: SourceExtension::Cljc,
+            })
         );
     }
 
@@ -4510,6 +4640,7 @@ mod tests {
                 span: (0, 0),
                 context: ExprContext::Value,
                 source: SourceRef::Own,
+                compile_half: false,
             })
             .collect();
         exprs.append(&mut artifact.ir.exprs);
@@ -4916,6 +5047,7 @@ mod tests {
                 span: (0, 0),
                 context: ExprContext::Value,
                 source: SourceRef::Own,
+                compile_half: false,
             });
         }
         artifact.header.root = ExprRef(start + 99);
@@ -4949,6 +5081,7 @@ mod tests {
                 span: (0, 0),
                 context: ExprContext::Value,
                 source: SourceRef::Own,
+                compile_half: false,
             });
         }
         bodies.placeholders.push((ExprRef(0), ExprRef(start + 99)));
