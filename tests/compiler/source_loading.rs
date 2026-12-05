@@ -10,7 +10,7 @@ use light_cljs::compiler::{
     EntryRecorders, analyze_namespace_entry_recorded,
     analyze_namespace_entry_recorded_with_provider,
 };
-use light_cljs::dependency_manifest::{Candidate, DependencyManifest, SourceKind};
+use light_cljs::dependency_manifest::{Candidate, DependencyManifest, SourceKind, SourceOrigin};
 use light_cljs::scheduler::Slots;
 use light_cljs::source_provider::{
     FileSourceProvider, LoadError, LoadRequest, ResourceProvider, SourceInput, SourceProvider,
@@ -741,5 +741,33 @@ fn lcljs_selects_reader_conditionals_with_lcljs_first_in_order_and_warns_when_un
                 ":lcljs reader conditional branch after :default is never read; place :lcljs before :default"
             ),
         ]
+    );
+}
+
+#[test]
+fn lcljs_in_source_root_overrides_bundled_library() {
+    let roots = Roots::new(1);
+    roots
+        .write(
+            0,
+            "clojure/zip.lcljs",
+            "(ns clojure.zip)\n\
+             (defn vector-zip [x] #?(:lcljs [:overridden-zip x] :cljs [:wrong x]))\n",
+        )
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.zip :as z]))\n(pr-str (z/vector-zip [1 2]))\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, files, manifest, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(files[0], roots.canonical()[0].join("clojure/zip.lcljs"));
+    let zip = manifest.record(manifest.id("clojure.zip").unwrap());
+    assert_eq!(zip.source.origin, SourceOrigin::Provider);
+    assert_eq!(zip.source.kind, SourceKind::Lcljs);
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[:overridden-zip [1 2]]\n"
     );
 }

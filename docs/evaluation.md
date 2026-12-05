@@ -18,10 +18,11 @@ session.release(result.value)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`eval_source` takes compiler-owned `SourceInput` (`.cljs` or `.cljc`); `eval_form`
-takes a compiler-owned `Form`. `read_forms`, `analyze`, `evaluate` and `macroexpand`
-expose their corresponding stages. An `AnalyzedForm` can execute only in its
-originating session. `EvalResult` reports the last value ID and final namespace.
+`eval_source` takes compiler-owned `SourceInput` (`.lcljs`, `.cljs` or `.cljc`);
+`eval_form` takes a compiler-owned `Form`. `read_forms`, `analyze`, `evaluate`
+and `macroexpand` expose their corresponding stages. An `AnalyzedForm` can
+execute only in its originating session. `EvalResult` reports the last value ID
+and final namespace.
 `EvalDiagnostic` owns its message, supported finite exception data and optional source span and remains useful
 after session teardown. Runtime `eval` and macroexpand calls return to these Rust
 compiler services; there is no separate language interpreter.
@@ -187,9 +188,10 @@ make the active session terminal. Returned errors are located at the source call
 and ordinary host errors leave the session usable.
 
 Sources load only through the explicit provider. `ns` and `require` use ordinary
-`.cljs`/`.cljc` compilation, aliases/refers and dependency-once loading; standard
-`clojure.string`, `clojure.set`, `clojure.walk`, `clojure.template`, `clojure.edn`,
-`cljs.reader` and `cljs.test` sources are bundled. No ambient filesystem, npm, Node, DOM or JVM is introduced.
+`.lcljs`/`.cljs`/`.cljc` compilation, aliases/refers and dependency-once
+loading; standard `clojure.string`, `clojure.set`, `clojure.walk`,
+`clojure.template`, `clojure.edn`, `cljs.reader` and `cljs.test` sources are
+bundled. No ambient filesystem, npm, Node, DOM or JVM is introduced.
 
 An `ns` form goes through the compiler's namespace analysis, as `ns*` does
 and as a source file's header does under `compile` (light-cljs-284), so
@@ -198,8 +200,8 @@ metadata, a docstring and an attribute map; `:require` with `:as`,
 `:as-alias`, `:refer`, `:rename` and package strings; `:use` with `:only` and
 `:rename`; `:import`; `:refer-clojure` with `:exclude` and `:rename`;
 `:require-global` and `:refer-global`. Each clause kind appears once, reader
-conditionals of a `.cljc` source are selected first, and a clause `compile`
-rejects is the same located error. One difference: the name may be any
+conditionals of a `.lcljs` or `.cljc` source are selected first, and a clause
+`compile` rejects is the same located error. One difference: the name may be any
 symbol without a namespace (`js` excepted), as `in-ns` takes it, where a
 source file's must be ASCII. An `ns` form declares all of its namespace's
 requires, as upstream's does: evaluating it again, as a reloaded file does,
@@ -324,15 +326,15 @@ arbitrary-precision integers. See the runnable
 `light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION]`, and `light-cljs repl [OPTIONS]`
 compile each form with Rust and execute emitted JavaScript in
 embedded V8. No
-Node/JVM is needed. `.clj` files receive a migration
-error; use `.cljs` or `.cljc`, ordinary `:require` for helpers/macros, and `:cljs`
+Node/JVM is needed. `.clj` files receive a migration error; use `.lcljs`,
+`.cljs` or `.cljc`, ordinary `:require` for helpers/macros, and `:lcljs`/`:cljs`
 conditionals. Stdin and `-e` use the portable CLJS dialect with conditionals.
 
 When `light-cljs.edn` is found walking up from the current directory and
 `--source-paths` is not given, its `:source-paths` are used (resolved against
 the file's directory); `--source-paths` replaces them. Source roots search
-`.cljs` before `.cljc`, reject ambiguous candidates of the selected extension
-and never implicitly add the script's own directory.
+`.lcljs`, then `.cljs`, then `.cljc`, reject ambiguous candidates of the
+selected extension and never implicitly add the script's own directory.
 Bundled libraries need no root; a root's own file for a bundled namespace
 (`clojure/string.cljs`, say) wins over it, as under `compile`
 (light-cljs-285). Missing external sources report the namespace
@@ -500,8 +502,8 @@ The CLI is tested by `tests/evaluation/eval_cli.rs` (subprocess runs, Rust only)
 [dev build](compiler.md#dev-builds) of `compile --entry NS --out-dir DIR`
 and keeps it current as the sources change. After the build, a
 `DevSession` loads the same program (a `require` of the entry through the
-source roots), and the watch polls the `.cljs` and `.cljc` files under the
-roots, comparing each one's modification time and size; hidden files are
+source roots), and the watch polls the `.lcljs`, `.cljs` and `.cljc` files under
+the roots, comparing each one's modification time and size; hidden files are
 left out. One poll is one step: every file saved since the last poll is in
 it.
 
@@ -545,8 +547,11 @@ directive, as in the first build.
 A watch step has no deadline and no limit on macro expansions or the forms
 they generate. A step that never ends holds the watch until you stop it.
 
-A file outside the build changes nothing until a namespace requires it, and
-a deleted file is reported and otherwise ignored: its namespace keeps its
+A file outside the build changes nothing until a namespace requires it. When a
+source file is deleted and a lower-precedence source for the same namespace
+remains (`.cljs` after `.lcljs` is removed, or `.cljc` after `.cljs` is
+removed), the watch recompiles the namespace from that remaining source; only
+when no source remains is the deletion reported and the namespace keeps its
 unit. Each step prints one line to stderr, `light-cljs: recompiled
 app.macros, app.view in 9.8 ms`, the time from the poll that noticed the
 change to the files written; a failed one ends `; app.view failed and keeps

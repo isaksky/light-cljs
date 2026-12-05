@@ -788,11 +788,14 @@ Status (light-cljs-285, October 15, 2026): done. `--watch --entry NS
 writes the dev build, then a `DevSession` loads the same program through the
 source roots (a `require` of the entry: startup compiles twice, 279-290 ms for
 the example with the release CLI), and the poll compares the modification
-time and size of every `.cljs` and `.cljc` file under the roots, so a new file
-is seen too. A step compiles each changed namespace of the build in load
-order with `DevSession::load_namespace_file`, from its source as the provider
-finds it then, read from the first form in the namespace as `--compile`
-reads it; the units of each namespace whose forms
+time and size of every `.lcljs`, `.cljs` and `.cljc` file under the roots, so a
+new file is seen too. A step compiles each changed namespace of the build in
+load order with `DevSession::load_namespace_file`, from its source as the
+provider finds it then (adding a `.lcljs` file beside an existing `.cljs`
+switches the namespace to it, and deleting a file when a lower-precedence source
+such as `.cljs` or `.cljc` remains recompiles from that remaining source rather
+than keeping the old unit), read from the first form in the namespace as
+`--compile` reads it; the units of each namespace whose forms
 ran, and of each namespace the step loaded, are put together by
 `dev_build::namespace_unit` (the build's `define` call around a function that
 registers the namespace, makes it current, then runs each form's statements

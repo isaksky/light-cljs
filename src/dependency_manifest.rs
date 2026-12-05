@@ -463,12 +463,21 @@ impl DependencyManifest {
             let old = self.id(name).map(|id| (id, self.record(id)));
             let (file, kind, origin, lookup) = match old {
                 Some((_, record)) => match revised.get(name).filter(|r| !r.file.is_empty()) {
-                    Some(revision) if revision.file != record.source.file => (
-                        revision.file.clone(),
-                        SourceKind::from_name(&revision.file),
-                        SourceOrigin::Provider,
-                        record.source.lookup,
-                    ),
+                    Some(revision) if revision.file != record.source.file => {
+                        loader.lookups.push(Lookup {
+                            namespace: name.to_owned(),
+                            requester: name.to_owned(),
+                            candidates: Vec::new(),
+                            found: Some(revision.file.clone()),
+                        });
+                        let lookup = LookupId(loader.lookups.len() as u32 - 1);
+                        (
+                            revision.file.clone(),
+                            SourceKind::from_name(&revision.file),
+                            SourceOrigin::Provider,
+                            lookup,
+                        )
+                    }
                     _ => (
                         record.source.file.clone(),
                         record.source.kind,
