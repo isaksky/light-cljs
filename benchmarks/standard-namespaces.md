@@ -32,6 +32,10 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
 
 - **light-cljs baseline:** release V8 build at commit `89d65bd4` (`target/bench/light-cljs-89d65bd4`, SHA-256 `f7ea63e82e0cd892...`).
 - **light-cljs after empty `extendType` elimination (`light-cljs-1199`):** release V8 build built from `89d65bd4` plus the `src/rta.rs` change in commit `d49c857cb` (SHA-256 `ea032dc04a6a93b3...`; 1-minute load `7.33` unreserved for the size re-check, and recorded per row below for the like-for-like cached rebuilds).
+- **light-cljs after user-only `extendType` split (`light-cljs-1201`):** release
+  V8 build built from `6d1eb08d` plus the `src/js_runtime.js` and `src/emitter.rs`
+  changes in `light-cljs-1201` (SHA-256 `76b6a850a913867a...`; 1-minute load
+  `3.89` unreserved for the size re-check).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -60,6 +64,24 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
 | `unused-datafy` | 49,324 | 197 | 89,379 | 14,507 | 193 | 19,023 |
 
 With `light-cljs-1199`'s general empty-`extend-type` elimination in `src/rta.rs`, an unused `(:require [clojure.datafy])` drops `-49,127` raw bytes (`-14,314` `gzip -9` bytes, `385 -> 0` runtime units), matching `baseline-log` (`197` ECMAScript module bytes; `159` single-file bytes in `tests/compiler/size_ratchet.rs`). All five bundled standard namespaces (`clojure.core.protocols`, `clojure.datafy`, `clojure.data`, `clojure.zip`, `clojure.math`) now add `0` raw bytes at `advanced` when required but unused. The seven active benchmark programs (`prn`, `math`, `core-protocols`, `datafy`, `zip`, `data`, `all-five`) remain at the exact same output sizes after this change because every `extend-protocol` they include has at least one called method.
+
+### After splitting user-only `extendType` (`light-cljs-1201`)
+
+Re-measured with `bench.bb --only size --light-only` on the `light-cljs-1201`
+release V8 build (SHA-256 `76b6a850a913867a...`, 1-minute load `3.89`
+unreserved); shadow-cljs `3.5.3` numbers are from the baseline table above.
+`prn` (`28,747` raw / `8,606` `gzip -9`), `math` (`28,480` / `8,675`),
+`baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`) are
+unchanged; `zip` drops `18` raw bytes (`124,863 -> 124,845`, `32,531 -> 32,526`
+`gzip -9`) from dropping `protocolHooks.programMethod` from `ChunkedCons.first`.
+
+| Program | light-cljs baseline raw | light-cljs after (`light-cljs-1201`) raw | shadow-cljs raw | light-cljs baseline `gzip -9` | light-cljs after `gzip -9` | shadow-cljs `gzip -9` |
+|---|---:|---:|---:|---:|---:|---:|
+| `core-protocols` | 84,267 | 69,692 | 96,991 | 24,435 | 20,201 | 20,628 |
+| `datafy` | 109,883 | 95,652 | 100,196 | 30,972 | 26,878 | 21,718 |
+| `zip` | 124,863 | 124,845 | 97,037 | 32,531 | 32,526 | 20,782 |
+| `data` | 172,334 | 160,686 | 113,587 | 46,298 | 42,721 | 23,969 |
+| `all-five` | 185,924 | 181,395 | 121,229 | 50,432 | 49,073 | 26,295 |
 
 ## Build time and Node.js load time (unreserved)
 
@@ -138,7 +160,11 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
   - `compile`: `22.2-31.6 ms` at `19.4-25.6 MB` peak memory vs. shadow-cljs command-line `compile` `5.032-6.153 s` (`598.0-657.2 MB`, **178x-265x faster**, **25x-34x lower peak memory**) and resident-Java-Virtual-Machine shadow-cljs `compile` `225.8-246.8 ms` (`975.7 MB` resident process, **7.1x-10.6x faster** at **38x-50x lower peak memory**).
   - `release`: `9.8-20.9 ms` at `10.2-15.0 MB` peak memory (reusing cached output) vs. shadow-cljs command-line `release` `7.646-8.257 s` (`744.2-904.3 MB`, **389x-807x faster**, **57x-79x lower peak memory**).
 - **Output size on `prn`, `math`, and unused requires:** `prn` is `28,747` vs. `90,085` raw (`3.1x` smaller) and `8,606` vs. `19,295` `gzip -9` (`2.2x` smaller); `math` is `28,480` vs. `90,363` raw (`3.2x` smaller, `-267` vs. `+278` delta) and `8,675` vs. `19,455` `gzip -9` (`+69` vs. `+160` delta); `unused-datafy` (after `light-cljs-1199`) is `197` vs. `89,379` raw (`+0` delta, `454x` smaller) and `193` vs. `19,023` `gzip -9`.
-- **Raw output size on `core-protocols`:** `84,267` vs. `96,991` raw (`12,724` bytes smaller), though `gzip -9` and delta vs. `prn` lose (below).
+- **Output size on `core-protocols` (after `light-cljs-1201`):** `69,692` vs.
+  `96,991` raw (`27,299` bytes smaller) and `20,201` vs. `20,628` `gzip -9`
+  (`427` bytes smaller), though delta vs. `prn` still loses (below). `datafy`
+  also now beats shadow-cljs on raw size (`95,652` vs. `100,196`, `4,544` bytes
+  smaller) while still losing on `gzip -9` (below).
 
 ### Within unreserved noise (overlapping min-max ranges)
 
@@ -149,18 +175,49 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
 1. **Unused `clojure.datafy` require (`unused-datafy`: baseline `+49,127` raw / `+14,315` `gzip -9` vs. shadow-cljs `+0` / `+1`) — FIXED in `light-cljs-1199`:**
    - Baseline `--size-report`: `385` of `2,342` runtime units (`49,062` runtime bytes) kept by `rt$extendType` (`97` units, `11,016 B`), `rt$Var (extended)` (`274` units, `36,386 B`), `rt$ExceptionInfo` (`830 B`), `rt$Reduced` (`294 B`), `rt$Delay` (`231 B`), `rt$Atom` (`148 B`), and `rt$Volatile` (`78 B`).
    - Cause & fix: rapid type analysis (`src/rta.rs`) stripped all method bodies from the seven top-level `extend-protocol` calls, but previously only dropped empty `extend-type` forms targeting earlier program types or string host type names. Extending `Walker::quiet_target` in `src/rta.rs` to also drop discarded empty `extend-type` forms on unreplaced runtime constructors (`CoreFn` with uppercase runtime names) and unmodified standard ECMAScript built-in constructors (`js/Error`, `js/Map`, `js/Array`, etc.) reduced `unused-datafy` from `49,324` raw (`14,507` `gzip -9`) to **`197` raw (`193` `gzip -9`, 0 runtime units)**, matching `baseline-log`.
-2. **`core-protocols` (`gzip -9` `24,435` vs. `20,628`, `+3,807 B`; raw delta `+55,520` vs. `+6,906`):**
-   - `--size-report`: `645` of `2,342` runtime units (`82,720` runtime bytes); `rt$extendType` alone keeps **`308` units (`34,863 B`)** (`installMethods` `2,584 B`, `extendType` `1,980 B`, `nthOf` `1,241 B`, `coreProtocolNames` `988 B`, `extendedMethod` `820 B`, `protocolHooks.satisfies` `585 B`, `protocolMaskNames` `539 B`, `builtinCoreImplementation` `477 B`, plus `seqOf`/`firstOf`/`restSeq`/`countOf` via `IFn` installation) even though only program-defined protocols (`Datafiable`, `Navigable`) are extended.
-   - Follow-up: **`light-cljs-1201`** (split user-only `extendType` from core-protocol patching at `advanced`).
+2. **`core-protocols` (baseline `gzip -9` `24,435` vs. `20,628`, `+3,807 B`; raw delta `+55,520` vs. `+6,906`) — `extendType` root FIXED in `light-cljs-1201`:**
+   - Baseline `--size-report`: `645` of `2,342` runtime units (`82,720` runtime
+     bytes); `rt$extendType` kept `308` units (`34,863 B`) including
+     core-protocol patching (`coreProtocolNames`, `coreProtocolsByName`,
+     `extendedMethod`, `externalMethod`, `protocolHooks.satisfies`,
+     `protocolHooks.implements`, `builtinCoreImplementation`, `isCoreExtension`,
+     `markSeqSlot`, and `extendType`-triggered `cons.equiv`/`count.seqs`
+     sequence hooks) even though only program-defined protocols (`Datafiable`,
+     `Navigable`) are extended.
+   - Fix (`light-cljs-1201`): at `advanced`, `extend-type`, `extend-protocol`,
+     and `specify!` forms that touch only program-defined protocols route
+     through `extendUserHost`, `extendUserType`, or `installUserMethods` instead
+     of `extendType` or `extendInstance`. `core-protocols` drops from `84,267`
+     to **`69,692` raw** (`-14,575 B`, delta `+40,945` vs. `prn`) and from
+     `24,435` to **`20,201` `gzip -9`** (`-4,234 B`, beating shadow-cljs's
+     `20,628 B`), `645 -> 477` runtime units (`82,720 -> 68,170` runtime bytes),
+     with `rt$extendUserHost` keeping `1` unit (`1,071 B`). The remaining
+     `+40,945 B` delta over `prn` comes from `defrecord` (`rt$defineType` /
+     `rt$recordMethods`) plus `rt$arrayMapOfLiteral(...)`.
 3. **`zip` (raw `124,863` vs. `97,037`, `+27,826 B`; `gzip -9` `32,531` vs. `20,782`, `+11,749 B`):**
    - `--size-report`: `828` of `2,342` runtime units (`122,930` runtime bytes) driven by two independent roots:
      - `rt$withMeta` keeps **`202` units (`31,910 B`)**, pulling `fnWithMeta` -> `apply` (`2,538 B`), `applyDirect` (`1,376 B`), `applyFixed` (`816 B`), `ifnInvokeEntry` (`368 B`), `ifnPrototype` (`305 B`), even though every `with-meta` site in the program operates on a vector and `src/js_runtime.js` already provides `collectionWithMeta` for non-function values (`vec` itself also calls `withMeta(value, null)` after `isVector(value)`). Follow-up: **`light-cljs-1202`**.
      - `rt$vec(...)` keeps **`297` units (`47,038 B`)** because `vec` delegates to generic `into(vector(), value)`, dragging in `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, and (because the program also uses small array maps) `makeMap.transient`, `makeMap.assocTransient`, `makeMap.intoMap`, `PersistentHashMapValue`, `hashNodeAssoc` (`1,660 B`), and `hashNodeAssocTransient` (`1,585 B`). Follow-up: **`light-cljs-1203`**.
-4. **`datafy` (raw `109,883` vs. `100,196`, `+9,687 B`; `gzip -9` `30,972` vs. `21,718`, `+9,254 B`):**
-   - `--size-report`: `809` of `2,342` runtime units (`108,392` runtime bytes): `rt$extendType` (`308` units, `34,895 B`; `light-cljs-1201`), `rt$varyMeta(...)` (`59` units, `12,013 B`, pulling `apply`/`applyDirect`/`applyFixed`/`fnWithMeta`), and `rt$assoc` escaped as a first-class value to `(vary-meta v assoc ::obj x)` (`290` units, `38,450 B`, pulling `assoc.variadic`, `PersistentHashMapValue`, `hashNodeAssoc`, `KeySeqCell`). Additionally, extending a called protocol onto `Var` alone (`RootUse::Extend`, without constructing any `Var`) retains **`273` units (`36,353 B`)** under `rt$Var (extended)` because `Var` in `src/js_runtime.js` directly requires `makeVar` -> `apply`.
-   - Follow-ups: **`light-cljs-1204`** (lower fixed-arity `vary-meta` calls at `advanced`), **`light-cljs-1206`** (decouple `Var` prototype from `makeVar` and `apply` when `Var` is only extended at `advanced`), plus **`light-cljs-1201`**.
-5. **`data` (raw `172,334` vs. `113,587`, `+58,747 B`; `gzip -9` `46,298` vs. `23,969`, `+22,329 B`) and `all-five` (raw `185,924` vs. `121,229`, `+64,695 B`; `gzip -9` `50,432` vs. `26,295`, `+24,137 B`):**
-   - `--size-report`: `1,149` of `2,342` runtime units (`167,619` runtime bytes) for `data` and `1,231` units (`177,209` runtime bytes) for `all-five`. Beyond `light-cljs-1201` (`rt$extendType` `17,808-34,917 B`) and `light-cljs-1203` (`rt$vec(...)` `21,079-22,775 B`), the remaining size comes from:
+4. **`datafy` (after `light-cljs-1201`: raw `95,652` vs. `100,196`, `-4,544 B`; `gzip -9` `26,878` vs. `21,718`, `+5,160 B`; baseline `109,883` / `30,972`):**
+   - After `light-cljs-1201` (`-14,231 B` raw, `-4,094 B` `gzip -9`,
+     `809 -> 706` runtime units, `108,392 -> 94,180` runtime bytes;
+     `rt$extendUserHost` `1` unit / `1,071 B`, `rt$extendUserType` `2` units /
+     `543 B`), the remaining size comes from `rt$implementsProtocol(...)`,
+     `rt$varyMeta(...)` (pulling `apply`/`applyDirect`/`applyFixed`/`fnWithMeta`),
+     `rt$assoc` escaped as a first-class value to `(vary-meta v assoc ::obj x)`
+     (pulling `assoc.variadic`, `PersistentHashMapValue`, `hashNodeAssoc`,
+     `KeySeqCell`), and `rt$Var (extended)` pulling `makeVar` -> `apply`.
+   - Remaining follow-ups: **`light-cljs-1204`** (lower fixed-arity `vary-meta`
+     calls at `advanced`) and **`light-cljs-1206`** (decouple `Var` prototype
+     from `makeVar` and `apply` when `Var` is only extended at `advanced`).
+5. **`data` (after `light-cljs-1201`: raw `160,686` vs. `113,587`, `+47,099 B`; `gzip -9` `42,721` vs. `23,969`, `+18,752 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1201`: raw `181,395` vs. `121,229`, `+60,166 B`; `gzip -9` `49,073` vs. `26,295`, `+22,778 B`; baseline `185,924` / `50,432`):**
+   - After `light-cljs-1201` (`data`: `-11,648 B` raw, `-3,577 B` `gzip -9`,
+     `1,149 -> 1,052` runtime units, `167,619 -> 156,006` runtime bytes;
+     `all-five`: `-4,529 B` raw, `-1,359 B` `gzip -9`, `1,231 -> 1,211` units,
+     `177,209 -> 172,689` runtime bytes; `rt$extendUserHost` `1` unit /
+     `1,071 B`), the remaining size beyond `light-cljs-1203` (`rt$vec(...)`
+     `21,079-22,775 B` in the baseline report) comes from (baseline
+     `--size-report` roots):
      - `rt$remove(...)` (`99` units, `14,133 B` in `data` / `13,726 B` in `all-five`): `remove` delegates to `filter`, whose single unit unconditionally requires 1-arity transducer units (`transform`, `reducingFunction`, `fixedFn1`, `fixedFn2`) and chunked-sequence/range units (`ChunkedCons`, `ArrayChunkCell`, `RangeCell`, `IntegerRangeCell`, `forceRangeChunk`, `ownedChunkFirst`, `ownedChunkRest`) even when only 2-arity `(remove nil? ...)` is called. Follow-up: **`light-cljs-1205`**.
      - `rt$disj` (`100` units, `14,826 B` in `data` / `92` units, `13,952 B` in `all-five`) and `rt$assocSite(...)` (`194` units, `28,884 B` in `data` / `221` units, `34,725 B` in `all-five`): `disjOf` unconditionally requires `setDisjoin` (`PersistentHashSetValue`, `setPrototype`, `PersistentHashSetValue.reduceSlot`, `lookup.sets`, `hashNodeAssoc`, `hashNodeRemove`) and `dissoc` (which in turn activates `arrayMapDissoc` and `hashMapDissoc` on `PersistentArrayMapValue`/`PersistentHashMapValue`), and `collectionWithMeta` (reached via `assocSite`) unconditionally requires `setQueueCopy`, `vectorCellCopy`, `mapCellCopy`, `vars`, `metaFunctions`, and `reifyCells`. Follow-up: **`light-cljs-1207`**.
      - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).

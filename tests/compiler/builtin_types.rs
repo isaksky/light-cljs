@@ -7987,13 +7987,13 @@ fn chunked_cons_first_preserves_public_chunk_offsets() {
 }
 
 /// Sol finding #3 (light-cljs-1122): `first`/`rest` fallback on a host Proxy
-/// array with an unrelated protocol implementation (keeping `programMethod`
-/// active without setting `hostExt.seq`) performs the same number of host reads
-/// as without the extra pre-probe.
+/// array with an unrelated core protocol implementation (keeping
+/// `programMethod` active without setting `hostExt.seq`; a user-only `specify!`
+/// no longer retains `programMethod` since light-cljs-1201) performs the same
+/// number of host reads as without the extra pre-probe.
 #[test]
 fn first_and_rest_fallback_host_reads_with_program_method() {
-    let source = r#"(defprotocol UnrelatedP (-up [x]))
-                    (let [_ (specify! (js-obj) UnrelatedP (-up [_] 1))
+    let source = r#"(let [_ (specify! (js-obj) ICounted (-count [_] 1))
                           reads (atom 0)
                           mk (fn [] (js/Proxy. #js [1 2] #js {:get (fn [t k r] (swap! reads inc) (js/Reflect.get t k r))}))
                           c (fn [f] (reset! reads 0) (let [v (pr-str (f (mk)))] [v @reads]))]

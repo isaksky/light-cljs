@@ -251,8 +251,12 @@ prototype members and `EMPTY` constants are embedded with its constructor, a
 core function the program only calls (`rt$add(1, 2)`) is embedded without the
 variadic arity properties that `apply` reads, which a value use such as
 `(apply + xs)` keeps, and an `extend-type` of a core protocol keeps the
-protocol method's dispatcher. A generic operation's branch for one kind of
-value is embedded only with a unit that builds that kind, and its protocol
+protocol method's dispatcher. An `extend-type`, `extend-protocol`, or `specify!`
+that extends only program-defined protocols emits `extendUserHost`,
+`extendUserType`, or `installUserMethods` instead of `extendType` or
+`extendInstance`, so it does not keep core-protocol patching, `hostExt`, or
+`installMethods` (`light-cljs-1201`). A generic operation's branch for one kind
+of value is embedded only with a unit that builds that kind, and its protocol
 dispatch only with `installMethods`, which every protocol implementation goes
 through, so a program keeps of the runtime's collection, keyword and seq types
 only those it can build (see "Phase 2 builtin types extension points" in

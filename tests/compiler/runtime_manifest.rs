@@ -536,6 +536,10 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     // The runtime class test of `slotWrites` alone since the protocol
     // lookup reads the keyed kind once itself (light-cljs-1075).
     "runtimeKind",
+    // Program-protocol-only extension helpers that only `Advanced` output calls
+    // (light-cljs-1201).
+    "installUserMethods",
+    "extendUserType",
     "mapEntry.lean",
     "TypeBrand",
     "ClassBrand",

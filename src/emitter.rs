@@ -9177,12 +9177,34 @@ impl<'a, 's> Emitter<'a, 's> {
                 target,
                 methods,
             } => {
-                self.rt(RuntimeName::export(if *instance {
-                    "extendInstance"
+                // At `Advanced`, an extension touching only program-defined
+                // protocols (methods and namespace-qualified 0-arity protocol
+                // markers) needs neither core-protocol patching nor `hostExt`
+                // nor `installMethods`.
+                let user_only = self.replaced_core.is_some()
+                    && methods.iter().all(|(dispatch, method)| match dispatch {
+                        MethodDispatch::Protocol(_) => true,
+                        MethodDispatch::Builtin(key) => {
+                            method.params.is_empty() && method.rest.is_none() && key.contains('/')
+                        }
+                    });
+                if user_only {
+                    let helper = if *instance {
+                        "installUserMethods"
+                    } else if matches!(self.program.exprs[target.0].kind, ExprKind::String(_)) {
+                        "extendUserHost"
+                    } else {
+                        "extendUserType"
+                    };
+                    self.rt(RuntimeName::direct(helper, None));
                 } else {
-                    "extendType"
-                }));
-                if !*instance && self.replaced_core.is_some() {
+                    self.rt(RuntimeName::export(if *instance {
+                        "extendInstance"
+                    } else {
+                        "extendType"
+                    }));
+                }
+                if !user_only && !*instance && self.replaced_core.is_some() {
                     // `extendType` patches the dispatcher it finds in
                     // `coreDispatchers` by key, so a sliced runtime keeps the
                     // dispatcher of every core protocol method extended here.
