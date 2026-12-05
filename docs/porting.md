@@ -15,8 +15,8 @@ memory, and faster builds. In particular:
   and the like) are not bundled or synthesized.
 
 To make a ClojureScript library or application compile under both upstream
-ClojureScript (or shadow-cljs) and light-cljs, light-cljs provides three
-complementary mechanisms (full specification in
+ClojureScript and light-cljs, light-cljs provides three complementary
+mechanisms (full specification in
 [docs/compiler.md](compiler.md#source-resolution-and-two-file-namespaces)):
 
 1. **`:lcljs` reader-conditional feature** (per form). In `.lcljs` and `.cljc`
@@ -35,16 +35,17 @@ complementary mechanisms (full specification in
 **How this guide is verified:**
 
 - **Automated in the default test suite:** `tests/compiler/porting_guide.rs`
-  reads this Markdown file directly, extracts every fenced `clojure` block and
-  every expected output, warning, and error line below, compiles and runs them
-  with `light-cljs` and Node, and asserts exact matches (failing if any
-  `clojure` block in this file is uncovered).
+  reads this Markdown file directly, extracts every fenced Clojure block,
+  checks each documented `light-cljs compile` command against its case,
+  compiles and runs them with `light-cljs` and Node, and asserts exact stdout,
+  warning, and error lines (failing if any Clojure block in this file is
+  uncovered).
   `tests/compiler/portable_example.rs` builds and runs
   [examples/portable](../examples/portable) with `light-cljs compile portable`,
   `light-cljs release portable`, and both `node` commands shown in section 5.
 - **Verified against upstream ClojureScript 1.12.134 on 2026-12-05:** every
-  portable pattern in sections 1–5 was run under ClojureScript `1.12.134` with
-  `clojure` and Node via the opt-in test
+  portable pattern in sections 1–5 was run under ClojureScript `1.12.134`
+  through `cljs.main` and Node (not shadow-cljs) via the opt-in test
   `tests/compiler/porting_guide.rs::upstream_clojurescript_1_12_134_matches_guide`
   (ignored by default so the default suite needs no JVM; run with
   `cargo test --test compiler porting_guide::upstream_clojurescript_1_12_134_matches_guide -- --ignored`).

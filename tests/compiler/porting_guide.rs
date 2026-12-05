@@ -26,6 +26,7 @@ struct PortingCase {
     expect_error: bool,
     cljs_expect: Option<String>,
     files: Vec<(String, String)>,
+    sh_command: String,
     expected_stdout: Option<String>,
     expected_stderr: Option<String>,
 }
@@ -108,12 +109,23 @@ fn split_clojure_files(block: &str, case_id: &str) -> Vec<(String, String)> {
     files
 }
 
-/// Parse expected `# ...` output lines from a `sh` block inside a porting case.
-fn parse_sh_expectations(
+/// Extract the documented shell command (joining `\` line continuations) and
+/// expected `# ...` output lines from a `sh` block inside a porting case.
+fn parse_sh_block(
     block: &str,
     expect_error: bool,
     warnings: bool,
-) -> (Option<String>, Option<String>) {
+) -> (String, Option<String>, Option<String>) {
+    let mut cmd_parts = Vec::new();
+    for line in block.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        cmd_parts.push(trimmed.trim_end_matches('\\').trim());
+    }
+    let command = cmd_parts.join(" ");
+
     if warnings {
         let mut mode = "";
         let mut stderr_lines = Vec::new();
@@ -131,7 +143,11 @@ fn parse_sh_expectations(
                 }
             }
         }
-        return (Some(stdout_lines.join("\n")), Some(stderr_lines.join("\n")));
+        return (
+            command,
+            Some(stdout_lines.join("\n")),
+            Some(stderr_lines.join("\n")),
+        );
     }
     let lines: Vec<&str> = block
         .lines()
@@ -139,14 +155,92 @@ fn parse_sh_expectations(
         .collect();
     let joined = lines.join("\n");
     if expect_error {
-        (None, Some(joined))
+        (command, None, Some(joined))
     } else {
-        (Some(joined), None)
+        (command, Some(joined), None)
     }
 }
 
+/// Assert that the documented `sh` command in `docs/porting.md` matches the
+/// case's declared entry, source roots, warnings flag, and `| node` piping.
+fn verify_documented_command(case: &PortingCase) {
+    let (compile_part, piped_to_node) = match case.sh_command.split_once('|') {
+        Some((left, right)) => {
+            assert_eq!(
+                right.trim(),
+                "node",
+                "{}: unexpected pipe target in sh command: {}",
+                case.id,
+                case.sh_command
+            );
+            (left.trim(), true)
+        }
+        None => (case.sh_command.trim(), false),
+    };
+    assert_eq!(
+        piped_to_node, !case.expect_error,
+        "{}: sh command `| node` does not match expect-error={}: {}",
+        case.id, case.expect_error, case.sh_command
+    );
+
+    let tokens: Vec<&str> = compile_part.split_whitespace().collect();
+    assert!(
+        tokens.len() >= 2 && tokens[0] == "light-cljs" && tokens[1] == "compile",
+        "{}: sh command must invoke `light-cljs compile`: {}",
+        case.id,
+        case.sh_command
+    );
+
+    let mut entry: Option<&str> = None;
+    let mut roots: Vec<&str> = Vec::new();
+    let mut has_warnings = false;
+    let mut i = 2;
+    while i < tokens.len() {
+        match tokens[i] {
+            "--entry" => {
+                entry = Some(*tokens.get(i + 1).expect("missing --entry value"));
+                i += 2;
+            }
+            "--source-paths" => {
+                roots.push(*tokens.get(i + 1).expect("missing --source-paths value"));
+                i += 2;
+            }
+            "--warnings" => {
+                has_warnings = true;
+                i += 1;
+            }
+            other => panic!(
+                "{}: unexpected flag `{other}` in documented sh command: {}",
+                case.id, case.sh_command
+            ),
+        }
+    }
+    assert_eq!(
+        entry,
+        Some(case.entry.as_str()),
+        "{}: documented --entry mismatches porting-case marker",
+        case.id
+    );
+    let expected_roots: Vec<&str> = case.roots.iter().map(String::as_str).collect();
+    assert_eq!(
+        roots, expected_roots,
+        "{}: documented --source-paths mismatches porting-case marker",
+        case.id
+    );
+    assert_eq!(
+        has_warnings, case.warnings,
+        "{}: documented --warnings mismatches porting-case marker",
+        case.id
+    );
+}
+
+fn is_clojure_fence(lang: &str) -> bool {
+    lang == "clojure" || lang.starts_with("clj") || lang == "lcljs"
+}
+
 /// Extract all `porting-case` blocks from `docs/porting.md`, asserting that
-/// every fenced `clojure` block in the document belongs to one.
+/// every fenced Clojure block (`clojure`, `clj*`, `lcljs`) in the document
+/// belongs to one.
 fn extract_cases() -> Vec<PortingCase> {
     let mut cases = Vec::new();
     let mut active_header: Option<String> = None;
@@ -161,10 +255,10 @@ fn extract_cases() -> Vec<PortingCase> {
         if let Some(lang) = &in_fence {
             if trimmed == "```" {
                 let body = fence_lines.join("\n");
-                if lang == "clojure" {
+                if is_clojure_fence(lang) {
                     let header = active_header.as_deref().unwrap_or_else(|| {
                         panic!(
-                            "docs/porting.md:{}: fenced clojure block outside porting-case",
+                            "docs/porting.md:{}: fenced {lang} block outside porting-case",
                             line_no + 1
                         )
                     });
@@ -225,13 +319,13 @@ fn extract_cases() -> Vec<PortingCase> {
             let sh = active_sh
                 .take()
                 .unwrap_or_else(|| panic!("porting-case {id} missing sh block"));
-            let (expected_stdout, expected_stderr) =
-                parse_sh_expectations(&sh, expect_error, warnings);
+            let (sh_command, expected_stdout, expected_stderr) =
+                parse_sh_block(&sh, expect_error, warnings);
             assert!(
                 !active_files.is_empty(),
                 "porting-case {id} had no clojure files"
             );
-            cases.push(PortingCase {
+            let case = PortingCase {
                 id,
                 entry,
                 roots,
@@ -239,9 +333,12 @@ fn extract_cases() -> Vec<PortingCase> {
                 expect_error,
                 cljs_expect,
                 files: std::mem::take(&mut active_files),
+                sh_command,
                 expected_stdout,
                 expected_stderr,
-            });
+            };
+            verify_documented_command(&case);
+            cases.push(case);
         }
     }
     assert!(active_header.is_none(), "unclosed porting-case marker");
