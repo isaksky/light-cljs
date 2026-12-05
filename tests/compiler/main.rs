@@ -82,6 +82,7 @@ mod cljs_test_conformance;
 mod clojure_data;
 mod clojure_datafy;
 mod clojure_template;
+mod clojure_zip;
 mod compile_time_units;
 mod configured_custom_source_context;
 mod configured_source_context;

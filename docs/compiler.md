@@ -1004,7 +1004,7 @@ works on both compilers stays in the `:cljs` branch.
 
 ## Compiler-owned standard libraries and stream reading
 
-`clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`,
+`clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`,
 `clojure.template`, `cljs.reader`, `clojure.edn`, `cljs.test`, `cljs.pprint`,
 `clojure.core.protocols`, `clojure.datafy`, `light.lazy` and `light.build` are
 embedded first-party sources (`src/compiler_libraries/`) compiled by the
@@ -1186,6 +1186,14 @@ other values to themselves) and `Navigable` (defaulting `nav` to returning `v`).
 returned value is not `identical?` to the input and implements `IWithMeta`) and
 `nav`, and extends `Datafiable` to `js/Error`, `ExceptionInfo`, `Var`,
 `Reduced`, `Atom`, `Volatile` and `Delay`.
+
+`clojure.zip` (`src/compiler_libraries/clojure/zip.cljs`, ported verbatim from
+upstream's `clojure/zip.cljs`) provides `zipper`, `seq-zip`, `vector-zip`,
+`xml-zip`, navigation (`node`, `branch?`, `children`, `make-node`, `path`,
+`lefts`, `rights`, `down`, `up`, `root`, `right`, `rightmost`, `left`,
+`leftmost`, `next`, `prev`, `end?`), and editing (`insert-left`,
+`insert-right`, `replace`, `edit`, `insert-child`, `append-child`, `remove`),
+with no departures from upstream ClojureScript.
 
 **Dialect difference:** `clojure.string` follows the documented contracts where
 the pinned upstream implementation has JavaScript-level quirks:
