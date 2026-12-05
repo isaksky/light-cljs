@@ -1127,14 +1127,28 @@ fn measure_keys(
     }
     let provider = light_cljs::source_provider::FileSourceProvider::new(canonical);
     let started = Instant::now();
-    let changed = files
-        .iter()
-        .enumerate()
-        .filter(|(index, (_, text))| {
-            light_cljs::cache_key::revalidate(manifest, NamespaceId(*index as u32), text, &provider)
-                .is_err()
-        })
-        .count();
+    let mut next_compile_half = manifest.namespaces.len();
+    let mut changed = 0;
+    for (index, record) in manifest.namespaces.iter().enumerate() {
+        let compile_half_text = if record.source.compile_half.is_some() {
+            let text = files[next_compile_half].1.as_str();
+            next_compile_half += 1;
+            Some(text)
+        } else {
+            None
+        };
+        if light_cljs::cache_key::revalidate_with_compile_half(
+            manifest,
+            NamespaceId(index as u32),
+            &files[index].1,
+            compile_half_text,
+            &provider,
+        )
+        .is_err()
+        {
+            changed += 1;
+        }
+    }
     let counts = light_cljs::compile_stats::KeyCounts {
         namespaces: keys.len(),
         source_bytes: files.iter().map(|(_, text)| text.len() as u64).sum(),

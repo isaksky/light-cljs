@@ -1884,9 +1884,9 @@ an atom)—are retained and run once at namespace load time in source order
 builds (`--out-dir`), both halves belong to the same namespace and are placed
 together as one namespace (e.g. in the lazy chunk when reached only via
 `light.lazy/loadable`), and `--size-report` attributes bytes to the namespace
-and each half's source file. Two-file namespaces and
-their compilation dependents currently bypass the persistent compiler cache
-(`two-file-namespace`) until two-file cache keys and artifacts are added. When
+and each half's source file. Persistent caching covers two-file namespaces and
+`.lcljs` sources by keying on both halves and every resolution candidate probed
+for both halves (see [compiler cache design](compiler-cache.md)). When
 no runtime half exists, `foo.cljc` is loaded alone as the whole namespace.
 Canonical duplicate roots/files are deduplicated. **Dialect difference:** two
 distinct files at the winning extension for either half are an ambiguity error;

@@ -174,10 +174,6 @@ pub struct CompileCache {
     store: Store,
     snapshot: Snapshot,
     blockers: Vec<String>,
-    /// Namespaces loaded as two-file namespaces (`.cljc` compile-time half
-    /// plus runtime half). Temporarily bypassed together with their
-    /// compilation dependents until two-file cache keys and artifacts land.
-    two_file: std::collections::HashSet<String>,
     environment: KeyEnvironment,
     entry: String,
     prefix: ManifestPrefix,
@@ -282,7 +278,6 @@ impl CompileCache {
             store,
             snapshot,
             blockers: options.blockers.clone(),
-            two_file: std::collections::HashSet::new(),
             environment: KeyEnvironment::new(host, analysis),
             entry: entry.to_owned(),
             prefix: ManifestPrefix::default(),
@@ -389,23 +384,12 @@ impl CompileCache {
         self.snapshot.reservation()
     }
 
-    /// Record that `namespace` was loaded from both a compile-time `.cljc`
-    /// half and a runtime half, so lookup and publication bypass it and its
-    /// compilation dependents.
-    pub(crate) fn note_two_file(&mut self, namespace: &str) {
-        self.two_file.insert(namespace.to_owned());
-    }
-
-    fn is_two_file(&self, namespace: &str) -> bool {
-        !self.two_file.is_empty() && self.two_file.contains(namespace)
-    }
-
     fn is_directly_bypassed(&self, namespace: &str) -> bool {
-        self.is_two_file(namespace) || self.blockers.iter().any(|blocker| blocker == namespace)
+        self.blockers.iter().any(|blocker| blocker == namespace)
     }
 
     /// Whether this compilation's snapshot holds any candidate artifact for
-    /// `namespace` (excluding cache blockers and two-file namespaces).
+    /// `namespace` (excluding cache blockers).
     pub(crate) fn has_candidates(&self, namespace: &str) -> bool {
         !self.is_directly_bypassed(namespace)
             && self
@@ -543,6 +527,7 @@ impl CompileCache {
         &mut self,
         loader: &LoaderRecord,
         text: &str,
+        compile_half_text: Option<&str>,
         sources: &dyn SourceProvider,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<NamespaceArtifact>, String> {
@@ -611,9 +596,14 @@ impl CompileCache {
             };
             let fields = &manifest.fields;
             self.prefix.push_stored(loader, fields, false);
-            let key = self
-                .keys
-                .next(&self.environment, &self.prefix, id, text, &self.entry);
+            let key = self.keys.next_with_compile_half(
+                &self.environment,
+                &self.prefix,
+                id,
+                text,
+                compile_half_text,
+                &self.entry,
+            );
             let matched =
                 if key.digest != candidate.key || fields.front_end_key.digest != key.digest {
                     match fields.front_end_key.mismatch(&key) {
@@ -848,7 +838,7 @@ impl CompileCache {
         &mut self,
         loader: &LoaderRecord,
         index: usize,
-        text_of: &(dyn Fn(usize) -> &'a str + Sync),
+        text_of: &(dyn Fn(usize) -> (&'a str, Option<&'a str>) + Sync),
         sources: &dyn SourceProvider,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Option<NamespaceArtifact>, String> {
@@ -856,7 +846,8 @@ impl CompileCache {
         let id = NamespaceId(self.prefix.len() as u32);
         debug_assert_eq!(id.0 as usize, index);
         if self.slots == Slots::ONE {
-            return self.lookup(loader, text_of(index), sources, &*cancelled);
+            let (text, compile_half_text) = text_of(index);
+            return self.lookup(loader, text, compile_half_text, sources, &*cancelled);
         }
         while self.prefetched.front().is_some_and(|item| item.id.0 < id.0) {
             self.prefetched.pop_front();
@@ -896,7 +887,8 @@ impl CompileCache {
             }
             let has_lookahead = self.lookahead.front().is_some_and(|entry| entry.id == id);
             if window_end <= index + 1 && !has_lookahead {
-                return self.lookup(loader, text_of(index), sources, &*cancelled);
+                let (text, compile_half_text) = text_of(index);
+                return self.lookup(loader, text, compile_half_text, sources, &*cancelled);
             }
             if !self.fill_prefetch_window(
                 loader,
@@ -953,16 +945,19 @@ impl CompileCache {
                         mismatch => mismatch.unwrap_or(Mismatch::Inconsistent),
                     };
                     self.miss(kind(&mismatch), mismatch.to_string());
+                    let (text, compile_half_text) = text_of(index);
                     return self.lookup_remaining_candidates(
                         loader,
                         id,
-                        text_of(index),
+                        text,
+                        compile_half_text,
                         sources,
                         &*cancelled,
                         1,
                     );
                 }
-                return self.lookup(loader, text_of(index), sources, &*cancelled);
+                let (text, compile_half_text) = text_of(index);
+                return self.lookup(loader, text, compile_half_text, sources, &*cancelled);
             }
             if item.fields.no_cache || item.fields.always || reaches_bypass || blocked {
                 if item.saw_damage {
@@ -988,10 +983,12 @@ impl CompileCache {
             } else {
                 self.miss(kind(&mismatch), mismatch.to_string());
             }
+            let (text, compile_half_text) = text_of(index);
             return self.lookup_remaining_candidates(
                 loader,
                 id,
-                text_of(index),
+                text,
+                compile_half_text,
                 sources,
                 &*cancelled,
                 item.candidate_index + 1,
@@ -1065,10 +1062,12 @@ impl CompileCache {
                     self.miss(kind, description);
                 }
                 self.miss("unreadable", error.to_string());
+                let (text, compile_half_text) = text_of(index);
                 self.lookup_remaining_candidates(
                     loader,
                     id,
-                    text_of(index),
+                    text,
+                    compile_half_text,
                     sources,
                     &*cancelled,
                     item.candidate_index + 1,
@@ -1101,7 +1100,7 @@ impl CompileCache {
         loader: &LoaderRecord,
         index: usize,
         window_end: usize,
-        text_of: &(dyn Fn(usize) -> &'a str + Sync),
+        text_of: &(dyn Fn(usize) -> (&'a str, Option<&'a str>) + Sync),
         sources: &dyn SourceProvider,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> bool {
@@ -1112,6 +1111,7 @@ impl CompileCache {
             kind: crate::dependency_manifest::SourceKind,
             origin: crate::dependency_manifest::SourceOrigin,
             text: String,
+            compile_half: Option<Box<(String, crate::dependency_manifest::SourceKind, String)>>,
             resolution_digest: Digest,
             first_entry: crate::artifact_store::Entry,
         }
@@ -1163,36 +1163,50 @@ impl CompileCache {
             #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
             let work_hook = self.lookup_work_hook.clone();
 
-            let stage_a_jobs: Vec<(u64, StageAJob)> = (covered_end..window_end)
-                .map(|ns_idx| {
-                    let src = &loader.sources[ns_idx];
-                    let text = text_of(ns_idx);
-                    let first_entry = self
-                        .snapshot
-                        .candidates(&src.name)
-                        .expect("window entries have candidates")[0]
-                        .clone();
-                    let resolution_digest = crate::cache_key::resolution_digest_from_loader(
-                        loader,
-                        ns_idx,
-                        &self.ns_positions,
-                    );
-                    let cost = text.len() as u64 + first_entry.bytes.min(65536);
-                    (
-                        cost,
-                        StageAJob {
+            let stage_a_jobs: Vec<(u64, StageAJob)> =
+                (covered_end..window_end)
+                    .map(|ns_idx| {
+                        let src = &loader.sources[ns_idx];
+                        let (text, compile_half_text) = text_of(ns_idx);
+                        debug_assert_eq!(
+                            src.compile_half.is_some(),
+                            compile_half_text.is_some(),
+                            "two-file namespace prefetch must supply compile-time half text"
+                        );
+                        let compile_half = src.compile_half.as_deref().zip(compile_half_text).map(
+                            |(half, ctext)| {
+                                Box::new((half.file.clone(), half.kind, ctext.to_owned()))
+                            },
+                        );
+                        let first_entry = self
+                            .snapshot
+                            .candidates(&src.name)
+                            .expect("window entries have candidates")[0]
+                            .clone();
+                        let resolution_digest = crate::cache_key::resolution_digest_from_loader(
+                            loader,
                             ns_idx,
-                            name: src.name.clone(),
-                            file: src.file.clone(),
-                            kind: src.kind,
-                            origin: src.origin,
-                            text: text.to_owned(),
-                            resolution_digest,
-                            first_entry,
-                        },
-                    )
-                })
-                .collect();
+                            &self.ns_positions,
+                        );
+                        let cost = text.len() as u64
+                            + compile_half_text.map_or(0, str::len) as u64
+                            + first_entry.bytes.min(65536);
+                        (
+                            cost,
+                            StageAJob {
+                                ns_idx,
+                                name: src.name.clone(),
+                                file: src.file.clone(),
+                                kind: src.kind,
+                                origin: src.origin,
+                                text: text.to_owned(),
+                                compile_half,
+                                resolution_digest,
+                                first_entry,
+                            },
+                        )
+                    })
+                    .collect();
 
             // Stage A: parallel manifest prefix reads + source digests.
             let stage_a = self.run_parallel(
@@ -1202,8 +1216,18 @@ impl CompileCache {
                     if let Some(hook) = &work_hook {
                         hook("stage-a");
                     }
+                    let compile_half = job
+                        .compile_half
+                        .as_deref()
+                        .map(|(cfile, ckind, ctext)| (cfile.as_str(), *ckind, ctext.as_str()));
                     let source_digest = crate::cache_key::source_digest_parts(
-                        &job.name, &job.file, job.kind, job.origin, &job.text, &entry_ns,
+                        &job.name,
+                        &job.file,
+                        job.kind,
+                        job.origin,
+                        &job.text,
+                        compile_half,
+                        &entry_ns,
                     );
                     let first_read = match store.begin_read(&job.first_entry, &limits) {
                         Err(error) => CandidateRead::BeginErr(error),
@@ -1722,11 +1746,13 @@ impl CompileCache {
     /// Fallback for [`Self::lookup_batched`] when candidate `start_index - 1`
     /// failed `Reading::finish` in Stage C and the namespace has additional
     /// candidates to inspect.
+    #[allow(clippy::too_many_arguments)]
     fn lookup_remaining_candidates(
         &mut self,
         loader: &LoaderRecord,
         id: NamespaceId,
         text: &str,
+        compile_half_text: Option<&str>,
         sources: &dyn SourceProvider,
         cancelled: &dyn Fn() -> bool,
         start_index: usize,
@@ -1770,9 +1796,14 @@ impl CompileCache {
             };
             let fields = &manifest.fields;
             self.prefix.push_stored(loader, fields, false);
-            let key = self
-                .keys
-                .next(&self.environment, &self.prefix, id, text, &self.entry);
+            let key = self.keys.next_with_compile_half(
+                &self.environment,
+                &self.prefix,
+                id,
+                text,
+                compile_half_text,
+                &self.entry,
+            );
             let matched =
                 if key.digest != candidate.key || fields.front_end_key.digest != key.digest {
                     match fields.front_end_key.mismatch(&key) {
@@ -1874,6 +1905,7 @@ impl CompileCache {
         &mut self,
         loader: &LoaderRecord,
         text: &str,
+        compile_half_text: Option<&str>,
         macros: &MacroHost,
         program_namespaces: &crate::arena::Arena<String>,
         declarations: Option<crate::dependency_manifest::DeclarationView>,
@@ -1904,7 +1936,14 @@ impl CompileCache {
         self.prefix.set_declarations(id, declarations);
         let key = self
             .keys
-            .push(&self.environment, &self.prefix, id, text, &self.entry)
+            .push_with_compile_half(
+                &self.environment,
+                &self.prefix,
+                id,
+                text,
+                compile_half_text,
+                &self.entry,
+            )
             .clone();
         self.count_view(id);
         let metadata = macros
@@ -1939,11 +1978,12 @@ impl CompileCache {
     }
 
     /// Publish the artifact captured of the namespace [`Self::analyzed`]
-    /// keyed as `publication`, read from `text`.
+    /// keyed as `publication`, read from `text` (and optional `compile_half_text`).
     pub(crate) fn publish(
         &mut self,
         publication: Publication,
         text: &str,
+        compile_half_text: Option<&str>,
         sources: &dyn SourceProvider,
         artifact: Result<NamespaceArtifact, String>,
     ) {
@@ -1983,7 +2023,7 @@ impl CompileCache {
             let fields = self.manifest_fields(id, key);
             let owned_sources = sources.owned_concurrent();
             let rev_text_len = if owned_sources.is_some() {
-                text.len()
+                text.len() + compile_half_text.map_or(0, str::len)
             } else {
                 0
             };
@@ -1996,12 +2036,21 @@ impl CompileCache {
                             id,
                             fields.inputs.clone(),
                         );
-                        Some((inputs, text.to_owned(), owned))
+                        Some((
+                            inputs,
+                            text.to_owned(),
+                            compile_half_text.map(str::to_owned),
+                            owned,
+                        ))
                     }
                     None => {
-                        if let Err(mismatch) =
-                            crate::cache_key::revalidate(&self.prefix, id, text, sources)
-                        {
+                        if let Err(mismatch) = crate::cache_key::revalidate_with_compile_half(
+                            &self.prefix,
+                            id,
+                            text,
+                            compile_half_text,
+                            sources,
+                        ) {
                             drop(artifact);
                             if let Some(pipeline) = &mut self.pipeline {
                                 pipeline.submit_refused(id, name, mismatch);
@@ -2022,7 +2071,15 @@ impl CompileCache {
             // staging/commits first so peak memory stays bounded and submission
             // order is preserved, then stage and commit inline.
             self.flush_publishes();
-            self.publish_inline_artifact(id, name, text, sources, artifact, fields);
+            self.publish_inline_artifact(
+                id,
+                name,
+                text,
+                compile_half_text,
+                sources,
+                artifact,
+                fields,
+            );
             self.commit_inline_batch();
             self.counts.write_time += started.elapsed();
             return;
@@ -2035,15 +2092,17 @@ impl CompileCache {
             }
         };
         let fields = self.manifest_fields(id, key);
-        self.publish_inline_artifact(id, name, text, sources, artifact, fields);
+        self.publish_inline_artifact(id, name, text, compile_half_text, sources, artifact, fields);
         self.counts.write_time += started.elapsed();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_inline_artifact(
         &mut self,
         id: NamespaceId,
         name: String,
         text: &str,
+        compile_half_text: Option<&str>,
         sources: &dyn SourceProvider,
         artifact: NamespaceArtifact,
         fields: ManifestFields,
@@ -2055,6 +2114,7 @@ impl CompileCache {
                 manifest: &self.prefix,
                 id,
                 text,
+                compile_half_text,
                 sources,
             },
         );
@@ -2219,9 +2279,6 @@ impl CompileCache {
         }
         if self.blockers.contains(&record.name) {
             return Some(Bypass::Blocked);
-        }
-        if self.is_two_file(&record.name) {
-            return Some(Bypass::TwoFileNamespace);
         }
         let unkeyable = analyzed
             && self.prefix.external_inputs(id).any(|input| match input {
@@ -2424,6 +2481,13 @@ fn publish_estimated_bytes(
         .saturating_add(rev_text_len.saturating_mul(2))
 }
 
+type StageRevalidate = (
+    RevalidateInputs,
+    String,
+    Option<String>,
+    Arc<dyn SourceProvider + Send + Sync>,
+);
+
 struct StageJob {
     seq: usize,
     id: NamespaceId,
@@ -2431,11 +2495,7 @@ struct StageJob {
     estimated_bytes: usize,
     artifact: NamespaceArtifact,
     fields: ManifestFields,
-    revalidate: Option<(
-        RevalidateInputs,
-        String,
-        Arc<dyn SourceProvider + Send + Sync>,
-    )>,
+    revalidate: Option<StageRevalidate>,
 }
 
 enum StageOutcome {
@@ -2636,11 +2696,7 @@ impl PublishPipeline {
         estimated_bytes: usize,
         artifact: NamespaceArtifact,
         fields: ManifestFields,
-        revalidate: Option<(
-            RevalidateInputs,
-            String,
-            Arc<dyn SourceProvider + Send + Sync>,
-        )>,
+        revalidate: Option<StageRevalidate>,
     ) {
         // Bound uncommitted staged work waiting on the committer (count and
         // bytes) so a blocked store lock cannot cause unbounded staged file
@@ -3148,11 +3204,7 @@ fn run_stage(
     name: &str,
     mut artifact: NamespaceArtifact,
     fields: ManifestFields,
-    revalidate: Option<(
-        RevalidateInputs,
-        String,
-        Arc<dyn SourceProvider + Send + Sync>,
-    )>,
+    revalidate: Option<StageRevalidate>,
 ) -> StageOutcome {
     if shared.store.write_failure().is_some() {
         drop(revalidate);
@@ -3160,8 +3212,14 @@ fn run_stage(
         drop(fields);
         return StageOutcome::Unwritable;
     }
-    if let Some((inputs, text, sources)) = revalidate {
-        let check = crate::cache_key::revalidate_owned(&inputs, &text, &*sources);
+    if let Some((inputs, text, compile_half_text, sources)) = revalidate {
+        let check = crate::cache_key::revalidate_owned(
+            &inputs,
+            &text,
+            compile_half_text.as_deref(),
+            &*sources,
+        );
+        drop(compile_half_text);
         drop(text);
         drop(inputs);
         drop(sources);
@@ -3531,6 +3589,8 @@ pub(crate) struct DeclarationSource<'a> {
     /// The name its spans and registration locations give its source.
     pub source_name: &'a str,
     pub text: &'a str,
+    /// The compile-time `.cljc` half text for a two-file namespace, if any.
+    pub compile_half_text: Option<&'a str>,
     /// Its top-level forms' byte ranges, in source order.
     pub forms: &'a [std::ops::Range<usize>],
     /// End marks captured immediately after this namespace's top-level pass,
@@ -3697,6 +3757,9 @@ pub(crate) fn declaration_view(
     .unwrap_or(whole);
     let mut prefix = Fingerprint::new("light-cljs declaration prefix");
     prefix.number(end as u64).text(&source.text[..end]);
+    if let Some(compile_text) = source.compile_half_text {
+        prefix.present().text(compile_text);
+    }
     Some(crate::dependency_manifest::DeclarationView {
         interface,
         prefix: Some(prefix.finish()),
@@ -3752,7 +3815,6 @@ fn bypass_name(reason: Bypass) -> &'static str {
         Bypass::AlwaysCompile => "always",
         Bypass::Blocked => "blocked",
         Bypass::NonCacheableInput => "non-cacheable-input",
-        Bypass::TwoFileNamespace => "two-file-namespace",
     }
 }
 
@@ -4367,6 +4429,7 @@ mod tests {
                     kind: SourceKind::Cljs,
                     origin: SourceOrigin::Provider,
                     lookup: LookupId(i as u32),
+                    compile_half: None,
                     requires: Vec::new(),
                 })
                 .collect(),
@@ -4377,6 +4440,7 @@ mod tests {
                     requester: String::new(),
                     candidates: Vec::new(),
                     found: Some(format!("{name}.cljs")),
+                    compile_half_found: None,
                 })
                 .collect(),
             lazy: Vec::new(),
@@ -4465,7 +4529,7 @@ mod tests {
         })));
 
         let sources = crate::source_provider::FileSourceProvider::new(vec![]);
-        let text_of = |i: usize| texts[i];
+        let text_of = |i: usize| (texts[i], None);
         let cancel: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
 
         // Case 1: lookup_batched runs inline on the coordinator while the sole
@@ -4715,14 +4779,16 @@ mod tests {
     fn minimal_artifact(namespace: &str) -> NamespaceArtifact {
         use crate::namespace_artifact::{
             Declarations, DeferredUnits, Diagnostics, Expr, ExprContext, ExprKind, ExprRef, Header,
-            Live, References, SemanticIr, SourceRef,
+            Live, References, SemanticIr, SourceExtension, SourceRef,
         };
         NamespaceArtifact {
             header: Header {
                 namespace: namespace.to_owned(),
                 path: format!("{namespace}.cljs"),
                 source_length: 0,
-                cljc: false,
+                extension: SourceExtension::Cljs,
+                reader_conditionals: false,
+                compile_half: None,
                 source_name: None,
                 entry: false,
                 root: ExprRef(0),
@@ -4735,6 +4801,7 @@ mod tests {
                     span: (0, 0),
                     context: ExprContext::Value,
                     source: SourceRef::Own,
+                    compile_half: false,
                 }],
                 ..SemanticIr::default()
             },

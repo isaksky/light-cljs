@@ -195,6 +195,7 @@ impl ManifestPrefix {
                 kind: source.kind,
                 origin: source.origin,
                 lookup: source.lookup,
+                compile_half: source.compile_half.clone(),
             },
             requires,
             absent: Vec::new(),

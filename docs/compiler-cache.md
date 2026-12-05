@@ -485,12 +485,15 @@ those rows, and no per-namespace copy of the graph is kept. Edges carry
   closes, may come later in load order, and is not a compilation edge.
 
 Each namespace records its `SourceIdentity`: the resolved file, `.lcljs`,
-`.cljs` or `.cljc`, provider or bundled, and the provider `Lookup` it came from.
+`.cljs` or `.cljc`, provider or bundled, the provider `Lookup` it came from,
+and (for a two-file namespace) its compile-time `.cljc` half's file and kind.
 A lookup lists every candidate tried, in order: each root at `.lcljs`, then each
-root at `.cljs`, then each root at `.cljc` until a file is present, each marked
-present or absent. A file that would shadow the result or make it ambiguous is
-therefore an absent candidate of the current record. A bundled library keeps the
-provider lookup it fell back from.
+root at `.cljs`, then each root at `.cljc` until a file is present; when a
+runtime half (`.lcljs` or `.cljs`) is present, it then probes every root at
+`.cljc` for an optional compile-time half, each marked present or absent. A file
+that would shadow the result, pair as a compile-time half, or make either half
+ambiguous is therefore an absent candidate of the current record. A bundled
+library keeps the provider lookup it fell back from.
 
 Each require records what it became: a namespace, the virtual core, or a
 `goog.*` host namespace. It also records its form (as written, a
@@ -610,11 +613,19 @@ changed" or "earlier namespaces changed". The components:
 - **Config.** The fingerprint of the host's `--config` map
   (`MacroHost::build_configuration`), which `KeyEnvironment::new` takes.
   It is also the `:config` broad view.
-- **Source.** The name, whether it is the entry, the resolved file, `.cljs`
-  or `.cljc`, provider or bundled, and the SHA-256 of the text.
+- **Source.** The name, whether it is the entry, the resolved file, `.lcljs`,
+  `.cljs` or `.cljc`, provider or bundled, and the SHA-256 of the text. For a
+  two-file namespace (compile-time `.cljc` half plus runtime half), it also
+  hashes the compile-time half's resolved file, extension kind, and text
+  SHA-256; one-file namespaces hash nothing extra.
 - **Resolution.** The lookup of the name, with the namespace that asked,
-  every candidate, present or absent, and the file found; each require as written, its target, its form
-  and the lookups that decided it.
+  every candidate tried for both halves, present or absent, the file found (and
+  compile-time half found when present); each require as written, its target,
+  its form and the lookups that decided it. Adding or removing a `.cljc`
+  compile-time half beside a runtime half, adding or removing `.lcljs` beside
+  `.cljs`, or adding a runtime half beside a sole `.cljc` changes both the
+  source identity and the probed candidate record, invalidating the namespace
+  and its compilation dependents.
 - **Dependencies.** Every compilation edge but the coarse fallback's, with
   its kinds and the target's own key: a Merkle hash, so an edit to a helper
   that keeps its signature changes every consumer's key. A `LAZY` edge is
@@ -1188,6 +1199,20 @@ namespace until its drain point (`Pending::Installed`), which reports them
 all and sorts the compilation's warnings when the bodies' charges pass, or
 the first `UnitCharge::warnings` of them, unsorted as an analyzed drain
 point leaves them, when a charge fails. `SCHEMA_VERSION` 9.
+
+*As built (light-cljs-1189), `.lcljs` and two-file artifacts:* the header's
+identity byte now carries the primary file's `SourceExtension` (`.cljs`,
+`.cljc`, or `.lcljs`), whether reader conditionals were selected, and whether a
+compile-time `.cljc` half is present along with its extension; for two-file
+namespaces only, the manifest appends the compile-time half's path and byte
+length (one-file namespaces add zero bytes). Each IR expression packs
+`Expr::compile_half` into its context byte and each warning packs
+`Warning::compile_half` into its source varint, restoring per-form file
+identity for source maps, `--size-report`, warnings, lazy-target errors, and
+macro definition sites on cache hits without growing one-file artifacts.
+`DeclarationView::prefix` covers the compile-time half's text as well as the
+runtime half's prefix, and `cache_key::revalidate_with_compile_half` checks
+both halves before publishing. `SCHEMA_VERSION` 16.
 
 The decoder reads only its own `SCHEMA_VERSION`; there is no migration,
 since artifacts are disposable. Any change to the bytes written bumps it.
@@ -1886,11 +1911,7 @@ limits under watch".
      compilation never saw: an input a helper unit reads while a *later*
      namespace compiles goes to the later namespaces it reaches, not back
      to earlier consumers of the helper. `LAZY` edges are left out.
-   - **Lookup.** A `--cache-blocker` or two-file namespace (compile-time `.cljc`
-     half plus runtime half) is not looked up, and any namespace whose
-     compilation reaches one bypasses lookup and publication
-     (`two-file-namespace`) until two-file cache keys and artifacts land.
-     Otherwise each
+   - **Lookup.** A `--cache-blocker` is not looked up. Otherwise each
      candidate, newest first, is checked against its size and only its
      header and manifest are read and decoded (the manifest's own hash
      and the sections' layout against the file's size), and the key it
@@ -1928,7 +1949,7 @@ limits under watch".
 
    With `--stats` the report adds `cache.hits`, `cache.misses`,
    `cache.miss.KIND`, `cache.bypasses`, `cache.bypass.REASON` (`no-cache`,
-   `always`, `blocked`, `non-cacheable-input`, `two-file-namespace`), `cache.published`,
+   `always`, `blocked`, `non-cacheable-input`), `cache.published`,
    `cache.unpublished`, `cache.bytes-read`, `cache.bytes-written`,
    `cache.validate-ms`, `cache.decode-ms` and `cache.write-ms` beside the
    existing `cache.install-*` and `cache.capture-*` lines; executed macro
@@ -2036,7 +2057,7 @@ cannot register, is a child process of the test binary through
 | Config change | `cache_matrix::config_change`: every namespace misses with `config changed`, even with no `b/config` read; the first configuration's artifacts hit again while retention keeps them |
 | Input read through a helper or a custom reader | `cache_matrix::input_read_through_a_helper_or_a_custom_reader`: both namespaces that use a helper's resource-read value miss for their input, including the one that reused it in memory during population; a reader's resource reaches the namespace it reads |
 | Macro or helper implementation edit | `cache_matrix::macro_or_helper_implementation_edit_with_an_unchanged_signature` |
-| New source, changed alias, reader metadata, `:namespaces` view | `cache_matrix::resolution_and_views`: a `.lcljs` file shadowing a `.cljs` namespace, a `.cljc` compile-time half appearing beside a runtime half (bypassing the namespace and its compilation consumers as `two-file-namespace` while unrelated namespaces still hit), a macro provider's alias, the `:doc` of a Var a macro resolves, and a `b/depend-on! :namespaces` consumer when a namespace is added (a bypass, see below); `cache_matrix::two_file_cljc_function_edit_bypasses_cache` and `cache_matrix::two_file_cljc_macro_edit_bypasses_cache_for_dependent` |
+| New source, changed alias, reader metadata, `:namespaces` view | `cache_matrix::resolution_and_views`: a `.lcljs` file shadowing a `.cljs` namespace, a `.cljc` compile-time half appearing and disappearing beside a runtime half (invalidating the namespace and its dependents with warm reuse on unchanged builds), a macro provider's alias, the `:doc` of a Var a macro resolves, and a `b/depend-on! :namespaces` consumer when a namespace is added (a bypass, see below); `cache_matrix::two_file_cljc_function_edit_invalidates_cache`, `cache_matrix::two_file_cljc_macro_edit_invalidates_dependents`, `cache_matrix::two_file_resolution_transitions_and_code_split`, `cache_matrix::two_file_warm_parity_across_levels_and_jobs`, and `cache_matrix::previous_schema_version_artifact_is_rejected_and_rebuilt` |
 | Cache off versus always compile | `compiler_cache::policy_changes_with_an_existing_artifact`; watch: `dev_watch::an_always_namespace_recompiles_on_every_step` and its neighbours (light-cljs-325) |
 | Blocker policy changes with an existing artifact | `compiler_cache::policy_changes_with_an_existing_artifact`, `compiler_cache::counter_example_across_processes` |
 | Generated names and source-order generations | `cache_matrix::mixed_generated_names_and_source_order_generations`, and `cache_matrix::custom_reader_gensyms_across_processes` for a custom reader's gensyms, over `tests/compiler/cache_contract.rs` in process |

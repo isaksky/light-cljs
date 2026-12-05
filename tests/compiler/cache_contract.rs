@@ -2019,3 +2019,534 @@ fn cancellation_during_installation_stops_it() {
     );
     assert!(artifacts.is_empty());
 }
+
+/// Two-file and `.lcljs` artifacts preserve per-form file identity across
+/// capture, binary codec round-trip, and installation: warnings from both
+/// halves keep their exact `file`, `compile_half`, span, and order; Var `:file`
+/// metadata names each definition's half; `Expr::compile_half` and
+/// `Program::compile_half_sources` match the uncached build; and emitted JS
+/// matches at `none`, `prepare`, and `advanced`.
+#[test]
+fn two_file_and_lcljs_artifacts_preserve_file_identity_diagnostics_and_metadata() {
+    use light_cljs::namespace_artifact::SourceExtension;
+    let sources = Sources::new(&[
+        (
+            "two.cljc",
+            "(ns two)\n\
+             (defmacro bump [x] `(+ 10 ~x))\n\
+             (defn cljc-fn [x] (+ x missing-in-cljc))\n",
+        ),
+        (
+            "two.cljs",
+            "(ns two)\n\
+             (defn rt-fn [x] (bump (+ x missing-in-cljs)))\n",
+        ),
+        (
+            "alt.cljc",
+            "(ns alt)\n\
+             (defn cljc-helper [] missing-alt-cljc)\n",
+        ),
+        (
+            "alt.lcljs",
+            "(ns alt)\n\
+             (defn lcljs-fn [] #?(:lcljs (+ 1 missing-alt-lcljs) :cljs 0))\n",
+        ),
+        (
+            "app.cljs",
+            "(ns app (:require [two] [alt]))\n\
+             (js/console.log\n\
+               (:file (meta #'two/cljc-fn))\n\
+               (:file (meta #'two/rt-fn))\n\
+               (:file (meta #'alt/cljc-helper))\n\
+               (:file (meta #'alt/lcljs-fn)))\n",
+        ),
+    ]);
+    let roots = sources.roots();
+    let input = Input::Roots(&roots);
+    let options = warning_mode();
+
+    let (uncached_program, uncached_warnings) = input
+        .analyze_with(
+            "app",
+            &mut MacroHost::new(),
+            options,
+            EntryRecorders::default(),
+        )
+        .unwrap();
+    let undeclared: Vec<_> = uncached_warnings
+        .iter()
+        .filter(|w| w.kind == "undeclared-var")
+        .collect();
+    assert_eq!(undeclared.len(), 4, "{uncached_warnings:#?}");
+    assert!(
+        undeclared
+            .iter()
+            .any(|w| w.file.as_deref().is_some_and(|f| f.ends_with("two.cljc")))
+            && undeclared
+                .iter()
+                .any(|w| w.file.as_deref().is_some_and(|f| f.ends_with("two.cljs")))
+            && undeclared
+                .iter()
+                .any(|w| w.file.as_deref().is_some_and(|f| f.ends_with("alt.cljc")))
+            && undeclared
+                .iter()
+                .any(|w| w.file.as_deref().is_some_and(|f| f.ends_with("alt.lcljs"))),
+        "{uncached_warnings:#?}"
+    );
+
+    let captured = capture_with(input, "app", &[], options).unwrap();
+    assert_eq!(captured.eligible, ["two", "alt", "app"]);
+
+    let two_art = &captured.artifacts["two"];
+    assert_eq!(two_art.header.extension, SourceExtension::Cljs);
+    assert!(!two_art.header.reader_conditionals);
+    let two_half = two_art
+        .header
+        .compile_half
+        .as_deref()
+        .expect("two compile half");
+    assert!(two_half.path.ends_with("two.cljc"), "{}", two_half.path);
+    assert_eq!(two_half.extension, SourceExtension::Cljc);
+    assert!(
+        two_art.ir.exprs.iter().any(|e| e.compile_half)
+            || two_art
+                .bodies
+                .as_deref()
+                .is_some_and(|b| b.ir.exprs.iter().any(|e| e.compile_half)),
+        "expected compile_half exprs in two artifact"
+    );
+    assert!(two_art.diagnostics.warnings.iter().any(|w| w.compile_half));
+    assert!(two_art.diagnostics.warnings.iter().any(|w| !w.compile_half));
+
+    let alt_art = &captured.artifacts["alt"];
+    assert_eq!(alt_art.header.extension, SourceExtension::Lcljs);
+    assert!(alt_art.header.reader_conditionals);
+    let alt_half = alt_art
+        .header
+        .compile_half
+        .as_deref()
+        .expect("alt compile half");
+    assert!(alt_half.path.ends_with("alt.cljc"), "{}", alt_half.path);
+    assert_eq!(alt_half.extension, SourceExtension::Cljc);
+
+    // Install every namespace from the round-tripped artifacts and verify exact
+    // parity with the uncached build (warnings, compile_half_sources, expr flags,
+    // Var `:file` metadata, and emitted JS across all optimization levels).
+    let reservation = generated_names::Reservation::of(
+        captured.artifacts.values().map(|artifact| &artifact.names),
+    );
+    let lookup = |name: &str| captured.artifacts.get(name);
+    let (installed_program, installed_warnings) = input
+        .analyze_with(
+            "app",
+            &mut MacroHost::new(),
+            options,
+            EntryRecorders {
+                install: Some(&lookup),
+                reserve: Some(&reservation),
+                ..EntryRecorders::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(installed_warnings, uncached_warnings);
+    assert_eq!(
+        installed_program.compile_half_sources,
+        uncached_program.compile_half_sources
+    );
+    let uncached_compile_half_flags: Vec<bool> = uncached_program
+        .exprs
+        .iter()
+        .map(|e| e.compile_half)
+        .collect();
+    let installed_compile_half_flags: Vec<bool> = installed_program
+        .exprs
+        .iter()
+        .map(|e| e.compile_half)
+        .collect();
+    assert_eq!(installed_compile_half_flags, uncached_compile_half_flags);
+
+    for level in LEVELS {
+        let expected =
+            prepare_application(&uncached_program, ApplicationOptions::new(level)).emit_js();
+        let actual =
+            prepare_application(&installed_program, ApplicationOptions::new(level)).emit_js();
+        assert_eq!(actual, expected, "level={level:?}");
+    }
+    let out = run(&installed_program);
+    assert!(
+        out.contains("two.cljc")
+            && out.contains("two.cljs")
+            && out.contains("alt.cljc")
+            && out.contains("alt.lcljs"),
+        "{out}"
+    );
+    assert_eq!(out, run(&uncached_program));
+
+    // Also test mixed install: `two` installed (macro defined in `two.cljc`) while
+    // `app` is compiled fresh using `two/bump`!
+    let mixed_lookup = |name: &str| (name == "two").then(|| &captured.artifacts["two"]);
+    let (mixed_program, mixed_warnings) = input
+        .analyze_with(
+            "app",
+            &mut MacroHost::new(),
+            options,
+            EntryRecorders {
+                install: Some(&mixed_lookup),
+                reserve: Some(&reservation),
+                ..EntryRecorders::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(mixed_warnings, uncached_warnings);
+    assert_eq!(run(&mixed_program), out);
+}
+
+/// One-file namespaces carry no compile-time half in their header or encoded
+/// manifest (zero extra bytes compared with the one-file flag layout), and
+/// distinguish `.cljs`, `.cljc`, and `.lcljs` extensions cleanly.
+#[test]
+fn one_file_namespace_headers_encode_extension_with_no_compile_half() {
+    use light_cljs::namespace_artifact::SourceExtension;
+    let sources = Sources::new(&[
+        ("a.cljs", "(ns a) (def v 1)"),
+        ("b.cljc", "(ns b) (def v #?(:cljs 2 :default 0))"),
+        ("c.lcljs", "(ns c) (def v #?(:lcljs 3 :cljs 0))"),
+        (
+            "main.cljs",
+            "(ns main (:require [a] [b] [c])) (+ a/v b/v c/v)",
+        ),
+    ]);
+    let roots = sources.roots();
+    let captured = capture(Input::Roots(&roots), "main", &[]).unwrap();
+    for (name, ext, rc) in [
+        ("a", SourceExtension::Cljs, false),
+        ("b", SourceExtension::Cljc, true),
+        ("c", SourceExtension::Lcljs, true),
+    ] {
+        let artifact = &captured.artifacts[name];
+        assert_eq!(artifact.header.extension, ext, "{name}");
+        assert_eq!(artifact.header.reader_conditionals, rc, "{name}");
+        assert!(artifact.header.compile_half.is_none(), "{name}");
+        let encoded = artifact_codec::encode(artifact, &ManifestFields::default()).unwrap();
+        let manifest = artifact_codec::read_manifest(&encoded, &DecodeLimits::default()).unwrap();
+        assert_eq!(manifest.extension, ext, "{name}");
+        assert_eq!(manifest.reader_conditionals, rc, "{name}");
+        assert!(manifest.compile_half.is_none(), "{name}");
+    }
+}
+
+/// Revalidation and cached builds for two-file and `.lcljs` namespaces catch
+/// mid-compile edits to either half, as well as every resolution transition
+/// (adding/removing `.cljc`, adding/removing `.lcljs`, adding a runtime half
+/// beside a sole `.cljc`), reporting exact miss reasons and hitting when
+/// unchanged.
+#[test]
+fn two_file_revalidation_and_resolution_invalidation_contract() {
+    use light_cljs::cache_key::{self, Mismatch};
+    use light_cljs::compile_cache::CacheOptions;
+    use light_cljs::compiler::analyze_namespace_entry_cached;
+    use light_cljs::scheduler::Slots;
+    use light_cljs::source_provider::FileSourceProvider;
+
+    let dir = TempDir::new("cljs-two-file-contract");
+    let src = dir.join("src");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&src).unwrap();
+    let write = |rel: &str, text: &str| {
+        let path = src.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let remove = |rel: &str| {
+        fs::remove_file(src.join(rel)).unwrap();
+    };
+
+    // Part 1: Direct revalidation checks for a two-file namespace.
+    write("foo.cljc", "(ns foo) (defn h [] 1)");
+    write("foo.cljs", "(ns foo) (defn f [] (h))");
+    write("app.cljs", "(ns app (:require [foo])) (foo/f)");
+    let roots = vec![src.clone()];
+    let mut manifest = DependencyManifest::default();
+    let (_, files) = analyze_namespace_entry_recorded(
+        "app",
+        &roots,
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+        EntryRecorders {
+            manifest: Some(&mut manifest),
+            ..EntryRecorders::default()
+        },
+    )
+    .unwrap();
+    let provider = FileSourceProvider::new(roots.clone());
+    let foo_id = manifest.id("foo").unwrap();
+    let foo_rt = &files[foo_id.0 as usize].1;
+    let foo_cljc = &files[manifest.namespaces.len()].1;
+    assert_eq!(
+        cache_key::revalidate_with_compile_half(
+            &manifest,
+            foo_id,
+            foo_rt,
+            Some(foo_cljc),
+            &provider
+        ),
+        Ok(())
+    );
+    // Mid-compile edit to `.cljc` half -> Mismatch::Source.
+    write("foo.cljc", "(ns foo) (defn h [] 2)");
+    assert_eq!(
+        cache_key::revalidate_with_compile_half(
+            &manifest,
+            foo_id,
+            foo_rt,
+            Some(foo_cljc),
+            &provider
+        ),
+        Err(Mismatch::Source)
+    );
+    write("foo.cljc", "(ns foo) (defn h [] 1)");
+    // Mid-compile removal of `.cljc` half -> Mismatch::Resolution.
+    remove("foo.cljc");
+    assert_eq!(
+        cache_key::revalidate_with_compile_half(
+            &manifest,
+            foo_id,
+            foo_rt,
+            Some(foo_cljc),
+            &provider
+        ),
+        Err(Mismatch::Resolution)
+    );
+    // Mid-compile addition of `.lcljs` beside `.cljs` -> Mismatch::Resolution.
+    write("foo.cljc", "(ns foo) (defn h [] 1)");
+    write("foo.lcljs", "(ns foo) (defn f [] (h))");
+    assert_eq!(
+        cache_key::revalidate_with_compile_half(
+            &manifest,
+            foo_id,
+            foo_rt,
+            Some(foo_cljc),
+            &provider
+        ),
+        Err(Mismatch::Resolution)
+    );
+    remove("foo.lcljs");
+
+    // Part 2: Cached builds through `analyze_namespace_entry_cached` checking
+    // every invalidation and subsequent unchanged hit.
+    let cache = CacheOptions {
+        dir: cache_dir,
+        blockers: Vec::new(),
+        retention: Default::default(),
+    };
+    let build = || {
+        let mut stats = CompileStats::default();
+        let (program, _) = analyze_namespace_entry_cached(
+            "app",
+            &roots,
+            &mut MacroHost::new(),
+            AnalysisOptions::default(),
+            &mut Vec::new(),
+            &cache,
+            Some(&mut stats),
+            Slots::ONE,
+        )
+        .unwrap();
+        let counts = stats.cache.take().unwrap();
+        (run(&program), counts, stats.macro_calls)
+    };
+
+    // Start from sole `.cljc`.
+    remove("foo.cljs");
+    write("foo.cljc", "(ns foo) (defmacro m [] 10) (defn f [] (m))");
+    write(
+        "app.cljs",
+        "(ns app (:require [foo])) (js/console.log (foo/f))",
+    );
+    let (out, counts, _) = build();
+    assert_eq!(out, "10\n");
+    assert_eq!(
+        (counts.hits, counts.misses.len(), counts.bypasses.len()),
+        (0, 2, 0)
+    );
+    let (out, counts, calls) = build();
+    assert_eq!(out, "10\n");
+    assert_eq!(
+        (
+            counts.hits,
+            counts.misses.len(),
+            counts.bypasses.len(),
+            calls
+        ),
+        (2, 0, 0, 0)
+    );
+
+    // Add `.cljs` runtime half beside sole `.cljc`.
+    write("foo.cljc", "(ns foo) (defmacro m [] 20)");
+    write("foo.cljs", "(ns foo) (defn f [] (m))");
+    let (out, counts, _) = build();
+    assert_eq!(out, "20\n");
+    assert_eq!(
+        counts.misses,
+        [
+            ("foo".into(), "source", "source changed".into()),
+            (
+                "app".into(),
+                "dependencies",
+                "dependency foo changed".into()
+            ),
+        ]
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (2, 0, 0));
+
+    // Add `.lcljs` beside `.cljs` + `.cljc`.
+    write(
+        "foo.lcljs",
+        "(ns foo) (defn f [] #?(:lcljs (+ (m) 1) :cljs 0))",
+    );
+    let (out, counts, _) = build();
+    assert_eq!(out, "21\n");
+    assert_eq!(
+        counts.misses,
+        [
+            ("foo".into(), "source", "source changed".into()),
+            (
+                "app".into(),
+                "dependencies",
+                "dependency foo changed".into()
+            ),
+        ]
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (2, 0, 0));
+
+    // Edit `.cljc` half.
+    write("foo.cljc", "(ns foo) (defmacro m [] 30)");
+    let (out, counts, _) = build();
+    assert_eq!(out, "31\n");
+    assert_eq!(
+        counts.misses,
+        [
+            ("foo".into(), "source", "source changed".into()),
+            (
+                "app".into(),
+                "dependencies",
+                "dependency foo changed".into()
+            ),
+        ]
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (2, 0, 0));
+
+    // Remove `.cljc` half (making `foo.lcljs` standalone).
+    remove("foo.cljc");
+    write("foo.lcljs", "(ns foo) (defn f [] #?(:lcljs 40 :cljs 0))");
+    let (out, counts, _) = build();
+    assert_eq!(out, "40\n");
+    assert_eq!(
+        counts.misses,
+        [
+            ("foo".into(), "source", "source changed".into()),
+            (
+                "app".into(),
+                "dependencies",
+                "dependency foo changed".into()
+            ),
+        ]
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (2, 0, 0));
+
+    // Remove `.lcljs` (falling back to `foo.cljs`).
+    remove("foo.lcljs");
+    write("foo.cljs", "(ns foo) (defn f [] 50)");
+    let (out, counts, _) = build();
+    assert_eq!(out, "50\n");
+    assert_eq!(
+        counts.misses,
+        [
+            ("foo".into(), "source", "source changed".into()),
+            (
+                "app".into(),
+                "dependencies",
+                "dependency foo changed".into()
+            ),
+        ]
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (2, 0, 0));
+
+    // Add `.cljc` back beside `foo.cljs`.
+    write("foo.cljc", "(ns foo) (defn bonus [] 5)");
+    write("foo.cljs", "(ns foo) (defn f [] (+ 50 (bonus)))");
+    let (out, counts, _) = build();
+    assert_eq!(out, "55\n");
+    assert_eq!(
+        counts.misses,
+        [
+            ("foo".into(), "source", "source changed".into()),
+            (
+                "app".into(),
+                "dependencies",
+                "dependency foo changed".into()
+            ),
+        ]
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (2, 0, 0));
+
+    // Coarse declaration-view invalidation: an unrelated later namespace that
+    // runs a source macro observes an earlier two-file namespace's `.cljc`
+    // declaration bundle/macro through `DeclarationView::prefix`.
+    write(
+        "early.cljc",
+        "(ns early) (defprotocol P (p [this])) (extend-type number P (p [_] 1))",
+    );
+    write("early.cljs", "(ns early) (defn run [x] (p x))");
+    write(
+        "mac.cljs",
+        "(ns mac) (defmacro check-p [] (if (find-ns 'early) 1 0))",
+    );
+    write(
+        "coarse.cljs",
+        "(ns coarse (:require [mac :refer [check-p]])) (def seen (check-p))",
+    );
+    write(
+        "app.cljs",
+        "(ns app (:require [early] [coarse])) (js/console.log (early/run 0) coarse/seen)",
+    );
+    let (out, counts, _) = build();
+    assert_eq!(out, "1 1\n");
+    assert_eq!(
+        (counts.hits, counts.misses.len(), counts.bypasses.len()),
+        (0, 4, 0)
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (4, 0, 0));
+
+    // Editing `early.cljc`'s protocol extension invalidates `early`, `coarse`
+    // (through `view`), and `app` (through `dependencies`), while `mac` hits.
+    write(
+        "early.cljc",
+        "(ns early) (defprotocol P (p [this])) (extend-type number P (p [_] 9))",
+    );
+    let (out, counts, _) = build();
+    assert_eq!(out, "9 1\n");
+    assert_eq!(counts.hits, 1, "{counts:?}");
+    assert_eq!(
+        counts.misses,
+        [
+            ("early".into(), "source", "source changed".into()),
+            ("coarse".into(), "view", "earlier namespaces changed".into()),
+            (
+                "app".into(),
+                "dependencies",
+                "dependency early changed".into()
+            ),
+        ]
+    );
+    let (_, counts, calls) = build();
+    assert_eq!((counts.hits, counts.misses.len(), calls), (4, 0, 0));
+}

@@ -720,23 +720,25 @@ fn resolution_and_views() {
     reverted.assert_all_hits(4);
 
     // A `.cljc` compile-time half appearing beside unchanged `src2/lib.cljs`
-    // makes `lib` a two-file namespace: `lib` and its compilation consumers
-    // bypass the persistent cache while unrelated `plain` still hits, and
-    // removing `.cljc` restores all four hits.
+    // makes `lib` a two-file namespace: `lib` and its compilation dependents
+    // miss while unrelated `plain` still hits, the following unchanged build
+    // hits all four, and removing `.cljc` restores all four hits from the
+    // earlier single-file artifacts.
     project.write("lib.cljc", "(ns lib) (js/console.log (str :from-cljc))");
     let (two_file, printed) = project.checked("main", &[]);
     assert_eq!(printed, ":from-cljc\n1 :cljs\n");
     assert_eq!(two_file.stat("cache.hits"), 1, "{}", two_file.stats);
-    assert_eq!(two_file.stat("cache.misses"), 0, "{}", two_file.stats);
-    assert_eq!(two_file.stat("cache.bypasses"), 3, "{}", two_file.stats);
+    assert_eq!(two_file.stat("cache.misses"), 3, "{}", two_file.stats);
+    assert_eq!(two_file.stat("cache.bypasses"), 0, "{}", two_file.stats);
     assert_eq!(
         two_file.rows(),
         [
-            "lib bypass two-file-namespace lib",
-            "user bypass two-file-namespace lib > user",
-            "main bypass two-file-namespace lib > user > main",
+            "lib miss source: source changed",
+            "user miss dependencies: dependency lib changed",
+            "main miss dependencies: dependency user changed",
         ]
     );
+    project.cached("main", &[]).assert_all_hits(4);
     project.remove("lib.cljc");
     let (restored, printed) = project.checked("main", &[]);
     assert_eq!(printed, "1 :cljs\n");
@@ -1816,11 +1818,12 @@ fn cached_unit_registry_drain_ignores_icounted_extensions() {
     );
 }
 
-/// Editing a function in the `.cljc` compile-time half of a two-file namespace
-/// must not serve stale cached output; two-file namespaces and their
-/// compilation dependents bypass the cache while unrelated namespaces still hit.
+/// Editing either half of a two-file namespace invalidates that namespace and
+/// its dependents with `source changed` / `dependencies` while unrelated
+/// namespaces hit, and unchanged rebuilds hit all namespaces without
+/// re-analyzing.
 #[test]
-fn two_file_cljc_function_edit_bypasses_cache() {
+fn two_file_cljc_function_edit_invalidates_cache() {
     for jobs in ["1", "4"] {
         let project = Project::new(&[
             ("foo.cljc", "(ns foo) (defn helper [x] (+ x 100))"),
@@ -1836,45 +1839,21 @@ fn two_file_cljc_function_edit_bypasses_cache() {
         assert_eq!(first.stat("cache.hits"), 0, "jobs={jobs}\n{}", first.stats);
         assert_eq!(
             first.stat("cache.misses"),
-            1,
+            3,
             "jobs={jobs}\n{}",
             first.stats
         );
         assert_eq!(
             first.stat("cache.bypasses"),
-            2,
+            0,
             "jobs={jobs}\n{}",
             first.stats
         );
 
         let (second, printed) = project.checked("app", &["--jobs", jobs]);
         assert_eq!(printed, "101 1\n", "jobs={jobs}");
-        assert_eq!(
-            second.stat("cache.hits"),
-            1,
-            "jobs={jobs}\n{}",
-            second.stats
-        );
-        assert_eq!(
-            second.stat("cache.misses"),
-            0,
-            "jobs={jobs}\n{}",
-            second.stats
-        );
-        assert_eq!(
-            second.stat("cache.bypasses"),
-            2,
-            "jobs={jobs}\n{}",
-            second.stats
-        );
-        assert_eq!(
-            second.rows(),
-            [
-                "foo bypass two-file-namespace foo",
-                "app bypass two-file-namespace foo > app",
-            ],
-            "jobs={jobs}"
-        );
+        second.assert_all_hits(3);
+        assert_eq!(second.js, first.js, "jobs={jobs}");
 
         // Edit only the `.cljc` half.
         project.write("foo.cljc", "(ns foo) (defn helper [x] (+ x 999))");
@@ -1883,110 +1862,630 @@ fn two_file_cljc_function_edit_bypasses_cache() {
         assert_eq!(third.stat("cache.hits"), 1, "jobs={jobs}\n{}", third.stats);
         assert_eq!(
             third.stat("cache.misses"),
-            0,
+            2,
             "jobs={jobs}\n{}",
             third.stats
         );
         assert_eq!(
             third.stat("cache.bypasses"),
-            2,
+            0,
             "jobs={jobs}\n{}",
             third.stats
         );
         assert_eq!(
             third.rows(),
             [
-                "foo bypass two-file-namespace foo",
-                "app bypass two-file-namespace foo > app",
+                "foo miss source: source changed",
+                "app miss dependencies: dependency foo changed",
             ],
             "jobs={jobs}"
         );
+        project.cached("app", &["--jobs", jobs]).assert_all_hits(3);
+
+        // Edit only the `.cljs` runtime half.
+        project.write("foo.cljs", "(ns foo) (defn run [] (helper 2))");
+        let (fourth, printed) = project.checked("app", &["--jobs", jobs]);
+        assert_eq!(printed, "1001 1\n", "jobs={jobs}");
+        assert_eq!(
+            fourth.stat("cache.hits"),
+            1,
+            "jobs={jobs}\n{}",
+            fourth.stats
+        );
+        assert_eq!(
+            fourth.stat("cache.misses"),
+            2,
+            "jobs={jobs}\n{}",
+            fourth.stats
+        );
+        assert_eq!(
+            fourth.rows(),
+            [
+                "foo miss source: source changed",
+                "app miss dependencies: dependency foo changed",
+            ],
+            "jobs={jobs}"
+        );
+        project.cached("app", &["--jobs", jobs]).assert_all_hits(3);
     }
 }
 
 /// Editing a macro in the `.cljc` compile-time half of a two-file namespace
-/// must recompile dependents rather than serving stale cached expansions.
+/// invalidates direct `:refer` dependents and transitive dependents two levels
+/// away, and unchanged rebuilds hit everything with zero macro calls.
 #[test]
-fn two_file_cljc_macro_edit_bypasses_cache_for_dependent() {
+fn two_file_cljc_macro_edit_invalidates_dependents() {
     for jobs in ["1", "4"] {
         let project = Project::new(&[
             ("foo.cljc", "(ns foo) (defmacro twice [x] `(* 2 ~x))"),
-            ("foo.cljs", "(ns foo)"),
+            ("foo.cljs", "(ns foo) (defn base [] 5)"),
+            (
+                "mid.cljs",
+                "(ns mid (:require [foo :refer [twice]])) (defn calc [] (twice (foo/base)))",
+            ),
+            (
+                "far.cljs",
+                "(ns far (:require [mid])) (defn tripled [] (* 3 (mid/calc)))",
+            ),
             ("plain.cljs", "(ns plain) (def value 1)"),
             (
                 "app.cljs",
-                "(ns app (:require [foo :refer [twice]] [plain])) (js/console.log (twice 5) plain/value)",
+                "(ns app (:require [far] [foo :refer [twice]] [plain])) (js/console.log (twice 5) (far/tripled) plain/value)",
             ),
         ]);
         let (first, printed) = project.checked("app", &["--jobs", jobs]);
-        assert_eq!(printed, "10 1\n", "jobs={jobs}");
+        assert_eq!(printed, "10 30 1\n", "jobs={jobs}");
         assert_eq!(first.stat("cache.hits"), 0, "jobs={jobs}\n{}", first.stats);
         assert_eq!(
             first.stat("cache.misses"),
-            1,
+            5,
             "jobs={jobs}\n{}",
             first.stats
         );
         assert_eq!(
             first.stat("cache.bypasses"),
-            2,
+            0,
             "jobs={jobs}\n{}",
             first.stats
         );
 
         let (second, printed) = project.checked("app", &["--jobs", jobs]);
-        assert_eq!(printed, "10 1\n", "jobs={jobs}");
-        assert_eq!(
-            second.stat("cache.hits"),
-            1,
-            "jobs={jobs}\n{}",
-            second.stats
-        );
-        assert_eq!(
-            second.stat("cache.misses"),
-            0,
-            "jobs={jobs}\n{}",
-            second.stats
-        );
-        assert_eq!(
-            second.stat("cache.bypasses"),
-            2,
-            "jobs={jobs}\n{}",
-            second.stats
-        );
-        assert_eq!(
-            second.rows(),
-            [
-                "foo bypass two-file-namespace foo",
-                "app bypass two-file-namespace foo > app",
-            ],
-            "jobs={jobs}"
-        );
+        assert_eq!(printed, "10 30 1\n", "jobs={jobs}");
+        second.assert_all_hits(5);
+        assert_eq!(second.js, first.js, "jobs={jobs}");
 
         // Edit only the macro in `.cljc`.
         project.write("foo.cljc", "(ns foo) (defmacro twice [x] `(* 10 ~x))");
         let (third, printed) = project.checked("app", &["--jobs", jobs]);
-        assert_eq!(printed, "50 1\n", "jobs={jobs}");
+        assert_eq!(printed, "50 150 1\n", "jobs={jobs}");
         assert_eq!(third.stat("cache.hits"), 1, "jobs={jobs}\n{}", third.stats);
         assert_eq!(
             third.stat("cache.misses"),
-            0,
+            4,
             "jobs={jobs}\n{}",
             third.stats
         );
         assert_eq!(
             third.stat("cache.bypasses"),
-            2,
+            0,
             "jobs={jobs}\n{}",
             third.stats
         );
         assert_eq!(
             third.rows(),
             [
-                "foo bypass two-file-namespace foo",
-                "app bypass two-file-namespace foo > app",
+                "foo miss source: source changed",
+                "mid miss dependencies: dependency foo changed",
+                "far miss dependencies: dependency mid changed",
+                "app miss dependencies: dependency foo changed",
             ],
             "jobs={jobs}"
         );
+        project.cached("app", &["--jobs", jobs]).assert_all_hits(5);
     }
+}
+
+/// Resolution transitions for `.lcljs` and two-file namespaces (adding/removing
+/// `.cljc` beside a runtime half, adding/removing `.lcljs` beside `.cljs`,
+/// adding a runtime half beside a sole `.cljc`), plus a code-split `--out-dir`
+/// build with a two-file lazy target.
+#[test]
+fn two_file_resolution_transitions_and_code_split() {
+    // 1. Sole `.cljc` -> add `.cljs` runtime half -> add `.lcljs` runtime half
+    // -> remove `.lcljs` -> remove `.cljs`.
+    let project = Project::new(&[
+        (
+            "lib.cljc",
+            "(ns lib) (defmacro wrap [x] `(str \"cljc:\" ~x)) (defn tag [] #?(:lcljs :lcljs :cljs :cljs))",
+        ),
+        ("plain.cljs", "(ns plain) (def value 1)"),
+        (
+            "user.cljs",
+            "(ns user (:require [lib :refer [wrap]])) (defn out [] (wrap (lib/tag)))",
+        ),
+        (
+            "main.cljs",
+            "(ns main (:require [plain] [user])) (js/console.log plain/value (user/out))",
+        ),
+    ]);
+    let (_, printed) = project.checked("main", &[]);
+    assert_eq!(printed, "1 cljc::lcljs\n");
+    project.cached("main", &[]).assert_all_hits(4);
+
+    // Adding `lib.cljs` turns `lib.cljc` into the compile-time half.
+    project.write(
+        "lib.cljc",
+        "(ns lib) (defmacro wrap [x] `(str \"cljc:\" ~x))",
+    );
+    project.write("lib.cljs", "(ns lib) (defn tag [] :from-cljs)");
+    let (added_cljs, printed) = project.checked("main", &[]);
+    assert_eq!(printed, "1 cljc::from-cljs\n");
+    assert_eq!(added_cljs.stat("cache.hits"), 1, "{}", added_cljs.stats);
+    assert_eq!(
+        added_cljs.rows(),
+        [
+            "lib miss source: source changed",
+            "user miss dependencies: dependency lib changed",
+            "main miss dependencies: dependency user changed",
+        ]
+    );
+    project.cached("main", &[]).assert_all_hits(4);
+
+    // Adding `lib.lcljs` beside `lib.cljs` + `lib.cljc` replaces the runtime half.
+    project.write(
+        "lib.lcljs",
+        "(ns lib) (defn tag [] #?(:lcljs :from-lcljs :cljs :nope))",
+    );
+    let (added_lcljs, printed) = project.checked("main", &[]);
+    assert_eq!(printed, "1 cljc::from-lcljs\n");
+    assert_eq!(added_lcljs.stat("cache.hits"), 1, "{}", added_lcljs.stats);
+    assert_eq!(
+        added_lcljs.rows(),
+        [
+            "lib miss source: source changed",
+            "user miss dependencies: dependency lib changed",
+            "main miss dependencies: dependency user changed",
+        ]
+    );
+    project.cached("main", &[]).assert_all_hits(4);
+
+    // Removing `lib.lcljs` returns to `lib.cljs` + `lib.cljc` (hits stored two-file artifacts).
+    project.remove("lib.lcljs");
+    let (back_cljs, printed) = project.checked("main", &[]);
+    assert_eq!(printed, "1 cljc::from-cljs\n");
+    back_cljs.assert_all_hits(4);
+
+    // 2. Starting from a fresh cache with a two-file `.lcljs` + `.cljc` namespace,
+    // removing `.cljc` must miss (not hit stale two-file artifacts) and then hit.
+    let project2 = Project::new(&[
+        ("lib.cljc", "(ns lib) (defn extra [] :with-cljc)"),
+        (
+            "lib.lcljs",
+            "(ns lib) (defn value [] #?(:lcljs (extra) :cljs :wrong))",
+        ),
+        ("plain.cljs", "(ns plain) (def n 7)"),
+        (
+            "main.cljs",
+            "(ns main (:require [lib] [plain])) (js/console.log plain/n (str (lib/value)))",
+        ),
+    ]);
+    let (_, printed) = project2.checked("main", &[]);
+    assert_eq!(printed, "7 :with-cljc\n");
+    project2.cached("main", &[]).assert_all_hits(3);
+
+    project2.remove("lib.cljc");
+    project2.write(
+        "lib.lcljs",
+        "(ns lib) (defn value [] #?(:lcljs :without-cljc :cljs :wrong))",
+    );
+    let (removed, printed) = project2.checked("main", &[]);
+    assert_eq!(printed, "7 :without-cljc\n");
+    assert_eq!(removed.stat("cache.hits"), 1, "{}", removed.stats);
+    assert_eq!(
+        removed.rows(),
+        [
+            "lib miss source: source changed",
+            "main miss dependencies: dependency lib changed",
+        ]
+    );
+    project2.cached("main", &[]).assert_all_hits(3);
+
+    // 3. Removing a `.cljc` half when the runtime half text is unchanged (fresh cache).
+    let project3 = Project::new(&[
+        ("lib.cljc", "(ns lib) (js/console.log \"cljc-init\")"),
+        ("lib.cljs", "(ns lib) (def value 42)"),
+        ("plain.cljs", "(ns plain) (def p 1)"),
+        (
+            "main.cljs",
+            "(ns main (:require [lib] [plain])) (js/console.log plain/p lib/value)",
+        ),
+    ]);
+    let (_, printed) = project3.checked("main", &[]);
+    assert_eq!(printed, "cljc-init\n1 42\n");
+    project3.cached("main", &[]).assert_all_hits(3);
+    project3.remove("lib.cljc");
+    let (removed_only_cljc, printed) = project3.checked("main", &[]);
+    assert_eq!(printed, "1 42\n");
+    assert_eq!(
+        removed_only_cljc.stat("cache.hits"),
+        1,
+        "{}",
+        removed_only_cljc.stats
+    );
+    assert_eq!(
+        removed_only_cljc.rows(),
+        [
+            "lib miss source: source changed",
+            "main miss dependencies: dependency lib changed",
+        ]
+    );
+    project3.cached("main", &[]).assert_all_hits(3);
+
+    // 4. Code-split (`release --out-dir`) build with two-file and `.lcljs`
+    // namespaces, including a lazy reference inside a `.cljc` half.
+    let split = Project::new(&[
+        (
+            "lazy/panel.cljc",
+            "(ns lazy.panel) (defmacro label [s] `(str \"panel:\" ~s))",
+        ),
+        (
+            "lazy/panel.lcljs",
+            "(ns lazy.panel) (defn render [] (label #?(:lcljs \"ok\" :cljs \"no\")))",
+        ),
+        (
+            "host.cljc",
+            "(ns host (:require [light.lazy :as lazy])) (defn load-panel [] (lazy/loadable lazy.panel/render))",
+        ),
+        ("host.cljs", "(ns host) (defn loader [] (load-panel))"),
+        ("plain.cljs", "(ns plain) (def tag \"p\")"),
+        (
+            "app.cljs",
+            "(ns app (:require [host] [plain])) (-> (.load (host/loader)) (.then (fn [f] (js/console.log plain/tag (f)))))",
+        ),
+    ]);
+    let read_dir_files = |dir: &std::path::Path| -> Vec<(String, String)> {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    fs::read_to_string(&path).unwrap(),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    };
+    let run_split = |out: &std::path::Path, cached: bool, jobs: &str| -> String {
+        let _ = fs::remove_dir_all(out);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        command
+            .args([
+                "release",
+                "--entry",
+                "app",
+                "--optimize",
+                "advanced",
+                "--jobs",
+                jobs,
+                "--out-dir",
+            ])
+            .arg(out)
+            .arg("--stats");
+        for root in split.roots() {
+            command.arg("--source-paths").arg(root);
+        }
+        if cached {
+            command.arg("--cache-dir").arg(split.cache());
+        } else {
+            command.arg("--no-cache");
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "release failed:\n{stderr}");
+        stderr
+    };
+    let out_cached = split.dir.join("out-cached");
+    let out_uncached = split.dir.join("out-uncached");
+    for jobs in ["1", "4"] {
+        let _ = fs::remove_dir_all(split.cache());
+        let uncached_stats = run_split(&out_uncached, false, jobs);
+        let _ = uncached_stats;
+        let expected_files = read_dir_files(&out_uncached);
+        let cold_stats = run_split(&out_cached, true, jobs);
+        let cold = Build {
+            js: String::new(),
+            stats: cold_stats,
+        };
+        assert_eq!(
+            cold.stat("cache.bypasses"),
+            0,
+            "jobs={jobs}\n{}",
+            cold.stats
+        );
+        assert_eq!(
+            read_dir_files(&out_cached),
+            expected_files,
+            "cold jobs={jobs}"
+        );
+
+        let warm_stats = run_split(&out_cached, true, jobs);
+        let warm = Build {
+            js: String::new(),
+            stats: warm_stats,
+        };
+        warm.assert_all_hits(5);
+        assert_eq!(
+            read_dir_files(&out_cached),
+            expected_files,
+            "warm jobs={jobs}"
+        );
+    }
+    // Edit `.cljc` half of the lazy two-file target: only `lazy.panel` misses.
+    split.write(
+        "lazy/panel.cljc",
+        "(ns lazy.panel) (defmacro label [s] `(str \"panel-v2:\" ~s))",
+    );
+    let _ = run_split(&out_uncached, false, "4");
+    let edited_stats = run_split(&out_cached, true, "4");
+    let edited = Build {
+        js: String::new(),
+        stats: edited_stats,
+    };
+    assert_eq!(edited.stat("cache.hits"), 4, "{}", edited.stats);
+    assert_eq!(
+        edited.rows(),
+        ["lazy.panel miss source: source changed"],
+        "{}",
+        edited.stats
+    );
+    assert_eq!(read_dir_files(&out_cached), read_dir_files(&out_uncached));
+    let warm_after = Build {
+        js: String::new(),
+        stats: run_split(&out_cached, true, "4"),
+    };
+    warm_after.assert_all_hits(5);
+}
+
+/// A warm cached build of a two-file + `.lcljs` project produces byte-identical
+/// JS, source maps, and `--size-report` to `--no-cache` at `none`, `prepare`,
+/// and `advanced` and across `--jobs 1` and `--jobs 4`, preserving Var `:file`
+/// metadata for both halves.
+#[test]
+fn two_file_warm_parity_across_levels_and_jobs() {
+    let project = Project::new(&[
+        (
+            "two.cljc",
+            "(ns two)\n(defmacro wrap [x] `(+ 10 ~x))\n(defn cljc-fn [x] (+ x 1))\n",
+        ),
+        (
+            "two.cljs",
+            "(ns two)\n(defn rt-fn [x] (wrap (cljc-fn x)))\n",
+        ),
+        ("alt.cljc", "(ns alt)\n(defn helper [x] (* x 2))\n"),
+        (
+            "alt.lcljs",
+            "(ns alt)\n(defn pick [x] #?(:lcljs (helper x) :cljs 0))\n",
+        ),
+        (
+            "app.cljs",
+            "(ns app (:require [two] [alt]))\n\
+             (js/console.log (two/rt-fn 5) (alt/pick 7)\n\
+               (:file (meta #'two/cljc-fn))\n\
+               (:file (meta #'two/rt-fn))\n\
+               (:file (meta #'alt/helper))\n\
+               (:file (meta #'alt/pick)))\n",
+        ),
+    ]);
+    let strip_size_report = |stderr: &str| -> String {
+        stderr
+            .split_once("light-cljs-stats 1")
+            .map(|(report, _)| report.to_owned())
+            .unwrap_or_else(|| panic!("missing stats delimiter in stderr:\n{stderr}"))
+    };
+    let build_with = |level: &str,
+                      jobs: &str,
+                      cached: bool,
+                      map_path: &std::path::Path|
+     -> (String, String, String, String) {
+        let _ = fs::remove_file(map_path);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        command
+            .args([
+                "release",
+                "--entry",
+                "app",
+                "--optimize",
+                level,
+                "--jobs",
+                jobs,
+                "--size-report",
+                "--stats",
+                "--source-map",
+            ])
+            .arg(map_path);
+        for root in project.roots() {
+            command.arg("--source-paths").arg(root);
+        }
+        if cached {
+            command.arg("--cache-dir").arg(project.cache());
+        } else {
+            command.arg("--no-cache");
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "level={level} jobs={jobs} cached={cached} failed:\n{stderr}"
+        );
+        let js = String::from_utf8(output.stdout).unwrap();
+        let map = fs::read_to_string(map_path).unwrap();
+        let size_report = strip_size_report(&stderr);
+        (js, map, size_report, stderr)
+    };
+
+    for level in ["none", "prepare", "advanced"] {
+        for jobs in ["1", "4"] {
+            let _ = fs::remove_dir_all(project.cache());
+            let map_uncached = project.dir.join("out.js.map");
+            let map_cached = project.dir.join("out.js.map");
+            let (oracle_js, oracle_map, oracle_size, _) =
+                build_with(level, jobs, false, &map_uncached);
+            let oracle_out = execute(&oracle_js);
+            // Verify Var `:file` metadata distinguishes the `.cljc` and runtime halves.
+            assert!(
+                oracle_out.contains("two.cljc")
+                    && oracle_out.contains("two.cljs")
+                    && oracle_out.contains("alt.cljc")
+                    && oracle_out.contains("alt.lcljs"),
+                "level={level} jobs={jobs}: {oracle_out}"
+            );
+
+            // Cold cached build populates the cache.
+            let (cold_js, cold_map, cold_size, cold_stderr) =
+                build_with(level, jobs, true, &map_cached);
+            let cold = Build {
+                js: cold_js.clone(),
+                stats: cold_stderr,
+            };
+            assert_eq!(
+                cold.stat("cache.bypasses"),
+                0,
+                "level={level} jobs={jobs}\n{}",
+                cold.stats
+            );
+            assert_eq!(
+                cold_js, oracle_js,
+                "cold JS differs: level={level} jobs={jobs}"
+            );
+            assert_eq!(
+                cold_map, oracle_map,
+                "cold map differs: level={level} jobs={jobs}"
+            );
+            assert_eq!(
+                cold_size, oracle_size,
+                "cold size-report differs: level={level} jobs={jobs}"
+            );
+
+            // Warm cached build hits every namespace and matches `--no-cache` byte-for-byte.
+            let (warm_js, warm_map, warm_size, warm_stderr) =
+                build_with(level, jobs, true, &map_cached);
+            let warm = Build {
+                js: warm_js.clone(),
+                stats: warm_stderr,
+            };
+            warm.assert_all_hits(3);
+            assert_eq!(
+                warm_js, oracle_js,
+                "warm JS differs: level={level} jobs={jobs}"
+            );
+            assert_eq!(
+                warm_map, oracle_map,
+                "warm map differs: level={level} jobs={jobs}"
+            );
+            assert_eq!(
+                warm_size, oracle_size,
+                "warm size-report differs: level={level} jobs={jobs}"
+            );
+            assert!(
+                warm_map.contains("two.cljc")
+                    && warm_map.contains("two.cljs")
+                    && warm_map.contains("alt.cljc")
+                    && warm_map.contains("alt.lcljs"),
+                "warm source map missing half paths: level={level} jobs={jobs}\n{warm_map}"
+            );
+            assert!(
+                warm_size.contains("source 3,") || warm_size.contains("source 4,"),
+                "warm size-report missing compile-half source attribution: level={level} jobs={jobs}\n{warm_size}"
+            );
+            assert_eq!(execute(&warm_js), oracle_out, "level={level} jobs={jobs}");
+        }
+    }
+}
+
+/// An artifact written in the cache directory with the previous schema version
+/// (`SCHEMA_VERSION - 1`) is rejected as `undecodable`, never misread, and
+/// replaced by a fresh artifact that hits on the next build.
+#[test]
+fn previous_schema_version_artifact_is_rejected_and_rebuilt() {
+    let project = Project::new(&[
+        ("foo.cljc", "(ns foo) (defn helper [] 41)"),
+        ("foo.cljs", "(ns foo) (defn answer [] (inc (helper)))"),
+        (
+            "app.cljs",
+            "(ns app (:require [foo])) (js/console.log (foo/answer))",
+        ),
+    ]);
+    let (_, printed) = project.checked("app", &[]);
+    assert_eq!(printed, "42\n");
+    project.cached("app", &[]).assert_all_hits(2);
+
+    // Rewrite every object in `v1/objects` to have `SCHEMA_VERSION - 1`, keeping
+    // its object hash valid in the index so the rejection comes from the schema
+    // version check (`DecodeError::Version`) rather than a content-hash error.
+    let prev_version = light_cljs::artifact_codec::SCHEMA_VERSION - 1;
+    let objects_dir = project.cache().join("v1/objects");
+    let index_dir = project.cache().join("v1/index");
+    let mut rewrites = Vec::new();
+    for entry in fs::read_dir(&objects_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let old_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if old_name.starts_with(".tmp") {
+            continue;
+        }
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[8..12].copy_from_slice(&prev_version.to_le_bytes());
+        let new_hash = light_cljs::sha256::hex(&light_cljs::sha256::digest(&bytes));
+        fs::remove_file(&path).unwrap();
+        fs::write(objects_dir.join(&new_hash), &bytes).unwrap();
+        rewrites.push((old_name, new_hash));
+    }
+    assert_eq!(rewrites.len(), 2);
+    // Patch the old artifact digest bytes inside each index file so the store's
+    // content-hash verification passes and `read_manifest_prefix` rejects the
+    // previous schema version.
+    let hex_to_bytes = |hex: &str| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (slot, at) in out.iter_mut().zip((0..64).step_by(2)) {
+            *slot = u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+        }
+        out
+    };
+    for entry in fs::read_dir(&index_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let mut index_bytes = fs::read(&path).unwrap();
+        for (old_hex, new_hex) in &rewrites {
+            let old_digest = hex_to_bytes(old_hex);
+            let new_digest = hex_to_bytes(new_hex);
+            if let Some(pos) = index_bytes
+                .windows(32)
+                .position(|window| window == old_digest)
+            {
+                index_bytes[pos..pos + 32].copy_from_slice(&new_digest);
+            }
+        }
+        // Re-seal the index file's trailing 32-byte SHA-256 checksum.
+        let body_len = index_bytes.len() - 32;
+        let checksum = light_cljs::sha256::digest(&index_bytes[..body_len]);
+        index_bytes[body_len..].copy_from_slice(&checksum);
+        fs::write(&path, &index_bytes).unwrap();
+    }
+
+    let (rebuilt, printed) = project.checked("app", &[]);
+    assert_eq!(printed, "42\n");
+    assert_eq!(rebuilt.stat("cache.hits"), 0, "{}", rebuilt.stats);
+    assert_eq!(rebuilt.stat("cache.misses"), 2, "{}", rebuilt.stats);
+    let expected_reason = format!(
+        "schema version {prev_version}, this compiler reads {}",
+        light_cljs::artifact_codec::SCHEMA_VERSION
+    );
+    assert_eq!(
+        rebuilt.rows(),
+        [
+            format!("foo miss undecodable: {expected_reason}"),
+            format!("app miss undecodable: {expected_reason}"),
+        ]
+    );
+    project.cached("app", &[]).assert_all_hits(2);
 }

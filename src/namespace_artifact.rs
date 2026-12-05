@@ -247,15 +247,50 @@ pub struct ChargedExpansion {
     pub nodes: u64,
 }
 
+/// The file extension kind of a namespace source half.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SourceExtension {
+    #[default]
+    Cljs,
+    Cljc,
+    Lcljs,
+}
+
+impl SourceExtension {
+    pub fn from_path(path: &str) -> Self {
+        if path.ends_with(".lcljs") {
+            Self::Lcljs
+        } else if path.ends_with(".cljc") {
+            Self::Cljc
+        } else {
+            Self::Cljs
+        }
+    }
+}
+
+/// The compile-time `.cljc` half of a two-file namespace in [`Header`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileHalfHeader {
+    pub path: String,
+    pub source_length: u32,
+    pub extension: SourceExtension,
+}
+
 /// Source identity and the shape of the namespace's body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Header {
     pub namespace: String,
-    /// The file the loader read, as it named it.
+    /// The file the loader read, as it named it (the runtime half for a
+    /// two-file namespace).
     pub path: String,
     pub source_length: u32,
+    /// Extension of the primary file (`.cljs`, `.cljc`, or `.lcljs`).
+    pub extension: SourceExtension,
     /// Read with reader conditionals allowed (`.lcljs` or `.cljc`).
-    pub cljc: bool,
+    pub reader_conditionals: bool,
+    /// Present only for two-file namespaces (compile-time `.cljc` half plus
+    /// runtime half).
+    pub compile_half: Option<Box<CompileHalfHeader>>,
     /// The file name analysis reports, when it is not the path.
     pub source_name: Option<String>,
     /// Whether this was the entry namespace, whose body returns the program's
@@ -493,6 +528,9 @@ pub struct Expr {
     pub span: Bytes,
     pub context: ExprContext,
     pub source: SourceRef,
+    /// True when this expression came from the compile-time `.cljc` half of a
+    /// two-file namespace.
+    pub compile_half: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -856,6 +894,9 @@ pub struct Warning {
     pub message: String,
     pub span: Bytes,
     pub source: SourceRef,
+    /// True when this warning originated in the compile-time `.cljc` half of a
+    /// two-file namespace.
+    pub compile_half: bool,
 }
 
 /// The names an artifact's analysis generated ([`crate::generated_names`]).
@@ -1259,6 +1300,7 @@ fn validate_tables(
     patches: &[GlobalPatch],
     units: usize,
     roots: &[ExprRef],
+    has_compile_half: bool,
 ) -> Result<u32, String> {
     let fits = |what: &str, index: u32, len: usize| {
         if (index as usize) < len {
@@ -1283,6 +1325,11 @@ fn validate_tables(
     let mut error = None;
     for (index, entry) in ir.exprs.iter().enumerate() {
         source(entry.source)?;
+        if entry.compile_half && (!has_compile_half || entry.source != SourceRef::Own) {
+            return Err(format!(
+                "expression {index} names a compile-time half the artifact lacks"
+            ));
+        }
         kind_references(&entry.kind, &mut |reference| {
             let checked = match reference {
                 Reference::Expr(id) => expr(id),
@@ -1488,6 +1535,7 @@ impl NamespaceArtifact {
         self.names.validate()?;
         let ir = &self.ir;
         let units = self.units.units.len();
+        let has_compile_half = self.header.compile_half.is_some();
         let top_depth = validate_tables(
             ir,
             &self.declarations,
@@ -1495,6 +1543,7 @@ impl NamespaceArtifact {
             &self.patches,
             units,
             &[self.header.root],
+            has_compile_half,
         )?;
         let body_depth = if let Some(bodies) = &self.bodies {
             let roots = bodies
@@ -1518,6 +1567,7 @@ impl NamespaceArtifact {
                 &bodies.patches,
                 units,
                 &roots,
+                has_compile_half,
             )?
         } else {
             0
@@ -1683,7 +1733,15 @@ impl NamespaceArtifact {
             if warning.source != SourceRef::Own {
                 return Err("a warning is about another source".into());
             }
-            if start > end || end > self.header.source_length {
+            let limit = if warning.compile_half {
+                let Some(half) = &self.header.compile_half else {
+                    return Err("a warning names a compile-time half the artifact lacks".into());
+                };
+                half.source_length
+            } else {
+                self.header.source_length
+            };
+            if start > end || end > limit {
                 return Err(format!("warning span {start}..{end} is outside its source"));
             }
         }
@@ -1702,6 +1760,11 @@ impl NamespaceArtifact {
             |c: &RelocatableCode| c.text.len() + c.units.len() * size_of::<(Bytes, UnitRef)>();
         let ir = &self.ir;
         let mut bytes = size_of::<Self>()
+            + self
+                .header
+                .compile_half
+                .as_deref()
+                .map_or(0, |half| size_of::<CompileHalfHeader>() + half.path.len())
             + self
                 .names
                 .gensyms
@@ -1765,10 +1828,18 @@ impl NamespaceArtifact {
         writeln!(out, "[header]").unwrap();
         writeln!(
             out,
-            "path {} length {} cljc {} entry {} root {}",
-            h.path, h.source_length, h.cljc, h.entry, h.root.0
+            "path {} length {} extension {:?} reader-conditionals {} entry {} root {}",
+            h.path, h.source_length, h.extension, h.reader_conditionals, h.entry, h.root.0
         )
         .unwrap();
+        if let Some(half) = &h.compile_half {
+            writeln!(
+                out,
+                "compile-half {} length {} extension {:?}",
+                half.path, half.source_length, half.extension
+            )
+            .unwrap();
+        }
         writeln!(out, "policy {:?}", h.policy).unwrap();
         if let Some(name) = &h.source_name {
             writeln!(out, "source-name {name}").unwrap();

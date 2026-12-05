@@ -146,8 +146,12 @@ impl Default for Retention {
 pub struct Inputs<'a> {
     pub manifest: &'a dyn crate::manifest_prefix::NamespaceRecords,
     pub id: NamespaceId,
-    /// The namespace's source text as it compiled.
+    /// The namespace's source text as it compiled (runtime half for a two-file
+    /// namespace).
     pub text: &'a str,
+    /// The compile-time `.cljc` half text as it compiled, for a two-file
+    /// namespace.
+    pub compile_half_text: Option<&'a str>,
     pub sources: &'a dyn SourceProvider,
 }
 
@@ -831,9 +835,13 @@ impl Store {
         if self.inner.failure.get().is_some() {
             return StageAttempt::Unwritable;
         }
-        if let Err(mismatch) =
-            crate::cache_key::revalidate(inputs.manifest, inputs.id, inputs.text, inputs.sources)
-        {
+        if let Err(mismatch) = crate::cache_key::revalidate_with_compile_half(
+            inputs.manifest,
+            inputs.id,
+            inputs.text,
+            inputs.compile_half_text,
+            inputs.sources,
+        ) {
             return StageAttempt::Refused(mismatch);
         }
         let bytes = match artifact_codec::encode(artifact, fields) {
