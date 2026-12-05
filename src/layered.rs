@@ -508,6 +508,9 @@ impl<V: Clone> QualifiedNames<V> {
     pub(crate) fn insert(&mut self, key: String, value: V) -> Option<V> {
         self.0.insert(QualifiedName(key), value)
     }
+    pub(crate) fn remove(&mut self, key: &str) -> Option<V> {
+        self.0.remove(&QualifiedName(key.to_owned()))
+    }
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }

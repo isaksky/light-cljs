@@ -345,9 +345,52 @@ impl DevSession {
         // are read: the others are found by syntax alone, so no data reader
         // runs for them.
         let mut ignored = Collect::default();
-        for (namespace, (path, text)) in names.iter().zip(files) {
-            let source = SourceInput::new(path.to_string_lossy(), text.clone());
+        for (index, namespace) in names.iter().enumerate() {
+            let (path, text) = &files[index];
             self.compiler.borrow_mut().set_namespace(namespace);
+            if let Some(cljc_index) = program.compile_half_sources.get(index).copied().flatten() {
+                let (cljc_path, cljc_text) = &files[cljc_index];
+                let cljc_file = cljc_path.to_string_lossy().into_owned();
+                let runtime_file = path.to_string_lossy().into_owned();
+                let warning_mode = self.compiler.borrow().options.warning_mode;
+                let mut probe = |ns: &str, requesting: &str| {
+                    self.hosted(&LoadRequest {
+                        namespace: Name::new(None, ns),
+                        requesting_namespace: Name::new(None, requesting),
+                        requesting_file: Some(runtime_file.clone()),
+                        reload: Reload::None,
+                    })
+                };
+                let staged = {
+                    let compiler = self.compiler.borrow();
+                    crate::compiler::session_two_file_ns(
+                        namespace,
+                        &cljc_file,
+                        cljc_text,
+                        &runtime_file,
+                        text,
+                        warning_mode,
+                        &compiler.host,
+                        &mut probe,
+                    )
+                    .map_err(|error| EvalDiagnostic {
+                        message: error.message,
+                        location: None,
+                        data: None,
+                    })?
+                };
+                self.compiler
+                    .borrow_mut()
+                    .finish_directive(Some(staged))
+                    .map_err(|message| EvalDiagnostic {
+                        message,
+                        location: None,
+                        data: None,
+                    })?;
+                self.compiler.borrow_mut().warnings.clear();
+                continue;
+            }
+            let source = SourceInput::new(path.to_string_lossy(), text.clone());
             let mut cursor = 0;
             loop {
                 let mut parser = crate::Parser::at_offset(text, cursor).retaining_discards();
@@ -639,9 +682,29 @@ impl DevSession {
         collect(|to| {
             self.begin_control()?;
             self.compiler.borrow_mut().set_namespace(namespace);
+            let saved_macros = self
+                .compiler
+                .borrow_mut()
+                .host
+                .take_namespace_macros(namespace);
             let registering = self.registering.replace(false);
-            let result = self.run_source(source, Mode::Load, to);
+            let result = if source.compile_half.is_some() {
+                let fallback = crate::compiler_data::Source::new(&source.file, &source.source)
+                    .span(0..0)
+                    .expect("empty span at start of source");
+                self.run_two_file_source(namespace, source, &fallback, to)
+            } else {
+                self.run_source(source, Mode::Load, to)
+            };
             self.registering.set(registering);
+            if result.is_err() {
+                self.compiler
+                    .borrow_mut()
+                    .host
+                    .restore_namespace_macros(namespace, saved_macros);
+            } else {
+                self.compiler.borrow_mut().sync_reader_macros(namespace);
+            }
             result
         })
     }
@@ -818,7 +881,10 @@ impl DevSession {
                             return None;
                         };
                         let src = crate::compiler_data::Source::new(p_str, text);
-                        error.span.and_then(|bytes| src.span(bytes))
+                        error
+                            .span
+                            .and_then(|bytes| src.span(bytes))
+                            .or_else(|| src.span(0..0))
                     })
                     .unwrap_or_else(|| location.clone());
                 located(error.message, err_loc)
@@ -1649,27 +1715,46 @@ fn has_nsstar_operation(form: &Form) -> bool {
 /// judged from the syntax alone, without reading the form.
 fn is_directive(text: &str, nodes: &[crate::parser::Node], root: crate::parser::NodeId) -> bool {
     use crate::parser::{CollectionKind, NodeKind};
-    let NodeKind::Collection {
-        kind: CollectionKind::List,
-        children,
-    } = &nodes[root.0].kind
-    else {
-        return false;
-    };
-    let Some(head) = children.first().map(|head| &nodes[head.0]) else {
-        return false;
-    };
-    matches!(head.kind, NodeKind::Symbol)
-        && matches!(
-            &text[head.span.clone()],
-            "ns" | "ns*"
-                | "cljs.core/ns*"
-                | "clojure.core/ns*"
-                | "in-ns"
-                | "require"
-                | "cljs.core/require"
-                | "clojure.core/require"
-        )
+    match &nodes[root.0].kind {
+        NodeKind::Conditional { splicing, branches } => {
+            let NodeKind::Collection { children, .. } = &nodes[branches.0].kind else {
+                return false;
+            };
+            children.chunks_exact(2).any(|pair| {
+                let expr = pair[1];
+                if *splicing {
+                    let NodeKind::Collection { children, .. } = &nodes[expr.0].kind else {
+                        return false;
+                    };
+                    children
+                        .iter()
+                        .any(|&child| is_directive(text, nodes, child))
+                } else {
+                    is_directive(text, nodes, expr)
+                }
+            })
+        }
+        NodeKind::Collection {
+            kind: CollectionKind::List,
+            children,
+        } => {
+            let Some(head) = children.first().map(|head| &nodes[head.0]) else {
+                return false;
+            };
+            matches!(head.kind, NodeKind::Symbol)
+                && matches!(
+                    &text[head.span.clone()],
+                    "ns" | "ns*"
+                        | "cljs.core/ns*"
+                        | "clojure.core/ns*"
+                        | "in-ns"
+                        | "require"
+                        | "cljs.core/require"
+                        | "clojure.core/require"
+                )
+        }
+        _ => false,
+    }
 }
 /// [`is_directive`] of a read form.
 fn is_directive_form(form: &Form) -> bool {

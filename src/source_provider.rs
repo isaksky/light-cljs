@@ -230,6 +230,15 @@ impl FileSourceProvider {
             verified: Arc::new(RwLock::new(HashMap::new())),
         }
     }
+    /// Resolve a namespace's active file(s) without reading their contents:
+    /// the primary file (`.lcljs`, `.cljs`, or sole `.cljc`) and, for a
+    /// two-file namespace, its compile-time `.cljc` half.
+    pub fn locate_halves(
+        &self,
+        request: &LoadRequest,
+    ) -> Result<Option<(PathBuf, Option<PathBuf>)>, LoadError> {
+        self.resolve_halves(request, None)
+    }
 }
 impl SourceProvider for FileSourceProvider {
     fn load(&self, request: &LoadRequest) -> Result<Option<SourceInput>, LoadError> {

@@ -97,9 +97,10 @@ one that uses a macro of a recompiled namespace, or a macro whose namespace
 requires a recompiled one. A changed, new or deleted resource recompiles
 the namespaces that read it, a new require adds the units of the namespaces
 it loads, and every step also recompiles the namespaces marked ^:dev/always
-and those that depend on them. Deleting a file recompiles its namespace when
-a lower-precedence source remains (.cljs after .lcljs, or .cljc after .cljs),
-or reports the deletion and keeps the previous unit when none remains.
+and those that depend on them. Deleting a file recompiles its namespace when a lower-precedence source
+remains (.cljs after .lcljs, or .cljc after .cljs) or when the .cljc
+compile-time half of a two-file namespace is removed, or reports the deletion
+and keeps the previous unit when none remains.
 Each step prints one line to stderr with the namespaces recompiled and the
 time taken; a form that fails prints its error with file, line and column,
 and the namespace keeps its previous unit. Runs until interrupted.
@@ -596,11 +597,20 @@ fn stamp_of(metadata: &fs::Metadata) -> Stamp {
     (metadata.modified().ok(), metadata.len())
 }
 
-/// The session's source provider: the source roots, recording the file
+/// The resolved file(s) a namespace was last loaded from: its primary file
+/// (runtime half or sole `.cljc`) and, for a two-file namespace, its
+/// compile-time `.cljc` half.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedFiles {
+    primary: PathBuf,
+    compile_half: Option<PathBuf>,
+}
+
+/// The session's source provider: the source roots, recording the file(s)
 /// each namespace was last loaded from.
 struct Recording {
     roots: FileSourceProvider,
-    files: RefCell<HashMap<String, PathBuf>>,
+    files: RefCell<HashMap<String, RecordedFiles>>,
 }
 
 impl SourceProvider for Recording {
@@ -616,7 +626,13 @@ impl SourceProvider for Recording {
         if let Some(source) = &source {
             self.files.borrow_mut().insert(
                 String::from_utf16_lossy(request.namespace.name()),
-                PathBuf::from(&source.file),
+                RecordedFiles {
+                    primary: PathBuf::from(&source.file),
+                    compile_half: source
+                        .compile_half
+                        .as_deref()
+                        .map(|(file, _)| PathBuf::from(file)),
+                },
             );
         }
         Ok(source)
@@ -844,7 +860,7 @@ fn start(
     let startup = warnings
         .iter()
         .map(|warning| {
-            let (path, text) = &sources[warning.source_index];
+            let (path, text) = &sources[program.warning_source_index(warning)];
             let (line, column) = LineIndex::new(text)
                 .line_column(warning.span.start)
                 .unwrap_or((1, 1));
@@ -873,12 +889,22 @@ fn start(
     let session_started = stats.is_some().then(Instant::now);
     let session = if let Some(session) = seeded {
         // The session has the build's program. Record each namespace's
-        // resolved file as a load through the provider would, including
-        // symbolic link targets outside the roots.
+        // resolved file(s) as a load through the provider would, including
+        // symbolic link targets outside the roots and optional `.cljc` halves.
         let mut files = provider.files.borrow_mut();
         for record in &graph.namespaces {
             if record.source.origin == SourceOrigin::Provider {
-                files.insert(record.name.clone(), PathBuf::from(&record.source.file));
+                files.insert(
+                    record.name.clone(),
+                    RecordedFiles {
+                        primary: PathBuf::from(&record.source.file),
+                        compile_half: record
+                            .source
+                            .compile_half
+                            .as_deref()
+                            .map(|half| PathBuf::from(&half.file)),
+                    },
+                );
             }
         }
         session
@@ -1742,7 +1768,7 @@ impl Watch {
                     requesting_file: None,
                     reload: Reload::Namespace,
                 };
-                match self.provider.roots.locate_traced(&request, &mut Vec::new()) {
+                match self.provider.roots.locate_halves(&request) {
                     Ok(None) => {
                         eprintln!(
                             "{}{} was deleted; {namespace} keeps its unit",
@@ -1750,13 +1776,17 @@ impl Watch {
                             path.display()
                         );
                     }
-                    Ok(Some(resolved)) => {
+                    Ok(Some((primary, compile_half))) => {
+                        let resolved = RecordedFiles {
+                            primary,
+                            compile_half,
+                        };
                         let unchanged = self
                             .provider
                             .files
                             .borrow()
                             .get(&namespace)
-                            .is_some_and(|current| current == Path::new(&resolved));
+                            .is_some_and(|current| *current == resolved);
                         if !unchanged || self.pending.contains(&namespace) {
                             recompile_deleted.push(namespace);
                         }
@@ -1781,7 +1811,38 @@ impl Watch {
         }
         for path in changed {
             if let Some(namespace) = self.namespace_of(path) {
-                enqueue(&mut queue, namespace);
+                let request = LoadRequest {
+                    namespace: Name::new(None, &namespace),
+                    requesting_namespace: Name::new(None, &namespace),
+                    requesting_file: None,
+                    reload: Reload::Namespace,
+                };
+                let should_compile = match self.provider.roots.locate_halves(&request) {
+                    Ok(Some((primary, compile_half))) => {
+                        let matches = |target: &Path| {
+                            target == path
+                                || light_cljs::canonical_path::canonicalize(path)
+                                    .is_ok_and(|canonical| canonical == target)
+                        };
+                        let active_edit = matches(&primary)
+                            || compile_half.as_deref().is_some_and(matches);
+                        let resolved = RecordedFiles {
+                            primary,
+                            compile_half,
+                        };
+                        let resolution_changed = self
+                            .provider
+                            .files
+                            .borrow()
+                            .get(&namespace)
+                            .is_none_or(|current| *current != resolved);
+                        active_edit || resolution_changed || queue.contains(&namespace)
+                    }
+                    Ok(None) | Err(_) => true,
+                };
+                if should_compile {
+                    enqueue(&mut queue, namespace);
+                }
             }
         }
         // A resource invalidates the namespaces the manifest records as
@@ -2107,13 +2168,19 @@ impl Watch {
         }
         let files = self.provider.files.borrow();
         for name in &revised {
+            let recorded = files.get(name);
             self.revisions.insert(
                 name.clone(),
                 Revision {
-                    file: files
-                        .get(name)
-                        .map(|file| file.display().to_string())
+                    file: recorded
+                        .map(|recorded| recorded.primary.display().to_string())
                         .unwrap_or_default(),
+                    compile_half: recorded.and_then(|recorded| {
+                        recorded
+                            .compile_half
+                            .as_ref()
+                            .map(|file| file.display().to_string())
+                    }),
                     requires: self.session.requires(name),
                     observations: observations.clone(),
                 },
