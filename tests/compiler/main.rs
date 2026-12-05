@@ -238,6 +238,7 @@ mod test_metadata;
 mod transducer_contracts;
 mod transducers;
 mod transients;
+mod two_file_release;
 mod type_inference;
 mod types;
 mod unscoped_core_macros;
