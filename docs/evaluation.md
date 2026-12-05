@@ -557,20 +557,22 @@ drops any macros the removed half declared. When a runtime source file is
 deleted and a lower-precedence source for the same namespace remains (`.cljs`
 after `.lcljs` is removed, or `.cljc` after `.cljs` is removed), the watch
 recompiles the namespace from that remaining source; only when no source
-remains is the deletion reported and the namespace keeps its unit. Each step prints one line to stderr, `light-cljs: recompiled
-app.macros, app.view in 9.8 ms`, the time from the poll that noticed the
-change to the files written; a failed one ends `; app.view failed and keeps
-its previous unit`, after the error. Warnings print before it as
-`--warnings` prints them (`WARNING: <file>:22:22: Use of undeclared Var
-app.view/later [undeclared-var] (bytes 653..658)`). A step changes the
-manifest's namespaces and requires, and one that succeeds finds the hooks
-again in the program it compiled (light-cljs-287): a definition that gains
-`^:dev/after-load` is listed, one that loses its flag is not, and a hook
-whose definition was deleted from the source stays listed, as the
-definition stays defined. Without `--serve`,
-nothing is pushed to a running page, and a client applies the rewritten
-units itself, as `tests/support/dev_execution.mjs` does; with it, the
-[server](#serve) pushes them.
+remains is the deletion reported and the namespace keeps its unit. Each step
+prints one line to stderr, `light-cljs: recompiled app.macros, app.view in 9.8
+ms`, the time from the poll that noticed the change to the files written; a
+failed one ends `; app.view failed and keeps its previous unit`, after the
+error. Warnings print before it as `--warnings` prints them (`WARNING:
+<file>:22:22: Use of undeclared Var app.view/later [undeclared-var] (bytes
+653..658)`). A step changes the manifest's namespaces and requires, and one
+that succeeds finds the hooks again in the program it compiled
+(light-cljs-287): a watch reload removes a namespace's deleted macros (for
+one-file and two-file namespaces alike), but does not remove its deleted Vars—
+a definition that gains `^:dev/after-load` is listed, one that loses its flag
+is not, and one deleted from the source stays defined in the retained program
+(so calling it emits no `undeclared-var` warning and a deleted hook stays
+listed). Without `--serve`, nothing is pushed to a running page, and a client
+applies the rewritten units itself, as `tests/support/dev_execution.mjs` does;
+with it, the [server](#serve) pushes them.
 
 | Flag | Default | Meaning |
 | --- | ---: | --- |

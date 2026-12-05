@@ -945,8 +945,12 @@ impl DevSession {
                 defined_ahead: false,
             }));
             let mut cursor = 0;
-            // Skip the already-merged leading `(ns ...)` form.
-            let _ = self.next_form(input, &mut cursor)?;
+            // Skip the already-merged leading `(ns ...)` form, flushing any
+            // reader warnings gathered while reading it against this half's
+            // own source.
+            if let Some(ns_form) = self.next_form(input, &mut cursor)? {
+                self.flush_warnings(&ns_form, to)?;
+            }
             if let Some(file) = self.ahead.borrow_mut().as_mut() {
                 file.cursor = cursor;
             }
@@ -981,6 +985,7 @@ impl DevSession {
                     }
                     // Top-level directives were already merged by `session_two_file_ns`.
                     if is_directive_form(&form) {
+                        self.flush_warnings(&form, to)?;
                         continue;
                     }
                     self.run_form(&form, Mode::Load, to)?;

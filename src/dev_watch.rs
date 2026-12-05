@@ -97,13 +97,13 @@ one that uses a macro of a recompiled namespace, or a macro whose namespace
 requires a recompiled one. A changed, new or deleted resource recompiles
 the namespaces that read it, a new require adds the units of the namespaces
 it loads, and every step also recompiles the namespaces marked ^:dev/always
-and those that depend on them. Deleting a file recompiles its namespace when a lower-precedence source
-remains (.cljs after .lcljs, or .cljc after .cljs) or when the .cljc
-compile-time half of a two-file namespace is removed, or reports the deletion
-and keeps the previous unit when none remains.
-Each step prints one line to stderr with the namespaces recompiled and the
-time taken; a form that fails prints its error with file, line and column,
-and the namespace keeps its previous unit. Runs until interrupted.
+and those that depend on them. Deleting a file recompiles its namespace
+when a lower-precedence source remains (.cljs after .lcljs, or .cljc after
+.cljs) or when the .cljc compile-time half of a two-file namespace is
+removed, or reports the deletion and keeps the previous unit when none
+remains. Each step prints one line to stderr with the namespaces recompiled
+and the time taken; a form that fails prints its error with file, line and
+column, and the namespace keeps its previous unit. Runs until interrupted.
 
 With --stats, print the compile --stats report of the startup build before
 that build's line, with the time the watch's session took to load the

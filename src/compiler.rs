@@ -1767,15 +1767,13 @@ pub(crate) fn session_two_file_ns(
 ) -> Result<SessionNamespaceDirective, NamespaceCompileError> {
     let cljc_path = PathBuf::from(cljc_file);
     let runtime_path = PathBuf::from(runtime_file);
-    let (cljc_syntax, cljc_warnings) =
-        parse_file_syntax(&cljc_path, cljc_source, true, warning_mode)?;
+    // Leave reader warnings to the caller's per-form reader (as `session_syntax`
+    // does for single-file `ns` forms), so `staged.warnings` carries only header
+    // semantic warnings and body/header reader warnings are reported once.
+    let (cljc_syntax, _) = parse_file_syntax(&cljc_path, cljc_source, true, false)?;
     let reader_conditionals = allows_reader_conditionals(runtime_file);
-    let (runtime_syntax, runtime_warnings) = parse_file_syntax(
-        &runtime_path,
-        runtime_source,
-        reader_conditionals,
-        warning_mode,
-    )?;
+    let (runtime_syntax, _) =
+        parse_file_syntax(&runtime_path, runtime_source, reader_conditionals, false)?;
     let mut file = NamespaceSource {
         name: expected_ns.to_owned(),
         name_span: 0..0,
@@ -1788,7 +1786,7 @@ pub(crate) fn session_two_file_ns(
             source: std::sync::Arc::new(cljc_source.to_owned()),
             syntax: std::sync::Arc::new(cljc_syntax),
             inert_packages: Vec::new(),
-            reader_warnings: cljc_warnings,
+            reader_warnings: Vec::new(),
         })),
         aliases: Vec::new(),
         requires: Vec::new(),
@@ -1797,7 +1795,7 @@ pub(crate) fn session_two_file_ns(
         namespace_imports: Vec::new(),
         warning_mode,
         inert_packages: Vec::new(),
-        reader_warnings: runtime_warnings,
+        reader_warnings: Vec::new(),
         resolution: crate::analyzer::NamespaceResolution {
             source_name: Some(runtime_file.to_owned()),
             reader_conditionals,

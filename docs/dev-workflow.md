@@ -403,9 +403,12 @@ are read from the metadata of each namespace's last `ns` form in the
 session's macro host, and the hooks from the retained program after the
 build and after each step that succeeds (`DevSession::hooks`,
 `dev_build::program_hooks`), ordered by namespace in load order, then by
-definition. A redefinition replaces a global's metadata, so a definition
-that loses its flag stops being a hook; one deleted from the source keeps
-its last metadata and stays a hook, as it stays defined. A `^:dev/once`
+definition. A watch reload removes a namespace's deleted macros (for one-file
+and two-file namespaces alike), but does not remove its deleted Vars: a
+redefinition replaces a global's metadata, so a definition that loses its flag
+stops being a hook, while one deleted from the source stays defined in the
+retained program (emitting no `undeclared-var` warning on reload and keeping
+its last metadata as a hook). A `^:dev/once`
 namespace loads once: with the build, or with the step that adds it to the
 build; after that a step rewrites its unit (a page loaded later runs it) and
 loads nothing of it, and under `--reload-dependents` it passes no change on

@@ -1785,3 +1785,102 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
         "expected error naming app/late.lcljs, got {bad_lcljs:#?}"
     );
 }
+
+#[cfg(light_v8)]
+/// Requiring and `:reload`ing a two-file namespace in the connected REPL with
+/// `--warnings` reports each `unreachable-reader-branch` (in `ns` or either
+/// half's body) and each `undeclared-var` from `.cljc` exactly once.
+#[test]
+fn repl_reload_two_file_namespace_reports_each_warning_once() {
+    let dir = TempDir::new("dev-repl-two-file-warnings");
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(src.join("app/dep.cljs"), "(ns app.dep)\n(def d 1)\n").unwrap();
+    fs::write(
+        src.join("app/main.lcljs"),
+        "(ns app.main)\n(defn start [] :ok)\nstart\n",
+    )
+    .unwrap();
+
+    let args = vec!["--no-cache".to_owned(), "--warnings".to_owned()];
+    let (process, lines, address) = Watch::spawn(&dir, "0", &args);
+    let watch = Watch {
+        dir,
+        process,
+        lines,
+        address,
+        args,
+    };
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    let warned_cljc = watch.dir.join("src/app/warned.cljc");
+    let warned_lcljs = watch.dir.join("src/app/warned.lcljs");
+    fs::write(
+        &warned_cljc,
+        "(ns app.warned #?(:cljs (:require [app.dep :as d]) :lcljs (:require [app.dep :as d])))\n\
+         (defn half-c [] #?(:cljs \"cc\" :lcljs \"ll\"))\n\
+         (defn bad-c [] missing-cljc-var)\n",
+    )
+    .unwrap();
+    fs::write(
+        &warned_lcljs,
+        "(ns app.warned)\n\
+         (defn half-r [] #?(:cljs \"rr\" :lcljs \"ll\"))\n",
+    )
+    .unwrap();
+
+    let check_warnings = |lines: &[String]| {
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("WARNING:"))
+            .cloned()
+            .collect();
+        assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.cljc:1:")
+                    && l.contains("[unreachable-reader-branch]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.cljc:2:")
+                    && l.contains("[unreachable-reader-branch]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.cljc:3:") && l.contains("[undeclared-var]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.lcljs:2:")
+                    && l.contains("[unreachable-reader-branch]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+    };
+
+    let first = repl.eval("(require '[app.warned :as w])");
+    check_warnings(&first);
+    assert_eq!(repl.value("[(w/half-c) (w/half-r)]"), "[\"cc\" \"rr\"]");
+
+    let cljc_orig = fs::read_to_string(&warned_cljc).unwrap();
+    fs::write(&warned_cljc, cljc_orig.replace("\"cc\"", "\"cc2\"")).unwrap();
+    let reloaded = repl.eval("(require '[app.warned :as w] :reload)");
+    check_warnings(&reloaded);
+    assert_eq!(repl.value("[(w/half-c) (w/half-r)]"), "[\"cc2\" \"rr\"]");
+}
