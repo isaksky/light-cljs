@@ -200,6 +200,8 @@ light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
 
 ## Direct compilation (`compile --entry` / `release --entry`)
 
+Namespace lookup under `--source-paths` resolves `.lcljs` ahead of `.cljs` across all source roots, pairs a runtime half with a sibling `.cljc` compile-time half loaded first when present, or loads `.cljc` alone as the whole namespace (`.clj` files are never read; see [docs/compiler.md](compiler.md#source-resolution-and-two-file-namespaces) and [docs/porting.md](porting.md)).
+
 ```sh
 # Entry namespace and its dependencies from explicit source roots
 light-cljs compile --entry demo.main --source-paths examples/namespaces | node
@@ -331,7 +333,7 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 - **Phase & macro counters:** wall times (source resolution/parsing, analysis + macro expansion, deferred units, application preparation, emission, writing, plus session loading in `watch`), namespace/macro/form-node/deferred-unit counts, and a `[macro-calls-by-namespace]` table of the top 20 namespaces.
 - **`trace.*` counters:** exclusive stage times (nested work counted once) covering loading, top-level passes, deferred units, drain bookkeeping, V8 time, macro-host units, and per-namespace drain ready width.
 - **`memory.*` counters:**
-  - `memory.peak-rss-bytes` — process peak RSS (`getrusage`, macOS/Linux; whole session for `watch`).
+  - `memory.peak-rss-bytes` — process peak memory (`getrusage`, macOS/Linux; whole session for `watch`).
   - `memory.parsed-trees.peak-bytes` / `-files` — estimated peak parsed trees held simultaneously before release after analysis.
   - `memory.queued-ir.peak-bytes` / `-units` — estimated peak analyzed deferred-unit IR queued waiting to merge.
   - `memory.live.artifacts`, `memory.live.engines`, `memory.live.engine-handles`, `memory.live.bridge-payloads` — live counts at report time (all `0` after `compile`/`release` drops its macro host; also readable via `light_cljs::compile_stats::live_counts`). In `watch --stats`, each step prints a `live ... value-roots=N` line after a full GC of session engines.
@@ -343,7 +345,7 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 
 ## Parallel compilation
 
-`--jobs N` (experimental) with `compile`, `release`, or `debug compile` grants `N` CPU work slots including the calling thread (at most `N - 1` worker threads). The default is `1`: on Penpot, 8 jobs take ~0.79× wall time at ~1.8× peak RSS (missing the 0.5× / 1.5× gate in [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026)), though programs with hundreds of definitions per namespace reach ~0.45×.
+`--jobs N` (experimental) with `compile`, `release`, or `debug compile` grants `N` CPU work slots including the calling thread (at most `N - 1` worker threads). The default is `1`: on Penpot, 8 jobs take ~0.79× wall time at ~1.8× peak memory (missing the 0.5× / 1.5× gate in [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026)), though programs with hundreds of definitions per namespace reach ~0.45×.
 
 - **What runs in parallel:** source reading/parsing and analysis of each namespace's deferred definition bodies. All other phases run on the calling thread, which drains results in deterministic source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).

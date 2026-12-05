@@ -358,6 +358,11 @@ They are listed under "Names for review".
 - `:source-paths` is the search path of every build, as in shadow-cljs: a
   test build's namespaces sit in a path every build can resolve, and only
   what an entry requires is read. `--source-paths` replaces the list.
+  Namespaces resolve `.lcljs` ahead of `.cljs` across all source paths, pairing
+  a runtime half with a sibling `.cljc` compile-time half loaded first when
+  present, or loading `.cljc` alone as the whole namespace (`.clj` files are
+  never read; see
+  [compiler.md](compiler.md#source-resolution-and-two-file-namespaces)).
 - `:cache-root` is light-cljs's state directory, as `.shadow-cljs` is
   shadow-cljs's. The store under it is content-addressed by its keys
   ([compiler-cache.md](compiler-cache.md)), so every build and mode share

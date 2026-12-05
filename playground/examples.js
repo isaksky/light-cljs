@@ -61,6 +61,40 @@ export const EXAMPLES = [
     ],
   },
   {
+    id: "portable",
+    title: "Portable :lcljs branch",
+    entry: "feature.portable",
+    expect: "[light-cljs] 09:05",
+    files: [
+      {
+        path: "feature/portable.cljc",
+        source: `(ns feature.portable)
+
+;; In .cljc (and .lcljs) files, reader conditionals select the first
+;; matching branch in source order from :lcljs, :cljs, and :default.
+;; Place :lcljs before :cljs to give light-cljs a JS-native branch.
+#?(:clj
+   (defmacro labeled [tag expr]
+     \`(str "[" ~tag "] " ~expr))
+   :lcljs
+   (defmacro labeled [tag expr]
+     \`(str "[" ~tag "] " ~expr)))
+
+(defn pad2 [n]
+  #?(:clj (format "%02d" n)
+     :lcljs (.padStart (str n) 2 "0")
+     :cljs (if (< n 10) (str "0" n) (str n))))
+
+(def dialect #?(:clj "jvm" :lcljs "light-cljs" :cljs "cljs"))
+(def stamp (labeled dialect (str (pad2 9) ":" (pad2 5))))
+(js/console.log stamp)
+
+stamp
+`,
+      },
+    ],
+  },
+  {
     id: "destructuring",
     title: "Destructuring",
     entry: "feature.destructuring",

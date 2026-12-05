@@ -601,8 +601,9 @@ changed" or "earlier namespaces changed". The components:
   Hashing about 16 MB adds 0.4 s to a debug build-script run (1.1 s to
   1.5 s), which reruns on any edit under `src/`.
 - **Options.** Every `AnalysisOptions` field (the warning mode among them),
-  assertions (`--elide-asserts`), `opaque_packages`, the reader features
-  (`:cljs`), each compiler data reader's emitted source by tag and the
+  assertions (`--elide-asserts`), `opaque_packages`, the fixed reader-feature
+  marker (`:cljs`; reader conditional selection changes are covered by the
+  compiler version), each compiler data reader's emitted source by tag and the
   default reader's, an interactive host's name policy, the macro
   expansion depth limit and the
   evaluator stack and memory limits, which a macro can observe by catching

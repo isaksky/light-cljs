@@ -320,7 +320,9 @@ Every diagnostic below is asserted in
 
 - **Same name defined in both halves of a two-file namespace:**
   `demo.dup/x is defined in both halves: at .../demo/dup.cljc:2:6 and at .../demo/dup.cljs:2:6`
-  (or `binding <ns>/<name> cannot change between an ordinary Var and a compile-time macro; use distinct names for the two phases ...` when one half defines a macro and the other a Var). Keep each definition in one half only.
+  (or `binding <ns>/<name> cannot change between an ordinary Var and a
+  compile-time macro; use distinct names for the two phases ...` when one half
+  defines a macro and the other a Var). Keep each definition in one half only.
 - **Conflicting alias or refer between the two `ns` forms:**
   `conflicting namespace alias dep: bound to demo.a at .../demo/conflict.cljc:1:41 and to demo.b at .../demo/conflict.cljs:1:41`.
   Use matching aliases and refers across both halves, or pick distinct names.

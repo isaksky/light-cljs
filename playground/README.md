@@ -28,7 +28,9 @@ playground/
 warnings, pseudo_names, size_report, esm)`. It feeds the files to
 `light_cljs::compiler::analyze_namespace_entry_with_provider` through an
 in-memory `SourceProvider` (namespace dots become directories, hyphens
-underscores, `.cljs` before `.cljc`), prepares the application at the chosen
+underscores; the playground's in-memory provider currently resolves `.cljs`
+before `.cljc`, with `.cljc` selecting `:lcljs`, `:cljs`, and `:default`
+reader-conditional branches), prepares the application at the chosen
 level and emits the JavaScript. Macros expand in the browser's own engine
 (below): the module embeds no JavaScript engine. `compile_chunks(paths, sources, entry,
 optimize, warnings, pseudo_names, size_report)` compiles the same way into a
