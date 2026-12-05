@@ -91,7 +91,7 @@ runtime. `source_provider` owns the load request, input and error contracts.
 Macros use a structured compiler/engine form bridge (`form_bridge`, `v8_bridge`);
 configured compiler readers execute JavaScript functions over immutable data.
 Filesystem imports use the same `.lcljs`/`.cljs`/`.cljc` namespace loader for
-both phases and never read `.clj` companions. Compile-time emission uses the
+both phases and never read `.clj` files. Compile-time emission uses the
 same semantic IR and runtime operations as application emission; it may add
 deferred-root access and bypass optional application optimization. See
 [deferred compiler units](evaluator.md#deferred-compiler-units).
@@ -1009,10 +1009,9 @@ Evaluation sessions can instead register source data readers (see
 JavaScript literals intact through macro expansion; they are never printed and
 reparsed. Reader evaluation (`#=`) is always disabled.
 
-Runtime `.lcljs` and `.cljc` namespace files select `:lcljs`, `:cljs` or
-`:default` reader branches, including collection splicing, before dependency
-discovery. `.cljs` and standalone `compile(source)` input reject reader
-conditionals.
+`.lcljs` and `.cljc` namespace files select `:lcljs`, `:cljs` or `:default`
+reader branches, including collection splicing, before dependency discovery.
+`.cljs` files and standalone `compile(source)` input reject reader conditionals.
 
 `:lcljs` is light-cljs's own reader feature, read beside ClojureScript's `:cljs`
 as babashka reads `:bb` beside `:clj`. A conditional selects the first branch in
@@ -1871,42 +1870,112 @@ The library entry point is
 `compile_namespace(entry: &str, source_roots: &[PathBuf])`. At least one
 explicit root is required; CLI `--source-paths DIR` may be repeated after
 `--entry NS`. Every root must exist as a directory. Namespace dots become
-directories and hyphens become underscores. Resolution finds the runtime half
-by trying `.lcljs`, then `.cljs` across all explicit roots (one extension across
-every root before the next): when `foo.lcljs` exists, `foo.cljs` is not read,
-and a `.lcljs` file in one root overrides a `.cljs` file in another with no
-ambiguity error. When a runtime half is found, resolution also probes `.cljc`
-across all explicit roots; if `foo.cljc` exists, it loads first as the
-compile-time half and the runtime half follows as one namespace (merging both
-`ns` forms, dropping self-requires in either half, preferring the runtime half's
-docstring/metadata when present, and rejecting cross-half alias/refer conflicts
-or duplicate definitions with both files and positions). There is no special
-compile-time-only emission mode for the `.cljc` half: its forms are ordinary
-top-level forms of the same namespace, ordered before the runtime half. Under
-`--optimize advanced`, macro-only helpers, inert/pure `def` initializers,
-constants, and runtime units reached only by macro bodies are dropped (matching
-the single-file `.cljc` equivalent byte-for-byte unless runtime code reads
-source-location metadata such as `(meta #'var)` or embeds a source-hashed
-`gensym` literal; because the per-build runtime key in `src/runtime_key.rs`
-hashes the emitted text, any such differing literal also changes the runtime
-key substituted across the whole output). Under `--optimize prepare`, unused
-inert definitions are dropped as in a one-file namespace. Top-level
-forms in the compile-time half with observable side effects—such as a `def`
-with an impure initializer or a standalone top-level call (e.g. registering in
-an atom)—are retained and run once at namespace load time in source order
-(compile-time half before runtime half), matching one-file semantics. In chunked
-builds (`--out-dir`), both halves belong to the same namespace and are placed
-together as one namespace (e.g. in the lazy chunk when reached only via
-`light.lazy/loadable`), and `--size-report` attributes bytes to the namespace
-and each half's source file. Persistent caching covers two-file namespaces and
-`.lcljs` sources by keying on both halves and every resolution candidate probed
-for both halves (see [compiler cache design](compiler-cache.md)). When
-no runtime half exists, `foo.cljc` is loaded alone as the whole namespace.
-Canonical duplicate roots/files are deduplicated. **Dialect difference:** two
-distinct files at the winning extension for either half are an ambiguity error;
-root order never silently selects one (upstream uses classpath first-match). `.lcljs` files
-allow reader conditionals with `:lcljs`, `:cljs` and `:default` just like
-`.cljc` files, whereas `.cljs` files reject reader conditionals.
+directories and hyphens become underscores.
+
+### Source resolution and two-file namespaces
+
+Every source-root lookup site in light-cljs (`compile`, `release`, `watch`,
+`test`, `-e`/`-m`/`FILE`/`-`, `repl`, and `EvalSession` with
+`FileSourceProvider`) resolves a namespace `foo` by the same rule:
+
+- **Runtime half:** the first of `foo.lcljs`, `foo.cljs`, searching one
+  extension across every source root before trying the next. When `foo.lcljs`
+  exists, `foo.cljs` is not read at all.
+- **Compile-time half:** `foo.cljc`, probed across every source root when a
+  runtime half exists. If found, it is loaded first, into the same namespace,
+  before the runtime half.
+- **Whole namespace:** `foo.cljc` loaded alone when no runtime half exists.
+- **`.clj` files are never read**, in any role (neither standalone, nor as a
+  namespace source, nor as the macro half of a `.cljs` file).
+
+```mermaid
+flowchart TD
+  A[namespace foo] --> B{foo.lcljs?}
+  B -->|yes| R[runtime half = foo.lcljs]
+  B -->|no| C{foo.cljs?}
+  C -->|yes| R2[runtime half = foo.cljs]
+  C -->|no| D{foo.cljc?}
+  D -->|yes| W[foo.cljc is the whole namespace]
+  D -->|no| N[namespace not found]
+  R --> E{foo.cljc?}
+  R2 --> E
+  E -->|yes| T[load foo.cljc first, then the runtime half, as one namespace]
+  E -->|no| O[runtime half alone]
+```
+
+Because each extension is searched across every source root before the next, an
+override file `overrides/foo.lcljs` in one root beats `vendor/foo.cljs` in
+another with no ambiguity error, and `vendor/foo.cljc` (if present) still pairs
+as its compile-time half. Canonical duplicate roots or files are deduplicated.
+**Dialect difference:** two distinct files at the winning extension for either
+half are an ambiguity error (`ambiguous namespace foo: <path1>, <path2>`); root
+order never silently selects one (upstream ClojureScript uses classpath
+first-match). When no candidate exists in any root, lookup fails with
+`namespace foo not found: expected foo.lcljs, .cljs or .cljc in explicit source
+roots`.
+
+`.lcljs` and `.cljc` files allow reader conditionals (`#?` and `#?@`) selecting
+the first matching `:lcljs`, `:cljs`, or `:default` branch in source order
+(see [Reader forms and runtime literals](#reader-forms-and-runtime-literals)).
+`.cljs` files reject reader conditionals.
+
+In a two-file namespace, both halves must begin with `(ns foo ...)` declaring
+the same namespace. The compiler merges both `ns` forms into one namespace:
+
+- Self-requires of `foo` in either half are dropped.
+- The runtime half's docstring and namespace metadata win when present.
+- Requires, aliases, refers, renames, `:refer-clojure`, `:import`, and
+  `:require-global` clauses from both halves combine; repeated identical imports
+  coalesce.
+- Conflicts across the two `ns` forms are located errors naming both files and
+  positions: an alias bound to two targets (`conflicting namespace alias <alias>:
+  bound to <first-target> at <file1>:<line1>:<col1> and to <second-target> at
+  <file2>:<line2>:<col2>`), an alias colliding with a required or current full
+  namespace qualifier (`namespace alias <alias> conflicts with namespace
+  qualifier <alias>: alias at <file1>:<line1>:<col1>, require at
+  <file2>:<line2>:<col2>`), or a referred name bound to two targets
+  (`conflicting refer <local>: refers to <target1> at <file1>:<line1>:<col1> and
+  to <target2> at <file2>:<line2>:<col2>`, and similarly for conflicting global
+  refers).
+- Defining the same name in both halves is an error naming both files and
+  positions: `<ns>/<name> is defined in both halves: at <compile-file>:<l1>:<c1>
+  and at <runtime-file>:<l2>:<c2>` for two Vars or two macros, or `binding
+  <ns>/<name> cannot change between an ordinary Var and a compile-time macro;
+  use distinct names for the two phases (at <compile-file>:<l1>:<c1> and at
+  <runtime-file>:<l2>:<c2>)` when one half defines a macro and the other an
+  ordinary Var.
+
+There is no separate compile-time-only emission mode for the `.cljc` half: its
+forms are ordinary top-level forms of the same namespace, ordered before the
+runtime half. Under `--optimize advanced`, macro-only helpers, inert pure `def`
+initializers, constants, and runtime units reached only by macro bodies are
+dropped, producing release output byte-identical to the equivalent single-file
+`.cljc` namespace except in two cases: runtime code that reads source-location
+metadata such as `(meta #'var)` (`:file` names the half that defined the Var),
+or code that embeds a source-hashed `gensym` literal (because the per-build
+runtime key in `src/runtime_key.rs` hashes the emitted text, any such differing
+literal also changes the runtime key substituted across the output). Under
+`--optimize prepare`, unused inert definitions are dropped as in a one-file
+namespace. Top-level forms in the compile-time half with observable side
+effects—such as a `def` with an impure initializer or a standalone top-level
+call—are retained and run once at namespace load time in source order
+(compile-time half before runtime half), matching one-file semantics.
+
+In chunked builds (`--out-dir`), both halves belong to one namespace and are
+placed together (for example in a lazy chunk when reached only through
+`light.lazy/loadable`). Source maps list each half's file separately in
+`"sources"` and map positions from each half to its own file and line.
+`--size-report` attributes chunk bytes to the namespace and attributes each
+demanded runtime unit or definition to its originating half's source index and
+byte span (`source N, bytes start..end`, mapped to that half's file by
+`analyze_namespace_entry_with_sources`). Persistent caching hashes both halves
+and every resolution candidate probed for both halves, so editing the `.cljc`
+half invalidates the namespace and its compilation dependents (see
+[compiler-cache.md](compiler-cache.md)). In `watch`, both halves are tracked
+together as one unit (see [dev-workflow.md](dev-workflow.md)); for porting
+patterns using `.lcljs`, `:lcljs`, and two-file namespaces, see
+[porting.md](porting.md) and [examples/portable](../examples/portable).
+
 `compiler::analyze_namespace_entry_with_dependencies` also returns the
 compilation's dependency manifest. It records each namespace's dependencies by
 kind and every candidate file each lookup tried, present or absent
@@ -2493,15 +2562,17 @@ brands/globals even when compiled with one reused `MacroHost`.
 
 ### Macro phase contract
 
-Macros are compile-time bindings in `.lcljs`/`.cljs`/`.cljc`, imported alongside
-runtime functions through ordinary `:require`. Unmarked helpers initialize only
-on actual compile-time execution demand, including higher-order and Var paths.
-Both phases select `:lcljs`, `:cljs` or `:default` and use JavaScript Number
-operations, with separate roots and state. Ordinary ECMAScript operations are
+Macros are compile-time bindings in `.lcljs`, `.cljs`, or `.cljc` sources,
+imported alongside runtime functions through ordinary `:require` (see
+[Source resolution and two-file namespaces](#source-resolution-and-two-file-namespaces)
+for how single-file and two-file namespaces load). Unmarked helpers initialize
+only on actual compile-time execution demand, including higher-order and Var
+paths. Both phases share the selected `:lcljs`, `:cljs`, or `:default` reader
+branches of `.lcljs` and `.cljc` files and use JavaScript Number operations,
+with separate roots and mutable state. Ordinary ECMAScript operations are
 available during expansion; external host facilities remain explicit. A reused
 host starts each clean compilation with fresh source-defined mutable roots.
-Macro declarations and helpers live in `.lcljs`/`.cljs`/`.cljc`; compiler source
-lookup never loads `.clj` companions.
+`.clj` files are never read, in any role.
 
 ### Compiled core bootstrap
 
@@ -2654,7 +2725,7 @@ silently call the core implementation from a macro body.
 ### Shared source namespace imports
 
 ```clojure
-;; demo/macros.cljs (or .cljc, selecting the :cljs reader feature)
+;; demo/macros.cljs (or .lcljs/.cljc, selecting :lcljs, :cljs, or :default)
 (ns demo.macros)
 (defmacro twice [x]
   `(let [value# ~x] (js/Math.imul value# 2)))
@@ -2664,7 +2735,7 @@ silently call the core implementation from a macro body.
 (defn scale [x] (m/twice (twice x)))
 ```
 
-Run the complete two-runtime-namespace example:
+Run the complete example:
 
 ```sh
 cargo run --quiet -- compile --entry demo.main --source-paths examples/macros > /tmp/macros.js
@@ -2672,21 +2743,26 @@ node /tmp/macros.js
 # 12
 ```
 
-Each ordinary `:require` library may be a bare symbol or a vector with
-`:as`, `:refer [simple-names...]`, and `:rename {original local}`. Aliases and full
+Each ordinary `:require` library may be a bare symbol or a vector with `:as`,
+`:refer [simple-names...]`, and `:rename {original local}`. Aliases and full
 imported namespace names qualify both values and macros. A referred or renamed
 macro retains its declaration identity, and a namespace can export macros beside
-ordinary runtime definitions. Macro bodies can require and call ordinary helpers
-from their own or another namespace; helpers initialize only when compilation
-actually demands their values.
+ordinary runtime definitions—either in one file or as a two-file namespace
+(`foo.cljc` compile-time half loaded before `foo.lcljs` or `foo.cljs` runtime
+half; see [Source resolution and two-file namespaces](#source-resolution-and-two-file-namespaces)
+and [examples/portable](../examples/portable)). Macro bodies can require and
+call ordinary helpers from their own or another namespace; helpers initialize
+only when compilation actually demands their values.
 
-Both phases select `:lcljs`, `:cljs` and the usual `:default` branch before loading
-dependencies. Inactive `:clj` branches cannot add dependencies. Same-name `.clj`
-companions are never consulted, and no companion self-import or macro inference
-syntax is needed. Dependency namespaces are analyzed before their dependents.
-Their shared semantic IR supplies compile-time demand units and application
-emission. Macro and application heaps keep separate roots, mutations and dispatch
-tables.
+In `.lcljs` and `.cljc` files, both phases select the first matching `:lcljs`,
+`:cljs`, or `:default` branch in source order before dependency discovery.
+Inactive `:clj` branches cannot add dependencies. `.clj` files are never read,
+and legacy `:require-macros`, `:use-macros`, `:refer-macros`, and
+`:include-macros` clauses are retired errors (see
+[Porting ClojureScript libraries](porting.md) for how to adapt libraries that
+use them). Dependency namespaces are analyzed before their dependents. Their
+shared semantic IR supplies compile-time demand units and application emission.
+Macro and application heaps keep separate roots, mutations, and dispatch tables.
 
 ### Core macros, destructuring and assertions
 
