@@ -3,8 +3,13 @@ use crate::{AnalysisError, AnalysisErrorKind, CollectionKind, NodeId, NodeKind, 
 
 /// Whether a reader conditional's branch with this feature keyword is the
 /// one [`select_cljs`] reads, when no earlier branch was.
+///
+/// `:lcljs` is light-cljs's own feature, beside ClojureScript's `:cljs`, as
+/// babashka reads `:bb` beside `:clj`: the first branch in source order whose
+/// feature is one of these is read, so a `:lcljs` branch must precede the
+/// `:cljs` branch it replaces.
 pub(crate) fn selects(feature: &str) -> bool {
-    matches!(feature, ":cljs" | ":default")
+    matches!(feature, ":lcljs" | ":cljs" | ":default")
 }
 
 pub(crate) fn select_cljs(

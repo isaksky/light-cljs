@@ -288,7 +288,7 @@ fn extension_precedence_and_ambiguity_across_roots() {
         .write(
             1,
             "app/portable.cljc",
-            "(ns app.portable)\n(def y #?(:clj :jvm :cljs :js))\n",
+            "(ns app.portable)\n(def y #?(:clj :jvm :lcljs :js :cljs :upstream))\n",
         );
     let made = loaded(&roots, "app.main");
     assert_eq!(
