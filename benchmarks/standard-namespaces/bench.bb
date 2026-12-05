@@ -47,7 +47,7 @@
     (flush)))
 
 (defn parse-args [args]
-  (loop [[a & more] args opts {:runs 5 :only (set default-scenarios) :size-report false}]
+  (loop [[a & more] args opts {:runs 5 :only (set default-scenarios) :size-report false :light-only false}]
     (cond
       (nil? a) opts
       (= a "--light") (recur (rest more) (assoc opts :light (str (fs/absolutize (first more)))))
@@ -55,6 +55,7 @@
       (= a "--runs") (recur (rest more) (assoc opts :runs (parse-long (first more))))
       (= a "--only") (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
       (= a "--size-report") (recur more (assoc opts :size-report true))
+      (= a "--light-only") (recur more (assoc opts :light-only true))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
 (defn light-binary [opts]
@@ -237,43 +238,63 @@
           stdout (:out (sh! {} "node" runner))]
       {:id id :raw raw :gz gz :stdout stdout :path (str js-file) :runner runner})))
 
-(defn run-size [bin]
+(defn run-size [bin light-only?]
   (log "== Scenario: advanced / release output sizes")
   (let [all-progs (into main-programs unused-programs)
-        shadow-rows (mapv build-shadow-release! all-progs)
+        shadow-rows (when-not light-only? (mapv build-shadow-release! all-progs))
         light-rows (mapv #(build-light-release! bin %) all-progs)]
-    (doseq [[s l] (map vector shadow-rows light-rows)]
-      (when-not (= (:stdout s) (:stdout l))
-        (throw (ex-info (str "Output mismatch for " (:id s)
-                             "\nshadow:\n" (:stdout s)
-                             "\nlight:\n" (:stdout l)) {}))))
-    (let [s-by (into {} (map (juxt :id identity) shadow-rows))
-          l-by (into {} (map (juxt :id identity) light-rows))
-          s-prn (s-by "prn")
+    (when shadow-rows
+      (doseq [[s l] (map vector shadow-rows light-rows)]
+        (when-not (= (:stdout s) (:stdout l))
+          (throw (ex-info (str "Output mismatch for " (:id s)
+                               "\nshadow:\n" (:stdout s)
+                               "\nlight:\n" (:stdout l)) {})))))
+    (let [l-by (into {} (map (juxt :id identity) light-rows))
           l-prn (l-by "prn")]
-      (println "\n## Output size (`advanced` / `release`)")
-      (println "| Program | light-cljs raw | Delta vs `prn` | shadow-cljs raw | Delta vs `prn` | light-cljs `gzip -9` | Delta vs `prn` | shadow-cljs `gzip -9` | Delta vs `prn` |")
-      (println "|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-      (doseq [{:keys [id]} main-programs
-              :let [l (l-by id) s (s-by id)]]
-        (println (format "| `%s` | %s | %s | %s | %s | %s | %s | %s | %s |"
-                         id
-                         (fmt-int (:raw l))
-                         (if (= id "prn") "0" (fmt-delta (- (:raw l) (:raw l-prn))))
-                         (fmt-int (:raw s))
-                         (if (= id "prn") "0" (fmt-delta (- (:raw s) (:raw s-prn))))
-                         (fmt-int (:gz l))
-                         (if (= id "prn") "0" (fmt-delta (- (:gz l) (:gz l-prn))))
-                         (fmt-int (:gz s))
-                         (if (= id "prn") "0" (fmt-delta (- (:gz s) (:gz s-prn)))))))
-      (println "\n### Unused `clojure.datafy` require (`advanced` / `release`)")
-      (println "| Program | light-cljs raw | shadow-cljs raw | light-cljs `gzip -9` | shadow-cljs `gzip -9` |")
-      (println "|---|---:|---:|---:|---:|")
-      (doseq [{:keys [id]} unused-programs
-              :let [l (l-by id) s (s-by id)]]
-        (println (format "| `%s` | %s | %s | %s | %s |"
-                         id (fmt-int (:raw l)) (fmt-int (:raw s))
-                         (fmt-int (:gz l)) (fmt-int (:gz s))))))))
+      (if shadow-rows
+        (let [s-by (into {} (map (juxt :id identity) shadow-rows))
+              s-prn (s-by "prn")]
+          (println "\n## Output size (`advanced` / `release`)")
+          (println "| Program | light-cljs raw | Delta vs `prn` | shadow-cljs raw | Delta vs `prn` | light-cljs `gzip -9` | Delta vs `prn` | shadow-cljs `gzip -9` | Delta vs `prn` |")
+          (println "|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+          (doseq [{:keys [id]} main-programs
+                  :let [l (l-by id) s (s-by id)]]
+            (println (format "| `%s` | %s | %s | %s | %s | %s | %s | %s | %s |"
+                             id
+                             (fmt-int (:raw l))
+                             (if (= id "prn") "0" (fmt-delta (- (:raw l) (:raw l-prn))))
+                             (fmt-int (:raw s))
+                             (if (= id "prn") "0" (fmt-delta (- (:raw s) (:raw s-prn))))
+                             (fmt-int (:gz l))
+                             (if (= id "prn") "0" (fmt-delta (- (:gz l) (:gz l-prn))))
+                             (fmt-int (:gz s))
+                             (if (= id "prn") "0" (fmt-delta (- (:gz s) (:gz s-prn)))))))
+          (println "\n### Unused `clojure.datafy` require (`advanced` / `release`)")
+          (println "| Program | light-cljs raw | shadow-cljs raw | light-cljs `gzip -9` | shadow-cljs `gzip -9` |")
+          (println "|---|---:|---:|---:|---:|")
+          (doseq [{:keys [id]} unused-programs
+                  :let [l (l-by id) s (s-by id)]]
+            (println (format "| `%s` | %s | %s | %s | %s |"
+                             id (fmt-int (:raw l)) (fmt-int (:raw s))
+                             (fmt-int (:gz l)) (fmt-int (:gz s))))))
+        (do
+          (println "\n## Output size (`advanced`, light-cljs only)")
+          (println "| Program | light-cljs raw | Delta vs `prn` | light-cljs `gzip -9` | Delta vs `prn` |")
+          (println "|---|---:|---:|---:|---:|")
+          (doseq [{:keys [id]} main-programs
+                  :let [l (l-by id)]]
+            (println (format "| `%s` | %s | %s | %s | %s |"
+                             id
+                             (fmt-int (:raw l))
+                             (if (= id "prn") "0" (fmt-delta (- (:raw l) (:raw l-prn))))
+                             (fmt-int (:gz l))
+                             (if (= id "prn") "0" (fmt-delta (- (:gz l) (:gz l-prn)))))))
+          (println "\n### Unused `clojure.datafy` require (`advanced`, light-cljs only)")
+          (println "| Program | light-cljs raw | light-cljs `gzip -9` |")
+          (println "|---|---:|---:|")
+          (doseq [{:keys [id]} unused-programs
+                  :let [l (l-by id)]]
+            (println (format "| `%s` | %s | %s |" id (fmt-int (:raw l)) (fmt-int (:gz l))))))))))
 
 (defn run-uncached-release [bin runs]
   (log "== Scenario: clean build (`advanced` / `release`, uncached)")
@@ -453,7 +474,7 @@
         only (:only opts)
         runs (:runs opts)]
     (print-env bin opts)
-    (when (only "size") (run-size bin))
+    (when (only "size") (run-size bin (:light-only opts)))
     (when (only "uncached-release") (run-uncached-release bin runs))
     (when (only "cached-unchanged") (run-cached-unchanged bin runs))
     (when (only "shadow-warm-jvm") (run-shadow-warm-jvm runs))

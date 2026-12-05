@@ -222,6 +222,9 @@ struct Walker<'p> {
     slots: HashMap<String, Vec<(Option<usize>, usize)>>,
     /// The distinct lengths of the keys of `slots`, ascending.
     slot_lengths: Vec<usize>,
+    /// Runtime names of core operations the program may replace (sorted,
+    /// deduplicated, from [`crate::inference::ProgramFacts::replaced_names`]).
+    replaced_core_names: Vec<&'static str>,
 
     live: Vec<bool>,
     instantiated: Vec<bool>,
@@ -361,6 +364,7 @@ pub(crate) fn analyze_with_slots(
         type_of,
         slots: slots_map,
         slot_lengths,
+        replaced_core_names: inference.facts().replaced_names(),
         live: vec![false; program.exprs.len()],
         instantiated: vec![false; globals],
         read: vec![false; globals],
@@ -562,11 +566,16 @@ impl Walker<'_> {
                         self.read_global(global, true);
                     }
                     None => {
-                        // A host type name: without methods, nothing to do.
-                        self.quiet[id.0] = !all
-                            && !*instance
-                            && matches!(program.exprs[target.0].kind, ExprKind::String(_));
-                        self.pending.push(*target);
+                        // A host type name, unreplaced runtime constructor, or
+                        // standard ECMAScript built-in constructor: without
+                        // methods, nothing to do. Defer visiting `target` until
+                        // a method is actually kept so dropped extensions do
+                        // not mark their targets live.
+                        let quiet = !all && !*instance && self.quiet_target(*target);
+                        self.quiet[id.0] = quiet;
+                        if !quiet {
+                            self.pending.push(*target);
+                        }
                     }
                 }
                 if all {
@@ -689,10 +698,11 @@ impl Walker<'_> {
 
     fn activate(&mut self, entry: Entry) {
         let program = self.program;
-        let methods = match &program.exprs[entry.owner.0].kind {
-            ExprKind::DefType { methods, .. }
-            | ExprKind::Reify { methods, .. }
-            | ExprKind::ExtendType { methods, .. } => methods,
+        let (methods, quiet_target) = match &program.exprs[entry.owner.0].kind {
+            ExprKind::DefType { methods, .. } | ExprKind::Reify { methods, .. } => (methods, None),
+            ExprKind::ExtendType {
+                target, methods, ..
+            } => (methods, self.quiet[entry.owner.0].then_some(*target)),
             _ => unreachable!("method entries belong to types, reify and extensions"),
         };
         let kept = self
@@ -700,6 +710,11 @@ impl Walker<'_> {
             .entry(entry.owner)
             .or_insert_with(|| vec![false; methods.len()]);
         if !std::mem::replace(&mut kept[entry.index], true) {
+            if let Some(target) = quiet_target
+                && !self.live[target.0]
+            {
+                self.pending.push(target);
+            }
             self.pending.push(methods[entry.index].1.body);
         }
     }
@@ -798,6 +813,66 @@ impl Walker<'_> {
             (facts.top_position(definition), facts.top_position(extension)),
             (Some(definition), Some(extension)) if definition < extension
         )
+    }
+
+    /// Whether `target` is a non-program-type `extend-type` / `extend-protocol`
+    /// target for which an empty `extendType(target, [])` has no observable
+    /// effect: a host type name string (`"nil"`, `"default"`, `"number"`, ...),
+    /// an unreplaced runtime constructor (`CoreFn` with an uppercase runtime
+    /// name, every one of which is a function with a non-null `.prototype`), or
+    /// a standard ECMAScript built-in constructor (`js/Error`, `js/Array`, etc.,
+    /// under the same unmodified host-global assumption documented for `RegExp`,
+    /// `Math`, `Number`, `ArrayBuffer`, and TypedArrays at `Advanced`).
+    fn quiet_target(&self, target: ExprId) -> bool {
+        match &self.program.exprs[target.0].kind {
+            ExprKind::String(_) => true,
+            ExprKind::CoreFn(core) => {
+                let name = core.runtime_name();
+                name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && self.replaced_core_names.binary_search(&name).is_err()
+            }
+            ExprKind::JsGlobal(js_global) => matches!(
+                self.program.js_globals[js_global.0].path.as_slice(),
+                [name] if matches!(
+                    name.as_str(),
+                    "Object"
+                        | "Function"
+                        | "Boolean"
+                        | "Symbol"
+                        | "BigInt"
+                        | "Number"
+                        | "String"
+                        | "Array"
+                        | "Date"
+                        | "RegExp"
+                        | "Map"
+                        | "Set"
+                        | "WeakMap"
+                        | "WeakSet"
+                        | "Promise"
+                        | "ArrayBuffer"
+                        | "DataView"
+                        | "Int8Array"
+                        | "Uint8Array"
+                        | "Uint8ClampedArray"
+                        | "Int16Array"
+                        | "Uint16Array"
+                        | "Int32Array"
+                        | "Uint32Array"
+                        | "Float32Array"
+                        | "Float64Array"
+                        | "Error"
+                        | "EvalError"
+                        | "RangeError"
+                        | "ReferenceError"
+                        | "SyntaxError"
+                        | "TypeError"
+                        | "URIError"
+                        | "AggregateError"
+                )
+            ),
+            _ => false,
+        }
     }
 
     /// The method id and receiver slot of a call that can read the
@@ -1481,7 +1556,7 @@ fn post_walk_scan(
                 } => {
                     if has_multifn
                         && chunk.multi_direct_site.is_none()
-                        && (matches!(exprs[target.0].kind, ExprKind::CoreFn(_))
+                        && ((matches!(exprs[target.0].kind, ExprKind::CoreFn(_)) && live[target.0])
                             || own_methods(methods))
                     {
                         chunk.multi_direct_site = Some(site);
@@ -2022,5 +2097,45 @@ mod tests {
         assert_eq!(parallel.lean_multimethods(), serial.lean_multimethods());
         assert_eq!(parallel.direct_calls(), serial.direct_calls());
         assert!(!parallel.direct_calls().is_empty());
+    }
+
+    /// Every `CoreFnId` whose runtime name starts with an ASCII uppercase
+    /// letter — the condition `Walker::quiet_target` uses to drop an empty
+    /// `extend-type` on an unreplaced core binding — must evaluate to a
+    /// function with a non-null `.prototype` in `src/js_runtime.js`.
+    #[test]
+    fn every_quiet_core_extend_target_is_a_runtime_constructor() {
+        let mut names: Vec<&str> = crate::analyzer::CoreFnId::ALL
+            .iter()
+            .map(|core| core.runtime_name())
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        assert!(
+            names.len() > 100,
+            "expected >100 uppercase core runtime names"
+        );
+        let list = names
+            .iter()
+            .map(|n| format!("{n:?}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let js = format!(
+            "const rt = (0, eval)(require('node:fs').readFileSync({:?}, 'utf8'));\n\
+             const bad = [{list}].filter(k => typeof rt.core[k] !== 'function' || rt.core[k].prototype == null);\n\
+             console.log(JSON.stringify(bad));",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/js_runtime.js")
+        );
+        let output = std::process::Command::new("node")
+            .args(["-e", &js])
+            .output()
+            .expect("node must run");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "[]\n");
     }
 }

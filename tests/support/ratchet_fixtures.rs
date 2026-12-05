@@ -2270,7 +2270,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"ok\")
              nil",
         )],
-        ceilings: [907_000, 907_000, 50_000],
+        ceilings: [907_000, 907_000, 200],
         removed: [0, 2, 3],
         printed: "ok\nnull\n",
     },

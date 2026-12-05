@@ -31,6 +31,7 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
 ## Setup (2026-12-05, unreserved)
 
 - **light-cljs baseline:** release V8 build at commit `89d65bd4` (`target/bench/light-cljs-89d65bd4`, SHA-256 `f7ea63e82e0cd892...`).
+- **light-cljs after empty `extendType` elimination (`light-cljs-1199`):** release V8 build with `src/rta.rs` empty-extension elimination (`SHA-256 ea032dc04a6a93b3...`, 1-minute load `7.33` unreserved).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -51,14 +52,14 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
 | `data` | 172,334 | +143,587 | 113,587 | +23,502 | 46,298 | +37,692 | 23,969 | +4,674 |
 | `all-five` | 185,924 | +157,177 | 121,229 | +31,144 | 50,432 | +41,826 | 26,295 | +7,000 |
 
-### Unused `clojure.datafy` require (`advanced` / `release`)
+### Unused `clojure.datafy` require (`advanced` / `release`): before vs. after `light-cljs-1199`
 
-| Program | light-cljs baseline (`89d65bd4`) raw | shadow-cljs raw | light-cljs baseline `gzip -9` | shadow-cljs `gzip -9` |
-|---|---:|---:|---:|---:|
-| `baseline-log` | 197 | 89,379 | 192 | 19,022 |
-| `unused-datafy` | 49,324 | 89,379 | 14,507 | 19,023 |
+| Program | light-cljs baseline (`89d65bd4`) raw | light-cljs after (`light-cljs-1199`) raw | shadow-cljs raw | light-cljs baseline `gzip -9` | light-cljs after `gzip -9` | shadow-cljs `gzip -9` |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline-log` | 197 | 197 | 89,379 | 192 | 192 | 19,022 |
+| `unused-datafy` | 49,324 | 197 | 89,379 | 14,507 | 193 | 19,023 |
 
-For the other four bundled namespaces (`clojure.core.protocols`, `clojure.data`, `clojure.zip`, `clojure.math`), an unused require on `(js/console.log "ok")` already matches the no-require baseline at `advanced` (`159` single-file bytes, 0 runtime units).
+With `light-cljs-1199`'s general empty-`extend-type` elimination in `src/rta.rs`, an unused `(:require [clojure.datafy])` drops `-49,127` raw bytes (`-14,314` `gzip -9` bytes, `385 -> 0` runtime units), matching `baseline-log` (`197` ECMAScript module bytes; `159` single-file bytes in `tests/compiler/size_ratchet.rs`). All five bundled standard namespaces (`clojure.core.protocols`, `clojure.datafy`, `clojure.data`, `clojure.zip`, `clojure.math`) now add `0` raw bytes at `advanced` when required but unused. The seven active benchmark programs (`prn`, `math`, `core-protocols`, `datafy`, `zip`, `data`, `all-five`) remain at the exact same output sizes after this change because every `extend-protocol` they include has at least one called method.
 
 ## Build time and Node.js load time (`89d65bd4`, unreserved)
 
@@ -112,22 +113,21 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
 | `data` | 62.0 ms (60.9-64.1) | 64.5 ms (63.2-67.5) | 46.5 MB (46.0-47.2) | 59.5 ms (58.7-69.7) | 61.8 ms (61.0-74.4) | 44.0 MB (43.6-45.8) | 7.51-7.56 |
 | `all-five` | 63.0 ms (60.9-68.5) | 65.9 ms (63.4-72.1) | 47.1 MB (46.7-49.0) | 59.3 ms (58.0-69.1) | 61.5 ms (60.5-72.7) | 44.6 MB (44.1-46.4) | 7.51-7.56 |
 
-## Wins and losses summary (baseline `89d65bd4`)
+## Wins and losses summary (`light-cljs-1199`)
 
 ### Where light-cljs wins
 
 - **Clean build time and peak memory (every program):** `20.0-66.0 ms` wall at `18.8-59.9 MB` peak memory vs. shadow-cljs `8.915-9.293 s` (fresh Java Virtual Machine) at `1,114.2-1,166.9 MB` peak memory (**141x-447x faster**, **19x-61x lower peak memory**). Requiring a bundled standard namespace adds `+27.5` to `+46.0 ms` to a clean build (mostly fixed V8 macro-host startup for non-native macros such as `defprotocol`/`extend-protocol`/`defrecord`/`assert`).
 - **Cached rebuild, nothing changed (every program, including vs. resident Java Virtual Machine):** `19.6-29.8 ms` (`release`) and `21.0-27.2 ms` (`compile`) at `18.3-23.0 MB` peak memory vs. shadow-cljs command-line `4.362-4.522 s` (`691.9-746.6 MB`) and resident-Java-Virtual-Machine shadow-cljs `225.8-246.8 ms` (`975.7 MB` resident process) — **7.6x-12.0x faster than resident-Java-Virtual-Machine shadow-cljs** at **~42x-53x lower peak memory**.
-- **Output size on `prn` and `math`:** `prn` is `28,747` vs. `90,085` raw (`3.1x` smaller) and `8,606` vs. `19,295` `gzip -9` (`2.2x` smaller); `math` is `28,480` vs. `90,363` raw (`3.2x` smaller, `-267` vs. `+278` delta) and `8,675` vs. `19,455` `gzip -9` (`+69` vs. `+160` delta).
+- **Output size on `prn`, `math`, and unused requires:** `prn` is `28,747` vs. `90,085` raw (`3.1x` smaller) and `8,606` vs. `19,295` `gzip -9` (`2.2x` smaller); `math` is `28,480` vs. `90,363` raw (`3.2x` smaller, `-267` vs. `+278` delta) and `8,675` vs. `19,455` `gzip -9` (`+69` vs. `+160` delta); `unused-datafy` (after `light-cljs-1199`) is `197` vs. `89,379` raw (`+0` delta, `453x` smaller) and `193` vs. `19,023` `gzip -9`.
 - **Raw output size on `core-protocols`:** `84,267` vs. `96,991` raw (`12,724` bytes smaller), though `gzip -9` and delta vs. `prn` lose (below).
 - **Node.js load time on `math`, `core-protocols`, `datafy`, `zip`:** medians are `0.2-2.8 ms` faster than shadow-cljs on first output (`54.9-58.4 ms` vs. `57.8-60.6 ms`), with overlapping min-max ranges.
 
 ### Where light-cljs loses (and `--size-report` causes)
 
-1. **Unused `clojure.datafy` require (`unused-datafy`: `+49,127` raw / `+14,315` `gzip -9` vs. shadow-cljs `+0` / `+1`):**
-   - `--size-report`: `385` of `2,342` runtime units (`49,062` runtime bytes) kept by `rt$extendType` (`97` units, `11,016 B`), `rt$Var (extended)` (`274` units, `36,386 B`), `rt$ExceptionInfo` (`830 B`), `rt$Reduced` (`294 B`), `rt$Delay` (`231 B`), `rt$Atom` (`148 B`), and `rt$Volatile` (`78 B`).
-   - Cause: rapid type analysis (`src/rta.rs`) strips all method bodies from the seven top-level `extend-protocol` calls, but only treats empty `extend-type` as quiet for earlier program types and string host type names (`"nil"`, `"default"`, etc.) — not for unreplaced runtime constructors (`ExceptionInfo`, `Var`, `Reduced`, `Atom`, `Volatile`, `Delay`) or unmodified standard ECMAScript built-in constructors (`js/Error`).
-   - Status: **fixed in `light-cljs-1199`** (see "After empty `extendType` elimination" once measured).
+1. **Unused `clojure.datafy` require (`unused-datafy`: baseline `+49,127` raw / `+14,315` `gzip -9` vs. shadow-cljs `+0` / `+1`) — FIXED in `light-cljs-1199`:**
+   - Baseline `--size-report`: `385` of `2,342` runtime units (`49,062` runtime bytes) kept by `rt$extendType` (`97` units, `11,016 B`), `rt$Var (extended)` (`274` units, `36,386 B`), `rt$ExceptionInfo` (`830 B`), `rt$Reduced` (`294 B`), `rt$Delay` (`231 B`), `rt$Atom` (`148 B`), and `rt$Volatile` (`78 B`).
+   - Cause & fix: rapid type analysis (`src/rta.rs`) stripped all method bodies from the seven top-level `extend-protocol` calls, but previously only dropped empty `extend-type` forms targeting earlier program types or string host type names. Extending `Walker::quiet_target` in `src/rta.rs` to also drop discarded empty `extend-type` forms on unreplaced runtime constructors (`CoreFn` with uppercase runtime names) and unmodified standard ECMAScript built-in constructors (`js/Error`, `js/Map`, `js/Array`, etc.) reduced `unused-datafy` from `49,324` raw (`14,507` `gzip -9`) to **`197` raw (`193` `gzip -9`, 0 runtime units)**, matching `baseline-log`.
 2. **`core-protocols` (`gzip -9` `24,435` vs. `20,628`, `+3,807 B`; raw delta `+55,520` vs. `+6,906`):**
    - `--size-report`: `645` of `2,342` runtime units (`82,720` runtime bytes); `rt$extendType` alone keeps **`308` units (`34,863 B`)** (`installMethods` `2,584 B`, `extendType` `1,980 B`, `nthOf` `1,241 B`, `coreProtocolNames` `988 B`, `extendedMethod` `820 B`, `protocolHooks.satisfies` `585 B`, `protocolMaskNames` `539 B`, `builtinCoreImplementation` `477 B`, plus `seqOf`/`firstOf`/`restSeq`/`countOf` via `IFn` installation) even though only program-defined protocols (`Datafiable`, `Navigable`) are extended.
    - Follow-up: **`light-cljs-1201`** (split user-only `extendType` from core-protocol patching at `advanced`).
