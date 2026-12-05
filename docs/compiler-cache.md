@@ -1212,7 +1212,10 @@ identity for source maps, `--size-report`, warnings, lazy-target errors, and
 macro definition sites on cache hits without growing one-file artifacts.
 `DeclarationView::prefix` covers the compile-time half's text as well as the
 runtime half's prefix, and `cache_key::revalidate_with_compile_half` checks
-both halves before publishing. `SCHEMA_VERSION` 16.
+both halves before publishing. Any edit to a `.cljc` compile-time half
+invalidates the namespace and all its compilation dependents (the declaration
+prefix hashes the whole compile half), the same conservative rule a single-file
+namespace body edit follows. `SCHEMA_VERSION` 16.
 
 The decoder reads only its own `SCHEMA_VERSION`; there is no migration,
 since artifacts are disposable. Any change to the bytes written bumps it.

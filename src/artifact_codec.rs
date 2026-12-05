@@ -4589,6 +4589,129 @@ mod tests {
         );
     }
 
+    #[test]
+    fn identity_flags_round_trip_every_combination_and_reject_invalid_bits() {
+        let extensions = [
+            SourceExtension::Cljs,
+            SourceExtension::Cljc,
+            SourceExtension::Lcljs,
+        ];
+        let compile_halves = [
+            None,
+            Some(SourceExtension::Cljs),
+            Some(SourceExtension::Cljc),
+            Some(SourceExtension::Lcljs),
+        ];
+        for ext in extensions {
+            for reader_conditionals in [false, true] {
+                for entry in [false, true] {
+                    for half_ext in compile_halves {
+                        let mut artifact = sample(0);
+                        artifact.header.extension = ext;
+                        artifact.header.reader_conditionals = reader_conditionals;
+                        artifact.header.entry = entry;
+                        artifact.header.compile_half = half_ext.map(|extension| {
+                            Box::new(CompileHalfHeader {
+                                path: "/src/app/core.cljc".into(),
+                                source_length: 456,
+                                extension,
+                            })
+                        });
+                        if half_ext.is_some() {
+                            artifact.ir.exprs[1].compile_half = true;
+                            artifact.bodies.as_mut().unwrap().ir.exprs[1].compile_half = true;
+                            artifact.diagnostics.warnings[0].compile_half = true;
+                        }
+                        let encoded = encode(&artifact, &fields()).unwrap();
+                        let (manifest, back) =
+                            decode(&encoded, &DecodeLimits::default(), &|| false).unwrap();
+                        assert_eq!(back, artifact);
+                        assert_eq!(manifest.extension, ext);
+                        assert_eq!(manifest.reader_conditionals, reader_conditionals);
+                        assert_eq!(manifest.entry, entry);
+                        assert_eq!(manifest.compile_half, artifact.header.compile_half);
+                    }
+                }
+            }
+        }
+
+        // Decode rejections on malformed manifest identity bytes.
+        let mut base = sample(0);
+        base.header.extension = SourceExtension::Cljs;
+        base.header.reader_conditionals = false;
+        base.header.entry = false;
+        base.header.compile_half = None;
+        let encoded = encode(&base, &fields()).unwrap();
+        let mut prefix = Vec::new();
+        for text in [&base.header.namespace, &base.header.path] {
+            varint(&mut prefix, text.len() as u64);
+            prefix.extend_from_slice(text.as_bytes());
+        }
+        varint(&mut prefix, u64::from(base.header.source_length));
+        let identity_offset =
+            MANIFEST_START + 1 + Section::ALL.len() * SECTION_ENTRY + prefix.len();
+        assert_eq!(encoded[identity_offset], 0);
+
+        let with_identity = |byte: u8| {
+            let mut mutated = encoded.clone();
+            mutated[identity_offset] = byte;
+            seal(&mut mutated).unwrap();
+            read_manifest(&mutated, &DecodeLimits::default()).unwrap_err()
+        };
+
+        // Primary extension value 3 (bits 2..=3 == 0b11).
+        let err = with_identity(0b11 << 2);
+        assert!(
+            matches!(
+                err,
+                DecodeError::Tag {
+                    what: "source extension",
+                    tag: 3
+                }
+            ),
+            "{err:?}"
+        );
+        // Reserved identity bit 7 set.
+        let err = with_identity(0x80);
+        assert!(
+            matches!(
+                err,
+                DecodeError::Tag {
+                    what: "identity flags",
+                    tag: 0x80
+                }
+            ),
+            "{err:?}"
+        );
+        // Compile-half extension bits non-zero without bit 4 (has_compile_half).
+        for half_bits in 1u8..=3 {
+            let byte = half_bits << 5;
+            let err = with_identity(byte);
+            assert!(
+                matches!(
+                    err,
+                    DecodeError::Tag {
+                        what: "identity flags",
+                        tag
+                    } if tag == u64::from(byte)
+                ),
+                "half_bits={half_bits}: {err:?}"
+            );
+        }
+        // Compile-half extension value 3 with bit 4 set.
+        let err = with_identity((1 << 4) | (0b11 << 5));
+        assert!(
+            matches!(
+                err,
+                DecodeError::Tag {
+                    what: "compile-half extension",
+                    tag: 3
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
     /// A charged unit keeps a prefix of the namespace's warnings, longer
     /// for each later unit (light-cljs-395): a boundary past the warnings,
     /// or one before an earlier unit's, is refused.
