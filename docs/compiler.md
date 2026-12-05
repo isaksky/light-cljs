@@ -1233,6 +1233,27 @@ filesystem. Provider failures, malformed input and same-cursor reentry are
 located; input, node, depth and execution limits bound reading and tag handlers.
 Nested input scopes restore and close their streams after success or failure.
 
+### Bundled standard-namespace differential comparison
+
+`tests/fixtures/standard-namespaces/differential-corpus.tsv` (captured on
+2026-12-05 from Maven ClojureScript 1.12.134 on Node via
+`tests/fixtures/standard-namespaces/capture_reference.bb` and checked across
+`none`, `prepare`, and `advanced` in
+`tests/compiler/standard_namespaces_differential.rs`) compares 116 expressions
+across `clojure.data`, `clojure.zip`, `cljs.math` (including `clojure.math`),
+`clojure.datafy`, and `clojure.core.protocols`.
+
+111 of the 116 expressions match ClojureScript 1.12.134 `pr-str` output
+verbatim, including all `clojure.zip`, `cljs.math`, `clojure.datafy`, and
+`clojure.core.protocols` cases. Five `clojure.data/diff` expressions
+(`std-data-nested-maps`, `std-data-nil-and-false-values`,
+`std-data-deep-mixed-nesting`, `std-data-records-vs-map-and-other`, and
+`std-data-record-extra-key`) produce EDN-equal (`=`) diff maps whose printed
+array-map key order differs because bundled `clojure.data/diff-associative`
+converts `(keys a)` and `(keys b)` with `set` before calling
+`clojure.set/union`, whereas upstream passes `KeySeq`s directly and
+`clojure.set/union`'s `(reduce conj s1 s2)` prepends keys in reverse order.
+
 ## Numeric operations and fundamental predicates
 
 The resolved core includes arithmetic and variadic comparisons, `inc`/`dec`,

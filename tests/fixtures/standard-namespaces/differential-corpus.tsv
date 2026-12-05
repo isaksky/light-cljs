@@ -1,0 +1,147 @@
+# id	expr	expected_json
+# Hand-authored 116-expression differential corpus for the five bundled standard
+# namespaces: clojure.data, clojure.zip, cljs.math (and clojure.math),
+# clojure.datafy, and clojure.core.protocols (light-cljs-1198).
+#
+# Reference capture provenance:
+#   ClojureScript version: 1.12.134 (Maven org.clojure/clojurescript) on Node
+#   Capture date:          2026-12-05
+#   Capture command:       bb tests/fixtures/standard-namespaces/capture_reference.bb --update
+#   Verify command:        bb tests/fixtures/standard-namespaces/capture_reference.bb --check
+#
+# Expected outputs in column 3 are verbatim ClojureScript 1.12.134 outputs and
+# are never edited to fit light-cljs.
+#
+# Documented departures in light-cljs (5 cases, all in clojure.data):
+#   std-data-nested-maps, std-data-nil-and-false-values,
+#   std-data-deep-mixed-nesting, std-data-records-vs-map-and-other,
+#   std-data-record-extra-key
+#   Reason: bundled clojure.data/diff-associative wraps (keys a) and (keys b)
+#   with `set` before calling clojure.set/union (because bundled clojure.set
+#   rejects non-set seqs). Upstream ClojureScript passes KeySeqs directly to
+#   clojure.set/union, whose (reduce conj s1 s2) prepends keys in reverse order.
+#   The resulting diff maps are equal (`=`) and differ only in array-map key
+#   insertion order; tests/compiler/standard_namespaces_differential.rs pins
+#   both the exact light-cljs printed output and EDN value equality against
+#   the upstream expected string.
+#
+# --- clojure.data (22 expressions) ---
+std-data-nil-and-scalars	(pr-str [(data/diff nil nil) (data/diff 1 1) (data/diff 1 2) (data/diff "abc" "abd") (data/diff :a :b)])	"[[nil nil nil] [nil nil 1] [1 2 nil] [\"abc\" \"abd\" nil] [:a :b nil]]"
+std-data-empty-collections	(pr-str [(data/diff {} {}) (data/diff [] []) (data/diff () ()) (data/diff #{} #{}) (data/diff [] ())])	"[[nil nil {}] [nil nil []] [nil nil ()] [nil nil #{}] [nil nil []]]"
+std-data-nested-maps	(pr-str (data/diff {:a {:b 1 :c [1 2]} :only-a 9} {:a {:b 1 :c [0 2]} :only-b 8}))	"({:a {:c [1]}, :only-a 9} {:only-b 8, :a {:c [0]}} {:a {:c [nil 2], :b 1}})"
+std-data-nested-maps-disjoint	(pr-str (data/diff {:a {:x 1}} {:a {:y 2}}))	"({:a {:x 1}} {:a {:y 2}} nil)"
+std-data-nil-and-false-values	(pr-str (data/diff {:a nil :b false :c nil} {:a false :b false :c nil}))	"({:a nil} {:a false} {:c nil, :b false})"
+std-data-nil-false-absent	(pr-str [(data/diff {:a nil} {}) (data/diff {} {:a nil}) (data/diff {:a false} {}) (data/diff {} {:a false})])	"[({:a nil} nil nil) (nil {:a nil} nil) ({:a false} nil nil) (nil {:a false} nil)]"
+std-data-nil-false-keys	(pr-str (data/diff {nil 1 false 2} {nil 1 false 3}))	"({false 2} {false 3} {nil 1})"
+std-data-sets-basic	(pr-str (data/diff #{1 2 3} #{2 3 4}))	"[#{1} #{4} #{3 2}]"
+std-data-sets-no-subdiff	(pr-str (data/diff #{{:a 1 :b 2}} #{{:a 1 :b 3}}))	"[#{{:a 1, :b 2}} #{{:a 1, :b 3}} nil]"
+std-data-sorted-sets-and-maps	(pr-str [(data/diff (sorted-set 1 2 3) (sorted-set 2 3 4)) (data/diff (sorted-map :a 1 :b 2) (sorted-map :b 2 :c 3))])	"[[#{1} #{4} #{2 3}] ({:a 1} {:c 3} {:b 2})]"
+std-data-vectors-and-lists	(pr-str [(data/diff [1 2 3] '(1 4 3)) (data/diff '(1 2) [1 2 3]) (data/diff [1 2 3] '(1 2 3))])	"[[[nil 2] [nil 4] [1 nil 3]] [nil [nil nil 3] [1 2]] [nil nil [1 2 3]]]"
+std-data-lazy-seq-and-subvec	(pr-str [(data/diff (map inc [0 1 2]) [1 9 3]) (data/diff (subvec [10 20 30 40] 1 3) '(20 99))])	"[[[nil 2] [nil 9] [1 nil 3]] [[nil 30] [nil 99] [20]]]"
+std-data-vectors-nil-false	(pr-str [(data/diff [nil false 1] [false nil 1]) (data/diff [nil 1] [nil 2])])	"[[[nil false] [false nil] [nil nil 1]] [[nil 1] [nil 2] [nil]]]"
+std-data-js-arrays	(pr-str [(data/diff #js [1 2] #js [1 2]) (data/diff #js [] #js []) (data/diff #js [1 2 3] #js [1 4 3 5])])	"[[nil nil [1 2]] [nil nil nil] [[nil 2] [nil 4 nil 5] [1 nil 3]]]"
+std-data-array-vs-seq-and-vec	(pr-str [(data/diff [1 2] #js [1 2]) (data/diff #js [1 2] [1 2]) (data/diff #js [1 2 3] '(1 9 3))])	"[[nil nil [1 2]] [nil nil [1 2]] [[nil 2] [nil 9] [1 nil 3]]]"
+std-data-mixed-types	(pr-str [(data/diff 1 [:a :b]) (data/diff {:a 1} :b) (data/diff {0 :a} [:a]) (data/diff #{:a} [:a]) (data/diff "ab" [\a \b])])	"[[1 [:a :b] nil] [{:a 1} :b nil] [{0 :a} [:a] nil] [#{:a} [:a] nil] [\"ab\" [\"a\" \"b\"] nil]]"
+std-data-deep-mixed-nesting	(pr-str (data/diff {:k [{:s #{1 2} :v (list 10 20)} :ok]} {:k (list {:s #{2 3} :v #js [10 99]} :ok :tail)}))	"({:k [{:v [nil 20], :s #{1}}]} {:k [{:v [nil 99], :s #{3}} nil :tail]} {:k [{:v [10], :s #{2}} :ok]})"
+std-data-records-same-type	(pr-str [(data/diff (->RecA 1 2) (->RecA 1 2)) (data/diff (->RecA 1 2) (->RecA 1 9))])	"[[nil nil #standard-namespaces.diff-corpus.RecA{:x 1, :y 2}] ({:y 2} {:y 9} {:x 1})]"
+std-data-records-vs-map-and-other	(pr-str [(data/diff (->RecA 1 2) {:x 1 :y 2}) (data/diff (->RecA 1 2) {:x 1 :y 9}) (data/diff (->RecA 1 2) (->RecB 1 2))])	"[(nil nil {:y 2, :x 1}) ({:y 2} {:y 9} {:x 1}) (nil nil {:y 2, :x 1})]"
+std-data-record-extra-key	(pr-str (data/diff (assoc (->RecA 1 2) :z 3) (->RecA 1 2)))	"({:z 3} nil {:y 2, :x 1})"
+std-data-nan-and-atoms	(pr-str [(data/diff ##NaN ##NaN) (data/equality-partition nil) (data/equality-partition #js [1]) (data/equality-partition (->RecA 1 2)) (data/equality-partition #js {})])	"[[##NaN ##NaN nil] :atom :sequential :map :atom]"
+std-data-custom-protocol	(pr-str [(data/equality-partition (->PairBox 1 2)) (data/diff (->PairBox 1 2) (->PairBox 1 3)) (data/diff (->PairBox 1 2) (->PairBox 1 2))])	"[:pair-box [[nil 2] [nil 3] [1]] [nil nil [1 2]]]"
+# --- clojure.zip (27 expressions) ---
+std-zip-vector-initial-loc	(pr-str (zip/vector-zip [1 [2 3] 4]))	"[[1 [2 3] 4] nil]"
+std-zip-vector-down-right-loc	(pr-str (-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right zip/down zip/right))	"[3 {:l [2], :pnodes [[1 [2 3] 4] [2 3]], :ppath {:l [1], :pnodes [[1 [2 3] 4]], :ppath nil, :r (4)}, :r nil}]"
+std-zip-vector-inspection-accessors	(let [loc (-> (zip/vector-zip [1 [2 3 4] 5]) zip/down zip/right zip/down zip/right)] (pr-str [(zip/node loc) (zip/branch? loc) (zip/branch? (zip/up loc)) (zip/children (zip/up loc)) (zip/path loc) (zip/lefts loc) (zip/rights loc)]))	"[3 false true (2 3 4) [[1 [2 3 4] 5] [2 3 4]] (2) (4)]"
+std-zip-vector-sibling-edges	(let [loc (-> (zip/vector-zip [1 2 3]) zip/down)] (pr-str [(zip/left loc) (zip/node (zip/leftmost loc)) (zip/node (zip/rightmost loc)) (zip/right (zip/rightmost loc)) (zip/node (zip/leftmost (zip/rightmost loc))) (zip/up (zip/vector-zip [1])) (zip/down (zip/vector-zip []))]))	"[nil 1 3 nil 1 nil nil]"
+std-zip-vector-dfs-next-walk	(pr-str (loop [loc (zip/vector-zip '[[a * b] + [c * d]]) acc []] (if (zip/end? loc) [acc (zip/node loc) (zip/root loc) (zip/end? (zip/next loc))] (recur (zip/next loc) (conj acc (zip/node loc))))))	"[[[[a * b] + [c * d]] [a * b] a * b + [c * d] c * d] [[a * b] + [c * d]] [[a * b] + [c * d]] true]"
+std-zip-vector-dfs-prev-walk	(let [z (zip/vector-zip [1 [2 [3]] 4]) last-loc (loop [l z] (let [n (zip/next l)] (if (zip/end? n) l (recur n))))] (pr-str (loop [l last-loc acc []] (if (nil? l) acc (recur (zip/prev l) (conj acc (zip/node l)))))))	"[4 3 [3] 2 [2 [3]] 1 [1 [2 [3]] 4]]"
+std-zip-vector-replace-and-edit	(pr-str [(-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right zip/down (zip/replace 20) zip/right (zip/edit + 100 5) zip/root) (-> (zip/vector-zip [1 2]) zip/down (zip/replace 9))])	"[[1 [20 108] 4] [9 {:l [], :pnodes [[1 2]], :ppath nil, :r (2), :changed? true}]]"
+std-zip-replace-and-edit-at-root	(pr-str [(-> (zip/vector-zip [1 2]) (zip/replace [9 9])) (-> (zip/vector-zip [1 2]) (zip/replace [9 9]) zip/root) (-> (zip/vector-zip [1 2]) (zip/edit conj 3) zip/root)])	"[[[9 9] {:changed? true}] [9 9] [1 2 3]]"
+std-zip-prev-at-root-and-end	(pr-str [(zip/prev (zip/vector-zip [1])) (zip/prev (zip/next (zip/vector-zip [1]))) (zip/root (zip/next (zip/vector-zip [1])))])	"[nil [[1] nil] [1]]"
+std-zip-vector-insert-left-right	(pr-str (-> (zip/vector-zip [1 2 3]) zip/down zip/right (zip/insert-left :L) (zip/insert-right :R) ((juxt zip/node zip/lefts zip/rights zip/root))))	"[2 (1 :L) (:R 3) [1 :L 2 :R 3]]"
+std-zip-vector-insert-append-child	(pr-str (-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right (zip/insert-child 0) (zip/append-child 9) zip/root))	"[1 [0 2 3 9] 4]"
+std-zip-vector-remove-middle-and-first	(pr-str [(-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right zip/down zip/right zip/remove ((juxt zip/node zip/root))) (-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right zip/down zip/remove ((juxt zip/node zip/root)))])	"[[2 [1 [2] 4]] [[3] [1 [3] 4]]]"
+std-zip-remove-only-child	(pr-str [(-> (zip/vector-zip [[1]]) zip/down zip/down zip/remove ((juxt zip/node zip/root))) (-> (zip/vector-zip [1 2]) zip/down zip/remove ((juxt zip/node zip/root)))])	"[[[] [[]]] [[2] [2]]]"
+std-zip-vector-remove-deep-prev	(pr-str (-> (zip/vector-zip [[1 [2 3]] 4]) zip/down zip/right zip/remove ((juxt zip/node zip/root))))	"[3 [[1 [2 3]]]]"
+std-zip-vector-dfs-replace-and-remove-loops	(pr-str [(loop [loc (zip/vector-zip '[[a * b] + [c * d]])] (if (zip/end? loc) (zip/root loc) (recur (zip/next (if (= '* (zip/node loc)) (zip/replace loc '/) loc))))) (loop [loc (zip/vector-zip '[[a * b] + [c * d]])] (if (zip/end? loc) (zip/root loc) (recur (zip/next (if (= '* (zip/node loc)) (zip/remove loc) loc)))))])	"[[[a / b] + [c / d]] [[a b] + [c d]]]"
+std-zip-vector-preserves-meta	(let [v (with-meta [1 [2 3]] {:src :root}) res (-> (zip/vector-zip v) zip/down (zip/replace 10) zip/root)] (pr-str [res (meta res)]))	"[[10 [2 3]] {:src :root}]"
+std-zip-seq-walk-and-edits	(pr-str (-> (zip/seq-zip '(a (b c) d)) zip/down zip/right (zip/insert-child 'x) (zip/append-child 'z) zip/down zip/right (zip/replace 'B) zip/root))	"(a (x B c z) d)"
+std-zip-seq-printed-loc	(pr-str (-> (zip/seq-zip '(1 (2 3) 4)) zip/down zip/right zip/down))	"[2 {:l [], :pnodes [(1 (2 3) 4) (2 3)], :ppath {:l [1], :pnodes [(1 (2 3) 4)], :ppath nil, :r (4)}, :r (3)}]"
+std-zip-seq-remove-and-meta	(let [s (with-meta '(1 (2 3) 4) {:m 1}) res (-> (zip/seq-zip s) zip/down zip/right zip/down zip/remove zip/root)] (pr-str [res (meta res)]))	"[(1 (3) 4) {:m 1}]"
+std-zip-xml-walk-and-loc	(let [doc {:tag :root :attrs {:id 1} :content [{:tag :a :content ["hi"]} {:tag :b :content ["yo"]}]}] (pr-str [(-> (zip/xml-zip doc) zip/down zip/down) (-> (zip/xml-zip doc) zip/down zip/right zip/down zip/node) (zip/branch? (-> (zip/xml-zip doc) zip/down zip/down))]))	"[[\"hi\" {:l [], :pnodes [{:tag :root, :attrs {:id 1}, :content [{:tag :a, :content [\"hi\"]} {:tag :b, :content [\"yo\"]}]} {:tag :a, :content [\"hi\"]}], :ppath {:l [], :pnodes [{:tag :root, :attrs {:id 1}, :content [{:tag :a, :content [\"hi\"]} {:tag :b, :content [\"yo\"]}]}], :ppath nil, :r ({:tag :b, :content [\"yo\"]})}, :r nil}] \"yo\" false]"
+std-zip-xml-edits-and-empty-content	(let [doc {:tag :root :content [{:tag :a :content ["hi"]} {:tag :empty}]}] (pr-str [(-> (zip/xml-zip doc) zip/down (zip/append-child "!") zip/right (zip/insert-child "now") zip/root) (-> (zip/xml-zip doc) zip/down zip/down zip/remove zip/root)]))	"[{:tag :root, :content [{:tag :a, :content [\"hi\" \"!\"]} {:tag :empty, :content [\"now\"]}]} {:tag :root, :content [{:tag :a, :content nil} {:tag :empty}]}]"
+std-zip-custom-zipper-walk-and-edit	(let [cz (zip/zipper map? #(seq (:kids %)) (fn [n cs] (assoc n :kids (vec cs))) {:id :r :kids [{:id :a :kids [{:id :a1}]} {:id :b}]})] (pr-str [(-> cz zip/down zip/down) (-> cz zip/down (zip/edit assoc :seen true) zip/down (zip/insert-right {:id :a2}) zip/root)]))	"[[{:id :a1} {:l [], :pnodes [{:id :r, :kids [{:id :a, :kids [{:id :a1}]} {:id :b}]} {:id :a, :kids [{:id :a1}]}], :ppath {:l [], :pnodes [{:id :r, :kids [{:id :a, :kids [{:id :a1}]} {:id :b}]}], :ppath nil, :r ({:id :b})}, :r nil}] {:id :r, :kids [{:id :a, :kids [{:id :a1} {:id :a2}], :seen true} {:id :b}]}]"
+std-zip-make-node-direct	(let [z (zip/vector-zip [1 2])] (pr-str [(zip/make-node z [1 2] '(7 8 9)) (zip/make-node (zip/seq-zip '(1 2)) '(1 2) [7 8])]))	"[[7 8 9] [7 8]]"
+std-zip-throw-children-on-leaf	(pr-str (try (zip/children (-> (zip/vector-zip [1 2]) zip/down)) (catch :default e e)))	"\"called children on a leaf node\""
+std-zip-throw-insert-left-at-top	(pr-str (try (zip/insert-left (zip/vector-zip [1 2]) 0) (catch :default e e)))	"\"Insert at top\""
+std-zip-throw-insert-right-at-top	(pr-str (try (zip/insert-right (zip/vector-zip [1 2]) 0) (catch :default e e)))	"\"Insert at top\""
+std-zip-throw-remove-at-top	(pr-str (try (zip/remove (zip/vector-zip [1 2])) (catch :default e e)))	"\"Remove at top\""
+# --- cljs.math and clojure.math (49 expressions) ---
+std-math-constants-and-alias	(pr-str [m/E m/PI (= m/E cm/E) (= m/PI cm/PI) (= m/sqrt cm/sqrt) (cm/floor-div 7 2) (cm/ulp 1.0)])	"[2.718281828459045 3.141592653589793 true true true 3 2.220446049250313e-16]"
+std-math-sin	(pr-str [(m/sin 0.0) (num-tag (m/sin -0.0)) (m/sin (/ m/PI 2)) (m/sin ##NaN) (m/sin ##Inf) (m/sin ##-Inf)])	"[0 :-0.0 1 ##NaN ##NaN ##NaN]"
+std-math-cos	(pr-str [(m/cos 0.0) (m/cos -0.0) (m/cos m/PI) (m/cos ##NaN) (m/cos ##Inf) (m/cos ##-Inf)])	"[1 1 -1 ##NaN ##NaN ##NaN]"
+std-math-tan	(pr-str [(m/tan 0.0) (num-tag (m/tan -0.0)) (m/tan 1.0) (m/tan ##NaN) (m/tan ##Inf) (m/tan ##-Inf)])	"[0 :-0.0 1.5574077246549023 ##NaN ##NaN ##NaN]"
+std-math-asin	(pr-str [(m/asin 0.0) (num-tag (m/asin -0.0)) (m/asin 1.0) (m/asin -1.0) (m/asin 1.5) (m/asin ##NaN)])	"[0 :-0.0 1.5707963267948966 -1.5707963267948966 ##NaN ##NaN]"
+std-math-acos	(pr-str [(m/acos 1.0) (m/acos 0.0) (m/acos -1.0) (m/acos 2.0) (m/acos -2.0) (m/acos ##NaN)])	"[0 1.5707963267948966 3.141592653589793 ##NaN ##NaN ##NaN]"
+std-math-atan	(pr-str [(m/atan 0.0) (num-tag (m/atan -0.0)) (m/atan 1.0) (m/atan ##Inf) (m/atan ##-Inf) (m/atan ##NaN)])	"[0 :-0.0 0.7853981633974483 1.5707963267948966 -1.5707963267948966 ##NaN]"
+std-math-atan2	(pr-str [(m/atan2 0.0 1.0) (num-tag (m/atan2 -0.0 1.0)) (m/atan2 1.0 0.0) (m/atan2 -1.0 0.0) (m/atan2 ##Inf ##Inf) (m/atan2 ##NaN 1.0)])	"[0 :-0.0 1.5707963267948966 -1.5707963267948966 0.7853981633974483 ##NaN]"
+std-math-to-radians-degrees	(pr-str [(m/to-radians 180.0) (m/to-radians 90.0) (m/to-radians ##NaN) (m/to-degrees m/PI) (m/to-degrees (/ m/PI 2)) (m/to-degrees ##Inf)])	"[3.141592653589793 1.5707963267948966 ##NaN 180 90 ##Inf]"
+std-math-exp	(pr-str [(m/exp 0.0) (m/exp 1.0) (m/exp ##NaN) (m/exp ##Inf) (num-tag (m/exp ##-Inf))])	"[1 2.718281828459045 ##NaN ##Inf 0]"
+std-math-log	(pr-str [(m/log 1.0) (m/log m/E) (m/log 0.0) (m/log -0.0) (m/log -1.0) (m/log ##Inf) (m/log ##NaN)])	"[0 1 ##-Inf ##-Inf ##NaN ##Inf ##NaN]"
+std-math-log10	(pr-str [(m/log10 1.0) (m/log10 1000.0) (m/log10 0.0) (m/log10 -1.0) (m/log10 ##Inf) (m/log10 ##NaN)])	"[0 3 ##-Inf ##NaN ##Inf ##NaN]"
+std-math-sqrt	(pr-str [(m/sqrt 9.0) (m/sqrt 0.0) (num-tag (m/sqrt -0.0)) (m/sqrt -1.0) (m/sqrt ##Inf) (m/sqrt ##NaN)])	"[3 0 :-0.0 ##NaN ##Inf ##NaN]"
+std-math-cbrt	(pr-str [(m/cbrt 27.0) (m/cbrt -27.0) (m/cbrt 0.0) (num-tag (m/cbrt -0.0)) (m/cbrt ##Inf) (m/cbrt ##-Inf) (m/cbrt ##NaN)])	"[3 -3 0 :-0.0 ##Inf ##-Inf ##NaN]"
+std-math-pow	(pr-str [(m/pow 2.0 10.0) (m/pow 2.0 0.0) (m/pow ##NaN 0.0) (m/pow 0.0 -1.0) (m/pow -2.0 0.5) (m/pow 2.0 ##Inf) (m/pow 0.5 ##Inf)])	"[1024 1 1 ##Inf ##NaN ##Inf 0]"
+std-math-sinh	(pr-str [(m/sinh 0.0) (num-tag (m/sinh -0.0)) (m/sinh 1.0) (m/sinh ##Inf) (m/sinh ##-Inf) (m/sinh ##NaN)])	"[0 :-0.0 1.1752011936438014 ##Inf ##-Inf ##NaN]"
+std-math-cosh	(pr-str [(m/cosh 0.0) (m/cosh -0.0) (m/cosh 1.0) (m/cosh ##Inf) (m/cosh ##-Inf) (m/cosh ##NaN)])	"[1 1 1.5430806348152437 ##Inf ##Inf ##NaN]"
+std-math-tanh	(pr-str [(m/tanh 0.0) (num-tag (m/tanh -0.0)) (m/tanh 1.0) (m/tanh ##Inf) (m/tanh ##-Inf) (m/tanh ##NaN)])	"[0 :-0.0 0.7615941559557649 1 -1 ##NaN]"
+std-math-hypot	(pr-str [(m/hypot 3.0 4.0) (m/hypot 0.0 -0.0) (m/hypot ##Inf ##NaN) (m/hypot ##-Inf ##NaN) (m/hypot ##NaN 1.0) (m/hypot js/Number.MAX_VALUE 0.0)])	"[5 0 ##Inf ##Inf ##NaN 1.7976931348623157e+308]"
+std-math-expm1	(pr-str [(m/expm1 0.0) (num-tag (m/expm1 -0.0)) (m/expm1 1.0) (m/expm1 1e-12) (m/expm1 ##Inf) (m/expm1 ##-Inf) (m/expm1 ##NaN)])	"[0 :-0.0 1.718281828459045 1.0000000000005e-12 ##Inf -1 ##NaN]"
+std-math-log1p	(pr-str [(m/log1p 0.0) (num-tag (m/log1p -0.0)) (m/log1p 1e-12) (m/log1p -1.0) (m/log1p -2.0) (m/log1p ##Inf) (m/log1p ##-Inf) (m/log1p ##NaN)])	"[0 :-0.0 9.999999999995e-13 ##-Inf ##NaN ##Inf ##NaN ##NaN]"
+std-math-ceil	(pr-str [(m/ceil 1.2) (m/ceil -1.2) (num-tag (m/ceil -0.5)) (m/ceil 0.0) (num-tag (m/ceil -0.0)) (m/ceil ##Inf) (m/ceil ##-Inf) (m/ceil ##NaN) (catch-ex #(m/ceil nil))])	"[2 -1 :-0.0 0 :-0.0 ##Inf ##-Inf ##NaN [:err \"Unexpected Null passed to ceil\" {:fn \"ceil\"}]]"
+std-math-floor	(pr-str [(m/floor 1.8) (m/floor -1.2) (m/floor -0.5) (m/floor 0.0) (num-tag (m/floor -0.0)) (m/floor ##Inf) (m/floor ##-Inf) (m/floor ##NaN) (catch-ex #(m/floor nil))])	"[1 -2 -1 0 :-0.0 ##Inf ##-Inf ##NaN [:err \"Unexpected Null passed to floor\" {:fn \"floor\"}]]"
+std-math-rint	(pr-str [(m/rint 2.5) (m/rint 3.5) (m/rint -2.5) (m/rint -3.5) (num-tag (m/rint -0.5)) (num-tag (m/rint -0.0)) (m/rint ##Inf) (m/rint ##-Inf) (m/rint ##NaN) (m/rint (+ 4503599627370496.0 1.0))])	"[2 4 -2 -4 :-0.0 :-0.0 ##Inf ##-Inf ##NaN 4503599627370497]"
+std-math-round	(pr-str [(m/round 2.5) (m/round 3.5) (m/round -2.5) (num-tag (m/round -0.5)) (m/round ##NaN) (m/round ##Inf) (m/round ##-Inf)])	"[3 4 -2 :-0.0 0 9007199254740991 -9007199254740991]"
+std-math-random-range	(pr-str (let [r (m/random)] [(number? r) (<= 0.0 r) (< r 1.0)]))	"[true true true]"
+std-math-ieee-remainder-ordinary	(pr-str [(m/IEEE-remainder 5.0 2.0) (m/IEEE-remainder 3.0 2.0) (m/IEEE-remainder 10.0 3.0) (m/IEEE-remainder -10.0 3.0) (m/IEEE-remainder 5.0 -2.0) (num-tag (m/IEEE-remainder -4.0 2.0))])	"[1 -1 1 -1 1 :-0.0]"
+std-math-ieee-remainder-edges	(pr-str [(m/IEEE-remainder 5.0 0.0) (m/IEEE-remainder 5.0 ##Inf) (m/IEEE-remainder 5.0 ##-Inf) (m/IEEE-remainder ##Inf 2.0) (m/IEEE-remainder ##-Inf 2.0) (m/IEEE-remainder ##NaN 2.0) (m/IEEE-remainder 2.0 ##NaN) (m/IEEE-remainder js/Number.MIN_VALUE js/Number.MIN_VALUE)])	"[##NaN 5 5 ##NaN ##NaN ##NaN ##NaN 0]"
+std-math-ieee-remainder-large-and-subnormal	(pr-str [(m/IEEE-remainder js/Number.MAX_VALUE 1.0) (m/IEEE-remainder 1.0 js/Number.MIN_VALUE) (m/IEEE-remainder (* 3.0 js/Number.MIN_VALUE) (* 2.0 js/Number.MIN_VALUE))])	"[0 0 -5e-324]"
+std-math-ieee-remainder-extremes	(pr-str [(m/IEEE-remainder (/ js/Number.MAX_VALUE 2.0) (/ js/Number.MAX_VALUE 4.0)) (m/IEEE-remainder js/Number.MAX_VALUE (/ js/Number.MAX_VALUE 2.0)) (m/IEEE-remainder 1e-310 1e-311)])	"[0 0 5e-324]"
+std-math-copy-sign	(pr-str [(m/copy-sign 5.0 -1.0) (m/copy-sign -5.0 1.0) (num-tag (m/copy-sign 0.0 -1.0)) (num-tag (m/copy-sign -0.0 1.0)) (m/copy-sign ##Inf -1.0) (m/copy-sign ##-Inf 1.0) (m/copy-sign 2.0 -0.0) (m/copy-sign ##NaN -1.0)])	"[-5 5 :-0.0 0 ##-Inf ##Inf -2 ##NaN]"
+std-math-signum	(pr-str [(m/signum 42.0) (m/signum -42.0) (num-tag (m/signum 0.0)) (num-tag (m/signum -0.0)) (m/signum ##Inf) (m/signum ##-Inf) (m/signum ##NaN) (m/signum js/Number.MIN_VALUE)])	"[1 -1 0 :-0.0 1 -1 ##NaN 1]"
+std-math-get-exponent	(pr-str [(m/get-exponent 1.0) (m/get-exponent 2.0) (m/get-exponent 0.5) (m/get-exponent 0.0) (m/get-exponent -0.0) (m/get-exponent js/Number.MIN_VALUE) (m/get-exponent js/Number.MAX_VALUE) (m/get-exponent ##Inf) (m/get-exponent ##-Inf) (m/get-exponent ##NaN)])	"[0 1 -1 -1023 -1023 -1023 1023 1024 1024 1024]"
+std-math-ulp	(pr-str [(m/ulp 0.0) (m/ulp -0.0) (m/ulp 1.0) (m/ulp -1.0) (m/ulp js/Number.MIN_VALUE) (m/ulp js/Number.MAX_VALUE) (m/ulp ##Inf) (m/ulp ##-Inf) (m/ulp ##NaN)])	"[5e-324 5e-324 2.220446049250313e-16 2.220446049250313e-16 5e-324 1.99584030953472e+292 ##Inf ##Inf ##NaN]"
+std-math-subnormal-ulp-and-exponent	(pr-str [(m/ulp (* 2.0 js/Number.MIN_VALUE)) (m/ulp 2.2250738585072014e-308) (m/ulp 2.225073858507201e-308) (m/get-exponent (* 4.0 js/Number.MIN_VALUE)) (m/get-exponent 2.2250738585072014e-308)])	"[5e-324 5e-324 5e-324 -1023 -1022]"
+std-math-next-after-ordinary-and-zero	(pr-str [(m/next-after 1.0 2.0) (m/next-after 1.0 0.0) (m/next-after 1.0 1.0) (m/next-after 0.0 1.0) (m/next-after 0.0 -1.0) (num-tag (m/next-after 0.0 -0.0)) (num-tag (m/next-after -0.0 0.0))])	"[1.0000000000000002 0.9999999999999999 1 5e-324 -5e-324 :-0.0 0]"
+std-math-next-after-extremes	(pr-str [(num-tag (m/next-after js/Number.MIN_VALUE 0.0)) (num-tag (m/next-after (- js/Number.MIN_VALUE) 0.0)) (m/next-after js/Number.MAX_VALUE ##Inf) (m/next-after (- js/Number.MAX_VALUE) ##-Inf) (m/next-after ##Inf 0.0) (m/next-after ##-Inf 0.0) (m/next-after ##NaN 1.0) (m/next-after 1.0 ##NaN)])	"[0 :-0.0 ##Inf ##-Inf 1.7976931348623157e+308 -1.7976931348623157e+308 ##NaN ##NaN]"
+std-math-next-up	(pr-str [(m/next-up 0.0) (m/next-up -0.0) (m/next-up 1.0) (num-tag (m/next-up (- js/Number.MIN_VALUE))) (m/next-up js/Number.MAX_VALUE) (m/next-up ##Inf) (m/next-up ##-Inf) (m/next-up ##NaN)])	"[5e-324 5e-324 1.0000000000000002 :-0.0 ##Inf ##Inf -1.7976931348623157e+308 ##NaN]"
+std-math-next-down	(pr-str [(m/next-down 0.0) (m/next-down -0.0) (m/next-down 1.0) (num-tag (m/next-down js/Number.MIN_VALUE)) (m/next-down (- js/Number.MAX_VALUE)) (m/next-down ##Inf) (m/next-down ##-Inf) (m/next-down ##NaN)])	"[-5e-324 -5e-324 0.9999999999999999 0 ##-Inf 1.7976931348623157e+308 ##-Inf ##NaN]"
+std-math-scalb-ordinary-and-edges	(pr-str [(m/scalb 1.5 3) (m/scalb 1.5 -2) (num-tag (m/scalb 0.0 10)) (num-tag (m/scalb -0.0 10)) (m/scalb 1.0 2099) (m/scalb 1.0 -2099) (m/scalb js/Number.MIN_VALUE 52) (m/scalb ##Inf -10) (m/scalb ##-Inf 10) (m/scalb ##NaN 5)])	"[12 0.375 0 :-0.0 ##Inf 0 2.2250738585072014e-308 ##Inf ##-Inf ##NaN]"
+std-math-add-exact	(pr-str [(m/add-exact 10 20) (m/add-exact js/Number.MAX_SAFE_INTEGER 0) (catch-ex #(m/add-exact js/Number.MAX_SAFE_INTEGER 1)) (catch-ex #(m/add-exact js/Number.MIN_SAFE_INTEGER -1))])	"[30 9007199254740991 [:err \"Integer overflow\" {:fn \"add-exact\"}] [:err \"Integer overflow\" {:fn \"add-exact\"}]]"
+std-math-subtract-exact	(pr-str [(m/subtract-exact 10 20) (m/subtract-exact js/Number.MIN_SAFE_INTEGER 0) (catch-ex #(m/subtract-exact js/Number.MIN_SAFE_INTEGER 1)) (catch-ex #(m/subtract-exact js/Number.MAX_SAFE_INTEGER -1))])	"[-10 -9007199254740991 [:err \"Integer overflow\" {:fn \"subtract-exact\"}] [:err \"Integer overflow\" {:fn \"subtract-exact\"}]]"
+std-math-multiply-exact	(pr-str [(m/multiply-exact 6 7) (m/multiply-exact js/Number.MAX_SAFE_INTEGER 1) (catch-ex #(m/multiply-exact js/Number.MAX_SAFE_INTEGER 2)) (catch-ex #(m/multiply-exact js/Number.MIN_SAFE_INTEGER 2))])	"[42 9007199254740991 [:err \"Integer overflow\" {:fn \"multiply-exact\"}] [:err \"Integer overflow\" {:fn \"multiply-exact\"}]]"
+std-math-increment-decrement-exact	(pr-str [(m/increment-exact 41) (catch-ex #(m/increment-exact js/Number.MAX_SAFE_INTEGER)) (catch-ex #(m/increment-exact (- js/Number.MIN_SAFE_INTEGER 2))) (m/decrement-exact 43) (catch-ex #(m/decrement-exact js/Number.MIN_SAFE_INTEGER)) (catch-ex #(m/decrement-exact (+ js/Number.MAX_SAFE_INTEGER 2)))])	"[42 [:err \"Integer overflow\" {:fn \"increment-exact\"}] [:err \"Integer overflow\" {:fn \"increment-exact\"}] 42 [:err \"Integer overflow\" {:fn \"decrement-exact\"}] [:err \"Integer overflow\" {:fn \"decrement-exact\"}]]"
+std-math-negate-exact	(pr-str [(m/negate-exact 42) (m/negate-exact -42) (m/negate-exact js/Number.MAX_SAFE_INTEGER) (m/negate-exact js/Number.MIN_SAFE_INTEGER) (catch-ex #(m/negate-exact (+ js/Number.MAX_SAFE_INTEGER 2))) (catch-ex #(m/negate-exact (- js/Number.MIN_SAFE_INTEGER 2)))])	"[-42 42 -9007199254740991 9007199254740991 [:err \"Integer overflow\" {:fn \"negate-exact\"}] [:err \"Integer overflow\" {:fn \"negate-exact\"}]]"
+std-math-floor-div	(pr-str [(m/floor-div 7 2) (m/floor-div -7 2) (m/floor-div 7 -2) (m/floor-div -7 -2) (m/floor-div -6 2) (m/floor-div 0 5) (catch-ex #(m/floor-div 1.5 2)) (catch-ex #(m/floor-div (+ js/Number.MAX_SAFE_INTEGER 2) 2)) (catch-ex #(m/floor-div nil 2))])	"[3 -4 -4 3 -3 0 [:err \"floor-div called with non-safe-integer arguments\" {:x-int? false, :y-int? true}] [:err \"floor-div called with non-safe-integer arguments\" {:x-int? false, :y-int? true}] [:err \"floor-div called with non-safe-integer arguments\" {:x-int? false, :y-int? true}]]"
+std-math-floor-mod	(pr-str [(m/floor-mod 7 2) (m/floor-mod -7 2) (m/floor-mod 7 -2) (m/floor-mod -7 -2) (m/floor-mod -6 2) (m/floor-mod 0 5) (catch-ex #(m/floor-mod 1 2.5)) (catch-ex #(m/floor-mod 1 (+ js/Number.MAX_SAFE_INTEGER 2))) (catch-ex #(m/floor-mod 1 nil))])	"[1 1 -1 -1 0 0 [:err \"floor-mod called with non-safe-integer arguments\" {:x-int? true, :y-int? false}] [:err \"floor-mod called with non-safe-integer arguments\" {:x-int? true, :y-int? false}] [:err \"floor-mod called with non-safe-integer arguments\" {:x-int? true, :y-int? false}]]"
+std-math-floor-div-mod-zero-and-exact-specials	(pr-str [(m/floor-div 1 0) (m/floor-div 0 0) (m/floor-mod 1 0) (m/add-exact ##NaN 1) (catch-ex #(m/add-exact ##Inf 1)) (catch-ex #(m/negate-exact ##-Inf))])	"[##Inf ##NaN ##NaN ##NaN [:err \"Integer overflow\" {:fn \"add-exact\"}] [:err \"Integer overflow\" {:fn \"negate-exact\"}]]"
+std-math-ex-info-printed	(pr-str [(try (m/ceil nil) (catch :default e e)) (try (m/add-exact js/Number.MAX_SAFE_INTEGER 1) (catch :default e e))])	"[#error {:message \"Unexpected Null passed to ceil\", :data {:fn \"ceil\"}} #error {:message \"Integer overflow\", :data {:fn \"add-exact\"}}]"
+# --- clojure.datafy and clojure.core.protocols (18 expressions) ---
+std-datafy-nil-and-defaults	(let [m {:a 1}] (pr-str [(d/datafy nil) (d/datafy 42) (d/datafy "hi") (d/datafy :kw) (d/datafy [1 2]) (d/datafy m) (identical? m (d/datafy m))]))	"[nil 42 \"hi\" :kw [1 2] {:a 1} true]"
+std-datafy-atom	(let [a (atom {:k 1} :meta {:role :state}) r (d/datafy a)] (pr-str [r (dissoc (meta r) :clojure.datafy/obj) (identical? a (:clojure.datafy/obj (meta r)))]))	"[[{:k 1}] {:role :state} true]"
+std-datafy-volatile	(let [v (volatile! [:x :y]) r (d/datafy v)] (pr-str [r (dissoc (meta r) :clojure.datafy/obj) (identical? v (:clojure.datafy/obj (meta r)))]))	"[[[:x :y]] {} true]"
+std-datafy-delay	(let [dl (delay (+ 20 22)) r (d/datafy dl)] (pr-str [r (realized? dl) (identical? dl (:clojure.datafy/obj (meta r)))]))	"[[42] true true]"
+std-datafy-reduced	(let [rd (reduced {:ok true}) r (d/datafy rd)] (pr-str [r (identical? rd (:clojure.datafy/obj (meta r)))]))	"[[{:ok true}] true]"
+std-datafy-var	(let [v #'sample-datafy-var r (d/datafy v)] (pr-str [r (:custom (meta r)) (identical? v (:clojure.datafy/obj (meta r))) (= #'sample-datafy-var (:clojure.datafy/obj (meta r)))]))	"[[42] true true true]"
+std-datafy-js-error	(let [e (js/Error. "boom") r (d/datafy e)] (pr-str [r (identical? e (:clojure.datafy/obj (meta r)))]))	"[{:via [{:type js/Error, :message \"boom\"}], :trace nil, :cause \"boom\"} true]"
+std-datafy-js-range-error	(let [e (js/RangeError. "out of range") r (d/datafy e)] (pr-str [r (identical? e (:clojure.datafy/obj (meta r)))]))	"[{:via [{:type js/RangeError, :message \"out of range\"}], :trace nil, :cause \"out of range\"} true]"
+std-datafy-ex-info	(let [e (ex-info "outer" {:code 1} (ex-info "inner" {:code 2})) r (d/datafy e)] (pr-str [r (identical? e (:clojure.datafy/obj (meta r)))]))	"[{:via [{:type cljs.core/ExceptionInfo, :message \"outer\", :data {:code 1}} {:type cljs.core/ExceptionInfo, :message \"inner\", :data {:code 2}}], :trace nil, :cause \"inner\", :data {:code 2}} true]"
+std-datafy-ex-info-js-cause	(let [e (ex-info "outer" {:a 1} (js/TypeError. "inner")) r (d/datafy e)] (pr-str [r (identical? e (:clojure.datafy/obj (meta r)))]))	"[{:via [{:type cljs.core/ExceptionInfo, :message \"outer\", :data {:a 1}} {:type js/TypeError, :message \"inner\"}], :trace nil, :cause \"inner\"} true]"
+std-datafy-record-protocol	(let [rec (->DatafyRec 10 20) r (d/datafy rec)] (pr-str [r (identical? rec (:clojure.datafy/obj (meta r))) (d/nav rec :sum 30) (d/nav r :sum 30)]))	"[{:sum 30} true [:sum 60] 30]"
+std-datafy-deftype-protocol	(let [box (->DatafyBox 7) r (d/datafy box)] (pr-str [r (identical? box (:clojure.datafy/obj (meta r)))]))	"[{:boxed 7} true]"
+std-datafy-metadata-extended	(let [orig [1 2 3] x (with-meta orig {`p/datafy (fn [v] {:items v})}) r (d/datafy x)] (pr-str [r (identical? x (:clojure.datafy/obj (meta r))) (= {:clojure.datafy/obj orig} (meta r))]))	"[{:items [1 2 3]} true true]"
+std-datafy-metadata-returns-non-iwithmeta	(let [x (with-meta [1 2] {`p/datafy (fn [_] 999)}) r (d/datafy x)] (pr-str [r (meta r)]))	"[999 nil]"
+std-datafy-metadata-returns-self-no-obj-meta	(let [x (with-meta [1 2] {`p/datafy (fn [v] v)}) r (d/datafy x)] (pr-str [r (identical? x r) (contains? (meta r) :clojure.datafy/obj)]))	"[[1 2] true false]"
+std-datafy-nav-default	(pr-str [(d/nav {:a 1} :a 1) (d/nav [10 20] 1 20) (d/nav nil nil :v)])	"[1 20 :v]"
+std-datafy-nav-metadata-extended	(let [coll (with-meta {:a 1 :b 2} {`p/nav (fn [c k v] {:coll-keys (count c) :k k :v (* v 10)})})] (pr-str [(d/nav coll :a 1) (d/nav coll :b 2)]))	"[{:coll-keys 2, :k :a, :v 10} {:coll-keys 2, :k :b, :v 20}]"
+std-datafy-protocols-direct	(let [x (with-meta {:n 5} {`p/datafy (fn [m] (update m :n inc)) `p/nav (fn [_ k v] [k v])})] (pr-str [(p/datafy nil) (p/datafy 7) (p/datafy x) (contains? (meta (p/datafy x)) :clojure.datafy/obj) (p/nav x :n 6)]))	"[nil 7 {:n 6} false [:n 6]]"

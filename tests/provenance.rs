@@ -1,7 +1,7 @@
 //! Validate the provenance contract without requiring the research checkout.
 use std::collections::HashSet;
 
-const CASE_FILES: [(&str, &str, usize); 15] = [
+const CASE_FILES: [(&str, &str, usize); 16] = [
     (
         "tests/fixtures/compiler-core-factories.tsv",
         include_str!("fixtures/compiler-core-factories.tsv"),
@@ -75,6 +75,11 @@ const CASE_FILES: [(&str, &str, usize); 15] = [
     (
         "tests/fixtures/cljs-pprint/differential-corpus.tsv",
         include_str!("fixtures/cljs-pprint/differential-corpus.tsv"),
+        3,
+    ),
+    (
+        "tests/fixtures/standard-namespaces/differential-corpus.tsv",
+        include_str!("fixtures/standard-namespaces/differential-corpus.tsv"),
         3,
     ),
 ];
@@ -214,7 +219,8 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                 | "tests/fixtures/execution-literals.tsv"
                 | "tests/fixtures/analysis-boundaries.tsv"
                 | "tests/reference/lexical-reference-limits.tsv"
-                | "tests/fixtures/cljs-pprint/differential-corpus.tsv" => {
+                | "tests/fixtures/cljs-pprint/differential-corpus.tsv"
+                | "tests/fixtures/standard-namespaces/differential-corpus.tsv" => {
                     assert!(
                         cases.contains(&(local_path, id)),
                         "unknown fixture ID: {id}"
@@ -349,6 +355,13 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                 "tests/evaluation/eval_cli.rs" => assert!(
                     include_str!("evaluation/eval_cli.rs").contains(&format!("#[test]\nfn {id}()")),
                     "unknown native CLI test: {id}"
+                ),
+                "tests/compiler/standard_namespaces_differential.rs" => assert!(
+                    contains_rust_test(
+                        include_str!("compiler/standard_namespaces_differential.rs"),
+                        id
+                    ),
+                    "unknown standard namespaces differential test: {id}"
                 ),
                 _ => panic!("register a local fixture source before using it: {local_path}"),
             }
