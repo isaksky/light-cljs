@@ -2567,12 +2567,12 @@ imported alongside runtime functions through ordinary `:require` (see
 [Source resolution and two-file namespaces](#source-resolution-and-two-file-namespaces)
 for how single-file and two-file namespaces load). Unmarked helpers initialize
 only on actual compile-time execution demand, including higher-order and Var
-paths. Both phases share the selected `:lcljs`, `:cljs`, or `:default` reader
-branches of `.lcljs` and `.cljc` files and use JavaScript Number operations,
-with separate roots and mutable state. Ordinary ECMAScript operations are
-available during expansion; external host facilities remain explicit. A reused
-host starts each clean compilation with fresh source-defined mutable roots.
-`.clj` files are never read, in any role.
+paths. Both phases share the selected reader-conditional branches (see
+[Reader forms and runtime literals](#reader-forms-and-runtime-literals)) and
+use JavaScript Number operations, with separate roots and mutable state.
+Ordinary ECMAScript operations are available during expansion; external host
+facilities remain explicit. A reused host starts each clean compilation with
+fresh source-defined mutable roots. `.clj` files are never read, in any role.
 
 ### Compiled core bootstrap
 
@@ -2754,9 +2754,9 @@ and [examples/portable](../examples/portable)). Macro bodies can require and
 call ordinary helpers from their own or another namespace; helpers initialize
 only when compilation actually demands their values.
 
-In `.lcljs` and `.cljc` files, both phases select the first matching `:lcljs`,
-`:cljs`, or `:default` branch in source order before dependency discovery.
-Inactive `:clj` branches cannot add dependencies. `.clj` files are never read,
+Reader conditionals are selected before dependency discovery (see
+[Reader forms and runtime literals](#reader-forms-and-runtime-literals)), so
+inactive `:clj` branches cannot add dependencies. `.clj` files are never read,
 and legacy `:require-macros`, `:use-macros`, `:refer-macros`, and
 `:include-macros` clauses are retired errors (see
 [Porting ClojureScript libraries](porting.md) for how to adapt libraries that

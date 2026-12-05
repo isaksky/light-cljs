@@ -218,7 +218,7 @@ with `bb site/build.bb build` and `bb site/build.bb serve`.
 | [examples/closure.cljs](examples/closure.cljs) | Single-file compilation |
 | [examples/namespaces](examples/namespaces) | Multi-namespace entry compilation (`--entry demo.main`) |
 | [examples/macros](examples/macros) | `.cljs` macro namespace required alongside runtime code |
-| [examples/portable](examples/portable) | Two-file namespace, `:lcljs` branch, and `.lcljs` override (`light-cljs compile portable` / `release portable` prints `[light-cljs] meeting: 09:05`) |
+| [examples/portable](examples/portable) | Two-file namespace, `:lcljs` branch, and `.lcljs` override (running the output of `light-cljs compile portable` or `release portable` prints `[light-cljs] meeting: 09:05`) |
 | [examples/collections](examples/collections) | Multi-namespace collection processing |
 | [examples/features](examples/features) | `light-cljs.edn` project with code splitting (`light.lazy/loadable`) |
 | [examples/dev](examples/dev) | Dev workflow: `defonce`, macros, records, and reload hooks |
