@@ -566,9 +566,11 @@ fn cljs_pprint_data_only_drops_cl_format_and_code_dispatch() {
 
 /// light-cljs-1196: at `Advanced`, a program requiring `cljs.math` (through
 /// `clojure.math`) that calls only `sqrt` and `floor-div` drops the unused
-/// bit-twiddling and exact-arithmetic functions; the top-level endianness probe
-/// and private constants do not keep `IEEE-fmod`, `IEEE-remainder`, `ulp`,
-/// `scalb`, `next-after`, `copy-sign`, `get-exponent`, or `ceil`/`floor` alive.
+/// bit-twiddling, rounding, and exact-arithmetic functions (`IEEE-fmod`,
+/// `IEEE-remainder`, `ulp`, `scalb`, `next-after`, `copy-sign`, `get-exponent`,
+/// `ceil`, `floor`, `floor-mod`, and `*-exact`), checked by distinctive emitted
+/// strings/constants (confirmed present when those functions are called) as
+/// well as the >= 4 KB size gap.
 #[test]
 fn cljs_math_sqrt_and_floor_div_drops_bit_twiddling_and_unused_functions() {
     let fixture = NAMESPACE_FIXTURES
@@ -620,7 +622,8 @@ fn cljs_math_sqrt_and_floor_div_drops_bit_twiddling_and_unused_functions() {
     );
 
     // Compare against a program that actually calls the bit-twiddling functions:
-    // the stripped basic build must be meaningfully smaller.
+    // each distinctive token must appear when called and be absent from `basic`,
+    // and the stripped basic build must be meaningfully smaller.
     let bit_twiddling_fixture = NamespaceFixture {
         name: "cljs-math-bit-twiddling",
         entry: "app.main",
@@ -628,7 +631,7 @@ fn cljs_math_sqrt_and_floor_div_drops_bit_twiddling_and_unused_functions() {
             "app/main.cljs",
             "(ns app.main (:require [clojure.math :as m]))
              (enable-console-print!)
-             (prn (m/sqrt 9) (m/floor-div 7 2) (m/IEEE-remainder 5.0 4.0) (m/ulp 1.0) (m/scalb 2.0 4) (m/next-after 1.0 2.0))
+             (prn (m/sqrt 9) (m/floor-div 7 2) (m/IEEE-remainder 5.0 4.0) (m/ulp 1.0) (m/scalb 2.0 4) (m/next-after 1.0 2.0) (m/copy-sign 1.0 -2.0) (m/get-exponent 4.0))
              nil",
         )],
         ceilings: [0, 0, 0],
@@ -639,10 +642,25 @@ fn cljs_math_sqrt_and_floor_div_drops_bit_twiddling_and_unused_functions() {
         &namespace_program(&bit_twiddling_fixture),
         OptimizationLevel::Advanced,
     );
-    assert!(
-        bit_twiddling.contains("Signed zero"),
-        "expected IEEE-remainder program to retain IEEE-fmod"
-    );
+    for (marker, owner) in [
+        ("Signed zero", "IEEE-fmod"),
+        ("2145386495", "IEEE-remainder (0x7FDFFFFF)"),
+        ("MIN_VALUE", "ulp / next-after"),
+        ("1024", "ulp / get-exponent"),
+        ("-1023", "ulp / get-exponent"),
+        ("511", "scalb"),
+        ("4294967295", "next-after / add64 / IEEE-fmod (0xFFFFFFFF)"),
+        ("?7:0", "copy-sign"),
+    ] {
+        assert!(
+            bit_twiddling.contains(marker),
+            "expected bit-twiddling program to retain {owner} marker {marker:?}"
+        );
+        assert!(
+            !basic.contains(marker),
+            "cljs-math-basic at advanced unexpectedly kept {owner} marker {marker:?}"
+        );
+    }
     assert!(
         basic.len() + 4_000 < bit_twiddling.len(),
         "expected cljs-math-basic ({}) to be at least 4 KB smaller than bit-twiddling program ({})",
