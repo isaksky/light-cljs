@@ -1,9 +1,12 @@
 //! Release output parity for two-file namespaces (compile-time `.cljc` half +
 //! runtime `.cljs`/`.lcljs` half) against the equivalent single-file `.cljc`
-//! namespace (light-cljs-1191): byte-identical `advanced` output, removal of
+//! namespace (light-cljs-1191): byte-identical output across levels (plus the
+//! documented exceptions where `(meta #'var)` or an escaped `gensym` literal
+//! legitimately differs and changes the per-build runtime key), removal of
 //! macro-only helpers/constants/runtime units at `advanced` and `prepare`,
 //! top-level side effects in the compile-time half, chunked `--out-dir`
-//! placement under `light.lazy/loadable`, and `--size-report` parity.
+//! placement under `light.lazy/loadable`, and `--size-report` parity including
+//! per-half source attribution.
 
 use crate::chunked_execution::{run_directory, run_modules};
 use crate::json::Json;
@@ -12,6 +15,8 @@ use crate::temp_dir::TempDir;
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::chunks::plan;
 use light_cljs::compiler::{analyze_namespace_entry, analyze_namespace_entry_with_sources};
+use light_cljs::runtime_key::RuntimeKey;
+use light_cljs::runtime_slice::{Demand, RuntimeName};
 use light_cljs::source_map::SourceFile;
 use light_cljs::{
     ApplicationOptions, GlobalId, MacroHost, OptimizationLevel, Program, prepare_application,
@@ -208,13 +213,11 @@ fn two_file_advanced_output_matches_one_file_byte_for_byte() {
         let two_js = prepare_application(&two_prog, ApplicationOptions::new(level)).emit_js();
         assert_eq!(eval_js(&one_js), expected, "one-file at {level}");
         assert_eq!(eval_js(&two_js), expected, "two-file at {level}");
-        if level == OptimizationLevel::Advanced {
-            assert_eq!(
-                two_js.as_bytes(),
-                one_js.as_bytes(),
-                "advanced emit_js bytes diverged between two-file and one-file"
-            );
-        }
+        assert_eq!(
+            two_js.as_bytes(),
+            one_js.as_bytes(),
+            "{level} emit_js bytes diverged between two-file and one-file"
+        );
     }
 
     // `--pseudo-names` at `advanced` is also byte-identical between one-file
@@ -747,12 +750,12 @@ fn compile_time_half_top_level_side_effects_match_one_file_semantics() {
         let two_js = prepare_application(&two_prog, ApplicationOptions::new(level)).emit_js();
         assert_eq!(eval_js(&one_js), expected, "one-file at {level}");
         assert_eq!(eval_js(&two_js), expected, "two-file at {level}");
+        assert_eq!(
+            two_js.as_bytes(),
+            one_js.as_bytes(),
+            "side-effecting compile-time half {level} output diverged from one-file"
+        );
         if level == OptimizationLevel::Advanced {
-            assert_eq!(
-                two_js.as_bytes(),
-                one_js.as_bytes(),
-                "side-effecting compile-time half advanced output diverged from one-file"
-            );
             assert!(
                 !two_js.contains("PURE_HELPER_DROPPED_DESPITE_SIDE_EFFECTS"),
                 "pure macro-only helper must still be dropped alongside top-level side effects"
@@ -1191,17 +1194,59 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
     assert_eq!(json_number(shared_json.get("outcome").get("value")), 68.0);
 }
 
+/// Replace only exact `source <digits>, bytes <digits>..<digits>` locations in
+/// a `--size-report` table so every other character of every line can be
+/// compared verbatim between a one-file build and a two-file build (where the
+/// compile-time `.cljc` half has its own source index and each half has its
+/// own byte offsets).
+fn strip_source_locations(report: &str) -> String {
+    let mut out = String::with_capacity(report.len());
+    let mut rest = report;
+    while let Some(pos) = rest.find("source ") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "source ".len()..];
+        let src_digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let after_src = &after[src_digits..];
+        if src_digits > 0
+            && let Some(after_bytes) = after_src.strip_prefix(", bytes ")
+        {
+            let start_digits = after_bytes
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let after_start = &after_bytes[start_digits..];
+            if start_digits > 0
+                && let Some(after_dots) = after_start.strip_prefix("..")
+            {
+                let end_digits = after_dots
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if end_digits > 0 {
+                    out.push_str("source <N>, bytes <S>..<E>");
+                    rest = &after_dots[end_digits..];
+                    continue;
+                }
+            }
+        }
+        out.push_str("source ");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 #[test]
 fn two_file_size_report_matches_one_file_totals_and_attributes_namespace() {
     let feat_cljc_half = r#"
 (ns app.feat)
 (defn macro-only-helper [n] (mod n 3))
 (defmacro feat-tag [n] (macro-only-helper n))
-(defn cljc-rt [x] (max x 5))
+(def cljc-val (max 3 (.-length "xyz")))
 "#;
     let feat_cljs_half = r#"
 (ns app.feat)
-(defn run [x] (+ (feat-tag 11) (cljc-rt x)))
+(defn run [x] (+ (feat-tag 11) cljc-val (min x 9)))
 "#;
     let feat_single_cljc = format!(
         "{}\n{}",
@@ -1237,12 +1282,24 @@ fn two_file_size_report_matches_one_file_totals_and_attributes_namespace() {
         &analyze_root(one_dir.path(), "app.main"),
         ApplicationOptions::new(OptimizationLevel::Advanced),
     );
+    let mut warnings = Vec::new();
+    let (two_prog, two_files) = analyze_namespace_entry_with_sources(
+        "app.main",
+        &[PathBuf::from(two_dir.path())],
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut warnings,
+    )
+    .expect("two-file size-report program analyzes");
+    assert!(warnings.is_empty(), "{warnings:?}");
     let two_prep = prepare_application(
-        &analyze_root(two_dir.path(), "app.main"),
+        &two_prog,
         ApplicationOptions::new(OptimizationLevel::Advanced),
     );
 
-    // 1. Single-file `--size-report` totals and retained units match exactly.
+    // 1. Single-file `--size-report` totals and retained units match exactly,
+    // and each root attributes to the half's own source file (`app/feat.cljc`
+    // for `max`, `app/feat.cljs` for `min`).
     let one_ret = one_prep.retention();
     let two_ret = two_prep.retention();
     assert_eq!(two_ret.unit_bytes(), one_ret.unit_bytes());
@@ -1251,9 +1308,38 @@ fn two_file_size_report_matches_one_file_totals_and_attributes_namespace() {
     assert_eq!(two_units, one_units);
     assert!(!two_units.contains(&"mod"));
     assert!(two_units.contains(&"max"));
+    assert!(two_units.contains(&"min"));
+
+    for (root_name, expected_file, expected_slice) in [
+        ("max", "app/feat.cljc", "max"),
+        ("min", "app/feat.cljs", "min"),
+    ] {
+        let root = two_ret
+            .roots
+            .iter()
+            .find(|r| r.name == RuntimeName::direct(root_name, None))
+            .unwrap_or_else(|| panic!("missing root {root_name} in:\n{two_ret}"));
+        let Demand::Expression {
+            source_index, span, ..
+        } = &root.demand
+        else {
+            panic!(
+                "expected expression demand for {root_name}: {:?}",
+                root.demand
+            );
+        };
+        let (path, text) = &two_files[*source_index];
+        assert!(
+            path.ends_with(expected_file),
+            "root {root_name} mapped to source {source_index} ({}), expected {expected_file}",
+            path.display()
+        );
+        assert_eq!(&text[span.clone()], expected_slice);
+    }
 
     // 2. Chunked `--size-report` attributes `app.feat`'s bytes and definitions
-    // identically to the one-file equivalent.
+    // identically to the one-file equivalent, and attributes each half's
+    // definition to its own source file (`app/feat.cljc` vs `app/feat.cljs`).
     let (_, one_chunk_ret) = one_prep.emit_chunks_reported();
     let (_, two_chunk_ret) = two_prep.emit_chunks_reported();
     let one_chunk_ret = one_chunk_ret.expect("one-file chunked retention");
@@ -1286,10 +1372,49 @@ fn two_file_size_report_matches_one_file_totals_and_attributes_namespace() {
         .iter()
         .map(|d| d.name.as_str())
         .collect();
-    assert_eq!(feat_defs, vec!["app.feat/run"]);
+    assert_eq!(feat_defs, vec!["app.feat/cljc-val", "app.feat/run"]);
 
-    // 3. CLI `--size-report --out-dir` runs cleanly and reports `app.feat.js`
-    // and `app.feat/run` on stderr with identical chunk byte totals.
+    let mut expected_cli_locations = Vec::new();
+    for (def_name, expected_file, expected_needle) in [
+        ("app.feat/cljc-val", "app/feat.cljc", "cljc-val"),
+        ("app.feat/run", "app/feat.cljs", "run"),
+    ] {
+        let def = two_chunk_ret.chunks[1]
+            .definitions
+            .iter()
+            .find(|d| d.name == def_name)
+            .unwrap_or_else(|| panic!("missing definition {def_name} in:\n{two_chunk_ret}"));
+        let Demand::Expression {
+            source_index, span, ..
+        } = &def.demand.1
+        else {
+            panic!(
+                "expected expression demand for {def_name}: {:?}",
+                def.demand
+            );
+        };
+        let (path, text) = &two_files[*source_index];
+        assert!(
+            path.ends_with(expected_file),
+            "definition {def_name} mapped to source {source_index} ({}), expected {expected_file}",
+            path.display()
+        );
+        assert!(
+            text[span.clone()].contains(expected_needle),
+            "definition {def_name} span {span:?} in {} sliced {:?}",
+            path.display(),
+            &text[span.clone()]
+        );
+        expected_cli_locations.push(format!(
+            "source {source_index}, bytes {}..{}",
+            span.start, span.end
+        ));
+    }
+
+    // 3. CLI `--size-report --out-dir` stderr matches the one-file stderr on
+    // every line once the expected per-half `source <N>, bytes <S>..<E>`
+    // spans are normalized, and the un-normalized stderr carries the exact
+    // per-half source indices and byte ranges verified above.
     let out_one = TempDir::new("two-file-sr-cli-one");
     let out_two = TempDir::new("two-file-sr-cli-two");
     let (ok_one, _, err_one) = run_cli(&[
@@ -1316,14 +1441,18 @@ fn two_file_size_report_matches_one_file_totals_and_attributes_namespace() {
         out_two.path().to_str().unwrap(),
     ]);
     assert!(ok_two, "{err_two}");
-    assert!(err_two.contains("app.feat.js"), "{err_two}");
-    assert!(err_two.contains("app.feat/run"), "{err_two}");
     assert!(!err_two.contains("rt$mod"), "{err_two}");
     assert_eq!(
-        err_two.lines().next(),
-        err_one.lines().next(),
-        "chunked --size-report summary line diverged:\none: {err_one}\ntwo: {err_two}"
+        strip_source_locations(&err_two),
+        strip_source_locations(&err_one),
+        "chunked --size-report stderr diverged outside source locations:\none:\n{err_one}\ntwo:\n{err_two}"
     );
+    for loc in &expected_cli_locations {
+        assert!(
+            err_two.contains(loc),
+            "expected per-half location `{loc}` in CLI --size-report stderr:\n{err_two}"
+        );
+    }
 }
 
 #[test]
@@ -1476,4 +1605,125 @@ fn macro_only_protocol_record_multimethod_defonce_and_regex_absent_at_advanced()
     assert_eq!(caller_two_prep.retention().units.len(), 0);
     assert_eq!(caller_two_prep.retention().unit_bytes(), 0);
     assert_eq!(eval_js(&caller_two_prep.emit_js()), expected);
+}
+
+#[test]
+fn var_source_location_metadata_differs_and_names_each_half() {
+    let foo_cljc_half = "(ns foo)\n(defn cljc-fn [] 1)\n";
+    let foo_cljs_half = "(ns foo)\n(defn rt-fn [] 2)\n";
+    let foo_single_cljc = "(ns foo)\n(defn cljc-fn [] 1)\n(defn rt-fn [] 2)\n";
+    let main_cljs = r#"
+(ns app.main (:require [foo]))
+(pr-str [(:file (meta #'foo/cljc-fn))
+         (:file (meta #'foo/rt-fn))
+         (:line (meta #'foo/cljc-fn))
+         (:line (meta #'foo/rt-fn))])
+"#;
+
+    let one_dir = write_root(
+        "two-file-var-meta-one",
+        &[("foo.cljc", foo_single_cljc), ("app/main.cljs", main_cljs)],
+    );
+    let two_dir = write_root(
+        "two-file-var-meta-two",
+        &[
+            ("foo.cljc", foo_cljc_half),
+            ("foo.cljs", foo_cljs_half),
+            ("app/main.cljs", main_cljs),
+        ],
+    );
+
+    let one_js = prepare_application(
+        &analyze_root(one_dir.path(), "app.main"),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    let two_js = prepare_application(
+        &analyze_root(two_dir.path(), "app.main"),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+
+    // Documented exception: `(meta #'var)` embeds each half's own `:file` and
+    // `:line`, so the two-file output differs from one-file, and the per-build
+    // runtime key (hashed from the emitted text) changes across the file.
+    assert_ne!(two_js.as_bytes(), one_js.as_bytes());
+    let one_key = RuntimeKey::written(&one_js).expect("one-file output has runtime key");
+    let two_key = RuntimeKey::written(&two_js).expect("two-file output has runtime key");
+    assert_ne!(two_key.key(), one_key.key());
+
+    let one_out = eval_js(&one_js);
+    let two_out = eval_js(&two_js);
+    assert_eq!(
+        one_out,
+        format!(
+            "[{:?} {:?} 2 3]\n",
+            one_dir.join("foo.cljc").to_str().unwrap(),
+            one_dir.join("foo.cljc").to_str().unwrap()
+        )
+    );
+    assert_eq!(
+        two_out,
+        format!(
+            "[{:?} {:?} 2 2]\n",
+            two_dir.join("foo.cljc").to_str().unwrap(),
+            two_dir.join("foo.cljs").to_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn escaped_gensym_literal_differs_across_one_and_two_files() {
+    let foo_cljc_half = "(ns foo)\n(defmacro escaped-sym [] `'v#)\n";
+    let foo_cljs_half = "(ns foo)\n(defn sym-text [] (pr-str (escaped-sym)))\n";
+    let foo_single_cljc =
+        "(ns foo)\n(defmacro escaped-sym [] `'v#)\n(defn sym-text [] (pr-str (escaped-sym)))\n";
+    let main_cljs = "(ns app.main (:require [foo :as f]))\n(f/sym-text)\n";
+
+    let one_dir = write_root(
+        "two-file-gensym-one",
+        &[("foo.cljc", foo_single_cljc), ("app/main.cljs", main_cljs)],
+    );
+    let two_dir = write_root(
+        "two-file-gensym-two",
+        &[
+            ("foo.cljc", foo_cljc_half),
+            ("foo.cljs", foo_cljs_half),
+            ("app/main.cljs", main_cljs),
+        ],
+    );
+
+    let one_js = prepare_application(
+        &analyze_root(one_dir.path(), "app.main"),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    let two_js = prepare_application(
+        &analyze_root(two_dir.path(), "app.main"),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+
+    // Documented exception: an auto-gensym embedded as a quoted symbol literal
+    // carries the namespace discriminator (a digest of the namespace's source
+    // text), which differs between one file and two files, and changes the
+    // per-build runtime key derived from the emitted text.
+    assert_ne!(two_js.as_bytes(), one_js.as_bytes());
+    let one_key = RuntimeKey::written(&one_js).expect("one-file output has runtime key");
+    let two_key = RuntimeKey::written(&two_js).expect("two-file output has runtime key");
+    assert_ne!(two_key.key(), one_key.key());
+
+    let one_sym = eval_js(&one_js);
+    let two_sym = eval_js(&two_js);
+    for sym in [&one_sym, &two_sym] {
+        let trimmed = sym.trim();
+        assert!(
+            trimmed.starts_with("v__") && trimmed.ends_with("__auto__"),
+            "unexpected auto-gensym spelling: {trimmed:?}"
+        );
+    }
+    assert_ne!(
+        two_sym, one_sym,
+        "escaped auto-gensym discriminators should differ across one-file and two-file sources"
+    );
 }
