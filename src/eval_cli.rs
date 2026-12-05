@@ -28,9 +28,10 @@ pub const OPTIONS_HELP: &str =
   -m NAMESPACE[/FUNCTION]
                      Require NAMESPACE from the source paths and call its
                      -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs
-  --source-paths DIR Explicit .cljs/.cljc namespace roots (.cljs first;
-                     repeatable, one DIR each; replaces light-cljs.edn
-                     :source-paths and skips reading light-cljs.edn)
+  --source-paths DIR Explicit .lcljs/.cljs/.cljc namespace roots (.lcljs,
+                     then .cljs, then .cljc; repeatable, one DIR each;
+                     replaces light-cljs.edn :source-paths and skips reading
+                     light-cljs.edn)
   --engine NAME      JavaScript engine for the session (v8)
   --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)
   --stack-limit N    JavaScript stack bytes (1048576)
@@ -59,7 +60,7 @@ console.warn to stderr.
 repl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.
 Terminal prompts go to stderr. Terminal engine limits/cancellation exit nonzero.
 Legacy --fuel/--allocation-limit/--call-depth/--evaluation-depth are rejected.
-.clj inputs are retired: rename/adapt to .cljs or .cljc with :lcljs/:cljs conditionals.
+.clj inputs are retired: rename/adapt to .lcljs, .cljs or .cljc with :lcljs/:cljs conditionals.
 Numbers use JavaScript semantics; ECMAScript intrinsics work. No Node/JVM process.
 Package requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"]
 at each use; no package is loaded, so supply the registry first, for example with
@@ -316,7 +317,7 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
             Input::Text(text) => ("<text>.cljc".to_owned(), text),
             Input::File(path) => {
                 if path.extension().is_some_and(|s| s == "clj") {
-                    return Err(".clj scripts are retired; rename/adapt to .cljs or .cljc using :lcljs/:cljs reader conditionals".into());
+                    return Err(".clj scripts are retired; rename/adapt to .lcljs, .cljs or .cljc using :lcljs/:cljs reader conditionals".into());
                 }
                 let text =
                     fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;

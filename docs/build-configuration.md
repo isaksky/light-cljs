@@ -887,9 +887,10 @@ targets and keys; the deviations table lists where they differ.
 ```
 
 - **Discovery.** The build's test namespaces are the namespaces of the
-  `.cljs` and `.cljc` files under `:source-paths` whose name the JavaScript
-  regular expression `:ns-regexp` finds a match in, `"-test$"` by default,
-  as `light-cljs test` discovers them (docs/cli.md). No match is an error.
+  `.lcljs`, `.cljs` and `.cljc` files under `:source-paths` whose name the
+  JavaScript regular expression `:ns-regexp` finds a match in, `"-test$"` by
+  default, as `light-cljs test` discovers them (docs/cli.md). No match is an
+  error.
 - **The runner.** The build's entry is a runner namespace,
   `light-cljs.test-runner`, that light-cljs writes, with
   `light-cljs.test-console` (which calls `enable-console-print!`), under

@@ -86,7 +86,8 @@ const SYNOPSIS: &str = "Watch:
              [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
              [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]";
 
-pub const OPTIONS_HELP: &str = "Write the reloadable dev build into DIR, then poll the .cljs
+pub const OPTIONS_HELP: &str =
+    "Write the reloadable dev build into DIR, then poll the .lcljs, .cljs
 and .cljc files under the source roots, and every file a light.build
 resource was looked for at, every N milliseconds (--poll-ms N, default 100),
 comparing modification times and sizes. A changed namespace is compiled again against
@@ -455,10 +456,10 @@ fn directory_key(path: &Path, _metadata: &fs::Metadata) -> Option<DirectoryKey> 
 /// clock (two seconds on FAT) as the change before the read.
 const QUIET_DIRECTORY: Duration = Duration::from_secs(2);
 
-/// The `.cljs` and `.cljc` files under the source roots, with their stamps,
-/// as each poll finds them. Hidden files and directories (an editor's lock
-/// and swap files) are left out. A symbolic link is followed, as the source
-/// provider follows it, but each directory is read once.
+/// The `.lcljs`, `.cljs` and `.cljc` files under the source roots, with their
+/// stamps, as each poll finds them. Hidden files and directories (an editor's
+/// lock and swap files) are left out. A symbolic link is followed, as the
+/// source provider follows it, but each directory is read once.
 struct Scan {
     roots: Vec<PathBuf>,
     files: HashMap<PathBuf, Stamp>,
@@ -577,9 +578,9 @@ impl Scan {
                         directories.push((path, key, stamp_of(&metadata)));
                     }
                 } else if metadata.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|extension| extension == "cljs" || extension == "cljc")
+                    && path.extension().is_some_and(|extension| {
+                        extension == "lcljs" || extension == "cljs" || extension == "cljc"
+                    })
                 {
                     files.insert(path, stamp_of(&metadata));
                 }
@@ -1730,16 +1731,41 @@ impl Watch {
         resources: &[PathBuf],
         noticed: Instant,
     ) -> Result<bool> {
+        let mut recompile_deleted = Vec::new();
         for path in deleted {
             if let Some(namespace) = self.namespace_of(path) {
-                eprintln!(
-                    "{}{} was deleted; {namespace} keeps its unit",
-                    lead(&self.tag),
-                    path.display()
-                );
+                let request = LoadRequest {
+                    namespace: Name::new(None, &namespace),
+                    requesting_namespace: Name::new(None, &namespace),
+                    requesting_file: None,
+                    reload: Reload::Namespace,
+                };
+                match self.provider.roots.locate_traced(&request, &mut Vec::new()) {
+                    Ok(None) => {
+                        eprintln!(
+                            "{}{} was deleted; {namespace} keeps its unit",
+                            lead(&self.tag),
+                            path.display()
+                        );
+                    }
+                    Ok(Some(resolved)) => {
+                        let unchanged = self
+                            .provider
+                            .files
+                            .borrow()
+                            .get(&namespace)
+                            .is_some_and(|current| current == Path::new(&resolved));
+                        if !unchanged || self.pending.contains(&namespace) {
+                            recompile_deleted.push(namespace);
+                        }
+                    }
+                    Err(_) => {
+                        recompile_deleted.push(namespace);
+                    }
+                }
             }
         }
-        if changed.is_empty() && resources.is_empty() {
+        if changed.is_empty() && resources.is_empty() && recompile_deleted.is_empty() {
             return Ok(false);
         }
         let mut queue = std::mem::take(&mut self.pending);
@@ -1748,6 +1774,9 @@ impl Watch {
                 queue.push(namespace);
             }
         };
+        for namespace in recompile_deleted {
+            enqueue(&mut queue, namespace);
+        }
         for path in changed {
             if let Some(namespace) = self.namespace_of(path) {
                 enqueue(&mut queue, namespace);
@@ -2577,16 +2606,16 @@ mod tests {
             settle();
         };
         poll((&[], &[]));
-        write("app/d.cljs", "(ns app.d)");
-        poll((&["app/d.cljs"], &[]));
+        write("app/d.lcljs", "(ns app.d)");
+        poll((&["app/d.lcljs"], &[]));
         write("app/a.cljs", "(ns app.a) (def x 1)");
         poll((&["app/a.cljs"], &[]));
         fs::create_dir(root.join("app/sub")).unwrap();
         write("app/sub/e.cljs", "(ns app.sub.e)");
         write("lib/f.cljs", "(ns f)");
         poll((&["app/sub/e.cljs", "lib/f.cljs"], &[]));
-        fs::remove_file(root.join("app/d.cljs")).unwrap();
-        poll((&[], &["app/d.cljs"]));
+        fs::remove_file(root.join("app/d.lcljs")).unwrap();
+        poll((&[], &["app/d.lcljs"]));
         write("app/.saving", "(ns app.a) (def x 2)");
         fs::rename(root.join("app/.saving"), root.join("app/a.cljs")).unwrap();
         poll((&["app/a.cljs"], &[]));

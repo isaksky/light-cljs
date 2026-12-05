@@ -291,3 +291,44 @@ fn test_build_keys_are_checked() {
         assert!(!project.join("out").exists(), "{args:?}");
     }
 }
+
+#[cfg(light_v8)]
+/// `:node-test` discovers test namespaces in `.lcljs` files and runs them with
+/// `:lcljs` reader conditionals selected.
+#[test]
+fn node_test_build_discovers_lcljs_test_namespaces() {
+    let (_dir, project) = copy("config-node-test-lcljs", TESTING);
+    fs::write(
+        project.join("test/example/lcljs_only_test.lcljs"),
+        "(ns example.lcljs-only-test\n\
+           (:require [cljs.test :refer [deftest is]]))\n\
+         (deftest selects-lcljs\n\
+           (is (= :lcljs #?(:lcljs :lcljs :cljs :cljs))))\n",
+    )
+    .unwrap();
+    let config = project.join("light-cljs.edn");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace(
+            "   :autorun true}",
+            "   :autorun true\n   :ns-regexp \"lcljs-only-test$\"}",
+        ),
+    )
+    .unwrap();
+    let output = light(&project, &["compile", "node-test"]);
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stdout,
+        "\nTesting example.lcljs-only-test\n\nRan 1 tests containing 1 assertions.\n0 failures, 0 errors.\n"
+    );
+    let runner = fs::read_to_string(
+        project.join(".light-cljs/test-runner/node-test/light_cljs/test_runner.cljs"),
+    )
+    .unwrap();
+    assert!(
+        runner.contains("(t/run-tests 'example.lcljs-only-test)"),
+        "{runner}"
+    );
+}

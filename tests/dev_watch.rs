@@ -4143,3 +4143,77 @@ fn watch_recompiles_a_namespace_requiring_standard_namespaces() {
     );
     assert_eq!(now, fresh);
 }
+
+#[cfg(light_v8)]
+/// Adding a `.lcljs` file beside an existing `.cljs` switches the watched
+/// namespace to `.lcljs` (selecting `:lcljs` reader conditionals), editing it
+/// recompiles it, and removing it switches the namespace back to `.cljs`.
+#[test]
+fn watch_switches_to_added_lcljs_recompiles_edits_and_switches_back_on_remove() {
+    let mut watch = Watch::start("dev-watch-lcljs");
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nclicks: [1]\n"),
+            record("start\nclicks: [1]\n")
+        ]
+    );
+    let view_cljs = watch.source("app/view.cljs");
+    let view_lcljs = view_cljs.replace(
+        "(->Card \"clicks\" (:clicks @state/state))",
+        "(->Card #?(:lcljs \"lcljs\" :cljs \"cljs\") (:clicks @state/state))",
+    );
+    let (lines, step) = watch.save("app/view.lcljs", &view_lcljs);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+    assert!(
+        watch.read("app.view.js.map").contains("app/view.lcljs"),
+        "{}",
+        watch.read("app.view.js.map")
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [record("start\nlcljs: [1]\n"), record("start\nlcljs: [1]\n")]
+    );
+
+    let edited = view_lcljs.replace("\"lcljs\"", "\"lcljs-v2\"");
+    let (lines, step) = watch.save("app/view.lcljs", &edited);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nlcljs-v2: [1]\n"),
+            record("start\nlcljs-v2: [1]\n")
+        ]
+    );
+
+    fs::remove_file(watch.dir.join("src/app/view.lcljs")).unwrap();
+    let (lines, step) = watch.until("light-cljs: recompiled ");
+    assert!(
+        !lines.iter().any(|line| line.contains("keeps its unit")),
+        "unexpected keeps-its-unit line when .cljs fallback exists: {lines:#?}"
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+    assert!(
+        watch.read("app.view.js.map").contains("app/view.cljs"),
+        "{}",
+        watch.read("app.view.js.map")
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nclicks: [1]\n"),
+            record("start\nclicks: [1]\n")
+        ]
+    );
+}

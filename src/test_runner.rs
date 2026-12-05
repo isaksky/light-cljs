@@ -1,10 +1,11 @@
 //! Test-namespace discovery, the synthesized runner namespaces and the
 //! embedded V8 run of `light-cljs test` (docs/cli.md, "light-cljs test").
 //!
-//! [`test_namespaces`] lists the namespaces of the `.cljs` and `.cljc` files
-//! under a build's source roots that a run selects: those named, and those
-//! whose name a regular expression finds a match in, `-test$` by default, as
-//! shadow-cljs's `:ns-regexp` does. The regular expression is JavaScript's,
+//! [`test_namespaces`] lists the namespaces of the `.lcljs`, `.cljs` and
+//! `.cljc` files under a build's source roots that a run selects: those named,
+//! and those whose name a regular expression finds a match in, `-test$` by
+//! default, as shadow-cljs's `:ns-regexp` does. The regular expression is
+//! JavaScript's,
 //! the dialect of `#"..."` in ClojureScript, so it is matched in a V8 heap.
 //! [`runner_sources`] writes the entry namespace that requires them, records
 //! the summary `cljs.test` reports when the run ends, and runs them, and
@@ -40,8 +41,8 @@ pub const CONSOLE_NAMESPACE: &str = "light-cljs.test-console";
 /// `true` when every test passed, `false` otherwise.
 const RESULT_GLOBAL: &str = "lightCljsTestPassed";
 
-/// The namespace of every `.cljs` and `.cljc` file under `roots`, named by
-/// its path as a require resolves it (`app/sum_test.cljs` is
+/// The namespace of every `.lcljs`, `.cljs` and `.cljc` file under `roots`,
+/// named by its path as a require resolves it (`app/sum_test.cljs` is
 /// `app.sum-test`), sorted and without duplicates. Hidden directories and
 /// directories reached through a symbolic link are skipped; a root that does
 /// not exist is an error.
@@ -82,7 +83,8 @@ fn walk(dir: &Path, segments: &mut Vec<String>, out: &mut Vec<String>) -> io::Re
             segments.pop();
         } else if is_file {
             let Some(stem) = name
-                .strip_suffix(".cljs")
+                .strip_suffix(".lcljs")
+                .or_else(|| name.strip_suffix(".cljs"))
                 .or_else(|| name.strip_suffix(".cljc"))
             else {
                 continue;
@@ -532,5 +534,33 @@ mod tests {
     #[test]
     fn json_strings_escape_quotes_and_controls() {
         assert_eq!(json_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\u000a\"");
+    }
+
+    #[test]
+    fn source_namespaces_discovers_lcljs_cljs_and_cljc_without_duplicates() {
+        let root = std::env::temp_dir().join(format!("light-test-ns-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::write(
+            root.join("app/only_lcljs_test.lcljs"),
+            "(ns app.only-lcljs-test)",
+        )
+        .unwrap();
+        fs::write(root.join("app/both_test.lcljs"), "(ns app.both-test)").unwrap();
+        fs::write(root.join("app/both_test.cljs"), "(ns app.both-test)").unwrap();
+        fs::write(root.join("app/plain_test.cljs"), "(ns app.plain-test)").unwrap();
+        fs::write(root.join("app/shared_test.cljc"), "(ns app.shared-test)").unwrap();
+        fs::write(root.join("app/ignored_test.clj"), "(ns app.ignored-test)").unwrap();
+        let names = source_namespaces(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(
+            names,
+            [
+                "app.both-test",
+                "app.only-lcljs-test",
+                "app.plain-test",
+                "app.shared-test",
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

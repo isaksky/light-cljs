@@ -710,6 +710,26 @@ fn resolution_and_views() {
         ]
     );
     assert_eq!(shadowed.stat("cache.hits"), 1);
+    project.write(
+        "lib.lcljs",
+        "(ns lib) (def value #?(:lcljs :lcljs :cljs :cljs))",
+    );
+    let (lcljs, printed) = project.checked("main", &[]);
+    assert_eq!(printed, "1 :lcljs\n");
+    assert_eq!(
+        lcljs.rows(),
+        [
+            "lib miss source: source changed",
+            "user miss dependencies: dependency lib changed",
+            "main miss dependencies: dependency user changed",
+        ]
+    );
+    assert_eq!(lcljs.stat("cache.hits"), 1);
+    project.cached("main", &[]).assert_all_hits(4);
+    project.remove("lib.lcljs");
+    let (reverted, printed) = project.checked("main", &[]);
+    assert_eq!(printed, "1 :cljs\n");
+    reverted.assert_all_hits(4);
 
     // A macro provider's alias names what its expansions call.
     let project = Project::new(&[
