@@ -1645,3 +1645,137 @@ fn repl_requires_and_calls_bundled_standard_namespaces_after_startup() {
         "[4 3 true]"
     );
 }
+
+#[cfg(light_v8)]
+/// Connected REPL with `.lcljs` and two-file namespaces (warm-cached startup):
+/// - `(in-ns 'app.two)` sees definitions, macros, and aliases from BOTH halves;
+/// - Var `:file` metadata names the right half;
+/// - Runtime error stack traces map frames from each half to its own file & line;
+/// - `(require '[app.late :as late])` and `:reload` load/reload both halves;
+/// - Errors in either half during require/reload report against the right file.
+#[test]
+fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
+    let dir = TempDir::new("dev-repl-two-file");
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(
+        src.join("app/helper.cljs"),
+        "(ns app.helper)\n(def h-val \"from-helper\")\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/other.lcljs"),
+        "(ns app.other)\n(def o-val #?(:lcljs \"from-other\" :cljs \"wrong\"))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.cljc"),
+        "(ns app.two (:require [app.helper :as h]))\n\
+         (defmacro wrap-pair [x] `(vector \"macro\" ~x))\n\
+         (defn cljc-fn [] h/h-val)\n\
+         (defn cljc-throw []\n\
+           (throw (js/Error. \"cljc-boom\")))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.lcljs"),
+        "(ns app.two (:require [app.other :as o]))\n\
+         (defn rt-fn [] (wrap-pair #?(:lcljs o/o-val :cljs \"wrong\")))\n\
+         (defn rt-throw []\n\
+           (throw (js/Error. \"rt-boom\")))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/main.lcljs"),
+        "(ns app.main (:require [app.two :as two]))\n\
+         (defn start [] (js/console.log (two/cljc-fn)))\n\
+         start\n",
+    )
+    .unwrap();
+
+    // Start with a persistent cache and restart warm so `DevSession::install`
+    // must merge both halves' `ns` forms (aliases `h` and `o`).
+    let cache = dir.join("cache").to_str().unwrap().to_owned();
+    let args = vec!["--cache-dir".to_owned(), cache];
+    let (process, lines, address) = Watch::spawn(&dir, "0", &args);
+    let mut watch = Watch {
+        dir,
+        process,
+        lines,
+        address,
+        args,
+    };
+    watch.restart();
+
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    // 1. `(in-ns 'app.two)` sees defs, macros, and aliases from BOTH halves.
+    assert_eq!(repl.value("(in-ns 'app.two)"), "nil");
+    assert_eq!(repl.value("(cljc-fn)"), "\"from-helper\"");
+    assert_eq!(repl.value("(rt-fn)"), "[\"macro\" \"from-other\"]");
+    assert_eq!(repl.value("(wrap-pair h/h-val)"), "[\"macro\" \"from-helper\"]");
+    assert_eq!(repl.value("[h/h-val o/o-val]"), "[\"from-helper\" \"from-other\"]");
+
+    // 2. Var `:file` metadata names the right half.
+    let cljc_file = repl.value("(:file (meta #'cljc-fn))");
+    assert!(cljc_file.contains("app/two.cljc"), "{cljc_file}");
+    let rt_file = repl.value("(:file (meta #'rt-fn))");
+    assert!(rt_file.contains("app/two.lcljs"), "{rt_file}");
+
+    // 3. Mapped error stack traces name `app/two.cljc:5` and `app/two.lcljs:4`.
+    let cljc_err = repl.eval("(cljc-throw)");
+    assert!(
+        cljc_err.iter().any(|l| l.contains("app/two.cljc:5:")),
+        "expected mapped stack naming app/two.cljc:5, got {cljc_err:#?}"
+    );
+    let rt_err = repl.eval("(rt-throw)");
+    assert!(
+        rt_err.iter().any(|l| l.contains("app/two.lcljs:4:")),
+        "expected mapped stack naming app/two.lcljs:4, got {rt_err:#?}"
+    );
+
+    // 4. Require and reload an unrequired two-file namespace `app.late`.
+    let late_cljc = watch.dir.join("src/app/late.cljc");
+    let late_lcljs = watch.dir.join("src/app/late.lcljs");
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro tag-late [x] `(str \"v1:\" ~x))\n(def cljc-v 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        &late_lcljs,
+        "(ns app.late)\n(defn show [] (tag-late #?(:lcljs cljc-v :cljs 0)))\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late])"), "nil");
+    assert_eq!(repl.value("(late/show)"), "\"v1:1\"");
+
+    // Edit `app/late.cljc` and reload via REPL `(require '[app.late :as late] :reload)`.
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro tag-late [x] `(str \"v2:\" ~x))\n(def cljc-v 2)\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late] :reload)"), "nil");
+    assert_eq!(repl.value("(late/show)"), "\"v2:2\"");
+
+    // 5. Errors during reload report against the failing half's file.
+    fs::write(&late_cljc, "(ns app.late)\n(defn broken [\n").unwrap();
+    let bad_cljc = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        bad_cljc.iter().any(|l| l.contains("app/late.cljc")),
+        "expected error naming app/late.cljc, got {bad_cljc:#?}"
+    );
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro tag-late [x] `(str \"v3:\" ~x))\n(def cljc-v 3)\n",
+    )
+    .unwrap();
+    fs::write(&late_lcljs, "(ns app.late)\n(defn show [\n").unwrap();
+    let bad_lcljs = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        bad_lcljs.iter().any(|l| l.contains("app/late.lcljs")),
+        "expected error naming app/late.lcljs, got {bad_lcljs:#?}"
+    );
+}
