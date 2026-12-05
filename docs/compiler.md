@@ -255,7 +255,17 @@ protocol method's dispatcher. An `extend-type`, `extend-protocol`, or `specify!`
 that extends only program-defined protocols emits `extendUserHost`,
 `extendUserType`, or `installUserMethods` instead of `extendType` or
 `extendInstance`, so it does not keep core-protocol patching, `hostExt`, or
-`installMethods` (`light-cljs-1201`). A generic operation's branch for one kind
+`installMethods` (`light-cljs-1201`). Likewise, when `with-meta` is not
+replaced, `with-meta` calls, reader metadata forms (`^{...}`), and
+constant-pooled `WithMeta` composites whose target is provably not a
+JavaScript function (its inferred type contains neither `fn` nor `host`,
+including `vec` and `set` results when core protocols are intact and no
+program type implements `IVector`/`ITransientCollection` or `ISet`) route
+through `collectionWithMeta` instead of `withMeta`, and `vec`/`set` strip
+metadata through `collectionWithMeta` (deferring function targets to
+`protocolHooks.clearMeta` only when `extendType` or `extendInstance` is
+kept), so non-function metadata sites do not retain `fnWithMeta` or `apply`
+(`light-cljs-1202`). A generic operation's branch for one kind
 of value is embedded only with a unit that builds that kind, and its protocol
 dispatch only with `installMethods`, which every protocol implementation goes
 through, so a program keeps of the runtime's collection, keyword and seq types

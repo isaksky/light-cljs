@@ -1583,7 +1583,22 @@ collection's host-facing methods only where it builds another kind of seq.
   building maps and sets install, so `(into [] ...)` keeps neither type.
   `-with-meta` of a function reaches `fnWithMeta` through
   `kindHooks.withMetaFn`, or `protocolHooks.fnWithMeta` with protocol
-  implementations, so `into` keeps no function metadata.
+  implementations, so `into` keeps no function metadata. Similarly
+  (`light-cljs-1202`), `vec` and `set` strip metadata through
+  `collectionWithMeta` and only reach `fnWithMeta` through
+  `protocolHooks.clearMeta` (an effect of `extendType`/`extendInstance`
+  when `vec` or `set` is kept, covering `extend-type`/`specify!` of `IVector`
+  or `ISet` onto functions); at `Advanced`, when `with-meta` is not replaced,
+  `with-meta` calls, reader metadata (`ExprKind::WithMeta`), and constant-pool
+  `Composite::WithMeta` entries whose target's inferred type contains neither
+  `fn` nor `host` route directly to `collectionWithMeta` (`Emitter::non_function_with_meta`),
+  while inference preserves non-function return types for `vec` (when core
+  slots are runtime-only and no type implements `IVector` or
+  `ITransientCollection`), `set` (when no type implements `ISet`), and
+  `with-meta` (for built-in classes, and for records/objects when no type
+  implements `IWithMeta`). Sites whose target may be a function or host value,
+  first-class `with-meta` values, and replaced `with-meta` keep `withMeta` and
+  `fnWithMeta`.
 - **Host-facing methods.** Without protocol implementations a vector answers
   iteration, `indexOf`, `lastIndexOf` and its `cnt` field from its items as
   `seq` walks them (`vectorStorage`, which includes the tail that the public

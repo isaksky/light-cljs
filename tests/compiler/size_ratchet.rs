@@ -851,3 +851,50 @@ fn clojure_core_protocols_drops_core_extension_patching_at_advanced() {
     }
     assert_eq!(printed(&prepared.emit_js()), fixture.printed);
 }
+
+/// light-cljs-1202: at `Advanced`, `clojure-zip` only attaches metadata to
+/// provably non-function values (vectors and `vec` results), so it routes
+/// through `collectionWithMeta` and drops `withMeta`, `fnWithMeta`, `apply`,
+/// `applyDirect`, `applyFixed`, `applyTo`, `makeIFn`, `MetaFnCell`,
+/// `ifnPrototype`, and `ifnInvokeEntry`.
+#[test]
+fn clojure_zip_drops_fn_with_meta_and_apply_at_advanced() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "clojure-zip")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let report = prepared.retention();
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    assert!(
+        units.contains(&"collectionWithMeta"),
+        "expected collectionWithMeta in clojure-zip:\n{report}"
+    );
+    for forbidden in [
+        "withMeta",
+        "fnWithMeta",
+        "fnWithMeta.meta",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "applyTo",
+        "makeIFn",
+        "MetaFnCell",
+        "ifnPrototype",
+        "ifnInvokeEntry",
+    ] {
+        assert!(
+            !units.contains(&forbidden),
+            "clojure-zip should drop `{forbidden}`:\n{report}"
+        );
+    }
+    assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+}
