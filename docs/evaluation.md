@@ -566,8 +566,8 @@ error. Warnings print before it as `--warnings` prints them (`WARNING:
 653..658)`). A step changes the manifest's namespaces and requires, and one
 that succeeds finds the hooks again in the program it compiled
 (light-cljs-287): a watch reload removes a namespace's deleted macros (for
-one-file and two-file namespaces alike), but does not remove its deleted Vars—
-a definition that gains `^:dev/after-load` is listed, one that loses its flag
+one-file and two-file namespaces alike), but does not remove its deleted Vars.
+A definition that gains `^:dev/after-load` is listed, one that loses its flag
 is not, and one deleted from the source stays defined in the retained program
 (so calling it emits no `undeclared-var` warning and a deleted hook stays
 listed). Without `--serve`, nothing is pushed to a running page, and a client
