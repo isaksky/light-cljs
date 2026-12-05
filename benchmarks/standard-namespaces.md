@@ -31,11 +31,11 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
 ## Setup (2026-12-05, unreserved)
 
 - **light-cljs baseline:** release V8 build at commit `89d65bd4` (`target/bench/light-cljs-89d65bd4`, SHA-256 `f7ea63e82e0cd892...`).
-- **light-cljs after empty `extendType` elimination (`light-cljs-1199`):** release V8 build with `src/rta.rs` empty-extension elimination (`SHA-256 ea032dc04a6a93b3...`, 1-minute load `7.33` unreserved).
-- **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`.
+- **light-cljs after empty `extendType` elimination (`light-cljs-1199`):** release V8 build built from `89d65bd4` plus the `src/rta.rs` change in commit `d49c857cb` (SHA-256 `ea032dc04a6a93b3...`; 1-minute load `7.33` unreserved for the size re-check, and recorded per row below for the like-for-like cached rebuilds).
+- **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
-- **Unreserved:** peer workers ran builds and test suites on the same machine; no run waited for a quiet machine. The 1-minute load average before every build is recorded per table row (ranged from `6.53` to `15.58`).
+- **Unreserved:** peer workers ran builds and test suites on the same machine; no run waited for a quiet machine. The 1-minute load average before every build is recorded per table row.
 - **Repetitions:** 5 alternated rounds per timed scenario (reversing compiler and program order on odd rounds). Tables show median with `(min-max)` range in parentheses.
 
 ## Output size (`advanced` / `release`)
@@ -61,9 +61,9 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
 
 With `light-cljs-1199`'s general empty-`extend-type` elimination in `src/rta.rs`, an unused `(:require [clojure.datafy])` drops `-49,127` raw bytes (`-14,314` `gzip -9` bytes, `385 -> 0` runtime units), matching `baseline-log` (`197` ECMAScript module bytes; `159` single-file bytes in `tests/compiler/size_ratchet.rs`). All five bundled standard namespaces (`clojure.core.protocols`, `clojure.datafy`, `clojure.data`, `clojure.zip`, `clojure.math`) now add `0` raw bytes at `advanced` when required but unused. The seven active benchmark programs (`prn`, `math`, `core-protocols`, `datafy`, `zip`, `data`, `all-five`) remain at the exact same output sizes after this change because every `extend-protocol` they include has at least one called method.
 
-## Build time and Node.js load time (`89d65bd4`, unreserved)
+## Build time and Node.js load time (unreserved)
 
-### Clean build (`advanced` / `release`, 5 alternated rounds, unreserved)
+### Clean build (`advanced` / `release`, `89d65bd4`, 5 alternated rounds, unreserved)
 
 | Program | light-cljs wall | light-cljs peak memory | shadow-cljs wall (fresh Java Virtual Machine) | shadow-cljs peak memory | 1-minute load before |
 |---|---:|---:|---:|---:|---:|
@@ -75,17 +75,33 @@ With `light-cljs-1199`'s general empty-`extend-type` elimination in `src/rta.rs`
 | `data` | 52.2 ms (50.8-55.6) | 43.8 MB (43.6-44.3) | 8.996 s (8.912-9.996) | 1115.8 MB (1017.1-1174.4) | 7.95-15.58 |
 | `all-five` | 66.0 ms (65.2-71.5) | 59.9 MB (58.0-61.7) | 9.293 s (9.121-9.682) | 1146.7 MB (1097.8-1177.4) | 7.95-14.62 |
 
-### Rebuild, nothing changed (cached, 5 alternated rounds, unreserved)
+### Rebuild, nothing changed: `compile` (cached, `89d65bd4` + `d49c857cb`, 5 alternated rounds, unreserved)
 
-| Program | light-cljs `compile` | light-cljs `release` | light-cljs `release` peak memory | shadow-cljs command-line `compile` (fresh Java Virtual Machine) | shadow-cljs peak memory | 1-minute load before |
-|---|---:|---:|---:|---:|---:|---:|
-| `prn` | 21.0 ms (19.4-22.7) | 19.6 ms (7.9-19.9) | 18.3 MB (9.8-18.5) | 4.423 s (4.206-4.467) | 746.6 MB (696.7-754.3) | 7.02-9.55 |
-| `math` | 23.1 ms (21.8-24.7) | 20.9 ms (8.7-22.2) | 20.6 MB (12.3-20.7) | 4.362 s (4.301-4.454) | 739.3 MB (670.6-743.7) | 6.86-9.55 |
-| `core-protocols` | 21.1 ms (20.4-23.0) | 22.0 ms (7.9-23.0) | 18.9 MB (10.2-19.0) | 4.443 s (4.342-4.742) | 734.7 MB (654.1-745.3) | 6.79-9.55 |
-| `datafy` | 21.2 ms (20.7-23.9) | 23.5 ms (22.8-26.8) | 19.8 MB (19.6-20.0) | 4.507 s (4.344-4.753) | 691.9 MB (677.7-743.8) | 7.02-9.55 |
-| `zip` | 21.7 ms (21.3-23.0) | 24.1 ms (8.0-25.7) | 20.0 MB (10.9-20.5) | 4.522 s (4.313-5.806) | 732.6 MB (650.2-764.2) | 7.02-9.55 |
-| `data` | 23.4 ms (22.3-23.6) | 26.2 ms (9.0-30.6) | 20.4 MB (11.4-20.5) | 4.452 s (4.312-4.778) | 732.1 MB (653.6-747.6) | 6.93-9.55 |
-| `all-five` | 27.2 ms (26.5-33.1) | 29.8 ms (11.9-31.1) | 23.0 MB (14.4-23.0) | 4.432 s (4.370-4.515) | 736.7 MB (695.9-747.5) | 6.53-9.55 |
+Both compilers use the same `light-cljs.edn` (`:target :esm`) and `shadow-cljs.edn` (`:target :node-script`) build definitions as the other scenarios, with a warm per-build cache (`light-cljs compile <id> --cache-dir ...` vs. `clojure -M:shadow compile <id>`):
+
+| Program | light-cljs `compile` wall | light-cljs `compile` peak memory | shadow-cljs `compile` wall (fresh Java Virtual Machine) | shadow-cljs `compile` peak memory | 1-minute load before |
+|---|---:|---:|---:|---:|---:|
+| `prn` | 22.2 ms (21.9-24.5) | 19.6 MB (19.5-19.9) | 5.552 s (4.576-8.117) | 657.2 MB (581.6-756.9) | 12.59-18.73 |
+| `math` | 25.3 ms (24.1-28.8) | 22.8 MB (22.7-23.1) | 5.268 s (4.421-6.528) | 649.3 MB (576.6-752.4) | 12.59-18.73 |
+| `core-protocols` | 23.2 ms (22.7-25.3) | 19.4 MB (19.3-19.5) | 6.153 s (4.379-6.706) | 612.7 MB (606.8-675.7) | 12.22-18.73 |
+| `datafy` | 26.2 ms (21.8-35.9) | 20.2 MB (20.1-20.5) | 5.852 s (4.356-6.006) | 598.0 MB (585.9-746.7) | 11.65-18.73 |
+| `zip` | 25.4 ms (22.8-38.5) | 21.0 MB (20.9-21.2) | 5.032 s (4.491-5.677) | 635.1 MB (589.6-760.2) | 11.67-18.82 |
+| `data` | 26.3 ms (24.4-29.7) | 20.8 MB (20.8-21.0) | 5.548 s (5.020-7.204) | 617.4 MB (580.7-757.4) | 11.06-18.77 |
+| `all-five` | 31.6 ms (29.4-113.7) | 25.6 MB (25.3-26.4) | 5.634 s (4.350-7.137) | 648.3 MB (610.9-754.9) | 10.65-18.75 |
+
+### Rebuild, nothing changed: `release` (cached, `89d65bd4` + `d49c857cb`, 5 alternated rounds, unreserved)
+
+Like-for-like cached `release` rebuilds (`light-cljs release <id> --cache-dir ...`, which reuses its cached final output, vs. `clojure -M:shadow release <id>`, which reuses cached namespace compilation (`0 compiled`) and still runs Closure Compiler):
+
+| Program | light-cljs `release` wall | light-cljs `release` peak memory | shadow-cljs `release` wall (fresh Java Virtual Machine) | shadow-cljs `release` peak memory | 1-minute load before |
+|---|---:|---:|---:|---:|---:|
+| `prn` | 9.8 ms (7.8-69.2) | 10.2 MB (10.2-11.1) | 7.905 s (6.398-8.778) | 746.8 MB (657.5-964.1) | 10.04-18.77 |
+| `math` | 12.1 ms (9.5-16.8) | 12.7 MB (12.5-13.0) | 7.646 s (6.888-11.162) | 762.5 MB (673.3-996.9) | 9.40-18.75 |
+| `core-protocols` | 10.7 ms (8.4-14.0) | 10.7 MB (10.6-10.8) | 8.257 s (7.089-8.813) | 747.5 MB (704.1-967.0) | 10.04-18.75 |
+| `datafy` | 11.8 ms (8.3-13.1) | 10.8 MB (10.6-11.1) | 7.841 s (7.175-11.056) | 815.4 MB (628.3-959.1) | 10.04-18.75 |
+| `zip` | 12.1 ms (8.6-12.9) | 11.5 MB (11.3-11.6) | 7.951 s (7.095-10.544) | 904.3 MB (622.4-934.7) | 10.04-19.40 |
+| `data` | 13.2 ms (9.7-13.8) | 12.3 MB (12.1-12.3) | 8.167 s (6.931-9.865) | 744.2 MB (639.4-886.2) | 10.04-19.70 |
+| `all-five` | 20.9 ms (12.8-71.6) | 15.0 MB (14.7-15.5) | 8.122 s (7.714-9.865) | 849.8 MB (649.6-1003.3) | 10.04-20.72 |
 
 ### shadow-cljs `compile` in one resident Java Virtual Machine (nothing changed, 5 rounds, unreserved)
 
@@ -101,7 +117,7 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
 | `data` | 243.3 ms (210.8-251.5) | 349.9 ms (322.4-400.1) | 7.56-8.12 |
 | `all-five` | 225.8 ms (209.2-271.7) | 368.4 ms (334.3-390.2) | 7.56-8.12 |
 
-### Node.js load time (`advanced` / `release`, 5 alternated rounds, unreserved)
+### Node.js load time (`advanced` / `release`, `89d65bd4`, 5 alternated rounds, unreserved)
 
 | Program | light-cljs first output | light-cljs wall | light-cljs peak memory | shadow-cljs first output | shadow-cljs wall | shadow-cljs peak memory | 1-minute load before |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -117,11 +133,16 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
 
 ### Where light-cljs wins
 
-- **Clean build time and peak memory (every program):** `20.0-66.0 ms` wall at `18.8-59.9 MB` peak memory vs. shadow-cljs `8.915-9.293 s` (fresh Java Virtual Machine) at `1,114.2-1,166.9 MB` peak memory (**141x-447x faster**, **19x-61x lower peak memory**). Requiring a bundled standard namespace adds `+27.5` to `+46.0 ms` to a clean build (mostly fixed V8 macro-host startup for non-native macros such as `defprotocol`/`extend-protocol`/`defrecord`/`assert`).
-- **Cached rebuild, nothing changed (every program, including vs. resident Java Virtual Machine):** `19.6-29.8 ms` (`release`) and `21.0-27.2 ms` (`compile`) at `18.3-23.0 MB` peak memory vs. shadow-cljs command-line `4.362-4.522 s` (`691.9-746.6 MB`) and resident-Java-Virtual-Machine shadow-cljs `225.8-246.8 ms` (`975.7 MB` resident process) — **7.6x-12.0x faster than resident-Java-Virtual-Machine shadow-cljs** at **~42x-53x lower peak memory**.
-- **Output size on `prn`, `math`, and unused requires:** `prn` is `28,747` vs. `90,085` raw (`3.1x` smaller) and `8,606` vs. `19,295` `gzip -9` (`2.2x` smaller); `math` is `28,480` vs. `90,363` raw (`3.2x` smaller, `-267` vs. `+278` delta) and `8,675` vs. `19,455` `gzip -9` (`+69` vs. `+160` delta); `unused-datafy` (after `light-cljs-1199`) is `197` vs. `89,379` raw (`+0` delta, `453x` smaller) and `193` vs. `19,023` `gzip -9`.
+- **Clean build time and peak memory (every program):** `20.0-66.0 ms` wall at `18.8-59.9 MB` peak memory vs. shadow-cljs `8.915-9.293 s` (fresh Java Virtual Machine) at `1,114.2-1,166.9 MB` peak memory (**141x-447x faster**, **19x-61x lower peak memory**). Requiring a bundled standard namespace adds `+27.5` to `+46.0 ms` to a clean build (mostly fixed V8 macro-host startup for JavaScript-expanded macros such as `defprotocol`/`extend-protocol`/`defrecord`/`assert`).
+- **Cached rebuild, nothing changed (every program, like-for-like `compile` and `release`, including vs. resident Java Virtual Machine `compile`):**
+  - `compile`: `22.2-31.6 ms` at `19.4-25.6 MB` peak memory vs. shadow-cljs command-line `compile` `5.032-6.153 s` (`598.0-657.2 MB`, **178x-265x faster**, **25x-34x lower peak memory**) and resident-Java-Virtual-Machine shadow-cljs `compile` `225.8-246.8 ms` (`975.7 MB` resident process, **7.1x-10.6x faster** at **38x-50x lower peak memory**).
+  - `release`: `9.8-20.9 ms` at `10.2-15.0 MB` peak memory (reusing cached output) vs. shadow-cljs command-line `release` `7.646-8.257 s` (`744.2-904.3 MB`, **389x-807x faster**, **57x-79x lower peak memory**).
+- **Output size on `prn`, `math`, and unused requires:** `prn` is `28,747` vs. `90,085` raw (`3.1x` smaller) and `8,606` vs. `19,295` `gzip -9` (`2.2x` smaller); `math` is `28,480` vs. `90,363` raw (`3.2x` smaller, `-267` vs. `+278` delta) and `8,675` vs. `19,455` `gzip -9` (`+69` vs. `+160` delta); `unused-datafy` (after `light-cljs-1199`) is `197` vs. `89,379` raw (`+0` delta, `454x` smaller) and `193` vs. `19,023` `gzip -9`.
 - **Raw output size on `core-protocols`:** `84,267` vs. `96,991` raw (`12,724` bytes smaller), though `gzip -9` and delta vs. `prn` lose (below).
-- **Node.js load time on `math`, `core-protocols`, `datafy`, `zip`:** medians are `0.2-2.8 ms` faster than shadow-cljs on first output (`54.9-58.4 ms` vs. `57.8-60.6 ms`), with overlapping min-max ranges.
+
+### Within unreserved noise (overlapping min-max ranges)
+
+- **Node.js load time (first output and total wall time, all seven programs):** every program's min-max range overlaps between light-cljs and shadow-cljs under unreserved load (`math` `-2.9 ms` median, `datafy` `-2.8 ms`, `core-protocols` `-0.8 ms`, `zip` `-0.2 ms`, `prn` `+0.9 ms`, `data` `+2.5 ms`, `all-five` `+3.7 ms` on first output). Differences in both directions fall within unreserved noise, so none are claimed as wins; the largest slower medians (`data` `+2.5 ms` first output / `+2.7 ms` wall and `all-five` `+3.7 ms` first output / `+4.4 ms` wall) track those programs' larger emitted bundles.
 
 ### Where light-cljs loses (and `--size-report` causes)
 
@@ -136,9 +157,12 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      - `rt$withMeta` keeps **`202` units (`31,910 B`)**, pulling `fnWithMeta` -> `apply` (`2,538 B`), `applyDirect` (`1,376 B`), `applyFixed` (`816 B`), `ifnInvokeEntry` (`368 B`), `ifnPrototype` (`305 B`), even though every `with-meta` site in the program operates on a vector and `src/js_runtime.js` already provides `collectionWithMeta` for non-function values (`vec` itself also calls `withMeta(value, null)` after `isVector(value)`). Follow-up: **`light-cljs-1202`**.
      - `rt$vec(...)` keeps **`297` units (`47,038 B`)** because `vec` delegates to generic `into(vector(), value)`, dragging in `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, and (because the program also uses small array maps) `makeMap.transient`, `makeMap.assocTransient`, `makeMap.intoMap`, `PersistentHashMapValue`, `hashNodeAssoc` (`1,660 B`), and `hashNodeAssocTransient` (`1,585 B`). Follow-up: **`light-cljs-1203`**.
 4. **`datafy` (raw `109,883` vs. `100,196`, `+9,687 B`; `gzip -9` `30,972` vs. `21,718`, `+9,254 B`):**
-   - `--size-report`: `809` of `2,342` runtime units (`108,392` runtime bytes): `rt$extendType` (`308` units, `34,895 B`; `light-cljs-1201`), `rt$varyMeta(...)` (`59` units, `12,013 B`, pulling `apply`/`applyDirect`/`applyFixed`/`fnWithMeta`), and `rt$assoc` escaped as a first-class value to `(vary-meta v assoc ::obj x)` (`290` units, `38,450 B`, pulling `assoc.variadic`, `PersistentHashMapValue`, `hashNodeAssoc`, `KeySeqCell`). Additionally, `Var` extended alone (`RootUse::Extend`) directly requires `makeVar` -> `apply` (`36.4 KB` when `apply` is not already kept).
-   - Follow-up: **`light-cljs-1204`** (lower fixed-arity `vary-meta` and decouple `Var` prototype from `makeVar`), plus `light-cljs-1201`.
-5. **`data` (raw `172,334` vs. `113,587`, `+58,747 B`; `gzip -9` `46,298` vs. `23,969`, `+22,329 B`) and `all-five` (raw `185,924` vs. `121,229`, `+64,695 B`; `gzip -9` `50,432` vs. `26,295`, `+24,137 B`), plus Node.js load time (`+2.5` to `+3.7 ms` first output and `+2.5 MB` peak memory):**
-   - `--size-report`: `1,149` of `2,342` runtime units (`167,619` runtime bytes) for `data` and `1,231` units (`177,209` runtime bytes) for `all-five`, combining `light-cljs-1201`–`light-cljs-1204` with `rt$assocSite(...)` (`194-221` units, `28,884-34,725 B`), `rt$apply(...)` (`155` units, `25,108 B` in `data`), `rt$disj` (`92-100` units, `13,952-14,826 B`), `rt$remove(...)` (`99` units, `13,726-14,133 B`, pulling full transducer and chunked/lazy sequence machinery for 2-arity `(remove pred coll)`), and un-mangled keyed runtime property names (`cljs$core$...$<key>`) across ~1,200 retained units (whereas Closure Compiler's `RenameProperties` mangles internal property names to 1-2 characters).
-   - Follow-up: **`light-cljs-1205`** (in addition to `light-cljs-1201`–`light-cljs-1204`).
-6. **`prn` Node.js load median (`57.3 ms` vs. `56.4 ms` first output, `+0.9 ms`, overlapping ranges `53.7-59.8` vs. `55.0-60.7 ms`):** within unreserved noise (light-cljs's `prn` bundle is 3.1x smaller; the `:esm` dynamic/module runner adds a small module-resolution overhead vs. CommonJS `:node-script`).
+   - `--size-report`: `809` of `2,342` runtime units (`108,392` runtime bytes): `rt$extendType` (`308` units, `34,895 B`; `light-cljs-1201`), `rt$varyMeta(...)` (`59` units, `12,013 B`, pulling `apply`/`applyDirect`/`applyFixed`/`fnWithMeta`), and `rt$assoc` escaped as a first-class value to `(vary-meta v assoc ::obj x)` (`290` units, `38,450 B`, pulling `assoc.variadic`, `PersistentHashMapValue`, `hashNodeAssoc`, `KeySeqCell`). Additionally, extending a called protocol onto `Var` alone (`RootUse::Extend`, without constructing any `Var`) retains **`273` units (`36,353 B`)** under `rt$Var (extended)` because `Var` in `src/js_runtime.js` directly requires `makeVar` -> `apply`.
+   - Follow-ups: **`light-cljs-1204`** (lower fixed-arity `vary-meta` calls at `advanced`), **`light-cljs-1206`** (decouple `Var` prototype from `makeVar` and `apply` when `Var` is only extended at `advanced`), plus **`light-cljs-1201`**.
+5. **`data` (raw `172,334` vs. `113,587`, `+58,747 B`; `gzip -9` `46,298` vs. `23,969`, `+22,329 B`) and `all-five` (raw `185,924` vs. `121,229`, `+64,695 B`; `gzip -9` `50,432` vs. `26,295`, `+24,137 B`):**
+   - `--size-report`: `1,149` of `2,342` runtime units (`167,619` runtime bytes) for `data` and `1,231` units (`177,209` runtime bytes) for `all-five`. Beyond `light-cljs-1201` (`rt$extendType` `17,808-34,917 B`) and `light-cljs-1203` (`rt$vec(...)` `21,079-22,775 B`), the remaining size comes from:
+     - `rt$remove(...)` (`99` units, `14,133 B` in `data` / `13,726 B` in `all-five`): `remove` delegates to `filter`, whose single unit unconditionally requires 1-arity transducer units (`transform`, `reducingFunction`, `fixedFn1`, `fixedFn2`) and chunked-sequence/range units (`ChunkedCons`, `ArrayChunkCell`, `RangeCell`, `IntegerRangeCell`, `forceRangeChunk`, `ownedChunkFirst`, `ownedChunkRest`) even when only 2-arity `(remove nil? ...)` is called. Follow-up: **`light-cljs-1205`**.
+     - `rt$disj` (`100` units, `14,826 B` in `data` / `92` units, `13,952 B` in `all-five`) and `rt$assocSite(...)` (`194` units, `28,884 B` in `data` / `221` units, `34,725 B` in `all-five`): `disjOf` unconditionally requires `setDisjoin` (`PersistentHashSetValue`, `setPrototype`, `PersistentHashSetValue.reduceSlot`, `lookup.sets`, `hashNodeAssoc`, `hashNodeRemove`) and `dissoc` (which in turn activates `arrayMapDissoc` and `hashMapDissoc` on `PersistentArrayMapValue`/`PersistentHashMapValue`), and `collectionWithMeta` (reached via `assocSite`) unconditionally requires `setQueueCopy`, `vectorCellCopy`, `mapCellCopy`, `vars`, `metaFunctions`, and `reifyCells`. Follow-up: **`light-cljs-1207`**.
+     - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).
+     - Note on property names: keyed runtime property names are already given short per-build names at `advanced` (`light-cljs-1048`); in `data`, only `120` unkeyed host-facing `cljs$*` names (`cljs$lang$maxFixedArity`, `cljs$core$IFn$_invoke$arity$N`, `cljs$lang$applyTo`, and protocol lookup keys) appear, totalling `3,446` raw bytes.
+6. **Node.js load peak memory:** light-cljs uses higher peak memory than shadow-cljs with non-overlapping min-max ranges on `data` (`46.5` vs. `44.0 MB`, `+2.5 MB`, ranges `46.0-47.2` vs. `43.6-45.8 MB`) and `all-five` (`47.1` vs. `44.6 MB`, `+2.5 MB`, ranges `46.7-49.0` vs. `44.1-46.4 MB`), a `+2.1 MB` higher median on `datafy` (`45.2` vs. `43.1 MB`, ranges `45.0-45.7` vs. `43.0-45.5 MB`), and smaller higher medians within overlapping ranges on `zip` (`44.2` vs. `43.6 MB`, `+0.6 MB`), `core-protocols` (`44.5` vs. `44.1 MB`, `+0.4 MB`), and `prn` (`43.1` vs. `43.0 MB`, `+0.1 MB`). Only `math` has a lower median (`42.7` vs. `43.2 MB`, `-0.5 MB`, overlapping ranges). The larger peak memory on `datafy`, `data`, and `all-five` tracks their larger emitted bundles (`109.9-185.9 KB` vs. `100.2-121.2 KB`).
