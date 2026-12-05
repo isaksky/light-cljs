@@ -927,8 +927,11 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     }
 
     // :cljs-warnings makes the undeclared Var a warning, as --warnings does.
-    let warning = "WARNING: Use of undeclared Var app.broken/no-such-function [undeclared-var] \
-                   (source 0, bytes 18..34)";
+    let warning = format!(
+        "WARNING: {}:3:2: Use of undeclared Var app.broken/no-such-function [undeclared-var] \
+         (bytes 18..34)",
+        project.join("src/app/broken.cljs").display()
+    );
     fails(&project, &["release", "broken"]);
     for args in [
         &[

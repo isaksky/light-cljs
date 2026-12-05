@@ -3473,7 +3473,10 @@ Embedding callers can use `analyzer::analyze_with_warnings`,
 and a mutable `Vec<analyzer::AnalysisWarning>`. `checked_arrays: true` retains
 static operand diagnostics; `array_checks: analyzer::CheckedArrays::Warn` or
 `Error` additionally selects runtime validation. Each diagnostic contains a kind,
-message, source index, and byte span. Diagnostics already collected remain
+message, source index, byte span, and (when known) its originating file path
+(`file`) and 1-based `(line, byte_column)` (`line_column`). The CLI prints each
+warning as `WARNING: <file>:<line>:<column>: <message> [<kind>] (bytes <start>..<end>)`
+(prefixed with `[:ID] ` for named watched builds). Diagnostics already collected remain
 available when a later error stops compilation. Warning collection includes
 undeclared Vars and namespaces (`resolve` suppresses `undeclared-ns` and
 `undeclared-var` as a quiet binding probe without falling back to host globals,

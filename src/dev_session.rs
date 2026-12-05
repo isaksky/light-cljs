@@ -898,11 +898,7 @@ impl DevSession {
             let warnings: Vec<_> = std::mem::take(&mut staged.warnings)
                 .into_iter()
                 .map(|w| {
-                    let src = if w.file.as_deref() == Some(cljc_input.file.as_str()) {
-                        &cljc_src
-                    } else {
-                        &rt_src
-                    };
+                    let src = if w.compile_half { &cljc_src } else { &rt_src };
                     EvalDiagnostic {
                         message: format!("{} [{}]", w.message, w.kind),
                         location: src.span(w.span),

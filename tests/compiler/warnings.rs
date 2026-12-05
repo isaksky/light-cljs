@@ -1096,3 +1096,390 @@ fn unreachable_lcljs_reader_branch_warns_under_warning_mode_and_dev_builds() {
     assert!(err.contains("reader conditionals"), "{err}");
     assert!(cljs_diags.is_empty(), "{cljs_diags:#?}");
 }
+
+#[test]
+fn warnings_name_source_path_and_line_column_for_every_source_kind() {
+    use std::{
+        fs,
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let dir = TempDir::new("warnings-every-source-kind");
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("app")).unwrap();
+
+    fs::write(src.join("solo.cljs"), "(ns solo)\n(def ok 1)\n").unwrap();
+    fs::write(
+        src.join("app/one.cljs"),
+        "(ns app.one)\n(defn f [] missing-one-cljs)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/lone.cljc"),
+        "(ns app.lone)\n(defn f [] #?(:cljs 1 :lcljs 2))\n(defn g [] missing-lone-cljc)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/lonel.lcljs"),
+        "(ns app.lonel)\n(defn h [] #?(:cljs 1 :lcljs 2))\n(defn k [] missing-lonel-lcljs)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/pair_cljs.cljc"),
+        "(ns app.pair-cljs)\n(defn pc [] #?(:cljs 1 :lcljs 2))\n(defn pb [] missing-pair-cljc)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/pair_cljs.cljs"),
+        "(ns app.pair-cljs)\n(defn pr [] (pc))\n(defn prb [] missing-pair-cljs)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/pair_lcljs.cljc"),
+        "(ns app.pair-lcljs)\n(defn qc [] #?(:cljs 1 :lcljs 2))\n(defn qb [] missing-ql-cljc)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/pair_lcljs.lcljs"),
+        "(ns app.pair-lcljs)\n(defn qr [] #?(:cljs (qc) :lcljs 0))\n(defn qrb [] missing-ql-lcljs)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/lazy_mod.lcljs"),
+        "(ns app.lazy-mod)\n(defn lz [] #?(:cljs 1 :lcljs 2))\n(defn lzb [] missing-lazy-lcljs)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/main.lcljs"),
+        "(ns app.main\n\
+           (:require [solo :as s]\n\
+                     [app.one :as o]\n\
+                     [app.lone :as l]\n\
+                     [app.lonel :as ll]\n\
+                     [app.pair-cljs :as pc]\n\
+                     [app.pair-lcljs :as pl]\n\
+                     [light.lazy :as lazy]))\n\
+         (def loader (lazy/loadable app.lazy-mod/lz))\n\
+         (defn start [] [s/ok (o/f) (l/f) (ll/h) (pc/pr) (pl/qr) loader])\n\
+         start\n",
+    )
+    .unwrap();
+
+    let canon = |rel: &str| {
+        light_cljs::canonical_path::canonicalize(src.join(rel))
+            .unwrap()
+            .display()
+            .to_string()
+    };
+    let solo = canon("solo.cljs");
+    let one = canon("app/one.cljs");
+    let lone = canon("app/lone.cljc");
+    let lonel = canon("app/lonel.lcljs");
+    let pair_cljc = canon("app/pair_cljs.cljc");
+    let pair_cljs = canon("app/pair_cljs.cljs");
+    let pair_l_cljc = canon("app/pair_lcljs.cljc");
+    let pair_l_lcljs = canon("app/pair_lcljs.lcljs");
+    let lazy_mod = canon("app/lazy_mod.lcljs");
+
+    let expected_lines = vec![
+        format!(
+            "WARNING: {solo}:1:5: solo is a single segment namespace [single-segment-namespace] (bytes 4..8)"
+        ),
+        format!(
+            "WARNING: {one}:2:12: Use of undeclared Var app.one/missing-one-cljs [undeclared-var] (bytes 24..40)"
+        ),
+        format!(
+            "WARNING: {lone}:2:23: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 36..42)"
+        ),
+        format!(
+            "WARNING: {lone}:3:12: Use of undeclared Var app.lone/missing-lone-cljc [undeclared-var] (bytes 58..75)"
+        ),
+        format!(
+            "WARNING: {lonel}:2:23: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 37..43)"
+        ),
+        format!(
+            "WARNING: {lonel}:3:12: Use of undeclared Var app.lonel/missing-lonel-lcljs [undeclared-var] (bytes 59..78)"
+        ),
+        format!(
+            "WARNING: {pair_cljc}:2:24: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 42..48)"
+        ),
+        format!(
+            "WARNING: {pair_cljc}:3:13: Use of undeclared Var app.pair-cljs/missing-pair-cljc [undeclared-var] (bytes 65..82)"
+        ),
+        format!(
+            "WARNING: {pair_cljs}:3:14: Use of undeclared Var app.pair-cljs/missing-pair-cljs [undeclared-var] (bytes 50..67)"
+        ),
+        format!(
+            "WARNING: {pair_l_cljc}:2:24: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 43..49)"
+        ),
+        format!(
+            "WARNING: {pair_l_cljc}:3:13: Use of undeclared Var app.pair-lcljs/missing-ql-cljc [undeclared-var] (bytes 66..81)"
+        ),
+        format!(
+            "WARNING: {pair_l_lcljs}:2:27: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 46..52)"
+        ),
+        format!(
+            "WARNING: {pair_l_lcljs}:3:14: Use of undeclared Var app.pair-lcljs/missing-ql-lcljs [undeclared-var] (bytes 70..86)"
+        ),
+        format!(
+            "WARNING: {lazy_mod}:2:24: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 41..47)"
+        ),
+        format!(
+            "WARNING: {lazy_mod}:3:14: Use of undeclared Var app.lazy-mod/missing-lazy-lcljs [undeclared-var] (bytes 65..83)"
+        ),
+    ];
+    let expected = format!("{}\n", expected_lines.join("\n"));
+
+    let src_arg = src.to_str().unwrap();
+    let cache_dir = dir.join("cache");
+    let cache_arg = cache_dir.to_str().unwrap();
+    let dev_out = dir.join("dev-out");
+    let dev_out_arg = dev_out.to_str().unwrap();
+
+    let runs: &[(&str, &[&str])] = &[
+        (
+            "compile --no-cache --jobs 1",
+            &[
+                "compile",
+                "--no-cache",
+                "--warnings",
+                "--jobs",
+                "1",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                src_arg,
+            ],
+        ),
+        (
+            "compile --no-cache --jobs 4",
+            &[
+                "compile",
+                "--no-cache",
+                "--warnings",
+                "--jobs",
+                "4",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                src_arg,
+            ],
+        ),
+        (
+            "compile cached (cold)",
+            &[
+                "compile",
+                "--cache-dir",
+                cache_arg,
+                "--warnings",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                src_arg,
+            ],
+        ),
+        (
+            "compile cached (warm)",
+            &[
+                "compile",
+                "--cache-dir",
+                cache_arg,
+                "--warnings",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                src_arg,
+            ],
+        ),
+        (
+            "release --no-cache",
+            &[
+                "release",
+                "--no-cache",
+                "--warnings",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                src_arg,
+            ],
+        ),
+        (
+            "compile dev --out-dir",
+            &[
+                "compile",
+                "--no-cache",
+                "--out-dir",
+                dev_out_arg,
+                "--entry",
+                "app.main",
+                "--source-paths",
+                src_arg,
+            ],
+        ),
+    ];
+
+    for (label, args) in runs {
+        let out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(*args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{label}: {stderr}");
+        assert!(!stderr.contains("(source "), "{label}: {stderr}");
+        assert_eq!(stderr, expected, "{label}");
+    }
+
+    // `debug analyze` and `debug compile` name `-e`, stdin, and file paths with line:column.
+    let debug_text = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["debug", "analyze", "--warnings", "-e", "missing-text"])
+        .output()
+        .unwrap();
+    assert!(debug_text.status.success());
+    assert_eq!(
+        String::from_utf8(debug_text.stderr).unwrap(),
+        "WARNING: <text>.cljc:1:1: Use of undeclared Var cljs.user/missing-text [undeclared-var] (bytes 0..12)\n"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["debug", "compile", "--warnings", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"(+ 1 2)\nmissing-stdin\n")
+        .unwrap();
+    let debug_stdin = child.wait_with_output().unwrap();
+    assert!(debug_stdin.status.success());
+    assert_eq!(
+        String::from_utf8(debug_stdin.stderr).unwrap(),
+        "WARNING: <stdin>.cljc:2:1: Use of undeclared Var cljs.user/missing-stdin [undeclared-var] (bytes 8..21)\n"
+    );
+
+    let debug_file_path = dir.join("snippet.cljs");
+    fs::write(&debug_file_path, "(+ 1 2)\nmissing-file\n").unwrap();
+    let debug_file = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["debug", "compile", "--warnings"])
+        .arg(&debug_file_path)
+        .output()
+        .unwrap();
+    assert!(debug_file.status.success());
+    assert_eq!(
+        String::from_utf8(debug_file.stderr).unwrap(),
+        format!(
+            "WARNING: {}:2:1: Use of undeclared Var cljs.user/missing-file [undeclared-var] (bytes 8..20)\n",
+            debug_file_path.display()
+        )
+    );
+
+    // Warnings collected before a later compilation error still name their file and line:column.
+    fs::write(
+        src.join("app/broken_main.cljs"),
+        "(ns app.broken-main (:require [app.one :as o] [app.lone :as l]))\n(recur 1)\n",
+    )
+    .unwrap();
+    let failing = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "compile",
+            "--no-cache",
+            "--warnings",
+            "--entry",
+            "app.broken-main",
+            "--source-paths",
+            src_arg,
+        ])
+        .output()
+        .unwrap();
+    assert!(!failing.status.success());
+    let failing_stderr = String::from_utf8(failing.stderr).unwrap();
+    assert!(
+        failing_stderr.contains(&expected_lines[1])
+            && failing_stderr.contains(&expected_lines[2])
+            && failing_stderr.contains(&expected_lines[3])
+            && !failing_stderr.contains("(source "),
+        "{failing_stderr}"
+    );
+
+    // Bundled / custom SourceProvider sources carry their path and line:column on AnalysisWarning.
+    let provider = |request: &light_cljs::source_provider::LoadRequest| {
+        let ns = String::from_utf16_lossy(request.namespace.name());
+        Ok(match ns.as_str() {
+            "demo.bundled" => Some(light_cljs::source_provider::SourceInput::new(
+                "<first-party>/demo/bundled.cljs",
+                "(ns demo.bundled)\n(defn f [] missing-bundled)\n",
+            )),
+            _ => None,
+        })
+    };
+    let mut provider_warnings = Vec::new();
+    let mut host = light_cljs::MacroHost::new();
+    light_cljs::compiler::analyze_namespace_entry_with_provider(
+        "demo.bundled",
+        &provider,
+        &mut host,
+        AnalysisOptions {
+            warning_mode: true,
+            ..AnalysisOptions::default()
+        },
+        &mut provider_warnings,
+    )
+    .unwrap();
+    assert_eq!(provider_warnings.len(), 1, "{provider_warnings:#?}");
+    assert_eq!(
+        provider_warnings[0].file.as_deref(),
+        Some("<first-party>/demo/bundled.cljs")
+    );
+    assert_eq!(provider_warnings[0].line_column, Some((2, 12)));
+
+    // REPL :reload reports each source's warnings once with the exact same path/line/col format.
+    #[cfg(light_v8)]
+    {
+        let repl_in = "(require 'app.one)\n\
+                       (require 'app.one :reload)\n\
+                       (require 'app.lone)\n\
+                       (require 'app.lone :reload)\n\
+                       (require 'app.lonel)\n\
+                       (require 'app.lonel :reload)\n\
+                       (require 'app.pair-lcljs)\n\
+                       (require 'app.pair-lcljs :reload)\n";
+        let mut repl_child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(["repl", "--warnings", "--source-paths", src_arg])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        repl_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(repl_in.as_bytes())
+            .unwrap();
+        let repl_out = repl_child.wait_with_output().unwrap();
+        let repl_stderr = String::from_utf8(repl_out.stderr).unwrap();
+        assert!(repl_out.status.success(), "{repl_stderr}");
+        // Each namespace is loaded twice (initial + :reload), so each of its warnings prints twice.
+        for line in [
+            &expected_lines[1],
+            &expected_lines[2],
+            &expected_lines[3],
+            &expected_lines[4],
+            &expected_lines[5],
+            &expected_lines[9],
+            &expected_lines[10],
+            &expected_lines[11],
+            &expected_lines[12],
+        ] {
+            let count = repl_stderr.lines().filter(|l| l == line).count();
+            assert_eq!(
+                count, 2,
+                "expected 2 occurrences of {line:?} in:\n{repl_stderr}"
+            );
+        }
+    }
+}

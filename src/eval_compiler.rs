@@ -486,6 +486,7 @@ impl InteractiveCompiler {
                     span: warning.span,
                     source_index: 0,
                     file: None,
+                    line_column: None,
                     compile_half: false,
                 }));
             }
@@ -1412,6 +1413,7 @@ impl InteractiveCompiler {
                 span: spec.span().bytes(),
                 source_index: 0,
                 file: None,
+                line_column: None,
                 compile_half: false,
             });
         }

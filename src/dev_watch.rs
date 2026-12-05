@@ -861,9 +861,11 @@ fn start(
         .iter()
         .map(|warning| {
             let (path, text) = &sources[program.warning_source_index(warning)];
-            let (line, column) = LineIndex::new(text)
-                .line_column(warning.span.start)
-                .unwrap_or((1, 1));
+            let (line, column) = warning.line_column.unwrap_or_else(|| {
+                LineIndex::new(text)
+                    .line_column(warning.span.start)
+                    .unwrap_or((1, 1))
+            });
             Diagnostic {
                 message: format!("{} [{}]", warning.message, warning.kind),
                 file: Some(

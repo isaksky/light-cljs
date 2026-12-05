@@ -663,9 +663,14 @@ fn dev_builds_analyze_in_warning_mode() {
         .unwrap();
     let stderr = String::from_utf8(dev.stderr).unwrap();
     assert!(dev.status.success(), "{stderr}");
+    let main_path =
+        light_cljs::canonical_path::canonicalize(dir.join("src/app/main.cljs")).unwrap();
     assert_eq!(
         stderr,
-        "WARNING: Use of undeclared Var app.main/missing [undeclared-var] (source 0, bytes 30..37)\n"
+        format!(
+            "WARNING: {}:2:17: Use of undeclared Var app.main/missing [undeclared-var] (bytes 30..37)\n",
+            main_path.display()
+        )
     );
     assert_eq!(
         run_dev(&out, false, &[]).unwrap(),
