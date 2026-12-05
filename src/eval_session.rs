@@ -600,12 +600,19 @@ impl EvalSession {
                 _ => {}
             }
             let mut cursor = offset;
-            let result =
-                self.dev
-                    .compiler()
-                    .next_form_in_source(&input, &mut cursor, source.clone());
+            let mut reader_warnings = Vec::new();
+            let warning_mode = self.dev.warning_mode();
+            let result = self.dev.compiler().next_form_in_source_with_warnings(
+                &input,
+                &mut cursor,
+                source.clone(),
+                warning_mode.then_some(&mut reader_warnings),
+            );
             match result {
                 Ok(form) => {
+                    if form.is_some() && !reader_warnings.is_empty() {
+                        self.dev.compiler_mut().warnings.extend(reader_warnings);
+                    }
                     self.engine.input_action(
                         "inputConsume",
                         text[offset..cursor].encode_utf16().count(),

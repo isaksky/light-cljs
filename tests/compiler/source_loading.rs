@@ -281,7 +281,7 @@ fn extension_precedence_and_ambiguity_across_roots() {
         .write(
             0,
             "app/main.cljs",
-            "(ns app.main (:require [app.both :as both] [app.portable :as p]))\n[both/x p/y]\n",
+            "(ns app.main (:require [app.both :as both] [app.portable :as p]))\n(pr-str [both/x p/y])\n",
         )
         .write(0, "app/both.cljs", "(ns app.both)\n(def x :cljs)\n")
         .write(0, "app/both.cljc", "(ns app.both)\n(def x :cljc)\n")
@@ -294,6 +294,12 @@ fn extension_precedence_and_ambiguity_across_roots() {
     assert_eq!(
         order(&made),
         ["/app/both.cljs", "/app/portable.cljc", "/app/main.cljs"]
+    );
+    let (js, _, _, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[:cljs :js]\n"
     );
     roots.write(1, "app/both.cljs", "(ns app.both)\n(def x :other)\n");
     let made = loaded(&roots, "app.main");

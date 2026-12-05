@@ -59,7 +59,7 @@ console.warn to stderr.
 repl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.
 Terminal prompts go to stderr. Terminal engine limits/cancellation exit nonzero.
 Legacy --fuel/--allocation-limit/--call-depth/--evaluation-depth are rejected.
-.clj inputs are retired: rename/adapt to .cljs or .cljc with :cljs conditionals.
+.clj inputs are retired: rename/adapt to .cljs or .cljc with :lcljs/:cljs conditionals.
 Numbers use JavaScript semantics; ECMAScript intrinsics work. No Node/JVM process.
 Package requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"]
 at each use; no package is loaded, so supply the registry first, for example with
@@ -316,7 +316,7 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
             Input::Text(text) => ("<text>.cljc".to_owned(), text),
             Input::File(path) => {
                 if path.extension().is_some_and(|s| s == "clj") {
-                    return Err(".clj scripts are retired; rename/adapt to .cljs or .cljc using :cljs reader conditionals".into());
+                    return Err(".clj scripts are retired; rename/adapt to .cljs or .cljc using :lcljs/:cljs reader conditionals".into());
                 }
                 let text =
                     fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -200,9 +200,19 @@ fn compile(
     let location = at(&form.span());
     match command(&form) {
         Some(Ok(command)) => {
-            return compiled(cursor, location, Vec::new(), Outcome::Command(command));
+            let warnings = session
+                .take_warnings(&form)
+                .iter()
+                .map(Diagnostic::located)
+                .collect();
+            return compiled(cursor, location, warnings, Outcome::Command(command));
         }
         Some(Err(message)) => {
+            let warnings = session
+                .take_warnings(&form)
+                .iter()
+                .map(Diagnostic::located)
+                .collect();
             let error = EvalDiagnostic {
                 message,
                 location: Some(form.span()),
@@ -212,7 +222,7 @@ fn compile(
                 error: Diagnostic::located(&error),
                 loads: String::new(),
             };
-            return compiled(cursor, location, Vec::new(), outcome);
+            return compiled(cursor, location, warnings, outcome);
         }
         None => {}
     }

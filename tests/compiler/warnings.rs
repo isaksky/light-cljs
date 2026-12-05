@@ -806,3 +806,283 @@ fn resolve_probes_quietly_without_host_fallback_and_keeps_shadow_warnings() {
         ["js-shadowed-by-local"]
     );
 }
+
+/// An `:lcljs` branch written after `:cljs` or `:default` in the same `.cljc`
+/// reader conditional is never read. Under `--warnings` and in dev builds it
+/// emits `unreachable-reader-branch` (once, even when `#_` reparses the file or
+/// a cached artifact is installed), while `:lcljs` before `:cljs`/`:default`,
+/// unselected branches, and discarded conditionals stay quiet.
+#[test]
+fn unreachable_lcljs_reader_branch_warns_under_warning_mode_and_dev_builds() {
+    use std::{fs, process::Command};
+
+    let root = TempDir::new("unreachable-reader-branch");
+    fs::create_dir_all(root.join("app")).unwrap();
+    let compile = |source: &str, warning_mode: bool| {
+        fs::write(root.join("app/cond.cljc"), source).unwrap();
+        let mut diagnostics = Vec::new();
+        let js = light_cljs::compiler::compile_namespace_with_warnings(
+            "app.cond",
+            std::slice::from_ref(root.path()),
+            AnalysisOptions {
+                warning_mode,
+                ..AnalysisOptions::default()
+            },
+            &mut diagnostics,
+        )
+        .unwrap();
+        (js, diagnostics)
+    };
+
+    // Valid orderings, unselected branches, and discarded conditionals do not warn.
+    let quiet = "(ns app.cond)\n\
+                 (defmacro m [] #?(:clj 0 :lcljs 1 :cljs 2))\n\
+                 (pr-str [(m) #?(:lcljs 1) #?(:lcljs 1 :default 3) \
+                          #?(:clj 0 :cljs 2 :default 3) \
+                          #?(:clj #?(:cljs 2 :lcljs 1) :lcljs 4) \
+                          #_ #?(:cljs 2 :lcljs 1) 5])\n";
+    let (js, diags) = compile(quiet, true);
+    assert!(diags.is_empty(), "{diags:#?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[1 1 1 2 4 5]\n"
+    );
+
+    // `:lcljs` after `:cljs` or `:default` (scalar, splicing, macro, nested,
+    // and in a file containing `#_` so `compiler_syntax` reparses it) reads the
+    // earlier branch and emits one `unreachable-reader-branch` per unreachable
+    // `:lcljs` branch in source order under warning mode, and none without it.
+    let warned_source = "(ns app.cond)\n\
+                         (defmacro from-macro [] #?(:cljs 20 :lcljs 10))\n\
+                         (def a #?(:cljs 2 :lcljs 1))\n\
+                         (def b #?(:default 3 :lcljs 4))\n\
+                         (def c [#?@(:cljs [5 6] :lcljs [7])])\n\
+                         (def d #?(:cljs #?(:default 8 :lcljs 9) :lcljs 11))\n\
+                         #_ :discarded-so-compiler-syntax-reparses\n\
+                         (pr-str [(from-macro) a b c d])\n";
+    let (strict_js, strict_diags) = compile(warned_source, false);
+    assert!(strict_diags.is_empty(), "{strict_diags:#?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({strict_js}));")),
+        "[20 2 3 [5 6] 8]\n"
+    );
+
+    let (warn_js, warn_diags) = compile(warned_source, true);
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({warn_js}));")),
+        "[20 2 3 [5 6] 8]\n"
+    );
+    assert_eq!(warn_diags.len(), 6, "{warn_diags:#?}");
+    let expected = [
+        (
+            ":lcljs",
+            ":lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs",
+        ),
+        (
+            ":lcljs",
+            ":lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs",
+        ),
+        (
+            ":lcljs",
+            ":lcljs reader conditional branch after :default is never read; place :lcljs before :default",
+        ),
+        (
+            ":lcljs",
+            ":lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs",
+        ),
+        (
+            ":lcljs",
+            ":lcljs reader conditional branch after :default is never read; place :lcljs before :default",
+        ),
+        (
+            ":lcljs",
+            ":lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs",
+        ),
+    ];
+    for (i, (diag, (token, message))) in warn_diags.iter().zip(expected).enumerate() {
+        assert_eq!(diag.kind, "unreachable-reader-branch", "index {i}");
+        assert_eq!(diag.source_index, 0, "index {i}");
+        assert_eq!(&warned_source[diag.span.clone()], token, "index {i}");
+        assert_eq!(diag.message, message, "index {i}");
+        if i > 0 {
+            assert!(
+                warn_diags[i - 1].span.start < diag.span.start,
+                "warnings not in source order: {warn_diags:#?}"
+            );
+        }
+    }
+
+    // CLI `--warnings` (both cold and cached) and reloadable dev builds emit it.
+    let cli_root = TempDir::new("unreachable-reader-cli");
+    let src = cli_root.join("src");
+    let cache = cli_root.join("cache");
+    let out = cli_root.join("out");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(
+        src.join("app/main.cljc"),
+        "(ns app.main)\n(enable-console-print!)\n(prn #?(:cljs 2 :lcljs 1))\n",
+    )
+    .unwrap();
+    for pass in ["cold", "warm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .current_dir(cli_root.path())
+            .args([
+                "compile",
+                "--entry",
+                "app.main",
+                "--source-paths",
+                src.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--warnings",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{pass}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("[unreachable-reader-branch]").count(),
+            1,
+            "{pass}: {stderr}"
+        );
+        let js = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(crate::canonical_json::node_stdout(&js), "2\n", "{pass}");
+    }
+
+    let dev = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(cli_root.path())
+        .args([
+            "compile",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            src.to_str().unwrap(),
+            "--no-cache",
+            "--out-dir",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dev.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dev.stderr)
+    );
+    let dev_stderr = String::from_utf8_lossy(&dev.stderr);
+    assert_eq!(
+        dev_stderr.matches("[unreachable-reader-branch]").count(),
+        1,
+        "{dev_stderr}"
+    );
+    let dev_run = Command::new("node")
+        .current_dir(&out)
+        .args([
+            "-e",
+            "require('./index.js'); globalThis.__lightDevLoaded.catch(e => { console.error(e); process.exit(1); });",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dev_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dev_run.stderr)
+    );
+    assert_eq!(String::from_utf8(dev_run.stdout).unwrap(), "2\n");
+
+    // Interactive scripts (`-e` / `.cljc`) also warn under `--warnings` and stay
+    // quiet without it.
+    #[cfg(light_v8)]
+    {
+        let script_warn = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .current_dir(cli_root.path())
+            .args(["--warnings", "-e", "#?(:cljs 2 :lcljs 1)"])
+            .output()
+            .unwrap();
+        assert!(
+            script_warn.status.success(),
+            "{}",
+            String::from_utf8_lossy(&script_warn.stderr)
+        );
+        assert_eq!(String::from_utf8(script_warn.stdout).unwrap(), "2\n");
+        let stderr = String::from_utf8_lossy(&script_warn.stderr);
+        assert_eq!(
+            stderr.matches("[unreachable-reader-branch]").count(),
+            1,
+            "{stderr}"
+        );
+
+        let script_quiet = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .current_dir(cli_root.path())
+            .args(["-e", "#?(:cljs 2 :lcljs 1)"])
+            .output()
+            .unwrap();
+        assert!(script_quiet.status.success());
+        assert_eq!(String::from_utf8(script_quiet.stdout).unwrap(), "2\n");
+        assert!(
+            script_quiet.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&script_quiet.stderr)
+        );
+
+        // Loading a `.cljc` namespace in an interactive session whose macro
+        // triggers `forms_ahead` still reports later unreachable `:lcljs`
+        // branches once in order.
+        fs::write(
+            src.join("app/ahead.cljc"),
+            "(ns app.ahead)\n\
+             (declare helper)\n\
+             (defmacro m [] (helper))\n\
+             (def x (m))\n\
+             (defn helper [] #?(:cljs 42 :lcljs 99))\n",
+        )
+        .unwrap();
+        let ahead = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .current_dir(cli_root.path())
+            .args([
+                "--warnings",
+                "--source-paths",
+                src.to_str().unwrap(),
+                "-e",
+                "(require '[app.ahead :as a]) a/x",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ahead.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ahead.stderr)
+        );
+        assert_eq!(String::from_utf8(ahead.stdout).unwrap(), "42\n");
+        let ahead_stderr = String::from_utf8_lossy(&ahead.stderr);
+        assert_eq!(
+            ahead_stderr.matches("[unreachable-reader-branch]").count(),
+            1,
+            "{ahead_stderr}"
+        );
+    }
+
+    // `.cljs` sources still reject reader conditionals, including `:lcljs`.
+    fs::write(
+        root.join("app/plain.cljs"),
+        "(ns app.plain)\n#?(:lcljs 1)\n",
+    )
+    .unwrap();
+    let mut cljs_diags = Vec::new();
+    let err = light_cljs::compiler::compile_namespace_with_warnings(
+        "app.plain",
+        std::slice::from_ref(root.path()),
+        AnalysisOptions {
+            warning_mode: true,
+            ..AnalysisOptions::default()
+        },
+        &mut cljs_diags,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("reader conditionals"), "{err}");
+    assert!(cljs_diags.is_empty(), "{cljs_diags:#?}");
+}
