@@ -822,3 +822,134 @@ fn builtin_type_members_travel_with_their_constructors() {
     }
     assert!(!empty.contains(&"PersistentArrayMapValue.threshold"));
 }
+
+#[test]
+fn two_file_size_report_attributes_both_halves_to_their_own_sources() {
+    let dir = crate::temp_dir::TempDir::new("cljs-two-file-size-report");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let foo_cljc = "\
+(ns foo)
+;; padding so cljc byte offsets are distinct from foo.cljs
+(defn cljc-fn [x]
+  (mod x (.-length \"ab\")))
+";
+    let foo_cljs = "\
+(ns foo)
+(defn rt-fn [x]
+  (max x (.-length \"abc\")))
+";
+    let feat_cljc = "\
+(ns feat)
+;; padding in feat.cljc
+(def cljc-val (mod 9 (.-length \"xy\")))
+";
+    let feat_cljs = "\
+(ns feat)
+(def rt-val (max 3 (.-length \"xyz\")))
+(defn go [] (+ cljc-val rt-val))
+";
+    let app_cljs = "\
+(ns app (:require [foo] [light.lazy :as lazy]))
+(def loader (lazy/loadable feat/go))
+(js/console.log (foo/cljc-fn 7) (foo/rt-fn 2) loader)
+";
+    std::fs::write(src.join("foo.cljc"), foo_cljc).unwrap();
+    std::fs::write(src.join("foo.cljs"), foo_cljs).unwrap();
+    std::fs::write(src.join("feat.cljc"), feat_cljc).unwrap();
+    std::fs::write(src.join("feat.cljs"), feat_cljs).unwrap();
+    std::fs::write(src.join("app.cljs"), app_cljs).unwrap();
+
+    let (program, files) = light_cljs::compiler::analyze_namespace_entry_with_sources(
+        "app",
+        &[src],
+        &mut light_cljs::MacroHost::new(),
+        Default::default(),
+        &mut Vec::new(),
+    )
+    .expect("two-file program analyzes");
+
+    let prepared = prepare_application(
+        &program,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+
+    // 1. Single-file `--size-report` (`RetentionReport::roots`).
+    let report = prepared.retention();
+    let report_text = report.to_string();
+    let check_root = |name: &'static str, expected_file: &str, expected_slice: &str| {
+        let root = report
+            .roots
+            .iter()
+            .find(|r| r.name == RuntimeName::direct(name, None))
+            .unwrap_or_else(|| panic!("missing root {name} in:\n{report_text}"));
+        let Demand::Expression {
+            source_index, span, ..
+        } = &root.demand
+        else {
+            panic!(
+                "expected expression demand for {name}, got {:?}",
+                root.demand
+            );
+        };
+        let (path, text) = &files[*source_index];
+        assert!(
+            path.ends_with(expected_file),
+            "root {name} mapped to source {source_index} ({}), expected {expected_file}\n{report_text}",
+            path.display()
+        );
+        assert_eq!(
+            &text[span.clone()],
+            expected_slice,
+            "root {name} span {span:?} in {}",
+            path.display()
+        );
+        assert!(
+            report_text.contains(&format!(
+                "source {source_index}, bytes {}..{}",
+                span.start, span.end
+            )),
+            "report missing formatted demand for {name}:\n{report_text}"
+        );
+    };
+    check_root("mod", "foo.cljc", "mod");
+    check_root("max", "foo.cljs", "max");
+
+    // 2. Chunked `--size-report` (`ChunkedRetention::definitions` and `roots`).
+    let (_, chunk_report) = prepared.emit_chunks_reported();
+    let chunk_report = chunk_report.expect("chunked build produces ChunkedRetention");
+    let chunk_text = chunk_report.to_string();
+    let all_defs: Vec<_> = chunk_report
+        .chunks
+        .iter()
+        .flat_map(|c| c.definitions.iter())
+        .collect();
+    for (def_name, expected_file) in [("feat/cljc-val", "feat.cljc"), ("feat/rt-val", "feat.cljs")]
+    {
+        let def = all_defs
+            .iter()
+            .find(|d| d.name == def_name)
+            .unwrap_or_else(|| panic!("missing definition {def_name} in:\n{chunk_text}"));
+        let Demand::Expression {
+            source_index, span, ..
+        } = &def.demand.1
+        else {
+            panic!(
+                "expected expression demand for {def_name}: {:?}",
+                def.demand
+            );
+        };
+        let (path, text) = &files[*source_index];
+        assert!(
+            path.ends_with(expected_file),
+            "definition {def_name} mapped to source {source_index} ({}), expected {expected_file}\n{chunk_text}",
+            path.display()
+        );
+        assert!(
+            text[span.clone()].contains(def_name.split('/').nth(1).unwrap()),
+            "definition {def_name} span {span:?} in {} sliced {:?}",
+            path.display(),
+            &text[span.clone()]
+        );
+    }
+}

@@ -981,7 +981,7 @@ fn report_roots(
                 let expr_data = &program.exprs[expr.0];
                 Demand::Expression {
                     expr,
-                    source_index: expr_data.source_index,
+                    source_index: program.expr_source_index(expr_data),
                     span: expr_data.span.clone(),
                 }
             }),
@@ -1099,7 +1099,7 @@ fn expression_demand(program: &Program, expr: ExprId) -> Demand {
     let data = &program.exprs[expr.0];
     Demand::Expression {
         expr,
-        source_index: data.source_index,
+        source_index: program.expr_source_index(data),
         span: data.span.clone(),
     }
 }
