@@ -773,7 +773,7 @@ fn an_ns_form_replaces_its_namespace_requires() {
         (
             "(ns app.bad (:require-macros [app.one]))",
             ":require-macros is retired; import macros and functions with ordinary :require \
-             from .cljs/.cljc sources",
+             from .lcljs/.cljs/.cljc sources",
             (1, 13),
         ),
         (

@@ -290,28 +290,50 @@ fn reverse_closure_of_a_macro_namespace_reaches_every_consumer() {
 }
 
 #[test]
-fn cljs_takes_precedence_over_cljc_and_only_the_cljs_candidates_are_tried() {
+fn lcljs_and_cljs_take_precedence_in_order_and_stop_at_the_matching_extension() {
     let roots = Roots::new(1);
+    roots.write(0, "a/b.lcljs", "(ns a.b) (def v 0)");
+    roots.write(0, "a/b.cljs", "(ns a.b) (def v 1)");
     roots.write(0, "x/y.cljs", "(ns x.y) (def v 1)");
     roots.write(0, "x/y.cljc", "(ns x.y) (def v 2)");
     roots.write(0, "z/w.cljc", "(ns z.w) (def v #?(:cljs 3 :clj 4))");
-    roots.write(0, "app.cljs", "(ns app (:require [x.y] [z.w]))");
+    roots.write(0, "app.cljs", "(ns app (:require [a.b] [x.y] [z.w]))");
     let (_, manifest) = roots.manifest("app");
+    let lcljs = manifest.record(id(&manifest, "a.b"));
+    assert_eq!(lcljs.source.kind, SourceKind::Lcljs);
+    assert_eq!(lcljs.source.origin, SourceOrigin::Provider);
+    assert_eq!(
+        manifest.lookup(lcljs.source.lookup).candidates,
+        [Candidate {
+            path: roots.path(0, "a/b.lcljs"),
+            present: true
+        }]
+    );
     let both = manifest.record(id(&manifest, "x.y"));
     assert_eq!(both.source.kind, SourceKind::Cljs);
     assert_eq!(both.source.origin, SourceOrigin::Provider);
     assert_eq!(
         manifest.lookup(both.source.lookup).candidates,
-        [Candidate {
-            path: roots.path(0, "x/y.cljs"),
-            present: true
-        }]
+        [
+            Candidate {
+                path: roots.path(0, "x/y.lcljs"),
+                present: false
+            },
+            Candidate {
+                path: roots.path(0, "x/y.cljs"),
+                present: true
+            },
+        ]
     );
     let cljc = manifest.record(id(&manifest, "z.w"));
     assert_eq!(cljc.source.kind, SourceKind::Cljc);
     assert_eq!(
         manifest.lookup(cljc.source.lookup).candidates,
         [
+            Candidate {
+                path: roots.path(0, "z/w.lcljs"),
+                present: false
+            },
             Candidate {
                 path: roots.path(0, "z/w.cljs"),
                 present: false
@@ -340,6 +362,14 @@ fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
     assert_eq!(
         lookup.candidates,
         [
+            Candidate {
+                path: roots.path(0, "x/y.lcljs"),
+                present: false
+            },
+            Candidate {
+                path: roots.path(1, "x/y.lcljs"),
+                present: false
+            },
             Candidate {
                 path: roots.path(0, "x/y.cljs"),
                 present: false
@@ -371,6 +401,14 @@ fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
         after.lookup(shadowing.source.lookup).candidates,
         [
             Candidate {
+                path: roots.path(0, "x/y.lcljs"),
+                present: false
+            },
+            Candidate {
+                path: roots.path(1, "x/y.lcljs"),
+                present: false
+            },
+            Candidate {
                 path: roots.path(0, "x/y.cljs"),
                 present: true
             },
@@ -401,6 +439,10 @@ fn bundled_fallback_records_the_absent_lookup_a_source_would_shadow() {
         lookup.candidates,
         [
             Candidate {
+                path: roots.path(0, "clojure/string.lcljs"),
+                present: false
+            },
+            Candidate {
                 path: roots.path(0, "clojure/string.cljs"),
                 present: false
             },
@@ -429,7 +471,8 @@ fn bundled_fallback_records_the_absent_lookup_a_source_would_shadow() {
     let (_, shadowed) = roots.manifest("app");
     let provided = shadowed.record(id(&shadowed, "clojure.string"));
     assert_eq!(provided.source.origin, SourceOrigin::Provider);
-    assert!(shadowed.lookup(provided.source.lookup).candidates[0].present);
+    assert!(!shadowed.lookup(provided.source.lookup).candidates[0].present);
+    assert!(shadowed.lookup(provided.source.lookup).candidates[1].present);
 }
 
 #[test]

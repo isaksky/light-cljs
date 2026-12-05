@@ -377,7 +377,7 @@ impl InteractiveCompiler {
             })?;
             let Some(root) = root else {
                 *cursor = parser.position();
-                if input.file.ends_with(".cljc") {
+                if crate::compiler::allows_reader_conditionals(&input.file) {
                     let mut discards = parser.discarded().to_vec();
                     let mut syntax = crate::SyntaxTree {
                         nodes: parser.into_nodes(),
@@ -393,7 +393,7 @@ impl InteractiveCompiler {
                 return Ok(None);
             };
             let (syntax, discards, next_cursor, reader_warnings) =
-                if input.file.ends_with(".cljc") {
+                if crate::compiler::allows_reader_conditionals(&input.file) {
                     let mut roots = vec![root];
                     loop {
                         let mut discards = parser.discarded().to_vec();

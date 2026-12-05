@@ -208,7 +208,8 @@ impl FileStamp {
     }
 }
 
-/// Explicit compiler source roots, with `.cljs` taking precedence over `.cljc`.
+/// Explicit compiler source roots, with `.lcljs` taking precedence over `.cljs`,
+/// then `.cljc`.
 #[derive(Clone, Debug)]
 pub struct FileSourceProvider {
     roots: Arc<[PathBuf]>,
@@ -387,8 +388,13 @@ impl FileSourceProvider {
         if !crate::compiler::valid_namespace(&name) {
             return Err(LoadError::Provider(format!("invalid namespace {name}")));
         }
-        crate::compiler::locate_source_traced(&self.roots, &name, &["cljs", "cljc"], tried)
-            .map_err(|e| LoadError::Provider(e.to_string()))
+        crate::compiler::locate_source_traced(
+            &self.roots,
+            &name,
+            crate::compiler::SOURCE_EXTENSIONS,
+            tried,
+        )
+        .map_err(|e| LoadError::Provider(e.to_string()))
     }
 
     fn locate(
@@ -447,13 +453,29 @@ mod tests {
         fs::create_dir_all(root_a.join("app")).unwrap();
         fs::create_dir_all(root_b.join("app")).unwrap();
 
+        // Present .lcljs only in root_a.
+        fs::write(root_a.join("app/only_lcljs.lcljs"), "(ns app.only-lcljs)").unwrap();
         // Present .cljs only in root_a.
         fs::write(root_a.join("app/only_cljs.cljs"), "(ns app.only-cljs)").unwrap();
         // Present .cljc only in root_b.
         fs::write(root_b.join("app/only_cljc.cljc"), "(ns app.only-cljc)").unwrap();
+        // Shadowed: .lcljs in root_b shadows .cljs in root_a (extension precedence).
+        fs::write(
+            root_a.join("app/shadowed_lcljs.cljs"),
+            "(ns app.shadowed-lcljs)",
+        )
+        .unwrap();
+        fs::write(
+            root_b.join("app/shadowed_lcljs.lcljs"),
+            "(ns app.shadowed-lcljs)",
+        )
+        .unwrap();
         // Shadowed: .cljs in root_b shadows .cljc in root_a (extension precedence).
         fs::write(root_a.join("app/shadowed.cljc"), "(ns app.shadowed)").unwrap();
         fs::write(root_b.join("app/shadowed.cljs"), "(ns app.shadowed)").unwrap();
+        // Ambiguous: .lcljs present in both roots.
+        fs::write(root_a.join("app/ambig_lcljs.lcljs"), "(ns app.ambig-lcljs)").unwrap();
+        fs::write(root_b.join("app/ambig_lcljs.lcljs"), "(ns app.ambig-lcljs)").unwrap();
         // Ambiguous: .cljs present in both roots.
         fs::write(root_a.join("app/ambig.cljs"), "(ns app.ambig)").unwrap();
         fs::write(root_b.join("app/ambig.cljs"), "(ns app.ambig)").unwrap();
@@ -465,10 +487,13 @@ mod tests {
         let provider = FileSourceProvider::new(vec![root_a.clone(), root_b.clone()]);
 
         for ns in [
+            "app.only-lcljs",
             "app.only-cljs",
             "app.only-cljc",
+            "app.shadowed-lcljs",
             "app.shadowed",
             "app.missing",
+            "app.ambig-lcljs",
             "app.ambig",
             "app.dir-hit",
             "invalid..ns",
