@@ -1381,12 +1381,22 @@ fn two_file_diagnostics_warnings_var_metadata_and_reflection() {
         String::from_utf8_lossy(&cli.stderr)
     );
     let stderr = String::from_utf8(cli.stderr).unwrap();
-    assert!(
-        stderr.contains("[unreachable-reader-branch]")
-            && stderr.contains("[undeclared-var]")
-            && stderr.contains("app/foo.cljc, source 0,")
-            && stderr.contains("app/foo.lcljs, source 0,"),
-        "{stderr}"
+    let cljc_path =
+        light_cljs::canonical_path::canonicalize(roots.0[0].path().join("app/foo.cljc")).unwrap();
+    let lcljs_path =
+        light_cljs::canonical_path::canonicalize(roots.0[0].path().join("app/foo.lcljs")).unwrap();
+    assert_eq!(
+        stderr,
+        format!(
+            "WARNING: {}:2:27: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 39..45)\n\
+             WARNING: {}:3:20: Use of undeclared Var app.foo/missing-in-cljc [undeclared-var] (bytes 69..84)\n\
+             WARNING: {}:2:29: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 41..47)\n\
+             WARNING: {}:4:21: Use of undeclared Var app.foo/missing-in-lcljs [undeclared-var] (bytes 98..114)\n",
+            cljc_path.display(),
+            cljc_path.display(),
+            lcljs_path.display(),
+            lcljs_path.display(),
+        )
     );
 }
 

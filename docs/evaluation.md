@@ -475,8 +475,8 @@ light-cljs --source-paths src -m app.tool/run -- --verbose
 (light-cljs-284): undeclared Vars and conflicting arities are warnings and
 the code runs as upstream's would, so a namespace that uses a Var another
 file defines later still loads and reloads. Each warning goes to stderr as
-the compiler produces it, before its form runs, one line as `compile
---warnings` prints it but located in its file: `WARNING: <stdin>.cljc:1:13:
+the compiler produces it, before its form runs, one line in the same format
+`compile --warnings` prints: `WARNING: <stdin>.cljc:1:13:
 Use of undeclared Var cljs.user/g [undeclared-var] (bytes 12..13)`. Package
 requires that bind nothing, single-segment `ns` names and `[lib :as js]`
 warn too. Without it the analysis is strict, as before, and nothing is

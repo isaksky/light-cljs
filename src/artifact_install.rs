@@ -1453,29 +1453,19 @@ impl Installer<'_> {
         // The namespace's warnings, for its drain point, which reports
         // those its analysis would have reported (light-cljs-395).
         let source_index = self.resolved.source_index;
-        let two_file_paths = self
-            .source
-            .compile_half
-            .map(|(compile_path, _)| (compile_path, self.source.path));
         for (warning, &kind) in artifact
             .diagnostics
             .warnings
             .iter()
             .zip(&self.resolved.warning_kinds)
         {
-            let file = two_file_paths.map(|(compile, runtime)| {
-                if warning.compile_half {
-                    compile.to_owned()
-                } else {
-                    runtime.to_owned()
-                }
-            });
             self.warnings.push(ir::AnalysisWarning {
                 kind,
                 message: warning.message.clone(),
                 span: span(warning.span),
                 source_index,
-                file,
+                file: None,
+                line_column: None,
                 compile_half: warning.compile_half,
             });
         }
@@ -1719,29 +1709,19 @@ impl Installer<'_> {
         self.declare(macro_host, &views, &reader_contexts_before, had_own_before)?;
         self.check(macro_host)?;
         let source_index = self.resolved.source_index;
-        let two_file_paths = self
-            .source
-            .compile_half
-            .map(|(compile_path, _)| (compile_path, self.source.path));
         for (warning, &kind) in artifact
             .diagnostics
             .warnings
             .iter()
             .zip(&self.resolved.warning_kinds)
         {
-            let file = two_file_paths.map(|(compile, runtime)| {
-                if warning.compile_half {
-                    compile.to_owned()
-                } else {
-                    runtime.to_owned()
-                }
-            });
             self.warnings.push(ir::AnalysisWarning {
                 kind,
                 message: warning.message.clone(),
                 span: span(warning.span),
                 source_index,
-                file,
+                file: None,
+                line_column: None,
                 compile_half: warning.compile_half,
             });
         }

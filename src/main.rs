@@ -90,24 +90,39 @@ fn print_warnings(warnings: &[AnalysisWarning]) {
 /// [`print_warnings`], each line after `tag`: a watched build's `[:ID] `.
 fn print_tagged_warnings(tag: &str, warnings: &[AnalysisWarning]) {
     for warning in warnings {
-        if let Some(file) = &warning.file {
-            eprintln!(
-                "{tag}WARNING: {} [{}] ({file}, source {}, bytes {}..{})",
-                warning.message,
-                warning.kind,
-                warning.source_index,
-                warning.span.start,
-                warning.span.end
-            );
-        } else {
-            eprintln!(
-                "{tag}WARNING: {} [{}] (source {}, bytes {}..{})",
-                warning.message,
-                warning.kind,
-                warning.source_index,
-                warning.span.start,
-                warning.span.end
-            );
+        match (&warning.file, warning.line_column) {
+            (Some(file), Some((line, column))) => {
+                eprintln!(
+                    "{tag}WARNING: {file}:{line}:{column}: {} [{}] (bytes {}..{})",
+                    warning.message, warning.kind, warning.span.start, warning.span.end
+                );
+            }
+            (Some(file), None) => {
+                eprintln!(
+                    "{tag}WARNING: {file}: {} [{}] (bytes {}..{})",
+                    warning.message, warning.kind, warning.span.start, warning.span.end
+                );
+            }
+            (None, Some((line, column))) => {
+                eprintln!(
+                    "{tag}WARNING: {line}:{column}: {} [{}] (source {}, bytes {}..{})",
+                    warning.message,
+                    warning.kind,
+                    warning.source_index,
+                    warning.span.start,
+                    warning.span.end
+                );
+            }
+            (None, None) => {
+                eprintln!(
+                    "{tag}WARNING: {} [{}] (source {}, bytes {}..{})",
+                    warning.message,
+                    warning.kind,
+                    warning.source_index,
+                    warning.span.start,
+                    warning.span.end
+                );
+            }
         }
     }
 }

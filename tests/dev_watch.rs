@@ -5061,22 +5061,14 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
     let count_matching =
         |lines: &[String], needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
 
-    // Startup build: every warning appears exactly once with its own half's file & kind.
+    // Startup build: every warning appears exactly once with its own half's file, line, column & kind.
     let startup_lines = watch.startup.clone();
     assert!(watch.built.contains("app.main"), "{}", watch.built);
     assert_eq!(startup_lines.len(), 6, "{startup_lines:#?}");
     assert_eq!(
         startup_lines
             .iter()
-            .filter(|l| l.contains("app/m.cljc, ") && l.contains("[unreachable-reader-branch]"))
-            .count(),
-        2,
-        "{startup_lines:#?}"
-    );
-    assert_eq!(
-        startup_lines
-            .iter()
-            .filter(|l| l.contains("app/m.cljc, ") && l.contains("[undeclared-var]"))
+            .filter(|l| l.contains("app/m.cljc:1:") && l.contains("[unreachable-reader-branch]"))
             .count(),
         1,
         "{startup_lines:#?}"
@@ -5084,16 +5076,40 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
     assert_eq!(
         startup_lines
             .iter()
-            .filter(|l| l.contains("app/m.lcljs, ") && l.contains("[unreachable-reader-branch]"))
+            .filter(|l| l.contains("app/m.cljc:2:") && l.contains("[unreachable-reader-branch]"))
             .count(),
-        2,
+        1,
+        "{startup_lines:#?}"
+    );
+    assert_eq!(
+        startup_lines
+            .iter()
+            .filter(|l| l.contains("app/m.cljc:3:") && l.contains("[undeclared-var]"))
+            .count(),
+        1,
+        "{startup_lines:#?}"
+    );
+    assert_eq!(
+        startup_lines
+            .iter()
+            .filter(|l| l.contains("app/m.lcljs:1:") && l.contains("[unreachable-reader-branch]"))
+            .count(),
+        1,
+        "{startup_lines:#?}"
+    );
+    assert_eq!(
+        startup_lines
+            .iter()
+            .filter(|l| l.contains("app/m.lcljs:2:") && l.contains("[unreachable-reader-branch]"))
+            .count(),
+        1,
         "{startup_lines:#?}"
     );
     assert_eq!(
         startup_lines
             .iter()
             .filter(
-                |l| l.contains("app/ns_only.cljc, ") && l.contains("[unreachable-reader-branch]")
+                |l| l.contains("app/ns_only.cljc:1:") && l.contains("[unreachable-reader-branch]")
             )
             .count(),
         1,
@@ -5209,4 +5225,170 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
             && warning_lines[0].contains("[unreachable-reader-branch]"),
         "{warning_lines:#?}"
     );
+}
+
+#[cfg(light_v8)]
+/// `watch --warnings` startup and recompiles print the exact same
+/// `WARNING: <file>:<line>:<column>: <message> [<kind>] (bytes <start>..<end>)`
+/// format for single-file `.cljs`, lone `.cljc`, lone `.lcljs`, two-file
+/// `.cljc`+`.cljs`, two-file `.cljc`+`.lcljs`, and lazily loaded namespaces,
+/// both uncached and on a warm cache restart.
+#[test]
+fn watch_warnings_name_source_path_and_line_column_for_every_source_kind() {
+    let setup = |src: &Path| {
+        fs::remove_file(src.join("app/main.cljs")).unwrap();
+        fs::write(
+            src.join("app/one.cljs"),
+            "(ns app.one)\n(defn f [] missing-one-cljs)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/lone.cljc"),
+            "(ns app.lone)\n(defn f [] #?(:cljs 1 :lcljs 2))\n(defn g [] missing-lone-cljc)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/lonel.lcljs"),
+            "(ns app.lonel)\n(defn h [] #?(:cljs 1 :lcljs 2))\n(defn k [] missing-lonel-lcljs)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/two.cljc"),
+            "(ns app.two)\n(defn c [] #?(:cljs 1 :lcljs 2))\n(defn cb [] missing-two-cljc)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/two.lcljs"),
+            "(ns app.two)\n(defn r [] #?(:cljs (c) :lcljs 0))\n(defn rb [] missing-two-lcljs)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/lazy_mod.lcljs"),
+            "(ns app.lazy-mod)\n(defn lz [] #?(:cljs 1 :lcljs 2))\n(defn lzb [] missing-lazy-lcljs)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/main.lcljs"),
+            "(ns app.main (:require [app.one :as o] [app.lone :as l] [app.lonel :as ll] [app.two :as t] [light.lazy :as lazy]))\n\
+             (def loader (lazy/loadable app.lazy-mod/lz))\n\
+             (defn start [] [(o/f) (l/f) (ll/h) (t/r) loader])\n\
+             start\n",
+        )
+        .unwrap();
+    };
+
+    let mut watch = Watch::start_with_args("dev-watch-all-source-warnings", &["--warnings"], setup);
+    let canon = |rel: &str| {
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src").join(rel))
+            .unwrap()
+            .display()
+            .to_string()
+    };
+    let one = canon("app/one.cljs");
+    let lone = canon("app/lone.cljc");
+    let lonel = canon("app/lonel.lcljs");
+    let two_cljc = canon("app/two.cljc");
+    let two_lcljs = canon("app/two.lcljs");
+    let lazy_mod = canon("app/lazy_mod.lcljs");
+
+    let expected_startup = vec![
+        format!(
+            "WARNING: {one}:2:12: Use of undeclared Var app.one/missing-one-cljs [undeclared-var] (bytes 24..40)"
+        ),
+        format!(
+            "WARNING: {lone}:2:23: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 36..42)"
+        ),
+        format!(
+            "WARNING: {lone}:3:12: Use of undeclared Var app.lone/missing-lone-cljc [undeclared-var] (bytes 58..75)"
+        ),
+        format!(
+            "WARNING: {lonel}:2:23: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 37..43)"
+        ),
+        format!(
+            "WARNING: {lonel}:3:12: Use of undeclared Var app.lonel/missing-lonel-lcljs [undeclared-var] (bytes 59..78)"
+        ),
+        format!(
+            "WARNING: {two_cljc}:2:23: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 35..41)"
+        ),
+        format!(
+            "WARNING: {two_cljc}:3:13: Use of undeclared Var app.two/missing-two-cljc [undeclared-var] (bytes 58..74)"
+        ),
+        format!(
+            "WARNING: {two_lcljs}:2:25: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 37..43)"
+        ),
+        format!(
+            "WARNING: {two_lcljs}:3:13: Use of undeclared Var app.two/missing-two-lcljs [undeclared-var] (bytes 60..77)"
+        ),
+        format!(
+            "WARNING: {lazy_mod}:2:24: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 41..47)"
+        ),
+        format!(
+            "WARNING: {lazy_mod}:3:14: Use of undeclared Var app.lazy-mod/missing-lazy-lcljs [undeclared-var] (bytes 65..83)"
+        ),
+    ];
+    assert_eq!(watch.startup, expected_startup);
+
+    // Recompile each kind of source and confirm its warning lines match startup byte-for-byte.
+    let (lines, step) = watch.save(
+        "app/one.cljs",
+        "(ns app.one)\n(defn f [] missing-one-cljs)\n;; edited\n",
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.one in "),
+        "{step}"
+    );
+    assert_eq!(lines, vec![expected_startup[0].clone()]);
+
+    let (lines, step) = watch.save(
+        "app/lone.cljc",
+        "(ns app.lone)\n(defn f [] #?(:cljs 1 :lcljs 2))\n(defn g [] missing-lone-cljc)\n;; edited\n",
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.lone in "),
+        "{step}"
+    );
+    assert_eq!(
+        lines,
+        vec![expected_startup[1].clone(), expected_startup[2].clone()]
+    );
+
+    let (lines, step) = watch.save(
+        "app/lonel.lcljs",
+        "(ns app.lonel)\n(defn h [] #?(:cljs 1 :lcljs 2))\n(defn k [] missing-lonel-lcljs)\n;; edited\n",
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.lonel in "),
+        "{step}"
+    );
+    assert_eq!(
+        lines,
+        vec![expected_startup[3].clone(), expected_startup[4].clone()]
+    );
+
+    let (lines, step) = watch.save(
+        "app/two.cljc",
+        "(ns app.two)\n(defn c [] #?(:cljs 1 :lcljs 2))\n(defn cb [] missing-two-cljc)\n;; edited\n",
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.two in "),
+        "{step}"
+    );
+    assert_eq!(
+        lines,
+        vec![
+            expected_startup[5].clone(),
+            expected_startup[6].clone(),
+            expected_startup[7].clone(),
+            expected_startup[8].clone(),
+        ]
+    );
+
+    // Cold-cached and warm-cached watch restarts on the same sources print the
+    // exact same located warning lines.
+    let cache_dir = watch.dir.join("cache");
+    let cache_arg = cache_dir.to_str().unwrap().to_owned();
+    watch.restart(&["--warnings", "--cache-dir", &cache_arg]);
+    assert_eq!(watch.startup, expected_startup);
+    watch.restart(&["--warnings", "--cache-dir", &cache_arg]);
+    assert_eq!(watch.startup, expected_startup);
 }

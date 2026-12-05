@@ -3656,6 +3656,79 @@ fn analyze_entry(
     warnings: &mut Vec<AnalysisWarning>,
     recorders: EntryRecorders<'_>,
 ) -> Result<(crate::Program, Vec<(PathBuf, String)>), NamespaceCompileError> {
+    if !valid_namespace(entry) {
+        return Err(NamespaceCompileError::new(
+            "invalid entry namespace: use dot-separated ASCII names; js is reserved",
+        ));
+    }
+    let mut loader = Loader {
+        sources,
+        entry: entry.to_owned(),
+        states: HashMap::new(),
+        stack: Vec::new(),
+        ordered: Vec::new(),
+        warning_mode: options.warning_mode,
+        record: (recorders.manifest.is_some() || recorders.cache.is_some()).then(Default::default),
+        slots: parse_slots(recorders.slots),
+        parses: ParseRecords::default(),
+        pooled_times: Vec::new(),
+        parse_pool: None,
+        // Its own log: the perturbation's is the unit pool's assignment.
+        #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
+        perturbation: recorders
+            .perturbation
+            .clone()
+            .map(|p| crate::scheduler::Perturbation {
+                log: Default::default(),
+                ..p
+            }),
+    };
+    let warnings_start = warnings.len();
+    let result = analyze_entry_with_loader(
+        &mut loader,
+        entry,
+        sources,
+        macros,
+        options,
+        warnings,
+        recorders,
+    );
+    locate_warnings(&loader.ordered, &mut warnings[warnings_start..]);
+    let mut program = result?;
+    let mut files = Vec::with_capacity(loader.ordered.len());
+    let mut compile_halves = Vec::new();
+    for (index, file) in loader.ordered.into_iter().enumerate() {
+        files.push((file.path, std::sync::Arc::unwrap_or_clone(file.source)));
+        if let Some(cljc) = file.compile_half {
+            compile_halves.push((
+                index,
+                cljc.path,
+                std::sync::Arc::unwrap_or_clone(cljc.source),
+            ));
+        }
+    }
+    if !compile_halves.is_empty() {
+        let mut indices = vec![None; files.len()];
+        for (source_index, path, source) in compile_halves {
+            let extra = files.len();
+            files.push((path, source));
+            indices[source_index] = Some(extra);
+        }
+        program.compile_half_sources = indices;
+    }
+    Ok((program, files))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_entry_with_loader(
+    loader: &mut Loader<'_>,
+    entry: &str,
+    sources: &dyn SourceProvider,
+    macros: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+    recorders: EntryRecorders<'_>,
+) -> Result<crate::Program, NamespaceCompileError> {
     let EntryRecorders {
         mut stats,
         manifest,
@@ -3693,32 +3766,6 @@ fn analyze_entry(
     if timed {
         crate::wait_timeline::start_from_environment();
     }
-    if !valid_namespace(entry) {
-        return Err(NamespaceCompileError::new(
-            "invalid entry namespace: use dot-separated ASCII names; js is reserved",
-        ));
-    }
-    let mut loader = Loader {
-        sources,
-        entry: entry.to_owned(),
-        states: HashMap::new(),
-        stack: Vec::new(),
-        ordered: Vec::new(),
-        warning_mode: options.warning_mode,
-        record: (manifest.is_some() || cache.is_some()).then(Default::default),
-        slots: parse_slots(slots),
-        parses: ParseRecords::default(),
-        pooled_times: Vec::new(),
-        parse_pool: None,
-        // Its own log: the perturbation's is the unit pool's assignment.
-        #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
-        perturbation: perturbation
-            .clone()
-            .map(|p| crate::scheduler::Perturbation {
-                log: Default::default(),
-                ..p
-            }),
-    };
     let mut resolve_parse = Duration::ZERO;
     let started = compile_stats::start(timed);
     loader.load(entry)?;
@@ -4677,7 +4724,7 @@ fn analyze_entry(
         stats.parse_pool = loader.parse_pool;
         compile_stats::add(&mut stats.wall, begun);
     }
-    let mut program = program?;
+    let program = program?;
     // With the cache, installed namespaces observed nothing: the records it
     // keyed every namespace with, stored ones for those, are the manifest.
     let mut manifest = manifest;
@@ -4706,28 +4753,7 @@ fn analyze_entry(
             owners.contains(name)
         });
     }
-    let mut files = Vec::with_capacity(loader.ordered.len());
-    let mut compile_halves = Vec::new();
-    for (index, file) in loader.ordered.into_iter().enumerate() {
-        files.push((file.path, std::sync::Arc::unwrap_or_clone(file.source)));
-        if let Some(cljc) = file.compile_half {
-            compile_halves.push((
-                index,
-                cljc.path,
-                std::sync::Arc::unwrap_or_clone(cljc.source),
-            ));
-        }
-    }
-    if !compile_halves.is_empty() {
-        let mut indices = vec![None; files.len()];
-        for (source_index, path, source) in compile_halves {
-            let extra = files.len();
-            files.push((path, source));
-            indices[source_index] = Some(extra);
-        }
-        program.compile_half_sources = indices;
-    }
-    Ok((program, files))
+    Ok(program)
 }
 
 /// Stops a compilation's observation log when the compilation ends.
@@ -4741,6 +4767,34 @@ impl Drop for ObservationGuard {
     }
 }
 
+/// Populate `file` and 1-based `line_column` on every warning from its
+/// originating source (single-file namespace, either half of a two-file
+/// namespace, or bundled library). Zero cost when `warnings` is empty.
+fn locate_warnings(files: &[NamespaceSource], warnings: &mut [AnalysisWarning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let mut cache: HashMap<(usize, bool), (String, LineIndex)> = HashMap::new();
+    for warning in warnings {
+        let Some(file) = files.get(warning.source_index) else {
+            continue;
+        };
+        let half = if warning.compile_half {
+            SourceHalf::CompileTime
+        } else {
+            SourceHalf::Runtime
+        };
+        let (path_display, lines) = cache
+            .entry((warning.source_index, warning.compile_half))
+            .or_insert_with(|| {
+                let (path, source) = file.half_path_source(half);
+                (path.to_string_lossy().into_owned(), LineIndex::new(source))
+            });
+        warning.file = Some(path_display.clone());
+        warning.line_column = lines.line_column(warning.span.start);
+    }
+}
+
 /// The warnings about the headers of `files[from..]`, which analysis reports
 /// before the warnings of their bodies.
 fn source_warnings(
@@ -4750,10 +4804,6 @@ fn source_warnings(
     warnings: &mut Vec<AnalysisWarning>,
 ) {
     for (source_index, file) in files.iter().enumerate().skip(from) {
-        let rt_file = file
-            .compile_half
-            .is_some()
-            .then(|| file.path.to_string_lossy().into_owned());
         if let Some(cljc) = file.compile_half.as_deref() {
             for (package, span) in &cljc.inert_packages {
                 warnings.push(AnalysisWarning {
@@ -4763,7 +4813,8 @@ fn source_warnings(
                     ),
                     span: span.clone(),
                     source_index,
-                    file: Some(cljc.path_display.clone()),
+                    file: None,
+                    line_column: None,
                     compile_half: true,
                 });
             }
@@ -4776,17 +4827,14 @@ fn source_warnings(
                 ),
                 span: span.clone(),
                 source_index,
-                file: rt_file.clone(),
+                file: None,
+                line_column: None,
                 compile_half: false,
             });
         }
     }
     if options.warning_mode {
         for (source_index, file) in files.iter().enumerate().skip(from) {
-            let rt_file = file
-                .compile_half
-                .is_some()
-                .then(|| file.path.to_string_lossy().into_owned());
             if let Some(cljc) = file.compile_half.as_deref() {
                 for warning in &cljc.reader_warnings {
                     warnings.push(AnalysisWarning {
@@ -4794,7 +4842,8 @@ fn source_warnings(
                         message: warning.message.clone(),
                         span: warning.span.clone(),
                         source_index,
-                        file: Some(cljc.path_display.clone()),
+                        file: None,
+                        line_column: None,
                         compile_half: true,
                     });
                 }
@@ -4805,7 +4854,8 @@ fn source_warnings(
                     message: warning.message.clone(),
                     span: warning.span.clone(),
                     source_index,
-                    file: rt_file.clone(),
+                    file: None,
+                    line_column: None,
                     compile_half: false,
                 });
             }
@@ -4815,17 +4865,14 @@ fn source_warnings(
                     message: format!("{} is a single segment namespace", file.name),
                     span: file.name_span.clone(),
                     source_index,
-                    file: rt_file.clone(),
+                    file: None,
+                    line_column: None,
                     compile_half: false,
                 });
             }
             for spec in file.runtime_specs.iter() {
                 if spec.import.alias.as_deref() == Some("js") {
                     let syntax = file.half_syntax(spec.half);
-                    let warning_file = match (spec.half, file.compile_half.as_deref()) {
-                        (SourceHalf::CompileTime, Some(cljc)) => Some(cljc.path_display.clone()),
-                        _ => rt_file.clone(),
-                    };
                     warnings.push(AnalysisWarning {
                         kind: "js-used-as-alias",
                         message: format!(
@@ -4836,7 +4883,8 @@ fn source_warnings(
                             .span
                             .clone(),
                         source_index,
-                        file: warning_file,
+                        file: None,
+                        line_column: None,
                         compile_half: spec.half == SourceHalf::CompileTime,
                     });
                 }

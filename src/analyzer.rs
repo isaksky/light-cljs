@@ -3040,9 +3040,11 @@ pub struct AnalysisWarning {
     pub message: String,
     pub span: Span,
     pub source_index: usize,
-    /// For a two-file namespace, the file path of the half this warning came
-    /// from; `None` for single-file namespaces.
+    /// The originating source file path (or buffer name), when known.
     pub file: Option<String>,
+    /// One-based `(line, byte_column)` of `span.start` in the originating
+    /// source file, when known.
+    pub line_column: Option<(usize, usize)>,
     /// True when this warning originated in the compile-time `.cljc` half.
     pub(crate) compile_half: bool,
 }
@@ -3249,7 +3251,6 @@ fn expression_warnings(
     source_index: usize,
     checked: &std::collections::HashSet<ExprId>,
     arities: &mut DiagnosticArities,
-    two_file_paths: Option<&(String, String)>,
     warnings: &mut Vec<AnalysisWarning>,
 ) {
     let mut locals = HashMap::new();
@@ -3451,19 +3452,13 @@ fn expression_warnings(
                         && w.message == message
                 })
             {
-                let file = two_file_paths.map(|(compile, runtime)| {
-                    if expr.compile_half {
-                        compile.clone()
-                    } else {
-                        runtime.clone()
-                    }
-                });
                 warnings.push(AnalysisWarning {
                     kind,
                     message,
                     span: expr.span.clone(),
                     source_index: expr.source_index,
-                    file,
+                    file: None,
+                    line_column: None,
                     compile_half: expr.compile_half,
                 });
             }
@@ -3982,6 +3977,23 @@ pub fn analyze_named_with_warnings(
     )
 }
 
+fn locate_single_source_warnings(
+    file: Option<&str>,
+    source: &str,
+    warnings: &mut [AnalysisWarning],
+) {
+    if warnings.is_empty() {
+        return;
+    }
+    let lines = crate::LineIndex::new(source);
+    for warning in warnings {
+        if let Some(file) = file {
+            warning.file = Some(file.to_owned());
+        }
+        warning.line_column = lines.line_column(warning.span.start);
+    }
+}
+
 /// [`analyze_named_with_warnings`] with an explicitly supplied macro host, whose
 /// settings (such as [`MacroHost::set_assertions`]) apply to the analysis.
 pub fn analyze_named_with_macro_warnings(
@@ -3993,7 +4005,8 @@ pub fn analyze_named_with_macro_warnings(
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<Program, AnalysisError> {
     macro_host.begin_compilation();
-    analyze_input(
+    let warnings_start = warnings.len();
+    let result = analyze_input(
         source,
         syntax,
         macro_host,
@@ -4011,7 +4024,9 @@ pub fn analyze_named_with_macro_warnings(
             }),
             ..Default::default()
         },
-    )
+    );
+    locate_single_source_warnings(Some(name), source, &mut warnings[warnings_start..]);
+    result
 }
 
 pub fn analyze_with_macro_warnings(
@@ -4021,14 +4036,17 @@ pub fn analyze_with_macro_warnings(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<Program, AnalysisError> {
-    analyze_input(
+    let warnings_start = warnings.len();
+    let result = analyze_input(
         source,
         syntax,
         macro_host,
         options,
         warnings,
         AnalysisInputState::default(),
-    )
+    );
+    locate_single_source_warnings(None, source, &mut warnings[warnings_start..]);
+    result
 }
 
 /// Start a standalone compilation from an immutable compiler form. Generated
@@ -4668,9 +4686,6 @@ struct DrainedNamespace {
     warnings: HeldWarnings,
     checked_array_exprs: std::collections::HashSet<ExprId>,
     defines_macros: bool,
-    /// `(compile_path, runtime_path)` for a two-file namespace; `None` for a
-    /// single-file namespace.
-    two_file_paths: Option<Box<(String, String)>>,
 }
 
 /// Where a namespace's warnings are while it waits for its drain point.
@@ -5110,7 +5125,6 @@ impl NamespaceAnalysis {
             drained.source_index,
             &drained.checked_array_exprs,
             &mut self.arities,
-            drained.two_file_paths.as_deref(),
             warnings,
         );
         let own = warnings[from.min(warnings.len())..].to_vec();
@@ -5346,54 +5360,47 @@ impl NamespaceTop {
                 .map_err(|error| (SourceHalf::Runtime, error))?;
         }
         let runtime_roots = syntax.roots.clone();
-        let (
-            initial_source,
-            initial_syntax,
-            initial_discards,
-            runtime_stage,
-            two_file,
-            two_file_paths,
-        ) = if let Some(cljc) = compile_half {
-            let (mut cljc_syntax, mut cljc_discards) = compiler_syntax(cljc.source, cljc.syntax);
-            crate::compiler_reader::select_cljs(
-                cljc.source,
-                cljc_syntax.to_mut(),
-                &mut cljc_discards,
-            )
-            .map_err(|error| (SourceHalf::CompileTime, error))?;
-            let cljc_roots = cljc_syntax.roots.clone();
-            let runtime_source_name = resolution.source_name.clone();
-            let runtime_rc = resolution.reader_conditionals;
-            let runtime_path = runtime_source_name
-                .clone()
-                .unwrap_or_else(|| input.name.to_owned());
-            let compile_path = cljc.path.to_owned();
-            resolution.source_name = Some(compile_path.clone());
-            resolution.reader_conditionals = true;
-            let paths = Box::new((compile_path.clone(), runtime_path.clone()));
-            let state = TwoFileState::Compile {
-                compile_path,
-                compile_source: std::sync::Arc::new(cljc.source.to_owned()),
-                runtime_path,
-                bindings: HashMap::new(),
+        let (initial_source, initial_syntax, initial_discards, runtime_stage, two_file) =
+            if let Some(cljc) = compile_half {
+                let (mut cljc_syntax, mut cljc_discards) =
+                    compiler_syntax(cljc.source, cljc.syntax);
+                crate::compiler_reader::select_cljs(
+                    cljc.source,
+                    cljc_syntax.to_mut(),
+                    &mut cljc_discards,
+                )
+                .map_err(|error| (SourceHalf::CompileTime, error))?;
+                let cljc_roots = cljc_syntax.roots.clone();
+                let runtime_source_name = resolution.source_name.clone();
+                let runtime_rc = resolution.reader_conditionals;
+                let runtime_path = runtime_source_name
+                    .clone()
+                    .unwrap_or_else(|| input.name.to_owned());
+                let compile_path = cljc.path.to_owned();
+                resolution.source_name = Some(compile_path.clone());
+                resolution.reader_conditionals = true;
+                let state = TwoFileState::Compile {
+                    compile_path,
+                    compile_source: std::sync::Arc::new(cljc.source.to_owned()),
+                    runtime_path,
+                    bindings: HashMap::new(),
+                };
+                (
+                    cljc.source,
+                    cljc_syntax,
+                    cljc_discards,
+                    Some((
+                        cljc_roots,
+                        syntax,
+                        discards,
+                        runtime_source_name,
+                        runtime_rc,
+                    )),
+                    Some(state),
+                )
+            } else {
+                (input.source, syntax, discards, None, None)
             };
-            (
-                cljc.source,
-                cljc_syntax,
-                cljc_discards,
-                Some((
-                    cljc_roots,
-                    syntax,
-                    discards,
-                    runtime_source_name,
-                    runtime_rc,
-                )),
-                Some(state),
-                Some(paths),
-            )
-        } else {
-            (input.source, syntax, discards, None, None, None)
-        };
         let namespace_globals = self.members.of(&self.program.globals, input.name);
         let listed = self.members.lists(&self.program.namespaces, input.name);
         let mut analyzer = Analyzer {
@@ -5485,7 +5492,6 @@ impl NamespaceTop {
                 warnings: HeldWarnings::Reported(warnings_start),
                 checked_array_exprs,
                 defines_macros,
-                two_file_paths,
             },
         ))
     }
@@ -6447,21 +6453,6 @@ impl Analyzer<'_> {
             0..self.program.exprs.len()
         };
         let mut local_arities = DiagnosticArities::new();
-        let two_file_paths = self.two_file.as_ref().map(|state| match state {
-            TwoFileState::Compile {
-                compile_path,
-                runtime_path,
-                ..
-            }
-            | TwoFileState::DeferredCompile {
-                compile_path,
-                runtime_path,
-            } => (compile_path.clone(), runtime_path.clone()),
-            TwoFileState::Runtime { compile_bindings } => (
-                compile_bindings.compile_path.clone(),
-                compile_bindings.runtime_path.clone(),
-            ),
-        });
         expression_warnings(
             &self.program,
             &[all],
@@ -6469,7 +6460,6 @@ impl Analyzer<'_> {
             self.source_index,
             &self.checked_array_exprs,
             prior_arities.unwrap_or(&mut local_arities),
-            two_file_paths.as_ref(),
             self.warnings,
         );
         sort_warnings(self.warnings);
@@ -6501,19 +6491,6 @@ impl Analyzer<'_> {
                 SourceHalf::CompileTime
             }
             _ => SourceHalf::Runtime,
-        }
-    }
-
-    fn warning_file(&self) -> (Option<String>, bool) {
-        match &self.two_file {
-            None => (None, false),
-            Some(
-                TwoFileState::Compile { compile_path, .. }
-                | TwoFileState::DeferredCompile { compile_path, .. },
-            ) => (Some(compile_path.clone()), true),
-            Some(TwoFileState::Runtime { compile_bindings }) => {
-                (Some(compile_bindings.runtime_path.clone()), false)
-            }
         }
     }
 
@@ -6595,14 +6572,14 @@ impl Analyzer<'_> {
     }
 
     fn warn(&mut self, node: NodeId, kind: &'static str, message: String) {
-        let (file, compile_half) = self.warning_file();
         self.warnings.push(AnalysisWarning {
             kind,
             message,
             span: self.syntax.nodes[node.0].span.clone(),
             source_index: self.source_index,
-            file,
-            compile_half,
+            file: None,
+            line_column: None,
+            compile_half: self.active_half() == SourceHalf::CompileTime,
         });
     }
     fn push(&mut self, kind: ExprKind, span: Span, context: ExprContext) -> ExprId {
