@@ -2225,4 +2225,117 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         removed: [0, 56, 79],
         printed: "1\nnull\n",
     },
+    // Per-namespace and combined size ratchets for the bundled standard
+    // namespaces (light-cljs-1199, benchmarks/standard-namespaces.md).
+    NamespaceFixture {
+        name: "clojure-core-protocols",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.core.protocols :as p]))
+             (enable-console-print!)
+             (defrecord Point [x y]
+               p/Datafiable
+               (datafy [_] {:x x :y y}))
+             (prn (p/datafy (->Point 3 4))
+                  (p/nav {:x 3 :y 4} :x 3))
+             nil",
+        )],
+        ceilings: [906_000, 906_000, 85_000],
+        removed: [0, 0, 0],
+        printed: "{:x 3, :y 4} 3\nnull\n",
+    },
+    NamespaceFixture {
+        name: "clojure-datafy",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.datafy :as d]))
+             (enable-console-print!)
+             (let [a (atom {:k 1})
+                   df (d/datafy a)]
+               (prn df (d/nav (first df) :k 1)))
+             nil",
+        )],
+        ceilings: [908_000, 908_000, 110_000],
+        removed: [0, 0, 1],
+        printed: "[{:k 1}] 1\nnull\n",
+    },
+    NamespaceFixture {
+        name: "clojure-datafy-require",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.datafy]))
+             (js/console.log \"ok\")
+             nil",
+        )],
+        ceilings: [907_000, 907_000, 50_000],
+        removed: [0, 2, 3],
+        printed: "ok\nnull\n",
+    },
+    NamespaceFixture {
+        name: "clojure-zip",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.zip :as z]))
+             (enable-console-print!)
+             (let [loc (-> (z/vector-zip [1 [2 3] 4])
+                           z/down
+                           z/right
+                           z/down
+                           (z/replace 20))]
+               (prn (z/root loc)))
+             nil",
+        )],
+        ceilings: [923_000, 910_000, 125_000],
+        removed: [0, 17, 18],
+        printed: "[1 [20 3] 4]\nnull\n",
+    },
+    NamespaceFixture {
+        name: "clojure-data",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.data :as data]))
+             (enable-console-print!)
+             (prn (data/diff {:a 1 :b 2 :c [1 2]}
+                             {:a 1 :b 3 :c [1 4]}))
+             nil",
+        )],
+        ceilings: [944_000, 926_000, 172_000],
+        removed: [0, 15, 15],
+        printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
+    },
+    NamespaceFixture {
+        name: "std-all-five",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main
+               (:require [clojure.core.protocols :as p]
+                         [clojure.data :as data]
+                         [clojure.datafy :as d]
+                         [clojure.math :as m]
+                         [clojure.zip :as z]))
+             (enable-console-print!)
+             (defrecord Item [v]
+               p/Datafiable
+               (datafy [_] {:v v}))
+             (let [base (d/datafy (->Item (m/floor-div 7 2)))
+                   tree (-> (z/vector-zip [1 [2 (:v base)]])
+                            z/down
+                            z/right
+                            z/down
+                            (z/replace (m/sqrt 16))
+                            z/root)
+                   df (data/diff tree [1 [4 9]])]
+               (prn (d/nav base :v (:v base)) df))
+             nil",
+        )],
+        ceilings: [1_015_000, 945_000, 186_000],
+        removed: [0, 85, 111],
+        printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
+    },
 ];

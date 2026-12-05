@@ -1,0 +1,49 @@
+;; light-cljs release builds of the standard-namespaces benchmark programs
+;; (benchmarks/standard-namespaces.md). Run via `light-cljs release <id>`.
+{:source-paths ["src"]
+ :builds
+ {:prn
+  {:target :esm
+   :output-dir "out/light-prn"
+   :modules {:main {:entries [std-bench.prn]}}
+   :build-options {:cache-level :off}}
+  :math
+  {:target :esm
+   :output-dir "out/light-math"
+   :modules {:main {:entries [std-bench.math]}}
+   :build-options {:cache-level :off}}
+  :core-protocols
+  {:target :esm
+   :output-dir "out/light-core-protocols"
+   :modules {:main {:entries [std-bench.core-protocols]}}
+   :build-options {:cache-level :off}}
+  :datafy
+  {:target :esm
+   :output-dir "out/light-datafy"
+   :modules {:main {:entries [std-bench.datafy]}}
+   :build-options {:cache-level :off}}
+  :zip
+  {:target :esm
+   :output-dir "out/light-zip"
+   :modules {:main {:entries [std-bench.zip]}}
+   :build-options {:cache-level :off}}
+  :data
+  {:target :esm
+   :output-dir "out/light-data"
+   :modules {:main {:entries [std-bench.data]}}
+   :build-options {:cache-level :off}}
+  :all-five
+  {:target :esm
+   :output-dir "out/light-all-five"
+   :modules {:main {:entries [std-bench.all-five]}}
+   :build-options {:cache-level :off}}
+  :baseline-log
+  {:target :esm
+   :output-dir "out/light-baseline-log"
+   :modules {:main {:entries [std-bench.baseline-log]}}
+   :build-options {:cache-level :off}}
+  :unused-datafy
+  {:target :esm
+   :output-dir "out/light-unused-datafy"
+   :modules {:main {:entries [std-bench.unused-datafy]}}
+   :build-options {:cache-level :off}}}}
