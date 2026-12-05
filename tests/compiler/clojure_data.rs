@@ -233,7 +233,7 @@ fn bundled_clojure_data_compiles_with_no_source_root_and_no_dev_warnings() {
                       set-err])))\n",
     );
     let root_text = root.to_str().unwrap();
-    let expected = "[({:b [nil 2 3]} {:b [nil 5]} {:a 1, :b [1]}) [[nil 2] [nil 3] [1]] \"expected set or nil\"]\n";
+    let expected = "[({:b [nil 2 3]} {:b [nil 5]} {:b [1], :a 1}) [[nil 2] [nil 3] [1]] \"expected set or nil\"]\n";
 
     for level in ["none", "prepare", "advanced"] {
         let output = light_cljs(
@@ -356,7 +356,7 @@ fn cached_build_eval_repl_override_and_private_surface() {
             ],
             "",
         )),
-        "({:b [nil 2 3]} {:b [nil 5]} {:a 1, :b [1]})\n"
+        "({:b [nil 2 3]} {:b [nil 5]} {:b [1], :a 1})\n"
     );
     let repl_out = light_cljs(
         dir.path(),

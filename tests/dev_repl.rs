@@ -1634,7 +1634,7 @@ fn repl_requires_and_calls_bundled_standard_namespaces_after_startup() {
     );
     assert_eq!(
         repl.value("(data/diff {:a 1 :b [1 2 3]} {:a 1 :b [1 5]})"),
-        "({:b [nil 2 3]} {:b [nil 5]} {:a 1, :b [1]})"
+        "({:b [nil 2 3]} {:b [nil 5]} {:b [1], :a 1})"
     );
     assert_eq!(
         repl.value("(-> (z/vector-zip [1 [2 3]]) z/down z/right z/down (z/edit * 10) z/root)"),
