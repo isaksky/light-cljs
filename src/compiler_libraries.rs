@@ -13,6 +13,8 @@ pub(crate) fn source(namespace: &str) -> Option<&'static str> {
         "clojure.edn" => include_str!("compiler_libraries/clojure/edn.cljs"),
         "light.lazy" => include_str!("compiler_libraries/light/lazy.cljs"),
         "light.build" => include_str!("compiler_libraries/light/build.cljs"),
+        "clojure.core.protocols" => include_str!("compiler_libraries/clojure/core/protocols.cljs"),
+        "clojure.datafy" => include_str!("compiler_libraries/clojure/datafy.cljs"),
         _ => return None,
     })
 }

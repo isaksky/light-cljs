@@ -1004,11 +1004,11 @@ works on both compilers stays in the `:cljs` branch.
 
 `clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`,
 `clojure.template`, `cljs.reader`, `clojure.edn`, `cljs.test`, `cljs.pprint`,
-`light.lazy` and `light.build` are embedded first-party sources
-(`src/compiler_libraries/`) compiled by the ordinary namespace resolver.
-Explicit source roots take precedence, as for other namespaces. Runtime imports,
-aliases, refers and unmarked macro helpers use the same sources and JavaScript
-runtime.
+`clojure.core.protocols`, `clojure.datafy`, `light.lazy` and `light.build` are
+embedded first-party sources (`src/compiler_libraries/`) compiled by the
+ordinary namespace resolver. Explicit source roots take precedence, as for other
+namespaces. Runtime imports, aliases, refers and unmarked macro helpers use the
+same sources and JavaScript runtime.
 
 `clojure.string` includes all 20 public functions, with UTF-16 text and JavaScript
 regular expressions. Set projection drops relation metadata, retains row metadata
@@ -1174,6 +1174,16 @@ ClojureScript: `diff-associative` converts `(keys a)` and `(keys b)` with `set`
 before calling `clojure.set/union` (`(set/union (set (keys a)) (set (keys b)))`),
 because the bundled `clojure.set/union` rejects non-set seq arguments rather
 than accepting them accidentally.
+
+`clojure.core.protocols` (`src/compiler_libraries/clojure/core/protocols.cljs`)
+and `clojure.datafy` (`src/compiler_libraries/clojure/datafy.cljs`) are ported
+verbatim from upstream ClojureScript. `clojure.core.protocols` defines the
+`:extend-via-metadata` protocols `Datafiable` (defaulting `nil` to `nil` and
+other values to themselves) and `Navigable` (defaulting `nav` to returning `v`).
+`clojure.datafy` exposes `datafy` (attaching `:clojure.datafy/obj` when the
+returned value is not `identical?` to the input and implements `IWithMeta`) and
+`nav`, and extends `Datafiable` to `js/Error`, `ExceptionInfo`, `Var`,
+`Reduced`, `Atom`, `Volatile` and `Delay`.
 
 **Dialect difference:** `clojure.string` follows the documented contracts where
 the pinned upstream implementation has JavaScript-level quirks:

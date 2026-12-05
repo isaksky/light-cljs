@@ -27,11 +27,18 @@ here.
     Grapenthin)
   - `src/compiler_libraries/cljs/pprint.cljs` (from
     `src/main/cljs/cljs/pprint.cljs` and `src/main/cljs/cljs/pprint.cljc`)
+  - `src/compiler_libraries/clojure/core/protocols.cljs` (from
+    `src/main/cljs/clojure/core/protocols.cljs`)
+  - `src/compiler_libraries/clojure/datafy.cljs` (from
+    `src/main/cljs/clojure/datafy.cljs`)
   - `tests/fixtures/cljs-pprint/cljs/pprint_test.cljs` (adapted from
     `src/test/cljs/cljs/pprint_test.cljs` and `src/test/cljs/cljs/pprint_test.clj`,
     origin recorded in `tests/reference/fixture-origins.tsv`)
   - `tests/fixtures/clojure-data/clojure/data_test.cljs` (adapted from
     `src/test/cljs/clojure/data_test.cljs`, origin recorded in
+    `tests/reference/fixture-origins.tsv`)
+  - `tests/fixtures/clojure-datafy/clojure/datafy_test.cljs` (adapted from
+    `src/test/cljs/clojure/datafy_test.cljs`, origin recorded in
     `tests/reference/fixture-origins.tsv`)
   - Test fixtures under `tests/fixtures/` whose header carries the ClojureScript
     notice. These hold complete or adapted bodies from the upstream test suite
@@ -40,9 +47,9 @@ here.
   - `tests/reference/generate_core_var_metadata.clj` and the metadata it reads
     from the upstream checkout.
 - Compiled programs that use `clojure.string`, `clojure.set`, `clojure.data`,
-  `cljs.test` or `cljs.pprint` embed JavaScript compiled from the EPL-1.0 files
-  above. The rest of the emitted runtime (`src/js_runtime.js`) is original
-  MIT-licensed work.
+  `cljs.test`, `cljs.pprint`, `clojure.core.protocols` or `clojure.datafy` embed
+  JavaScript compiled from the EPL-1.0 files above. The rest of the emitted
+  runtime (`src/js_runtime.js`) is original MIT-licensed work.
 
 Some tests additionally read the upstream checkout at run time from the
 gitignored `research/clojurescript` directory. Nothing from that checkout is
