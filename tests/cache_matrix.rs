@@ -719,6 +719,29 @@ fn resolution_and_views() {
     assert_eq!(printed, "1 :cljs\n");
     reverted.assert_all_hits(4);
 
+    // A `.cljc` compile-time half appearing beside unchanged `src2/lib.cljs`
+    // makes `lib` a two-file namespace: `lib` and its compilation consumers
+    // bypass the persistent cache while unrelated `plain` still hits, and
+    // removing `.cljc` restores all four hits.
+    project.write("lib.cljc", "(ns lib) (js/console.log (str :from-cljc))");
+    let (two_file, printed) = project.checked("main", &[]);
+    assert_eq!(printed, ":from-cljc\n1 :cljs\n");
+    assert_eq!(two_file.stat("cache.hits"), 1, "{}", two_file.stats);
+    assert_eq!(two_file.stat("cache.misses"), 0, "{}", two_file.stats);
+    assert_eq!(two_file.stat("cache.bypasses"), 3, "{}", two_file.stats);
+    assert_eq!(
+        two_file.rows(),
+        [
+            "lib bypass two-file-namespace lib",
+            "user bypass two-file-namespace lib > user",
+            "main bypass two-file-namespace lib > user > main",
+        ]
+    );
+    project.remove("lib.cljc");
+    let (restored, printed) = project.checked("main", &[]);
+    assert_eq!(printed, "1 :cljs\n");
+    restored.assert_all_hits(4);
+
     // A macro provider's alias names what its expansions call.
     let project = Project::new(&[
         ("impl/one.cljs", "(ns impl.one) (defn f [] :one)"),
@@ -1791,4 +1814,179 @@ fn cached_unit_registry_drain_ignores_icounted_extensions() {
         "expected producer and macro namespace to hit cache:\n{}",
         mixed.stats
     );
+}
+
+/// Editing a function in the `.cljc` compile-time half of a two-file namespace
+/// must not serve stale cached output; two-file namespaces and their
+/// compilation dependents bypass the cache while unrelated namespaces still hit.
+#[test]
+fn two_file_cljc_function_edit_bypasses_cache() {
+    for jobs in ["1", "4"] {
+        let project = Project::new(&[
+            ("foo.cljc", "(ns foo) (defn helper [x] (+ x 100))"),
+            ("foo.cljs", "(ns foo) (defn run [] (helper 1))"),
+            ("plain.cljs", "(ns plain) (def value 1)"),
+            (
+                "app.cljs",
+                "(ns app (:require [foo] [plain])) (js/console.log (foo/run) plain/value)",
+            ),
+        ]);
+        let (first, printed) = project.checked("app", &["--jobs", jobs]);
+        assert_eq!(printed, "101 1\n", "jobs={jobs}");
+        assert_eq!(first.stat("cache.hits"), 0, "jobs={jobs}\n{}", first.stats);
+        assert_eq!(
+            first.stat("cache.misses"),
+            1,
+            "jobs={jobs}\n{}",
+            first.stats
+        );
+        assert_eq!(
+            first.stat("cache.bypasses"),
+            2,
+            "jobs={jobs}\n{}",
+            first.stats
+        );
+
+        let (second, printed) = project.checked("app", &["--jobs", jobs]);
+        assert_eq!(printed, "101 1\n", "jobs={jobs}");
+        assert_eq!(
+            second.stat("cache.hits"),
+            1,
+            "jobs={jobs}\n{}",
+            second.stats
+        );
+        assert_eq!(
+            second.stat("cache.misses"),
+            0,
+            "jobs={jobs}\n{}",
+            second.stats
+        );
+        assert_eq!(
+            second.stat("cache.bypasses"),
+            2,
+            "jobs={jobs}\n{}",
+            second.stats
+        );
+        assert_eq!(
+            second.rows(),
+            [
+                "foo bypass two-file-namespace foo",
+                "app bypass two-file-namespace foo > app",
+            ],
+            "jobs={jobs}"
+        );
+
+        // Edit only the `.cljc` half.
+        project.write("foo.cljc", "(ns foo) (defn helper [x] (+ x 999))");
+        let (third, printed) = project.checked("app", &["--jobs", jobs]);
+        assert_eq!(printed, "1000 1\n", "jobs={jobs}");
+        assert_eq!(third.stat("cache.hits"), 1, "jobs={jobs}\n{}", third.stats);
+        assert_eq!(
+            third.stat("cache.misses"),
+            0,
+            "jobs={jobs}\n{}",
+            third.stats
+        );
+        assert_eq!(
+            third.stat("cache.bypasses"),
+            2,
+            "jobs={jobs}\n{}",
+            third.stats
+        );
+        assert_eq!(
+            third.rows(),
+            [
+                "foo bypass two-file-namespace foo",
+                "app bypass two-file-namespace foo > app",
+            ],
+            "jobs={jobs}"
+        );
+    }
+}
+
+/// Editing a macro in the `.cljc` compile-time half of a two-file namespace
+/// must recompile dependents rather than serving stale cached expansions.
+#[test]
+fn two_file_cljc_macro_edit_bypasses_cache_for_dependent() {
+    for jobs in ["1", "4"] {
+        let project = Project::new(&[
+            ("foo.cljc", "(ns foo) (defmacro twice [x] `(* 2 ~x))"),
+            ("foo.cljs", "(ns foo)"),
+            ("plain.cljs", "(ns plain) (def value 1)"),
+            (
+                "app.cljs",
+                "(ns app (:require [foo :refer [twice]] [plain])) (js/console.log (twice 5) plain/value)",
+            ),
+        ]);
+        let (first, printed) = project.checked("app", &["--jobs", jobs]);
+        assert_eq!(printed, "10 1\n", "jobs={jobs}");
+        assert_eq!(first.stat("cache.hits"), 0, "jobs={jobs}\n{}", first.stats);
+        assert_eq!(
+            first.stat("cache.misses"),
+            1,
+            "jobs={jobs}\n{}",
+            first.stats
+        );
+        assert_eq!(
+            first.stat("cache.bypasses"),
+            2,
+            "jobs={jobs}\n{}",
+            first.stats
+        );
+
+        let (second, printed) = project.checked("app", &["--jobs", jobs]);
+        assert_eq!(printed, "10 1\n", "jobs={jobs}");
+        assert_eq!(
+            second.stat("cache.hits"),
+            1,
+            "jobs={jobs}\n{}",
+            second.stats
+        );
+        assert_eq!(
+            second.stat("cache.misses"),
+            0,
+            "jobs={jobs}\n{}",
+            second.stats
+        );
+        assert_eq!(
+            second.stat("cache.bypasses"),
+            2,
+            "jobs={jobs}\n{}",
+            second.stats
+        );
+        assert_eq!(
+            second.rows(),
+            [
+                "foo bypass two-file-namespace foo",
+                "app bypass two-file-namespace foo > app",
+            ],
+            "jobs={jobs}"
+        );
+
+        // Edit only the macro in `.cljc`.
+        project.write("foo.cljc", "(ns foo) (defmacro twice [x] `(* 10 ~x))");
+        let (third, printed) = project.checked("app", &["--jobs", jobs]);
+        assert_eq!(printed, "50 1\n", "jobs={jobs}");
+        assert_eq!(third.stat("cache.hits"), 1, "jobs={jobs}\n{}", third.stats);
+        assert_eq!(
+            third.stat("cache.misses"),
+            0,
+            "jobs={jobs}\n{}",
+            third.stats
+        );
+        assert_eq!(
+            third.stat("cache.bypasses"),
+            2,
+            "jobs={jobs}\n{}",
+            third.stats
+        );
+        assert_eq!(
+            third.rows(),
+            [
+                "foo bypass two-file-namespace foo",
+                "app bypass two-file-namespace foo > app",
+            ],
+            "jobs={jobs}"
+        );
+    }
 }

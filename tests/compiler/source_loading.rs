@@ -818,7 +818,7 @@ fn two_file_cljc_and_cljs_macros_helpers_and_consumer_require() {
             .iter()
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect::<Vec<_>>(),
-        ["foo.cljs", "main.cljs"]
+        ["foo.cljs", "main.cljs", "foo.cljc"]
     );
     assert_eq!(
         crate::canonical_json::node_stdout(&format!("console.log(({js}));")),

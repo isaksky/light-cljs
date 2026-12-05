@@ -1861,11 +1861,13 @@ across all explicit roots; if `foo.cljc` exists, it loads first as the
 compile-time half and the runtime half follows as one namespace (merging both
 `ns` forms, dropping self-requires in either half, preferring the runtime half's
 docstring/metadata when present, and rejecting cross-half alias/refer conflicts
-or duplicate definitions with both files and positions). When no runtime half
-exists, `foo.cljc` is loaded alone as the whole namespace. Canonical duplicate
-roots/files are deduplicated. **Dialect difference:** two distinct files at the
-winning extension for either half are an ambiguity error; root order never
-silently selects one (upstream uses classpath first-match). `.lcljs` files
+or duplicate definitions with both files and positions). Two-file namespaces and
+their compilation dependents currently bypass the persistent compiler cache
+(`two-file-namespace`) until two-file cache keys and artifacts are added. When
+no runtime half exists, `foo.cljc` is loaded alone as the whole namespace.
+Canonical duplicate roots/files are deduplicated. **Dialect difference:** two
+distinct files at the winning extension for either half are an ambiguity error;
+root order never silently selects one (upstream uses classpath first-match). `.lcljs` files
 allow reader conditionals with `:lcljs`, `:cljs` and `:default` just like
 `.cljc` files, whereas `.cljs` files reject reader conditionals.
 `compiler::analyze_namespace_entry_with_dependencies` also returns the

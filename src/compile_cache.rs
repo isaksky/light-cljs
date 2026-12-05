@@ -174,6 +174,10 @@ pub struct CompileCache {
     store: Store,
     snapshot: Snapshot,
     blockers: Vec<String>,
+    /// Namespaces loaded as two-file namespaces (`.cljc` compile-time half
+    /// plus runtime half). Temporarily bypassed together with their
+    /// compilation dependents until two-file cache keys and artifacts land.
+    two_file: std::collections::HashSet<String>,
     environment: KeyEnvironment,
     entry: String,
     prefix: ManifestPrefix,
@@ -278,6 +282,7 @@ impl CompileCache {
             store,
             snapshot,
             blockers: options.blockers.clone(),
+            two_file: std::collections::HashSet::new(),
             environment: KeyEnvironment::new(host, analysis),
             entry: entry.to_owned(),
             prefix: ManifestPrefix::default(),
@@ -384,10 +389,25 @@ impl CompileCache {
         self.snapshot.reservation()
     }
 
+    /// Record that `namespace` was loaded from both a compile-time `.cljc`
+    /// half and a runtime half, so lookup and publication bypass it and its
+    /// compilation dependents.
+    pub(crate) fn note_two_file(&mut self, namespace: &str) {
+        self.two_file.insert(namespace.to_owned());
+    }
+
+    fn is_two_file(&self, namespace: &str) -> bool {
+        !self.two_file.is_empty() && self.two_file.contains(namespace)
+    }
+
+    fn is_directly_bypassed(&self, namespace: &str) -> bool {
+        self.is_two_file(namespace) || self.blockers.iter().any(|blocker| blocker == namespace)
+    }
+
     /// Whether this compilation's snapshot holds any candidate artifact for
-    /// `namespace` (excluding cache blockers).
+    /// `namespace` (excluding cache blockers and two-file namespaces).
     pub(crate) fn has_candidates(&self, namespace: &str) -> bool {
-        !self.blockers.iter().any(|blocker| blocker == namespace)
+        !self.is_directly_bypassed(namespace)
             && self
                 .snapshot
                 .candidates(namespace)
@@ -529,7 +549,7 @@ impl CompileCache {
         self.pending = None;
         let id = NamespaceId(self.prefix.len() as u32);
         let name = loader.sources[id.0 as usize].name.clone();
-        if self.blockers.contains(&name) {
+        if self.is_directly_bypassed(&name) {
             return Ok(None);
         }
         let started = Instant::now();
@@ -908,7 +928,7 @@ impl CompileCache {
                                     pos < self.propagated.len() && self.propagated[pos].is_some()
                                 })
                     }));
-            let blocked = self.blockers.iter().any(|blocker| blocker == name);
+            let blocked = self.is_directly_bypassed(name);
             let actual_key = self.keys.next_stored(
                 &self.environment,
                 loader,
@@ -1428,7 +1448,7 @@ impl CompileCache {
                         if fields.no_cache
                             || fields.always
                             || reaches_bypass
-                            || self.blockers.iter().any(|blocker| blocker == name)
+                            || self.is_directly_bypassed(name)
                         {
                             if offset == 0 {
                                 first_ns_bypass = true;
@@ -2199,6 +2219,9 @@ impl CompileCache {
         }
         if self.blockers.contains(&record.name) {
             return Some(Bypass::Blocked);
+        }
+        if self.is_two_file(&record.name) {
+            return Some(Bypass::TwoFileNamespace);
         }
         let unkeyable = analyzed
             && self.prefix.external_inputs(id).any(|input| match input {
@@ -3729,6 +3752,7 @@ fn bypass_name(reason: Bypass) -> &'static str {
         Bypass::AlwaysCompile => "always",
         Bypass::Blocked => "blocked",
         Bypass::NonCacheableInput => "non-cacheable-input",
+        Bypass::TwoFileNamespace => "two-file-namespace",
     }
 }
 

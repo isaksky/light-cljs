@@ -1886,7 +1886,11 @@ limits under watch".
      compilation never saw: an input a helper unit reads while a *later*
      namespace compiles goes to the later namespaces it reaches, not back
      to earlier consumers of the helper. `LAZY` edges are left out.
-   - **Lookup.** A `--cache-blocker` is not looked up. Otherwise each
+   - **Lookup.** A `--cache-blocker` or two-file namespace (compile-time `.cljc`
+     half plus runtime half) is not looked up, and any namespace whose
+     compilation reaches one bypasses lookup and publication
+     (`two-file-namespace`) until two-file cache keys and artifacts land.
+     Otherwise each
      candidate, newest first, is checked against its size and only its
      header and manifest are read and decoded (the manifest's own hash
      and the sections' layout against the file's size), and the key it
@@ -1924,7 +1928,7 @@ limits under watch".
 
    With `--stats` the report adds `cache.hits`, `cache.misses`,
    `cache.miss.KIND`, `cache.bypasses`, `cache.bypass.REASON` (`no-cache`,
-   `always`, `blocked`, `non-cacheable-input`), `cache.published`,
+   `always`, `blocked`, `non-cacheable-input`, `two-file-namespace`), `cache.published`,
    `cache.unpublished`, `cache.bytes-read`, `cache.bytes-written`,
    `cache.validate-ms`, `cache.decode-ms` and `cache.write-ms` beside the
    existing `cache.install-*` and `cache.capture-*` lines; executed macro
@@ -2032,7 +2036,7 @@ cannot register, is a child process of the test binary through
 | Config change | `cache_matrix::config_change`: every namespace misses with `config changed`, even with no `b/config` read; the first configuration's artifacts hit again while retention keeps them |
 | Input read through a helper or a custom reader | `cache_matrix::input_read_through_a_helper_or_a_custom_reader`: both namespaces that use a helper's resource-read value miss for their input, including the one that reused it in memory during population; a reader's resource reaches the namespace it reads |
 | Macro or helper implementation edit | `cache_matrix::macro_or_helper_implementation_edit_with_an_unchanged_signature` |
-| New source, changed alias, reader metadata, `:namespaces` view | `cache_matrix::resolution_and_views`: a `.cljs` file in a later root shadowing a `.cljc` namespace, a macro provider's alias, the `:doc` of a Var a macro resolves, and a `b/depend-on! :namespaces` consumer when a namespace is added (a bypass, see below) |
+| New source, changed alias, reader metadata, `:namespaces` view | `cache_matrix::resolution_and_views`: a `.lcljs` file shadowing a `.cljs` namespace, a `.cljc` compile-time half appearing beside a runtime half (bypassing the namespace and its compilation consumers as `two-file-namespace` while unrelated namespaces still hit), a macro provider's alias, the `:doc` of a Var a macro resolves, and a `b/depend-on! :namespaces` consumer when a namespace is added (a bypass, see below); `cache_matrix::two_file_cljc_function_edit_bypasses_cache` and `cache_matrix::two_file_cljc_macro_edit_bypasses_cache_for_dependent` |
 | Cache off versus always compile | `compiler_cache::policy_changes_with_an_existing_artifact`; watch: `dev_watch::an_always_namespace_recompiles_on_every_step` and its neighbours (light-cljs-325) |
 | Blocker policy changes with an existing artifact | `compiler_cache::policy_changes_with_an_existing_artifact`, `compiler_cache::counter_example_across_processes` |
 | Generated names and source-order generations | `cache_matrix::mixed_generated_names_and_source_order_generations`, and `cache_matrix::custom_reader_gensyms_across_processes` for a custom reader's gensyms, over `tests/compiler/cache_contract.rs` in process |
