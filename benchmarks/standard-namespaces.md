@@ -33,8 +33,8 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
 - **light-cljs baseline:** release V8 build at commit `89d65bd4` (`target/bench/light-cljs-89d65bd4`, SHA-256 `f7ea63e82e0cd892...`).
 - **light-cljs after empty `extendType` elimination (`light-cljs-1199`):** release V8 build built from `89d65bd4` plus the `src/rta.rs` change in commit `d49c857cb` (SHA-256 `ea032dc04a6a93b3...`; 1-minute load `7.33` unreserved for the size re-check, and recorded per row below for the like-for-like cached rebuilds).
 - **light-cljs after user-only `extendType` split (`light-cljs-1201`):** release
-  V8 build built from `6d1eb08d` plus the `src/js_runtime.js` and `src/emitter.rs`
-  changes in `light-cljs-1201` (SHA-256 `76b6a850a913867a...`; 1-minute load
+  V8 build reproducing commit `be05e2f56` (`src/js_runtime.js` and
+  `src/emitter.rs` identical; SHA-256 `76b6a850a913867a...`; 1-minute load
   `3.89` unreserved for the size re-check).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
@@ -68,12 +68,13 @@ With `light-cljs-1199`'s general empty-`extend-type` elimination in `src/rta.rs`
 ### After splitting user-only `extendType` (`light-cljs-1201`)
 
 Re-measured with `bench.bb --only size --light-only` on the `light-cljs-1201`
-release V8 build (SHA-256 `76b6a850a913867a...`, 1-minute load `3.89`
-unreserved); shadow-cljs `3.5.3` numbers are from the baseline table above.
-`prn` (`28,747` raw / `8,606` `gzip -9`), `math` (`28,480` / `8,675`),
-`baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`) are
-unchanged; `zip` drops `18` raw bytes (`124,863 -> 124,845`, `32,531 -> 32,526`
-`gzip -9`) from dropping `protocolHooks.programMethod` from `ChunkedCons.first`.
+release V8 build reproducing commit `be05e2f56` (SHA-256 `76b6a850a913867a...`,
+1-minute load `3.89` unreserved); shadow-cljs `3.5.3` numbers are from the
+baseline table above. `prn` (`28,747` raw / `8,606` `gzip -9`), `math` (`28,480`
+/ `8,675`), `baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`)
+are unchanged; `zip` drops `18` raw bytes (`124,863 -> 124,845`, `32,531 ->
+32,526` `gzip -9`) from dropping `protocolHooks.programMethod` from
+`ChunkedCons.first`.
 
 | Program | light-cljs baseline raw | light-cljs after (`light-cljs-1201`) raw | shadow-cljs raw | light-cljs baseline `gzip -9` | light-cljs after `gzip -9` | shadow-cljs `gzip -9` |
 |---|---:|---:|---:|---:|---:|---:|

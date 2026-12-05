@@ -7970,19 +7970,34 @@ fn chunked_cons_drop_first_preserves_getter_dispatch() {
     );
 }
 
-/// Sol finding #7 (light-cljs-1122): `ChunkedCons.first` preserves `nth` index
-/// semantics (`off + 0`) for public `ArrayChunk` instances with non-numeric
-/// offsets when `protocolHooks.programMethod` is active.
+/// Sol finding #7 (light-cljs-1122) & light-cljs-1201: `ChunkedCons.first`
+/// preserves `nth` index semantics (`off + 0`) for public `ArrayChunk`
+/// instances with non-numeric offsets both when `protocolHooks.programMethod`
+/// is absent (user-only `specify!`) and when it is active (core `specify!` on
+/// `ICounted`).
 #[test]
 fn chunked_cons_first_preserves_public_chunk_offsets() {
-    every_level(
-        r#"(defprotocol UnrelatedP (-up [x]))
+    let user_only = r#"(defprotocol UnrelatedP (-up [x]))
            (let [_ (specify! (js-obj) UnrelatedP (-up [_] 1))
                  arr #js [0 1 2 3 4 5 6 7 8 9 10]
                  cc-str (chunk-cons (ArrayChunk. arr "1" 2) nil)
                  cc-num (chunk-cons (ArrayChunk. arr 1 2) nil)]
-             (pr-str [(first cc-str) (first cc-num)])) "#,
-        "[10 1]",
+             (pr-str [(first cc-str) (first cc-num)])) "#;
+    every_level(user_only, "[10 1]");
+    assert!(
+        !units(user_only).contains(&"protocolHooks.programMethod"),
+        "user-only specify! should cover the no-programMethod path"
+    );
+
+    let with_core = r#"(let [_ (specify! (js-obj) ICounted (-count [_] 1))
+                 arr #js [0 1 2 3 4 5 6 7 8 9 10]
+                 cc-str (chunk-cons (ArrayChunk. arr "1" 2) nil)
+                 cc-num (chunk-cons (ArrayChunk. arr 1 2) nil)]
+             (pr-str [(first cc-str) (first cc-num)])) "#;
+    every_level(with_core, "[10 1]");
+    assert!(
+        units(with_core).contains(&"protocolHooks.programMethod"),
+        "core specify! should cover the active-programMethod path"
     );
 }
 

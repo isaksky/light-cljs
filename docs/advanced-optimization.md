@@ -2293,11 +2293,17 @@ search.
 light-cljs-246 separates the two things `installMethods` stood for. A
 program type (a `deftype`, `defrecord` or `reify`) implements protocols for
 its own values, which the generic operations dispatch to through their own
-slots. Only `extend-type` and `specify!` (`extendType`, `extendInstance`) give
-the runtime's values or host values implementations, which the runtime's own
-paths for them must then defer to. Before, a program type with a vector or a
-keyword kept about 30 KB of runtime that neither kept alone, through the
-host-facing methods of the vector and the keyword.
+slots. For core protocols, `IFn` and `Object`, only `extend-type` and
+`specify!` (`extendType`, `extendInstance`) give the runtime's values or host
+values implementations, which the runtime's own paths for them must then defer
+to. Before, a program type with a vector or a keyword kept about 30 KB of
+runtime that neither kept alone, through the host-facing methods of the vector
+and the keyword. Since light-cljs-1201, `extend-type`, `extend-protocol` and
+`specify!` forms at `Advanced` that touch only program-defined protocols (their
+methods and 0-arity namespace-qualified markers) route through
+`extendUserHost`, `extendUserType` and `installUserMethods` instead, so they do
+not set `protocolHooks.extend`, `protocolHooks.external` or
+`protocolHooks.programMethod`.
 
 - **Extended values.** The host-facing methods and upstream `cnt` fields of
   vectors, maps and sets take the generic operations (`hostHooks`) only
@@ -2305,8 +2311,10 @@ host-facing methods of the vector and the keyword.
   extendType, extendInstance` does, instead of wherever `protocolHooks.builtin`
   is. So `count.host`, `contains.host`, `sequentialIndex.host`,
   `es6Iterator.host`, `es6EntriesIterator.host` and `mapProjection.host`
-  target `extendType` and `extendInstance` instead of `installMethods`. The
-  contract below lists what this leaves unsupported.
+  target `extendType` and `extendInstance` instead of `installMethods` (and
+  user-only extensions through `extendUserHost`, `extendUserType` and
+  `installUserMethods` do not trigger them). The contract below lists what
+  this leaves unsupported.
 - **Protocol hooks.** `protocolHooks.install` is one install unit per hook
   (`protocolHooks.builtin`, `.ownMethod`, `.satisfies`,
   `.implementsProtocol`, `.dispatchers`; since light-cljs-251 one per core
@@ -2317,14 +2325,17 @@ host-facing methods of the vector and the keyword.
     `coreDispatchers`, `nativeMethods` and `builtinCoreImplementation`) is
     `protocolHooks.externalMethod`, which `protocolHooks.external`, an effect
     of `extendType`, installs: `extendType` is the only unit that fills those
-    tables.
-  - `protocolHooks.publicMethod` is `ownMethod`, installed with
-    `installMethods`, and `publicMethod`, installed later with `extendType`
-    and `extendInstance`. Without them only values that declare a protocol
+    core-protocol tables (`extendUserHost` writes only program-defined
+    protocol dispatch tables and leaves `protocolHooks.external` uninstalled).
+  - `protocolHooks.programMethod` (historically `publicMethod`) is `ownMethod`,
+    installed with `installMethods`, and `extendedMethod`, installed later
+    with `extendType` and `extendInstance` (and left unset by user-only
+    extensions through `extendUserHost`, `extendUserType` and
+    `installUserMethods`). Without them only values that declare a protocol
     (its marker or mask bit) have its methods, so `ownMethod` returns such a
     value's method, nothing for a value that does not declare the protocol
     (a host object holding a slot-named function is no lookup), and throws
-    for one that declares it without the method, as `publicMethod` does,
+    for one that declares it without the method, as `extendedMethod` does,
     except where the runtime implements it natively (`IMeta` of a function,
     whose slot counts without a marker, or of a `reify`). A record has the
     method of every operation the program keeps, since each record method
