@@ -5016,3 +5016,197 @@ fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
         "{rec}"
     );
 }
+
+#[cfg(light_v8)]
+/// Reader warnings (`unreachable-reader-branch`, pellet 1186) and analysis
+/// warnings (`undeclared-var`) from a two-file namespace print once on startup
+/// and once on each watch recompile—whether the conditional is in the `ns`
+/// form (including when `.cljc` has no body forms) or in either half's body.
+#[test]
+fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
+    let mut watch = Watch::start_with_args("dev-watch-two-file-warnings", &["--warnings"], |src| {
+        fs::remove_file(src.join("app/main.cljs")).unwrap();
+        fs::write(src.join("app/dep.cljs"), "(ns app.dep)\n(def d 1)\n").unwrap();
+        fs::write(
+            src.join("app/m.cljc"),
+            "(ns app.m #?(:cljs (:require [app.dep :as d]) :lcljs (:require [app.dep :as d])))\n\
+             (defn half-c [] #?(:cljs \"cc\" :lcljs \"ll\"))\n\
+             (defn bad-c [] missing-cljc-var)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/m.lcljs"),
+            "(ns app.m #?(:cljs (:require [app.dep :as d2]) :lcljs (:require [app.dep :as d2])))\n\
+             (defn half-r [] #?(:cljs \"rr\" :lcljs \"ll\"))\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/ns_only.cljc"),
+            "(ns app.ns-only #?(:cljs (:require [app.dep :as d]) :lcljs (:require [app.dep :as d])))\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/ns_only.lcljs"),
+            "(ns app.ns-only)\n(def v 1)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/main.lcljs"),
+            "(ns app.main (:require [app.m :as m] [app.ns-only :as n]))\n\
+             (defn run [] [(m/half-c) (m/half-r) n/v])\n\
+             run\n",
+        )
+        .unwrap();
+    });
+    let count_matching =
+        |lines: &[String], needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+
+    // Startup build: every warning appears exactly once with its own half's file & kind.
+    let startup_lines = watch.startup.clone();
+    assert!(watch.built.contains("app.main"), "{}", watch.built);
+    assert_eq!(startup_lines.len(), 6, "{startup_lines:#?}");
+    assert_eq!(
+        startup_lines
+            .iter()
+            .filter(|l| l.contains("app/m.cljc, ") && l.contains("[unreachable-reader-branch]"))
+            .count(),
+        2,
+        "{startup_lines:#?}"
+    );
+    assert_eq!(
+        startup_lines
+            .iter()
+            .filter(|l| l.contains("app/m.cljc, ") && l.contains("[undeclared-var]"))
+            .count(),
+        1,
+        "{startup_lines:#?}"
+    );
+    assert_eq!(
+        startup_lines
+            .iter()
+            .filter(|l| l.contains("app/m.lcljs, ") && l.contains("[unreachable-reader-branch]"))
+            .count(),
+        2,
+        "{startup_lines:#?}"
+    );
+    assert_eq!(
+        startup_lines
+            .iter()
+            .filter(
+                |l| l.contains("app/ns_only.cljc, ") && l.contains("[unreachable-reader-branch]")
+            )
+            .count(),
+        1,
+        "{startup_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&startup_lines, "app/ns_only.lcljs"),
+        0,
+        "{startup_lines:#?}"
+    );
+
+    // Recompile triggered by editing `.cljc` half.
+    let m_cljc = watch.dir.join("src/app/m.cljc");
+    let m_lcljs = watch.dir.join("src/app/m.lcljs");
+    let cljc_orig = fs::read_to_string(&m_cljc).unwrap();
+    let (cljc_lines, step) = watch.save("app/m.cljc", &cljc_orig.replace("\"cc\"", "\"cc2\""));
+    assert!(
+        step.starts_with("light-cljs: recompiled app.m in "),
+        "{step}"
+    );
+    let warning_lines: Vec<_> = cljc_lines
+        .iter()
+        .filter(|line| line.starts_with("WARNING:"))
+        .cloned()
+        .collect();
+    assert_eq!(warning_lines.len(), 5, "{warning_lines:#?}");
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.cljc:1:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.cljc:2:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.cljc:3:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert!(
+        warning_lines
+            .iter()
+            .any(|l| l.contains("app/m.cljc:3:") && l.contains("[undeclared-var]")),
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.lcljs:1:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.lcljs:2:"),
+        1,
+        "{warning_lines:#?}"
+    );
+
+    // Recompile triggered by editing `.lcljs` half.
+    let lcljs_orig = fs::read_to_string(&m_lcljs).unwrap();
+    let (lcljs_lines, step) = watch.save("app/m.lcljs", &lcljs_orig.replace("\"rr\"", "\"rr2\""));
+    assert!(
+        step.starts_with("light-cljs: recompiled app.m in "),
+        "{step}"
+    );
+    let warning_lines: Vec<_> = lcljs_lines
+        .iter()
+        .filter(|line| line.starts_with("WARNING:"))
+        .cloned()
+        .collect();
+    assert_eq!(warning_lines.len(), 5, "{warning_lines:#?}");
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.cljc:1:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.cljc:2:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.cljc:3:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.lcljs:1:"),
+        1,
+        "{warning_lines:#?}"
+    );
+    assert_eq!(
+        count_matching(&warning_lines, "app/m.lcljs:2:"),
+        1,
+        "{warning_lines:#?}"
+    );
+
+    // Recompile of a two-file namespace whose `.cljc` half has ONLY an `ns` form:
+    // the `ns`-form reader warning must still report once and name `app/ns_only.cljc`.
+    let (ns_only_lines, step) = watch.save("app/ns_only.lcljs", "(ns app.ns-only)\n(def v 2)\n");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.ns-only in "),
+        "{step}"
+    );
+    let warning_lines: Vec<_> = ns_only_lines
+        .iter()
+        .filter(|line| line.starts_with("WARNING:"))
+        .cloned()
+        .collect();
+    assert_eq!(warning_lines.len(), 1, "{warning_lines:#?}");
+    assert!(
+        warning_lines[0].contains("app/ns_only.cljc:1:")
+            && warning_lines[0].contains("[unreachable-reader-branch]"),
+        "{warning_lines:#?}"
+    );
+}
