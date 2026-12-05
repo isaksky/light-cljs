@@ -174,7 +174,7 @@ fn missing_dependencies_report_the_requiring_file_and_span() {
     );
     let error = sources.compile("demo.main").unwrap_err();
     assert!(error.message.contains("namespace demo.missing not found"));
-    assert!(error.message.contains("demo/missing.cljs"));
+    assert!(error.message.contains("demo/missing.lcljs, .cljs or .cljc"));
     assert!(error.path.unwrap().ends_with("demo/main.cljs"));
     assert_eq!(error.line_column, Some((2, 13)));
 }
