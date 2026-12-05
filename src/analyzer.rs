@@ -2777,6 +2777,21 @@ impl Program {
             .is_some_and(|context| !context.macros.is_empty())
     }
 
+    /// The index into [`crate::compiler::SourceFiles`] for `expr`: for an
+    /// expression from a two-file namespace's compile-time `.cljc` half, this
+    /// resolves to its extra `.cljc` entry; otherwise `expr.source_index`.
+    pub(crate) fn expr_source_index(&self, expr: &Expr) -> usize {
+        if expr.compile_half {
+            self.compile_half_sources
+                .get(expr.source_index)
+                .copied()
+                .flatten()
+                .unwrap_or(expr.source_index)
+        } else {
+            expr.source_index
+        }
+    }
+
     /// Freeze every table, so a clone shares the entries so far instead of
     /// copying them; see [`crate::arena::Arena::freeze`].
     pub fn freeze(&mut self) {

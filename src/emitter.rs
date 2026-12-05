@@ -5637,19 +5637,6 @@ impl<'a, 's> Emitter<'a, 's> {
         self.insert(start, &declaration);
     }
 
-    fn expr_source_index(program: &Program, expr: &crate::analyzer::Expr) -> usize {
-        if expr.compile_half {
-            program
-                .compile_half_sources
-                .get(expr.source_index)
-                .copied()
-                .flatten()
-                .unwrap_or(expr.source_index)
-        } else {
-            expr.source_index
-        }
-    }
-
     /// With a source map, the output from here on is the text of `id`: of
     /// the expression being written, or after a nested expression's text,
     /// of the expression around it again.
@@ -5660,7 +5647,7 @@ impl<'a, 's> Emitter<'a, 's> {
             if !expr.span.is_empty() {
                 marks.position(
                     self.output.len(),
-                    Self::expr_source_index(self.program, expr),
+                    self.program.expr_source_index(expr),
                     expr.span.start,
                 );
             }
@@ -5678,7 +5665,7 @@ impl<'a, 's> Emitter<'a, 's> {
         if let Some(name) = self.function_names.and_then(|names| names.get(site.0)) {
             let expr = &self.program.exprs[site.0];
             let origin = (!expr.span.is_empty())
-                .then_some((Self::expr_source_index(self.program, expr), expr.span.start));
+                .then_some((self.program.expr_source_index(expr), expr.span.start));
             marks.named(self.output.len(), origin, name);
         }
     }

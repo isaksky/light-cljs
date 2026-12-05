@@ -302,7 +302,9 @@ another process never makes the compiler wait.
 
 `watch` holds the `DevSession` after the initial dev build and polls the
 source roots' files (the manifest's file-per-namespace map plus a directory
-scan for new files) for modification time changes. Each poll stamps every
+scan for new files) for modification time changes. For a two-file namespace, an
+edit to only the `.cljc` half is not picked up by `watch` yet (pellet
+`light-cljs-1190` adds it). Each poll stamps every
 file, but lists a directory again only when its own stamp changed since a
 listing taken more than two seconds after its last change, so new and
 removed files are still found at the next poll. Debounced by one poll
