@@ -805,3 +805,49 @@ fn clojure_datafy_unused_require_drops_empty_extensions() {
     );
     assert_eq!(printed(&js), "ok\nnull\n");
 }
+
+/// light-cljs-1201: at `Advanced`, `clojure-core-protocols` extends only
+/// program-defined protocols (`Datafiable`, `Navigable`), so it routes through
+/// `extendUserHost` and drops `extendType` and its core-protocol patching units.
+#[test]
+fn clojure_core_protocols_drops_core_extension_patching_at_advanced() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "clojure-core-protocols")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let report = prepared.retention();
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    assert!(
+        units.contains(&"extendUserHost"),
+        "expected extendUserHost in clojure-core-protocols:\n{report}"
+    );
+    for forbidden in [
+        "extendType",
+        "coreProtocolNames",
+        "coreProtocolsByName",
+        "extendedMethod",
+        "externalMethod",
+        "protocolHooks.external",
+        "protocolHooks.programMethod",
+        "protocolHooks.satisfies",
+        "protocolHooks.implements",
+        "builtinCoreImplementation",
+        "isCoreExtension",
+        "markSeqSlot",
+    ] {
+        assert!(
+            !units.contains(&forbidden),
+            "clojure-core-protocols should drop `{forbidden}`:\n{report}"
+        );
+    }
+    assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+}

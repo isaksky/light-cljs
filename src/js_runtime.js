@@ -8067,7 +8067,7 @@
     return next(self.s$LKEY);
   })(LazySeq.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY));
   //@unit ChunkedCons.first effect: ChunkedCons when: first, firstOf, firstSite requires: arrayChunkNth2Slot,
-  //@ builtinSlot, ChunkedCons, chunkedConsFirst, nthOf, protocolHooks, slotFirst
+  //@ builtinSlot, ChunkedCons, chunkedConsFirst, nthOf, slotFirst
   ChunkedCons.prototype.cljs$core$ISeq$_first$arity$1$LKEY = builtinSlot(function (self) {
     if (slotFirst.on) {
       const chunk = self.chunk$LKEY;
@@ -8075,7 +8075,7 @@
         const nthMethod = chunk.cljs$core$IIndexed$_nth$arity$2$LKEY;
         if (nthMethod === arrayChunkNth2Slot && "arr$LKEY" in chunk) {
           if (chunk.step$LKEY !== null) return chunk.first$LKEY + 0 * chunk.step$LKEY;
-          if (!protocolHooks.programMethod || typeof chunk.off$LKEY === "number") return chunk.arr$LKEY?.[chunk.off$LKEY];
+          if (typeof chunk.off$LKEY === "number") return chunk.arr$LKEY?.[chunk.off$LKEY];
           return nthMethod.call(chunk, chunk, 0);
         }
         if (nthMethod) return nthMethod.call(chunk, chunk, 0);
@@ -13895,17 +13895,89 @@
     }
     return false;
   }
+  //@unit extendUserHost mutator requires: fnApply, fnCall, invalidArity, protocolGetters,
+  //@ protocolValues
+  function extendUserHost(target, methods, patch = Object.defineProperty, onEntry, getProto, getDispatch, onGroup) {
+    let result = null;
+    const desc = value => ({value, writable: true, configurable: true, enumerable: true}), grouped = new Map();
+    for (let i = 0; i < methods.length; i++) {
+      const entry = methods[i], key = entry[0], arity = entry[1];
+      onEntry?.(key, desc);
+      if (arity === 0) {
+        const value = protocolValues.get(key) ?? getProto?.(key);
+        if (value) { patch(value, target, desc(true)); result = true; }
+      }
+      let impls = grouped.get(key);
+      if (!impls) grouped.set(key, impls = new Map());
+      impls.set(arity, entry[2]);
+    }
+    for (const [key, impls] of grouped) {
+      if (impls.has(0)) continue;
+      const dispatch = protocolGetters.get(key)?.() ?? getDispatch?.(key);
+      const only = impls.size === 1 ? impls.values().next().value : undefined;
+      let implementation;
+      if (only) {
+        implementation = function (a, b, c, d) {
+          const n = arguments.length, ap = only.apply;
+          if (ap === fnApply) {
+            if (n === 1) return fnCall.call(only, null, a);
+            if (n === 2) return fnCall.call(only, null, a, b);
+            if (n === 3) return fnCall.call(only, null, a, b, c);
+            if (n === 4) return fnCall.call(only, null, a, b, c, d);
+          }
+          return ap.call(only, null, arguments);
+        };
+      } else {
+        const m1 = impls.get(1), m2 = impls.get(2), m3 = impls.get(3), m4 = impls.get(4);
+        implementation = function (a, b, c, d) {
+          const n = arguments.length, m = n === 1 ? m1 : n === 2 ? m2 : n === 3 ? m3 : n === 4 ? m4 : impls.get(n);
+          if (!m) return invalidArity(n);
+          const ap = m.apply;
+          return ap === fnApply && n <= 4 ? (n === 1 ? fnCall.call(m, null, a) : n === 2 ? fnCall.call(m, null, a, b) : n === 3 ? fnCall.call(m, null, a, b, c) : fnCall.call(m, null, a, b, c, d)) : ap.call(m, null, arguments);
+        };
+      }
+      result = implementation;
+      if (dispatch) patch(dispatch, target, desc(implementation));
+      onGroup?.(key, impls, desc);
+    }
+    return result;
+  }
+  //@unit installUserMethods mutator requires: protocolSentinel, protocolSlot
+  function installUserMethods(value, methods, returnTarget) {
+    if (value == null || typeof value === "object" || typeof value === "function") {
+      const desc = {value: null, writable: true, configurable: true};
+      for (let i = 0; i < methods.length; i++) {
+        const e = methods[i], a = e[1];
+        desc.value = a === 0 ? protocolSentinel : e[2];
+        Object.defineProperty(value, typeof e[3] === "string" ? e[3] : a !== 0 && !e[0].includes("/") ? e[0] : protocolSlot(e[0], a), desc);
+      }
+    }
+    return returnTarget ? value : methods.length ? (methods.at(-1)[1] === 0 ? protocolSentinel : methods.at(-1)[2]) : null;
+  }
+  //@unit extendUserType mutator requires: extendUserHost, installUserMethods
+  function extendUserType(target, methods) {
+    if (typeof target === "string") return extendUserHost(target, methods);
+    if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
+    return installUserMethods(target.prototype, methods);
+  }
+  //@unit markCoreTarget requires: fieldComparisons, hostExt, isCoreExtension, tabledKind
+  function markCoreTarget(target, methods, patch) {
+    const kind = target?.cljs$lang$kind$$LKEY, isObj = target === Object.prototype;
+    if ((isObj || (kind !== undefined && (tabledKind(kind) || (!hostExt.seq && (kind === 31 || kind === 32))))) && isCoreExtension(methods)) fieldComparisons.on = false;
+    if (isObj || target === String.prototype || target === Number.prototype || target === Boolean.prototype || target === Symbol.prototype || target === BigInt.prototype) {
+      const set = (o, k, v) => patch ? patch(o, k, {value: v, writable: true, configurable: true, enumerable: true}) : (o[k] = v);
+      set(hostExt, "p0", -1); set(hostExt, "p1", -1); set(hostExt, "fn", true); set(hostExt, "seq", true);
+      if (isObj && (!patch || !hostExt.imeta.on)) set(hostExt.imeta, "on", true);
+    }
+    return isObj || (target != null && kind < 64);
+  }
   //@unit extendType mutator requires: coreDispatchers, coreProtocolsByName, dispatchCell,
-  //@ fieldComparisons, fnApply, fnCall, hostExt, installMethods, invalidArity, isCoreExtension,
-  //@ markSeqSlot, nativeMethods, patchDeclaration, protocolFunctions, protocolGetters, protocolMasks,
-  //@ protocolSentinel, protocolValues, setDeclaration, tabledKind
+  //@ extendUserHost, hostExt, installMethods, markCoreTarget, markSeqSlot, nativeMethods,
+  //@ patchDeclaration, protocolFunctions, protocolMasks, protocolSentinel, setDeclaration
   function extendType(target, methods) {
     let result = null;
-    const desc = value => ({value, writable: true, configurable: true, enumerable: true});
     if (typeof target === "string") {
-      const grouped = new Map();
-      for (let i = 0; i < methods.length; i++) {
-        const entry = methods[i], key = entry[0], arity = entry[1], method = entry[2];
+      result = extendUserHost(target, methods, patchDeclaration, (key, desc) => {
         const slash = key.indexOf("/"), proto = slash >= 0 ? key.slice(0, slash) : key;
         if (proto === "Fn") patchDeclaration(hostExt, "fn", desc(true));
         if (proto === "ISeq" || proto === "ISeqable" || proto === "INext") patchDeclaration(hostExt, "seq", desc(true));
@@ -13914,93 +13986,28 @@
           const p = mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? "p0" : "p1";
           if ((hostExt[p] & mask[1]) === 0) patchDeclaration(hostExt, p, desc(hostExt[p] | mask[1]));
         }
-        if (arity === 0) {
-          const value = protocolValues.get(key) ?? coreProtocolsByName.get(key);
-          if (value) { patchDeclaration(value, target, desc(true)); result = true; }
-        }
-        if (!grouped.has(key)) grouped.set(key, new Map());
-        grouped.get(key).set(arity, method);
-      }
-      for (const [key, implementations] of grouped) {
-        if (implementations.has(0)) continue;
-        const dispatch = protocolGetters.get(key)?.() ?? coreDispatchers.get(key)?.dispatcher;
-        // Preserve null `this` and `.apply` semantics for public host table
-        // entries while avoiding `arguments` materialization and `.apply` on
-        // arities 1..4 when the implementation uses standard
-        // `Function.prototype.apply` (light-cljs-1017, light-cljs-1115).
-        const only = implementations.size === 1 ? implementations.values().next().value : undefined;
-        let implementation;
-        if (only) {
-          implementation = function (a, b, c, d) {
-            const n = arguments.length, ap = only.apply;
-            if (ap === fnApply) {
-              if (n === 1) return fnCall.call(only, null, a);
-              if (n === 2) return fnCall.call(only, null, a, b);
-              if (n === 3) return fnCall.call(only, null, a, b, c);
-              if (n === 4) return fnCall.call(only, null, a, b, c, d);
-            }
-            return ap.call(only, null, arguments);
-          };
-        } else {
-          const m1 = implementations.get(1), m2 = implementations.get(2), m3 = implementations.get(3), m4 = implementations.get(4);
-          implementation = function (a, b, c, d) {
-            const n = arguments.length;
-            const m = n === 1 ? m1 : n === 2 ? m2 : n === 3 ? m3 : n === 4 ? m4 : implementations.get(n);
-            if (!m) return invalidArity(n);
-            const ap = m.apply;
-            if (ap === fnApply) {
-              if (n === 1) return fnCall.call(m, null, a);
-              if (n === 2) return fnCall.call(m, null, a, b);
-              if (n === 3) return fnCall.call(m, null, a, b, c);
-              if (n === 4) return fnCall.call(m, null, a, b, c, d);
-            }
-            return ap.call(m, null, arguments);
-          };
-        }
-        result = implementation;
-        if (dispatch) patchDeclaration(dispatch, target, desc(implementation));
+      }, key => coreProtocolsByName.get(key), key => coreDispatchers.get(key)?.dispatcher, (key, impls, desc) => {
         if (!protocolFunctions.has(key)) {
-          // A key's implementations go in its entry and its dispatch cell
-          // alike, each through the journal (`dispatchCell`).
           if (!nativeMethods.has(key)) {
             const natives = new Map();
             setDeclaration(nativeMethods, key, natives);
             patchDeclaration(dispatchCell(key), "natives", desc(natives));
           }
-          setDeclaration(nativeMethods.get(key), target, implementations);
+          setDeclaration(nativeMethods.get(key), target, impls);
         }
-      }
+      });
     } else {
       if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
-      // A type that had a kind table number, or `Object`, which every type inherits from.
-      // Transient maps (kinds 31, 32) also invalidate `fieldComparisons` when
-      // flat map walks are active (`!hostExt.seq`, light-cljs-1109).
-      const targetKind = target.prototype.cljs$lang$kind$$LKEY;
-      if ((target === Object || tabledKind(targetKind) || (!hostExt.seq && (targetKind === 31 || targetKind === 32))) && isCoreExtension(methods)) fieldComparisons.on = false;
-      if (target === Object || target === String || target === Number || target === Boolean || target === Symbol || target === BigInt) {
-        patchDeclaration(hostExt, "p0", desc(-1));
-        patchDeclaration(hostExt, "p1", desc(-1));
-        patchDeclaration(hostExt, "fn", desc(true));
-        patchDeclaration(hostExt, "seq", desc(true));
-        if (target === Object && !hostExt.imeta.on) patchDeclaration(hostExt.imeta, "on", desc(true));
-      }
-      const owned = target === Object || target.prototype.cljs$lang$kind$$LKEY < 64;
+      const owned = markCoreTarget(target.prototype, methods, patchDeclaration);
       installMethods(target.prototype, methods, slot => markSeqSlot(slot, owned));
       result = methods.length ? (methods.at(-1)[1] === 0 ? protocolSentinel : methods.at(-1)[2]) : null;
     }
     return result;
   }
-  //@unit extendInstance mutator requires: fieldComparisons, hostExt, installMethods,
-  //@ isCoreExtension, markSeqSlot, protocolSentinel, tabledKind
+  //@unit extendInstance mutator requires: installMethods, markCoreTarget, markSeqSlot,
+  //@ protocolSentinel
   function extendInstance(target, methods, returnTarget) {
-    const targetKind = target?.cljs$lang$kind$$LKEY;
-    if ((target === Object.prototype || (targetKind !== undefined && (tabledKind(targetKind) || (!hostExt.seq && (targetKind === 31 || targetKind === 32))))) && isCoreExtension(methods)) fieldComparisons.on = false;
-    if (target === Object.prototype) {
-      hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true;
-    } else if (target === String.prototype || target === Number.prototype || target === Boolean.prototype || target === Symbol.prototype || target === BigInt.prototype) {
-      hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true;
-    }
-    const owned = target === Object.prototype || (target != null && target.cljs$lang$kind$$LKEY < 64);
+    const owned = markCoreTarget(target, methods);
     installMethods(target, methods, slot => markSeqSlot(slot, owned));
     return returnTarget ? target : methods.length ? (methods.at(-1)[1] === 0 ? protocolSentinel : methods.at(-1)[2]) : null;
   }
@@ -17373,18 +17380,18 @@
   // answer through the generic operations (`hostHooks`).
   protocolHooks.extend = true;
   //@unit protocolHooks.ownMethod effect: installMethods when: SubvecValue, chunkStore, containsOf,
-  //@ containsPath, countOf, countPath, dropFirstChunk, empty, find, first, firstOf, firstPath,
-  //@ firstSite, getOf, getPath, makeMap.print, makeVector.print, metaOf, next, nextOf, nextPath,
-  //@ nextSite, nthOf, nthPath, printMapEntries, printSequential, printValues, printWriterImpl,
-  //@ reduce, reduceKvOf, reduceKvPath, reduceOf, reducePath, rest, restOf, restPath, restSite,
-  //@ rseq, seqOf, seqPath, subvec, vectorReduceSlot requires: ownDeclared, ownMethod, protocolHooks
+  //@ containsPath, countOf, countPath, dropFirstChunk, empty, find, firstOf, firstPath, getOf,
+  //@ getPath, makeMap.print, makeVector.print, metaOf, next, nextOf, nextPath, nextSite, nthOf,
+  //@ nthPath, printMapEntries, printSequential, printValues, printWriterImpl, reduce, reduceKvOf,
+  //@ reduceKvPath, reduceOf, reducePath, rest, restOf, restPath, restSite, rseq, seqOf, seqPath,
+  //@ subvec, vectorReduceSlot requires: ownDeclared, ownMethod, protocolHooks
   // Every protocol implementation goes through `installMethods`.
   protocolHooks.programMethod = ownMethod;
   protocolHooks.declaredMethod = ownDeclared;
   //@unit protocolHooks.programMethod effect: extendType, extendInstance when: SubvecValue,
-  //@ chunkStore, containsOf, containsPath, countOf, countPath, dropFirstChunk, empty, find, first,
-  //@ firstOf, firstPath, firstSite, getOf, getPath, makeMap.print, makeVector.print, metaOf, next,
-  //@ nextOf, nextPath, nextSite, nthOf, nthPath, printMapEntries, printSequential, printValues,
+  //@ chunkStore, containsOf, containsPath, countOf, countPath, dropFirstChunk, empty, find,
+  //@ firstOf, firstPath, getOf, getPath, makeMap.print, makeVector.print, metaOf, next, nextOf,
+  //@ nextPath, nextSite, nthOf, nthPath, printMapEntries, printSequential, printValues,
   //@ printWriterImpl, reduce, reduceKvOf, reduceKvPath, reduceOf, reducePath, rest, restOf,
   //@ restPath, restSite, rseq, seqOf, seqPath, subvec, vectorReduceSlot requires: extendedDeclared,
   //@ extendedMethod, protocolHooks

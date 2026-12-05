@@ -953,3 +953,434 @@ fn two_file_size_report_attributes_both_halves_to_their_own_sources() {
         );
     }
 }
+
+/// light-cljs-1201: extending only program-defined protocols (`extend-type`,
+/// `extend-protocol`, `specify!`, `specify`) at `Advanced` uses the slim
+/// `extendUserHost` / `extendUserType` / `installUserMethods` helpers instead
+/// of `extendType` / `extendInstance`, dropping core-protocol patching,
+/// `hostExt`, `installMethods`, `ifnPrototype`, and sequence/core-dispatch
+/// hooks while preserving exact semantics across every target and protocol
+/// shape.
+#[test]
+fn user_only_extend_type_drops_core_protocol_patching_units() {
+    const FORBIDDEN_CORE_PATCHING: &[&str] = &[
+        "extendType",
+        "extendInstance",
+        "installMethods",
+        "coreProtocolNames",
+        "coreProtocolsByName",
+        "extendedMethod",
+        "externalMethod",
+        "protocolHooks.external",
+        "protocolHooks.programMethod",
+        "protocolHooks.satisfies",
+        "protocolHooks.implements",
+        "builtinCoreImplementation",
+        "isCoreExtension",
+        "markSeqSlot",
+        "hostExt",
+        "ifnPrototype",
+        "ifnInvokeEntry",
+    ];
+
+    // 1. Host-type targets (`nil`, `default`, `object`, `number`, `string`,
+    // `boolean`, `array`, `function`), multi-arity methods, wrong-arity error,
+    // and static `satisfies?` / `implements?`.
+    let host_only = r#"
+        (defprotocol Describe
+          (desc [x] [x tag]))
+        (extend-protocol Describe
+          nil
+          (desc ([_] "nil") ([_ t] (str t ":nil")))
+          number
+          (desc ([n] (str "num:" n)) ([n t] (str t ":" (+ n 1))))
+          string
+          (desc ([s] (str "str:" s)) ([s t] (str t ":" s)))
+          boolean
+          (desc ([b] (str "bool:" b)) ([b t] (str t ":" b)))
+          array
+          (desc ([a] (str "arr:" (.-length a))) ([a t] (str t ":" (.-length a))))
+          function
+          (desc ([f] (str "fn:" (f 3))) ([f t] (str t ":" (f 4))))
+          object
+          (desc ([o] (str "obj:" (.-k o))) ([o t] (str t ":" (.-k o))))
+          default
+          (desc ([x] (str "def:" x)) ([x t] (str t ":" x))))
+        (let [bad-arity (try (desc 1 "a" "b") (catch :default e (.-message e)))]
+          (js/JSON.stringify
+            #js [(desc nil) (desc nil "t")
+                 (desc 5) (desc 5 "n")
+                 (desc "hi") (desc "hi" "s")
+                 (desc true) (desc false "b")
+                 (desc #js [1 2]) (desc #js [1] "a")
+                 (desc #(+ % 1)) (desc #(+ % 1) "f")
+                 (desc #js {:k 9}) (desc #js {:k 9} "o")
+                 (satisfies? Describe 5) (implements? Describe 5)
+                 (satisfies? Describe nil) (implements? Describe nil)
+                 (satisfies? Describe #js {:k 1}) (implements? Describe #js {:k 1})
+                 (.includes bad-arity "Invalid arity")]))
+    "#;
+    let host_prepared = prepared(host_only, OptimizationLevel::Advanced);
+    let host_units = embedded(&host_prepared);
+    assert!(
+        host_units.contains(&"extendUserHost"),
+        "expected extendUserHost:\n{}",
+        host_prepared.retention()
+    );
+    assert!(!host_units.contains(&"extendUserType"));
+    assert!(!host_units.contains(&"installUserMethods"));
+    for unit in FORBIDDEN_CORE_PATCHING {
+        assert!(
+            !host_units.contains(unit),
+            "host-only user extend-protocol should drop `{unit}`:\n{}",
+            host_prepared.retention()
+        );
+    }
+    for seq_unit in ["seqOf", "firstOf", "restSeq", "nthOf", "countOf"] {
+        assert!(
+            !host_units.contains(&seq_unit),
+            "host-only user extend-protocol should drop `{seq_unit}`:\n{}",
+            host_prepared.retention()
+        );
+    }
+    same_at_every_level(host_only);
+
+    // 1b. `:extend-via-metadata true` with host-type extension.
+    let via_meta = r#"
+        (defprotocol MetaProto
+          :extend-via-metadata true
+          (mp [x] [x tag]))
+        (extend-protocol MetaProto
+          nil (mp ([_] "nil") ([_ t] (str t ":nil")))
+          default (mp ([x] (str "def:" x)) ([x t] (str t ":" x))))
+        (let [m (with-meta {:a 1} {`mp (fn ([_] "meta") ([_ t] (str "meta:" t)))})]
+          (pr-str [(mp nil) (mp 5 "n") (mp m) (mp m "t")]))
+    "#;
+    let via_meta_prepared = prepared(via_meta, OptimizationLevel::Advanced);
+    let via_meta_units = embedded(&via_meta_prepared);
+    assert!(via_meta_units.contains(&"extendUserHost"));
+    for unit in [
+        "extendType",
+        "installMethods",
+        "coreProtocolNames",
+        "extendedMethod",
+        "protocolHooks.satisfies",
+        "protocolHooks.external",
+        "isCoreExtension",
+        "markSeqSlot",
+    ] {
+        assert!(
+            !via_meta_units.contains(&unit),
+            "via-metadata user extend-protocol should drop `{unit}`:\n{}",
+            via_meta_prepared.retention()
+        );
+    }
+    same_at_every_level(via_meta);
+
+    // 2. Constructor targets (`js/Object`, `js/Error`, `js/Array`, `Atom`,
+    // `js/String`), marker protocols (0 methods), return values of
+    // `extend-type`, runtime-computed targets (string, constructor, and
+    // invalid target throwing TypeError), `set!`-replaced core binding target,
+    // `set!`-replaced protocol method Var, and `specify!` / `specify`.
+    let ctor_and_instance = r#"
+        (defprotocol Tag)
+        (defprotocol Val (val-of [x]))
+        (defprotocol Mut (mut-fn [x]))
+        (def tag-ctor-ret (some? (extend-type js/Array Tag)))
+        (def tag-host-ret (extend-type number Tag))
+        (def empty-ret (extend-type js/Date))
+        (extend-protocol Val
+          js/Object (val-of [o] (str "obj:" (.-v o)))
+          js/Error (val-of [e] (str "err:" (.-message e)))
+          js/String (val-of [s] (str "str:" s))
+          Atom (val-of [a] (str "atom:" @a)))
+        (defn extend-dynamic [t label]
+          (extend-type t Val (val-of [x] (str label ":" x))))
+        (extend-dynamic "boolean" "dyn-bool")
+        (let [Ctor (fn [x] (this-as this (set! (.-x this) x)))]
+          (extend-type Ctor Val (val-of [this] (str "dyn-ctor:" (.-x this))))
+          (def dyn-inst (Ctor. 77)))
+        (def bad-target-err
+          (try (extend-dynamic 42 "bad")
+               (catch :default e (instance? js/TypeError e))))
+        ;; Replaced core binding pointing to a host type string at runtime.
+        (let [saved cljs.core/Volatile]
+          (set! cljs.core/Volatile "number")
+          (extend-type Volatile Val (val-of [n] (str "replaced-core:" (+ n 10))))
+          (set! cljs.core/Volatile saved))
+        ;; Replaced user protocol method Var before extend-type.
+        (def custom-mut (fn [x] (str "custom:" x)))
+        (set! mut-fn custom-mut)
+        (extend-type number Mut (mut-fn [n] (str "mut:" n)))
+        ;; specify! on user protocol only (non-enumerable slots).
+        (def spec-obj (specify! #js {:v 1} Val (val-of [o] (str "spec:" (.-v o))) Tag))
+        (def obj-keys (js/Object.keys #js {:a 1}))
+        (js/JSON.stringify
+          #js [tag-ctor-ret tag-host-ret empty-ret
+               (satisfies? Tag #js []) (implements? Tag #js [])
+               (satisfies? Tag 1) (implements? Tag 1)
+               (satisfies? Tag spec-obj) (implements? Tag spec-obj)
+               (val-of #js {:v 3})
+               (val-of (js/Error. "boom"))
+               (val-of "abc")
+               (val-of (atom 9))
+               (val-of true)
+               (val-of dyn-inst)
+               bad-target-err
+               (val-of 5)
+               (= (js* "typeof ~{}" (aget custom-mut "number")) "function")
+               ((aget custom-mut "number") 8)
+               (val-of spec-obj)
+               (.-length obj-keys)])
+    "#;
+    let ctor_prepared = prepared(ctor_and_instance, OptimizationLevel::Advanced);
+    let ctor_units = embedded(&ctor_prepared);
+    assert!(ctor_units.contains(&"extendUserType"));
+    assert!(ctor_units.contains(&"installUserMethods"));
+    assert!(ctor_units.contains(&"extendUserHost"));
+    for unit in FORBIDDEN_CORE_PATCHING {
+        if *unit == "hostExt" {
+            // `atom` / `deref` keeps `hostExt` independently of `extendType`.
+            continue;
+        }
+        assert!(
+            !ctor_units.contains(unit),
+            "user-only constructor/instance extend-type should drop `{unit}`:\n{}",
+            ctor_prepared.retention()
+        );
+    }
+    same_at_every_level(ctor_and_instance);
+
+    // 3. Dynamic `satisfies?` and `implements?` with a user protocol held in
+    // a local variable (exercises `satisfies` / `implementsProtocol` directly).
+    let dynamic_pred = r#"
+        (defprotocol DynTag)
+        (extend-protocol DynTag
+          js/Array
+          nil
+          default)
+        (let [p DynTag]
+          (pr-str [(satisfies? p #js []) (implements? p #js [])
+                   (satisfies? p nil) (implements? p nil)
+                   (satisfies? p 42) (implements? p 42)]))
+    "#;
+    let dyn_prepared = prepared(dynamic_pred, OptimizationLevel::Advanced);
+    let dyn_units = embedded(&dyn_prepared);
+    assert!(dyn_units.contains(&"extendUserType"));
+    assert!(!dyn_units.contains(&"extendType"));
+    assert!(!dyn_units.contains(&"installMethods"));
+    assert!(!dyn_units.contains(&"protocolHooks.satisfies"));
+    assert!(!dyn_units.contains(&"extendedMethod"));
+    same_at_every_level(dynamic_pred);
+}
+
+/// light-cljs-1201 keep-direction coverage: extending any core protocol, core
+/// marker protocol, `IFn`, `Object`, mixed user+core extension, reading a core
+/// protocol/dispatcher as a value, replacing `satisfies?`, or writing a core
+/// protocol slot directly must keep full `extendType` / `extendInstance` and
+/// match the `None` oracle.
+#[test]
+fn core_protocol_ifn_object_and_escaped_extensions_keep_extend_type() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "core protocol on host type",
+            "(extend-type number ICounted (-count [n] (+ n 100)))
+             (pr-str [(count 7) (satisfies? ICounted 7)])",
+            "extendType",
+        ),
+        (
+            "core ISeq/ISeqable on host type",
+            "(extend-type number
+               ISeqable (-seq [n] (when (pos? n) n))
+               ISeq (-first [n] n) (-rest [n] (dec n)))
+             (pr-str [(first 3) (first (rest 3)) (satisfies? ISeq 3)])",
+            "extendType",
+        ),
+        (
+            "core marker protocol with zero methods",
+            "(extend-type js/Date ISequential)
+             (let [d (js/Date. 0)]
+               (pr-str [(sequential? d) (satisfies? ISequential d) (implements? ISequential d)]))",
+            "extendType",
+        ),
+        (
+            "IFn extension (fixed and variadic)",
+            "(deftype Adder [n])
+             (extend-type Adder
+               IFn
+               (-invoke ([this x] (+ (.-n this) x))
+                        ([this x y & more] (+ (.-n this) x y (count more)))))
+             (let [a (Adder. 10)]
+               (pr-str [(a 5) (a 1 2 3 4) (ifn? a)]))",
+            "extendType",
+        ),
+        (
+            "Object method extension",
+            "(deftype Label [s])
+             (extend-type Label
+               Object
+               (toString [this] (str \"Label:\" (.-s this)))
+               (greet ([this] (.-s this)) ([this who] (str (.-s this) \" \" who))))
+             (let [l (Label. \"hi\")]
+               (pr-str [(.toString l) (.greet l) (.greet l \"world\")]))",
+            "extendType",
+        ),
+        (
+            "mixed user and core protocol in one extend-type",
+            "(defprotocol U (u [x]))
+             (extend-type number
+               U (u [n] (* n 2))
+               ICounted (-count [n] n))
+             (pr-str [(u 4) (count 4) (satisfies? U 4) (satisfies? ICounted 4)])",
+            "extendType",
+        ),
+        (
+            "mixed user and core protocol in specify!",
+            "(defprotocol U (u [x]))
+             (let [o (specify! #js {}
+                       U (u [_] :u)
+                       ICounted (-count [_] 42))]
+               (pr-str [(u o) (count o) (satisfies? U o) (satisfies? ICounted o)]))",
+            "extendInstance",
+        ),
+        (
+            "escaped core protocol mutated via aset",
+            "(aset ICounted \"number\" true)
+             (aset -count \"number\" (fn [n] (+ n 5)))
+             (pr-str [(satisfies? ICounted 3) (count 3)])",
+            "extendType",
+        ),
+        (
+            "replaced satisfies? with core protocol",
+            "(let [orig satisfies?]
+               (set! satisfies? (fn [p x] (orig p x)))
+               (pr-str (satisfies? ICounted [1 2])))",
+            "extendType",
+        ),
+    ];
+
+    for &(label, source, expected_unit) in cases {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        assert!(
+            units.contains(&expected_unit),
+            "{label}: expected `{expected_unit}` in slice:\n{}",
+            adv.retention()
+        );
+        same_at_every_level(source);
+    }
+}
+
+/// light-cljs-1201: user-only `extend-protocol` produces identical runtime
+/// behaviour and drops `extendType` across uncached, cached, parallel `--jobs`,
+/// and chunked builds.
+#[test]
+fn user_only_extend_type_consistent_across_cache_jobs_and_chunks() {
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compile_cache::{CacheOptions, CompileCache};
+    use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
+    use light_cljs::scheduler::Slots;
+
+    let dir = crate::temp_dir::TempDir::new("cljs-1201-cache-jobs");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("proto.cljs"),
+        "(ns proto)
+         (defprotocol Show (show [x]))
+         (extend-protocol Show
+           nil (show [_] \"nil\")
+           number (show [n] (str \"#\" n))
+           default (show [x] (str \"?\" x)))",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("feat.cljs"),
+        "(ns feat (:require [proto]))
+         (defn run [] (proto/show 99))",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("app.cljs"),
+        "(ns app (:require [proto] [clojure.core.protocols :as p] [light.lazy :as lazy]))
+         (def loader (lazy/loadable feat/run))
+         (defn main []
+           (js/console.log (proto/show nil) (proto/show 7) (p/nav {:a 1} :a 1) (some? loader)))
+         (main)",
+    )
+    .unwrap();
+
+    let build =
+        |jobs: usize, cache_dir: Option<&std::path::Path>| -> (PreparedApplication, String) {
+            let mut host = light_cljs::MacroHost::new();
+            let options = AnalysisOptions::default();
+            let mut cache = cache_dir.map(|dir| {
+                CompileCache::open(
+                    &CacheOptions {
+                        dir: dir.to_path_buf(),
+                        ..Default::default()
+                    },
+                    &host,
+                    options,
+                    "app",
+                )
+            });
+            let mut warnings = Vec::new();
+            let slots = Slots::new(jobs).unwrap();
+            let (program, _) = analyze_namespace_entry_recorded(
+                "app",
+                std::slice::from_ref(&src),
+                &mut host,
+                options,
+                &mut warnings,
+                EntryRecorders {
+                    cache: cache.as_mut(),
+                    slots,
+                    ..Default::default()
+                },
+            )
+            .expect("analyze app");
+            if let Some(mut cache) = cache {
+                cache.finish();
+            }
+            let prepared = light_cljs::prepare_owned_application_with_slots(
+                program,
+                ApplicationOptions::new(OptimizationLevel::Advanced),
+                slots,
+            );
+            let js = prepared.emit_js_with_slots(slots);
+            (prepared, js)
+        };
+
+    let cache_dir = dir.join("cache");
+    let (uncached_j1, js_uncached_j1) = build(1, None);
+    let (cached_cold_j1, js_cached_cold_j1) = build(1, Some(&cache_dir));
+    let (cached_warm_j1, js_cached_warm_j1) = build(1, Some(&cache_dir));
+    let (uncached_j4, js_uncached_j4) = build(4, None);
+    let (cached_warm_j4, js_cached_warm_j4) = build(4, Some(&cache_dir));
+
+    let expected_stdout = execute(&js_uncached_j1);
+    assert_eq!(expected_stdout, "nil #7 1 true\n");
+    for (label, built, js) in [
+        ("uncached_j1", &uncached_j1, &js_uncached_j1),
+        ("cached_cold_j1", &cached_cold_j1, &js_cached_cold_j1),
+        ("cached_warm_j1", &cached_warm_j1, &js_cached_warm_j1),
+        ("uncached_j4", &uncached_j4, &js_uncached_j4),
+        ("cached_warm_j4", &cached_warm_j4, &js_cached_warm_j4),
+    ] {
+        let units = embedded(built);
+        assert!(units.contains(&"extendUserHost"), "{label}");
+        assert!(!units.contains(&"extendType"), "{label}");
+        assert!(!units.contains(&"coreProtocolNames"), "{label}");
+        assert!(!units.contains(&"extendedMethod"), "{label}");
+        assert_eq!(execute(js), expected_stdout, "{label} stdout mismatch");
+    }
+
+    let (_, chunk_report) = uncached_j1.emit_chunks_reported();
+    let chunk_report = chunk_report.expect("chunked report");
+    let chunk_text = chunk_report.to_string();
+    assert!(
+        chunk_text.contains("extendUserHost") && !chunk_text.contains("rt$extendType"),
+        "chunked build should use extendUserHost, not extendType:\n{chunk_text}"
+    );
+}

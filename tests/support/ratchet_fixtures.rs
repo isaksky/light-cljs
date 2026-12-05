@@ -1985,7 +1985,7 @@ pub const FIXTURES: &[Fixture] = &[
                    cljs.core/PersistentTreeSet (specize* [s] [:sorted (count s)])
                    default (specize* [x] :other))
                  (js/console.log (pr-str (map specize* [#{1 2} [3] (seq #{4}) (= #{5} #{5})])))",
-        ceilings: [909_000, 909_000, 87_900],
+        ceilings: [909_000, 909_000, 71_000],
         removed: [0, 0, 0],
         printed: "([:set 2] :other :other :other)\nundefined\n",
     },
@@ -2241,7 +2241,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                   (p/nav {:x 3 :y 4} :x 3))
              nil",
         )],
-        ceilings: [906_000, 906_000, 85_000],
+        ceilings: [906_000, 906_000, 70_000],
         removed: [0, 0, 0],
         printed: "{:x 3, :y 4} 3\nnull\n",
     },
@@ -2257,7 +2257,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn df (d/nav (first df) :k 1)))
              nil",
         )],
-        ceilings: [908_000, 908_000, 110_000],
+        ceilings: [908_000, 908_000, 96_000],
         removed: [0, 0, 1],
         printed: "[{:k 1}] 1\nnull\n",
     },
@@ -2304,7 +2304,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                              {:a 1 :b 3 :c [1 4]}))
              nil",
         )],
-        ceilings: [944_000, 926_000, 172_000],
+        ceilings: [944_000, 926_000, 161_000],
         removed: [0, 15, 15],
         printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
     },
@@ -2334,7 +2334,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_015_000, 945_000, 186_000],
+        ceilings: [1_015_000, 945_000, 182_000],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },
