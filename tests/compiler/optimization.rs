@@ -1828,8 +1828,6 @@ fn advanced_drops_pure_top_level_initializers_and_keeps_used_or_effectful_ones()
         "(def bad (let [t (js/Uint32Array. 2)] (aset t #js {:toString (fn [] (throw (js/Error. \"kboom\")))} 1) t)) 1",
         // Recursive helper overflows the stack.
         "(defn inf [x] (inf x)) (def bad (inf 1)) 1",
-        // Mutating js/Math before an unread Math/E def keeps it and throws TypeError.
-        "(set! js/Math nil) (def bad Math/E) 1",
     ] {
         let p = program(source);
         let outputs = OptimizationLevel::ALL.map(|level| {
@@ -1874,5 +1872,79 @@ fn advanced_drops_pure_top_level_initializers_and_keeps_used_or_effectful_ones()
         let js = prepared.emit_js();
         assert!(js.contains("\"side\""), "{level}: {js}");
         assert_eq!(execute(&format!("{js};")), "side 7\n", "{level}");
+    }
+
+    // Documented behavior: an unused def reading Math/E is dropped at Advanced
+    // (assuming unmodified host Math).
+    let math_e = prepare_application(
+        &program("(def unused Math/E) (js/console.log 1)"),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    assert_eq!(math_e.stats().removed_definitions, 1);
+    assert_eq!(math_e.emit_js(), baseline);
+
+    // Kept-direction helper cases: reassigned with set!, defined twice,
+    // rebound with binding (^:dynamic), rebound with with-redefs, and
+    // variadic-only arity. Each unused def's initializer call must stay in
+    // the advanced output.
+    for (label, source, marker) in [
+        (
+            "set!-reassigned helper",
+            "(defn h [x] (+ x 1))
+             (set! h (fn [x] (+ x 2)))
+             (def unused (h 71001))
+             (js/console.log 1)",
+            "71001",
+        ),
+        (
+            "defined-twice helper",
+            "(defn h [x] (+ x 1))
+             (defn h [x] (+ x 2))
+             (def unused (h 71002))
+             (js/console.log 1)",
+            "71002",
+        ),
+        (
+            "binding-rebound ^:dynamic helper",
+            "(defn ^:dynamic h [x] (+ x 1))
+             (defn use-it [] (binding [h (fn [x] (+ x 2))] (h 1)))
+             (def unused (h 71003))
+             (js/console.log (use-it))",
+            "71003",
+        ),
+        (
+            "with-redefs-rebound helper",
+            "(defn h [x] (+ x 1))
+             (defn use-it [] (with-redefs [h (fn [x] (+ x 2))] (h 1)))
+             (def unused (h 71004))
+             (js/console.log (use-it))",
+            "71004",
+        ),
+        (
+            "variadic-only helper",
+            "(defn h [& xs] (count xs))
+             (def unused (h 71005 71006))
+             (js/console.log 1)",
+            "71005",
+        ),
+    ] {
+        let p = program(source);
+        let prepared =
+            prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Advanced));
+        let js = prepared.emit_js();
+        assert_eq!(
+            prepared.stats().removed_definitions,
+            0,
+            "{label}: unused def should stay: {js}"
+        );
+        assert!(
+            js.contains(marker),
+            "{label}: unused def initializer call ({marker}) should stay in advanced output: {js}"
+        );
+        let expected = execute(&format!(
+            "{};",
+            prepare_application(&p, ApplicationOptions::new(OptimizationLevel::None)).emit_js()
+        ));
+        assert_eq!(execute(&format!("{js};")), expected, "{label}");
     }
 }
