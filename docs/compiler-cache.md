@@ -427,8 +427,8 @@ settle what the table above leaves open:
 
 Each namespace manifest includes:
 
-- Source content and kind (`.cljs` or `.cljc`), resolved identity, and relevant
-  source locations for diagnostics and macro-visible provenance.
+- Source content and kind (`.lcljs`, `.cljs` or `.cljc`), resolved identity,
+  and relevant source locations for diagnostics and macro-visible provenance.
 - Compiler implementation, embedded runtime/bootstrap, bundled first-party
   library, and binary-schema identities.
 - Analysis/macro options: warning mode, assertions, `opaque_packages`, reader
@@ -484,13 +484,13 @@ those rows, and no per-namespace copy of the graph is kept. Edges carry
 - `LAZY`: a `light.lazy/loadable` target. It is checked when the program
   closes, may come later in load order, and is not a compilation edge.
 
-Each namespace records its `SourceIdentity`: the resolved file, `.cljs` or
-`.cljc`, provider or bundled, and the provider `Lookup` it came from. A lookup
-lists every candidate tried, in order: each root at `.cljs`, then each root at
-`.cljc` when no `.cljs` was present, each marked present or absent. A file that
-would shadow the result or make it ambiguous is therefore an absent candidate
-of the current record. A bundled library keeps the provider lookup it fell
-back from.
+Each namespace records its `SourceIdentity`: the resolved file, `.lcljs`,
+`.cljs` or `.cljc`, provider or bundled, and the provider `Lookup` it came from.
+A lookup lists every candidate tried, in order: each root at `.lcljs`, then each
+root at `.cljs`, then each root at `.cljc` until a file is present, each marked
+present or absent. A file that would shadow the result or make it ambiguous is
+therefore an absent candidate of the current record. A bundled library keeps the
+provider lookup it fell back from.
 
 Each require records what it became: a namespace, the virtual core, or a
 `goog.*` host namespace. It also records its form (as written, a
@@ -633,8 +633,8 @@ changed" or "earlier namespaces changed". The components:
   view gets the same chain whether or not it is coarse, since a helper's
   view is attributed to namespaces that ran no source macro. One with the
   `:namespaces` view gets the build's inventory, every namespace's name and
-  source identity (file, `.cljs` or `.cljc`, provider or bundled) in source
-  order, later ones included, since a watch step recompiles against a
+  source identity (file, `.lcljs`, `.cljs` or `.cljc`, provider or bundled) in
+  source order, later ones included, since a watch step recompiles against a
   retained program that holds them. A namespace that appears anywhere in the
   build, goes or moves changes its key, and an edit to a namespace's text
   does not. The keys still come in source order: the inventory takes no

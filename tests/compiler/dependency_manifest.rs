@@ -769,3 +769,64 @@ fn implicit_lazy_require_and_forward_lazy_target_stay_out_of_compilation_closure
         Some(roots.path(0, "page.cljs").to_string_lossy().into_owned())
     );
 }
+
+#[test]
+fn a_revision_switching_source_files_updates_file_kind_and_lookup() {
+    use light_cljs::dependency_manifest::{Observations, Revision};
+    use std::collections::{HashMap, HashSet};
+    let roots = macro_fixture();
+    let (_, manifest) = roots.manifest("main");
+    let order: Vec<&str> = manifest
+        .namespaces
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    let macros: HashSet<&str> = ["m"].into();
+    let old_r = manifest.record(id(&manifest, "r"));
+    let old_file = old_r.source.file.clone();
+    assert_eq!(old_r.source.kind, SourceKind::Cljs);
+    assert_eq!(
+        manifest.lookup(old_r.source.lookup).found.as_deref(),
+        Some(old_file.as_str())
+    );
+
+    // Switch `r` from `r.cljs` to `r.lcljs`: file, kind and lookup all update.
+    let lcljs_file = old_file.strip_suffix(".cljs").unwrap().to_owned() + ".lcljs";
+    let revised: HashMap<String, Revision> = [(
+        "r".to_owned(),
+        Revision {
+            file: lcljs_file.clone(),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let switched = manifest.revise(&order, &revised, |name| macros.contains(name));
+    let new_r = switched.record(id(&switched, "r"));
+    assert_eq!(new_r.source.file, lcljs_file);
+    assert_eq!(new_r.source.kind, SourceKind::Lcljs);
+    assert_eq!(new_r.source.origin, SourceOrigin::Provider);
+    let new_lookup = switched.lookup(new_r.source.lookup);
+    assert_eq!(new_lookup.namespace, "r");
+    assert_eq!(new_lookup.found.as_deref(), Some(lcljs_file.as_str()));
+    assert!(new_lookup.candidates.is_empty());
+
+    // Switch `r` back to `r.cljs`: file, kind and lookup update back.
+    let revised_back: HashMap<String, Revision> = [(
+        "r".to_owned(),
+        Revision {
+            file: old_file.clone(),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let reverted = switched.revise(&order, &revised_back, |name| macros.contains(name));
+    let back_r = reverted.record(id(&reverted, "r"));
+    assert_eq!(back_r.source.file, old_file);
+    assert_eq!(back_r.source.kind, SourceKind::Cljs);
+    assert_eq!(
+        reverted.lookup(back_r.source.lookup).found.as_deref(),
+        Some(old_file.as_str())
+    );
+}

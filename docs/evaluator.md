@@ -93,16 +93,17 @@ they call run as compiler-emitted JavaScript using the same canonical
 `src/js_runtime.js` operations as applications, so both phases share lowering and
 JavaScript Number semantics.
 
-- `defmacro` in a `.cljs`/`.cljc` file declares a compile-time binding. It
-  produces no application function or initializer and evaluates to nil. Its Var
-  identity and metadata are reflectable; using the macro as a runtime value,
+- `defmacro` in a `.lcljs`/`.cljs`/`.cljc` file declares a compile-time binding.
+  It produces no application function or initializer and evaluates to nil. Its
+  Var identity and metadata are reflectable; using the macro as a runtime value,
   `apply`ing, dereferencing or assigning it is a located phase error.
 - Ordinary `:require` (with `:as`, `:refer`, `:rename`) imports both macros and
-  runtime functions from the same namespace, and macros can call that namespace's
-  ordinary helpers. Source lookup prefers `.cljs` over `.cljc` and never loads
-  `.clj`; legacy macro-import clauses get migration diagnostics. Both phases
-  select the first matching `:lcljs`, `:cljs`, or `:default` branch in source
-  order of `.cljc` reader conditionals; `.cljs` files reject reader conditionals.
+  runtime functions from the same namespace, and macros can call that
+  namespace's ordinary helpers. Source lookup prefers `.lcljs`, then `.cljs`,
+  then `.cljc` and never loads `.clj`; legacy macro-import clauses get migration
+  diagnostics. Both phases select the first matching `:lcljs`, `:cljs`, or
+  `:default` branch in source order of `.lcljs`/`.cljc` reader conditionals;
+  `.cljs` files reject reader conditionals.
 - Definitions become visible in source order, including inside top-level `do`
   and macro-generated declarations. Locals shadow unqualified macros. Macro
   declarations under runtime lexical or conditional code are rejected.
@@ -424,8 +425,9 @@ does not make "`def" read as `clojure.spec.alpha/def` (light-cljs-368).
 The unit cache is scoped to a fresh compilation. No application-source artifact
 survives host reuse, so source, options, imports and selected conditional edits
 cannot reuse stale IR. The separately cached bootstrap source is immutable and
-built from this binary's embedded sources. Required `.cljs`/`.cljc` namespaces
-use the same compiler and selected `:cljs` branch for macros and ordinary helpers.
+built from this binary's embedded sources. Required `.lcljs`/`.cljs`/`.cljc`
+namespaces use the same compiler and selected `:lcljs`/`:cljs`/`:default` branch
+for macros and ordinary helpers.
 Legacy macro-import syntax reports a migration diagnostic; `.clj` companions
 are never loaded by compiler source lookup. The session's JS registry now retains compiled
 code and pending/initializing/ready/failed roots. Only missing code crosses the

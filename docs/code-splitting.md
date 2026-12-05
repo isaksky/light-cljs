@@ -708,8 +708,8 @@ output.
     one literal symbol naming a Var or a namespace", "lazy target app.main/f
     is in the current namespace app.main", "lazy target namespace cljs.core is
     not a source namespace" (also `js`), "lazy target namespace app.nope not
-    found: expected app/nope.cljs or .cljc in explicit source roots" (from the
-    loader) and, once every namespace is analyzed, "lazy target
+    found: expected app/nope.lcljs, .cljs or .cljc in explicit source roots"
+    (from the loader) and, once every namespace is analyzed, "lazy target
     app.editor/start is not defined".
   - Sources reached only through lazy edges follow the entry
     (`Program::namespace_lazy_only`), so they run after it, as their chunks
