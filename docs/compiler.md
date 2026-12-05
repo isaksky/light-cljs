@@ -3476,7 +3476,11 @@ static operand diagnostics; `array_checks: analyzer::CheckedArrays::Warn` or
 message, source index, byte span, and (when known) its originating file path
 (`file`) and 1-based `(line, byte_column)` (`line_column`). The CLI prints each
 warning as `WARNING: <file>:<line>:<column>: <message> [<kind>] (bytes <start>..<end>)`
-(prefixed with `[:ID] ` for named watched builds). Diagnostics already collected remain
+(prefixed with `[:ID] ` for named watched builds). Namespace builds (`compile`,
+`release`, `watch`) print each file's absolute canonical path while direct
+single-file invocations (`light-cljs --warnings FILE`, `debug analyze`/`compile FILE`)
+print the path as typed (or `<stdin>.cljc`/`<text>.cljc` for stdin and `-e`),
+and columns are 1-based byte columns, the same as error positions. Diagnostics already collected remain
 available when a later error stops compilation. Warning collection includes
 undeclared Vars and namespaces (`resolve` suppresses `undeclared-ns` and
 `undeclared-var` as a quiet binding probe without falling back to host globals,
