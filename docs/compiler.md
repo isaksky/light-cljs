@@ -1006,11 +1006,11 @@ works on both compilers stays in the `:cljs` branch.
 
 `clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`,
 `clojure.template`, `cljs.reader`, `clojure.edn`, `cljs.test`, `cljs.pprint`,
-`clojure.core.protocols`, `clojure.datafy`, `light.lazy` and `light.build` are
-embedded first-party sources (`src/compiler_libraries/`) compiled by the
-ordinary namespace resolver. Explicit source roots take precedence, as for other
-namespaces. Runtime imports, aliases, refers and unmarked macro helpers use the
-same sources and JavaScript runtime.
+`clojure.core.protocols`, `clojure.datafy`, `cljs.math`, `light.lazy` and
+`light.build` are embedded first-party sources (`src/compiler_libraries/`)
+compiled by the ordinary namespace resolver. Explicit source roots take
+precedence, as for other namespaces. Runtime imports, aliases, refers and
+unmarked macro helpers use the same sources and JavaScript runtime.
 
 `clojure.string` includes all 20 public functions, with UTF-16 text and JavaScript
 regular expressions. Set projection drops relation metadata, retains row metadata
@@ -1194,6 +1194,16 @@ upstream's `clojure/zip.cljs`) provides `zipper`, `seq-zip`, `vector-zip`,
 `leftmost`, `next`, `prev`, `end?`), and editing (`insert-left`,
 `insert-right`, `replace`, `edit`, `insert-child`, `append-child`, `remove`),
 with no departures from upstream ClojureScript.
+
+`cljs.math` (`src/compiler_libraries/cljs/math.cljs`) is ported verbatim from
+upstream ClojureScript (with the repository's EPL-1.0 header notice added; no
+code changes), and a `clojure.math` require loads it through the `clojure.*`
+fallback above so both qualifiers name the same namespace and Vars. It provides
+`E`, `PI`, trigonometric, hyperbolic, logarithmic, rounding, exact-arithmetic,
+`floor-div`/`floor-mod`, and IEEE-754 bit-level functions (`IEEE-remainder`,
+`copy-sign`, `get-exponent`, `ulp`, `next-after`, `next-up`, `next-down`,
+`scalb`) using standard JavaScript `Math`, `Number` and typed arrays with no
+Closure Library dependencies.
 
 **Dialect difference:** `clojure.string` follows the documented contracts where
 the pinned upstream implementation has JavaScript-level quirks:

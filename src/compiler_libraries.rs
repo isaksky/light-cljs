@@ -16,6 +16,7 @@ pub(crate) fn source(namespace: &str) -> Option<&'static str> {
         "light.build" => include_str!("compiler_libraries/light/build.cljs"),
         "clojure.core.protocols" => include_str!("compiler_libraries/clojure/core/protocols.cljs"),
         "clojure.datafy" => include_str!("compiler_libraries/clojure/datafy.cljs"),
+        "cljs.math" => include_str!("compiler_libraries/cljs/math.cljs"),
         _ => return None,
     })
 }

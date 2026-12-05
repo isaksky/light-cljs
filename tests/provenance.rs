@@ -298,6 +298,15 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                     contains_rust_test(include_str!("compiler/clojure_zip.rs"), id),
                     "unknown clojure.zip driver test: {id}"
                 ),
+                "tests/fixtures/cljs-math/clojure/math_test.cljs" => assert!(
+                    include_str!("fixtures/cljs-math/clojure/math_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown cljs.math upstream test: {id}"
+                ),
+                "tests/compiler/cljs_math.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/cljs_math.rs"), id),
+                    "unknown cljs.math test: {id}"
+                ),
                 "tests/compiler/reader.rs" => assert!(
                     contains_rust_test(include_str!("compiler/reader.rs"), id),
                     "unknown compiler reader test: {id}"
