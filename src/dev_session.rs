@@ -105,7 +105,7 @@ struct LoadingFile {
     /// each with where the next form starts. The load takes them in turn
     /// instead of reading them again, so each data reader of the file runs
     /// once per occurrence.
-    read: VecDeque<(Form, usize)>,
+    read: VecDeque<(Form, usize, Vec<crate::analyzer::AnalysisWarning>)>,
     /// Where the forms not read yet start.
     cursor: usize,
     /// Whether reading ahead stopped, at a directive, which may change how
@@ -752,10 +752,17 @@ impl DevSession {
         cursor: &mut usize,
     ) -> Result<Option<Form>, EvalDiagnostic> {
         self.poll()?;
-        self.compiler
+        let mut warnings = Vec::new();
+        let warning_mode = self.compiler.borrow().options.warning_mode;
+        let form = self
+            .compiler
             .borrow()
-            .next_form(source, cursor)
-            .map_err(EvalDiagnostic::from)
+            .next_form_with_warnings(source, cursor, warning_mode.then_some(&mut warnings))
+            .map_err(EvalDiagnostic::from)?;
+        if form.is_some() && !warnings.is_empty() {
+            self.compiler.borrow_mut().warnings.extend(warnings);
+        }
+        Ok(form)
     }
     /// Compile each top-level form of `source` in turn, each read after the
     /// previous one's actions were applied.
@@ -793,9 +800,12 @@ impl DevSession {
                 let read =
                     (self.ahead.borrow_mut().as_mut()).and_then(|file| file.read.pop_front());
                 let form = match read {
-                    Some((form, next)) => {
+                    Some((form, next, warnings)) => {
                         self.poll()?;
                         cursor = next;
+                        if !warnings.is_empty() {
+                            self.compiler.borrow_mut().warnings.extend(warnings);
+                        }
                         form
                     }
                     None => match self.next_form(source, &mut cursor)? {
@@ -1015,29 +1025,35 @@ impl DevSession {
         else {
             return Ok(Vec::new());
         };
-        let mut next = read.back().map_or(*cursor, |(_, next)| *next);
+        let mut next = read.back().map_or(*cursor, |(_, next, _)| *next);
         // Each form is read as after the forms before it: a syntax quote
         // qualifies what they define as the namespace's own.
         let defined = |compiler: &mut InteractiveCompiler, form: &Form| {
             compiler.defined_ahead.extend(defined_names(form));
         };
         defined(&mut self.compiler.borrow_mut(), form);
-        for (queued, _) in read.iter() {
+        for (queued, _, _) in read.iter() {
             defined(&mut self.compiler.borrow_mut(), queued);
         }
+        let warning_mode = self.compiler.borrow().options.warning_mode;
         while !*stopped {
-            let Ok(Some(form)) = self.compiler.borrow().next_form(source, &mut next) else {
+            let mut form_warnings = Vec::new();
+            let Ok(Some(form)) = self.compiler.borrow().next_form_with_warnings(
+                source,
+                &mut next,
+                warning_mode.then_some(&mut form_warnings),
+            ) else {
                 *stopped = true;
                 break;
             };
             *stopped = is_directive_form(&form) || top_level_do(&form).is_some();
             defined(&mut self.compiler.borrow_mut(), &form);
-            read.push_back((form, next));
+            read.push_back((form, next, form_warnings));
         }
         self.compiler.borrow_mut().defined_ahead.clear();
         let forms = read
             .iter()
-            .map(|(form, _)| form)
+            .map(|(form, _, _)| form)
             .take_while(|form| !is_directive_form(form) && top_level_do(form).is_none())
             .filter(|form| is_definition_form(form))
             .cloned()
@@ -1175,23 +1191,27 @@ impl DevSession {
             })
             .collect()
     }
+    /// Take the warnings the compiler gathered since the last call, located in
+    /// the source of `form`.
+    pub fn take_warnings(&self, form: &Form) -> Vec<EvalDiagnostic> {
+        let warnings = std::mem::take(&mut self.compiler.borrow_mut().warnings);
+        warnings
+            .into_iter()
+            .map(|warning| EvalDiagnostic {
+                message: format!("{} [{}]", warning.message, warning.kind),
+                location: form.span().source().span(warning.span),
+                data: None,
+            })
+            .collect()
+    }
     /// Apply the warnings the compiler gathered since the last call, located
     /// in the source of `form`, as one `Warnings` action.
     fn flush_warnings(&self, form: &Form, to: &mut dyn Interpreter) -> Result<(), EvalDiagnostic> {
-        let warnings = std::mem::take(&mut self.compiler.borrow_mut().warnings);
+        let warnings = self.take_warnings(form);
         if warnings.is_empty() {
             return Ok(());
         }
-        to.apply(Action::Warnings(
-            warnings
-                .into_iter()
-                .map(|warning| EvalDiagnostic {
-                    message: format!("{} [{}]", warning.message, warning.kind),
-                    location: form.span().source().span(warning.span),
-                    data: None,
-                })
-                .collect(),
-        ))
+        to.apply(Action::Warnings(warnings))
     }
     /// Whether the namespace of `request`, a `goog.*` or `clojure.*`
     /// namespace a directive requires, or the `cljs.*` namespace of a

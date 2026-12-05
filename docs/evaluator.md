@@ -101,8 +101,8 @@ JavaScript Number semantics.
   runtime functions from the same namespace, and macros can call that namespace's
   ordinary helpers. Source lookup prefers `.cljs` over `.cljc` and never loads
   `.clj`; legacy macro-import clauses get migration diagnostics. Both phases
-  select the `:cljs` (then `:default`) branch of `.cljc` reader conditionals;
-  `.cljs` files reject reader conditionals.
+  select the first matching `:lcljs`, `:cljs`, or `:default` branch in source
+  order of `.cljc` reader conditionals; `.cljs` files reject reader conditionals.
 - Definitions become visible in source order, including inside top-level `do`
   and macro-generated declarations. Locals shadow unqualified macros. Macro
   declarations under runtime lexical or conditional code are rejected.

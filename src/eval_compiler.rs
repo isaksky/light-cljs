@@ -343,14 +343,23 @@ impl InteractiveCompiler {
         input: &SourceInput,
         cursor: &mut usize,
     ) -> Result<Option<Form>, crate::compiler_data::ReadError> {
-        let source = Source::new(&input.file, &input.source);
-        self.next_form_in_source(input, cursor, source)
+        self.next_form_with_warnings(input, cursor, None)
     }
-    pub(crate) fn next_form_in_source(
+    pub(crate) fn next_form_with_warnings(
+        &self,
+        input: &SourceInput,
+        cursor: &mut usize,
+        warnings: Option<&mut Vec<AnalysisWarning>>,
+    ) -> Result<Option<Form>, crate::compiler_data::ReadError> {
+        let source = Source::new(&input.file, &input.source);
+        self.next_form_in_source_with_warnings(input, cursor, source, warnings)
+    }
+    pub(crate) fn next_form_in_source_with_warnings(
         &self,
         input: &SourceInput,
         cursor: &mut usize,
         source: Source,
+        warnings: Option<&mut Vec<AnalysisWarning>>,
     ) -> Result<Option<Form>, crate::compiler_data::ReadError> {
         loop {
             let mut parser = crate::Parser::at_offset(&input.source, *cursor).retaining_discards();
@@ -383,60 +392,63 @@ impl InteractiveCompiler {
                 }
                 return Ok(None);
             };
-            let (syntax, discards, next_cursor) = if input.file.ends_with(".cljc") {
-                let mut roots = vec![root];
-                loop {
-                    let mut discards = parser.discarded().to_vec();
-                    let mut syntax = crate::SyntaxTree {
-                        nodes: parser.nodes().to_vec(),
-                        roots: roots.clone(),
-                    };
-                    if let Err(e) = crate::compiler_reader::select_cljs(
-                        &input.source,
-                        &mut syntax,
-                        &mut discards,
-                    ) {
-                        // An inactive top-level conditional under a prefix may
-                        // require the next syntactic root. Do not cross a closed
-                        // collection boundary or eagerly read later source forms.
-                        if matches!(
-                            e.kind,
-                            crate::AnalysisErrorKind::InvalidForm(
-                                "reader prefix requires one selected form"
-                            )
-                        ) && e.span.end == parser.nodes()[roots.last().unwrap().0].span.end
-                            && let Some(next) =
-                                parser
-                                    .read_form()
-                                    .map_err(|e| crate::compiler_data::ReadError {
+            let (syntax, discards, next_cursor, reader_warnings) =
+                if input.file.ends_with(".cljc") {
+                    let mut roots = vec![root];
+                    loop {
+                        let mut discards = parser.discarded().to_vec();
+                        let mut syntax = crate::SyntaxTree {
+                            nodes: parser.nodes().to_vec(),
+                            roots: roots.clone(),
+                        };
+                        let mut form_warnings = Vec::new();
+                        if let Err(e) = crate::compiler_reader::select_cljs_with_warnings(
+                            &input.source,
+                            &mut syntax,
+                            &mut discards,
+                            warnings.is_some().then_some(&mut form_warnings),
+                        ) {
+                            // An inactive top-level conditional under a prefix may
+                            // require the next syntactic root. Do not cross a closed
+                            // collection boundary or eagerly read later source forms.
+                            if matches!(
+                                e.kind,
+                                crate::AnalysisErrorKind::InvalidForm(
+                                    "reader prefix requires one selected form"
+                                )
+                            ) && e.span.end == parser.nodes()[roots.last().unwrap().0].span.end
+                                && let Some(next) = parser.read_form().map_err(|e| {
+                                    crate::compiler_data::ReadError {
                                         message: e.to_string(),
                                         span: source.span(e.span).unwrap(),
                                         related: e.related.and_then(|span| source.span(span)),
-                                    })?
-                        {
-                            roots.push(next);
-                            continue;
+                                    }
+                                })?
+                            {
+                                roots.push(next);
+                                continue;
+                            }
+                            return Err(crate::compiler_data::ReadError {
+                                message: e.to_string(),
+                                span: source.span(e.span).unwrap(),
+                                related: None,
+                            });
                         }
-                        return Err(crate::compiler_data::ReadError {
-                            message: e.to_string(),
-                            span: source.span(e.span).unwrap(),
-                            related: None,
-                        });
+                        break (syntax, discards, parser.position(), form_warnings);
                     }
-                    break (syntax, discards, parser.position());
-                }
-            } else {
-                let position = parser.position();
-                let discards = parser.discarded().to_vec();
-                (
-                    crate::SyntaxTree {
-                        nodes: parser.into_nodes(),
-                        roots: vec![root],
-                    },
-                    discards,
-                    position,
-                )
-            };
+                } else {
+                    let position = parser.position();
+                    let discards = parser.discarded().to_vec();
+                    (
+                        crate::SyntaxTree {
+                            nodes: parser.into_nodes(),
+                            roots: vec![root],
+                        },
+                        discards,
+                        position,
+                        Vec::new(),
+                    )
+                };
             *cursor = next_cursor;
             let Some(root) = syntax.roots.first().copied() else {
                 continue;
@@ -456,10 +468,23 @@ impl InteractiveCompiler {
                 view.excludes.insert(Name::new(None, name));
             }
             let resolve = |name: &Name| self.resolve_binding(name, &view.refers);
-            return self
-                .host
-                .lower_form_in_view(&source, &syntax, root, &view, &discards, Some(&resolve))
-                .map(Some);
+            let form = self.host.lower_form_in_view(
+                &source,
+                &syntax,
+                root,
+                &view,
+                &discards,
+                Some(&resolve),
+            )?;
+            if let Some(out) = warnings {
+                out.extend(reader_warnings.into_iter().map(|warning| AnalysisWarning {
+                    kind: warning.kind,
+                    message: warning.message,
+                    span: warning.span,
+                    source_index: 0,
+                }));
+            }
+            return Ok(Some(form));
         }
     }
     /// What a syntax quote in a form read in the current namespace qualifies

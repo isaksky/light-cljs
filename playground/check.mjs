@@ -405,6 +405,20 @@ for (const level of ["none", "prepare", "advanced"]) {
 // A macro sees the engine it runs in, which has `process` or `navigator`.
 const ENGINE = ["(ns demo.main)\n(defmacro hosted? [] (boolean (or (exists? js/process) (exists? js/navigator))))\n(hosted?)\n"];
 check(hosted(compile(["demo/main.cljs"], ENGINE, "demo.main", "none", true, false, false, false).js) === "true", "macros did not run in this engine");
+// `.cljc` sources select `:lcljs` ahead of `:cljs` when written first, and warn
+// when `:lcljs` is written after `:cljs` or `:default`.
+const LCLJS_OK = "(ns demo.portable)\n(defmacro picked [] #?(:clj :jvm :lcljs :light :cljs :upstream))\n(pr-str [(picked) #?(:clj :jvm :lcljs :light :cljs :upstream)])\n";
+const lcljsOk = compile(["demo/portable.cljc"], [LCLJS_OK], "demo.portable", "prepare", true, false, false, false);
+check(
+  lcljsOk.error == null && lcljsOk.warnings === "" && hosted(lcljsOk.js) === "[:light :light]",
+  `cljc :lcljs selection: error=${lcljsOk.error} warnings=${lcljsOk.warnings} value=${hosted(lcljsOk.js)}`,
+);
+const LCLJS_WARN = "(ns demo.portable)\n(pr-str #?(:cljs :upstream :lcljs :light))\n";
+const lcljsWarn = compile(["demo/portable.cljc"], [LCLJS_WARN], "demo.portable", "prepare", true, false, false, false);
+check(
+  lcljsWarn.error == null && lcljsWarn.warnings.includes("unreachable-reader-branch") && hosted(lcljsWarn.js) === ":upstream",
+  `cljc unreachable :lcljs warning: error=${lcljsWarn.error} warnings=${lcljsWarn.warnings} value=${hosted(lcljsWarn.js)}`,
+);
 // Compiles share this realm, but a global one compile's macros define is gone
 // when the next one starts, even beside one they made non-configurable.
 const LEAK = ['(ns demo.main)\n(defmacro leak [] (.defineProperty js/Object js/globalThis "leakedFixed" #js {:value 1}) (set! js/globalThis.leaked 42) nil)\n(leak)\n'];

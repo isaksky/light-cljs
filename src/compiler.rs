@@ -135,6 +135,8 @@ struct NamespaceSource {
     warning_mode: bool,
     /// Package libspecs without :as, :refer or :default; they bind nothing.
     inert_packages: Vec<(String, Range<usize>)>,
+    /// Reader-conditional warnings collected when parsing a `.cljc` file.
+    reader_warnings: Vec<crate::compiler_reader::ReaderWarning>,
 }
 
 impl NamespaceSource {
@@ -1066,6 +1068,7 @@ fn session_syntax(
         },
         warning_mode: false,
         inert_packages: vec![],
+        reader_warnings: vec![],
     };
     Ok((file, root, from_source))
 }
@@ -1425,10 +1428,17 @@ fn parse_source(
         nodes: parser.into_nodes(),
         roots,
     };
+    let mut reader_warnings = Vec::new();
     if cljc {
-        crate::compiler_reader::select_cljs(&source, &mut syntax, &mut discards).map_err(
-            |error| NamespaceCompileError::new(error.to_string()).at(&path, &source, error.span),
-        )?;
+        crate::compiler_reader::select_cljs_with_warnings(
+            &source,
+            &mut syntax,
+            &mut discards,
+            warning_mode.then_some(&mut reader_warnings),
+        )
+        .map_err(|error| {
+            NamespaceCompileError::new(error.to_string()).at(&path, &source, error.span)
+        })?;
     }
     let mut file = NamespaceSource {
         name: name.to_owned(),
@@ -1443,6 +1453,7 @@ fn parse_source(
         namespace_imports: Vec::new(),
         warning_mode,
         inert_packages: Vec::new(),
+        reader_warnings,
         resolution: crate::analyzer::NamespaceResolution {
             source_name: Some(path.to_string_lossy().into_owned()),
             cljc,
@@ -3909,6 +3920,14 @@ fn source_warnings(
     }
     if options.warning_mode {
         for (source_index, file) in files.iter().enumerate().skip(from) {
+            for warning in &file.reader_warnings {
+                warnings.push(AnalysisWarning {
+                    kind: warning.kind,
+                    message: warning.message.clone(),
+                    span: warning.span.clone(),
+                    source_index,
+                });
+            }
             if !file.name.contains('.') {
                 warnings.push(AnalysisWarning {
                     kind: "single-segment-namespace",

@@ -12,10 +12,27 @@ pub(crate) fn selects(feature: &str) -> bool {
     matches!(feature, ":lcljs" | ":cljs" | ":default")
 }
 
+/// A reader warning collected while selecting `.cljc` reader conditionals.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReaderWarning {
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
+    pub(crate) span: std::ops::Range<usize>,
+}
+
 pub(crate) fn select_cljs(
     source: &str,
     tree: &mut SyntaxTree,
     discards: &mut Vec<NodeId>,
+) -> Result<(), AnalysisError> {
+    select_cljs_with_warnings(source, tree, discards, None)
+}
+
+pub(crate) fn select_cljs_with_warnings(
+    source: &str,
+    tree: &mut SyntaxTree,
+    discards: &mut Vec<NodeId>,
+    warnings: Option<&mut Vec<ReaderWarning>>,
 ) -> Result<(), AnalysisError> {
     struct Selection<'a> {
         source: &'a str,
@@ -23,6 +40,8 @@ pub(crate) fn select_cljs(
         suppressed: Vec<std::ops::Range<usize>>,
         discards: std::collections::VecDeque<NodeId>,
         selected_discards: Vec<NodeId>,
+        discard_depth: usize,
+        warnings: Option<&'a mut Vec<ReaderWarning>>,
     }
     impl Selection<'_> {
         fn error(&self, id: NodeId, message: &'static str) -> AnalysisError {
@@ -49,7 +68,10 @@ pub(crate) fn select_cljs(
                 let NodeKind::Discard { form } = self.tree.nodes[id.0].kind else {
                     unreachable!("parser retains discard prefix frames")
                 };
-                let selected = self.one(form, input, collection)?;
+                self.discard_depth += 1;
+                let selected = self.one(form, input, collection);
+                self.discard_depth -= 1;
+                let selected = selected?;
                 self.tree.nodes[id.0].span.end = self.tree.nodes[selected.0].span.end;
                 self.tree.nodes[id.0].kind = NodeKind::Discard { form: selected };
                 self.selected_discards.push(id);
@@ -120,12 +142,31 @@ pub(crate) fn select_cljs(
                     else {
                         unreachable!()
                     };
-                    let mut selected = None;
+                    let mut selected: Option<(&str, NodeId)> = None;
                     for pair in children.as_chunks::<2>().0.iter() {
                         let feature = &self.source[self.tree.nodes[pair[0].0].span.clone()];
                         if selected.is_none() && selects(feature) {
-                            selected = Some(pair[1]);
+                            selected = Some((feature, pair[1]));
                         } else {
+                            if let Some((earlier, _)) = selected
+                                && feature == ":lcljs"
+                                && self.discard_depth == 0
+                                && let Some(warnings) = self.warnings.as_deref_mut()
+                            {
+                                let message = if earlier == ":lcljs" {
+                                    ":lcljs reader conditional branch after :lcljs is never read"
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        ":lcljs reader conditional branch after {earlier} is never read; place :lcljs before {earlier}"
+                                    )
+                                };
+                                warnings.push(ReaderWarning {
+                                    kind: "unreachable-reader-branch",
+                                    message,
+                                    span: self.tree.nodes[pair[0].0].span.clone(),
+                                });
+                            }
                             // A branch's leading discards are read under the
                             // same suppression as its retained value.
                             self.suppressed.push(
@@ -134,7 +175,7 @@ pub(crate) fn select_cljs(
                             );
                         }
                     }
-                    let Some(selected) = selected else {
+                    let Some((_, selected)) = selected else {
                         return Ok(vec![]);
                     };
                     let selected = self.one(selected, &mut Default::default(), collection)?;
@@ -196,6 +237,7 @@ pub(crate) fn select_cljs(
         }
     }
     let roots = tree.roots.clone();
+    let warnings_start = warnings.as_ref().map_or(0, |w| w.len());
     discards.sort_by_key(|id| tree.nodes[id.0].span.start);
     let mut selection = Selection {
         source,
@@ -203,11 +245,16 @@ pub(crate) fn select_cljs(
         suppressed: vec![],
         discards: discards.iter().copied().collect(),
         selected_discards: vec![],
+        discard_depth: 0,
+        warnings,
     };
     selection.tree.roots = selection.forms(&roots, false, source.len())?;
     selection
         .selected_discards
         .sort_by_key(|id| selection.tree.nodes[id.0].span.start);
+    if let Some(warnings) = selection.warnings {
+        warnings[warnings_start..].sort_by_key(|w| w.span.start);
+    }
     *discards = selection.selected_discards;
     Ok(())
 }
