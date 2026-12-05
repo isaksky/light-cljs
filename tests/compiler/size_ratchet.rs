@@ -563,3 +563,90 @@ fn cljs_pprint_data_only_drops_cl_format_and_code_dispatch() {
         cl_format_only.len()
     );
 }
+
+/// light-cljs-1196: at `Advanced`, a program requiring `cljs.math` (through
+/// `clojure.math`) that calls only `sqrt` and `floor-div` drops the unused
+/// bit-twiddling and exact-arithmetic functions; the top-level endianness probe
+/// and private constants do not keep `IEEE-fmod`, `IEEE-remainder`, `ulp`,
+/// `scalb`, `next-after`, `copy-sign`, `get-exponent`, or `ceil`/`floor` alive.
+#[test]
+fn cljs_math_sqrt_and_floor_div_drops_bit_twiddling_and_unused_functions() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "cljs-math-basic")
+        .unwrap();
+    let basic = emit(&namespace_program(fixture), OptimizationLevel::Advanced);
+    for forbidden in [
+        "Signed zero",
+        "Unexpected Null passed to ceil",
+        "Unexpected Null passed to floor",
+        "Integer overflow",
+        "floor-mod called with non-safe-integer arguments",
+    ] {
+        assert!(
+            !basic.contains(forbidden),
+            "cljs-math-basic at advanced unexpectedly kept string {forbidden:?}"
+        );
+    }
+
+    // Compare against a program with the same map/keyword/printer runtime
+    // baseline without `clojure.math` (`floor-div` retains `ex-info` maps):
+    // requiring the library for `sqrt` and `floor-div` stays within 1.5 KB of
+    // the baseline, proving the top-level endianness probe and private
+    // constants do not drag in the bit-twiddling functions.
+    let baseline_fixture = NamespaceFixture {
+        name: "cljs-math-baseline",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (enable-console-print!)
+             (prn {:a 1 :b [1 2 3]})
+             nil",
+        )],
+        ceilings: [0, 0, 0],
+        removed: [0, 0, 0],
+        printed: "",
+    };
+    let baseline = emit(
+        &namespace_program(&baseline_fixture),
+        OptimizationLevel::Advanced,
+    );
+    assert!(
+        basic.len() <= baseline.len() + 1_500,
+        "cljs-math-basic ({}) grew more than 1.5 KB over baseline without cljs.math ({})",
+        basic.len(),
+        baseline.len()
+    );
+
+    // Compare against a program that actually calls the bit-twiddling functions:
+    // the stripped basic build must be meaningfully smaller.
+    let bit_twiddling_fixture = NamespaceFixture {
+        name: "cljs-math-bit-twiddling",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.math :as m]))
+             (enable-console-print!)
+             (prn (m/sqrt 9) (m/floor-div 7 2) (m/IEEE-remainder 5.0 4.0) (m/ulp 1.0) (m/scalb 2.0 4) (m/next-after 1.0 2.0))
+             nil",
+        )],
+        ceilings: [0, 0, 0],
+        removed: [0, 0, 0],
+        printed: "",
+    };
+    let bit_twiddling = emit(
+        &namespace_program(&bit_twiddling_fixture),
+        OptimizationLevel::Advanced,
+    );
+    assert!(
+        bit_twiddling.contains("Signed zero"),
+        "expected IEEE-remainder program to retain IEEE-fmod"
+    );
+    assert!(
+        basic.len() + 4_000 < bit_twiddling.len(),
+        "expected cljs-math-basic ({}) to be at least 4 KB smaller than bit-twiddling program ({})",
+        basic.len(),
+        bit_twiddling.len()
+    );
+}

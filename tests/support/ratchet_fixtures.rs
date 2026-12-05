@@ -2190,4 +2190,22 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         removed: [0, 0, 111],
         printed: "Bob is third: 10, 20, 30\n\nnull\n",
     },
+    // A program that requires bundled `cljs.math` (via the `clojure.math`
+    // fallback) and calls only `sqrt` and `floor-div` (light-cljs-1196): at
+    // `advanced`, the top-level endianness probe and private constants stay
+    // small and do not keep the bit-twiddling functions alive.
+    NamespaceFixture {
+        name: "cljs-math-basic",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main (:require [clojure.math :as m]))
+             (enable-console-print!)
+             (prn (m/sqrt 9) (m/floor-div 7 2))
+             nil",
+        )],
+        ceilings: [948_000, 910_000, 30_000],
+        removed: [0, 53, 62],
+        printed: "3 3\nnull\n",
+    },
 ];

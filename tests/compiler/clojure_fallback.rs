@@ -130,3 +130,86 @@ fn a_bundled_rewrite_records_both_lookups_and_the_bundled_target() {
     assert_eq!(manifest.record(reader).source.origin, SourceOrigin::Bundled);
     assert!(manifest.id("clojure.reader").is_none());
 }
+
+#[test]
+fn clojure_math_falls_back_to_bundled_cljs_math_in_clean_and_cached_builds() {
+    let dir = TempDir::new("clojure-math-fallback");
+    write(
+        dir.path(),
+        "src/app/main.cljs",
+        "(ns app.main (:require [clojure.math :as m :refer [sqrt]]))
+(js/console.log (pr-str [(m/sqrt 9) (sqrt 16) (clojure.math/sqrt 25) (= #'clojure.math/E #'cljs.math/E) (identical? clojure.math/sqrt cljs.math/sqrt)]))",
+    );
+    let cold = build(dir.path());
+    assert_eq!(run(&cold.js), "[3 4 5 true true]\n");
+    assert!(cold.misses > 0);
+    let warm = build(dir.path());
+    assert_eq!((warm.hits, warm.misses), (cold.misses, 0));
+    assert_eq!(warm.js, cold.js);
+
+    // An explicit `cljs/math.cljs` source replaces bundled `cljs.math` for
+    // `clojure.math` requires, including in the cached build.
+    write(
+        dir.path(),
+        "src/cljs/math.cljs",
+        "(ns cljs.math) (def E 1) (defn sqrt [x] (+ x 100))",
+    );
+    let cljs_override = build(dir.path());
+    assert!(cljs_override.misses > 0);
+    assert_eq!(run(&cljs_override.js), "[109 116 125 true true]\n");
+
+    // An explicit `clojure/math.cljs` source then takes precedence over
+    // `cljs/math.cljs` for `clojure.math` requires.
+    write(
+        dir.path(),
+        "src/clojure/math.cljs",
+        "(ns clojure.math) (def E 2) (defn sqrt [x] (+ x 200))",
+    );
+    write(
+        dir.path(),
+        "src/app/main.cljs",
+        "(ns app.main (:require [clojure.math :as m :refer [sqrt]]))
+(js/console.log (pr-str [(m/sqrt 9) (sqrt 16) (clojure.math/sqrt 25)]))",
+    );
+    let clojure_override = build(dir.path());
+    assert!(clojure_override.misses > 0);
+    assert_eq!(run(&clojure_override.js), "[209 216 225]\n");
+}
+
+#[test]
+fn clojure_math_rewrite_records_both_lookups_and_the_bundled_target() {
+    let dir = TempDir::new("clojure-math-fallback-manifest");
+    write(
+        dir.path(),
+        "app.cljs",
+        "(ns app (:require [clojure.math :as m :refer [sqrt]])) (js/console.log (m/sqrt 9) (sqrt 16) (clojure.math/sqrt 25) (cljs.math/sqrt 36))",
+    );
+    let (_, _, manifest) = analyze_namespace_entry_with_dependencies(
+        "app",
+        std::slice::from_ref(dir.path()),
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let app = manifest.record(manifest.id("app").unwrap());
+    let require = app
+        .requires
+        .iter()
+        .find(|r| r.written == "clojure.math")
+        .unwrap();
+    assert_eq!(require.form, RequireForm::ClojureRewrite);
+    let math = manifest.id("cljs.math").unwrap();
+    assert_eq!(require.target, RequireTarget::Namespace(math));
+    let checked: Vec<_> = require
+        .lookups
+        .iter()
+        .map(|&lookup| {
+            let lookup = manifest.lookup(lookup);
+            (lookup.namespace.as_str(), lookup.found.is_some())
+        })
+        .collect();
+    assert_eq!(checked, [("clojure.math", false), ("cljs.math", false)]);
+    assert_eq!(manifest.record(math).source.origin, SourceOrigin::Bundled);
+    assert!(manifest.id("clojure.math").is_none());
+}

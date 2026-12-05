@@ -75,6 +75,7 @@ mod case_char_string_gap;
 mod case_numeric;
 mod chunks;
 mod cljc_prefixes;
+mod cljs_math;
 mod cljs_pprint;
 mod cljs_pprint_conformance;
 mod cljs_test;
