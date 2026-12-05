@@ -40,6 +40,10 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   release V8 build at commit `89b8aa09f` (`src/js_runtime.js`,
   `src/inference.rs`, and `src/emitter.rs` identical; SHA-256
   `3f8136e7d045ea23...`; 1-minute load `6.12` unreserved for the size re-check).
+- **light-cljs after direct `vecDirect` routing (`light-cljs-1203`):** release
+  V8 build reproducing commit `ce629e1c9` (`src/js_runtime.js`,
+  `src/inference.rs`, and `src/emitter.rs` identical; SHA-256
+  `e93551daa2852560...`; 1-minute load `4.07` unreserved for the size re-check).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -109,6 +113,33 @@ non-function branch in `src/js_runtime.js` while `rt$varyMeta(...)` (left to
 | `zip` | 124,845 | 117,561 | 97,037 | 32,526 | 30,545 | 20,782 |
 | `data` | 160,686 | 159,337 | 113,587 | 42,721 | 42,333 | 23,969 |
 | `all-five` | 181,395 | 181,433 | 121,229 | 49,073 | 49,063 | 26,295 |
+
+### After routing `vec` calls to `vecDirect` (`light-cljs-1203`)
+
+Re-measured with `bench.bb --only size --light-only` on the `light-cljs-1203`
+release V8 build reproducing commit `ce629e1c9` (SHA-256 `e93551daa2852560...`,
+1-minute load `4.07` unreserved); shadow-cljs `3.5.3` numbers are from the
+baseline table above. `math` (`28,480` raw / `8,675` `gzip -9`), `baseline-log`
+(`197` / `192`), and `unused-datafy` (`197` / `193`) are unchanged. `data`
+drops `16,865` raw bytes (`3,925` `gzip -9`, `1,042 -> 942` runtime units) by
+eliminating `vec`, `into`, `transduce`, `transient`, `persistentBang`,
+`conjBangOwn`, `TransientVectorCell`, and map/set transient helpers.
+`prn`, `core-protocols`, and `datafy` each grow by `17` raw bytes while
+shrinking `1-2` `gzip -9` bytes because `vectorTrie` accepts an optional leaf
+count parameter (`cnt`) for direct 32-element leaf assembly. `zip` and
+`all-five` each grow by `346` raw bytes (`+122` / `+119` `gzip -9`) because
+`clojure.zip/up` also retains `into` and map transients through `rt$seqToMap`
+(filed as `light-cljs-1210`), so adding `vecDirect` alongside the still-kept
+`into` path nets `+346` raw bytes until `light-cljs-1210` lands.
+
+| Program | light-cljs after `1202` raw | light-cljs after (`light-cljs-1203`) raw | shadow-cljs raw | light-cljs after `1202` `gzip -9` | light-cljs after `gzip -9` | shadow-cljs `gzip -9` |
+|---|---:|---:|---:|---:|---:|---:|
+| `prn` | 28,747 | 28,764 | 90,085 | 8,606 | 8,604 | 19,295 |
+| `core-protocols` | 69,692 | 69,709 | 96,991 | 20,201 | 20,200 | 20,628 |
+| `datafy` | 95,650 | 95,667 | 100,196 | 26,873 | 26,872 | 21,718 |
+| `zip` | 117,561 | 117,907 | 97,037 | 30,545 | 30,667 | 20,782 |
+| `data` | 159,337 | 142,472 | 113,587 | 42,333 | 38,408 | 23,969 |
+| `all-five` | 181,433 | 181,779 | 121,229 | 49,063 | 49,182 | 26,295 |
 
 ## Build time and Node.js load time (unreserved)
 
@@ -221,12 +252,12 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      with `rt$extendUserHost` keeping `1` unit (`1,071 B`). The remaining
      `+40,945 B` delta over `prn` comes from `defrecord` (`rt$defineType` /
      `rt$recordMethods`) plus `rt$arrayMapOfLiteral(...)`.
-3. **`zip` (after `light-cljs-1202`: raw `117,561` vs. `97,037`, `+20,524 B`; `gzip -9` `30,545` vs. `20,782`, `+9,763 B`; baseline `124,863` / `32,531`) — `withMeta` root FIXED in `light-cljs-1202`:**
+3. **`zip` (after `light-cljs-1203`: raw `117,907` vs. `97,037`, `+20,870 B`; `gzip -9` `30,667` vs. `20,782`, `+9,885 B`; baseline `124,863` / `32,531`) — `withMeta` root FIXED in `light-cljs-1202`, `vec` root FIXED in `light-cljs-1203`:**
    - Baseline `--size-report`: `828` of `2,342` runtime units (`122,930` runtime bytes) driven by two independent roots:
      - `rt$withMeta` kept `202` units (`31,910 B`, including shared collection/seq units also reached by `rt$seq` and `rt$vec(...)`), pulling `fnWithMeta` -> `apply` (`2,538 B`), `applyDirect` (`1,376 B`), `applyFixed` (`816 B`), `ifnInvokeEntry` (`368 B`), `ifnPrototype` (`305 B`), `makeIFn`, `MetaFnCell`, and `applyTo`.
      - Fix (`light-cljs-1202`): at `advanced`, when `with-meta` is not replaced, `with-meta` calls, reader metadata (`ExprKind::WithMeta`), and constant-pool `Composite::WithMeta` entries whose target's inferred type contains neither `fn` nor `host` route through `collectionWithMeta`, `inference.rs` preserves non-function return types for `vec`/`set`/`with-meta` when core slots are runtime-only and no custom `IVector`/`ITransientCollection`/`ISet`/`IWithMeta` exists, and `vec`/`set` strip metadata through `collectionWithMeta` (deferring extended function targets to `protocolHooks.clearMeta`). `zip` drops from `124,845` to **`117,561` raw** (`-7,284 B`, `-7,302 B` vs. baseline) and from `32,526` to **`30,545` `gzip -9`** (`-1,981 B`), `828 -> 809` runtime units (`122,912 -> 115,639` runtime bytes), with `rt$collectionWithMeta(...)` keeping `51` units (`6,731 B`) and omitting `withMeta`, `fnWithMeta`, `apply`, `applyDirect`, `applyFixed`, `applyTo`, `makeIFn`, `MetaFnCell`, `ifnPrototype`, and `ifnInvokeEntry`.
-     - Remaining root: `rt$vec(...)` (`326` units, `49,299 B` after `1202`; `297` units, `47,038 B` in baseline) because `vec` delegates to generic `into(vector(), value)`, dragging in `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, and (because the program also uses small array maps) `makeMap.transient`, `makeMap.assocTransient`, `makeMap.intoMap`, `PersistentHashMapValue`, `hashNodeAssoc` (`1,660 B`), and `hashNodeAssocTransient` (`1,585 B`). Follow-up: **`light-cljs-1203`**.
-4. **`datafy` (after `light-cljs-1202`: raw `95,650` vs. `100,196`, `-4,546 B`; `gzip -9` `26,873` vs. `21,718`, `+5,155 B`; baseline `109,883` / `30,972`):**
+     - Fix (`light-cljs-1203`): at `advanced`, direct 1-arity `(vec x)` calls route through `vecDirect` when `vec` is not replaced, core slots are runtime-only, and the program defines no `IReduce` implementation and uses no `eduction`. In `zip`, `rt$vecDirect(...)` now keeps `42` units (`8,964 B`) and demands none of `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, or map/set transients. However, `clojure.zip/up` also reaches `into` and map transients through `rt$seqToMap(...)` (`109` units, `16,454 B`), which was previously hidden behind `rt$vec` in first-demand attribution; as a result, `zip` grows `+346` raw bytes (`+122` `gzip -9`, `809` units / `115,981` runtime bytes) until `seqToMap` is decoupled from `into` and map transients. Follow-up: **`light-cljs-1210`**.
+4. **`datafy` (after `light-cljs-1203`: raw `95,667` vs. `100,196`, `-4,529 B`; `gzip -9` `26,872` vs. `21,718`, `+5,154 B`; baseline `109,883` / `30,972`):**
    - After `light-cljs-1201` (`-14,231 B` raw, `-4,094 B` `gzip -9`,
      `809 -> 706` runtime units, `108,392 -> 94,180` runtime bytes;
      `rt$extendUserHost` `1` unit / `1,071 B`, `rt$extendUserType` `2` units /
@@ -239,16 +270,17 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
    - Remaining follow-ups: **`light-cljs-1204`** (lower fixed-arity `vary-meta`
      calls at `advanced`) and **`light-cljs-1206`** (decouple `Var` prototype
      from `makeVar` and `apply` when `Var` is only extended at `advanced`).
-5. **`data` (after `light-cljs-1202`: raw `159,337` vs. `113,587`, `+45,750 B`; `gzip -9` `42,333` vs. `23,969`, `+18,364 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1202`: raw `181,433` vs. `121,229`, `+60,204 B`; `gzip -9` `49,063` vs. `26,295`, `+22,768 B`; baseline `185,924` / `50,432`):**
-   - After `light-cljs-1201` and `light-cljs-1202` (`data`: `1,149 -> 1,052 -> 1,042`
-     runtime units, `167,619 -> 156,006 -> 154,656` runtime bytes, `-1,349 B` raw
-     / `-388 B` `gzip -9` in `1202` from dropping `withMeta`/`fnWithMeta`/`makeIFn`/
-     `MetaFnCell`/`ifnPrototype`/`ifnInvokeEntry` out of `vec`/`set`;
-     `all-five`: `1,231 -> 1,211` units, `177,209 -> 172,689 -> 172,731` runtime
-     bytes, `+38 B` raw / `-10 B` `gzip -9` in `1202` because `vec`/`set` add the
-     non-function branch while `rt$varyMeta(...)` still keeps `withMeta`/`fnWithMeta`
-     until `light-cljs-1204`), the remaining size beyond `light-cljs-1203` (`rt$vec(...)`
-     `21,079-22,775 B` in the baseline report) comes from (baseline `--size-report` roots):
+5. **`data` (after `light-cljs-1203`: raw `142,472` vs. `113,587`, `+28,885 B`; `gzip -9` `38,408` vs. `23,969`, `+14,439 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1203`: raw `181,779` vs. `121,229`, `+60,550 B`; `gzip -9` `49,182` vs. `26,295`, `+22,887 B`; baseline `185,924` / `50,432`):**
+   - After `light-cljs-1201`, `light-cljs-1202`, and `light-cljs-1203` (`data`:
+     `1,149 -> 1,052 -> 1,042 -> 942` runtime units, `167,619 -> 156,006 ->
+     154,656 -> 137,832` runtime bytes; `-16,865 B` raw / `-3,925 B` `gzip -9`
+     in `1203` as `rt$vecDirect(...)` takes `8` units / `1,130 B` and drops
+     `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`,
+     `TransientVectorCell`, and map/set transient helpers; `all-five`:
+     `1,231 -> 1,211 -> 1,211` units, `177,209 -> 172,689 -> 172,731 -> 173,074`
+     runtime bytes, `+346 B` raw / `+119 B` `gzip -9` in `1203` because
+     `clojure.zip/up` still retains `into` via `rt$seqToMap` until
+     `light-cljs-1210`), the remaining size comes from (baseline `--size-report` roots):
      - `rt$remove(...)` (`99` units, `14,133 B` in `data` / `13,726 B` in `all-five`): `remove` delegates to `filter`, whose single unit unconditionally requires 1-arity transducer units (`transform`, `reducingFunction`, `fixedFn1`, `fixedFn2`) and chunked-sequence/range units (`ChunkedCons`, `ArrayChunkCell`, `RangeCell`, `IntegerRangeCell`, `forceRangeChunk`, `ownedChunkFirst`, `ownedChunkRest`) even when only 2-arity `(remove nil? ...)` is called. Follow-up: **`light-cljs-1205`**.
      - `rt$disj` (`100` units, `14,826 B` in `data` / `92` units, `13,952 B` in `all-five`) and `rt$assocSite(...)` (`194` units, `28,884 B` in `data` / `221` units, `34,725 B` in `all-five`): `disjOf` unconditionally requires `setDisjoin` (`PersistentHashSetValue`, `setPrototype`, `PersistentHashSetValue.reduceSlot`, `lookup.sets`, `hashNodeAssoc`, `hashNodeRemove`) and `dissoc` (which in turn activates `arrayMapDissoc` and `hashMapDissoc` on `PersistentArrayMapValue`/`PersistentHashMapValue`), and `collectionWithMeta` (reached via `assocSite`) unconditionally requires `setQueueCopy`, `vectorCellCopy`, `mapCellCopy`, `vars`, `metaFunctions`, and `reifyCells`. Follow-up: **`light-cljs-1207`**.
      - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).
