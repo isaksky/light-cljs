@@ -90,14 +90,25 @@ fn print_warnings(warnings: &[AnalysisWarning]) {
 /// [`print_warnings`], each line after `tag`: a watched build's `[:ID] `.
 fn print_tagged_warnings(tag: &str, warnings: &[AnalysisWarning]) {
     for warning in warnings {
-        eprintln!(
-            "{tag}WARNING: {} [{}] (source {}, bytes {}..{})",
-            warning.message,
-            warning.kind,
-            warning.source_index,
-            warning.span.start,
-            warning.span.end
-        );
+        if let Some(file) = &warning.file {
+            eprintln!(
+                "{tag}WARNING: {} [{}] ({file}, source {}, bytes {}..{})",
+                warning.message,
+                warning.kind,
+                warning.source_index,
+                warning.span.start,
+                warning.span.end
+            );
+        } else {
+            eprintln!(
+                "{tag}WARNING: {} [{}] (source {}, bytes {}..{})",
+                warning.message,
+                warning.kind,
+                warning.source_index,
+                warning.span.start,
+                warning.span.end
+            );
+        }
     }
 }
 

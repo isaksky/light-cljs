@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::analyzer::{
-    AnalysisOptions, AnalysisWarning, JsRefer, LAZY_NAMESPACE, NamespaceAnalysis, NamespaceInput,
-    analyze_with_macros,
+    AnalysisOptions, AnalysisWarning, CompileHalfInput, JsRefer, LAZY_NAMESPACE, NamespaceAnalysis,
+    NamespaceInput, SourceHalf, analyze_with_macros,
 };
 use crate::compile_stats::{self, CompileStats};
 use crate::dependency_manifest::DependencyManifest;
@@ -114,9 +114,37 @@ struct RequireSpec {
     alias_only: bool,
     alias_node: Option<NodeId>,
     span: Range<usize>,
+    half: SourceHalf,
     package: bool,
     /// The local bound to a package's default export by `:default`.
     default: Option<String>,
+}
+
+/// The optional compile-time `.cljc` half of a two-file namespace, loaded
+/// before the runtime half (`.lcljs` or `.cljs`) into the same namespace.
+#[derive(Clone)]
+struct CompileTimeHalf {
+    path: PathBuf,
+    path_display: String,
+    source: std::sync::Arc<String>,
+    syntax: std::sync::Arc<SyntaxTree>,
+    /// Package libspecs without :as, :refer or :default in this half.
+    inert_packages: Vec<(String, Range<usize>)>,
+    /// Reader-conditional warnings collected when parsing this `.cljc` half.
+    reader_warnings: Vec<crate::compiler_reader::ReaderWarning>,
+}
+
+/// Stack-local provenance recorded only while merging the two `ns` forms of a
+/// two-file namespace, so cross-half conflicts name both files and positions
+/// with zero permanent overhead on single-file namespaces.
+#[derive(Default)]
+struct HeaderOrigins {
+    aliases: HashMap<String, (SourceHalf, Range<usize>, String)>,
+    js_refers: HashMap<String, (SourceHalf, Range<usize>)>,
+    requires: HashMap<String, (SourceHalf, Range<usize>)>,
+    /// `(half, span)` for each entry pushed to `resolution.refers` during
+    /// `read_header` (from `:refer-clojure :rename`).
+    core_refers: HashMap<String, (SourceHalf, Range<usize>, String)>,
 }
 
 #[derive(Clone)]
@@ -126,9 +154,12 @@ struct NamespaceSource {
     path: PathBuf,
     source: std::sync::Arc<String>,
     syntax: std::sync::Arc<SyntaxTree>,
+    /// Present only for two-file namespaces (`.cljc` compile-time half plus
+    /// `.lcljs`/`.cljs` runtime half). `None` for single-file namespaces.
+    compile_half: Option<Box<CompileTimeHalf>>,
     aliases: Vec<(String, String)>,
     requires: Vec<String>,
-    require_spans: Vec<Range<usize>>,
+    require_spans: Vec<(SourceHalf, Range<usize>)>,
     runtime_specs: Vec<RequireSpec>,
     resolution: crate::analyzer::NamespaceResolution,
     namespace_imports: Vec<(String, String)>,
@@ -140,33 +171,98 @@ struct NamespaceSource {
 }
 
 impl NamespaceSource {
-    fn text(&self, node: NodeId) -> &str {
-        &self.source[self.syntax.nodes[node.0].span.clone()]
+    fn half_path_source(&self, half: SourceHalf) -> (&Path, &str) {
+        match (half, &self.compile_half) {
+            (SourceHalf::CompileTime, Some(cljc)) => (&cljc.path, &cljc.source),
+            _ => (&self.path, &self.source),
+        }
+    }
+    fn half_syntax(&self, half: SourceHalf) -> &SyntaxTree {
+        match (half, &self.compile_half) {
+            (SourceHalf::CompileTime, Some(cljc)) => &cljc.syntax,
+            _ => &self.syntax,
+        }
+    }
+    fn half_syntax_mut(&mut self, half: SourceHalf) -> &mut SyntaxTree {
+        match (half, &mut self.compile_half) {
+            (SourceHalf::CompileTime, Some(cljc)) => std::sync::Arc::make_mut(&mut cljc.syntax),
+            _ => std::sync::Arc::make_mut(&mut self.syntax),
+        }
+    }
+    fn compile_half_input(&self) -> Option<CompileHalfInput<'_>> {
+        self.compile_half.as_deref().map(|cljc| CompileHalfInput {
+            path: &cljc.path_display,
+            source: &cljc.source,
+            syntax: &cljc.syntax,
+        })
+    }
+    fn error_at_half(
+        &self,
+        half: SourceHalf,
+        span: Range<usize>,
+        message: impl Into<String>,
+    ) -> NamespaceCompileError {
+        let (path, source) = self.half_path_source(half);
+        NamespaceCompileError::new(message).at(path, source, span)
+    }
+    fn format_location(&self, half: SourceHalf, span: &Range<usize>) -> String {
+        let (path, source) = self.half_path_source(half);
+        let (line, column) = LineIndex::new(source)
+            .line_column(span.start)
+            .unwrap_or((1, 1));
+        format!("{}:{line}:{column}", path.display())
+    }
+    fn text_in(&self, half: SourceHalf, node: NodeId) -> &str {
+        let (_, source) = self.half_path_source(half);
+        let syntax = self.half_syntax(half);
+        &source[syntax.nodes[node.0].span.clone()]
+    }
+    fn error_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+        message: impl Into<String>,
+    ) -> NamespaceCompileError {
+        let span = self.half_syntax(half).nodes[node.0].span.clone();
+        self.error_at_half(half, span, message)
+    }
+    fn symbol_in(&self, half: SourceHalf, node: NodeId) -> Option<&str> {
+        matches!(self.half_syntax(half).nodes[node.0].kind, NodeKind::Symbol)
+            .then(|| self.text_in(half, node))
     }
     fn error(&self, node: NodeId, message: impl Into<String>) -> NamespaceCompileError {
-        NamespaceCompileError::new(message).at(
-            &self.path,
-            &self.source,
-            self.syntax.nodes[node.0].span.clone(),
-        )
+        self.error_in(SourceHalf::Runtime, node, message)
     }
     fn symbol(&self, node: NodeId) -> Option<&str> {
-        matches!(self.syntax.nodes[node.0].kind, NodeKind::Symbol).then(|| self.text(node))
+        self.symbol_in(SourceHalf::Runtime, node)
     }
-    /// The span of the first `light.lazy/loadable` symbol among the forms the
-    /// source compiles: not in quoted data, and for `.lcljs`/`.cljc` only in
-    /// the selected branches. Syntax quote counts, since a macro writes code
-    /// with it.
-    fn spells_loadable(&self) -> Option<Range<usize>> {
-        let mut pending = self.syntax.roots.iter().rev().copied().collect::<Vec<_>>();
+    /// The span (and half) of the first `light.lazy/loadable` symbol among the
+    /// forms the source compiles: not in quoted data, and for `.lcljs`/`.cljc`
+    /// only in the selected branches. Syntax quote counts, since a macro writes
+    /// code with it.
+    fn spells_loadable(&self) -> Option<(SourceHalf, Range<usize>)> {
+        if self.compile_half.is_some()
+            && let Some(span) = self.spells_loadable_in(SourceHalf::CompileTime)
+        {
+            return Some((SourceHalf::CompileTime, span));
+        }
+        self.spells_loadable_in(SourceHalf::Runtime)
+            .map(|span| (SourceHalf::Runtime, span))
+    }
+    fn spells_loadable_in(&self, half: SourceHalf) -> Option<Range<usize>> {
+        let syntax = self.half_syntax(half);
+        let mut pending = syntax.roots.iter().rev().copied().collect::<Vec<_>>();
         while let Some(node) = pending.pop() {
-            match &self.syntax.nodes[node.0].kind {
-                NodeKind::Symbol if self.text(node) == "light.lazy/loadable" => {
-                    return Some(self.syntax.nodes[node.0].span.clone());
+            match &syntax.nodes[node.0].kind {
+                NodeKind::Symbol if self.text_in(half, node) == "light.lazy/loadable" => {
+                    return Some(syntax.nodes[node.0].span.clone());
                 }
                 NodeKind::Collection { kind, children } => {
                     let quoted = *kind == CollectionKind::List
-                        && children.first().and_then(|first| self.symbol(*first)) == Some("quote");
+                        && children
+                            .first()
+                            .and_then(|first| self.symbol_in(half, *first))
+                            == Some("quote");
                     if !quoted {
                         pending.extend(children.iter().rev());
                     }
@@ -185,63 +281,108 @@ impl NamespaceSource {
         None
     }
     fn collection(&self, node: NodeId, expected: CollectionKind) -> Option<&[NodeId]> {
-        match &self.syntax.nodes[node.0].kind {
+        self.collection_in(SourceHalf::Runtime, node, expected)
+    }
+    fn collection_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+        expected: CollectionKind,
+    ) -> Option<&[NodeId]> {
+        match &self.half_syntax(half).nodes[node.0].kind {
             NodeKind::Collection { kind, children } if *kind == expected => Some(children),
             _ => None,
         }
     }
-    fn simple_symbol(&self, node: NodeId) -> Result<String, NamespaceCompileError> {
-        self.symbol(node)
+    fn simple_symbol_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Result<String, NamespaceCompileError> {
+        self.symbol_in(half, node)
             .filter(|s| !s.contains('.') && (!s.contains('/') || *s == "/") && *s != "&")
             .map(str::to_owned)
-            .ok_or_else(|| self.error(node, "expected a simple symbol"))
+            .ok_or_else(|| self.error_in(half, node, "expected a simple symbol"))
     }
-    fn names(&self, node: NodeId) -> Result<Vec<String>, NamespaceCompileError> {
-        self.collection(node, CollectionKind::Vector)
-            .or_else(|| self.collection(node, CollectionKind::List))
-            .ok_or_else(|| self.error(node, ":refer/:exclude needs a sequence of simple symbols"))?
+    fn names_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Result<Vec<String>, NamespaceCompileError> {
+        self.collection_in(half, node, CollectionKind::Vector)
+            .or_else(|| self.collection_in(half, node, CollectionKind::List))
+            .ok_or_else(|| {
+                self.error_in(
+                    half,
+                    node,
+                    ":refer/:exclude needs a sequence of simple symbols",
+                )
+            })?
             .iter()
-            .map(|&n| self.simple_symbol(n))
+            .map(|&n| self.simple_symbol_in(half, n))
             .collect()
     }
-    fn renames(&self, node: NodeId) -> Result<Vec<(String, String)>, NamespaceCompileError> {
-        self.collection(node, CollectionKind::Map)
-            .ok_or_else(|| self.error(node, ":rename needs a map of simple symbols"))?
+    fn renames_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Result<Vec<(String, String)>, NamespaceCompileError> {
+        self.collection_in(half, node, CollectionKind::Map)
+            .ok_or_else(|| self.error_in(half, node, ":rename needs a map of simple symbols"))?
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|p| Ok((self.simple_symbol(p[0])?, self.simple_symbol(p[1])?)))
+            .map(|p| {
+                Ok((
+                    self.simple_symbol_in(half, p[0])?,
+                    self.simple_symbol_in(half, p[1])?,
+                ))
+            })
             .collect()
     }
     /// A string library names a JavaScript package that the host supplies.
-    fn package(&self, node: NodeId) -> Option<Result<String, NamespaceCompileError>> {
-        let NodeKind::String(value) = &self.syntax.nodes[node.0].kind else {
+    fn package_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Option<Result<String, NamespaceCompileError>> {
+        let (_, source) = self.half_path_source(half);
+        let NodeKind::String(value) = &self.half_syntax(half).nodes[node.0].kind else {
             return None;
         };
         Some(
-            String::from_utf16(&value.to_utf16(&self.source))
+            String::from_utf16(&value.to_utf16(source))
                 .ok()
                 .filter(|name| {
                     !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control())
                 })
                 .ok_or_else(|| {
-                    self.error(
+                    self.error_in(
+                        half,
                         node,
                         "JavaScript package name must be a nonempty string without whitespace",
                     )
                 }),
         )
     }
-    fn read_spec(&self, spec: NodeId, only: bool) -> Result<RequireSpec, NamespaceCompileError> {
-        let items = if self.symbol(spec).is_some()
-            || matches!(self.syntax.nodes[spec.0].kind, NodeKind::String(_))
-        {
+    fn read_spec_in(
+        &self,
+        half: SourceHalf,
+        spec: NodeId,
+        only: bool,
+    ) -> Result<RequireSpec, NamespaceCompileError> {
+        let items = if self.symbol_in(half, spec).is_some()
+            || matches!(
+                self.half_syntax(half).nodes[spec.0].kind,
+                NodeKind::String(_)
+            ) {
             vec![spec]
         } else {
-            self.collection(spec, CollectionKind::Vector)
-                .or_else(|| self.collection(spec, CollectionKind::List))
+            self.collection_in(half, spec, CollectionKind::Vector)
+                .or_else(|| self.collection_in(half, spec, CollectionKind::List))
                 .ok_or_else(|| {
-                    self.error(
+                    self.error_in(
+                        half,
                         spec,
                         "require expects a namespace symbol, a package string or [library options]",
                     )
@@ -250,10 +391,11 @@ impl NamespaceSource {
         };
         let dependency = *items
             .first()
-            .ok_or_else(|| self.error(spec, "require specification cannot be empty"))?;
-        let package = self.package(dependency).transpose()?;
+            .ok_or_else(|| self.error_in(half, spec, "require specification cannot be empty"))?;
+        let package = self.package_in(half, dependency).transpose()?;
         if only && package.is_some() {
-            return Err(self.error(
+            return Err(self.error_in(
+                half,
                 dependency,
                 ":use requires a namespace symbol; require JavaScript packages with :require",
             ));
@@ -261,10 +403,11 @@ impl NamespaceSource {
         let namespace = match &package {
             Some(name) => name.clone(),
             None => self
-                .symbol(dependency)
+                .symbol_in(half, dependency)
                 .filter(|n| valid_namespace(n))
                 .ok_or_else(|| {
-                    self.error(
+                    self.error_in(
+                        half,
                         dependency,
                         "require library must be a supported namespace symbol or a JavaScript package string",
                     )
@@ -279,93 +422,117 @@ impl NamespaceSource {
             renames: vec![],
             alias_only: false,
             alias_node: None,
-            span: self.syntax.nodes[dependency.0].span.clone(),
+            span: self.half_syntax(half).nodes[dependency.0].span.clone(),
+            half,
             package: package.is_some(),
             default: None,
         };
         if items.len().is_multiple_of(2) {
-            return Err(self.error(spec, "require options need values"));
+            return Err(self.error_in(half, spec, "require options need values"));
         }
         let mut seen = std::collections::HashSet::new();
         for pair in items[1..].as_chunks::<2>().0.iter() {
-            let option = self.text(pair[0]);
+            let option = self.text_in(half, pair[0]);
             if !seen.insert(option) {
-                return Err(self.error(spec, "duplicate require option; only one :as alias and one :refer/:rename option are allowed"));
+                return Err(self.error_in(half, spec, "duplicate require option; only one :as alias and one :refer/:rename option are allowed"));
             }
             if only && !matches!(option, ":only" | ":rename") {
-                return Err(self.error(spec, ":use expects :only and optional :rename"));
+                return Err(self.error_in(half, spec, ":use expects :only and optional :rename"));
             }
             match option {
-                ":only" if only => result.import.refers = self.names(pair[1])?,
+                ":only" if only => result.import.refers = self.names_in(half, pair[1])?,
                 ":as" | ":as-alias" => {
                     if result.import.alias.is_some() {
-                        return Err(self.error(spec, "only one :as alias is allowed"));
+                        return Err(self.error_in(half, spec, "only one :as alias is allowed"));
                     }
                     result.alias_only = option == ":as-alias";
                     result.alias_node = Some(pair[1]);
-                    result.import.alias = Some(self.symbol(pair[1]).filter(|n| valid_namespace(n) || (self.warning_mode && *n == "js")).ok_or_else(|| self.error(pair[1], ":as alias must be a supported namespace symbol; js is reserved"))?.to_owned());
+                    result.import.alias = Some(self.symbol_in(half, pair[1]).filter(|n| valid_namespace(n) || (self.warning_mode && *n == "js")).ok_or_else(|| self.error_in(half, pair[1], ":as alias must be a supported namespace symbol; js is reserved"))?.to_owned());
                 }
-                ":refer" => result.import.refers = self.names(pair[1])?,
-                ":rename" => result.renames = self.renames(pair[1])?,
+                ":refer" => result.import.refers = self.names_in(half, pair[1])?,
+                ":rename" => result.renames = self.renames_in(half, pair[1])?,
                 ":default" if result.package => {
-                    result.default = Some(self.simple_symbol(pair[1])?);
+                    result.default = Some(self.simple_symbol_in(half, pair[1])?);
                 }
                 ":default" => {
-                    return Err(
-                        self.error(pair[0], ":default requires a JavaScript package string")
-                    );
+                    return Err(self.error_in(
+                        half,
+                        pair[0],
+                        ":default requires a JavaScript package string",
+                    ));
                 }
                 ":refer-macros" | ":include-macros" => {
-                    return Err(self.error(pair[0], format!("{option} is retired; import macros and functions with ordinary :require and :refer from .lcljs/.cljs/.cljc sources")));
+                    return Err(self.error_in(half, pair[0], format!("{option} is retired; import macros and functions with ordinary :require and :refer from .lcljs/.cljs/.cljc sources")));
                 }
-                _ => return Err(self.error(spec, "unsupported require options")),
+                _ => return Err(self.error_in(half, spec, "unsupported require options")),
             }
         }
         if only && !seen.contains(":only") {
-            return Err(self.error(spec, ":use requires :only"));
+            return Err(self.error_in(half, spec, ":use requires :only"));
         }
         for (original, _) in &result.renames {
             if !result.import.refers.contains(original) {
-                return Err(self.error(spec, format!(":rename symbol {original} is not referred")));
+                return Err(self.error_in(
+                    half,
+                    spec,
+                    format!(":rename symbol {original} is not referred"),
+                ));
             }
         }
         if result.alias_only && (items.len() != 3 || !result.import.refers.is_empty()) {
-            return Err(self.error(spec, ":as-alias cannot be combined with other options"));
+            return Err(self.error_in(
+                half,
+                spec,
+                ":as-alias cannot be combined with other options",
+            ));
         }
         Ok(result)
     }
-    fn quoted_argument(
+    fn quoted_argument_in(
         &self,
+        half: SourceHalf,
         node: NodeId,
         operator: &str,
     ) -> Result<NodeId, NamespaceCompileError> {
         if let NodeKind::Prefix {
             kind: PrefixKind::Quote,
             form,
-        } = self.syntax.nodes[node.0].kind
+        } = self.half_syntax(half).nodes[node.0].kind
         {
             return Ok(form);
         }
-        if let Some(parts) = self.collection(node, CollectionKind::List)
+        if let Some(parts) = self.collection_in(half, node, CollectionKind::List)
             && parts.len() == 2
-            && self.symbol(parts[0]) == Some("quote")
+            && self.symbol_in(half, parts[0]) == Some("quote")
         {
             return Ok(parts[1]);
         }
-        Err(self.error(node, format!("Arguments to {operator} must be quoted")))
+        Err(self.error_in(
+            half,
+            node,
+            format!("Arguments to {operator} must be quoted"),
+        ))
     }
     fn top_level_clauses(
         &mut self,
         node: NodeId,
         clauses: &mut Vec<(NodeId, String, Vec<NodeId>)>,
     ) -> Result<(), NamespaceCompileError> {
+        self.top_level_clauses_in(SourceHalf::Runtime, node, clauses)
+    }
+    fn top_level_clauses_in(
+        &mut self,
+        half: SourceHalf,
+        node: NodeId,
+        clauses: &mut Vec<(NodeId, String, Vec<NodeId>)>,
+    ) -> Result<(), NamespaceCompileError> {
         let Some(parts) = self
-            .collection(node, CollectionKind::List)
+            .collection_in(half, node, CollectionKind::List)
             .map(<[NodeId]>::to_vec)
         else {
             return Ok(());
         };
-        let Some(operator) = parts.first().and_then(|&head| self.symbol(head)) else {
+        let Some(operator) = parts.first().and_then(|&head| self.symbol_in(half, head)) else {
             return Ok(());
         };
         let operator = operator
@@ -375,19 +542,24 @@ impl NamespaceSource {
             .to_owned();
         if operator == "do" {
             for &child in &parts[1..] {
-                self.top_level_clauses(child, clauses)?;
+                self.top_level_clauses_in(half, child, clauses)?;
             }
             return Ok(());
         }
         if operator == "ns*" {
             if parts.len() != 2 {
-                return Err(self.error(node, "ns* requires one namespace directive"));
+                return Err(self.error_in(half, node, "ns* requires one namespace directive"));
             }
             let directive = self
-                .collection(parts[1], CollectionKind::List)
-                .ok_or_else(|| self.error(parts[1], "ns* requires a literal namespace directive"))?
+                .collection_in(half, parts[1], CollectionKind::List)
+                .ok_or_else(|| {
+                    self.error_in(half, parts[1], "ns* requires a literal namespace directive")
+                })?
                 .to_vec();
-            let kind = directive.first().map(|&head| self.text(head)).unwrap_or("");
+            let kind = directive
+                .first()
+                .map(|&head| self.text_in(half, head))
+                .unwrap_or("");
             if !matches!(
                 kind,
                 ":require"
@@ -399,21 +571,27 @@ impl NamespaceSource {
                     | ":require-macros"
                     | ":use-macros"
             ) {
-                return Err(self.error(parts[1], "unsupported ns* namespace directive"));
+                return Err(self.error_in(half, parts[1], "unsupported ns* namespace directive"));
             }
             let kind = kind.to_owned();
             let mut arguments = Vec::new();
             for &arg in &directive[1..] {
-                if matches!(self.syntax.nodes[arg.0].kind, NodeKind::Keyword { .. })
-                    && matches!(kind.as_str(), ":refer-clojure" | ":refer-global")
+                if matches!(
+                    self.half_syntax(half).nodes[arg.0].kind,
+                    NodeKind::Keyword { .. }
+                ) && matches!(kind.as_str(), ":refer-clojure" | ":refer-global")
                 {
                     arguments.push(arg);
                 } else {
-                    arguments.push(self.quoted_argument(arg, kind.trim_start_matches(':'))?);
+                    arguments.push(self.quoted_argument_in(
+                        half,
+                        arg,
+                        kind.trim_start_matches(':'),
+                    )?);
                 }
             }
             clauses.push((parts[1], kind, arguments));
-            std::sync::Arc::make_mut(&mut self.syntax).nodes[node.0].kind = NodeKind::Nil;
+            self.half_syntax_mut(half).nodes[node.0].kind = NodeKind::Nil;
             return Ok(());
         }
         if !matches!(
@@ -431,18 +609,20 @@ impl NamespaceSource {
         }
         let mut arguments = Vec::new();
         for &arg in &parts[1..] {
-            if matches!(self.syntax.nodes[arg.0].kind, NodeKind::Keyword { .. })
-                && matches!(operator.as_str(), "refer-clojure" | "refer-global")
+            if matches!(
+                self.half_syntax(half).nodes[arg.0].kind,
+                NodeKind::Keyword { .. }
+            ) && matches!(operator.as_str(), "refer-clojure" | "refer-global")
             {
                 arguments.push(arg);
             } else {
-                arguments.push(self.quoted_argument(arg, &operator)?);
+                arguments.push(self.quoted_argument_in(half, arg, &operator)?);
             }
         }
         clauses.push((node, format!(":{operator}"), arguments));
         // Namespace loading is a compile-time operation. Preserve its original
         // span and nil result, including when it appears in a top-level do.
-        std::sync::Arc::make_mut(&mut self.syntax).nodes[node.0].kind = NodeKind::Nil;
+        self.half_syntax_mut(half).nodes[node.0].kind = NodeKind::Nil;
         Ok(())
     }
     /// Bind `spec`, a require of a `goog.*` namespace that no source
@@ -451,12 +631,13 @@ impl NamespaceSource {
     /// (renamed) name host paths, and nothing is loaded. The caller drops the
     /// namespace from the requires ([`Self::drop_host_namespaces`]).
     fn bind_host_namespace(&mut self, spec: &RequireSpec) -> Result<(), NamespaceCompileError> {
+        let half = spec.half;
         let namespace = &spec.import.namespace;
-        let node = spec.alias_node.unwrap_or(self.syntax.roots[0]);
-        self.add_js_refer(node, "goog".into(), "goog".into())?;
-        self.add_js_refer(node, namespace.clone(), namespace.clone())?;
+        let node = spec.alias_node.unwrap_or(self.half_syntax(half).roots[0]);
+        self.add_js_refer_in(half, node, "goog".into(), "goog".into(), &mut None)?;
+        self.add_js_refer_in(half, node, namespace.clone(), namespace.clone(), &mut None)?;
         if let Some(alias) = &spec.import.alias {
-            self.add_js_refer(node, alias.clone(), namespace.clone())?;
+            self.add_js_refer_in(half, node, alias.clone(), namespace.clone(), &mut None)?;
         }
         for original in &spec.import.refers {
             let local = spec
@@ -464,7 +645,13 @@ impl NamespaceSource {
                 .iter()
                 .find(|(from, _)| from == original)
                 .map_or_else(|| original.clone(), |(_, to)| to.clone());
-            self.add_js_refer(node, local, format!("{namespace}.{original}"))?;
+            self.add_js_refer_in(
+                half,
+                node,
+                local,
+                format!("{namespace}.{original}"),
+                &mut None,
+            )?;
         }
         Ok(())
     }
@@ -558,19 +745,23 @@ impl NamespaceSource {
             }
         }
     }
-    fn add_js_refer(
+    fn add_js_refer_in(
         &mut self,
+        half: SourceHalf,
         node: NodeId,
         local: String,
         path: String,
+        origins: &mut Option<HeaderOrigins>,
     ) -> Result<(), NamespaceCompileError> {
-        self.add_js_target(node, local, JsRefer::Global(path))
+        self.add_js_target_in(half, node, local, JsRefer::Global(path), origins)
     }
-    fn add_js_target(
+    fn add_js_target_in(
         &mut self,
+        half: SourceHalf,
         node: NodeId,
         local: String,
         target: JsRefer,
+        origins: &mut Option<HeaderOrigins>,
     ) -> Result<(), NamespaceCompileError> {
         if let Some((_, previous)) = self
             .resolution
@@ -581,37 +772,90 @@ impl NamespaceSource {
             if previous == &target {
                 return Ok(());
             }
-            return Err(self.error(node, format!("conflicting global refer: {local}")));
+            if let Some(origins) = origins.as_ref()
+                && let Some((prev_half, prev_span)) = origins.js_refers.get(&local)
+                && *prev_half != half
+            {
+                let span = self.half_syntax(half).nodes[node.0].span.clone();
+                let first = self.format_location(*prev_half, prev_span);
+                let second = self.format_location(half, &span);
+                return Err(self.error_at_half(
+                    half,
+                    span,
+                    format!("conflicting global refer {local}: bound at {first} and at {second}"),
+                ));
+            }
+            return Err(self.error_in(half, node, format!("conflicting global refer: {local}")));
+        }
+        if let Some(origins) = origins.as_mut() {
+            let span = self.half_syntax(half).nodes[node.0].span.clone();
+            origins
+                .js_refers
+                .entry(local.clone())
+                .or_insert((half, span));
         }
         self.resolution.js_refers.push((local, target));
         Ok(())
     }
     /// Bind a package's alias, referred exports and default export. The host
     /// loads the package; nothing is added to the namespace dependency graph.
-    fn add_package(
+    fn add_package_in(
         &mut self,
+        half: SourceHalf,
         node: NodeId,
         spec: RequireSpec,
+        origins: &mut Option<HeaderOrigins>,
     ) -> Result<(), NamespaceCompileError> {
         let package = spec.import.namespace;
         if spec.import.alias.is_none() && spec.import.refers.is_empty() && spec.default.is_none() {
-            self.inert_packages.push((package, spec.span));
+            match (half, &mut self.compile_half) {
+                (SourceHalf::CompileTime, Some(cljc)) => {
+                    cljc.inert_packages.push((package, spec.span));
+                }
+                _ => self.inert_packages.push((package, spec.span)),
+            }
             return Ok(());
         }
         if let Some(alias) = spec.import.alias {
-            if self.aliases.iter().any(|(existing, _)| existing == &alias) {
-                return Err(self.error(
-                    spec.alias_node.unwrap_or(node),
+            let alias_node = spec.alias_node.unwrap_or(node);
+            if let Some((_, prev_ns)) = self.aliases.iter().find(|(existing, _)| existing == &alias)
+            {
+                if let Some(origins) = origins.as_ref()
+                    && let Some((prev_half, prev_span, _)) = origins.aliases.get(&alias)
+                    && *prev_half != half
+                {
+                    let span = self.half_syntax(half).nodes[alias_node.0].span.clone();
+                    let first = self.format_location(*prev_half, prev_span);
+                    let second = self.format_location(half, &span);
+                    return Err(self.error_at_half(
+                        half,
+                        span,
+                        format!(
+                            "conflicting namespace alias {alias}: bound to {prev_ns} at {first} and to \"{package}\" at {second}"
+                        ),
+                    ));
+                }
+                return Err(self.error_in(
+                    half,
+                    alias_node,
                     format!("duplicate or conflicting namespace alias: {alias}"),
                 ));
             }
-            self.add_js_target(node, alias, JsRefer::Package(package.clone(), None))?;
+            self.add_js_target_in(
+                half,
+                alias_node,
+                alias,
+                JsRefer::Package(package.clone(), None),
+                origins,
+            )?;
         }
         if let Some(local) = spec.default {
-            self.add_js_target(
+            self.add_js_target_in(
+                half,
                 node,
                 local,
                 JsRefer::Package(package.clone(), Some("default".into())),
+                origins,
             )?;
         }
         for original in spec.import.refers {
@@ -621,39 +865,54 @@ impl NamespaceSource {
                 .find(|(from, _)| from == &original)
                 .map_or_else(|| original.clone(), |(_, to)| to.clone());
             let member = crate::analyzer::munge_js_member(&original);
-            self.add_js_target(node, local, JsRefer::Package(package.clone(), Some(member)))?;
+            self.add_js_target_in(
+                half,
+                node,
+                local,
+                JsRefer::Package(package.clone(), Some(member)),
+                origins,
+            )?;
         }
         Ok(())
     }
-    fn read_header(&mut self) -> Result<(), NamespaceCompileError> {
-        let Some(&root) = self.syntax.roots.first() else {
-            return Err(NamespaceCompileError::new(
+    fn validate_ns_header_in(
+        &self,
+        half: SourceHalf,
+    ) -> Result<(NodeId, Vec<NodeId>, Range<usize>), NamespaceCompileError> {
+        let Some(&root) = self.half_syntax(half).roots.first() else {
+            return Err(self.error_at_half(
+                half,
+                0..0,
                 "namespace source must begin with (ns NAME ...)",
-            )
-            .at(&self.path, &self.source, 0..0));
+            ));
         };
         let forms = self
-            .collection(root, CollectionKind::List)
-            .filter(|xs| xs.first().and_then(|&n| self.symbol(n)) == Some("ns"))
-            .ok_or_else(|| self.error(root, "namespace source must begin with (ns NAME ...)"))?
+            .collection_in(half, root, CollectionKind::List)
+            .filter(|xs| xs.first().and_then(|&n| self.symbol_in(half, n)) == Some("ns"))
+            .ok_or_else(|| {
+                self.error_in(half, root, "namespace source must begin with (ns NAME ...)")
+            })?
             .to_vec();
         let mut declared = *forms
             .get(1)
-            .ok_or_else(|| self.error(root, "ns requires a namespace name"))?;
-        while let NodeKind::Metadata { target, .. } = self.syntax.nodes[declared.0].kind {
+            .ok_or_else(|| self.error_in(half, root, "ns requires a namespace name"))?;
+        while let NodeKind::Metadata { target, .. } = self.half_syntax(half).nodes[declared.0].kind
+        {
             declared = target;
         }
         let name = self
-            .symbol(declared)
+            .symbol_in(half, declared)
             .filter(|n| valid_namespace(n))
             .ok_or_else(|| {
-                self.error(
+                self.error_in(
+                    half,
                     declared,
                     "namespace must use dot-separated ASCII names; js is reserved",
                 )
             })?;
         if name != self.name {
-            return Err(self.error(
+            return Err(self.error_in(
+                half,
                 declared,
                 format!(
                     "declared namespace {name} does not match requested namespace {}",
@@ -661,12 +920,47 @@ impl NamespaceSource {
                 ),
             ));
         }
-        self.name_span = self.syntax.nodes[declared.0].span.clone();
-        let mut clauses = self.header_clauses(&forms)?;
-        for &node in &self.syntax.roots[1..].to_vec() {
-            self.top_level_clauses(node, &mut clauses)?;
+        let name_span = self.half_syntax(half).nodes[declared.0].span.clone();
+        Ok((root, forms, name_span))
+    }
+    fn read_header(&mut self) -> Result<Option<HeaderOrigins>, NamespaceCompileError> {
+        if self.compile_half.is_some() {
+            let (cljc_root, cljc_forms, _) = self.validate_ns_header_in(SourceHalf::CompileTime)?;
+            let mut cljc_clauses = self.header_clauses_in(SourceHalf::CompileTime, &cljc_forms)?;
+            let cljc_rest = self.half_syntax(SourceHalf::CompileTime).roots[1..].to_vec();
+            for node in cljc_rest {
+                self.top_level_clauses_in(SourceHalf::CompileTime, node, &mut cljc_clauses)?;
+            }
+
+            let (rt_root, rt_forms, rt_name_span) =
+                self.validate_ns_header_in(SourceHalf::Runtime)?;
+            self.name_span = rt_name_span;
+            let mut rt_clauses = self.header_clauses_in(SourceHalf::Runtime, &rt_forms)?;
+            let rt_rest = self.syntax.roots[1..].to_vec();
+            for node in rt_rest {
+                self.top_level_clauses_in(SourceHalf::Runtime, node, &mut rt_clauses)?;
+            }
+
+            let mut origins = Some(HeaderOrigins::default());
+            self.read_clauses_in(
+                SourceHalf::CompileTime,
+                cljc_root,
+                cljc_clauses,
+                &mut origins,
+            )?;
+            self.read_clauses_in(SourceHalf::Runtime, rt_root, rt_clauses, &mut origins)?;
+            self.check_alias_qualifier_conflicts(SourceHalf::Runtime, rt_root, origins.as_ref())?;
+            return Ok(origins);
         }
-        self.read_clauses(root, clauses)
+        let (root, forms, name_span) = self.validate_ns_header_in(SourceHalf::Runtime)?;
+        self.name_span = name_span;
+        let mut clauses = self.header_clauses_in(SourceHalf::Runtime, &forms)?;
+        for &node in &self.syntax.roots[1..].to_vec() {
+            self.top_level_clauses_in(SourceHalf::Runtime, node, &mut clauses)?;
+        }
+        self.read_clauses_in(SourceHalf::Runtime, root, clauses, &mut None)?;
+        self.check_alias_qualifier_conflicts(SourceHalf::Runtime, root, None)?;
+        Ok(None)
     }
     /// The clauses of the `ns` form `forms` after its name, docstring and
     /// attribute map, each kind at most once. A clause is a list or, as
@@ -677,16 +971,25 @@ impl NamespaceSource {
         &self,
         forms: &[NodeId],
     ) -> Result<Vec<(NodeId, String, Vec<NodeId>)>, NamespaceCompileError> {
+        self.header_clauses_in(SourceHalf::Runtime, forms)
+    }
+    #[allow(clippy::type_complexity)]
+    fn header_clauses_in(
+        &self,
+        half: SourceHalf,
+        forms: &[NodeId],
+    ) -> Result<Vec<(NodeId, String, Vec<NodeId>)>, NamespaceCompileError> {
+        let syntax = self.half_syntax(half);
         let mut offset = 2;
         if forms
             .get(offset)
-            .is_some_and(|id| matches!(self.syntax.nodes[id.0].kind, NodeKind::String(_)))
+            .is_some_and(|id| matches!(syntax.nodes[id.0].kind, NodeKind::String(_)))
         {
             offset += 1;
         }
         if forms
             .get(offset)
-            .is_some_and(|&id| self.collection(id, CollectionKind::Map).is_some())
+            .is_some_and(|&id| self.collection_in(half, id, CollectionKind::Map).is_some())
         {
             offset += 1;
         }
@@ -695,21 +998,22 @@ impl NamespaceSource {
         for &clause in forms.iter().skip(offset) {
             // Metadata the reader attached to a clause is ignored, as upstream.
             let mut clause = clause;
-            while let NodeKind::Metadata { target, .. } = self.syntax.nodes[clause.0].kind {
+            while let NodeKind::Metadata { target, .. } = syntax.nodes[clause.0].kind {
                 clause = target;
             }
             let parts = self
-                .collection(clause, CollectionKind::List)
-                .or_else(|| self.collection(clause, CollectionKind::Vector))
-                .ok_or_else(|| self.error(clause, "unsupported namespace clause"))?
+                .collection_in(half, clause, CollectionKind::List)
+                .or_else(|| self.collection_in(half, clause, CollectionKind::Vector))
+                .ok_or_else(|| self.error_in(half, clause, "unsupported namespace clause"))?
                 .to_vec();
             let kind = parts
                 .first()
-                .map(|&id| self.text(id))
+                .map(|&id| self.text_in(half, id))
                 .unwrap_or("")
                 .to_owned();
             if !seen.insert(kind.clone()) {
-                return Err(self.error(
+                return Err(self.error_in(
+                    half,
                     clause,
                     format!("only one {kind} clause is allowed per namespace"),
                 ));
@@ -723,6 +1027,16 @@ impl NamespaceSource {
         root: NodeId,
         clauses: Vec<(NodeId, String, Vec<NodeId>)>,
     ) -> Result<(), NamespaceCompileError> {
+        self.read_clauses_in(SourceHalf::Runtime, root, clauses, &mut None)?;
+        self.check_alias_qualifier_conflicts(SourceHalf::Runtime, root, None)
+    }
+    fn read_clauses_in(
+        &mut self,
+        half: SourceHalf,
+        _root: NodeId,
+        clauses: Vec<(NodeId, String, Vec<NodeId>)>,
+        origins: &mut Option<HeaderOrigins>,
+    ) -> Result<(), NamespaceCompileError> {
         for (clause, kind, arguments) in clauses {
             // Existing readers use a head slot; its spelling is irrelevant here.
             let mut parts = vec![clause];
@@ -730,21 +1044,31 @@ impl NamespaceSource {
             match kind.as_str() {
                 ":require-global" => {
                     for spec in &parts[1..] {
-                        let parsed = self.read_spec(*spec, false)?;
+                        let parsed = self.read_spec_in(half, *spec, false)?;
                         if parsed.package {
-                            return Err(self.error(
+                            return Err(self.error_in(
+                                half,
                                 *spec,
                                 "require-global expects a global name symbol; require JavaScript packages with :require",
                             ));
                         }
                         if parsed.alias_only {
-                            return Err(self
-                                .error(*spec, "require-global supports :as, :refer, and :rename"));
+                            return Err(self.error_in(
+                                half,
+                                *spec,
+                                "require-global supports :as, :refer, and :rename",
+                            ));
                         }
                         let namespace = parsed.import.namespace;
-                        self.add_js_refer(*spec, namespace.clone(), namespace.clone())?;
+                        self.add_js_refer_in(
+                            half,
+                            *spec,
+                            namespace.clone(),
+                            namespace.clone(),
+                            origins,
+                        )?;
                         if let Some(alias) = parsed.import.alias {
-                            self.add_js_refer(*spec, alias, namespace.clone())?;
+                            self.add_js_refer_in(half, *spec, alias, namespace.clone(), origins)?;
                         }
                         for original in parsed.import.refers {
                             let local = parsed
@@ -752,126 +1076,241 @@ impl NamespaceSource {
                                 .iter()
                                 .find(|(from, _)| from == &original)
                                 .map_or_else(|| original.clone(), |(_, to)| to.clone());
-                            self.add_js_refer(*spec, local, format!("{namespace}.{original}"))?;
+                            self.add_js_refer_in(
+                                half,
+                                *spec,
+                                local,
+                                format!("{namespace}.{original}"),
+                                origins,
+                            )?;
                         }
                     }
                 }
                 ":import" => {
                     for &spec in &parts[1..] {
-                        let imported = if let Some(name) = self.symbol(spec) {
+                        let imported = if let Some(name) = self.symbol_in(half, spec) {
                             vec![name.to_owned()]
                         } else {
                             let names = self
-                                .collection(spec, CollectionKind::Vector)
-                                .or_else(|| self.collection(spec, CollectionKind::List))
+                                .collection_in(half, spec, CollectionKind::Vector)
+                                .or_else(|| self.collection_in(half, spec, CollectionKind::List))
                                 .filter(|names| !names.is_empty())
                                 .ok_or_else(|| {
-                                    self.error(
+                                    self.error_in(
+                                        half,
                                         spec,
                                         "import expects a symbol or [namespace constructors]",
                                     )
                                 })?;
                             let namespace = self
-                                .symbol(names[0])
+                                .symbol_in(half, names[0])
                                 .filter(|name| valid_namespace(name))
                                 .ok_or_else(|| {
-                                    self.error(names[0], "import namespace must be a symbol")
+                                    self.error_in(
+                                        half,
+                                        names[0],
+                                        "import namespace must be a symbol",
+                                    )
                                 })?;
                             names[1..]
                                 .iter()
                                 .map(|&name| {
-                                    Ok(format!("{namespace}.{}", self.simple_symbol(name)?))
+                                    Ok(format!(
+                                        "{namespace}.{}",
+                                        self.simple_symbol_in(half, name)?
+                                    ))
                                 })
                                 .collect::<Result<Vec<_>, NamespaceCompileError>>()?
                         };
                         for qualified in imported {
                             if !valid_namespace(&qualified) {
-                                return Err(self.error(spec, "import name must be a dotted symbol"));
+                                return Err(self.error_in(
+                                    half,
+                                    spec,
+                                    "import name must be a dotted symbol",
+                                ));
                             }
                             // Upstream ignores a bare namespace import such as goog.
                             let Some((_, local)) = qualified.rsplit_once('.') else {
                                 continue;
                             };
-                            self.add_js_refer(spec, local.to_owned(), qualified.clone())?;
-                            self.add_js_refer(spec, qualified.clone(), qualified.clone())?;
-                            self.namespace_imports.push((local.to_owned(), qualified));
+                            self.add_js_refer_in(
+                                half,
+                                spec,
+                                local.to_owned(),
+                                qualified.clone(),
+                                origins,
+                            )?;
+                            self.add_js_refer_in(
+                                half,
+                                spec,
+                                qualified.clone(),
+                                qualified.clone(),
+                                origins,
+                            )?;
+                            let import_pair = (local.to_owned(), qualified);
+                            if !self.namespace_imports.contains(&import_pair) {
+                                self.namespace_imports.push(import_pair);
+                            }
                         }
                     }
                 }
                 ":refer-global" => {
                     if parts.len().is_multiple_of(2) {
-                        return Err(self.error(clause, ":refer-global options need values"));
+                        return Err(self.error_in(
+                            half,
+                            clause,
+                            ":refer-global options need values",
+                        ));
                     }
                     let mut names = None;
                     let mut renames = Vec::new();
                     let mut options = std::collections::HashSet::new();
                     for pair in parts[1..].as_chunks::<2>().0 {
-                        let option = self.text(pair[0]);
+                        let option = self.text_in(half, pair[0]);
                         if !options.insert(option.to_owned()) {
-                            return Err(self.error(pair[0], "duplicate :refer-global option"));
+                            return Err(self.error_in(
+                                half,
+                                pair[0],
+                                "duplicate :refer-global option",
+                            ));
                         }
                         match option {
-                            ":only" => names = Some(self.names(pair[1])?),
-                            ":rename" => renames = self.renames(pair[1])?,
+                            ":only" => names = Some(self.names_in(half, pair[1])?),
+                            ":rename" => renames = self.renames_in(half, pair[1])?,
                             _ => {
-                                return Err(
-                                    self.error(pair[0], ":refer-global supports :only and :rename")
-                                );
+                                return Err(self.error_in(
+                                    half,
+                                    pair[0],
+                                    ":refer-global supports :only and :rename",
+                                ));
                             }
                         }
                     }
-                    let names =
-                        names.ok_or_else(|| self.error(clause, ":refer-global requires :only"))?;
+                    let names = names.ok_or_else(|| {
+                        self.error_in(half, clause, ":refer-global requires :only")
+                    })?;
                     if renames
                         .iter()
                         .any(|(original, _)| !names.contains(original))
                     {
-                        return Err(
-                            self.error(clause, ":refer-global rename requires a referred name")
-                        );
+                        return Err(self.error_in(
+                            half,
+                            clause,
+                            ":refer-global rename requires a referred name",
+                        ));
                     }
                     for original in names {
                         let local = renames
                             .iter()
                             .find(|(name, _)| name == &original)
                             .map_or_else(|| original.clone(), |(_, local)| local.clone());
-                        if self
+                        let target = JsRefer::Global(original);
+                        if let Some((_, existing)) = self
                             .resolution
                             .js_refers
                             .iter()
-                            .any(|(name, _)| name == &local)
+                            .find(|(name, _)| name == &local)
                         {
-                            return Err(self.error(clause, "duplicate global refer"));
+                            if let Some(origins) = origins.as_ref()
+                                && let Some((prev_half, prev_span)) = origins.js_refers.get(&local)
+                                && *prev_half != half
+                            {
+                                if existing == &target {
+                                    continue;
+                                }
+                                let span = self.half_syntax(half).nodes[clause.0].span.clone();
+                                let first = self.format_location(*prev_half, prev_span);
+                                let second = self.format_location(half, &span);
+                                return Err(self.error_at_half(
+                                    half,
+                                    span,
+                                    format!(
+                                        "conflicting global refer {local}: bound at {first} and at {second}"
+                                    ),
+                                ));
+                            }
+                            return Err(self.error_in(half, clause, "duplicate global refer"));
                         }
-                        self.resolution
-                            .js_refers
-                            .push((local, JsRefer::Global(original)));
+                        if let Some(origins) = origins.as_mut() {
+                            let span = self.half_syntax(half).nodes[clause.0].span.clone();
+                            origins
+                                .js_refers
+                                .entry(local.clone())
+                                .or_insert((half, span));
+                        }
+                        self.resolution.js_refers.push((local, target));
                     }
                 }
                 ":refer-clojure" => {
                     if parts.len().is_multiple_of(2) {
-                        return Err(self.error(clause, ":refer-clojure options need values"));
+                        return Err(self.error_in(
+                            half,
+                            clause,
+                            ":refer-clojure options need values",
+                        ));
                     }
                     let mut options = std::collections::HashSet::new();
                     for pair in parts[1..].as_chunks::<2>().0.iter() {
-                        let option = self.text(pair[0]);
+                        let option = self.text_in(half, pair[0]);
                         if !options.insert(option.to_owned()) {
-                            return Err(self.error(clause, "duplicate :refer-clojure option"));
+                            return Err(self.error_in(
+                                half,
+                                clause,
+                                "duplicate :refer-clojure option",
+                            ));
                         }
                         match option {
-                            ":exclude" => self.resolution.excludes.extend(self.names(pair[1])?),
+                            ":exclude" => {
+                                for name in self.names_in(half, pair[1])? {
+                                    if !self.resolution.excludes.contains(&name) {
+                                        self.resolution.excludes.push(name);
+                                    }
+                                }
+                            }
                             ":rename" => {
-                                for (original, local) in self.renames(pair[1])? {
-                                    self.resolution.excludes.push(original.clone());
-                                    self.resolution.refers.push((
-                                        local,
-                                        "cljs.core".into(),
-                                        original,
-                                    ));
+                                let rename_span =
+                                    self.half_syntax(half).nodes[pair[1].0].span.clone();
+                                for (original, local) in self.renames_in(half, pair[1])? {
+                                    if !self.resolution.excludes.contains(&original) {
+                                        self.resolution.excludes.push(original.clone());
+                                    }
+                                    let entry =
+                                        (local.clone(), "cljs.core".into(), original.clone());
+                                    if self.resolution.refers.contains(&entry) {
+                                        continue;
+                                    }
+                                    if let Some(origins) = origins.as_ref()
+                                        && let Some((prev_half, prev_span, prev_orig)) =
+                                            origins.core_refers.get(&local)
+                                        && *prev_half != half
+                                    {
+                                        let first = self.format_location(*prev_half, prev_span);
+                                        let second = self.format_location(half, &rename_span);
+                                        return Err(self.error_at_half(
+                                            half,
+                                            rename_span,
+                                            format!(
+                                                "conflicting refer {local}: refers to cljs.core/{prev_orig} at {first} and to cljs.core/{original} at {second}"
+                                            ),
+                                        ));
+                                    }
+                                    if let Some(origins) = origins.as_mut() {
+                                        origins.core_refers.entry(local).or_insert((
+                                            half,
+                                            rename_span.clone(),
+                                            original,
+                                        ));
+                                        self.resolution
+                                            .refer_origins
+                                            .push((half, rename_span.clone()));
+                                    }
+                                    self.resolution.refers.push(entry);
                                 }
                             }
                             _ => {
-                                return Err(self.error(
+                                return Err(self.error_in(
+                                    half,
                                     clause,
                                     "unsupported :refer-clojure option; use :exclude or :rename",
                                 ));
@@ -880,21 +1319,43 @@ impl NamespaceSource {
                     }
                 }
                 ":require-macros" | ":use-macros" => {
-                    return Err(self.error(clause, format!("{kind} is retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources")));
+                    return Err(self.error_in(half, clause, format!("{kind} is retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources")));
                 }
                 ":require" | ":use" => {
                     for spec in parts.into_iter().skip(1) {
-                        let parsed = self.read_spec(spec, kind == ":use")?;
+                        let parsed = self.read_spec_in(half, spec, kind == ":use")?;
                         if parsed.package && !parsed.alias_only {
-                            self.add_package(spec, parsed)?;
+                            self.add_package_in(half, spec, parsed, origins)?;
                             continue;
                         }
                         if let Some(alias) = &parsed.import.alias {
-                            if self.resolution.js_refers.iter().any(|(local, target)| {
-                                local == alias && matches!(target, JsRefer::Package(..))
-                            }) {
-                                return Err(self.error(
-                                    parsed.alias_node.unwrap_or(spec),
+                            let alias_node = parsed.alias_node.unwrap_or(spec);
+                            let alias_span =
+                                self.half_syntax(half).nodes[alias_node.0].span.clone();
+                            if let Some((_, JsRefer::Package(prev_pkg, _))) =
+                                self.resolution.js_refers.iter().find(|(local, target)| {
+                                    local == alias && matches!(target, JsRefer::Package(..))
+                                })
+                            {
+                                if let Some(origins) = origins.as_ref()
+                                    && let Some((prev_half, prev_span)) =
+                                        origins.js_refers.get(alias)
+                                    && *prev_half != half
+                                {
+                                    let first = self.format_location(*prev_half, prev_span);
+                                    let second = self.format_location(half, &alias_span);
+                                    return Err(self.error_at_half(
+                                        half,
+                                        alias_span,
+                                        format!(
+                                            "conflicting namespace alias {alias}: bound to \"{prev_pkg}\" at {first} and to {} at {second}",
+                                            parsed.import.namespace
+                                        ),
+                                    ));
+                                }
+                                return Err(self.error_in(
+                                    half,
+                                    alias_node,
                                     format!("duplicate or conflicting namespace alias: {alias}"),
                                 ));
                             }
@@ -907,17 +1368,49 @@ impl NamespaceSource {
                                     written == &parsed.import.namespace && target == previous
                                 });
                                 if previous != &parsed.import.namespace && !rewritten {
-                                    return Err(self.error(
-                                        parsed.alias_node.unwrap_or(spec),
+                                    if let Some(origins) = origins.as_ref()
+                                        && let Some((prev_half, prev_span, prev_ns)) =
+                                            origins.aliases.get(alias)
+                                        && *prev_half != half
+                                    {
+                                        let first = self.format_location(*prev_half, prev_span);
+                                        let second = self.format_location(half, &alias_span);
+                                        return Err(self.error_at_half(
+                                            half,
+                                            alias_span,
+                                            format!(
+                                                "conflicting namespace alias {alias}: bound to {prev_ns} at {first} and to {} at {second}",
+                                                parsed.import.namespace
+                                            ),
+                                        ));
+                                    }
+                                    return Err(self.error_in(
+                                        half,
+                                        alias_node,
                                         format!(
                                             "duplicate or conflicting namespace alias: {alias}"
                                         ),
                                     ));
                                 }
                             } else {
+                                if let Some(origins) = origins.as_mut() {
+                                    origins.aliases.insert(
+                                        alias.clone(),
+                                        (half, alias_span, parsed.import.namespace.clone()),
+                                    );
+                                }
                                 self.aliases
                                     .push((alias.clone(), parsed.import.namespace.clone()));
                             }
+                        }
+                        // In a two-file namespace, a require of the namespace
+                        // itself in either half is dropped (a namespace does
+                        // not depend on itself).
+                        if !parsed.package
+                            && self.compile_half.is_some()
+                            && parsed.import.namespace == self.name
+                        {
+                            continue;
                         }
                         if !parsed.alias_only {
                             if self.runtime_specs.iter().any(|existing| {
@@ -926,15 +1419,29 @@ impl NamespaceSource {
                             }) {
                                 continue;
                             }
+                            if let Some(origins) = origins.as_mut() {
+                                origins
+                                    .requires
+                                    .entry(parsed.import.namespace.clone())
+                                    .or_insert((half, parsed.span.clone()));
+                            }
                             self.requires.push(parsed.import.namespace.clone());
-                            self.require_spans.push(parsed.span.clone());
+                            self.require_spans.push((half, parsed.span.clone()));
                             self.runtime_specs.push(parsed);
                         }
                     }
                 }
-                _ => return Err(self.error(clause, "unsupported namespace clause")),
+                _ => return Err(self.error_in(half, clause, "unsupported namespace clause")),
             }
         }
+        Ok(())
+    }
+    fn check_alias_qualifier_conflicts(
+        &self,
+        default_half: SourceHalf,
+        root: NodeId,
+        origins: Option<&HeaderOrigins>,
+    ) -> Result<(), NamespaceCompileError> {
         for (alias, target) in &self.aliases {
             // A `clojure.X` an earlier directive resolved to `cljs.X`
             // ([`clojure_fallback`]) names `cljs.X` again when required again.
@@ -947,23 +1454,102 @@ impl NamespaceSource {
                     || self.requires.contains(alias)
                     || matches!(alias.as_str(), "cljs.core" | "clojure.core"))
             {
-                let node = self
-                    .syntax
+                if let Some(origins) = origins
+                    && let Some((alias_half, alias_span, _)) = origins.aliases.get(alias)
+                {
+                    if let Some((req_half, req_span)) = origins.requires.get(alias)
+                        && alias_half != req_half
+                    {
+                        let first = self.format_location(*alias_half, alias_span);
+                        let second = self.format_location(*req_half, req_span);
+                        return Err(self.error_at_half(
+                            *req_half,
+                            req_span.clone(),
+                            format!(
+                                "namespace alias {alias} conflicts with namespace qualifier {alias}: alias at {first}, require at {second}"
+                            ),
+                        ));
+                    }
+                    return Err(self.error_at_half(
+                        *alias_half,
+                        alias_span.clone(),
+                        format!(
+                            "namespace alias {alias} conflicts with namespace qualifier {alias}"
+                        ),
+                    ));
+                }
+                let syntax = self.half_syntax(default_half);
+                let (_, source) = self.half_path_source(default_half);
+                let node = syntax
                     .nodes
                     .iter()
                     .enumerate()
                     .rev()
                     .find(|(_, n)| {
-                        n.span.end <= self.syntax.nodes[root.0].span.end
+                        n.span.end <= syntax.nodes[root.0].span.end
                             && matches!(n.kind, NodeKind::Symbol)
-                            && &self.source[n.span.clone()] == alias
+                            && &source[n.span.clone()] == alias
                     })
                     .map(|(i, _)| NodeId(i))
                     .unwrap_or(root);
-                return Err(self.error(
+                return Err(self.error_in(
+                    default_half,
                     node,
                     format!("namespace alias {alias} conflicts with namespace qualifier {alias}"),
                 ));
+            }
+        }
+        Ok(())
+    }
+    /// After `clojure_fallback` rewrites in `parse_source`, verify that the
+    /// two halves of a two-file namespace do not refer the same local name
+    /// from two different namespaces (or two different Vars), reporting both
+    /// files and positions when they do.
+    fn validate_two_file_refers(
+        &self,
+        origins: &HeaderOrigins,
+    ) -> Result<(), NamespaceCompileError> {
+        let mut seen: HashMap<String, (SourceHalf, Range<usize>, String, String)> = HashMap::new();
+        for (local, (half, span, original)) in &origins.core_refers {
+            seen.insert(
+                local.clone(),
+                (*half, span.clone(), "cljs.core".into(), original.clone()),
+            );
+        }
+        for spec in &self.runtime_specs {
+            for original in &spec.import.refers {
+                let local = spec
+                    .renames
+                    .iter()
+                    .find(|(from, _)| from == original)
+                    .map_or(original, |(_, to)| to);
+                if let Some((prev_half, prev_span, prev_ns, prev_orig)) = seen.get(local) {
+                    if prev_ns == &spec.import.namespace && prev_orig == original {
+                        continue;
+                    }
+                    if *prev_half != spec.half {
+                        let first = self.format_location(*prev_half, prev_span);
+                        let second = self.format_location(spec.half, &spec.span);
+                        return Err(self.error_at_half(
+                            spec.half,
+                            spec.span.clone(),
+                            format!(
+                                "conflicting refer {local}: refers to {prev_ns}/{prev_orig} at {first} and to {}/{original} at {second}",
+                                spec.import.namespace
+                            ),
+                        ));
+                    }
+                } else {
+                    seen.insert(
+                        local.clone(),
+                        (
+                            spec.half,
+                            spec.span.clone(),
+                            spec.import.namespace.clone(),
+                            original.clone(),
+                        ),
+                    );
+                }
             }
         }
         Ok(())
@@ -1058,6 +1644,7 @@ fn session_syntax(
         path: name.into(),
         source: std::sync::Arc::new(text),
         syntax: std::sync::Arc::new(syntax),
+        compile_half: None,
         aliases: vec![],
         requires: vec![],
         require_spans: vec![],
@@ -1162,6 +1749,109 @@ pub(crate) fn session_nsstar(
         .and_then(|()| file.bind_session_hosts(hosted))
         .and_then(|()| Ok(((), session_directive(file, root, false)?)));
     Ok(session_located(form, from_source, result)?.1)
+}
+
+/// Parse and merge both `(ns ...)` headers of a two-file namespace (`cljc`
+/// compile-time half plus runtime half) for a script or interactive session,
+/// using the exact same rules as `compile --entry`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn session_two_file_ns(
+    expected_ns: &str,
+    cljc_file: &str,
+    cljc_source: &str,
+    runtime_file: &str,
+    runtime_source: &str,
+    warning_mode: bool,
+    macros: &MacroHost,
+    hosted: &mut dyn FnMut(&str, &str) -> bool,
+) -> Result<SessionNamespaceDirective, NamespaceCompileError> {
+    let cljc_path = PathBuf::from(cljc_file);
+    let runtime_path = PathBuf::from(runtime_file);
+    let (cljc_syntax, cljc_warnings) =
+        parse_file_syntax(&cljc_path, cljc_source, true, warning_mode)?;
+    let reader_conditionals = allows_reader_conditionals(runtime_file);
+    let (runtime_syntax, runtime_warnings) = parse_file_syntax(
+        &runtime_path,
+        runtime_source,
+        reader_conditionals,
+        warning_mode,
+    )?;
+    let mut file = NamespaceSource {
+        name: expected_ns.to_owned(),
+        name_span: 0..0,
+        path: runtime_path,
+        source: std::sync::Arc::new(runtime_source.to_owned()),
+        syntax: std::sync::Arc::new(runtime_syntax),
+        compile_half: Some(Box::new(CompileTimeHalf {
+            path: cljc_path,
+            path_display: cljc_file.to_owned(),
+            source: std::sync::Arc::new(cljc_source.to_owned()),
+            syntax: std::sync::Arc::new(cljc_syntax),
+            inert_packages: Vec::new(),
+            reader_warnings: cljc_warnings,
+        })),
+        aliases: Vec::new(),
+        requires: Vec::new(),
+        require_spans: Vec::new(),
+        runtime_specs: Vec::new(),
+        namespace_imports: Vec::new(),
+        warning_mode,
+        inert_packages: Vec::new(),
+        reader_warnings: runtime_warnings,
+        resolution: crate::analyzer::NamespaceResolution {
+            source_name: Some(runtime_file.to_owned()),
+            reader_conditionals,
+            ..Default::default()
+        },
+    };
+    let origins = file.read_header()?;
+    file.bind_session_hosts(hosted)?;
+    if let Some(origins) = &origins {
+        file.validate_two_file_refers(origins)?;
+    }
+    let rt_meta =
+        extract_ns_header_meta(macros, &file, SourceHalf::Runtime).map_err(|(half, err)| {
+            let message = err.to_string();
+            file.error_at_half(half, err.span, message)
+        })?;
+    let cljc_meta =
+        extract_ns_header_meta(macros, &file, SourceHalf::CompileTime).map_err(|(half, err)| {
+            let message = err.to_string();
+            file.error_at_half(half, err.span, message)
+        })?;
+    let symbol = match (rt_meta, cljc_meta) {
+        (Some((name_datum, rt_has_meta, rt_metadata, rt_doc)), cljc) => {
+            let c = crate::compiler_data::DataBuilder;
+            let (cljc_has_meta, cljc_metadata, cljc_doc) = match cljc {
+                Some((_, has_meta, metadata, doc)) => (has_meta, Some(metadata), doc),
+                None => (false, None, None),
+            };
+            let chosen_metadata = if rt_has_meta {
+                rt_metadata
+            } else if cljc_has_meta {
+                cljc_metadata.expect("compile-time half metadata")
+            } else {
+                rt_metadata
+            };
+            let chosen_doc = rt_doc.or(cljc_doc);
+            let sym = c
+                .with_meta(&name_datum, &chosen_metadata)
+                .map_err(|e| NamespaceCompileError::new(e.to_string()))?;
+            Some((sym, chosen_doc))
+        }
+        (None, Some((name_datum, _, cljc_metadata, cljc_doc))) => {
+            let c = crate::compiler_data::DataBuilder;
+            let sym = c
+                .with_meta(&name_datum, &cljc_metadata)
+                .map_err(|e| NamespaceCompileError::new(e.to_string()))?;
+            Some((sym, cljc_doc))
+        }
+        (None, None) => None,
+    };
+    let root = file.syntax.roots[0];
+    let mut staged = session_directive(file, root, true)?;
+    staged.symbol = symbol;
+    Ok(staged)
 }
 
 /// The staged directive of a read `file`: its imports with the refers they
@@ -1350,14 +2040,22 @@ fn core_namespace(name: &str) -> bool {
     matches!(name, "cljs.core" | "clojure.core")
 }
 
-/// A provider's answer as the loader reads it: the file name and text, or
-/// `None` when the provider has no such namespace.
-type Found = Result<Option<(PathBuf, String)>, NamespaceCompileError>;
+/// A provider's answer as the loader reads it: the file name, text, and
+/// optional compile-time `.cljc` half, or `None` when the provider has no
+/// such namespace.
+type FoundSource = (PathBuf, String, Option<Box<(PathBuf, String)>>);
+type Found = Result<Option<FoundSource>, NamespaceCompileError>;
 
 /// A provider's answer read as a [`Found`].
 fn provided_source(loaded: Result<Option<SourceInput>, LoadError>) -> Found {
     match loaded {
-        Ok(Some(input)) => Ok(Some((PathBuf::from(input.file), input.source))),
+        Ok(Some(input)) => Ok(Some((
+            PathBuf::from(input.file),
+            input.source,
+            input
+                .compile_half
+                .map(|half| Box::new((PathBuf::from(half.0), half.1))),
+        ))),
         Ok(None) => Ok(None),
         Err(LoadError::Provider(message)) => Err(NamespaceCompileError::new(message)),
         Err(error) => Err(NamespaceCompileError::new(error.to_string())),
@@ -1400,6 +2098,41 @@ struct ParsedSource {
     hosts: Vec<ParsedRequire>,
 }
 
+/// Parse one file (`path`, `source`), selecting reader conditionals when
+/// `reader_conditionals` is true.
+fn parse_file_syntax(
+    path: &Path,
+    source: &str,
+    reader_conditionals: bool,
+    warning_mode: bool,
+) -> Result<(SyntaxTree, Vec<crate::compiler_reader::ReaderWarning>), NamespaceCompileError> {
+    let mut parser = crate::Parser::new(source).retaining_discards();
+    let mut roots = Vec::new();
+    while let Some(root) = parser.read_form().map_err(|error| {
+        NamespaceCompileError::new(error.to_string()).at(path, source, error.span)
+    })? {
+        roots.push(root);
+    }
+    let mut discards = parser.discarded().to_vec();
+    let mut syntax = SyntaxTree {
+        nodes: parser.into_nodes(),
+        roots,
+    };
+    let mut reader_warnings = Vec::new();
+    if reader_conditionals {
+        crate::compiler_reader::select_cljs_with_warnings(
+            source,
+            &mut syntax,
+            &mut discards,
+            warning_mode.then_some(&mut reader_warnings),
+        )
+        .map_err(|error| {
+            NamespaceCompileError::new(error.to_string()).at(path, source, error.span)
+        })?;
+    }
+    Ok((syntax, reader_warnings))
+}
+
 /// The parse job of namespace `name`: ask `find` for its source (falling
 /// back to the bundled first-party library), parse it, select its
 /// `.lcljs`/`.cljc` branches and read its directives, asking `find` for each
@@ -1419,13 +2152,14 @@ fn parse_source(
     };
     let (found, lookup) = find(name)?;
     let mut origin = SourceOrigin::Provider;
-    let (path, source) = if let Some(found) = found {
+    let (path, source, compile_half) = if let Some(found) = found {
         found
     } else if let Some(source) = crate::compiler_libraries::source(name) {
         origin = SourceOrigin::Bundled;
         (
             PathBuf::from(format!("<first-party>/{}.cljs", name.replace('.', "/"))),
             source.to_owned(),
+            None,
         )
     } else {
         return Err(NamespaceCompileError::new(format!(
@@ -1433,37 +2167,34 @@ fn parse_source(
             name.replace('.', "/").replace('-', "_")
         )));
     };
-    let reader_conditionals = path_allows_reader_conditionals(&path);
-    let mut parser = crate::Parser::new(&source).retaining_discards();
-    let mut roots = Vec::new();
-    while let Some(root) = parser.read_form().map_err(|error| {
-        NamespaceCompileError::new(error.to_string()).at(&path, &source, error.span)
-    })? {
-        roots.push(root);
-    }
-    let mut discards = parser.discarded().to_vec();
-    let mut syntax = SyntaxTree {
-        nodes: parser.into_nodes(),
-        roots,
+    // Parse the compile-time `.cljc` half first when present so errors in it
+    // are reported before the runtime half.
+    let compile_half = if let Some(half) = compile_half {
+        let (cljc_path, cljc_source) = *half;
+        let (cljc_syntax, cljc_warnings) =
+            parse_file_syntax(&cljc_path, &cljc_source, true, warning_mode)?;
+        let path_display = cljc_path.to_string_lossy().into_owned();
+        Some(Box::new(CompileTimeHalf {
+            path: cljc_path,
+            path_display,
+            source: std::sync::Arc::new(cljc_source),
+            syntax: std::sync::Arc::new(cljc_syntax),
+            inert_packages: Vec::new(),
+            reader_warnings: cljc_warnings,
+        }))
+    } else {
+        None
     };
-    let mut reader_warnings = Vec::new();
-    if reader_conditionals {
-        crate::compiler_reader::select_cljs_with_warnings(
-            &source,
-            &mut syntax,
-            &mut discards,
-            warning_mode.then_some(&mut reader_warnings),
-        )
-        .map_err(|error| {
-            NamespaceCompileError::new(error.to_string()).at(&path, &source, error.span)
-        })?;
-    }
+    let reader_conditionals = path_allows_reader_conditionals(&path);
+    let (syntax, reader_warnings) =
+        parse_file_syntax(&path, &source, reader_conditionals, warning_mode)?;
     let mut file = NamespaceSource {
         name: name.to_owned(),
         name_span: 0..0,
         path: path.clone(),
         source: std::sync::Arc::new(source),
         syntax: std::sync::Arc::new(syntax),
+        compile_half,
         aliases: Vec::new(),
         requires: Vec::new(),
         require_spans: Vec::new(),
@@ -1479,7 +2210,7 @@ fn parse_source(
             ..Default::default()
         },
     };
-    file.read_header()?;
+    let header_origins = file.read_header()?;
     // Closure libraries are JavaScript host namespaces. A source namespace
     // provided explicitly by the caller still takes precedence.
     let mut host_namespaces = Vec::new();
@@ -1543,6 +2274,9 @@ fn parse_source(
     for (written, rewritten) in &rewrites {
         file.rewrite_clojure_require(written, rewritten);
     }
+    if let Some(origins) = &header_origins {
+        file.validate_two_file_refers(origins)?;
+    }
     // `light.lazy/loadable` is a special form that needs no require, but
     // its sites construct a `light.lazy/Loadable` when the source runs: a
     // source spelling it requires `light.lazy` after its own requires.
@@ -1551,10 +2285,10 @@ fn parse_source(
             .requires
             .iter()
             .any(|required| required == LAZY_NAMESPACE)
-        && let Some(span) = file.spells_loadable()
+        && let Some((half, span)) = file.spells_loadable()
     {
         file.requires.push(LAZY_NAMESPACE.to_owned());
-        file.require_spans.push(span);
+        file.require_spans.push((half, span));
         forms.push((
             LAZY_NAMESPACE.to_owned(),
             RequireForm::ImplicitLazy,
@@ -1764,10 +2498,9 @@ impl ParsedTrees {
 /// An estimate of the bytes a loaded source's text and syntax tree hold:
 /// the text, its nodes and roots, the nodes' child lists and decoded
 /// strings.
-fn tree_bytes(file: &NamespaceSource) -> usize {
+fn tree_bytes_one(source: &str, syntax: &SyntaxTree) -> usize {
     use crate::parser::{Node, NodeKind, StringValue};
     use std::mem::size_of;
-    let syntax = &file.syntax;
     let owned: usize = syntax
         .nodes
         .iter()
@@ -1777,10 +2510,18 @@ fn tree_bytes(file: &NamespaceSource) -> usize {
             _ => 0,
         })
         .sum();
-    file.source.len()
+    source.len()
         + syntax.nodes.len() * size_of::<Node>()
         + syntax.roots.len() * size_of::<NodeId>()
         + owned
+}
+
+fn tree_bytes(file: &NamespaceSource) -> usize {
+    tree_bytes_one(&file.source, &file.syntax)
+        + file
+            .compile_half
+            .as_deref()
+            .map_or(0, |cljc| tree_bytes_one(&cljc.source, &cljc.syntax))
 }
 
 struct Loader<'a> {
@@ -2031,10 +2772,11 @@ impl Loader<'_> {
         } = parsed;
         self.states.insert(name.to_owned(), LoadState::Loading);
         self.stack.push(name.to_owned());
-        for (dependency, span) in file.requires.iter().zip(&file.require_spans) {
+        for (dependency, (half, span)) in file.requires.iter().zip(&file.require_spans) {
             self.visit(dependency).map_err(|error| {
                 if error.path.is_none() {
-                    error.at(&file.path, &file.source, span.clone())
+                    let (path, source) = file.half_path_source(*half);
+                    error.at(path, source, span.clone())
                 } else {
                     error
                 }
@@ -2109,9 +2851,10 @@ impl Loader<'_> {
 
 /// Load an entry namespace and its dependencies from explicit roots, then emit
 /// one JavaScript expression. Dependencies initialize once, in depth-first order.
-/// Namespace dots become directories and hyphens become underscores. `.lcljs`
-/// takes precedence over `.cljs`, which takes precedence over `.cljc`; distinct
-/// matches at that extension are ambiguous.
+/// Namespace dots become directories and hyphens become underscores. The
+/// runtime half prefers `.lcljs` over `.cljs`, pairing with a same-named
+/// `.cljc` compile-time half loaded first when present (or `.cljc` alone as
+/// the whole namespace); distinct matches at a winning extension are ambiguous.
 pub fn compile_namespace(
     entry: &str,
     source_roots: &[PathBuf],
@@ -2730,7 +3473,7 @@ struct Merging<'a, 'b> {
 struct DrainPoint {
     source_index: usize,
     /// The namespaces its bodies' lazy references name, in site order.
-    lazy: Vec<(String, std::ops::Range<usize>)>,
+    lazy: Vec<(String, std::ops::Range<usize>, SourceHalf)>,
     /// The macro calls its units' charges executed.
     macro_calls: usize,
 }
@@ -2771,13 +3514,10 @@ fn merge_namespace(
     let merged = analysis
         .merge_front(macros, warnings)
         .map_err(|error| match error {
-            crate::analyzer::DrainError::Unit(index, error) => {
+            crate::analyzer::DrainError::Unit(index, half, error) => {
                 let file = &ordered[index];
-                NamespaceCompileError::new(error.to_string()).at(
-                    &file.path,
-                    &file.source,
-                    error.span,
-                )
+                let message = error.to_string();
+                file.error_at_half(half, error.span, message)
             }
             crate::analyzer::DrainError::Install(message) => match &capture {
                 Some(capture) => NamespaceCompileError::new(format!(
@@ -3176,14 +3916,15 @@ fn analyze_entry(
             let requester: usize = $requester;
             let loaded = loader.ordered.len();
             let started = compile_stats::start(timed);
-            for (namespace, span) in $lazy {
+            for (namespace, span, half) in $lazy {
                 if let Some(record) = &mut loader.record {
                     record.lazy.push((requester as u32, namespace.clone()));
                 }
                 loader.visit_lazy(&namespace, requester).map_err(|error| {
                     if error.path.is_none() {
                         let file = &loader.ordered[requester];
-                        error.at(&file.path, &file.source, span)
+                        let (path, source) = file.half_path_source(half);
+                        error.at(path, source, span)
                     } else {
                         error
                     }
@@ -3266,20 +4007,31 @@ fn analyze_entry(
             let mark = loader.ordered.len();
             {
                 let file = &loader.ordered[index];
-                let symbols = file
+                let runtime_symbols = file
                     .syntax
                     .nodes
                     .iter()
                     .filter(|node| matches!(node.kind, crate::parser::NodeKind::Symbol))
                     .map(|node| &file.source[node.span.clone()]);
-                analysis.main_isolate =
-                    blocked.admit(&file.name, &file.requires, &file.aliases, symbols);
-                crate::compile_trace::namespace(
-                    index,
+                let cljc_symbols = file.compile_half.iter().flat_map(|cljc| {
+                    cljc.syntax
+                        .nodes
+                        .iter()
+                        .filter(|node| matches!(node.kind, crate::parser::NodeKind::Symbol))
+                        .map(|node| &cljc.source[node.span.clone()])
+                });
+                analysis.main_isolate = blocked.admit(
                     &file.name,
-                    file.source.len(),
                     &file.requires,
+                    &file.aliases,
+                    cljc_symbols.chain(runtime_symbols),
                 );
+                let source_len = file.source.len()
+                    + file
+                        .compile_half
+                        .as_deref()
+                        .map_or(0, |cljc| cljc.source.len());
+                crate::compile_trace::namespace(index, &file.name, source_len, &file.requires);
                 macros.observe(|log| log.window = index as u32);
                 build.analyze(index, &file.name, file.path.to_str());
                 // A cancelled compilation stops at the next namespace.
@@ -3342,12 +4094,9 @@ fn analyze_entry(
                 }
             }
             let file = &loader.ordered[index];
-            let at = |error: AnalysisError| {
-                NamespaceCompileError::new(error.to_string()).at(
-                    &file.path,
-                    &file.source,
-                    error.span,
-                )
+            let at = |(half, error): (SourceHalf, AnalysisError)| {
+                let message = error.to_string();
+                file.error_at_half(half, error.span, message)
             };
             let cached = match (cache.as_deref_mut(), &loader.record) {
                 (Some(cache), Some(record)) if has_candidates => {
@@ -3527,7 +4276,9 @@ fn analyze_entry(
                         let dispatched_local = publication.dispatched_local_ids();
                         let any_engine = publication.any_may_enter_engine();
                         mutated_foreign = publication.mutated_foreign_ns();
-                        publication.charge(macros).map_err(at)?;
+                        publication
+                            .charge(macros)
+                            .map_err(|error| at((SourceHalf::Runtime, error)))?;
                         let (base_unit_id, pooled_pairs) = session
                             .publish_overlay(
                                 overlay,
@@ -3618,6 +4369,7 @@ fn analyze_entry(
                         analysis
                             .analyze(
                                 &input,
+                                file.compile_half_input(),
                                 resolution,
                                 index == entry_index,
                                 macros,
@@ -3728,6 +4480,12 @@ fn analyze_entry(
                 nodes: Vec::new(),
                 roots: Vec::new(),
             });
+            if let Some(cljc) = loader.ordered[index].compile_half.as_deref_mut() {
+                cljc.syntax = std::sync::Arc::new(SyntaxTree {
+                    nodes: Vec::new(),
+                    roots: Vec::new(),
+                });
+            }
             if let Some(trees) = &mut trees {
                 trees.released(index);
             }
@@ -3821,13 +4579,10 @@ fn analyze_entry(
         let _traced = crate::compile_trace::enter(crate::compile_trace::Stage::Finish, 0, None);
         analysis
             .finish(entry_index, macros)
-            .map_err(|(index, error)| {
+            .map_err(|(index, half, error)| {
                 let file = &loader.ordered[index];
-                NamespaceCompileError::new(error.to_string()).at(
-                    &file.path,
-                    &file.source,
-                    error.span,
-                )
+                let message = error.to_string();
+                file.error_at_half(half, error.span, message)
             })
     });
     drop(build);
@@ -3922,6 +4677,24 @@ fn source_warnings(
     warnings: &mut Vec<AnalysisWarning>,
 ) {
     for (source_index, file) in files.iter().enumerate().skip(from) {
+        let rt_file = file
+            .compile_half
+            .is_some()
+            .then(|| file.path.to_string_lossy().into_owned());
+        if let Some(cljc) = file.compile_half.as_deref() {
+            for (package, span) in &cljc.inert_packages {
+                warnings.push(AnalysisWarning {
+                    kind: "package-require-no-effect",
+                    message: format!(
+                        "requiring JavaScript package \"{package}\" without :as, :refer or :default has no effect; the host loads packages"
+                    ),
+                    span: span.clone(),
+                    source_index,
+                    file: Some(cljc.path_display.clone()),
+                    compile_half: true,
+                });
+            }
+        }
         for (package, span) in &file.inert_packages {
             warnings.push(AnalysisWarning {
                 kind: "package-require-no-effect",
@@ -3930,17 +4703,37 @@ fn source_warnings(
                 ),
                 span: span.clone(),
                 source_index,
+                file: rt_file.clone(),
+                compile_half: false,
             });
         }
     }
     if options.warning_mode {
         for (source_index, file) in files.iter().enumerate().skip(from) {
+            let rt_file = file
+                .compile_half
+                .is_some()
+                .then(|| file.path.to_string_lossy().into_owned());
+            if let Some(cljc) = file.compile_half.as_deref() {
+                for warning in &cljc.reader_warnings {
+                    warnings.push(AnalysisWarning {
+                        kind: warning.kind,
+                        message: warning.message.clone(),
+                        span: warning.span.clone(),
+                        source_index,
+                        file: Some(cljc.path_display.clone()),
+                        compile_half: true,
+                    });
+                }
+            }
             for warning in &file.reader_warnings {
                 warnings.push(AnalysisWarning {
                     kind: warning.kind,
                     message: warning.message.clone(),
                     span: warning.span.clone(),
                     source_index,
+                    file: rt_file.clone(),
+                    compile_half: false,
                 });
             }
             if !file.name.contains('.') {
@@ -3949,20 +4742,29 @@ fn source_warnings(
                     message: format!("{} is a single segment namespace", file.name),
                     span: file.name_span.clone(),
                     source_index,
+                    file: rt_file.clone(),
+                    compile_half: false,
                 });
             }
             for spec in file.runtime_specs.iter() {
                 if spec.import.alias.as_deref() == Some("js") {
+                    let syntax = file.half_syntax(spec.half);
+                    let warning_file = match (spec.half, file.compile_half.as_deref()) {
+                        (SourceHalf::CompileTime, Some(cljc)) => Some(cljc.path_display.clone()),
+                        _ => rt_file.clone(),
+                    };
                     warnings.push(AnalysisWarning {
                         kind: "js-used-as-alias",
                         message: format!(
                             "In [{} :as js], the alias name js is reserved for JavaScript interop",
                             spec.import.namespace
                         ),
-                        span: file.syntax.nodes[spec.alias_node.expect("alias node").0]
+                        span: syntax.nodes[spec.alias_node.expect("alias node").0]
                             .span
                             .clone(),
                         source_index,
+                        file: warning_file,
+                        compile_half: spec.half == SourceHalf::CompileTime,
                     });
                 }
             }
@@ -3970,16 +4772,118 @@ fn source_warnings(
     }
 }
 
+/// Extract namespace symbol metadata and docstring from one half's `(ns ...)`
+/// form, returning `Ok(None)` when neither metadata nor docstring is present.
+#[allow(clippy::type_complexity)]
+fn extract_ns_header_meta(
+    macros: &MacroHost,
+    file: &NamespaceSource,
+    half: SourceHalf,
+) -> Result<
+    Option<(
+        crate::compiler_data::Datum,
+        bool,
+        crate::compiler_data::Datum,
+        Option<crate::compiler_data::Datum>,
+    )>,
+    (SourceHalf, AnalysisError),
+> {
+    let syntax = file.half_syntax(half);
+    let (path, source_text) = file.half_path_source(half);
+    let header_span = syntax.nodes[syntax.roots[0].0].span.clone();
+    let error = |span: Range<usize>, message: String| {
+        (
+            half,
+            AnalysisError {
+                kind: crate::AnalysisErrorKind::MacroExpansion(message),
+                span,
+            },
+        )
+    };
+    let NodeKind::Collection { children, .. } = &syntax.nodes[syntax.roots[0].0].kind else {
+        unreachable!()
+    };
+    let declared = children[1];
+    let has_name_meta = matches!(syntax.nodes[declared.0].kind, NodeKind::Metadata { .. });
+    let mut offset = 2;
+    let doc_node = children
+        .get(offset)
+        .copied()
+        .filter(|n| matches!(syntax.nodes[n.0].kind, NodeKind::String(_)));
+    if doc_node.is_some() {
+        offset += 1;
+    }
+    let attrs_node = children.get(offset).copied().filter(|n| {
+        matches!(
+            syntax.nodes[n.0].kind,
+            NodeKind::Collection {
+                kind: CollectionKind::Map,
+                ..
+            }
+        )
+    });
+    if !has_name_meta && doc_node.is_none() && attrs_node.is_none() {
+        return Ok(None);
+    }
+    let _metadata_scope = crate::generated_names::enter_namespace_metadata(&file.name, source_text);
+    let aliases = macros.reader_aliases(&file.name, &file.aliases, &file.requires);
+    let source = crate::compiler_data::Source::new(path.to_string_lossy(), source_text);
+    let c = crate::compiler_data::DataBuilder;
+    let mut view = crate::compiler_reader::NamespaceView::new(&file.name, &source);
+    view.aliases = aliases
+        .iter()
+        .map(|(a, n)| {
+            (
+                crate::compiler_data::Name::new(None, a),
+                crate::compiler_data::Name::new(None, n),
+            )
+        })
+        .collect();
+    let lower = |node: NodeId| {
+        crate::compiler_reader::lower_form(&source, syntax, node, &view, &[])
+            .map_err(|e| error(syntax.nodes[node.0].span.clone(), e.to_string()))
+    };
+    let name = lower(declared)?;
+    let mut metadata = name.metadata().map(|f| f.data()).unwrap_or(
+        c.map(&[])
+            .map_err(|e| error(header_span.clone(), e.to_string()))?,
+    );
+    let mut docstring = metadata
+        .get(&c.keyword(crate::compiler_data::Name::new(None, "doc")))
+        .map_err(|e| error(header_span.clone(), e.to_string()))?;
+    if let Some(doc) = doc_node {
+        docstring = Some(lower(doc)?.data());
+    }
+    if let Some(attrs) = attrs_node {
+        for (key, value) in lower(attrs)?
+            .data()
+            .entries()
+            .map_err(|e| error(header_span.clone(), e.to_string()))?
+        {
+            metadata = c
+                .assoc(&metadata, &key, &value)
+                .map_err(|e| error(header_span.clone(), e.to_string()))?;
+        }
+    }
+    let has_meta = has_name_meta || attrs_node.is_some();
+    Ok(Some((name.data(), has_meta, metadata, docstring)))
+}
+
 /// Configure the macro host for analyzing `file` and return how its names
 /// resolve: its imports, refers, renamed macros and namespace metadata.
 fn prepare_source(
     macros: &mut MacroHost,
     file: &NamespaceSource,
-) -> Result<crate::analyzer::NamespaceResolution, AnalysisError> {
+) -> Result<crate::analyzer::NamespaceResolution, (SourceHalf, AnalysisError)> {
     macros.set_namespace_imports(&file.name, file.namespace_imports.clone());
-    let error = |span: Range<usize>, message: String| AnalysisError {
-        kind: crate::AnalysisErrorKind::MacroExpansion(message),
-        span,
+    let error = |half: SourceHalf, span: Range<usize>, message: String| {
+        (
+            half,
+            AnalysisError {
+                kind: crate::AnalysisErrorKind::MacroExpansion(message),
+                span,
+            },
+        )
     };
     let header_span = file.syntax.nodes[file.syntax.roots[0].0].span.clone();
     let mut imports = Vec::new();
@@ -3990,6 +4894,7 @@ fn prepare_source(
         for original in &spec.import.refers {
             if macros.source_binding_private(&import.namespace, original) {
                 return Err(error(
+                    spec.half,
                     spec.span.clone(),
                     format!(
                         "{}/{original} is private; :refer requires a public binding",
@@ -3999,7 +4904,7 @@ fn prepare_source(
             }
             if macros
                 .has_macro(&import.namespace, original)
-                .map_err(|m| error(spec.span.clone(), m))?
+                .map_err(|m| error(spec.half, spec.span.clone(), m))?
             {
                 let local = spec
                     .renames
@@ -4019,6 +4924,7 @@ fn prepare_source(
         }
         imports.push(import);
     }
+    let two_file = file.compile_half.is_some();
     let mut resolution = file.resolution.clone();
     for spec in &file.runtime_specs {
         for original in &spec.import.refers {
@@ -4039,9 +4945,15 @@ fn prepare_source(
             }
             if resolution.refers.iter().any(|(name, _, _)| name == local) {
                 return Err(error(
+                    spec.half,
                     spec.span.clone(),
                     format!("duplicate or conflicting refer: {local}"),
                 ));
+            }
+            if two_file {
+                resolution
+                    .refer_origins
+                    .push((spec.half, spec.span.clone()));
             }
             resolution.refers.push(refer);
         }
@@ -4050,90 +4962,49 @@ fn prepare_source(
         if matches!(namespace.as_str(), "cljs.core" | "clojure.core")
             && macros
                 .has_macro(namespace, original)
-                .map_err(|m| error(header_span.clone(), m))?
+                .map_err(|m| error(SourceHalf::Runtime, header_span.clone(), m))?
         {
             renamed_macros.push((local.clone(), namespace.clone(), original.clone()));
         }
     }
     macros
         .set_imports(&file.name, imports)
-        .map_err(|m| error(header_span.clone(), m))?;
+        .map_err(|m| error(SourceHalf::Runtime, header_span.clone(), m))?;
     macros.set_renames(&file.name, renamed_macros);
-    let NodeKind::Collection { children, .. } = &file.syntax.nodes[file.syntax.roots[0].0].kind
-    else {
-        unreachable!()
+    let rt_meta = extract_ns_header_meta(macros, file, SourceHalf::Runtime)?;
+    let cljc_meta = if file.compile_half.is_some() {
+        extract_ns_header_meta(macros, file, SourceHalf::CompileTime)?
+    } else {
+        None
     };
-    let declared = children[1];
-    if matches!(
-        file.syntax.nodes[declared.0].kind,
-        NodeKind::Metadata { .. }
-    ) || children.get(2).is_some_and(|n| {
-        matches!(
-            file.syntax.nodes[n.0].kind,
-            NodeKind::String(_)
-                | NodeKind::Collection {
-                    kind: CollectionKind::Map,
-                    ..
-                }
-        )
-    }) {
-        let _metadata_scope =
-            crate::generated_names::enter_namespace_metadata(&file.name, &file.source);
-        let aliases = macros.reader_aliases(&file.name, &file.aliases, &file.requires);
-        let source = crate::compiler_data::Source::new(file.path.to_string_lossy(), &*file.source);
-        let c = crate::compiler_data::DataBuilder;
-        let mut view = crate::compiler_reader::NamespaceView::new(&file.name, &source);
-        view.aliases = aliases
-            .iter()
-            .map(|(a, n)| {
-                (
-                    crate::compiler_data::Name::new(None, a),
-                    crate::compiler_data::Name::new(None, n),
-                )
-            })
-            .collect();
-        let lower = |node| {
-            crate::compiler_reader::lower_form(&source, &file.syntax, node, &view, &[])
-                .map_err(|e| error(file.syntax.nodes[node.0].span.clone(), e.to_string()))
-        };
-        let name = lower(declared)?;
-        let mut metadata = name.metadata().map(|f| f.data()).unwrap_or(
-            c.map(&[])
-                .map_err(|e| error(header_span.clone(), e.to_string()))?,
-        );
-        let mut docstring = metadata
-            .get(&c.keyword(crate::compiler_data::Name::new(None, "doc")))
-            .map_err(|e| error(header_span.clone(), e.to_string()))?;
-        let mut offset = 2;
-        if let Some(&doc) = children.get(offset)
-            && matches!(file.syntax.nodes[doc.0].kind, NodeKind::String(_))
-        {
-            docstring = Some(lower(doc)?.data());
-            offset += 1;
+    match (rt_meta, cljc_meta) {
+        (Some((name_datum, rt_has_meta, rt_metadata, rt_doc)), cljc) => {
+            let c = crate::compiler_data::DataBuilder;
+            let (cljc_has_meta, cljc_metadata, cljc_doc) = match cljc {
+                Some((_, has_meta, metadata, doc)) => (has_meta, Some(metadata), doc),
+                None => (false, None, None),
+            };
+            let chosen_metadata = if rt_has_meta {
+                rt_metadata
+            } else if cljc_has_meta {
+                cljc_metadata.expect("compile-time half metadata")
+            } else {
+                rt_metadata
+            };
+            let chosen_doc = rt_doc.or(cljc_doc);
+            let symbol = c
+                .with_meta(&name_datum, &chosen_metadata)
+                .map_err(|e| error(SourceHalf::Runtime, header_span.clone(), e.to_string()))?;
+            macros.set_namespace_symbol(&file.name, symbol, chosen_doc);
         }
-        if let Some(&attrs) = children.get(offset)
-            && matches!(
-                file.syntax.nodes[attrs.0].kind,
-                NodeKind::Collection {
-                    kind: CollectionKind::Map,
-                    ..
-                }
-            )
-        {
-            for (key, value) in lower(attrs)?
-                .data()
-                .entries()
-                .map_err(|e| error(header_span.clone(), e.to_string()))?
-            {
-                metadata = c
-                    .assoc(&metadata, &key, &value)
-                    .map_err(|e| error(header_span.clone(), e.to_string()))?;
-            }
+        (None, Some((name_datum, _, cljc_metadata, cljc_doc))) => {
+            let c = crate::compiler_data::DataBuilder;
+            let symbol = c
+                .with_meta(&name_datum, &cljc_metadata)
+                .map_err(|e| error(SourceHalf::CompileTime, header_span.clone(), e.to_string()))?;
+            macros.set_namespace_symbol(&file.name, symbol, cljc_doc);
         }
-        let symbol = c
-            .with_meta(&name.data(), &metadata)
-            .map_err(|e| error(header_span.clone(), e.to_string()))?;
-        macros.set_namespace_symbol(&file.name, symbol, docstring);
+        (None, None) => {}
     }
     Ok(resolution)
 }

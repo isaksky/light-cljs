@@ -44,13 +44,21 @@ pub struct LoadRequest {
 pub struct SourceInput {
     pub file: String,
     pub source: String,
+    /// Optional compile-time half (`.cljc`) loaded before a `.lcljs`/`.cljs`
+    /// runtime half as one namespace.
+    pub compile_half: Option<Box<(String, String)>>,
 }
 impl SourceInput {
     pub fn new(file: impl Into<String>, source: impl Into<String>) -> Self {
         Self {
             file: file.into(),
             source: source.into(),
+            compile_half: None,
         }
+    }
+    pub fn with_compile_half(mut self, file: impl Into<String>, source: impl Into<String>) -> Self {
+        self.compile_half = Some(Box::new((file.into(), source.into())));
+        self
     }
 }
 pub trait SourceProvider {
@@ -240,39 +248,20 @@ impl SourceProvider for FileSourceProvider {
         tried: &mut Vec<crate::dependency_manifest::Candidate>,
     ) -> Result<Option<String>, LoadError> {
         Ok(self
-            .resolve(request, Some(tried))?
-            .map(|path| path.to_string_lossy().into_owned()))
+            .resolve_halves(request, Some(tried))?
+            .map(|(path, _)| path.to_string_lossy().into_owned()))
     }
     fn revalidate_locate_traced(
         &self,
         request: &LoadRequest,
         tried: &mut Vec<crate::dependency_manifest::Candidate>,
     ) -> Result<Option<String>, LoadError> {
-        let Some(path) = self.resolve(request, Some(tried))? else {
+        let Some((path, compile_half)) = self.resolve_halves(request, Some(tried))? else {
             return Ok(None);
         };
-        if let Ok(meta) = std::fs::metadata(&path) {
-            let stamp = FileStamp::from_metadata(&meta);
-            let matched = self
-                .verified
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&path)
-                .is_some_and(|recorded| *recorded == stamp);
-            if matched {
-                return Ok(Some(path.to_string_lossy().into_owned()));
-            }
-        }
-        // Unverified or metadata changed since the build read this path: verify
-        // that the file is still readable valid UTF-8 just as `load_traced` did.
-        let _ = std::fs::read_to_string(&path)
-            .map_err(|e| LoadError::Provider(format!("{}: {e}", path.display())))?;
-        if let Ok(meta) = std::fs::metadata(&path) {
-            let stamp = FileStamp::from_metadata(&meta);
-            self.verified
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(path.clone(), stamp);
+        self.verify_readable(&path)?;
+        if let Some(cljc_path) = compile_half {
+            self.verify_readable(&cljc_path)?;
         }
         Ok(Some(path.to_string_lossy().into_owned()))
     }
@@ -379,22 +368,67 @@ impl ResourceProvider for FileSourceProvider {
     }
 }
 impl FileSourceProvider {
-    fn resolve(
+    fn resolve_halves(
         &self,
         request: &LoadRequest,
-        tried: Option<&mut Vec<crate::dependency_manifest::Candidate>>,
-    ) -> Result<Option<PathBuf>, LoadError> {
+        mut tried: Option<&mut Vec<crate::dependency_manifest::Candidate>>,
+    ) -> Result<Option<(PathBuf, Option<PathBuf>)>, LoadError> {
         let name = String::from_utf16_lossy(request.namespace.name());
         if !crate::compiler::valid_namespace(&name) {
             return Err(LoadError::Provider(format!("invalid namespace {name}")));
         }
-        crate::compiler::locate_source_traced(
+        let Some(path) = crate::compiler::locate_source_traced(
             &self.roots,
             &name,
             crate::compiler::SOURCE_EXTENSIONS,
-            tried,
+            tried.as_deref_mut(),
         )
-        .map_err(|e| LoadError::Provider(e.to_string()))
+        .map_err(|e| LoadError::Provider(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        // A runtime half (`.lcljs` or `.cljs`) pairs with a same-named `.cljc`
+        // compile-time half if one resolves across the source roots. A sole
+        // `.cljc` is already the whole namespace and probes nothing extra.
+        let compile_half = if path.extension().is_some_and(|ext| ext == "cljc") {
+            None
+        } else {
+            crate::compiler::locate_source_traced(&self.roots, &name, &["cljc"], tried)
+                .map_err(|e| LoadError::Provider(e.to_string()))?
+        };
+        Ok(Some((path, compile_half)))
+    }
+
+    fn read_verified(&self, path: &Path) -> Result<String, LoadError> {
+        let source = std::fs::read_to_string(path)
+            .map_err(|e| LoadError::Provider(format!("{}: {e}", path.display())))?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let stamp = FileStamp::from_metadata(&meta);
+            self.verified
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.to_path_buf(), stamp);
+        }
+        Ok(source)
+    }
+
+    fn verify_readable(&self, path: &Path) -> Result<(), LoadError> {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let stamp = FileStamp::from_metadata(&meta);
+            let matched = self
+                .verified
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(path)
+                .is_some_and(|recorded| *recorded == stamp);
+            if matched {
+                return Ok(());
+            }
+        }
+        // Unverified or metadata changed since the build read this path: verify
+        // that the file is still readable valid UTF-8 just as `load_traced` did.
+        let _ = self.read_verified(path)?;
+        Ok(())
     }
 
     fn locate(
@@ -402,19 +436,16 @@ impl FileSourceProvider {
         request: &LoadRequest,
         tried: Option<&mut Vec<crate::dependency_manifest::Candidate>>,
     ) -> Result<Option<SourceInput>, LoadError> {
-        let Some(path) = self.resolve(request, tried)? else {
+        let Some((path, compile_half)) = self.resolve_halves(request, tried)? else {
             return Ok(None);
         };
-        let source = std::fs::read_to_string(&path)
-            .map_err(|e| LoadError::Provider(format!("{}: {e}", path.display())))?;
-        if let Ok(meta) = std::fs::metadata(&path) {
-            let stamp = FileStamp::from_metadata(&meta);
-            self.verified
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(path.clone(), stamp);
+        let source = self.read_verified(&path)?;
+        let mut input = SourceInput::new(path.to_string_lossy(), source);
+        if let Some(cljc_path) = compile_half {
+            let cljc_source = self.read_verified(&cljc_path)?;
+            input = input.with_compile_half(cljc_path.to_string_lossy(), cljc_source);
         }
-        Ok(Some(SourceInput::new(path.to_string_lossy(), source)))
+        Ok(Some(input))
     }
 }
 

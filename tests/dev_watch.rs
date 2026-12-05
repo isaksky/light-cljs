@@ -4219,19 +4219,42 @@ fn watch_switches_to_added_lcljs_recompiles_edits_and_switches_back_on_remove() 
 }
 
 #[cfg(light_v8)]
-/// Deleting a `.cljs` file when a lower-precedence `.cljc` file for the same
-/// namespace remains recompiles the namespace from `.cljc` instead of keeping
-/// the old `.cljs` unit.
+/// Deleting a `.lcljs` file that was already present at watch startup when a
+/// lower-precedence `.cljs` file for the same namespace remains recompiles the
+/// namespace from `.cljs` instead of keeping the old `.lcljs` unit.
 #[test]
-fn watch_deleting_cljs_with_cljc_fallback_recompiles_from_cljc() {
-    let mut watch = Watch::start_with("dev-watch-cljs-to-cljc", |src| {
+fn watch_deleting_lcljs_with_cljs_fallback_recompiles_from_cljs() {
+    let mut watch = Watch::start_with("dev-watch-lcljs-to-cljs", |src| {
         let view_cljs = fs::read_to_string(src.join("app/view.cljs")).unwrap();
-        let view_cljc = view_cljs.replace(
+        let view_lcljs = view_cljs.replace(
             "(->Card \"clicks\" (:clicks @state/state))",
-            "(->Card #?(:cljs \"from-cljc\" :clj \"jvm\") (:clicks @state/state))",
+            "(->Card #?(:lcljs \"from-lcljs\" :cljs \"cljs\") (:clicks @state/state))",
         );
-        fs::write(src.join("app/view.cljc"), view_cljc).unwrap();
+        fs::write(src.join("app/view.lcljs"), view_lcljs).unwrap();
     });
+    assert!(
+        watch.read("app.view.js.map").contains("app/view.lcljs"),
+        "{}",
+        watch.read("app.view.js.map")
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nfrom-lcljs: [1]\n"),
+            record("start\nfrom-lcljs: [1]\n")
+        ]
+    );
+
+    fs::remove_file(watch.dir.join("src/app/view.lcljs")).unwrap();
+    let (lines, step) = watch.until("light-cljs: recompiled ");
+    assert!(
+        !lines.iter().any(|line| line.contains("keeps its unit")),
+        "unexpected keeps-its-unit line when .cljs fallback exists: {lines:#?}"
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
     assert!(
         watch.read("app.view.js.map").contains("app/view.cljs"),
         "{}",
@@ -4242,29 +4265,6 @@ fn watch_deleting_cljs_with_cljc_fallback_recompiles_from_cljc() {
         [
             record("start\nclicks: [1]\n"),
             record("start\nclicks: [1]\n")
-        ]
-    );
-
-    fs::remove_file(watch.dir.join("src/app/view.cljs")).unwrap();
-    let (lines, step) = watch.until("light-cljs: recompiled ");
-    assert!(
-        !lines.iter().any(|line| line.contains("keeps its unit")),
-        "unexpected keeps-its-unit line when .cljc fallback exists: {lines:#?}"
-    );
-    assert!(
-        step.starts_with("light-cljs: recompiled app.view in "),
-        "{step}"
-    );
-    assert!(
-        watch.read("app.view.js.map").contains("app/view.cljc"),
-        "{}",
-        watch.read("app.view.js.map")
-    );
-    assert_eq!(
-        watch.now_and_fresh(),
-        [
-            record("start\nfrom-cljc: [1]\n"),
-            record("start\nfrom-cljc: [1]\n")
         ]
     );
 }

@@ -1343,6 +1343,7 @@ impl Installer<'_> {
                 span: span(expr.span),
                 context: expr.context,
                 source_index: self.source_index(expr.source),
+                compile_half: false,
             });
         }
         self.program.exprs.extend(exprs);
@@ -1439,6 +1440,8 @@ impl Installer<'_> {
                 message: warning.message.clone(),
                 span: span(warning.span),
                 source_index,
+                file: None,
+                compile_half: false,
             });
         }
         Ok(root)
@@ -1592,6 +1595,7 @@ impl Installer<'_> {
                         span: span(expr.span),
                         context: expr.context,
                         source_index: rel.source_index(expr.source),
+                        compile_half: false,
                     });
                     count += 1;
                 }
@@ -1691,6 +1695,8 @@ impl Installer<'_> {
                 message: warning.message.clone(),
                 span: span(warning.span),
                 source_index,
+                file: None,
+                compile_half: false,
             });
         }
         Ok(root)
@@ -1813,6 +1819,7 @@ impl Installer<'_> {
                     span: span(expr.span),
                     context: expr.context,
                     source_index: rel.source_index(expr.source),
+                    compile_half: false,
                 }));
             self.program.exprs.spill_flat_tail();
         }

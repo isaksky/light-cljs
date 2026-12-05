@@ -23,6 +23,7 @@ fn category(kind: &AnalysisErrorKind) -> &'static str {
         AnalysisErrorKind::NumberOutOfRange(_) => "number-range",
         AnalysisErrorKind::MacroExpansion(_) => "macro-expansion",
         AnalysisErrorKind::LazyTarget(_) => "lazy-target",
+        AnalysisErrorKind::DuplicateDefinition(_) => "duplicate-definition",
     }
 }
 

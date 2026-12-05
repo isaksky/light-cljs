@@ -1029,6 +1029,7 @@ fn parallel_call_shapes_handles_shared_subgraphs_identically_to_serial() {
         span: 0..0,
         context: light_cljs::analyzer::ExprContext::Discard,
         source_index: 0,
+        compile_half: false,
     };
     let copy_id = light_cljs::ExprId(base.exprs.len());
     base.exprs.push(copy);
@@ -1037,6 +1038,7 @@ fn parallel_call_shapes_handles_shared_subgraphs_identically_to_serial() {
         span: 0..0,
         context: light_cljs::analyzer::ExprContext::Return,
         source_index: 0,
+        compile_half: false,
     };
     let new_root_id = light_cljs::ExprId(base.exprs.len());
     base.exprs.push(new_root);

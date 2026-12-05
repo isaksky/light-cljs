@@ -332,9 +332,10 @@ conditionals. Stdin and `-e` use the portable CLJS dialect with conditionals.
 
 When `light-cljs.edn` is found walking up from the current directory and
 `--source-paths` is not given, its `:source-paths` are used (resolved against
-the file's directory); `--source-paths` replaces them. Source roots search
-`.lcljs`, then `.cljs`, then `.cljc`, reject ambiguous candidates of the
-selected extension and never implicitly add the script's own directory.
+the file's directory); `--source-paths` replaces them. Source roots resolve the runtime half from `.lcljs`, then `.cljs`, pairing it
+with `.cljc` loaded first as the compile-time half when present (or `.cljc`
+alone as the whole namespace), reject ambiguous candidates of a selected
+extension and never implicitly add the script's own directory.
 Bundled libraries need no root; a root's own file for a bundled namespace
 (`clojure/string.cljs`, say) wins over it, as under `compile`
 (light-cljs-285). Missing external sources report the namespace

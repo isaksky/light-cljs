@@ -1370,6 +1370,7 @@ impl Copier<'_> {
             span: original.span.clone(),
             context: original.context,
             source_index: original.source_index,
+            compile_half: original.compile_half,
         };
         self.program.exprs.push(expr);
         let copy = ExprId(self.program.exprs.len() - 1);

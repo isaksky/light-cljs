@@ -295,7 +295,7 @@ fn lcljs_and_cljs_take_precedence_in_order_and_stop_at_the_matching_extension() 
     roots.write(0, "a/b.lcljs", "(ns a.b) (def v 0)");
     roots.write(0, "a/b.cljs", "(ns a.b) (def v 1)");
     roots.write(0, "x/y.cljs", "(ns x.y) (def v 1)");
-    roots.write(0, "x/y.cljc", "(ns x.y) (def v 2)");
+    roots.write(0, "x/y.cljc", "(ns x.y) (def c 2)");
     roots.write(0, "z/w.cljc", "(ns z.w) (def v #?(:cljs 3 :clj 4))");
     roots.write(0, "app.cljs", "(ns app (:require [a.b] [x.y] [z.w]))");
     let (_, manifest) = roots.manifest("app");
@@ -304,10 +304,16 @@ fn lcljs_and_cljs_take_precedence_in_order_and_stop_at_the_matching_extension() 
     assert_eq!(lcljs.source.origin, SourceOrigin::Provider);
     assert_eq!(
         manifest.lookup(lcljs.source.lookup).candidates,
-        [Candidate {
-            path: roots.path(0, "a/b.lcljs"),
-            present: true
-        }]
+        [
+            Candidate {
+                path: roots.path(0, "a/b.lcljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(0, "a/b.cljc"),
+                present: false
+            },
+        ]
     );
     let both = manifest.record(id(&manifest, "x.y"));
     assert_eq!(both.source.kind, SourceKind::Cljs);
@@ -321,6 +327,10 @@ fn lcljs_and_cljs_take_precedence_in_order_and_stop_at_the_matching_extension() 
             },
             Candidate {
                 path: roots.path(0, "x/y.cljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(0, "x/y.cljc"),
                 present: true
             },
         ]
@@ -353,7 +363,7 @@ fn lcljs_and_cljs_take_precedence_in_order_and_stop_at_the_matching_extension() 
 #[test]
 fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
     let roots = Roots::new(2);
-    roots.write(1, "x/y.cljc", "(ns x.y) (def v 1)");
+    roots.write(1, "x/y.cljs", "(ns x.y) (def v 1)");
     roots.write(0, "app.cljs", "(ns app (:require [x.y]))");
     let (_, before) = roots.manifest("app");
     let record = before.record(id(&before, "x.y"));
@@ -376,6 +386,36 @@ fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
             },
             Candidate {
                 path: roots.path(1, "x/y.cljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(0, "x/y.cljc"),
+                present: false
+            },
+            Candidate {
+                path: roots.path(1, "x/y.cljc"),
+                present: false
+            },
+        ]
+    );
+    // The file the record listed as absent appears and wins.
+    roots.write(0, "x/y.lcljs", "(ns x.y) (def v 2)");
+    let (_, after) = roots.manifest("app");
+    let shadowing = after.record(id(&after, "x.y"));
+    assert_eq!(shadowing.source.kind, SourceKind::Lcljs);
+    assert_eq!(
+        shadowing.source.file,
+        roots.path(0, "x/y.lcljs").to_string_lossy()
+    );
+    assert_eq!(
+        after.lookup(shadowing.source.lookup).candidates,
+        [
+            Candidate {
+                path: roots.path(0, "x/y.lcljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(1, "x/y.lcljs"),
                 present: false
             },
             Candidate {
@@ -384,36 +424,6 @@ fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
             },
             Candidate {
                 path: roots.path(1, "x/y.cljc"),
-                present: true
-            },
-        ]
-    );
-    // The file the record listed as absent appears and wins.
-    roots.write(0, "x/y.cljs", "(ns x.y) (def v 2)");
-    let (_, after) = roots.manifest("app");
-    let shadowing = after.record(id(&after, "x.y"));
-    assert_eq!(shadowing.source.kind, SourceKind::Cljs);
-    assert_eq!(
-        shadowing.source.file,
-        roots.path(0, "x/y.cljs").to_string_lossy()
-    );
-    assert_eq!(
-        after.lookup(shadowing.source.lookup).candidates,
-        [
-            Candidate {
-                path: roots.path(0, "x/y.lcljs"),
-                present: false
-            },
-            Candidate {
-                path: roots.path(1, "x/y.lcljs"),
-                present: false
-            },
-            Candidate {
-                path: roots.path(0, "x/y.cljs"),
-                present: true
-            },
-            Candidate {
-                path: roots.path(1, "x/y.cljs"),
                 present: false
             },
         ]

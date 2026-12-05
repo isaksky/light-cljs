@@ -745,6 +745,7 @@ fn macro_import_validation_and_loader_failures_are_located() {
         "main.cljs",
         "(ns main (:require [macros :as m])) (m/visible)",
     );
+    fs::remove_file(s.0.join("macros.cljs")).unwrap();
     s.write("macros.cljc", "(ns macros) (defmacro visible [] 5)");
     assert_eq!(result(&s.compile("main").unwrap()), "5\n");
 }
@@ -3663,7 +3664,14 @@ fn macro_source_selection_splices_discards_conflicts_and_recovery_are_current() 
     s.write("leaf.cljs", "(ns leaf) (defn helper [x] (+ x 4))");
     assert_eq!(result(&s.compile_host("app", &mut h).unwrap()), "44\n");
     s.write("tools.cljs", "(ns tools) (defmacro value [x] 45)");
-    assert_eq!(result(&s.compile_host("app", &mut h).unwrap()), "45\n");
+    let e = s.compile_host("app", &mut h).unwrap_err();
+    for detail in [
+        "tools/value is defined in both halves",
+        "tools.cljc",
+        "tools.cljs",
+    ] {
+        assert!(e.to_string().contains(detail), "missing {detail}: {e}");
+    }
     fs::remove_file(s.0.join("tools.cljs")).unwrap();
     s.write(
         "tools.cljc",
@@ -3677,6 +3685,7 @@ fn macro_source_selection_splices_discards_conflicts_and_recovery_are_current() 
         "(ns tools (:require [leaf :as h])) (defmacro value [x] (h/helper x))",
     );
     assert_eq!(result(&s.compile_host("app", &mut h).unwrap()), "44\n");
+    fs::remove_file(s.0.join("app.cljc")).unwrap();
     s.write(
         "app.cljs",
         "(ns app) #_nil (require '[tools :refer [value]]) (value 40)",
@@ -3696,7 +3705,16 @@ fn macro_source_selection_splices_discards_conflicts_and_recovery_are_current() 
     let e = compile_namespace_with_macros("app", &roots, &mut h).unwrap_err();
     assert!(e.message.contains("ambiguous namespace tools"), "{e}");
     assert!(e.path.unwrap().ends_with("app.cljs"));
+    // Two `.cljc` roots stay ambiguous even when a `.cljs` runtime half exists.
     duplicate.write("tools.cljs", "(ns tools) (defmacro value [x] 46)");
+    assert!(
+        compile_namespace_with_macros("app", &roots, &mut h)
+            .unwrap_err()
+            .message
+            .contains("ambiguous namespace tools")
+    );
+    fs::remove_file(s.0.join("tools.cljc")).unwrap();
+    fs::remove_file(duplicate.0.join("tools.cljc")).unwrap();
     assert_eq!(
         result(&compile_namespace_with_macros("app", &roots, &mut h).unwrap()),
         "46\n"
