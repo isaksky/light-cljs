@@ -20,6 +20,8 @@ here.
   - `src/compiler_libraries/clojure/set.cljs`
   - `src/compiler_libraries/clojure/data.cljs` (from
     `src/main/cljs/clojure/data.cljs`, by Stuart Halloway)
+  - `src/compiler_libraries/clojure/zip.cljs` (from
+    `src/main/cljs/clojure/zip.cljs`)
   - `src/compiler_libraries/clojure/string.cljs`
   - `src/compiler_libraries/cljs/test.cljs` (from `src/main/cljs/cljs/test.cljs`
     and `src/main/cljs/cljs/test.cljc`, by Stuart Sierra with contributions
@@ -47,9 +49,10 @@ here.
   - `tests/reference/generate_core_var_metadata.clj` and the metadata it reads
     from the upstream checkout.
 - Compiled programs that use `clojure.string`, `clojure.set`, `clojure.data`,
-  `cljs.test`, `cljs.pprint`, `clojure.core.protocols` or `clojure.datafy` embed
-  JavaScript compiled from the EPL-1.0 files above. The rest of the emitted
-  runtime (`src/js_runtime.js`) is original MIT-licensed work.
+  `clojure.zip`, `cljs.test`, `cljs.pprint`, `clojure.core.protocols` or
+  `clojure.datafy` embed JavaScript compiled from the EPL-1.0 files above. The
+  rest of the emitted runtime (`src/js_runtime.js`) is original MIT-licensed
+  work.
 
 Some tests additionally read the upstream checkout at run time from the
 gitignored `research/clojurescript` directory. Nothing from that checkout is

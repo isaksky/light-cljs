@@ -6,6 +6,7 @@ pub(crate) fn source(namespace: &str) -> Option<&'static str> {
         "clojure.set" => include_str!("compiler_libraries/clojure/set.cljs"),
         "clojure.data" => include_str!("compiler_libraries/clojure/data.cljs"),
         "clojure.walk" => include_str!("compiler_libraries/clojure/walk.cljs"),
+        "clojure.zip" => include_str!("compiler_libraries/clojure/zip.cljs"),
         "clojure.template" => include_str!("compiler_libraries/clojure/template.cljs"),
         "cljs.reader" => include_str!("compiler_libraries/cljs/reader.cljs"),
         "cljs.test" => include_str!("compiler_libraries/cljs/test.cljs"),

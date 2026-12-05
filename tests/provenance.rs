@@ -289,6 +289,15 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                     contains_rust_test(include_str!("compiler/clojure_datafy.rs"), id),
                     "unknown clojure.datafy test: {id}"
                 ),
+                "tests/fixtures/clojure-zip/clojure/zip_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-zip/clojure/zip_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.zip test: {id}"
+                ),
+                "tests/compiler/clojure_zip.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/clojure_zip.rs"), id),
+                    "unknown clojure.zip driver test: {id}"
+                ),
                 "tests/compiler/reader.rs" => assert!(
                     contains_rust_test(include_str!("compiler/reader.rs"), id),
                     "unknown compiler reader test: {id}"
