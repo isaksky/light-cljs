@@ -548,12 +548,16 @@ directive, as in the first build.
 A watch step has no deadline and no limit on macro expansions or the forms
 they generate. A step that never ends holds the watch until you stop it.
 
-A file outside the build changes nothing until a namespace requires it. When a
-source file is deleted and a lower-precedence source for the same namespace
-remains (`.cljs` after `.lcljs` is removed, or `.cljc` after `.cljs` is
-removed), the watch recompiles the namespace from that remaining source; only
-when no source remains is the deletion reported and the namespace keeps its
-unit. Each step prints one line to stderr, `light-cljs: recompiled
+A file outside the build changes nothing until a namespace requires it. For a
+two-file namespace (`.cljc` compile-time half plus `.lcljs`/`.cljs` runtime
+half), editing either half—or adding a `.cljc` half beside a runtime half—
+recompiles the namespace once into its single unit and source map (listing both
+files), and removing the `.cljc` half recompiles the runtime half alone and
+drops any macros the removed half declared. When a runtime source file is
+deleted and a lower-precedence source for the same namespace remains (`.cljs`
+after `.lcljs` is removed, or `.cljc` after `.cljs` is removed), the watch
+recompiles the namespace from that remaining source; only when no source
+remains is the deletion reported and the namespace keeps its unit. Each step prints one line to stderr, `light-cljs: recompiled
 app.macros, app.view in 9.8 ms`, the time from the poll that noticed the
 change to the files written; a failed one ends `; app.view failed and keeps
 its previous unit`, after the error. Warnings print before it as

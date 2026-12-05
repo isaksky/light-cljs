@@ -2595,3 +2595,117 @@ fn watch_of_two_builds_serves_each_under_its_id_and_the_first_at_the_root() {
     }
     assert!(watch.child.try_wait().unwrap().is_none());
 }
+
+#[cfg(light_v8)]
+/// The dev server serves `.lcljs` and `.cljc` source files as plain text,
+/// reports startup warnings and compile errors for two-file namespaces against
+/// the right half's file in the overlay, and runs compile-time half
+/// `^:dev/before-load` and `^:dev/after-load` hooks once per hot reload while
+/// preserving `defonce` state.
+#[test]
+fn dev_server_serves_lcljs_and_two_file_overlays_warnings_and_hooks() {
+    let cljc_v1 = "(ns app.two)\n\
+                   (defonce hook-events (atom []))\n\
+                   (defn ^:dev/before-load two-before [] (swap! hook-events conj :before))\n\
+                   (defn ^:dev/after-load two-after [] (swap! hook-events conj :after))\n\
+                   (defn cljc-warn [] (undeclared-in-cljc))\n\
+                   (defn cljc-tag [] \"cljc-v1\")\n\
+                   (defmacro wrap [x] `(str (cljc-tag) \"-\" ~x))\n";
+    let lcljs_v1 = "(ns app.two)\n\
+                    (defn render-tag [n] (wrap #?(:lcljs (str \"lcljs:\" n) :cljs \"wrong\")))\n";
+    let mut watch = Watch::start_on("dev-server-two-file", &[], |src| {
+        fs::create_dir_all(src.join("app")).unwrap();
+        fs::write(src.join("app/two.cljc"), cljc_v1).unwrap();
+        fs::write(src.join("app/two.lcljs"), lcljs_v1).unwrap();
+        fs::write(
+            src.join("app/main.lcljs"),
+            "(ns app.main (:require [app.two :as two]))\n\
+             (defonce ticks (atom 0))\n\
+             (defn ^:dev/after-load show []\n\
+               (swap! ticks inc)\n\
+               (js/console.log (str (two/render-tag @ticks) \" \" (pr-str @two/hook-events))))\n\
+             (defn start []\n\
+               (swap! ticks inc)\n\
+               (js/console.log (two/render-tag @ticks)))\n\
+             start\n",
+        )
+        .unwrap();
+    });
+
+    // 1. `.lcljs` and `.cljc` sources are served as text/plain; charset=utf-8.
+    let lcljs_resp = watch.get("/src/app/two.lcljs", "");
+    assert_eq!(lcljs_resp.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        lcljs_resp.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(lcljs_resp.body, lcljs_v1);
+
+    let cljc_resp = watch.get("/src/app/two.cljc", "");
+    assert_eq!(cljc_resp.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        cljc_resp.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(cljc_resp.body, cljc_v1);
+
+    // 2. Startup warning from `.cljc` half names `app/two.cljc` line 5 (not `app/two.lcljs`).
+    let cljc_path =
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src/app/two.cljc")).unwrap();
+    let lcljs_path =
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src/app/two.lcljs")).unwrap();
+    let runtime = watch.runtime("before", 5);
+    runtime.until("message load replay ");
+    let (_, startup_warn) = runtime.until("message warnings ");
+    assert!(
+        startup_warn.contains(&format!("{}:5:", cljc_path.display()))
+            && startup_warn.contains("undeclared-in-cljc"),
+        "expected startup warning on app/two.cljc:5, got: {startup_warn}"
+    );
+
+    // 3. Compile error in `.cljc` half pushes overlay error naming `app/two.cljc`.
+    let (_, step) = watch.save("app/two.cljc", "(ns app.two)\n(defn bad [\n");
+    assert!(
+        step.ends_with("; app.two failed and keeps its previous unit"),
+        "{step}"
+    );
+    let (_, err_cljc) = runtime.until("message error ");
+    assert!(
+        err_cljc.contains(&cljc_path.display().to_string()),
+        "expected .cljc overlay error, got: {err_cljc}"
+    );
+
+    // 4. Repair `.cljc` half (and remove the warning): hot reload runs `.cljc`
+    //    hooks once (not twice) and preserves both `defonce` atoms.
+    let cljc_v2 = "(ns app.two)\n\
+                   (defonce hook-events (atom []))\n\
+                   (defn ^:dev/before-load two-before [] (swap! hook-events conj :before))\n\
+                   (defn ^:dev/after-load two-after [] (swap! hook-events conj :after))\n\
+                   (defn cljc-tag [] \"cljc-v2\")\n\
+                   (defmacro wrap [x] `(str (cljc-tag) \"+\" ~x))\n";
+    let (_, step) = watch.save("app/two.cljc", cljc_v2);
+    assert!(
+        step.starts_with("light-cljs: recompiled app.two, app.main in "),
+        "{step}"
+    );
+    let (_, load) = runtime.until("message load ");
+    assert_eq!(load, "message load app.two app.main");
+
+    // 5. Compile error in `.lcljs` half pushes overlay error naming `app/two.lcljs`.
+    let (_, step) = watch.save("app/two.lcljs", "(ns app.two)\n(defn render-tag [\n");
+    assert!(
+        step.ends_with("; app.two failed and keeps its previous unit"),
+        "{step}"
+    );
+    let (_, err_lcljs) = runtime.until("message error ");
+    assert!(
+        err_lcljs.contains(&lcljs_path.display().to_string()),
+        "expected .lcljs overlay error, got: {err_lcljs}"
+    );
+
+    let (output, _) = runtime.finish();
+    assert_eq!(
+        output,
+        record("cljc-v1-lcljs:1\ncljc-v2+lcljs:2 [:before :after]\n")
+    );
+}

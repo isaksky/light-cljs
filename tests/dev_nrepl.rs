@@ -1356,3 +1356,219 @@ fn can_switch_away_from_a_build_whose_restart_failed() {
         );
     }
 }
+
+#[cfg(light_v8)]
+/// nREPL with `.lcljs` and two-file namespaces:
+/// - `(in-ns 'app.two)` sees definitions, macros, and aliases from both halves;
+/// - `lookup` reports `:file` naming the right half for `.cljc` defs, `.cljc`
+///   macros, and `.lcljs` defs;
+/// - `load-file` of one half loads ONLY that file into its namespace and
+///   restores the session's namespace;
+/// - `(require '[app.late :as late] :reload)` reloads both halves and reports
+///   errors against the right file.
+#[test]
+fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
+    let dir = TempDir::new("dev-nrepl-two-file");
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(
+        src.join("app/helper.cljs"),
+        "(ns app.helper)\n(def h-val \"helper\")\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.cljc"),
+        "(ns app.two (:require [app.helper :as h]))\n\
+         (defmacro tag-m \"Macro doc\" [x] `(str \"m:\" ~x))\n\
+         (defn cljc-fn \"Cljc doc\" [] (str \"cljc:\" h/h-val))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.lcljs"),
+        "(ns app.two)\n\
+         (defn rt-fn \"Runtime doc\" [] (tag-m #?(:lcljs \"rt-v1\" :cljs \"wrong\")))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/main.lcljs"),
+        "(ns app.main (:require [app.two :as two]))\n\
+         (defn start [] (js/console.log (two/rt-fn)))\n\
+         start\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "watch",
+            "--no-cache",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "dev",
+            "--poll-ms",
+            "20",
+            "--serve",
+            "0",
+            "--nrepl",
+            "0",
+        ])
+        .current_dir(&*dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let watch_lines = lines(child.stderr.take().unwrap());
+    let process = Process(child);
+    let (_, serving) = until(&watch_lines, "light-cljs: serving ", "watch");
+    let address = serving
+        .rsplit_once(" at http://")
+        .and_then(|(_, url)| url.strip_suffix('/'))
+        .unwrap()
+        .to_owned();
+    let (_, nrepl_line) = until(&watch_lines, "light-cljs: nREPL at ", "watch");
+    let nrepl = nrepl_line["light-cljs: nREPL at ".len()..]
+        .split_once(',')
+        .unwrap()
+        .0
+        .to_owned();
+    until(&watch_lines, "light-cljs: built ", "watch");
+    let watch = Watch {
+        dir,
+        process,
+        lines: watch_lines,
+        address,
+        nrepl,
+    };
+    let (_rt, _rt_lines) = watch.runtime();
+    let mut client = watch.client(&watch.nrepl);
+    let session = client.clone_session();
+
+    // 1. `(in-ns 'app.two)` sees defs, macros, and aliases from BOTH halves.
+    assert_eq!(client.value(&session, "(in-ns 'app.two)"), "nil");
+    assert_eq!(client.value(&session, "(cljc-fn)"), "\"cljc:helper\"");
+    assert_eq!(client.value(&session, "(rt-fn)"), "\"m:rt-v1\"");
+    assert_eq!(client.value(&session, "(tag-m h/h-val)"), "\"m:helper\"");
+
+    // 2. `lookup` returns `:file` naming the right half for `.cljc` def, `.cljc`
+    //    macro, and `.lcljs` def.
+    let cljc_def = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"cljc-fn\""
+    ));
+    let cljc_def_file = text(cljc_def.get("info").unwrap(), "file");
+    assert!(
+        cljc_def_file.ends_with("app/two.cljc"),
+        "expected app/two.cljc, got {cljc_def_file}"
+    );
+
+    let cljc_macro = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"tag-m\""
+    ));
+    let macro_info = cljc_macro.get("info").unwrap();
+    assert_eq!(text(macro_info, "type"), "macro");
+    assert_eq!(text(macro_info, "doc"), "Macro doc");
+    assert_eq!(text(macro_info, "arglists-str"), "([x])");
+
+    let rt_def = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"rt-fn\""
+    ));
+    let rt_def_file = text(rt_def.get("info").unwrap(), "file");
+    assert!(
+        rt_def_file.ends_with("app/two.lcljs"),
+        "expected app/two.lcljs, got {rt_def_file}"
+    );
+
+    // 3. `load-file` of ONLY the runtime half (`app/two.lcljs`) loads that file
+    //    only into `app.two` and leaves the session's namespace restored.
+    assert_eq!(client.value(&session, "(in-ns 'app.main)"), "nil");
+    let load_rt = client.call(&format!(
+        "\"op\":\"load-file\",\"session\":\"{session}\",\"file-path\":\"src/app/two.lcljs\",\"file\":{}",
+        json(
+            "(ns app.two)\n\
+             (defn rt-fn [] (tag-m #?(:lcljs \"rt-loaded-only\" :cljs \"wrong\")))\n"
+        )
+    ));
+    let load_summary = summary(&load_rt);
+    assert!(
+        load_summary.iter().any(|s| s == "status: done")
+            && !load_summary.iter().any(|s| s.starts_with("err:")),
+        "{load_summary:#?}"
+    );
+    // Session namespace is still `app.main`, `two/rt-fn` updated, `two/cljc-fn` untouched.
+    assert_eq!(
+        client.eval(&session, "[(two/rt-fn) (two/cljc-fn)]", ""),
+        [
+            "[\"m:rt-loaded-only\" \"cljc:helper\"] @ app.main",
+            "status: done",
+        ]
+    );
+
+    // 4. `load-file` of ONLY the `.cljc` half loads that file only into `app.two`.
+    let load_cljc = client.call(&format!(
+        "\"op\":\"load-file\",\"session\":\"{session}\",\"file-path\":\"src/app/two.cljc\",\"file\":{}",
+        json(
+            "(ns app.two (:require [app.helper :as h]))\n\
+             (defn cljc-fn [] (str \"cljc-loaded-only:\" h/h-val))\n"
+        )
+    ));
+    let load_cljc_summary = summary(&load_cljc);
+    assert!(
+        load_cljc_summary.iter().any(|s| s == "status: done")
+            && !load_cljc_summary.iter().any(|s| s.starts_with("err:")),
+        "{load_cljc_summary:#?}"
+    );
+    assert_eq!(
+        client.eval(&session, "[(two/rt-fn) (two/cljc-fn)]", ""),
+        [
+            "[\"m:rt-loaded-only\" \"cljc-loaded-only:helper\"] @ app.main",
+            "status: done",
+        ]
+    );
+
+    // 5. Require and reload a two-file namespace, and report errors against the right file.
+    let late_cljc = watch.dir.join("src/app/late.cljc");
+    let late_lcljs = watch.dir.join("src/app/late.lcljs");
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro wrap-l [x] `(str \"L1:\" ~x))\n",
+    )
+    .unwrap();
+    fs::write(
+        &late_lcljs,
+        "(ns app.late)\n(defn val-l [] (wrap-l #?(:lcljs \"ok\" :cljs \"no\")))\n",
+    )
+    .unwrap();
+    assert_eq!(client.value(&session, "(require '[app.late :as late])"), "nil");
+    assert_eq!(client.value(&session, "(late/val-l)"), "\"L1:ok\"");
+
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro wrap-l [x] `(str \"L2:\" ~x))\n",
+    )
+    .unwrap();
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late] :reload)"),
+        "nil"
+    );
+    assert_eq!(client.value(&session, "(late/val-l)"), "\"L2:ok\"");
+
+    fs::write(&late_cljc, "(ns app.late)\n(defn broken [\n").unwrap();
+    let bad_cljc = client.eval(&session, "(require '[app.late :as late] :reload)", "");
+    assert!(
+        bad_cljc.iter().any(|s| s.contains("app/late.cljc")),
+        "expected nREPL error naming app/late.cljc, got {bad_cljc:#?}"
+    );
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro wrap-l [x] `(str \"L3:\" ~x))\n",
+    )
+    .unwrap();
+    fs::write(&late_lcljs, "(ns app.late)\n(defn val-l [\n").unwrap();
+    let bad_lcljs = client.eval(&session, "(require '[app.late :as late] :reload)", "");
+    assert!(
+        bad_lcljs.iter().any(|s| s.contains("app/late.lcljs")),
+        "expected nREPL error naming app/late.lcljs, got {bad_lcljs:#?}"
+    );
+}

@@ -302,9 +302,7 @@ another process never makes the compiler wait.
 
 `watch` holds the `DevSession` after the initial dev build and polls the
 source roots' files (the manifest's file-per-namespace map plus a directory
-scan for new files) for modification time changes. For a two-file namespace, an
-edit to only the `.cljc` half is not picked up by `watch` yet (pellet
-`light-cljs-1190` adds it). Each poll stamps every
+scan for new files) for modification time changes. Each poll stamps every
 file, but lists a directory again only when its own stamp changed since a
 listing taken more than two seconds after its last change, so new and
 removed files are still found at the next poll. Debounced by one poll
@@ -319,7 +317,36 @@ interval, a change to `src/app/view.cljs`:
 3. Computes the reload set (below) and pushes a `Load` action to connected
    runtimes, or just writes the files when there is no server.
 
-A change to the `ns` form (a new require) is a change like any other: the
+A two-file namespace (`.cljc` compile-time half plus `.lcljs` or `.cljs`
+runtime half; `examples/dev-two-file`) is still one unit (`NAMESPACE.js`
+and `NAMESPACE.js.map`), and both halves are tracked together
+(light-cljs-1190):
+
+- Editing either half recompiles the namespace once (including when both
+  halves are saved in the same poll) and reloads it and its reload set; an
+  edit to the compile-time half that changes a macro recompiles its
+  consumers in topological order, as a single-file macro edit does.
+- Adding a `.cljc` half beside a runtime half, adding or removing a `.lcljs`
+  beside a `.cljs`, removing the `.cljc` half (dropping any macros it
+  declared), or removing the runtime half so `.cljc` becomes the whole
+  namespace takes effect on the next poll without restarting `watch`; edits
+  to a `.cljs` shadowed by `.lcljs` are ignored.
+- The unit's source map lists both halves in `"sources"` and maps generated
+  positions from each half to its own file and line (including in Node
+  `--enable-source-maps` and REPL error stacks). The dev server serves
+  `.lcljs` and `.cljc` sources as `text/plain; charset=utf-8`.
+- Warnings, compile errors, overlays, Var `:file` metadata, and `cljs.test`
+  reports name the half the form came from.
+- `^:dev/before-load`, `^:dev/after-load`, and `defonce` work in either
+  half; a hook in the compile-time half is registered once and runs once
+  per reload.
+- In the connected REPL and nREPL, `(in-ns 'foo)` sees definitions, macros,
+  and merged `ns` aliases/refers from both halves (both uncached and warm-
+  cached startup); `require` / `:reload` loads both halves; `load-file` of
+  one half loads that file only into the namespace its `ns` form names.
+
+A change to the `ns` form (a new require, in either half of a two-file
+namespace) is a change like any other: the
 directive loads the new dependency through the source provider, which
 appends its unit to the manifest ahead of the requiring namespace. A new
 file is picked up when a namespace requires it, as in the session.
@@ -327,7 +354,8 @@ file is picked up when a namespace requires it, as in the session.
 Test builds (`:node-test`, `:browser-test`; [build-configuration.md,
 "Test builds"](build-configuration.md#test-builds)) use this loop
 unchanged, with two additions (light-cljs-1164). A step that sees a source
-change discovers the build's test namespaces again and rewrites its
+change discovers the build's test namespaces again (`.lcljs`, `.cljs`, and
+`.cljc`, deduplicated for two-file test namespaces) and rewrites its
 generated runner when they changed, so the next poll recompiles the runner
 and loads a new test namespace. A `:node-test` build with `:autorun true`
 runs `node <out>/index.js` after the startup build and after each step that
@@ -794,9 +822,11 @@ time and size of every `.lcljs`, `.cljs` and `.cljc` file under the roots, so a
 new file is seen too. A step compiles each changed namespace of the build in
 load order with `DevSession::load_namespace_file`, from its source as the
 provider finds it then (adding a `.lcljs` file beside an existing `.cljs`
-switches the namespace to it, and deleting a file when a lower-precedence source
-such as `.cljs` or `.cljc` remains recompiles from that remaining source rather
-than keeping the old unit), read from the first form in the namespace as
+switches the namespace to it, adding or removing a `.cljc` compile-time half
+beside a runtime half pairs or unpairs it, and deleting a file when a
+lower-precedence source such as `.cljs` or `.cljc` remains recompiles from
+that remaining source rather than keeping the old unit), read from the first
+form in the namespace as
 `--compile` reads it; the units of each namespace whose forms
 ran, and of each namespace the step loaded, are put together by
 `dev_build::namespace_unit` (the build's `define` call around a function that
