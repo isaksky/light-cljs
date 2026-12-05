@@ -2046,8 +2046,7 @@
   //@unit ArrayMapCell.seq effect: ArrayMapCell, makeMap, PersistentArrayMapValue when: seqPath
   //@ requires: arrayMapSeq, kindHooks
   kindHooks.seqArrayMap = arrayMapSeq;
-  //@unit hashMapSeq requires: ArrayNodeSeqCell, ArrayNodeSeqType, kindHooks, mapTraversal,
-  //@ NodeSeqCell
+  //@unit hashMapSeq requires: ArrayNodeSeqCell, ArrayNodeSeqType, kindHooks, mapTraversal, NodeSeqCell
   // A hash map's seq walks its cached traversal array of internal `{key, value}`
   // leaf objects (`NodeSeqCell` or `ArrayNodeSeqCell`), making each `MapEntry`
   // lazily on `-first` or `-reduce` (light-cljs-1081).
@@ -4741,8 +4740,9 @@
     return updatedMap(value, entries);
   }
 
-  //@unit mapConj requires: arrayMapSeq, assoc, builtinSlots, fieldComparisons, first, holdsVector,
-  //@ hostExt, indexedNth, indexedValue, methodKeys, next, nth, protocolHooks, seq, slotFirst
+  //@unit mapConj requires: arrayMapSeq, assoc, builtinSlots, fieldComparisons, first,
+  //@ holdsVector, hostExt, indexedNth, indexedValue, methodKeys, next, nth, protocolHooks, seq,
+  //@ slotFirst
   function mapConj(value, member) {
     if (member == null) return value;
     if (slotFirst.on && fieldComparisons.on && !hostExt.seq && !(hostExt.p0 & 16400)
@@ -5261,8 +5261,8 @@
   }
   //@unit makeMap.assocTransient effect: ArrayMapCell, makeMap, treeMapConstructor, recordMethods
   //@ when: assocTransient, TransientArrayMapType.assocBang, TransientHashMapType.assocBang,
-  //@ makeMap.intoMap requires: arrayIndex, editableTransient, hash, hashNodeAssocTransient,
-  //@ kindHooks, TransientHashMapCell
+  //@ makeMap.intoMap requires: arrayIndex, editableTransient, hash, hashNodeAssocTransient, kindHooks,
+  //@ TransientHashMapCell
   // `assoc!` of a map transient, which edits its own fields, as upstream's:
   // an array map's pairs in place, keeping the key it has; at a ninth key a
   // transient hash map of its pairs (`TransientHashMapCell`) that gets the
@@ -5751,26 +5751,35 @@
   }
 
   //@unit vectorTailOffset
-  // PersistentVector store (`VectorCell`): `cnt` items, the last 1-32 in
-  // `tail` and the rest in 32-item leaves of a 32-way trie at `root`/`shift`.
+  // A vector's store, the vector itself (`vectorStore`), is upstream's
+  // PersistentVector: `cnt` items, the last 1 to 32 of them in the array
+  // `tail` and the others in the full 32-item leaves of a 32-way trie, whose
+  // `root` is `shift` / 5 levels above them; each a keyed field
+  // (`VectorCell`). Nodes are arrays with no trailing holes. No operation
+  // changes a persistent vector's nodes; only a transient changes those it
+  // owns (`vectorEditor`). Seqs share leaves, which are frozen, and the
+  // tail, which freezes when one first does (`vectorChunk`); the root and
+  // the other nodes stay private. A view (`vectorView`) has `sub` and
+  // `begin` instead of the trie's fields.
+  // The index of the first item in the tail:
   const vectorTailOffset = cnt => cnt < 32 ? 0 : (cnt - 1) & -32;
   //@unit vectorTrie requires: VectorCell, vectorTailOffset
-  function vectorTrie(items, slice, cnt) {
-    let nodes = items, shift = 5, tail = slice;
-    if (cnt === undefined) {
-      cnt = items.length;
-      if (cnt <= 32) return new VectorCell(null, cnt, 5, [], items, null);
-      const end = vectorTailOffset(cnt);
-      nodes = [];
-      for (let i = 0; i < end; i += 32) nodes.push(slice ? Object.freeze(slice(i, i + 32)) : items.slice(i, i + 32));
-      tail = slice ? slice(end, cnt) : items.slice(end, cnt);
-    }
+  // A vector of the new array `items`, which it keeps as its tail where it
+  // can; `slice` gives the items of each leaf and of a shorter tail.
+  function vectorTrie(items, slice) {
+    const cnt = items.length;
+    if (cnt <= 32) return new VectorCell(null, cnt, 5, [], items, null);
+    if (slice === undefined) slice = (from, to) => items.slice(from, to);
+    const end = vectorTailOffset(cnt);
+    // The frozen leaves, then each level of their parents up to the root.
+    let nodes = [], shift = 5;
+    for (let i = 0; i < end; i += 32) nodes.push(Object.freeze(slice(i, i + 32)));
     for (; nodes.length > 32; shift += 5) {
-      const p = [];
-      for (let i = 0; i < nodes.length; i += 32) p.push(nodes.slice(i, i + 32));
-      nodes = p;
+      const parents = [];
+      for (let i = 0; i < nodes.length; i += 32) parents.push(nodes.slice(i, i + 32));
+      nodes = parents;
     }
-    return new VectorCell(null, cnt, shift, nodes, tail, null);
+    return new VectorCell(null, cnt, shift, nodes, end ? slice(end, cnt) : items, null);
   }
   //@unit vectorLeaf requires: vectorSlice, vectorTailOffset
   // The leaf, or the tail, that holds index `i` of a store; of a view
@@ -6194,11 +6203,11 @@
     }
     return result;
   }
-  //@unit count.seqs effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext,
-  //@ ChunkedCons, compilerFormBridge, cons, listFromArray, Cons, cycleNode, emptyList,
-  //@ EmptyListValue, Eduction, extendInstance, extendType, iterateNode, iteration, iteratorSeq,
-  //@ ISeqable, LazySeq, ListValue, mapProjection, rangeNode, RepeatValue, reSeq,
-  //@ treeMapSeqConstructor when: countOf, countPath requires: accumulatingCount, kindHooks
+  //@unit count.seqs effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, ChunkedCons, compilerFormBridge, cons,
+  //@ listFromArray, Cons, cycleNode, emptyList, EmptyListValue, Eduction, extendInstance, extendType,
+  //@ iterateNode, iteration, iteratorSeq, ISeqable, LazySeq, ListValue, mapProjection, rangeNode,
+  //@ RepeatValue, reSeq, treeMapSeqConstructor when: countOf, countPath requires: accumulatingCount,
+  //@ kindHooks
   // Only these units, and a program type implementing `ISeqable`
   // (`PROTOCOL_ROOTS` in src/runtime_slice.rs), build values `count` walks.
   kindHooks.countSeq = accumulatingCount;
@@ -6797,15 +6806,15 @@
     }
     return transientPersistentSlot(self);
   });
-  //@unit TransientArrayMapType.conjBang effect: TransientArrayMapType when: conjBangOwn requires: builtinSlot,
-  //@ editableTransient, kindHooks, noBranch, TransientArrayMapType
+  //@unit TransientArrayMapType.conjBang effect: TransientArrayMapType when: conjBangOwn
+  //@ requires: builtinSlot, editableTransient, kindHooks, noBranch, TransientArrayMapType
   TransientArrayMapType.prototype.cljs$core$ITransientCollection$_conj_BANG_$arity$2$LKEY = builtinSlot(function (self, member) {
     const editable = self.editable$LKEY;
     if (editable !== true) { if (editable === undefined) return noBranch; editableTransient(self, "conj!"); }
     return kindHooks.conjTransientMap(self, member);
   });
-  //@unit TransientArrayMapType.assocBang effect: TransientArrayMapType when: assocBangOwn requires: builtinSlot,
-  //@ editableTransient, kindHooks, noBranch, TransientArrayMapType
+  //@unit TransientArrayMapType.assocBang effect: TransientArrayMapType when: assocBangOwn
+  //@ requires: builtinSlot, editableTransient, kindHooks, noBranch, TransientArrayMapType
   TransientArrayMapType.prototype.cljs$core$ITransientAssociative$_assoc_BANG_$arity$3$LKEY = builtinSlot(function (self, key, item) {
     const editable = self.editable$LKEY;
     if (editable !== true) { if (editable === undefined) return noBranch; editableTransient(self, "assoc!"); }
@@ -6818,15 +6827,15 @@
     if (editable !== true) { if (editable === undefined) return noBranch; editableTransient(self, "persistent!"); }
     return kindHooks.persistMap(self);
   });
-  //@unit TransientHashMapType.conjBang effect: TransientHashMapType when: conjBangOwn requires: builtinSlot,
-  //@ editableTransient, kindHooks, noBranch, TransientHashMapType
+  //@unit TransientHashMapType.conjBang effect: TransientHashMapType when: conjBangOwn
+  //@ requires: builtinSlot, editableTransient, kindHooks, noBranch, TransientHashMapType
   TransientHashMapType.prototype.cljs$core$ITransientCollection$_conj_BANG_$arity$2$LKEY = builtinSlot(function (self, member) {
     const edit = self.edit$LKEY;
     if (edit === null || edit === undefined) { if (edit === undefined) return noBranch; editableTransient(self, "conj!"); }
     return kindHooks.conjTransientMap(self, member);
   });
-  //@unit TransientHashMapType.assocBang effect: TransientHashMapType when: assocBangOwn requires: builtinSlot,
-  //@ editableTransient, kindHooks, noBranch, TransientHashMapType
+  //@unit TransientHashMapType.assocBang effect: TransientHashMapType when: assocBangOwn
+  //@ requires: builtinSlot, editableTransient, kindHooks, noBranch, TransientHashMapType
   TransientHashMapType.prototype.cljs$core$ITransientAssociative$_assoc_BANG_$arity$3$LKEY = builtinSlot(function (self, key, item) {
     const edit = self.edit$LKEY;
     if (edit === null || edit === undefined) { if (edit === undefined) return noBranch; editableTransient(self, "assoc!"); }
@@ -7099,8 +7108,7 @@
     const built = new ArrayMapCell(retained.length >> 1, retained);
     return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
   }
-  //@unit hashMapDissoc requires: hash, HashMapCell, hashNodeRemove, hostExt, preserveMeta,
-  //@ slotFirst
+  //@unit hashMapDissoc requires: hash, HashMapCell, hashNodeRemove, hostExt, preserveMeta, slotFirst
   // `dissoc` of one key from a hash map: a hash map of its fields without
   // the key, as `trieDissoc` removes it; a public constructor's map too,
   // whose count is its `cnt` (light-cljs-1036).
@@ -7486,9 +7494,8 @@
   //@ conjOwn, conjSite, treeMapSeqConstructor requires: builtinSlot, mapConjSlot,
   //@ PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) { return mapConjSlot(self, item); });
-  //@unit treeMapConjSlot requires: assoc, assocOf, entryNth, entryNthRead, entryNthSlot,
-  //@ mapConjSlot, nth, nthOf, preserveMeta, protocolHooks, slotFirst, treeMapAssoc,
-  //@ treeMapAssocSlot
+  //@unit treeMapConjSlot requires: assoc, assocOf, entryNth, entryNthRead, entryNthSlot, mapConjSlot,
+  //@ nth, nthOf, preserveMeta, protocolHooks, slotFirst, treeMapAssoc, treeMapAssocSlot
   // `conj` of a sorted map with a map entry whose `-nth` slot is the runtime's
   // own (`entryNthSlot`), when the map's `-assoc` slot is its own
   // (`treeMapAssocSlot`): insert directly into the tree without `mapConj`'s
@@ -8025,8 +8032,8 @@
     return rest(self.s$LKEY);
   })(LazySeq.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY));
   //@unit LazySeq.nextSlot effect: LazySeq when: next, nextSite requires: builtinSlot,
-  //@ emptyNextSlot, emptySeqSlot, lazyRealized, LazySeq, listNextSlot, next, nextOf, selfSeqSlot,
-  //@ seq, seqOf, slotFirst, viewSeqSlot
+  //@ emptyNextSlot, emptySeqSlot, lazyRealized, LazySeq, listNextSlot, next, nextOf,
+  //@ selfSeqSlot, seq, seqOf, slotFirst, viewSeqSlot
   LazySeq.prototype.cljs$core$INext$_next$arity$1$LKEY = builtinSlot((ownSeq => function (self) {
     if (slotFirst.on) {
       const seqMethod = self.cljs$core$ISeqable$_seq$arity$1$LKEY;
@@ -8112,8 +8119,8 @@
   });
   //@unit ChunkedCons.next effect: ChunkedCons when: next, nextSite requires: ArrayChunkCell,
   //@ arrayChunkCountSlot, arrayChunkDropFirstSlot, builtinSlot, chunkDropFirst, ChunkedCons,
-  //@ ChunkedConsCell, countOf, dropFirstProtocol, emptyList, emptySeqSlot, noBranch, protocolHooks,
-  //@ rest, restOf, selfSeqSlot, seq, seqOf, slotFirst
+  //@ ChunkedConsCell, countOf, dropFirstProtocol, emptyList, emptySeqSlot, noBranch,
+  //@ protocolHooks, rest, restOf, selfSeqSlot, seq, seqOf, slotFirst
   ChunkedCons.prototype.cljs$core$INext$_next$arity$1$LKEY = builtinSlot((ownRest => function (self) {
     if (slotFirst.on) {
       const rm = self.cljs$core$ISeq$_rest$arity$1$LKEY;
@@ -8264,8 +8271,8 @@
   Cons.prototype.cljs$core$ISeq$_first$arity$1$LKEY = cellFirstSlot;
   //@unit Cons.restSlot effect: Cons when: rest, restOf, restSite requires: cellRestSlot, Cons
   Cons.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = cellRestSlot;
-  //@unit Cons.nextSlot effect: Cons when: next, nextSite requires: builtinSlot, cellRestSlot, Cons,
-  //@ emptyList, emptySeqSlot, rest, restOf, selfSeqSlot, seq, seqOf, slotFirst, viewSeqSlot
+  //@unit Cons.nextSlot effect: Cons when: next, nextSite requires: builtinSlot, cellRestSlot,
+  //@ Cons, emptyList, emptySeqSlot, rest, restOf, selfSeqSlot, seq, seqOf, slotFirst, viewSeqSlot
   Cons.prototype.cljs$core$INext$_next$arity$1$LKEY = builtinSlot(function (self) {
     if (slotFirst.on) {
       const rm = self.cljs$core$ISeq$_rest$arity$1$LKEY;
@@ -8298,8 +8305,7 @@
   //@unit ListValue.restSlot effect: ListValue when: rest, restOf, restSite requires: listRestSlot,
   //@ ListValue
   ListValue.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = listRestSlot;
-  //@unit ListValue.nextSlot effect: ListValue when: next, nextSite requires: listNextSlot,
-  //@ ListValue
+  //@unit ListValue.nextSlot effect: ListValue when: next, nextSite requires: listNextSlot, ListValue
   ListValue.prototype.cljs$core$INext$_next$arity$1$LKEY = listNextSlot;
   //@unit ListValue.seqSlot effect: ListValue when: seq, seqOf, seqSite requires: ListValue,
   //@ selfSeqSlot
@@ -8312,11 +8318,11 @@
   //@unit EmptyListValue.firstSlot effect: EmptyListValue when: first, firstOf, firstSite requires: emptyFirstSlot,
   //@ EmptyListValue
   EmptyListValue.prototype.cljs$core$ISeq$_first$arity$1$LKEY = emptyFirstSlot;
-  //@unit EmptyListValue.restSlot effect: EmptyListValue when: rest, restOf, restSite requires: EmptyListValue,
-  //@ emptyRestSlot
+  //@unit EmptyListValue.restSlot effect: EmptyListValue when: rest, restOf, restSite requires: emptyRestSlot,
+  //@ EmptyListValue
   EmptyListValue.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = emptyRestSlot;
-  //@unit EmptyListValue.nextSlot effect: EmptyListValue when: next, nextSite requires: EmptyListValue,
-  //@ emptyNextSlot
+  //@unit EmptyListValue.nextSlot effect: EmptyListValue when: next, nextSite requires: emptyNextSlot,
+  //@ EmptyListValue
   EmptyListValue.prototype.cljs$core$INext$_next$arity$1$LKEY = emptyNextSlot;
   //@unit EmptyListValue.seqSlot effect: EmptyListValue when: seq, seqOf, seqSite requires: EmptyListValue,
   //@ emptySeqSlot
@@ -8856,8 +8862,8 @@
     }
     return mapSeq(replaceOne, coll);
   }
-  //@unit distinct requires: conj, cons, contains, first, fixedFn2, invalidArity, lazySequence,
-  //@ makeSet, PersistentHashSetValue, reducingFunction, rest, seq, transform
+  //@unit distinct requires: conj, cons, contains, first, fixedFn2, invalidArity, lazySequence, makeSet,
+  //@ PersistentHashSetValue, reducingFunction, rest, seq, transform
   function distinct(coll) {
     if (arguments.length === 0) return transform(rf => {
       let seen = makeSet(PersistentHashSetValue, [], "array-map");
@@ -8967,8 +8973,8 @@
     const s = parsingString(value);
     return s === "true" ? true : s === "false" ? false : null;
   }
-  //@unit groupBy requires: assocBangOwn, conj, get, mapFromArray, persistentBang, reduce,
-  //@ transient, vector
+  //@unit groupBy requires: assocBangOwn, conj, get, mapFromArray, persistentBang, reduce, transient,
+  //@ vector
   // As upstream: the groups gather in a transient map (light-cljs-1023),
   // where each item made a new persistent map, and only a new group makes
   // an empty vector (a group is never nil).
@@ -9243,13 +9249,12 @@
     }
     return !other;
   };
-  //@unit cons.equiv effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext,
-  //@ emptyList, Cons, ListValue, EmptyListValue, RepeatValue, cons, listFromArray,
-  //@ compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor, reSeq, iterateNode,
-  //@ ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq,
-  //@ Eduction, ISequential, extendType, extendInstance when: classEquiv, equalPairOf, objectEquiv,
-  //@ structuralEqualPair requires: count, countedValue, equalPair, first, kindHooks, methodKeys,
-  //@ next, protocolHooks, seq, sequential
+  //@unit cons.equiv effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, emptyList, Cons, ListValue,
+  //@ EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge, mapProjection, cycleNode,
+  //@ treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue,
+  //@ IndexedSeqValue, queueFromArray, LazySeq, Eduction, ISequential, extendType, extendInstance
+  //@ when: classEquiv, equalPairOf, objectEquiv, structuralEqualPair requires: count, countedValue,
+  //@ equalPair, first, kindHooks, methodKeys, next, protocolHooks, seq, sequential
   // Sequential values: vectors, cells, views, queues and lazy seqs, and the
   // values of a program type that implements `ISequential`, which keep the
   // protocol's unit (`PROTOCOL_ROOTS` in src/runtime_slice.rs), as
@@ -9289,11 +9294,11 @@
   function comparedSequential(value) {
     return holdsVector(value) || !!kindHooks.comparedSeq?.(value);
   }
-  //@unit cons.compared effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq,
-  //@ hashMapSeqNext, emptyList, Cons, ListValue, EmptyListValue, RepeatValue, cons, listFromArray,
-  //@ compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor, reSeq, iterateNode,
-  //@ ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq when: comparedSequential
-  //@ requires: cellOf, isCell, isChunkedCons, isLazy, isView, kindHooks, queues
+  //@unit cons.compared effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, emptyList, Cons, ListValue,
+  //@ EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge, mapProjection, cycleNode,
+  //@ treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue,
+  //@ IndexedSeqValue, queueFromArray, LazySeq when: comparedSequential requires: cellOf, isCell,
+  //@ isChunkedCons, isLazy, isView, kindHooks, queues
   kindHooks.comparedSeq = value => isCell(value) ? !["cycle", "iterate"].includes(cellOf(value).cell$LKEY)
     : isChunkedCons(value) || isView(value) || queues.has(value) || isLazy(value);
 
@@ -9517,13 +9522,12 @@
     return objectHash(value);
   }
 
-  //@unit makeVector.hash effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq,
-  //@ hashMapSeqNext, makeVector, mapEntry, emptyList, Cons, ListValue, EmptyListValue, RepeatValue,
-  //@ cons, listFromArray, compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor,
-  //@ reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue,
-  //@ queueFromArray, LazySeq when: hashOf, hashStructural, seqHash, vectorHash requires: cellOf,
-  //@ chunkedConsOf, hashOrderedColl, heldHash, holdHash, holdsVector, kindHooks, lazyOf, queues,
-  //@ viewOf
+  //@unit makeVector.hash effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, makeVector, mapEntry, emptyList, Cons,
+  //@ ListValue, EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge, mapProjection,
+  //@ cycleNode, treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode, view,
+  //@ ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq when: hashOf, hashStructural, seqHash,
+  //@ vectorHash requires: cellOf, chunkedConsOf, hashOrderedColl, heldHash, holdHash, holdsVector,
+  //@ kindHooks, lazyOf, queues, viewOf
   // Sequential values (see `makeVector.equiv`): the hash cached in the
   // value's `hash` field (`heldHash`), else computed.
   kindHooks.hashSequential = value => {
@@ -10597,9 +10601,9 @@
   //@unit KeySeqCell.seqSlot effect: KeySeqCell when: seq, seqOf, seqSite requires: cellSeqSlot,
   //@ KeySeqCell
   KeySeqCell.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY = cellSeqSlot;
-  //@unit keySeqReduce requires: call0, entryKey, entryVal, fixedFn2, hostExt, isEntryCell,
-  //@ isReduced, mapProjection, next, protocolHooks, reducedValue, seqReduce, seqReduceFrom,
-  //@ slotFirst, viewAt, viewOf
+  //@unit keySeqReduce requires: call0, entryKey, entryVal, fixedFn2, hostExt, isEntryCell, isReduced,
+  //@ mapProjection, next, protocolHooks, reducedValue, seqReduce, seqReduceFrom, slotFirst, viewAt,
+  //@ viewOf
   // Fast reduction for `KeySeqCell` over non-chunked view seqs (`IndexedSeq`
   // or shared-profile map seqs) when no `ISeq`/`ISeqable`/`INext` extension
   // is active (`!hostExt.seq`); rechecks `hostExt.seq` after every callback so
@@ -11858,7 +11862,7 @@
   function restoreDeclarationPatches(saved) { for (let i = saved.length - 1; i >= 0; i--) saved[i](); }
   //@unit protocolFallback requires: nativeType
   function protocolFallback(protocol, value) { return !!(protocol._ || protocol[nativeType(value)]); }
-  //@unit protocolPredicate requires: demandProtocol, directMethod, nativeType, ProtocolMarker,
+  //@unit protocolPredicate requires: ProtocolMarker, demandProtocol, directMethod, nativeType,
   //@ protocolNames, protocolSentinel, protocolSlot, slotFirst
   function protocolPredicate(protocol, key, value, direct) {
     if (slotFirst.on) {
@@ -13281,8 +13285,7 @@
     for (let current = seq(value); current !== null; current = next(current)) result.push(first(current));
     return result;
   }
-  //@unit makeVector.toArray effect: makeVector, mapEntry when: toArray requires: kindHooks,
-  //@ vectorLeaf
+  //@unit makeVector.toArray effect: makeVector, mapEntry when: toArray requires: kindHooks, vectorLeaf
   kindHooks.vectorToArray = (store, cnt) => {
     const out = new Array(cnt);
     for (let i = 0; i < cnt;) {
@@ -13292,32 +13295,25 @@
     }
     return out;
   };
-  //@unit vecDirect requires: collectionWithMeta, isMapEntry, isVector, keyProtocol, makeVector,
-  //@ reduce, valProtocol, vectorTrie
-  const vecDirect = (() => {
-    const push = (a, x) => { const t = a.t; if (t.length < 32) t[t.length] = x; else { a.l.push(t); a.t = [x]; } return a; };
-    push.cljs$core$IFn$_invoke$arity$2 = push;
-    return v => {
-      if (isMapEntry(v)) return makeVector([keyProtocol(v), valProtocol(v)]);
-      if (isVector(v)) return collectionWithMeta(v, null);
-      if (v == null) return makeVector([]);
-      if (Array.isArray(v) || typeof v === "string") {
-        const n = v.length, o = new Array(n);
-        for (let i = 0; i < n; i++) o[i] = v[i];
-        return makeVector(o);
-      }
-      const a = {t: [], l: []};
-      reduce(push, a, v);
-      return a.l.length ? makeVector(null, vectorTrie(a.l, a.t, (a.l.length << 5) + a.t.length)) : makeVector(a.t);
-    };
-  })();
   //@unit vec requires: collectionWithMeta, into, isMapEntry, isVector, keyProtocol, protocolHooks,
   //@ valProtocol, vector
-  function vec(v) {
-    if (isMapEntry(v)) return vector(keyProtocol(v), valProtocol(v));
-    if (isVector(v)) return typeof v === "function" ? protocolHooks.clearMeta(v, null) : collectionWithMeta(v, null);
-    return into(vector(), v);
+  function vec(value) {
+    if (isMapEntry(value)) return vector(keyProtocol(value), valProtocol(value));
+    if (isVector(value)) return typeof value === "function" ? protocolHooks.clearMeta(value, null) : collectionWithMeta(value, null);
+    return into(vector(), value);
   }
+  //@unit vecDirect requires: collectionWithMeta, isMapEntry, isVector, keyProtocol, makeVector,
+  //@ reduce, valProtocol
+  const vecDirect = (() => {
+    const push = (a, x) => (a[a.length] = x, a);
+    push.cljs$core$IFn$_invoke$arity$2 = push;
+    return value => {
+      if (value != null && value.cljs$lang$kind$$LKEY === 1 && value.cnt$LKEY !== undefined) return value.meta$LKEY === null ? value : collectionWithMeta(value, null);
+      if (isMapEntry(value)) return makeVector([keyProtocol(value), valProtocol(value)]);
+      if (isVector(value)) return collectionWithMeta(value, null);
+      return makeVector(reduce(push, [], value));
+    };
+  })();
   //@unit concatTwo requires: chunkCons, chunkFirst, chunkRest, cons, first, isChunkedSeq,
   //@ lazySequence, rest, seq
   function concatTwo(x, y) {
@@ -14992,9 +14988,8 @@
       return s === null ? null : cons(first(s), take(n - 1, rest(s)));
     });
   }
-  //@unit drop requires: collectionArity, dropProtocol, dropValue, emptyList, fixedFn2,
-  //@ invalidArity, lazySequence, methodKeys, numberArgument, protocolHooks, reducingFunction, rest,
-  //@ seq, transform
+  //@unit drop requires: collectionArity, dropProtocol, dropValue, emptyList, fixedFn2, invalidArity,
+  //@ lazySequence, methodKeys, numberArgument, protocolHooks, reducingFunction, rest, seq, transform
   function drop(n, coll) {
     if (arguments.length !== 1 && arguments.length !== 2) return invalidArity(arguments.length);
     numberArgument(n);
@@ -15010,9 +15005,9 @@
     if (protocolHooks.implements?.(methodKeys[13], coll) ?? dropValue(coll)) return (n > 0 ? dropProtocol(coll, Math.ceil(n)) : seq(coll)) ?? emptyList;
     return lazySequence(() => { let s = seq(coll), remaining = n; while (remaining > 0 && s !== null) { s = seq(rest(s)); remaining--; } return s; });
   }
-  //@unit mapSeq requires: apply, arrayChunk, call0, call1, callable2, chunkCons, chunkFirst,
-  //@ chunkItem, chunkRest, chunkStore, cons, count, first, fixedFn1, fixedFn2, invalidArity,
-  //@ isChunkedSeq, lazySequence, listFromArray, mapManySteps, rest, seq, transform
+  //@unit mapSeq requires: apply, arrayChunk, call0, call1, callable2, chunkCons, chunkFirst, chunkItem,
+  //@ chunkRest, chunkStore, cons, count, first, fixedFn1, fixedFn2, invalidArity, isChunkedSeq,
+  //@ lazySequence, listFromArray, mapManySteps, rest, seq, transform
   function mapSeq(fn, ...colls) {
     if (arguments.length === 0) return lazySequence(() => null);
     if (arguments.length === 1) {
@@ -15082,9 +15077,9 @@
   function keepIndexed(fn, coll) { if (arguments.length === 1) return indexedTransform(fn, true, true); collectionArity("keep-indexed", arguments.length); return indexedSequence(fn, coll, 0, true); }
   //@unit keep requires: collectionArity, indexedSequence, indexedTransform
   function keep(fn, coll) { if (arguments.length === 1) return indexedTransform(fn, true, false); collectionArity("keep", arguments.length); return indexedSequence(fn, coll, 0, true, false); }
-  //@unit filter requires: arrayChunk, call1, chunkCons, chunkFirst, chunkItem, chunkRest,
-  //@ chunkStore, collectionArity, cons, count, first, fixedFn1, fixedFn2, isChunkedSeq,
-  //@ lazySequence, reducingFunction, rest, seq, transform, truth
+  //@unit filter requires: arrayChunk, call1, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
+  //@ collectionArity, cons, count, first, fixedFn1, fixedFn2, isChunkedSeq, lazySequence,
+  //@ reducingFunction, rest, seq, transform, truth
   function filter(pred, coll) {
     if (arguments.length === 1) {
       const p1 = fixedFn1(pred);
@@ -15112,8 +15107,8 @@
   }
   //@unit remove requires: collectionArity, complement, filter
   function remove(pred, coll) { if (arguments.length === 1) return filter(complement(pred)); collectionArity("remove", arguments.length); return filter(complement(pred), coll); }
-  //@unit takeWhile requires: collectionArity, cons, first, fixedFn1, fixedFn2, lazySequence,
-  //@ reduced, reducingFunction, rest, seq, transform, truth
+  //@unit takeWhile requires: collectionArity, cons, first, fixedFn1, fixedFn2, lazySequence, reduced,
+  //@ reducingFunction, rest, seq, transform, truth
   function takeWhile(pred, coll) {
     if (arguments.length === 1) {
       const p1 = fixedFn1(pred);
@@ -15151,8 +15146,8 @@
   }
   //@unit replicate requires: repeat, take
   function replicate(n, value) { return take(n, repeat(value)); }
-  //@unit takeNth requires: collectionArity, cons, drop, first, fixedFn2, invalidArity,
-  //@ lazySequence, numberArgument, reducingFunction, seq, transform
+  //@unit takeNth requires: collectionArity, cons, drop, first, fixedFn2, invalidArity, lazySequence,
+  //@ numberArgument, reducingFunction, seq, transform
   function takeNth(n, coll) {
     if (arguments.length !== 1 && arguments.length !== 2) return invalidArity(arguments.length);
     numberArgument(n);
@@ -15260,8 +15255,8 @@
       return result;
     });
   }
-  //@unit interpose requires: collectionArity, drop, fixedFn2, interleave, isReduced,
-  //@ reducingFunction, repeat, transform
+  //@unit interpose requires: collectionArity, drop, fixedFn2, interleave, isReduced, reducingFunction,
+  //@ repeat, transform
   function interpose(sep, coll) {
     if (arguments.length === 1) return transform(rf => {
       let started = false;
@@ -15289,8 +15284,7 @@
   function last(coll) { let s = seq(coll); while (s !== null) { const tail = next(s); if (tail === null) return first(s); s = tail; } return null; }
   //@unit butlast requires: seq, toArray, vectorFromArray
   function butlast(coll) { const values = toArray(coll); values.pop(); return seq(vectorFromArray(values)); }
-  //@unit mapv requires: conjBangOwn, fixedFn1, into, mapSeq, persistentBang, reduce, transient,
-  //@ vector
+  //@unit mapv requires: conjBangOwn, fixedFn1, into, mapSeq, persistentBang, reduce, transient, vector
   // As upstream: of one collection, a reduction into a transient vector.
   function mapv(fn, coll) {
     if (arguments.length === 2) {
@@ -16051,14 +16045,13 @@
     if (typeof value === "symbol") return write(writer, "#object[" + String(value) + "]");
     return write(writer, "#object[" + (value.constructor?.cljs$lang$ctorStr?.replaceAll("/", ".") || value.constructor?.name || "Object") + " " + String(value) + "]");
   }
-  //@unit printsMeta.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq,
-  //@ hashMapSeqNext, Atom, ChunkedCons, collectionWithMeta, compilerFormBridge, Cons, cons,
-  //@ listFromArray, cycleNode, emptyList, EmptyListValue, fnWithMeta, IndexedSeqValue,
-  //@ installMethods, iterateNode, LazySeq, ListValue, makeIFn, makeMap, makeReify, makeSet,
-  //@ recordMethods, makeVar, makeVector, mapEntry, mapProjection, queueFromArray, rangeNode, reify,
-  //@ RepeatValue, reSeq, symbol, SymbolValue, treeMapConstructor, treeMapSeqConstructor,
-  //@ treeSetConstructor, view, ChunkedSeqValue when: printWriterImpl requires: kindHooks, meta,
-  //@ printsMeta, printWriter, write
+  //@unit printsMeta.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, Atom, ChunkedCons,
+  //@ collectionWithMeta, compilerFormBridge, Cons, cons, listFromArray, cycleNode, emptyList,
+  //@ EmptyListValue, fnWithMeta, IndexedSeqValue, installMethods, iterateNode, LazySeq, ListValue,
+  //@ makeIFn, makeMap, makeReify, makeSet, recordMethods, makeVar, makeVector, mapEntry,
+  //@ mapProjection, queueFromArray, rangeNode, reify, RepeatValue, reSeq, symbol, SymbolValue,
+  //@ treeMapConstructor, treeMapSeqConstructor, treeSetConstructor, view, ChunkedSeqValue
+  //@ when: printWriterImpl requires: kindHooks, meta, printsMeta, printWriter, write
   // Only values of these kinds, and of types with protocol implementations,
   // have metadata to print.
   kindHooks.printMetadata = (value, writer, options) => {
@@ -16117,12 +16110,11 @@
     const storage = vectorStorage(value) ?? [];
     return printSequential(writer, printWriter, "[", " ", "]", options, Array.isArray(storage) ? storage : Array.from(storage));
   }, [1, 2, 3]);
-  //@unit cons.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext,
-  //@ ChunkedCons, compilerFormBridge, Cons, cons, listFromArray, cycleNode, emptyList,
-  //@ EmptyListValue, IndexedSeqValue, iterateNode, LazySeq, ListValue, mapProjection,
-  //@ queueFromArray, rangeNode, RepeatValue, reSeq, treeMapSeqConstructor, view, ChunkedSeqValue
-  //@ when: printWriterImpl requires: isCell, isChunkedCons, isLazy, isView, kindHooks, printKind,
-  //@ printSequential, printWriter, queues
+  //@unit cons.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, ChunkedCons, compilerFormBridge, Cons,
+  //@ cons, listFromArray, cycleNode, emptyList, EmptyListValue, IndexedSeqValue, iterateNode,
+  //@ LazySeq, ListValue, mapProjection, queueFromArray, rangeNode, RepeatValue, reSeq,
+  //@ treeMapSeqConstructor, view, ChunkedSeqValue when: printWriterImpl requires: isCell,
+  //@ isChunkedCons, isLazy, isView, kindHooks, printKind, printSequential, printWriter, queues
   kindHooks.print = printKind(kindHooks.print, value => isCell(value) || isChunkedCons(value) || isView(value) || queues.has(value) || isLazy(value),
     (value, writer, options) => printSequential(writer, printWriter, queues.has(value) ? "#queue [" : "(", " ", queues.has(value) ? "]" : ")", options, value),
     [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 23, 24, 25, 26, 27, 36]);
@@ -16138,12 +16130,11 @@
   //@ printKind, printSequential, printWriter, sets, setTraversal
   kindHooks.print = printKind(kindHooks.print, value => sets.has(value),
     (value, writer, options) => printSequential(writer, (e, target, opts) => printWriter(e.key, target, opts), "#{", " ", "}", options, setTraversal(value)), [33, 44]);
-  //@unit printSequential.seq effect: arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext,
-  //@ ChunkedCons, compilerFormBridge, Cons, cons, listFromArray, cycleNode, emptyList,
-  //@ EmptyListValue, IndexedSeqValue, installMethods, iterateNode, LazySeq, ListValue,
-  //@ mapProjection, prSequentialWriter, queueFromArray, rangeNode, RepeatValue, reSeq,
-  //@ treeMapSeqConstructor, view, ChunkedSeqValue when: printSequential requires: first, next,
-  //@ printHooks, seq
+  //@unit printSequential.seq effect: arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, ChunkedCons, compilerFormBridge,
+  //@ Cons, cons, listFromArray, cycleNode, emptyList, EmptyListValue, IndexedSeqValue,
+  //@ installMethods, iterateNode, LazySeq, ListValue, mapProjection, prSequentialWriter,
+  //@ queueFromArray, rangeNode, RepeatValue, reSeq, treeMapSeqConstructor, view, ChunkedSeqValue
+  //@ when: printSequential requires: first, next, printHooks, seq
   // What `printSequential` walks other than arrays: the seqs these build, and
   // what the public entry and protocol implementations pass.
   printHooks.seq = seq;
@@ -16240,12 +16231,11 @@
   }
   //@unit str requires: strOne
   function str(...values) { let text = ""; for (let i = 0; i < values.length; i++) text += strOne(values[i]); return text; }
-  //@unit str.collections effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq,
-  //@ hashMapSeqNext, makeVector, mapEntry, emptyList, Cons, ListValue, EmptyListValue, RepeatValue,
-  //@ cons, listFromArray, compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor,
-  //@ reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue,
-  //@ queueFromArray, LazySeq, makeMap, treeMapConstructor, recordMethods, makeSet,
-  //@ treeSetConstructor when: strOne requires: kindHooks, print
+  //@unit str.collections effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, makeVector, mapEntry, emptyList,
+  //@ Cons, ListValue, EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge,
+  //@ mapProjection, cycleNode, treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode,
+  //@ view, ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq, makeMap, treeMapConstructor,
+  //@ recordMethods, makeSet, treeSetConstructor when: strOne requires: kindHooks, print
   kindHooks.strCollection = value => print(value, true);
   //@unit displayStr
   // `str` of one value for error messages, through `toString` for collections.
@@ -17381,8 +17371,8 @@
   //@ keywordLookupEquiv, keywordProgramEquiv, Loadable.dispatch, mapConj, metaSupported, name,
   //@ namespace, notifyWatches, objectEquiv, peekOf, peekPath, pop, popOf, popPath,
   //@ removeWatchProtocol, restOf, restSeq, rseq, stateProtocol, TransientArrayMapType.conjBang,
-  //@ TransientHashMapType.conjBang, vresetProtocol, withMetaSupported requires: builtin,
-  //@ protocolHooks
+  //@ TransientHashMapType.conjBang, vresetProtocol, withMetaSupported
+  //@ requires: builtin, protocolHooks
   protocolHooks.builtin = builtin;
   //@unit protocolHooks.keyMethod effect: installMethods when: keywordLookupEquiv requires: keyMethod,
   //@ protocolHooks
@@ -17394,8 +17384,8 @@
   //@ protocolHooks
   // Only `extend-type` gives implementations that are not the value's own.
   protocolHooks.externalMethod = externalMethod;
-  //@unit protocolHooks.extend effect: extendType, extendInstance when: containsOf, containsPath,
-  //@ containsProtocol, entryPrototype, member___hash, member_arr, member_cnt,
+  //@unit protocolHooks.extend effect: extendType, extendInstance when: containsOf,
+  //@ containsPath, containsProtocol, entryPrototype, member___hash, member_arr, member_cnt,
   //@ member_has_nil_QMARK_, member_nil_val, member_root, member_shift, member_tail, ownMap, ownSet,
   //@ treeMapSeqConstructor, vectorIndexOf, vectorPrototype requires: protocolHooks
   // Only `extend-type` and `specify!` can give the runtime's own values
@@ -17557,8 +17547,8 @@
   //@ protocolHooks
   // A function with a protocol implementation reaches `-with-meta`.
   protocolHooks.fnWithMeta = fnWithMeta;
-  //@unit protocolHooks.clearMeta effect: extendType, extendInstance when: set, vec requires: fnWithMeta,
-  //@ protocolHooks
+  //@unit protocolHooks.clearMeta effect: extendType, extendInstance when: set, vec requires:
+  //@ fnWithMeta, protocolHooks
   // A function extended with `IVector` or `ISet` reaches `vec` or `set`.
   protocolHooks.clearMeta = fnWithMeta;
   //@unit Loadable.type effect: Loadable when: decorateType, protocolMaskNames, protocolSlot

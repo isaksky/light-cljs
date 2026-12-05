@@ -1603,11 +1603,11 @@ collection's host-facing methods only where it builds another kind of seq.
   (`ProgramFacts::core_slots_runtime_only`), and no program type implements
   `IReduce` or references `eduction`/`Eduction`
   (`!ProgramFacts::implements_reduce`), single-argument `(vec x)` calls route
-  to `vecDirect` (`Emitter::direct_vec`), handling map entries, vectors (via
-  `collectionWithMeta`), `nil`, arrays/strings (direct copy loop), and other
-  collections (`reduce` into an array + `makeVector`) without retaining `into`,
-  `transduce`, `transient`, `persistentBang`, `conjBangOwn`, or map/set
-  transient machinery. Programs with core protocol extensions, direct core
+  to `vecDirect` (`Emitter::direct_vec`), returning unannotated persistent
+  vectors directly and otherwise handling map entries, vectors (via
+  `collectionWithMeta`), and all other collections (`reduce` into a flat array
+  passed to `makeVector` / `vectorTrie`) without retaining `into`, `transduce`,
+  `transient`, `persistentBang`, `conjBangOwn`, or map/set transient machinery. Programs with core protocol extensions, direct core
   slot writes, custom `IReduce` implementations, `eduction`, first-class `vec`
   values, or replaced `vec` keep the general `vec` path (`into(vector(), value)`).
 - **Host-facing methods.** Without protocol implementations a vector answers

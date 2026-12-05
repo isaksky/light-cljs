@@ -52,6 +52,12 @@
 //! advanced ceilings stay unchanged. Retain this correctness/performance
 //! rationale in the eventual commit message; see phase32 evidence.
 
+//! Direct vector builder `vecDirect` (2026-12-05, light-cljs-1203): twelve
+//! none/prepare ceilings in `NAMESPACE_FIXTURES` move up 1,000 bytes for the
+//! new advanced-only `vecDirect` unit (~523 readable bytes in `src/js_runtime.js`,
+//! embedded whole at `none` and `prepare`). Zero `advanced` ceilings increase;
+//! `clojure-data` `advanced` lowers from 159,000 to 142,000 (141,832 B).
+
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
 //! provenance and validate snapshots without rebuilding those values. This
@@ -2154,7 +2160,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (test-vars [#'one])
              nil",
         )],
-        ceilings: [998_000, 955_000, 162_000],
+        ceilings: [999_000, 956_000, 162_000],
         removed: [0, 25, 43],
         printed: "true\nnull\n",
     },
@@ -2205,7 +2211,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (prn (m/sqrt 9) (m/floor-div 7 2))
              nil",
         )],
-        ceilings: [948_000, 910_000, 29_000],
+        ceilings: [949_000, 911_000, 29_000],
         removed: [0, 53, 77],
         printed: "3 3\nnull\n",
     },
@@ -2221,7 +2227,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log 1)
              nil",
         )],
-        ceilings: [948_000, 908_000, 200],
+        ceilings: [949_000, 909_000, 200],
         removed: [0, 56, 79],
         printed: "1\nnull\n",
     },
@@ -2270,7 +2276,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"ok\")
              nil",
         )],
-        ceilings: [907_000, 907_000, 200],
+        ceilings: [908_000, 907_000, 200],
         removed: [0, 2, 3],
         printed: "ok\nnull\n",
     },
@@ -2289,7 +2295,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (z/root loc)))
              nil",
         )],
-        ceilings: [923_000, 910_000, 118_000],
+        ceilings: [924_000, 911_000, 118_000],
         removed: [0, 17, 18],
         printed: "[1 [20 3] 4]\nnull\n",
     },
@@ -2304,7 +2310,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                              {:a 1 :b 3 :c [1 4]}))
              nil",
         )],
-        ceilings: [944_000, 926_000, 143_000],
+        ceilings: [945_000, 927_000, 142_000],
         removed: [0, 15, 15],
         printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
     },
@@ -2334,7 +2340,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_015_000, 945_000, 182_000],
+        ceilings: [1_015_000, 946_000, 182_000],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },

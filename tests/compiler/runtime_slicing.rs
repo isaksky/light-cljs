@@ -2271,3 +2271,79 @@ fn vec_direct_consistent_across_cache_jobs_and_chunks() {
         "chunked build should use vecDirect and omit into:\n{chunk_text}"
     );
 }
+
+#[test]
+fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
+    // Vectors built through `vectorTrie` (`apply vector`, 34+ element literals,
+    // and `vecDirect` at `advanced`) freeze their 32-element trie leaves so
+    // shared seq chunks cannot mutate a persistent vector.
+    let shared_source = r#"
+        (defn leaf-array [v]
+          (let [chunk (chunk-first (seq v))]
+            (some (fn [k]
+                    (let [x (aget chunk k)]
+                      (when (and (js/Array.isArray x) (= 32 (.-length x))) x)))
+                  (js/Object.keys chunk))))
+        (defn check-frozen [v]
+          (let [leaf (leaf-array v)
+                frozen? (js/Object.isFrozen leaf)
+                _ (try (aset leaf 0 :boom) (catch js/TypeError _ nil))
+                strict-outcome (try
+                                 ((js/Function. "a" "\"use strict\"; a[0] = 99;") leaf)
+                                 :no-throw
+                                 (catch js/TypeError _ :frozen))]
+            [frozen? strict-outcome (first v)]))
+        (let [v-apply (apply vector (range 100))
+              v-lit [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                     16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+                     32 33]]
+          (js/console.log (pr-str [(check-frozen v-apply)
+                                   (check-frozen v-lit)])))
+    "#;
+    let none = prepared(shared_source, OptimizationLevel::None);
+    let advanced = prepared(shared_source, OptimizationLevel::Advanced);
+    let expected = "[[true :frozen 0] [true :frozen 0]]\n";
+    assert_eq!(execute(&none.emit_js()), expected);
+    assert_eq!(execute(&advanced.emit_js()), expected);
+
+    // At `advanced`, `(vec (range 100))` routes through `vecDirect` -> `makeVector`
+    // -> `vectorTrie`, so its leaves are frozen too.
+    let vec_source = r#"
+        (defn leaf-array [v]
+          (let [chunk (chunk-first (seq v))]
+            (some (fn [k]
+                    (let [x (aget chunk k)]
+                      (when (and (js/Array.isArray x) (= 32 (.-length x))) x)))
+                  (js/Object.keys chunk))))
+        (let [v (vec (range 100))
+              leaf (leaf-array v)
+              frozen? (js/Object.isFrozen leaf)
+              _ (try (aset leaf 0 :boom) (catch js/TypeError _ nil))
+              strict-outcome (try
+                               ((js/Function. "a" "\"use strict\"; a[0] = 99;") leaf)
+                               :no-throw
+                               (catch js/TypeError _ :frozen))]
+          (js/console.log (pr-str [frozen? strict-outcome (first v)])))
+    "#;
+    let vec_advanced = prepared(vec_source, OptimizationLevel::Advanced);
+    let units = embedded(&vec_advanced);
+    assert!(units.contains(&"vecDirect"));
+    assert!(!units.contains(&"into"));
+    assert_eq!(execute(&vec_advanced.emit_js()), "[true :frozen 0]\n");
+
+    // Mutating the public `.-arr` copy never mutates the persistent vector at
+    // either `none` or `advanced`.
+    let public_arr_source = r#"
+        (let [v (vec (range 100))]
+          (aset (.-arr (chunk-first (seq v))) 0 :boom)
+          (js/console.log (pr-str (first v))))
+    "#;
+    assert_eq!(
+        execute(&prepared(public_arr_source, OptimizationLevel::None).emit_js()),
+        "0\n"
+    );
+    assert_eq!(
+        execute(&prepared(public_arr_source, OptimizationLevel::Advanced).emit_js()),
+        "0\n"
+    );
+}
