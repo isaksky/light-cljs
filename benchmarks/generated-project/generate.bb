@@ -1840,14 +1840,10 @@ object number string run main tag" #"\s+"))))
                               :builds {:bench {:target :esm :output-dir "out/light"
                                                :modules {:main {:entries ['workload.main]}}
                                                :compiler-options (if re-frame?
-                                                                   ;; The TodoMVC port's budgets: reagent's
+                                                                   ;; The TodoMVC port needs more macro memory: reagent's
                                                                    ;; macros expand far more than the workers'.
-                                                                   {:macro-expansions 100000000 :macro-nodes 4000000000
-                                                                    :macro-timeout-ms 3600000 :macro-memory-limit 4000000000
-                                                                    :macro-poll-budget 1000000000000}
-                                                                   {:macro-expansions 10000000 :macro-nodes 1000000000
-                                                                    :macro-timeout-ms 3600000 :macro-memory-limit 2147483648
-                                                                    :macro-poll-budget 100000000000})
+                                                                   {:macro-memory-limit 4000000000}
+                                                                   {:macro-memory-limit 2147483648})
                                                :build-options {:cache-level :off}}}}))
       (write-file! root "deps.edn"
                    (edn-text {:paths (cond-> ["src" "macros" "shadow-support"] re-frame? (conj "lib/shadow/re-frame"))

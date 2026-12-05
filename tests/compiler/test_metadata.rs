@@ -6,9 +6,7 @@ use light_cljs::{MacroHost, compile_namespace_with_macros};
 use std::io::Write;
 use std::process::{Command, Stdio};
 fn proof_host() -> MacroHost {
-    let mut host = MacroHost::new();
-    host.evaluator_options.timeout = std::time::Duration::from_secs(120);
-    host
+    MacroHost::new()
 }
 
 fn node(source: &str) -> String {

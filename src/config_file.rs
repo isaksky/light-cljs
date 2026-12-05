@@ -146,16 +146,8 @@ pub enum Setting {
     CljsWarnings,
     /// `:compiler-options :closure-defines`, under the build's own.
     CompilerClosureDefines,
-    /// `:compiler-options :macro-expansions`.
-    MacroExpansions,
-    /// `:compiler-options :macro-nodes`.
-    MacroNodes,
-    /// `:compiler-options :macro-timeout-ms`.
-    MacroTimeoutMs,
     /// `:compiler-options :macro-memory-limit`.
     MacroMemoryLimit,
-    /// `:compiler-options :macro-poll-budget`.
-    MacroPollBudget,
     /// `:build-options :cache-level`.
     CacheLevel,
     /// `:build-options :cache-blockers`.
@@ -174,7 +166,7 @@ impl Setting {
     pub const COUNT: usize = Self::ALL.len();
 
     /// Every setting, in discriminant order.
-    pub const ALL: [Setting; 34] = [
+    pub const ALL: [Setting; 30] = [
         Self::SourcePaths,
         Self::CacheRoot,
         Self::CacheBlockers,
@@ -199,11 +191,7 @@ impl Setting {
         Self::CheckedArrays,
         Self::CljsWarnings,
         Self::CompilerClosureDefines,
-        Self::MacroExpansions,
-        Self::MacroNodes,
-        Self::MacroTimeoutMs,
         Self::MacroMemoryLimit,
-        Self::MacroPollBudget,
         Self::CacheLevel,
         Self::BuildCacheBlockers,
         Self::ReloadStrategy,
@@ -242,11 +230,7 @@ impl Setting {
             Self::LoadTests => "load-tests",
             Self::CheckedArrays => "checked-arrays",
             Self::CljsWarnings => "cljs-warnings",
-            Self::MacroExpansions => "macro-expansions",
-            Self::MacroNodes => "macro-nodes",
-            Self::MacroTimeoutMs => "macro-timeout-ms",
             Self::MacroMemoryLimit => "macro-memory-limit",
-            Self::MacroPollBudget => "macro-poll-budget",
             Self::CacheLevel => "cache-level",
             Self::ReloadStrategy => "reload-strategy",
             Self::NsRegexp => "ns-regexp",
@@ -1414,14 +1398,10 @@ const COMPILER_OPTIONS: Table = &[
     ),
     ("elide-asserts", Key::Setting(Setting::ElideAsserts)),
     ("load-tests", Key::Setting(Setting::LoadTests)),
-    ("macro-expansions", Key::Setting(Setting::MacroExpansions)),
     (
         "macro-memory-limit",
         Key::Setting(Setting::MacroMemoryLimit),
     ),
-    ("macro-nodes", Key::Setting(Setting::MacroNodes)),
-    ("macro-poll-budget", Key::Setting(Setting::MacroPollBudget)),
-    ("macro-timeout-ms", Key::Setting(Setting::MacroTimeoutMs)),
     ("optimizations", Key::Setting(Setting::Optimizations)),
     ("pseudo-names", Key::Setting(Setting::PseudoNames)),
     ("runtime-key", Key::Setting(Setting::RuntimeKey)),
@@ -1473,6 +1453,8 @@ impl MapKind {
 
 /// Shadow-cljs keys with no light-cljs equivalent, sorted, with the reason
 /// and what to use instead ("Deviations from shadow-cljs").
+/// Why a macro limit light-cljs once had is not a key.
+const REMOVED_MACRO_LIMIT: &str = "this limit was removed, so remove the key: a build has no deadline and no cap on macro expansions or the forms they generate, only :macro-memory-limit";
 const NO_EQUIVALENT: &[(&str, &str)] = &[
     (
         "after-load",
@@ -1541,6 +1523,10 @@ const NO_EQUIVALENT: &[(&str, &str)] = &[
         "light-cljs resolves no JavaScript packages; let the host or a bundler supply them",
     ),
     ("jvm-opts", "light-cljs runs no JVM"),
+    ("macro-expansions", REMOVED_MACRO_LIMIT),
+    ("macro-nodes", REMOVED_MACRO_LIMIT),
+    ("macro-poll-budget", REMOVED_MACRO_LIMIT),
+    ("macro-timeout-ms", REMOVED_MACRO_LIMIT),
     (
         "output-feature-set",
         "light-cljs writes one kind of output, ES modules, so there is no feature set to choose",
@@ -2147,11 +2133,7 @@ impl Validator {
             Setting::CompileThreads
             | Setting::CacheRetention
             | Setting::FsWatchLoopWait
-            | Setting::MacroExpansions
-            | Setting::MacroNodes
-            | Setting::MacroTimeoutMs
-            | Setting::MacroMemoryLimit
-            | Setting::MacroPollBudget => {
+            | Setting::MacroMemoryLimit => {
                 expect(positive_integer(value).is_some(), "a positive integer")
             }
             Setting::HttpPort => expect(port(value).is_some(), "a port number, 0 to 65535"),
@@ -3052,7 +3034,6 @@ fn combine(lower: Option<Slot>, upper: Option<Slot>) -> Option<Slot> {
 /// root ("Schema"). Dev builds run at none semantics and with ClojureScript's
 /// warnings, so dev's `:optimizations` is `:none` and `:cljs-warnings` true.
 fn defaults(mode: BuildMode) -> Slots {
-    let limits = crate::MacroLimits::default();
     let evaluator = crate::evaluator::EvaluatorOptions::default();
     let cache_root = Path::new(crate::compile_cache::DEFAULT_DIR)
         .parent()
@@ -3083,19 +3064,9 @@ fn defaults(mode: BuildMode) -> Slots {
         (Setting::ElideAsserts, ValueKind::Boolean(release)),
         (Setting::LoadTests, ValueKind::Boolean(!release)),
         (Setting::CljsWarnings, ValueKind::Boolean(!release)),
-        (Setting::MacroExpansions, integer(limits.expansions as u128)),
-        (Setting::MacroNodes, integer(limits.generated_nodes as u128)),
-        (
-            Setting::MacroTimeoutMs,
-            integer(evaluator.timeout.as_millis()),
-        ),
         (
             Setting::MacroMemoryLimit,
             integer(evaluator.memory_limit as u128),
-        ),
-        (
-            Setting::MacroPollBudget,
-            integer(u128::from(evaluator.poll_budget)),
         ),
         (Setting::CacheLevel, keyword("all")),
         (Setting::BuildCacheBlockers, ValueKind::Set(Vec::new())),

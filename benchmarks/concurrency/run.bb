@@ -59,9 +59,7 @@
 
 ;; The same limits as benchmarks/penpot.bb, so the probe build is the benchmark build.
 (def command (concat ["/usr/bin/time" "-l" binary "compile" "--esm"
-                      "--macro-expansions" "100000000" "--macro-nodes" "4000000000"
-                      "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
-                      "--macro-poll-budget" "1000000000000"]
+                      "--macro-memory-limit" "4000000000"]
                      (mapcat #(vector "--source-paths" %) roots)
                      ["--entry" entry "--optimize" "none"]
                      ;; A cold build: --no-cache where the cache is on by default.

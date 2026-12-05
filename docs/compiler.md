@@ -2419,7 +2419,7 @@ expansion, `&env :light-cljs/macros` maps qualified symbols to descriptive
 declaration metadata, including user `:arglists` and `:light-cljs/generation`; it
 provides no callable macro or runtime Var. A clean compile refreshes source macro
 state even when its `MacroHost` is reused; assertion settings, evaluator options
-and expansion limits persist.
+and the expansion depth limit persist.
 
 ### Helper demand
 
@@ -2716,17 +2716,12 @@ other keys are absent. Because this compiler emits an expression with a returnin
 final form, standalone/entry tails have `:return` context rather than CLJS's usual
 top-level statement context.
 
-Default `MacroLimits` allow 1,024 expansions and 100,000 generated form nodes per
-compilation, with 64 nested macro expansions (also the hard cap). Expansions
-while compiling compiler-owned bundled libraries (`src/compiler_libraries.rs`)
-do not count against `--macro-expansions` or `--macro-nodes` (including when
-installed from the compiler cache), while staying subject to the nesting depth
-limit, deadline, memory limit, and poll budget; `--stats` still reports every
-executed expansion. A namespace of the same name supplied by an explicit source
-root is user source and is charged normally, as are calls to a bundled
-library's macros inside user namespaces. Generated
+Default `MacroLimits` allow 64 nested macro expansions (also the hard cap).
+Nothing limits how many expansions a compilation runs or how many form nodes
+they generate, and a compilation has no deadline; `--stats` still reports every
+executed expansion and the peak generated node count. Generated
 runtime analysis has a 128-frame nesting bound. `evaluator_options` configures
-engine memory, stack, timeout and polling bounds. V8 starts with a collection
+engine memory and stack bounds and an optional deadline, which no command sets. V8 starts with a collection
 threshold of at most 256 MiB and allows live heaps to grow toward the configured
 budget. The budget combines the JavaScript heap and fixed-length buffer backing
 stores, including shared buffers. The macro realm restricts resizable buffers

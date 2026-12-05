@@ -1117,16 +1117,9 @@ fn generated_200k_simplifier_stats_match_across_jobs() {
     use light_cljs::scheduler::Slots;
     use light_cljs::{MacroHost, prepare_owned_application_with_slots};
     use std::path::PathBuf;
-    use std::time::Duration;
 
-    let projects: &[(&str, &[&str], usize, usize, usize)] = &[
-        (
-            "workload-200k-seed42",
-            &["src", "macros"],
-            10_000_000,
-            1_000_000_000,
-            2_147_483_648,
-        ),
+    let projects: &[(&str, &[&str], usize)] = &[
+        ("workload-200k-seed42", &["src", "macros"], 2_147_483_648),
         (
             "re-frame-200k-seed42",
             &[
@@ -1136,13 +1129,11 @@ fn generated_200k_simplifier_stats_match_across_jobs() {
                 "lib/light/compat",
                 "lib/light/re-frame",
             ],
-            100_000_000,
-            4_000_000_000,
             4_000_000_000,
         ),
     ];
 
-    for &(name, subdirs, expansions, nodes, mem_limit) in projects {
+    for &(name, subdirs, mem_limit) in projects {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("research/shadow-credibility/projects")
             .join(name);
@@ -1150,11 +1141,7 @@ fn generated_200k_simplifier_stats_match_across_jobs() {
         let roots: Vec<PathBuf> = subdirs.iter().map(|s| root.join(s)).collect();
         let mut host = MacroHost::new();
         host.opaque_packages = true;
-        host.limits.expansions = expansions;
-        host.limits.generated_nodes = nodes;
         host.evaluator_options.memory_limit = mem_limit;
-        host.evaluator_options.poll_budget = 1_000_000_000_000;
-        host.evaluator_options.timeout = Duration::from_secs(3600);
         let mut warnings = Vec::new();
         let base = analyze_namespace_entry(
             "workload.main",

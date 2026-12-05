@@ -166,7 +166,7 @@ fn traversal_limits_and_session_recovery() {
         assert_eq!(e.number(e.evaluate_js("40+2").unwrap()).unwrap(), 42.0);
         let infinite = sources.compile("(w/postwalk identity (range))");
         let e = Evaluator::new(EvaluatorOptions {
-            poll_budget: 1000,
+            timeout: std::time::Duration::from_millis(1500),
             ..Default::default()
         })
         .unwrap();
@@ -499,18 +499,6 @@ fn compiler_owned_data_readers_keep_source_order_origins_and_typed_results() {
     assert!(
         matches!(form.data().inspect(), light_cljs::compiler_data::DatumView::Double(n) if n == 2.0)
     );
-    let mut bounded = MacroHost::new();
-    bounded.limits.generated_nodes = 5;
-    bounded
-        .register_compiler_data_reader(Name::new(None, "size"), "(fn [x] [x x x])")
-        .unwrap();
-    let input = Source::new("bounded-reader.cljs", "#size 1");
-    assert!(bounded.read_compiler_form(&input).unwrap().is_some());
-    let error = bounded.read_compiler_form(&input).unwrap_err();
-    assert!(error.message.contains("generated-node limit"));
-    assert_eq!(error.span.text(), "#size 1");
-    // A fresh compilation resets cumulative output and failed reader state.
-    assert!(compile_with_macros("#size 1", &mut bounded).is_ok());
 }
 
 #[cfg(light_v8)]
@@ -523,13 +511,11 @@ fn compiler_data_readers_report_conversion_and_execution_limits() {
     use std::time::Duration;
 
     let mut host = MacroHost::new();
-    host.limits.generated_nodes = 5;
     host.evaluator_options.timeout = Duration::from_secs(2);
     host.register_compiler_data_reader(
         Name::new(None, "bounded"),
         "(fn [x] (case x
                    0 :ok
-                   1 [x x x x x]
                    2 (reduce (fn [nested _] [nested]) x (range 129))
                    (loop [] (recur))))",
     )
@@ -539,10 +525,6 @@ fn compiler_data_readers_report_conversion_and_execution_limits() {
         host.read_compiler_form(&Source::new("reader-limits.cljs", text))
     };
     assert!(read(&mut host, "#bounded 0").unwrap().is_some());
-    let error = read(&mut host, "#bounded 1").unwrap_err();
-    assert!(error.message.contains("node limit at "), "{error}");
-    assert_eq!(error.span.text(), "#bounded 1");
-    host.limits.generated_nodes = 1000;
     let error = read(&mut host, "#bounded 2").unwrap_err();
     assert!(error.message.contains("depth limit at "), "{error}");
     assert_eq!(error.span.text(), "#bounded 2");

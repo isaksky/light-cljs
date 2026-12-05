@@ -653,7 +653,7 @@ fn build_in(
 ) -> Result<Bootstrap, String> {
     let cached = if cache { UNITS.get() } else { None };
     // Compiling the units is the process's work, not the build's: the
-    // engine's deadline and poll budget stand still meanwhile, so a build
+    // engine's deadline, where an embedder set one, stands still meanwhile, so a build
     // is charged only for installing them, the same whether or not the
     // process compiled them before (light-cljs-378). Their text depends on
     // no engine or setting.
@@ -779,8 +779,8 @@ impl MacroHost {
         // cannot observe the compiler-owned map during construction. Source
         // macros and reader wrappers continue to receive the complete view.
         let unused = DataBuilder.nil();
-        // Half the node limit, as each conversion takes at most the
-        // limit ([`MacroHost::expand_javascript`]).
+        // Half the conversion node limit, as each conversion takes at
+        // most that limit ([`MacroHost::expand_javascript`]).
         let mut remaining = self.conversion_node_limit() / 2;
         let budget = remaining;
         let env = if !declaration.reads_environment
@@ -1315,7 +1315,7 @@ impl MacroHost {
     /// an extension bundle that converting the rest could demand or call
     /// ([`crate::compilation_session::reaches_environment_data`],
     /// light-cljs-433). When [`MacroHost::measures_work`] is active, the full
-    /// environment's sound node budget is charged before returning the
+    /// environment's sound node count is recorded before returning the
     /// projected view, matching core-macro elision (light-cljs-1102).
     fn reader_view(
         &self,
@@ -1336,8 +1336,8 @@ impl MacroHost {
         {
             return None;
         }
-        // Half the node limit, as each conversion takes at most the limit
-        // ([`MacroHost::expand_javascript`]).
+        // Half the conversion node limit, as each conversion takes at most
+        // that limit ([`MacroHost::expand_javascript`]).
         let mut remaining = self.conversion_node_limit() / 2;
         let budget = remaining;
         if !elidable_map_environment(
@@ -1418,11 +1418,7 @@ mod tests {
     }
 
     fn control() -> crate::evaluator::ExecutionControl {
-        crate::evaluator::ExecutionControl::new(&crate::evaluator::EvaluatorOptions {
-            poll_budget: u64::MAX,
-            ..Default::default()
-        })
-        .unwrap()
+        crate::evaluator::ExecutionControl::new(&Default::default()).unwrap()
     }
 
     /// The elision check with kept collection sizes gives the complete
@@ -1506,25 +1502,6 @@ mod tests {
             &env, &mut 2051, 128, &control, &sizes
         ));
         assert!(sizes.borrow().recent.is_empty());
-    }
-
-    #[cfg(light_v8)]
-    #[test]
-    fn compiling_uncached_bootstrap_units_is_exempt_from_the_build_poll_budget() {
-        use crate::evaluator::{BuildResources, EvaluatorOptions};
-
-        // The bundled sequence sources can compile without entering V8.
-        // Expand the installed doto macro during their analysis so this build
-        // would spend more than its poll budget before installing the result.
-        let sequence_source = SEQUENCES.to_owned() + &"\n(doto 1)".repeat(256);
-        let options = EvaluatorOptions {
-            poll_budget: 1_500,
-            ..Default::default()
-        };
-        let resources = BuildResources::new(&options, 1, false).unwrap();
-        let evaluator = Rc::new(Evaluator::new_for_build(options, &resources, true).unwrap());
-        build_in(evaluator, false, &sequence_source).unwrap();
-        resources.control.poll().unwrap();
     }
 
     #[test]
@@ -1686,28 +1663,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(light_v8)]
-    fn unused_core_environment_keeps_conversion_limits_and_host_recovery() {
-        let mut host = MacroHost::new();
-        host.limits.generated_nodes = 200;
-        let bindings = (0..20)
-            .map(|i| format!("x{i} {i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let source = format!("(let* [{bindings}] (doto 42))");
-        let error = crate::compile_with_macros(&source, &mut host)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("compiler input conversion limit"), "{error}");
-        assert!(error.contains("macro cljs.core/doto"), "{error}");
-        host.limits.generated_nodes = 100_000;
-        let js = crate::compile_with_macros("(doto 42)", &mut host).unwrap();
-        let evaluator = Evaluator::new(Default::default()).unwrap();
-        let value = evaluator.evaluate_js(&js).unwrap();
-        assert_eq!(evaluator.number(value).unwrap(), 42.0);
-    }
-
-    #[test]
     fn unused_core_environment_keeps_literal_conversion_failures() {
         let check = |mut host: MacroHost| {
             let error = crate::compile_with_macros(
@@ -1830,15 +1785,10 @@ mod tests {
         // and expands its forms, the shape that produced the intermittent
         // engine crash (light-cljs-156).
         let mut host = MacroHost::new();
-        let evaluator = Evaluator::new(crate::evaluator::EvaluatorOptions {
-            poll_budget: u64::MAX,
-            ..crate::evaluator::EvaluatorOptions::default()
-        })
-        .unwrap();
+        let evaluator = Evaluator::new(Default::default()).unwrap();
         let control = evaluator.control();
         host.tables.interactive = true;
         host.engine.interactive_control = Some(control.clone());
-        host.evaluator_options.poll_budget = u64::MAX;
         host.evaluator_options.timeout = Duration::from_secs(10);
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));

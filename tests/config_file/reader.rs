@@ -188,6 +188,22 @@ fn error_rows() -> Vec<(String, String)> {
          default export, and the entry namespace runs when it loads; call the function from \
          there",
     );
+    // The macro limits that were removed say so (December 2026).
+    for key in [
+        "macro-expansions",
+        "macro-nodes",
+        "macro-timeout-ms",
+        "macro-poll-budget",
+    ] {
+        row(
+            option(&format!(":{key} 5000000")),
+            &format!(
+                "light-cljs.edn:7:23: :{key} in :compiler-options of build :app: this limit was \
+                 removed, so remove the key: a build has no deadline and no cap on macro \
+                 expansions or the forms they generate, only :macro-memory-limit"
+            ),
+        );
+    }
     row(
         option(":infer-externs :auto"),
         "light-cljs.edn:7:23: :infer-externs in :compiler-options of build :app: light-cljs \
@@ -719,11 +735,7 @@ fn type_rows() -> Vec<(String, String)> {
             40,
             "a map of qualified symbol to boolean, number or string",
         ),
-        ("macro-expansions", "0", 41, "a positive integer"),
-        ("macro-nodes", "-5", 36, "a positive integer"),
-        ("macro-timeout-ms", "1.5", 41, "a positive integer"),
         ("macro-memory-limit", "\"64M\"", 43, "a positive integer"),
-        ("macro-poll-budget", "1N", 42, "a positive integer"),
     ] {
         row(
             option(&format!(":{key} {value}")),

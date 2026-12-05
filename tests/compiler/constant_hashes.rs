@@ -24,8 +24,6 @@ use light_cljs::{
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
-#[cfg(light_v8)]
-use std::time::Duration;
 
 fn program(source: &str) -> Program {
     analyze_source(source, &parse(source).unwrap())
@@ -85,8 +83,6 @@ fn node(script: &str) -> String {
 fn embedded(expression: &str) -> String {
     let evaluator = Evaluator::new(EvaluatorOptions {
         memory_limit: 1 << 30,
-        poll_budget: u64::MAX,
-        timeout: Duration::from_secs(300),
         ..EvaluatorOptions::default()
     })
     .unwrap();

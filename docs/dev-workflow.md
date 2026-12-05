@@ -1065,9 +1065,9 @@ The deliberate differences between a dev build (and the session) and a
   later.
 - Analysis uses warning mode: undeclared Vars and arity conflicts are
   warnings, and the code runs as upstream's would.
-- Watch resets the macro expansion and generated-node counts at the start of
-  each step. All namespaces in the step share those limits. Each namespace
-  reload gets a fresh macro deadline and poll budget.
+- A watch step has no deadline and no limit on macro expansions or the forms
+  they generate, only the macro memory limit. A step that never ends holds
+  the watch until you stop it.
 - Reflection is always available: namespaces register themselves as below
   `advanced`.
 - Runtime `eval` and `load-file` work in the embedded V8 session, where the

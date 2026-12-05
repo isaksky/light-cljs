@@ -901,36 +901,13 @@ const DOSEQ_CHUNK: &str = "c__0_6__auto__";
 
 /// The names an expansion allocates in order: a first pass with `dry`
 /// records their prefixes, so that one `gensym` call allocates them, and a
-/// second pass takes them. A pass that builds only a `doseq` expansion's
-/// [`Shape`] allocates none: each name is its prefix.
+/// second pass takes them.
 struct Names {
     dry: Option<Vec<&'static str>>,
     allocated: std::vec::IntoIter<Datum>,
-    shape: Option<Shape>,
 }
-/// What [`doseq_shape`] keeps while it builds: the steps it built, by the
-/// pairs left and the `recur` form they end in (none, a binding's or its
-/// chunk loop's), which the names no longer tell apart, so that each is
-/// built once and shared; and how the definition splices the lists that
-/// splice ([`Piece`]), by their identity.
-#[derive(Default)]
-struct Shape {
-    steps: std::collections::HashMap<(usize, u8), (bool, Datum)>,
-    pieces: Pieces,
-}
-/// The lists of an expansion that splice, by identity, with their pieces.
-type Pieces = std::collections::HashMap<usize, Vec<Piece>>;
 impl Names {
-    /// Note that the definition builds `list` from `pieces`.
-    fn splice(&mut self, list: &Datum, pieces: Vec<Piece>) {
-        if let Some(shape) = &mut self.shape {
-            shape.pieces.insert(list.identity(), pieces);
-        }
-    }
     fn next(&mut self, prefix: &'static str) -> Datum {
-        if self.shape.is_some() {
-            return symbol(prefix);
-        }
         match &mut self.dry {
             Some(prefixes) => {
                 prefixes.push(prefix);
@@ -1177,18 +1154,6 @@ fn doseq_pairs(bindings: &Datum) -> Option<&[Datum]> {
     valid.then_some(exprs)
 }
 
-/// The pairs of a `for` or `doseq` of more pairs than conversion levels
-/// that decide what the engine's conversion of its expansion refuses,
-/// which nests past [`DEPTH`] levels: each pair nests the forms of the
-/// pairs after it a level deeper at least, and the conversion visits a
-/// form's first item and so the forms that nest deepest before the items
-/// that follow them, so that it refuses the expansion of these pairs, down
-/// to a level past [`DEPTH`], where it refuses the whole.
-#[cfg(all(test, light_v8))]
-fn deep_pairs(pairs: &[Datum]) -> &[Datum] {
-    &pairs[..pairs.len().min(2 * (DEPTH + 2))]
-}
-
 /// `sequence-doseq` leaves large expansions to the engine.
 fn sequence_doseq(
     bindings: &Datum,
@@ -1214,9 +1179,8 @@ fn sequence_doseq(
     let mut dry = Names {
         dry: Some(Vec::new()),
         allocated: Vec::new().into_iter(),
-        shape: None,
     };
-    doseq_step(&mut dry, None, 0, exprs, body);
+    doseq_step(&mut dry, None, exprs, body);
     let prefixes = dry.dry.unwrap();
     let allocated = if prefixes.is_empty() {
         Vec::new()
@@ -1226,79 +1190,25 @@ fn sequence_doseq(
     let mut names = Names {
         dry: None,
         allocated: allocated.into_iter(),
-        shape: None,
     };
-    Ok(Some(doseq_step(&mut names, None, 0, exprs, body).1))
-}
-
-/// The shape of the expansion of a `doseq` with the binding `bindings` and
-/// body `body` (`None` where [`doseq_pairs`] declines it, and of its
-/// [`deep_pairs`] only), which the emulation of the engine's conversion
-/// walks ([`wide_sequence`]): its forms
-/// with each name its prefix, so that the two steps the definition builds
-/// at each binding, which differ only in names, are one shared subtree and
-/// the shape takes room in its pairs rather than in its expansion's size;
-/// and the pieces of its lists that splice.
-#[cfg(all(test, light_v8))]
-fn doseq_shape(bindings: &Datum, body: &[Datum]) -> Option<(Datum, Pieces)> {
-    let exprs = deep_pairs(doseq_pairs(bindings)?);
-    let mut names = Names {
-        dry: None,
-        allocated: Vec::new().into_iter(),
-        shape: Some(Shape::default()),
-    };
-    let (_, form) = doseq_step(&mut names, None, 0, exprs, body);
-    Some((form, names.shape.unwrap().pieces))
-}
-
-/// The definition's `step` on the pairs `exprs`, whose `recur` form is
-/// `recform`, of the kind `ends` (none, a binding's or its chunk loop's,
-/// which a [`Shape`] tells apart): whether the form needs its caller's
-/// `recur`, and the form.
-fn doseq_step(
-    names: &mut Names,
-    recform: Option<Datum>,
-    ends: u8,
-    exprs: &[Datum],
-    body: &[Datum],
-) -> (bool, Datum) {
-    if let Some(built) = names
-        .shape
-        .as_ref()
-        .and_then(|shape| shape.steps.get(&(exprs.len(), ends)))
-    {
-        return built.clone();
-    }
-    let step = doseq_step_built(names, recform, ends, exprs, body);
-    if let Some(shape) = &mut names.shape {
-        shape.steps.insert((exprs.len(), ends), step.clone());
-    }
-    step
+    Ok(Some(doseq_step(&mut names, None, exprs, body).1))
 }
 
 /// `(form... ~@(when needrec [recform]))`, the lists of [`doseq_step`] that
 /// end with the `recur` form where their step needs it.
-fn doseq_again(names: &mut Names, needrec: bool, form: Vec<Datum>, recform: &Datum) -> Datum {
-    let mut pieces = vec![Piece::One; form.len()];
-    pieces.push(if needrec {
-        Piece::Vector(1)
-    } else {
-        Piece::Empty
-    });
+fn doseq_again(needrec: bool, form: Vec<Datum>, recform: &Datum) -> Datum {
     let mut form = form;
     if needrec {
         form.push(recform.clone());
     }
-    let form = list(form);
-    names.splice(&form, pieces);
-    form
+    list(form)
 }
 
-/// [`doseq_step`], building the step.
-fn doseq_step_built(
+/// The definition's `step` on the pairs `exprs`, whose `recur` form is
+/// `recform`: whether the form needs its caller's `recur`, and the form.
+fn doseq_step(
     names: &mut Names,
     recform: Option<Datum>,
-    ends: u8,
     exprs: &[Datum],
     body: &[Datum],
 ) -> (bool, Datum) {
@@ -1306,33 +1216,29 @@ fn doseq_step_built(
         let mut done = vec![symbol("do")];
         done.extend(body.iter().cloned());
         done.push(C.nil());
-        let done = list(done);
-        names.splice(&done, vec![Piece::One, Piece::Rest(body.len()), Piece::One]);
-        return (true, done);
+        return (true, list(done));
     };
     let v = &rest[0];
     let seq = names.next("seq__");
     let keyword = matches!(k.kind(), DatumKind::Keyword(_));
-    let (recform, ends) = if keyword {
-        (recform, ends)
+    let recform = if keyword {
+        recform
     } else {
-        let recform = list(vec![
+        Some(list(vec![
             symbol("recur"),
             list(vec![core("next"), seq.clone()]),
             C.nil(),
             number(0.0),
             number(0.0),
-        ]);
-        (Some(recform), 1)
+        ]))
     };
-    let (needrec, subform) = doseq_step(names, recform.clone(), ends, &rest[1..], body);
+    let (needrec, subform) = doseq_step(names, recform.clone(), &rest[1..], body);
     let recform_datum = || recform.clone().unwrap_or_else(|| C.nil());
     match modifier(k) {
         Some("let") => (needrec, list(vec![core("let"), v.clone(), subform])),
         Some("while") => (
             false,
             doseq_again(
-                names,
                 needrec,
                 vec![core("when"), v.clone(), subform],
                 &recform_datum(),
@@ -1343,12 +1249,7 @@ fn doseq_step_built(
             list(vec![
                 symbol("if"),
                 v.clone(),
-                doseq_again(
-                    names,
-                    needrec,
-                    vec![symbol("do"), subform],
-                    &recform_datum(),
-                ),
+                doseq_again(needrec, vec![symbol("do"), subform], &recform_datum()),
                 recform_datum(),
             ]),
         ),
@@ -1368,11 +1269,10 @@ fn doseq_step_built(
                 list(vec![core("inc"), i.clone()]),
             ]);
             let (_, subform_chunk) =
-                doseq_step(names, Some(recform_chunk.clone()), 2, &rest[1..], body);
+                doseq_step(names, Some(recform_chunk.clone()), &rest[1..], body);
             let clojure = |name| C.symbol(Name::new(Some("clojure.core"), name));
             let recform = recform_datum();
             let chunk_body = doseq_again(
-                names,
                 needrec,
                 vec![
                     core("let"),
@@ -1385,7 +1285,6 @@ fn doseq_step_built(
                 &recform_chunk,
             );
             let seq_body = doseq_again(
-                names,
                 needrec,
                 vec![
                     core("let"),
@@ -1488,347 +1387,6 @@ fn within(datum: &Datum, room: usize) -> Option<usize> {
     Some(nodes)
 }
 
-/// Where a syntax-quoted list of a definition takes its items from, as
-/// the engine builds it: `(seq (concat (list a) b ...))`, so that its
-/// lazy sequences, which the engine's conversion back realizes and
-/// charges, follow from its pieces ([`quoted_steps`]).
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(all(test, light_v8)), allow(dead_code))]
-enum Piece {
-    /// `~x`, or a form: one item.
-    One,
-    /// `~@x` of `nil`.
-    Empty,
-    /// `~@body`: the macro's rest argument, of so many items.
-    Rest(usize),
-    /// `~@[x ...]`: a vector of so many items.
-    Vector(usize),
-}
-
-/// What the engine's conversion charges, beyond its nodes, to read a
-/// syntax-quoted list of `pieces` (js_runtime.js, `encode`): each item
-/// takes a step of the sequence, then the lazy sequences that reaching it
-/// realizes; the end takes a step and the lazy sequences after the last
-/// item. These are the lazy sequences for each item, and those at the end.
-///
-/// `concat` of one piece is the piece, and of two the lazy sequence
-/// `concatTwo` builds, whose `seq` the list is: its first item is read,
-/// the first of the second piece behind one lazy sequence, and the second
-/// piece's rest as that piece. Of more, `concatMany` over `concatTwo` of
-/// the first two: after the first item, each item of a piece is behind one
-/// lazy sequence (none for the rest of a vector's chunk), and the first of
-/// a piece after the second behind one more for each piece it passed into
-/// on its way; the end is behind one, and one for each piece after the
-/// last item.
-#[cfg(all(test, light_v8))]
-fn quoted_steps(pieces: &[Piece]) -> (Vec<u32>, u32) {
-    let length = |piece: &Piece| match *piece {
-        Piece::One => 1,
-        Piece::Empty => 0,
-        Piece::Rest(n) | Piece::Vector(n) => n,
-    };
-    let mut lazies = Vec::new();
-    if pieces.len() <= 2 {
-        // Only templates of single items splice two pieces or fewer.
-        debug_assert!(pieces.iter().all(|piece| matches!(piece, Piece::One)));
-        lazies.extend((0..pieces.len() as u32).map(|index| index.min(1)));
-        return (lazies, 0);
-    }
-    let mut entered = 0;
-    for (index, piece) in pieces.iter().enumerate() {
-        if index >= 2 {
-            entered += 1;
-        }
-        for item in 0..length(piece) {
-            lazies.push(if lazies.is_empty() {
-                0
-            } else if item == 0 {
-                1 + entered
-            } else {
-                u32::from(!matches!(piece, Piece::Vector(_)))
-            });
-            entered = 0;
-        }
-    }
-    if lazies.is_empty() {
-        // `(sequence nil)`: the empty list.
-        return (lazies, 0);
-    }
-    (lazies, 1 + entered)
-}
-
-/// How the engine holds the lists of a form it converts back, which
-/// decides what reading them charges beyond their nodes.
-#[cfg(all(test, light_v8))]
-#[derive(Clone, Copy)]
-enum Lists<'a> {
-    /// Uncounted: what the conversion charges for the nodes alone.
-    #[allow(dead_code)]
-    Nodes,
-    /// Decoded from compiler data, as a call is: each item takes a step,
-    /// and the end one more.
-    Decoded,
-    /// An expansion of a definition that builds every list of its own with
-    /// syntax quote: the call's data (`arguments`, by identity) as
-    /// decoded, and its own lists as [`quoted_steps`] says, of `pieces`
-    /// where they splice and of single items elsewhere.
-    Quoted {
-        arguments: &'a std::collections::HashSet<usize>,
-        pieces: &'a Pieces,
-    },
-}
-
-/// Why an emulated conversion stops.
-#[cfg(all(test, light_v8))]
-#[derive(Debug, PartialEq)]
-enum Stop {
-    /// What the engine's conversion refuses, and where, as it reports it.
-    Refused(String),
-    /// Where the engine's order is its hashes' (a set, or a map of more
-    /// than eight entries, or keys it may merge), or a form it converts
-    /// in ways this does not follow: what it refuses cannot be told.
-    Unknown,
-}
-
-/// The engine's conversion of a form back to compiler data under the node
-/// limit (js_runtime.js `compilerFormBridge`, `encode`), emulated: it
-/// visits each node before its children (a map's keys before their
-/// values) and its metadata last, charging every node and every step of a
-/// sequence ([`Lists`]) to `remaining`, and refuses the first charge past
-/// it (`node limit`, `sequence limit` or, for a lazy sequence,
-/// `lazy realization failure`, at the path of the node or the list), a
-/// node deeper than [`DEPTH`] (`depth limit`), and a missing argument
-/// (`undefined`, [`MISSING`]).
-#[cfg(all(test, light_v8))]
-struct Conversion<'a> {
-    remaining: usize,
-    lists: Lists<'a>,
-}
-#[cfg(all(test, light_v8))]
-impl Conversion<'_> {
-    /// What converting `datum` refuses under the node limit `nodes`, if
-    /// anything.
-    fn run(datum: &Datum, nodes: usize, lists: Lists<'_>) -> Result<(), Stop> {
-        let mut conversion = Conversion {
-            remaining: nodes,
-            lists,
-        };
-        conversion.visit(datum, &mut "$".to_owned(), 0)
-    }
-    fn charge(&mut self, what: &str, path: &str) -> Result<(), Stop> {
-        match self.remaining.checked_sub(1) {
-            Some(remaining) => {
-                self.remaining = remaining;
-                Ok(())
-            }
-            None => Err(Stop::Refused(format!("{what} at {path}"))),
-        }
-    }
-    /// Visit `datum`, a child of the node at `path` and `depth`, at the
-    /// path that `part` extends it with.
-    fn child(
-        &mut self,
-        path: &mut String,
-        depth: usize,
-        part: std::fmt::Arguments<'_>,
-        datum: &Datum,
-    ) -> Result<(), Stop> {
-        let length = path.len();
-        std::fmt::Write::write_fmt(path, part).expect("a string");
-        let visited = self.visit(datum, path, depth + 1);
-        path.truncate(length);
-        visited
-    }
-    fn visit(&mut self, datum: &Datum, path: &mut String, depth: usize) -> Result<(), Stop> {
-        self.charge("node limit", path)?;
-        if depth > DEPTH {
-            return Err(Stop::Refused(format!("depth limit at {path}")));
-        }
-        match datum.kind() {
-            DatumKind::Symbol(name) if *name == Name::new(None, MISSING) => {
-                return Err(Stop::Refused(format!("undefined at {path}")));
-            }
-            DatumKind::Collection { kind, children } => match kind {
-                CollectionKind::List | CollectionKind::AnonymousFn => {
-                    let steps = match self.lists {
-                        Lists::Nodes => None,
-                        Lists::Decoded => Some((vec![0; children.len()], 0)),
-                        Lists::Quoted { arguments, pieces } => {
-                            Some(if arguments.contains(&datum.identity()) {
-                                (vec![0; children.len()], 0)
-                            } else if let Some(pieces) = pieces.get(&datum.identity()) {
-                                quoted_steps(pieces)
-                            } else {
-                                quoted_steps(&vec![Piece::One; children.len()])
-                            })
-                        }
-                    };
-                    for (index, item) in children.iter().enumerate() {
-                        if let Some((lazies, _)) = &steps {
-                            self.charge("sequence limit", path)?;
-                            for _ in 0..lazies[index] {
-                                self.charge("lazy realization failure", path)?;
-                            }
-                        }
-                        self.child(path, depth, format_args!("[{index}]"), item)?;
-                    }
-                    if let Some((_, end)) = steps {
-                        self.charge("sequence limit", path)?;
-                        for _ in 0..end {
-                            self.charge("lazy realization failure", path)?;
-                        }
-                    }
-                }
-                CollectionKind::Vector => {
-                    for (index, item) in children.iter().enumerate() {
-                        self.child(path, depth, format_args!("[{index}]"), item)?;
-                    }
-                }
-                CollectionKind::Map | CollectionKind::Set => {
-                    let map = *kind == CollectionKind::Map;
-                    // The engine decodes keys it finds equal into one entry.
-                    let Some(entries) = engine_entries(children, map) else {
-                        return Err(Stop::Unknown);
-                    };
-                    if map && children.len() <= 16 {
-                        // An array map of up to eight keys keeps their order.
-                        for (index, (key, value)) in entries.iter().enumerate() {
-                            self.child(path, depth, format_args!(".key[{index}]"), key)?;
-                            if let Some(value) = value {
-                                self.child(path, depth, format_args!(".value[{index}]"), value)?;
-                            }
-                        }
-                    } else {
-                        // In the engine's order only the whole is known.
-                        let mut whole = Conversion {
-                            remaining: self.remaining,
-                            lists: self.lists,
-                        };
-                        for item in entries
-                            .iter()
-                            .flat_map(|(key, value)| std::iter::once(*key).chain(*value))
-                        {
-                            whole
-                                .visit(item, path, depth + 1)
-                                .map_err(|_| Stop::Unknown)?;
-                        }
-                        self.remaining = whole.remaining;
-                    }
-                }
-            },
-            DatumKind::CompilerLiteral { kind, payload } => {
-                use crate::compiler_data::CompilerLiteralKind as K;
-                match kind {
-                    K::BigInteger => {}
-                    K::Regex | K::Uuid => {
-                        self.child(path, depth, format_args!(".payload"), payload)?
-                    }
-                    _ => return Err(Stop::Unknown),
-                }
-            }
-            _ => {}
-        }
-        if let Some(metadata) = datum.metadata() {
-            self.child(path, depth, format_args!(".meta"), &metadata)?;
-        }
-        Ok(())
-    }
-}
-
-/// The entries the engine decodes a map's `children` (keys and values
-/// in turn, `map`) or a set's into: a key it finds equal to an earlier one
-/// keeps the earlier key and its place and replaces the value. `None`
-/// where it may find keys equal that this cannot tell: two collections, as
-/// it compares them by value, or two `NaN`s. Numbers it compares as
-/// numbers (`1` and `1.0`, `0` and `-0.0` are one key), characters and
-/// strings as strings, symbols by name.
-#[cfg(all(test, light_v8))]
-fn engine_entries(children: &[Datum], map: bool) -> Option<Vec<(&Datum, Option<&Datum>)>> {
-    #[derive(PartialEq, Eq, Hash)]
-    enum Key {
-        Primitive(Primitive),
-        Symbol(Name),
-        Other,
-    }
-    let key = |datum: &Datum| match (primitive(datum), datum.kind()) {
-        (Some(Primitive::Number(bits)), _) if f64::from_bits(bits) == 0.0 => {
-            Key::Primitive(Primitive::Number(0f64.to_bits()))
-        }
-        (Some(value), _) => Key::Primitive(value),
-        (None, DatumKind::Symbol(name)) => Key::Symbol(name.clone()),
-        _ => Key::Other,
-    };
-    let nan = Key::Primitive(Primitive::Number(f64::NAN.to_bits()));
-    // Each key's entry, by the key.
-    let mut keys: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
-    let mut entries: Vec<(&Datum, Option<&Datum>)> = Vec::new();
-    for pair in children.chunks(if map { 2 } else { 1 }) {
-        let k = key(&pair[0]);
-        match keys.entry(k) {
-            std::collections::hash_map::Entry::Occupied(seen)
-                if *seen.key() == Key::Other || *seen.key() == nan =>
-            {
-                return None;
-            }
-            std::collections::hash_map::Entry::Occupied(seen) => {
-                entries[*seen.get()].1 = pair.get(1);
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(entries.len());
-                entries.push((&pair[0], pair.get(1)));
-            }
-        }
-    }
-    Some(entries)
-}
-
-/// What the V8 build's engine makes of the call `call` of `doseq`, which
-/// [`expand`] declines for the names its expansion would allocate (or
-/// would expand, below that) or for its pairs, or of `for`, which it
-/// declines for its pairs, under the node limit `nodes`: it converts the
-/// call, takes a snapshot of it (the call converted back, as decoded),
-/// runs the definition and converts the expansion back.
-#[cfg(all(test, light_v8))]
-fn wide_sequence(name: &str, call: &Datum, nodes: usize) -> Result<(), Stop> {
-    let args = children(call).get(1..).unwrap_or_default();
-    let Some((bindings, body)) = args.split_first() else {
-        return Err(Stop::Unknown);
-    };
-    let deep = children(bindings).len() / 2 > DEPTH;
-    let shape = match name {
-        "doseq" => doseq_shape(bindings, body),
-        // `for` has a native expansion of up to that many pairs.
-        "for" if deep && is_vector(bindings) => {
-            let mut prefixes =
-                |prefixes: &[&str]| Ok(prefixes.iter().map(|prefix| symbol(prefix)).collect());
-            let body = body.first().cloned().unwrap_or_else(|| symbol(MISSING));
-            for_expansion(deep_pairs(children(bindings)), &body, &mut prefixes)
-                .ok()
-                .flatten()
-                .map(|form| (form, Pieces::new()))
-        }
-        _ => None,
-    };
-    let Some((shape, pieces)) = shape else {
-        return Err(Stop::Unknown);
-    };
-    Conversion::run(call, nodes, Lists::Decoded)?;
-    let mut arguments = Arguments::new(args).identities;
-    arguments.insert(call.identity());
-    let converted = Conversion::run(
-        &shape,
-        nodes,
-        Lists::Quoted {
-            arguments: &arguments,
-            pieces: &pieces,
-        },
-    );
-    if deep && converted.is_ok() {
-        return Err(Stop::Unknown);
-    }
-    converted
-}
-
 /// The names the compile-time runtime's `gensym` gives, one for each of
 /// `prefixes` in order, in this thread's innermost scope of generated
 /// names, allocated from the scope's count without a runtime
@@ -1848,7 +1406,7 @@ fn scope_gensyms(prefixes: &[&str]) -> Result<Vec<Datum>, String> {
 /// What the call `call` of the core macro `name` in `namespace` expands to
 /// here, with stand-ins for the names it would allocate, if
 /// [`crate::MacroHost::expand_core_native`] expands it rather than leaving
-/// it to the engine under the node limit `nodes`: `None` exactly where it
+/// it to the engine: `None` exactly where it
 /// would decline the call. The analyzer's check of macro-free units walks
 /// it in the call's place (light-cljs-432), so that a unit it admits never
 /// leaves a call to the engine. Its shape does not depend on the names: a
@@ -1877,11 +1435,6 @@ pub(crate) fn native_expansion(
     Some(expanded)
 }
 
-/// What stands for an argument the call of a core macro leaves out, which
-/// its definition receives as `undefined`: a symbol no source spells.
-#[cfg(all(test, light_v8))]
-const MISSING: &str = "\u{0}undefined";
-
 impl crate::MacroHost {
     /// Expand the call `form` of the core macro `name`, spelled as `site`
     /// gives it at its span, natively ([`expand`]), charged as the engine
@@ -1900,13 +1453,11 @@ impl crate::MacroHost {
         let exempt = self.budget_exempt();
         let call = form.data();
         // A call the engine's conversion refuses, too deep or larger than the
-        // node limit (which each conversion may take whole), is left to it,
+        // conversion node limit (which each conversion may take whole), is left to it,
         // which fails as it does; so is never one it converts.
         if within(&call, DEPTH).is_none_or(|nodes| nodes > self.conversion_node_limit()) {
             return Ok(None);
         }
-        self.engine
-            .check_expansion_limit(exempt, self.limits.expansions)?;
         // The room the engine's conversion of the call needs, as it notes
         // it ([`crate::macro_host::MacroHost::expand_javascript`]), so a
         // namespace's accounting admits it where this expands it. Its
@@ -1938,11 +1489,7 @@ impl crate::MacroHost {
             span: span.clone(),
             exempt,
         });
-        self.engine.charge_expansion(
-            exempt,
-            nodes,
-            (self.limits.expansions, self.limits.generated_nodes),
-        )?;
+        self.engine.charge_expansion(exempt, nodes);
         Ok(Some(expanded))
     }
 }
@@ -2042,7 +1589,7 @@ mod tests {
         let expanded = {
             let _names = crate::generated_names::enter_namespace(7);
             let before = host.engine.expansions.get();
-            let shape = native_expansion(&name, &call.data(), "user", host.limits.generated_nodes);
+            let shape = native_expansion(&name, &call.data(), "user", host.conversion_node_limit());
             let expanded = host
                 .expand_core_native(&name, &call, "user", (&name, &(0..source.len())))
                 .unwrap();
@@ -2280,22 +1827,6 @@ mod tests {
     }
 
     #[test]
-    fn calls_the_engine_cannot_convert_are_left_to_it_and_their_room_noted() {
-        let mut host = MacroHost::new();
-        host.limits.generated_nodes = 100;
-        let zeros = vec!["0"; 200].join(" ");
-        // The engine's conversion of the call fails, for an argument the
-        // expansion discards as for one it keeps.
-        compare(&mut host, &format!("(if-let [x true] 1 2 [{zeros}])"));
-        compare(&mut host, &format!("(when x [{zeros}])"));
-        host.limits.generated_nodes = 100_000;
-        host.engine.work.measuring.set(true);
-        let before = host.engine.work.node_peak.get();
-        compare(&mut host, &format!("(when x [{zeros}])"));
-        assert!(host.engine.work.node_peak.get() >= before.max(203));
-    }
-
-    #[test]
     fn wide_and_nested_doseq_and_for_are_left_to_the_engine() {
         let mut host = MacroHost::new();
         let native = |host: &mut MacroHost, source: &str| {
@@ -2309,7 +1840,7 @@ mod tests {
                 "doseq"
             };
             let _names = crate::generated_names::enter_namespace(7);
-            let shape = native_expansion(name, &call.data(), "user", host.limits.generated_nodes);
+            let shape = native_expansion(name, &call.data(), "user", host.conversion_node_limit());
             let expanded = host
                 .expand_core_native(name, &call, "user", (name, &(0..1)))
                 .unwrap()
@@ -2324,7 +1855,6 @@ mod tests {
         assert!(native(&mut host, &format!("(doseq [{}] x)", bindings(7))));
         let wide = format!("(doseq [{}] x)", bindings(9));
         assert!(!native(&mut host, &wide));
-        host.limits.generated_nodes = 10_000_000;
         assert!(!native(&mut host, &wide));
         assert!(!native(&mut host, &format!("(for [{}] x)", bindings(200))));
     }
@@ -2408,137 +1938,6 @@ mod tests {
             "(doseq (x xs) x)",
             "(doseq)",
         ]);
-    }
-
-    /// The keys a map decodes into are indexed, so a map of many keys
-    /// takes time in proportion to them: 100,000 keys compared with each
-    /// other one by one would take billions of comparisons.
-    #[cfg(light_v8)]
-    #[test]
-    fn engine_entries_large_primitive_maps_scale_linearly() {
-        let keys = 100_000;
-        let mut children: Vec<Datum> = (0..keys)
-            .flat_map(|key| [C.integer(key), C.integer(0)])
-            .collect();
-        // Equal to `0`: one entry, the first key with the last value.
-        children.extend([C.double(-0.0), C.integer(1)]);
-        let start = std::time::Instant::now();
-        let entries = engine_entries(&children, true).unwrap();
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(10),
-            "{:?}",
-            start.elapsed()
-        );
-        assert_eq!(entries.len(), keys as usize);
-        assert!(entries[0].0.value_eq(&C.integer(0)));
-        assert!(entries[0].1.unwrap().value_eq(&C.integer(1)));
-    }
-
-    /// What the emulated conversion of a `doseq` or `for` expansion refuses
-    /// is what the engine running its definition refuses, at node limits
-    /// from the call's own size up to one the expansion fits in, or where
-    /// it refuses the expansion's depth, and at the default limit
-    /// (light-cljs-620): each node, step of a sequence and lazy sequence it
-    /// realizes, for lists that splice the body, an empty body and the
-    /// `recur` forms of modifiers, the call's data as it decodes it, and the
-    /// first levels of an expansion of more pairs than conversion levels.
-    #[cfg(light_v8)]
-    #[test]
-    fn sequence_conversion_refusals_follow_the_engine() {
-        let environment = {
-            let key = |name| C.keyword(Name::new(None, name));
-            let namespace = C
-                .map(&[(key("name"), C.symbol(Name::new(None, "user")))])
-                .unwrap();
-            C.map(&[(key("ns"), namespace)]).unwrap()
-        };
-        let bindings = |n| (0..n).map(|i| format!("x{i} xs ")).collect::<String>();
-        let modifiers = |n, modifier| format!("{modifier} ").repeat(n);
-        let deep = [
-            format!("(doseq [x xs {}] x)", modifiers(130, ":let []")),
-            format!(
-                "(doseq [{}{}] (f x0))",
-                bindings(3),
-                modifiers(127, ":when a")
-            ),
-            format!("(for [x xs {}] x)", modifiers(130, ":let []")),
-            format!("(for [{}] x0)", bindings(129)),
-            format!("(for [{}x xs {}])", bindings(2), modifiers(128, ":while a")),
-        ];
-        let mut host = MacroHost::new();
-        for (source, stride) in [
-            ("(doseq [x xs] (f x))", 5),
-            ("(doseq [x xs])", 5),
-            ("(doseq [x xs] a (b) [c] d)", 5),
-            ("(doseq [:when a x xs] (f x))", 5),
-            ("(doseq [:let [a 1] :while a] b)", 1),
-            ("(doseq [x xs :let [a 1] :when a :while b] (f x))", 13),
-            (
-                "(doseq [{:keys [a] :or {a 1}} m ^long y (g #\"r\" 9223372036854775808N)] ^{:m [1]} (f a y) #(h %))",
-                17,
-            ),
-            ("(doseq [x xs y ys :when (p x y)] (f x) (g y))", 23),
-            // Keys the engine finds equal decode into one entry.
-            (
-                "(doseq [x xs] (f {-0.0 1 0 [2 3]} {1 :a 1.0 [x y] \\a 4 \"a\" 5}))",
-                3,
-            ),
-            (
-                "(doseq [x xs] (f #{0 -0.0 [1]} {9 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8}))",
-                3,
-            ),
-            (&deep[0], 41),
-            (&deep[1], 31),
-            (&deep[2], 43),
-            (&deep[3], 31),
-            (&deep[4], 29),
-        ] {
-            let call = host
-                .read_compiler_form(&Source::new("native.cljs", source))
-                .unwrap()
-                .unwrap();
-            let data = call.data();
-            let name = if source.starts_with("(for") {
-                "for"
-            } else {
-                "doseq"
-            };
-            let mut compare = |limit| {
-                host.limits.generated_nodes = limit;
-                host.engine.generated_nodes.set(0);
-                host.engine.expansions.set(0);
-                let engine = {
-                    let _names = crate::generated_names::enter_namespace(7);
-                    host.expand_core_javascript(name, &call, &environment, None)
-                };
-                let emulated = wide_sequence(name, &data, limit);
-                let refusal = engine.err().map(|error| {
-                    error
-                        .split("Error: Unsupported macro result ")
-                        .nth(1)
-                        .and_then(|rest| rest.split([';', '\n']).next())
-                        .unwrap_or_else(|| panic!("{source} at {limit}: {error}"))
-                        .to_owned()
-                });
-                let expected = refusal.clone().map(Stop::Refused).map_or(Ok(()), Err);
-                // Where the engine refuses inside a set or a hash map, whose
-                // order is its hashes', the emulation cannot tell.
-                let hashed = source.contains("#{") && refusal.is_some();
-                if !(hashed && emulated == Err(Stop::Unknown)) {
-                    assert_eq!(emulated, expected, "{source} at {limit}");
-                }
-                refusal
-            };
-            let mut limit = within(&data, DEPTH).unwrap();
-            let mut checked = 0;
-            // Until the expansion converts, or its depth is what it refuses.
-            while compare(limit).is_some_and(|refusal| !refusal.starts_with("depth limit")) {
-                checked += 1;
-                limit += stride;
-            }
-            compare(MacroHost::new().limits.generated_nodes);
-            assert!(checked > 20, "{source}: {checked}");
-        }
     }
 
     #[cfg(light_v8)]

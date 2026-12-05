@@ -244,6 +244,10 @@ fn prepare(
     };
     let mut collected = Vec::new();
     let mut host = MacroHost::new();
+    // A page compiles what a visitor typed, so a compile has a deadline, which
+    // the command line's builds do not: DEADLINE_MS in compiler.js is the
+    // same 10 s, kept by its watchdog while JavaScript runs.
+    host.evaluator_options.timeout = std::time::Duration::from_secs(10);
     if host_engine().is_ok() {
         host.set_script_host(Rc::new(BrowserHost));
     }

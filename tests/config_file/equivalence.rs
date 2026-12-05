@@ -294,28 +294,8 @@ const BOTH: &[Case] = &[
     ),
     Case::new("", "app.main").keys(
         "",
-        ":compiler-options {:macro-expansions 5000}",
-        &["--macro-expansions", "5000"],
-    ),
-    Case::new("", "app.main").keys(
-        "",
-        ":compiler-options {:macro-nodes 200000}",
-        &["--macro-nodes", "200000"],
-    ),
-    Case::new("", "app.main").keys(
-        "",
-        ":compiler-options {:macro-timeout-ms 20000}",
-        &["--macro-timeout-ms", "20000"],
-    ),
-    Case::new("", "app.main").keys(
-        "",
         ":compiler-options {:macro-memory-limit 134217728}",
         &["--macro-memory-limit", "134217728"],
-    ),
-    Case::new("", "app.main").keys(
-        "",
-        ":compiler-options {:macro-poll-budget 2000000}",
-        &["--macro-poll-budget", "2000000"],
     ),
     // The map's canonical text does not depend on the order keys are given.
     Case::new("", "app.main").keys(

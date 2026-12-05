@@ -286,23 +286,18 @@ impl KeyEnvironment {
     ///   registered reader is always its source, so it has a stable
     ///   identity;
     /// - an interactive host's name policy;
-    /// - the logical macro limits (`--macro-expansions`, `--macro-nodes` and
-    ///   the expansion depth) and the evaluator stack and memory limits,
-    ///   which a macro can observe by catching the error (a caught
-    ///   `RangeError` returns normally). The deadline and poll budget are
-    ///   not: they terminate the work, which is never stored, and when they
-    ///   do depends on the machine.
+    /// - the expansion depth limit and the evaluator stack and memory
+    ///   limits, which a macro can observe by catching the error (a caught
+    ///   `RangeError` returns normally). A deadline is not: it terminates
+    ///   the work, which is never stored, and when it does depends on the
+    ///   machine.
     pub fn new(host: &MacroHost, options: AnalysisOptions) -> Self {
         let AnalysisOptions {
             warning_mode,
             checked_arrays,
             array_checks,
         } = options;
-        let crate::macro_host::MacroLimits {
-            expansions,
-            generated_nodes,
-            expansion_depth,
-        } = host.limits;
+        let crate::macro_host::MacroLimits { expansion_depth } = host.limits;
         let mut fingerprint = Fingerprint::new("light-cljs analysis options");
         fingerprint
             .flag(warning_mode)
@@ -315,8 +310,6 @@ impl KeyEnvironment {
         host.fingerprint_data_readers(&mut fingerprint);
         host.fingerprint_name_policy(&mut fingerprint);
         fingerprint
-            .number(expansions as u64)
-            .number(generated_nodes as u64)
             .number(expansion_depth as u64)
             .number(host.evaluator_options.stack_limit as u64)
             .number(host.evaluator_options.memory_limit as u64);

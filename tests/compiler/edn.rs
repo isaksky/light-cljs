@@ -40,11 +40,7 @@ fn both(source: &str, expected: &str) {
     .unwrap_or_else(|e| panic!("{source}: {e}"));
     #[cfg(light_v8)]
     {
-        let e = Evaluator::new(EvaluatorOptions {
-            timeout: std::time::Duration::from_secs(60),
-            ..EvaluatorOptions::default()
-        })
-        .unwrap();
+        let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
         e.string(
             e.evaluate_js(&format!(
@@ -327,7 +323,7 @@ fn reader_limits_and_cancelled_providers_share_sticky_session_control() {
     }"#).unwrap();
     assert_eq!(e.print(value).unwrap(), "true");
     let e = Evaluator::new(EvaluatorOptions {
-        poll_budget: 1000,
+        timeout: std::time::Duration::from_millis(1500),
         ..Default::default()
     })
     .unwrap();
@@ -335,7 +331,7 @@ fn reader_limits_and_cancelled_providers_share_sticky_session_control() {
       try { rt.core.ednReadString(rt.core.hashMap(rt.keyword(null,'readers'),rt.core.hashMap(rt.symbol(null,'tag'),() => {while(true) {}})), '#tag 1'); }
       catch (_) {} return 42;
     }"#).unwrap_err();
-    assert!(error.0.contains("budget"), "{error}");
+    assert!(error.0.contains("deadline exceeded"), "{error}");
     assert!(e.evaluate_js("42").is_err());
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let stream = e

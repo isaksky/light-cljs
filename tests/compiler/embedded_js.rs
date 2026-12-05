@@ -12,7 +12,6 @@ impl EmbeddedJs {
         EvaluatorOptions {
             memory_limit: 128 << 20,
             stack_limit: 4 << 20,
-            timeout: std::time::Duration::from_secs(120),
             ..EvaluatorOptions::default()
         }
     }

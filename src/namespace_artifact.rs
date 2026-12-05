@@ -961,8 +961,7 @@ pub struct Accounting {
     /// depth limit also bounds.
     pub unit_depth: u32,
     /// The largest conversion of a compiler data reader's input or result,
-    /// which the node limit bounds by itself: a limit of at least this
-    /// admits them.
+    /// kept for the build statistics.
     pub conversion_peak: u64,
 }
 

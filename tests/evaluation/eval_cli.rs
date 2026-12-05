@@ -188,23 +188,8 @@ fn script_failures_keep_output_and_never_print_a_success_result() {
 #[test]
 fn runtime_and_rendering_limits_fail_without_partial_results() {
     for (args, expected) in [
-        (
-            vec!["--poll-budget", "1000", "-e", "(loop [] (recur))"],
-            "poll budget",
-        ),
         (vec!["--memory-limit", "1", "-e", "[1 2 3]"], "memory"),
         (vec!["--output-limit", "2", "-e", "[1 2 3]"], "output"),
-        (vec!["--timeout-ms", "0", "-e", "1"], "deadline"),
-        // A promise job that loops (light-cljs-295).
-        (
-            vec![
-                "--timeout-ms",
-                "100",
-                "-e",
-                "(.then (js/Promise.resolve) #(loop [] (recur))) 1",
-            ],
-            "deadline",
-        ),
         (
             vec!["--source-limit", "1", "-e", "[1 2 3]"],
             "source byte limit",
@@ -317,13 +302,6 @@ fn repl_eof_reports_incomplete_input_once_and_errors_do_not_shift_history() {
     assert_eq!(error.matches("light-cljs:").count(), 1);
     assert!(error.contains("unexpected end of input"));
     assert!(error.contains("opened at <stdin>.cljc:2:1"));
-    let output = run(
-        &["repl", "--poll-budget", "1000"],
-        "(loop [] (recur))\n42\n",
-    );
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("poll budget"));
     ok(run(&["-e", "42"], ""), "42\n");
 }
 
@@ -480,25 +458,33 @@ fn console_writes_lines_to_the_standard_streams() {
 
 #[cfg(light_v8)]
 #[test]
-fn a_script_is_not_bound_by_the_repl_macro_limits_unless_a_flag_sets_them() {
-    // More macro calls than a session's default of 1024 expansions.
+fn nothing_counts_macro_expansions_and_the_removed_limit_flags_say_so() {
+    // More macro calls than the 1024 expansions a session once allowed, in
+    // a script and in the repl.
     let source: String = (0..1500)
         .map(|n| format!("(defn f{n} [] {n})\n"))
         .chain(["(f1499)".to_owned()])
         .collect();
     ok(run(&["-"], &source), "1499\n");
-    for (flag, expected) in [
-        ("--macro-expansions", "macro expansion limit exceeded"),
-        ("--macro-nodes", "macro generated-node limit exceeded"),
+    let output = run(&["repl"], &format!("(do {source})\n"));
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"1499\n");
+    for flag in [
+        "--macro-expansions",
+        "--macro-nodes",
+        "--timeout-ms",
+        "--poll-budget",
     ] {
-        let output = run(&[flag, "10", "-"], &source);
-        assert!(!output.status.success(), "{flag}");
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(expected),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for command in [&[][..], &["repl"][..]] {
+            let output = run(&[command, &[flag, "10", "-"]].concat(), &source);
+            assert!(!output.status.success(), "{flag}");
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("this limit was removed"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
 
@@ -537,12 +523,8 @@ fn evaluation_options_are_validated_and_help_lists_both_families() {
             "debug",
             "-e",
             "-m",
-            "--poll-budget",
             "--memory-limit",
             "--stack-limit",
-            "--timeout-ms",
-            "--macro-expansions",
-            "--macro-nodes",
         ] {
             assert!(help.contains(token), "{help_flag} missing {token}");
         }
@@ -615,7 +597,7 @@ fn number_js_macros_and_clj_migration_are_explicit() {
     ] {
         let output = run(&[flag, "1", "-e", "1"], "");
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("is retired; use"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("is retired"));
     }
     let output = run(&["old.clj"], "");
     assert!(!output.status.success());
@@ -964,12 +946,12 @@ fn v8_keeps_the_repl_and_eval_contract() {
                       (defn ^:async f [] (inc (await (js/Promise.resolve 1))))\n\
                       (do (.then (f) #(reset! p %)) nil)\n@p\n\
                       (let [h (js-obj)] (aset h \"k\" [1 {:a #{2}}]) h)\n\
-                      (loop [] (recur))\n";
+                      (js* \"(() => { const a = []; while (true) a.push(new Array(4096).fill(1)); })()\")\n";
     let stdout = "41\n42\n43\n1\n\"typed\"\n#object[cljs.core.Atom {:val nil}]\n\
                   #object[Promise [object Promise]]\n5\n#object[Promise [object Promise]]\n\
                   :after\n#object[Function]\nnil\n2\n#js {:k [1 {:a #{2}}]}\n";
     let output = run(
-        &["repl", "--engine", "v8", "--timeout-ms", "2000"],
+        &["repl", "--engine", "v8", "--memory-limit", "33554432"],
         transcript,
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -990,7 +972,7 @@ fn v8_keeps_the_repl_and_eval_contract() {
         "light-cljs: WARNING: unhandled promise rejection: #error {:message \"lost\", :data {}}"
     );
     assert!(
-        lines[2].contains("deadline exceeded; start a fresh repl command"),
+        lines[2].contains("memory limit exhausted; start a fresh repl command"),
         "{stderr}"
     );
     ok(

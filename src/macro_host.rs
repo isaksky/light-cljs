@@ -13,22 +13,25 @@ pub struct MacroImport {
     pub refers: Vec<String>,
 }
 
-/// Per-compilation expansion bounds, in addition to evaluator resource limits.
+/// How deep macro expansions may nest, which ends an expansion that
+/// recurses without end. Nothing limits how many expansions a compilation
+/// runs or how many form nodes they generate: a correct project reaches any
+/// such count by growing, and the engine's memory limit ends a runaway one.
 #[derive(Clone, Copy, Debug)]
 pub struct MacroLimits {
-    pub expansions: usize,
-    pub generated_nodes: usize,
     pub expansion_depth: usize,
 }
 impl Default for MacroLimits {
     fn default() -> Self {
         Self {
-            expansions: 1024,
-            generated_nodes: 100_000,
             expansion_depth: 64,
         }
     }
 }
+
+/// The most form nodes one conversion between the compiler and the engine
+/// takes: the engine's 32-bit integer bound.
+pub(crate) const CONVERSION_NODE_LIMIT: usize = i32::MAX as usize;
 
 /// The analysis nesting allowed under a macro expansion: deeper generated
 /// runtime forms are an error.
@@ -595,7 +598,7 @@ fn reset_encode_peak(
 }
 
 /// The most nodes that any encoding of compile-time data on `evaluator`
-/// charged its node limit since the last call, which the JavaScript side of
+/// counted since the last call, which the JavaScript side of
 /// a conversion counts per sequence cell and lazy realization step, so a
 /// lazy or wide result costs more than the nodes it exports (the
 /// compile-time runtime's `takeEncodePeak`, written by build.rs). The
@@ -866,8 +869,7 @@ pub(crate) struct EngineBinding {
     pub(crate) expansions: std::rc::Rc<std::cell::Cell<usize>>,
     pub(crate) generated_nodes: std::rc::Rc<std::cell::Cell<usize>>,
     /// Macro expansions and generated form nodes executed in compiler-owned
-    /// bundled libraries: exempt from [`MacroLimits::expansions`] and
-    /// [`MacroLimits::generated_nodes`], still counted by `--stats`.
+    /// bundled libraries, which `--stats` counts apart from user source's.
     pub(crate) exempt_expansions: std::rc::Rc<std::cell::Cell<usize>>,
     pub(crate) exempt_nodes: std::rc::Rc<std::cell::Cell<usize>>,
     /// The compilation's high-water marks and charges, shared like the
@@ -1010,67 +1012,28 @@ impl EngineBinding {
             (None, None) => 0,
         }
     }
-    /// Check `--macro-expansions` without charging yet (for native expansions
-    /// that may decline and fall back to the engine before charging).
-    pub(crate) fn check_expansion_limit(
-        &self,
-        exempt: bool,
-        limit: usize,
-    ) -> Result<(), &'static str> {
-        if !exempt && self.expansions.get() >= limit {
-            return Err("compiler macro expansion limit exceeded");
-        }
-        Ok(())
+    /// Count one macro expansion call.
+    pub(crate) fn charge_expansion_call(&self, exempt: bool) {
+        let counter = if exempt {
+            &self.exempt_expansions
+        } else {
+            &self.expansions
+        };
+        counter.set(counter.get() + 1);
     }
-    /// Check and charge one macro expansion call.
-    pub(crate) fn charge_expansion_call(
-        &self,
-        exempt: bool,
-        limit: usize,
-    ) -> Result<(), &'static str> {
-        if exempt {
-            self.exempt_expansions.set(self.exempt_expansions.get() + 1);
-            return Ok(());
-        }
-        self.check_expansion_limit(false, limit)?;
-        self.expansions.set(self.expansions.get() + 1);
-        Ok(())
+    /// Count generated form nodes.
+    pub(crate) fn charge_nodes(&self, exempt: bool, nodes: usize) {
+        let counter = if exempt {
+            &self.exempt_nodes
+        } else {
+            &self.generated_nodes
+        };
+        counter.set(counter.get().saturating_add(nodes));
     }
-    /// Charge generated form nodes against `limit`, returning `error` when
-    /// exceeded.
-    pub(crate) fn charge_nodes(
-        &self,
-        exempt: bool,
-        nodes: usize,
-        limit: usize,
-        error: &'static str,
-    ) -> Result<(), &'static str> {
-        if exempt {
-            self.exempt_nodes
-                .set(self.exempt_nodes.get().saturating_add(nodes));
-            return Ok(());
-        }
-        let generated = self.generated_nodes.get().saturating_add(nodes);
-        self.generated_nodes.set(generated);
-        if generated > limit {
-            return Err(error);
-        }
-        Ok(())
-    }
-    /// Check and charge one macro expansion and its generated nodes.
-    pub(crate) fn charge_expansion(
-        &self,
-        exempt: bool,
-        nodes: usize,
-        limits: (usize, usize),
-    ) -> Result<(), &'static str> {
-        self.charge_expansion_call(exempt, limits.0)?;
-        self.charge_nodes(
-            exempt,
-            nodes,
-            limits.1,
-            "compiler macro generated-node limit exceeded",
-        )
+    /// Count one macro expansion and its generated nodes.
+    pub(crate) fn charge_expansion(&self, exempt: bool, nodes: usize) {
+        self.charge_expansion_call(exempt);
+        self.charge_nodes(exempt, nodes);
     }
     /// Record that this analysis frame entered the compile-time macro engine
     /// and, on a recorded unit's first engine entry, lazily initialize capture
@@ -1591,15 +1554,7 @@ impl MacroHost {
     ) -> Result<Form, String> {
         let exempt = self.budget_exempt();
         self.engine.on_engine_entry(evaluator);
-        self.engine
-            .charge_expansion_call(exempt, self.limits.expansions)?;
-        // The conversions below take at most the node limit each, not
-        // what the compilation has left of it, so that whether they fit
-        // depends on the expansion alone and not on the units charged
-        // before it, wherever it runs (docs/compiler-concurrency.md, "As
-        // built (light-cljs-341)"); what they generate is charged after.
-        // The cache's accounting keeps the stricter measure: a namespace
-        // needs room for the largest of its inputs too.
+        self.engine.charge_expansion_call(exempt);
         let measuring = self.measures_work() && !exempt;
         if measuring {
             let input = if ENV_MEASURED {
@@ -1685,12 +1640,7 @@ impl MacroHost {
         let expanded = expanded.map_err(|e| expansion_failure(&origin, e))?;
         let nodes = expanded.nodes().len();
         record_script_expansion(nodes, exempt, || origin.call.bytes());
-        self.engine.charge_nodes(
-            exempt,
-            nodes,
-            self.limits.generated_nodes,
-            "compiler macro generated-node limit exceeded",
-        )?;
+        self.engine.charge_nodes(exempt, nodes);
         Ok(expanded)
     }
 
@@ -1980,8 +1930,7 @@ impl MacroHost {
                     nodes: self.conversion_node_limit(),
                     depth: 128,
                 };
-                // Each conversion takes at most the node limit itself, so a
-                // namespace needs a limit of at least its largest.
+                // Each conversion takes at most the conversion node limit itself.
                 let measuring = self.measures_work() && !self.budget_exempt();
                 if measuring {
                     self.note_conversion(WorkMarks::nodes(value));
@@ -2058,12 +2007,7 @@ impl MacroHost {
                 )
                 .nodes()
                 .len();
-                self.engine.charge_nodes(
-                    self.budget_exempt(),
-                    size,
-                    self.limits.generated_nodes,
-                    "compiler reader generated-node limit exceeded",
-                )?;
+                self.engine.charge_nodes(self.budget_exempt(), size);
             }
             Ok(value)
         };
@@ -2613,17 +2557,11 @@ impl MacroHost {
     pub(crate) fn set_budget_exempt(&mut self, exempt: bool) -> bool {
         std::mem::replace(&mut self.tables.budget_exempt, exempt)
     }
-    /// The per-conversion node bound: for a compiler-owned bundled library
-    /// (exempt from `--macro-nodes`), the engine's 32-bit integer bound;
-    /// otherwise [`MacroLimits::generated_nodes`].
+    /// The per-conversion node bound ([`CONVERSION_NODE_LIMIT`]).
     pub(crate) fn conversion_node_limit(&self) -> usize {
-        if self.budget_exempt() {
-            i32::MAX as usize
-        } else {
-            self.limits.generated_nodes
-        }
+        CONVERSION_NODE_LIMIT
     }
-    /// Note that the namespace's node budget had to leave room for `extra`
+    /// Note that the namespace generated room for `extra`
     /// nodes beyond those generated so far ([`WorkMarks::node_peak`]), or
     /// record it in the unit this thread records, where it is charged.
     pub(crate) fn note_node_room(&self, extra: usize) {
@@ -2717,7 +2655,7 @@ impl MacroHost {
     }
     /// Why the compilation's compile-time work cannot go on: its session's
     /// execution control, or `control`, is cancelled or terminal. Checked
-    /// without spending the poll budget ([`crate::evaluator::ExecutionControl::check`]).
+    /// with [`crate::evaluator::ExecutionControl::check`].
     pub(crate) fn halted(
         &self,
         control: Option<&crate::evaluator::ExecutionControl>,
@@ -3062,11 +3000,7 @@ impl MacroHost {
                     exempt,
                 });
             }
-            self.engine.charge_expansion(
-                exempt,
-                nodes,
-                (self.limits.expansions, self.limits.generated_nodes),
-            )?;
+            self.engine.charge_expansion(exempt, nodes);
         }
         Ok(expanded)
     }
@@ -3390,7 +3324,7 @@ impl MacroHost {
             excludes: resolution.excludes.clone(),
             generation: self.tables.reader_generation,
             // The isolate may have seen newer declarations than this snapshot.
-            // Only this view's prefix counts toward the environment's node budget.
+            // Only this view's prefix counts toward the environment's node count.
             from: count.min(visible),
             names,
             visible,
@@ -3788,10 +3722,10 @@ mod compiler_pure_tests {
             .register_runtime_var("keep", "value", false, false)
             .unwrap();
         receiver.engine.expansions.set(17);
-        receiver.limits.generated_nodes = 99_999;
+        receiver.limits.expansion_depth = 99;
         receiver.publish_namespace_metadata(&metadata).unwrap();
         assert_eq!(receiver.engine.expansions.get(), 17);
-        assert_eq!(receiver.limits.generated_nodes, 99_999);
+        assert_eq!(receiver.limits.expansion_depth, 99);
         assert_eq!(receiver.runtime_var("cljs.user/secret"), Some(true));
         assert_eq!(receiver.runtime_var("keep/value"), Some(false));
         assert_eq!(receiver.runtime_var("other/leaked"), None);

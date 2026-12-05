@@ -20,9 +20,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
 ];
 fn host() -> MacroHost {
-    let mut host = MacroHost::new();
-    host.evaluator_options.timeout = std::time::Duration::from_secs(120);
-    host
+    MacroHost::new()
 }
 fn capture(source: &str) -> String {
     let anchor = " = // Original bounded runtime";

@@ -34,20 +34,14 @@ fn node(script: &str) -> String {
         .to_owned()
 }
 fn host() -> MacroHost {
-    let mut host = MacroHost::new();
-    host.evaluator_options.timeout = std::time::Duration::from_secs(120);
-    host
+    MacroHost::new()
 }
 
 #[test]
 fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phases() {
     let mut reused = host();
     #[cfg(light_v8)]
-    let evaluator = Evaluator::new(EvaluatorOptions {
-        timeout: std::time::Duration::from_secs(120),
-        ..EvaluatorOptions::default()
-    })
-    .unwrap();
+    let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let adapter = include_str!("../support/sci_execution_observation.js");
     let mut node_batch = String::new();
     let mut expected_batch = Vec::new();
@@ -100,11 +94,7 @@ fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phase
                     assert_eq!(actual, expected, "{id} {phase} {session} {_cycle}");
                     #[cfg(light_v8)]
                     {
-                        let fresh_engine = Evaluator::new(EvaluatorOptions {
-                            timeout: std::time::Duration::from_secs(120),
-                            ..EvaluatorOptions::default()
-                        })
-                        .unwrap();
+                        let fresh_engine = Evaluator::new(EvaluatorOptions::default()).unwrap();
                         assert_eq!(
                             fresh_engine
                                 .string(fresh_engine.evaluate_js(&script).unwrap())
@@ -177,11 +167,7 @@ fn declaration_demand_failures_ownership_and_generations_recover() {
         );
         #[cfg(light_v8)]
         {
-            let evaluator = Evaluator::new(EvaluatorOptions {
-                timeout: std::time::Duration::from_secs(120),
-                ..EvaluatorOptions::default()
-            })
-            .unwrap();
+            let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(
                 evaluator
                     .string(evaluator.evaluate_js(&js).unwrap())
@@ -198,11 +184,7 @@ fn declaration_demand_failures_ownership_and_generations_recover() {
     assert_eq!(node(&format!("eval({direct:?})")), "[true true]");
     #[cfg(light_v8)]
     {
-        let direct_engine = Evaluator::new(EvaluatorOptions {
-            timeout: std::time::Duration::from_secs(120),
-            ..EvaluatorOptions::default()
-        })
-        .unwrap();
+        let direct_engine = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             direct_engine
                 .string(direct_engine.evaluate_js(&direct).unwrap())

@@ -1,7 +1,7 @@
 //! Diagnostics and limits with several unit slots (docs/compiler-concurrency.md,
 //! "Semantics and determinism"): the reported error is the one with the
-//! earliest canonical position, limits name the unit the one-slot build
-//! names, warnings keep their order, and the macro memory limit is one budget
+//! earliest canonical position, the depth limit names the unit the one-slot
+//! build names, warnings keep their order, and the macro memory limit is one budget
 //! across the isolates.
 use crate::macro_free_units::{Built, Sources, build_with};
 use light_cljs::MacroHost;
@@ -10,15 +10,9 @@ use light_cljs::MacroHost;
 /// for each of three workers' and 96 MiB of headroom; 256 MiB with V8.
 const LIMIT: usize = (64 << 20) + 3 * crate::macro_free_units::WORKER_SHARE + (96 << 20);
 
-/// A host with these expansion and node limits, and a memory limit that
-/// gives four isolates.
-fn limited(expansions: usize, generated_nodes: usize) -> MacroHost {
+/// A host with a memory limit that gives four isolates.
+fn limited() -> MacroHost {
     let mut host = MacroHost::new();
-    host.limits = light_cljs::MacroLimits {
-        expansions,
-        generated_nodes,
-        ..Default::default()
-    };
     host.evaluator_options.memory_limit = LIMIT;
     host
 }
@@ -33,45 +27,6 @@ fn same_at_one_and_four(sources: &Sources, entry: &str, host: impl Fn() -> Macro
         assert_eq!(pooled.warnings, serial.warnings, "four slots");
     }
     serial
-}
-
-/// Units whose bodies expand a source macro, in the workers' isolates.
-fn script_units(sources: &Sources) {
-    sources.write("app/m.cljs", "(ns app.m) (defmacro mac [n] `[~@(range n)])");
-    let mut body = String::from("(ns app.l (:require [app.m :refer [mac]]))\n");
-    for k in 0..16 {
-        body.push_str(&format!(
-            "(defn f{k} [] [(mac {}) (mac {})])\n",
-            k % 5 + 1,
-            k % 3 + 2
-        ));
-    }
-    body.push_str("(js/console.log (count (f15)))");
-    sources.write("app/l.cljs", &body);
-}
-
-#[test]
-fn exact_boundary_expansion_and_node_limits_name_the_same_unit_at_one_and_four_slots() {
-    let sources = Sources::new();
-    script_units(&sources);
-    let unlimited = build_with(&sources, "app.l", 1, false, limited(100_000, 1_000_000));
-    assert!(unlimited.output.is_ok(), "{:?}", unlimited.output);
-    let pooled = build_with(&sources, "app.l", 4, false, limited(100_000, 1_000_000));
-    assert_eq!(pooled.stats.deferred_units.pooled, 16);
-    {
-        assert_eq!(pooled.stats.deferred_units.worker_isolates, 3);
-    }
-    let calls = unlimited.stats.macro_calls;
-    let nodes = unlimited.stats.peak_macro_nodes;
-    let mut failures = 0;
-    for expansions in 1..=calls + 1 {
-        let serial = same_at_one_and_four(&sources, "app.l", || limited(expansions, 1_000_000));
-        failures += usize::from(serial.output.is_err());
-    }
-    assert_eq!(failures, calls - 1);
-    for generated in (1..=nodes + 1).step_by((nodes / 40).max(1)) {
-        same_at_one_and_four(&sources, "app.l", || limited(100_000, generated));
-    }
 }
 
 #[test]
@@ -90,7 +45,7 @@ fn exact_boundary_depth_failures_name_the_same_unit_at_one_and_four_slots() {
     let mut failures = 0;
     for depth in 1..=14 {
         let serial = same_at_one_and_four(&sources, "app.d", || {
-            let mut host = limited(100_000, 1_000_000);
+            let mut host = limited();
             host.limits.expansion_depth = depth;
             host
         });
@@ -115,7 +70,7 @@ fn an_earlier_units_error_wins_over_a_later_workers_that_failed_first() {
          (defn f0 [] 0)\n(defn f1 [] (slow-fail))\n(defn f2 [] 2)\n(defn f3 [] (fast-fail))\n\
          (defn f4 [] (fast-fail))\n(js/console.log (f0))",
     );
-    let serial = same_at_one_and_four(&sources, "app.e", || limited(1024, 100_000));
+    let serial = same_at_one_and_four(&sources, "app.e", limited);
     let error = serial.output.unwrap_err();
     assert!(
         error.contains("earlier failure") && error.contains("app/e.cljs:3:"),
@@ -145,7 +100,7 @@ fn a_later_namespace_does_not_run_after_an_earlier_failure() {
     );
     for slots in [1, 4] {
         let started = std::time::Instant::now();
-        let built = build_with(&sources, "app.main", slots, true, limited(1024, 100_000));
+        let built = build_with(&sources, "app.main", slots, true, limited());
         let error = built.output.unwrap_err();
         assert!(
             error.contains("later failure") && error.contains("app/a.cljs:2:"),
@@ -194,7 +149,7 @@ fn a_kept_units_failure_stops_the_build_before_the_next_top_level_pass() {
         "app/main.cljs",
         "(ns app.main (:require [app.a] [app.b])) (js/console.log (app.a/f0))",
     );
-    let serial = build_with(&sources, "app.main", 1, false, limited(1024, 100_000));
+    let serial = build_with(&sources, "app.main", 1, false, limited());
     let error = serial.output.as_ref().unwrap_err();
     assert!(
         error.contains("later failure") && error.contains("app/a.cljs:3:"),
@@ -202,7 +157,7 @@ fn a_kept_units_failure_stops_the_build_before_the_next_top_level_pass() {
     );
     assert!(serial.stats.namespaces.iter().all(|n| n.name != "app.b"));
     for slots in [2, 4, 8] {
-        let pooled = build_with(&sources, "app.main", slots, false, limited(1024, 100_000));
+        let pooled = build_with(&sources, "app.main", slots, false, limited());
         assert_eq!(pooled.output, serial.output, "{slots} slots");
         assert_eq!(pooled.warnings, serial.warnings, "{slots} slots");
     }
@@ -230,7 +185,7 @@ fn a_failed_drain_point_reports_its_error_and_drains_no_later_namespace() {
     );
     for slots in [1, 2, 4, 8] {
         let started = std::time::Instant::now();
-        let built = build_with(&sources, "app.main", slots, false, limited(1024, 100_000));
+        let built = build_with(&sources, "app.main", slots, false, limited());
         let error = built.output.unwrap_err();
         assert!(
             error.contains("later failure") && error.contains("app/a.cljs:2:"),
@@ -266,12 +221,12 @@ fn warnings_are_in_the_same_order_at_every_slot_count() {
         "app/main.cljs",
         &format!("(ns app.main (:require{requires})) (js/console.log (app.w0/f0 1) app.w2/v1)"),
     );
-    let serial = build_with(&sources, "app.main", 1, true, limited(1024, 100_000));
+    let serial = build_with(&sources, "app.main", 1, true, limited());
     assert!(serial.output.is_ok(), "{:?}", serial.output);
     assert_eq!(serial.warnings.len(), 3 * 8 * 2, "{:?}", serial.warnings);
     for slots in [2, 4, 8] {
         for _ in 0..2 {
-            let pooled = build_with(&sources, "app.main", slots, true, limited(1024, 100_000));
+            let pooled = build_with(&sources, "app.main", slots, true, limited());
             assert_eq!(pooled.output, serial.output, "{slots} slots");
             assert_eq!(pooled.warnings, serial.warnings, "{slots} slots");
         }
@@ -311,7 +266,7 @@ fn the_memory_limit_is_one_budget_across_the_isolates() {
     let sources = Sources::new();
     hogs(&sources, 96);
     for slots in [1, 4] {
-        let built = build_with(&sources, "app.h", slots, false, limited(1024, 100_000));
+        let built = build_with(&sources, "app.h", slots, false, limited());
         assert!(built.output.is_ok(), "{slots} slots: {:?}", built.output);
         if slots == 4 {
             assert_eq!(built.stats.deferred_units.worker_isolates, 3);
@@ -321,7 +276,7 @@ fn the_memory_limit_is_one_budget_across_the_isolates() {
     // in the same unit.
     hogs(&sources, (LIMIT >> 20) + 64);
     let failure = |slots| {
-        let built = build_with(&sources, "app.h", slots, false, limited(1024, 100_000));
+        let built = build_with(&sources, "app.h", slots, false, limited());
         built.output.unwrap_err()
     };
     let serial = failure(1);
@@ -359,14 +314,14 @@ fn deep_recursion_in_a_macro_on_a_pool_thread_meets_the_engine_stack_limit() {
     }
     body.push_str("(js/console.log (s3))");
     sources.write("app/s.cljs", &body);
-    let serial = same_at_one_and_four(&sources, "app.s", || limited(1024, 100_000));
+    let serial = same_at_one_and_four(&sources, "app.s", limited);
     assert_eq!(
         crate::macro_free_units::execute(&serial.output.unwrap()),
         "RangeError\n"
     );
     body.push_str("\n(defn s9 [] (runaway))");
     sources.write("app/s.cljs", &body);
-    let serial = same_at_one_and_four(&sources, "app.s", || limited(1024, 100_000));
+    let serial = same_at_one_and_four(&sources, "app.s", limited);
     let error = serial.output.unwrap_err();
     assert!(error.contains("call stack"), "{error}");
 }

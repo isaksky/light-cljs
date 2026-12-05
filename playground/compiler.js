@@ -9,8 +9,8 @@
 // instantiation, and the next compile redoes the macro bootstrap.
 //
 // Every compile also has a watchdog (light-cljs-356, docs/browser-macros.md):
-// macros run in the browser's engine, which does not check the macro
-// session's 10 s deadline while JavaScript runs. A compile that has run
+// macros run in the browser's engine, which does not check the 10 s deadline
+// the playground sets (crate/src/lib.rs) while JavaScript runs. A compile that has run
 // DEADLINE_MS with a macro host call still open can only end with the
 // deadline, which the compiler checks when the call returns, so the watchdog
 // terminates its worker. To give the located diagnostic that an engine

@@ -1269,37 +1269,12 @@ fn apply_flags(
             },
         );
     }
-    let limits = &user.macro_limits;
-    for (setting, flag, value) in [
-        (
-            Setting::MacroExpansions,
-            "--macro-expansions",
-            limits.expansions.map(|n| n as u128),
-        ),
-        (
-            Setting::MacroNodes,
-            "--macro-nodes",
-            limits.nodes.map(|n| n as u128),
-        ),
-        (
-            Setting::MacroTimeoutMs,
-            "--macro-timeout-ms",
-            limits.timeout_ms.map(u128::from),
-        ),
-        (
+    if let Some(value) = user.macro_limits.memory_limit {
+        settings.set_by_flag(
             Setting::MacroMemoryLimit,
-            "--macro-memory-limit",
-            limits.memory_limit.map(|n| n as u128),
-        ),
-        (
-            Setting::MacroPollBudget,
-            "--macro-poll-budget",
-            limits.poll_budget.map(u128::from),
-        ),
-    ] {
-        if let Some(value) = value {
-            settings.set_by_flag(setting, integer(value), &format!("{flag} {value}"));
-        }
+            integer(value as u128),
+            &format!("--macro-memory-limit {value}"),
+        );
     }
     if flags.jobs {
         let jobs = user.jobs.get();
@@ -1885,19 +1860,9 @@ fn translate(
     let limits = &user.macro_limits;
     let usize_count = |setting| count(settings, setting).map(|n| n as usize);
     compile.macro_limits = crate::MacroLimitFlags {
-        expansions: limits
-            .expansions
-            .or_else(|| usize_count(Setting::MacroExpansions)),
-        nodes: limits.nodes.or_else(|| usize_count(Setting::MacroNodes)),
-        timeout_ms: limits
-            .timeout_ms
-            .or_else(|| count(settings, Setting::MacroTimeoutMs)),
         memory_limit: limits
             .memory_limit
             .or_else(|| usize_count(Setting::MacroMemoryLimit)),
-        poll_budget: limits
-            .poll_budget
-            .or_else(|| count(settings, Setting::MacroPollBudget)),
     };
 
     compile.stats = user.stats;

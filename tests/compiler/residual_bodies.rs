@@ -30,7 +30,6 @@ fn both(id: &str, source: &str, expected: &str, macro_phase: bool) {
     // bounded macro computation needs a visible test budget above the default
     // interactive ten seconds; no iteration or original assertion is removed.
     let mut host = MacroHost::new();
-    host.evaluator_options.timeout = std::time::Duration::from_secs(120);
     let javascript = light_cljs::compile_namespace_with_macros(
         "residualbody.probe",
         std::slice::from_ref(root.path()),
@@ -39,11 +38,7 @@ fn both(id: &str, source: &str, expected: &str, macro_phase: bool) {
     .unwrap_or_else(|e| panic!("{source}: {e}"));
     #[cfg(light_v8)]
     {
-        let evaluator = Evaluator::new(EvaluatorOptions {
-            timeout: std::time::Duration::from_secs(120),
-            ..EvaluatorOptions::default()
-        })
-        .unwrap();
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             evaluator
                 .string(evaluator.evaluate_js(&javascript).unwrap())

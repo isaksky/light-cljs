@@ -14,8 +14,6 @@ use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{
     ApplicationOptions, OptimizationLevel, Program, analyze, parse, prepare_application,
 };
-#[cfg(light_v8)]
-use std::time::Duration;
 
 fn program(source: &str) -> Program {
     analyze(source, &parse(source).unwrap()).unwrap_or_else(|error| panic!("{source}\n{error}"))
@@ -26,7 +24,6 @@ fn program(source: &str) -> Program {
 fn embedded(expression: &str) -> String {
     let evaluator = Evaluator::new(EvaluatorOptions {
         memory_limit: 1 << 30,
-        timeout: Duration::from_secs(60),
         ..EvaluatorOptions::default()
     })
     .unwrap();

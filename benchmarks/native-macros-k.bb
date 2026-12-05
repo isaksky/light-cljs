@@ -94,8 +94,7 @@
         begun (System/nanoTime)
         r (p/shell {:out out :err :string :continue true :shutdown nil}
                    bin "compile" "--entry" "k.churn" "--source-paths" (str root)
-                   "--jobs" "1" "--no-cache" "--optimize" "none" "--stats"
-                   "--macro-timeout-ms" "60000" "--macro-poll-budget" "100000000")
+                   "--jobs" "1" "--no-cache" "--optimize" "none" "--stats")
         wall (/ (- (System/nanoTime) begun) 1e6)
         _ (when-not (zero? (:exit r)) (throw (ex-info (str name " n " n ": " (:err r)) {})))
         analysis (some->> (re-find #"(?m)^time\.analysis-ms (\S+)$" (:err r)) second parse-double)

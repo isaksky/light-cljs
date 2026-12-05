@@ -12,28 +12,6 @@ fn printed(s: &mut light_cljs::EvalSession, source: &str) -> String {
 }
 
 #[test]
-fn macro_expansion_budget_resets_between_evaluations() {
-    let mut options = EvalOptions::default();
-    options.compiler.expansions = 8;
-    let mut session = EvalSession::new(options).unwrap();
-    assert_eq!(printed(&mut session, "(defmacro one [] 1)"), "nil");
-    let within_limit = "(one) ".repeat(8);
-    for _ in 0..3 {
-        assert_eq!(printed(&mut session, &within_limit), "1");
-    }
-    let error = session
-        .eval_string(&format!("{within_limit}(one)"))
-        .unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("compiler macro expansion limit exceeded"),
-        "{error}"
-    );
-    assert_eq!(printed(&mut session, &within_limit), "1");
-}
-
-#[test]
 fn incremental_application_roots_and_macro_roots_are_independent() {
     let mut s = EvalSession::new(EvalOptions::default()).unwrap();
     assert_eq!(
@@ -262,7 +240,7 @@ fn cancellation_and_limits_require_reset_but_host_compilation_recovers() {
     drop(s);
     let mut s = EvalSession::new(EvalOptions {
         engine: light_cljs::evaluator::EvaluatorOptions {
-            poll_budget: 2000,
+            timeout: std::time::Duration::from_millis(500),
             ..Default::default()
         },
         ..Default::default()
@@ -410,7 +388,6 @@ fn macro_limits_are_terminal_until_reset() {
         (
             EvaluatorOptions {
                 timeout: std::time::Duration::from_secs(1),
-                poll_budget: u64::MAX,
                 ..Default::default()
             },
             "(loop [] (recur))",
@@ -440,29 +417,6 @@ fn macro_limits_are_terminal_until_reset() {
         s.reset().unwrap();
         assert_eq!(printed(&mut s, "42"), "42");
     }
-}
-
-#[cfg(light_v8)]
-#[test]
-fn macro_polls_are_charged_to_the_session() {
-    let mut s = EvalSession::new(EvalOptions {
-        engine: light_cljs::evaluator::EvaluatorOptions {
-            poll_budget: 1_000,
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .unwrap();
-    printed(&mut s, "(defmacro spin [] (loop [] (recur)))");
-    let error = s.eval_string("(spin)").unwrap_err();
-    assert!(error.message.contains("poll budget exhausted"), "{error}");
-    assert_eq!(
-        s.control().check().unwrap_err().0,
-        "JavaScript session poll budget exhausted"
-    );
-    assert!(s.eval_string("42").is_err());
-    s.reset().unwrap();
-    assert_eq!(printed(&mut s, "42"), "42");
 }
 
 #[test]
@@ -858,8 +812,7 @@ fn promise_jobs_run_after_each_top_level_form() {
     assert_eq!(printed(&mut s, "@log"), "[1 2 3 4]");
 }
 
-/// Promise jobs run under the operation's deadline, poll budget and memory
-/// limit, which end a job that loops, an endless chain of jobs and a job
+/// Promise jobs run under the operation's deadline and memory limit, which end a job that loops, an endless chain of jobs and a job
 /// that allocates without bound as they end any other evaluation.
 #[test]
 fn promise_jobs_stay_within_the_session_limits() {
@@ -868,7 +821,6 @@ fn promise_jobs_stay_within_the_session_limits() {
         (
             EvaluatorOptions {
                 timeout: std::time::Duration::from_millis(200),
-                poll_budget: u64::MAX,
                 ..Default::default()
             },
             "(.then (js/Promise.resolve) (fn [_] (try (loop [] (recur)) (catch :default _ 0))))",
@@ -877,7 +829,6 @@ fn promise_jobs_stay_within_the_session_limits() {
         (
             EvaluatorOptions {
                 timeout: std::time::Duration::from_millis(200),
-                poll_budget: u64::MAX,
                 ..Default::default()
             },
             "(defn ^:async f [] (await nil) (loop [] (recur))) (.catch (f) (fn [_] 0))",
@@ -885,11 +836,11 @@ fn promise_jobs_stay_within_the_session_limits() {
         ),
         (
             EvaluatorOptions {
-                poll_budget: 2000,
+                timeout: std::time::Duration::from_millis(200),
                 ..Default::default()
             },
             "(defn again [_] (.then (js/Promise.resolve) again)) (again nil)",
-            "poll budget exhausted",
+            "deadline exceeded",
         ),
         (
             EvaluatorOptions {

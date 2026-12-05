@@ -4777,12 +4777,7 @@ impl NamespaceAnalysis {
                 // and a failure keeps the warnings its drain point had
                 // reported before the failing unit, unsorted, as
                 // [`Self::drain_dispatched`] does.
-                if let Err((kept, error)) =
-                    crate::artifact_install::charge_bodies(&artifact, macro_host)
-                {
-                    warnings.extend(held.into_iter().take(kept));
-                    return Err(DrainError::Unit(source_index, error));
-                }
+                crate::artifact_install::charge_bodies(&artifact, macro_host);
                 warnings.extend(held);
                 sort_warnings(warnings);
                 let mut lazy: Vec<(String, Span)> = Vec::new();

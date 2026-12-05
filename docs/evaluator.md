@@ -8,7 +8,7 @@ runtime. Applications that need interactive compiler symbol state use
 The V8 build exposes `V8Evaluator` as `Evaluator`. Clean compilations and
 interactive sessions use V8 for macros. Compiler data readers run in their own
 V8 isolate, with a separate registry and access to the compiler's reader build
-services. In a build, the reader shares the build deadline and cancellation.
+services. In a build, the reader shares the build's cancellation.
 The V8 bridge preserves immutable form identity and namespace
 snapshots while releasing session roots on completion. Its interrupt scheduler
 runs on a shared thread.
@@ -39,11 +39,11 @@ execution tests.
 | Install capabilities | `install_callback`, `install_gc_callback`, `input_provider`, and `install_form_services` |
 | Reenter the compiler from an engine callback | The internal `CompilerEvaluator` service uses the active V8 scope |
 | Observe heap ownership | `collect_garbage`, `value_roots`, and `memory_usage_bytes` |
-| Configure and control execution | `EvaluatorOptions::{memory_limit, stack_limit, poll_budget, timeout}` and `control` (polling, cancellation and deadline checks) |
+| Configure and control execution | `EvaluatorOptions::{memory_limit, stack_limit, timeout}` and `control` (cancellation and deadline checks) |
 
 The evaluation tests match `another` for foreign value IDs, `Released` for
 released IDs, and the missing global's name on a reference error. The limit
-tests match `budget` or `poll budget exhausted`, `deadline`, `cancelled`, and
+tests match `deadline`, `cancelled`, and
 `memory limit`. Compiler bridge tests additionally check conversion limits,
 paths to unsupported values and macro call/definition provenance. Those
 diagnostics come from the shared bridge and compiler.
@@ -330,19 +330,18 @@ Focused bridge execution checks are in
 ## Resource controls
 
 Limits are configured before context entry. Defaults are a 64 MiB memory
-budget, 1 MiB engine stack limit, one million cooperative polls and a ten-second
-deadline. Nested operations share execution control. The interactive evaluator
-starts a new deadline and poll budget for each operation while the session is
-usable. Rust callbacks poll cooperatively. A clone of the control can cancel
+budget, a 1 MiB engine stack limit and no deadline. `timeout` sets a
+deadline for an embedder that wants one; no command does. Nested operations
+share execution control. When a deadline is set, the interactive evaluator
+starts a new one for each operation while the session is
+usable. Rust callbacks check the control cooperatively. A clone of the control can cancel
 from another thread.
 
-The compiler resets macro expansion and generated-node counts for each
-outermost REPL operation and for each watch step. Nested compilation shares
-the current operation's counts.
+The compiler does not limit how many macro expansions run or how many forms
+they generate; it counts them only for `--stats`.
 
-V8's interrupt scheduler charges the poll budget for JavaScript work. Promise
-reaction jobs also charge it. The host checks execution control on return.
-Cancellation, deadline, poll-budget and memory errors remain terminal even
+The host checks execution control on return.
+Cancellation, deadline and memory errors remain terminal even
 when JavaScript catches an exception.
 
 ## Verification and measurements

@@ -397,12 +397,6 @@ fn each_analysis_option_changes_every_key() {
         "analysis options changed",
     );
     let mut host = MacroHost::new();
-    host.limits.expansions += 1;
-    every(
-        &project.build_with(&mut host, AnalysisOptions::default()),
-        "analysis options changed",
-    );
-    let mut host = MacroHost::new();
     host.register_compiler_data_reader(Name::new(Some("app"), "upper"), "(fn [s] s)")
         .unwrap();
     every(
@@ -431,8 +425,7 @@ fn each_analysis_option_changes_every_key() {
             "analysis options changed",
         );
     }
-    let hosts: [fn(&mut MacroHost); 4] = [
-        |host| host.limits.generated_nodes += 1,
+    let hosts: [fn(&mut MacroHost); 3] = [
         |host| host.limits.expansion_depth += 1,
         // A macro can catch a stack overflow and return normally.
         |host| host.evaluator_options.stack_limit *= 2,
@@ -465,10 +458,9 @@ fn each_analysis_option_changes_every_key() {
             .iter()
             .all(|(_, mismatch)| mismatch == &Some(Mismatch::Options))
     );
-    // The deadline and poll budget terminate work, which is never stored.
+    // A deadline terminates work, which is never stored.
     let mut host = MacroHost::new();
-    host.evaluator_options.timeout *= 2;
-    host.evaluator_options.poll_budget *= 2;
+    host.evaluator_options.timeout = std::time::Duration::from_secs(600);
     assert!(
         only(&base.mismatches(&project.build_with(&mut host, AnalysisOptions::default())))
             .is_empty()

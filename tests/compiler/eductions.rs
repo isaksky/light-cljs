@@ -85,11 +85,7 @@ fn eduction_values_effects_and_errors_match_in_embedded_and_node() {
             // Each case receives its own runtime and reducer instances in both engines.
             #[cfg(light_v8)]
             {
-                let evaluator = Evaluator::new(EvaluatorOptions {
-                    timeout: Duration::from_secs(60),
-                    ..EvaluatorOptions::default()
-                })
-                .unwrap();
+                let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
                 let actual = evaluator
                     .evaluate_js(&format!("JSON.stringify({javascript})"))
                     .and_then(|value| evaluator.string(value));
