@@ -29,9 +29,7 @@
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY")
                 (str (fs/path repo "target/release/light-cljs"))))
 (def common [binary "compile" "--esm"
-             "--macro-expansions" "100000000" "--macro-nodes" "4000000000"
-             "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
-             "--macro-poll-budget" "1000000000000"])
+             "--macro-memory-limit" "4000000000"])
 (def roots (mapcat #(vector "--source-paths" (str (fs/path port %)))
                    ["frontend/src" "common/src" "vendor" "generated" "shims"]))
 (def jobs {"render" ["app.render" "--optimize" "none"]

@@ -1966,29 +1966,16 @@ mod tests {
 
     #[test]
     fn startup_rejects_exhausted_control_before_generating_source() {
-        for (options, diagnostic) in [
-            (
-                EvaluatorOptions {
-                    timeout: Duration::ZERO,
-                    ..Default::default()
-                },
-                "deadline exceeded",
-            ),
-            (
-                EvaluatorOptions {
-                    poll_budget: 0,
-                    ..Default::default()
-                },
-                "poll budget exhausted",
-            ),
-        ] {
-            let result =
-                V8Evaluator::new_with_startup(options, || panic!("source must not be evaluated"));
-            let Err(error) = result else {
-                panic!("exhausted startup must fail")
-            };
-            assert!(error.0.contains(diagnostic), "{error}");
-        }
+        let options = EvaluatorOptions {
+            timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        let result =
+            V8Evaluator::new_with_startup(options, || panic!("source must not be evaluated"));
+        let Err(error) = result else {
+            panic!("exhausted startup must fail")
+        };
+        assert!(error.0.contains("deadline exceeded"), "{error}");
     }
 
     #[test]
@@ -2156,78 +2143,6 @@ mod tests {
         let result = evaluator.evaluate_js("42").unwrap();
         assert_eq!(evaluator.number(result).unwrap(), 42.0);
         evaluator.release(result).unwrap();
-    }
-
-    #[test]
-    fn shared_scheduler_does_not_consume_idle_session_fuel() {
-        let idle = V8Evaluator::new(EvaluatorOptions::default()).unwrap();
-        idle.state
-            .control
-            .begin(&EvaluatorOptions {
-                poll_budget: 32,
-                ..Default::default()
-            })
-            .unwrap();
-        let active = V8Evaluator::new(EvaluatorOptions::default()).unwrap();
-        active
-            .state
-            .control
-            .begin(&EvaluatorOptions {
-                timeout: Duration::from_millis(100),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(
-            active
-                .evaluate_js("(() => { for (;;) {} })()")
-                .unwrap_err()
-                .0
-                .contains("deadline exceeded")
-        );
-        for _ in 0..31 {
-            idle.state.control.poll().unwrap();
-        }
-        assert!(
-            idle.state
-                .control
-                .poll()
-                .unwrap_err()
-                .0
-                .contains("poll budget exhausted")
-        );
-    }
-
-    #[test]
-    fn build_isolates_enforce_independent_poll_budgets() {
-        use crate::evaluator::{DEFAULT_MEMORY_LIMIT, WORKER_SHARE};
-
-        let options = EvaluatorOptions {
-            memory_limit: DEFAULT_MEMORY_LIMIT + 2 * WORKER_SHARE,
-            ..Default::default()
-        };
-        let resources = BuildResources::new(&options, 3, true).unwrap();
-        let spinning = V8Evaluator::new_for_build(options.clone(), &resources, false).unwrap();
-        let sibling = V8Evaluator::new_for_build(options.clone(), &resources, false).unwrap();
-        let main = V8Evaluator::new_for_build(options.clone(), &resources, true).unwrap();
-
-        spinning
-            .control()
-            .begin(&EvaluatorOptions {
-                poll_budget: 5,
-                ..options
-            })
-            .unwrap();
-        for source in ["(() => { for (;;) {} })()", "1"] {
-            let error = spinning.evaluate_js(source).unwrap_err();
-            assert!(error.0.contains("poll budget exhausted"), "{error}");
-        }
-        for evaluator in [&sibling, &main] {
-            let one = evaluator.evaluate_js("1").unwrap();
-            assert_eq!(evaluator.number(one).unwrap(), 1.0);
-            evaluator.release(one).unwrap();
-        }
-        resources.control.poll().unwrap();
-        resources.workers.poll().unwrap();
     }
 
     #[test]

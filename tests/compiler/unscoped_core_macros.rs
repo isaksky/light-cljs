@@ -75,18 +75,12 @@ fn valid_declined_core_calls_expand_like_v8() {
 }
 
 /// A `doseq` of nine bindings, past the native expander's name budget,
-/// expands as the V8 build's engine expands it where the limits leave room
-/// for its expansion, and fails as the engine's conversion of that
-/// expansion fails at the default node limit (light-cljs-620).
+/// expands as the V8 build's engine expands it (light-cljs-620).
 #[test]
-fn declined_doseq_expands_with_raised_node_limit() {
+fn declined_doseq_expands_in_the_engine() {
     let source =
         "(doseq [a [0 1] b [0] c [0] d [0] e [0] f [0] g [0] h [0] i [2 3]] (js/console.log a i))";
     let mut host = MacroHost::new();
-    host.limits.generated_nodes = 10_000_000;
-    host.limits.expansions = 100_000;
-    // Keep the large expansion's node-limit check independent of test load.
-    host.evaluator_options.timeout = std::time::Duration::from_secs(60);
     let js = compile_with_macros(source, &mut host).unwrap_or_else(|error| panic!("{error}"));
     // Too long for a command line.
     let root = crate::temp_dir::TempDir::new("declined-doseq");
@@ -102,14 +96,6 @@ fn declined_doseq_expands_with_raised_node_limit() {
         String::from_utf8_lossy(&ran.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "0 2\n0 3\n1 2\n1 3\n");
-    let error = analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new())
-        .unwrap_err()
-        .to_string();
-    let path = "$[2][3][2][3][2][2][2][2][2][3][2][3][2][2][3][2][3][2][2][2][2][2][3][2][3][2][2][2][2][2][2][3]";
-    let expected = format!(
-        "macro cljs.core/doseq: Error: Unsupported macro result lazy realization failure at {path}; definition compiler_sequence_macros.cljs:63:1"
-    );
-    assert!(without_stack(&error).contains(&expected), "{error}");
 }
 
 /// A regular expression of such a `doseq` that does not compile fails as
@@ -235,19 +221,12 @@ fn declined_doseq_rejects_invalid_regex_before_conversion_limits() {
         }),
     ) {
         let source = format!("(doseq [{bindings}] #\"{regex}\")");
-        for raised in [false, true] {
-            let mut host = MacroHost::new();
-            if raised {
-                host.limits.generated_nodes = 10_000_000;
-                host.limits.expansions = 100_000;
-            }
-            let failure = analyze_with_macros(&source, &parse(&source).unwrap(), &mut host)
-                .unwrap_err()
-                .to_string();
-            let expected = format!("macro cljs.core/doseq: SyntaxError: {error}; definition");
-            if !without_stack(&failure).contains(&expected) {
-                failures.push(format!("{source} raised {raised}: {failure}"));
-            }
+        let failure = analyze_with_macros(&source, &parse(&source).unwrap(), &mut MacroHost::new())
+            .unwrap_err()
+            .to_string();
+        let expected = format!("macro cljs.core/doseq: SyntaxError: {error}; definition");
+        if !without_stack(&failure).contains(&expected) {
+            failures.push(format!("{source}: {failure}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -266,10 +245,6 @@ fn declined_doseq_preserves_surrogate_regex_ranges() {
         (wide)"#
     );
     let mut host = MacroHost::new();
-    host.limits.generated_nodes = 10_000_000;
-    host.limits.expansions = 100_000;
-    // Keep the large expansion's regex check independent of test load.
-    host.evaluator_options.timeout = std::time::Duration::from_secs(60);
     let js = compile_with_macros(&source, &mut host).unwrap_or_else(|error| panic!("{error}"));
     let root = crate::temp_dir::TempDir::new("surrogate-regex");
     let file = root.join("main.js");
@@ -298,41 +273,6 @@ fn declined_doseq_preserves_surrogate_regex_ranges() {
         ),
         "{error}"
     );
-}
-
-/// The engine's snapshot of a call charges a map's keys it finds equal
-/// (`0` and `-0.0`) as one entry (light-cljs-620).
-#[test]
-fn snapshots_of_calls_merge_keys_the_engine_finds_equal() {
-    let source = "(if-not 1 2 3 4 {-0.0 1 0 2})";
-    // From a limit of 16 the V8 build also converts the environment, which
-    // it then refuses.
-    for (limit, expected) in [
-        (10, "compiler input conversion limit"),
-        (11, "Error: Unsupported macro result sequence limit at $"),
-        (12, "Error: Unsupported macro result node limit at $[5]"),
-        (
-            13,
-            "Error: Unsupported macro result node limit at $[5].key[0]",
-        ),
-        (
-            14,
-            "Error: Unsupported macro result node limit at $[5].value[0]",
-        ),
-        (15, "Error: Unsupported macro result sequence limit at $"),
-    ] {
-        let mut host = MacroHost::new();
-        host.limits.generated_nodes = limit;
-        let error = analyze_with_macros(source, &parse(source).unwrap(), &mut host)
-            .unwrap_err()
-            .to_string();
-        let error = without_stack(&error);
-        assert!(
-            error.contains("macro cljs.core/if-not: ")
-                && error.contains(&format!("{expected}; definition")),
-            "{limit}: {error}"
-        );
-    }
 }
 
 /// `simple-benchmark` prints its bindings and expression as the engine
@@ -480,20 +420,6 @@ fn rejected_core_macro_calls_report_the_definitions_errors() {
             .to_string();
         assert!(error.contains(expected), "{source}\n{error}");
     }
-    // The engine's conversion of a call over the node limit.
-    let mut host = MacroHost::new();
-    host.limits.generated_nodes = 100;
-    let source = format!("(when x [{}])", "0 ".repeat(200));
-    let error = analyze_with_macros(&source, &parse(&source).unwrap(), &mut host)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("macro cljs.core/when: ")
-            && error.contains(
-                "compiler input conversion limit; definition compiler_core_macros.cljs:29:1"
-            ),
-        "{error}"
-    );
 }
 
 /// `error` without JavaScript stack frames

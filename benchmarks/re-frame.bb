@@ -74,9 +74,7 @@
 ;; the browser must already be in Playwright's cache (npx playwright install).
 (def playwright-version "1.64.1")
 (def esbuild (str (fs/path research "npm-tools/node_modules/.bin/esbuild")))
-(def macro-limits ["--macro-expansions" "100000000" "--macro-nodes" "4000000000"
-                   "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
-                   "--macro-poll-budget" "1000000000000"])
+(def macro-limits ["--macro-memory-limit" "4000000000"])
 
 (defn option [args flag default]
   (or (second (drop-while #(not= flag %) args)) default))

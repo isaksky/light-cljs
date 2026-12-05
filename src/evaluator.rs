@@ -83,17 +83,21 @@ pub(crate) const CONSOLE_INSTALL: &str = "(out, err) => {
 pub struct EvaluatorOptions {
     pub memory_limit: usize,
     pub stack_limit: usize,
-    /// Shared poll budget, including engine interrupts and Rust bridge work.
-    pub poll_budget: u64,
+    /// How long an operation, or a build, may run before it fails with
+    /// "JavaScript session deadline exceeded". [`NO_DEADLINE`], the
+    /// default, sets none: the command line never sets one, since a build
+    /// or a script runs until it ends or is cancelled. An embedder that
+    /// must bound untrusted code (the playground) sets its own.
     pub timeout: Duration,
 }
+/// The [`EvaluatorOptions::timeout`] of an operation with no deadline.
+pub const NO_DEADLINE: Duration = Duration::MAX;
 impl Default for EvaluatorOptions {
     fn default() -> Self {
         Self {
             memory_limit: DEFAULT_MEMORY_LIMIT,
             stack_limit: 1024 * 1024,
-            poll_budget: 1_000_000,
-            timeout: Duration::from_secs(10),
+            timeout: NO_DEADLINE,
         }
     }
 }
@@ -109,7 +113,6 @@ impl std::error::Error for EvalError {}
 struct ControlState {
     cancelled: AtomicBool,
     terminal: AtomicU8,
-    remaining: AtomicU64,
     clock_origin: Instant,
     deadline_nanos: AtomicU64,
     /// How many more [`ExecutionControl::check`]s pass before one cancels
@@ -123,24 +126,23 @@ struct ControlState {
 enum ControlLink {
     /// Inherit the build's cancellation and deadline.
     Build(ExecutionControl),
-    /// Spend the current session operation's poll budget and deadline.
+    /// End at the current session operation's deadline.
     #[cfg(light_v8)]
     Session(ExecutionControl),
 }
-/// Clones share sticky cancellation, deadline and fuel across nested Rust work.
+/// Clones share sticky cancellation and the deadline across nested Rust work.
 #[derive(Clone)]
 pub struct ExecutionControl(Arc<ControlState>);
 impl ExecutionControl {
-    /// A control whose deadline and poll budget, from `options`, start now.
+    /// A control whose deadline, if `options` sets one, starts now.
     pub(crate) fn new(options: &EvaluatorOptions) -> Result<Self, EvalError> {
         Ok(Self(Arc::new(ControlState {
             cancelled: AtomicBool::new(false),
             terminal: AtomicU8::new(0),
-            remaining: AtomicU64::new(options.poll_budget),
             clock_origin: Instant::now(),
+            // A deadline too far to count in nanoseconds is none.
             deadline_nanos: AtomicU64::new(
-                u64::try_from(options.timeout.as_nanos())
-                    .map_err(|_| EvalError("invalid session timeout".into()))?,
+                u64::try_from(options.timeout.as_nanos()).unwrap_or(u64::MAX),
             ),
             checks_left: AtomicU64::new(u64::MAX),
             link: None,
@@ -148,11 +150,10 @@ impl ExecutionControl {
             reader_memory_cap: None,
         })))
     }
-    /// A control with a poll budget of its own, from `options`, that is
-    /// also cancelled when `build` is and ends at `build`'s deadline if not
-    /// before: one isolate's of several that share a build's deadline and
-    /// cancellation but count their own polls (docs/compiler-concurrency.md,
-    /// "As built (light-cljs-341)").
+    /// A control that is also cancelled when `build` is and ends at
+    /// `build`'s deadline if not before: one isolate's of several that
+    /// share a build's deadline and cancellation
+    /// (docs/compiler-concurrency.md, "As built (light-cljs-341)").
     pub(crate) fn linked(
         options: &EvaluatorOptions,
         build: &ExecutionControl,
@@ -163,7 +164,7 @@ impl ExecutionControl {
         Ok(control)
     }
     /// Keep reader failures local. Interactive readers persist between
-    /// operations, so they poll the session's current budget and deadline.
+    /// operations, so they poll the session's current deadline.
     #[cfg(light_v8)]
     pub(crate) fn for_data_reader(
         options: &EvaluatorOptions,
@@ -199,13 +200,14 @@ impl ExecutionControl {
         }
         0
     }
-    /// Begin an operation: a new deadline and poll budget from `options`,
+    /// Begin an operation: a new deadline, if `options` sets one,
     /// unless the control is cancelled or terminal, which stays.
     pub(crate) fn begin(&self, options: &EvaluatorOptions) -> Result<(), EvalError> {
         if self.0.terminal.load(Ordering::Relaxed) != 0 || self.0.cancelled.load(Ordering::Relaxed)
         {
             return self.poll();
         }
+        // A deadline too far to count in nanoseconds is none.
         let deadline = self
             .0
             .clock_origin
@@ -213,16 +215,13 @@ impl ExecutionControl {
             .as_nanos()
             .checked_add(options.timeout.as_nanos())
             .and_then(|n| u64::try_from(n).ok())
-            .ok_or_else(|| EvalError("invalid operation timeout".into()))?;
+            .unwrap_or(u64::MAX);
         self.0.deadline_nanos.store(deadline, Ordering::Relaxed);
-        self.0
-            .remaining
-            .store(options.poll_budget, Ordering::Relaxed);
         self.poll()
     }
     /// Run `work`, compiler work no operation is charged for, such as
     /// compiling the process's bootstrap units: this control's deadline
-    /// and poll budget stand still while it runs. Cancellation and a linked
+    /// stands still while it runs. Cancellation and a linked
     /// build's deadline still apply, and a failure met meanwhile stays, so
     /// a build with several isolates does such work before its deadline
     /// starts ([`crate::compiler_bootstrap::prepare`]).
@@ -233,14 +232,12 @@ impl ExecutionControl {
         );
         let started = self.0.clock_origin.elapsed();
         let deadline = self.0.deadline_nanos.swap(u64::MAX, Ordering::Relaxed);
-        let remaining = self.0.remaining.swap(u64::MAX, Ordering::Relaxed);
         let result = work();
         let spent =
             u64::try_from((self.0.clock_origin.elapsed() - started).as_nanos()).unwrap_or(u64::MAX);
         self.0
             .deadline_nanos
             .store(deadline.saturating_add(spent), Ordering::Relaxed);
-        self.0.remaining.store(remaining, Ordering::Relaxed);
         result
     }
     pub fn cancel(&self) {
@@ -253,7 +250,6 @@ impl ExecutionControl {
     pub fn cancel_after_checks(&self, checks: u64) {
         self.0.checks_left.store(checks, Ordering::Relaxed);
     }
-    #[allow(deprecated)] // fetch_update supports the stable compiler used in CI.
     pub fn poll(&self) -> Result<(), EvalError> {
         #[cfg(light_v8)]
         if let Some(ControlLink::Session(session)) = &self.0.link
@@ -269,17 +265,8 @@ impl ExecutionControl {
             >= u128::from(self.0.deadline_nanos.load(Ordering::Relaxed))
         {
             2
-        } else if build != 0 {
-            build
-        } else if self
-            .0
-            .remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_err()
-        {
-            3
         } else {
-            0
+            build
         };
         if cause != 0 {
             let _ =
@@ -289,10 +276,10 @@ impl ExecutionControl {
         }
         self.status()
     }
-    /// Whether work may go on, without spending the poll budget or reading
-    /// the deadline: an error once the control is cancelled or terminal.
-    /// Compiler work that runs no JavaScript, such as installing namespace
-    /// artifacts, checks this; the deadline and budget bound engine work.
+    /// Whether work may go on, without reading the deadline: an error once
+    /// the control is cancelled or terminal. Compiler work that runs no
+    /// JavaScript, such as installing namespace artifacts, checks this; a
+    /// deadline bounds engine work.
     #[allow(deprecated)] // fetch_update supports the stable compiler used in CI.
     pub fn check(&self) -> Result<(), EvalError> {
         if self
@@ -321,7 +308,6 @@ impl ExecutionControl {
             0 => Ok(()),
             1 => Err(EvalError("JavaScript session cancelled".into())),
             2 => Err(EvalError("JavaScript session deadline exceeded".into())),
-            3 => Err(EvalError("JavaScript session poll budget exhausted".into())),
             5 => {
                 #[cfg(light_v8)]
                 if let Some(cap) = self.0.reader_memory_cap {
@@ -1883,7 +1869,6 @@ mod control_tests {
         let reader = ExecutionControl::for_data_reader(
             &EvaluatorOptions {
                 timeout: Duration::ZERO,
-                poll_budget: 0,
                 ..options.clone()
             },
             Some(&session),
@@ -1899,27 +1884,20 @@ mod control_tests {
         assert!(reader.poll().unwrap_err().0.contains("cancelled"));
     }
 
-    /// Exempt work spends neither the deadline nor the poll budget, and
-    /// the control goes on with what it had left.
+    /// Exempt work does not spend the deadline, and the control goes on
+    /// with what it had left.
     #[test]
-    fn exempt_work_leaves_the_deadline_and_poll_budget_as_they_were() {
+    fn exempt_work_leaves_the_deadline_as_it_was() {
         let control = ExecutionControl::new(&EvaluatorOptions {
             timeout: Duration::from_secs(1),
-            poll_budget: 3,
             ..Default::default()
         })
         .unwrap();
         control.exempt(|| {
             std::thread::sleep(Duration::from_millis(1200));
-            for _ in 0..10 {
-                control.poll().unwrap();
-            }
-        });
-        for _ in 0..3 {
             control.poll().unwrap();
-        }
-        let error = control.poll().unwrap_err();
-        assert!(error.0.contains("poll budget exhausted"), "{error}");
+        });
+        control.poll().unwrap();
         let control = ExecutionControl::new(&EvaluatorOptions {
             timeout: Duration::from_millis(1),
             ..Default::default()

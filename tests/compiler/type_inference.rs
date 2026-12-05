@@ -2432,11 +2432,7 @@ fn typed_parameter_parity_200k() {
     assert!(!roots.is_empty(), "no source roots under {}", dir.display());
     let mut host = light_cljs::MacroHost::new();
     host.opaque_packages = true;
-    host.limits.expansions = 100_000_000;
-    host.limits.generated_nodes = 4_000_000_000;
     host.evaluator_options.memory_limit = 4_000_000_000;
-    host.evaluator_options.poll_budget = 1_000_000_000_000;
-    host.evaluator_options.timeout = std::time::Duration::from_secs(3600);
     let mut warnings = Vec::new();
     let program = light_cljs::compiler::analyze_namespace_entry(
         "workload.main",

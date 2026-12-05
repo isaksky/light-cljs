@@ -794,7 +794,7 @@ fn compiled_source_macros_preserve_form_env_and_caller_owned_syntax() {
 }
 
 #[test]
-fn recursive_and_growing_expansions_obey_depth_count_size_and_execution_limits() {
+fn recursive_and_spinning_expansions_obey_the_depth_limit_and_a_deadline() {
     let mut h = host(
         "(ns macros) (defmacro again [] '(do (again))) (defmacro one [] 1) (defmacro grow [] '(do 1 2 3 4)) (defmacro spin [] (loop [] (recur)))",
         &["again", "one", "grow", "spin"],
@@ -806,29 +806,12 @@ fn recursive_and_growing_expansions_obey_depth_count_size_and_execution_limits()
             .to_string()
             .contains("depth limit")
     );
-    h.limits.expansions = 2;
-    assert!(
-        compile_with_macros("(do (one) (one) (one))", &mut h)
-            .unwrap_err()
-            .to_string()
-            .contains("expansion limit")
-    );
-    h.limits.generated_nodes = 3;
-    assert!(
-        compile_with_macros("(grow)", &mut h)
-            .unwrap_err()
-            .to_string()
-            .contains("generated-node limit")
-    );
-    h.limits.generated_nodes = 100_000;
-    h.limits.expansions = 1024;
-    // The poll budget, a count of engine slices, is the limit under test.
-    h.evaluator_options.poll_budget = 10_000;
-    h.evaluator_options.timeout = std::time::Duration::from_secs(600);
+    // An embedder's deadline ends a macro that never returns.
+    h.evaluator_options.timeout = std::time::Duration::from_millis(300);
     let spin = compile_with_macros("(spin)", &mut h)
         .unwrap_err()
         .to_string();
-    assert!(spin.contains("budget"), "{spin}");
+    assert!(spin.contains("deadline exceeded"), "{spin}");
     h.evaluator_options = Default::default();
     // Per-compilation counters are fresh after failure; no poisoned expansion cache.
     assert_eq!(
@@ -1365,10 +1348,10 @@ fn generated_qualified_operations_keep_core_identity_under_lexical_and_global_sh
 fn collection_macro_compilation_obeys_shared_limits_and_recovers_with_the_same_host() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/collections");
     let mut host = MacroHost::new();
-    host.evaluator_options.poll_budget = 0;
+    host.evaluator_options.timeout = std::time::Duration::ZERO;
     let error = compile_namespace_with_macros("batch.main", std::slice::from_ref(&root), &mut host)
         .unwrap_err();
-    assert!(error.to_string().contains("budget"), "{error}");
+    assert!(error.to_string().contains("deadline exceeded"), "{error}");
     host.evaluator_options = Default::default();
     let js = compile_namespace_with_macros("batch.main", &[root], &mut host).unwrap();
     assert_eq!(
@@ -2183,7 +2166,8 @@ mod javascript_form_bridge {
             ("(js/Symbol 'x)", "symbol"),
             ("(js/BigInt 1)", "bigint"),
             ("#js [1]", "object"),
-            ("(range)", "limit"),
+            // Nothing counts its nodes: it ends at the engine's memory limit.
+            ("(range)", "memory limit"),
             ("(lazy-seq (throw (js/Error. \"bad\")))", "realization"),
             (
                 "(js* \"(()=>{const x=rt.compilerForms.jsArray([]); x.push(x); return x;})()\")",
@@ -2203,7 +2187,6 @@ mod javascript_form_bridge {
             };
             let call = read("\n(macros/identity)");
             let mut host = MacroHost::new();
-            host.limits.generated_nodes = 100;
             let error = host
                 .expand_javascript(&e, f, &call, &Datum::new(DatumKind::Nil), origin(&call))
                 .unwrap_err();
@@ -2213,7 +2196,8 @@ mod javascript_form_bridge {
                 "macros/identity",
                 "macros.cljs:1:1",
                 "macros/helper",
-                "$",
+                // The path into the result, which a result without end has not.
+                if category == "memory limit" { "" } else { "$" },
             ] {
                 assert!(error.contains(detail), "{error}");
             }
@@ -2841,7 +2825,7 @@ mod same_file_javascript_macros {
     fn reused_host_refreshes_source_macros_and_preserves_configuration() {
         let mut host = javascript_host();
         host.set_assertions(false);
-        host.limits.expansions = 64;
+        host.limits.expansion_depth = 32;
         host.evaluator_options.memory_limit = 64 * 1024 * 1024;
         let source = "(defmacro answer [] (assert false) 42) (answer)";
         for _ in 0..2 {
@@ -2850,7 +2834,7 @@ mod same_file_javascript_macros {
                 "42\n"
             );
             assert!(!host.assertions_enabled());
-            assert_eq!(host.limits.expansions, 64);
+            assert_eq!(host.limits.expansion_depth, 32);
             assert_eq!(host.evaluator_options.memory_limit, 64 * 1024 * 1024);
         }
         assert!(compile_with_macros("(answer)", &mut host).is_err());
@@ -3025,10 +3009,7 @@ mod reentrant_deferred_units {
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            error.contains("deadline") || error.contains("budget"),
-            "{error}"
-        );
+        assert!(error.contains("deadline"), "{error}");
         host.evaluator_options = Default::default();
         assert_eq!(
             result(
@@ -4139,10 +4120,7 @@ mod top_level_definition_groups {
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            error.contains("deadline") || error.contains("budget"),
-            "{error}"
-        );
+        assert!(error.contains("deadline"), "{error}");
         host.evaluator_options = Default::default();
         checked(
             "(let [x 42] (defn a [] x)) (defmacro m [] (= 42 (a))) (m)",

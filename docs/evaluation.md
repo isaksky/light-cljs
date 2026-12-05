@@ -76,8 +76,8 @@ namespace source, so a `::` keyword in its `ns` form names it (a watch step).
 `namespace` is the current namespace and `read_forms` reads in it; `loaded`,
 `requires` and `declares_macros` say whether the session has loaded a
 namespace, which namespaces its directives require and whether it declares
-macros. Each call runs under a new deadline and poll budget
-of `engine`, which the macro heap shares, so a long-lived `DevSession` (a
+macros. Each call runs under the limits of `engine`, which the macro heap
+shares, and starts a new deadline when `engine` sets one, so a long-lived `DevSession` (a
 watch loop) can sit idle between calls; one that runs out, or a cancelled
 `DevSession::control`, leaves it terminal. A `DevSession` analyzes in warning
 mode, as dev compilation does (light-cljs-284): an undeclared Var (a use of
@@ -262,18 +262,20 @@ host controls which packages exist by what it puts in the registry.
 
 ## Limits and failure
 
-`engine` specifies JS memory bytes, stack bytes, deadline and cooperative poll
-budget. A public evaluation/invocation begins a new deadline/poll budget, shared
+`engine` specifies JS memory bytes, stack bytes and an optional deadline
+(`timeout`). The default is no deadline, and no command sets one: `timeout`
+is for an embedder that wants a bound of its own. When one is set, a public
+evaluation/invocation begins a new deadline, shared
 by nested compiler and application work, and by the promise jobs that run
 after each top-level form (see [Script and REPL
 commands](#script-and-repl-commands)). Nested `eval`, callbacks, macro
-expansion and promise jobs cannot replenish it. Cancellation, memory exhaustion, interrupts and
+expansion and promise jobs cannot extend it. Cancellation, memory exhaustion, interrupts and
 host panic are sticky, even when JavaScript catches an exception; call `reset`
 before using that session again. A separate clean compilation/session remains
 usable. Long host callbacks must poll `HostCall::control()` cooperatively.
 
-`compiler` bounds macro expansions, generated nodes and expansion depth.
-Expansion and generated-node counts start over at each outermost REPL operation.
+`compiler` bounds macro expansion depth. Nothing limits how many macro
+expansions run or how many forms they generate.
 `max_source_bytes` and `max_output_bytes` bound input and emitted/returned print
 text. Conversion also has finite node/depth bounds. Rust compiler allocation
 is not measured by the JS heap limit. Input providers return a nonempty chunk,
@@ -301,9 +303,8 @@ Evaluation and the session's compiler macros run in separate V8 isolates.
 flag accepts only `v8`. Interactive sessions require a V8 build.
 
 Definitions persist, host functions can reenter the compiler, and language
-exceptions leave the session usable. Cancellation, deadline, poll budget and
-memory failures are terminal. Promise jobs run after each top-level form
-and each reaction spends a poll. The V8 heap requires at least 16 MiB.
+exceptions leave the session usable. Cancellation, deadline and
+memory failures are terminal. Promise jobs run after each top-level form. The V8 heap requires at least 16 MiB.
 
 The isolate compiles on-stack-replacement code on its own thread
 (`--no-concurrent-osr`) so the engine can interrupt loops that call builtins.
@@ -379,10 +380,10 @@ its jobs run after the form that loaded it (`load_file`'s after its last
 form). **Difference:** compiled output runs a whole file as one script, so
 there a form does not see the reactions of an earlier form of the same file;
 under `-e`/`FILE`/`-` it does. Jobs run in the operation of the form that queued
-them, under its deadline, poll budget and memory limit, and each job costs a
-poll: a job that loops, an endless chain of jobs or unbounded allocation
-ends the operation like any loop, and the session needs `reset` (the CLI
-exits). An embedder that drives `evaluate` or `invoke` itself calls
+them, under its memory limit and any deadline an embedder set: a job that
+loops or an endless chain of jobs runs until interrupted, like any loop, and
+unbounded allocation ends the operation, after which the session needs
+`reset` (the CLI exits). An embedder that drives `evaluate` or `invoke` itself calls
 `EvalSession::run_jobs`. A `.then` reaction's throw rejects its promise (see
 unhandled rejections below). An
 exception that leaves a job, as a `js/queueMicrotask` callback's does, is
@@ -422,12 +423,8 @@ makes the first one the error of the form, or of `run_jobs`, with its
 
 | Flag | Default | Unit/behavior |
 | --- | ---: | --- |
-| `--poll-budget N` | `repl` 1000000, scripts unlimited | Cooperative engine/compiler polls per operation |
 | `--memory-limit N` | `repl` 67108864, scripts 4294967296 | JavaScript heap and backing store bytes, minimum 16777216 for V8 startup |
 | `--stack-limit N` | 1048576 | JS engine stack bytes |
-| `--timeout-ms N` | `repl` 10000, scripts none | Deadline per operation in milliseconds |
-| `--macro-expansions N` | `repl` 1024, scripts unlimited | Macro expansions per compilation |
-| `--macro-nodes N` | `repl` 100000, scripts unlimited | Form nodes macro expansions may generate per compilation |
 | `--source-limit N` | 4194304 | UTF-8 bytes per source/input window |
 | `--output-limit N` | `repl` 1048576, scripts unlimited | UTF-8 emitted/rendered bytes per operation |
 | `--print-length N` | 100 | Result collection item bound |
@@ -435,11 +432,14 @@ makes the first one the error of the form, or of `run_jobs`, with its
 | `--elide-asserts` | off | Compile without `assert` and `fn` `:pre`/`:post` checks |
 | `--warnings` | off | Warning mode; warnings go to stderr |
 
-Scripts (`-e`, `-m`, `FILE`, `-`) run to their end, as `node FILE` does: without a flag they have
-no deadline, poll budget, macro expansion count or output limit to run out
-of, only their heap limit, so a large program needs no flags. `repl` keeps the session's
-limits, so a runaway form ends and the prompt returns; raise them with the
-flags to load a large program there. `EvalOptions::default()`, which an
+Scripts (`-e`, `-m`, `FILE`, `-`) run to their end, as `node FILE` does: they have
+no deadline and, without a flag, no output limit to run out
+of, only their heap limit, so a large program needs no flags. A `repl` form has no
+deadline either: a runaway form ends at the heap limit or when you interrupt the
+command. `repl` keeps a smaller heap and an output limit per form; raise them with the
+flags to load a large program there. The removed flags `--timeout-ms`,
+`--poll-budget`, `--macro-expansions` and `--macro-nodes` are errors that say
+the limit was removed. `EvalOptions::default()`, which an
 embedder starts from, is unchanged.
 
 All `light-cljs` options must come before the input (`-e EXPR`, `-m NAME`,
@@ -482,12 +482,12 @@ printed.
 Numbers are nonnegative integers; zero is a real bound. Startup rejects a heap
 limit below its supported minimum. The obsolete `--fuel`, `--allocation-limit`,
 `--call-depth` and `--evaluation-depth` flags are rejected with a pointer to the
-replacement control. Engine poll/deadline/memory failures, uncaught stack failures or cancellation
+replacement control. Engine memory failures, uncaught stack failures or cancellation
 terminate the command nonzero; a fresh invocation allocates a fresh session.
 Language errors remain recoverable in the REPL. Source input/host stream failures
 are fatal. Read, evaluation and result rendering are separate operations; nested
-macros/callbacks share their enclosing budget. Blocking host IO is cooperative,
-not preempted by an engine deadline.
+macros/callbacks share their enclosing operation's limits. Blocking host IO is
+not preempted.
 
 The CLI is tested by `tests/evaluation/eval_cli.rs` (subprocess runs, Rust only) and
 `tests/evaluation/eval_examples.rs`, which runs the scripts in `examples/native`.
@@ -542,9 +542,8 @@ a reader sees the old text or the new. Namespaces are compiled in load order, so
 A rewritten namespace's value is its last form's, or nil when that is a
 directive, as in the first build.
 
-Each watch step resets the macro expansion and generated-node counts once.
-The namespaces recompiled in that step share those limits. Each namespace
-reload starts a new deadline and poll budget.
+A watch step has no deadline and no limit on macro expansions or the forms
+they generate. A step that never ends holds the watch until you stop it.
 
 A file outside the build changes nothing until a namespace requires it, and
 a deleted file is reported and otherwise ignored: its namespace keeps its

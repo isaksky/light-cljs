@@ -195,9 +195,8 @@ impl DevSession {
     /// `max_source_bytes`, `assertions`, `policy`, `configuration` and
     /// `opaque_packages`. The other fields
     /// configure a heap. Each call of [`Self::form`], [`Self::source`],
-    /// [`Self::load_file`] or [`Self::read_forms`] gets a fresh macro expansion
-    /// budget and a new deadline and poll budget from `engine`. Exhausting
-    /// the deadline or poll budget, or cancelling [`Self::control`], leaves
+    /// [`Self::load_file`] or [`Self::read_forms`] starts the deadline of `engine` anew,
+    /// where an embedder set one. Exhausting it, or cancelling [`Self::control`], leaves
     /// the session terminal, as an `EvalSession`.
     /// The V8 macro heap requires a memory limit of at least 16 MiB.
     ///
@@ -632,7 +631,7 @@ impl DevSession {
     /// source: a `::` keyword in its `ns` form names `namespace`, whatever
     /// namespace is current before. A watch step compiles a changed file so.
     /// The step starts the shared budget with [`Self::reset_expansion_budget`]
-    /// before its first file. Each file gets a fresh deadline and poll budget.
+    /// before its first file. Each file starts the deadline anew, where an embedder set one.
     /// Its units, and those of the namespaces it loads, register no
     /// namespace: the file of each namespace's units registers it once,
     /// with what all its forms defined ([`crate::dev_build::namespace_unit`]).
@@ -719,7 +718,7 @@ impl DevSession {
         }
         Ok(())
     }
-    /// Start a fresh expansion and generated-node budget. A watch step
+    /// Start the expansion and generated-node counts again. A watch step
     /// calls this once for all the namespace files it compiles.
     pub fn reset_expansion_budget(&self) {
         self.compiler.borrow().host.reset_expansion_budget();

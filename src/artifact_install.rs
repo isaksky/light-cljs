@@ -659,39 +659,13 @@ fn resolve(
     })
 }
 
-/// Whether the compilation's remaining budgets and its depth limits admit
-/// the logical work the artifact recorded, as they admitted it when the
-/// namespace was analyzed (docs/compiler-cache.md, "Loading, diagnostics,
-/// and storage"). The counts are those of the namespace alone, so they are
-/// charged on top of what the compilation used; the depths are the
-/// namespace's own, so they meet the limits directly.
+/// Whether the compilation's depth limits admit the logical work the
+/// artifact recorded, as they admitted it when the namespace was analyzed
+/// (docs/compiler-cache.md, "Loading, diagnostics, and storage"). The
+/// depths are the namespace's own, so they meet the limits directly.
 fn admit(accounting: Option<&Accounting>, macro_host: &MacroHost) -> Result<(), String> {
     let accounting = accounting.ok_or("it records no accounting of its work")?;
     let limits = &macro_host.limits;
-    let left = |limit: usize, used: usize| limit.saturating_sub(used) as u64;
-    let expansions = left(limits.expansions, macro_host.engine.expansions.get());
-    if accounting.expansions > expansions {
-        return Err(format!(
-            "its {} macro expansions exceed the {expansions} the compilation has left",
-            accounting.expansions
-        ));
-    }
-    let nodes = left(
-        limits.generated_nodes,
-        macro_host.engine.generated_nodes.get(),
-    );
-    if accounting.node_peak > nodes {
-        return Err(format!(
-            "its {} generated nodes need room the compilation's {nodes} lack",
-            accounting.node_peak
-        ));
-    }
-    if accounting.conversion_peak > limits.generated_nodes as u64 {
-        return Err(format!(
-            "its data readers converted {} nodes, more than the limit of {}",
-            accounting.conversion_peak, limits.generated_nodes
-        ));
-    }
     let depth = limits.expansion_depth.min(64) as u64;
     if u64::from(accounting.macro_depth) > depth || u64::from(accounting.unit_depth) > depth {
         return Err(format!(
@@ -704,10 +678,10 @@ fn admit(accounting: Option<&Accounting>, macro_host: &MacroHost) -> Result<(), 
     Ok(())
 }
 
-/// Charge the compilation's budgets with an admitted artifact's counts
-/// outside its bodies' charges, once, as its first part installs: the
-/// budgets only shrink, as its analysis would have shrunk them. Its drain
-/// point charges the rest ([`charge_bodies`]).
+/// Add an admitted artifact's counts outside its bodies' charges to the
+/// compilation's counters, once, as its first part installs, as its
+/// analysis would have counted them. Its drain point counts the rest
+/// ([`charge_bodies`]).
 fn charge(artifact: &NamespaceArtifact, macro_host: &MacroHost) {
     let Some((expansions, nodes)) = artifact.top_charges() else {
         return;
@@ -725,56 +699,25 @@ fn charge(artifact: &NamespaceArtifact, macro_host: &MacroHost) {
         .set(macro_host.engine.generated_nodes.get() + nodes as usize);
 }
 
-/// Charge, at an installed namespace's drain point, what its units charged
-/// at the captured build's (light-cljs-394, [`Bodies::charges`]), unit by
-/// unit, checking `--macro-expansions` and `--macro-nodes` as that drain
-/// point did: the first expansion that crosses one is the diagnostic its
-/// analysis would report there, with how many of the namespace's warnings
-/// that analysis had reported ([`crate::namespace_artifact::UnitCharge::warnings`]).
-pub(crate) fn charge_bodies(
-    artifact: &NamespaceArtifact,
-    macro_host: &MacroHost,
-) -> Result<(), (usize, ir::AnalysisError)> {
+/// Count, at an installed namespace's drain point, what its units counted
+/// at the captured build's (light-cljs-394, [`Bodies::charges`]).
+pub(crate) fn charge_bodies(artifact: &NamespaceArtifact, macro_host: &MacroHost) {
     let Some(bodies) = &artifact.bodies else {
-        return Ok(());
+        return;
     };
     let (expansions, nodes) = (
         &macro_host.engine.expansions,
         &macro_host.engine.generated_nodes,
     );
-    let limits = &macro_host.limits;
     let charged = &macro_host.engine.work.charged_expansions;
-    for (charge, expansion) in bodies
-        .charges
-        .iter()
-        .flat_map(|charge| charge.expansions.iter().map(move |e| (charge, e)))
-    {
-        let exceeded = if expansions.get() >= limits.expansions {
-            Some("compiler macro expansion limit exceeded")
-        } else {
-            expansions.set(expansions.get() + 1);
-            charged.set(charged.get() + 1);
-            nodes.set(nodes.get().saturating_add(expansion.nodes as usize));
-            (nodes.get() > limits.generated_nodes)
-                .then_some("compiler macro generated-node limit exceeded")
-        };
-        if let Some(message) = exceeded {
-            return Err((
-                charge.warnings as usize,
-                ir::AnalysisError {
-                    span: span(expansion.call),
-                    kind: ir::AnalysisErrorKind::MacroExpansion(match &expansion.operator {
-                        Some(operator) => format!("while expanding {operator}: {message}"),
-                        None => message.to_owned(),
-                    }),
-                },
-            ));
-        }
+    for expansion in bodies.charges.iter().flat_map(|charge| &charge.expansions) {
+        expansions.set(expansions.get() + 1);
+        charged.set(charged.get() + 1);
+        nodes.set(nodes.get().saturating_add(expansion.nodes as usize));
     }
     if let Some(session) = macro_host.session_handle() {
         session.note_charged((expansions.get(), nodes.get()));
     }
-    Ok(())
 }
 
 /// The compiler's spelling of a warning kind an artifact names by its text.
@@ -1964,8 +1907,7 @@ impl Installer<'_> {
     }
 
     /// Stop when the compilation is cancelled or its compile-time session
-    /// failed, without spending a poll budget: installation runs no
-    /// JavaScript.
+    /// failed: installation runs no JavaScript.
     fn check(&self, macro_host: &MacroHost) -> Result<(), String> {
         match macro_host.halted(self.source.control) {
             Some(reason) => Err(reason),

@@ -275,8 +275,7 @@ const COMMANDS_FLAGS: &str = "\
                       :runtime-key \"k 1\"             ; --runtime-key k 1
                       :elide-asserts true            ; --elide-asserts, over the release default true
                       :cljs-warnings true            ; --warnings, over the release default false
-                      :macro-nodes 5                 ; --macro-nodes 5, over the default 100000
-                      :macro-poll-budget 7}          ; --macro-poll-budget 7, over the default 1000000
+                      :macro-memory-limit 7}         ; --macro-memory-limit 7, over the default 67108864
    :build-options {:cache-level :all                 ; default
                    :cache-blockers #{app.util}}      ; --cache-blocker app.util, added to #{app.macros} at light-cljs.edn:4:18
    :release {:compiler-options {:checked-arrays :warn} ; --checked-arrays-warn
@@ -329,9 +328,7 @@ fn flags_print_as_the_origin_of_their_settings() {
             "src",
             "--source-paths",
             "alt",
-            "--macro-nodes",
-            "5",
-            "--macro-poll-budget",
+            "--macro-memory-limit",
             "7",
             "--elide-asserts",
             "--warnings",
@@ -556,8 +553,8 @@ fn the_printed_configuration_reads_back_as_the_same_settings() {
                 "compile",
                 "app",
                 "--elide-asserts",
-                "--macro-expansions",
-                "9",
+                "--macro-memory-limit",
+                "67108865",
                 "--no-cache",
             ],
             &[],
@@ -680,7 +677,7 @@ fn a_watch_build_prints_the_dev_server_and_reloading_settings() {
    :output-dir \"out/app\"                             ; light-cljs.edn:8:16
    :modules {:main {:entries [app.main]}}            ; light-cljs.edn:9:13
    :config {:app/api-origin \"http://127.0.0.1:8080\"} ; light-cljs.edn:13:35 (:dev)
-   :compiler-options {:macro-timeout-ms 30000}       ; light-cljs.edn:11:41
+   :compiler-options {:macro-memory-limit 134217728} ; light-cljs.edn:11:43
    :build-options {:cache-level :all}                ; default
    :devtools {:reload-strategy :full}}}}             ; light-cljs.edn:12:32
 "

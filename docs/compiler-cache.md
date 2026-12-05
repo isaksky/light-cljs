@@ -13,6 +13,12 @@ Provide explicit APIs for external dependencies and opt-outs for work that must
 execute again. Ordinary macro expansion is assumed reusable under this contract;
 the compiler does not need to prove arbitrary macros pure.
 
+As of December 4, 2026 the expansion-count, node-count, deadline and
+poll-budget limits are removed; only the depth limits and the memory limit
+remain. Artifacts still record the counts, which nothing checks. Where the
+text below names `--macro-expansions`, `--macro-nodes`, the deadline or the
+poll budget, it describes the design as it was built.
+
 A cache hit skips the namespace's analysis and macro calls. It restores immutable
 compiler artifacts, not a JavaScript heap or the effects of those skipped calls.
 This is an explicit incremental-compilation contract. An uncached fresh build
@@ -594,11 +600,11 @@ changed" or "earlier namespaces changed". The components:
 - **Options.** Every `AnalysisOptions` field (the warning mode among them),
   assertions (`--elide-asserts`), `opaque_packages`, the reader features
   (`:cljs`), each compiler data reader's emitted source by tag and the
-  default reader's, an interactive host's name policy, the logical macro
-  limits (`--macro-expansions`, `--macro-nodes`, the expansion depth) and the
+  default reader's, an interactive host's name policy, the macro
+  expansion depth limit and the
   evaluator stack and memory limits, which a macro can observe by catching
-  their error. The deadline and poll budget terminate work, which is never
-  stored, at machine-dependent points, and are left out. A registered
+  their error. (Until December 4, 2026 the expansion and node limits were
+  in the key too; the deadline and poll budget never were.) A registered
   data reader is always source, so it has a stable identity; there is no
   reader without one today.
 - **Config.** The fingerprint of the host's `--config` map
@@ -2065,10 +2071,10 @@ What the matrix pins rather than changes:
   compilation consumers, as `non-cacheable-input` (light-cljs-322): the
   inventory includes namespaces later in the build, which a lookup cannot
   know. It compiles on every build and sees an added namespace.
-- **The logical limits are in every key**, so lowering `--macro-expansions`
-  makes every namespace miss and analysis enforces the limit; an
-  artifact's recorded accounting is checked at installation as well, which
-  the in-process tests cover.
+- **The logical limits were in every key** until they were removed on
+  December 4, 2026: lowering `--macro-expansions`
+  made every namespace miss and analysis enforced the limit, and an
+  artifact's recorded accounting was checked at installation as well.
 
 *As built (light-cljs-324), the row "Dev, ordinary output, advanced
 output, and lazy modules":* `tests/compiler/cache_modes.rs` runs the binary

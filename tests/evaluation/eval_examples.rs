@@ -91,8 +91,6 @@ fn every_compiled_example_runs_fresh_without_java_node_or_project_files() {
             .args([
                 "--source-paths",
                 ".",
-                "--poll-budget",
-                "2000000",
                 "--output-limit",
                 "10000",
                 "main.cljs",

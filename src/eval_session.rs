@@ -389,7 +389,7 @@ impl EvalSession {
     /// top-level form, as an event loop runs them after a script, and never
     /// between the forms of a namespace the session loads; an embedder that
     /// drives `evaluate` or `invoke` itself calls this. Jobs run under the
-    /// operation's deadline, poll budget and memory limit. The first exception
+    /// operation's deadline and memory limit. The first exception
     /// that leaves a job is the error, and `last_exception` holds it. Then
     /// each promise still rejected with no handler attached is reported (see
     /// [`UnhandledRejections`]).

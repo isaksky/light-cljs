@@ -17,7 +17,6 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
 };
 
 use light_cljs::analyzer::AnalysisOptions;
@@ -42,11 +41,8 @@ output goes to stdout; the exit status is 0 only when every test passed.
                       of light-cljs.edn, whose :cache-root, :cache-retention
                       and :cache-blockers apply too
   --cache-dir DIR | --no-cache, --cache-blocker NS, --cache-retention N,
-  --macro-expansions N, --macro-nodes N, --macro-timeout-ms N,
-  --macro-memory-limit N, --macro-poll-budget N, --config KEY=EDN,
-  --elide-asserts, --jobs N, --stats
-                      As for compile --entry
-  --timeout-ms N      Deadline of the run in milliseconds (10000)
+  --macro-memory-limit N, --config KEY=EDN, --elide-asserts, --jobs N,
+  --stats             As for compile --entry
   --memory-limit N    JavaScript heap bytes of the run (67108864)
 
 Synchronous tests and promise-based tests (^:async deftest, async with a
@@ -74,11 +70,7 @@ const COMPILE_FLAGS: &[&str] = &[
     "--elide-asserts",
     "--jobs",
     "--stats",
-    "--macro-expansions",
-    "--macro-nodes",
-    "--macro-timeout-ms",
     "--macro-memory-limit",
-    "--macro-poll-budget",
 ];
 
 fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, Box<dyn Error>> {
@@ -87,13 +79,8 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
         ns_regexp: None,
         roots: Vec::new(),
         compile: CompileFlags::default(),
-        // The deadline bounds the run, not a poll budget: watchdog
-        // interrupts and console output spend polls, and a long suite would
-        // run out of the default's whatever --timeout-ms says.
-        limits: EvaluatorOptions {
-            poll_budget: u64::MAX,
-            ..EvaluatorOptions::default()
-        },
+        // The run has no deadline: a suite runs until it ends.
+        limits: EvaluatorOptions::default(),
     };
     while let Some(arg) = args.next() {
         let text = arg
@@ -118,9 +105,6 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
             "--source-paths" => flags.roots.push(PathBuf::from(
                 args.next().ok_or("--source-paths requires a directory")?,
             )),
-            "--timeout-ms" => {
-                flags.limits.timeout = Duration::from_millis(count_flag(&text, &mut args)?);
-            }
             "--memory-limit" => {
                 flags.limits.memory_limit = usize::try_from(count_flag(&text, &mut args)?)
                     .map_err(|_| "--memory-limit value is too large")?;

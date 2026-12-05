@@ -13,7 +13,6 @@ use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const SYNOPSIS: &str = "Running code in the embedded V8 engine:
@@ -33,16 +32,8 @@ pub const OPTIONS_HELP: &str =
                      repeatable, one DIR each; replaces light-cljs.edn
                      :source-paths and skips reading light-cljs.edn)
   --engine NAME      JavaScript engine for the session (v8)
-  --poll-budget N    Cooperative engine/compiler polls per operation
-                     (repl: 1000000; scripts: unlimited)
   --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)
   --stack-limit N    JavaScript stack bytes (1048576)
-  --timeout-ms N     Operation deadline in milliseconds
-                     (repl: 10000; scripts: none)
-  --macro-expansions N  Macro expansions per compilation
-                     (repl: 1024; scripts: unlimited)
-  --macro-nodes N    Form nodes macro expansions may generate per compilation
-                     (repl: 100000; scripts: unlimited)
   --source-limit N   Source bytes per input (4194304)
   --output-limit N   UTF-8 emitted/rendered bytes per operation
                      (repl: 1048576; scripts: unlimited)
@@ -61,8 +52,8 @@ immediate. All light-cljs options must come before the input; once the input
 When light-cljs.edn is found in the current or a parent directory and
 --source-paths is not given, its :source-paths are used (resolved against the
 file's directory); an invalid light-cljs.edn fails unless --source-paths is given.
-A script runs to its end, as node FILE does: no deadline, poll budget, macro
-expansion count or output limit stops it by default, only its heap limit.
+A script and a repl form run to their end, as node FILE does: there is no
+deadline, only the heap limit, and no output limit stops a script by default.
 js/console.log and console.info write to stdout, console.error and
 console.warn to stderr.
 repl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.
@@ -87,25 +78,18 @@ struct Options {
 }
 /// The heap of a script without `--memory-limit`.
 const SCRIPT_MEMORY_LIMIT: usize = 4 << 30;
-/// The deadline of a script without `--timeout-ms`: none it can reach, and
-/// short enough to add to the session's clock.
-const NO_DEADLINE: Duration = Duration::from_nanos(u64::MAX / 2);
 impl Options {
-    /// The options before any flag. The REPL keeps the session's limits, so
-    /// a runaway form ends and the prompt returns. A script is a program run
-    /// to its end, as `node FILE` runs one: no deadline, poll budget, count
-    /// of macro expansions or output limit stops it unless a flag sets one.
+    /// The options before any flag. Neither a REPL form nor a script has a
+    /// deadline. A script is a program run to its end, as `node FILE` runs
+    /// one, so it also gets a large heap and no output limit unless a flag
+    /// sets one.
     fn new(repl: bool) -> Self {
         let mut eval = EvalOptions {
             print: print_defaults(),
             ..Default::default()
         };
         if !repl {
-            eval.engine.timeout = NO_DEADLINE;
-            eval.engine.poll_budget = u64::MAX;
             eval.engine.memory_limit = SCRIPT_MEMORY_LIMIT;
-            eval.compiler.expansions = usize::MAX;
-            eval.compiler.generated_nodes = usize::MAX;
             eval.max_output_bytes = usize::MAX;
         }
         Self {
@@ -219,28 +203,12 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     options.roots.push(argument(&mut args, flag)?.into());
                     continue;
                 }
-                "--poll-budget" => {
-                    options.eval.engine.poll_budget = number(&mut args, flag)?;
-                    continue;
-                }
                 "--memory-limit" => {
                     options.eval.engine.memory_limit = size(&mut args, flag)?;
                     continue;
                 }
                 "--stack-limit" => {
                     options.eval.engine.stack_limit = size(&mut args, flag)?;
-                    continue;
-                }
-                "--timeout-ms" => {
-                    options.eval.engine.timeout = Duration::from_millis(number(&mut args, flag)?);
-                    continue;
-                }
-                "--macro-expansions" => {
-                    options.eval.compiler.expansions = size(&mut args, flag)?;
-                    continue;
-                }
-                "--macro-nodes" => {
-                    options.eval.compiler.generated_nodes = size(&mut args, flag)?;
                     continue;
                 }
                 "--source-limit" => {
@@ -253,7 +221,9 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                 }
                 "--fuel" | "--allocation-limit" | "--call-depth" | "--evaluation-depth" => {
                     let replacement = match flag {
-                        "--fuel" => "--poll-budget",
+                        "--fuel" => {
+                            return Err("--fuel is retired and has no replacement: nothing counts an operation's work".into());
+                        }
                         "--allocation-limit" => "--memory-limit (JS heap bytes)",
                         _ => "--stack-limit (JS stack bytes)",
                     };

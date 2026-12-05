@@ -111,17 +111,14 @@ struct Unit {
 }
 /// What a macro-free unit's analysis counts, on whichever thread it ran:
 /// it runs with counters and marks of its own, and the coordinator charges
-/// them to the compilation's when it first takes the analysis, checking the
-/// limits as each native expansion would have where the unit is charged,
-/// so that limits, their errors and `--stats` do not depend on `--jobs`.
+/// them to the compilation's when it first takes the analysis, so that
+/// `--stats` does not depend on `--jobs`.
 pub(crate) struct UnitCharges {
     events: Vec<crate::macro_host::UnitEvent>,
     macro_depth: usize,
     analysis_depth: usize,
     /// Maximum nested unit demand depth recorded during a top-level overlay pass.
     unit_depth: usize,
-    /// The unit's expansion and generated-node limits.
-    limits: (usize, usize),
     /// The stack depth at which a demand for the unit fails
     /// ([`SharedCatalog::claim`]).
     depth_limit: usize,
@@ -160,7 +157,6 @@ impl UnitCharges {
             macro_depth: host.engine.work.macro_depth.get(),
             analysis_depth: host.engine.work.analysis_depth.get(),
             unit_depth: host.engine.work.unit_depth.get(),
-            limits: (host.limits.expansions, host.limits.generated_nodes),
             depth_limit: host.limits.expansion_depth.min(64),
             location: name.to_owned(),
             observations: recorded.observations,
@@ -221,18 +217,8 @@ impl UnitCharges {
                     }
                 }
                 UnitEvent::Expansion(expansion) => {
-                    if let Err(message) =
-                        binding.charge_expansion(expansion.exempt, expansion.nodes, self.limits)
-                    {
-                        return fail(
-                            &expansion.span,
-                            format!("while expanding {}: {message}", expansion.operator),
-                        );
-                    }
+                    binding.charge_expansion(expansion.exempt, expansion.nodes);
                 }
-                // The limits as `MacroHost::expand_javascript` checks them,
-                // failing as the analyzer reports them at the call it
-                // expanded.
                 UnitEvent::Script {
                     nodes: generated,
                     span,
@@ -253,10 +239,7 @@ impl UnitCharges {
                             Err(error) => return fail(&error),
                         };
                     }
-                    if let Err(message) = binding.charge_expansion(*exempt, *generated, self.limits)
-                    {
-                        return fail(message);
-                    }
+                    binding.charge_expansion(*exempt, *generated);
                 }
                 // What capture records, where a serial build records it.
                 UnitEvent::Room(extra) => {
@@ -5231,7 +5214,6 @@ fn analyze_unit(
                 macro_depth: host.engine.work.macro_depth.get(),
                 analysis_depth: host.engine.work.analysis_depth.get(),
                 unit_depth: 0,
-                limits: (host.limits.expansions, host.limits.generated_nodes),
                 depth_limit: host.limits.expansion_depth.min(64),
                 location,
                 observations: recorded.observations,

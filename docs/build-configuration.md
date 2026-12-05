@@ -279,7 +279,7 @@ Parsing:
      :config {:app/api-origin "https://api.example.org"} ; light-cljs.edn:10:29
      :compiler-options {:optimizations :none           ; --optimize none, over the release default :advanced
                         :elide-asserts true            ; light-cljs.edn:16:48 (:release)
-                        :macro-timeout-ms 30000}       ; light-cljs.edn:11:41
+                        :macro-memory-limit 134217728} ; light-cljs.edn:11:43
      :build-options {:cache-level :all}                ; default
      :release {:closure-defines {app.config/DEBUG false ; light-cljs.edn:14:49 (:release)
                                  app.config/VERSION "2.4.0"}}}}} ; light-cljs.edn:15:51 (:release), from APP_VERSION
@@ -323,7 +323,7 @@ conditional, and no discard that hides a duplicate key.
 | `--load-tests`, `--no-load-tests` | `:compiler-options {:load-tests true\|false}` | build | both (release omits tests by default) |
 | `--checked-arrays-warn`, `--checked-arrays-error` | `:compiler-options {:checked-arrays :warn\|:error}` | build | release |
 | `--warnings` | `:compiler-options {:cljs-warnings true}` | build | release (dev implies it) |
-| `--macro-expansions N`, `--macro-nodes N`, `--macro-timeout-ms N`, `--macro-memory-limit N`, `--macro-poll-budget N` | `:compiler-options {:macro-expansions N ...}`, the flag's name as key | build | both |
+| `--macro-memory-limit N` | `:compiler-options {:macro-memory-limit N}` | build | both |
 | `--config KEY=EDN` | `:config {KEY EDN}` | build | both |
 | `--jobs N` | `:compile-threads N` | top level | both (the watch runs one slot) |
 | `--cache-dir DIR` | `:cache-root "ROOT"`, the store in `ROOT/cache` | top level | both |
@@ -452,13 +452,9 @@ only in the file, the commands and messages.
 | `:checked-arrays` | `:warn` or `:error`; implies `:cljs-warnings`, as the flags do | unset |
 | `:cljs-warnings` | boolean: undeclared Vars and conflicting arities are warnings, not errors | `false` in release, implied in dev |
 | `:closure-defines` | as the build key | `{}` |
-| `:macro-expansions` | positive integer (counts user source; compiler-owned bundled libraries are exempt) | 1024 |
-| `:macro-nodes` | positive integer (counts user source; compiler-owned bundled libraries are exempt) | 100000 |
-| `:macro-timeout-ms` | positive integer | 10000 |
 | `:macro-memory-limit` | positive integer in bytes for macro heaps and backing stores. Allow at least 16 MiB for V8 startup. Custom compiler data readers run in an isolate of their own, which may use up to this limit again. | 67108864 |
-| `:macro-poll-budget` | positive integer | 1000000 |
 
-Expansions while compiling compiler-owned bundled libraries do not count against `:macro-expansions` or `:macro-nodes`; they remain subject to the nesting depth limit, timeout, memory limit, and poll budget. A namespace of the same name provided under `:source-paths` is user source and is charged normally. The same memory rules apply with `:compile-threads` and `--jobs`.
+`:macro-memory-limit` is the only macro limit a build can set. A build has no deadline and no cap on macro expansions or the forms they generate; the fixed nesting depth limits remain. The keys `:macro-expansions`, `:macro-nodes`, `:macro-timeout-ms` and `:macro-poll-budget` were removed, and a file that sets one is an error that says to remove the key. The same memory rules apply with `:compile-threads` and `--jobs`.
 [Parallel compilation](compiler-concurrency.md#parallel-compilation)
 
 Shadow-cljs's other compiler options (`:infer-externs`, `:externs`,
@@ -529,7 +525,7 @@ A project with a page, a web worker and a test runner:
    :output-dir "out/app"
    :modules {:main {:entries [app.main]}}
    :config {:app/api-origin "https://api.example.org"}
-   :compiler-options {:macro-timeout-ms 30000}
+   :compiler-options {:macro-memory-limit 134217728}
    :devtools {:reload-strategy :full}
    :dev {:config {:app/api-origin "http://127.0.0.1:8080"}}
    :release {:closure-defines {app.config/DEBUG false
@@ -646,8 +642,7 @@ for any flag-only build:
 | `:config` | `BuildConfiguration`, `MacroHost::set_build_configuration` | Config: the SHA-256 of the whole map's canonical text, in every namespace's front-end key and the `:config` broad view |
 | `:load-tests` | `BuildConfiguration`, key `:light-cljs/load-tests` when `false` | Config, as `:config` |
 | `:elide-asserts`, `:cljs-warnings`, `:checked-arrays`, dev mode's warning mode | `AnalysisOptions`, `MacroHost::set_assertions` | Options |
-| `:macro-expansions`, `:macro-nodes`, `:macro-memory-limit` | `MacroLimits`, `EvaluatorOptions` | Options (the logical limits and the memory limit) |
-| `:macro-timeout-ms`, `:macro-poll-budget` | `EvaluatorOptions` | None, as for the flags: they stop work, which is never stored |
+| `:macro-memory-limit` | `EvaluatorOptions` | Options (the memory limit) |
 | `:source-paths` | `FileSourceProvider` roots | Resolution: every candidate path and the file found |
 | `:optimizations`, `:closure-defines`, `:pseudo-names`, `:runtime-key`, `:output-dir`, `:modules` | `ApplicationOptions`, `OutputLayout`, the entry | Emission key only (recorded as zeros today; compiler-cache "As built (light-cljs-324)"); the entry is the build's root, not a key |
 | `:cache-root`, `:cache-blockers`, `:cache-level` | `CacheOptions`, the policy evaluator | Policy: what may read or write, never a key |
@@ -2089,7 +2084,7 @@ shadow-cljs's style:
 | The concept and this document | **configuration file**, **build configuration**; `docs/build-configuration.md` | - |
 | Build-time values for `light.build/config` | build key `:config` | `--config KEY=EDN` |
 | ClojureScript warning compatibility | `:compiler-options {:cljs-warnings true}` | `--warnings` |
-| Macro limits | `:compiler-options` `:macro-expansions`, `:macro-nodes`, `:macro-timeout-ms`, `:macro-memory-limit`, `:macro-poll-budget` | the same names |
+| Macro memory limit | `:compiler-options` `:macro-memory-limit` | the same name |
 | What a release build's runtime key derives from besides its output (light-cljs-1018) | `:compiler-options :runtime-key` | `--runtime-key` |
 | Environment values | `#light-cljs/env`, and the variable `LIGHT_CLJS` | - |
 | Printing the merged configuration | `--print-config` | - |

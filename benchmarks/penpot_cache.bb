@@ -37,9 +37,7 @@
 (fs/create-dirs output)
 (def port (if-let [p (System/getenv "PENPOT_PORT")] (fs/absolutize p) (fs/path repo "research/penpot-light")))
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY") (str (fs/path repo "target/release/light-cljs"))))
-(def limits ["--macro-expansions" "100000000" "--macro-nodes" "4000000000"
-             "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
-             "--macro-poll-budget" "1000000000000"])
+(def limits ["--macro-memory-limit" "4000000000"])
 (def roots (mapcat #(vector "--source-paths" (str (fs/path port %)))
                    ["frontend/src" "common/src" "vendor" "generated" "shims"]))
 (def no-cache (if (str/includes? (:out (process/sh binary "--help")) "--no-cache") ["--no-cache"] []))

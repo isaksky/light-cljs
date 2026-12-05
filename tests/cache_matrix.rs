@@ -1613,44 +1613,6 @@ fn bundle_repeats_a_worker_unit_registry_addition() {
     coordinator_repeats_a_worker_unit_registry_addition(Later::Bundle);
 }
 
-// -- Lowered limits -----------------------------------------------------------
-
-/// `--macro-expansions` below a cached namespace's recorded count is
-/// enforced: the limits are in every key, so the namespaces miss and their
-/// compilation fails as the uncached one does, and the artifacts of the
-/// original limit still hit.
-#[test]
-fn lowered_limits() {
-    let project = Project::new(&[
-        (
-            "macros.cljs",
-            "(ns macros) (defmacro one [] 1) (defmacro many [] `(+ (one) (one) (one) (one) (one) (one)))",
-        ),
-        (
-            "heavy.cljs",
-            "(ns heavy (:require [macros :refer [many]])) (def value (+ (many) (many) (many)))",
-        ),
-        (
-            "main.cljs",
-            "(ns main (:require [heavy])) (js/console.log heavy/value)",
-        ),
-    ]);
-    let limit = ["--macro-expansions", "100"];
-    let (_, printed) = project.checked("main", &limit);
-    assert_eq!(printed, "18\n");
-    project.cached("main", &limit).assert_all_hits(3);
-    let lowered = ["--macro-expansions", "5"];
-    let error = project.output("main", &lowered, true).err().expect("over");
-    let oracle = project.output("main", &lowered, false).err().expect("over");
-    assert!(error.contains("expansion"), "{error}");
-    assert_eq!(error.lines().next(), oracle.lines().next());
-    // A lower limit the build still fits is another key, too.
-    let enough = ["--macro-expansions", "40"];
-    let (refit, _) = project.checked("main", &enough);
-    assert_eq!(refit.stat("cache.miss.options"), 3, "{}", refit.stats);
-    project.cached("main", &limit).assert_all_hits(3);
-}
-
 // -- Repeated builds and teardown ---------------------------------------------
 
 /// Ten builds in this process through `analyze_namespace_entry_cached`, the

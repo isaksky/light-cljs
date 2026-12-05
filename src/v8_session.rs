@@ -192,7 +192,7 @@ impl V8Evaluator {
         i64::try_from(objects.saturating_add(self.state.buffers.used())).unwrap_or(i64::MAX)
     }
 
-    /// Begin an operation with a fresh deadline and poll budget from `options`
+    /// Begin an operation with a fresh deadline from `options`
     /// unless this session is cancelled or terminal, first emptying V8's
     /// compilation caches when the heap holds more than half the limit. A
     /// session evaluates a new source per form, and V8 keeps what `eval`
@@ -745,8 +745,8 @@ extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
 }
 
 /// V8's hook before each promise reaction job (a `.then` callback, the rest
-/// of an async function after an `await`): each job costs a poll, so the
-/// poll budget ends an endless chain of them.
+/// of an async function after an `await`): each job is a poll, so a
+/// deadline or cancellation ends an endless chain of them.
 extern "C" fn promise_hook(
     kind: v8::PromiseHookType,
     promise: Local<'_, v8::Promise>,

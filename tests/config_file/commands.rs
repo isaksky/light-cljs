@@ -942,10 +942,10 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     }
 
     // A macro limit: a merge's, then the flag over it.
-    let limit = "{:compiler-options {:macro-expansions 1}}";
+    let limit = "{:compiler-options {:macro-memory-limit 1000}}";
     let stderr = fails(&project, &["compile", "app", "--config-merge", limit]);
     assert!(
-        stderr.contains("compiler macro expansion limit exceeded"),
+        stderr.contains("JavaScript memory limit must be at least"),
         "{stderr}"
     );
     succeeds(
@@ -955,8 +955,8 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
             "app",
             "--config-merge",
             limit,
-            "--macro-expansions",
-            "100000",
+            "--macro-memory-limit",
+            "67108864",
         ],
     );
 

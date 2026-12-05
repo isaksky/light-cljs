@@ -143,7 +143,7 @@ fn main() -> std::io::Result<()> {
         targets (release-targets master branch)
         macro-script (fs/path dir "macros.cljs")
         repl-input (fs/path dir "repl.cljs")
-        limits ["--timeout-ms" "120000" "--poll-budget" "1000000000000"]]
+        limits []]
     (spit (fs/file macro-script)
           (str "(defmacro expand [x] `(let [n# ~x] (+ n# n# 1)))\n"
                "(reduce + ["
@@ -301,9 +301,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           @watch)))))
 
 (def macro-limits
-  ["--macro-expansions" "100000000" "--macro-nodes" "4000000000"
-   "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
-   "--macro-poll-budget" "1000000000000"])
+  ["--macro-memory-limit" "4000000000"])
 
 (defn watch! [log-dir master branch runs]
   (let [dir (fs/create-dirs (fs/path log-dir "watch"))

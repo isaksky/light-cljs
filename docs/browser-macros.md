@@ -89,8 +89,9 @@ engine-specific behavior can expand differently in different browsers.
 
 ### Deadline watchdog
 
-In the browser, the compiler checks its deadline and poll budget at bridge
-boundaries. When a macro host call is still open after the 10-second deadline
+The command-line compiler has no deadline. The playground sets one of 10
+seconds for its own compiler (`playground/crate/src/lib.rs`), which checks it
+at bridge boundaries. When a macro host call is still open after that deadline
 and a 250 ms grace period, the watchdog in `playground/compiler.js` terminates
 the worker. If the worker reports that the compiler is between host calls,
 the watchdog waits for the compiler to check the deadline at its next call.

@@ -7,9 +7,9 @@
 //
 // Macros run in this worker's own JavaScript engine through macro-host.js
 // (light-cljs-307; the module embeds no engine of its own since
-// light-cljs-357, docs/browser-macros.md). The 10 s session deadline is not
-// checked while JavaScript runs there, so compiler.js keeps a watchdog
-// (light-cljs-356), and this worker tells it which macro host call is open.
+// light-cljs-357, docs/browser-macros.md). The 10 s deadline the playground
+// sets (crate/src/lib.rs) is not checked while JavaScript runs there, so
+// compiler.js keeps a watchdog (light-cljs-356), and this worker tells it which macro host call is open.
 // It numbers a compile's host calls from 0 and, once the compile has run
 // `quiet` milliseconds (the request's, QUIET_MS by default), posts
 // `[N, trace]` when call N starts, `trace` being a hash of every call so far,

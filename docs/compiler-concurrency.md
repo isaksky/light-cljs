@@ -27,6 +27,12 @@ The notes below describe earlier implementations, experiments and proposals.
 QuickJS and the experimental Pants build were removed from light-cljs in
 November 2026.
 
+As of December 4, 2026 the expansion-count, node-count, deadline and
+poll-budget limits are removed; only the depth limits and the memory limit
+remain. Artifacts still record the counts, which nothing checks. The notes
+below that name `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms`
+or `--macro-poll-budget` describe the limits as they were.
+
 Status, October 19, 2026: stage A is built behind `--jobs N` and stays
 experimental with a default of 1, because the stage A gate was missed on
 Penpot (0.79x of `--jobs 1` at eight jobs, 1.8x peak RSS, and source maps

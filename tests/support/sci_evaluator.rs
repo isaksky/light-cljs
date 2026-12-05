@@ -169,9 +169,9 @@ pub fn run(id: &str, source: &str, profile: &str) -> Result<Observation, String>
         })),
         ..Default::default()
     };
-    // Keep the default generous poll budget for cold compiler bootstrap. Only
-    // the two known nonpassing lazy-cycle probes use a short backup deadline;
-    // their terminal resource outcome is explicit and never a semantic pass.
+    // A deadline keeps a case that never ends from hanging the suite. Only
+    // the two known nonpassing lazy-cycle probes use a short one; their
+    // terminal resource outcome is explicit and never a semantic pass.
     options.engine.timeout = std::time::Duration::from_secs(30);
     if lazy_cycle_probe {
         options.engine.timeout = std::time::Duration::from_secs(3);
@@ -218,10 +218,7 @@ pub fn run(id: &str, source: &str, profile: &str) -> Result<Observation, String>
             if lazy_cycle_probe
                 && matches!(
                     error.message.lines().next(),
-                    Some(
-                        "JavaScript session deadline exceeded"
-                            | "JavaScript session poll budget exhausted"
-                    )
+                    Some("JavaScript session deadline exceeded")
                 ) =>
         {
             "(resource-bound lazy-cycle)".into()

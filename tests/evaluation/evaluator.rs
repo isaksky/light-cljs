@@ -180,15 +180,16 @@ fn javascript_capabilities_are_explicit_and_demanded() {
 #[test]
 fn terminal_controls_survive_catch_and_fresh_host_sessions_recover() {
     let mut host = MacroHost::new();
-    host.evaluator_options.poll_budget = 1_000;
+    host.evaluator_options.timeout = std::time::Duration::from_millis(1500);
     let e = host.new_evaluator().unwrap();
     assert!(
         e.evaluate_js("(()=>{try { while(true) {} } catch(e) {} return 42;})()")
             .unwrap_err()
             .0
-            .contains("budget")
+            .contains("deadline exceeded")
     );
     assert!(e.evaluate_js("42").is_err());
+    host.evaluator_options = Default::default();
     let fresh = host.new_evaluator().unwrap();
     assert_eq!(
         fresh.number(fresh.evaluate_js("42").unwrap()).unwrap(),

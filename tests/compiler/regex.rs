@@ -148,40 +148,13 @@ fn regex_failures_reuse_sessions_and_reset_clears_state_and_bounds() {
     assert_eq!(session.print(value).unwrap(), "\"aaa\"");
     assert!(session.eval_string("re").is_err());
 }
-// Poll budgets and cancellation of the embedded evaluator are the subject.
+// Cancellation of the embedded evaluator is the subject.
 #[cfg(light_v8)]
 #[test]
-fn built_in_backtracking_observes_budget_deadline_and_cancellation() {
-    // The bounded input causes pathological backtracking inside native RegExp.
-    // The 40 ms deadline case lives in evaluator's unit tests so it can arm the
-    // existing operation control after runtime initialization, before matching.
+fn built_in_backtracking_observes_cancellation() {
+    // The input causes pathological backtracking inside native RegExp. The
+    // deadline case lives in evaluator's unit tests.
     let work = "(()=>{try { /^(a+)+$/.test('a'.repeat(28)+'!'); } catch(e) {} return 42;})()";
-    let mut host = MacroHost::new();
-    host.evaluator_options.poll_budget = 100;
-    let e = host.new_evaluator().unwrap();
-    assert!(
-        e.evaluate_js(work)
-            .unwrap_err()
-            .0
-            .contains("poll budget exhausted")
-    );
-    assert!(
-        e.evaluate_js("42")
-            .unwrap_err()
-            .0
-            .contains("poll budget exhausted")
-    );
-    let fresh = host.new_evaluator().unwrap();
-    assert_eq!(
-        fresh.number(fresh.evaluate_js("42").unwrap()).unwrap(),
-        42.0
-    );
-    assert!(
-        e.evaluate_js("42")
-            .unwrap_err()
-            .0
-            .contains("poll budget exhausted")
-    );
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let control = e.control();
     let canceller = std::thread::spawn(move || {

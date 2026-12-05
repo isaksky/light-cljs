@@ -252,17 +252,7 @@ impl ConfigFile {
                     .filter_map(given),
             );
         }
-        options.extend(
-            [
-                Setting::MacroExpansions,
-                Setting::MacroNodes,
-                Setting::MacroTimeoutMs,
-                Setting::MacroMemoryLimit,
-                Setting::MacroPollBudget,
-            ]
-            .into_iter()
-            .filter_map(given),
-        );
+        options.extend([Setting::MacroMemoryLimit].into_iter().filter_map(given));
         build.extend(map("compiler-options", options));
         let mut build_options: Vec<Item> = leaf(Setting::CacheLevel).into_iter().collect();
         build_options.extend(own_blockers(settings));

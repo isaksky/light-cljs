@@ -144,7 +144,6 @@
         _ (fs/create-dirs dir)
         args [(:binary backend) "compile" "--entry" (:entry fixture) "--source-paths" source-root
               "--jobs" (str jobs) "--no-cache" "--optimize" "none"
-              "--macro-timeout-ms" "60000" "--macro-poll-budget" "100000000"
               "--stats-file" (str trace-file) "--source-map" (str map-file) "--source-map-include-sources"]
         darwin? (= "Mac OS X" (System/getProperty "os.name"))
         timed (into ["/usr/bin/time" (if darwin? "-l" "-v")] args)

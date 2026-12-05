@@ -82,8 +82,7 @@ const SYNOPSIS: &str = "Watch:
   light-cljs watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
              [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
              [--warnings] [--stats] [--config KEY=EDN ...]
-             [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
-             [--macro-memory-limit N] [--macro-poll-budget N]
+             [--macro-memory-limit N]
              [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
              [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]";
 
@@ -110,14 +109,11 @@ value-roots=N with what the process still holds once the session's engines
 have collected their garbage, and the values the session's macro engine
 roots for the compiler.
 
-With --macro-expansions N, --macro-nodes N, --macro-timeout-ms N,
---macro-memory-limit N and --macro-poll-budget N, raise the macro limits as
-compile does (defaults 1024, 100000, 10000, 67108864 and 1000000), for the
-startup build and for the watch's session. Each step gets an expansion and
-generated-node budget shared by all namespaces it recompiles. The session
-gets a fresh deadline and poll budget for its load at startup and for each
-namespace it recompiles. As with compile, macros see stub JavaScript
-packages, which only the application has.
+With --macro-memory-limit N, set the macro heap in bytes as compile does
+(default 67108864), for the startup build and for the watch's session.
+Nothing else limits macros: a step has no deadline and runs until it ends.
+As with compile, macros see stub JavaScript packages, which only the
+application has.
 
 With --config KEY=EDN, repeatable, give light.build/config the value EDN for
 the keyword KEY in the build and in every step, as compile does.
@@ -224,7 +220,7 @@ pub(crate) struct Options {
     /// `--cache-retention N`: the artifacts the startup build's trim keeps
     /// per namespace; three when `None`.
     pub(crate) cache_retention: Option<usize>,
-    /// `--macro-expansions N` and the other macro limit flags, for the
+    /// `--macro-memory-limit N`, for the
     /// startup build and the session.
     pub(crate) macro_limits: crate::MacroLimitFlags,
     /// A `:node-test` or `:browser-test` build of `light-cljs watch ID`:
@@ -778,11 +774,7 @@ fn start(
         opaque_packages: true,
         ..EvalOptions::default()
     };
-    // The limits bound the session's startup load, its `require` of the
-    // entry, as one operation, and each step's.
-    options
-        .macro_limits
-        .apply(&mut session_options.compiler, &mut session_options.engine);
+    options.macro_limits.apply(&mut session_options.engine);
     let cache = options
         .cache_dir
         .clone()
@@ -818,9 +810,7 @@ fn start(
             host.set_build_configuration(options.configuration.clone());
             // Macros see stub packages, as with compile.
             host.opaque_packages = true;
-            options
-                .macro_limits
-                .apply(&mut host.limits, &mut host.evaluator_options);
+            options.macro_limits.apply(&mut host.evaluator_options);
             crate::analyze_entry(
                 &options.entry,
                 &options.roots,

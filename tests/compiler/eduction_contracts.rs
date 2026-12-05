@@ -154,7 +154,6 @@ fn abandoned_prefixes_and_reducer_cycles_are_collected_in_both_engines() {
     })()"#;
     let e = Evaluator::new(EvaluatorOptions {
         memory_limit: 16 << 20,
-        timeout: std::time::Duration::from_secs(60),
         ..EvaluatorOptions::default()
     })
     .unwrap();

@@ -165,9 +165,7 @@
         js (fs/path dir (str scenario ".js"))
         command (concat ["/usr/bin/time" "-l" binary "compile" "--esm" "--source-paths" root
                          "--entry" (fixture-entries scenario) "--optimize" "none"
-                         "--macro-expansions" "100000000" "--macro-nodes" "4000000000"
-                         "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
-                         "--macro-poll-budget" "1000000000000"]
+                         "--macro-memory-limit" "4000000000"]
                         (no-cache binary) args)
         result (with-open [out (io/output-stream (str js))]
                  (apply process/shell {:dir (str repo) :continue true :out out :err :string} command))

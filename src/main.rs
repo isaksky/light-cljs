@@ -61,12 +61,12 @@ With --optimize LEVEL after debug compile, compile --entry (without --out-dir), 
 With --define NS/NAME=VALUE after debug compile, compile --entry (without --out-dir), or release, replace the default of the goog-define NS/NAME at every level: true or false for a boolean, a number for a number, and the text as written for a string; at advanced, code only a define's other value runs is removed.
 With --elide-asserts after debug compile, compile, watch, or release, omit every assert and fn :pre/:post check at every level, as upstream's :elide-asserts does; --no-elide-asserts keeps asserts (the default except in release, which elides them unless :compiler-options {:elide-asserts false} or --no-elide-asserts), and the last of the two flags wins; --define names only goog-define Vars.
 With --no-load-tests after debug compile, compile, watch, or release, make every cljs.test/deftest expand to nil, as upstream's :load-tests false does, so tests written next to application code define nothing; --load-tests loads them, the default but in release, which omits them unless :compiler-options {:load-tests true} or --load-tests, and the last of the two flags wins.
-With --macro-expansions N, --macro-nodes N, --macro-timeout-ms N, --macro-memory-limit N and --macro-poll-budget N after debug compile, compile, release, or watch (for its startup build and its session), raise the macro session limits for a large program: the expansions and generated form nodes allowed per compilation (1024 and 100000; compiler-owned bundled libraries are not charged against these two, while user overrides from source roots are), its deadline in milliseconds (10000), its heap in bytes (67108864) and its poll budget (1000000).
+With --macro-memory-limit N after debug compile, compile, release, or watch (for its startup build and its session), set the macro session's heap in bytes (67108864). It is the only macro limit: a build has no deadline, and nothing caps how many macro expansions it runs or how many forms they generate.
 With --source-map PATH after debug compile, compile --entry (without --out-dir), or release --entry (without --out-dir), also write a Source Map v3 of the output to PATH, at every level, and end the output with a //# sourceMappingURL comment naming the map's file, for JavaScript written next to it; source paths in the map are relative to its directory. With --source-map-inline the comment embeds the map instead, with paths relative to the current directory. With --source-map-include-sources the map also holds the text of every source.
 With --stats after compile, release, or watch, also print to stderr what the build did: a light-cljs-stats 1 line, then one key value line per counter (the milliseconds of source resolution and parsing, analysis with macro expansion, deferred units, application preparation, emission and writing; the namespaces compiled, the macro calls executed, the peak of generated form nodes and the deferred units registered, analyzed, prepared and executed), then the trace.* lines of the exclusive-stage trace, then the memory.* lines (peak resident set, parsed trees and queued unit IR, and memory.live.* counting what the process still holds once the build is done: artifacts, engines, engine handles and bridge payloads), then [macro-calls-by-namespace] and the 20 namespaces with the most macro calls, one NAMESPACE COUNT line each. With --stats-file PATH (which implies --stats, not on watch) also write that trace to PATH as tab-separated rows: a light-cljs-trace 2 line, then stage, namespace, unit, execute and read rows (times in microseconds), each kind described by a # header row, for benchmarks/concurrency/dag.bb.
 With --config KEY=EDN after debug compile, compile, release, or watch, give light.build/config the value EDN for the keyword KEY, written without its colon: --config app/flavor=:dev --config app/n=3. EDN is keywords, numbers, strings, booleans, nil and collections of them; a malformed value or a key given twice is an error, and an unset key reads as nil.
 With compile, release, and watch (whose session starts from it), keep a persistent compiler cache in .light-cljs/cache under the current directory, or in DIR with --cache-dir DIR, created when missing: a namespace whose source, resolution, dependencies' keys, light.build inputs, options, configuration and compiler are unchanged is installed from its artifact instead of analyzed, so its macro calls do not run again, and every other namespace is analyzed and stored; a build whose every namespace has an artifact stores its output too, and a build of the same artifacts and emission options, chunked or one file without a source map or --size-report, writes that output instead of preparing and emitting the application. Output matches an uncached build for macros that follow the cache contract in docs/compiler-cache.md; with --no-cache nothing reads or writes a cache, a fresh uncached build. The directory is disposable and bounded (three artifacts per namespace and three outputs, or N of each with --cache-retention N, a positive integer, and 1 GiB of artifacts), and not for version control; --stats adds cache.* lines (cache.output.* saying whether the output was reused or stored) and a [cache-misses-and-bypasses] table. With --cache-blocker NS (repeatable), NS and every namespace whose compilation depends on it neither read nor write the cache, as do namespaces marked ^:light-cljs/no-cache (that namespace only) or ^:dev/always (with its compilation consumers).
-With --jobs N after debug compile, compile, or release (experimental), allow the compilation N CPU work slots, the calling thread's included, so at most N-1 worker threads; the default is 1, since the speedup measured on a large program did not meet the design's gate (docs/compiler-concurrency.md). Sources are read and parsed on that pool, and deferred units are analyzed on it, by workers in V8 isolates of their own whose compile-time state the others do not see, as far as --macro-memory-limit allows, and by workers without an engine, which take only units that expand no JavaScript macro. With --stats the report adds pool.* lines on what the pool did: its workers, those with an engine and the units the others analyzed, time and utilization, jobs, claims, steals, parks, peak queue depth and lock contention. Warnings and errors do not depend on N: a failed build reports the first failing unit's error in source order, cancels the workers' other work and writes nothing, and --macro-expansions and --macro-nodes fail in the unit one job names. --macro-memory-limit is one budget for all the isolates together: the calling thread's keeps what one job has at the default limit (67108864, or the whole limit when it is lower), so a build that fits the default at one job fits it at every N, and a worker gets an isolate for each 64 MiB beyond that, none at the default; an isolate that cannot take what it needs from what the others left fails the build. --macro-timeout-ms is one deadline for the build and --macro-poll-budget counts per isolate; a timeout or memory failure depends on scheduling, so its message may differ between job counts. Output does not depend on N but for a macro effect in one namespace's definitions observed from another; declare its provider with --cache-blocker NS (repeatable, with or without --cache-dir), and NS and every namespace requiring it, transitively, or naming it in a symbol analyze their definitions on the calling thread's isolate in source order, as with one job. ^:light-cljs/no-cache gives no such affinity, and an undeclared provider is treated as pure. Every other phase still runs on the calling thread (docs/compiler-concurrency.md).
+With --jobs N after debug compile, compile, or release (experimental), allow the compilation N CPU work slots, the calling thread's included, so at most N-1 worker threads; the default is 1, since the speedup measured on a large program did not meet the design's gate (docs/compiler-concurrency.md). Sources are read and parsed on that pool, and deferred units are analyzed on it, by workers in V8 isolates of their own whose compile-time state the others do not see, as far as --macro-memory-limit allows, and by workers without an engine, which take only units that expand no JavaScript macro. With --stats the report adds pool.* lines on what the pool did: its workers, those with an engine and the units the others analyzed, time and utilization, jobs, claims, steals, parks, peak queue depth and lock contention. Warnings and errors do not depend on N: a failed build reports the first failing unit's error in source order, cancels the workers' other work and writes nothing. --macro-memory-limit is one budget for all the isolates together: the calling thread's keeps what one job has at the default limit (67108864, or the whole limit when it is lower), so a build that fits the default at one job fits it at every N, and a worker gets an isolate for each 64 MiB beyond that, none at the default; an isolate that cannot take what it needs from what the others left fails the build. A memory failure depends on scheduling, so its message may differ between job counts. Output does not depend on N but for a macro effect in one namespace's definitions observed from another; declare its provider with --cache-blocker NS (repeatable, with or without --cache-dir), and NS and every namespace requiring it, transitively, or naming it in a symbol analyze their definitions on the calling thread's isolate in source order, as with one job. ^:light-cljs/no-cache gives no such affinity, and an undeclared provider is treated as pure. Every other phase still runs on the calling thread (docs/compiler-concurrency.md).
 With --size-report after debug compile, compile --entry (without --out-dir), or release, also print to stderr which runtime units the output embeds, with their bytes and the source expression that first demanded each.
 With --pseudo-names after debug compile, compile --entry (without --out-dir), or release, keep advanced output readable for debugging: the compiler's own names, the keyed protocol and field names whole, the runtime with its comments and the emitter's layout, instead of short names and no whitespace.
 With --runtime-key KEY after debug compile, compile --entry (without --out-dir), or release, a nonempty string, derive the output's runtime key from KEY as well as from its text and level, so that two builds of one program keep their values apart on one page and two different outputs whose keys collide can be loaded side by side (docs/value-layout.md, section 1); a dev build refuses it.
@@ -75,7 +75,7 @@ JavaScript package requires such as [\"react\" :as r] read globalThis.lightCljsP
 With --esm, emit one ES module for a bundler instead: packages become static imports and the entry value is the default export.
 With release --entry ... --out-dir DIR, write a chunked build into DIR (created when missing): ES modules as with --esm, the startup chunk NAMESPACE.js, whose default export is the entry value, and one chunk per group of namespaces only light.lazy/loadable targets reach, which light.lazy/load imports; and chunks.json, which describes them. Other files in DIR are left alone. It works at every --optimize level; at advanced each chunk embeds the runtime units only its roots need, and --size-report lists per chunk its bytes, definitions, constants and runtime units with what first demanded each; the source map flags are refused; a program without loadables is one file, its --esm output.
 With compile --entry ... --out-dir DIR, write a reloadable dev build into DIR: runtime.js (the runtime, once), client.js, one NAMESPACE.js unit with its source map per namespace in dependency order, manifest.json and index.js, which loads them in order. Definitions live in a registry, so a unit evaluated again replaces its namespace for every caller; the build runs at none semantics, with warnings for undeclared Vars and arity conflicts.
-With compile, watch or release first and --entry NAMESPACE (with no build id), read no light-cljs.edn and take every setting from flags and defaults (relative paths resolve against the current directory): compile without --out-dir writes a single program to stdout with dev defaults (prepare, asserts kept, deftest loaded), accepting --optimize, --esm, --source-map*, --size-report, --pseudo-names, --runtime-key, --define, --elide-asserts, --no-elide-asserts, --load-tests, --no-load-tests, --warnings, --checked-arrays-*, --config, --cache-*, --macro-*, --jobs, and --stats; compile with --out-dir DIR writes a reloadable dev build into DIR (accepting --warnings, --checked-arrays-* and --no-elide-asserts; refusing --esm, --optimize, --size-report, --pseudo-names, --runtime-key, --define and --source-map*); release writes a chunked release build into DIR with --out-dir DIR (excluding source map flags) or a single-file release program to stdout without --out-dir, with release defaults (advanced, asserts elided, deftest omitted, undoable with --optimize, --no-elide-asserts and --load-tests); watch requires --source-paths DIR and --out-dir DIR and runs the flag-defined watch, starting the HTTP server only with --serve PORT. --config-merge and --print-config are refused on flag-defined builds.
+With compile, watch or release first and --entry NAMESPACE (with no build id), read no light-cljs.edn and take every setting from flags and defaults (relative paths resolve against the current directory): compile without --out-dir writes a single program to stdout with dev defaults (prepare, asserts kept, deftest loaded), accepting --optimize, --esm, --source-map*, --size-report, --pseudo-names, --runtime-key, --define, --elide-asserts, --no-elide-asserts, --load-tests, --no-load-tests, --warnings, --checked-arrays-*, --config, --cache-*, --macro-memory-limit, --jobs, and --stats; compile with --out-dir DIR writes a reloadable dev build into DIR (accepting --warnings, --checked-arrays-* and --no-elide-asserts; refusing --esm, --optimize, --size-report, --pseudo-names, --runtime-key, --define and --source-map*); release writes a chunked release build into DIR with --out-dir DIR (excluding source map flags) or a single-file release program to stdout without --out-dir, with release defaults (advanced, asserts elided, deftest omitted, undoable with --optimize, --no-elide-asserts and --load-tests); watch requires --source-paths DIR and --out-dir DIR and runs the flag-defined watch, starting the HTTP server only with --serve PORT. --config-merge and --print-config are refused on flag-defined builds.
 With compile, watch or release first and build IDs (each written with or without its colon), run those builds of light-cljs.edn, the configuration file in the current directory or the nearest parent, whose directory every relative path in the file and in the flags resolves against (docs/build-configuration.md): compile writes each build's dev build, and release its chunked release build at its :optimizations, :advanced by default, with asserts elided as shadow-cljs's release mode does unless :compiler-options {:elide-asserts false} or --no-elide-asserts, one build after another in the order named, stopping at the first failure; watch writes each build's dev build and watches it, each build on a thread of its own in one process, their startup builds one after another in the order named, always serving them, as shadow-cljs does, from one server on :http's host and port (127.0.0.1 and 9630 by default, 0 for any free port; a port in use gives way to the next one upward unless :http {:strict true}), each build under /ID/ and the first also at /, polling the shared :source-paths once for every build and naming the build at the start of its lines on stderr and of its messages in the overlay ([:ID] recompiled ...), answering nREPL there unless :nrepl false, with :nrepl {:port N} as --nrepl N (.nrepl-port goes in the project directory), :fs-watch {:loop-wait N} as --poll-ms N and :devtools {:reload-strategy :full} as --reload-dependents, and writes the bound port into http.port in :cache-root (.light-cljs by default) while it runs; it reads light-cljs.edn again when the file is saved: an invalid file is reported, on stderr and in the overlays, and the builds keep running, a change of a build's settings restarts that build in the same process, a top-level change every build, from the cache, with connected pages reconnecting, and a change of :http, :nrepl or :fs-watch is reported as applying once the watch starts again. Flags after the ids override the file for every build named: --no-elide-asserts and --warnings (and for release --checked-arrays-warn and --checked-arrays-error) apply too; --serve PORT binds that port or fails, and --no-nrepl is :nrepl false; --source-paths replaces :source-paths, --config sets its key of :config, --cache-dir names the store and turns the cache on, --no-cache turns it off, --cache-blocker adds to the file's blockers, and --cache-retention N replaces the top-level :cache-retention N. With --config-merge DATA (repeatable), EDN text starting with { or a file, its map of build keys is deep-merged over each build after its :dev or :release map. With --print-config, print each build's configuration instead of building it, as EDN a light-cljs.edn could hold: the top-level settings the command reads and the build, merged, flags included, each value with its origin in a ; comment (light-cljs.edn:LINE:COLUMN, (:release) for a mode map, from VARIABLE for #light-cljs/env, LIGHT_CLJS:LINE:COLUMN, --config-merge N:LINE:COLUMN, the flag and what it replaced, or default), one block per id headed ;; build :ID, MODE mode, from PATH; nothing compiles, is written or opens the cache. --entry and --out-dir take one build id; --esm and the source map flags are refused, and watch-only flags are refused except by watch.
 With cljs-repl ID first, evaluate forms read from stdin in the runtimes of build ID of the running light-cljs watch of light-cljs.edn, found as the commands above find it, connected to 127.0.0.1 on the port the watch wrote into http.port in :cache-root, with its session bound to the build as if its first form were (light.dev/repl :ID), in the build's entry namespace; with --connect HOST:PORT (with an optional ID), read no light-cljs.edn and connect to the watch serving at HOST:PORT instead, binding to its only build when no ID is given (or requiring an ID if the watch runs several builds); it takes --print-length and --print-level, and never starts a watch: without one running for the file, or when the watch runs no build ID, it is an error. A build with :target :node-test or :browser-test takes no :modules: its entry is a cljs.test runner light-cljs generates for the namespaces under :source-paths whose name the JavaScript regular expression :ns-regexp finds a match in (-test$ by default); with :autorun true a :node-test build runs in Node after compile and release, which fail when its tests do, and after each watch step that compiles, and a :browser-test page runs its tests again after each reload (docs/build-configuration.md, Test builds). Flag-defined builds (compile|watch|release --entry), cljs-repl --connect, and debug never read light-cljs.edn.
 With test first, discover the cljs.test namespaces of the --source-paths DIRs (or of the :source-paths of light-cljs.edn, found as the commands above find it), those named and those whose name the JavaScript regular expression of --ns-regexp finds a match in (-test$ when neither is given), compile a runner of them with the persistent compiler cache as compile --entry does, and run it in an embedded V8 heap with console but no timers, DOM or Node APIs, draining its promise jobs, so synchronous and promise-based tests run; the report goes to stdout, and the exit status is nonzero unless every test passed (light-cljs test --help).
@@ -101,7 +101,7 @@ fn print_tagged_warnings(tag: &str, warnings: &[AnalysisWarning]) {
     }
 }
 
-/// The positive integer value of a counting flag such as `--macro-expansions`.
+/// The positive integer value of a counting flag such as `--jobs`.
 fn count_flag(
     flag: &str,
     args: &mut impl Iterator<Item = std::ffi::OsString>,
@@ -146,22 +146,14 @@ fn optimization_level(
     Ok(level.to_string_lossy().parse()?)
 }
 
-/// The macro limit flags `compile`, `release` and `watch` accept:
-/// `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms`,
-/// `--macro-memory-limit` and `--macro-poll-budget`. Each one not given
-/// keeps its default.
+/// The macro limit flag `compile`, `release` and `watch` accept,
+/// `--macro-memory-limit`, which keeps its default when not given. It is the
+/// only one: a build has no deadline and nothing counts its macro
+/// expansions against a limit.
 #[derive(Default)]
 pub(crate) struct MacroLimitFlags {
-    /// `--macro-expansions N`: macro expansions allowed per compilation.
-    expansions: Option<usize>,
-    /// `--macro-nodes N`: form nodes macro expansions may generate per compilation.
-    nodes: Option<usize>,
-    /// `--macro-timeout-ms N`: the macro session deadline.
-    timeout_ms: Option<u64>,
     /// `--macro-memory-limit N`: the macro session heap in bytes.
     memory_limit: Option<usize>,
-    /// `--macro-poll-budget N`: the macro session poll budget.
-    poll_budget: Option<u64>,
 }
 
 impl MacroLimitFlags {
@@ -172,37 +164,17 @@ impl MacroLimitFlags {
         args: &mut impl Iterator<Item = std::ffi::OsString>,
     ) -> Result<bool, Box<dyn Error>> {
         match flag {
-            "--macro-expansions" => self.expansions = Some(count_flag(flag, args)? as usize),
-            "--macro-nodes" => self.nodes = Some(count_flag(flag, args)? as usize),
-            "--macro-timeout-ms" => self.timeout_ms = Some(count_flag(flag, args)?),
             "--macro-memory-limit" => self.memory_limit = Some(count_flag(flag, args)? as usize),
-            "--macro-poll-budget" => self.poll_budget = Some(count_flag(flag, args)?),
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    /// Raise `limits` and `engine`, a macro host's or a session's, to the
-    /// values given.
-    pub(crate) fn apply(
-        &self,
-        limits: &mut light_cljs::MacroLimits,
-        engine: &mut light_cljs::evaluator::EvaluatorOptions,
-    ) {
-        if let Some(count) = self.expansions {
-            limits.expansions = count;
-        }
-        if let Some(count) = self.nodes {
-            limits.generated_nodes = count;
-        }
-        if let Some(ms) = self.timeout_ms {
-            engine.timeout = Duration::from_millis(ms);
-        }
+    /// Set the memory limit of `engine`, a macro host's or a session's, to
+    /// the value given.
+    pub(crate) fn apply(&self, engine: &mut light_cljs::evaluator::EvaluatorOptions) {
         if let Some(bytes) = self.memory_limit {
             engine.memory_limit = bytes;
-        }
-        if let Some(budget) = self.poll_budget {
-            engine.poll_budget = budget;
         }
     }
 }
@@ -402,8 +374,7 @@ impl CompileFlags {
             apply_load_tests(&mut configuration, load);
         }
         host.set_build_configuration(configuration);
-        self.macro_limits
-            .apply(&mut host.limits, &mut host.evaluator_options);
+        self.macro_limits.apply(&mut host.evaluator_options);
         host
     }
 
@@ -1280,11 +1251,7 @@ fn is_compile_only_flag(flag: &str) -> bool {
             | "--cache-blocker"
             | "--cache-retention"
             | "--jobs"
-            | "--macro-expansions"
-            | "--macro-nodes"
-            | "--macro-timeout-ms"
             | "--macro-memory-limit"
-            | "--macro-poll-budget"
     )
 }
 
@@ -1529,6 +1496,14 @@ pub(crate) fn removed_flag_replacement(flag: &str) -> Option<&'static str> {
         "--analyze" => Some("use debug analyze"),
         "--reloadable" => Some("use compile --entry NAMESPACE --source-paths DIR --out-dir DIR"),
         "--source-root" => Some("use --source-paths"),
+        "--macro-expansions"
+        | "--macro-nodes"
+        | "--macro-timeout-ms"
+        | "--macro-poll-budget"
+        | "--timeout-ms"
+        | "--poll-budget" => {
+            Some("this limit was removed, so drop the flag: only the memory limit remains")
+        }
         _ => None,
     }
 }

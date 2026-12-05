@@ -405,11 +405,7 @@ fn verbatim_pinned_upstream_string_api_and_capitalization_property_execute() {
     assert_eq!(observation.trim(), "[true,95,true,1000]");
     #[cfg(light_v8)]
     {
-        let e = Evaluator::new(light_cljs::evaluator::EvaluatorOptions {
-            timeout: std::time::Duration::from_secs(60),
-            ..Default::default()
-        })
-        .unwrap();
+        let e = Evaluator::new(light_cljs::evaluator::EvaluatorOptions::default()).unwrap();
         assert_eq!(
             e.string(e.evaluate_js(&format!("JSON.stringify({js})")).unwrap())
                 .unwrap(),

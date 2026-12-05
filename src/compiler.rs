@@ -2999,7 +2999,7 @@ fn analyze_entry(
     // With `--jobs N` the build's deferred units are analyzed on one pool
     // for the whole build of N-1 workers, as many as the macro memory limit
     // allows each in a V8 isolate of its own, sharing the build's
-    // deadline and macro memory limit, one budget for them all
+    // cancellation and macro memory limit, one pool for them all
     // (light-cljs-341), and the others without an engine, which take only
     // macro-free units (light-cljs-437). While artifacts are captured or a
     // manifest is recorded, a worker's unit hands what its analysis
