@@ -4062,3 +4062,84 @@ fn watch_recompiles_a_namespace_calling_pprint() {
     assert_eq!(now, record("start\nclicks=first\n"));
     assert_eq!(now, fresh);
 }
+
+#[cfg(light_v8)]
+/// `watch` builds a project requiring `clojure.core.protocols`,
+/// `clojure.datafy`, `clojure.data`, `clojure.zip`, `cljs.math`, and
+/// `clojure.math` (resolved to `cljs.math`) as dev units with no warnings, and
+/// editing a namespace that calls them recompiles only that namespace and
+/// reloads its updated output.
+#[test]
+fn watch_recompiles_a_namespace_requiring_standard_namespaces() {
+    let view_v1 = "(ns app.view\n\
+                     (:require [app.macros :refer [labeled]]\n\
+                               [app.state :as state]\n\
+                               [clojure.core.protocols :as p]\n\
+                               [clojure.datafy :as d]\n\
+                               [clojure.data :as data]\n\
+                               [clojure.zip :as zip]\n\
+                               [cljs.math :as cm]\n\
+                               [clojure.math :as m]))\n\
+                   (defrecord Card [label clicks]\n\
+                     p/Datafiable\n\
+                     (datafy [_] {:label label :clicks clicks}))\n\
+                   (defn render []\n\
+                     (let [n (:clicks @state/state)\n\
+                           card (->Card \"clicks\" n)\n\
+                           df (d/datafy card)\n\
+                           diff (data/diff {:c 0} {:c n})\n\
+                           tree (-> (zip/vector-zip [1 [n 3]]) zip/down zip/right zip/down (zip/edit inc) zip/root)\n\
+                           math-val [(m/floor-div (+ n 6) 2) (cm/sqrt 9)]]\n\
+                       (swap! state/state assoc :card card)\n\
+                       (js/console.log (pr-str [:v1 df diff tree math-val]))))\n";
+    let mut watch = Watch::start_with("dev-watch-standard-namespaces", |src| {
+        fs::write(src.join("app/view.cljs"), view_v1).unwrap();
+    });
+    assert!(
+        !watch.startup.iter().any(|line| line.contains("WARNING")),
+        "unexpected startup warnings: {:#?}",
+        watch.startup
+    );
+    for unit in [
+        "clojure.core.protocols.js",
+        "clojure.datafy.js",
+        "clojure.set.js",
+        "clojure.data.js",
+        "clojure.zip.js",
+        "cljs.math.js",
+    ] {
+        assert!(watch.dev(unit).is_file(), "missing dev unit {unit}");
+    }
+
+    let view_v2 = view_v1
+        .replace("(zip/edit inc)", "(zip/replace (* n 10))")
+        .replace(":v1", ":v2");
+    let (lines, step) = watch.save("app/view.cljs", &view_v2);
+    assert!(
+        lines.is_empty(),
+        "unexpected warnings on standard-namespaces reload: {lines:#?}"
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+
+    assert_eq!(
+        watch.reload(&["app.view.js"]),
+        record(
+            "start\n\
+             [:v1 {:label \"clicks\", :clicks 1} ({:c 0} {:c 1} nil) [1 [2 3]] [3 3]]\n\
+             reloading\n\
+             [:v2 {:label \"clicks\", :clicks 2} ({:c 0} {:c 2} nil) [1 [20 3]] [4 3]]\n"
+        )
+    );
+    let [now, fresh] = watch.now_and_fresh();
+    assert_eq!(
+        now,
+        record(
+            "start\n\
+             [:v2 {:label \"clicks\", :clicks 1} ({:c 0} {:c 1} nil) [1 [10 3]] [3 3]]\n"
+        )
+    );
+    assert_eq!(now, fresh);
+}

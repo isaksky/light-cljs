@@ -226,6 +226,7 @@ mod sorted_collections;
 mod sorted_contracts;
 mod source_loading;
 mod source_metadata;
+mod standard_namespaces;
 mod state;
 mod string_fixtures;
 mod string_join;

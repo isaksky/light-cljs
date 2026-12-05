@@ -16,12 +16,15 @@ Supported today: lexical closures, multi-arity/variadic functions, mutable
 globals and Vars, source namespaces, JavaScript interop, immutable
 vectors/lists/maps/sets (hash and sorted), transients, lazy sequences,
 transducers, protocols/types/records, multimethods and a large part of
-`cljs.core`, plus first-party `clojure.string`, `clojure.set`, `clojure.walk`,
-`clojure.template`, `cljs.reader`, `clojure.edn` and `cljs.test`. Coverage of the full ClojureScript language
-and core library is **partial**: core functions the compiler does not implement
-are reported as unresolved symbols. No general third-party standard library is
-bundled; caller-supplied library sources compile through the same language
-surface. Package resolution and bundling are out of scope.
+`cljs.core`, plus first-party `clojure.string`, `clojure.set`, `clojure.data`,
+`clojure.walk`, `clojure.zip`, `clojure.template`, `cljs.reader`, `clojure.edn`,
+`cljs.test`, `cljs.pprint`, `clojure.core.protocols`, `clojure.datafy` and
+`cljs.math` (also required as `clojure.math`). Coverage of the full
+ClojureScript language and core library is **partial**: core functions the
+compiler does not implement are reported as unresolved symbols. No general
+third-party standard library is bundled; caller-supplied library sources compile
+through the same language surface. Package resolution and bundling are out of
+scope.
 
 The [compiler cost report](../benchmarks/compiler.md) measures compiler phases,
 emitted bytes and runtime operation costs.

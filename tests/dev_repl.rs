@@ -1593,3 +1593,55 @@ fn repl_command_form_reports_unreachable_reader_branch_without_leaking() {
     assert!(bad[1].starts_with("light-cljs: <stdin>.cljc:"), "{bad:#?}");
     assert_eq!(repl.eval("(+ 3 4)"), ["7"]);
 }
+
+#[cfg(light_v8)]
+/// In a watch's connected REPL, requiring `clojure.core.protocols`,
+/// `clojure.datafy`, `clojure.data`, `clojure.zip`, `cljs.math`, and
+/// `clojure.math` after startup loads each bundled namespace and runs its
+/// functions in the connected runtime.
+#[test]
+fn repl_requires_and_calls_bundled_standard_namespaces_after_startup() {
+    let watch = Watch::start("dev-repl-standard-namespaces");
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+    // Evaluate a plain form first so the requires below run after startup.
+    assert_eq!(repl.value("(+ 1 2)"), "3");
+    assert_eq!(
+        repl.value(
+            "(require '[clojure.core.protocols :as p] \
+                      '[clojure.datafy :as d] \
+                      '[clojure.data :as data] \
+                      '[clojure.zip :as z] \
+                      '[cljs.math :as cm] \
+                      '[clojure.math :as m])"
+        ),
+        "nil"
+    );
+    assert_eq!(
+        repl.eval(
+            "(defrecord Box [x] \
+               p/Datafiable (datafy [_] {:x x}) \
+               p/Navigable (nav [_ k v] [:nav k v]))"
+        ),
+        ["app.main/Box", ";; ref 1"]
+    );
+    assert_eq!(
+        repl.value(
+            "(let [b (->Box 5) df (d/datafy b)] \
+               [df (identical? b (:clojure.datafy/obj (meta df))) (d/nav b :x 5) (d/datafy (atom :ok))])"
+        ),
+        "[{:x 5} true [:nav :x 5] [:ok]]"
+    );
+    assert_eq!(
+        repl.value("(data/diff {:a 1 :b [1 2 3]} {:a 1 :b [1 5]})"),
+        "({:b [nil 2 3]} {:b [nil 5]} {:a 1, :b [1]})"
+    );
+    assert_eq!(
+        repl.value("(-> (z/vector-zip [1 [2 3]]) z/down z/right z/down (z/edit * 10) z/root)"),
+        "[1 [20 3]]"
+    );
+    assert_eq!(
+        repl.value("[(cm/sqrt 16) (m/floor-div 7 2) (= #'clojure.math/E #'cljs.math/E)]"),
+        "[4 3 true]"
+    );
+}

@@ -4,8 +4,8 @@
 //
 // The small examples show one feature each, log through js/console.log and
 // end in a number or string, so that the emitted JavaScript holds little
-// beyond the feature; only "Printing", "Unit tests", "Pretty printing" and the
-// calculator call (enable-console-print!). At --optimize advanced a program
+// beyond the feature; only "Printing", "Unit tests", "Pretty printing",
+// "Standard libraries" and the calculator call (enable-console-print!). At --optimize advanced a program
 // that never prints embeds no printer, so a collection as its final value has
 // no toString and the page shows [object Object]; check.mjs allows that at
 // advanced only.
@@ -321,6 +321,49 @@ data
                (if (seq who) msg "Hello!")))))
 
 (cl-format nil "~a is ~:r (~@r)" "light-cljs" 3 14)
+`,
+      },
+    ],
+  },
+  {
+    id: "standard-libraries",
+    title: "Standard libraries: data, zip, and math",
+    entry: "demo.stdlib",
+    expect: "after=[1 [20 3] 4] diff=[{:b 2} {:b 3} {:a 1}] hypot=5 floor-div=3",
+    files: [
+      {
+        path: "demo/stdlib.cljs",
+        source: `(ns demo.stdlib
+  (:require [clojure.data :as data]
+            [clojure.zip :as zip]
+            [clojure.math :as math]))
+
+;; Bundled standard libraries work with no extra configuration: clojure.data,
+;; clojure.zip, and clojure.math (which falls back to bundled cljs.math).
+(enable-console-print!)
+
+(def before [1 [2 3] 4])
+
+(def after
+  (-> (zip/vector-zip before)
+      zip/down
+      zip/right
+      zip/down
+      (zip/edit * 10)
+      zip/root))
+
+(let [[only-before only-after both] (data/diff before after)
+      [only-a only-b same] (data/diff {:a 1 :b 2} {:a 1 :b 3})
+      dist (math/hypot 3 4)
+      q (math/floor-div 7 2)]
+  (println "edited tree:" after)
+  (println "tree diff:  " [only-before only-after both])
+  (println "map diff:   " [only-a only-b same])
+  (println "math:       " {:hypot dist :floor-div q :sqrt (math/sqrt 16)})
+  (str "after=" (pr-str after)
+       " diff=" (pr-str [only-a only-b same])
+       " hypot=" dist
+       " floor-div=" q))
 `,
       },
     ],
