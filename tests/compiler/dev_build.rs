@@ -1836,3 +1836,200 @@ start
         r##"{"id":"program","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":"#js [X]\n"}"##
     );
 }
+
+/// Resolve zero-based `(gen_line, gen_col)` through Source Map v3 `mappings`
+/// into `(source_index, orig_line_0based, orig_col_0based)`.
+fn resolve_source_map_position(
+    map_json: &str,
+    gen_line: usize,
+    gen_col: usize,
+) -> Option<(String, u32, u32)> {
+    let map = light_cljs::dev_server::Json::parse(map_json).ok()?;
+    let mappings = map.get("mappings")?.as_str()?;
+    let light_cljs::dev_server::Json::Array(sources) = map.get("sources")? else {
+        return None;
+    };
+    let decode_vlq = |segment: &str| -> Option<Vec<i64>> {
+        let mut fields = Vec::new();
+        let (mut value, mut shift) = (0i64, 0u32);
+        for byte in segment.bytes() {
+            let digit = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            value += i64::from(digit & 31) << shift;
+            if digit & 32 == 0 {
+                fields.push(if value & 1 == 1 {
+                    -(value >> 1)
+                } else {
+                    value >> 1
+                });
+                (value, shift) = (0, 0);
+            } else {
+                shift += 5;
+            }
+        }
+        (shift == 0 && !fields.is_empty()).then_some(fields)
+    };
+    let (mut src, mut orig_line, mut orig_col) = (0i64, 0i64, 0i64);
+    for (line_idx, line_text) in mappings.split(';').enumerate() {
+        let mut col = 0i64;
+        let mut matched = None;
+        for seg in line_text.split(',').filter(|s| !s.is_empty()) {
+            let fields = decode_vlq(seg)?;
+            col += fields[0];
+            if fields.len() >= 4 {
+                src += fields[1];
+                orig_line += fields[2];
+                orig_col += fields[3];
+                if line_idx == gen_line && col <= gen_col as i64 {
+                    matched = Some((src as usize, orig_line as u32, orig_col as u32));
+                }
+            }
+        }
+        if line_idx == gen_line {
+            let (idx, line, col) = matched?;
+            return Some((sources.get(idx)?.as_str()?.to_owned(), line, col));
+        }
+    }
+    None
+}
+
+/// Dev build of a two-file namespace (`app/two.cljc` + `app/two.lcljs`):
+/// - `app.two.js.map` lists both files and resolves generated positions from
+///   each half back to its own original file and 1-based line number.
+/// - Node `--enable-source-maps` stack traces from errors thrown in each half
+///   name `app/two.cljc` and `app/two.lcljs` with the right line numbers.
+/// - Var `:file` metadata names the right half for definitions in each half.
+/// - `^:dev/before-load` and `^:dev/after-load` hooks in the compile-time half
+///   appear once in `manifest.json`.
+#[test]
+fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
+    let dir = TempDir::new("dev-two-file-maps");
+    let root = source_root(
+        &dir.join("src"),
+        &[
+            (
+                "app/two.cljc",
+                "(ns app.two)\n\
+                 (defonce cljc-counter (atom 0))\n\
+                 (defn ^:dev/before-load cljc-before [] (swap! cljc-counter inc))\n\
+                 (defn ^:dev/after-load cljc-after [] (swap! cljc-counter + 10))\n\
+                 (defmacro wrap-tag [x] `(str \"macro:\" ~x))\n\
+                 (defn cljc-val [] \"CLJC_MARKER_TOKEN\")\n\
+                 (defn cljc-boom []\n\
+                   (throw (js/Error. \"boom-from-cljc\")))\n",
+            ),
+            (
+                "app/two.lcljs",
+                "(ns app.two)\n\
+                 (defn lcljs-val []\n\
+                   (wrap-tag #?(:lcljs \"LCLJS_MARKER_TOKEN\" :cljs \"CLJS_WRONG\")))\n\
+                 (defn lcljs-boom []\n\
+                   (throw (js/Error. \"boom-from-lcljs\")))\n",
+            ),
+            (
+                "app/main.lcljs",
+                "(ns app.main\n\
+                   (:require [app.two :as two]))\n\
+                 (defn start []\n\
+                   (js/console.log (two/cljc-val) (two/lcljs-val))\n\
+                   (js/console.log (:file (meta #'two/cljc-val)))\n\
+                   (js/console.log (:file (meta #'two/lcljs-val))))\n\
+                 start\n",
+            ),
+        ],
+    );
+    let out = dir.join("dev");
+    dev_build(&root, &out);
+
+    let unit_js = fs::read_to_string(out.join("app.two.js")).unwrap();
+    let unit_map = fs::read_to_string(out.join("app.two.js.map")).unwrap();
+    assert!(
+        unit_map.contains("app/two.cljc") && unit_map.contains("app/two.lcljs"),
+        "expected both halves in app.two.js.map: {unit_map}"
+    );
+
+    // Resolve one generated position from each half to its original file and line.
+    let find_token = |needle: &str| -> (usize, usize) {
+        let offset = unit_js
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in:\n{unit_js}"));
+        let line = unit_js[..offset].bytes().filter(|&b| b == b'\n').count();
+        let line_start = unit_js[..offset].rfind('\n').map_or(0, |i| i + 1);
+        (line, offset - line_start)
+    };
+    let (cljc_gen_line, cljc_gen_col) = find_token("\"CLJC_MARKER_TOKEN\"");
+    let (cljc_src, cljc_orig_line, _) =
+        resolve_source_map_position(&unit_map, cljc_gen_line, cljc_gen_col)
+            .expect("resolve .cljc marker");
+    assert!(
+        cljc_src.ends_with("app/two.cljc"),
+        "expected app/two.cljc, got {cljc_src}"
+    );
+    assert_eq!(cljc_orig_line + 1, 6, "cljc-val marker is on line 6");
+
+    let (lcljs_gen_line, lcljs_gen_col) = find_token("\"LCLJS_MARKER_TOKEN\"");
+    let (lcljs_src, lcljs_orig_line, _) =
+        resolve_source_map_position(&unit_map, lcljs_gen_line, lcljs_gen_col)
+            .expect("resolve .lcljs marker");
+    assert!(
+        lcljs_src.ends_with("app/two.lcljs"),
+        "expected app/two.lcljs, got {lcljs_src}"
+    );
+    assert_eq!(lcljs_orig_line + 1, 3, "lcljs-val marker is on line 3");
+
+    // Hooks in the compile-time half appear once each in manifest.json.
+    let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
+    assert_eq!(manifest.matches("\"app.two/cljc-before\"").count(), 1, "{manifest}");
+    assert_eq!(manifest.matches("\"app.two/cljc-after\"").count(), 1, "{manifest}");
+
+    // Var :file metadata and runtime output.
+    let node_bin = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
+    let run_out = Command::new(&node_bin)
+        .arg("-e")
+        .arg(format!(
+            "require({:?}); globalThis.__lightDevLoaded.then(start => start());",
+            out.join("index.js")
+        ))
+        .output()
+        .unwrap();
+    assert!(run_out.status.success(), "{run_out:?}");
+    let stdout = String::from_utf8(run_out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(lines[0], "CLJC_MARKER_TOKEN macro:LCLJS_MARKER_TOKEN");
+    assert!(lines[1].ends_with("app/two.cljc"), "Var :file for cljc-val: {}", lines[1]);
+    assert!(lines[2].ends_with("app/two.lcljs"), "Var :file for lcljs-val: {}", lines[2]);
+
+    // Node --enable-source-maps stack traces name the right half and line.
+    let key = light_cljs::dev_build::dev_key(None, "app.main");
+    let key = key.key();
+    for (fn_name, expected_file, expected_line) in [
+        ("app.two/cljc-boom", "app/two.cljc", 8),
+        ("app.two/lcljs-boom", "app/two.lcljs", 5),
+    ] {
+        let stack_out = Command::new(&node_bin)
+            .arg("--enable-source-maps")
+            .arg("-e")
+            .arg(format!(
+                "require({:?}); globalThis.__lightDevLoaded.then(() => {{ \
+                 try {{ globalThis.__lightApplicationRoots${key}[{fn_name:?}].call(null); }} \
+                 catch (e) {{ console.log(e.stack); }} }});",
+                out.join("index.js")
+            ))
+            .output()
+            .unwrap();
+        assert!(stack_out.status.success(), "{stack_out:?}");
+        let stack = String::from_utf8(stack_out.stdout).unwrap();
+        let needle = format!("{expected_file}:{expected_line}:");
+        assert!(
+            stack.contains(&needle),
+            "expected Node mapped stack for {fn_name} to contain {needle:?}, got:\n{stack}"
+        );
+    }
+}

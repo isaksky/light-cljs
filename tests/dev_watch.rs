@@ -4268,3 +4268,733 @@ fn watch_deleting_lcljs_with_cljs_fallback_recompiles_from_cljs() {
         ]
     );
 }
+
+#[cfg(light_v8)]
+/// Resolve zero-based `(gen_line, gen_col)` through Source Map v3 `mappings`
+/// into `(source_url, orig_line_0based, orig_col_0based)`.
+fn resolve_source_map(map_json: &str, gen_line: usize, gen_col: usize) -> Option<(String, u32, u32)> {
+    let map = light_cljs::dev_server::Json::parse(map_json).ok()?;
+    let mappings = map.get("mappings")?.as_str()?;
+    let light_cljs::dev_server::Json::Array(sources) = map.get("sources")? else {
+        return None;
+    };
+    let decode_vlq = |segment: &str| -> Option<Vec<i64>> {
+        let mut fields = Vec::new();
+        let (mut value, mut shift) = (0i64, 0u32);
+        for byte in segment.bytes() {
+            let digit = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            value += i64::from(digit & 31) << shift;
+            if digit & 32 == 0 {
+                fields.push(if value & 1 == 1 {
+                    -(value >> 1)
+                } else {
+                    value >> 1
+                });
+                (value, shift) = (0, 0);
+            } else {
+                shift += 5;
+            }
+        }
+        (shift == 0 && !fields.is_empty()).then_some(fields)
+    };
+    let (mut src, mut orig_line, mut orig_col) = (0i64, 0i64, 0i64);
+    for (line_idx, line_text) in mappings.split(';').enumerate() {
+        let mut col = 0i64;
+        let mut matched = None;
+        for seg in line_text.split(',').filter(|s| !s.is_empty()) {
+            let fields = decode_vlq(seg)?;
+            col += fields[0];
+            if fields.len() >= 4 {
+                src += fields[1];
+                orig_line += fields[2];
+                orig_col += fields[3];
+                if line_idx == gen_line && col <= gen_col as i64 {
+                    matched = Some((src as usize, orig_line as u32, orig_col as u32));
+                }
+            }
+        }
+        if line_idx == gen_line {
+            let (idx, line, col) = matched?;
+            return Some((sources.get(idx)?.as_str()?.to_owned(), line, col));
+        }
+    }
+    None
+}
+
+#[cfg(light_v8)]
+/// Two-file namespace in `watch` (with a warm persistent cache):
+/// - Editing only `.cljc` recompiles the namespace and macro consumers once;
+/// - Editing only `.lcljs` recompiles the namespace and preserves `.cljc` forms;
+/// - Saving both halves together triggers one recompile, not two;
+/// - `^:dev/before-load`, `^:dev/after-load`, and `defonce` in the `.cljc` half
+///   run once per reload and keep state across reloads;
+/// - The rewritten unit's source map resolves positions from each half back to
+///   its own file and original line.
+#[test]
+fn watch_two_file_edit_each_half_macro_propagation_hooks_and_source_maps() {
+    let dir = TempDir::new("dev-watch-two-file-edits");
+    let cache = dir.join("cache").to_str().unwrap().to_owned();
+    let cljc_v1 = "(ns app.macros)\n\
+                   (defonce hook-log (atom []))\n\
+                   (defn ^:dev/before-load cljc-before [] (swap! hook-log conj :before))\n\
+                   (defn ^:dev/after-load cljc-after [] (swap! hook-log conj :after))\n\
+                   (defn cljc-prefix [] \"CLJC_V1\")\n\
+                   (defmacro labeled [label & body]\n\
+                     `(str (cljc-prefix) \":\" ~label \"=\" (bracket (str ~@body))))\n";
+    let lcljs_v1 = "(ns app.macros)\n\
+                    (defn bracket [text]\n\
+                      #?(:lcljs (str \"[\" text \"]\")\n\
+                         :cljs (str \"(\" text \")\")))\n";
+
+    let mut watch = Watch::start_with_args(
+        "dev-watch-two-file-edits-run",
+        &["--cache-dir", &cache],
+        |src| {
+            fs::remove_file(src.join("app/macros.cljs")).unwrap();
+            fs::write(src.join("app/macros.cljc"), cljc_v1).unwrap();
+            fs::write(src.join("app/macros.lcljs"), lcljs_v1).unwrap();
+            fs::write(
+                src.join("app/main.cljs"),
+                "(ns app.main (:require [app.macros :as m] [app.state :as state] [app.view :as view]))\n\
+                 (defn ^:dev/before-load stop [] (js/console.log \"reloading\"))\n\
+                 (defn ^:dev/after-load reload [] (state/click!) (view/render) (js/console.log (pr-str @m/hook-log)))\n\
+                 (defn start [] (js/console.log \"start\") (state/click!) (view/render))\n\
+                 start\n",
+            )
+            .unwrap();
+        },
+    );
+    // Restart warm from cache so `DevSession::install` merges both halves.
+    watch.restart(&["--cache-dir", &cache]);
+
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nCLJC_V1:clicks=[1]\n"),
+            record("start\nCLJC_V1:clicks=[1]\n"),
+        ]
+    );
+    let manifest = watch.read("manifest.json");
+    assert_eq!(manifest.matches("\"app.macros/cljc-before\"").count(), 1, "{manifest}");
+    assert_eq!(manifest.matches("\"app.macros/cljc-after\"").count(), 1, "{manifest}");
+    let map = watch.read("app.macros.js.map");
+    assert!(
+        map.contains("app/macros.cljc") && map.contains("app/macros.lcljs"),
+        "{map}"
+    );
+
+    // 1. Edit only the `.cljc` half (both a runtime helper and the macro used by `app.view`).
+    let cljc_v2 = cljc_v1
+        .replace("\"CLJC_V1\"", "\"CLJC_V2\"")
+        .replace("\"=\"", "\"->\"");
+    let (lines, step) = watch.save("app/macros.cljc", &cljc_v2);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.macros, app.view, app.main in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.reload(&["app.macros.js", "app.view.js"]),
+        record("start\nCLJC_V1:clicks=[1]\nreloading\nCLJC_V2:clicks->[2]\n[:before :after]\n")
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nCLJC_V2:clicks->[1]\n"),
+            record("start\nCLJC_V2:clicks->[1]\n"),
+        ]
+    );
+
+    // 2. Edit only the `.lcljs` runtime half.
+    let lcljs_v2 = "(ns app.macros)\n\
+                    (defn bracket [text]\n\
+                      #?(:lcljs (str \"<\" text \">\" \"LCLJS_V2\")\n\
+                         :cljs (str \"(\" text \")\")))\n";
+    let (lines, step) = watch.save("app/macros.lcljs", lcljs_v2);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.macros, app.view, app.main in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nCLJC_V2:clicks-><1>LCLJS_V2\n"),
+            record("start\nCLJC_V2:clicks-><1>LCLJS_V2\n"),
+        ]
+    );
+
+    // Verify the rewritten unit's source map maps one token from each half to its own file and line.
+    let unit_js = watch.read("app.macros.js");
+    let unit_map = watch.read("app.macros.js.map");
+    let find_token = |needle: &str| -> (usize, usize) {
+        let offset = unit_js
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in:\n{unit_js}"));
+        let line = unit_js[..offset].bytes().filter(|&b| b == b'\n').count();
+        let line_start = unit_js[..offset].rfind('\n').map_or(0, |i| i + 1);
+        (line, offset - line_start)
+    };
+    let (cljc_line, cljc_col) = find_token("\"CLJC_V2\"");
+    let (cljc_src, cljc_orig_line, _) =
+        resolve_source_map(&unit_map, cljc_line, cljc_col).expect("resolve cljc token");
+    assert!(cljc_src.ends_with("app/macros.cljc"), "{cljc_src}");
+    assert_eq!(cljc_orig_line + 1, 5, "cljc-prefix is on line 5");
+
+    let (lcljs_line, lcljs_col) = find_token("\"LCLJS_V2\"");
+    let (lcljs_src, lcljs_orig_line, _) =
+        resolve_source_map(&unit_map, lcljs_line, lcljs_col).expect("resolve lcljs token");
+    assert!(lcljs_src.ends_with("app/macros.lcljs"), "{lcljs_src}");
+    assert_eq!(lcljs_orig_line + 1, 3, "bracket body is on line 3");
+
+    // 3. Save both halves together: watch recompiles `app.macros` once, not twice.
+    let cljc_v3 = cljc_v2.replace("\"CLJC_V2\"", "\"CLJC_V3\"");
+    let lcljs_v3 = lcljs_v2.replace("\"LCLJS_V2\"", "\"LCLJS_V3\"");
+    save_over(&watch.dir.join("src/app/macros.cljc"), &cljc_v3);
+    save_over(&watch.dir.join("src/app/macros.lcljs"), &lcljs_v3);
+    let (lines, step) = watch.until("light-cljs: recompiled ");
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.macros, app.view, app.main in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nCLJC_V3:clicks-><1>LCLJS_V3\n"),
+            record("start\nCLJC_V3:clicks-><1>LCLJS_V3\n"),
+        ]
+    );
+    // Applying a single reload step runs the `.cljc` hooks once, not once per half.
+    assert_eq!(
+        watch.reload(&["app.macros.js", "app.view.js"]),
+        record("start\nCLJC_V1:clicks=[1]\nreloading\nCLJC_V3:clicks-><2>LCLJS_V3\n[:before :after]\n")
+    );
+    let _ = dir;
+}
+
+#[cfg(light_v8)]
+/// Adding, swapping, and removing siblings of a two-file namespace during a
+/// running watch without restarting:
+/// 1. Add `.cljc` beside a running single-file `.cljs`;
+/// 2. Swap `.cljs` for `.lcljs` while keeping `.cljc`;
+/// 3. Delete `.cljc` leaving `.lcljs` alone (removing its macro and source-map entry);
+/// 4. Re-add `.cljc`, then delete `.lcljs` leaving `.cljc` as the whole namespace.
+#[test]
+fn watch_two_file_add_swap_and_delete_siblings() {
+    let mut watch = Watch::start_with("dev-watch-two-file-siblings", |src| {
+        fs::write(
+            src.join("app/view.cljs"),
+            "(ns app.view (:require [app.state :as state]))\n\
+             (defn render [] (js/console.log (str \"single-cljs:\" (:clicks @state/state))))\n",
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nsingle-cljs:1\n"),
+            record("start\nsingle-cljs:1\n"),
+        ]
+    );
+    assert!(!watch.read("app.view.js.map").contains("app/view.cljc"));
+
+    // 1. Add `app/view.cljc` beside `app/view.cljs` (gains a macro, so `app.main`
+    //    joins as a macro consumer and recompiles too).
+    let (lines, step) = watch.save(
+        "app/view.cljc",
+        "(ns app.view)\n\
+         (defmacro wrap-view [s] `(str \"cljc-macro(\" ~s \")\"))\n\
+         (defn cljc-extra [] \"from-cljc\")\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view, app.main in "),
+        "{step}"
+    );
+    let map = watch.read("app.view.js.map");
+    assert!(
+        map.contains("app/view.cljc") && map.contains("app/view.cljs"),
+        "{map}"
+    );
+    assert!(watch.read("manifest.json").contains(
+        "{\"name\": \"app.view\", \"file\": \"app.view.js\", \"requires\": [\"app.state\"], \"macros\": true}"
+    ));
+
+    // Edit `app/view.cljs` to call both the new `.cljc` macro and helper.
+    let (lines, step) = watch.save(
+        "app/view.cljs",
+        "(ns app.view (:require [app.state :as state]))\n\
+         (defn render [] (js/console.log (wrap-view (str (cljc-extra) \":\" (:clicks @state/state)))))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view"),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\ncljc-macro(from-cljc:1)\n"),
+            record("start\ncljc-macro(from-cljc:1)\n"),
+        ]
+    );
+
+    // 2. Swap `app/view.cljs` for `app/view.lcljs` while keeping `app/view.cljc`.
+    let (lines, step) = watch.save(
+        "app/view.lcljs",
+        "(ns app.view (:require [app.state :as state]))\n\
+         (defn render [] (js/console.log (wrap-view (str #?(:lcljs \"from-lcljs\" :cljs \"wrong\") \":\" (cljc-extra) \":\" (:clicks @state/state)))))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view"),
+        "{step}"
+    );
+    let map = watch.read("app.view.js.map");
+    assert!(
+        map.contains("app/view.cljc")
+            && map.contains("app/view.lcljs")
+            && !map.contains("app/view.cljs"),
+        "{map}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\ncljc-macro(from-lcljs:from-cljc:1)\n"),
+            record("start\ncljc-macro(from-lcljs:from-cljc:1)\n"),
+        ]
+    );
+
+    // Delete the shadowed `app/view.cljs`, then update `app/view.lcljs` so it
+    // doesn't call `app/view.cljc` before deleting `app/view.cljc`.
+    fs::remove_file(watch.dir.join("src/app/view.cljs")).unwrap();
+    let (lines, step) = watch.save(
+        "app/view.lcljs",
+        "(ns app.view (:require [app.state :as state]))\n\
+         (defn render [] (js/console.log (str #?(:lcljs \"lcljs-solo:\" :cljs \"wrong:\") (:clicks @state/state))))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view"),
+        "{step}"
+    );
+
+    // 3. Delete `app/view.cljc` leaving `app/view.lcljs` alone.
+    fs::remove_file(watch.dir.join("src/app/view.cljc")).unwrap();
+    let (lines, step) = watch.until("light-cljs: recompiled ");
+    assert!(
+        !lines.iter().any(|line| line.contains("keeps its unit")),
+        "{lines:#?}"
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view"),
+        "{step}"
+    );
+    let map = watch.read("app.view.js.map");
+    assert!(
+        map.contains("app/view.lcljs") && !map.contains("app/view.cljc"),
+        "{map}"
+    );
+    // Deleted `.cljc` macro is gone from manifest.json.
+    assert!(
+        watch.read("manifest.json").contains(
+            "{\"name\": \"app.view\", \"file\": \"app.view.js\", \"requires\": [\"app.state\"], \"macros\": false}"
+        ),
+        "{}",
+        watch.read("manifest.json")
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nlcljs-solo:1\n"),
+            record("start\nlcljs-solo:1\n"),
+        ]
+    );
+
+    // 4. Re-add `app/view.cljc`, then delete `app/view.lcljs` leaving
+    //    `app/view.cljc` alone as the whole namespace.
+    let (lines, step) = watch.save(
+        "app/view.cljc",
+        "(ns app.view (:require [app.state :as state]))\n\
+         (defn cljc-render [] (js/console.log (str \"cljc-whole:\" (:clicks @state/state))))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view"),
+        "{step}"
+    );
+    fs::remove_file(watch.dir.join("src/app/view.lcljs")).unwrap();
+    save_over(
+        &watch.dir.join("src/app/view.cljc"),
+        "(ns app.view (:require [app.state :as state]))\n\
+         (defn render [] (js/console.log (str \"cljc-whole:\" (:clicks @state/state))))\n",
+    );
+    let (lines, step) = watch.until("light-cljs: recompiled ");
+    assert!(
+        !lines.iter().any(|line| line.contains("keeps its unit")),
+        "{lines:#?}"
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view"),
+        "{step}"
+    );
+    let map = watch.read("app.view.js.map");
+    assert!(
+        map.contains("app/view.cljc") && !map.contains("app/view.lcljs"),
+        "{map}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\ncljc-whole:1\n"),
+            record("start\ncljc-whole:1\n"),
+        ]
+    );
+}
+
+#[cfg(light_v8)]
+/// Syntax errors in either half of a two-file namespace name that half's file,
+/// keep the previous unit until repaired, and `ns`-form require changes in
+/// either half load the newly required namespace in the same watch step.
+#[test]
+fn watch_two_file_syntax_errors_recovery_and_ns_requires() {
+    let cljc_ok = "(ns app.view)\n\
+                   (defn cljc-part [] \"cljc-ok\")\n";
+    let lcljs_ok = "(ns app.view (:require [app.state :as state]))\n\
+                    (defn render [] (js/console.log (str (cljc-part) \":\" (:clicks @state/state))))\n";
+    let mut watch = Watch::start_with("dev-watch-two-file-err-ns", |src| {
+        fs::remove_file(src.join("app/view.cljs")).unwrap();
+        fs::write(src.join("app/view.cljc"), cljc_ok).unwrap();
+        fs::write(src.join("app/view.lcljs"), lcljs_ok).unwrap();
+    });
+    assert_eq!(
+        watch.now_and_fresh(),
+        [record("start\ncljc-ok:1\n"), record("start\ncljc-ok:1\n")]
+    );
+
+    // 1. Syntax error in `.cljc` half names `app/view.cljc` and keeps the previous unit.
+    let (lines, step) = watch.save("app/view.cljc", "(ns app.view)\n(defn broken [\n");
+    assert!(
+        step.contains("app.view failed and keeps its previous unit"),
+        "{lines:#?}\n{step}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("app/view.cljc")),
+        "expected error naming app/view.cljc, got {lines:#?}"
+    );
+    // Repair `.cljc` half.
+    let (lines, step) = watch.save(
+        "app/view.cljc",
+        "(ns app.view)\n(defn cljc-part [] \"cljc-repaired\")\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\ncljc-repaired:1\n"),
+            record("start\ncljc-repaired:1\n"),
+        ]
+    );
+
+    // 2. Syntax error in `.lcljs` half names `app/view.lcljs` and keeps the previous unit.
+    let (lines, step) = watch.save("app/view.lcljs", "(ns app.view)\n(defn render [\n");
+    assert!(
+        step.contains("app.view failed and keeps its previous unit"),
+        "{lines:#?}\n{step}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("app/view.lcljs")),
+        "expected error naming app/view.lcljs, got {lines:#?}"
+    );
+    // Repair `.lcljs` half.
+    let (lines, step) = watch.save("app/view.lcljs", lcljs_ok);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+
+    // 3. New `:require` added in the `.cljc` half's `ns` form loads `app.extra-a`.
+    fs::write(
+        watch.dir.join("src/app/extra_a.lcljs"),
+        "(ns app.extra-a)\n(def label #?(:lcljs \"extra-a\" :cljs \"wrong\"))\n",
+    )
+    .unwrap();
+    let (lines, step) = watch.save(
+        "app/view.cljc",
+        "(ns app.view (:require [app.extra-a :as ea]))\n\
+         (defn cljc-part [] ea/label)\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.contains("app.extra-a") && step.contains("app.view"),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [record("start\nextra-a:1\n"), record("start\nextra-a:1\n")]
+    );
+
+    // 4. New `:require` added in the `.lcljs` half's `ns` form loads `app.extra-b`.
+    fs::write(
+        watch.dir.join("src/app/extra_b.cljs"),
+        "(ns app.extra-b)\n(def suffix \"extra-b\")\n",
+    )
+    .unwrap();
+    let (lines, step) = watch.save(
+        "app/view.lcljs",
+        "(ns app.view (:require [app.state :as state] [app.extra-b :as eb]))\n\
+         (defn render [] (js/console.log (str (cljc-part) \"+\" eb/suffix \":\" (:clicks @state/state))))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.contains("app.extra-b") && step.contains("app.view"),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nextra-a+extra-b:1\n"),
+            record("start\nextra-a+extra-b:1\n"),
+        ]
+    );
+}
+
+#[cfg(light_v8)]
+/// `examples/dev-two-file` includes one two-file namespace (`app.macros` as
+/// `.cljc` + `.lcljs`) and one `.lcljs` entry (`app/main.lcljs`); `light-cljs
+/// watch` reloads correctly when each file is edited.
+#[test]
+fn examples_dev_two_file_watch_reloads_on_each_half_and_lcljs_edit() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/dev-two-file");
+    let dir = TempDir::new("dev-watch-example-two-file");
+    fs::create_dir_all(dir.join("src/app")).unwrap();
+    for file in [
+        "app/macros.cljc",
+        "app/macros.lcljs",
+        "app/state.cljs",
+        "app/main.lcljs",
+    ] {
+        fs::copy(Path::new(example).join(file), dir.join("src").join(file)).unwrap();
+    }
+    let (child, lines) = Watch::spawn(&dir, &[]);
+    let mut watch = Watch {
+        dir,
+        child,
+        lines,
+        built: String::new(),
+        startup: Vec::new(),
+    };
+    watch.started();
+
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nlcljs/clicks: [1]\n"),
+            record("start\nlcljs/clicks: [1]\n"),
+        ]
+    );
+
+    // Edit the `.cljc` compile-time half.
+    let cljc = watch
+        .source("app/macros.cljc")
+        .replace("\"lcljs\"", "\"edited-cljc\"");
+    let (lines, step) = watch.save("app/macros.cljc", &cljc);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.macros, app.main in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.reload(&["app.macros.js", "app.main.js"]),
+        record("start\nlcljs/clicks: [1]\nreloading\nedited-cljc/clicks: [2]\n")
+    );
+
+    // Edit the `.lcljs` runtime half of the two-file namespace.
+    let macros_lcljs = watch
+        .source("app/macros.lcljs")
+        .replace("\"[", "\"{")
+        .replace("]\"", "}\"");
+    let (lines, step) = watch.save("app/macros.lcljs", &macros_lcljs);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.macros, app.main in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.reload(&["app.macros.js", "app.main.js"]),
+        record("start\nlcljs/clicks: [1]\nreloading\nedited-cljc/clicks: {2}\n")
+    );
+
+    // Edit the `.lcljs` entry namespace.
+    let main_lcljs = watch
+        .source("app/main.lcljs")
+        .replace("\"clicks\"", "\"taps\"");
+    let (lines, step) = watch.save("app/main.lcljs", &main_lcljs);
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.main in "),
+        "{step}"
+    );
+    assert_eq!(
+        watch.now_and_fresh(),
+        [
+            record("start\nedited-cljc/taps: {1}\n"),
+            record("start\nedited-cljc/taps: {1}\n"),
+        ]
+    );
+}
+
+#[cfg(light_v8)]
+/// `:node-test` (`:autorun true`) and `:browser-test` watches discover and
+/// rerun tests in a `.lcljs` file and in a two-file test namespace, and
+/// `cljs.test` reports `:file` naming the right half.
+#[test]
+fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
+    let dir = TempDir::new("dev-watch-two-file-tests");
+    let project = dir.join("project");
+    fs::create_dir_all(project.join("test/app")).unwrap();
+    fs::write(
+        project.join("light-cljs.edn"),
+        "{:source-paths [\"test\"]\n\
+          :http {:port 0}\n\
+          :fs-watch {:loop-wait 20}\n\
+          :builds {:node-test {:target :node-test\n\
+                               :output-dir \"out/node-test\"\n\
+                               :autorun true}\n\
+                   :browser-test {:target :browser-test\n\
+                                  :output-dir \"out/browser-test\"}}}\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("test/app/lcljs_test.lcljs"),
+        "(ns app.lcljs-test (:require [cljs.test :refer [deftest is]]))\n\
+         (deftest lcljs-check (is (= #?(:lcljs 10 :cljs 0) 10)))\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("test/app/two_test.cljc"),
+        "(ns app.two-test (:require [cljs.test :refer [deftest is]]))\n\
+         (defmacro check-eq [a b] `(is (= ~a ~b)))\n\
+         (deftest cljc-half-check (is (= 1 1)))\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("test/app/two_test.lcljs"),
+        "(ns app.two-test (:require [cljs.test :refer [deftest is]]))\n\
+         (deftest runtime-half-check (check-eq #?(:lcljs 2 :cljs 0) 2))\n",
+    )
+    .unwrap();
+
+    // 1. `:node-test` watch with `:autorun true`: passes at startup, fails when
+    //    `.lcljs` test breaks, passes when fixed, fails when `.cljc` macro breaks.
+    let mut node_watch = file_watch::Light::spawn(&project, &["watch", "node-test"], None);
+    node_watch.until("[:node-test] tests passed");
+    let runner_src = fs::read_to_string(
+        project.join(".light-cljs/test-runner/node-test/light_cljs/test_runner.cljs"),
+    )
+    .unwrap();
+    assert!(
+        runner_src.contains("'app.lcljs-test 'app.two-test"),
+        "{runner_src}"
+    );
+
+    let lcljs_path = project.join("test/app/lcljs_test.lcljs");
+    let lcljs_orig = fs::read_to_string(&lcljs_path).unwrap();
+    file_watch::save(&lcljs_path, &lcljs_orig.replace("10))", "99))"));
+    let (_, step) = node_watch.until("[:node-test] recompiled ");
+    assert!(
+        step.starts_with("[:node-test] recompiled app.lcljs-test in "),
+        "{step}"
+    );
+    node_watch.until("[:node-test] tests failed");
+    file_watch::save(&lcljs_path, &lcljs_orig);
+    node_watch.until("[:node-test] tests passed");
+
+    let cljc_path = project.join("test/app/two_test.cljc");
+    let cljc_orig = fs::read_to_string(&cljc_path).unwrap();
+    file_watch::save(
+        &cljc_path,
+        &cljc_orig.replace("(is (= ~a ~b))", "(is (= (+ ~a 1) ~b))"),
+    );
+    let (_, step) = node_watch.until("[:node-test] recompiled ");
+    assert!(
+        step.starts_with("[:node-test] recompiled app.two-test, light-cljs.test-runner in "),
+        "{step}"
+    );
+    node_watch.until("[:node-test] tests failed");
+    // Run the failing node-test output directly to verify `cljs.test` reports
+    // `:file` naming the runtime half (`app/two_test.lcljs`) for `runtime-half-check`.
+    let node_bin = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
+    let run_out = Command::new(&node_bin)
+        .arg(project.join("out/node-test/index.js"))
+        .output()
+        .unwrap();
+    let report = String::from_utf8(run_out.stdout).unwrap();
+    assert!(
+        report.contains("FAIL in (runtime-half-check)")
+            && report.contains("app/two_test.lcljs:"),
+        "expected cljs.test failure report to name app/two_test.lcljs, got:\n{report}"
+    );
+    // Also fail the assertion inside `app/two_test.cljc` and verify `:file` names `.cljc`.
+    file_watch::save(&cljc_path, &cljc_orig.replace("(is (= 1 1))", "(is (= 1 2))"));
+    node_watch.until("[:node-test] tests failed");
+    let run_out = Command::new(&node_bin)
+        .arg(project.join("out/node-test/index.js"))
+        .output()
+        .unwrap();
+    let report = String::from_utf8(run_out.stdout).unwrap();
+    assert!(
+        report.contains("FAIL in (cljc-half-check)")
+            && report.contains("app/two_test.cljc:"),
+        "expected cljs.test failure report to name app/two_test.cljc, got:\n{report}"
+    );
+    file_watch::save(&cljc_path, &cljc_orig);
+    node_watch.until("[:node-test] tests passed");
+    drop(node_watch);
+
+    // 2. `:browser-test` watch: reruns tests when the `.cljc` half is edited.
+    let mut browser_watch = file_watch::Light::spawn(&project, &["watch", "browser-test"], None);
+    let (address, _, _) = browser_watch.serving();
+    browser_watch.until("[:browser-test] built light-cljs.test-runner (");
+    let out = project.join("out/browser-test");
+    let mut runtime =
+        file_watch::node_runtime(&out, &format!("http://{address}/browser-test/events"), 2);
+    runtime.until("message load replay");
+
+    file_watch::save(&cljc_path, &cljc_orig.replace("(is (= 1 1))", "(is (= 1 2))"));
+    let (_, step) = browser_watch.until("[:browser-test] recompiled ");
+    assert!(
+        step.starts_with("[:browser-test] recompiled app.two-test, light-cljs.test-runner in "),
+        "{step}"
+    );
+    let (_, load) = runtime.until("message load ");
+    assert_eq!(load, "message load app.two-test light-cljs.test-runner");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(runtime.child.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+    assert!(runtime.child.wait().unwrap().success(), "{stdout}");
+    let rec = stdout
+        .lines()
+        .find(|line| line.starts_with("{\"id\":\"program\""))
+        .unwrap_or_else(|| panic!("no record in {stdout}"));
+    assert!(
+        rec.contains("Ran 3 tests containing 3 assertions.\\n0 failures, 0 errors.")
+            && rec.contains("Running the tests again after a reload")
+            && rec.contains("FAIL in (cljc-half-check)")
+            && rec.contains("app/two_test.cljc:")
+            && rec.contains("1 failures, 0 errors."),
+        "{rec}"
+    );
+}

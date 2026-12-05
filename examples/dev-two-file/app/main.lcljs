@@ -1,0 +1,23 @@
+(ns app.main
+  "Entry namespace in `.lcljs` using the two-file `app.macros` namespace."
+  (:require [app.macros :refer [labeled]]
+            [app.state :as state]))
+
+(defn render []
+  (js/console.log
+   (labeled #?(:lcljs "clicks" :cljs "fallback")
+            (:clicks @state/state))))
+
+(defn ^:dev/before-load stop []
+  (js/console.log "reloading"))
+
+(defn ^:dev/after-load reload []
+  (state/click!)
+  (render))
+
+(defn start []
+  (js/console.log "start")
+  (state/click!)
+  (render))
+
+start
