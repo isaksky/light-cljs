@@ -2760,6 +2760,10 @@ pub struct Program {
     /// references: it is neither the entry nor a static dependency of it.
     /// Such sources follow the entry; see `NamespaceAnalysis::finish`.
     pub namespace_lazy_only: crate::shared::Shared<Vec<bool>>,
+    /// For a program with two-file namespaces, maps each primary `source_index`
+    /// to the extra index in [`crate::compiler::SourceFiles`] holding its
+    /// compile-time `.cljc` half. Empty when no namespace is two-file.
+    pub compile_half_sources: Vec<Option<usize>>,
     pub root: ExprId,
 }
 
@@ -3895,6 +3899,7 @@ pub(crate) fn empty_program() -> Program {
         lazy_namespaces: Default::default(),
         namespace_requires: Default::default(),
         namespace_lazy_only: Default::default(),
+        compile_half_sources: Vec::new(),
         root: ExprId(0),
     }
 }

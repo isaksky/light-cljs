@@ -1041,6 +1041,7 @@ pub(crate) fn extend_interactive_snapshot(
         lazy_namespaces: program.lazy_namespaces.clone(),
         namespace_requires: program.namespace_requires.clone(),
         namespace_lazy_only: program.namespace_lazy_only.clone(),
+        compile_half_sources: Vec::new(),
         root,
     };
     if executable {
@@ -1135,6 +1136,7 @@ fn retain(program: &Program, root: Option<ExprId>) -> (Program, Vec<usize>) {
         lazy_namespaces: program.lazy_namespaces.clone(),
         namespace_requires: program.namespace_requires.clone(),
         namespace_lazy_only: program.namespace_lazy_only.clone(),
+        compile_half_sources: Vec::new(),
         root: root.map_or(ExprId(0), |root| ids[&root.0]),
     };
     (snapshot, origins)

@@ -3707,6 +3707,11 @@ fn analyze_entry(
     analysis.unit_slots = parse_slots(slots);
     if let Some(cache) = cache.as_deref_mut() {
         cache.set_slots(analysis.unit_slots);
+        for file in &loader.ordered {
+            if file.compile_half.is_some() {
+                cache.note_two_file(&file.name);
+            }
+        }
     }
     #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
     let fresh_isolates = perturbation.as_ref().is_some_and(|p| p.fresh_isolates);
@@ -3931,6 +3936,13 @@ fn analyze_entry(
                 })?;
             }
             compile_stats::add(&mut lazy_parse, started);
+            if let Some(cache) = cache.as_deref_mut() {
+                for file in &loader.ordered[loaded..] {
+                    if file.compile_half.is_some() {
+                        cache.note_two_file(&file.name);
+                    }
+                }
+            }
             if let Some(trees) = &mut trees {
                 trees.loaded(&loader.ordered);
             }
@@ -4620,7 +4632,7 @@ fn analyze_entry(
         stats.parse_pool = loader.parse_pool;
         compile_stats::add(&mut stats.wall, begun);
     }
-    let program = program?;
+    let mut program = program?;
     // With the cache, installed namespaces observed nothing: the records it
     // keyed every namespace with, stored ones for those, are the manifest.
     let mut manifest = manifest;
@@ -4649,11 +4661,27 @@ fn analyze_entry(
             owners.contains(name)
         });
     }
-    let files = loader
-        .ordered
-        .into_iter()
-        .map(|file| (file.path, std::sync::Arc::unwrap_or_clone(file.source)))
-        .collect();
+    let mut files = Vec::with_capacity(loader.ordered.len());
+    let mut compile_halves = Vec::new();
+    for (index, file) in loader.ordered.into_iter().enumerate() {
+        files.push((file.path, std::sync::Arc::unwrap_or_clone(file.source)));
+        if let Some(cljc) = file.compile_half {
+            compile_halves.push((
+                index,
+                cljc.path,
+                std::sync::Arc::unwrap_or_clone(cljc.source),
+            ));
+        }
+    }
+    if !compile_halves.is_empty() {
+        let mut indices = vec![None; files.len()];
+        for (source_index, path, source) in compile_halves {
+            let extra = files.len();
+            files.push((path, source));
+            indices[source_index] = Some(extra);
+        }
+        program.compile_half_sources = indices;
+    }
     Ok((program, files))
 }
 

@@ -227,15 +227,20 @@ pub enum Bypass {
     Blocked,
     /// A `light.build` input that cannot be keyed, here or in a dependency.
     NonCacheableInput,
+    /// A two-file namespace (compile-time `.cljc` half plus runtime half),
+    /// or a consumer of one. Temporary bypass until two-file cache keys and
+    /// artifacts land.
+    TwoFileNamespace,
 }
 
 impl Bypass {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::CacheOff,
         Self::NoCache,
         Self::AlwaysCompile,
         Self::Blocked,
         Self::NonCacheableInput,
+        Self::TwoFileNamespace,
     ];
     fn bit(self) -> u8 {
         1 << self as u8
@@ -246,6 +251,7 @@ impl Bypass {
             Self::AlwaysCompile => Some(0),
             Self::Blocked => Some(1),
             Self::NonCacheableInput => Some(2),
+            Self::TwoFileNamespace => Some(3),
             Self::CacheOff | Self::NoCache => None,
         }
     }
@@ -262,7 +268,7 @@ pub struct CachePolicy {
     /// Per propagated reason, each namespace's predecessor on a shortest
     /// path from the namespace that set it: itself at the origin,
     /// [`UNREACHED`] where the reason does not apply.
-    via: [Vec<u32>; 3],
+    via: [Vec<u32>; 4],
     /// The `^:dev/always` namespaces and their consumers, ascending.
     always: Vec<NamespaceId>,
     /// The non-cacheable inputs of the namespaces that recorded them.
@@ -309,6 +315,7 @@ pub fn evaluate(
         (Bypass::AlwaysCompile, always_origins),
         (Bypass::Blocked, blocker_origins),
         (Bypass::NonCacheableInput, input_origins),
+        (Bypass::TwoFileNamespace, Vec::new()),
     ]
     .map(|(reason, origins)| {
         let via = consumers(manifest, &origins, &mut queue);
@@ -454,6 +461,7 @@ impl CachePolicy {
                     path(reason)
                 )
             }
+            Bypass::TwoFileNamespace => format!("two-file namespace through {}", path(reason)),
         })
     }
 }

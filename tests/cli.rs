@@ -1294,6 +1294,302 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     }
 }
 
+/// `release --source-map` on a two-file namespace (`foo.cljc` + `foo.cljs`)
+/// emits both files in `"sources"`, maps compile-time-half expressions against
+/// `foo.cljc` and runtime-half expressions against `foo.cljs`, embeds both in
+/// `"sourcesContent"`, and produces accurate Node `--enable-source-maps` stack
+/// traces at every optimization level and at `--jobs 1` and `--jobs 4`.
+#[test]
+fn two_file_release_source_maps_map_both_halves_at_every_level_and_jobs() {
+    fn decode_vlq_field(bytes: &[u8], at: &mut usize) -> i64 {
+        let mut shift = 0u32;
+        let mut result = 0u64;
+        loop {
+            let b = bytes[*at];
+            *at += 1;
+            let digit = match b {
+                b'A'..=b'Z' => (b - b'A') as u64,
+                b'a'..=b'z' => (b - b'a' + 26) as u64,
+                b'0'..=b'9' => (b - b'0' + 52) as u64,
+                b'+' => 62,
+                b'/' => 63,
+                other => panic!("invalid base64 VLQ digit {other:?}"),
+            };
+            result |= (digit & 31) << shift;
+            shift += 5;
+            if digit & 32 == 0 {
+                break;
+            }
+        }
+        let value = (result >> 1) as i64;
+        if result & 1 != 0 { -value } else { value }
+    }
+
+    fn decode_mappings(mappings: &str) -> Vec<(u32, u32, usize, u32, u32)> {
+        let mut out = Vec::new();
+        let mut prev_source = 0i64;
+        let mut prev_orig_line = 0i64;
+        let mut prev_orig_col = 0i64;
+        let mut prev_name = 0i64;
+        for (gen_line, line) in mappings.split(';').enumerate() {
+            let mut prev_gen_col = 0i64;
+            if line.is_empty() {
+                continue;
+            }
+            for seg in line.split(',') {
+                if seg.is_empty() {
+                    continue;
+                }
+                let bytes = seg.as_bytes();
+                let mut at = 0;
+                prev_gen_col += decode_vlq_field(bytes, &mut at);
+                if at < bytes.len() {
+                    prev_source += decode_vlq_field(bytes, &mut at);
+                    prev_orig_line += decode_vlq_field(bytes, &mut at);
+                    prev_orig_col += decode_vlq_field(bytes, &mut at);
+                    if at < bytes.len() {
+                        prev_name += decode_vlq_field(bytes, &mut at);
+                    }
+                    out.push((
+                        gen_line as u32,
+                        prev_gen_col as u32,
+                        prev_source as usize,
+                        prev_orig_line as u32,
+                        prev_orig_col as u32,
+                    ));
+                }
+            }
+        }
+        let _ = prev_name;
+        out
+    }
+
+    fn line_col_of(haystack: &str, needle: &str) -> (u32, u32) {
+        let offset = haystack
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in generated output"));
+        let prefix = &haystack[..offset];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+        let col = prefix
+            .rsplit_once('\n')
+            .map_or(prefix, |(_, tail)| tail)
+            .encode_utf16()
+            .count() as u32;
+        (line, col)
+    }
+
+    fn lookup_origin(
+        segments: &[(u32, u32, usize, u32, u32)],
+        gen_line: u32,
+        gen_col: u32,
+    ) -> (usize, u32, u32) {
+        let (_, _, src, orig_line, orig_col) = segments
+            .iter()
+            .rev()
+            .find(|&&(l, c, ..)| l == gen_line && c <= gen_col)
+            .copied()
+            .unwrap_or_else(|| panic!("no segment at generated {gen_line}:{gen_col}"));
+        (src, orig_line + 1, orig_col + 1)
+    }
+
+    fn json_string_array_field(json: &str, field: &str) -> Vec<String> {
+        let needle = format!("\"{field}\":[");
+        let start = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {field} in {json}"))
+            + needle.len();
+        let bytes = json.as_bytes();
+        let mut at = start;
+        let mut items = Vec::new();
+        while at < bytes.len() && bytes[at] != b']' {
+            assert_eq!(bytes[at], b'"', "expected string in {field}");
+            at += 1;
+            let mut item = String::new();
+            while bytes[at] != b'"' {
+                if bytes[at] == b'\\' {
+                    at += 1;
+                    match bytes[at] {
+                        b'"' => item.push('"'),
+                        b'\\' => item.push('\\'),
+                        b'n' => item.push('\n'),
+                        b'r' => item.push('\r'),
+                        b't' => item.push('\t'),
+                        other => panic!("unexpected escape \\{}", other as char),
+                    }
+                    at += 1;
+                } else {
+                    let ch = json[at..].chars().next().unwrap();
+                    item.push(ch);
+                    at += ch.len_utf8();
+                }
+            }
+            at += 1;
+            items.push(item);
+            if bytes[at] == b',' {
+                at += 1;
+            }
+        }
+        items
+    }
+
+    fn json_string_field(json: &str, field: &str) -> String {
+        let needle = format!("\"{field}\":\"");
+        let start = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {field} in {json}"))
+            + needle.len();
+        let end = json[start..].find('"').unwrap() + start;
+        json[start..end].to_owned()
+    }
+
+    let root = TempDir::new("cljs-two-file-map");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    let foo_cljc = "\
+(ns foo)
+;; padding line 2
+;; padding line 3
+;; padding line 4
+;; padding line 5
+;; padding line 6
+(defn helper [x] (js/console.log \"cljc-side\" x))
+;; padding line 8
+;; padding line 9
+(defn boom-cljc []
+  (throw (js/Error. \"from-cljc\")))
+";
+    let foo_cljs = "\
+(ns foo)
+;; runtime padding 2
+;; runtime padding 3
+(defn run []
+  (js/console.log \"rt-side\")
+  (helper 1))
+;; runtime padding 7
+(defn boom-rt []
+  (throw (js/Error. \"from-rt\")))
+";
+    let app_cljs = "\
+(ns app (:require [foo]))
+(foo/run)
+(let [which (aget js/process.env \"BOOM\")]
+  (cond
+    (= which \"cljc\") (foo/boom-cljc)
+    (= which \"rt\") (foo/boom-rt)))
+";
+    std::fs::write(root.join("src/foo.cljc"), foo_cljc).unwrap();
+    std::fs::write(root.join("src/foo.cljs"), foo_cljs).unwrap();
+    std::fs::write(root.join("src/app.cljs"), app_cljs).unwrap();
+
+    let src_dir = root.join("src").to_str().unwrap().to_owned();
+    let real_root = light_cljs::canonical_path::canonicalize(&root).unwrap();
+    let real = |rel: &str| {
+        real_root
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    for level in OptimizationLevel::ALL {
+        let level_name = level.name();
+        let mut outputs = Vec::new();
+        for jobs in ["1", "4"] {
+            let map_path = root.join(format!("out/app-{level_name}-j{jobs}.js.map"));
+            let js_path = root.join(format!("out/app-{level_name}-j{jobs}.js"));
+            let out = light_cljs(&[
+                "release",
+                "--no-cache",
+                "--optimize",
+                level_name,
+                "--jobs",
+                jobs,
+                "--entry",
+                "app",
+                "--source-paths",
+                &src_dir,
+                "--source-map",
+                map_path.to_str().unwrap(),
+                "--source-map-include-sources",
+            ]);
+            assert!(
+                out.status.success(),
+                "{level_name} --jobs {jobs}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let js = String::from_utf8(out.stdout).unwrap();
+            let map_json = std::fs::read_to_string(&map_path).unwrap();
+            std::fs::write(&js_path, &js).unwrap();
+
+            let sources = json_string_array_field(&map_json, "sources");
+            let contents = json_string_array_field(&map_json, "sourcesContent");
+            let cljc_idx = sources
+                .iter()
+                .position(|s| s == "../src/foo.cljc")
+                .unwrap_or_else(|| panic!("{level_name} j{jobs}: missing foo.cljc in {sources:?}"));
+            let cljs_idx = sources
+                .iter()
+                .position(|s| s == "../src/foo.cljs")
+                .unwrap_or_else(|| panic!("{level_name} j{jobs}: missing foo.cljs in {sources:?}"));
+            assert_eq!(contents[cljc_idx], foo_cljc, "{level_name} j{jobs}");
+            assert_eq!(contents[cljs_idx], foo_cljs, "{level_name} j{jobs}");
+
+            let mappings = json_string_field(&map_json, "mappings");
+            let segments = decode_mappings(&mappings);
+
+            let (cljc_gen_line, cljc_gen_col) = line_col_of(&js, "\"cljc-side\"");
+            let (src, orig_line, _) = lookup_origin(&segments, cljc_gen_line, cljc_gen_col);
+            assert_eq!(
+                (sources[src].as_str(), orig_line),
+                ("../src/foo.cljc", 7),
+                "{level_name} j{jobs}: cljc-side mapped to {}:{}",
+                sources[src],
+                orig_line
+            );
+
+            let (rt_gen_line, rt_gen_col) = line_col_of(&js, "\"rt-side\"");
+            let (src, orig_line, _) = lookup_origin(&segments, rt_gen_line, rt_gen_col);
+            assert_eq!(
+                (sources[src].as_str(), orig_line),
+                ("../src/foo.cljs", 5),
+                "{level_name} j{jobs}: rt-side mapped to {}:{}",
+                sources[src],
+                orig_line
+            );
+
+            // Node --enable-source-maps stack traces point at each half's own file & line.
+            for (which, expected_file, expected_line) in [
+                ("cljc", real("src/foo.cljc"), 11),
+                ("rt", real("src/foo.cljs"), 9),
+            ] {
+                let run = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
+                    .env("BOOM", which)
+                    .args(["--enable-source-maps", js_path.to_str().unwrap()])
+                    .output()
+                    .unwrap();
+                assert!(!run.status.success(), "{level_name} j{jobs} {which}");
+                let stderr = String::from_utf8(run.stderr).unwrap();
+                let frame = stderr
+                    .lines()
+                    .find(|line| line.starts_with("    at "))
+                    .unwrap_or_else(|| panic!("{level_name} j{jobs} {which}: no frame\n{stderr}"));
+                assert!(
+                    frame.contains(&format!("{expected_file}:{expected_line}:")),
+                    "{level_name} j{jobs} {which}: expected {expected_file}:{expected_line}, got {frame}\n{stderr}"
+                );
+            }
+
+            // Strip the filename-dependent `file` / `sourceMappingURL` when comparing j1 vs j4.
+            let stripped_js = js
+                .rsplit_once("//# sourceMappingURL=")
+                .map_or(js.as_str(), |(body, _)| body)
+                .to_owned();
+            outputs.push((stripped_js, sources, mappings));
+        }
+        assert_eq!(outputs[0], outputs[1], "{level_name}: --jobs 1 vs --jobs 4");
+    }
+}
+
 /// A `key value` line of a `--stats` report.
 type StatsCounter = (String, f64);
 
