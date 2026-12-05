@@ -898,3 +898,98 @@ fn clojure_zip_drops_fn_with_meta_and_apply_at_advanced() {
     }
     assert_eq!(printed(&prepared.emit_js()), fixture.printed);
 }
+
+/// light-cljs-1203: at `Advanced`, `clojure-data` routes `(vec x)` calls
+/// through `vecDirect` and drops `vec`, `into`, `transduce`, `transient`,
+/// `persistentBang`, `conjBangOwn`, `makeMap.intoMap`, `makeMap.transient`,
+/// `makeMap.assocTransient`, `makeMap.persist`, `makeSet.conjTransient`, and
+/// `hashNodeAssocTransient`; in `clojure-zip`, `rt$vecDirect(...)` likewise
+/// drops all of those units from its root attribution (leaving `into` only on
+/// the separate `rt$seqToMap(...)` root).
+#[test]
+fn vec_direct_drops_into_and_transients_in_standard_namespace_fixtures() {
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+
+    // 1. `clojure-data` drops `into`, `transduce`, and map/set transients
+    // completely from its runtime slice.
+    let data_fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "clojure-data")
+        .unwrap();
+    let data_prepared = prepare_application(
+        &namespace_program(data_fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let data_report = data_prepared.retention();
+    let data_units: Vec<&str> = data_report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    assert!(
+        data_units.contains(&"vecDirect"),
+        "expected vecDirect in clojure-data:\n{data_report}"
+    );
+    for forbidden in [
+        "vec",
+        "into",
+        "transduce",
+        "transient",
+        "persistentBang",
+        "conjBangOwn",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "makeMap.assocTransient",
+        "makeMap.persist",
+        "makeSet.conjTransient",
+        "hashNodeAssocTransient",
+        "TransientVectorCell",
+    ] {
+        assert!(
+            !data_units.contains(&forbidden),
+            "clojure-data should drop `{forbidden}`:\n{data_report}"
+        );
+    }
+    assert_eq!(printed(&data_prepared.emit_js()), data_fixture.printed);
+
+    // 2. `clojure-zip` routes `vec` through `vecDirect` so `rt$vecDirect(...)`
+    // retains none of `into`, `transduce`, `makeMap.intoMap`,
+    // `makeMap.transient`, or `hashNodeAssocTransient`.
+    let zip_fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "clojure-zip")
+        .unwrap();
+    let zip_prepared = prepare_application(
+        &namespace_program(zip_fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let zip_report = zip_prepared.retention();
+    let zip_text = zip_report.to_string();
+    assert!(
+        zip_text.contains("rt$vecDirect("),
+        "expected rt$vecDirect root in clojure-zip:\n{zip_text}"
+    );
+    assert!(
+        !zip_text.contains("rt$vec("),
+        "clojure-zip should not root rt$vec:\n{zip_text}"
+    );
+    for unit_name in [
+        "into",
+        "transduce",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "hashNodeAssocTransient",
+    ] {
+        let attributed_to_vec = zip_report.units.iter().any(|entry| {
+            manifest.unit(entry.unit).name == unit_name
+                && entry
+                    .root
+                    .is_some_and(|root| zip_report.roots[root].name.binding == "vecDirect")
+        });
+        assert!(
+            !attributed_to_vec,
+            "clojure-zip should not retain `{unit_name}` through rt$vecDirect:\n{zip_text}"
+        );
+    }
+    assert_eq!(printed(&zip_prepared.emit_js()), zip_fixture.printed);
+}

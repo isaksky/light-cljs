@@ -4971,6 +4971,23 @@ impl<'a, 's> Emitter<'a, 's> {
             .is_never()
     }
 
+    /// Whether `cljs.core/vec` calls at `Advanced` may route to `vecDirect`
+    /// instead of `vec` (`into(vector(), value)`): `vec` is not replaced, core
+    /// protocol slots are runtime-only (so neither `PersistentVector`/
+    /// `TransientVector` protocol hooks nor host `Array`/`String`/`nil`
+    /// extensions can intercept `vec`), and no program type implements
+    /// `IReduce` or constructs an `Eduction` (so no custom reduction or
+    /// transducer can inspect or replace the transient accumulator).
+    fn direct_vec(&self) -> bool {
+        if self.replaced_core.is_none() || self.replaced("vec") {
+            return false;
+        }
+        self.inference.is_some_and(|inference| {
+            let facts = inference.facts();
+            facts.core_slots_runtime_only() && !facts.implements_reduce()
+        })
+    }
+
     fn lowered_core_call(
         &mut self,
         inference: &Inference,
@@ -5131,6 +5148,17 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.value(*value);
                 self.output.push_str(", ");
                 self.value(*metadata);
+                self.output.push(')');
+            }
+            (C::Vec, [value]) if self.direct_vec() => {
+                let text = self.runtime_read(
+                    RuntimeName::direct("vecDirect", None),
+                    self.site,
+                    NameUse::Call,
+                );
+                self.output.push_str(&text);
+                self.output.push('(');
+                self.value(*value);
                 self.output.push(')');
             }
             (C::Get, [receiver, key]) => {

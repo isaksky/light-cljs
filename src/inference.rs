@@ -952,6 +952,10 @@ pub struct ProgramFacts {
     implements_transient: bool,
     /// Some program type, `reify`, or `extend-type` implements `IWithMeta`.
     implements_with_meta: bool,
+    /// Some program type, `reify`, or `extend-type` implements `IReduce`, or
+    /// the program references `eduction` / `Eduction` (whose transducer sees
+    /// the reduction accumulator).
+    implements_reduce: bool,
     globals: Vec<Definition>,
     /// Type globals the program implements `ILookup` on (in the definition
     /// or with `extend-type`).
@@ -1061,6 +1065,7 @@ impl ProgramFacts {
         let mut implements_set = !full;
         let mut implements_transient = !full;
         let mut implements_with_meta = !full;
+        let mut implements_reduce = !full;
         // Assigning a property of a core value (`PersistentHashMap.fromArrays`)
         // counts as replacing it. Returns whether a core operation was marked
         // and, in lightweight mode, records global assignments so compaction
@@ -1268,6 +1273,7 @@ impl ProgramFacts {
                             implements_set |= implements("ISet")(method);
                             implements_transient |= implements("ITransientCollection")(method);
                             implements_with_meta |= implements("IWithMeta")(method);
+                            implements_reduce |= implements("IReduce")(method);
                         }
                     }
                 }
@@ -1286,12 +1292,18 @@ impl ProgramFacts {
                             implements_set |= implements("ISet")(method);
                             implements_transient |= implements("ITransientCollection")(method);
                             implements_with_meta |= implements("IWithMeta")(method);
+                            implements_reduce |= implements("IReduce")(method);
                         }
                     }
                 }
                 ExprKind::Global(_) => (),
                 kind => {
                     match kind {
+                        ExprKind::CoreFn(
+                            CoreFnId::Eduction | CoreFnId::EductionType | CoreFnId::EductionFactory,
+                        ) if full => {
+                            implements_reduce = true;
+                        }
                         ExprKind::Def { .. } => {
                             if emitted[index] {
                                 def_exprs.push(index as u32);
@@ -1313,6 +1325,7 @@ impl ProgramFacts {
                                     implements_transient |=
                                         implements("ITransientCollection")(method);
                                     implements_with_meta |= implements("IWithMeta")(method);
+                                    implements_reduce |= implements("IReduce")(method);
                                 }
                             }
                             if emitted[index] {
@@ -1573,6 +1586,7 @@ impl ProgramFacts {
             implements_set,
             implements_transient,
             implements_with_meta,
+            implements_reduce,
             globals,
             lookups,
             top: top_positions,
@@ -1689,6 +1703,13 @@ impl ProgramFacts {
     /// `IWithMeta`.
     pub fn implements_with_meta(&self) -> bool {
         self.implements_with_meta
+    }
+
+    /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
+    /// `IReduce`, or the program references `eduction` / `Eduction` (whose
+    /// transducer sees the reduction accumulator).
+    pub fn implements_reduce(&self) -> bool {
+        self.implements_reduce
     }
 
     /// Whether the table's description of calls of `core` holds: the program
