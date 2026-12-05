@@ -162,12 +162,12 @@ fn dotted_host_var_metadata_reports_both_test_reference_resolutions() {
         [
             (
                 "undeclared-ns",
-                "No such namespace: hostDefs, could not locate hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
+                "No such namespace: hostDefs, could not locate hostDefs.lcljs, hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
             ),
             ("undeclared-var", "Use of undeclared Var hostDefs/answer"),
             (
                 "undeclared-ns",
-                "No such namespace: hostDefs, could not locate hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
+                "No such namespace: hostDefs, could not locate hostDefs.lcljs, hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
             ),
             ("undeclared-var", "Use of undeclared Var hostDefs/answer"),
         ]

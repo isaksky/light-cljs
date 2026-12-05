@@ -12,7 +12,7 @@ pub(crate) fn selects(feature: &str) -> bool {
     matches!(feature, ":lcljs" | ":cljs" | ":default")
 }
 
-/// A reader warning collected while selecting `.cljc` reader conditionals.
+/// A reader warning collected while selecting `.lcljs`/`.cljc` reader conditionals.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReaderWarning {
     pub(crate) kind: &'static str,

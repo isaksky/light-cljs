@@ -254,7 +254,7 @@ pub struct Header {
     /// The file the loader read, as it named it.
     pub path: String,
     pub source_length: u32,
-    /// Read as `.cljc`, with the `:cljs` branches selected.
+    /// Read with reader conditionals allowed (`.lcljs` or `.cljc`).
     pub cljc: bool,
     /// The file name analysis reports, when it is not the path.
     pub source_name: Option<String>,

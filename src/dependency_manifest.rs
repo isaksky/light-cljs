@@ -113,9 +113,10 @@ pub struct Candidate {
 }
 
 /// One question to the source provider: the namespace, every candidate
-/// tried in order (for explicit roots, each root at `.cljs`, then each root
-/// at `.cljc` when no `.cljs` was present), and the file it answered. A
-/// provider other than source roots reports no candidates, only its answer.
+/// tried in order (for explicit roots, each root at `.lcljs`, then each root
+/// at `.cljs`, then each root at `.cljc` until a file is present), and the
+/// file it answered. A provider other than source roots reports no candidates,
+/// only its answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lookup {
     pub namespace: String,
@@ -128,8 +129,33 @@ pub struct Lookup {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceKind {
+    Lcljs,
     Cljs,
     Cljc,
+}
+
+impl SourceKind {
+    pub(crate) fn from_path(path: &std::path::Path) -> Self {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("lcljs") => Self::Lcljs,
+            Some("cljc") => Self::Cljc,
+            _ => Self::Cljs,
+        }
+    }
+
+    pub(crate) fn from_name(file: &str) -> Self {
+        if file.ends_with(".lcljs") {
+            Self::Lcljs
+        } else if file.ends_with(".cljc") {
+            Self::Cljc
+        } else {
+            Self::Cljs
+        }
+    }
+
+    pub(crate) fn allows_reader_conditionals(self) -> bool {
+        matches!(self, Self::Lcljs | Self::Cljc)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -436,12 +462,20 @@ impl DependencyManifest {
             let observer = at as u32;
             let old = self.id(name).map(|id| (id, self.record(id)));
             let (file, kind, origin, lookup) = match old {
-                Some((_, record)) => (
-                    record.source.file.clone(),
-                    record.source.kind,
-                    record.source.origin,
-                    record.source.lookup,
-                ),
+                Some((_, record)) => match revised.get(name).filter(|r| !r.file.is_empty()) {
+                    Some(revision) if revision.file != record.source.file => (
+                        revision.file.clone(),
+                        SourceKind::from_name(&revision.file),
+                        SourceOrigin::Provider,
+                        record.source.lookup,
+                    ),
+                    _ => (
+                        record.source.file.clone(),
+                        record.source.kind,
+                        record.source.origin,
+                        record.source.lookup,
+                    ),
+                },
                 None => {
                     let file = revised
                         .get(name)
@@ -453,11 +487,7 @@ impl DependencyManifest {
                         candidates: Vec::new(),
                         found: Some(file.clone()),
                     });
-                    let kind = if file.ends_with(".cljc") {
-                        SourceKind::Cljc
-                    } else {
-                        SourceKind::Cljs
-                    };
+                    let kind = SourceKind::from_name(&file);
                     let lookup = LookupId(loader.lookups.len() as u32 - 1);
                     (file, kind, SourceOrigin::Provider, lookup)
                 }

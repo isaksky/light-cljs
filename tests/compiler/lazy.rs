@@ -714,11 +714,11 @@ fn analysis_errors_name_the_site() {
     // A namespace no source provides.
     assert_eq!(
         case!("(ns app.main)\n(light.lazy/loadable app.nope/start)\n"),
-        "app/main.cljs:2:1: lazy target namespace app.nope not found: expected app/nope.cljs or .cljc in explicit source roots"
+        "app/main.cljs:2:1: lazy target namespace app.nope not found: expected app/nope.lcljs, .cljs or .cljc in explicit source roots"
     );
     assert_eq!(
         case!("(ns app.main)\n[(light.lazy/loadable app.nope)]\n"),
-        "app/main.cljs:2:2: lazy target namespace app.nope not found: expected app/nope.cljs or .cljc in explicit source roots"
+        "app/main.cljs:2:2: lazy target namespace app.nope not found: expected app/nope.lcljs, .cljs or .cljc in explicit source roots"
     );
     // The runtime's type takes no argument.
     assert_eq!(
@@ -738,7 +738,7 @@ fn analysis_errors_name_the_site() {
     // The symbol is the target as written: an unqualified one is a namespace.
     assert_eq!(
         case!("(ns app.main)\n(def s 'app.lib)\n(light.lazy/loadable s)\n"),
-        "app/main.cljs:3:1: lazy target namespace s not found: expected s.cljs or .cljc in explicit source roots"
+        "app/main.cljs:3:1: lazy target namespace s not found: expected s.lcljs, .cljs or .cljc in explicit source roots"
     );
     assert_eq!(
         case!("(ns app.main)\n(light.lazy/loadable)\n"),

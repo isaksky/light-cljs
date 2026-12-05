@@ -10,7 +10,7 @@ use light_cljs::compiler::{
     EntryRecorders, analyze_namespace_entry_recorded,
     analyze_namespace_entry_recorded_with_provider,
 };
-use light_cljs::dependency_manifest::{Candidate, DependencyManifest};
+use light_cljs::dependency_manifest::{Candidate, DependencyManifest, SourceKind};
 use light_cljs::scheduler::Slots;
 use light_cljs::source_provider::{
     FileSourceProvider, LoadError, LoadRequest, ResourceProvider, SourceInput, SourceProvider,
@@ -239,7 +239,7 @@ fn a_static_cycle_reports_its_path_from_the_walk_whatever_finished_first() {
     let failure = error(&made);
     assert_eq!(
         failure.message,
-        "namespace app.missing not found: expected app/missing.cljs or .cljc in explicit source roots"
+        "namespace app.missing not found: expected app/missing.lcljs, .cljs or .cljc in explicit source roots"
     );
     assert!(failure.path.as_ref().unwrap().ends_with("app/main.cljs"));
     assert_eq!(failure.line_column, Some((1, 34)));
@@ -606,4 +606,140 @@ fn metadata_on_a_namespace_clause_is_ignored() {
         .write(0, "app/dep.cljs", "(ns app.dep)\n(def step 2)\n");
     let made = loaded(&roots, "app.main");
     assert_eq!(order(&made), ["/app/dep.cljs", "/app/main.cljs"]);
+}
+
+#[test]
+fn lcljs_precedes_cljs_in_one_root_without_opening_cljs() {
+    let roots = Roots::new(1);
+    // Write invalid UTF-8 to foo.cljs so opening it would fail even if probed.
+    let cljs_path = roots.0[0].join("a/foo.cljs");
+    fs::create_dir_all(cljs_path.parent().unwrap()).unwrap();
+    fs::write(&cljs_path, [0xff, 0xfe, 0xfd]).unwrap();
+    roots
+        .write(0, "a/foo.lcljs", "(ns a.foo)\n(def value :from-lcljs)\n")
+        .write(0, "a/foo.cljc", "(ns a.foo)\n(def value :from-cljc)\n")
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [a.foo :as foo]))\n(pr-str foo/value)\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, files, manifest, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(files[0].ends_with("a/foo.lcljs"), "{files:?}");
+    assert!(files[1].ends_with("app/main.cljs"), "{files:?}");
+    let foo = manifest.record(manifest.id("a.foo").unwrap());
+    assert_eq!(foo.source.kind, SourceKind::Lcljs);
+    let lookup = manifest.lookup(foo.source.lookup);
+    assert_eq!(
+        lookup.candidates,
+        [Candidate {
+            path: roots.canonical()[0].join("a/foo.lcljs"),
+            present: true,
+        }]
+    );
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        ":from-lcljs\n"
+    );
+}
+
+#[test]
+fn lcljs_in_one_root_overrides_cljs_in_another_without_ambiguity() {
+    let roots = Roots::new(2);
+    // Put overrides second to verify extension-before-root precedence.
+    roots
+        .write(0, "a/foo.cljs", "(ns a.foo)\n(def value :vendor)\n")
+        .write(1, "a/foo.lcljs", "(ns a.foo)\n(def value :override)\n")
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [a.foo :as foo]))\n(pr-str foo/value)\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, files, manifest, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(files[0], roots.canonical()[1].join("a/foo.lcljs"));
+    let foo = manifest.record(manifest.id("a.foo").unwrap());
+    assert_eq!(foo.source.kind, SourceKind::Lcljs);
+    let canonical = roots.canonical();
+    assert_eq!(
+        manifest.lookup(foo.source.lookup).candidates,
+        [
+            Candidate {
+                path: canonical[0].join("a/foo.lcljs"),
+                present: false,
+            },
+            Candidate {
+                path: canonical[1].join("a/foo.lcljs"),
+                present: true,
+            },
+        ]
+    );
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        ":override\n"
+    );
+}
+
+#[test]
+fn lcljs_in_two_roots_is_ambiguous() {
+    let roots = Roots::new(2);
+    roots
+        .write(0, "a/foo.lcljs", "(ns a.foo)\n(def value :first)\n")
+        .write(1, "a/foo.lcljs", "(ns a.foo)\n(def value :second)\n")
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [a.foo :as foo]))\nfoo/value\n",
+        );
+    let made = loaded(&roots, "app.main");
+    assert!(
+        error_message(&made).starts_with("ambiguous namespace a.foo: "),
+        "{made:?}"
+    );
+}
+
+#[test]
+fn lcljs_selects_reader_conditionals_with_lcljs_first_in_order_and_warns_when_unreachable() {
+    let roots = Roots::new(1);
+    roots
+        .write(
+            0,
+            "a/foo.lcljs",
+            "(ns a.foo\n  #?@(:lcljs [(:require [a.dep :as dep])] :cljs [(:require missing.dep)]))\n\
+             (def v [#?(:clj :jvm :lcljs :lcljs :cljs :cljs)\n\
+                     #?(:cljs :cljs-first :lcljs :never)\n\
+                     #?(:default :fallback :lcljs :never)\n\
+                     dep/n])\n",
+        )
+        .write(0, "a/dep.lcljs", "(ns a.dep)\n(def n #?(:lcljs 7 :cljs 8))\n")
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [a.foo :as foo]))\n(pr-str foo/v)\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, _, _, warnings) = made.as_ref().expect("compiles");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[:lcljs :cljs-first :fallback 7]\n"
+    );
+    let messages: Vec<_> = warnings
+        .iter()
+        .map(|w| (w.kind, w.message.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (
+                "unreachable-reader-branch",
+                ":lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs"
+            ),
+            (
+                "unreachable-reader-branch",
+                ":lcljs reader conditional branch after :default is never read; place :lcljs before :default"
+            ),
+        ]
+    );
 }

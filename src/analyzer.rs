@@ -3126,7 +3126,8 @@ pub(crate) struct NamespaceResolution {
     pub refers: Vec<(String, String, String)>,
     pub excludes: Vec<String>,
     pub js_refers: Vec<(String, JsRefer)>,
-    pub cljc: bool,
+    /// Whether reader conditionals (`#?`, `#?@`) are allowed (`.lcljs` and `.cljc`).
+    pub reader_conditionals: bool,
     pub source_name: Option<String>,
     /// True when the namespace's source is a compiler-owned bundled library
     /// (`src/compiler_libraries.rs`) rather than an explicit source root.
@@ -5117,7 +5118,7 @@ impl NamespaceTop {
             Some(&*macro_host),
         );
         let (mut syntax, mut discards) = compiler_syntax(input.source, input.syntax);
-        if resolution.cljc {
+        if resolution.reader_conditionals {
             crate::compiler_reader::select_cljs(input.source, syntax.to_mut(), &mut discards)?;
         }
         let source_roots = syntax.roots.clone();
@@ -6723,7 +6724,7 @@ impl Analyzer<'_> {
             "resolve" => self.resolve_form(id, args, context).map(Some),
             "require-macros" | "use-macros" => {
                 Err(self.error(operator, AnalysisErrorKind::Unsupported(
-                    "legacy macro imports are retired; import macros and functions with ordinary :require from .cljs/.cljc sources".into(),
+                    "legacy macro imports are retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources".into(),
                 )))
             }
             "require" => {
@@ -7249,7 +7250,8 @@ impl Analyzer<'_> {
                 }
                 if self.options.warning_mode {
                     let namespace = namespace.to_owned();
-                    self.warn(id, "undeclared-ns", format!("No such namespace: {namespace}, could not locate {}.cljs, {}.cljc, or JavaScript source providing \"{namespace}\"", namespace.replace('.', "/").replace('-', "_"), namespace.replace('.', "/").replace('-', "_")));
+                    let path = namespace.replace('.', "/").replace('-', "_");
+                    self.warn(id, "undeclared-ns", format!("No such namespace: {namespace}, could not locate {path}.lcljs, {path}.cljs, {path}.cljc, or JavaScript source providing \"{namespace}\""));
                     self.warn(
                         id,
                         "undeclared-var",
@@ -9431,7 +9433,7 @@ impl Analyzer<'_> {
                     for _ in 0..2 {
                         if namespace != self.namespace && !self.required(&namespace) {
                             let path = namespace.replace('.', "/").replace('-', "_");
-                            self.warn(args[0], "undeclared-ns", format!("No such namespace: {namespace}, could not locate {path}.cljs, {path}.cljc, or JavaScript source providing \"{namespace}\""));
+                            self.warn(args[0], "undeclared-ns", format!("No such namespace: {namespace}, could not locate {path}.lcljs, {path}.cljs, {path}.cljc, or JavaScript source providing \"{namespace}\""));
                         }
                         if !self
                             .globals
@@ -12519,7 +12521,7 @@ impl Analyzer<'_> {
             };
             analyzer.check_compiler_sets(inner)
         };
-        if self.resolution.cljc {
+        if self.resolution.reader_conditionals {
             check_discard_sets(self, id)?;
         }
         self.compiler_read_form(id).map_err(|e| AnalysisError {
@@ -12531,7 +12533,7 @@ impl Analyzer<'_> {
                 break;
             }
             self.next_discard += 1;
-            if self.resolution.cljc {
+            if self.resolution.reader_conditionals {
                 check_discard_sets(self, discard)?;
             }
         }

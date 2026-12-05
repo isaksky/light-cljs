@@ -341,7 +341,7 @@ pub(crate) fn finish(
             namespace: input.namespace.to_owned(),
             path: input.path.to_owned(),
             source_length: input.source_length as u32,
-            cljc: input.resolution.cljc,
+            cljc: input.resolution.reader_conditionals,
             source_name: input.resolution.source_name.clone(),
             entry: input.entry,
             root,

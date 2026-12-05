@@ -135,7 +135,7 @@ struct NamespaceSource {
     warning_mode: bool,
     /// Package libspecs without :as, :refer or :default; they bind nothing.
     inert_packages: Vec<(String, Range<usize>)>,
-    /// Reader-conditional warnings collected when parsing a `.cljc` file.
+    /// Reader-conditional warnings collected when parsing a `.lcljs` or `.cljc` file.
     reader_warnings: Vec<crate::compiler_reader::ReaderWarning>,
 }
 
@@ -154,8 +154,9 @@ impl NamespaceSource {
         matches!(self.syntax.nodes[node.0].kind, NodeKind::Symbol).then(|| self.text(node))
     }
     /// The span of the first `light.lazy/loadable` symbol among the forms the
-    /// source compiles: not in quoted data, and for `.cljc` only in the
-    /// selected branches. Syntax quote counts, since a macro writes code with it.
+    /// source compiles: not in quoted data, and for `.lcljs`/`.cljc` only in
+    /// the selected branches. Syntax quote counts, since a macro writes code
+    /// with it.
     fn spells_loadable(&self) -> Option<Range<usize>> {
         let mut pending = self.syntax.roots.iter().rev().copied().collect::<Vec<_>>();
         while let Some(node) = pending.pop() {
@@ -315,7 +316,7 @@ impl NamespaceSource {
                     );
                 }
                 ":refer-macros" | ":include-macros" => {
-                    return Err(self.error(pair[0], format!("{option} is retired; import macros and functions with ordinary :require and :refer from .cljs/.cljc sources")));
+                    return Err(self.error(pair[0], format!("{option} is retired; import macros and functions with ordinary :require and :refer from .lcljs/.cljs/.cljc sources")));
                 }
                 _ => return Err(self.error(spec, "unsupported require options")),
             }
@@ -879,7 +880,7 @@ impl NamespaceSource {
                     }
                 }
                 ":require-macros" | ":use-macros" => {
-                    return Err(self.error(clause, format!("{kind} is retired; import macros and functions with ordinary :require from .cljs/.cljc sources")));
+                    return Err(self.error(clause, format!("{kind} is retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources")));
                 }
                 ":require" | ":use" => {
                     for spec in parts.into_iter().skip(1) {
@@ -993,9 +994,9 @@ pub(crate) struct SessionNamespaceDirective {
 
 /// The directive `form` as a namespace source's syntax tree and root, and
 /// whether its positions are the source's. A form read from source text is
-/// that text read again, the reader conditionals of a `.cljc` source
-/// selected and metadata on the form skipped, once it reads as the same data
-/// in `namespace`. Any other form, as one built from data, is its data
+/// that text read again, the reader conditionals of a `.lcljs` or `.cljc`
+/// source selected and metadata on the form skipped, once it reads as the same
+/// data in `namespace`. Any other form, as one built from data, is its data
 /// written as text: positions in it are not the source's.
 fn session_syntax(
     form: &crate::compiler_data::Form,
@@ -1003,6 +1004,7 @@ fn session_syntax(
 ) -> Result<(NamespaceSource, NodeId, bool), NamespaceCompileError> {
     let span = form.span();
     let name = span.source().name();
+    let reader_conditionals = allows_reader_conditionals(name);
     let read = (form.node().origin == crate::compiler_data::Origin::Source)
         .then(|| {
             let source = span.source().text();
@@ -1017,7 +1019,7 @@ fn session_syntax(
             if syntax.nodes[root.0].span != span.bytes() {
                 return None;
             }
-            if name.ends_with(".cljc") {
+            if reader_conditionals {
                 crate::compiler_reader::select_cljs(source, &mut syntax, &mut discards).ok()?;
             }
             let view = crate::compiler_reader::NamespaceView::new(namespace, span.source());
@@ -1063,7 +1065,7 @@ fn session_syntax(
         namespace_imports: vec![],
         resolution: crate::analyzer::NamespaceResolution {
             source_name: Some(name.into()),
-            cljc: name.ends_with(".cljc"),
+            reader_conditionals,
             ..Default::default()
         },
         warning_mode: false,
@@ -1254,6 +1256,22 @@ pub(crate) fn valid_namespace(name: &str) -> bool {
         })
 }
 
+/// Namespace source extensions in resolution order: each extension is tried
+/// across every source root before the next.
+pub(crate) const SOURCE_EXTENSIONS: &[&str] = &["lcljs", "cljs", "cljc"];
+
+/// Whether a source named `name` (a file path or synthetic name such as
+/// `<text>.cljc`) allows reader conditionals (`#?` and `#?@`).
+pub(crate) fn allows_reader_conditionals(name: &str) -> bool {
+    name.ends_with(".lcljs") || name.ends_with(".cljc")
+}
+
+/// Whether `path` has a source extension that allows reader conditionals.
+pub(crate) fn path_allows_reader_conditionals(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "lcljs" || ext == "cljc")
+}
+
 /// The file of namespace `name` in `roots`: each root at the first
 /// extension, then each at the next, until one has a file. With `tried`,
 /// also append each path considered, in that order, and whether it was
@@ -1365,10 +1383,10 @@ type ParsedRequire = (
 
 /// One namespace's source as its parse job made it
 /// (docs/compiler-concurrency.md, "Source discovery and readiness"): read,
-/// parsed whole with its discarded forms, its `.cljc` branches selected and
-/// its namespace directives read, raw ones later in the file included, with
-/// `file.requires` in order as its edges. Lookups are numbered by the job's
-/// own provider lookups, in the order it made them.
+/// parsed whole with its discarded forms, its `.lcljs`/`.cljc` branches
+/// selected and its namespace directives read, raw ones later in the file
+/// included, with `file.requires` in order as its edges. Lookups are numbered
+/// by the job's own provider lookups, in the order it made them.
 struct ParsedSource {
     file: NamespaceSource,
     origin: crate::dependency_manifest::SourceOrigin,
@@ -1383,11 +1401,11 @@ struct ParsedSource {
 }
 
 /// The parse job of namespace `name`: ask `find` for its source (falling
-/// back to the bundled first-party library), parse it, select its `.cljc`
-/// branches and read its directives, asking `find` for each `goog.*` and
-/// `clojure.*` require's source too. It is the same job whether the loader
-/// runs it where its depth-first walk reaches `name` or the parse queue runs
-/// it on a worker.
+/// back to the bundled first-party library), parse it, select its
+/// `.lcljs`/`.cljc` branches and read its directives, asking `find` for each
+/// `goog.*` and `clojure.*` require's source too. It is the same job whether
+/// the loader runs it where its depth-first walk reaches `name` or the parse
+/// queue runs it on a worker.
 fn parse_source(
     name: &str,
     warning_mode: bool,
@@ -1411,11 +1429,11 @@ fn parse_source(
         )
     } else {
         return Err(NamespaceCompileError::new(format!(
-            "namespace {name} not found: expected {}.cljs or .cljc in explicit source roots",
+            "namespace {name} not found: expected {}.lcljs, .cljs or .cljc in explicit source roots",
             name.replace('.', "/").replace('-', "_")
         )));
     };
-    let cljc = path.extension().is_some_and(|ext| ext == "cljc");
+    let reader_conditionals = path_allows_reader_conditionals(&path);
     let mut parser = crate::Parser::new(&source).retaining_discards();
     let mut roots = Vec::new();
     while let Some(root) = parser.read_form().map_err(|error| {
@@ -1429,7 +1447,7 @@ fn parse_source(
         roots,
     };
     let mut reader_warnings = Vec::new();
-    if cljc {
+    if reader_conditionals {
         crate::compiler_reader::select_cljs_with_warnings(
             &source,
             &mut syntax,
@@ -1456,7 +1474,7 @@ fn parse_source(
         reader_warnings,
         resolution: crate::analyzer::NamespaceResolution {
             source_name: Some(path.to_string_lossy().into_owned()),
-            cljc,
+            reader_conditionals,
             bundled: origin == SourceOrigin::Bundled,
             ..Default::default()
         },
@@ -2048,11 +2066,7 @@ impl Loader<'_> {
                 .push(crate::dependency_manifest::LoadedSource {
                     name: name.to_owned(),
                     file: file.path.to_string_lossy().into_owned(),
-                    kind: if file.resolution.cljc {
-                        SourceKind::Cljc
-                    } else {
-                        SourceKind::Cljs
-                    },
+                    kind: SourceKind::from_path(&file.path),
                     origin,
                     lookup: LookupId(base + lookup),
                     requires,
@@ -2081,7 +2095,7 @@ impl Loader<'_> {
         let result = match self.find(name) {
             Ok(None) if crate::compiler_libraries::source(name).is_none() => {
                 Err(NamespaceCompileError::new(format!(
-                    "lazy target namespace {name} not found: expected {}.cljs or .cljc in explicit source roots",
+                    "lazy target namespace {name} not found: expected {}.lcljs, .cljs or .cljc in explicit source roots",
                     name.replace('.', "/").replace('-', "_")
                 )))
             }
@@ -2095,8 +2109,9 @@ impl Loader<'_> {
 
 /// Load an entry namespace and its dependencies from explicit roots, then emit
 /// one JavaScript expression. Dependencies initialize once, in depth-first order.
-/// Namespace dots become directories and hyphens become underscores. `.cljs`
-/// takes precedence over `.cljc`; distinct matches at that extension are ambiguous.
+/// Namespace dots become directories and hyphens become underscores. `.lcljs`
+/// takes precedence over `.cljs`, which takes precedence over `.cljc`; distinct
+/// matches at that extension are ambiguous.
 pub fn compile_namespace(
     entry: &str,
     source_roots: &[PathBuf],
@@ -2549,9 +2564,9 @@ fn analyze_from_roots(
 /// [`analyze_namespace_entry`] with sources from any [`SourceProvider`]
 /// instead of directories on disk, for hosts without a filesystem such as the
 /// browser playground. The provider answers each namespace with its file name
-/// (whose extension decides `.cljc` reading) and text; a `clojure.*`
-/// namespace it does not have falls back to the bundled first-party library
-/// or to the `cljs.*` spelling, as with roots.
+/// (whose extension decides whether reader conditionals are allowed) and text;
+/// a `clojure.*` namespace it does not have falls back to the bundled
+/// first-party library or to the `cljs.*` spelling, as with roots.
 pub fn analyze_namespace_entry_with_provider(
     entry: &str,
     sources: &dyn SourceProvider,

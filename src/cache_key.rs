@@ -21,8 +21,8 @@
 //!   ([`crate::BuildConfiguration::fingerprint`]), the host's
 //!   ([`KeyEnvironment::new`]), which is also the `:config` broad view.
 //! - **source**: the namespace's name, whether it is the entry, its resolved
-//!   file (which diagnostics name), `.cljs` or `.cljc`, provider or bundled,
-//!   and the SHA-256 of its text.
+//!   file (which diagnostics name), `.lcljs`, `.cljs` or `.cljc`, provider or
+//!   bundled, and the SHA-256 of its text.
 //! - **resolution**: the lookup of its own name, every candidate tried
 //!   included, and each require as written with what it became and the
 //!   lookups that decided it.
@@ -42,7 +42,7 @@
 //!   other coarse namespace, the chain of every earlier namespace's
 //!   declaration view ([`NamespaceKeys::append`], light-cljs-347); for one
 //!   with the `:namespaces` view, the build's inventory, every namespace's
-//!   name and source identity (file, `.cljs` or `.cljc`, provider or
+//!   name and source identity (file, `.lcljs`, `.cljs` or `.cljc`, provider or
 //!   bundled), later ones too, which an edit to a namespace's text leaves
 //!   alone; and for each name it looked for and did not find loaded, whether an
 //!   earlier namespace has that name now. The `:config` view is the config
@@ -443,7 +443,7 @@ impl NamespaceKeys {
             .digest(&self.declared(id))
             .text(&record.name)
             .text(&record.source.file)
-            .flag(record.source.kind == SourceKind::Cljc)
+            .flag(record.source.kind.allows_reader_conditionals())
             .flag(record.source.origin == SourceOrigin::Bundled)
             .flag(record.coarse);
         match &record.declarations {
@@ -488,7 +488,7 @@ impl NamespaceKeys {
             .digest(&self.declared(id))
             .text(&src.name)
             .text(&src.file)
-            .flag(src.kind == SourceKind::Cljc)
+            .flag(src.kind.allows_reader_conditionals())
             .flag(src.origin == SourceOrigin::Bundled)
             .flag(fields.coarse);
         match &fields.declarations {
@@ -502,7 +502,7 @@ impl NamespaceKeys {
                         decl_key
                             .text(&src.name)
                             .text(&src.file)
-                            .flag(src.kind == SourceKind::Cljc)
+                            .flag(src.kind.allows_reader_conditionals())
                             .flag(src.origin == SourceOrigin::Bundled)
                             .digest(prefix);
                         for component in Component::ALL {
@@ -620,7 +620,7 @@ impl NamespaceKeys {
             for src in &loader.sources[..count] {
                 inv.text(&src.name)
                     .text(&src.file)
-                    .flag(src.kind == SourceKind::Cljc)
+                    .flag(src.kind.allows_reader_conditionals())
                     .flag(src.origin == SourceOrigin::Bundled);
             }
             view.digest(&inv.finish());
@@ -675,7 +675,7 @@ impl NamespaceKeys {
             .text(&record.name)
             .flag(record.name == entry)
             .text(&record.source.file)
-            .flag(record.source.kind == SourceKind::Cljc)
+            .flag(record.source.kind.allows_reader_conditionals())
             .flag(record.source.origin == SourceOrigin::Bundled)
             .digest(&digest(text.as_bytes()));
         let source_digest = source.finish();
@@ -814,7 +814,7 @@ pub(crate) fn source_digest_parts(
         .text(name)
         .flag(name == entry)
         .text(file)
-        .flag(kind == SourceKind::Cljc)
+        .flag(kind.allows_reader_conditionals())
         .flag(origin == SourceOrigin::Bundled)
         .digest(&digest(text.as_bytes()));
     source.finish()
@@ -864,8 +864,8 @@ pub(crate) fn resolution_digest_from_loader(
 }
 
 /// The `:namespaces` broad view of `namespaces`: every namespace's name and
-/// source identity (file, `.cljs` or `.cljc`, provider or bundled), in source
-/// order.
+/// source identity (file, `.lcljs`, `.cljs` or `.cljc`, provider or bundled),
+/// in source order.
 pub(crate) fn inventory(namespaces: &[crate::dependency_manifest::NamespaceRecord]) -> Digest {
     let mut inventory = Fingerprint::new("light-cljs namespace inventory");
     inventory.count(namespaces.len());
@@ -873,7 +873,7 @@ pub(crate) fn inventory(namespaces: &[crate::dependency_manifest::NamespaceRecor
         inventory
             .text(&record.name)
             .text(&record.source.file)
-            .flag(record.source.kind == SourceKind::Cljc)
+            .flag(record.source.kind.allows_reader_conditionals())
             .flag(record.source.origin == SourceOrigin::Bundled);
     }
     inventory.finish()
@@ -899,7 +899,7 @@ pub(crate) fn declaration_key(
     fingerprint
         .text(&record.name)
         .text(&record.source.file)
-        .flag(record.source.kind == SourceKind::Cljc)
+        .flag(record.source.kind.allows_reader_conditionals())
         .flag(record.source.origin == SourceOrigin::Bundled)
         .digest(prefix);
     for component in Component::ALL {
