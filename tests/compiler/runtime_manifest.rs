@@ -533,6 +533,9 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "protocolFallback",
     "multiTables",
     "addMethodDirect",
+    // Direct vector-building `vec` helper that only `Advanced` output calls
+    // (light-cljs-1203).
+    "vecDirect",
     // The runtime class test of `slotWrites` alone since the protocol
     // lookup reads the keyed kind once itself (light-cljs-1075).
     "runtimeKind",

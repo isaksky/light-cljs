@@ -265,7 +265,13 @@ through `collectionWithMeta` instead of `withMeta`, and `vec`/`set` strip
 metadata through `collectionWithMeta` (deferring function targets to
 `protocolHooks.clearMeta` only when `extendType` or `extendInstance` is
 kept), so non-function metadata sites do not retain `fnWithMeta` or `apply`
-(`light-cljs-1202`). A generic operation's branch for one kind
+(`light-cljs-1202`). Similarly, when `vec` is not replaced, core protocol slots
+are runtime-only, and no program type implements `IReduce` or constructs an
+`Eduction`, single-argument `(vec x)` calls route through `vecDirect`, which
+builds the vector directly from map entries, vectors, `nil`, arrays, strings,
+or `reduce` into an array via `makeVector` without retaining `into`,
+`transduce`, `transient`, `persistent!`, or map/set transient machinery
+(`light-cljs-1203`). A generic operation's branch for one kind
 of value is embedded only with a unit that builds that kind, and its protocol
 dispatch only with `installMethods`, which every protocol implementation goes
 through, so a program keeps of the runtime's collection, keyword and seq types

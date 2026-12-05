@@ -1809,3 +1809,465 @@ fn non_function_with_meta_consistent_across_cache_jobs_and_chunks() {
         "chunked build should use collectionWithMeta, not withMeta:\n{chunk_text}"
     );
 }
+
+/// light-cljs-1203: at `Advanced`, `(vec x)` in programs with intact core
+/// slots and no custom `IReduce`/`Eduction` routes through `vecDirect`,
+/// dropping `vec`, `into`, `transduce`, `transient`, `persistentBang`,
+/// `conjBangOwn`, `TransientVectorCell`, and map/set transient machinery while
+/// keeping exact `None` parity across every input kind (including small maps,
+/// vectors, subvecs, map entries, arrays, strings, lists, lazy seqs, ranges,
+/// repeats, sets, queues, JS iterables, user `ISeqable`/`IIterable`/`IVector`/
+/// `IMapEntry`/`ICounted` types, transients, and non-collection values).
+#[test]
+fn vec_direct_drops_into_and_transients_and_matches_none() {
+    const FORBIDDEN_INTO_TRANSIENTS: &[&str] = &[
+        "vec",
+        "into",
+        "transduce",
+        "transient",
+        "persistentBang",
+        "conjBangOwn",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "makeMap.assocTransient",
+        "makeMap.persist",
+        "PersistentHashMapValue",
+        "hashNodeAssoc",
+        "hashNodeAssocTransient",
+        "mapConj",
+        "makeSet.conjTransient",
+        "TransientVectorCell",
+    ];
+
+    // 1. `vec` + small array maps drops `into`, `transduce`, hash map, and
+    // transient machinery completely at `Advanced`, and only routes at
+    // `Advanced` (`None` and `Prepare` keep `vec`).
+    let vec_and_small_maps = r#"
+        (let [m {:a 1 :b 2}
+              v1 (vec '(1 2 3))
+              v2 (vec m)
+              v3 (vec (with-meta [4 5] {:m true}))
+              v4 (vec nil)
+              v5 (vec #js [6 7 8])
+              v6 (vec "hi")
+              v7 (vec (first m))]
+          (pr-str [v1 v2 v3 (meta v3) v4 v5 v6 v7]))
+    "#;
+    let adv_small = prepared(vec_and_small_maps, OptimizationLevel::Advanced);
+    let small_units = embedded(&adv_small);
+    assert!(
+        small_units.contains(&"vecDirect"),
+        "expected vecDirect:\n{}",
+        adv_small.retention()
+    );
+    for forbidden in FORBIDDEN_INTO_TRANSIENTS {
+        assert!(
+            !small_units.contains(forbidden),
+            "vec + small maps should drop `{forbidden}`:\n{}",
+            adv_small.retention()
+        );
+    }
+    same_at_every_level(vec_and_small_maps);
+    for level in [OptimizationLevel::None, OptimizationLevel::Prepare] {
+        let js = prepared(vec_and_small_maps, level).emit_js();
+        assert!(
+            !js.contains("rt.vecDirect") && !js.contains("rt$vecDirect"),
+            "{level:?} should not rewrite vec to vecDirect"
+        );
+    }
+
+    // 2. Comprehensive parity across every input kind, small and >32/>1056
+    // sizes, user types implementing ISeqable/IIterable/IVector/IMapEntry/
+    // ICounted, JS iterables, sparse/mutated arrays, surrogate-pair strings,
+    // transients passed to `vec`, and values that only look like collections.
+    let all_inputs = r#"
+        (deftype CustomSeq [xs]
+          ISeqable
+          (-seq [_] (seq xs)))
+        (deftype CustomCountedSeq [xs]
+          ICounted
+          (-count [_] 999)
+          ISeqable
+          (-seq [_] (seq xs)))
+        (deftype CustomEntry [k v]
+          IMapEntry
+          (-key [_] k)
+          (-val [_] v))
+        (deftype CustomVecWithMeta [m]
+          IVector
+          (-assoc-n [this _ _] this)
+          IMeta
+          (-meta [_] m)
+          IWithMeta
+          (-with-meta [_ m2] (CustomVecWithMeta. m2)))
+        (deftype CustomVecNoMeta []
+          IVector
+          (-assoc-n [this _ _] this))
+        (deftype CustomIter [xs]
+          IIterable
+          (-iterator [_]
+            (let [i (atom 0)]
+              (js-obj
+                "hasNext" (fn [] (< @i (.-length xs)))
+                "next" (fn [] (let [v (aget xs @i)] (swap! i inc) v))))))
+        (defrecord Rec [a b])
+        (let [attempt (fn [f] (try [:ok (f)] (catch :default e [:err (.-message e)])))
+              mut-arr #js [1 2 3]
+              v-mut (vec mut-arr)
+              _ (aset mut-arr 0 99)
+              big-arr (js/Array. 40)
+              _ (dotimes [i 40] (aset big-arr i (* i 2)))
+              sparse (js/Array. 3)
+              _ (aset sparse 1 :mid)
+              v-meta (with-meta [10 20] {:k 1})
+              v-big (vec (range 1100))
+              v-big-meta (with-meta v-big {:big true})
+              sv (subvec v-big 10 50)
+              pv-ctor (PersistentVector. {:ctor true} 2 5 PersistentVector.EMPTY_NODE #js [7 8] nil)
+              q (conj cljs.core/PersistentQueue.EMPTY :q1 :q2 :q3)
+              js-set (js/Set. #js [10 20 30])
+              js-map (js/Map. #js [#js ["x" 1] #js ["y" 2]])
+              typed (js/Int32Array. #js [4 5 6])
+              fake-vec (js/Object.create (.-prototype PersistentVector))
+              cv (vec (CustomVecWithMeta. {:keep 1}))
+              big-map (zipmap (range 40) (range 40))
+              big-set (set (range 40))]
+          (pr-str
+            [(vec nil)
+             (vec [])
+             (vec [1 2 3])
+             (vec v-meta) (meta (vec v-meta)) (identical? v-meta (vec v-meta))
+             (let [u (vector 1 2)] (identical? u (vec u)))
+             (count v-big) (nth v-big 0) (nth v-big 32) (nth v-big 1056) (nth v-big 1099)
+             (meta (vec v-big-meta)) (count (vec v-big-meta))
+             (vec sv)
+             (vec pv-ctor) (meta (vec pv-ctor))
+             (vec (first {:k :v}))
+             (vec (CustomEntry. :ek :ev))
+             v-mut
+             (vec #js [])
+             (vec big-arr)
+             (vec sparse)
+             (vec "")
+             (vec "hello")
+             (vec "a\uD83D\uDE00b")
+             (count (vec (.repeat "z" 45)))
+             (vec '())
+             (vec '(1 2 3))
+             (count (vec (apply list (range 45))))
+             (vec (cons 0 '(1 2)))
+             (vec (map inc (range 5)))
+             (count (vec (map inc (range 45))))
+             (vec (range 0))
+             (vec (range 5))
+             (count (vec (range 45)))
+             (vec (range 0 3 0.5))
+             (vec (repeat 4 :r))
+             (count (vec (repeat 40 :r)))
+             (vec {})
+             (vec {:a 1 :b 2})
+             (count (vec big-map))
+             (vec (sorted-map :b 2 :a 1))
+             (vec (->Rec 1 2))
+             (vec #{})
+             (count (vec #{1 2 3}))
+             (count (vec big-set))
+             (vec (sorted-set 3 1 2))
+             (vec q)
+             (vec js-set)
+             (count (vec js-map))
+             (vec typed)
+             (vec (CustomSeq. [7 8 9]))
+             (vec (CustomCountedSeq. [4 5]))
+             (vec (CustomIter. #js [11 12 13]))
+             (meta cv)
+             (attempt #(vec (CustomVecNoMeta.)))
+             (attempt #(vec (transient [1 2])))
+             (attempt #(vec (transient {:a 1})))
+             (attempt #(vec (transient #{1})))
+             (attempt #(vec #js {:a 1}))
+             (attempt #(vec #js {:length 3}))
+             (attempt #(vec 42))
+             (attempt #(vec true))
+             (attempt #(vec :kw))
+             (attempt #(vec 'sym))
+             (try [:ok (vec (fn [] 1))] (catch :default e [:err (>= (.indexOf (.-message e) "is not ISeqable") 0)]))
+             (attempt #(let [r (vec fake-vec)] (identical? r fake-vec)))]))
+    "#;
+    let adv_all = prepared(all_inputs, OptimizationLevel::Advanced);
+    let all_units = embedded(&adv_all);
+    assert!(
+        all_units.contains(&"vecDirect"),
+        "expected vecDirect for all-inputs program:\n{}",
+        adv_all.retention()
+    );
+    assert!(
+        !all_units.contains(&"vec"),
+        "all-inputs program should not retain general `vec`:\n{}",
+        adv_all.retention()
+    );
+    same_at_every_level(all_inputs);
+}
+
+/// light-cljs-1203: the opposite direction — whenever a program implements
+/// `IReduce`, uses `eduction`/`Eduction`, extends a core protocol onto a
+/// built-in/host type (`TransientVector`, `PersistentVector`, `array`,
+/// `string`, `nil`, `function`), writes a core slot by name, replaces `vec`,
+/// or uses `vec` as a first-class value, `Advanced` keeps the general `vec`
+/// path and matches `None` identically.
+#[test]
+fn vec_keeps_general_path_when_direct_proof_is_missing() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "deftype implementing normal IReduce",
+            r#"(deftype MyRange [n]
+                 IReduce
+                 (-reduce [_ f init]
+                   (loop [i 0 acc init]
+                     (if (< i n) (recur (inc i) (f acc i)) acc))))
+               (pr-str (vec (MyRange. 5)))"#,
+        ),
+        (
+            "deftype IReduce calling conj! directly on init",
+            r#"(deftype DirectConj []
+                 IReduce
+                 (-reduce [_ _ init] (conj! init :via-conj-bang)))
+               (pr-str (vec (DirectConj.)))"#,
+        ),
+        (
+            "deftype IReduce returning another transient",
+            r#"(deftype SwapTransient []
+                 IReduce
+                 (-reduce [_ _ _] (assoc! (transient {}) :swapped 1)))
+               (pr-str (vec (SwapTransient.)))"#,
+        ),
+        (
+            "deftype IReduce returning non-transient throws like None",
+            r#"(deftype BadRed []
+                 IReduce
+                 (-reduce [_ _ _] "not-a-transient"))
+               (pr-str (try (vec (BadRed.)) (catch :default e (.-message e))))"#,
+        ),
+        (
+            "deftype IReduce returning un-unwrapped reduced throws like None",
+            r#"(deftype ReducedRed []
+                 IReduce
+                 (-reduce [_ f init] (reduced (f init 1))))
+               (pr-str (try (vec (ReducedRed.)) (catch :default e (.-message e))))"#,
+        ),
+        (
+            "eduction with normal and custom-completion transducers",
+            r#"(let [normal (vec (eduction (map inc) (filter odd?) [1 2 3 4]))
+                     custom-xf (fn [rf]
+                                 (fn
+                                   ([] (rf))
+                                   ([acc] (rf (conj! acc :from-complete)))
+                                   ([acc x] (rf acc x))))
+                     custom (vec (eduction custom-xf [10 20]))]
+                 (pr-str [normal custom]))"#,
+        ),
+        (
+            "extend-type TransientVector ITransientCollection -conj! and -persistent!",
+            r#"(def seen (atom []))
+               (extend-type TransientVector
+                 ITransientCollection
+                 (-conj! [t x] (swap! seen conj x) t)
+                 (-persistent! [_] [:persisted @seen]))
+               (pr-str (vec (list 1 2 3)))"#,
+        ),
+        (
+            "extend-type PersistentVector IEditableCollection",
+            r#"(extend-type PersistentVector
+                 IEditableCollection
+                 (-as-transient [_]
+                   (reify ITransientCollection
+                     (-conj! [this x] this)
+                     (-persistent! [_] [:custom-editable]))))
+               (pr-str (vec (list 1 2)))"#,
+        ),
+        (
+            "extend-type array ISeqable",
+            r#"(extend-type array
+                 ISeqable
+                 (-seq [_] (list :ext-arr)))
+               (pr-str (vec #js [1 2 3]))"#,
+        ),
+        (
+            "specify! array IReduce",
+            r#"(let [a (specify! #js [1 2]
+                         IReduce
+                         (-reduce [_ f init] (f init :spec-arr)))]
+                 (pr-str (vec a)))"#,
+        ),
+        (
+            "extend-type string ISeqable",
+            r#"(extend-type string
+                 ISeqable
+                 (-seq [_] (list :ext-str)))
+               (pr-str (vec "abc"))"#,
+        ),
+        (
+            "extend-type nil ISeqable",
+            r#"(extend-type nil
+                 ISeqable
+                 (-seq [_] (list :ext-nil)))
+               (pr-str (vec nil))"#,
+        ),
+        (
+            "extend-type function IVector",
+            r#"(extend-type function
+                 IVector
+                 (-assoc-n [f _ _] f))
+               (let [f (fn [x] (+ x 1))
+                     v (vec f)]
+                 (pr-str [(meta v) (v 41)]))"#,
+        ),
+        (
+            "replaced cljs.core/vec",
+            r#"(let [orig vec]
+                 (set! cljs.core/vec (fn [x] [:replaced (orig x)]))
+                 (let [r (vec '(1 2))]
+                   (set! cljs.core/vec orig)
+                   (pr-str r)))"#,
+        ),
+        (
+            "first-class vec value",
+            r#"(let [f vec]
+                 (pr-str [(mapv f ['(1 2) '(3 4)]) (identical? f vec)]))"#,
+        ),
+        (
+            "direct core protocol slot write on JS array",
+            r#"(let [a #js [1 2]]
+                 (set! (.-cljs$core$IReduce$_reduce$arity$3 a)
+                       (fn [_ f init] (f init :slot-write)))
+                 (pr-str (vec a)))"#,
+        ),
+    ];
+
+    for &(label, source) in cases {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        assert!(
+            units.contains(&"vec"),
+            "{label}: expected general `vec` in slice:\n{}",
+            adv.retention()
+        );
+        assert!(
+            !units.contains(&"vecDirect"),
+            "{label}: should not emit `vecDirect` when proof is missing:\n{}",
+            adv.retention()
+        );
+        same_at_every_level(source);
+    }
+}
+
+/// light-cljs-1203: `vecDirect` routing produces identical behaviour and drops
+/// `into`/`transduce`/map transients across uncached, cached, parallel
+/// `--jobs`, and chunked builds.
+#[test]
+fn vec_direct_consistent_across_cache_jobs_and_chunks() {
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compile_cache::{CacheOptions, CompileCache};
+    use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
+    use light_cljs::scheduler::Slots;
+
+    let dir = crate::temp_dir::TempDir::new("cljs-1203-cache-jobs");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("worker.cljs"),
+        "(ns worker)
+         (defn pack [xs] (vec xs))",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("app.cljs"),
+        "(ns app (:require [clojure.data :as data] [light.lazy :as lazy]))
+         (def loader (lazy/loadable worker/pack))
+         (defn main []
+           (let [d (data/diff {:a 1 :b 2 :c [1 2]} {:a 1 :b 3 :c [1 4]})
+                 v (vec '(10 20 30))]
+             (js/console.log (pr-str [d v (vec #js [4 5]) (some? loader)]))))
+         (main)",
+    )
+    .unwrap();
+
+    let build =
+        |jobs: usize, cache_dir: Option<&std::path::Path>| -> (PreparedApplication, String) {
+            let mut host = light_cljs::MacroHost::new();
+            let options = AnalysisOptions::default();
+            let mut cache = cache_dir.map(|dir| {
+                CompileCache::open(
+                    &CacheOptions {
+                        dir: dir.to_path_buf(),
+                        ..Default::default()
+                    },
+                    &host,
+                    options,
+                    "app",
+                )
+            });
+            let mut warnings = Vec::new();
+            let slots = Slots::new(jobs).unwrap();
+            let (program, _) = analyze_namespace_entry_recorded(
+                "app",
+                std::slice::from_ref(&src),
+                &mut host,
+                options,
+                &mut warnings,
+                EntryRecorders {
+                    cache: cache.as_mut(),
+                    slots,
+                    ..Default::default()
+                },
+            )
+            .expect("analyze app");
+            if let Some(mut cache) = cache {
+                cache.finish();
+            }
+            let prepared = light_cljs::prepare_owned_application_with_slots(
+                program,
+                ApplicationOptions::new(OptimizationLevel::Advanced),
+                slots,
+            );
+            let js = prepared.emit_js_with_slots(slots);
+            (prepared, js)
+        };
+
+    let cache_dir = dir.join("cache");
+    let (uncached_j1, js_uncached_j1) = build(1, None);
+    let (cached_cold_j1, js_cached_cold_j1) = build(1, Some(&cache_dir));
+    let (cached_warm_j1, js_cached_warm_j1) = build(1, Some(&cache_dir));
+    let (uncached_j4, js_uncached_j4) = build(4, None);
+    let (cached_warm_j4, js_cached_warm_j4) = build(4, Some(&cache_dir));
+
+    let expected_stdout = execute(&js_uncached_j1);
+    assert_eq!(
+        expected_stdout,
+        "[({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1}) [10 20 30] [4 5] true]\n"
+    );
+    for (label, built, js) in [
+        ("uncached_j1", &uncached_j1, &js_uncached_j1),
+        ("cached_cold_j1", &cached_cold_j1, &js_cached_cold_j1),
+        ("cached_warm_j1", &cached_warm_j1, &js_cached_warm_j1),
+        ("uncached_j4", &uncached_j4, &js_uncached_j4),
+        ("cached_warm_j4", &cached_warm_j4, &js_cached_warm_j4),
+    ] {
+        let units = embedded(built);
+        assert!(units.contains(&"vecDirect"), "{label}");
+        assert!(!units.contains(&"vec"), "{label}");
+        assert!(!units.contains(&"into"), "{label}");
+        assert!(!units.contains(&"transduce"), "{label}");
+        assert!(!units.contains(&"makeMap.transient"), "{label}");
+        assert!(!units.contains(&"hashNodeAssocTransient"), "{label}");
+        assert_eq!(execute(js), expected_stdout, "{label} stdout mismatch");
+    }
+
+    let (_, chunk_report) = uncached_j1.emit_chunks_reported();
+    let chunk_report = chunk_report.expect("chunked report");
+    let chunk_text = chunk_report.to_string();
+    assert!(
+        chunk_text.contains("vecDirect") && !chunk_text.contains("rt$into"),
+        "chunked build should use vecDirect and omit into:\n{chunk_text}"
+    );
+}
