@@ -1163,3 +1163,43 @@ fn invalid_light_cljs_edn_fails_unless_source_paths_is_given() {
     ok(run_in(&["--source-paths", ".", "-e", "(+ 1 2)"], ""), "3\n");
     ok(run_in(&["repl", "--source-paths", "."], "(+ 1 2)\n"), "3\n");
 }
+
+#[cfg(light_v8)]
+#[test]
+fn lcljs_script_file_source_precedence_and_help_text() {
+    let dir = Directory::new();
+    dir.write("helper.cljs", "(ns helper) (def n 1)");
+    dir.write("helper.lcljs", "(ns helper) (def n #?(:lcljs 40 :cljs 2))");
+    let script = dir.write(
+        "script.lcljs",
+        "(ns script (:require [helper :as h]))\n(+ h/n #?(:clj 0 :lcljs 2 :cljs 99))\n",
+    );
+    ok(
+        run(
+            &[
+                "--source-paths",
+                dir.0.to_str().unwrap(),
+                script.to_str().unwrap(),
+            ],
+            "",
+        ),
+        "42\n",
+    );
+    let clj = run(&["old.clj"], "");
+    assert!(!clj.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&clj.stderr),
+        "light-cljs: .clj scripts are retired; rename/adapt to .lcljs, .cljs or .cljc using :lcljs/:cljs reader conditionals\n"
+    );
+    let help = run(&["--help"], "");
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("Explicit .lcljs/.cljs/.cljc namespace roots (.lcljs,"),
+        "{help_text}"
+    );
+    assert!(
+        help_text.contains("poll the .lcljs, .cljs\nand .cljc files under the source roots"),
+        "{help_text}"
+    );
+}

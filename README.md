@@ -1,11 +1,11 @@
 # light-cljs
 
 light-cljs is a Clojure-to-JavaScript compiler written in Rust. It reads
-`.cljs`/`.cljc` source, resolves and analyzes it in Rust, and emits self-contained
-JavaScript carrying its own persistent-collection runtime. The same compiler
-powers a project build tool (`light-cljs.edn` with `compile`, `watch`, `release`,
-and `cljs-repl`), a script runner, a `cljs.test` runner (`light-cljs test`), and a
-REPL backed by an embedded V8 isolate.
+`.lcljs`/`.cljs`/`.cljc` source, resolves and analyzes it in Rust, and emits
+self-contained JavaScript carrying its own persistent-collection runtime. The
+same compiler powers a project build tool (`light-cljs.edn` with `compile`,
+`watch`, `release`, and `cljs-repl`), a script runner, a `cljs.test` runner
+(`light-cljs test`), and a REPL backed by an embedded V8 isolate.
 No Node, JVM, or installed `cljs.core` is required to run code.
 
 Try it in the [browser playground](https://isaksky.github.io/light-cljs/playground/)
@@ -155,7 +155,7 @@ size on small apps.
 
 ```mermaid
 flowchart LR
-    Src[".cljs / .cljc"] --> Tok["Tokenizer"]
+    Src[".lcljs / .cljs / .cljc"] --> Tok["Tokenizer"]
 
     subgraph Frontend["Frontend (Rust)"]
         Tok --> Parse["Parser"]
@@ -196,7 +196,7 @@ flowchart LR
 - **Numbers** are JavaScript Numbers everywhere, including during macro expansion. `N`/`M` literals and integral ratios (`4/2`) become Numbers (large integers round); non-integral ratios (`1/3`) are rejected.
 - **Bundled libraries:** only `cljs.core` (supported subset), `clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`, `clojure.template`, `clojure.edn`, `cljs.reader`, `cljs.test` (also required as `clojure.test`), `cljs.pprint` (also required as `clojure.pprint`), `clojure.core.protocols`, `clojure.datafy`, `cljs.math` (also required as `clojure.math`), and `light.lazy` are bundled. There is no Google Closure Library (`goog.*`), `core.async`, or `test.check`. A custom `cljs.test/assert-expr` method runs while `is` expands, so it must be a top-level `defmethod` analyzed before the `is` calls that use it, in a required namespace or earlier in the same one (see [docs/compiler.md](docs/compiler.md#compiler-owned-standard-libraries-and-stream-reading)). Other namespaces are supplied as source via `--source-paths` / `:source-paths`.
 - **No npm resolution:** light-cljs never reads `node_modules` or `package.json` and does no CommonJS conversion. String libspecs like `["react" :as r]` read `globalThis.lightCljsPackages["react"]`, or become static ES `import`s with `--esm` / `--out-dir` for an external bundler (Vite, esbuild, Rollup).
-- **Macros** must be in `.cljs`/`.cljc` files (`.clj` companions are never loaded) and run in JavaScript. In `.cljc` files, `#?(:lcljs ...)` branches are selected alongside `:cljs` and `:default` (first matching branch in source order) for light-cljs-specific code or macros.
+- **Macros** must be in `.lcljs`/`.cljs`/`.cljc` files (`.clj` companions are never loaded) and run in JavaScript. `.lcljs` files are resolved ahead of `.cljs` and `.cljc`, and in `.lcljs`/`.cljc` files `#?(:lcljs ...)` branches are selected alongside `:cljs` and `:default` (first matching branch in source order) for light-cljs-specific code or macros.
 - **Release optimizer (`--optimize advanced`)** is still being built ([docs/advanced-optimization.md](docs/advanced-optimization.md)). Typical sizes today: `(js/console.log (+ 1 2))` is ~150 B, a small record/protocol program ~6 KB, printing pulls in the printer (~21 KB), and generic sequence operations ~30–50 KB.
 - **Collection performance:** vectors, hash maps, hash sets, and transients use persistent 32-way / HAMT tries matching upstream asymptotic complexity (except `rseq` on vectors copies); some lazy-seq and seq-probing paths are still slower than upstream (~1.8× on `map`/`filter`/`partition` pipelines in Node). See [benchmarks/compiler.md](benchmarks/compiler.md).
 - **Embedded V8 environment:** scripts (`-e`, `-m`, `FILE`, `-`), `repl`, and macro isolates provide ECMAScript intrinsics only (plus a `console` that writes to stdout and stderr in scripts and `repl`)—no DOM, Node APIs, filesystem, network, or timers unless supplied by the host (`NamePolicy` restricts resolution, not sandboxing). In scripts and `repl`, promise microtasks drain after each top-level form rather than at end of file; compiled output uses the host event loop (`^:async`/`await` supported).

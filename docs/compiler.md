@@ -4,13 +4,13 @@ This is the reference for the light-cljs compiler: how source becomes JavaScript
 which forms and core functions are supported, and where behavior deliberately
 differs from upstream ClojureScript. It describes the current implementation.
 
-The compiler reads `.cljs`/`.cljc` source, analyzes it in Rust and emits one
-self-contained JavaScript expression. Macros (both first-party core macros and
-user `defmacro`s) are compiled by the same pipeline. The V8 build runs them
-in a JavaScript isolate. In WebAssembly, the embedder runs macros through
-a `host_evaluator::ScriptHost` ([browser macros](browser-macros.md)). Evaluation
-sessions, scripts (`-e`/`-m`/`FILE`/`-`), and `repl` require V8. See [evaluation](evaluation.md)
-and the [synchronous evaluator](evaluator.md).
+The compiler reads `.lcljs`/`.cljs`/`.cljc` source, analyzes it in Rust and
+emits one self-contained JavaScript expression. Macros (both first-party core
+macros and user `defmacro`s) are compiled by the same pipeline. The V8 build
+runs them in a JavaScript isolate. In WebAssembly, the embedder runs macros
+through a `host_evaluator::ScriptHost` ([browser macros](browser-macros.md)).
+Evaluation sessions, scripts (`-e`/`-m`/`FILE`/`-`), and `repl` require V8. See
+[evaluation](evaluation.md) and the [synchronous evaluator](evaluator.md).
 
 Supported today: lexical closures, multi-arity/variadic functions, mutable
 globals and Vars, source namespaces, JavaScript interop, immutable
@@ -88,12 +88,12 @@ Protocol/type/record analysis is compiler-owned; method forms use the same seed.
 Reading, seed expansion and namespace/core metadata inspection need no JavaScript
 runtime. `source_provider` owns the load request, input and error contracts.
 
-Macros use a structured compiler/engine form bridge (`form_bridge`, `v8_bridge`); configured
-compiler readers execute JavaScript functions over immutable data. Filesystem
-imports use the same `.cljs`/`.cljc` namespace loader for both phases and never
-read `.clj` companions. Compile-time emission uses the same semantic IR and
-runtime operations as application emission; it may add deferred-root access and
-bypass optional application optimization. See
+Macros use a structured compiler/engine form bridge (`form_bridge`, `v8_bridge`);
+configured compiler readers execute JavaScript functions over immutable data.
+Filesystem imports use the same `.lcljs`/`.cljs`/`.cljc` namespace loader for
+both phases and never read `.clj` companions. Compile-time emission uses the
+same semantic IR and runtime operations as application emission; it may add
+deferred-root access and bypass optional application optimization. See
 [deferred compiler units](evaluator.md#deferred-compiler-units).
 
 ### Work scheduler
@@ -982,9 +982,10 @@ Evaluation sessions can instead register source data readers (see
 JavaScript literals intact through macro expansion; they are never printed and
 reparsed. Reader evaluation (`#=`) is always disabled.
 
-Runtime `.cljc` namespace files select `:lcljs`, `:cljs` or `:default` reader
-branches, including collection splicing, before dependency discovery. `.cljs` and
-standalone `compile(source)` input reject reader conditionals.
+Runtime `.lcljs` and `.cljc` namespace files select `:lcljs`, `:cljs` or
+`:default` reader branches, including collection splicing, before dependency
+discovery. `.cljs` and standalone `compile(source)` input reject reader
+conditionals.
 
 `:lcljs` is light-cljs's own reader feature, read beside ClojureScript's `:cljs`
 as babashka reads `:bb` beside `:clj`. A conditional selects the first branch in
@@ -1826,14 +1827,18 @@ node /tmp/light-demo.js
 ```
 
 The library entry point is
-`compile_namespace(entry: &str, source_roots: &[PathBuf])`. At least one explicit
-root is required; CLI `--source-paths DIR` may be repeated after `--entry NS`.
-Every root must exist as a directory. Namespace dots become directories and
-hyphens become underscores. `.cljs` takes precedence over `.cljc` across all
-explicit roots, matching upstream extension precedence. Canonical duplicate
-roots/files are deduplicated. **Dialect difference:** two distinct files at the
-winning extension are an ambiguity error; root order never silently selects one
-(upstream uses classpath first-match).
+`compile_namespace(entry: &str, source_roots: &[PathBuf])`. At least one
+explicit root is required; CLI `--source-paths DIR` may be repeated after
+`--entry NS`. Every root must exist as a directory. Namespace dots become
+directories and hyphens become underscores. Resolution tries `.lcljs`, then
+`.cljs`, then `.cljc` across all explicit roots (one extension across every root
+before the next): when `foo.lcljs` exists, `foo.cljs` is not read, and a
+`.lcljs` file in one root overrides a `.cljs` file in another with no ambiguity
+error. Canonical duplicate roots/files are deduplicated. **Dialect difference:**
+two distinct files at the winning extension are an ambiguity error; root order
+never silently selects one (upstream uses classpath first-match). `.lcljs` files
+allow reader conditionals with `:lcljs`, `:cljs` and `:default` just like
+`.cljc` files, whereas `.cljs` files reject reader conditionals.
 `compiler::analyze_namespace_entry_with_dependencies` also returns the
 compilation's dependency manifest. It records each namespace's dependencies by
 kind and every candidate file each lookup tried, present or absent
@@ -1861,7 +1866,8 @@ aliases that conflict with another target or redirect a required/current full
 namespace name are rejected. `cljs.core` is a virtual dependency:
 `(:require [cljs.core :as c])` never reads `cljs/core.cljs`. Reserved `cljs.core`
 and `clojure.core` qualifiers cannot be redirected to user libraries. Ordinary
-`:require` imports both macros and values from the same `.cljs` or `.cljc` source.
+`:require` imports both macros and values from the same `.lcljs`, `.cljs` or
+`.cljc` source.
 `:refer` and `:rename` retain the original namespace identity, including saved
 values and syntax quotes; lexical bindings and own definitions can shadow
 unqualified imported values. `:refer-clojure` exclusions and renames affect both
@@ -2419,14 +2425,15 @@ brands/globals even when compiled with one reused `MacroHost`.
 
 ### Macro phase contract
 
-Macros are compile-time bindings in `.cljs`/`.cljc`, imported alongside runtime
-functions through ordinary `:require`. Unmarked helpers initialize only on actual
-compile-time execution demand, including higher-order and Var paths. Both phases
-select `:cljs` and use JavaScript Number operations, with separate roots and
-state. Ordinary ECMAScript operations are available during expansion; external
-host facilities remain explicit. A reused host starts each clean compilation with
-fresh source-defined mutable roots. Macro declarations and helpers live in
-`.cljs`/`.cljc`; compiler source lookup never loads `.clj` companions.
+Macros are compile-time bindings in `.lcljs`/`.cljs`/`.cljc`, imported alongside
+runtime functions through ordinary `:require`. Unmarked helpers initialize only
+on actual compile-time execution demand, including higher-order and Var paths.
+Both phases select `:lcljs`, `:cljs` or `:default` and use JavaScript Number
+operations, with separate roots and state. Ordinary ECMAScript operations are
+available during expansion; external host facilities remain explicit. A reused
+host starts each clean compilation with fresh source-defined mutable roots.
+Macro declarations and helpers live in `.lcljs`/`.cljs`/`.cljc`; compiler source
+lookup never loads `.clj` companions.
 
 ### Compiled core bootstrap
 
@@ -2437,8 +2444,9 @@ each clean compilation; only immutable emitted unit strings are reused in memory
 Pure binding/destructuring, syntax quote, declarations and namespace reflection
 remain compiler services.
 
-Same-file source `defmacro` bodies in `.cljs` and selected `:cljs` branches of
-`.cljc` execute compiler-emitted functions in that session. They can call core
+Same-file source `defmacro` bodies in `.cljs` and selected `:lcljs`/`:cljs`/
+`:default` branches of `.lcljs`/`.cljc` execute compiler-emitted functions in
+that session. They can call core
 operations and ECMAScript intrinsics. Fixed, multiple, variadic and destructured
 methods receive hidden `&form` and `&env` before user arguments; docs and
 name/leading/trailing metadata are retained. A declaration returns nil and emits
@@ -2720,8 +2728,9 @@ function is created.
 Collections, keywords, quoted forms, and semantic reader constructs may be passed
 as unevaluated macro data. Auto-resolved keywords and qualified syntax-quote
 symbols use the shared namespace alias view. `.cljs` reader conditionals are
-rejected, including inside macro calls; `.cljc` branches select `:lcljs`/`:cljs`/`:default`
-before macro lowering in both phases. Syntax quote resolves current runtime
+rejected, including inside macro calls; `.lcljs` and `.cljc` branches select
+`:lcljs`/`:cljs`/`:default` before macro lowering in both phases. Syntax quote
+resolves current runtime
 globals, refers, renames, exclusions and macro imports through the compiler's
 namespace view.
 
@@ -3412,7 +3421,8 @@ type's table keeps the last one, as upstream's does), and
 JavaScript package libspecs that bind nothing (`package-require-no-effect`, also
 collected without `warning_mode`), and unreachable `:lcljs` reader-conditional
 branches written after an earlier selected branch (`:lcljs`, `:cljs` or
-`:default`) in the same `.cljc` conditional (`unreachable-reader-branch`). Type
+`:default`) in the same `.lcljs`/`.cljc` conditional
+(`unreachable-reader-branch`). Type
 diagnostics use bounded inference over analyzed expressions.
 
 The public `*unchecked-arrays*` Var has a false runtime root. In compiled files,

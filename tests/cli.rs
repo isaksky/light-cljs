@@ -3138,6 +3138,46 @@ fn test_command_runs_passing_suites_with_async_tests_in_embedded_v8() {
 }
 
 #[test]
+fn test_command_discovers_and_prefers_lcljs_test_namespaces() {
+    let dir = TempDir::new("test-command-lcljs");
+    let root = dir.join("src");
+    write_source(
+        &root,
+        "app/only_lcljs_test.lcljs",
+        "(ns app.only-lcljs-test (:require [cljs.test :refer [deftest is]])) \
+         (deftest lcljs-branch (is (= :lcljs #?(:lcljs :lcljs :cljs :cljs))))",
+    );
+    // `.lcljs` wins over `.cljs` and is listed once in the generated runner.
+    write_source(
+        &root,
+        "app/override_test.cljs",
+        "(ns app.override-test (:require [cljs.test :refer [deftest is]])) \
+         (deftest overridden (is (= 1 2)))",
+    );
+    write_source(
+        &root,
+        "app/override_test.lcljs",
+        "(ns app.override-test (:require [cljs.test :refer [deftest is]])) \
+         (deftest overridden (is (= 2 2)))",
+    );
+    let (ok, stdout, stderr) = test_command(&dir, &["--source-paths", "src", "--no-cache"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout,
+        "\nTesting app.only-lcljs-test\n\nTesting app.override-test\n\n\
+         Ran 2 tests containing 2 assertions.\n0 failures, 0 errors.\n"
+    );
+    assert_eq!(stderr, "");
+    let runner =
+        std::fs::read_to_string(dir.join(".light-cljs/test-runner/light_cljs/test_runner.cljs"))
+            .unwrap();
+    assert!(
+        runner.contains("(t/run-tests 'app.only-lcljs-test 'app.override-test)"),
+        "{runner}"
+    );
+}
+
+#[test]
 fn test_command_exits_nonzero_on_failures_errors_and_compile_errors() {
     let dir = TempDir::new("test-command-fail");
     let root = dir.join("src");

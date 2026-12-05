@@ -579,7 +579,20 @@ fn get_serves_the_build_the_sources_and_a_page() {
     );
     let source = watch.get("/src/app/view.cljs", "");
     assert_eq!(source.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        source.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
     assert_eq!(source.body, watch.source("app/view.cljs"));
+    let lcljs_body = "(ns app.override)\n(def v #?(:lcljs 1 :cljs 2))\n";
+    fs::write(watch.dir.join("src/app/override.lcljs"), lcljs_body).unwrap();
+    let lcljs = watch.get("/src/app/override.lcljs", "");
+    assert_eq!(lcljs.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        lcljs.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(lcljs.body, lcljs_body);
     for path in [
         "/missing.js",
         "/../src/app/view.cljs",

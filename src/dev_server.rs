@@ -2674,7 +2674,9 @@ fn content_type(path: &Path) -> &'static str {
         Some("json" | "map") => "application/json; charset=utf-8",
         Some("html" | "htm") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
-        Some("cljs" | "cljc" | "clj" | "edn" | "txt" | "md") => "text/plain; charset=utf-8",
+        Some("lcljs" | "cljs" | "cljc" | "clj" | "edn" | "txt" | "md") => {
+            "text/plain; charset=utf-8"
+        }
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
