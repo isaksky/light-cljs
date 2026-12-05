@@ -4,7 +4,7 @@ use crate::analyzer::{CoreFnId, ExprId, ExprKind, GlobalId, JsGlobalId, Program}
 use crate::call_shapes::{CallShapes, FunctionShape};
 use crate::compiler_data::CompilerLiteralKind;
 use crate::core_operations::{Calls, Purity, Type};
-use crate::inference::{Definition, Inference, ProgramFacts, TypeRole, host_builtin_bit};
+use crate::inference::{Definition, Inference, ProgramFacts, TypeRole};
 use crate::program_fragment::visit_children;
 use std::collections::HashMap;
 
@@ -1349,10 +1349,12 @@ struct Constructor {
 /// reads of a global that an earlier top-level `def` of a `fn` literal or of
 /// an inert immutable scalar defines once and nothing assigns, whose name is
 /// no host path (light-cljs-421, light-cljs-1200), standard immutable
-/// ECMAScript `Math` and `Number` constant property reads when unmodified,
-/// freshly allocated `ArrayBuffer` and numeric TypedArray construction with
-/// provably valid sizes/offsets plus local numeric element reads and writes
-/// that do not escape, `let`, `if`, `do`, `BooleanHint`, and `assert` with a
+/// ECMAScript `Math` and `Number` constant property reads, freshly allocated
+/// `ArrayBuffer` and numeric TypedArray construction with provably valid
+/// sizes/offsets plus local numeric element reads and writes that do not
+/// escape (assuming the host's built-in `Math`, `Number`, `ArrayBuffer`, and
+/// TypedArray globals are unmodified), `let`, `if`, `do`, `BooleanHint`, and
+/// `assert` with a
 /// provably truthy constant condition over inert parts, metadata on inert
 /// values through the `with-meta` row, calls of core operations whose row in
 /// `src/core_operations.tsv` is `pure` or `allocates` for the argument types
@@ -1386,7 +1388,6 @@ struct Inert<'p> {
     advanced: bool,
     core_calls: bool,
     equiv_by_name: bool,
-    mutated_host_builtins: u16,
     /// Core operations the program may replace, by table row.
     replaced: Vec<bool>,
     constructors: Vec<Option<Constructor>>,
@@ -1424,7 +1425,6 @@ impl<'p> Inert<'p> {
             advanced: facts.is_some(),
             core_calls: false,
             equiv_by_name: false,
-            mutated_host_builtins: 0,
             replaced: Vec::new(),
             constructors: Vec::new(),
             sole_defs: Vec::new(),
@@ -1444,7 +1444,6 @@ impl<'p> Inert<'p> {
             .map(|core| facts.replaced(core))
             .collect();
         inert.equiv_by_name = facts.equiv_by_name();
-        inert.mutated_host_builtins = facts.mutated_host_builtins();
         inert.locals = vec![None; program.locals.len()];
         inert.constructors = vec![None; program.globals.len()];
         inert.sole_defs = vec![None; program.globals.len()];
@@ -1820,13 +1819,9 @@ impl<'p> Inert<'p> {
     }
 
     /// Standard immutable (`writable: false, configurable: false`) ECMAScript
-    /// numeric constant property on `Math` or `Number`, when the host global
-    /// has not been mutated by the program.
+    /// numeric constant property on `Math` or `Number`. Assumes the host's
+    /// built-in `Math` and `Number` globals are unmodified at `Advanced`.
     fn builtin_constant(&self, root: &str, property: &str) -> Option<Shape> {
-        let bit = host_builtin_bit(root)?;
-        if (self.mutated_host_builtins & bit) != 0 {
-            return None;
-        }
         let known = match root {
             "Math" => matches!(
                 property,
@@ -1856,15 +1851,12 @@ impl<'p> Inert<'p> {
     }
 
     /// Fresh `ArrayBuffer` or numeric TypedArray construction with provably
-    /// valid constant sizes/offsets and unmodified host constructor.
+    /// valid constant sizes/offsets. Assumes the host's built-in `ArrayBuffer`
+    /// and TypedArray constructors are unmodified at `Advanced`.
     fn construct_typed_array(&mut self, js_global: JsGlobalId, args: &[ExprId]) -> Option<Shape> {
         let [name] = self.program.js_globals[js_global.0].path.as_slice() else {
             return None;
         };
-        let bit = host_builtin_bit(name)?;
-        if (self.mutated_host_builtins & bit) != 0 {
-            return None;
-        }
         let non_neg_int = |shape: Shape, max: usize| -> Option<usize> {
             let Some(KnownConst::Number(n)) = shape.constant else {
                 return None;
@@ -3087,11 +3079,6 @@ mod tests {
             let light = ProgramFacts::new_light(&p, &top_ids);
             assert_eq!(light.replaced_names(), full.replaced_names(), "{source}");
             assert_eq!(
-                light.mutated_host_builtins(),
-                full.mutated_host_builtins(),
-                "{source}"
-            );
-            assert_eq!(
                 light.core_protocols_intact(),
                 full.core_protocols_intact(),
                 "{source}"
@@ -3269,11 +3256,13 @@ mod tests {
     }
 
     /// Standard immutable ECMAScript `Math` and `Number` constant property
-    /// reads are inert at `Advanced` when their host global is not mutated;
-    /// unknown/writable properties, unknown globals, and mutated host globals
-    /// stay effectful (light-cljs-1200).
+    /// reads are inert at `Advanced` (assuming unmodified host built-ins);
+    /// unknown or writable properties and unknown globals stay effectful
+    /// (light-cljs-1200).
     #[test]
     fn advanced_inertness_handles_builtin_math_and_number_constants() {
+        // Documented behavior: an unused def reading Math/E is dropped at Advanced.
+        assert_eq!(removed("(def a Math/E) 42"), [0, 1]);
         // Pure immutable constants are dropped at Advanced, kept at Prepare.
         assert_eq!(
             removed(
@@ -3282,11 +3271,6 @@ mod tests {
                  (def h (.-MIN_SAFE_INTEGER js/Number)) 42"
             ),
             [0, 8]
-        );
-        // Unrelated globalThis writes do not block Math/Number constants.
-        assert_eq!(
-            removed("(set! js/globalThis.myFlag 1) (def a Math/E) (def b Number/PI_NOPE) 42"),
-            [0, 1]
         );
         // Non-constant, writable, or unknown host properties stay roots.
         for source in [
@@ -3300,31 +3284,13 @@ mod tests {
         ] {
             assert_eq!(removed(source), [0, 0], "{source}");
         }
-        // Any program mutation or deletion of Math/Number (directly or through
-        // globalThis / Object / Reflect / js* hole) keeps the read as a root.
-        for source in [
-            "(set! js/Math nil) (def a Math/E) 42",
-            "(set! js/globalThis.Math nil) (def a Math/E) 42",
-            "(set! (.-Math js/globalThis) nil) (def a Math/E) 42",
-            "(aset js/globalThis \"Math\" nil) (def a Math/E) 42",
-            "(let [k \"Math\"] (aset js/globalThis k nil)) (def a Math/E) 42",
-            "(js-delete js/globalThis \"Math\") (def a Math/E) 42",
-            "(.defineProperty js/Object js/globalThis \"Math\" #js {:value nil}) (def a Math/E) 42",
-            "(js/Object.defineProperty js/globalThis \"Math\" #js {:value nil}) (def a Math/E) 42",
-            "(js/Object.assign js/globalThis #js {:Math nil}) (def a Math/E) 42",
-            "(js/Reflect.deleteProperty js/globalThis \"Math\") (def a Math/E) 42",
-            "(js* \"~{}\" js/Math) (def a Math/E) 42",
-            "(set! js/Number nil) (def a Number/MAX_VALUE) 42",
-        ] {
-            assert_eq!(removed(source), [0, 0], "{source}");
-        }
     }
 
     /// Freshly allocated `ArrayBuffer` and numeric TypedArray construction,
     /// non-escaping local numeric writes (`aset`), and local numeric reads
-    /// (`aget`) are inert at `Advanced`; invalid sizes/offsets, non-fresh
-    /// buffers, BigInt typed arrays, non-numeric keys/values, and mutated
-    /// constructors stay roots (light-cljs-1200).
+    /// (`aget`) are inert at `Advanced` (assuming unmodified host
+    /// constructors); invalid sizes/offsets, non-fresh buffers, BigInt typed
+    /// arrays, and non-numeric keys/values stay roots (light-cljs-1200).
     #[test]
     fn advanced_inertness_handles_fresh_typed_arrays_and_rejects_impure_or_throwing() {
         // Pure constructions, aligned views, local writes and reads.
@@ -3395,9 +3361,6 @@ mod tests {
             "(def a (let [t (js/Uint32Array. 2)] (aget t 0 0))) 42",
             // Out-of-bounds aget yields number|nil, not number, so `+` is rejected.
             "(def a (let [t (js/Float64Array. 1)] (+ 1 (aget t 5)))) 42",
-            // Mutated constructor disables typed-array purity.
-            "(set! js/ArrayBuffer nil) (def a (js/ArrayBuffer. 4)) 42",
-            "(set! js/Uint32Array nil) (def a (js/Uint32Array. 4)) 42",
         ] {
             assert_eq!(removed(source), [0, 0], "{source}");
         }
@@ -3479,6 +3442,11 @@ mod tests {
             "(defn noisy [x] (js/console.log x) x) (def a (noisy 1)) 42",
             "(declare f) (def a (f 1)) (defn f [x] x) 42",
             "(defn f ([x] x) ([x y] (+ x y))) (def a (f 1 2 3)) 42",
+            "(defn f [& xs] (count xs)) (def a (f 1 2)) 42",
+            "(defn f [x] x) (set! f (fn [x] (+ x 1))) (def a (f 1)) 42",
+            "(defn f [x] x) (defn f [x] (+ x 1)) (def a (f 1)) 42",
+            "(defn ^:dynamic f [x] x) (binding [f (fn [x] (+ x 1))] (f 2)) (def a (f 1)) 42",
+            "(defn f [x] x) (with-redefs [f (fn [x] (+ x 1))] (f 2)) (def a (f 1)) 42",
             "(defn ^:async f [x] x) (def a (f 1)) 42",
             "(declare x) (def a (+ x 1)) (def x 10) 42",
             "(def x 10) (set! x \"s\") (def a (+ x 1)) 42",

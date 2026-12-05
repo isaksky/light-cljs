@@ -914,130 +914,6 @@ pub struct Implementors {
     pub sole: Option<GlobalId>,
 }
 
-/// Bitmask of standard ECMAScript host built-in globals tracked for mutation in
-/// [`ProgramFacts`].
-pub(crate) const ALL_HOST_BUILTINS: u16 = (1 << 12) - 1;
-
-pub(crate) fn host_builtin_bit(name: &str) -> Option<u16> {
-    let shift = match name {
-        "Math" => 0,
-        "Number" => 1,
-        "ArrayBuffer" => 2,
-        "Int8Array" => 3,
-        "Uint8Array" => 4,
-        "Uint8ClampedArray" => 5,
-        "Int16Array" => 6,
-        "Uint16Array" => 7,
-        "Int32Array" => 8,
-        "Uint32Array" => 9,
-        "Float32Array" => 10,
-        "Float64Array" => 11,
-        _ => return None,
-    };
-    Some(1u16 << shift)
-}
-
-fn is_global_object_name(name: &str) -> bool {
-    matches!(name, "globalThis" | "window" | "self" | "global")
-}
-
-fn string_expr_builtin_bit(program: &Program, id: ExprId) -> Option<u16> {
-    let ExprKind::String(string_id) = program.exprs[id.0].kind else {
-        return None;
-    };
-    let text = String::from_utf16_lossy(&program.strings[string_id.0]);
-    host_builtin_bit(&text)
-}
-
-/// Bitmask of tracked host built-in globals that mutating `target` (through
-/// `set!`, `binding`, `js-delete`, or a `js*` hole) may affect.
-fn mutated_host_builtin_target(program: &Program, mut target: ExprId) -> u16 {
-    let mut parent_step: Option<ExprId> = None;
-    loop {
-        match program.exprs[target.0].kind {
-            ExprKind::BooleanHint(inner) => target = inner,
-            ExprKind::Property { receiver, .. } | ExprKind::JsIndex { receiver, .. } => {
-                parent_step = Some(target);
-                target = receiver;
-            }
-            ExprKind::JsGlobal(global) => {
-                let path = &program.js_globals[global.0].path;
-                let Some(first) = path.first() else {
-                    return 0;
-                };
-                if is_global_object_name(first) {
-                    if let Some(second) = path.get(1) {
-                        return host_builtin_bit(second).unwrap_or(0);
-                    }
-                    return match parent_step.map(|id| &program.exprs[id.0].kind) {
-                        Some(ExprKind::Property { property, .. }) => {
-                            host_builtin_bit(property).unwrap_or(0)
-                        }
-                        Some(ExprKind::JsIndex { indices, .. }) => match indices.first() {
-                            Some(&key)
-                                if matches!(program.exprs[key.0].kind, ExprKind::String(_)) =>
-                            {
-                                string_expr_builtin_bit(program, key).unwrap_or(0)
-                            }
-                            _ => ALL_HOST_BUILTINS,
-                        },
-                        _ => ALL_HOST_BUILTINS,
-                    };
-                }
-                return host_builtin_bit(first).unwrap_or(0);
-            }
-            _ => return 0,
-        }
-    }
-}
-
-fn mutated_host_builtin_delete(program: &Program, mut receiver: ExprId, key: ExprId) -> u16 {
-    while let ExprKind::BooleanHint(inner) = program.exprs[receiver.0].kind {
-        receiver = inner;
-    }
-    if let ExprKind::JsGlobal(global) = program.exprs[receiver.0].kind {
-        let path = &program.js_globals[global.0].path;
-        if path.len() == 1 && is_global_object_name(&path[0]) {
-            return if matches!(program.exprs[key.0].kind, ExprKind::String(_)) {
-                string_expr_builtin_bit(program, key).unwrap_or(0)
-            } else {
-                ALL_HOST_BUILTINS
-            };
-        }
-    }
-    mutated_host_builtin_target(program, receiver)
-}
-
-fn mutated_host_builtin_reflect_call(
-    program: &Program,
-    owner: &str,
-    method: &str,
-    args: &[ExprId],
-) -> u16 {
-    let is_object_mutator = owner == "Object"
-        && matches!(
-            method,
-            "defineProperty" | "defineProperties" | "assign" | "setPrototypeOf"
-        );
-    let is_reflect_mutator = owner == "Reflect"
-        && matches!(
-            method,
-            "set" | "defineProperty" | "deleteProperty" | "setPrototypeOf"
-        );
-    if !is_object_mutator && !is_reflect_mutator {
-        return 0;
-    }
-    let Some(&target) = args.first() else {
-        return 0;
-    };
-    if matches!(method, "defineProperty" | "set" | "deleteProperty")
-        && let Some(&key) = args.get(1)
-    {
-        return mutated_host_builtin_delete(program, target, key);
-    }
-    mutated_host_builtin_target(program, target)
-}
-
 /// Program-wide facts that the core operation table and inference rely on
 /// (`crate::core_operations`, "What a pass may assume"), from one scan of
 /// every expression, including code that may never run. Definitions count
@@ -1048,9 +924,6 @@ fn mutated_host_builtin_reflect_call(
 pub struct ProgramFacts {
     /// Core operations the program may replace, by table row.
     replaced: Vec<bool>,
-    /// Bitmask of tracked ECMAScript built-in globals the program may mutate
-    /// or delete.
-    mutated_host_builtins: u16,
     /// Core protocols are extended only to the program's own types.
     core_protocols: bool,
     /// The program writes a core protocol's keyed member by name, or raw
@@ -1128,7 +1001,6 @@ impl ProgramFacts {
         let mut declarations = vec![0usize; program.globals.len()];
         let mut assigned = vec![false; program.globals.len()];
         let mut replaced = vec![false; CoreFnId::ALL.len()];
-        let mut mutated_host_builtins = 0u16;
         let mut extended = Vec::new();
         let mut lookup_targets = Vec::new();
         // Extensions name core protocols and their methods by `Builtin` keys,
@@ -1339,11 +1211,6 @@ impl ProgramFacts {
                         core_slots_by_name |= core_slot_target(target);
                     }
                     pessimistic |= assign(index, target);
-                    let mask = mutated_host_builtin_target(program, *target);
-                    if mask != 0 {
-                        mutated_host_builtins |= mask;
-                        pessimistic = true;
-                    }
                 }
                 ExprKind::Binding { bindings, .. } => {
                     if full {
@@ -1352,52 +1219,6 @@ impl ProgramFacts {
                     }
                     for (target, _) in bindings {
                         pessimistic |= assign(index, target);
-                        let mask = mutated_host_builtin_target(program, *target);
-                        if mask != 0 {
-                            mutated_host_builtins |= mask;
-                            pessimistic = true;
-                        }
-                    }
-                }
-                ExprKind::JsDelete { receiver, key } => {
-                    let mask = mutated_host_builtin_delete(program, *receiver, *key);
-                    if mask != 0 {
-                        mutated_host_builtins |= mask;
-                        pessimistic = true;
-                    }
-                }
-                ExprKind::MethodCall {
-                    receiver,
-                    method,
-                    args,
-                } => {
-                    let mut owner = *receiver;
-                    while let ExprKind::BooleanHint(inner) = program.exprs[owner.0].kind {
-                        owner = inner;
-                    }
-                    if let ExprKind::JsGlobal(global) = program.exprs[owner.0].kind
-                        && let [name] = program.js_globals[global.0].path.as_slice()
-                    {
-                        let mask = mutated_host_builtin_reflect_call(program, name, method, args);
-                        if mask != 0 {
-                            mutated_host_builtins |= mask;
-                            pessimistic = true;
-                        }
-                    }
-                }
-                ExprKind::Call { callee, args } => {
-                    let mut target = *callee;
-                    while let ExprKind::BooleanHint(inner) = program.exprs[target.0].kind {
-                        target = inner;
-                    }
-                    if let ExprKind::JsGlobal(global) = program.exprs[target.0].kind
-                        && let [owner, method] = program.js_globals[global.0].path.as_slice()
-                    {
-                        let mask = mutated_host_builtin_reflect_call(program, owner, method, args);
-                        if mask != 0 {
-                            mutated_host_builtins |= mask;
-                            pessimistic = true;
-                        }
                     }
                 }
                 // Raw text may assign its holes.
@@ -1408,11 +1229,6 @@ impl ProgramFacts {
                     }
                     for arg in args {
                         pessimistic |= assign(index, arg);
-                        let mask = mutated_host_builtin_target(program, *arg);
-                        if mask != 0 {
-                            mutated_host_builtins |= mask;
-                            pessimistic = true;
-                        }
                     }
                 }
                 ExprKind::ExtendType {
@@ -1714,7 +1530,6 @@ impl ProgramFacts {
         }
         Self {
             replaced,
-            mutated_host_builtins,
             core_protocols,
             core_slots_by_name,
             core_method_write,
@@ -1728,12 +1543,6 @@ impl ProgramFacts {
             protocols,
             pessimistic_exprs,
         }
-    }
-
-    /// Bitmask of tracked standard ECMAScript built-in globals that the program
-    /// may mutate or delete (`host_builtin_bit`).
-    pub(crate) fn mutated_host_builtins(&self) -> u16 {
-        self.mutated_host_builtins
     }
 
     /// Whether the program may replace this core operation: assigned with

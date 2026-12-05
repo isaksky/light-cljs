@@ -401,10 +401,11 @@ or its positional factory after the type's only definition, reads standard
 immutable ECMAScript `Math`/`Number` constants or earlier single-definition
 scalar top-level `def`/`defonce` values, constructs fresh `ArrayBuffer` or
 numeric TypedArray views with provably valid sizes/offsets and performs local
-numeric `aset`/`aget` operations that do not escape, or makes bounded
-non-recursive calls to earlier pure top-level helper functions (including
-`assert` guards whose condition is proven truthy for the call's constant
-arguments). `mapv`, `filterv`,
+numeric `aset`/`aget` operations that do not escape (assuming the host's
+built-in `Math`, `Number`, `ArrayBuffer`, and TypedArray globals are
+unmodified), or makes bounded non-recursive calls to earlier pure top-level
+helper functions (including `assert` guards whose condition is proven truthy
+for the call's constant arguments). `mapv`, `filterv`,
 `every?`, `not-every?`, `not-any?`, `some`, `group-by` and `run!` over literal
 collections of plain data are removable when their function, a `fn` literal or a
 core operation, is itself inert on the elements (`(mapv inc [1 2])`). Operations
