@@ -979,9 +979,26 @@ Evaluation sessions can instead register source data readers (see
 JavaScript literals intact through macro expansion; they are never printed and
 reparsed. Reader evaluation (`#=`) is always disabled.
 
-Runtime `.cljc` namespace files select `:cljs` or `:default` reader branches,
-including collection splicing, before dependency discovery. `.cljs` and standalone
-`compile(source)` input reject reader conditionals.
+Runtime `.cljc` namespace files select `:lcljs`, `:cljs` or `:default` reader
+branches, including collection splicing, before dependency discovery. `.cljs` and
+standalone `compile(source)` input reject reader conditionals.
+
+`:lcljs` is light-cljs's own reader feature, read beside ClojureScript's `:cljs`
+as babashka reads `:bb` beside `:clj`. A conditional selects the first branch in
+source order whose feature is one of the three, so there is no ranking between
+them: a `:lcljs` branch must come before the `:cljs` branch it replaces, and one
+written after it is never read.
+
+```clojure
+#?(:clj (format "%02d" n) :lcljs (.padStart (str n) 2 "0") :cljs (gstring/format "%02d" n))
+#?(:clj (defmacro twice [x] `(do ~x ~x)) :lcljs (defmacro twice [x] `(do ~x ~x)))
+```
+
+It is for the places where a shared source's `:cljs` branch cannot work here:
+Closure Library calls, `:require-macros` clauses, and macros a library defines
+only for the JVM (`#?(:clj (defmacro ...))`), which ClojureScript reads as
+Clojure and light-cljs, whose macros run as JavaScript, never reads. Code that
+works on both compilers stays in the `:cljs` branch.
 
 ## Compiler-owned standard libraries and stream reading
 
@@ -2544,7 +2561,7 @@ ordinary runtime definitions. Macro bodies can require and call ordinary helpers
 from their own or another namespace; helpers initialize only when compilation
 actually demands their values.
 
-Both phases select `:cljs` and the usual `:default` branch before loading
+Both phases select `:lcljs`, `:cljs` and the usual `:default` branch before loading
 dependencies. Inactive `:clj` branches cannot add dependencies. Same-name `.clj`
 companions are never consulted, and no companion self-import or macro inference
 syntax is needed. Dependency namespaces are analyzed before their dependents.
@@ -2660,7 +2677,7 @@ function is created.
 Collections, keywords, quoted forms, and semantic reader constructs may be passed
 as unevaluated macro data. Auto-resolved keywords and qualified syntax-quote
 symbols use the shared namespace alias view. `.cljs` reader conditionals are
-rejected, including inside macro calls; `.cljc` branches select `:cljs`/`:default`
+rejected, including inside macro calls; `.cljc` branches select `:lcljs`/`:cljs`/`:default`
 before macro lowering in both phases. Syntax quote resolves current runtime
 globals, refers, renames, exclusions and macro imports through the compiler's
 namespace view.

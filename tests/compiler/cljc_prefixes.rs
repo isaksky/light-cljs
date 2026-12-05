@@ -71,6 +71,15 @@ const CASES: &[(&str, &str)] = &[
     ("'#?(:clj 1) 2", "2"),
     ("''#?(:clj 1) 2", "(quote 2)"),
     ("[(meta '^:private #?(:clj x) z)]", "[{:private true}]"),
+    // `:lcljs` is read beside `:cljs` and `:default`; the first of them in
+    // source order wins, as `:bb` and `:clj` do in babashka.
+    ("[#?(:lcljs 1) 2]", "[1 2]"),
+    ("[#?(:clj 0 :lcljs 1 :cljs 2 :default 3)]", "[1]"),
+    ("[#?(:clj 0 :cljs 2 :lcljs 1)]", "[2]"),
+    ("[#?(:default 3 :lcljs 1)]", "[3]"),
+    ("[#?@(:lcljs [1 2] :cljs [3]) 4]", "[1 2 4]"),
+    ("[#?(:lcljs #_ 0 1 :cljs 2) 3]", "[1 3]"),
+    ("[#_ #?(:lcljs 1) 2 3]", "[2 3]"),
 ];
 #[test]
 fn scalar_splice_and_nested_prefix_controls_execute_both_phases_and_lifecycles() {
