@@ -314,6 +314,22 @@ fn common_pitfalls_errors() {
         "{stderr}"
     );
 
+    // 1b. Macro in compile-time half and ordinary Var of the same name in
+    // runtime half.
+    let kind_conflict = write_files(
+        "porting-err-kind",
+        &[
+            ("demo/kind.cljc", "(ns demo.kind)\n(defmacro thing [x] x)\n"),
+            ("demo/kind.cljs", "(ns demo.kind)\n(def thing 1)\n"),
+        ],
+    );
+    let (ok, _, stderr) = run_compile(&[kind_conflict.path()], "demo.kind", &[]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("binding demo.kind/thing cannot change between an ordinary Var and a compile-time macro; use distinct names for the two phases"),
+        "{stderr}"
+    );
+
     // 2. Alias conflict across halves.
     let alias = write_files(
         "porting-err-alias",
@@ -366,4 +382,22 @@ fn common_pitfalls_errors() {
         stderr.contains(":require-macros is retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources"),
         "{stderr}"
     );
+
+    // 5. `.clj` files are never read (macros in a sibling `.clj` are unseen).
+    let clj_only = write_files(
+        "porting-err-clj",
+        &[
+            (
+                "demo/only_clj.clj",
+                "(ns demo.only-clj)\n(defmacro m [] 1)\n",
+            ),
+            (
+                "demo/only_clj.cljs",
+                "(ns demo.only-clj)\n(defn run [] (m))\n",
+            ),
+        ],
+    );
+    let (ok, _, stderr) = run_compile(&[clj_only.path()], "demo.only-clj", &[]);
+    assert!(!ok);
+    assert!(stderr.contains("unresolved symbol: m"), "{stderr}");
 }
