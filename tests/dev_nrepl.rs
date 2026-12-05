@@ -1540,7 +1540,10 @@ fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
         "(ns app.late)\n(defn val-l [] (wrap-l #?(:lcljs \"ok\" :cljs \"no\")))\n",
     )
     .unwrap();
-    assert_eq!(client.value(&session, "(require '[app.late :as late])"), "nil");
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late])"),
+        "nil"
+    );
     assert_eq!(client.value(&session, "(late/val-l)"), "\"L1:ok\"");
 
     fs::write(

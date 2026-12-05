@@ -1714,8 +1714,14 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
     assert_eq!(repl.value("(in-ns 'app.two)"), "nil");
     assert_eq!(repl.value("(cljc-fn)"), "\"from-helper\"");
     assert_eq!(repl.value("(rt-fn)"), "[\"macro\" \"from-other\"]");
-    assert_eq!(repl.value("(wrap-pair h/h-val)"), "[\"macro\" \"from-helper\"]");
-    assert_eq!(repl.value("[h/h-val o/o-val]"), "[\"from-helper\" \"from-other\"]");
+    assert_eq!(
+        repl.value("(wrap-pair h/h-val)"),
+        "[\"macro\" \"from-helper\"]"
+    );
+    assert_eq!(
+        repl.value("[h/h-val o/o-val]"),
+        "[\"from-helper\" \"from-other\"]"
+    );
 
     // 2. Var `:file` metadata names the right half.
     let cljc_file = repl.value("(:file (meta #'cljc-fn))");

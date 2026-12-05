@@ -1824,8 +1824,8 @@ impl Watch {
                                 || light_cljs::canonical_path::canonicalize(path)
                                     .is_ok_and(|canonical| canonical == target)
                         };
-                        let active_edit = matches(&primary)
-                            || compile_half.as_deref().is_some_and(matches);
+                        let active_edit =
+                            matches(&primary) || compile_half.as_deref().is_some_and(matches);
                         let resolved = RecordedFiles {
                             primary,
                             compile_half,

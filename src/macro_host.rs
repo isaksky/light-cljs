@@ -847,17 +847,18 @@ pub(crate) struct MacroTables {
     pub(crate) configuration: std::sync::Arc<crate::build_services::BuildConfiguration>,
 }
 
+/// One macro removed by [`MacroHost::take_namespace_macros`].
+struct SavedMacroEntry {
+    name: String,
+    declaration: Option<crate::compiler_bootstrap::CompiledMacro>,
+    binding: Option<crate::compiler_reader::ResolvedBinding>,
+    source_kind: Option<SourceBindingKind>,
+}
+
 /// Macros removed from one namespace by [`MacroHost::take_namespace_macros`]
 /// while a watch step recompiles it from source, kept for rollback on error.
 #[derive(Default)]
-pub(crate) struct SavedNamespaceMacros(
-    Vec<(
-        String,
-        Option<crate::compiler_bootstrap::CompiledMacro>,
-        Option<crate::compiler_reader::ResolvedBinding>,
-        Option<SourceBindingKind>,
-    )>,
-);
+pub(crate) struct SavedNamespaceMacros(Vec<SavedMacroEntry>);
 
 /// The per-thread part of a [`MacroHost`]: its compile-time engines, the
 /// session they serve, and the caches and counters its analysis frames
@@ -3307,14 +3308,18 @@ impl MacroHost {
             let declaration = self.tables.javascript_macros.remove(&key);
             let qualified = Name::new(Some(namespace), &name);
             let binding = self.tables.macro_bindings.remove(&qualified);
-            let source_kind = if self.tables.source_bindings.get(&key)
-                == Some(&SourceBindingKind::Macro)
-            {
-                self.tables.source_bindings.remove(&key)
-            } else {
-                None
-            };
-            entries.push((name, declaration, binding, source_kind));
+            let source_kind =
+                if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Macro) {
+                    self.tables.source_bindings.remove(&key)
+                } else {
+                    None
+                };
+            entries.push(SavedMacroEntry {
+                name,
+                declaration,
+                binding,
+                source_kind,
+            });
         }
         self.tables.macro_version = next_macro_version();
         SavedNamespaceMacros(entries)
@@ -3332,10 +3337,18 @@ impl MacroHost {
             return;
         }
         let mut names = Vec::with_capacity(saved.0.len());
-        for (name, declaration, binding, source_kind) in saved.0 {
+        for SavedMacroEntry {
+            name,
+            declaration,
+            binding,
+            source_kind,
+        } in saved.0
+        {
             let key = format!("{namespace}/{name}");
             if let Some(declaration) = declaration {
-                self.tables.javascript_macros.insert(key.clone(), declaration);
+                self.tables
+                    .javascript_macros
+                    .insert(key.clone(), declaration);
             }
             if let Some(binding) = binding {
                 self.tables
