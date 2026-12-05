@@ -335,52 +335,58 @@
                          lmin lmax))))))
 
 (defn run-cached-unchanged [bin runs]
-  (log "== Scenario: rebuild, nothing changed (cached)")
-  (let [cache-dev (str (fs/path here "out/.bench-cache-dev"))
-        cache-adv (str (fs/path here "out/.bench-cache-adv"))]
-    (fs/delete-tree cache-dev)
-    (fs/delete-tree cache-adv)
+  (log "== Scenario: rebuild, nothing changed (cached, like-for-like compile and release)")
+  (let [cache-dir (fn [kind id] (str (fs/path here (str "out/.bench-cache-" (name kind) "-" id))))]
+    (doseq [{:keys [id]} main-programs]
+      (fs/delete-tree (cache-dir :compile id))
+      (fs/delete-tree (cache-dir :release id)))
     (fs/delete-tree (fs/path here ".shadow-cljs"))
-    ;; Warm caches once (untimed)
-    (doseq [{:keys [id ns]} main-programs]
-      (sh! {} bin "compile" "--entry" ns "--source-paths" "src"
-           "--cache-dir" cache-dev "--out-dir" (str (fs/path here (str "out/bench-dev-" id))))
-      (sh! {} bin "release" "--entry" ns "--source-paths" "src"
-           "--cache-dir" cache-adv "--out-dir" (str (fs/path here (str "out/bench-adv-cached-" id))))
-      (sh! {} "clojure" "-M:shadow" "compile" id))
+    ;; Warm caches once (untimed) using the same light-cljs.edn / shadow-cljs.edn builds
+    (doseq [{:keys [id]} main-programs]
+      (sh! {} bin "compile" id "--cache-dir" (cache-dir :compile id))
+      (sh! {} bin "release" id "--cache-dir" (cache-dir :release id))
+      (sh! {} "clojure" "-M:shadow" "compile" id)
+      (sh! {} "clojure" "-M:shadow" "release" id))
     (let [acc (atom {})]
       (doseq [r (range runs)
               :let [modes (if (even? r)
-                            [:light-dev :light-adv :shadow-cli]
-                            [:shadow-cli :light-adv :light-dev])
+                            [:light-compile :shadow-compile :light-release :shadow-release]
+                            [:shadow-release :light-release :shadow-compile :light-compile])
                     progs (if (even? r) main-programs (vec (rseq main-programs)))]]
-        (doseq [mode modes {:keys [id ns]} progs]
+        (doseq [mode modes {:keys [id]} progs]
           (let [cmd (case mode
-                      :light-dev [bin "compile" "--entry" ns "--source-paths" "src"
-                                  "--cache-dir" cache-dev "--out-dir"
-                                  (str (fs/path here (str "out/bench-dev-" id)))]
-                      :light-adv [bin "release" "--entry" ns "--source-paths" "src"
-                                  "--cache-dir" cache-adv "--out-dir"
-                                  (str (fs/path here (str "out/bench-adv-cached-" id)))]
-                      :shadow-cli ["clojure" "-M:shadow" "compile" id])
+                      :light-compile  [bin "compile" id "--cache-dir" (cache-dir :compile id)]
+                      :light-release  [bin "release" id "--cache-dir" (cache-dir :release id)]
+                      :shadow-compile ["clojure" "-M:shadow" "compile" id]
+                      :shadow-release ["clojure" "-M:shadow" "release" id])
                 {:keys [sample]} (timed-run here cmd)]
             (log (format "  cached-unchanged r=%d %s %s wall=%.3fs peak=%.1fMB load=%.2f"
                          r (name mode) id (:wall-s sample) (:peak-memory-mb sample) (first (:load sample))))
             (swap! acc update [mode id] (fnil conj []) sample))))
       (let [summary (into {} (for [[k v] @acc] [k (summarize v)]))]
-        (println (str "\n## Rebuild, nothing changed (cached, " runs " alternated rounds, unreserved)"))
-        (println "| Program | light-cljs `compile` | light-cljs `release` | light-cljs `release` peak memory | shadow-cljs CLI `compile` (fresh JVM) | shadow-cljs peak memory | 1-minute load before |")
-        (println "|---|---:|---:|---:|---:|---:|---:|")
+        (println (str "\n## Rebuild, nothing changed: `compile` (cached, " runs " alternated rounds, unreserved)"))
+        (println "| Program | light-cljs `compile` wall | light-cljs `compile` peak memory | shadow-cljs `compile` wall (fresh JVM) | shadow-cljs `compile` peak memory | 1-minute load before |")
+        (println "|---|---:|---:|---:|---:|---:|")
         (doseq [{:keys [id]} main-programs
-                :let [ld (summary [:light-dev id])
-                      la (summary [:light-adv id])
-                      sc (summary [:shadow-cli id])
-                      lmin (min (get-in ld [:load-1m :min]) (get-in la [:load-1m :min]) (get-in sc [:load-1m :min]))
-                      lmax (max (get-in ld [:load-1m :max]) (get-in la [:load-1m :max]) (get-in sc [:load-1m :max]))]]
-          (println (format "| `%s` | %s | %s | %s | %s | %s | %.2f-%.2f |"
-                           id (fmt-ms (:wall-s ld)) (fmt-ms (:wall-s la))
-                           (fmt-mb (:peak-memory-mb la))
+                :let [lc (summary [:light-compile id])
+                      sc (summary [:shadow-compile id])
+                      lmin (min (get-in lc [:load-1m :min]) (get-in sc [:load-1m :min]))
+                      lmax (max (get-in lc [:load-1m :max]) (get-in sc [:load-1m :max]))]]
+          (println (format "| `%s` | %s | %s | %s | %s | %.2f-%.2f |"
+                           id (fmt-ms (:wall-s lc)) (fmt-mb (:peak-memory-mb lc))
                            (fmt-s (:wall-s sc)) (fmt-mb (:peak-memory-mb sc))
+                           lmin lmax)))
+        (println (str "\n## Rebuild, nothing changed: `release` (cached, " runs " alternated rounds, unreserved)"))
+        (println "| Program | light-cljs `release` wall | light-cljs `release` peak memory | shadow-cljs `release` wall (fresh JVM) | shadow-cljs `release` peak memory | 1-minute load before |")
+        (println "|---|---:|---:|---:|---:|---:|")
+        (doseq [{:keys [id]} main-programs
+                :let [lr (summary [:light-release id])
+                      sr (summary [:shadow-release id])
+                      lmin (min (get-in lr [:load-1m :min]) (get-in sr [:load-1m :min]))
+                      lmax (max (get-in lr [:load-1m :max]) (get-in sr [:load-1m :max]))]]
+          (println (format "| `%s` | %s | %s | %s | %s | %.2f-%.2f |"
+                           id (fmt-ms (:wall-s lr)) (fmt-mb (:peak-memory-mb lr))
+                           (fmt-s (:wall-s sr)) (fmt-mb (:peak-memory-mb sr))
                            lmin lmax)))))))
 
 (defn run-shadow-warm-jvm [runs]
