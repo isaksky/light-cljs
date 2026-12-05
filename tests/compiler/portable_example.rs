@@ -70,6 +70,25 @@ fn portable_example_builds_with_config_compile_and_release() {
         run_directory(&project.join("out/release"), "app.main.js").unwrap(),
         EXPECTED_RECORD
     );
+
+    // Also run the exact `node -e` command documented in `docs/porting.md`.
+    let release_node = Command::new("node")
+        .current_dir(&project)
+        .args([
+            "-e",
+            "import(\"./out/release/app.main.js\").then(m => console.log(\"default:\", m.default))",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        release_node.status.success(),
+        "node release import failed: {}",
+        String::from_utf8_lossy(&release_node.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&release_node.stdout),
+        format!("{EXPECTED_LINE}\ndefault: {EXPECTED_LINE}\n")
+    );
 }
 
 #[test]
