@@ -5,10 +5,10 @@
 // The small examples show one feature each, log through js/console.log and
 // end in a number or string, so that the emitted JavaScript holds little
 // beyond the feature; only "Printing", "Unit tests", "Pretty printing",
-// "Standard libraries" and the calculator call (enable-console-print!). At --optimize advanced a program
-// that never prints embeds no printer, so a collection as its final value has
-// no toString and the page shows [object Object]; check.mjs allows that at
-// advanced only.
+// "Standard libraries" and the calculator call (enable-console-print!). At
+// --optimize advanced a program that never prints embeds no printer, so a
+// collection as its final value has no toString and the page shows
+// [object Object]; check.mjs allows that at advanced only.
 
 export const EXAMPLES = [
   {
