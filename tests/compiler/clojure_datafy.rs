@@ -571,11 +571,10 @@ fn extended_datafy_and_protocols_suite_passes_under_test_and_all_opt_levels() {
         "light-cljs test emitted unexpected stderr:\n{stderr}"
     );
     let printed = stdout(test_out);
-    assert!(
-        printed.contains("Testing app.datafy-extended-test")
-            && printed.contains("Ran 4 tests containing ")
-            && printed.contains("0 failures, 0 errors."),
-        "unexpected light-cljs test output:\n{printed}"
+    assert_eq!(
+        printed,
+        "\nTesting app.datafy-extended-test\n\nRan 4 tests containing 126 assertions.\n\
+         0 failures, 0 errors.\n"
     );
 
     // Run under `compile` at none, prepare, and advanced.
@@ -617,11 +616,11 @@ fn extended_datafy_and_protocols_suite_passes_under_test_and_all_opt_levels() {
         );
         let js = stdout(output);
         let out = run_node(&js);
-        assert!(
-            out.contains("0 failures, 0 errors.")
-                && out.contains(":test 4,")
-                && out.contains(":fail 0, :error 0"),
-            "--optimize {level} failed:\n{out}"
+        assert_eq!(
+            out,
+            "\nTesting app.datafy-extended-test\n\nRan 4 tests containing 126 assertions.\n\
+             0 failures, 0 errors.\n:summary {:test 4, :pass 126, :fail 0, :error 0}\n",
+            "--optimize {level} test output mismatch"
         );
     }
 }
