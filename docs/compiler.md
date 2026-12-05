@@ -1873,8 +1873,10 @@ top-level forms of the same namespace, ordered before the runtime half. Under
 constants, and runtime units reached only by macro bodies are dropped (matching
 the single-file `.cljc` equivalent byte-for-byte unless runtime code reads
 source-location metadata such as `(meta #'var)` or embeds a source-hashed
-`gensym` literal); under `--optimize prepare`,
-unused inert definitions are dropped as in a one-file namespace. Top-level
+`gensym` literal; because the per-build runtime key in `src/runtime_key.rs`
+hashes the emitted text, any such differing literal also changes the runtime
+key substituted across the whole output). Under `--optimize prepare`, unused
+inert definitions are dropped as in a one-file namespace. Top-level
 forms in the compile-time half with observable side effects—such as a `def`
 with an impure initializer or a standalone top-level call (e.g. registering in
 an atom)—are retained and run once at namespace load time in source order
