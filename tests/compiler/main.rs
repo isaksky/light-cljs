@@ -79,6 +79,7 @@ mod cljs_pprint;
 mod cljs_pprint_conformance;
 mod cljs_test;
 mod cljs_test_conformance;
+mod clojure_data;
 mod clojure_template;
 mod compile_time_units;
 mod configured_custom_source_context;
