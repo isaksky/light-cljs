@@ -100,7 +100,7 @@ const ALL_FIVE_MAIN: &str = r#"(ns app.main
              :math [(m/floor-div 7 2) (cm/sqrt 16) (= #'clojure.math/E #'cljs.math/E)]})))
 "#;
 
-const EXPECTED_ALL_FIVE: &str = "{:datafy {:box 7}, :obj? true, :nav [:nav :box 7], :atom [:ok], :diff ({:b [nil 2 3]} {:b [nil 5]} {:a 1, :b [1]}), :zip [1 [20 3]], :math [3 4 true]}\n";
+const EXPECTED_ALL_FIVE: &str = "{:datafy {:box 7}, :obj? true, :nav [:nav :box 7], :atom [:ok], :diff ({:b [nil 2 3]} {:b [nil 5]} {:b [1], :a 1}), :zip [1 [20 3]], :math [3 4 true]}\n";
 
 /// The issue #2 example `(ns a.core (:require [clojure.data :as d])) (d/diff 1 2)`
 /// runs directly as a script and via stdin printing `[1 2 nil]`, and compiles

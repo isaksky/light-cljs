@@ -10,20 +10,8 @@
 #   Verify command:        bb tests/fixtures/standard-namespaces/capture_reference.bb --check
 #
 # Expected outputs in column 3 are verbatim ClojureScript 1.12.134 outputs and
-# are never edited to fit light-cljs.
-#
-# Documented departures in light-cljs (5 cases, all in clojure.data):
-#   std-data-nested-maps, std-data-nil-and-false-values,
-#   std-data-deep-mixed-nesting, std-data-records-vs-map-and-other,
-#   std-data-record-extra-key
-#   Reason: bundled clojure.data/diff-associative wraps (keys a) and (keys b)
-#   with `set` before calling clojure.set/union (because bundled clojure.set
-#   rejects non-set seqs). Upstream ClojureScript passes KeySeqs directly to
-#   clojure.set/union, whose (reduce conj s1 s2) prepends keys in reverse order.
-#   The resulting diff maps are equal (`=`) and differ only in array-map key
-#   insertion order; tests/compiler/standard_namespaces_differential.rs pins
-#   both the exact light-cljs printed output and EDN value equality against
-#   the upstream expected string.
+# are never edited to fit light-cljs. All 116 expressions match verbatim across
+# --optimize none, prepare, and advanced.
 #
 # --- clojure.data (22 expressions) ---
 std-data-nil-and-scalars	(pr-str [(data/diff nil nil) (data/diff 1 1) (data/diff 1 2) (data/diff "abc" "abd") (data/diff :a :b)])	"[[nil nil nil] [nil nil 1] [1 2 nil] [\"abc\" \"abd\" nil] [:a :b nil]]"
@@ -57,7 +45,7 @@ std-zip-vector-dfs-next-walk	(pr-str (loop [loc (zip/vector-zip '[[a * b] + [c *
 std-zip-vector-dfs-prev-walk	(let [z (zip/vector-zip [1 [2 [3]] 4]) last-loc (loop [l z] (let [n (zip/next l)] (if (zip/end? n) l (recur n))))] (pr-str (loop [l last-loc acc []] (if (nil? l) acc (recur (zip/prev l) (conj acc (zip/node l)))))))	"[4 3 [3] 2 [2 [3]] 1 [1 [2 [3]] 4]]"
 std-zip-vector-replace-and-edit	(pr-str [(-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right zip/down (zip/replace 20) zip/right (zip/edit + 100 5) zip/root) (-> (zip/vector-zip [1 2]) zip/down (zip/replace 9))])	"[[1 [20 108] 4] [9 {:l [], :pnodes [[1 2]], :ppath nil, :r (2), :changed? true}]]"
 std-zip-replace-and-edit-at-root	(pr-str [(-> (zip/vector-zip [1 2]) (zip/replace [9 9])) (-> (zip/vector-zip [1 2]) (zip/replace [9 9]) zip/root) (-> (zip/vector-zip [1 2]) (zip/edit conj 3) zip/root)])	"[[[9 9] {:changed? true}] [9 9] [1 2 3]]"
-std-zip-prev-at-root-and-end	(pr-str [(zip/prev (zip/vector-zip [1])) (zip/prev (zip/next (zip/vector-zip [1]))) (zip/root (zip/next (zip/vector-zip [1])))])	"[nil [[1] nil] [1]]"
+std-zip-prev-at-root-and-end	(let [z (zip/vector-zip [1]) end-loc (-> z zip/next zip/next)] (pr-str [(zip/prev z) (zip/prev (zip/next z)) end-loc (zip/end? end-loc) (zip/prev end-loc) (zip/root end-loc)]))	"[nil [[1] nil] [[1] :end] true nil [1]]"
 std-zip-vector-insert-left-right	(pr-str (-> (zip/vector-zip [1 2 3]) zip/down zip/right (zip/insert-left :L) (zip/insert-right :R) ((juxt zip/node zip/lefts zip/rights zip/root))))	"[2 (1 :L) (:R 3) [1 :L 2 :R 3]]"
 std-zip-vector-insert-append-child	(pr-str (-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right (zip/insert-child 0) (zip/append-child 9) zip/root))	"[1 [0 2 3 9] 4]"
 std-zip-vector-remove-middle-and-first	(pr-str [(-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right zip/down zip/right zip/remove ((juxt zip/node zip/root))) (-> (zip/vector-zip [1 [2 3] 4]) zip/down zip/right zip/down zip/remove ((juxt zip/node zip/root)))])	"[[2 [1 [2] 4]] [[3] [1 [3] 4]]]"

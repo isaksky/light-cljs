@@ -1176,10 +1176,12 @@ ClojureScript 1.12.134 in `tests/compiler/cljs_pprint_conformance.rs`):
 `clojure.data` (`src/compiler_libraries/clojure/data.cljs`, ported from
 upstream's `clojure/data.cljs`) provides `diff`, `EqualityPartition`
 (`equality-partition`), and `Diff` (`diff-similar`). Departure from upstream
-ClojureScript: `diff-associative` converts `(keys a)` and `(keys b)` with `set`
-before calling `clojure.set/union` (`(set/union (set (keys a)) (set (keys b)))`),
-because the bundled `clojure.set/union` rejects non-set seq arguments rather
-than accepting them accidentally.
+ClojureScript: `diff-associative` combines `(keys a)` and `(keys b)` directly
+with upstream `clojure.set/union`'s
+`(if (< (count ka) (count kb)) (reduce conj kb ka) (reduce conj ka kb))` rather
+than calling `clojure.set/union` on two `KeySeq`s, because the bundled
+`clojure.set/union` rejects non-set seq arguments; this preserves upstream's
+key iteration and printed array-map key order.
 
 `clojure.core.protocols` (`src/compiler_libraries/clojure/core/protocols.cljs`)
 and `clojure.datafy` (`src/compiler_libraries/clojure/datafy.cljs`) are ported
@@ -1241,18 +1243,8 @@ Nested input scopes restore and close their streams after success or failure.
 `none`, `prepare`, and `advanced` in
 `tests/compiler/standard_namespaces_differential.rs`) compares 116 expressions
 across `clojure.data`, `clojure.zip`, `cljs.math` (including `clojure.math`),
-`clojure.datafy`, and `clojure.core.protocols`.
-
-111 of the 116 expressions match ClojureScript 1.12.134 `pr-str` output
-verbatim, including all `clojure.zip`, `cljs.math`, `clojure.datafy`, and
-`clojure.core.protocols` cases. Five `clojure.data/diff` expressions
-(`std-data-nested-maps`, `std-data-nil-and-false-values`,
-`std-data-deep-mixed-nesting`, `std-data-records-vs-map-and-other`, and
-`std-data-record-extra-key`) produce EDN-equal (`=`) diff maps whose printed
-array-map key order differs because bundled `clojure.data/diff-associative`
-converts `(keys a)` and `(keys b)` with `set` before calling
-`clojure.set/union`, whereas upstream passes `KeySeq`s directly and
-`clojure.set/union`'s `(reduce conj s1 s2)` prepends keys in reverse order.
+`clojure.datafy`, and `clojure.core.protocols`. All 116 expressions match
+ClojureScript 1.12.134 `pr-str` output verbatim with no runtime departures.
 
 ## Numeric operations and fundamental predicates
 

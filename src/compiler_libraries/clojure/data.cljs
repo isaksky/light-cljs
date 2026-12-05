@@ -7,8 +7,11 @@
 ;   You must not remove this notice, or any other, from this software.
 
 ;;; Adapted for light-cljs from ClojureScript's clojure/data.cljs; departure:
-;;; diff-associative wraps (keys a) and (keys b) with `set` before calling
-;;; clojure.set/union, because the bundled clojure.set rejects non-set seqs.
+;;; diff-associative combines (keys a) and (keys b) directly with upstream
+;;; clojure.set/union's `(if (< (count ka) (count kb)) (reduce conj kb ka)
+;;; (reduce conj ka kb))` rather than calling clojure.set/union on two KeySeqs,
+;;; because the bundled clojure.set rejects non-set seqs. This preserves
+;;; upstream's key iteration and printed array-map key order.
 
 (ns 
   ^{:author "Stuart Halloway",
@@ -53,7 +56,11 @@
 (defn- diff-associative
   "Diff associative things a and b, comparing only keys in ks (if supplied)."
   ([a b]
-     (diff-associative a b (set/union (set (keys a)) (set (keys b)))))
+     (let [ka (keys a)
+           kb (keys b)]
+       (diff-associative a b (if (< (count ka) (count kb))
+                               (reduce conj kb ka)
+                               (reduce conj ka kb)))))
   ([a b ks]
      (reduce
       (fn [diff1 diff2]
