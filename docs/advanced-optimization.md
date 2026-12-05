@@ -1264,9 +1264,16 @@ extension points").
   - makes a type without instances a bare constructor (no methods, record
     methods or factories) when `instance?` or `extend-type` reads it, and
     removes its form otherwise;
-  - removes an `extend-type` left without methods when it targets a host type
-    name or a type defined earlier at top level. The extension of a type not
-    yet defined still fails;
+  - removes an `extend-type` left without methods when its result is discarded
+    and it targets a host type name string, a program type defined earlier at
+    top level, an unreplaced runtime constructor (`CoreFn` with an uppercase
+    runtime name, e.g. `ExceptionInfo`, `Var`, `Atom`, `Delay`, `Reduced`,
+    `Volatile`, `PersistentVector`), or an unmodified standard ECMAScript
+    built-in constructor (`js/Error`, `js/Map`, `js/Array`, etc., since
+    light-cljs-1199). Extensions of types not yet defined, replaced core
+    bindings (`set!`/`with-redefs`), non-constructor globals (`js/Math`,
+    `js/Proxy`, unknown host globals), local or effectful targets, `specify!`,
+    and value-position `extend-type` forms stay intact;
   - does not define a map factory nothing reads, since `recordFromMap` keeps
     the generic core;
   - makes a `defprotocol` define only the protocol value and the dispatchers
@@ -3517,9 +3524,11 @@ under `js*` below.
   `SyntaxError`s. Like other host-backed operations, the proof assumes the
   host's global `RegExp` constructor is unmodified (`rt$rePattern` calls
   `new RegExp`), and at `Advanced` the same assumption applies to the host's
-  built-in `Math`, `Number`, `ArrayBuffer`, and TypedArray constructors: a
+  built-in `Math`, `Number`, `ArrayBuffer`, TypedArray, and standard ECMAScript
+  constructors (`Error`, `Object`, `Array`, `Date`, `Map`, `Set`, etc.): a
   program that replaces or deletes one of these globals may find an unused
-  `def` reading or constructing it silently dropped at `Advanced`, so a
+  `def` reading or constructing it, or a discarded empty `extend-type` /
+  `extend-protocol` targeting it, silently dropped at `Advanced`, so a
   load-time error it would have raised does not occur. Since light-cljs-1200,
   `Advanced` also treats four further classes of pure top-level initializers
   as inert: (1) reads of the standard non-writable, non-configurable

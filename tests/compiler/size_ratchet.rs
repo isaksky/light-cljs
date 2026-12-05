@@ -742,3 +742,66 @@ fn cljs_math_unused_require_drops_all_top_level_defs() {
         assert_eq!(printed(&js), "1\nnull\n", "{req}");
     }
 }
+
+/// light-cljs-1199: at `Advanced`, an unused `(:require [clojure.datafy])`
+/// drops all seven empty `extend-protocol` calls on `js/Error` and runtime
+/// constructors (`ExceptionInfo`, `Var`, `Reduced`, `Atom`, `Volatile`,
+/// `Delay`) through general empty-extension elimination in `src/rta.rs`,
+/// matching the no-require baseline byte-for-byte with zero runtime units.
+#[test]
+fn clojure_datafy_unused_require_drops_empty_extensions() {
+    let baseline_fixture = NamespaceFixture {
+        name: "unused-datafy-baseline",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (js/console.log \"ok\")
+             nil",
+        )],
+        ceilings: [0, 0, 0],
+        removed: [0, 0, 0],
+        printed: "",
+    };
+    let baseline = emit(
+        &namespace_program(&baseline_fixture),
+        OptimizationLevel::Advanced,
+    );
+    let datafy_fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "clojure-datafy-require")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(datafy_fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let js = prepared.emit_js();
+    for forbidden in [
+        "\"Error\"",
+        "extendType",
+        "ExceptionInfo",
+        "Var",
+        "Reduced",
+        "Atom",
+        "Volatile",
+        "Delay",
+    ] {
+        assert!(
+            !js.contains(forbidden),
+            "unused clojure.datafy require at advanced unexpectedly kept {forbidden:?}: {js}"
+        );
+    }
+    assert!(
+        prepared.retention().units.is_empty(),
+        "unused clojure.datafy require should embed zero runtime units, got {}",
+        prepared.retention().units.len()
+    );
+    assert_eq!(
+        js.len(),
+        baseline.len(),
+        "unused clojure.datafy require ({} B) should match baseline ({} B): {js}",
+        js.len(),
+        baseline.len()
+    );
+    assert_eq!(printed(&js), "ok\nnull\n");
+}

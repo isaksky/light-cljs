@@ -1948,3 +1948,235 @@ fn advanced_drops_pure_top_level_initializers_and_keeps_used_or_effectful_ones()
         assert_eq!(execute(&format!("{js};")), expected, "{label}");
     }
 }
+
+/// light-cljs-1199: at `Advanced`, discarded `extend-type` / `extend-protocol`
+/// forms whose methods are all stripped by rapid type analysis are also
+/// dropped when targeting unreplaced runtime constructors (`Var`, `Atom`,
+/// `Delay`, `Reduced`, `Volatile`, `ExceptionInfo`, `PersistentVector`, ...)
+/// or unmodified standard ECMAScript built-in constructors (`js/Error`,
+/// `js/Map`, `js/Date`, ...). Every observable variant stays intact and
+/// matches the `None` oracle.
+#[test]
+fn advanced_drops_empty_extend_type_on_known_constructors_and_keeps_observable_variants() {
+    let baseline = prepare_application(
+        &program("(js/console.log 1)"),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+
+    // Dropped direction: uncalled protocol extended onto runtime constructors
+    // and standard ECMAScript built-in constructors at top level.
+    let dropped_source = "(defprotocol Unused (u [x]))
+         (extend-protocol Unused
+           js/Error (u [_] :err)
+           js/TypeError (u [_] :terr)
+           js/Map (u [_] :map)
+           js/Set (u [_] :set)
+           js/Date (u [_] :date)
+           js/RegExp (u [_] :re)
+           js/Array (u [_] :arr)
+           js/Object (u [_] :obj)
+           js/Uint8Array (u [_] :u8)
+           ExceptionInfo (u [_] :ex)
+           Var (u [_] :var)
+           Reduced (u [_] :red)
+           Atom (u [_] :atom)
+           Volatile (u [_] :vol)
+           Delay (u [_] :del)
+           PersistentVector (u [_] :vec)
+           PersistentTreeSet (u [_] :tset))
+         (js/console.log 1)";
+    let dropped_prog = program(dropped_source);
+    let dropped_adv = prepare_application(
+        &dropped_prog,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let dropped_js = dropped_adv.emit_js();
+    assert!(
+        dropped_adv.retention().units.is_empty(),
+        "empty extend-protocol on known constructors should keep 0 runtime units, got {}:\n{dropped_js}",
+        dropped_adv.retention().units.len()
+    );
+    assert_eq!(
+        dropped_js, baseline,
+        "dropped empty extensions should match baseline byte-for-byte"
+    );
+    for level in OptimizationLevel::ALL {
+        let js = prepare_application(&dropped_prog, ApplicationOptions::new(level)).emit_js();
+        assert_eq!(execute(&format!("{js};")), "1\n", "{level}");
+    }
+
+    // Discarded empty extend-type inside a function body also drops completely.
+    let fn_dropped = prepare_application(
+        &program(
+            "(defprotocol Unused (u [x]))
+             (defn run [] (extend-type Var Unused (u [_] :inner)) (extend-type js/Error Unused (u [_] :err)) (js/console.log 1))
+             (run)",
+        ),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let fn_dropped_js = fn_dropped.emit_js();
+    assert!(fn_dropped.retention().units.is_empty(), "{fn_dropped_js}");
+    for forbidden in ["extendType", "Var", "\"Error\""] {
+        assert!(
+            !fn_dropped_js.contains(forbidden),
+            "{forbidden}: {fn_dropped_js}"
+        );
+    }
+    assert_eq!(execute(&format!("{fn_dropped_js};")), "1\n");
+
+    // Kept direction (1): called protocol method, `satisfies?`-observed
+    // protocol, value-position extend-type, and core protocol extension.
+    both(
+        "(defprotocol P (m [x]))
+         (extend-protocol P
+           js/Error (m [e] (.-message e))
+           Atom (m [a] @a))
+         (pr-str [(m (js/Error. \"boom\")) (m (atom 7))])",
+        "[\"boom\" 7]\n",
+    );
+    both(
+        "(defprotocol P (m [x]))
+         (extend-type js/Error P (m [_] 1))
+         (extend-type Atom P (m [_] 2))
+         (pr-str [(satisfies? P (js/Error. \"x\")) (satisfies? P (atom 0)) (satisfies? P 1)])",
+        "[true true false]\n",
+    );
+    both(
+        "(defprotocol P (m [x]))
+         (def ret (extend-type Var P (m [_] :v)))
+         (pr-str [(fn? ret) (nil? (extend-type js/Error))])",
+        "[true true]\n",
+    );
+    both(
+        "(extend-type js/Error ICounted (-count [_] 42))
+         (count (js/Error. \"x\"))",
+        "42\n",
+    );
+
+    // Kept direction (2): side-effecting host global getter target and
+    // `specify!` (`instance == true`) target expressions must still run.
+    for (label, source, expected) in [
+        (
+            "host global getter target",
+            "(defprotocol P (m [x]))
+             (js/Object.defineProperty js/globalThis \"sideTarget\"
+               #js {:get (fn [] (js/console.log \"target-side\") js/Error)
+                    :configurable true})
+             (extend-type js/sideTarget P (m [_] 1))
+             nil",
+            "target-side\n",
+        ),
+        (
+            "specify! target expression",
+            "(defprotocol P (m [x]))
+             (specify! (do (js/console.log \"spec-side\") #js {}) P (m [_] 1))
+             nil",
+            "spec-side\n",
+        ),
+    ] {
+        let side_prog = program(source);
+        for level in OptimizationLevel::ALL {
+            let js = prepare_application(&side_prog, ApplicationOptions::new(level)).emit_js();
+            assert_eq!(execute(&format!("{js};")), expected, "{label} at {level}");
+        }
+    }
+
+    // Kept direction (3): every throwing / non-constructor / replaced target
+    // must keep its extend-type call and throw identically across all levels.
+    let run_catching = |js: &str| {
+        execute(&format!(
+            "try {{ {js}; console.log(\"ok\"); }} catch (e) {{ console.log(e.name); }}"
+        ))
+    };
+    for (label, source) in [
+        (
+            "set!-reassigned runtime constructor",
+            "(defprotocol P (m [x]))
+             (set! cljs.core/Var nil)
+             (extend-type Var P (m [_] 1))
+             nil",
+        ),
+        (
+            "set!-reassigned shared-runtime-name factory",
+            "(defprotocol P (m [x]))
+             (set! cljs.core/->Delay nil)
+             (extend-type Delay P (m [_] 1))
+             nil",
+        ),
+        (
+            "with-redefs-rebound runtime constructor",
+            "(defprotocol P (m [x]))
+             (with-redefs [cljs.core/Atom nil]
+               (extend-type Atom P (m [_] 1)))
+             nil",
+        ),
+        (
+            "lowercase arrow-fn core binding (no prototype)",
+            "(defprotocol P (m [x]))
+             (extend-type inc P (m [_] 1))
+             nil",
+        ),
+        (
+            "non-function core dynamic var",
+            "(defprotocol P (m [x]))
+             (extend-type *print-length* P (m [_] 1))
+             nil",
+        ),
+        (
+            "non-constructor host global js/Math",
+            "(defprotocol P (m [x]))
+             (extend-type js/Math P (m [_] 1))
+             nil",
+        ),
+        (
+            "non-constructor host global js/JSON",
+            "(defprotocol P (m [x]))
+             (extend-type js/JSON P (m [_] 1))
+             nil",
+        ),
+        (
+            "prototype-less host constructor js/Proxy",
+            "(defprotocol P (m [x]))
+             (extend-type js/Proxy P (m [_] 1))
+             nil",
+        ),
+        (
+            "unknown host global",
+            "(defprotocol P (m [x]))
+             (extend-type js/NoSuchHostCtorForExtendTest P (m [_] 1))
+             nil",
+        ),
+        (
+            "multi-segment host global property",
+            "(defprotocol P (m [x]))
+             (extend-type js/Object.noSuchProp P (m [_] 1))
+             nil",
+        ),
+        (
+            "local non-constructor target",
+            "(defprotocol P (m [x]))
+             (let [x nil] (extend-type x P (m [_] 1)))
+             nil",
+        ),
+        (
+            "global def non-constructor target",
+            "(defprotocol P (m [x]))
+             (def bad nil)
+             (extend-type bad P (m [_] 1))
+             nil",
+        ),
+    ] {
+        let p = program(source);
+        let outputs = OptimizationLevel::ALL.map(|level| {
+            let js = prepare_application(&p, ApplicationOptions::new(level)).emit_js();
+            run_catching(&js)
+        });
+        assert_ne!(
+            outputs[0], "ok\n",
+            "{label}: oracle should have thrown, got ok"
+        );
+        assert_eq!(outputs[1], outputs[0], "{label}: prepare mismatch");
+        assert_eq!(outputs[2], outputs[0], "{label}: advanced mismatch");
+    }
+}

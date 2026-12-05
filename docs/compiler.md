@@ -496,6 +496,11 @@ following:
   `instance?` or `extend-type` names it, its definition.
 - A `defprotocol` defines only the protocol value and the dispatchers the
   program reads.
+- A discarded `extend-type` or `extend-protocol` whose methods are all dropped
+  is also removed when it targets a host type name, an earlier top-level
+  program type, an unreplaced runtime constructor (`Var`, `Atom`,
+  `ExceptionInfo`, etc.), or a standard ECMAScript built-in constructor
+  (`js/Error`, `js/Map`, etc., assuming unmodified host globals at `Advanced`).
 - A call whose receiver inference types as an instance of one program type
   reads the method from the receiver's slot instead of calling the
   dispatcher. An argument it cannot read twice, and a local read before
