@@ -3517,19 +3517,22 @@ under `js*` below.
   `SyntaxError`s. Like other host-backed operations, the proof assumes the
   host's global `RegExp` constructor is unmodified (`rt$rePattern` calls
   `new RegExp`), and at `Advanced` the same assumption applies to the host's
-  built-in `Math`, `Number`, `ArrayBuffer`, and TypedArray constructors.
-  Since light-cljs-1200, `Advanced` also treats four further classes of pure
-  top-level initializers as inert: (1) reads of the standard non-writable,
-  non-configurable ECMAScript numeric constants on `Math` (`E`, `LN10`,
-  `LN2`, `LOG2E`, `LOG10E`, `PI`, `SQRT1_2`, `SQRT2`) and `Number`
-  (`EPSILON`, `MAX_SAFE_INTEGER`, `MAX_VALUE`, `MIN_SAFE_INTEGER`,
-  `MIN_VALUE`, `NEGATIVE_INFINITY`, `POSITIVE_INFINITY`, `NaN`); (2) fresh
-  `ArrayBuffer` and numeric TypedArray (`Int8Array`, `Uint8Array`,
-  `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`,
-  `Uint32Array`, `Float32Array`, `Float64Array`) construction with provably
-  valid constant sizes and aligned offsets up to 65,536 bytes, plus
-  single-index numeric `aset` writes and `aget` reads on such fresh local
-  views (in-bounds constant indices yield `number`, others `number|nil`);
+  built-in `Math`, `Number`, `ArrayBuffer`, and TypedArray constructors: a
+  program that replaces or deletes one of these globals may find an unused
+  `def` reading or constructing it silently dropped at `Advanced`, so a
+  load-time error it would have raised does not occur. Since light-cljs-1200,
+  `Advanced` also treats four further classes of pure top-level initializers
+  as inert: (1) reads of the standard non-writable, non-configurable
+  ECMAScript numeric constants on `Math` (`E`, `LN10`, `LN2`, `LOG2E`,
+  `LOG10E`, `PI`, `SQRT1_2`, `SQRT2`) and `Number` (`EPSILON`,
+  `MAX_SAFE_INTEGER`, `MAX_VALUE`, `MIN_SAFE_INTEGER`, `MIN_VALUE`,
+  `NEGATIVE_INFINITY`, `POSITIVE_INFINITY`, `NaN`); (2) fresh `ArrayBuffer`
+  and numeric TypedArray (`Int8Array`, `Uint8Array`, `Uint8ClampedArray`,
+  `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`,
+  `Float64Array`) construction with provably valid constant sizes and aligned
+  offsets up to 65,536 bytes, plus single-index numeric `aset` writes and
+  `aget` reads on such fresh local views (in-bounds constant indices yield
+  `number`, others `number|nil`);
   (3) reads of earlier single-definition, non-dynamic, non-host-path
   top-level `def`/`defonce` bindings whose inert initializer produced an
   immutable scalar (propagating `Retained::pinned` if changeable); and (4)
