@@ -1866,7 +1866,23 @@ across all explicit roots; if `foo.cljc` exists, it loads first as the
 compile-time half and the runtime half follows as one namespace (merging both
 `ns` forms, dropping self-requires in either half, preferring the runtime half's
 docstring/metadata when present, and rejecting cross-half alias/refer conflicts
-or duplicate definitions with both files and positions). Two-file namespaces and
+or duplicate definitions with both files and positions). There is no special
+compile-time-only emission mode for the `.cljc` half: its forms are ordinary
+top-level forms of the same namespace, ordered before the runtime half. Under
+`--optimize advanced`, macro-only helpers, inert/pure `def` initializers,
+constants, and runtime units reached only by macro bodies are dropped (matching
+the single-file `.cljc` equivalent byte-for-byte unless runtime code reads
+source-location metadata such as `(meta #'var)` or embeds a source-hashed
+`gensym` literal); under `--optimize prepare`,
+unused inert definitions are dropped as in a one-file namespace. Top-level
+forms in the compile-time half with observable side effects—such as a `def`
+with an impure initializer or a standalone top-level call (e.g. registering in
+an atom)—are retained and run once at namespace load time in source order
+(compile-time half before runtime half), matching one-file semantics. In chunked
+builds (`--out-dir`), both halves belong to the same namespace and are placed
+together as one namespace (e.g. in the lazy chunk when reached only via
+`light.lazy/loadable`), and `--size-report` attributes bytes to the namespace
+and each half's source file. Two-file namespaces and
 their compilation dependents currently bypass the persistent compiler cache
 (`two-file-namespace`) until two-file cache keys and artifacts are added. When
 no runtime half exists, `foo.cljc` is loaded alone as the whole namespace.
