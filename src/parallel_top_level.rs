@@ -24,13 +24,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::analyzer::namespace_publication::NamespacePublication;
-use crate::analyzer::{AnalysisOptions, NamespaceAnalysis, NamespaceInput};
+use crate::analyzer::{AnalysisOptions, NamespaceAnalysis, NamespaceInput, SourceHalf};
 use crate::build_services::BuildGuard;
 use crate::compilation_session::{
     CompilationSession, NamespaceOverlayOutput, PoolPolicy, SharedCatalog,
 };
 use crate::macro_host::{MacroHost, NamespaceMetadata, UnitRecording};
-use crate::{AnalysisError, CollectionKind, NodeId, NodeKind};
+use crate::{AnalysisError, CollectionKind, NodeId, NodeKind, SyntaxTree};
 
 use super::{NamespaceSource, prepare_source};
 
@@ -66,6 +66,8 @@ enum SlotState {
     },
     Done,
 }
+
+pub(super) type ReadyOutcome = Result<ReadyNamespace, (SourceHalf, AnalysisError)>;
 
 pub(super) struct ReadyNamespace {
     pub(super) publication: NamespacePublication,
@@ -241,31 +243,39 @@ impl ParallelTopLevel {
                 );
             }
             // Also depend on any earlier namespace directly named by a
-            // qualified symbol `ns/sym` or dotted symbol `ns.sym` in the file,
-            // even without an explicit `:require` (allowed in ClojureScript
-            // when loaded earlier).
-            for node in &file.syntax.nodes {
-                if matches!(node.kind, NodeKind::Symbol) {
-                    let text = &file.source[node.span.clone()];
-                    if let Some((prefix, _)) = text.split_once('/')
-                        && !prefix.is_empty()
-                    {
-                        add_dep(
-                            prefix,
-                            &self.ns_index,
-                            &mut self.dependents,
-                            &mut self.unmet_deps,
-                        );
-                    } else if let Some((prefix, member)) = text.rsplit_once('.')
-                        && !prefix.is_empty()
-                        && !member.is_empty()
-                    {
-                        add_dep(
-                            prefix,
-                            &self.ns_index,
-                            &mut self.dependents,
-                            &mut self.unmet_deps,
-                        );
+            // qualified symbol `ns/sym` or dotted symbol `ns.sym` in either
+            // half, even without an explicit `:require` (allowed in
+            // ClojureScript when loaded earlier).
+            for (source, syntax) in file
+                .compile_half
+                .as_deref()
+                .map(|cljc| (cljc.source.as_str(), &*cljc.syntax))
+                .into_iter()
+                .chain(std::iter::once((file.source.as_str(), &*file.syntax)))
+            {
+                for node in &syntax.nodes {
+                    if matches!(node.kind, NodeKind::Symbol) {
+                        let text = &source[node.span.clone()];
+                        if let Some((prefix, _)) = text.split_once('/')
+                            && !prefix.is_empty()
+                        {
+                            add_dep(
+                                prefix,
+                                &self.ns_index,
+                                &mut self.dependents,
+                                &mut self.unmet_deps,
+                            );
+                        } else if let Some((prefix, member)) = text.rsplit_once('.')
+                            && !prefix.is_empty()
+                            && !member.is_empty()
+                        {
+                            add_dep(
+                                prefix,
+                                &self.ns_index,
+                                &mut self.dependents,
+                                &mut self.unmet_deps,
+                            );
+                        }
                     }
                 }
             }
@@ -528,6 +538,7 @@ impl ParallelTopLevel {
                             let captured_resolution = resolution.clone();
                             job.analyze_overlay(
                                 &input,
+                                file_clone.compile_half_input(),
                                 resolution,
                                 is_entry,
                                 &mut worker_host,
@@ -578,7 +589,7 @@ impl ParallelTopLevel {
                                     }
                                 }
                             }
-                            Err(error) => {
+                            Err((_, error)) => {
                                 if error
                                     .to_string()
                                     .contains(crate::macro_host::NEEDS_ENGINE_SENTINEL)
@@ -631,7 +642,7 @@ impl ParallelTopLevel {
         file: &NamespaceSource,
         analysis: &NamespaceAnalysis,
         macros: &MacroHost,
-    ) -> Result<Option<Result<ReadyNamespace, AnalysisError>>, String> {
+    ) -> Result<Option<ReadyOutcome>, String> {
         self.reap_completed(index);
         if matches!(self.states.get(index), Some(SlotState::Running { .. })) {
             let _wait_trace = crate::compile_trace::wait(index);
@@ -760,32 +771,38 @@ fn classify_top_level(
     macros: &MacroHost,
     warning_mode: bool,
 ) -> TopLevelClass {
-    let mut needs_engine = macros.data_reader_count() > 0
-        && file
-            .syntax
-            .nodes
-            .iter()
-            .any(|node| matches!(node.kind, NodeKind::Tagged { .. }));
-
-    for &root in &file.syntax.roots {
-        match classify_form(file, macros, root, warning_mode) {
-            TopLevelClass::CoordinatorOnly => return TopLevelClass::CoordinatorOnly,
-            TopLevelClass::Engine => needs_engine = true,
-            TopLevelClass::Plain => {}
+    let mut acc = TopLevelClass::Plain;
+    for (source, syntax) in file
+        .compile_half
+        .as_deref()
+        .map(|cljc| (cljc.source.as_str(), &*cljc.syntax))
+        .into_iter()
+        .chain(std::iter::once((file.source.as_str(), &*file.syntax)))
+    {
+        if macros.data_reader_count() > 0
+            && syntax
+                .nodes
+                .iter()
+                .any(|node| matches!(node.kind, NodeKind::Tagged { .. }))
+        {
+            acc = merge_class(acc, TopLevelClass::Engine);
+        }
+        for &root in &syntax.roots {
+            acc = merge_class(
+                acc,
+                classify_form(file, source, syntax, macros, root, warning_mode),
+            );
+            if acc == TopLevelClass::CoordinatorOnly {
+                return TopLevelClass::CoordinatorOnly;
+            }
         }
     }
-    if needs_engine {
-        TopLevelClass::Engine
-    } else {
-        TopLevelClass::Plain
-    }
+    acc
 }
 
-fn metadata_has_macro(file: &NamespaceSource, node: NodeId) -> bool {
-    match &file.syntax.nodes[node.0].kind {
-        NodeKind::Keyword { .. } => {
-            &file.source[file.syntax.nodes[node.0].span.clone()] == ":macro"
-        }
+fn metadata_has_macro(source: &str, syntax: &SyntaxTree, node: NodeId) -> bool {
+    match &syntax.nodes[node.0].kind {
+        NodeKind::Keyword { .. } => &source[syntax.nodes[node.0].span.clone()] == ":macro",
         NodeKind::Collection {
             kind: CollectionKind::Map,
             children,
@@ -793,7 +810,7 @@ fn metadata_has_macro(file: &NamespaceSource, node: NodeId) -> bool {
             .as_chunks::<2>()
             .0
             .iter()
-            .any(|[key, _]| &file.source[file.syntax.nodes[key.0].span.clone()] == ":macro"),
+            .any(|[key, _]| &source[syntax.nodes[key.0].span.clone()] == ":macro"),
         _ => false,
     }
 }
@@ -810,17 +827,19 @@ fn merge_class(a: TopLevelClass, b: TopLevelClass) -> TopLevelClass {
 
 fn classify_form(
     file: &NamespaceSource,
+    source: &str,
+    syntax: &SyntaxTree,
     macros: &MacroHost,
     mut node: NodeId,
     inspect_deferred_bodies: bool,
 ) -> TopLevelClass {
-    while let NodeKind::Metadata { metadata, target } = file.syntax.nodes[node.0].kind {
-        if metadata_has_macro(file, metadata) {
+    while let NodeKind::Metadata { metadata, target } = syntax.nodes[node.0].kind {
+        if metadata_has_macro(source, syntax, metadata) {
             return TopLevelClass::CoordinatorOnly;
         }
         node = target;
     }
-    match &file.syntax.nodes[node.0].kind {
+    match &syntax.nodes[node.0].kind {
         NodeKind::Collection {
             kind: CollectionKind::List,
             children,
@@ -828,16 +847,16 @@ fn classify_form(
             let Some(&head) = children.first() else {
                 return TopLevelClass::Plain;
             };
-            let head_unwrapped = unwrap_meta(file, head);
-            if !matches!(file.syntax.nodes[head_unwrapped.0].kind, NodeKind::Symbol) {
+            let head_unwrapped = unwrap_meta(syntax, head);
+            if !matches!(syntax.nodes[head_unwrapped.0].kind, NodeKind::Symbol) {
                 return children.iter().fold(TopLevelClass::Plain, |acc, &child| {
                     merge_class(
                         acc,
-                        classify_form(file, macros, child, inspect_deferred_bodies),
+                        classify_form(file, source, syntax, macros, child, inspect_deferred_bodies),
                     )
                 });
             }
-            let op = &file.source[file.syntax.nodes[head_unwrapped.0].span.clone()];
+            let op = &source[syntax.nodes[head_unwrapped.0].span.clone()];
             let unqualified = op
                 .strip_prefix("cljs.core/")
                 .or_else(|| op.strip_prefix("clojure.core/"))
@@ -851,7 +870,14 @@ fn classify_form(
                         .fold(TopLevelClass::Plain, |acc, &child| {
                             merge_class(
                                 acc,
-                                classify_form(file, macros, child, inspect_deferred_bodies),
+                                classify_form(
+                                    file,
+                                    source,
+                                    syntax,
+                                    macros,
+                                    child,
+                                    inspect_deferred_bodies,
+                                ),
                             )
                         });
                 }
@@ -859,9 +885,8 @@ fn classify_form(
                 "def" | "defn" | "defn-" | "defonce" | "declare" | "defprotocol" | "defrecord"
                 | "deftype" | "extend-type" | "extend-protocol" | "defmulti" | "defmethod" => {
                     if let Some(&name_node) = children.get(1)
-                        && let NodeKind::Metadata { metadata, .. } =
-                            file.syntax.nodes[name_node.0].kind
-                        && metadata_has_macro(file, metadata)
+                        && let NodeKind::Metadata { metadata, .. } = syntax.nodes[name_node.0].kind
+                        && metadata_has_macro(source, syntax, metadata)
                     {
                         return TopLevelClass::CoordinatorOnly;
                     }
@@ -871,7 +896,10 @@ fn classify_form(
                     return children[1..]
                         .iter()
                         .fold(TopLevelClass::Plain, |acc, &child| {
-                            merge_class(acc, classify_form(file, macros, child, true))
+                            merge_class(
+                                acc,
+                                classify_form(file, source, syntax, macros, child, true),
+                            )
                         });
                 }
                 _ => {}
@@ -886,7 +914,7 @@ fn classify_form(
             for &child in &children[1..] {
                 acc = merge_class(
                     acc,
-                    classify_form(file, macros, child, inspect_deferred_bodies),
+                    classify_form(file, source, syntax, macros, child, inspect_deferred_bodies),
                 );
                 if acc == TopLevelClass::CoordinatorOnly {
                     return acc;
@@ -898,7 +926,7 @@ fn classify_form(
             children.iter().fold(TopLevelClass::Plain, |acc, &child| {
                 merge_class(
                     acc,
-                    classify_form(file, macros, child, inspect_deferred_bodies),
+                    classify_form(file, source, syntax, macros, child, inspect_deferred_bodies),
                 )
             })
         }
@@ -906,21 +934,21 @@ fn classify_form(
             if *kind == crate::PrefixKind::Quote {
                 TopLevelClass::Plain
             } else {
-                classify_form(file, macros, *form, inspect_deferred_bodies)
+                classify_form(file, source, syntax, macros, *form, inspect_deferred_bodies)
             }
         }
         NodeKind::Tagged { form, .. } => {
-            classify_form(file, macros, *form, inspect_deferred_bodies)
+            classify_form(file, source, syntax, macros, *form, inspect_deferred_bodies)
         }
         NodeKind::NamespacedMap { map, .. } => {
-            classify_form(file, macros, *map, inspect_deferred_bodies)
+            classify_form(file, source, syntax, macros, *map, inspect_deferred_bodies)
         }
         _ => TopLevelClass::Plain,
     }
 }
 
-fn unwrap_meta(file: &NamespaceSource, mut node: NodeId) -> NodeId {
-    while let NodeKind::Metadata { target, .. } = file.syntax.nodes[node.0].kind {
+fn unwrap_meta(syntax: &SyntaxTree, mut node: NodeId) -> NodeId {
+    while let NodeKind::Metadata { target, .. } = syntax.nodes[node.0].kind {
         node = target;
     }
     node

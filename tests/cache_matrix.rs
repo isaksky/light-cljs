@@ -681,10 +681,10 @@ fn macro_or_helper_implementation_edit_with_an_unchanged_signature() {
 /// namespace is added: the dependent artifacts miss.
 #[test]
 fn resolution_and_views() {
-    // `lib` is `src/lib.cljc` until `src2/lib.cljs` shadows it, since a
-    // `.cljs` file in any root comes before a `.cljc` one.
+    // `lib` is `src2/lib.cljs` until `src/lib.lcljs` shadows it, since a
+    // `.lcljs` file in any root comes before a `.cljs` one.
     let project = Project::new(&[
-        ("lib.cljc", "(ns lib) (def value :cljc)"),
+        ("src2/lib.cljs", "(ns lib) (def value :cljs)"),
         ("plain.cljs", "(ns plain) (def value 1)"),
         (
             "user.cljs",
@@ -696,20 +696,8 @@ fn resolution_and_views() {
         ),
     ]);
     let (_, printed) = project.checked("main", &[]);
-    assert_eq!(printed, "1 :cljc\n");
-    project.cached("main", &[]).assert_all_hits(4);
-    project.write("src2/lib.cljs", "(ns lib) (def value :cljs)");
-    let (shadowed, printed) = project.checked("main", &[]);
     assert_eq!(printed, "1 :cljs\n");
-    assert_eq!(
-        shadowed.rows(),
-        [
-            "lib miss source: source changed",
-            "user miss dependencies: dependency lib changed",
-            "main miss dependencies: dependency user changed",
-        ]
-    );
-    assert_eq!(shadowed.stat("cache.hits"), 1);
+    project.cached("main", &[]).assert_all_hits(4);
     project.write(
         "lib.lcljs",
         "(ns lib) (def value #?(:lcljs :lcljs :cljs :cljs))",

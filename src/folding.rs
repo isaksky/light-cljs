@@ -4498,6 +4498,7 @@ impl<'p> Folder<'p> {
             span: template.span.clone(),
             context: template.context,
             source_index: template.source_index,
+            compile_half: template.compile_half,
         };
         let pos = self.position_of(like);
         let id = ExprId(self.base_exprs + self.new_exprs.len());
@@ -4892,6 +4893,7 @@ mod tests {
             span: program.exprs[let_idx].span.clone(),
             source_index: program.exprs[let_idx].source_index,
             context: program.exprs[let_idx].context,
+            compile_half: program.exprs[let_idx].compile_half,
         };
         let do_id = ExprId(program.exprs.len());
         program.exprs.push(do_expr);
@@ -5158,6 +5160,7 @@ mod tests {
             span: base.exprs[inner_root.0].span.clone(),
             context: base.exprs[inner_root.0].context,
             source_index: base.exprs[inner_root.0].source_index,
+            compile_half: base.exprs[inner_root.0].compile_half,
         };
         let new_root = ExprId(base.exprs.len());
         base.exprs.push(wrapper);

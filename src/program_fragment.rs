@@ -807,6 +807,7 @@ fn compact_resolution_snapshot(program: &Program) -> Program {
         span: 0..0,
         context: ExprContext::Value,
         source_index: 0,
+        compile_half: false,
     });
     snapshot
 }
@@ -1017,6 +1018,7 @@ pub(crate) fn extend_interactive_snapshot(
         span: 0..0,
         context: ExprContext::Value,
         source_index: 0,
+        compile_half: false,
     });
     let mut snapshot = Program {
         namespaces: program.namespaces.clone(),
@@ -2271,6 +2273,7 @@ mod tests {
             span: 0..0,
             context: ExprContext::Value,
             source_index: 0,
+            compile_half: false,
         });
         target.root = ExprId(target.exprs.len() - 1);
         // The program goes in on stdin: Windows caps a command line at 32 KiB.
@@ -2345,6 +2348,7 @@ mod tests {
             span: 0..0,
             context: ExprContext::Value,
             source_index: 0,
+            compile_half: false,
         });
         target.root = ExprId(target.exprs.len() - 1);
         #[cfg(light_v8)]

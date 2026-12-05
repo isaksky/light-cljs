@@ -58,6 +58,8 @@ pub(crate) struct InteractiveCompiler {
     /// ([`crate::dev_session`]): a syntax quote qualifies them as its own, as
     /// when the file is read form by form ([`Self::resolve_binding`]).
     pub(crate) defined_ahead: std::collections::HashSet<String>,
+    /// Two-file compile/runtime half state while loading a two-file namespace.
+    pub(crate) two_file: Option<crate::analyzer::TwoFileState>,
     /// `light.build` serves the compiler for its whole life: every form it
     /// reads, analyzes or expands is compile time, with its current
     /// namespace as the expansion site ([`Self::build_site`]).
@@ -102,6 +104,7 @@ impl InteractiveCompiler {
             hook_definitions: Default::default(),
             hook_changes: None,
             defined_ahead: Default::default(),
+            two_file: None,
         }
     }
     pub(crate) fn namespace(&self) -> &str {
@@ -482,6 +485,8 @@ impl InteractiveCompiler {
                     message: warning.message,
                     span: warning.span,
                     source_index: 0,
+                    file: None,
+                    compile_half: false,
                 }));
             }
             return Ok(Some(form));
@@ -636,6 +641,7 @@ impl InteractiveCompiler {
             self.options,
             warnings,
             ahead,
+            (!ahead).then_some(&mut self.two_file),
         )
     }
     /// Retain the program of a form [`Self::analyze_form`] analyzed.
@@ -1387,6 +1393,8 @@ impl InteractiveCompiler {
                 ),
                 span: spec.span().bytes(),
                 source_index: 0,
+                file: None,
+                compile_half: false,
             });
         }
         for (local, target) in bindings {

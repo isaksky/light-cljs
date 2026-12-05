@@ -99,8 +99,10 @@ JavaScript Number semantics.
   `apply`ing, dereferencing or assigning it is a located phase error.
 - Ordinary `:require` (with `:as`, `:refer`, `:rename`) imports both macros and
   runtime functions from the same namespace, and macros can call that
-  namespace's ordinary helpers. Source lookup prefers `.lcljs`, then `.cljs`,
-  then `.cljc` and never loads `.clj`; legacy macro-import clauses get migration
+  namespace's ordinary helpers. Source lookup resolves the runtime half from
+  `.lcljs`, then `.cljs`, pairing it with `.cljc` loaded first as the
+  compile-time half when present (or `.cljc` alone as the whole namespace), and
+  never loads `.clj`; legacy macro-import clauses get migration
   diagnostics. Both phases select the first matching `:lcljs`, `:cljs`, or
   `:default` branch in source order of `.lcljs`/`.cljc` reader conditionals;
   `.cljs` files reject reader conditionals.

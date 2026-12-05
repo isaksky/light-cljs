@@ -148,18 +148,18 @@ fn isolated_copy_loads_only_explicit_cljs_and_cljc_roots() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no source provider for helper"));
-    dir.write("helper.cljs", "(ns helper) (def n 9)");
+    dir.write("helper.cljs", "(ns helper) (def m 9)");
     ok(
         run(
             &[
                 "--source-paths",
                 dir.0.to_str().unwrap(),
                 "-e",
-                "(require 'helper) helper/n",
+                "(require 'helper) [helper/n helper/m]",
             ],
             "",
         ),
-        "9\n",
+        "[40 9]\n",
     );
 }
 
@@ -1201,5 +1201,76 @@ fn lcljs_script_file_source_precedence_and_help_text() {
     assert!(
         help_text.contains("poll the .lcljs, .cljs\nand .cljc files under the source roots"),
         "{help_text}"
+    );
+}
+
+#[cfg(light_v8)]
+#[test]
+fn scripts_load_two_file_namespaces_and_reject_cross_half_duplicates() {
+    let dir = Directory::new();
+    fs::create_dir_all(dir.0.join("app")).unwrap();
+    dir.write(
+        "app/foo.cljc",
+        "(ns app.foo)\n\
+         (defn scale [n] (* n 2))\n\
+         (defmacro twice [x] `(+ (scale ~x) ~x))\n",
+    );
+    dir.write(
+        "app/foo.cljs",
+        "(ns app.foo (:require [app.foo]))\n\
+         (defn compute [n] (twice n))\n\
+         (defn -main [s] (println (compute (js/Number s))))\n",
+    );
+    ok(
+        run(
+            &[
+                "--source-paths",
+                dir.0.to_str().unwrap(),
+                "-e",
+                "(require '[app.foo :refer [twice compute]]) [(twice 3) (compute 4)]",
+            ],
+            "",
+        ),
+        "[9 12]\n",
+    );
+    ok(
+        run(
+            &[
+                "--source-paths",
+                dir.0.to_str().unwrap(),
+                "-m",
+                "app.foo",
+                "5",
+            ],
+            "",
+        ),
+        "15\n",
+    );
+
+    // Cross-half duplicate definition (both direct and macro-generated) fails
+    // naming both files and positions.
+    let dup_dir = Directory::new();
+    fs::create_dir_all(dup_dir.0.join("app")).unwrap();
+    dup_dir.write(
+        "app/dup.cljc",
+        "(ns app.dup)\n(def x 1)\n(defmacro mk [] '(def x 2))\n",
+    );
+    dup_dir.write("app/dup.cljs", "(ns app.dup)\n(mk)\n");
+    let out = run(
+        &[
+            "--source-paths",
+            dup_dir.0.to_str().unwrap(),
+            "-e",
+            "(require '[app.dup])",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("app.dup/x is defined in both halves:")
+            && stderr.contains("app/dup.cljc:2:")
+            && stderr.contains("app/dup.cljs:2:"),
+        "{stderr}"
     );
 }

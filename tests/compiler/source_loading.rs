@@ -283,8 +283,8 @@ fn extension_precedence_and_ambiguity_across_roots() {
             "app/main.cljs",
             "(ns app.main (:require [app.both :as both] [app.portable :as p]))\n(pr-str [both/x p/y])\n",
         )
+        .write(0, "app/both.lcljs", "(ns app.both)\n(def x :lcljs)\n")
         .write(0, "app/both.cljs", "(ns app.both)\n(def x :cljs)\n")
-        .write(0, "app/both.cljc", "(ns app.both)\n(def x :cljc)\n")
         .write(
             1,
             "app/portable.cljc",
@@ -293,15 +293,15 @@ fn extension_precedence_and_ambiguity_across_roots() {
     let made = loaded(&roots, "app.main");
     assert_eq!(
         order(&made),
-        ["/app/both.cljs", "/app/portable.cljc", "/app/main.cljs"]
+        ["/app/both.lcljs", "/app/portable.cljc", "/app/main.cljs"]
     );
     let (js, _, _, warnings) = made.as_ref().expect("compiles");
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
         crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
-        "[:cljs :js]\n"
+        "[:lcljs :js]\n"
     );
-    roots.write(1, "app/both.cljs", "(ns app.both)\n(def x :other)\n");
+    roots.write(1, "app/both.lcljs", "(ns app.both)\n(def x :other)\n");
     let made = loaded(&roots, "app.main");
     assert!(
         error_message(&made).starts_with("ambiguous namespace app.both: "),
@@ -617,7 +617,6 @@ fn lcljs_precedes_cljs_in_one_root_without_opening_cljs() {
     fs::write(&cljs_path, [0xff, 0xfe, 0xfd]).unwrap();
     roots
         .write(0, "a/foo.lcljs", "(ns a.foo)\n(def value :from-lcljs)\n")
-        .write(0, "a/foo.cljc", "(ns a.foo)\n(def value :from-cljc)\n")
         .write(
             0,
             "app/main.cljs",
@@ -633,10 +632,16 @@ fn lcljs_precedes_cljs_in_one_root_without_opening_cljs() {
     let lookup = manifest.lookup(foo.source.lookup);
     assert_eq!(
         lookup.candidates,
-        [Candidate {
-            path: roots.canonical()[0].join("a/foo.lcljs"),
-            present: true,
-        }]
+        [
+            Candidate {
+                path: roots.canonical()[0].join("a/foo.lcljs"),
+                present: true,
+            },
+            Candidate {
+                path: roots.canonical()[0].join("a/foo.cljc"),
+                present: false,
+            },
+        ]
     );
     assert_eq!(
         crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
@@ -673,6 +678,14 @@ fn lcljs_in_one_root_overrides_cljs_in_another_without_ambiguity() {
             Candidate {
                 path: canonical[1].join("a/foo.lcljs"),
                 present: true,
+            },
+            Candidate {
+                path: canonical[0].join("a/foo.cljc"),
+                present: false,
+            },
+            Candidate {
+                path: canonical[1].join("a/foo.cljc"),
+                present: false,
             },
         ]
     );
@@ -770,4 +783,712 @@ fn lcljs_in_source_root_overrides_bundled_library() {
         crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
         "[:overridden-zip [1 2]]\n"
     );
+}
+
+#[test]
+fn two_file_cljc_and_cljs_macros_helpers_and_consumer_require() {
+    let roots = Roots::new(1);
+    roots
+        .write(
+            0,
+            "app/foo.cljc",
+            "(ns app.foo)\n\
+             (defn scale [n] (* n 2))\n\
+             (defmacro twice [x] `(+ (scale ~x) ~x))\n\
+             #?(:clj (def jvm-only :never) :cljs (def tag :from-cljc))\n",
+        )
+        .write(
+            0,
+            "app/foo.cljs",
+            "(ns app.foo)\n\
+             (def init-val (twice 5))\n\
+             (defn compute [n] (twice n))\n",
+        )
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [app.foo :as f :refer [twice compute]]))\n\
+             (pr-str [(twice 3) (compute 4) (f/scale 5) f/init-val f/tag])\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, files, _, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["foo.cljs", "main.cljs"]
+    );
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[9 12 10 15 :from-cljc]\n"
+    );
+}
+
+#[test]
+fn two_file_lcljs_and_cljc_does_not_read_cljs_supports_cross_root_and_rejects_ambiguous_cljc() {
+    let roots = Roots::new(2);
+    // Invalid UTF-8 in foo.cljs and bar.clj proves neither is ever read.
+    let cljs_path = roots.0[0].join("app/foo.cljs");
+    fs::create_dir_all(cljs_path.parent().unwrap()).unwrap();
+    fs::write(&cljs_path, [0xff, 0xfe, 0xfd]).unwrap();
+    let clj_path = roots.0[0].join("app/bar.clj");
+    fs::write(&clj_path, [0xff, 0xfe, 0xfd]).unwrap();
+    roots
+        .write(
+            0,
+            "app/foo.cljc",
+            "(ns app.foo)\n\
+             (defmacro twice [x] `(+ ~x ~x))\n",
+        )
+        .write(
+            1,
+            "app/foo.lcljs",
+            "(ns app.foo)\n\
+             (defn run [n] #?(:lcljs (twice n) :cljs (nonexistent)))\n",
+        )
+        .write(0, "app/bar.cljs", "(ns app.bar)\n(def b 42)\n")
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [app.foo :refer [twice run]] [app.bar :as bar]))\n\
+             (pr-str [(twice 7) (run 10) bar/b])\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, _, _, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[14 20 42]\n"
+    );
+
+    // A second app/foo.cljc in root 1 is an ambiguous namespace error even
+    // though app/foo.lcljs resolved cleanly.
+    roots.write(1, "app/foo.cljc", "(ns app.foo)\n(def extra 1)\n");
+    let made = loaded(&roots, "app.main");
+    let msg = error_message(&made);
+    assert!(
+        msg.starts_with("ambiguous namespace app.foo: "),
+        "expected ambiguous namespace error, got: {msg}"
+    );
+    assert!(msg.contains("app/foo.cljc"), "{msg}");
+}
+
+#[test]
+fn two_file_ns_form_union_self_require_and_metadata_precedence() {
+    let roots = Roots::new(1);
+    roots
+        .write(0, "app/dep_a.cljs", "(ns app.dep-a)\n(def a 10)\n")
+        .write(0, "app/dep_b.cljs", "(ns app.dep-b)\n(def b 20)\n")
+        .write(
+            0,
+            "app/both_meta.cljc",
+            "(ns ^{:from :cljc :only-cljc true} app.both-meta\n\
+               \"cljc doc\"\n\
+               (:refer-clojure :exclude [inc] :rename {count cnt})\n\
+               (:require [app.dep-a :as da :refer [a]]\n\
+                         [app.both-meta :as self]))\n\
+             (defmacro ns-info []\n\
+               (let [ns-map (:ns &env)\n\
+                     m (meta (:name ns-map))]\n\
+                 {:doc (:doc ns-map)\n\
+                  :from (:from m)\n\
+                  :only-cljc (:only-cljc m)\n\
+                  :only-rt (:only-rt m)}))\n\
+             (defmacro add-a [x] `(+ ~x a))\n",
+        )
+        .write(
+            0,
+            "app/both_meta.cljs",
+            "(ns ^{:from :rt :only-rt true} app.both-meta\n\
+               \"runtime doc\"\n\
+               (:refer-clojure :exclude [dec] :rename {first fst})\n\
+               (:require [app.dep-b :as db :refer [b]]\n\
+                         [app.both-meta :refer [add-a]]))\n\
+             (defn inc [x] (+ x 100))\n\
+             (defn dec [x] (- x 100))\n\
+             (def info (ns-info))\n\
+             (def vals-check [(add-a 1) da/a db/b b (cnt [1 2 3]) (fst [9 8]) (inc 1) (dec 1) (self/inc 2)])\n",
+        )
+        .write(
+            0,
+            "app/cljc_meta.cljc",
+            "(ns ^{:tag :from-cljc} app.cljc-meta\n\
+               \"cljc fallback doc\"\n\
+               (:require-global [Math]))\n\
+             (defmacro ns-info []\n\
+               (let [ns-map (:ns &env)\n\
+                     m (meta (:name ns-map))]\n\
+                 {:doc (:doc ns-map) :tag (:tag m)}))\n",
+        )
+        .write(
+            0,
+            "app/cljc_meta.cljs",
+            "(ns app.cljc-meta\n\
+               (:require [app.cljc-meta]))\n\
+             (def info (ns-info))\n\
+             (def floor-val (.floor Math 3.7))\n",
+        )
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [app.both-meta :as bm] [app.cljc-meta :as cm]))\n\
+             (pr-str [bm/info bm/vals-check cm/info cm/floor-val])\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, _, _, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[{:doc \"runtime doc\", :from :rt, :only-cljc nil, :only-rt true} [11 10 20 20 3 9 101 -99 102] {:doc \"cljc fallback doc\", :tag :from-cljc} 3]\n"
+    );
+}
+
+#[test]
+fn two_file_ns_header_errors_report_both_files_and_positions() {
+    // 1. Namespace name/path mismatch in .cljc half and in runtime half.
+    {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/bad.cljc", "(ns app.wrong)\n")
+            .write(0, "app/bad.cljs", "(ns app.bad)\n")
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.bad]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(
+            err.path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("app/bad.cljc")),
+            "{err:?}"
+        );
+        assert_eq!(err.line_column, Some((1, 5)));
+        assert!(
+            err.message.contains(
+                "declared namespace app.wrong does not match requested namespace app.bad"
+            ),
+            "{err}"
+        );
+    }
+    {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/bad.cljc", "(ns app.bad)\n")
+            .write(0, "app/bad.cljs", "(ns app.wrong)\n")
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.bad]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(
+            err.path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("app/bad.cljs")),
+            "{err:?}"
+        );
+        assert_eq!(err.line_column, Some((1, 5)));
+        assert!(
+            err.message.contains(
+                "declared namespace app.wrong does not match requested namespace app.bad"
+            ),
+            "{err}"
+        );
+    }
+
+    // 2. Conflicting alias across halves names both files and line:col.
+    {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/a.cljs", "(ns app.a) (def x 1)")
+            .write(0, "app/b.cljs", "(ns app.b) (def x 2)")
+            .write(
+                0,
+                "app/foo.cljc",
+                "(ns app.foo\n  (:require [app.a :as dep]))\n",
+            )
+            .write(
+                0,
+                "app/foo.cljs",
+                "(ns app.foo\n  (:require [app.b :as dep]))\n",
+            )
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(
+            err.message.contains("conflicting namespace alias dep"),
+            "{err}"
+        );
+        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
+        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+    }
+
+    // 3. Conflicting :refer across halves names both files and line:col.
+    {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/a.cljs", "(ns app.a) (def x 1)")
+            .write(0, "app/b.cljs", "(ns app.b) (def x 2)")
+            .write(
+                0,
+                "app/foo.cljc",
+                "(ns app.foo\n  (:require [app.a :refer [x]]))\n",
+            )
+            .write(
+                0,
+                "app/foo.cljs",
+                "(ns app.foo\n  (:require [app.b :refer [x]]))\n",
+            )
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(err.message.contains("conflicting refer x"), "{err}");
+        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
+        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+    }
+
+    // 4. Conflicting :refer-clojure :rename across halves names both files.
+    {
+        let roots = Roots::new(1);
+        roots
+            .write(
+                0,
+                "app/foo.cljc",
+                "(ns app.foo\n  (:refer-clojure :rename {count size}))\n",
+            )
+            .write(
+                0,
+                "app/foo.cljs",
+                "(ns app.foo\n  (:refer-clojure :rename {first size}))\n",
+            )
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(err.message.contains("conflicting refer size"), "{err}");
+        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
+        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+    }
+
+    // 5. Conflicting :import global across halves names both files.
+    {
+        let roots = Roots::new(1);
+        roots
+            .write(
+                0,
+                "app/foo.cljc",
+                "(ns app.foo\n  (:require-global [Math :as M]))\n",
+            )
+            .write(
+                0,
+                "app/foo.cljs",
+                "(ns app.foo\n  (:require-global [Date :as M]))\n",
+            )
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(err.message.contains("conflicting global refer M"), "{err}");
+        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
+        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+    }
+
+    // 6. Retired macro clauses remain errors in both halves (including self-require).
+    for (cljc, cljs, expected_file) in [
+        (
+            "(ns app.foo (:require-macros [app.foo]))\n",
+            "(ns app.foo)\n",
+            "app/foo.cljc",
+        ),
+        (
+            "(ns app.foo)\n",
+            "(ns app.foo (:require-macros [app.foo]))\n",
+            "app/foo.cljs",
+        ),
+        (
+            "(ns app.foo)\n",
+            "(ns app.foo (:require [app.foo :include-macros true]))\n",
+            "app/foo.cljs",
+        ),
+        (
+            "(ns app.foo (:use-macros [app.foo :only [m]]))\n",
+            "(ns app.foo)\n",
+            "app/foo.cljc",
+        ),
+        (
+            "(ns app.foo)\n",
+            "(ns app.foo (:require [app.foo :refer-macros [m]]))\n",
+            "app/foo.cljs",
+        ),
+    ] {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/foo.cljc", cljc)
+            .write(0, "app/foo.cljs", cljs)
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(
+            err.path
+                .as_ref()
+                .is_some_and(|p| p.ends_with(expected_file)),
+            "expected {expected_file}, got {err:?}"
+        );
+        assert!(err.message.contains("is retired; import macros"), "{err}");
+    }
+}
+
+#[test]
+fn two_file_duplicate_definitions_and_phase_conflicts_report_both_files() {
+    // 1. Duplicate def / defn / defmacro / defprotocol / deftype across halves.
+    for (cljc, cljs, name) in [
+        (
+            "(ns app.foo)\n(def x 1)\n",
+            "(ns app.foo)\n(def x 2)\n",
+            "app.foo/x",
+        ),
+        (
+            "(ns app.foo)\n(defn f [a] a)\n",
+            "(ns app.foo)\n(defn f [a] (+ a 1))\n",
+            "app.foo/f",
+        ),
+        (
+            "(ns app.foo)\n(defmacro m [x] x)\n",
+            "(ns app.foo)\n(defmacro m [x] `(+ ~x 1))\n",
+            "app.foo/m",
+        ),
+        (
+            "(ns app.foo)\n(defprotocol P (p [this]))\n",
+            "(ns app.foo)\n(defprotocol P (p [this]))\n",
+            "app.foo/P",
+        ),
+        (
+            "(ns app.foo)\n(deftype T [a])\n",
+            "(ns app.foo)\n(deftype T [a])\n",
+            "app.foo/T",
+        ),
+        // Macro-generated duplicate definition in runtime half.
+        (
+            "(ns app.foo)\n(def x 1)\n(defmacro mk [] '(def x 2))\n",
+            "(ns app.foo)\n(mk)\n",
+            "app.foo/x",
+        ),
+    ] {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/foo.cljc", cljc)
+            .write(0, "app/foo.cljs", cljs)
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(
+            err.message
+                .contains(&format!("{name} is defined in both halves:")),
+            "expected duplicate def for {name}, got: {err}"
+        );
+        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
+        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        assert!(
+            err.path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("app/foo.cljs")),
+            "{err:?}"
+        );
+    }
+
+    // 2. Forward (declare f) in .cljc + (defn f ...) in .cljs is allowed.
+    {
+        let roots = Roots::new(1);
+        roots
+            .write(
+                0,
+                "app/foo.cljc",
+                "(ns app.foo)\n(declare helper)\n(defmacro call-it [x] `(helper ~x))\n",
+            )
+            .write(
+                0,
+                "app/foo.cljs",
+                "(ns app.foo)\n(defn helper [x] (* x 3))\n(def out (call-it 7))\n",
+            )
+            .write(
+                0,
+                "app/main.cljs",
+                "(ns app.main (:require [app.foo :as foo]))\nfoo/out\n",
+            );
+        let made = loaded(&roots, "app.main");
+        let (js, _, _, _) = made.as_ref().expect("declare + defn compiles");
+        assert_eq!(
+            crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+            "21\n"
+        );
+    }
+
+    // 3. Macro in .cljc + ordinary Var in .cljs, and ordinary Var in .cljc + macro in .cljs.
+    for (cljc, cljs) in [
+        (
+            "(ns app.foo)\n(defmacro clash [x] x)\n",
+            "(ns app.foo)\n(defn clash [x] x)\n",
+        ),
+        (
+            "(ns app.foo)\n(defn clash [x] x)\n",
+            "(ns app.foo)\n(defmacro clash [x] x)\n",
+        ),
+    ] {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/foo.cljc", cljc)
+            .write(0, "app/foo.cljs", cljs)
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(
+            err.message
+                .contains("binding app.foo/clash cannot change between an ordinary Var and a compile-time macro"),
+            "{err}"
+        );
+        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
+        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+    }
+}
+
+#[test]
+fn two_file_diagnostics_warnings_var_metadata_and_reflection() {
+    // 1. Compile errors (both top-level and inside deferred defn) report the right half.
+    for (cljc, cljs, expected_file, expected_lc) in [
+        (
+            "(ns app.foo)\n(def x (let [a]))\n",
+            "(ns app.foo)\n(def y 1)\n",
+            "app/foo.cljc",
+            (2, 8),
+        ),
+        (
+            "(ns app.foo)\n(defn f [] (let [a]))\n",
+            "(ns app.foo)\n(def y 1)\n",
+            "app/foo.cljc",
+            (2, 12),
+        ),
+        (
+            "(ns app.foo)\n(def x 1)\n",
+            "(ns app.foo)\n(def y (let [a]))\n",
+            "app/foo.cljs",
+            (2, 8),
+        ),
+        (
+            "(ns app.foo)\n(def x 1)\n",
+            "(ns app.foo)\n(defn g [] (let [a]))\n",
+            "app/foo.cljs",
+            (2, 12),
+        ),
+    ] {
+        let roots = Roots::new(1);
+        roots
+            .write(0, "app/foo.cljc", cljc)
+            .write(0, "app/foo.cljs", cljs)
+            .write(0, "app/main.cljs", "(ns app.main (:require [app.foo]))\n");
+        let made = loaded(&roots, "app.main");
+        let err = error(&made);
+        assert!(
+            err.path
+                .as_ref()
+                .is_some_and(|p| p.ends_with(expected_file)),
+            "expected {expected_file}, got {err:?}"
+        );
+        assert_eq!(err.line_column, Some(expected_lc), "{err:?}");
+    }
+
+    // 2. Warnings, Var :file/:line/:column metadata, and ns-interns/ns-publics/all-ns.
+    let roots = Roots::new(1);
+    roots
+        .write(
+            0,
+            "app/foo.cljc",
+            "(ns app.foo)\n\
+             (def from-cljc #?(:cljs 1 :lcljs 2))\n\
+             (defn warn-cljc [] missing-in-cljc)\n\
+             (defmacro make-var [sym v] `(def ~sym ~v))\n",
+        )
+        .write(
+            0,
+            "app/foo.lcljs",
+            "(ns app.foo)\n\
+             (def from-lcljs #?(:cljs 10 :lcljs 20))\n\
+             (make-var from-macro 30)\n\
+             (defn warn-lcljs [] missing-in-lcljs)\n",
+        )
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [app.foo :as foo]))\n\
+             (let [m1 (meta #'foo/from-cljc)\n\
+                   m2 (meta #'foo/from-lcljs)\n\
+                   m3 (meta #'foo/from-macro)\n\
+                   interns (set (keys (ns-interns 'app.foo)))\n\
+                   publics (set (keys (ns-publics 'app.foo)))\n\
+                   matching-ns (count (filter #(= 'app.foo (ns-name %)) (all-ns)))]\n\
+               (pr-str [(.endsWith (:file m1) \"app/foo.cljc\") (:line m1)\n\
+                        (.endsWith (:file m2) \"app/foo.lcljs\") (:line m2)\n\
+                        (.endsWith (:file m3) \"app/foo.lcljs\") (:line m3)\n\
+                        (contains? interns 'from-cljc) (contains? interns 'from-lcljs) (contains? interns 'from-macro)\n\
+                        (contains? publics 'from-cljc) (contains? publics 'from-lcljs)\n\
+                        matching-ns]))\n",
+        );
+    let made = loaded(&roots, "app.main");
+    let (js, _, _, warnings) = made.as_ref().expect("compiles");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        "[true 2 true 2 true 3 true true true true true 1]\n"
+    );
+    let cljc_warnings: Vec<_> = warnings
+        .iter()
+        .filter(|w| {
+            w.file
+                .as_deref()
+                .is_some_and(|f| f.ends_with("app/foo.cljc"))
+        })
+        .map(|w| w.kind)
+        .collect();
+    let lcljs_warnings: Vec<_> = warnings
+        .iter()
+        .filter(|w| {
+            w.file
+                .as_deref()
+                .is_some_and(|f| f.ends_with("app/foo.lcljs"))
+        })
+        .map(|w| w.kind)
+        .collect();
+    assert_eq!(
+        cljc_warnings,
+        ["unreachable-reader-branch", "undeclared-var"],
+        "{warnings:?}"
+    );
+    assert_eq!(
+        lcljs_warnings,
+        ["unreachable-reader-branch", "undeclared-var"],
+        "{warnings:?}"
+    );
+
+    // CLI --warnings stderr prints each warning with its own half's file path.
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "compile",
+            "--no-cache",
+            "--warnings",
+            "--entry",
+            "app.main",
+            "--source-paths",
+        ])
+        .arg(roots.0[0].path())
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let stderr = String::from_utf8(cli.stderr).unwrap();
+    assert!(
+        stderr.contains("[unreachable-reader-branch]")
+            && stderr.contains("[undeclared-var]")
+            && stderr.contains("app/foo.cljc, source 0,")
+            && stderr.contains("app/foo.lcljs, source 0,"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn two_file_multi_namespace_jobs_1_and_4_and_release_cli() {
+    let roots = Roots::new(1);
+    roots
+        .write(
+            0,
+            "app/log.cljs",
+            "(ns app.log)\n(def events (atom []))\n(defn note! [e] (swap! events conj e) e)\n",
+        )
+        .write(
+            0,
+            "app/m1.cljc",
+            "(ns app.m1 (:require [app.log :as log]))\n\
+             (log/note! :m1-cljc)\n\
+             (defn h1 [x] (+ x 1))\n\
+             (defmacro wrap1 [x] `(h1 ~x))\n",
+        )
+        .write(
+            0,
+            "app/m1.cljs",
+            "(ns app.m1 (:require [app.log :as log]))\n\
+             (log/note! :m1-cljs)\n\
+             (defn f1 [x] (wrap1 (* x 2)))\n\
+             (defn f1b [x] (+ (f1 x) (h1 x)))\n",
+        )
+        .write(
+            0,
+            "app/m2.cljc",
+            "(ns app.m2 (:require [app.log :as log] [app.m1 :refer [wrap1]]))\n\
+             (log/note! :m2-cljc)\n\
+             (defn h2 [x] (wrap1 (+ x 10)))\n\
+             (defmacro wrap2 [x] `(h2 ~x))\n",
+        )
+        .write(
+            0,
+            "app/m2.lcljs",
+            "(ns app.m2 (:require [app.log :as log]))\n\
+             (log/note! #?(:lcljs :m2-lcljs :cljs :wrong))\n\
+             (defn f2 [x] (wrap2 x))\n",
+        )
+        .write(
+            0,
+            "app/m3.cljc",
+            "(ns app.m3 (:require [app.log :as log] [app.m2 :refer [wrap2]]))\n\
+             (log/note! :m3-cljc)\n\
+             (defmacro wrap3 [x] `(+ (wrap2 ~x) 100))\n",
+        )
+        .write(
+            0,
+            "app/m3.cljs",
+            "(ns app.m3 (:require [app.log :as log] [app.m1 :as m1]))\n\
+             (log/note! :m3-cljs)\n\
+             (defn f3 [x] (+ (wrap3 x) (m1/f1b x)))\n",
+        )
+        .write(
+            0,
+            "app/main.cljs",
+            "(ns app.main (:require [app.log :as log] [app.m1 :as m1] [app.m2 :as m2] [app.m3 :as m3]))\n\
+             (pr-str [@log/events (m1/f1b 3) (m2/f2 3) (m3/f3 3)])\n",
+        );
+
+    let expected = "[[:m1-cljc :m1-cljs :m2-cljc :m2-lcljs :m3-cljc :m3-cljs] 11 14 125]\n";
+    let made = loaded(&roots, "app.main");
+    let (js, _, _, warnings) = made.as_ref().expect("compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
+        expected
+    );
+
+    for subcmd in ["compile", "release"] {
+        let mut outputs = Vec::new();
+        for jobs in ["1", "4"] {
+            let cli = std::process::Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+                .args([
+                    subcmd,
+                    "--no-cache",
+                    "--jobs",
+                    jobs,
+                    "--entry",
+                    "app.main",
+                    "--source-paths",
+                ])
+                .arg(roots.0[0].path())
+                .output()
+                .unwrap();
+            assert!(
+                cli.status.success(),
+                "{subcmd} --jobs {jobs} failed: {}",
+                String::from_utf8_lossy(&cli.stderr)
+            );
+            let out_js = String::from_utf8(cli.stdout).unwrap();
+            assert_eq!(
+                crate::canonical_json::node_stdout(&format!("console.log(({out_js}));")),
+                expected,
+                "{subcmd} --jobs {jobs}"
+            );
+            outputs.push(out_js);
+        }
+        assert_eq!(outputs[0], outputs[1], "{subcmd} --jobs 1 vs --jobs 4");
+    }
 }

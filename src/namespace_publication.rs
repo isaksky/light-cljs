@@ -115,15 +115,17 @@ impl NamespaceJob {
     /// private [`crate::compilation_session::CompilationSession`] overlay
     /// (Stage C, light-cljs-1090). Deferred units stay unanalyzed in the
     /// overlay (except in `warning_mode`) until canonical publication.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyze_overlay(
         mut self,
         input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
         resolution: NamespaceResolution,
         result: bool,
         host: &mut MacroHost,
         options: AnalysisOptions,
         recording_cfg: crate::macro_host::UnitRecording,
-    ) -> Result<NamespacePublication, AnalysisError> {
+    ) -> Result<NamespacePublication, (SourceHalf, AnalysisError)> {
         let mut warnings = Vec::new();
         let evaluator = host.engine.bootstrap.as_ref().map(|b| b.evaluator.clone());
         let engine = evaluator
@@ -156,9 +158,15 @@ impl NamespaceJob {
             recording_cfg,
             true,
         );
-        let outcome = self
-            .top
-            .analyze(input, resolution, result, host, options, &mut warnings);
+        let outcome = self.top.analyze(
+            input,
+            compile_half,
+            resolution,
+            result,
+            host,
+            options,
+            &mut warnings,
+        );
         let recorded = recording.finish();
         let capture = pending_capture.and_then(|guard| guard.finish());
         let entered = capture.as_ref().is_some_and(|c| c.entered);

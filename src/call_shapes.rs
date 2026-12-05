@@ -2824,6 +2824,7 @@ mod tests {
                 span: 0..0,
                 context: ExprContext::Return,
                 source_index: 0,
+                compile_half: false,
             });
             id
         };

@@ -764,6 +764,214 @@ impl DevSession {
         }
         Ok(form)
     }
+    /// Load a two-file namespace (`foo.cljc` compile-time half followed by
+    /// `foo.lcljs` or `foo.cljs` runtime half) into this session: merge both
+    /// `(ns ...)` headers, load their unioned dependencies, then compile and
+    /// run the compile-time half's body forms followed by the runtime half's
+    /// body forms, rejecting any name defined in both halves.
+    fn run_two_file_source(
+        &self,
+        expected_ns: &str,
+        source: &SourceInput,
+        location: &SourceSpan,
+        to: &mut dyn Interpreter,
+    ) -> Result<(), EvalDiagnostic> {
+        let Some(compile_half) = source.compile_half.as_deref() else {
+            return self.run_source(source, Mode::Load, to);
+        };
+        let cljc_input = SourceInput::new(compile_half.0.clone(), compile_half.1.clone());
+        let runtime_input = SourceInput::new(source.file.clone(), source.source.clone());
+        self.check_source(&cljc_input)?;
+        self.check_source(&runtime_input)?;
+        let warning_mode = self.compiler.borrow().options.warning_mode;
+        let mut probe = |ns: &str, requesting: &str| {
+            self.hosted(&LoadRequest {
+                namespace: Name::new(None, ns),
+                requesting_namespace: Name::new(None, requesting),
+                requesting_file: Some(runtime_input.file.clone()),
+                reload: Reload::None,
+            })
+        };
+        let mut staged = {
+            let compiler = self.compiler.borrow();
+            crate::compiler::session_two_file_ns(
+                expected_ns,
+                &cljc_input.file,
+                &cljc_input.source,
+                &runtime_input.file,
+                &runtime_input.source,
+                warning_mode,
+                &compiler.host,
+                &mut probe,
+            )
+            .map_err(|error| {
+                let err_loc = error
+                    .path
+                    .as_ref()
+                    .and_then(|p| {
+                        let p_str = p.to_string_lossy();
+                        let text = if p_str == cljc_input.file {
+                            &cljc_input.source
+                        } else if p_str == runtime_input.file {
+                            &runtime_input.source
+                        } else {
+                            return None;
+                        };
+                        let src = crate::compiler_data::Source::new(p_str, text);
+                        error.span.and_then(|bytes| src.span(bytes))
+                    })
+                    .unwrap_or_else(|| location.clone());
+                located(error.message, err_loc)
+            })?
+        };
+        // Emit header warnings from both halves, each located in its own file.
+        if !staged.warnings.is_empty() {
+            let cljc_src = crate::compiler_data::Source::new(&cljc_input.file, &cljc_input.source);
+            let rt_src =
+                crate::compiler_data::Source::new(&runtime_input.file, &runtime_input.source);
+            let warnings: Vec<_> = std::mem::take(&mut staged.warnings)
+                .into_iter()
+                .map(|w| {
+                    let src = if w.file.as_deref() == Some(cljc_input.file.as_str()) {
+                        &cljc_src
+                    } else {
+                        &rt_src
+                    };
+                    EvalDiagnostic {
+                        message: format!("{} [{}]", w.message, w.kind),
+                        location: src.span(w.span),
+                        data: None,
+                    }
+                })
+                .collect();
+            to.apply(Action::Warnings(warnings))?;
+        }
+        let requests: Vec<_> = staged
+            .imports
+            .iter()
+            .map(|import| LoadRequest {
+                namespace: Name::new(None, &import.namespace),
+                requesting_namespace: Name::new(None, expected_ns),
+                requesting_file: Some(runtime_input.file.clone()),
+                reload: Reload::None,
+            })
+            .collect();
+        self.compiler.borrow_mut().set_namespace(expected_ns);
+        to.apply(Action::Namespace(expected_ns.to_owned()))?;
+        self.load_requests(requests, location, false, to)?;
+        self.compiler
+            .borrow_mut()
+            .finish_directive(Some(staged))
+            .map_err(|message| located(message, location.clone()))?;
+        self.drain_lazy(to)?;
+
+        // Run the compile-time half's body forms (skipping its first `ns`),
+        // tracking every binding it defines in `expected_ns` through the
+        // analyzer's own two-file state so both direct definitions and
+        // macro-generated definitions across halves are checked uniformly.
+        let mut run_half_body = |input: &SourceInput| -> Result<(), EvalDiagnostic> {
+            let outer = self.ahead.replace(Some(LoadingFile {
+                source: input.clone(),
+                read: VecDeque::new(),
+                cursor: 0,
+                stopped: false,
+                declared: HashSet::new(),
+                defined_ahead: false,
+            }));
+            let mut cursor = 0;
+            // Skip the already-merged leading `(ns ...)` form.
+            let _ = self.next_form(input, &mut cursor)?;
+            if let Some(file) = self.ahead.borrow_mut().as_mut() {
+                file.cursor = cursor;
+            }
+            let res = (|| {
+                loop {
+                    let read =
+                        (self.ahead.borrow_mut().as_mut()).and_then(|file| file.read.pop_front());
+                    let form = match read {
+                        Some((form, next, warnings)) => {
+                            self.poll()?;
+                            cursor = next;
+                            if !warnings.is_empty() {
+                                self.compiler.borrow_mut().warnings.extend(warnings);
+                            }
+                            form
+                        }
+                        None => match self.next_form(input, &mut cursor)? {
+                            Some(form) => form,
+                            None => break,
+                        },
+                    };
+                    if let Some(file) = self.ahead.borrow_mut().as_mut() {
+                        file.cursor = cursor;
+                        file.stopped &= !file.read.is_empty();
+                        if is_headed_by(&form, &["declare"]) {
+                            file.declared.extend(defined_names(&form));
+                        } else {
+                            for name in defined_names(&form) {
+                                file.declared.remove(&name);
+                            }
+                        }
+                    }
+                    // Top-level directives were already merged by `session_two_file_ns`.
+                    if is_directive_form(&form) {
+                        continue;
+                    }
+                    self.run_form(&form, Mode::Load, to)?;
+                }
+                Ok(())
+            })();
+            *self.ahead.borrow_mut() = outer;
+            res
+        };
+
+        let mut combined =
+            String::with_capacity(cljc_input.source.len() + 1 + runtime_input.source.len());
+        combined.push_str(&cljc_input.source);
+        combined.push('\0');
+        combined.push_str(&runtime_input.source);
+        let _names = crate::generated_names::enter_namespace(
+            crate::generated_names::namespace_discriminator(expected_ns, &combined),
+        );
+        let outer_two_file =
+            self.compiler
+                .borrow_mut()
+                .two_file
+                .replace(crate::analyzer::TwoFileState::Compile {
+                    compile_path: cljc_input.file.clone(),
+                    compile_source: std::sync::Arc::new(cljc_input.source.clone()),
+                    runtime_path: runtime_input.file.clone(),
+                    bindings: HashMap::new(),
+                });
+        let result = (|| {
+            run_half_body(&cljc_input)?;
+            {
+                let mut compiler = self.compiler.borrow_mut();
+                if let Some(crate::analyzer::TwoFileState::Compile {
+                    compile_path,
+                    compile_source,
+                    runtime_path,
+                    bindings,
+                }) = compiler.two_file.take()
+                {
+                    compiler.two_file = Some(crate::analyzer::TwoFileState::Runtime {
+                        compile_bindings: std::sync::Arc::new(
+                            crate::analyzer::TwoFileCompileBindings {
+                                compile_path,
+                                compile_source,
+                                runtime_path,
+                                bindings,
+                            },
+                        ),
+                    });
+                }
+            }
+            run_half_body(&runtime_input)?;
+            Ok(())
+        })();
+        self.compiler.borrow_mut().two_file = outer_two_file;
+        result
+    }
     /// Compile each top-level form of `source` in turn, each read after the
     /// previous one's actions were applied.
     pub(crate) fn run_source(
@@ -1311,7 +1519,11 @@ impl DevSession {
             let namespace = self.namespace();
             self.loading.borrow_mut().push(name.clone());
             let previous_exempt = self.compiler.borrow_mut().host.set_budget_exempt(bundled);
-            let result = self.run_source(&source, Mode::Load, to);
+            let result = if source.compile_half.is_some() {
+                self.run_two_file_source(&name, &source, location, to)
+            } else {
+                self.run_source(&source, Mode::Load, to)
+            };
             self.compiler
                 .borrow_mut()
                 .host

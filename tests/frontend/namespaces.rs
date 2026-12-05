@@ -462,12 +462,17 @@ fn cljs_precedes_cljc_across_roots_but_same_extension_duplicates_remain_ambiguou
         [one.0.to_path_buf(), two.0.to_path_buf()],
         [two.0.to_path_buf(), one.0.to_path_buf()],
     ] {
-        assert_eq!(execute(&compile_namespace("demo", &roots).unwrap()), "2\n");
+        assert_eq!(
+            execute(&compile_namespace("demo", &roots).unwrap()),
+            "1\n2\n"
+        );
     }
     two.write("demo.cljc", "(ns demo) 3");
-    assert_eq!(
-        execute(&compile_namespace("demo", &[one.0.to_path_buf(), two.0.to_path_buf()]).unwrap()),
-        "2\n"
+    assert!(
+        compile_namespace("demo", &[one.0.to_path_buf(), two.0.to_path_buf()])
+            .unwrap_err()
+            .message
+            .contains("ambiguous")
     );
     fs::remove_file(two.0.join("demo.cljs")).unwrap();
     assert!(
@@ -573,6 +578,7 @@ fn shared_primitive_selection_preserves_reader_context_and_matches_cli() {
         String::from_utf8(output.stdout).unwrap().trim(),
         shared.trim()
     );
+    fs::remove_file(s.0.path().join("main.cljc")).unwrap();
     s.write("main.cljs", "(ns main) 3");
     assert_eq!(shared, s.compile("main").unwrap());
     assert_eq!(shared.matches("\n  const rt = ").count(), 1);

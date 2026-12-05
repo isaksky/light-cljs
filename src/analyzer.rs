@@ -2631,12 +2631,66 @@ pub enum MethodDispatch {
     Builtin(String),
 }
 
+/// Which file of a namespace a form, diagnostic, warning, or deferred unit
+/// originated from. For a single-file namespace this is always [`Self::Runtime`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SourceHalf {
+    CompileTime,
+    #[default]
+    Runtime,
+}
+
+/// The optional compile-time `.cljc` half of a two-file namespace.
+pub(crate) struct CompileHalfInput<'a> {
+    pub path: &'a str,
+    pub source: &'a str,
+    pub syntax: &'a SyntaxTree,
+}
+
+/// Bindings recorded while analyzing the compile-time `.cljc` half of a
+/// two-file namespace, checked against every definition in the runtime half.
+#[derive(Clone)]
+pub(crate) struct TwoFileCompileBindings {
+    pub compile_path: String,
+    pub compile_source: std::sync::Arc<String>,
+    pub runtime_path: String,
+    pub bindings: HashMap<String, (crate::macro_host::SourceBindingKind, Span)>,
+}
+
+/// Two-file namespace identity carried by a [`crate::compilation_session::DefinitionSnapshot`].
+#[derive(Clone)]
+pub(crate) struct TwoFileDeferred {
+    pub in_compile_half: bool,
+    pub compile_path: String,
+    pub runtime_path: String,
+    pub compile_bindings: Option<std::sync::Arc<TwoFileCompileBindings>>,
+}
+
+pub(crate) enum TwoFileState {
+    Compile {
+        compile_path: String,
+        compile_source: std::sync::Arc<String>,
+        runtime_path: String,
+        bindings: HashMap<String, (crate::macro_host::SourceBindingKind, Span)>,
+    },
+    Runtime {
+        compile_bindings: std::sync::Arc<TwoFileCompileBindings>,
+    },
+    DeferredCompile {
+        compile_path: String,
+        runtime_path: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
     pub context: ExprContext,
     pub source_index: usize,
+    /// True when this expression came from the compile-time `.cljc` half of
+    /// a two-file namespace. Packed alongside `context` with zero size growth.
+    pub compile_half: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2934,6 +2988,8 @@ pub enum AnalysisErrorKind {
     /// A `light.lazy/loadable` site whose target is not a defined Var of a
     /// loadable namespace other than the site's own.
     LazyTarget(String),
+    /// A binding defined in both halves of a two-file namespace.
+    DuplicateDefinition(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2950,6 +3006,11 @@ pub struct AnalysisWarning {
     pub message: String,
     pub span: Span,
     pub source_index: usize,
+    /// For a two-file namespace, the file path of the half this warning came
+    /// from; `None` for single-file namespaces.
+    pub file: Option<String>,
+    /// True when this warning originated in the compile-time `.cljc` half.
+    pub(crate) compile_half: bool,
 }
 
 /// Runtime validation for direct source aget/aset calls. Saved functions retain
@@ -2985,6 +3046,7 @@ impl fmt::Display for AnalysisError {
             AnalysisErrorKind::DuplicateParameter(name) => write!(f, "duplicate parameter: {name}"),
             AnalysisErrorKind::MacroExpansion(message) => write!(f, "macro expansion: {message}"),
             AnalysisErrorKind::LazyTarget(message) => f.write_str(message),
+            AnalysisErrorKind::DuplicateDefinition(message) => f.write_str(message),
             AnalysisErrorKind::NumberOutOfRange(message) => f.write_str(message),
         }
     }
@@ -3124,6 +3186,10 @@ pub(crate) enum JsRefer {
 #[derive(Clone, Default)]
 pub(crate) struct NamespaceResolution {
     pub refers: Vec<(String, String, String)>,
+    /// For a two-file namespace, parallel `(half, span)` origin for each entry
+    /// in `refers` so invalid `:refer` errors report the half that wrote it.
+    /// Empty for single-file namespaces.
+    pub refer_origins: Vec<(SourceHalf, Span)>,
     pub excludes: Vec<String>,
     pub js_refers: Vec<(String, JsRefer)>,
     /// Whether reader conditionals (`#?`, `#?@`) are allowed (`.lcljs` and `.cljc`).
@@ -3141,6 +3207,7 @@ pub(crate) type DiagnosticArities = HashMap<GlobalId, Vec<(usize, bool)>>;
 /// which are then sorted by source and offset. `arities`, the earlier
 /// sources' declared arities, is first extended with those `declarations`
 /// declare; `checked` holds the source's checked array accesses.
+#[allow(clippy::too_many_arguments)]
 fn expression_warnings(
     program: &Program,
     ranges: &[std::ops::Range<usize>],
@@ -3148,6 +3215,7 @@ fn expression_warnings(
     source_index: usize,
     checked: &std::collections::HashSet<ExprId>,
     arities: &mut DiagnosticArities,
+    two_file_paths: Option<&(String, String)>,
     warnings: &mut Vec<AnalysisWarning>,
 ) {
     let mut locals = HashMap::new();
@@ -3343,26 +3411,43 @@ fn expression_warnings(
             if kind != "invalid-array-access"
                 || !warnings.iter().any(|w| {
                     w.source_index == expr.source_index
+                        && w.compile_half == expr.compile_half
                         && w.span == expr.span
                         && w.kind == kind
                         && w.message == message
                 })
             {
+                let file = two_file_paths.map(|(compile, runtime)| {
+                    if expr.compile_half {
+                        compile.clone()
+                    } else {
+                        runtime.clone()
+                    }
+                });
                 warnings.push(AnalysisWarning {
                     kind,
                     message,
                     span: expr.span.clone(),
                     source_index: expr.source_index,
+                    file,
+                    compile_half: expr.compile_half,
                 });
             }
         }
     }
 }
 
-/// Order the compilation's warnings by source and offset, stably, as each
-/// namespace's expression warnings are added.
+/// Order the compilation's warnings by source, half (compile-time before
+/// runtime), and offset, stably, as each namespace's expression warnings are
+/// added.
 fn sort_warnings(warnings: &mut [AnalysisWarning]) {
-    warnings.sort_by_key(|warning| (warning.source_index, warning.span.start));
+    warnings.sort_by_key(|warning| {
+        (
+            warning.source_index,
+            !warning.compile_half,
+            warning.span.start,
+        )
+    });
 }
 
 /// The arities the definitions among `program`'s expressions from `from` on
@@ -3447,6 +3532,8 @@ struct DeferredUnit {
     /// `macro_free_bundle` with `unit_slots > 1`): cannot record observations
     /// or define globals, so observation/key settling skips waiting for it.
     macro_free: bool,
+    /// Which half of a namespace this deferred unit came from.
+    half: SourceHalf,
 }
 
 #[cfg(test)]
@@ -3738,6 +3825,10 @@ struct Analyzer<'a> {
     /// The CPU work slots its namespace's macro-free units may be analyzed
     /// on (`--jobs N`, [`crate::compilation_session::with_unit_pool`]).
     unit_slots: crate::scheduler::Slots,
+    /// Present only while analyzing a two-file namespace (`.cljc` compile-time
+    /// half plus `.lcljs`/`.cljs` runtime half). `None` for single-file
+    /// namespaces so they pay zero allocation and zero checks.
+    two_file: Option<TwoFileState>,
 }
 
 /// The reader's view of an analyzer's namespace, kept between forms and
@@ -3964,6 +4055,7 @@ pub(crate) fn analyze_deferred_form(
             previous: None,
             indexes: None,
             ahead: false,
+            two_file: None,
         },
     )?;
     Ok((program, warnings))
@@ -4033,6 +4125,9 @@ struct AnalysisInputState<'a> {
     /// Whether the forms register their definitions ahead of their turn
     /// (`Analyzer::registers_ahead`).
     ahead: bool,
+    /// Two-file compile/runtime state carried across forms of one namespace in
+    /// interactive/script sessions.
+    two_file: Option<&'a mut Option<TwoFileState>>,
 }
 
 fn analyze_input(
@@ -4051,6 +4146,7 @@ fn analyze_input(
         previous,
         indexes,
         ahead,
+        mut two_file,
     } = state;
     if definition_view.is_none() && previous.is_none() {
         macro_host.begin_compilation();
@@ -4131,6 +4227,23 @@ fn analyze_input(
         session_namespaces: Default::default(),
         pending_reader_registration: None,
         unit_slots: crate::scheduler::Slots::ONE,
+        two_file: two_file.as_deref_mut().and_then(Option::take).or_else(|| {
+            snapshot.and_then(|s| s.two_file.as_ref()).map(|tf| {
+                if tf.in_compile_half {
+                    TwoFileState::DeferredCompile {
+                        compile_path: tf.compile_path.clone(),
+                        runtime_path: tf.runtime_path.clone(),
+                    }
+                } else {
+                    TwoFileState::Runtime {
+                        compile_bindings: tf
+                            .compile_bindings
+                            .clone()
+                            .expect("runtime half deferred unit carries compile bindings"),
+                    }
+                }
+            })
+        }),
     };
     let mut interactive_arities = None;
     if let Some(indexes) = &indexes {
@@ -4276,6 +4389,9 @@ fn analyze_input(
     {
         analyzer.program.compilation_uses = session.compilation_uses();
     }
+    if let Some(slot) = two_file {
+        *slot = analyzer.two_file.take();
+    }
     Ok(analyzer.program)
 }
 
@@ -4321,19 +4437,22 @@ pub(crate) fn analyze_namespaces_prepared_with_warnings(
     let mut analysis = NamespaceAnalysis::new(macro_host);
     // Without artifacts, only a unit can fail a drain point.
     let drained = |outcome: Result<(), DrainError>| match outcome {
-        Err(DrainError::Unit(source_index, error)) => Err((source_index, error)),
+        Err(DrainError::Unit(source_index, _, error)) => Err((source_index, error)),
         _ => Ok(()),
     };
     for (source_index, input) in inputs.iter().enumerate() {
         let analyzed = prepare(macro_host, source_index).and_then(|resolution| {
-            analysis.analyze(
-                input,
-                resolution,
-                source_index + 1 == inputs.len(),
-                macro_host,
-                options,
-                warnings,
-            )
+            analysis
+                .analyze(
+                    input,
+                    None,
+                    resolution,
+                    source_index + 1 == inputs.len(),
+                    macro_host,
+                    options,
+                    warnings,
+                )
+                .map_err(|(_, error)| error)
         });
         // A failure is reported after every earlier namespace's drain
         // point, whose units come before it, and so whose failure would be
@@ -4352,7 +4471,9 @@ pub(crate) fn analyze_namespaces_prepared_with_warnings(
         }
     }
     drained(analysis.merge_all(macro_host, warnings))?;
-    analysis.finish(inputs.len().saturating_sub(1), macro_host)
+    analysis
+        .finish(inputs.len().saturating_sub(1), macro_host)
+        .map_err(|(source_index, _, error)| (source_index, error))
 }
 
 /// The name of the global that holds the entry namespace's value while the
@@ -4399,7 +4520,7 @@ pub(crate) struct NamespaceAnalysis {
     pending: std::collections::VecDeque<Pending>,
     /// The namespaces the last namespace's lazy references name, in site
     /// order ([`Self::lazy_namespaces`]).
-    last_lazy: Vec<(String, Span)>,
+    last_lazy: Vec<(String, Span, SourceHalf)>,
     /// The program's globals by namespace, which each top-level pass
     /// starts from.
     members: NamespaceMembers,
@@ -4483,8 +4604,8 @@ pub(crate) struct Merged {
     /// Each merged unit's placeholder and the root of its body.
     pub(crate) placeholders: Vec<(ExprId, ExprId)>,
     /// The namespaces its bodies' lazy references name, in site order, with
-    /// the first site's span, which the loader reads at its drain point.
-    pub(crate) lazy: Vec<(String, Span)>,
+    /// the first site's span and half, which the loader reads at its drain point.
+    pub(crate) lazy: Vec<(String, Span, SourceHalf)>,
     /// An analyzed namespace's warnings in the order its drain point had
     /// them before they were sorted into the compilation's, which its
     /// artifact keeps ([`crate::namespace_artifact::Diagnostics::warnings`]).
@@ -4512,6 +4633,9 @@ struct DrainedNamespace {
     warnings: HeldWarnings,
     checked_array_exprs: std::collections::HashSet<ExprId>,
     defines_macros: bool,
+    /// `(compile_path, runtime_path)` for a two-file namespace; `None` for a
+    /// single-file namespace.
+    two_file_paths: Option<Box<(String, String)>>,
 }
 
 /// Where a namespace's warnings are while it waits for its drain point.
@@ -4543,8 +4667,8 @@ pub const DRAIN_LAG: usize = 6;
 pub(crate) enum DrainError {
     /// Its artifact's bodies did not install.
     Install(String),
-    /// A unit of the namespace of this source index failed.
-    Unit(usize, AnalysisError),
+    /// A unit of the namespace of this source index and half failed.
+    Unit(usize, SourceHalf, AnalysisError),
 }
 
 impl NamespaceAnalysis {
@@ -4618,22 +4742,28 @@ impl NamespaceAnalysis {
 
     /// The distinct namespaces the lazy references of the namespace last
     /// analyzed or installed name, in site order, with the first site's
-    /// span: its units' sites included, before they merge.
-    pub(crate) fn lazy_namespaces(&self) -> &[(String, Span)] {
+    /// span and half: its units' sites included, before they merge.
+    pub(crate) fn lazy_namespaces(&self) -> &[(String, Span, SourceHalf)] {
         &self.last_lazy
     }
 
     /// The distinct namespaces the lazy targets from site `first` on name, in
     /// site order.
-    fn lazy_namespaces_since(&self, first: usize) -> Vec<(String, Span)> {
-        let mut namespaces: Vec<(String, Span)> = Vec::new();
+    fn lazy_namespaces_since(&self, first: usize) -> Vec<(String, Span, SourceHalf)> {
+        let mut namespaces: Vec<(String, Span, SourceHalf)> = Vec::new();
         for target in &self.program.lazy_targets[first..] {
             let namespace = &self.program.lazy_namespaces[target.namespace];
-            if !namespaces.iter().any(|(existing, _)| existing == namespace) {
-                namespaces.push((
-                    namespace.clone(),
-                    self.program.exprs[target.site.0].span.clone(),
-                ));
+            if !namespaces
+                .iter()
+                .any(|(existing, _, _)| existing == namespace)
+            {
+                let expr = &self.program.exprs[target.site.0];
+                let half = if expr.compile_half {
+                    SourceHalf::CompileTime
+                } else {
+                    SourceHalf::Runtime
+                };
+                namespaces.push((namespace.clone(), expr.span.clone(), half));
             }
         }
         namespaces
@@ -4643,17 +4773,26 @@ impl NamespaceAnalysis {
     /// `result` marks the entry namespace, whose value is the program's.
     /// Its units merge once the caller has analyzed or installed the next
     /// one ([`Self::merge_front`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyze(
         &mut self,
         input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
         resolution: NamespaceResolution,
         result: bool,
         macro_host: &mut MacroHost,
         options: AnalysisOptions,
         warnings: &mut Vec<AnalysisWarning>,
-    ) -> Result<(), AnalysisError> {
-        let analyzed =
-            self.analyze_source(input, resolution, result, macro_host, options, warnings)?;
+    ) -> Result<(), (SourceHalf, AnalysisError)> {
+        let analyzed = self.analyze_source(
+            input,
+            compile_half,
+            resolution,
+            result,
+            macro_host,
+            options,
+            warnings,
+        )?;
         self.pending.push_back(Pending::Analyzed(analyzed));
         Ok(())
     }
@@ -4781,15 +4920,19 @@ impl NamespaceAnalysis {
                 crate::artifact_install::charge_bodies(&artifact, macro_host);
                 warnings.extend(held);
                 sort_warnings(warnings);
-                let mut lazy: Vec<(String, Span)> = Vec::new();
+                let mut lazy: Vec<(String, Span, SourceHalf)> = Vec::new();
                 if let Some(bodies) = &artifact.bodies {
                     for target in &bodies.declarations.lazy_targets {
                         if !lazy
                             .iter()
-                            .any(|(existing, _)| *existing == target.namespace)
+                            .any(|(existing, _, _)| *existing == target.namespace)
                         {
                             let (start, end) = bodies.ir.exprs[target.site.0 as usize].span;
-                            lazy.push((target.namespace.clone(), start as usize..end as usize));
+                            lazy.push((
+                                target.namespace.clone(),
+                                start as usize..end as usize,
+                                SourceHalf::Runtime,
+                            ));
                         }
                     }
                 }
@@ -4864,20 +5007,23 @@ impl NamespaceAnalysis {
             if let Some(time) = &mut self.deferred_time {
                 crate::compile_stats::add(time, timed);
             }
-            outcome.map_err(|error| DrainError::Unit(drained.source_index, error))?;
+            outcome.map_err(|(half, error)| DrainError::Unit(drained.source_index, half, error))?;
         }
         // Its bodies' lazy references, in the order the program has them.
-        let mut lazy: Vec<(String, Span)> = Vec::new();
+        let mut lazy: Vec<(String, Span, SourceHalf)> = Vec::new();
         for unit in &drained.units {
             for target in unit.program.lazy_targets.iter() {
                 let namespace = &unit.program.lazy_namespaces[target.namespace];
                 if target.site.0 >= unit.shared.exprs()
-                    && !lazy.iter().any(|(existing, _)| existing == namespace)
+                    && !lazy.iter().any(|(existing, _, _)| existing == namespace)
                 {
-                    lazy.push((
-                        namespace.clone(),
-                        unit.program.exprs[target.site.0].span.clone(),
-                    ));
+                    let expr = &unit.program.exprs[target.site.0];
+                    let half = if expr.compile_half {
+                        SourceHalf::CompileTime
+                    } else {
+                        SourceHalf::Runtime
+                    };
+                    lazy.push((namespace.clone(), expr.span.clone(), half));
                 }
             }
         }
@@ -4923,6 +5069,7 @@ impl NamespaceAnalysis {
             drained.source_index,
             &drained.checked_array_exprs,
             &mut self.arities,
+            drained.two_file_paths.as_deref(),
             warnings,
         );
         let own = warnings[from.min(warnings.len())..].to_vec();
@@ -4953,7 +5100,7 @@ impl NamespaceAnalysis {
         (base, from): (usize, usize),
         warnings: &mut Vec<AnalysisWarning>,
         kept: &mut Vec<(usize, usize)>,
-    ) -> Result<(), AnalysisError> {
+    ) -> Result<(), (SourceHalf, AnalysisError)> {
         let units = std::mem::take(&mut drained.dispatched);
         let mut pooled = drained.pooled.iter().copied().peekable();
         let mut position = units
@@ -4968,6 +5115,7 @@ impl NamespaceAnalysis {
             unit,
             shared,
             warnings_at,
+            half,
             ..
         } in units
         {
@@ -4979,10 +5127,13 @@ impl NamespaceAnalysis {
             let (program, unit_warnings, released) = match session.analyze_drained(unit, queued) {
                 Ok(analyzed) => analyzed,
                 Err(message) => {
-                    failure = Some(session.diagnostic(unit).unwrap_or_else(|| AnalysisError {
-                        span: self.program.exprs[placeholder.0].span.clone(),
-                        kind: AnalysisErrorKind::MacroExpansion(message),
-                    }));
+                    failure = Some((
+                        half,
+                        session.diagnostic(unit).unwrap_or_else(|| AnalysisError {
+                            span: self.program.exprs[placeholder.0].span.clone(),
+                            kind: AnalysisErrorKind::MacroExpansion(message),
+                        }),
+                    ));
                     break;
                 }
             };
@@ -5029,15 +5180,17 @@ impl NamespaceAnalysis {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn analyze_source(
         &mut self,
         input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
         resolution: NamespaceResolution,
         result: bool,
         macro_host: &mut MacroHost,
         options: AnalysisOptions,
         warnings: &mut Vec<AnalysisWarning>,
-    ) -> Result<DrainedNamespace, AnalysisError> {
+    ) -> Result<DrainedNamespace, (SourceHalf, AnalysisError)> {
         let first_lazy = self.program.lazy_targets.len();
         let mut top = NamespaceTop {
             program: std::mem::replace(&mut self.program, empty_program()),
@@ -5049,7 +5202,15 @@ impl NamespaceAnalysis {
             main_isolate: self.main_isolate,
             deferred_time: self.deferred_time.take(),
         };
-        let outcome = top.analyze(input, resolution, result, macro_host, options, warnings);
+        let outcome = top.analyze(
+            input,
+            compile_half,
+            resolution,
+            result,
+            macro_host,
+            options,
+            warnings,
+        );
         // Even a failed pass owns declarations made before its failure. Put
         // those back before reporting the error or draining earlier sources.
         self.program = top.program;
@@ -5081,37 +5242,58 @@ struct NamespaceTop {
 }
 
 impl NamespaceTop {
+    #[allow(clippy::too_many_arguments)]
     fn analyze(
         &mut self,
         input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
         resolution: NamespaceResolution,
         result: bool,
         macro_host: &mut MacroHost,
         options: AnalysisOptions,
         warnings: &mut Vec<AnalysisWarning>,
-    ) -> Result<(ExprId, DrainedNamespace), AnalysisError> {
+    ) -> Result<(ExprId, DrainedNamespace), (SourceHalf, AnalysisError)> {
         let previous_exempt = macro_host.set_budget_exempt(resolution.bundled);
-        let outcome = self.analyze_inner(input, resolution, result, macro_host, options, warnings);
+        let outcome = self.analyze_inner(
+            input,
+            compile_half,
+            resolution,
+            result,
+            macro_host,
+            options,
+            warnings,
+        );
         macro_host.set_budget_exempt(previous_exempt);
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn analyze_inner(
         &mut self,
         input: &NamespaceInput<'_>,
-        resolution: NamespaceResolution,
+        compile_half: Option<CompileHalfInput<'_>>,
+        mut resolution: NamespaceResolution,
         result: bool,
         macro_host: &mut MacroHost,
         options: AnalysisOptions,
         warnings: &mut Vec<AnalysisWarning>,
-    ) -> Result<(ExprId, DrainedNamespace), AnalysisError> {
+    ) -> Result<(ExprId, DrainedNamespace), (SourceHalf, AnalysisError)> {
         let source_index = self.source_index;
         let warnings_start = warnings.len();
         // The names its analysis generates, deferred units included, are
         // the same whenever and wherever it runs ([`crate::generated_names`]).
-        let _names = crate::generated_names::enter_namespace(
-            crate::generated_names::namespace_discriminator(input.name, input.source),
-        );
+        let discriminator = match &compile_half {
+            None => crate::generated_names::namespace_discriminator(input.name, input.source),
+            Some(cljc) => {
+                let mut combined =
+                    String::with_capacity(cljc.source.len() + 1 + input.source.len());
+                combined.push_str(cljc.source);
+                combined.push('\0');
+                combined.push_str(input.source);
+                crate::generated_names::namespace_discriminator(input.name, &combined)
+            }
+        };
+        let _names = crate::generated_names::enter_namespace(discriminator);
         let top_level = crate::compile_trace::enter(
             crate::compile_trace::Stage::TopLevel,
             source_index,
@@ -5119,15 +5301,64 @@ impl NamespaceTop {
         );
         let (mut syntax, mut discards) = compiler_syntax(input.source, input.syntax);
         if resolution.reader_conditionals {
-            crate::compiler_reader::select_cljs(input.source, syntax.to_mut(), &mut discards)?;
+            crate::compiler_reader::select_cljs(input.source, syntax.to_mut(), &mut discards)
+                .map_err(|error| (SourceHalf::Runtime, error))?;
         }
-        let source_roots = syntax.roots.clone();
+        let runtime_roots = syntax.roots.clone();
+        let (
+            initial_source,
+            initial_syntax,
+            initial_discards,
+            runtime_stage,
+            two_file,
+            two_file_paths,
+        ) = if let Some(cljc) = compile_half {
+            let (mut cljc_syntax, mut cljc_discards) = compiler_syntax(cljc.source, cljc.syntax);
+            crate::compiler_reader::select_cljs(
+                cljc.source,
+                cljc_syntax.to_mut(),
+                &mut cljc_discards,
+            )
+            .map_err(|error| (SourceHalf::CompileTime, error))?;
+            let cljc_roots = cljc_syntax.roots.clone();
+            let runtime_source_name = resolution.source_name.clone();
+            let runtime_rc = resolution.reader_conditionals;
+            let runtime_path = runtime_source_name
+                .clone()
+                .unwrap_or_else(|| input.name.to_owned());
+            let compile_path = cljc.path.to_owned();
+            resolution.source_name = Some(compile_path.clone());
+            resolution.reader_conditionals = true;
+            let paths = Box::new((compile_path.clone(), runtime_path.clone()));
+            let state = TwoFileState::Compile {
+                compile_path,
+                compile_source: std::sync::Arc::new(cljc.source.to_owned()),
+                runtime_path,
+                bindings: HashMap::new(),
+            };
+            (
+                cljc.source,
+                cljc_syntax,
+                cljc_discards,
+                Some((
+                    cljc_roots,
+                    syntax,
+                    discards,
+                    runtime_source_name,
+                    runtime_rc,
+                )),
+                Some(state),
+                Some(paths),
+            )
+        } else {
+            (input.source, syntax, discards, None, None, None)
+        };
         let namespace_globals = self.members.of(&self.program.globals, input.name);
         let listed = self.members.lists(&self.program.namespaces, input.name);
         let mut analyzer = Analyzer {
-            source: input.source,
-            syntax,
-            discards,
+            source: initial_source,
+            syntax: initial_syntax,
+            discards: initial_discards,
             next_discard: 0,
             generated: Vec::new(),
             spellings: Vec::new(),
@@ -5178,12 +5409,14 @@ impl NamespaceTop {
             } else {
                 self.unit_slots
             },
+            two_file,
         };
         analyzer.first_expr = analyzer.program.exprs.len();
         let outcome = namespace_forms(
             &mut analyzer,
             input,
-            &source_roots,
+            &runtime_roots,
+            runtime_stage,
             result,
             &mut self.deferred_time,
             top_level,
@@ -5211,6 +5444,7 @@ impl NamespaceTop {
                 warnings: HeldWarnings::Reported(warnings_start),
                 checked_array_exprs,
                 defines_macros,
+                two_file_paths,
             },
         ))
     }
@@ -5224,7 +5458,7 @@ mod namespace_top_tests {
     fn owned_top_level_state_and_result_cross_threads_without_engine_handles() {
         fn send<T: Send>() {}
         send::<NamespaceTop>();
-        send::<Result<(ExprId, DrainedNamespace), AnalysisError>>();
+        send::<Result<(ExprId, DrainedNamespace), (SourceHalf, AnalysisError)>>();
         let empty = || NamespaceTop {
             program: empty_program(),
             globals: Default::default(),
@@ -5252,6 +5486,7 @@ mod namespace_top_tests {
             let (root, drained) = top
                 .analyze(
                     &input,
+                    None,
                     Default::default(),
                     true,
                     &mut host,
@@ -5293,6 +5528,7 @@ mod namespace_top_tests {
             };
             let result = analysis.analyze(
                 &input,
+                None,
                 Default::default(),
                 true,
                 &mut host,
@@ -5300,7 +5536,7 @@ mod namespace_top_tests {
                 &mut warnings,
             );
             assert_eq!(result.is_err(), fails);
-            if let Err(error) = result {
+            if let Err((_, error)) = result {
                 assert_eq!(
                     error.kind,
                     AnalysisErrorKind::UnresolvedSymbol("missing".into())
@@ -5351,6 +5587,7 @@ mod namespace_top_tests {
             };
             let result = analysis.analyze(
                 &input,
+                None,
                 resolution,
                 true,
                 &mut host,
@@ -5400,17 +5637,27 @@ mod namespace_top_tests {
 #[path = "namespace_publication.rs"]
 pub(crate) mod namespace_publication;
 
+type RuntimeStage<'a> = (
+    Vec<NodeId>,
+    Cow<'a, SyntaxTree>,
+    Vec<NodeId>,
+    Option<String>,
+    bool,
+);
+
 /// A namespace's top-level pass and drain ([`NamespaceAnalysis::analyze`]):
 /// the value of its body, or the error that stopped it.
-fn namespace_forms(
-    analyzer: &mut Analyzer<'_>,
-    input: &NamespaceInput<'_>,
-    source_roots: &[NodeId],
+#[allow(clippy::too_many_arguments)]
+fn namespace_forms<'a>(
+    analyzer: &mut Analyzer<'a>,
+    input: &NamespaceInput<'a>,
+    runtime_roots: &[NodeId],
+    runtime_stage: Option<RuntimeStage<'a>>,
     result: bool,
     deferred_time: &mut Option<std::time::Duration>,
     top_level: crate::compile_trace::Span,
     listed: bool,
-) -> Result<ExprId, AnalysisError> {
+) -> Result<ExprId, (SourceHalf, AnalysisError)> {
     let source_index = analyzer.source_index;
     {
         // The pass owns its namespace from the start, so a pass that fails,
@@ -5431,7 +5678,15 @@ fn namespace_forms(
         if !listed {
             analyzer.program.namespaces.push(input.name.into());
         }
-        for (local, namespace, original) in &analyzer.resolution.refers.clone() {
+        let refers = analyzer.resolution.refers.clone();
+        let refer_origins = analyzer.resolution.refer_origins.clone();
+        for (idx, (local, namespace, original)) in refers.iter().enumerate() {
+            let (err_half, err_span) = refer_origins.get(idx).cloned().unwrap_or_else(|| {
+                (
+                    SourceHalf::Runtime,
+                    input.syntax.nodes[input.syntax.roots[0].0].span.clone(),
+                )
+            });
             let runtime = if matches!(namespace.as_str(), "cljs.core" | "clojure.core") {
                 CoreFnId::resolve(original).is_some()
                     || crate::compiler_names::is_definition_macro(namespace, original)
@@ -5444,17 +5699,25 @@ fn namespace_forms(
             let mac = analyzer
                 .macro_host
                 .resolves_macro(input.name, local, true)
-                .map_err(|message| AnalysisError {
-                    kind: AnalysisErrorKind::MacroExpansion(message),
-                    span: input.syntax.nodes[input.syntax.roots[0].0].span.clone(),
+                .map_err(|message| {
+                    (
+                        err_half,
+                        AnalysisError {
+                            kind: AnalysisErrorKind::MacroExpansion(message),
+                            span: err_span.clone(),
+                        },
+                    )
                 })?;
             if !runtime && !mac {
-                return Err(AnalysisError {
-                    kind: AnalysisErrorKind::UnresolvedSymbol(format!(
-                        "{namespace}/{original} (:refer does not name a public Var or macro)"
-                    )),
-                    span: input.syntax.nodes[input.syntax.roots[0].0].span.clone(),
-                });
+                return Err((
+                    err_half,
+                    AnalysisError {
+                        kind: AnalysisErrorKind::UnresolvedSymbol(format!(
+                            "{namespace}/{original} (:refer does not name a public Var or macro)"
+                        )),
+                        span: err_span,
+                    },
+                ));
             }
         }
         let context = if result {
@@ -5472,10 +5735,97 @@ fn namespace_forms(
             }
             .into(),
         );
-        let root = analyzer.body(&source_roots[1..], 0..input.source.len(), context);
-        let root = analyzer.drained_before_failure(root)?;
-        let read = analyzer.read_discards_before(input.source.len());
-        analyzer.drained_before_failure(read)?;
+        let root = if let Some((
+            cljc_roots,
+            runtime_syntax,
+            runtime_discards,
+            runtime_source_name,
+            runtime_rc,
+        )) = runtime_stage
+        {
+            let has_runtime_forms = runtime_roots.len() > 1;
+            let cljc_context = if has_runtime_forms {
+                ExprContext::Discard
+            } else {
+                context
+            };
+            let cljc_len = analyzer.source.len();
+            let cljc_root = analyzer.body(&cljc_roots[1..], 0..cljc_len, cljc_context);
+            let cljc_root = analyzer
+                .drained_before_failure(cljc_root)
+                .map_err(|error| (SourceHalf::CompileTime, error))?;
+            let read = analyzer.read_discards_before(cljc_len);
+            analyzer
+                .drained_before_failure(read)
+                .map_err(|error| (SourceHalf::CompileTime, error))?;
+            analyzer.refresh_reader_macros();
+
+            // Transition analyzer state to the runtime half of the same namespace.
+            if let Some(TwoFileState::Compile {
+                compile_path,
+                compile_source,
+                runtime_path,
+                bindings,
+            }) = analyzer.two_file.take()
+            {
+                analyzer.two_file = Some(TwoFileState::Runtime {
+                    compile_bindings: std::sync::Arc::new(TwoFileCompileBindings {
+                        compile_path,
+                        compile_source,
+                        runtime_path,
+                        bindings,
+                    }),
+                });
+            }
+            analyzer.source = input.source;
+            analyzer.syntax = runtime_syntax;
+            analyzer.discards = runtime_discards;
+            analyzer.next_discard = 0;
+            analyzer.generated.clear();
+            analyzer.spellings.clear();
+            analyzer.numbers.clear();
+            analyzer.macro_source = None;
+            analyzer.reader_view = None;
+            analyzer.resolution.source_name = runtime_source_name;
+            analyzer.resolution.reader_conditionals = runtime_rc;
+
+            if has_runtime_forms {
+                let runtime_root =
+                    analyzer.body(&runtime_roots[1..], 0..input.source.len(), context);
+                let runtime_root = analyzer
+                    .drained_before_failure(runtime_root)
+                    .map_err(|error| (SourceHalf::Runtime, error))?;
+                let read = analyzer.read_discards_before(input.source.len());
+                analyzer
+                    .drained_before_failure(read)
+                    .map_err(|error| (SourceHalf::Runtime, error))?;
+                if cljc_roots.len() > 1 {
+                    analyzer.push(
+                        ExprKind::Do(vec![cljc_root, runtime_root]),
+                        0..input.source.len(),
+                        context,
+                    )
+                } else {
+                    runtime_root
+                }
+            } else {
+                let read = analyzer.read_discards_before(input.source.len());
+                analyzer
+                    .drained_before_failure(read)
+                    .map_err(|error| (SourceHalf::Runtime, error))?;
+                cljc_root
+            }
+        } else {
+            let root = analyzer.body(&runtime_roots[1..], 0..input.source.len(), context);
+            let root = analyzer
+                .drained_before_failure(root)
+                .map_err(|error| (SourceHalf::Runtime, error))?;
+            let read = analyzer.read_discards_before(input.source.len());
+            analyzer
+                .drained_before_failure(read)
+                .map_err(|error| (SourceHalf::Runtime, error))?;
+            root
+        };
         analyzer.refresh_reader_macros();
         analyzer
             .program
@@ -5705,7 +6055,7 @@ impl NamespaceAnalysis {
         self,
         entry: usize,
         macro_host: &MacroHost,
-    ) -> Result<Program, (usize, AnalysisError)> {
+    ) -> Result<Program, (usize, SourceHalf, AnalysisError)> {
         let Self {
             mut program,
             mut roots,
@@ -5723,8 +6073,14 @@ impl NamespaceAnalysis {
             for target in &program.lazy_targets {
                 if let Some(message) = check(&program, &index, target) {
                     let site = &program.exprs[target.site.0];
+                    let half = if site.compile_half {
+                        SourceHalf::CompileTime
+                    } else {
+                        SourceHalf::Runtime
+                    };
                     return Err((
                         site.source_index,
+                        half,
                         AnalysisError {
                             kind: AnalysisErrorKind::LazyTarget(message),
                             span: site.span.clone(),
@@ -5757,6 +6113,7 @@ impl NamespaceAnalysis {
             span: 0..0,
             context: ExprContext::Return,
             source_index: 0,
+            compile_half: false,
         });
         Ok(program)
     }
@@ -5829,6 +6186,7 @@ fn entry_value(program: &mut Program, root: ExprId, entry: usize) -> ExprId {
             span,
             context,
             source_index: entry,
+            compile_half: false,
         });
         ExprId(program.exprs.len() - 1)
     };
@@ -6048,6 +6406,21 @@ impl Analyzer<'_> {
             0..self.program.exprs.len()
         };
         let mut local_arities = DiagnosticArities::new();
+        let two_file_paths = self.two_file.as_ref().map(|state| match state {
+            TwoFileState::Compile {
+                compile_path,
+                runtime_path,
+                ..
+            }
+            | TwoFileState::DeferredCompile {
+                compile_path,
+                runtime_path,
+            } => (compile_path.clone(), runtime_path.clone()),
+            TwoFileState::Runtime { compile_bindings } => (
+                compile_bindings.compile_path.clone(),
+                compile_bindings.runtime_path.clone(),
+            ),
+        });
         expression_warnings(
             &self.program,
             &[all],
@@ -6055,6 +6428,7 @@ impl Analyzer<'_> {
             self.source_index,
             &self.checked_array_exprs,
             prior_arities.unwrap_or(&mut local_arities),
+            two_file_paths.as_ref(),
             self.warnings,
         );
         sort_warnings(self.warnings);
@@ -6080,12 +6454,114 @@ impl Analyzer<'_> {
         depth >= self.macro_host.limits.expansion_depth.min(64)
     }
 
+    fn active_half(&self) -> SourceHalf {
+        match &self.two_file {
+            Some(TwoFileState::Compile { .. } | TwoFileState::DeferredCompile { .. }) => {
+                SourceHalf::CompileTime
+            }
+            _ => SourceHalf::Runtime,
+        }
+    }
+
+    fn warning_file(&self) -> (Option<String>, bool) {
+        match &self.two_file {
+            None => (None, false),
+            Some(
+                TwoFileState::Compile { compile_path, .. }
+                | TwoFileState::DeferredCompile { compile_path, .. },
+            ) => (Some(compile_path.clone()), true),
+            Some(TwoFileState::Runtime { compile_bindings }) => {
+                (Some(compile_bindings.runtime_path.clone()), false)
+            }
+        }
+    }
+
+    /// For a two-file namespace, record a binding defined in the compile-time
+    /// `.cljc` half, or check a binding defined in the runtime half against
+    /// those from the compile-time half. A single-file namespace (`two_file`
+    /// is `None`) returns immediately with no allocation or work.
+    fn record_or_check_two_file_binding(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        kind: crate::macro_host::SourceBindingKind,
+    ) -> Result<(), AnalysisError> {
+        if self.two_file.is_none() {
+            return Ok(());
+        }
+        let span = self
+            .generated
+            .get(node.0)
+            .and_then(Option::as_ref)
+            .map(|form| form.span().bytes())
+            .unwrap_or_else(|| self.syntax.nodes[node.0].span.clone());
+        if let Some(TwoFileState::Compile { bindings, .. }) = &mut self.two_file {
+            // Preserve the first definition's span in the compile-time half.
+            // A same-half phase conflict (Var <-> macro) is still reported by
+            // `macro_host.register_source_binding`.
+            if !bindings
+                .get(name)
+                .is_some_and(|(prev_kind, _)| *prev_kind != kind)
+            {
+                bindings.entry(name.to_owned()).or_insert((kind, span));
+            }
+            return Ok(());
+        }
+        let conflict = if let Some(TwoFileState::Runtime { compile_bindings }) = &self.two_file {
+            compile_bindings
+                .bindings
+                .get(name)
+                .map(|(prev_kind, prev_span)| {
+                    let (l1, c1) = crate::LineIndex::new(&compile_bindings.compile_source)
+                        .line_column(prev_span.start)
+                        .unwrap_or((1, 1));
+                    (
+                        *prev_kind,
+                        compile_bindings.compile_path.clone(),
+                        l1,
+                        c1,
+                        compile_bindings.runtime_path.clone(),
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some((prev_kind, compile_path, l1, c1, runtime_path)) = conflict {
+            let (l2, c2) = self
+                .generated
+                .get(node.0)
+                .and_then(Option::as_ref)
+                .and_then(|form| {
+                    let s = form.span();
+                    s.source().line_column(s.bytes().start)
+                })
+                .or_else(|| self.source_line_column(span.start))
+                .unwrap_or((1, 1));
+            let kind = if prev_kind == kind {
+                AnalysisErrorKind::DuplicateDefinition(format!(
+                    "{}/{name} is defined in both halves: at {compile_path}:{l1}:{c1} and at {runtime_path}:{l2}:{c2}",
+                    self.namespace
+                ))
+            } else {
+                AnalysisErrorKind::MacroExpansion(format!(
+                    "binding {}/{name} cannot change between an ordinary Var and a compile-time macro; use distinct names for the two phases (at {compile_path}:{l1}:{c1} and at {runtime_path}:{l2}:{c2})",
+                    self.namespace
+                ))
+            };
+            return Err(AnalysisError { kind, span });
+        }
+        Ok(())
+    }
+
     fn warn(&mut self, node: NodeId, kind: &'static str, message: String) {
+        let (file, compile_half) = self.warning_file();
         self.warnings.push(AnalysisWarning {
             kind,
             message,
             span: self.syntax.nodes[node.0].span.clone(),
             source_index: self.source_index,
+            file,
+            compile_half,
         });
     }
     fn push(&mut self, kind: ExprKind, span: Span, context: ExprContext) -> ExprId {
@@ -6104,6 +6580,7 @@ impl Analyzer<'_> {
             span,
             context,
             source_index: self.source_index,
+            compile_half: self.active_half() == SourceHalf::CompileTime,
         });
         id
     }
@@ -6833,6 +7310,22 @@ impl Analyzer<'_> {
         let form = self
             .compiler_read_form(id)
             .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e.to_string())))?;
+        if self.two_file.is_some()
+            && let Some(name_form) = form.children().get(1)
+            && let DatumView::Symbol(sym) = name_form.data().inspect()
+            && sym.namespace().is_none()
+        {
+            let macro_name = String::from_utf16_lossy(sym.name());
+            let name_node = match &self.syntax.nodes[id.0].kind {
+                NodeKind::Collection { children, .. } => children.get(1).copied().unwrap_or(id),
+                _ => id,
+            };
+            self.record_or_check_two_file_binding(
+                name_node,
+                &macro_name,
+                crate::macro_host::SourceBindingKind::Macro,
+            )?;
+        }
         if self.macro_host.tables.bootstrap_seed {
             let lowered = crate::compiler_bootstrap::lower_declaration(&form)
                 .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e)))?
@@ -6866,7 +7359,8 @@ impl Analyzer<'_> {
             self.macro_depth -= 1;
             return result.map_err(|error| AnalysisError {
                 kind: match error.kind {
-                    AnalysisErrorKind::MacroExpansion(_) => error.kind,
+                    AnalysisErrorKind::MacroExpansion(_)
+                    | AnalysisErrorKind::DuplicateDefinition(_) => error.kind,
                     _ => AnalysisErrorKind::MacroExpansion(format!(
                         "generated by {}: {}",
                         self.spelling(operator),
@@ -8612,6 +9106,30 @@ impl Analyzer<'_> {
                 .session_handle()
                 .map_or(0, |s| s.extension_frontier()),
             names: crate::generated_names::child(),
+            two_file: self.two_file.as_ref().map(|state| match state {
+                TwoFileState::Compile {
+                    compile_path,
+                    runtime_path,
+                    ..
+                }
+                | TwoFileState::DeferredCompile {
+                    compile_path,
+                    runtime_path,
+                } => std::sync::Arc::new(TwoFileDeferred {
+                    in_compile_half: true,
+                    compile_path: compile_path.clone(),
+                    runtime_path: runtime_path.clone(),
+                    compile_bindings: None,
+                }),
+                TwoFileState::Runtime { compile_bindings } => {
+                    std::sync::Arc::new(TwoFileDeferred {
+                        in_compile_half: false,
+                        compile_path: compile_bindings.compile_path.clone(),
+                        runtime_path: compile_bindings.runtime_path.clone(),
+                        compile_bindings: Some(compile_bindings.clone()),
+                    })
+                }
+            }),
         };
         (snapshot, shared)
     }
@@ -8990,6 +9508,17 @@ impl Analyzer<'_> {
         context: ExprContext,
         once: bool,
     ) -> Result<ExprId, AnalysisError> {
+        self.definition_inner(id, args, context, once, false)
+    }
+
+    fn definition_inner(
+        &mut self,
+        id: NodeId,
+        args: &[NodeId],
+        context: ExprContext,
+        once: bool,
+        declared_only: bool,
+    ) -> Result<ExprId, AnalysisError> {
         if !(1..=3).contains(&args.len())
             || (once && args.len() != 2)
             || (args.len() == 3
@@ -9128,6 +9657,14 @@ impl Analyzer<'_> {
                 self.namespace, self.program.globals[global.0].name
             )),
         };
+        if !declared_only {
+            let def_name = self.program.globals[global.0].name.clone();
+            self.record_or_check_two_file_binding(
+                args[0],
+                &def_name,
+                crate::macro_host::SourceBindingKind::Value,
+            )?;
+        }
         self.macro_host
             .register_runtime_var(
                 self.namespace,
@@ -9208,6 +9745,7 @@ impl Analyzer<'_> {
                     self.syntax.nodes[initializer.unwrap().0].span.clone(),
                     ExprContext::Value,
                 );
+                let half = self.active_half();
                 self.deferred.push(DeferredUnit {
                     placeholder,
                     unit,
@@ -9215,6 +9753,7 @@ impl Analyzer<'_> {
                     warnings_at: None,
                     may_enter_engine: !judged,
                     macro_free,
+                    half,
                 });
                 placeholder
             }))
@@ -9336,7 +9875,7 @@ impl Analyzer<'_> {
                 .get(&key)
                 .is_some_and(|g| self.program.globals[g.0].metadata.is_some())
             {
-                self.definition(id, &[name], ExprContext::Discard, false)?;
+                self.definition_inner(id, &[name], ExprContext::Discard, false, true)?;
                 let global = self.globals[&key];
                 let marker = self.data_source(":declared")?;
                 let yes = self.data_source("true")?;
@@ -10079,6 +10618,11 @@ impl Analyzer<'_> {
     /// is a function, as a protocol method's is.
     fn declare_global(&mut self, node: NodeId, function: bool) -> Result<GlobalId, AnalysisError> {
         let name = self.binding_name(node)?.to_owned();
+        self.record_or_check_two_file_binding(
+            node,
+            &name,
+            crate::macro_host::SourceBindingKind::Value,
+        )?;
         self.macro_host
             .register_runtime_var(
                 self.namespace,
@@ -10411,13 +10955,21 @@ impl Analyzer<'_> {
             }
         }
         for g in &products {
-            let b = &self.program.globals[g.0];
-            let function = functions.contains(g)
-                || self
-                    .macro_host
-                    .runtime_function(&format!("{}/{}", b.namespace, b.name));
+            let (ns, name) = {
+                let b = &self.program.globals[g.0];
+                (b.namespace.clone(), b.name.clone())
+            };
+            if ns == self.namespace {
+                self.record_or_check_two_file_binding(
+                    id,
+                    &name,
+                    crate::macro_host::SourceBindingKind::Value,
+                )?;
+            }
+            let function =
+                functions.contains(g) || self.macro_host.runtime_function(&format!("{ns}/{name}"));
             self.macro_host
-                .register_runtime_var(&b.namespace, &b.name, false, function)
+                .register_runtime_var(&ns, &name, false, function)
                 .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e)))?;
         }
         let form = self
@@ -10448,6 +11000,7 @@ impl Analyzer<'_> {
             )
             .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e)))?;
         self.program.exprs[expr.0].kind = ExprKind::Nil;
+        let half = self.active_half();
         self.deferred.push(DeferredUnit {
             placeholder: expr,
             unit,
@@ -10455,6 +11008,7 @@ impl Analyzer<'_> {
             warnings_at: None,
             may_enter_engine: true,
             macro_free,
+            half,
         });
         Ok(expr)
     }
@@ -11394,6 +11948,14 @@ impl Analyzer<'_> {
         };
         let constructor = declare("->");
         let map_constructor = record.then(|| declare("map->"));
+        for factory in std::iter::once(constructor).chain(map_constructor) {
+            let factory_name = self.program.globals[factory.0].name.clone();
+            self.record_or_check_two_file_binding(
+                args[0],
+                &factory_name,
+                crate::macro_host::SourceBindingKind::Value,
+            )?;
+        }
         for (factory, prefix, suffix) in
             std::iter::once((constructor, "Positional factory function for ", ".")).chain(
                 map_constructor.map(|factory| {
@@ -14097,6 +14659,7 @@ pub(crate) fn analyze_interactive_forms(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
     ahead: bool,
+    two_file: Option<&mut Option<TwoFileState>>,
 ) -> Result<Program, AnalysisError> {
     let source = forms[0].span().source().clone();
     analyze_input(
@@ -14114,6 +14677,7 @@ pub(crate) fn analyze_interactive_forms(
             previous,
             indexes: Some(indexes),
             ahead,
+            two_file,
             ..Default::default()
         },
     )

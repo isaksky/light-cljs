@@ -1852,13 +1852,20 @@ The library entry point is
 `compile_namespace(entry: &str, source_roots: &[PathBuf])`. At least one
 explicit root is required; CLI `--source-paths DIR` may be repeated after
 `--entry NS`. Every root must exist as a directory. Namespace dots become
-directories and hyphens become underscores. Resolution tries `.lcljs`, then
-`.cljs`, then `.cljc` across all explicit roots (one extension across every root
-before the next): when `foo.lcljs` exists, `foo.cljs` is not read, and a
-`.lcljs` file in one root overrides a `.cljs` file in another with no ambiguity
-error. Canonical duplicate roots/files are deduplicated. **Dialect difference:**
-two distinct files at the winning extension are an ambiguity error; root order
-never silently selects one (upstream uses classpath first-match). `.lcljs` files
+directories and hyphens become underscores. Resolution finds the runtime half
+by trying `.lcljs`, then `.cljs` across all explicit roots (one extension across
+every root before the next): when `foo.lcljs` exists, `foo.cljs` is not read,
+and a `.lcljs` file in one root overrides a `.cljs` file in another with no
+ambiguity error. When a runtime half is found, resolution also probes `.cljc`
+across all explicit roots; if `foo.cljc` exists, it loads first as the
+compile-time half and the runtime half follows as one namespace (merging both
+`ns` forms, dropping self-requires in either half, preferring the runtime half's
+docstring/metadata when present, and rejecting cross-half alias/refer conflicts
+or duplicate definitions with both files and positions). When no runtime half
+exists, `foo.cljc` is loaded alone as the whole namespace. Canonical duplicate
+roots/files are deduplicated. **Dialect difference:** two distinct files at the
+winning extension for either half are an ambiguity error; root order never
+silently selects one (upstream uses classpath first-match). `.lcljs` files
 allow reader conditionals with `:lcljs`, `:cljs` and `:default` just like
 `.cljc` files, whereas `.cljs` files reject reader conditionals.
 `compiler::analyze_namespace_entry_with_dependencies` also returns the

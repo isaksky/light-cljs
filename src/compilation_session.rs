@@ -46,6 +46,8 @@ pub(crate) struct DefinitionSnapshot {
     /// The scope of generated names the unit is analyzed in, numbered in
     /// the scope it was registered from ([`crate::generated_names::child`]).
     pub names: Option<std::sync::Arc<str>>,
+    /// Present only for units belonging to a two-file namespace.
+    pub two_file: Option<std::sync::Arc<crate::analyzer::TwoFileDeferred>>,
 }
 pub(crate) struct BundleRegistration<'a> {
     pub products: &'a [crate::analyzer::GlobalId],
@@ -6696,6 +6698,7 @@ impl Clone for DefinitionSnapshot {
             definition_test_unit: self.definition_test_unit,
             extension_frontier: self.extension_frontier,
             names: self.names.clone(),
+            two_file: self.two_file.clone(),
         }
     }
 }
