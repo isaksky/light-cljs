@@ -80,7 +80,7 @@ fn advanced_declares_each_distinct_literal_once_after_the_runtime() {
             r#"9 = rt$symbol(null, "sym2");"#,
             r#"10 = rt$keyword(null, "m");"#,
             r#"11 = rt$hashed(rt$arrayMapFromArray([k10, true]), 1882657429);"#,
-            r#"12 = rt$withMeta(k9, k11);"#,
+            r#"12 = rt$collectionWithMeta(k9, k11);"#,
             r#"13 = rt$hashed(rt$listFromArray([k5, k3]), 7800204);"#,
         ]
     );
@@ -96,7 +96,7 @@ fn advanced_declares_each_distinct_literal_once_after_the_runtime() {
     // Constant collections are entries too (light-cljs-218), with their
     // keywords and symbols declared first: the map, the quoted list, and the
     // quoted symbol with metadata, which is `with-meta` of the shared symbol.
-    assert_eq!(advanced.matches("rt$withMeta(").count(), 1);
+    assert_eq!(advanced.matches("rt$collectionWithMeta(").count(), 1);
     assert_eq!(advanced.matches("rt$listFromArray(").count(), 1);
     // Bundler output declares the same table.
     let esm = prepare_application(&program, readable(OptimizationLevel::Advanced)).emit_esm();

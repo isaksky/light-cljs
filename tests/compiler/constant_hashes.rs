@@ -621,7 +621,7 @@ fn hashes_are_embedded_only_at_advanced_with_intact_core_protocols() {
             "  const k4 = rt$hashed(rt$vectorFromArray([4]), 385458271);",
             "  const k5 = rt$keyword(null, \"m\");",
             "  const k6 = rt$hashed(rt$arrayMapFromArray([k5, true]), 1882657429);",
-            "  const k7 = rt$withMeta(k4, k6);",
+            "  const k7 = rt$collectionWithMeta(k4, k6);",
             "  const k8 = rt$hashed(rt$vectorFromArray([1, k2, k3, k7]), 318764438);",
         ]
     );
