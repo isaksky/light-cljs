@@ -1,0 +1,58 @@
+;; shadow-cljs 3.5.3 builds of the standard-namespaces benchmark programs
+;; (benchmarks/standard-namespaces.md). Run via `clojure -M:shadow release|compile <id>`.
+{:deps {:aliases [:shadow]}
+ :builds
+ {:prn
+  {:target :node-script
+   :output-to "out/shadow-prn.js"
+   :output-dir "out/shadow-prn-dev"
+   :main std-bench.prn/main
+   :compiler-options {:source-map false}}
+  :math
+  {:target :node-script
+   :output-to "out/shadow-math.js"
+   :output-dir "out/shadow-math-dev"
+   :main std-bench.math/main
+   :compiler-options {:source-map false}}
+  :core-protocols
+  {:target :node-script
+   :output-to "out/shadow-core-protocols.js"
+   :output-dir "out/shadow-core-protocols-dev"
+   :main std-bench.core-protocols/main
+   :compiler-options {:source-map false}}
+  :datafy
+  {:target :node-script
+   :output-to "out/shadow-datafy.js"
+   :output-dir "out/shadow-datafy-dev"
+   :main std-bench.datafy/main
+   :compiler-options {:source-map false}}
+  :zip
+  {:target :node-script
+   :output-to "out/shadow-zip.js"
+   :output-dir "out/shadow-zip-dev"
+   :main std-bench.zip/main
+   :compiler-options {:source-map false}}
+  :data
+  {:target :node-script
+   :output-to "out/shadow-data.js"
+   :output-dir "out/shadow-data-dev"
+   :main std-bench.data/main
+   :compiler-options {:source-map false}}
+  :all-five
+  {:target :node-script
+   :output-to "out/shadow-all-five.js"
+   :output-dir "out/shadow-all-five-dev"
+   :main std-bench.all-five/main
+   :compiler-options {:source-map false}}
+  :baseline-log
+  {:target :node-script
+   :output-to "out/shadow-baseline-log.js"
+   :output-dir "out/shadow-baseline-log-dev"
+   :main std-bench.baseline-log/main
+   :compiler-options {:source-map false}}
+  :unused-datafy
+  {:target :node-script
+   :output-to "out/shadow-unused-datafy.js"
+   :output-dir "out/shadow-unused-datafy-dev"
+   :main std-bench.unused-datafy/main
+   :compiler-options {:source-map false}}}}
