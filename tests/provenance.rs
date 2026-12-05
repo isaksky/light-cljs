@@ -266,6 +266,20 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                         "unknown cljs.pprint upstream test: {id}"
                     );
                 }
+                "tests/fixtures/clojure-data/clojure/data_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-data/clojure/data_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.data upstream test: {id}"
+                ),
+                "tests/fixtures/clojure-data/clojure/data_extra_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-data/clojure/data_extra_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.data extra test: {id}"
+                ),
+                "tests/compiler/clojure_data.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/clojure_data.rs"), id),
+                    "unknown clojure.data test: {id}"
+                ),
                 "tests/compiler/reader.rs" => assert!(
                     contains_rust_test(include_str!("compiler/reader.rs"), id),
                     "unknown compiler reader test: {id}"

@@ -1002,7 +1002,7 @@ works on both compilers stays in the `:cljs` branch.
 
 ## Compiler-owned standard libraries and stream reading
 
-`clojure.string`, `clojure.set`, `clojure.walk`, `clojure.template`, `cljs.reader`,
+`clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.template`, `cljs.reader`,
 `clojure.edn`, `cljs.test`, `cljs.pprint`, `light.lazy` and `light.build` are embedded first-party sources (`src/compiler_libraries/`) compiled by the
 ordinary namespace resolver. Explicit source roots take precedence, as for other
 namespaces. Runtime imports, aliases, refers and unmarked macro helpers use the
@@ -1164,6 +1164,14 @@ ClojureScript 1.12.134 in `tests/compiler/cljs_pprint_conformance.rs`):
 - **`code-dispatch` reader-macro shortening:** `(quote x)` prints as `'x` and
   `(var x)` prints as `#'x`, while `(deref x)` and `(meta x)` stay in list
   syntax.
+
+`clojure.data` (`src/compiler_libraries/clojure/data.cljs`, ported from
+upstream's `clojure/data.cljs`) provides `diff`, `EqualityPartition`
+(`equality-partition`), and `Diff` (`diff-similar`). Departure from upstream
+ClojureScript: `diff-associative` converts `(keys a)` and `(keys b)` with `set`
+before calling `clojure.set/union` (`(set/union (set (keys a)) (set (keys b)))`),
+because the bundled `clojure.set/union` rejects non-set seq arguments rather
+than accepting them accidentally.
 
 **Dialect difference:** `clojure.string` follows the documented contracts where
 the pinned upstream implementation has JavaScript-level quirks:
