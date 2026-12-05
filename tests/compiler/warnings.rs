@@ -807,10 +807,11 @@ fn resolve_probes_quietly_without_host_fallback_and_keeps_shadow_warnings() {
     );
 }
 
-/// An `:lcljs` branch written after `:cljs` or `:default` in the same `.cljc`
-/// reader conditional is never read. Under `--warnings` and in dev builds it
-/// emits `unreachable-reader-branch` (once, even when `#_` reparses the file or
-/// a cached artifact is installed), while `:lcljs` before `:cljs`/`:default`,
+/// An `:lcljs` branch written after an earlier selected branch (`:lcljs`,
+/// `:cljs`, or `:default`) in the same `.cljc` reader conditional is never
+/// read. Under `--warnings` and in dev builds it emits
+/// `unreachable-reader-branch` (once, even when `#_` reparses the file or a
+/// cached artifact is installed), while `:lcljs` before `:cljs`/`:default`,
 /// unselected branches, and discarded conditionals stay quiet.
 #[test]
 fn unreachable_lcljs_reader_branch_warns_under_warning_mode_and_dev_builds() {
@@ -848,31 +849,33 @@ fn unreachable_lcljs_reader_branch_warns_under_warning_mode_and_dev_builds() {
         "[1 1 1 2 4 5]\n"
     );
 
-    // `:lcljs` after `:cljs` or `:default` (scalar, splicing, macro, nested,
-    // and in a file containing `#_` so `compiler_syntax` reparses it) reads the
-    // earlier branch and emits one `unreachable-reader-branch` per unreachable
-    // `:lcljs` branch in source order under warning mode, and none without it.
+    // `:lcljs` after an earlier selected branch (`:lcljs`, `:cljs`, or
+    // `:default`, scalar, splicing, macro, nested, and in a file containing
+    // `#_` so `compiler_syntax` reparses it) reads the earlier branch and emits
+    // one `unreachable-reader-branch` per unreachable `:lcljs` branch in source
+    // order under warning mode, and none without it.
     let warned_source = "(ns app.cond)\n\
                          (defmacro from-macro [] #?(:cljs 20 :lcljs 10))\n\
                          (def a #?(:cljs 2 :lcljs 1))\n\
                          (def b #?(:default 3 :lcljs 4))\n\
                          (def c [#?@(:cljs [5 6] :lcljs [7])])\n\
                          (def d #?(:cljs #?(:default 8 :lcljs 9) :lcljs 11))\n\
+                         (def e #?(:lcljs 1 :lcljs 2))\n\
                          #_ :discarded-so-compiler-syntax-reparses\n\
-                         (pr-str [(from-macro) a b c d])\n";
+                         (pr-str [(from-macro) a b c d e])\n";
     let (strict_js, strict_diags) = compile(warned_source, false);
     assert!(strict_diags.is_empty(), "{strict_diags:#?}");
     assert_eq!(
         crate::canonical_json::node_stdout(&format!("console.log(({strict_js}));")),
-        "[20 2 3 [5 6] 8]\n"
+        "[20 2 3 [5 6] 8 1]\n"
     );
 
     let (warn_js, warn_diags) = compile(warned_source, true);
     assert_eq!(
         crate::canonical_json::node_stdout(&format!("console.log(({warn_js}));")),
-        "[20 2 3 [5 6] 8]\n"
+        "[20 2 3 [5 6] 8 1]\n"
     );
-    assert_eq!(warn_diags.len(), 6, "{warn_diags:#?}");
+    assert_eq!(warn_diags.len(), 7, "{warn_diags:#?}");
     let expected = [
         (
             ":lcljs",
@@ -898,6 +901,10 @@ fn unreachable_lcljs_reader_branch_warns_under_warning_mode_and_dev_builds() {
             ":lcljs",
             ":lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs",
         ),
+        (
+            ":lcljs",
+            ":lcljs reader conditional branch after :lcljs is never read",
+        ),
     ];
     for (i, (diag, (token, message))) in warn_diags.iter().zip(expected).enumerate() {
         assert_eq!(diag.kind, "unreachable-reader-branch", "index {i}");
@@ -911,6 +918,9 @@ fn unreachable_lcljs_reader_branch_warns_under_warning_mode_and_dev_builds() {
             );
         }
     }
+    // For `#?(:lcljs 1 :lcljs 2)`, the warning points to the second `:lcljs`.
+    let dup_at = warned_source.find(":lcljs 2").unwrap();
+    assert_eq!(warn_diags[6].span, dup_at..dup_at + ":lcljs".len());
 
     // CLI `--warnings` (both cold and cached) and reloadable dev builds emit it.
     let cli_root = TempDir::new("unreachable-reader-cli");

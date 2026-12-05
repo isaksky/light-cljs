@@ -1559,3 +1559,37 @@ fn cljs_repl_connect_address_and_flag_errors() {
         "unexpected unknown-host error: {stderr:?}"
     );
 }
+
+#[cfg(light_v8)]
+/// A REPL command form (`light.dev/*`) containing an unreachable `:lcljs`
+/// reader branch reports its `unreachable-reader-branch` warning on that
+/// command's response (for both valid and invalid command forms) and does not
+/// carry it onto the following form.
+#[test]
+fn repl_command_form_reports_unreachable_reader_branch_without_leaking() {
+    let watch = Watch::start("dev-repl-cmd-warning");
+    let runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    let warned = repl.eval("#?(:cljs (light.dev/runtimes) :lcljs nil)");
+    assert_eq!(warned.len(), 2, "{warned:#?}");
+    assert_eq!(
+        warned[0],
+        "WARNING: <stdin>.cljc:1:31: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch]"
+    );
+    assert_eq!(
+        warned[1],
+        format!("[{{:id {}, :agent \"node\", :selected true}}]", runtime.id)
+    );
+    assert_eq!(repl.eval("(+ 1 2)"), ["3"]);
+
+    let bad = repl.eval("#?(:default (light.dev/select! :bad) :lcljs nil)");
+    assert_eq!(bad.len(), 2, "{bad:#?}");
+    assert!(
+        bad[0].contains("[unreachable-reader-branch]")
+            && bad[0].contains("after :default is never read"),
+        "{bad:#?}"
+    );
+    assert!(bad[1].starts_with("light-cljs: <stdin>.cljc:"), "{bad:#?}");
+    assert_eq!(repl.eval("(+ 3 4)"), ["7"]);
+}

@@ -987,8 +987,9 @@ standalone `compile(source)` input reject reader conditionals.
 as babashka reads `:bb` beside `:clj`. A conditional selects the first branch in
 source order whose feature is one of the three, so there is no ranking between
 them: a `:lcljs` branch must come before the `:cljs` branch it replaces, and one
-written after `:cljs` or `:default` is never read (under `--warnings` and in dev
-builds, that emits an `unreachable-reader-branch` warning).
+written after an earlier selected branch (`:lcljs`, `:cljs` or `:default`) is
+never read (under `--warnings` and in dev builds, that emits an
+`unreachable-reader-branch` warning).
 
 ```clojure
 #?(:clj (format "%02d" n) :lcljs (.padStart (str n) 2 "0") :cljs (gstring/format "%02d" n))
@@ -3389,8 +3390,8 @@ in one form, `(m ([x] ...) ([x y] ...))`, and in forms of their own a host
 type's table keeps the last one, as upstream's does), and
 JavaScript package libspecs that bind nothing (`package-require-no-effect`, also
 collected without `warning_mode`), and unreachable `:lcljs` reader-conditional
-branches written after a `:cljs` or `:default` branch in the same `.cljc`
-conditional (`unreachable-reader-branch`). Type
+branches written after an earlier selected branch (`:lcljs`, `:cljs` or
+`:default`) in the same `.cljc` conditional (`unreachable-reader-branch`). Type
 diagnostics use bounded inference over analyzed expressions.
 
 The public `*unchecked-arrays*` Var has a false runtime root. In compiled files,

@@ -292,7 +292,7 @@ See [Application preparation](compiler.md#application-preparation).
 | `--source-map PATH` | Writes a Source Map v3 to `PATH` (at any `--optimize` level, including `--esm`) and appends `//# sourceMappingURL=`. Maps expressions, macro expansions (to the call site), renamed `advanced` symbols, and runtime frames (`light-cljs/js_runtime.js`). Paths are relative to `PATH`'s directory. |
 | `--source-map-inline` | Embeds the source map as a data URL comment (paths relative to cwd). |
 | `--source-map-include-sources` | Embeds source text inside the source map. |
-| `--warnings` | Report undeclared Vars, arity conflicts, and unreachable `:lcljs` reader-conditional branches as warnings rather than errors or silent drops. Pass as an ordinary flag on `compile`, `release`, `watch`, `debug analyze`, `debug compile`, `-e`/`-m`/`FILE`/`-`, and `repl`. |
+| `--warnings` | Report undeclared Vars, arity conflicts, and unreachable `:lcljs` reader-conditional branches (written after an earlier selected branch) as warnings rather than errors or silent drops. Pass as an ordinary flag on `compile`, `release`, `watch`, `debug analyze`, `debug compile`, `-e`/`-m`/`FILE`/`-`, and `repl`. |
 | `--checked-arrays-warn` / `--checked-arrays-error` | Warn or error on unchecked array operands. Pass as an ordinary flag on `release`, flag-defined `compile`, `debug analyze`, and `debug compile`. |
 
 Source map example:
