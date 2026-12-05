@@ -154,16 +154,11 @@ fn issue_example_compiles_and_prints_diff_vector() {
         // Wrap in Node to inspect the program's return value (at `none`/`prepare`,
         // `String(val)` formats as `[1 2 nil]`; at `advanced` without a printer,
         // inspect the returned vector's elements via `Array.from`).
+        let expr = js.trim_end().trim_end_matches(';');
         let probe = if level == "advanced" {
-            format!(
-                "const v = (0, eval)({}); console.log(JSON.stringify(Array.from(v)));",
-                serde_json_string(&js)
-            )
+            format!("const v = ({expr});\nconsole.log(JSON.stringify(Array.from(v)));")
         } else {
-            format!(
-                "const v = (0, eval)({}); console.log(String(v));",
-                serde_json_string(&js)
-            )
+            format!("const v = ({expr});\nconsole.log(String(v));")
         };
         let expected = if level == "advanced" {
             "[1,2,null]\n"
@@ -204,24 +199,6 @@ fn issue_example_compiles_and_prints_diff_vector() {
             "printed issue example at {level}"
         );
     }
-}
-
-fn serde_json_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// For each of the five bundled namespaces (and `clojure.math` via the
@@ -912,10 +889,16 @@ fn jobs_two_matches_jobs_one_for_all_five_bundled_namespaces() {
     }
 }
 
-/// An explicit `--source-paths` file overrides each bundled namespace, and an
-/// explicit `clojure/math.cljs` wins over the bundled `cljs.math` fallback
-/// while leaving `cljs.math` itself resolved to the bundled library, across
-/// `compile --entry` (`none` and `advanced`), `-e`, and `repl`.
+/// Explicit `--source-paths` overrides for modes not already covered by the
+/// per-library suites (`clojure_datafy.rs` already covers `clojure/datafy.cljs`
+/// across `none`/`prepare`/`advanced`/stdin/`repl`, and `cljs_math.rs` covers
+/// `cljs/math.cljs` across `none`/`prepare`/`advanced`/`-e`):
+/// - `clojure/core/protocols.cljs`, `clojure/data.cljs`, `clojure/zip.cljs`,
+///   and `clojure/math.cljs` (winning over the bundled `cljs.math` fallback
+///   while leaving `cljs.math` itself resolved to the bundled library) across
+///   `compile --entry` (`none` and `advanced`), `-e`, and `repl`;
+/// - `cljs/math.cljs` override in `repl` (covering both `cljs.math` and
+///   `clojure.math` through the fallback).
 #[test]
 fn source_root_overrides_win_over_bundled_namespaces_and_math_fallback() {
     struct OverrideCase {
@@ -940,17 +923,6 @@ fn source_root_overrides_win_over_bundled_namespaces_and_math_fallback() {
             expected: "[[:custom-proto-datafy 1] [:custom-proto-nav {} :a 2]]\n",
         },
         OverrideCase {
-            label: "clojure-datafy",
-            file: "clojure/datafy.cljs",
-            source: "(ns clojure.datafy)\n\
-                     (defn datafy [x] [:custom-datafy x])\n\
-                     (defn nav [c k v] [:custom-nav c k v])\n",
-            require_clause: "[clojure.datafy :as d]",
-            eval_require: "(require '[clojure.datafy :as d])",
-            expr: "[(d/datafy :x) (d/nav {:a 1} :a 1)]",
-            expected: "[[:custom-datafy :x] [:custom-nav {:a 1} :a 1]]\n",
-        },
-        OverrideCase {
             label: "clojure-data",
             file: "clojure/data.cljs",
             source: "(ns clojure.data)\n(defn diff [a b] [:custom-diff a b])\n",
@@ -967,15 +939,6 @@ fn source_root_overrides_win_over_bundled_namespaces_and_math_fallback() {
             eval_require: "(require '[clojure.zip :as z])",
             expr: "(z/vector-zip [1 2])",
             expected: "[:custom-zip [1 2]]\n",
-        },
-        OverrideCase {
-            label: "cljs-math",
-            file: "cljs/math.cljs",
-            source: "(ns cljs.math)\n(defn sqrt [x] [:custom-cljs-math x])\n",
-            require_clause: "[cljs.math :as cm] [clojure.math :as m]",
-            eval_require: "(require '[cljs.math :as cm] '[clojure.math :as m])",
-            expr: "[(cm/sqrt 4) (m/sqrt 9)]",
-            expected: "[[:custom-cljs-math 4] [:custom-cljs-math 9]]\n",
         },
         OverrideCase {
             label: "clojure-math-over-fallback",
@@ -1059,6 +1022,25 @@ fn source_root_overrides_win_over_bundled_namespaces_and_math_fallback() {
             case.label
         );
     }
+
+    // `cljs/math.cljs` override in `repl` (compile and `-e` are covered in `cljs_math.rs`).
+    let cljs_math_root = dir.join("cljs-math-repl");
+    write_file(
+        &cljs_math_root,
+        "cljs/math.cljs",
+        "(ns cljs.math)\n(defn sqrt [x] [:custom-cljs-math x])\n",
+    );
+    assert_eq!(
+        stdout_no_stderr(
+            light_cljs(
+                dir.path(),
+                &["repl", "--source-paths", cljs_math_root.to_str().unwrap()],
+                "(+ 1 1)\n(require '[cljs.math :as cm] '[clojure.math :as m])\n[(cm/sqrt 4) (m/sqrt 9)]\n",
+            ),
+            "override cljs-math repl"
+        ),
+        "2\nnil\n[[:custom-cljs-math 4] [:custom-cljs-math 9]]\n"
+    );
 }
 
 /// One program requiring all five new bundled namespaces plus `clojure.set`,
