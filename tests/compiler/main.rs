@@ -163,6 +163,7 @@ mod out_var;
 mod parallel_diagnostics;
 mod parallel_top_level;
 mod portable_example;
+mod porting_guide;
 mod positional_constructors;
 mod predicate_macro;
 mod prim_seq;
