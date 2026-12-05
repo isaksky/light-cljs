@@ -3776,6 +3776,7 @@ fn analyze_entry_with_loader(
         trees.loaded(&loader.ordered);
     }
     let entry_index = loader.ordered.len() - 1;
+    let initial_warnings = warnings.len();
     source_warnings(&loader.ordered, 0, options, warnings);
     let analysis_started = compile_stats::start(timed);
     // Lazily reached sources are resolved and parsed between analyses.
@@ -3783,6 +3784,7 @@ fn analyze_entry_with_loader(
     // The persistent cache's lookups and publications, outside `analysis`.
     let mut cache_time = Duration::ZERO;
     let mut analysis = NamespaceAnalysis::new(macros);
+    analysis.set_initial_warnings(initial_warnings);
     analysis.begin_generated_names(names_start);
     // Each namespace's macro-free units may be analyzed on the pool.
     analysis.unit_slots = parse_slots(slots);
@@ -4647,6 +4649,7 @@ fn analyze_entry_with_loader(
         }
         other => other,
     };
+    analysis.flush_sorted_warnings(warnings);
     if looped.is_err()
         && let Some((mark, failed)) = failed_mark
     {

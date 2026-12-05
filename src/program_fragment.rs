@@ -509,7 +509,7 @@ fn append_impl(
             Some(previous.map_or(index, |p| p.globals.map(index)))
         } else if let Some(names) = names.as_deref() {
             let found = names
-                .get(&(global.namespace.clone(), global.name.clone()))
+                .get_str(&global.namespace, &global.name)
                 .map(|id| id.0);
             debug_assert_eq!(found, scan(), "the name index is the target's");
             found
@@ -1534,9 +1534,11 @@ impl<F: Fn(ExprId) -> ExprId> Remap<F> {
         // changed some since the fragment's snapshot was taken, such as a
         // deferred initializer's placeholder it has since filled in, or a
         // declaration's metadata it has since extended; the snapshot keeps its
-        // own copy of those.
+        // own copy of those. Without publication remapping, shared IDs are the
+        // identity, so length alone establishes bounds.
         let exprs = target.exprs.len() >= shared.exprs
-            && (0..shared.exprs).all(|id| (self.map_expr)(ExprId(id)).0 < target.exprs.len());
+            && (shared.publication.is_none()
+                || (0..shared.exprs).all(|id| (self.map_expr)(ExprId(id)).0 < target.exprs.len()));
         let strings = fragment
             .strings
             .shares_prefix(&target.strings, shared.strings)
@@ -1559,22 +1561,40 @@ impl<F: Fn(ExprId) -> ExprId> Remap<F> {
         // Recur targets are marked used and given argument slots in place, so
         // they are checked by ID bounds as well.
         let recur_targets = target.recur_targets.len() >= shared.recur_targets
-            && (0..shared.recur_targets).all(|id| self.recur.map(id) < target.recur_targets.len());
+            && (self.recur.prefix.is_none()
+                || (0..shared.recur_targets)
+                    .all(|id| self.recur.map(id) < target.recur_targets.len()));
         let globals = target.globals.len() >= shared.globals
             && (fragment
                 .globals
                 .shares_prefix(&target.globals, shared.globals)
-                || fragment
-                    .globals
-                    .range(0..shared.globals)
-                    .enumerate()
-                    .all(|(id, a)| {
-                        let b = &target.globals[self.mapped_global(GlobalId(id)).0];
-                        a.namespace == b.namespace && a.name == b.name
-                    }));
+                || if self.shared_globals.is_none() && self.first_global >= shared.globals {
+                    target
+                        .globals
+                        .changed_entries(&fragment.globals, shared.globals)
+                        .into_iter()
+                        .all(|id| {
+                            let a = &fragment.globals[id];
+                            let b = &target.globals[id];
+                            a.namespace == b.namespace && a.name == b.name
+                        })
+                } else {
+                    fragment
+                        .globals
+                        .range(0..shared.globals)
+                        .enumerate()
+                        .all(|(id, a)| {
+                            let b = &target.globals[self.mapped_global(GlobalId(id)).0];
+                            a.namespace == b.namespace && a.name == b.name
+                        })
+                });
         let js_globals = target.js_globals.len() >= shared.js_globals
-            && (0..shared.js_globals)
-                .all(|id| target.js_globals[self.js[id].0] == fragment.js_globals[id]);
+            && ((shared.publication.is_none()
+                && fragment
+                    .js_globals
+                    .shares_prefix(&target.js_globals, shared.js_globals))
+                || (0..shared.js_globals)
+                    .all(|id| target.js_globals[self.js[id].0] == fragment.js_globals[id]));
         exprs && strings && named && locals && recur_targets && globals && js_globals
     }
     fn expr(&self, id: &mut ExprId) {

@@ -3239,10 +3239,13 @@ pub(crate) struct NamespaceResolution {
 pub(crate) type DiagnosticArities = HashMap<GlobalId, Vec<(usize, bool)>>;
 
 /// The expression warnings of source `source_index` among `program`'s
-/// expressions in `ranges` (its own, in ID order), added to `warnings`,
-/// which are then sorted by source and offset. `arities`, the earlier
-/// sources' declared arities, is first extended with those `declarations`
-/// declare; `checked` holds the source's checked array accesses.
+/// expressions in `ranges` (its own, in ID order), added to `warnings`.
+/// `arities`, the earlier sources' declared arities, is first extended with
+/// those `declarations` declare; `checked` holds the source's checked array
+/// accesses. `prior_warnings` and `dedup_from` bound the slices of `warnings`
+/// that may already hold `invalid-array-access` diagnostics for `source_index`
+/// (`warnings[..prior_warnings]` and `warnings[dedup_from..]`), avoiding scans
+/// of unrelated namespaces' warnings.
 #[allow(clippy::too_many_arguments)]
 fn expression_warnings(
     program: &Program,
@@ -3252,12 +3255,30 @@ fn expression_warnings(
     checked: &std::collections::HashSet<ExprId>,
     arities: &mut DiagnosticArities,
     warnings: &mut Vec<AnalysisWarning>,
+    prior_warnings: usize,
+    dedup_from: usize,
 ) {
     let mut locals = HashMap::new();
+    let record =
+        |locals: &mut HashMap<LocalId, u8>, local: LocalId, kind: u8| match locals.entry(local) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(kind);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let next = *slot.get() | kind;
+                if next != *slot.get() {
+                    *slot.get_mut() = next;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
     // Each local's type is a finite union. Iterate recurrence edges until
     // no union changes; unknown operands remain unknown, never guessed.
     for _ in 0..=program.locals.len() * 8 {
-        let before = locals.clone();
+        let mut changed = false;
         for expr in ranges
             .iter()
             .flat_map(|range| program.exprs.range(range.clone()))
@@ -3266,19 +3287,19 @@ fn expression_warnings(
                 ExprKind::Let { bindings, .. } | ExprKind::Loop { bindings, .. } => {
                     for &(local, init) in bindings {
                         let kind = diagnostic_type(program, init, &locals, 0);
-                        *locals.entry(local).or_insert(0) |= kind;
+                        changed |= record(&mut locals, local, kind);
                     }
                 }
                 ExprKind::Recur { target, args } => {
                     for (&local, &arg) in program.recur_targets[target.0].params.iter().zip(args) {
                         let kind = diagnostic_type(program, arg, &locals, 0);
-                        *locals.entry(local).or_insert(0) |= kind;
+                        changed |= record(&mut locals, local, kind);
                     }
                 }
                 _ => {}
             }
         }
-        if locals == before {
+        if !changed {
             break;
         }
     }
@@ -3288,21 +3309,27 @@ fn expression_warnings(
     for range in declarations {
         extend_arities(program, range.clone(), arities);
     }
-    // Assignment targets are children, not separate array reads. Build
-    // their index once: checking each access by scanning all expressions
-    // makes checked-array diagnostics quadratic in large programs.
+    // Assignment targets are children in the same analyzed unit or namespace,
+    // not separate array reads. Scan only `ranges` so checked-array diagnostics
+    // stay linear in this source's expressions rather than the whole program's.
     let assignment_targets: std::collections::HashSet<ExprId> = if checked.is_empty() {
         std::collections::HashSet::new()
     } else {
-        program
-            .exprs
+        ranges
             .iter()
+            .flat_map(|range| {
+                #[cfg(test)]
+                EXPRESSION_WARNING_SCANS.with(|scans| scans.set(scans.get() + range.len()));
+                program.exprs.range(range.clone())
+            })
             .filter_map(|expr| match expr.kind {
                 ExprKind::SetGlobal { target, .. } => Some(target),
                 _ => None,
             })
             .collect()
     };
+    let mut seen_array_warnings: Option<std::collections::HashSet<(bool, usize, usize, String)>> =
+        None;
     for (expr_index, expr) in ranges
         .iter()
         .flat_map(|range| (range.start..).zip(program.exprs.range(range.clone())))
@@ -3443,15 +3470,39 @@ fn expression_warnings(
         for (kind, message) in arithmetic.into_iter().chain(warning) {
             // Some intrinsic lowering shares an indexed child node. Emit
             // each source diagnostic once, retaining separate occurrences.
-            if kind != "invalid-array-access"
-                || !warnings.iter().any(|w| {
-                    w.source_index == expr.source_index
-                        && w.compile_half == expr.compile_half
-                        && w.span == expr.span
-                        && w.kind == kind
-                        && w.message == message
-                })
-            {
+            let emit = if kind != "invalid-array-access" {
+                true
+            } else {
+                let seen = seen_array_warnings.get_or_insert_with(|| {
+                    let start = dedup_from.min(warnings.len());
+                    let prior = prior_warnings.min(start);
+                    let mut set = std::collections::HashSet::new();
+                    for slice in [&warnings[..prior], &warnings[start..]] {
+                        #[cfg(test)]
+                        EXPRESSION_WARNING_SCANS.with(|scans| scans.set(scans.get() + slice.len()));
+                        for w in slice {
+                            if w.kind == "invalid-array-access" && w.source_index == source_index {
+                                set.insert((
+                                    w.compile_half,
+                                    w.span.start,
+                                    w.span.end,
+                                    w.message.clone(),
+                                ));
+                            }
+                        }
+                    }
+                    set
+                });
+                #[cfg(test)]
+                EXPRESSION_WARNING_SCANS.with(|scans| scans.set(scans.get() + 1));
+                seen.insert((
+                    expr.compile_half,
+                    expr.span.start,
+                    expr.span.end,
+                    message.clone(),
+                ))
+            };
+            if emit {
                 warnings.push(AnalysisWarning {
                     kind,
                     message,
@@ -3470,6 +3521,11 @@ fn expression_warnings(
 /// runtime), and offset, stably, as each namespace's expression warnings are
 /// added.
 fn sort_warnings(warnings: &mut [AnalysisWarning]) {
+    if warnings.len() <= 1 {
+        return;
+    }
+    #[cfg(test)]
+    WARNING_SORT_ITEMS.with(|items| items.set(items.get() + warnings.len()));
     warnings.sort_by_key(|warning| {
         (
             warning.source_index,
@@ -3570,6 +3626,13 @@ thread_local! {
     /// How many expressions [`RecordLayouts::extend`] scanned on this
     /// thread, for regressions that a form's analysis scans only what is new.
     pub(crate) static RECORD_LAYOUT_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// How many expressions/warnings [`expression_warnings`] scanned on this
+    /// thread for checked-array targets and duplicate detection.
+    pub(crate) static EXPRESSION_WARNING_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Total warning slice elements passed to [`sort_warnings`] on this thread.
+    pub(crate) static WARNING_SORT_ITEMS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
@@ -4488,6 +4551,7 @@ pub(crate) fn analyze_namespaces_prepared_with_warnings(
     mut prepare: impl FnMut(&mut MacroHost, usize) -> Result<NamespaceResolution, AnalysisError>,
 ) -> Result<Program, (usize, AnalysisError)> {
     let mut analysis = NamespaceAnalysis::new(macro_host);
+    analysis.set_initial_warnings(warnings.len());
     // Without artifacts, only a unit can fail a drain point.
     let drained = |outcome: Result<(), DrainError>| match outcome {
         Err(DrainError::Unit(source_index, _, error)) => Err((source_index, error)),
@@ -4579,6 +4643,13 @@ pub(crate) struct NamespaceAnalysis {
     members: NamespaceMembers,
     /// The program's record layouts, which each top-level pass extends.
     record_layouts: RecordLayouts,
+    /// Warnings already in the caller's sink before this compilation started.
+    initial_warnings: usize,
+    /// Exclusive end of the prefix of `warnings` that completed merges have
+    /// contributed to and need one final stable sort (deferred out of
+    /// [`Self::merge_front`] so M namespaces do not re-sort the full list M
+    /// times).
+    sorted_warnings_end: Option<usize>,
 }
 
 /// The globals of each namespace, in ID order, among the namespace program's
@@ -4787,6 +4858,32 @@ impl NamespaceAnalysis {
             last_lazy: Vec::new(),
             members: Default::default(),
             record_layouts: Default::default(),
+            initial_warnings: 0,
+            sorted_warnings_end: None,
+        }
+    }
+
+    /// Record how many warnings were already present in the caller's sink
+    /// before this compilation began.
+    pub(crate) fn set_initial_warnings(&mut self, len: usize) {
+        self.initial_warnings = len;
+    }
+
+    /// Apply the deferred stable sort to the prefix of `warnings` produced by
+    /// completed merges, once, instead of sorting after every namespace.
+    pub(crate) fn flush_sorted_warnings(&mut self, warnings: &mut [AnalysisWarning]) {
+        if let Some(end) = self.sorted_warnings_end.take() {
+            let end = end.min(warnings.len());
+            sort_warnings(&mut warnings[..end]);
+        }
+    }
+
+    /// Flush the deferred sort only up to `limit`, leaving later partial
+    /// warnings from a failing drain point in their form order.
+    fn flush_sorted_warnings_up_to(&mut self, warnings: &mut [AnalysisWarning], limit: usize) {
+        if let Some(end) = self.sorted_warnings_end.take() {
+            let end = end.min(limit).min(warnings.len());
+            sort_warnings(&mut warnings[..end]);
         }
     }
 
@@ -4969,7 +5066,7 @@ impl NamespaceAnalysis {
                 // [`Self::drain_dispatched`] does.
                 crate::artifact_install::charge_bodies(&artifact, macro_host);
                 warnings.extend(held);
-                sort_warnings(warnings);
+                self.sorted_warnings_end = Some(warnings.len());
                 let mut lazy: Vec<(String, Span, SourceHalf)> = Vec::new();
                 if let Some(bodies) = &artifact.bodies {
                     for target in &bodies.declarations.lazy_targets {
@@ -4993,7 +5090,7 @@ impl NamespaceAnalysis {
                     }
                 }
                 let bodies = self.program.exprs.len();
-                crate::artifact_install::install_bodies(
+                if let Err(err) = crate::artifact_install::install_bodies(
                     crate::artifact_install::Target {
                         program: &mut self.program,
                         names: &mut self.globals,
@@ -5003,8 +5100,10 @@ impl NamespaceAnalysis {
                     },
                     &mut artifact,
                     top,
-                )
-                .map_err(DrainError::Install)?;
+                ) {
+                    self.flush_sorted_warnings(warnings);
+                    return Err(DrainError::Install(err));
+                }
                 for range in [exprs, bodies..self.program.exprs.len()] {
                     extend_arities(&self.program, range, &mut self.arities);
                 }
@@ -5063,7 +5162,10 @@ impl NamespaceAnalysis {
             if let Some(time) = &mut self.deferred_time {
                 crate::compile_stats::add(time, timed);
             }
-            outcome.map_err(|(half, error)| DrainError::Unit(drained.source_index, half, error))?;
+            if let Err((half, error)) = outcome {
+                self.flush_sorted_warnings_up_to(warnings, from);
+                return Err(DrainError::Unit(drained.source_index, half, error));
+            }
         }
         // Its bodies' lazy references, in the order the program has them.
         let mut lazy: Vec<(String, Span, SourceHalf)> = Vec::new();
@@ -5126,9 +5228,11 @@ impl NamespaceAnalysis {
             &drained.checked_array_exprs,
             &mut self.arities,
             warnings,
+            self.initial_warnings,
+            from,
         );
         let own = warnings[from.min(warnings.len())..].to_vec();
-        sort_warnings(warnings);
+        self.sorted_warnings_end = Some(warnings.len());
         Ok(Some(Merged {
             source_index: drained.source_index,
             placeholders,
@@ -5232,6 +5336,7 @@ impl NamespaceAnalysis {
         warnings: &mut Vec<AnalysisWarning>,
     ) -> Result<(), DrainError> {
         while self.merge_front(macro_host, warnings)?.is_some() {}
+        self.flush_sorted_warnings(warnings);
         Ok(())
     }
 
@@ -5678,6 +5783,142 @@ mod namespace_top_tests {
         assert_eq!(program.protocols.len(), 400);
         assert_eq!(program.protocols[&GlobalId(0)], vec![method("-changed", 7)]);
         assert_eq!(program.protocols.values().count(), 400);
+    }
+
+    #[test]
+    fn expression_warnings_assignment_targets_and_dedup_scale_linearly() {
+        let options = AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: true,
+            ..AnalysisOptions::default()
+        };
+        let measure = |source: &str| -> (usize, usize) {
+            let syntax = crate::parse(source).unwrap();
+            let input = NamespaceInput {
+                name: "app.main",
+                source,
+                syntax: &syntax,
+                aliases: &[],
+                requires: &[],
+            };
+            let mut host = MacroHost::new();
+            let mut warnings = Vec::new();
+            EXPRESSION_WARNING_SCANS.with(|s| s.set(0));
+            analyze_namespaces_prepared_with_warnings(
+                &[input],
+                &mut host,
+                options,
+                &mut warnings,
+                |_, _| Ok(NamespaceResolution::default()),
+            )
+            .unwrap();
+            let scans = EXPRESSION_WARNING_SCANS.with(|s| s.get());
+            (warnings.len(), scans)
+        };
+
+        // Top-level invalid-array-access deduplication: O(W), not O(W^2).
+        let build_top = |n: usize| {
+            let mut s = String::from("(ns app.main)\n");
+            for i in 0..n {
+                s.push_str(&format!("(aget (js-obj \"k{i}\" 1) \"k{i}\")\n"));
+            }
+            s.push_str("1\n");
+            s
+        };
+        let (w_small, scans_small) = measure(&build_top(200));
+        let (w_large, scans_large) = measure(&build_top(400));
+        assert_eq!(w_small, 200);
+        assert_eq!(w_large, 400);
+        assert!(
+            scans_large <= scans_small * 2 + 64,
+            "top-level invalid-array-access scans grew superlinearly: 200 -> {scans_small}, 400 -> {scans_large}"
+        );
+
+        // Deferred-unit assignment-target scan: O(N), not O(N^2).
+        let build_defns = |n: usize| {
+            let mut s = String::from("(ns app.main)\n");
+            for i in 0..n {
+                s.push_str(&format!(
+                    "(defn f{i} [] (aget (js-obj \"k{i}\" 1) \"k{i}\"))\n"
+                ));
+            }
+            s.push_str("f0\n");
+            s
+        };
+        let (w_small, scans_small) = measure(&build_defns(200));
+        let (w_large, scans_large) = measure(&build_defns(400));
+        assert_eq!(w_small, 200);
+        assert_eq!(w_large, 400);
+        assert!(
+            scans_large <= scans_small * 2 + 64,
+            "deferred-unit invalid-array-access scans grew superlinearly: 200 -> {scans_small}, 400 -> {scans_large}"
+        );
+    }
+
+    #[test]
+    fn multi_namespace_warning_sorting_runs_once_instead_of_per_namespace() {
+        let options = AnalysisOptions {
+            warning_mode: true,
+            ..AnalysisOptions::default()
+        };
+        let measure = |ns_count: usize| -> (Vec<AnalysisWarning>, usize) {
+            let names: Vec<String> = (0..ns_count).map(|i| format!("app.m{i}")).collect();
+            let sources: Vec<String> = (0..ns_count)
+                .map(|i| {
+                    let mut s = format!("(ns app.m{i})\n");
+                    for j in 0..5 {
+                        s.push_str(&format!("(def v{j} missing-{i}-{j})\n"));
+                    }
+                    s
+                })
+                .collect();
+            let syntaxes: Vec<SyntaxTree> =
+                sources.iter().map(|s| crate::parse(s).unwrap()).collect();
+            let inputs: Vec<NamespaceInput<'_>> = (0..ns_count)
+                .map(|i| NamespaceInput {
+                    name: &names[i],
+                    source: &sources[i],
+                    syntax: &syntaxes[i],
+                    aliases: &[],
+                    requires: &[],
+                })
+                .collect();
+            let mut host = MacroHost::new();
+            let mut warnings = Vec::new();
+            WARNING_SORT_ITEMS.with(|items| items.set(0));
+            analyze_namespaces_prepared_with_warnings(
+                &inputs,
+                &mut host,
+                options,
+                &mut warnings,
+                |_, _| Ok(NamespaceResolution::default()),
+            )
+            .unwrap();
+            let sorted_items = WARNING_SORT_ITEMS.with(|items| items.get());
+            (warnings, sorted_items)
+        };
+
+        let (warnings_small, items_small) = measure(30);
+        let (warnings_large, items_large) = measure(60);
+        assert_eq!(warnings_small.len(), 150);
+        assert_eq!(warnings_large.len(), 300);
+        assert_eq!(
+            items_small,
+            warnings_small.len(),
+            "expected a single final sort over {} warnings, got {items_small} sorted items",
+            warnings_small.len()
+        );
+        assert_eq!(
+            items_large,
+            warnings_large.len(),
+            "expected a single final sort over {} warnings, got {items_large} sorted items",
+            warnings_large.len()
+        );
+        // Verify sorted order is preserved across all namespaces and spans.
+        for pair in warnings_large.windows(2) {
+            let key = |w: &AnalysisWarning| (w.source_index, !w.compile_half, w.span.start);
+            assert!(key(&pair[0]) <= key(&pair[1]));
+        }
     }
 }
 
@@ -6461,6 +6702,8 @@ impl Analyzer<'_> {
             &self.checked_array_exprs,
             prior_arities.unwrap_or(&mut local_arities),
             self.warnings,
+            0,
+            0,
         );
         sort_warnings(self.warnings);
     }

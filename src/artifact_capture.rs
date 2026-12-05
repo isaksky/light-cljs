@@ -23,6 +23,15 @@ use crate::compiler_data::{Datum as SourceDatum, DatumKind as SourceDatumKind};
 use crate::macro_host::{MacroHost, SourceBindingKind};
 use crate::namespace_artifact::*;
 
+#[cfg(test)]
+thread_local! {
+    /// How many warning entries [`begin`], [`finish`], and [`finish_bodies`]
+    /// inspected on this thread, for regressions that capture scales linearly
+    /// with a namespace's own warnings.
+    pub(crate) static ARTIFACT_CAPTURE_WARNING_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The program and session before a namespace's analysis.
 pub(crate) struct CaptureStart {
     exprs: usize,
@@ -33,11 +42,9 @@ pub(crate) struct CaptureStart {
     globals: usize,
     lazy_targets: usize,
     namespaces: usize,
-    /// How many warnings there were, and those of the namespace's own source
-    /// (its `ns` form's): analysis sorts every warning by source and offset,
-    /// so the namespace's are found by source, less these.
+    /// How many warnings there were before the captured pass began: the pass
+    /// only appends this namespace's warnings, leaving earlier warnings intact.
     warnings: usize,
-    own_warnings: Vec<ir::AnalysisWarning>,
     units: usize,
     registrations: usize,
     bundles: usize,
@@ -72,7 +79,7 @@ impl CaptureStart {
 /// Note the program's tables before the next namespace's analysis.
 pub(crate) fn begin(
     program: &mut Program,
-    source_index: usize,
+    _source_index: usize,
     warnings: &[ir::AnalysisWarning],
     session: Option<&CompilationSession>,
 ) -> CaptureStart {
@@ -92,11 +99,6 @@ pub(crate) fn begin(
         lazy_targets: program.lazy_targets.len(),
         namespaces: program.namespaces.len(),
         warnings: warnings.len(),
-        own_warnings: warnings
-            .iter()
-            .filter(|warning| warning.source_index == source_index)
-            .cloned()
-            .collect(),
         units,
         registrations,
         bundles,
@@ -305,24 +307,20 @@ pub(crate) fn finish(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut before = start.own_warnings.clone();
-    let own = completed
-        .warnings
+    if completed.warnings.len() < start.warnings {
+        return Err("the analysis removed earlier warnings".into());
+    }
+    let own = &completed.warnings[start.warnings..];
+    #[cfg(test)]
+    ARTIFACT_CAPTURE_WARNING_SCANS.with(|scans| scans.set(scans.get() + own.len()));
+    if own
         .iter()
-        .filter(|warning| warning.source_index == completed.source_index)
-        .filter(|warning| match before.iter().position(|b| b == *warning) {
-            Some(index) => {
-                before.swap_remove(index);
-                false
-            }
-            None => true,
-        })
-        .collect::<Vec<_>>();
-    if completed.warnings.len() - start.warnings != own.len() {
+        .any(|warning| warning.source_index != completed.source_index)
+    {
         return Err("the analysis reported warnings about another source".into());
     }
     let warnings = own
-        .into_iter()
+        .iter()
         .map(|warning| Warning {
             kind: warning.kind.to_owned(),
             message: warning.message.clone(),
@@ -615,24 +613,15 @@ pub(crate) fn finish_bodies(
     let namespace = artifact.header.namespace.clone();
     let declarations = c.tables(&namespace)?;
     let patches = c.patches()?;
-    let mut before = start.own_warnings.clone();
-    let own = completed
+    let added = completed
         .warnings
-        .iter()
-        .filter(|warning| warning.source_index == completed.source_index)
-        .filter(|warning| match before.iter().position(|b| b == *warning) {
-            Some(index) => {
-                before.swap_remove(index);
-                false
-            }
-            None => true,
-        })
-        .collect::<Vec<_>>();
-    if completed.warnings.len() - start.warnings != own.len() {
-        return Err("the merge reported warnings about another source".into());
-    }
+        .len()
+        .checked_sub(start.warnings)
+        .ok_or_else(|| "the merge removed earlier warnings".to_owned())?;
+    #[cfg(test)]
+    ARTIFACT_CAPTURE_WARNING_SCANS.with(|scans| scans.set(scans.get() + merged.warnings.len()));
     // The first part's warnings and the merge's, in the drain point's order.
-    if merged.warnings.len() != artifact.diagnostics.warnings.len() + own.len()
+    if merged.warnings.len() != artifact.diagnostics.warnings.len() + added
         || merged
             .warnings
             .iter()
@@ -1996,5 +1985,168 @@ mod tests {
                 "the namespace changed the reader context of earlier.ns"
             );
         }
+    }
+
+    #[test]
+    fn warning_capture_scales_linearly_with_own_warnings() {
+        let make_warning = |source_index: usize, offset: usize| ir::AnalysisWarning {
+            kind: "undeclared-var",
+            message: format!("Use of undeclared Var ns{source_index}/missing-{offset}"),
+            span: offset..(offset + 4),
+            source_index,
+            file: None,
+            line_column: None,
+            compile_half: false,
+        };
+
+        let measure = |earlier_warnings: usize, own_count: usize| -> (usize, usize) {
+            let mut host = MacroHost::new();
+            let session = CompilationSession::new();
+            session.begin_capture();
+            host.engine.session = Some(session.clone());
+            let mut program = crate::analyzer::empty_program();
+            program.namespaces.push("earlier.ns".to_owned());
+            program.namespaces.push("app.main".to_owned());
+            let names = crate::name_index::NameIndex::default();
+            let resolution = NamespaceResolution::default();
+
+            let mut warnings: Vec<ir::AnalysisWarning> = (0..earlier_warnings)
+                .map(|i| make_warning(0, i * 10))
+                .collect();
+            // Also include pre-existing own header warnings before top-level capture.
+            for i in 0..own_count {
+                warnings.push(make_warning(1, i * 10));
+            }
+            ARTIFACT_CAPTURE_WARNING_SCANS.with(|s| s.set(0));
+            let top_start = begin(&mut program, 1, &warnings, Some(&session));
+            let root = ir::ExprId(program.exprs.len());
+            program.exprs.push(ir::Expr {
+                kind: ir::ExprKind::Nil,
+                span: 0..0,
+                context: ir::ExprContext::Return,
+                source_index: 1,
+                compile_half: false,
+            });
+            let top_added_start = warnings.len();
+            for i in 0..own_count {
+                warnings.push(make_warning(1, 100_000 + i * 10));
+            }
+            let mut artifact = finish(
+                &top_start,
+                Completed {
+                    program: &program,
+                    names: &names,
+                    root,
+                    source_index: 1,
+                    warnings: &warnings,
+                },
+                CaptureInput {
+                    namespace: "app.main",
+                    path: "app/main.cljs",
+                    source_length: 10_000_000,
+                    compile_half: None,
+                    entry: true,
+                    resolution: &resolution,
+                    aliases: &[],
+                    requires: &[],
+                    names_from: Default::default(),
+                    options: ir::AnalysisOptions {
+                        warning_mode: true,
+                        ..Default::default()
+                    },
+                    work: host.begin_namespace_work(),
+                    control: None,
+                },
+                &host,
+            )
+            .unwrap();
+            assert_eq!(artifact.diagnostics.warnings.len(), own_count);
+
+            let bodies_start = begin(&mut program, 1, &warnings, Some(&session));
+            for i in 0..own_count {
+                warnings.push(make_warning(1, 200_000 + i * 10));
+            }
+            let merged = ir::Merged {
+                source_index: 1,
+                placeholders: Vec::new(),
+                lazy: Vec::new(),
+                warnings: warnings[top_added_start..].to_vec(),
+                kept: Vec::new(),
+            };
+            finish_bodies(
+                &mut artifact,
+                &top_start,
+                &bodies_start,
+                Completed {
+                    program: &program,
+                    names: &names,
+                    root: ir::ExprId(0),
+                    source_index: 1,
+                    warnings: &warnings,
+                },
+                &merged,
+                0..0,
+                0,
+                &host,
+                host.begin_namespace_work(),
+            )
+            .unwrap();
+            assert_eq!(artifact.diagnostics.warnings.len(), own_count * 2);
+            let scans = ARTIFACT_CAPTURE_WARNING_SCANS.with(|s| s.get());
+            (artifact.diagnostics.warnings.len(), scans)
+        };
+
+        let (_, scans_small) = measure(2_000, 200);
+        let (_, scans_large) = measure(2_000, 400);
+        // finish inspects `own_count`, finish_bodies inspects `2 * own_count` => 3 * own_count.
+        assert_eq!(scans_small, 600);
+        assert_eq!(scans_large, 1_200);
+        // Must not depend on earlier sources' warnings count either.
+        let (_, scans_many_earlier) = measure(10_000, 200);
+        assert_eq!(scans_many_earlier, scans_small);
+
+        // Foreign source warnings added during a pass are still refused.
+        let mut host = MacroHost::new();
+        let session = CompilationSession::new();
+        session.begin_capture();
+        host.engine.session = Some(session.clone());
+        let mut program = crate::analyzer::empty_program();
+        program.namespaces.push("earlier.ns".to_owned());
+        program.namespaces.push("app.main".to_owned());
+        let names = crate::name_index::NameIndex::default();
+        let resolution = NamespaceResolution::default();
+        let mut warnings = Vec::new();
+        let start = begin(&mut program, 1, &warnings, Some(&session));
+        warnings.push(make_warning(0, 0));
+        let err = finish(
+            &start,
+            Completed {
+                program: &program,
+                names: &names,
+                root: ir::ExprId(0),
+                source_index: 1,
+                warnings: &warnings,
+            },
+            CaptureInput {
+                namespace: "app.main",
+                path: "app/main.cljs",
+                source_length: 100,
+                compile_half: None,
+                entry: true,
+                resolution: &resolution,
+                aliases: &[],
+                requires: &[],
+                names_from: Default::default(),
+                options: ir::AnalysisOptions {
+                    warning_mode: true,
+                    ..Default::default()
+                },
+                work: host.begin_namespace_work(),
+                control: None,
+            },
+            &host,
+        )
+        .unwrap_err();
+        assert_eq!(err, "the analysis reported warnings about another source");
     }
 }

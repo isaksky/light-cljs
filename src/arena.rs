@@ -347,7 +347,8 @@ impl<T> Arena<T> {
     }
 
     /// Whether the first `len` entries of both tables are the same shared
-    /// chunks, so they are equal without comparing entries.
+    /// chunks (including when later freezes joined them into larger branch
+    /// trees), so they are equal without comparing entries.
     pub fn shares_prefix(&self, other: &Self, len: usize) -> bool {
         if len == 0 {
             return true;
@@ -356,12 +357,42 @@ impl<T> Arena<T> {
             return false;
         }
         let chunks = self.starts.partition_point(|&start| start < len);
-        chunks == other.starts.partition_point(|&start| start < len)
+        if chunks == other.starts.partition_point(|&start| start < len)
             && self.starts[chunks - 1] + self.chunks[chunks - 1].len() >= len
             && self.chunks[..chunks]
                 .iter()
                 .zip(&other.chunks[..chunks])
                 .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return true;
+        }
+        let mut id = 0;
+        let mut max = usize::MAX;
+        while id < len {
+            let (Some((start, a)), Some((other_start, b))) =
+                (self.subtree(id, max, len), other.subtree(id, max, len))
+            else {
+                return false;
+            };
+            if start == other_start && std::ptr::eq(a, b) {
+                id = (start + a.len()).min(len);
+                max = usize::MAX;
+                continue;
+            }
+            let next_max = match (a, b) {
+                (Chunk::Branch { .. }, Chunk::Branch { .. }) if a.len() != b.len() => {
+                    a.len().min(b.len())
+                }
+                (Chunk::Branch { .. }, _) => a.len().saturating_sub(1),
+                (_, Chunk::Branch { .. }) => b.len().saturating_sub(1),
+                _ => return false,
+            };
+            if next_max == 0 {
+                return false;
+            }
+            max = next_max;
+        }
+        true
     }
 
     /// The largest frozen subtree that starts at `id`, holds at most `max`
@@ -1334,5 +1365,47 @@ mod tests {
         assert_eq!(snapshot_after_freeze[32_800], 32_800);
         assert_eq!(arena[12_345], 999_999);
         assert_eq!(arena[32_800], 888_888);
+    }
+
+    #[test]
+    fn shares_prefix_survives_later_freezes_joining_chunks() {
+        let mut live = Arena::new();
+        let mut snapshots = Vec::new();
+        for batch in 0..40 {
+            for i in 0..7 {
+                live.push(batch * 100 + i);
+            }
+            live.freeze();
+            snapshots.push((live.len(), live.clone()));
+        }
+        for (len, snap) in &snapshots {
+            assert!(
+                snap.shares_prefix(&live, *len),
+                "snapshot of len {len} should still share prefix after later freezes joined chunks"
+            );
+        }
+        // Mutating an entry inside the shared prefix breaks sharing for every
+        // snapshot covering that entry, while earlier prefixes still share.
+        live[50] = usize::MAX;
+        for (len, snap) in &snapshots {
+            assert_eq!(snap.shares_prefix(&live, *len), *len <= 50, "len={len}");
+        }
+
+        // Disjoint arenas with asymmetric chunk shapes (a larger Leaf vs a
+        // smaller Branch) must terminate and return false.
+        let mut single_leaf = Arena::new();
+        for i in 0..48 {
+            single_leaf.push(i);
+        }
+        single_leaf.freeze();
+        let mut small_branch = Arena::new();
+        for batch in 0..3 {
+            for i in 0..16 {
+                small_branch.push(batch * 16 + i);
+            }
+            small_branch.freeze();
+        }
+        assert!(!single_leaf.shares_prefix(&small_branch, 48));
+        assert!(!small_branch.shares_prefix(&single_leaf, 48));
     }
 }
