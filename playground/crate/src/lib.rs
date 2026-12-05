@@ -261,14 +261,22 @@ fn prepare(
     result.warnings = collected
         .iter()
         .map(|warning| {
-            format!(
-                "{}: {} (source {}, bytes {}..{})",
-                warning.kind,
-                warning.message,
-                warning.source_index,
-                warning.span.start,
-                warning.span.end
-            )
+            if let Some(file) = &warning.file {
+                let (line, column) = warning.line_column.unwrap_or((1, 1));
+                format!(
+                    "WARNING: {file}:{line}:{column}: {} [{}] (bytes {}..{})",
+                    warning.message, warning.kind, warning.span.start, warning.span.end
+                )
+            } else {
+                format!(
+                    "WARNING: {} [{}] (source {}, bytes {}..{})",
+                    warning.message,
+                    warning.kind,
+                    warning.source_index,
+                    warning.span.start,
+                    warning.span.end
+                )
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");

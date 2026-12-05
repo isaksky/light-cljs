@@ -369,7 +369,7 @@ let macroCompiles = 0;
 for (const level of ["none", "prepare", "advanced"]) {
   const semantics = compile(["demo/main.cljs"], [SEMANTICS], "demo.main", level, true, false, false, false);
   check(
-    semantics.error == null && semantics.warnings === "undeclared-var: Use of undeclared Var demo.main/undeclared-thing (source 0, bytes 782..798)",
+    semantics.error == null && semantics.warnings === "WARNING: demo/main.cljs:14:9: Use of undeclared Var demo.main/undeclared-thing [undeclared-var] (bytes 782..798)",
     `macro semantics @ ${level}: ${semantics.error ?? semantics.warnings}`,
   );
   check(typeof semantics.js === "string" && semantics.js.length > 0, `macro semantics @ ${level}: no output`);
@@ -416,7 +416,9 @@ check(
 const LCLJS_WARN = "(ns demo.portable)\n(pr-str #?(:cljs :upstream :lcljs :light))\n";
 const lcljsWarn = compile(["demo/portable.cljc"], [LCLJS_WARN], "demo.portable", "prepare", true, false, false, false);
 check(
-  lcljsWarn.error == null && lcljsWarn.warnings.includes("unreachable-reader-branch") && hosted(lcljsWarn.js) === ":upstream",
+  lcljsWarn.error == null
+    && lcljsWarn.warnings === "WARNING: demo/portable.cljc:2:28: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 46..52)"
+    && hosted(lcljsWarn.js) === ":upstream",
   `cljc unreachable :lcljs warning: error=${lcljsWarn.error} warnings=${lcljsWarn.warnings} value=${hosted(lcljsWarn.js)}`,
 );
 // Compiles share this realm, but a global one compile's macros define is gone
