@@ -9033,7 +9033,7 @@
   //@unit set requires: collectionWithMeta, first, isSet, makeSet, next, PersistentHashSetValue,
   //@ protocolHooks, putMember, seq
   function set(value) {
-    if (isSet(value)) return (protocolHooks.clearMeta ?? collectionWithMeta)(value, null);
+    if (isSet(value)) return typeof value === "function" ? protocolHooks.clearMeta(value, null) : collectionWithMeta(value, null);
     let members = [];
     const edit = {};
     for (let current = seq(value); current != null; current = next(current)) members = putMember(members, first(current), edit);
@@ -13299,7 +13299,7 @@
   //@ valProtocol, vector
   function vec(value) {
     if (isMapEntry(value)) return vector(keyProtocol(value), valProtocol(value));
-    if (isVector(value)) return (protocolHooks.clearMeta ?? collectionWithMeta)(value, null);
+    if (isVector(value)) return typeof value === "function" ? protocolHooks.clearMeta(value, null) : collectionWithMeta(value, null);
     return into(vector(), value);
   }
   //@unit concatTwo requires: chunkCons, chunkFirst, chunkRest, cons, first, isChunkedSeq,
@@ -17536,9 +17536,9 @@
   // A function with a protocol implementation reaches `-with-meta`.
   protocolHooks.fnWithMeta = fnWithMeta;
   //@unit protocolHooks.clearMeta effect: extendType, extendInstance when: set, vec requires:
-  //@ protocolHooks, withMeta
+  //@ fnWithMeta, protocolHooks
   // A function extended with `IVector` or `ISet` reaches `vec` or `set`.
-  protocolHooks.clearMeta = withMeta;
+  protocolHooks.clearMeta = fnWithMeta;
   //@unit Loadable.type effect: Loadable when: decorateType, protocolMaskNames, protocolSlot
   //@ requires: defineType, Loadable
   // A deftype's IDeref where a program can look up protocols by mask or slot.
