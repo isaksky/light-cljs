@@ -1483,3 +1483,247 @@ fn warnings_name_source_path_and_line_column_for_every_source_kind() {
         }
     }
 }
+
+#[test]
+fn invalid_array_access_deduplication_preserves_exact_semantics() {
+    // 1. A single `aget` lowers to two `JsIndex` expressions sharing the exact same span;
+    //    deduplication keeps only one warning.
+    let single = warnings("(aget (js-obj \"a\" 1) \"a\")", true);
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].kind, "invalid-array-access");
+
+    // 2. Two separate `aget` calls at distinct spans both emit warnings.
+    let two_spans = warnings(
+        "(do (aget (js-obj \"a\" 1) \"a\") (aget (js-obj \"a\" 1) \"a\"))",
+        true,
+    );
+    assert_eq!(two_spans.len(), 2);
+    assert_ne!(two_spans[0].span, two_spans[1].span);
+
+    // 3. `aset` suppresses its `JsIndex` child via `assignment_targets` and emits one warning.
+    let aset = warnings("(aset (js-obj \"a\" 1) \"a\" 2)", true);
+    assert_eq!(aset.len(), 1);
+    assert!(aset[0].message.contains("cljs.core/aset"));
+
+    // 4. Pre-existing `invalid-array-access` warning in caller's `warnings` vec deduplicates
+    //    only when (source_index, compile_half, span, kind, message) all match.
+    let source = "(aget (js-obj \"a\" 1) \"a\")";
+    let expected = warnings(source, true);
+    let mut pre_matching = expected.clone();
+    pre_matching[0].file = None;
+    pre_matching[0].line_column = None;
+    analyze_with_warnings(
+        source,
+        &parse(source).unwrap(),
+        AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: true,
+            ..AnalysisOptions::default()
+        },
+        &mut pre_matching,
+    )
+    .unwrap();
+    assert_eq!(
+        pre_matching.len(),
+        1,
+        "identical pre-existing invalid-array-access warning must deduplicate"
+    );
+
+    let mut pre_different_msg = expected.clone();
+    pre_different_msg[0].message = "different message".to_owned();
+    analyze_with_warnings(
+        source,
+        &parse(source).unwrap(),
+        AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: true,
+            ..AnalysisOptions::default()
+        },
+        &mut pre_different_msg,
+    )
+    .unwrap();
+    assert_eq!(
+        pre_different_msg.len(),
+        2,
+        "different message at same span must NOT deduplicate"
+    );
+
+    let mut pre_different_kind = expected.clone();
+    pre_different_kind[0].kind = "other-warning";
+    analyze_with_warnings(
+        source,
+        &parse(source).unwrap(),
+        AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: true,
+            ..AnalysisOptions::default()
+        },
+        &mut pre_different_kind,
+    )
+    .unwrap();
+    assert_eq!(
+        pre_different_kind.len(),
+        2,
+        "different kind at same span must NOT deduplicate"
+    );
+
+    // 5. Two-file namespace with identical `aget` text at the exact same byte span in both halves
+    //    emits two warnings because `compile_half` differs (.cljc vs .cljs).
+    let root = TempDir::new("dedup-two-file");
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("app")).unwrap();
+    let body = "(ns app.dup)\n(aget (js-obj \"a\" 1) \"a\")\n";
+    std::fs::write(src.join("app/dup.cljc"), body).unwrap();
+    std::fs::write(src.join("app/dup.cljs"), body).unwrap();
+    let mut two_file_warnings = Vec::new();
+    let mut host = light_cljs::MacroHost::new();
+    light_cljs::compiler::analyze_namespace_entry(
+        "app.dup",
+        &[src],
+        &mut host,
+        AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: true,
+            ..AnalysisOptions::default()
+        },
+        &mut two_file_warnings,
+    )
+    .unwrap();
+    assert_eq!(two_file_warnings.len(), 2, "{two_file_warnings:#?}");
+    assert!(
+        two_file_warnings[0]
+            .file
+            .as_deref()
+            .is_some_and(|f| f.ends_with("dup.cljc")),
+        "{two_file_warnings:#?}"
+    );
+    assert!(
+        two_file_warnings[1]
+            .file
+            .as_deref()
+            .is_some_and(|f| f.ends_with("dup.cljs")),
+        "{two_file_warnings:#?}"
+    );
+    assert_eq!(two_file_warnings[0].span, two_file_warnings[1].span);
+    assert_eq!(two_file_warnings[0].message, two_file_warnings[1].message);
+}
+
+#[test]
+fn warning_order_and_failure_truncation_match_across_modes_and_caches() {
+    use std::fs;
+    use std::process::Command;
+
+    let root = TempDir::new("warning-modes-parity");
+    let src = root.join("src");
+    let cache = root.join("cache");
+    fs::create_dir_all(src.join("app")).unwrap();
+
+    // Multi-namespace project combining header, reader, two-file, undeclared-var,
+    // invalid-arithmetic, invalid-array-access, and fn-arity warnings.
+    fs::write(
+        src.join("single.cljs"),
+        "(ns single)\n(defn s0 [] missing-s)\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.cljc"),
+        "(ns app.two)\n\
+         (def c-rc #?(:cljs 1 :lcljs 2))\n\
+         (defn c-fn [] (aget (js-obj \"c\" 1) \"c\"))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.cljs"),
+        "(ns app.two (:require [single :as js]))\n\
+         (defn r-fn [x] x)\n\
+         (defn r-bad [] (r-fn 1 2) (+ \"a\" 1) (aget (js-obj \"r\" 1) \"r\") missing-r)\n",
+    )
+    .unwrap();
+    let mut main_src = String::from("(ns app.main (:require [app.two :as two]))\n");
+    for i in 0..40 {
+        main_src.push_str(&format!(
+            "(defn m{i} [] (aget (js-obj \"k{i}\" 1) \"k{i}\") missing-m{i})\n"
+        ));
+    }
+    main_src.push_str("(two/r-bad)\n");
+    fs::write(src.join("app/main.cljs"), &main_src).unwrap();
+
+    let src_arg = src.to_str().unwrap();
+    let cache_arg = cache.to_str().unwrap();
+    let run = |extra: &[&str]| -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        cmd.args([
+            "compile",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            src_arg,
+            "--warnings",
+            "--checked-arrays-warn",
+        ]);
+        cmd.args(extra);
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        stderr
+    };
+
+    let no_cache_j1 = run(&["--no-cache", "--jobs", "1"]);
+    let no_cache_j4 = run(&["--no-cache", "--jobs", "4"]);
+    let cache_cold = run(&["--cache-dir", cache_arg, "--jobs", "1"]);
+    let cache_warm_1 = run(&["--cache-dir", cache_arg, "--jobs", "1"]);
+    let cache_warm_2 = run(&["--cache-dir", cache_arg, "--jobs", "4"]);
+
+    assert_eq!(no_cache_j1, no_cache_j4, "--jobs 1 vs 4 mismatch");
+    assert_eq!(no_cache_j1, cache_cold, "no-cache vs cache-cold mismatch");
+    assert_eq!(
+        no_cache_j1, cache_warm_1,
+        "no-cache vs cache-warm-1 mismatch"
+    );
+    assert_eq!(
+        no_cache_j1, cache_warm_2,
+        "no-cache vs cache-warm-2 mismatch"
+    );
+    assert!(no_cache_j1.contains("[single-segment-namespace]"));
+    assert!(no_cache_j1.contains("[unreachable-reader-branch]"));
+    assert!(no_cache_j1.contains("[js-used-as-alias]"));
+    assert!(no_cache_j1.contains("[invalid-array-access]"));
+    assert!(no_cache_j1.contains("[invalid-arithmetic]"));
+    assert!(no_cache_j1.contains("[undeclared-var]"));
+
+    // Mid-build failure in a later namespace: earlier namespaces' warnings stay sorted
+    // and the failing namespace's warnings before the error remain reported.
+    fs::write(
+        src.join("app/broken.cljs"),
+        "(ns app.broken (:require [app.two]))\n\
+         (defn ok-before [] missing-before)\n\
+         (defn bad-unit [] (recur 1))\n\
+         (defn ok-after [] missing-after)\n",
+    )
+    .unwrap();
+    let failing = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "compile",
+            "--no-cache",
+            "--warnings",
+            "--checked-arrays-warn",
+            "--entry",
+            "app.broken",
+            "--source-paths",
+            src_arg,
+        ])
+        .output()
+        .unwrap();
+    assert!(!failing.status.success());
+    let failing_stderr = String::from_utf8(failing.stderr).unwrap();
+    assert!(failing_stderr.contains("missing-s"), "{failing_stderr}");
+    assert!(failing_stderr.contains("missing-r"), "{failing_stderr}");
+    assert!(
+        failing_stderr.contains("missing-before"),
+        "{failing_stderr}"
+    );
+    assert!(
+        !failing_stderr.contains("missing-after"),
+        "{failing_stderr}"
+    );
+}

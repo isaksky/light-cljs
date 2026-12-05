@@ -856,24 +856,32 @@ fn start(
     crate::print_tagged_warnings(&tag, &warnings);
     let (seeded, mut program, sources) = compiled?;
     // The build's warnings, located for the server, which shows them to the
-    // runtimes that connect before the first step.
+    // runtimes that connect before the first step. Cache each source's
+    // canonical path and fallback line index once per source with warnings.
+    let mut startup_sources: HashMap<usize, (String, Option<LineIndex>)> = HashMap::new();
     let startup = warnings
         .iter()
         .map(|warning| {
-            let (path, text) = &sources[program.warning_source_index(warning)];
+            let source_index = program.warning_source_index(warning);
+            let (path, text) = &sources[source_index];
+            let (file, lines) = startup_sources.entry(source_index).or_insert_with(|| {
+                (
+                    light_cljs::canonical_path::canonicalize(path)
+                        .unwrap_or_else(|_| path.clone())
+                        .display()
+                        .to_string(),
+                    None,
+                )
+            });
             let (line, column) = warning.line_column.unwrap_or_else(|| {
-                LineIndex::new(text)
+                lines
+                    .get_or_insert_with(|| LineIndex::new(text))
                     .line_column(warning.span.start)
                     .unwrap_or((1, 1))
             });
             Diagnostic {
                 message: format!("{} [{}]", warning.message, warning.kind),
-                file: Some(
-                    light_cljs::canonical_path::canonicalize(path)
-                        .unwrap_or_else(|_| path.clone())
-                        .display()
-                        .to_string(),
-                ),
+                file: Some(file.clone()),
                 line: Some(line),
                 column: Some(column),
             }
