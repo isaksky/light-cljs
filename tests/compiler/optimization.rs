@@ -1715,3 +1715,164 @@ fn advanced_modules_write_the_slice_around_the_program() {
         assert_eq!(module_result(&esm), "1undefined\n", "{raw}");
     }
 }
+
+/// At `Advanced`, unread top-level `def`/`defonce` bindings whose initializers
+/// read immutable `Math`/`Number` constants, allocate and locally mutate fresh
+/// typed arrays, read earlier scalar defs, or call pure local helpers (even
+/// with provably passing `assert`s) are dropped, while live reads and every
+/// impure or throwing initializer keep exact behaviour across `none`,
+/// `prepare`, and `advanced` (light-cljs-1200).
+#[test]
+fn advanced_drops_pure_top_level_initializers_and_keeps_used_or_effectful_ones() {
+    let baseline = prepare_application(
+        &program("(js/console.log 1)"),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    let pure_unused = program(
+        "(def E Math/E)
+         (def PI Number/MAX_VALUE)
+         (defn probe []
+           (let [a (js/ArrayBuffer. 4)
+                 i (js/Uint32Array. a)
+                 b (js/Uint8Array. a)]
+             (aset i 0 0x33221100)
+             (zero? (aget b 0))))
+         (defonce little-endian? (probe))
+         (def hi (if little-endian? 1 0))
+         (def lo (- 1 hi))
+         (def buf-pair
+           (let [a (js/ArrayBuffer. 16)
+                 d (js/Float64Array. a)
+                 b (js/Uint8Array. a)]
+             (aset d 0 0.0)
+             (aset d 1 0.0)
+             (aset b (if little-endian? 15 8) -0x80)
+             d))
+         (defn pack [h l]
+           (let [a (js/ArrayBuffer. 8)
+                 f (js/Float64Array. a)
+                 i (js/Uint32Array. a)]
+             (aset i lo l)
+             (aset i hi h)
+             (aget f 0)))
+         (defn checked [n]
+           (assert (and (>= n -1022) (<= n 1023)))
+           (pack (bit-and (bit-shift-left (+ n 1023) 20) 0x7FF00000) 0))
+         (def up (checked 512))
+         (def down (checked -512))
+         (js/console.log 1)",
+    );
+    for level in OptimizationLevel::ALL {
+        let prepared = prepare_application(&pure_unused, ApplicationOptions::new(level));
+        let js = prepared.emit_js();
+        assert_eq!(execute(&format!("{js};")), "1\n", "{level}");
+        if level.advanced() {
+            assert_eq!(prepared.stats().removed_definitions, 11);
+            assert_eq!(
+                js.len(),
+                baseline.len(),
+                "advanced output should match baseline: {js}"
+            );
+        }
+    }
+
+    // Used pure defs stay intact and compute identical values across levels.
+    both(
+        "(def E Math/E)
+         (def max-n Number/MAX_SAFE_INTEGER)
+         (defn probe []
+           (let [a (js/ArrayBuffer. 4)
+                 i (js/Uint32Array. a)
+                 b (js/Uint8Array. a)]
+             (aset i 0 0x33221100)
+             (zero? (aget b 0))))
+         (defonce little-endian? (probe))
+         (def hi (if little-endian? 1 0))
+         (def lo (- 1 hi))
+         (defn pack [h l]
+           (let [a (js/ArrayBuffer. 8)
+                 f (js/Float64Array. a)
+                 i (js/Uint32Array. a)]
+             (aset i lo l)
+             (aset i hi h)
+             (aget f 0)))
+         (defn checked [n]
+           (assert (and (>= n -1022) (<= n 1023)))
+           (pack (bit-and (bit-shift-left (+ n 1023) 20) 0x7FF00000) 0))
+         (def two-cubed (checked 3))
+         (pr-str [(> E 2.7) (= max-n 9007199254740991) (= (+ hi lo) 1) two-cubed])",
+        "[true true true 8]\n",
+    );
+
+    // Every kind of throwing or side-effecting initializer is kept and behaves
+    // identically in Node across all optimization levels.
+    let run_catching = |js: &str| {
+        execute(&format!(
+            "try {{ {js}; console.log(\"ok\"); }} catch (e) {{ console.log(e.name + \":\" + String(e.message).slice(0, 20)); }}"
+        ))
+    };
+    for source in [
+        // Failing assert inside pure-looking helper.
+        "(defn checked [n] (assert (and (>= n -10) (<= n 10))) n) (def bad (checked 20)) 1",
+        // Negative ArrayBuffer length throws RangeError.
+        "(def bad (js/ArrayBuffer. -1)) 1",
+        // Misaligned TypedArray view throws RangeError.
+        "(def bad (let [a (js/ArrayBuffer. 3)] (js/Uint32Array. a))) 1",
+        // Out-of-range TypedArray offset+length throws RangeError.
+        "(def bad (let [a (js/ArrayBuffer. 8)] (js/Uint32Array. a 4 2))) 1",
+        // Non-numeric aset value invoking throwing valueOf or Symbol coercion.
+        "(def bad (let [t (js/Uint32Array. 2)] (aset t 0 #js {:valueOf (fn [] (throw (js/Error. \"boom\")))}) t)) 1",
+        "(def bad (let [t (js/Uint32Array. 2)] (aset t 0 (js/Symbol. \"x\")) t)) 1",
+        // Non-numeric aset key invoking throwing toString.
+        "(def bad (let [t (js/Uint32Array. 2)] (aset t #js {:toString (fn [] (throw (js/Error. \"kboom\")))} 1) t)) 1",
+        // Recursive helper overflows the stack.
+        "(defn inf [x] (inf x)) (def bad (inf 1)) 1",
+        // Mutating js/Math before an unread Math/E def keeps it and throws TypeError.
+        "(set! js/Math nil) (def bad Math/E) 1",
+    ] {
+        let p = program(source);
+        let outputs = OptimizationLevel::ALL.map(|level| {
+            let prepared = prepare_application(&p, ApplicationOptions::new(level));
+            run_catching(&prepared.emit_js())
+        });
+        assert_ne!(outputs[0], "ok\n", "oracle should have thrown for {source}");
+        assert_eq!(outputs[1], outputs[0], "prepare mismatch for {source}");
+        assert_eq!(outputs[2], outputs[0], "advanced mismatch for {source}");
+    }
+
+    // At `Advanced`, a `^boolean`-tagged function returning `0` fails a JS-truthy
+    // `assert` and must not be dropped as inert.
+    let hinted_zero = program("(defn ^boolean zero-val [] 0) (def bad (assert (zero-val))) 1");
+    let hinted_js = prepare_application(
+        &hinted_zero,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    assert!(
+        run_catching(&hinted_js).starts_with("Error:Assert failed"),
+        "expected advanced assert on ^boolean 0 to throw: {hinted_js}"
+    );
+
+    // Mutating a shared external typed array is an observable effect and stays.
+    both(
+        "(def shared (js/Uint32Array. 2))
+         (def unused-mutator (aset shared 0 42))
+         (aget shared 0)",
+        "42\n",
+    );
+
+    // Side-effecting helper call stays (inlining may drop the single-use wrapper
+    // after inlining its console.log into `unused`, so `unused` itself runs).
+    let noisy = program(
+        "(defn log-it [x] (js/console.log \"side\" x) x)
+         (def unused (log-it 7))
+         nil",
+    );
+    for level in OptimizationLevel::ALL {
+        let prepared = prepare_application(&noisy, ApplicationOptions::new(level));
+        let js = prepared.emit_js();
+        assert!(js.contains("\"side\""), "{level}: {js}");
+        assert_eq!(execute(&format!("{js};")), "side 7\n", "{level}");
+    }
+}
