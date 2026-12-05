@@ -1635,7 +1635,9 @@ remain for the stage A pellets.
 - Reconstruct the DFS post-order deterministically from ordered require
   edges, independent of completion order. That order defines source indices,
   the entry's value, diagnostic order and initialization order.
-- Preserve the resolution rules: `.cljs` before `.cljc`, canonical duplicate
+- Preserve the resolution rules: `.lcljs`, then `.cljs`, then `.cljc` (with a
+  sibling `.cljc` loaded first as the compile-time half of a two-file
+  namespace), canonical duplicate
   handling and ambiguity errors, virtual core namespaces, first-party
   fallback, `clojure.*` rewriting, explicit sources over `goog.*` host
   namespaces, and `:as-alias` not loading a file. Keep whole-file parsing
@@ -1718,7 +1720,7 @@ warnings, the dependency manifest or the error (message, file, span, line
 and column) with the serial walk of a provider that does not opt in: a
 diamond; a static cycle and a missing source, each reported first when the
 walk meets it first; a parse error deep in the graph against a later one; a
-mismatched `ns` name; `.cljs` over `.cljc` and an ambiguity across roots;
+mismatched `ns` name; `.lcljs` over `.cljs` and `.cljc`, and an ambiguity across roots;
 `goog.*` host, explicit `goog.*` source, bundled `clojure.string` and the
 `clojure.*` rewrite; raw `require` forms after the `ns` form; and a lazy
 target that requires its requester, with a missing dependency in its

@@ -430,8 +430,8 @@ cannot reuse stale IR. The separately cached bootstrap source is immutable and
 built from this binary's embedded sources. Required `.lcljs`/`.cljs`/`.cljc`
 namespaces use the same compiler and selected `:lcljs`/`:cljs`/`:default` branch
 for macros and ordinary helpers.
-Legacy macro-import syntax reports a migration diagnostic; `.clj` companions
-are never loaded by compiler source lookup. The session's JS registry now retains compiled
+Legacy macro-import syntax reports a migration diagnostic; `.clj` files are
+never read by compiler source lookup. The session's JS registry now retains compiled
 code and pending/initializing/ready/failed roots. Only missing code crosses the
 Rust service boundary; cached reads and ordinary initializer cycles stay in JS.
 Var construction and `resolve` inspect identity without demanding roots. Dynamic
