@@ -1176,8 +1176,9 @@ ClojureScript 1.12.134 in `tests/compiler/cljs_pprint_conformance.rs`):
 `clojure.data` (`src/compiler_libraries/clojure/data.cljs`, ported from
 upstream's `clojure/data.cljs`) provides `diff`, `EqualityPartition`
 (`equality-partition`), and `Diff` (`diff-similar`). Departure from upstream
-ClojureScript: `diff-associative` combines `(keys a)` and `(keys b)` directly
-with upstream `clojure.set/union`'s
+ClojureScript (source only; behaviour and printed output are identical to
+upstream): `diff-associative` combines `(keys a)` and `(keys b)` directly with
+upstream `clojure.set/union`'s
 `(if (< (count ka) (count kb)) (reduce conj kb ka) (reduce conj ka kb))` rather
 than calling `clojure.set/union` on two `KeySeq`s, because the bundled
 `clojure.set/union` rejects non-set seq arguments; this preserves upstream's
