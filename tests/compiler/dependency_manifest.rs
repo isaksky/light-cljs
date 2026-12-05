@@ -190,6 +190,7 @@ fn a_revision_derives_the_edges_again() {
         "m".to_owned(),
         Revision {
             file: manifest.record(id(&manifest, "m")).source.file.clone(),
+            compile_half: None,
             requires: Vec::new(),
             observations: Observations::default(),
         },
@@ -221,6 +222,7 @@ fn a_revision_derives_the_edges_again() {
             "extra".to_owned(),
             Revision {
                 file: "extra.cljs".into(),
+                compile_half: None,
                 requires: vec!["h".into()],
                 observations: Observations::default(),
             },
@@ -229,6 +231,7 @@ fn a_revision_derives_the_edges_again() {
             "app".to_owned(),
             Revision {
                 file: manifest.record(id(&manifest, "app")).source.file.clone(),
+                compile_half: None,
                 requires: vec!["m".into(), "r".into(), "extra".into()],
                 observations: Observations {
                     named: Vec::new(),
@@ -806,6 +809,7 @@ fn a_revision_switching_source_files_updates_file_kind_and_lookup() {
         "r".to_owned(),
         Revision {
             file: lcljs_file.clone(),
+            compile_half: None,
             requires: Vec::new(),
             observations: Observations::default(),
         },
@@ -826,6 +830,7 @@ fn a_revision_switching_source_files_updates_file_kind_and_lookup() {
         "r".to_owned(),
         Revision {
             file: old_file.clone(),
+            compile_half: None,
             requires: Vec::new(),
             observations: Observations::default(),
         },
@@ -839,4 +844,140 @@ fn a_revision_switching_source_files_updates_file_kind_and_lookup() {
         reverted.lookup(back_r.source.lookup).found.as_deref(),
         Some(old_file.as_str())
     );
+}
+
+/// Watch revisions (`DependencyManifest::revise`) keep `source.compile_half`
+/// and `lookup.compile_half_found` consistent across every two-file transition:
+/// adding a `.cljc` half beside `.cljs`, swapping `.cljs` for `.lcljs` while
+/// keeping `.cljc`, deleting `.cljc`, deleting `.cljs` leaving `.cljc` alone,
+/// and adding a new two-file namespace (light-cljs-1190).
+#[test]
+fn revise_tracks_two_file_compile_half_transitions() {
+    use light_cljs::dependency_manifest::{Observations, Revision};
+    use std::collections::HashMap;
+    let roots = Roots::new(1);
+    roots.write(0, "a.cljs", "(ns a) (def x 1)");
+    roots.write(0, "main.cljs", "(ns main (:require [a])) a/x");
+    let (_, manifest) = roots.manifest("main");
+    let order = ["a", "main"];
+    let no_macros = |_: &str| false;
+
+    let a_cljs = manifest.record(id(&manifest, "a")).source.file.clone();
+    let a_cljc = a_cljs.strip_suffix(".cljs").unwrap().to_owned() + ".cljc";
+    let a_lcljs = a_cljs.strip_suffix(".cljs").unwrap().to_owned() + ".lcljs";
+    assert_eq!(manifest.record(id(&manifest, "a")).source.compile_half, None);
+
+    // 1. Add `a.cljc` beside `a.cljs`: becomes a two-file namespace.
+    let add_cljc: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_cljs.clone(),
+            compile_half: Some(a_cljc.clone()),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let two_file = manifest.revise(&order, &add_cljc, no_macros);
+    let rec = two_file.record(id(&two_file, "a"));
+    assert_eq!(rec.source.file, a_cljs);
+    assert_eq!(rec.source.kind, SourceKind::Cljs);
+    assert_eq!(
+        rec.source.compile_half.as_deref().map(|h| (h.file.as_str(), h.kind)),
+        Some((a_cljc.as_str(), SourceKind::Cljc))
+    );
+    let lookup = two_file.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_cljs.as_str()));
+    assert_eq!(lookup.compile_half_found.as_deref(), Some(a_cljc.as_str()));
+    // Revising with the same files is idempotent.
+    assert_eq!(two_file.revise(&order, &add_cljc, no_macros), two_file);
+
+    // 2. Swap `a.cljs` for `a.lcljs` while keeping `a.cljc`: compile half is
+    //    carried rather than reset to None.
+    let swap_lcljs: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_lcljs.clone(),
+            compile_half: Some(a_cljc.clone()),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let lcljs_two_file = two_file.revise(&order, &swap_lcljs, no_macros);
+    let rec = lcljs_two_file.record(id(&lcljs_two_file, "a"));
+    assert_eq!(rec.source.file, a_lcljs);
+    assert_eq!(rec.source.kind, SourceKind::Lcljs);
+    assert_eq!(
+        rec.source.compile_half.as_deref().map(|h| (h.file.as_str(), h.kind)),
+        Some((a_cljc.as_str(), SourceKind::Cljc))
+    );
+    let lookup = lcljs_two_file.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_lcljs.as_str()));
+    assert_eq!(lookup.compile_half_found.as_deref(), Some(a_cljc.as_str()));
+
+    // 3. Delete `a.cljc` leaving `a.lcljs` alone: compile half clears.
+    let drop_cljc: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_lcljs.clone(),
+            compile_half: None,
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let lcljs_only = lcljs_two_file.revise(&order, &drop_cljc, no_macros);
+    let rec = lcljs_only.record(id(&lcljs_only, "a"));
+    assert_eq!(rec.source.file, a_lcljs);
+    assert_eq!(rec.source.kind, SourceKind::Lcljs);
+    assert_eq!(rec.source.compile_half, None);
+    let lookup = lcljs_only.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_lcljs.as_str()));
+    assert_eq!(lookup.compile_half_found, None);
+
+    // 4. Delete runtime half from two-file namespace leaving `a.cljc` alone:
+    //    becomes single-file Cljc with no compile_half.
+    let cljc_only_rev: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_cljc.clone(),
+            compile_half: None,
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let cljc_only = lcljs_two_file.revise(&order, &cljc_only_rev, no_macros);
+    let rec = cljc_only.record(id(&cljc_only, "a"));
+    assert_eq!(rec.source.file, a_cljc);
+    assert_eq!(rec.source.kind, SourceKind::Cljc);
+    assert_eq!(rec.source.compile_half, None);
+    let lookup = cljc_only.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_cljc.as_str()));
+    assert_eq!(lookup.compile_half_found, None);
+
+    // 5. Add a brand-new two-file namespace `extra` in a watch revision.
+    let extra_order = ["a", "extra", "main"];
+    let add_extra: HashMap<String, Revision> = [(
+        "extra".to_owned(),
+        Revision {
+            file: "extra.lcljs".into(),
+            compile_half: Some("extra.cljc".into()),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let with_extra = two_file.revise(&extra_order, &add_extra, no_macros);
+    let rec = with_extra.record(id(&with_extra, "extra"));
+    assert_eq!(rec.source.file, "extra.lcljs");
+    assert_eq!(rec.source.kind, SourceKind::Lcljs);
+    assert_eq!(
+        rec.source.compile_half.as_deref().map(|h| (h.file.as_str(), h.kind)),
+        Some(("extra.cljc", SourceKind::Cljc))
+    );
+    let lookup = with_extra.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some("extra.lcljs"));
+    assert_eq!(lookup.compile_half_found.as_deref(), Some("extra.cljc"));
 }

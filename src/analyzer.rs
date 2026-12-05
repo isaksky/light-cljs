@@ -2792,6 +2792,21 @@ impl Program {
         }
     }
 
+    /// The index into [`crate::compiler::SourceFiles`] for `warning`: for a
+    /// warning from a two-file namespace's compile-time `.cljc` half, this
+    /// resolves to its extra `.cljc` entry; otherwise `warning.source_index`.
+    pub fn warning_source_index(&self, warning: &AnalysisWarning) -> usize {
+        if warning.compile_half {
+            self.compile_half_sources
+                .get(warning.source_index)
+                .copied()
+                .flatten()
+                .unwrap_or(warning.source_index)
+        } else {
+            warning.source_index
+        }
+    }
+
     /// Freeze every table, so a clone shares the entries so far instead of
     /// copying them; see [`crate::arena::Arena::freeze`].
     pub fn freeze(&mut self) {

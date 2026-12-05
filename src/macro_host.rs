@@ -832,6 +832,9 @@ pub(crate) struct MacroTables {
     /// every reader view shares a snapshot of
     /// ([`MacroHost::register_macro_view`]); changed with both above.
     macro_bindings: crate::layered::Layered<Name, crate::compiler_reader::ResolvedBinding>,
+    /// Monotonic counter for `macro_bindings` IDs so removing and re-declaring
+    /// macros during watch recompiles never reuses an ID.
+    next_macro_binding: usize,
     pub(crate) source_bindings: crate::layered::QualifiedNames<SourceBindingKind>,
     /// Which inventory of `javascript_macros` this is, unique in the
     /// process ([`next_macro_version`]), which a macro environment cache
@@ -843,6 +846,18 @@ pub(crate) struct MacroTables {
     /// ([`MacroHost::set_build_configuration`]).
     pub(crate) configuration: std::sync::Arc<crate::build_services::BuildConfiguration>,
 }
+
+/// Macros removed from one namespace by [`MacroHost::take_namespace_macros`]
+/// while a watch step recompiles it from source, kept for rollback on error.
+#[derive(Default)]
+pub(crate) struct SavedNamespaceMacros(
+    Vec<(
+        String,
+        Option<crate::compiler_bootstrap::CompiledMacro>,
+        Option<crate::compiler_reader::ResolvedBinding>,
+        Option<SourceBindingKind>,
+    )>,
+);
 
 /// The per-thread part of a [`MacroHost`]: its compile-time engines, the
 /// session they serve, and the caches and counters its analysis frames
@@ -2692,6 +2707,7 @@ impl MacroHost {
             self.tables.macro_version = next_macro_version();
             self.tables.macro_names.clear();
             self.tables.macro_bindings.clear();
+            self.tables.next_macro_binding = 0;
             self.engine.macro_environment = Default::default();
             self.engine.namespace_environment = Default::default();
             self.engine.local_environment = Default::default();
@@ -3262,16 +3278,77 @@ impl MacroHost {
                 names.insert(position, name.to_owned());
             }
             let qualified = Name::new(Some(namespace), name);
+            let id = self.tables.next_macro_binding;
+            self.tables.next_macro_binding += 1;
             let binding = crate::compiler_reader::ResolvedBinding {
-                id: crate::compiler_reader::BindingId(
-                    usize::MAX / 2 - self.tables.macro_bindings.len(),
-                ),
+                id: crate::compiler_reader::BindingId(usize::MAX / 2 - id),
                 kind: crate::compiler_reader::BindingKind::Macro,
                 name: qualified.clone(),
             };
             self.tables.macro_bindings.insert(qualified, binding);
         }
         self.tables.javascript_macros.insert(key, declaration);
+        self.tables.macro_version = next_macro_version();
+    }
+
+    /// Temporarily remove every source macro declared in `namespace`, returning
+    /// them so a failed whole-namespace recompile in `watch` can restore them.
+    /// Does nothing (and allocates nothing) when `namespace` declares no macros.
+    pub(crate) fn take_namespace_macros(&mut self, namespace: &str) -> SavedNamespaceMacros {
+        let Some(names) = self.tables.macro_names.remove(namespace) else {
+            return SavedNamespaceMacros::default();
+        };
+        if names.is_empty() {
+            return SavedNamespaceMacros::default();
+        }
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let key = format!("{namespace}/{name}");
+            let declaration = self.tables.javascript_macros.remove(&key);
+            let qualified = Name::new(Some(namespace), &name);
+            let binding = self.tables.macro_bindings.remove(&qualified);
+            let source_kind = if self.tables.source_bindings.get(&key)
+                == Some(&SourceBindingKind::Macro)
+            {
+                self.tables.source_bindings.remove(&key)
+            } else {
+                None
+            };
+            entries.push((name, declaration, binding, source_kind));
+        }
+        self.tables.macro_version = next_macro_version();
+        SavedNamespaceMacros(entries)
+    }
+
+    /// Restore macros previously taken by [`Self::take_namespace_macros`],
+    /// discarding any macros registered in `namespace` during a failed compile.
+    pub(crate) fn restore_namespace_macros(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceMacros,
+    ) {
+        let _ = self.take_namespace_macros(namespace);
+        if saved.0.is_empty() {
+            return;
+        }
+        let mut names = Vec::with_capacity(saved.0.len());
+        for (name, declaration, binding, source_kind) in saved.0 {
+            let key = format!("{namespace}/{name}");
+            if let Some(declaration) = declaration {
+                self.tables.javascript_macros.insert(key.clone(), declaration);
+            }
+            if let Some(binding) = binding {
+                self.tables
+                    .macro_bindings
+                    .insert(Name::new(Some(namespace), &name), binding);
+            }
+            if let Some(kind) = source_kind {
+                self.tables.source_bindings.insert(key, kind);
+            }
+            names.push(name);
+        }
+        names.sort();
+        self.tables.macro_names.insert(namespace.to_owned(), names);
         self.tables.macro_version = next_macro_version();
     }
 

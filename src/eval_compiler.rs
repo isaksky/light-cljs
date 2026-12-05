@@ -595,6 +595,24 @@ impl InteractiveCompiler {
     pub(crate) fn source_macros(&self, namespace: &str) -> Vec<String> {
         self.host.source_macro_names(namespace)
     }
+    /// Refresh the retained program's reader context macro list for `namespace`
+    /// from the macro host (for example after a watch recompile removes every
+    /// macro of a namespace with no remaining body forms).
+    pub(crate) fn sync_reader_macros(&mut self, namespace: &str) {
+        let Some(program) = self.program.as_mut() else {
+            return;
+        };
+        let macros = self.host.source_macro_names(namespace);
+        if let Some(context) = program.reader_contexts.get(namespace)
+            && context.macros != macros
+        {
+            let mut updated = (**context).clone();
+            updated.macros = macros;
+            program
+                .reader_contexts
+                .insert(namespace.to_owned(), crate::shared::Shared::new(updated));
+        }
+    }
     pub(crate) fn analyze_form(&mut self, form: &Form) -> Result<Program, AnalysisError> {
         let program = self.analyze_forms(std::slice::from_ref(form), false)?;
         self.extend_retained(program)

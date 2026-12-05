@@ -485,21 +485,35 @@ impl DependencyManifest {
             let old = self.id(name).map(|id| (id, self.record(id)));
             let (file, kind, origin, lookup, compile_half) = match old {
                 Some((_, record)) => match revised.get(name).filter(|r| !r.file.is_empty()) {
-                    Some(revision) if revision.file != record.source.file => {
+                    Some(revision)
+                        if revision.file != record.source.file
+                            || revision.compile_half.as_deref()
+                                != record
+                                    .source
+                                    .compile_half
+                                    .as_deref()
+                                    .map(|half| half.file.as_str()) =>
+                    {
                         loader.lookups.push(Lookup {
                             namespace: name.to_owned(),
                             requester: name.to_owned(),
                             candidates: Vec::new(),
                             found: Some(revision.file.clone()),
-                            compile_half_found: None,
+                            compile_half_found: revision.compile_half.clone(),
                         });
                         let lookup = LookupId(loader.lookups.len() as u32 - 1);
+                        let compile_half = revision.compile_half.as_ref().map(|file| {
+                            Box::new(CompileHalfIdentity {
+                                kind: SourceKind::from_name(file),
+                                file: file.clone(),
+                            })
+                        });
                         (
                             revision.file.clone(),
                             SourceKind::from_name(&revision.file),
                             SourceOrigin::Provider,
                             lookup,
-                            None,
+                            compile_half,
                         )
                     }
                     _ => (
@@ -511,20 +525,26 @@ impl DependencyManifest {
                     ),
                 },
                 None => {
-                    let file = revised
+                    let (file, compile_half_file) = revised
                         .get(name)
-                        .map(|r| r.file.clone())
+                        .map(|r| (r.file.clone(), r.compile_half.clone()))
                         .unwrap_or_default();
                     loader.lookups.push(Lookup {
                         namespace: name.to_owned(),
                         requester: name.to_owned(),
                         candidates: Vec::new(),
                         found: Some(file.clone()),
-                        compile_half_found: None,
+                        compile_half_found: compile_half_file.clone(),
                     });
                     let kind = SourceKind::from_name(&file);
                     let lookup = LookupId(loader.lookups.len() as u32 - 1);
-                    (file, kind, SourceOrigin::Provider, lookup, None)
+                    let compile_half = compile_half_file.map(|file| {
+                        Box::new(CompileHalfIdentity {
+                            kind: SourceKind::from_name(&file),
+                            file,
+                        })
+                    });
+                    (file, kind, SourceOrigin::Provider, lookup, compile_half)
                 }
             };
             let mut requires = Vec::new();
@@ -770,8 +790,12 @@ impl DependencyManifest {
 /// [`DependencyManifest::revise`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Revision {
-    /// The file the namespace was loaded from.
+    /// The primary file the namespace was loaded from (runtime half or sole
+    /// `.cljc`).
     pub file: String,
+    /// The compile-time `.cljc` half when the namespace is a two-file
+    /// namespace; `None` for a single-file namespace.
+    pub compile_half: Option<String>,
     /// The namespaces it requires now, in the order its directives named them.
     pub requires: Vec<String>,
     pub observations: Observations,
