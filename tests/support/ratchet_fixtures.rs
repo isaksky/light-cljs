@@ -2289,7 +2289,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (z/root loc)))
              nil",
         )],
-        ceilings: [923_000, 910_000, 125_000],
+        ceilings: [923_000, 910_000, 118_000],
         removed: [0, 17, 18],
         printed: "[1 [20 3] 4]\nnull\n",
     },
@@ -2304,7 +2304,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                              {:a 1 :b 3 :c [1 4]}))
              nil",
         )],
-        ceilings: [944_000, 926_000, 161_000],
+        ceilings: [944_000, 926_000, 159_000],
         removed: [0, 15, 15],
         printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
     },

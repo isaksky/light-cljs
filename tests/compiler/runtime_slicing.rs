@@ -1384,3 +1384,428 @@ fn user_only_extend_type_consistent_across_cache_jobs_and_chunks() {
         "chunked build should use extendUserHost, not extendType:\n{chunk_text}"
     );
 }
+
+/// light-cljs-1202: at `Advanced`, `with-meta`, reader metadata (`^{...}`),
+/// constant-pooled `Composite::WithMeta`, `vec`, and `set` on provably
+/// non-function values route to `collectionWithMeta` and drop `withMeta`,
+/// `fnWithMeta`, `MetaFnCell`, and `apply` while preserving exact `None`
+/// behaviour (including calling the result of `with-meta`).
+#[test]
+fn non_function_with_meta_drops_fn_with_meta_and_apply() {
+    const FORBIDDEN_FN_META: &[&str] = &[
+        "withMeta",
+        "fnWithMeta",
+        "fnWithMeta.meta",
+        "MetaFnCell",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "applyTo",
+        "makeIFn",
+        "ifnPrototype",
+        "ifnInvokeEntry",
+    ];
+
+    // 1. Collection literals, reader metadata (constant-pooled and dynamic),
+    // `if` of collections, `vec`/`set` on unknown inputs, nested `with-meta`,
+    // `nil`, symbols, and calling results of `with-meta`.
+    let collections = r#"
+        (defn tag-vec [xs tag]
+          (let [v (with-meta (vec xs) {:tag tag})
+                v2 (with-meta v {:tag2 tag})
+                s (with-meta (set xs) {:s tag})
+                branch (with-meta (if (= tag :a) [10 20] [30 40]) {:b tag})
+                dyn-reader ^{:dyn tag} [100 200]
+                const-reader ^{:const 1} [7 8]
+                const-sym ^{:sym true} 'alpha
+                m (with-meta {:k 42} {:m 1})
+                l (with-meta '(1 2) {:l 1})
+                st (with-meta #{:k} {:st 1})
+                n (with-meta nil {:n 1})]
+            [(meta v) (v 1) (meta v2) (meta s) (s 2)
+             (meta branch) (branch 0)
+             (meta dyn-reader) (dyn-reader 1)
+             (meta const-reader) (const-reader 0)
+             (meta const-sym) (const-sym {'alpha 9})
+             (meta m) (m :k) (meta l) (first l)
+             (meta st) (st :k) n (meta n)]))
+        (let [raw (js/Array. 1 2 3)]
+          (pr-str [(tag-vec raw :a) (tag-vec '(4 5) :b)]))
+    "#;
+    let adv_colls = prepared(collections, OptimizationLevel::Advanced);
+    let units = embedded(&adv_colls);
+    assert!(
+        units.contains(&"collectionWithMeta"),
+        "expected collectionWithMeta:\n{}",
+        adv_colls.retention()
+    );
+    for forbidden in FORBIDDEN_FN_META {
+        assert!(
+            !units.contains(forbidden),
+            "collections with-meta should drop `{forbidden}`:\n{}",
+            adv_colls.retention()
+        );
+    }
+    same_at_every_level(collections);
+    // Routing is Advanced-only: None and Prepare keep `withMeta` / do not
+    // directly emit `collectionWithMeta`.
+    for level in [OptimizationLevel::None, OptimizationLevel::Prepare] {
+        let js = prepared(collections, level).emit_js();
+        assert!(
+            !js.contains("rt.collectionWithMeta") && !js.contains("rt$collectionWithMeta"),
+            "{level:?} should not rewrite with-meta to collectionWithMeta"
+        );
+    }
+
+    // 2. Records, records implementing IFn, records implementing IWithMeta,
+    // deftypes implementing IFn/IWithMeta, and reify implementing IFn:
+    // all have `typeof === "object"` so `collectionWithMeta` preserves exact
+    // semantics without retaining `withMeta`, `fnWithMeta`, or `apply`.
+    let records_and_types = r#"
+        (defrecord PlainRec [x])
+        (defrecord CallRec [x]
+          IFn
+          (-invoke [_ y] (+ x y)))
+        (defrecord CustomMetaRec [x m]
+          IMeta
+          (-meta [_] m)
+          IWithMeta
+          (-with-meta [_ m2] (CustomMetaRec. x m2)))
+        (deftype BoxFn [x m]
+          IFn
+          (-invoke [_ y] (* x y))
+          IMeta
+          (-meta [_] m)
+          IWithMeta
+          (-with-meta [_ m2] (BoxFn. x m2)))
+        (deftype NoMetaFn [x]
+          IFn
+          (-invoke [_ y] (+ x y)))
+        (let [p (with-meta (->PlainRec 1) {:p true})
+              c (with-meta (->CallRec 10) {:c true})
+              cm (with-meta (->CustomMetaRec 2 nil) {:cm true})
+              bf (with-meta (BoxFn. 6 nil) {:bf true})
+              nm-err (try (with-meta (NoMetaFn. 3) {:nm true})
+                          (catch :default e (.-message e)))
+              rf (with-meta (reify IFn (-invoke [_ y] (+ y 100))) {:rf true})]
+          (pr-str [(:x p) (meta p)
+                   (c 5) (meta c)
+                   (:x cm) (meta cm)
+                   (bf 7) (meta bf)
+                   nm-err
+                   (rf 23) (meta rf)]))
+    "#;
+    let adv_types = prepared(records_and_types, OptimizationLevel::Advanced);
+    let type_units = embedded(&adv_types);
+    assert!(
+        type_units.contains(&"collectionWithMeta"),
+        "expected collectionWithMeta:\n{}",
+        adv_types.retention()
+    );
+    for forbidden in [
+        "withMeta",
+        "fnWithMeta",
+        "fnWithMeta.meta",
+        "MetaFnCell",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "applyTo",
+    ] {
+        assert!(
+            !type_units.contains(&forbidden),
+            "records/deftypes/reify with-meta should drop `{forbidden}`:\n{}",
+            adv_types.retention()
+        );
+    }
+    same_at_every_level(records_and_types);
+
+    // 3. Var (`#'add1`): `typeof` is `"object"`, so `with-meta` routes through
+    // `collectionWithMeta` + `makeVar.copy` and drops `withMeta`/`fnWithMeta`
+    // while keeping the returned var callable with its new metadata.
+    let var_case = r#"
+        (defn add1 [x] (+ x 1))
+        (let [v (with-meta #'add1 {:tag :v})]
+          (pr-str [(meta v) (v 41)]))
+    "#;
+    let adv_var = prepared(var_case, OptimizationLevel::Advanced);
+    let var_units = embedded(&adv_var);
+    assert!(var_units.contains(&"collectionWithMeta"));
+    for forbidden in ["withMeta", "fnWithMeta", "fnWithMeta.meta", "MetaFnCell"] {
+        assert!(
+            !var_units.contains(&forbidden),
+            "var with-meta should drop `{forbidden}`:\n{}",
+            adv_var.retention()
+        );
+    }
+    same_at_every_level(var_case);
+}
+
+/// light-cljs-1202: the opposite direction — whenever the target is a function,
+/// may be a function at run time, comes from a custom `IWithMeta`/`IVector`/
+/// `ISet` that could return a function, is a multimethod, or `with-meta` is
+/// replaced or used as a value, `Advanced` keeps `withMeta`/`fnWithMeta` (or
+/// `protocolHooks.clearMeta` for `vec`/`set` on extended `js/Function`)
+/// and matches `None` identically.
+#[test]
+fn function_or_unknown_with_meta_keeps_with_meta_and_matches_none() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "plain fn with-meta and call",
+            r#"(let [f (with-meta (fn [x] (+ x 1)) {:doc "inc"})]
+                 (pr-str [(meta f) (f 41) (fn? f) (ifn? f)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "reader metadata on fn and call",
+            r#"(let [f ^{:doc "mul"} (fn [x y] (* x y))]
+                 (pr-str [(meta f) (f 6 7)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "core fn with-meta and call",
+            r#"(let [f (with-meta inc {:k 1})]
+                 (pr-str [(meta f) (f 9)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "nested with-meta on fn",
+            r#"(let [f1 (with-meta (fn [x] (+ x 10)) {:a 1})
+                     f2 (with-meta f1 {:b 2})]
+                 (pr-str [(meta f1) (meta f2) (f1 5) (f2 5)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "record constructor and factory with-meta",
+            r#"(defrecord Box [v])
+               (let [c (with-meta Box {:ctor true})
+                     f (with-meta ->Box {:factory true})]
+                 (pr-str [(meta c) (meta f) (:v (f 7))]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "runtime-chosen fn or vector",
+            r#"(defn pick [flag]
+                 (let [v (if flag [10 20] (fn [i] (+ i 100)))
+                       w (with-meta v {:picked flag})]
+                   [(meta w) (w 1)]))
+               (pr-str [(pick true) (pick false)])"#,
+            "fnWithMeta",
+        ),
+        (
+            "unknown parameter from host/JS",
+            r#"(defn tag-any [x]
+                 (let [w (with-meta x {:tagged true})]
+                   [(meta w) (w 1)]))
+               (let [f (js* "((n) => n + 50)")]
+                 (pr-str [(tag-any [10 20]) (tag-any f)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "deftype IVector+IWithMeta returning fn through vec then with-meta",
+            r#"(deftype WeirdVec []
+                 IVector
+                 (-assoc-n [this _ _] this)
+                 IWithMeta
+                 (-with-meta [_ _] (fn [x] (+ x 99))))
+               (let [w (with-meta (vec (WeirdVec.)) {:from :weird-vec})]
+                 (pr-str [(meta w) (w 1)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "deftype ISet+IWithMeta returning fn through set then with-meta",
+            r#"(deftype WeirdSet []
+                 ISet
+                 (-disjoin [this _] this)
+                 IWithMeta
+                 (-with-meta [_ _] (fn [x] (+ x 88))))
+               (let [w (with-meta (set (WeirdSet.)) {:from :weird-set})]
+                 (pr-str [(meta w) (w 2)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "deftype IWithMeta returning fn passed to second with-meta",
+            r#"(deftype MetaToFn []
+                 IWithMeta
+                 (-with-meta [_ _] (fn [x] (+ x 77))))
+               (let [w (with-meta (with-meta (MetaToFn.) {:step 1}) {:step 2})]
+                 (pr-str [(meta w) (w 3)]))"#,
+            "fnWithMeta",
+        ),
+        (
+            "multimethod plain and extended with IWithMeta",
+            r#"(defmulti mm identity)
+               (defmethod mm :a [_] :alpha)
+               (let [err (try (with-meta mm {:m 1}) (catch :default e (.-message e)))]
+                 (extend-type MultiFn
+                   IWithMeta
+                   (-with-meta [this _] this))
+                 (pr-str [err (= mm (with-meta mm {:m 2})) (mm :a)]))"#,
+            "withMeta",
+        ),
+        (
+            "replaced with-meta via set!",
+            r#"(let [calls (atom 0)
+                     orig with-meta]
+                 (set! with-meta (fn [x m] (swap! calls inc) (orig x m)))
+                 (let [v (with-meta [1 2] {:a 1})
+                       r ^{:b 2} [3 4]]
+                   (pr-str [@calls (meta v) (meta r)])))"#,
+            "withMeta",
+        ),
+        (
+            "replaced with-meta via with-redefs",
+            r#"(let [orig with-meta]
+                 (with-redefs [with-meta (fn [x m] (orig x (assoc m :wrapped true)))]
+                   (pr-str [(meta (with-meta [1 2] {:a 1}))
+                            (meta ^{:b 2} [3 4])])))"#,
+            "withMeta",
+        ),
+        (
+            "first-class with-meta value",
+            r#"(pr-str (mapv meta (map with-meta [[1] (fn [x] x)] [{:a 1} {:b 2}])))"#,
+            "fnWithMeta",
+        ),
+        (
+            "extend-type js/Function IVector with vec",
+            r#"(extend-type function
+                 IVector
+                 (-assoc-n [this _ _] this))
+               (let [f (vec (fn [x] (+ x 5)))]
+                 (pr-str [(meta f) (f 10)]))"#,
+            "protocolHooks.clearMeta",
+        ),
+        (
+            "specify! on fn with ISet and set",
+            r#"(let [f (specify! (fn [x] (+ x 6))
+                         ISet
+                         (-disjoin [this _] this))
+                     s (set f)]
+                 (pr-str [(meta s) (s 10)]))"#,
+            "protocolHooks.clearMeta",
+        ),
+        (
+            "with-meta on #js array throws like None",
+            r#"(pr-str (try (with-meta #js [1 2] {:a 1}) (catch :default e (.-message e))))"#,
+            "withMeta",
+        ),
+    ];
+
+    for &(label, source, expected_unit) in cases {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        assert!(
+            units.contains(&expected_unit),
+            "{label}: expected `{expected_unit}` in slice:\n{}",
+            adv.retention()
+        );
+        same_at_every_level(source);
+    }
+}
+
+/// light-cljs-1202: non-function `with-meta` routing produces identical
+/// behaviour and drops `withMeta`/`fnWithMeta`/`apply` across uncached,
+/// cached, parallel `--jobs`, and chunked builds.
+#[test]
+fn non_function_with_meta_consistent_across_cache_jobs_and_chunks() {
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compile_cache::{CacheOptions, CompileCache};
+    use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
+    use light_cljs::scheduler::Slots;
+
+    let dir = crate::temp_dir::TempDir::new("cljs-1202-cache-jobs");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("worker.cljs"),
+        "(ns worker)
+         (defn tag [xs]
+           (with-meta (vec xs) {:tagged true}))",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("app.cljs"),
+        "(ns app (:require [clojure.zip :as z] [light.lazy :as lazy]))
+         (def loader (lazy/loadable worker/tag))
+         (defn main []
+           (let [loc (-> (z/vector-zip [1 [2 3] 4]) z/down z/right z/down (z/replace 20))
+                 v ^{:k 1} [10 20]]
+             (js/console.log (pr-str [(z/root loc) (meta v) (v 1) (some? loader)]))))
+         (main)",
+    )
+    .unwrap();
+
+    let build =
+        |jobs: usize, cache_dir: Option<&std::path::Path>| -> (PreparedApplication, String) {
+            let mut host = light_cljs::MacroHost::new();
+            let options = AnalysisOptions::default();
+            let mut cache = cache_dir.map(|dir| {
+                CompileCache::open(
+                    &CacheOptions {
+                        dir: dir.to_path_buf(),
+                        ..Default::default()
+                    },
+                    &host,
+                    options,
+                    "app",
+                )
+            });
+            let mut warnings = Vec::new();
+            let slots = Slots::new(jobs).unwrap();
+            let (program, _) = analyze_namespace_entry_recorded(
+                "app",
+                std::slice::from_ref(&src),
+                &mut host,
+                options,
+                &mut warnings,
+                EntryRecorders {
+                    cache: cache.as_mut(),
+                    slots,
+                    ..Default::default()
+                },
+            )
+            .expect("analyze app");
+            if let Some(mut cache) = cache {
+                cache.finish();
+            }
+            let prepared = light_cljs::prepare_owned_application_with_slots(
+                program,
+                ApplicationOptions::new(OptimizationLevel::Advanced),
+                slots,
+            );
+            let js = prepared.emit_js_with_slots(slots);
+            (prepared, js)
+        };
+
+    let cache_dir = dir.join("cache");
+    let (uncached_j1, js_uncached_j1) = build(1, None);
+    let (cached_cold_j1, js_cached_cold_j1) = build(1, Some(&cache_dir));
+    let (cached_warm_j1, js_cached_warm_j1) = build(1, Some(&cache_dir));
+    let (uncached_j4, js_uncached_j4) = build(4, None);
+    let (cached_warm_j4, js_cached_warm_j4) = build(4, Some(&cache_dir));
+
+    let expected_stdout = execute(&js_uncached_j1);
+    assert_eq!(expected_stdout, "[[1 [20 3] 4] {:k 1} 20 true]\n");
+    for (label, built, js) in [
+        ("uncached_j1", &uncached_j1, &js_uncached_j1),
+        ("cached_cold_j1", &cached_cold_j1, &js_cached_cold_j1),
+        ("cached_warm_j1", &cached_warm_j1, &js_cached_warm_j1),
+        ("uncached_j4", &uncached_j4, &js_uncached_j4),
+        ("cached_warm_j4", &cached_warm_j4, &js_cached_warm_j4),
+    ] {
+        let units = embedded(built);
+        assert!(units.contains(&"collectionWithMeta"), "{label}");
+        assert!(!units.contains(&"withMeta"), "{label}");
+        assert!(!units.contains(&"fnWithMeta"), "{label}");
+        assert!(!units.contains(&"apply"), "{label}");
+        assert_eq!(execute(js), expected_stdout, "{label} stdout mismatch");
+    }
+
+    let (_, chunk_report) = uncached_j1.emit_chunks_reported();
+    let chunk_report = chunk_report.expect("chunked report");
+    let chunk_text = chunk_report.to_string();
+    assert!(
+        chunk_text.contains("collectionWithMeta") && !chunk_text.contains("rt$withMeta"),
+        "chunked build should use collectionWithMeta, not withMeta:\n{chunk_text}"
+    );
+}

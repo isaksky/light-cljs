@@ -943,6 +943,15 @@ pub struct ProgramFacts {
     /// Some program type implements a core protocol whose methods receive the
     /// function an operation is given: `IReduce`, `IKVReduce` or `ISwap`.
     receives_functions: bool,
+    /// Some program type, `reify`, or `extend-type` implements `IVector`.
+    implements_vector: bool,
+    /// Some program type, `reify`, or `extend-type` implements `ISet`.
+    implements_set: bool,
+    /// Some program type, `reify`, or `extend-type` implements
+    /// `ITransientCollection`.
+    implements_transient: bool,
+    /// Some program type, `reify`, or `extend-type` implements `IWithMeta`.
+    implements_with_meta: bool,
     globals: Vec<Definition>,
     /// Type globals the program implements `ILookup` on (in the definition
     /// or with `extend-type`).
@@ -1048,6 +1057,10 @@ impl ProgramFacts {
         };
         let mut equiv = false;
         let mut receives_functions = false;
+        let mut implements_vector = !full;
+        let mut implements_set = !full;
+        let mut implements_transient = !full;
+        let mut implements_with_meta = !full;
         // Assigning a property of a core value (`PersistentHashMap.fromArrays`)
         // counts as replacing it. Returns whether a core operation was marked
         // and, in lightweight mode, records global assignments so compaction
@@ -1249,7 +1262,13 @@ impl ProgramFacts {
                         pessimistic = true;
                     }
                     if full {
-                        receives_functions |= methods.iter().any(receives);
+                        for method in methods {
+                            receives_functions |= receives(method);
+                            implements_vector |= implements("IVector")(method);
+                            implements_set |= implements("ISet")(method);
+                            implements_transient |= implements("ITransientCollection")(method);
+                            implements_with_meta |= implements("IWithMeta")(method);
+                        }
                     }
                 }
                 ExprKind::Reify { methods, .. } => {
@@ -1261,7 +1280,13 @@ impl ProgramFacts {
                         pessimistic = true;
                     }
                     if full {
-                        receives_functions |= methods.iter().any(receives);
+                        for method in methods {
+                            receives_functions |= receives(method);
+                            implements_vector |= implements("IVector")(method);
+                            implements_set |= implements("ISet")(method);
+                            implements_transient |= implements("ITransientCollection")(method);
+                            implements_with_meta |= implements("IWithMeta")(method);
+                        }
                     }
                 }
                 ExprKind::Global(_) => (),
@@ -1281,7 +1306,14 @@ impl ProgramFacts {
                                 pessimistic = true;
                             }
                             if full {
-                                receives_functions |= methods.iter().any(receives);
+                                for method in methods {
+                                    receives_functions |= receives(method);
+                                    implements_vector |= implements("IVector")(method);
+                                    implements_set |= implements("ISet")(method);
+                                    implements_transient |=
+                                        implements("ITransientCollection")(method);
+                                    implements_with_meta |= implements("IWithMeta")(method);
+                                }
                             }
                             if emitted[index] {
                                 def_exprs.push(index as u32);
@@ -1537,6 +1569,10 @@ impl ProgramFacts {
             equiv,
             equiv_by_name,
             receives_functions,
+            implements_vector,
+            implements_set,
+            implements_transient,
+            implements_with_meta,
             globals,
             lookups,
             top: top_positions,
@@ -1629,6 +1665,30 @@ impl ProgramFacts {
     /// operation's function argument, as its callback shape says.
     pub fn receives_functions(&self) -> bool {
         self.receives_functions
+    }
+
+    /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
+    /// `IVector`.
+    pub fn implements_vector(&self) -> bool {
+        self.implements_vector
+    }
+
+    /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
+    /// `ISet`.
+    pub fn implements_set(&self) -> bool {
+        self.implements_set
+    }
+
+    /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
+    /// `ITransientCollection`.
+    pub fn implements_transient(&self) -> bool {
+        self.implements_transient
+    }
+
+    /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
+    /// `IWithMeta`.
+    pub fn implements_with_meta(&self) -> bool {
+        self.implements_with_meta
     }
 
     /// Whether the table's description of calls of `core` holds: the program
@@ -4525,7 +4585,59 @@ fn core_call(ctx: &StaticCtx<'_>, core: CoreFnId, arguments: &[Type]) -> Lattice
     }
     // Joining `returns` keeps the result monotone in the arguments: a call
     // outside the domain may also return what one inside does.
-    let returns = call.returns.union(operation.returns_for(arguments.len()));
+    let mut returns = call.returns.union(operation.returns_for(arguments.len()));
+    if ctx.facts.core_slots_runtime_only() {
+        match core {
+            // Without custom `IVector` or `ITransientCollection`
+            // implementations, `vec` can only produce a built-in vector (or, if
+            // a custom `IReduce` hands `persistent!` another built-in
+            // transient, a built-in map or set), regardless of its argument's
+            // type.
+            CoreFnId::Vec
+                if !ctx.facts.implements_vector() && !ctx.facts.implements_transient() =>
+            {
+                let bound = if ctx.facts.receives_functions() {
+                    Type::VECTOR.union(Type::MAP).union(Type::SET)
+                } else {
+                    Type::VECTOR
+                };
+                returns = returns.intersection(bound);
+            }
+            // Without custom `ISet` implementations, `set` always returns a
+            // built-in set.
+            CoreFnId::Set if !ctx.facts.implements_set() => {
+                returns = Type::SET;
+            }
+            // `with-meta` on built-in non-function values preserves their
+            // runtime class (and throws on scalars without metadata); without
+            // custom `IWithMeta` implementations, records and runtime objects
+            // also stay within their classes and never become a JS function.
+            CoreFnId::WithMeta if arguments.len() == 2 => {
+                const BUILTIN_META: Type = Type::NIL
+                    .union(Type::SYMBOL)
+                    .union(Type::SEQ)
+                    .union(Type::VECTOR)
+                    .union(Type::MAP)
+                    .union(Type::SET)
+                    .union(Type::LIST);
+                const NO_META_SCALAR: Type = Type::BOOLEAN
+                    .union(Type::NUMBER)
+                    .union(Type::STRING)
+                    .union(Type::KEYWORD);
+                let target = arguments[0];
+                if BUILTIN_META.union(NO_META_SCALAR).contains(target) {
+                    return LatticeValue::of(target.intersection(BUILTIN_META));
+                }
+                let non_fn_objects = BUILTIN_META.union(Type::RECORD).union(Type::OBJECT);
+                if !ctx.facts.implements_with_meta()
+                    && non_fn_objects.union(NO_META_SCALAR).contains(target)
+                {
+                    return LatticeValue::of(target.intersection(non_fn_objects));
+                }
+            }
+            _ => {}
+        }
+    }
     match core {
         CoreFnId::Vector => LatticeValue::known_vector(returns),
         CoreFnId::Array => LatticeValue::known_array(returns),

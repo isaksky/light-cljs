@@ -2472,3 +2472,79 @@ fn typed_parameter_parity_200k() {
         assert_eq!(t8, expected, "typed_parameters diverged from base at j=8");
     }
 }
+
+/// light-cljs-1202: `vec`, `set`, and `with-meta` preserve non-function result
+/// types when core protocols are intact and no custom `IVector`/`ISet`/
+/// `ITransientCollection`/`IWithMeta` implementation exists, and fall back to
+/// `Type::ANY` as soon as one does.
+#[test]
+fn vec_set_and_with_meta_preserve_non_function_types_when_protocols_are_intact() {
+    let intact = prepared(
+        "(let [x (js* \"globalThis.__x\")]
+           (with-meta (vec x) {:a 1}))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        intact.inference().unwrap().ty(intact.program().root),
+        Type::VECTOR
+    );
+
+    let set_intact = prepared(
+        "(let [x (js* \"globalThis.__x\")]
+           (with-meta (set x) {:a 1}))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        set_intact
+            .inference()
+            .unwrap()
+            .ty(set_intact.program().root),
+        Type::SET
+    );
+
+    let nested_meta = prepared(
+        "(let [v (with-meta [1 2] {:a 1})]
+           (with-meta v {:b 2}))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        nested_meta
+            .inference()
+            .unwrap()
+            .ty(nested_meta.program().root),
+        Type::VECTOR
+    );
+
+    let custom_vec = prepared(
+        "(deftype CustomVec []
+           IVector
+           (-assoc-n [this _ _] this)
+           IWithMeta
+           (-with-meta [_ _] (fn [] 1)))
+         (let [x (js* \"globalThis.__x\")]
+           (vec x))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        custom_vec
+            .inference()
+            .unwrap()
+            .ty(custom_vec.program().root),
+        Type::ANY
+    );
+
+    let custom_meta = prepared(
+        "(deftype CustomMeta []
+           IWithMeta
+           (-with-meta [_ _] (fn [] 1)))
+         (with-meta (CustomMeta.) {:a 1})",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        custom_meta
+            .inference()
+            .unwrap()
+            .ty(custom_meta.program().root),
+        Type::ANY
+    );
+}

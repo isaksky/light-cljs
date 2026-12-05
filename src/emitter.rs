@@ -4393,6 +4393,13 @@ impl<'a, 's> Emitter<'a, 's> {
             Composite::CheckedSet => RuntimeName::export("literalSetFromArray"),
             Composite::LiteralMap => RuntimeName::export("constantMapFromArray"),
             Composite::LiteralSet => RuntimeName::export("constantSetFromArray"),
+            // Constant-pool `WithMeta` entries only wrap collection literals
+            // and symbols (`constant_nodes`), never functions, so at `Advanced`
+            // (when `with-meta` is not replaced) they route through
+            // `collectionWithMeta` and avoid retaining `fnWithMeta`/`apply`.
+            Composite::WithMeta if self.replaced_core.is_some() && !self.replaced("withMeta") => {
+                RuntimeName::direct("collectionWithMeta", None)
+            }
             Composite::WithMeta => RuntimeName::core("withMeta"),
             Composite::Uuid => RuntimeName::core("uuid"),
         });
@@ -4947,6 +4954,23 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
+    /// Whether `value` is provably not a JavaScript function (`typeof value !==
+    /// "function"`), so `with-meta` at `Advanced` (when `cljs.core/with-meta`
+    /// is not replaced) may route to `collectionWithMeta` without retaining
+    /// `fnWithMeta` and `apply`.
+    fn non_function_with_meta(&self, value: ExprId) -> bool {
+        if self.replaced_core.is_none() || self.replaced("withMeta") {
+            return false;
+        }
+        let Some(inference) = self.inference else {
+            return false;
+        };
+        inference
+            .ty(value)
+            .intersection(Type::FN.union(Type::HOST))
+            .is_never()
+    }
+
     fn lowered_core_call(
         &mut self,
         inference: &Inference,
@@ -5095,6 +5119,19 @@ impl<'a, 's> Emitter<'a, 's> {
             (C::Nth, [vector, index] | [vector, index, _]) => {
                 return self.nth(inference, *vector, *index, args.get(2).copied())
                     || self.site_call(inference, core, args);
+            }
+            (C::WithMeta, [value, metadata]) if self.non_function_with_meta(*value) => {
+                let text = self.runtime_read(
+                    RuntimeName::direct("collectionWithMeta", None),
+                    self.site,
+                    NameUse::Call,
+                );
+                self.output.push_str(&text);
+                self.output.push('(');
+                self.value(*value);
+                self.output.push_str(", ");
+                self.value(*metadata);
+                self.output.push(')');
             }
             (C::Get, [receiver, key]) => {
                 return match self.program.exprs[key.0].kind {
@@ -9330,11 +9367,20 @@ impl<'a, 's> Emitter<'a, 's> {
             ExprKind::WithMeta { value, metadata } => {
                 // `#js` data keeps its compiler form `withMeta`.
                 let core = composite(self.program, &self.program.exprs[id.0].kind).is_some();
-                self.rt(if core {
-                    RuntimeName::core("withMeta")
+                if core && self.non_function_with_meta(*value) {
+                    let text = self.runtime_read(
+                        RuntimeName::direct("collectionWithMeta", None),
+                        self.site,
+                        NameUse::Call,
+                    );
+                    self.output.push_str(&text);
                 } else {
-                    RuntimeName::compiler_forms("withMeta")
-                });
+                    self.rt(if core {
+                        RuntimeName::core("withMeta")
+                    } else {
+                        RuntimeName::compiler_forms("withMeta")
+                    });
+                }
                 self.output.push('(');
                 self.value(*value);
                 self.output.push_str(", ");
