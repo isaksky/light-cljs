@@ -229,3 +229,55 @@ fn exists_and_loadable_across_namespaces_before_defrecord_and_deftype() {
     )
     .unwrap();
 }
+
+#[test]
+fn exists_in_compile_half_before_defrecord_in_runtime_half_at_every_level() {
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compiler::analyze_namespace_entry_with_sources;
+    use light_cljs::{ApplicationOptions, MacroHost, OptimizationLevel, prepare_application};
+    use std::fs;
+
+    let dir = crate::temp_dir::TempDir::new("exists-two-file-defrecord");
+    let root = dir.join("src");
+    fs::create_dir_all(root.join("demo")).unwrap();
+    fs::write(
+        root.join("demo/split.cljc"),
+        "(ns demo.split)\n\
+         (def log (array))\n\
+         (.push log (exists? demo.split/->Foo))\n\
+         (.push log (exists? demo.split/map->Foo))\n\
+         (.push log (exists? demo.split/->Bar))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("demo/split.cljs"),
+        "(ns demo.split)\n\
+         (defrecord Foo [x])\n\
+         (deftype Bar [y])\n\
+         (def made-pos (->Foo 1))\n\
+         (def made-map (map->Foo {:x 2}))\n\
+         (def made-bar (->Bar 3))\n\
+         (array (aget log 0) (aget log 1) (aget log 2)\n\
+                (exists? demo.split/->Foo) (exists? demo.split/map->Foo) (exists? demo.split/->Bar)\n\
+                (instance? Foo made-pos) (instance? Foo made-map) (instance? Bar made-bar)\n\
+                (:x made-pos) (:x made-map) (.-y made-bar))\n",
+    )
+    .unwrap();
+
+    let (program, _) = analyze_namespace_entry_with_sources(
+        "demo.split",
+        std::slice::from_ref(&root),
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    for level in OptimizationLevel::ALL {
+        let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
+        let out = super::optimization::execute(&format!("console.log(JSON.stringify({js}));"));
+        assert_eq!(
+            out, "[false,false,false,true,true,true,true,true,true,1,2,3]\n",
+            "at {level}"
+        );
+    }
+}

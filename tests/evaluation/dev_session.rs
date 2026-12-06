@@ -1882,8 +1882,9 @@ fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
         eval_print(&mut session, "(require '[demo.core :as d])"),
         "nil"
     );
-    // Only the two pre-defrecord `exists?` probes warn; the later `(->Foo 1)`
-    // and `(map->Foo {:x 2})` calls must resolve without undeclared-var warnings.
+    // Pins existing master behaviour where `exists?` on a not-yet-defined name
+    // warns `undeclared-var` in warning mode (tracked in light-cljs-1226); the
+    // later `(->Foo 1)` and `(map->Foo {:x 2})` calls must not warn.
     assert_eq!(
         warnings.borrow().len(),
         2,
