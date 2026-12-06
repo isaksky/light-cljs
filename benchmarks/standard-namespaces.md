@@ -1417,4 +1417,46 @@ Every row whose point estimate is `>= 1.02x` slower overlaps across its 11-round
   - Calling `with-meta` on a `Var` (`a5-var-setmeta`) triggers 3 constness deoptimizations in `metaOf`/`ownMeta`, with negligible timing delta (`5.92` isolated vs. `6.22 ns/op` forward mixed) and would grow non-Var `with-meta` ratchet fixtures if special-cased in `copyWithMeta`; it is left unchanged and tracked alongside the remaining unmeasured late-write candidates (`hashed`, deferred Var `:test` metadata, public field setters, and `subvec`'s `v` field) in `light-cljs-1227`.
 - **Site (b) — `SubvecValue`:** **Cost confirmed and fixed.** Writing metadata and hash onto a freshly built subvector caused **4** V8 field-constness deoptimizations in every case — even when both values were `nil` (`(Subvec. nil v 1 9 nil)`) — and slowed forward-order `(meta sv)` reads by ~9% (`2.47` vs. `2.25 ns/op`). Passing metadata and hash directly into subvector construction eliminates all 4 deoptimizations (`4 -> 0`), restores `(meta sv)` to isolated speed (`0.914x`, non-overlapping faster), and shrinks raw emitted code (`0/62` raw ratchet growth; small gzip increases above accepted because the ratchet is on raw size) with `0/90` rows non-overlapping slower across isolated, forward-mixed, and reverse-mixed runs.
 
+## Support 21+ literal arguments on Vars and MetaFns (`light-cljs-1225`)
+
+Measured with [`benchmarks/var-call-cost.bb`](var-call-cost.bb) on fresh release `light-cljs` binaries built from the merge base `master` `5f7276a1` (SHA-256 `e42948585b457d3a`) vs. this branch (SHA-256 `86cd87a170fb2360`), Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded for every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders (`23/23` identical checksums).
+
+### Runtime changes and output sizes
+
+- `varPrototype.call` and `MetaFnCell.prototype.call` forward all literal arguments directly to the underlying callable (`d(this).call(null, ...a)`), while `cljs$core$IFn$_invoke$arity$0..21` keeps the 20-arg + rest-seq ABI for arity 21 (`a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a)`). `varPrototype.apply` delegates directly (`d(this).apply(null, a)`), `MetaFnCell.prototype.apply` forwards directly (`d(this).apply(a?.length > 20 ? d(this) : null, a)`), and `ifnApply` bundles args past 20 only for fixed-arity `IFn` values (`!ifnVariadics.has(ifnMethods(value))`), leaving variadic `reify`/`deftype`/`defrecord` `IFn` implementations unbundled.
+- Full runtime `OUT_DIR/js_runtime.js` (`none`/`prepare`): `897,360 -> 897,233` raw (**`-127 B`**), `215,077 -> 214,989` `gzip -9 -n` (**`-88 B`**), keyed-field placeholders `2,752 -> 2,751` (`-1`, so expanded `none`/`prepare` bundles shrink `-131 B` raw).
+- Size ratchet (`size_ratchet::emitted_sizes_stay_under_their_ceilings`): **`0/62` fixtures grow raw at any level** and zero ceilings were raised (`cljs-test-one` `160,837 -> 159,937` `-900 B`, `vary-meta-as-value` `68,884 -> 68,010` `-874 B`, `record-protocol` `7,044 -> 7,026` `-18 B`, `std-all-five` `155,674 -> 155,656` `-18 B`, `disj-with-meta-all-types` `189,055 -> 189,038` `-17 B`, `record-dissoc-with-into` `128,875 -> 128,869` `-6 B`).
+
+### `var-call-cost.bb` timings (unreserved, 11 alternated rounds)
+
+Run command: `bb benchmarks/var-call-cost.bb --base target/base-light-cljs --branch target/release/light-cljs --rounds 11` (1-minute load average: compile `4.33`, run `4.33 -> 4.14`, unreserved). Summary: **`0/138` rows non-overlapping slower** across `none` and `advanced`.
+
+All rows with a point estimate of `1.02x` or higher (every row overlaps across its 11-round min-max ranges):
+
+| Level | Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Overlap? |
+|---|---|---|---:|---:|---:|---:|---|
+| `none` | `iso` | `var-held-variadic` | 100,000 | 92.10 (88.61-107.2) | 94.02 (88.56-101.1) | 1.021x | overlap |
+| `none` | `iso` | `deref-lit-1` | 10,000 | 1501 (1466-1587) | 1538 (1470-1574) | 1.025x | overlap |
+| `none` | `iso` | `var-lit-variadic` | 10,000 | 1596 (1573-2016) | 1629 (1534-1780) | 1.020x | overlap |
+| `none` | `mix-rev` | `var-lit-3` | 10,000 | 1160 (1120-1253) | 1186 (1146-1225) | 1.023x | overlap |
+| `advanced` | `iso` | `direct-variadic` | 500,000 | 5.53 (5.12-7.04) | 5.72 (5.11-6.16) | 1.035x | overlap |
+| `advanced` | `iso` | `var-held-0` | 200,000 | 8.91 (8.40-10.15) | 10.09 (8.39-10.82) | 1.133x | overlap |
+| `advanced` | `iso` | `var-held-1` | 200,000 | 8.62 (8.08-9.24) | 9.38 (8.40-9.69) | 1.088x | overlap |
+| `advanced` | `iso` | `var-held-2` | 200,000 | 9.09 (8.76-10.26) | 9.67 (9.29-10.34) | 1.063x | overlap |
+| `advanced` | `iso` | `var-held-3` | 200,000 | 8.77 (8.26-9.36) | 9.17 (8.63-11.13) | 1.045x | overlap |
+| `advanced` | `mix-fwd` | `var-held-0` | 200,000 | 9.48 (8.91-10.01) | 10.01 (9.75-11.16) | 1.056x | overlap |
+| `advanced` | `mix-fwd` | `var-held-1` | 200,000 | 9.59 (9.40-9.91) | 9.83 (9.46-10.50) | 1.024x | overlap |
+| `advanced` | `mix-fwd` | `var-held-2` | 200,000 | 9.63 (9.48-10.16) | 10.19 (9.83-10.96) | 1.058x | overlap |
+| `advanced` | `mix-fwd` | `var-held-3` | 200,000 | 9.62 (9.42-10.06) | 10.00 (9.65-11.50) | 1.039x | overlap |
+| `advanced` | `mix-rev` | `var-held-0` | 200,000 | 9.28 (8.88-9.49) | 9.50 (9.08-9.69) | 1.024x | overlap |
+| `advanced` | `mix-rev` | `var-held-1` | 200,000 | 9.48 (9.16-9.83) | 9.72 (9.50-10.24) | 1.025x | overlap |
+| `advanced` | `mix-rev` | `var-held-2` | 200,000 | 9.73 (9.47-10.18) | 10.23 (9.56-10.59) | 1.051x | overlap |
+| `advanced` | `mix-rev` | `var-held-3` | 200,000 | 9.95 (9.57-10.64) | 10.25 (9.59-11.07) | 1.031x | overlap |
+| `advanced` | `mix-rev` | `var-lit-0` | 10,000 | 793.4 (780.8-841.3) | 823.0 (792.6-888.3) | 1.037x | overlap |
+| `advanced` | `mix-rev` | `var-lit-variadic` | 10,000 | 915.3 (882.3-1153) | 934.3 (888.0-994.2) | 1.021x | overlap |
+| `advanced` | `mix-rev` | `apply-var-lit-variadic` | 10,000 | 1226 (1204-1319) | 1252 (1222-1326) | 1.022x | overlap |
+
+Follow-up steady-state check on `var-held-0..3` at `advanced` (`--rounds 5 --scale 5.0`, `N = 1,000,000`, 1-minute load `35.07 -> 77.76`, unreserved, `0/69` non-overlapping slower): shrinking `varPrototype.call` from 99 bytes to 34 bytes of V8 bytecode delays TurboFan tier-up slightly during the `200,000`-call default loop, whereas at `1,000,000` calls `iso` `var-held-0` is `8.91 -> 8.65` (`0.971x`), `var-held-1` `9.06 -> 9.11` (`1.005x`), `var-held-2` `9.06 -> 9.40` (`1.038x`, overlap), `var-held-3` `9.31 -> 9.26` (`0.994x`), and `mix-fwd` `var-held-0` `8.90 -> 8.91` (`1.001x`).
+
+
 
