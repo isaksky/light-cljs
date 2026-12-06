@@ -80,7 +80,7 @@
 //! (`recordDissoc.into` `when: into` and `recordDissoc.direct` `unless: into`,
 //! +1,634 readable bytes in `src/js_runtime.js`, +1,234 bytes in unoptimized
 //! output). Zero existing `advanced` ceilings increase; `std-all-five`
-//! `advanced` lowers from 182,000 to 170,000 (169,253 B, omitting `into`,
+//! `advanced` lowers from 182,000 to 170,000 (169,252 B, omitting `into`,
 //! `transduce`, and transients), and `record-dissoc-with-into` is added at
 //! [913_000, 913_000, 130_000] (129,418 B, reusing `into` via
 //! `recordDissoc.into`).
