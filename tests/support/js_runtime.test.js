@@ -4090,6 +4090,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.equal(dv, dv2), true);
   assert.equal(c.hash(dv), c.hash(dv2));
   for (const v of [dv, rt.makeVar(getter, sym), new c.Var(getter, sym)]) {
+    assert.equal(c.prStr(v), "#'demo/f");
     assert.deepEqual(Object.keys(v), []);
     assert.deepEqual(Object.getOwnPropertyNames(v), []);
     assert.equal(JSON.stringify(v), '{}');

@@ -1501,9 +1501,10 @@ fn var_prototype_shared_arities_at_every_level() {
                    (wm 5)
                    (v1 5)
                    (@v1 5)
+                   (pr-str v2)
                    (vec (js/Object.keys v2))
                    (js/JSON.stringify v2)]))"##),
-        "\"[false true true true true :old :new true \\\"g-doc\\\" [:ns :name :doc :file :line :column :arglists :test] {:custom 1} 50 50 50 [] \\\"{}\\\"]\"\n"
+        "\"[false true true true true :old :new true \\\"g-doc\\\" [:ns :name :doc :file :line :column :arglists :test] {:custom 1} 50 50 50 \\\"#'cljs.user/g\\\" [] \\\"{}\\\"]\"\n"
     );
 
     assert_eq!(

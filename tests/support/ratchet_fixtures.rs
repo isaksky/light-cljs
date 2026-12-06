@@ -169,16 +169,17 @@
 //!
 //! Symbol-keyed `VarCell` fields and deferred `definitionVar` metadata
 //! (2026-12-06, light-cljs-1222): replaces per-instance `Object.defineProperties`
-//! in `VarCell` with `Symbol.for` `$LKEY`-keyed own fields (`varVal`, `varSym`,
-//! `varMeta`, `varTest`, never written after construction), defers building
-//! `definitionVar`'s metadata map until `(meta v)` is first read (caching the
-//! built map in `deferredVarMetadata`), constructs `with-meta` Var copies with
-//! their final metadata upfront (preserving `specify! IFn` slots via
-//! `extendInstance.varCopy`), and removes redundant `vars.get` (`-27` B
-//! unoptimized; `0/62` fixtures grow raw; `30/62` `advanced` fixtures shrink
-//! `-1` to `-66` B including `cljs-test-one` `160,837 -> 160,835`,
-//! `disj-with-meta-all-types` `189,055 -> 189,054`, and
-//! `clojure-core-protocols` `69,602 -> 69,536`, ceiling `69,700 -> 69,600`).
+//! in `VarCell` with enumerable, writable `Symbol.for` `$LKEY`-keyed own fields
+//! (`varVal`, `varSym`, `varMeta`, `varTest`, never written by the runtime after
+//! construction), defers building `definitionVar`'s metadata map until `(meta v)`
+//! is first read (caching the built map in `deferredVarMetadata` via a direct
+//! `kindHooks.varMeta` hook, omitting `VarCell.meta` when `definitionVar` is
+//! live), constructs `with-meta` Var copies with their final metadata upfront
+//! (preserving `specify! IFn` slots via `extendInstance.varCopy`), and removes
+//! redundant `vars.get` (`-189` B unoptimized; `0/62` fixtures grow raw; `30/62`
+//! `advanced` fixtures shrink `-2` to `-62` B including `cljs-test-one`
+//! `160,837 -> 160,820`, `disj-with-meta-all-types` `189,055 -> 189,039`, and
+//! `clojure-core-protocols` `69,602 -> 69,540`, ceiling `69,700 -> 69,600`).
 //! Zero ceilings increase.
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
