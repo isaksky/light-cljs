@@ -1877,9 +1877,10 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
     }
 
     // 2. Comprehensive parity across every input kind, small and >32/>1056
-    // sizes, user types implementing ISeqable/IIterable/IVector/IMapEntry/
-    // ICounted, JS iterables, sparse/mutated arrays, surrogate-pair strings,
-    // transients passed to `vec`, and values that only look like collections.
+    // sizes, user types implementing ISeqable/IVector/IMapEntry/ICounted, JS
+    // iterables, sparse/mutated arrays, surrogate-pair strings, ArrayChunk,
+    // public PersistentArrayMap/List constructors, transients passed to `vec`,
+    // and values that only look like collections.
     let all_inputs = r#"
         (deftype CustomSeq [xs]
           ISeqable
@@ -1903,13 +1904,6 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
         (deftype CustomVecNoMeta []
           IVector
           (-assoc-n [this _ _] this))
-        (deftype CustomIter [xs]
-          IIterable
-          (-iterator [_]
-            (let [i (atom 0)]
-              (js-obj
-                "hasNext" (fn [] (< @i (.-length xs)))
-                "next" (fn [] (let [v (aget xs @i)] (swap! i inc) v))))))
         (defrecord Rec [a b])
         (let [attempt (fn [f] (try [:ok (f)] (catch :default e [:err (.-message e)])))
               mut-arr #js [1 2 3]
@@ -1979,7 +1973,12 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
              (vec typed)
              (vec (CustomSeq. [7 8 9]))
              (vec (CustomCountedSeq. [4 5]))
-             (vec (CustomIter. #js [11 12 13]))
+             (vec (array-chunk #js [1 2 3 4] 1 3))
+             (vec (PersistentArrayMap. nil 1 #js [:a 1 :b 2] nil))
+             (vec (List. nil 1 [2 3] 99 nil))
+             (count (vec (rest (range 40))))
+             (vec (rseq [1 2 3 4]))
+             (count (vec (next (seq v-big))))
              (meta cv)
              (attempt #(vec (CustomVecNoMeta.)))
              (attempt #(vec (transient [1 2])))
@@ -2141,6 +2140,17 @@ fn vec_keeps_general_path_when_direct_proof_is_missing() {
                  (set! (.-cljs$core$IReduce$_reduce$arity$3 a)
                        (fn [_ f init] (f init :slot-write)))
                  (pr-str (vec a)))"#,
+        ),
+        (
+            "deftype implementing IIterable",
+            r#"(deftype CustomIter [xs]
+                 IIterable
+                 (-iterator [_]
+                   (let [i (atom 0)]
+                     (js-obj
+                       "hasNext" (fn [] (< @i (.-length xs)))
+                       "next" (fn [] (let [v (aget xs @i)] (swap! i inc) v))))))
+               (pr-str (vec (CustomIter. #js [11 12 13])))"#,
         ),
     ];
 

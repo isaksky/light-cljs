@@ -266,17 +266,20 @@ metadata through `collectionWithMeta` (deferring function targets to
 `protocolHooks.clearMeta` only when `extendType` or `extendInstance` is
 kept), so non-function metadata sites do not retain `fnWithMeta` or `apply`
 (`light-cljs-1202`). Similarly, when `vec` is not replaced, core protocol slots
-are runtime-only, and no program type implements `IReduce` or constructs an
-`Eduction`, single-argument `(vec x)` calls route through `vecDirect`, which
-returns unannotated persistent vectors directly and otherwise builds the vector
-from map entries, vectors (via `collectionWithMeta`), or `reduce` into a flat
-array passed to `makeVector` without retaining `into`, `transduce`, `transient`,
-`persistent!`, or map/set transient machinery (`light-cljs-1203`). A generic operation's branch for one kind
-of value is embedded only with a unit that builds that kind, and its protocol
-dispatch only with `installMethods`, which every protocol implementation goes
-through, so a program keeps of the runtime's collection, keyword and seq types
-only those it can build (see "Phase 2 builtin types extension points" in
-[advanced-optimization.md](advanced-optimization.md)). Core protocol
+are runtime-only, and no program type implements `IReduce` or `IIterable` or
+constructs an `Eduction`, single-argument `(vec x)` calls route through
+`vecDirect`, which returns unannotated persistent vectors directly and otherwise
+builds a flat array through its own walk (conditional `makeMap.vec`/`makeSet.vec`
+hooks, direct array/string/`ArrayChunk`/`IntegerRange` loops, and
+`seq`/`first`/`next`) passed to `makeVector` without calling the shared `reduce`
+or retaining `into`, `transduce`, `transient`, `persistent!`, or map/set
+transient machinery (`light-cljs-1203`). A generic operation's branch for one
+kind of value is embedded only with a unit that builds that kind, and its
+protocol dispatch only with `installMethods`, which every protocol
+implementation goes through, so a program keeps of the runtime's collection,
+keyword and seq types only those it can build (see "Phase 2 builtin types
+extension points" in [advanced-optimization.md](advanced-optimization.md)). Core
+protocol
 dispatchers and protocol tests answer natively without protocol
 implementations, vectors, maps and sets answer their host-facing methods
 from their own items, the printer reads options only where the program can

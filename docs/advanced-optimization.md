@@ -1601,15 +1601,18 @@ collection's host-facing methods only where it builds another kind of seq.
   `fnWithMeta`. For `vec` (`light-cljs-1203`), at `Advanced` when `vec` is not
   replaced, core protocol slots are runtime-only
   (`ProgramFacts::core_slots_runtime_only`), and no program type implements
-  `IReduce` or references `eduction`/`Eduction`
+  `IReduce` or `IIterable` or references `eduction`/`Eduction`
   (`!ProgramFacts::implements_reduce`), single-argument `(vec x)` calls route
   to `vecDirect` (`Emitter::direct_vec`), returning unannotated persistent
-  vectors directly and otherwise handling map entries, vectors (via
-  `collectionWithMeta`), and all other collections (`reduce` into a flat array
-  passed to `makeVector` / `vectorTrie`) without retaining `into`, `transduce`,
-  `transient`, `persistentBang`, `conjBangOwn`, or map/set transient machinery. Programs with core protocol extensions, direct core
-  slot writes, custom `IReduce` implementations, `eduction`, first-class `vec`
-  values, or replaced `vec` keep the general `vec` path (`into(vector(), value)`).
+  vectors directly and otherwise building a flat array through its own walk
+  (conditional `makeMap.vec`/`makeSet.vec` kind hooks, direct array/string/
+  `ArrayChunk`/`IntegerRange` loops, and `seq`/`first`/`next`, passed to
+  `makeVector` / `vectorTrie`) without calling the shared `reduce` or retaining
+  `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, or map/set
+  transient machinery. Programs with core protocol extensions, direct core slot
+  writes, custom `IReduce`/`IIterable` implementations, `eduction`, first-class
+  `vec` values, or replaced `vec` keep the general `vec` path
+  (`into(vector(), value)`).
 - **Host-facing methods.** Without protocol implementations a vector answers
   iteration, `indexOf`, `lastIndexOf` and its `cnt` field from its items as
   `seq` walks them (`vectorStorage`, which includes the tail that the public

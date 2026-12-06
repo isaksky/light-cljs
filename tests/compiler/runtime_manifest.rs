@@ -533,9 +533,11 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "protocolFallback",
     "multiTables",
     "addMethodDirect",
-    // Direct vector-building `vec` helper that only `Advanced` output calls
-    // (light-cljs-1203).
+    // Direct vector-building `vec` helper and its map/set kind hooks that only
+    // `Advanced` output calls (light-cljs-1203).
     "vecDirect",
+    "makeMap.vec",
+    "makeSet.vec",
     // The runtime class test of `slotWrites` alone since the protocol
     // lookup reads the keyed kind once itself (light-cljs-1075).
     "runtimeKind",
@@ -1076,9 +1078,9 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `printWriter.hook`); and the three map seqs' `-reduce` slot units and
     // the array map seq's `seq` and `drop` hooks (light-cljs-1081);
     // `makeVector.toArray` and `makeVector.apply` (light-cljs-1084);
-    // `makeMap.intoMap` (light-cljs-1109); and `protocolHooks.clearMeta`
-    // (light-cljs-1202).
-    assert_eq!(checked, 638);
+    // `makeMap.intoMap` (light-cljs-1109); `protocolHooks.clearMeta`
+    // (light-cljs-1202); and `makeMap.vec`, `makeSet.vec` (light-cljs-1203).
+    assert_eq!(checked, 640);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1503,6 +1505,11 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     // A symbol's metadata copy (light-cljs-1011).
     ("symbolCopy", Kind::Stores(&["symbols"])),
     ("unqualified", Kind::Stores(&["keywords", "symbols"])),
+    ("vecMap", Kind::Maps(&["maps"])),
+    (
+        "vecSet",
+        Kind::Units(&["HashSetCell", "makeSet", "PersistentHashSetValue"]),
+    ),
 ];
 
 /// A kind hook is the branch of a generic operation for one kind of value,
