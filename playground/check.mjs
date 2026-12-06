@@ -463,7 +463,13 @@ check(
   // 3. `.clj` files are never read: neither as a sole namespace nor as a
   // compile-time half beside `.cljs` or `.lcljs`.
   const onlyClj = compile(["demo/only.clj"], ["(ns demo.only)\n(def x 1)\n"], "demo.only", "prepare", true, false, false, false);
-  check(onlyClj.error != null && onlyClj.error.includes("demo.only not found"), `sole .clj ignored: ${onlyClj.error}`);
+  check(
+    onlyClj.error === "namespace demo.only not found: expected demo/only.lcljs, .cljs or .cljc in explicit source roots"
+      && (onlyClj.error_file ?? null) === null
+      && onlyClj.error_line === 0
+      && onlyClj.error_column === 0,
+    `sole .clj ignored: ${JSON.stringify([onlyClj.error, onlyClj.error_file ?? null, onlyClj.error_line, onlyClj.error_column])}`,
+  );
   checkNoOutput("sole .clj ignored", onlyClj);
 
   for (const ext of ["cljs", "lcljs"]) {
@@ -743,16 +749,37 @@ console.log(`macros in this engine: ${macroCompiles} compiles checked`);
 // resolves stale, and stopping a compile that spins in a macro leaves a fresh
 // worker that compiles correctly, while this thread keeps running.
 const { createCompiler, namespaceFromPath, DEADLINE_MS, ALLOWANCE_MS } = await import(path.join(dist, "compiler.js"));
-for (const [virtualPath, expectedNs] of [
-  ["demo/my_util.lcljs", "demo.my-util"],
-  ["demo/my_util.cljs", "demo.my-util"],
-  ["demo/my_util.cljc", "demo.my-util"],
-  ["core.lcljs", "core"],
-  ["demo/my_util.clj", "demo.my-util.clj"],
+for (const [virtualPath, expected] of [
+  ["demo/my_util.lcljs", { ok: true, namespace: "demo.my-util" }],
+  ["demo/my_util.cljs", { ok: true, namespace: "demo.my-util" }],
+  ["demo/my_util.cljc", { ok: true, namespace: "demo.my-util" }],
+  ["core.lcljs", { ok: true, namespace: "core" }],
+  [
+    "demo/my_util.clj",
+    {
+      ok: false,
+      error: 'Unsupported file path "demo/my_util.clj": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)',
+    },
+  ],
+  [
+    "demo/notes.txt",
+    {
+      ok: false,
+      error: 'Unsupported file path "demo/notes.txt": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)',
+    },
+  ],
+  [
+    ".cljs",
+    {
+      ok: false,
+      error: 'Unsupported file path ".cljs": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)',
+    },
+  ],
 ]) {
+  const actual = namespaceFromPath(virtualPath);
   check(
-    namespaceFromPath(virtualPath) === expectedNs,
-    `namespaceFromPath(${JSON.stringify(virtualPath)}) = ${JSON.stringify(namespaceFromPath(virtualPath))}, expected ${JSON.stringify(expectedNs)}`,
+    isDeepStrictEqual(actual, expected),
+    `namespaceFromPath(${JSON.stringify(virtualPath)}) = ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
   );
 }
 const ADAPTER = `
