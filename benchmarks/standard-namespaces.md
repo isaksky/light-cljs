@@ -99,12 +99,14 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   `fbb3426dae8e7939...`).
 - **light-cljs after conditioning `disj` set-disjoin and `collectionWithMeta` type-copy hooks (`light-cljs-1207`):**
   release V8 build from a clean `git archive` export rebased onto `master`
-  `27f49d9d` at commit `265520e7` (`target/bench/light-cljs-265520e7`, SHA-256
-  `885678247542c2ea...`, distinct from both `master` `27f49d9d` clean export
-  `target/bench/light-cljs-master-27f49d9d`, SHA-256 `2e64238195e22420...`, and
-  prior Phase A commit `dc727884`, SHA-256 `5ae1ac47af8d3817...`; 1-minute load
-  `5.83` unreserved for `benchmarks/standard-namespaces` and `--size-report`,
-  `7.60` unreserved for the `master` `27f49d9d` baseline re-check).
+  `27f49d9d` at commit `e62555dd` (`target/bench/light-cljs-e62555dd`, SHA-256
+  `4d94d438bc4295ff...`, distinct from `master` `27f49d9d` clean export
+  `target/bench/light-cljs-master-27f49d9d`, SHA-256 `2e64238195e22420...`,
+  commit `265520e7`, SHA-256 `885678247542c2ea...`, and prior Phase A commit
+  `dc727884`, SHA-256 `5ae1ac47af8d3817...`; 1-minute load `12.12` unreserved
+  for `benchmarks/standard-namespaces` and `--size-report` on `e62555dd`, `5.83`
+  on `265520e7`, and `7.60` unreserved for the `master` `27f49d9d` baseline
+  re-check).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -857,13 +859,15 @@ both mixed orders (`0/94` non-overlapping slower; exact checksum match on `94/94
 | Mixed 2-arity all-9-predicates Order B (22 rows: `odd?`, `mp`, JS fn, `:a`, set, map, `Var`, `deftype IFn`, `defmulti` x vec/rng/ch/list/lazy) | `f-kw-vec` 13.12, `r-kw-list` 32.77, `r-odd-lazy` 33.35, `f-var-list` 64.93, `f-dt-list` 50.04, `f-mm-list` 11.83 ms | `f-kw-vec` 13.07, `r-kw-list` 32.55, `r-odd-lazy` 33.05, `f-var-list` 65.56, `f-dt-list` 50.00, `f-mm-list` 11.86 ms | **0.84x-1.02x** across all 22 rows (`0/22` slower) |
 | Mixed 2-arity all-9-predicates Order A (22 rows, non-fn first) | `f-kw-vec` 12.80, `r-kw-list` 27.57, `r-odd-lazy` 34.87, `f-var-list` 64.63, `f-dt-list` 48.45, `f-mm-list` 11.09 ms | `f-kw-vec` 12.50, `r-kw-list` 27.09, `r-odd-lazy` 34.84, `f-var-list` 64.28, `f-dt-list` 48.26, `f-mm-list` 10.90 ms | **0.85x-1.00x** across all 22 rows (`0/22` slower) |
 
-### After conditioning `disj` set-disjoin and `collectionWithMeta` type-copy hooks (`light-cljs-1207`, `265520e7` vs. `27f49d9d`)
+### After conditioning `disj` set-disjoin and `collectionWithMeta` type-copy hooks (`light-cljs-1207`, `e62555dd` vs. `27f49d9d`)
 
-Multi-key `disjOf` and `disjPath` now dispatch through the existing
-`ISet/-disjoin` prototype slots (`PersistentHashSetValue.disjoinSlot` using
-`(self, ...keys)` and `treeSetConstructor.disjoinSlot` with one shared body
-looping over extra keys `2..arguments.length`, `when: disj, disjOf, disjPath`),
-so `disjOf` no longer unconditionally requires `setDisjoin` or `dissoc`.
+Multi-key `disjOf` now dispatches through the existing `ISet/-disjoin` prototype
+slots (`PersistentHashSetValue.disjoinSlot` and `treeSetConstructor.disjoinSlot`,
+`when: disj, disjOf`, sharing `hashSetDisjoin` and `treeSetDisjoin` with
+`disjPath`'s conditional `PersistentHashSetValue.disjPath` /
+`treeSetConstructor.disjPath` `kindHooks` so `slotWrites` still works when a
+program clears the prototype slot), so `disjOf` no longer unconditionally
+requires `setDisjoin` or `dissoc`.
 Likewise, `collectionWithMeta` and `clone` share `copyCollection` and dispatch
 vector, map, set/queue, `Var`, `MetaFnCell`, and `ReifyCell` copies through
 conditional `kindHooks` (`vectorCellCopy` with `VectorCellCopy`/`VectorViewCopy`
@@ -873,14 +877,15 @@ next to `VectorCell`, `mapCellCopy`, `setQueueCopy`, `makeVar.copy`,
 order with a single `Object.defineProperties` call even for callable `reify`
 values.
 
-Measured on clean `git archive` release V8 binaries `265520e7` (SHA-256
-`885678247542c2ea...`, load `5.83` unreserved) vs. `master` `27f49d9d` (SHA-256
+Measured on clean `git archive` release V8 binaries `e62555dd` (SHA-256
+`4d94d438bc4295ff...`, load `12.12` unreserved; all 9 standard-namespaces ESM
+bundles are byte-identical to `265520e7`) vs. `master` `27f49d9d` (SHA-256
 `2e64238195e22420...`, load `7.60` unreserved):
 
 - **Benchmark ESM bundles (`benchmarks/standard-namespaces/src/std_bench/`):**
   - **`data`** drops **`9,037` raw bytes** (`142,167 -> 133,130`) and
     **`2,223` `gzip -9` bytes** (`38,426 -> 36,203`), cutting the runtime slice
-    by **`50` units / `9,012` runtime bytes** (`941 -> 891` of `2,364` units,
+    by **`50` units / `9,012` runtime bytes** (`941 -> 891` of `2,368` units,
     `137,531 -> 128,519` runtime bytes; `rt$disj` drops to `2` units / `779 B`),
     dropping `setDisjoin`, `PersistentHashSetValue`, `setPrototype`, `makeSet`,
     `HashSetCell`, `dissoc`, `dissocOf`, `arrayMapDissoc`, `hashMapDissoc`,
@@ -888,16 +893,16 @@ Measured on clean `git archive` release V8 binaries `265520e7` (SHA-256
     and `prototypeCopy`.
   - **`all-five`** drops **`11,567` raw bytes** (`167,597 -> 156,030`) and
     **`2,995` `gzip -9` bytes** (`46,411 -> 43,416`), cutting the runtime slice
-    by **`57` units / `11,539` runtime bytes** (`1,102 -> 1,045` of `2,364`
+    by **`57` units / `11,539` runtime bytes** (`1,102 -> 1,045` of `2,368`
     units, `158,916 -> 147,377` runtime bytes; `rt$disj` drops to `2` units /
     `779 B`), also dropping `recordMethods.dissoc`, `recordDissoc`, and
     `recordDissoc.direct` (`reifyCells`, `54 B`, stays via `ownDeclared` for
     `defrecord Item`).
   - **`datafy`** drops **`701` raw bytes** (`85,404 -> 84,703`) and **`111`
-    `gzip -9` bytes** (`24,146 -> 24,035`; `649` of `2,364` units, `83,244`
+    `gzip -9` bytes** (`24,146 -> 24,035`; `649` of `2,368` units, `83,244`
     runtime bytes; `rt$collectionWithMeta(...)` drops to `7` units / `2,079 B`).
   - **`zip`** drops **`701` raw bytes** (`104,940 -> 104,239`) and **`115`
-    `gzip -9` bytes** (`27,977 -> 27,862`; `705` of `2,364` units, `102,341`
+    `gzip -9` bytes** (`27,977 -> 27,862`; `705` of `2,368` units, `102,341`
     runtime bytes; `rt$collectionWithMeta(...)` drops to `39` units / `4,779 B`).
   - **`prn`**, **`math`**, **`core-protocols`**, **`baseline-log`**, and
     **`unused-datafy`** are byte-identical (`+0 B` raw and `gzip -9`).
@@ -916,8 +921,8 @@ Measured on clean `git archive` release V8 binaries `265520e7` (SHA-256
   - New all-types no-growth fixture **`disj-with-meta-all-types`** (constructs
     every collection kind, `defrecord`, `reify`, `Var`, and metadata-bearing
     `fn` and exercises `disj`, `dissoc`, `with-meta`, `vary-meta`, and `clone`):
-    `189,517 -> 189,316` raw (`-201 B`, `prepare_application` `189,099 B`,
-    ceiling `189,300`), `50,859 -> 50,831` `gzip -9` (`-28 B`) — **strictly
+    `189,518 -> 189,330` raw (`-188 B`, ceiling `189,300` for
+    `prepare_application`), `50,862 -> 50,841` `gzip -9` (`-21 B`) — **strictly
     smaller than `master` in both raw and `gzip -9` even when every type is
     live**.
   - Other shrunk ratchet fixtures with tightened advanced ceilings include
@@ -942,13 +947,13 @@ Measured on clean `git archive` release V8 binaries `265520e7` (SHA-256
   - `wm-vec-bare` (`with-meta` on a vector with JS metadata): `13,945 -> 12,633`
     raw (`-1,312 B`), `4,364 -> 4,093` `gzip -9` (`-271 B`).
 
-| Program | light-cljs `27f49d9d` (`1205`) raw | light-cljs `265520e7` (`1207`) raw | shadow-cljs raw | light-cljs `27f49d9d` `gzip -9` | light-cljs `265520e7` `gzip -9` | shadow-cljs `gzip -9` |
+| Program | light-cljs `27f49d9d` (`1205`) raw | light-cljs `e62555dd` (`1207`) raw | shadow-cljs raw | light-cljs `27f49d9d` `gzip -9` | light-cljs `e62555dd` `gzip -9` | shadow-cljs `gzip -9` |
 |---|---:|---:|---:|---:|---:|---:|
 | `datafy` (ESM bench) | 85,404 | 84,703 | 100,196 | 24,146 | 24,035 | 21,718 |
 | `zip` (ESM bench) | 104,940 | 104,239 | 97,037 | 27,977 | 27,862 | 20,782 |
 | `data` (ESM bench) | 142,167 | 133,130 | 113,587 | 38,426 | 36,203 | 23,969 |
 | `all-five` (ESM bench) | 167,597 | 156,030 | 121,229 | 46,411 | 43,416 | 26,295 |
-| `disj-with-meta-all-types` (`compile`) | 189,517 | 189,316 | — | 50,859 | 50,831 | — |
+| `disj-with-meta-all-types` (`compile`) | 189,518 | 189,330 | — | 50,862 | 50,841 | — |
 | `disj-nil-bare` (`debug compile`) | 20,510 | 5,784 | — | 6,357 | 2,070 | — |
 | `wm-sym-bare` (`debug compile`) | 11,471 | 9,520 | — | 3,421 | 3,058 | — |
 | `wm-vec-bare` (`debug compile`) | 13,945 | 12,633 | — | 4,364 | 4,093 | — |
