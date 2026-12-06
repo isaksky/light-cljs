@@ -4240,6 +4240,7 @@ fn filter_and_remove_transducers_values_chunks_and_matrix_match_none() {
         execute(&terse(bad_remove, OptimizationLevel::Prepare)),
         "fn.call is not a function\n"
     );
+}
 
 #[test]
 fn disj_and_collection_with_meta_condition_set_dissoc_and_copy_units() {
