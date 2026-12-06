@@ -108,11 +108,12 @@
 //! +1,512 shipped bytes in unoptimized output, since `none`/`prepare` embed
 //! `OUT_DIR/js_runtime.js` whole without manifest slicing). Zero existing
 //! `advanced` ceilings increase; `clojure-data` lowers 143,000 -> 141,900
-//! (141,744 B), `std-all-five` 168,000 -> 167,400 (167,219 B), and
-//! `seq-pipeline` 52,600 -> 52,300 (52,279 B); `none`/`prepare` ceilings that
-//! crossed a 1,000-byte step move up tightly to the next 1,000. Added fixtures:
-//! `remove-2arity-list` [912_000, 912_000, 24_000] (23,420 B vs 40,584 B),
-//! `filter-2arity-list` [912_000, 912_000, 24_000] (23,295 B vs 33,708 B),
+//! (141,744 B), `std-all-five` 168,000 -> 167,400 (167,219 B), `seq-pipeline`
+//! 52,600 -> 52,300 (52,279 B), and `callbacks` 72,000 -> 71,500 (71,364 B);
+//! `none`/`prepare` ceilings that crossed a 1,000-byte step move up tightly to
+//! the next 1,000. Added fixtures:
+//! `remove-2arity-list` [912_000, 912_000, 23_600] (23,420 B vs 40,584 B),
+//! `filter-2arity-list` [912_000, 912_000, 23_400] (23,295 B vs 33,708 B),
 //! `filter-both-arities` [912_000, 912_000, 70_000] (69,468 B, 0 B delta),
 //! `filter-1arity-only` [912_000, 912_000, 69_000] (68,666 B, 0 B delta), and
 //! `filter-as-value` [912_000, 912_000, 78_000] (77,212 B, 0 B delta).
@@ -1995,7 +1996,7 @@ pub const FIXTURES: &[Fixture] = &[
                    (+ (reduce add-cost 0 (filter heavy? items))
                       (reduce + (map (fn [item] (count (:label item))) items))
                       @counter))",
-        ceilings: [913_000, 913_000, 72_000],
+        ceilings: [913_000, 913_000, 71_500],
         removed: [0, 0, 1],
         printed: "26\n",
     },
@@ -2592,7 +2593,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (first (remove odd? (quote (1 2 3 4)))))
              nil",
         )],
-        ceilings: [912_000, 912_000, 24_000],
+        ceilings: [912_000, 912_000, 23_600],
         removed: [0, 0, 0],
         printed: "2\nnull\n",
     },
@@ -2608,7 +2609,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (first (filter odd? (quote (1 2 3 4)))))
              nil",
         )],
-        ceilings: [912_000, 912_000, 24_000],
+        ceilings: [912_000, 912_000, 23_400],
         removed: [0, 0, 0],
         printed: "1\nnull\n",
     },
