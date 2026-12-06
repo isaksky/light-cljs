@@ -3054,3 +3054,316 @@ fn advanced_vary_meta_consistent_across_cache_jobs_and_chunks() {
         "chunked build should omit varyMeta:\n{chunk_text}"
     );
 }
+
+/// light-cljs-1204: gate and emitter share one `implements? IWithMeta` /
+/// non-function target predicate so function parameters (and `let` aliases /
+/// side-effecting targets inside guarded branches) agree in both single-file
+/// and lazy-chunk builds, preserving identical output across `fn`, `fn` with
+/// metadata, multimethod, `Var`, `deftype` with `IFn + IWithMeta`, and host
+/// JS functions — inside positive branches, negated branches, and outside.
+#[test]
+fn advanced_vary_meta_implements_with_meta_shared_predicate_and_lazy_chunk() {
+    use light_cljs::runtime_manifest::RuntimeManifest;
+
+    let manifest = RuntimeManifest::embedded();
+    let unit_names = |app: &light_cljs::PreparedApplication| -> Vec<&'static str> {
+        app.retention()
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect()
+    };
+    let check_levels = |label: &str, source: &str| -> light_cljs::PreparedApplication {
+        let p = program(source);
+        let none = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::None));
+        let prepare = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Prepare));
+        let advanced =
+            prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Advanced));
+        let none_out = execute(&format!("console.log({});", none.emit_js()));
+        let prepare_out = execute(&format!("console.log({});", prepare.emit_js()));
+        let advanced_out = execute(&format!("console.log({});", advanced.emit_js()));
+        assert_eq!(prepare_out, none_out, "{label}: prepare differed from none");
+        assert_eq!(
+            advanced_out, none_out,
+            "{label}: advanced differed from none"
+        );
+        advanced
+    };
+
+    // 1. Parameter guarded by `implements? IWithMeta` with `fn`, multimethod,
+    //    and JS function callers — plus `let` alias, side-effecting `do`, and
+    //    nested `vary-meta` inside the guarded branch — all lower cleanly and
+    //    drop `withMeta`/`fnWithMeta`/`MetaFnCell`/`varyMeta`/`apply`.
+    for (label, source) in [
+        (
+            "param guarded with fn, multimethod, js fn, vec",
+            "(defmulti mm (fn [x] x))
+             (defn dm [v] (if (implements? IWithMeta v) (vary-meta v assoc :o 1) :no))
+             (pr-str (dm (fn [] 1)) (dm mm) (dm js/Math.max) (meta (dm [1])))",
+        ),
+        (
+            "param guarded in value-position let with fn and vec",
+            "(defn dm [v] (let [r (if (implements? IWithMeta v) (vary-meta v assoc :o 1) :no)] r))
+             (pr-str (dm (fn [] 1)) (meta (dm [1])))",
+        ),
+        (
+            "let alias and side-effecting do target inside guarded param",
+            "(def log (array))
+             (defn dm [v]
+               (if (implements? IWithMeta v)
+                 (let [w (vary-meta (do (.push log :hit) v) assoc :a 1)]
+                   (vary-meta w assoc :b 2))
+                 :no))
+             (pr-str (dm (fn [] 1)) (dm js/Math.max) (meta (dm [1])) log)",
+        ),
+    ] {
+        let adv = check_levels(label, source);
+        let units = unit_names(&adv);
+        assert!(
+            units.contains(&"collectionWithMeta"),
+            "{label}: expected collectionWithMeta:\n{}",
+            adv.retention()
+        );
+        for forbidden in [
+            "varyMeta",
+            "withMeta",
+            "fnWithMeta",
+            "MetaFnCell",
+            "apply",
+            "applyDirect",
+            "applyFixed",
+        ] {
+            assert!(
+                !units.contains(&forbidden),
+                "{label}: expected `{forbidden}` to be dropped:\n{}",
+                adv.retention()
+            );
+        }
+    }
+
+    // 2. Full value-kind matrix (lowered): `fn`, JS function, multimethod,
+    //    `Var`, `deftype` with `IFn + IWithMeta`, `deftype` with `IWithMeta`,
+    //    `defrecord`, vector, `nil` — inside positive branch, negated branch,
+    //    and outside. Drops `varyMeta`/`withMeta`/`fnWithMeta`/`MetaFnCell`.
+    let lowered_matrix = r#"
+      (defn run [name thunk]
+        (try
+          (let [v (thunk)] [name :ok (pr-str v) (pr-str (meta v))])
+          (catch :default e [name :err (str (.-message e))])))
+      (defn myf [m & xs] (assoc m :myf (count xs)))
+      (deftype FW [m]
+        IFn (-invoke [_ a] [:fw a])
+        IMeta (-meta [_] m)
+        IWithMeta (-with-meta [_ m2] (FW. m2)))
+      (deftype WM [m]
+        IMeta (-meta [_] m)
+        IWithMeta (-with-meta [_ m2] (WM. m2)))
+      (defrecord R [a])
+      (defmulti mm (fn [m & _] :x))
+      (defmethod mm :x [m & xs] :mm)
+      (defn dm [v] (if (implements? IWithMeta v) (vary-meta v assoc :o 1) [:no (fn? v)]))
+      (defn dmn [v] (if-not (implements? IWithMeta v) [:no (fn? v)] (vary-meta v assoc :o 2)))
+      (pr-str
+        [(run :fn #(dm (fn [] 1)))
+         (run :jsfn #(dm js/Math.max))
+         (run :mm #(dm mm))
+         (run :var #(meta (dm (var myf))))
+         (run :fw #(let [r (dm (FW. {:w 1}))] [(r 3) (meta r)]))
+         (run :wm #(dm (WM. {:w 1})))
+         (run :rec #(dm (->R 1)))
+         (run :vec #(dm (with-meta [1] {:q 1})))
+         (run :nil #(dm nil))
+         (run :n-fn #(dmn (fn [] 1)))
+         (run :n-jsfn #(dmn js/Math.max))
+         (run :n-mm #(dmn mm))
+         (run :n-var #(meta (dmn (var myf))))
+         (run :n-fw #(let [r (dmn (FW. {:w 1}))] [(r 3) (meta r)]))
+         (run :out-fw #(let [r (vary-meta (FW. {:w 1}) assoc :a 1)] [(r 3) (meta r)]))
+         (run :out-wm #(vary-meta (WM. {:w 1}) assoc :a 1))
+         (run :out-rec #(vary-meta (->R 1) assoc :a 1))])
+    "#;
+    let adv_matrix = check_levels("lowered value-kind matrix", lowered_matrix);
+    let matrix_units = unit_names(&adv_matrix);
+    assert!(
+        matrix_units.contains(&"collectionWithMeta"),
+        "lowered value-kind matrix should use `collectionWithMeta`:\n{}",
+        adv_matrix.retention()
+    );
+    for forbidden in ["varyMeta", "withMeta"] {
+        assert!(
+            !matrix_units.contains(&forbidden),
+            "lowered value-kind matrix should drop `{forbidden}`:\n{}",
+            adv_matrix.retention()
+        );
+    }
+
+    // 3. Full value-kind matrix (non-lowered: adds `fn` with metadata and
+    //    unguarded `Var`/`mm` outside the branch so `withMeta` stays):
+    //    must keep `varyMeta` and match `None` identically.
+    let not_lowered_matrix = r#"
+      (defn run [name thunk]
+        (try
+          (let [v (thunk)] [name :ok (pr-str v) (pr-str (meta v))])
+          (catch :default e [name :err (str (.-message e))])))
+      (defn myf [m & xs] (assoc m :myf (count xs)))
+      (deftype FW [m]
+        IFn (-invoke [_ a] [:fw a])
+        IMeta (-meta [_] m)
+        IWithMeta (-with-meta [_ m2] (FW. m2)))
+      (defmulti mm (fn [m & _] :x))
+      (defmethod mm :x [m & xs] :mm)
+      (defn dm [v] (if (implements? IWithMeta v) (vary-meta v assoc :o 1) [:no (fn? v)]))
+      (defn dmn [v] (if-not (implements? IWithMeta v) [:no (fn? v)] (vary-meta v assoc :o 2)))
+      (pr-str
+        [(run :fn #(dm (fn [] 1)))
+         (run :fnmeta #(let [r (dm (with-meta (fn [] 1) {:b 2}))] [(r) (meta r)]))
+         (run :n-fnmeta #(let [r (dmn (with-meta (fn [] 1) {:b 2}))] [(r) (meta r)]))
+         (run :out-fn #(let [r (vary-meta (fn [] 5) assoc :a 1)] [(r) (meta r)]))
+         (run :out-var #(meta (vary-meta (var myf) assoc :a 1)))
+         (run :out-mm #(vary-meta mm assoc :a 1))
+         (run :out-jsfn #(let [r (vary-meta js/Math.max assoc :a 1)] [(r 2 9) (meta r)]))])
+    "#;
+    let adv_not_lowered = check_levels("not-lowered value-kind matrix", not_lowered_matrix);
+    assert!(
+        unit_names(&adv_not_lowered).contains(&"varyMeta"),
+        "not-lowered value-kind matrix should keep `varyMeta`:\n{}",
+        adv_not_lowered.retention()
+    );
+
+    // 4. Soundness edge cases that must NOT lower (and must match `None`):
+    //    custom `IWithMeta` returning a plain JS function, `js/Function.`,
+    //    reader metadata on a function literal, and `js-arguments` mutating a
+    //    parameter guarded by `implements? IWithMeta`.
+    for (label, source) in [
+        (
+            "custom IWithMeta returning plain JS fn",
+            "(deftype Weird [x]
+               IMeta (-meta [_] nil)
+               IWithMeta (-with-meta [_ m] (fn [] [x m])))
+             (let [r (vary-meta (vary-meta (Weird. 4) assoc :a 1) assoc :b 2)]
+               (pr-str [(r) (meta r)]))",
+        ),
+        (
+            "js/Function constructor target",
+            "(let [r (vary-meta (js/Function. \"return 9\") assoc :a 1)]
+               (pr-str [(r) (meta r)]))",
+        ),
+        (
+            "reader metadata on fn literal alongside vary-meta",
+            "(let [f ^{:a 1} (fn [] 3)
+                   v (vary-meta [1] assoc :b 2)]
+               (pr-str [(f) (meta f) (meta v)]))",
+        ),
+        (
+            "parameter mutated through js-arguments after implements? guard",
+            "(defn evil [a] (aset a 0 (fn [] 8)))
+             (defn dm [v]
+               (if (implements? IWithMeta v)
+                 (do (evil (js-arguments))
+                     (vary-meta v assoc :o 1))
+                 :no))
+             (let [r (dm [1])]
+               (pr-str [(r) (meta r)]))",
+        ),
+    ] {
+        let adv = check_levels(label, source);
+        assert!(
+            unit_names(&adv).contains(&"varyMeta"),
+            "{label}: expected `varyMeta` to stay:\n{}",
+            adv.retention()
+        );
+    }
+
+    // 5. Lazy-chunk build: `dm` (with `implements? IWithMeta` param and
+    //    `vary-meta`, invoked on `fn`, multimethod, `js/Math.max`, and `[1]`)
+    //    lives in a lazy chunk loaded via `light.lazy/loadable`. Both runtime
+    //    retention and emitted chunk execution match `None` and drop `withMeta`
+    //    / `fnWithMeta` / `MetaFnCell` / `varyMeta` / `apply`.
+    {
+        use light_cljs::analyzer::AnalysisOptions;
+        use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
+
+        let dir = TempDir::new("cljs-1204-lazy-chunk");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("worker.cljs"),
+            "(ns worker)
+             (defmulti mm (fn [x] x))
+             (defn dm [v] (if (implements? IWithMeta v) (vary-meta v assoc :o 1) :no))
+             (defn run [] (pr-str (dm (fn [] 1)) (dm mm) (dm js/Math.max) (meta (dm [1]))))",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app.cljs"),
+            "(ns app (:require [light.lazy :as lazy]))
+             (def loader (lazy/loadable worker/run))
+             (-> (lazy/load loader)
+                 (.then (fn [f] (js/console.log (f)))))",
+        )
+        .unwrap();
+
+        let mut host = MacroHost::new();
+        let mut warnings = Vec::new();
+        let (prog, _) = analyze_namespace_entry_recorded(
+            "app",
+            std::slice::from_ref(&src),
+            &mut host,
+            AnalysisOptions::default(),
+            &mut warnings,
+            EntryRecorders::default(),
+        )
+        .expect("analyze lazy app");
+
+        let none_js =
+            prepare_application(&prog, ApplicationOptions::new(OptimizationLevel::None)).emit_js();
+        let adv = prepare_application(&prog, ApplicationOptions::new(OptimizationLevel::Advanced));
+        let (chunks, report) = adv.emit_chunks_reported();
+        let report = report.expect("chunked report");
+        let chunk_units: Vec<&str> = report
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.units.iter())
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect();
+        for forbidden in [
+            "varyMeta",
+            "withMeta",
+            "fnWithMeta",
+            "MetaFnCell",
+            "apply",
+            "applyDirect",
+            "applyFixed",
+        ] {
+            assert!(
+                !chunk_units.contains(&forbidden),
+                "lazy-chunk build should drop `{forbidden}`:\n{report}"
+            );
+        }
+        assert!(
+            chunks.files.len() >= 2,
+            "expected entry + lazy chunk, got {}",
+            chunks.files.len()
+        );
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        for file in &chunks.files {
+            fs::write(out_dir.join(&file.name), &file.source).unwrap();
+        }
+        let none_out = execute(&none_js);
+        let entry_path = out_dir.join(&chunks.files[0].name);
+        let chunk_run = std::process::Command::new("node")
+            .arg(&entry_path)
+            .output()
+            .expect("node runs chunk entry");
+        assert!(
+            chunk_run.status.success(),
+            "chunk entry failed: {}",
+            String::from_utf8_lossy(&chunk_run.stderr)
+        );
+        let chunk_out = String::from_utf8_lossy(&chunk_run.stdout).into_owned();
+        assert_eq!(chunk_out, ":no :no :no {:o 1}\n");
+        assert_eq!(chunk_out, none_out);
+    }
+}
