@@ -985,46 +985,69 @@ checksums on `58/58`, **`0/58` non-overlapping slower**):
 | Mixed forward (24 rows): `disj2-sorted` / `disj3-sorted` / `disj4-sorted` / `disj2-hash` / `disj4-hash` | 8.44 / 10.08 / 7.43 / 6.10 / 7.29 ms | 8.56 / 9.32 / 6.57 / 6.12 / 6.44 ms | 1.014x / 0.925x / 0.884x / 1.004x / **0.882x** (all 24: 0.479x-1.037x, `0/24` slower) |
 | Mixed reverse (24 rows): `disj2-sorted` / `disj3-sorted` / `disj4-sorted` / `disj2-hash` / `disj4-hash` | 4.05 / 6.80 / 9.10 / 4.35 / 6.82 ms | 3.98 / 5.56 / 8.10 / 3.91 / 6.61 ms | 0.982x / **0.817x** / **0.890x** / 0.899x / 0.970x (all 24: 0.495x-1.019x, `0/24` slower) |
 
-### After prototype-shared `MetaFnCell` arities (`light-cljs-1217`, `8af5ea28` vs. `494b0a5e`)
+### After prototype-shared `MetaFnCell` arities and `fnWithMeta.print` (`light-cljs-1217`, `2ad03730` vs. `494b0a5e`)
 
 `MetaFnCell.type` installs `makeIFn`'s 22-entry
 `cljs$core$IFn$_invoke$arity$0..21` table and `ifnValues` registration once on
-`MetaFnCell.prototype` instead of per `fnWithMeta` call, `metaFunctions` drops
-its unused `.get`, `compilerFormBridge` checks `metaFunctions.has(v)` to keep
-`MetaFnCell` rejected in macro forms, and `ifnPrototype.call` checks
-`methods[args.length]` before `Object.keys` and `ifnVariadics`.
+`MetaFnCell.prototype` instead of per `fnWithMeta` call (using
+`Object.create(ifnPrototype, {"cljs$lang$kind$$LKEY": {value: 46}})`),
+`metaFunctions` drops its unused `.get`, `compilerFormBridge` checks
+`metaFunctions.has(v)` to keep `MetaFnCell` rejected in macro forms,
+`ifnPrototype.call` checks `methods[args.length]` before `Object.keys` and
+`ifnVariadics`, and `fnWithMeta.print` (`effect: fnWithMeta when:
+printWriterImpl`) registers kind `46` with `printKind` so printing delegates
+to the wrapped function's `#object[...]` path (with `^{...}` when
+`*print-meta*` is on).
 
-Measured on clean `git archive` release V8 binaries `8af5ea28` (SHA-256
-`6504a99697f1347b...`) vs. `master` `494b0a5e` (SHA-256
-`a3b274456664ebe2...`), Node.js `v26.12.1`:
+Measured on clean `git archive` release V8 binaries `2ad03730` (SHA-256
+`77a3e2c06c1598f4...`) vs. `master` `494b0a5e` (SHA-256
+`54c7dad2618f637c...`), Node.js `v26.12.1`:
 
-- **Sizes (load `4.04` vs. `4.67` unreserved):**
-  - `OUT_DIR/js_runtime.js` (`none`/`prepare`): `898,504 -> 898,091` raw
-    (`-413 B`), `214,967 -> 214,941` `gzip -9` (`-26 B`).
+- **Sizes (load `2.65` vs. `15.18` unreserved):**
+  - `OUT_DIR/js_runtime.js` (`none`/`prepare`): `898,504 -> 897,894` raw
+    (`-610 B`), `214,953 -> 214,950` `gzip -9` (`-3 B`).
   - Standard-namespaces ESM bundles: `core-protocols` `69,692 -> 69,678` raw
     (`-14 B`), `20,201 -> 20,198` `gzip -9` (`-3 B`); `all-five`
     `156,030 -> 156,016` raw (`-14 B`), `43,416 -> 43,413` `gzip -9` (`-3 B`);
     the other 7 bundles (`prn`, `math`, `datafy`, `zip`, `data`, `baseline-log`,
     `unused-datafy`) are byte-identical (`+0 B` raw and `gzip -9`).
-  - Ratchet fixtures (`release --optimize advanced`, 62 fixtures): `0/62` grow
-    in raw (`18/62` shrink `-14` to `-57 B`, `44/62` unchanged); `61/62`
-    `<= 0 B` in `gzip -9` (`17/18` changed rows shrink `-1` to `-42 B`;
-    `vary-meta-many-sites` `-57 B` raw / `+2 B` `gzip -9`, `19,761 -> 19,763 B`,
-    within runtime-key hash jitter); 13 changed `advanced` ceilings tighten to
-    the next 100 bytes (`disj-with-meta-all-types` `189,111 -> 189,056 B`,
-    ceiling `189,300 -> 189,100`).
-- **11-round alternated runtime timings (load `4.02 -> 4.02` unreserved,
+  - Ratchet fixtures (62 fixtures across `none`, `prepare`, and `advanced`,
+    CLI `--load-tests --no-elide-asserts --no-cache`): **`0/62` grow raw at any
+    level** (`none` and `prepare`: all `62/62` shrink `-598 B` raw; `advanced`:
+    `18/62` shrink `-8` to `-78 B` raw, `44/62` unchanged `+0 B`). Under
+    `gzip -9` (which also includes per-build random 8-char runtime-key jitter
+    when comparing independent compilations):
+    - On the earlier pre-`fnWithMeta.print` commit (`8af5ea28`), 6 fixtures
+      grew `1-6 B` under `gzip -9` while shrinking `14-405 B` raw (`advanced`:
+      `cljs-test-one` `+2`, `disj-with-meta-all-types` `+5`, `std-all-five`
+      `+1`, `vary-meta-many-sites` `+3`; `none`: `clojure-core-protocols` `+4`,
+      `pure-defs` `+6`), accepted as compression noise.
+    - With `fnWithMeta.print` (`2ad03730`), `8/62` `advanced` fixtures grow
+      `+1` to `+30 B` under `gzip -9` while shrinking `-8` to `-78 B` raw
+      (`std-all-five` `+1`, `vary-meta-many-sites` `+10`,
+      `implements-with-meta-both-branches` `+10`, `cljs-pprint-format` `+11`,
+      `record-dissoc-with-into` `+18`, `disj-with-meta-all-types` `+19`,
+      `vary-meta-dead-assoc-fn` `+21`, `cljs-test-one` `+30`; `8/18` other
+      changed rows shrink `-2` to `-10 B` and `2/18` are `+0 B`), while
+      `none`/`prepare` show `27/62` and `25/62` small `+1` to `+55 B`
+      random-key `gzip -9` deltas despite `OUT_DIR/js_runtime.js` shrinking
+      `-3 B` `gzip -9`.
+    - Fourteen changed `advanced` ceilings tighten to the next 100 bytes
+      (`disj-with-meta-all-types` `189,111 -> 189,103 B`, ceiling
+      `189,300 -> 189,200`; `vary-meta-as-value` `68,966 -> 68,888 B`, ceiling
+      `69,000 -> 68,900`).
+- **11-round alternated runtime timings (load `2.26 -> 1.99` unreserved,
   `0/16` non-overlapping slower):**
 
-| Case (`11` alternated rounds, unreserved) | `494b0a5e` median (min-max) | `8af5ea28` median (min-max) | Ratio |
+| Case (`11` alternated rounds, unreserved) | `494b0a5e` median (min-max) | `2ad03730` median (min-max) | Ratio |
 |---|---:|---:|---:|
-| Repro `wm-fn` (`20 x 40,000` `(with-meta mf {:i i})` calls) | 1783.1 (1750.5-1802.3) ms | 150.4 (148.5-154.5) ms | **0.084x (11.86x faster)** |
-| Isolated `MetaFnCell` calls `iso-0` / `iso-1` / `iso-2` / `iso-3` / `iso-v` | 85.79 / 84.57 / 85.37 / 85.30 / 19.93 ms | 8.46 / 10.20 / 10.71 / 10.69 / 4.89 ms | **0.10x / 0.12x / 0.13x / 0.13x / 0.25x** |
-| Mixed arity-1 plain->meta (`mix1-a-plain` / `mix1-a-meta`) | 2.20 (1.97-2.44) / 85.21 (84.43-89.17) ms | 2.15 (2.05-2.24) / 10.89 (10.81-11.50) ms | 0.98x (overlap) / **0.13x** |
-| Mixed arity-1 meta->plain (`mix1-b-meta` / `mix1-b-plain`) | 84.98 (83.70-87.96) / 2.10 (2.06-2.15) ms | 10.77 (10.68-11.34) / 2.08 (2.04-2.26) ms | **0.13x** / 0.99x (overlap) |
-| Mixed arity-2 plain->meta (`mix2-a-plain` / `mix2-a-meta`) | 2.30 (2.18-2.37) / 85.30 (83.77-86.91) ms | 2.36 (2.31-2.51) / 11.57 (11.26-13.53) ms | 1.03x (overlap) / **0.14x** |
-| Mixed arity-2 meta->plain (`mix2-b-meta` / `mix2-b-plain`) | 85.52 (84.25-86.84) / 2.27 (2.22-2.45) ms | 11.66 (11.11-13.40) / 2.25 (2.20-2.43) ms | **0.14x** / 0.99x (overlap) |
-| Slot consumers `filter-m` / `reduce-m` | 4.60 (4.36-5.01) / 3.71 (3.57-3.77) ms | 1.40 (1.37-1.62) / 0.77 (0.73-0.83) ms | **0.30x / 0.21x** |
+| Repro `wm-fn` (`20 x 40,000` `(with-meta mf {:i i})` calls) | 1748.0 (1720.5-1845.8) ms | 149.8 (145.9-154.0) ms | **0.086x (11.67x faster)** |
+| Isolated `MetaFnCell` calls `iso-0` / `iso-1` / `iso-2` / `iso-3` / `iso-v` | 86.68 / 88.11 / 87.58 / 89.11 / 22.45 ms | 11.05 / 12.10 / 12.45 / 13.82 / 7.19 ms | **0.13x / 0.14x / 0.14x / 0.16x / 0.32x** |
+| Mixed arity-1 plain->meta (`mix1-a-plain` / `mix1-a-meta`) | 2.47 (2.44-2.53) / 88.25 (86.27-89.40) ms | 2.43 (2.39-2.95) / 12.02 (11.77-13.87) ms | 0.98x (overlap) / **0.14x** |
+| Mixed arity-1 meta->plain (`mix1-b-meta` / `mix1-b-plain`) | 88.34 (87.54-89.64) / 2.09 (1.99-2.30) ms | 13.63 (12.92-13.83) / 2.04 (1.96-2.16) ms | **0.15x** / 0.98x (overlap) |
+| Mixed arity-2 plain->meta (`mix2-a-plain` / `mix2-a-meta`) | 2.17 (2.10-2.27) / 87.62 (86.94-89.32) ms | 2.18 (2.01-2.33) / 12.45 (12.09-12.94) ms | 1.01x (overlap) / **0.14x** |
+| Mixed arity-2 meta->plain (`mix2-b-meta` / `mix2-b-plain`) | 87.91 (86.11-89.82) / 2.19 (2.13-2.51) ms | 12.29 (12.03-12.78) / 2.21 (2.15-2.40) ms | **0.14x** / 1.01x (overlap) |
+| Slot consumers `filter-m` / `reduce-m` | 18.43 (18.02-19.23) / 16.84 (16.60-17.16) ms | 3.26 (3.22-3.55) / 2.35 (2.25-2.44) ms | **0.18x / 0.14x** |
 
 ## Build time and Node.js load time (unreserved)
 
@@ -1180,7 +1203,7 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      `-9,037 B` raw / `-2,223 B` `gzip -9` on `data` and `-11,567 B` raw /
      `-2,995 B` `gzip -9` on `all-five` in `1207`), the remaining size comes from:
      - `rt$remove(...)` — **FIXED in `light-cljs-1205`**: standalone 2-arity `remove` (`-17,164 B` raw / `-4,255 B` `gzip -9`, `266 -> 174` units) and `filter` (`-10,413 B` raw / `-2,448 B` `gzip -9`, `253 -> 173` units) select `filterSeq.unchunked` and drop `complement`/`apply`, transducers, and chunk/range units; `data` (`-614 B` raw / `-123 B` `gzip -9`) and `all-five` (`-610 B` raw / `-128 B` `gzip -9`) drop `remove`, `filter`, `complement`, `reducingFunction`, and `collectionArity` (the earlier 99-unit attribution in `data`/`all-five` was a first-root ordering artifact; `transform`/`fixedFn1`/`fixedFn2` and chunk/range units remain independently rooted by `rt$mapSeq(...)`, `rt$reduce(...)`, `rt$range(...)`, `rt$partial(...)`, and `rt$vectorOfTail(...)`). Follow-up for folding single-alternative `let x; x = ...` manifest bindings: **`light-cljs-1216`**.
-     - `rt$disj` (`2` units, `779 B` after `light-cljs-1207`, down from `100` units / `14,826 B` in `data` and `92` units / `13,952 B` in `all-five`) — **FIXED in `light-cljs-1207`**: multi-key `disjOf` and `disjPath` dispatch through the existing `ISet/-disjoin` prototype slots (`PersistentHashSetValue.disjoinSlot` and `treeSetConstructor.disjoinSlot`), dropping `setDisjoin`, `PersistentHashSetValue`, `setPrototype`, `makeSet`, `HashSetCell`, `dissoc`, `dissocOf`, `arrayMapDissoc`, `hashMapDissoc`, `hashNodeRemove` (plus `recordMethods.dissoc`/`recordDissoc`/`recordDissoc.direct` in `all-five`), and `collectionWithMeta`/`copyCollection`/`clone` drop `setQueueCopy`, `metaFunctions`, `ReifyCell`, `prototypeCopy` (plus `reifyCells` in `data`/`datafy`/`zip`). Remaining `rt$assocSite(...)` (`244` units, `34,742 B` in `data` / `233` units, `34,316 B` in `all-five`) carries only live vector/map machinery. Follow-up for fast `with-meta` on functions: **FIXED in `light-cljs-1217`** (`1783.1 -> 150.4 ms`, `11.86x` faster on the `wm-fn` repro; `0.10x-0.30x` on isolated, mixed-order, and `filter`/`reduce` `MetaFnCell` calls with `0/16` non-overlapping regressions; `core-protocols` and `all-five` each `-14 B` raw / `-3 B` `gzip -9`).
+     - `rt$disj` (`2` units, `779 B` after `light-cljs-1207`, down from `100` units / `14,826 B` in `data` and `92` units / `13,952 B` in `all-five`) — **FIXED in `light-cljs-1207`**: multi-key `disjOf` and `disjPath` dispatch through the existing `ISet/-disjoin` prototype slots (`PersistentHashSetValue.disjoinSlot` and `treeSetConstructor.disjoinSlot`), dropping `setDisjoin`, `PersistentHashSetValue`, `setPrototype`, `makeSet`, `HashSetCell`, `dissoc`, `dissocOf`, `arrayMapDissoc`, `hashMapDissoc`, `hashNodeRemove` (plus `recordMethods.dissoc`/`recordDissoc`/`recordDissoc.direct` in `all-five`), and `collectionWithMeta`/`copyCollection`/`clone` drop `setQueueCopy`, `metaFunctions`, `ReifyCell`, `prototypeCopy` (plus `reifyCells` in `data`/`datafy`/`zip`). Remaining `rt$assocSite(...)` (`244` units, `34,742 B` in `data` / `233` units, `34,316 B` in `all-five`) carries only live vector/map machinery. Follow-up for fast `with-meta` on functions: **FIXED in `light-cljs-1217`** (`1748.0 -> 149.8 ms`, `11.67x` faster on the `wm-fn` repro; `0.13x-0.32x` on isolated, mixed-order, and `filter`/`reduce` `MetaFnCell` calls with `0/16` non-overlapping regressions; `core-protocols` and `all-five` each `-14 B` raw / `-3 B` `gzip -9`).
      - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).
      - Note on property names: keyed runtime property names are already given short per-build names at `advanced` (`light-cljs-1048`); in `data`, only `120` unkeyed host-facing `cljs$*` names (`cljs$lang$maxFixedArity`, `cljs$core$IFn$_invoke$arity$N`, `cljs$lang$applyTo`, and protocol lookup keys) appear, totalling `3,446` raw bytes.
 6. **Node.js load peak memory:** light-cljs uses higher peak memory than shadow-cljs with non-overlapping min-max ranges on `data` (`46.5` vs. `44.0 MB`, `+2.5 MB`, ranges `46.0-47.2` vs. `43.6-45.8 MB`) and `all-five` (`47.1` vs. `44.6 MB`, `+2.5 MB`, ranges `46.7-49.0` vs. `44.1-46.4 MB`), a `+2.1 MB` higher median on `datafy` (`45.2` vs. `43.1 MB`, ranges `45.0-45.7` vs. `43.0-45.5 MB`), and smaller higher medians within overlapping ranges on `zip` (`44.2` vs. `43.6 MB`, `+0.6 MB`), `core-protocols` (`44.5` vs. `44.1 MB`, `+0.4 MB`), and `prn` (`43.1` vs. `43.0 MB`, `+0.1 MB`). Only `math` has a lower median (`42.7` vs. `43.2 MB`, `-0.5 MB`, overlapping ranges). The larger peak memory on `datafy`, `data`, and `all-five` tracks their larger emitted bundles (`109.9-185.9 KB` vs. `100.2-121.2 KB`).
