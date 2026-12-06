@@ -3287,6 +3287,25 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     errOf(() => c.seqToMap(runtime.listFromArray([k('a'), 1, c.vector('ab')]))),
     errOf(() => c.into(runtime.arrayMapFromArray([k('a'), 1]), c.vector('ab'))),
   );
+
+  // Downstream operations on seqToMap-built array and hash maps (sizes 1, 2, 8, 9, 10, 24).
+  for (const [m, expectedCount, probeKey] of [
+    [c.seqToMap(runtime.listFromArray([k('a'), 1, runtime.arrayMapFromArray([])])), 1, k('a')],
+    [merged, 2, k('a')],
+    [p81, 9, k('k1')],
+    [p73, 10, k('k1')],
+    [p101, 11, k('k1')],
+    [pBig, 24, k('k1')],
+  ]) {
+    assert.equal(c.count(m), expectedCount);
+    assert.equal(c.count(c.seq(m)), expectedCount);
+    assert.equal(c.count(c.assoc(m, k('fresh'), 123)), expectedCount + 1);
+    assert.equal(c.get(c.assoc(m, k('fresh'), 123), k('fresh')), 123);
+    assert.equal(c.count(c.dissoc(m, probeKey)), expectedCount - 1);
+    assert.equal(c.get(c.dissoc(m, probeKey), probeKey, 'gone'), 'gone');
+    const sum = c.reduceKv((acc, _k, val) => acc + val, 0, m);
+    assert.ok(typeof sum === 'number' && sum > 0);
+  }
   console.log('seqToMap_semantics');
 }
 

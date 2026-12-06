@@ -2303,10 +2303,10 @@
     const a = toArray(v), t = a.length % 2 ? a.pop() : null, b = arrayMapFromArray(a);
     return t == null ? b : into(b, t);
   };
-  //@unit seqToMap.direct effect: seqToMap unless: into requires: arrayIndex, arrayMapFromArray,
-  //@ assocEntry, bitmapNode, fieldComparisons, first, hash, hashKeyTest, HashMapCell, hashNodeAssoc,
-  //@ hostExt, isEntryCell, isMapEntry, isVector, mapEntry, mapPairs, next, reduce, seq, seqToMap,
-  //@ slotFirst, toArray, truth
+  //@unit seqToMap.direct effect: seqToMap unless: into requires: arrayIndex, ArrayMapCell,
+  //@ arrayMapFromArray, assocEntry, bitmapNode, fieldComparisons, first, hash, hashKeyTest,
+  //@ HashMapCell, hashNodeAssoc, hostExt, isEntryCell, isMapEntry, isVector, mapEntry, mapPairs,
+  //@ next, reduce, seq, seqToMap, slotFirst, toArray, truth
   seqToMap = (() => {
     const fast = () => slotFirst.on && fieldComparisons.on && !hostExt.seq && !(hostExt.p0 & 526352) && !(hostExt.p1 & 131072);
     const leaf = (h, sh, x, ed) => { const j = (h >>> sh) & 31, a = new Array(j + 1); a[j] = x; return bitmapNode(a, ed, 4, 1); };
@@ -2351,7 +2351,7 @@
       }
       putH(s, k, v); return s;
     };
-    const fin = s => s.e ? new HashMapCell(s.c, s.r, s.n, null) : (s.b.cnt$LKEY = s.a.length >> 1, s.b);
+    const fin = s => s.e ? new HashMapCell(s.c, s.r, s.n, null) : new ArrayMapCell(s.a.length >> 1, s.a);
     const step = (s, x) => {
       if (isEntryCell(x) || isMapEntry(x)) return assocEntry(put, s, x);
       if (isVector(x)) return put(s, x.call(null, 0), x.call(null, 1));
@@ -2360,7 +2360,7 @@
     };
     step.cljs$core$IFn$_invoke$arity$2 = step;
     const merge = (b, t) => {
-      const s = {b, a: b.arr$LKEY, r: null, n: null, c: 0, e: null}, k = t.cljs$lang$kind$$LKEY;
+      const s = {a: b.arr$LKEY, r: null, n: null, c: 0, e: null}, k = t.cljs$lang$kind$$LKEY;
       if (fast() && (k === 28 || k === 29) && !t.slots$LKEY) {
         const src = k === 28 ? t.arr$LKEY : mapPairs(t);
         if (src) {

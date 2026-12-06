@@ -3064,3 +3064,162 @@ fn seq_to_map_consistent_across_cache_jobs_and_chunks() {
         "chunked build should use seqToMap.direct and omit into:\n{chunk_text}"
     );
 }
+
+/// light-cljs-1215: `seqToMap.direct` constructs a fresh `ArrayMapCell` in
+/// `fin` instead of mutating `cnt$LKEY` in place (preserving V8's `const`
+/// field descriptor on `ArrayMapCell.cnt$LKEY`), and every downstream map
+/// operation on maps of sizes `0/1/2/4/8/9/10/16/33`, trailing collection
+/// kinds, metadata, hash collisions, and bad-entry errors matches `None`,
+/// `Prepare`, and `seqToMap.into`.
+#[test]
+fn seq_to_map_direct_downstream_operations_and_fresh_array_map_cell() {
+    let manifest = manifest();
+    let direct_unit = manifest.unit(
+        manifest
+            .unit_named("seqToMap.direct")
+            .expect("seqToMap.direct unit"),
+    );
+    let direct_body = &manifest.source()[direct_unit.body_range.clone()];
+    assert!(
+        direct_unit.requires.contains(&"ArrayMapCell"),
+        "`seqToMap.direct` must directly require `ArrayMapCell` to construct fresh cells in `fin`"
+    );
+    assert!(
+        !direct_body.contains(".cnt$LKEY ="),
+        "`seqToMap.direct` must not mutate `cnt$LKEY` on an existing `ArrayMapCell`:\n{direct_body}"
+    );
+
+    let source = r#"
+        (deftype CollideKey [id]
+          IHash (-hash [_] 42)
+          IEquiv (-equiv [_ other] (and (instance? CollideKey other) (= id (.-id other)))))
+        (def ks (vec (map #(keyword (str "k" %)) (range 40))))
+        (defn tail-hm [from to]
+          (apply hash-map (mapcat (fn [i] [(nth ks i) i]) (range from to))))
+        (defn odd-args [n tail]
+          (concat (mapcat (fn [i] [(nth ks i) i]) (range (- n tail)))
+                  [(tail-hm (- n tail) n)]))
+        (defn exercise [label m]
+          (let [k0 (nth ks 0)
+                k1 (nth ks 1)
+                k-miss :missing-key
+                m-assoc-old (assoc m k0 777)
+                m-assoc-new (assoc m :added 999)
+                m-dissoc-hit (dissoc m k0)
+                m-dissoc-miss (dissoc m k-miss)
+                m-meta (with-meta m {:tag label})
+                m-conj (conj m [:conj-k 555])
+                s (seq m)
+                rkv-sum (reduce-kv (fn [a _ v] (+ a (if (number? v) v 0))) 0 m)
+                red-cnt (reduce (fn [a _] (inc a)) 0 m)]
+            [label
+             (instance? PersistentArrayMap m)
+             (instance? PersistentHashMap m)
+             (count m)
+             (get m k0 :nf)
+             (get m k1 :nf)
+             (get m k-miss :nf)
+             (contains? m k0)
+             (contains? m k-miss)
+             (some? (find m k0))
+             (nil? (find m k-miss))
+             (count m-assoc-old) (get m-assoc-old k0)
+             (count m-assoc-new) (get m-assoc-new :added) (instance? PersistentHashMap m-assoc-new)
+             (count m-dissoc-hit) (contains? m-dissoc-hit k0)
+             (count m-dissoc-miss) (= m m-dissoc-miss)
+             (if s (count s) 0) (count (keys m)) (count (vals m))
+             rkv-sum red-cnt
+             (count m-conj) (get m-conj :conj-k)
+             (count (empty m))
+             (meta m) (meta m-meta) (= m m-meta)
+             (= (hash m) (hash m-dissoc-miss))]))
+        (defn err [f] (try (pr-str (f)) (catch :default e (str "ERR:" (.-message e)))))
+        (let [c1 (->CollideKey 1) c2 (->CollideKey 2) c3 (->CollideKey 3)
+              k1 (with-meta 'sym {:v 1}) k2 (with-meta 'sym {:v 2})
+              cases
+              [["empty" (seq-to-map-for-destructuring (list))]
+               ["size-1-nil" (seq-to-map-for-destructuring (list :k0 0 nil))]
+               ["size-1-empty" (seq-to-map-for-destructuring (list :k0 0 {}))]
+               ["size-2-odd" (seq-to-map-for-destructuring (odd-args 2 1))]
+               ["size-2-dupe" (seq-to-map-for-destructuring (list :k0 0 {:k0 99 :k1 1}))]
+               ["even-4" (seq-to-map-for-destructuring (mapcat (fn [i] [(nth ks i) i]) (range 4)))]
+               ["size-8-7+1" (seq-to-map-for-destructuring (odd-args 8 1))]
+               ["size-8-dupe" (seq-to-map-for-destructuring (list :k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 {:k0 88}))]
+               ["size-9-8+1" (seq-to-map-for-destructuring (odd-args 9 1))]
+               ["size-10-7+3" (seq-to-map-for-destructuring (concat (mapcat (fn [i] [(nth ks i) i]) (range 7)) [(assoc (tail-hm 7 10) :k0 55)]))]
+               ["size-16" (seq-to-map-for-destructuring (odd-args 16 4))]
+               ["size-33" (seq-to-map-for-destructuring (odd-args 33 20))]
+               ["trail-sorted" (seq-to-map-for-destructuring (list :k0 0 (sorted-map :k1 1 :k2 2)))]
+               ["trail-pub-am" (seq-to-map-for-destructuring (list :k0 0 (PersistentArrayMap. nil 2 #js [:k1 1 :k2 2] nil)))]
+               ["trail-meta" (seq-to-map-for-destructuring (list :k0 0 ^:m {:k1 1}))]
+               ["single-meta" (seq-to-map-for-destructuring (list ^:m {:k0 0 :k1 1}))]
+               ["key-meta-am" (seq-to-map-for-destructuring (list k1 10 {k2 20}))]
+               ["collide" (seq-to-map-for-destructuring (list c1 1 :k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 {c2 2 c3 3 c1 10}))]]
+              col-m (second (last cases))
+              kmeta-m (second (nth cases 16))]
+          (js/console.log (pr-str
+            [(vec (map (fn [[lbl m]] (exercise lbl m)) cases))
+             [(get col-m c1) (get col-m c2) (get col-m c3) (get (dissoc col-m c2) c2 :gone) (get (assoc col-m c2 22) c2)]
+             [(get kmeta-m 'sym) (meta (first (keys kmeta-m)))]
+             [(err #(seq-to-map-for-destructuring (list :k0 0 42)))
+              (err #(seq-to-map-for-destructuring (list :k0 0 [[:only]])))
+              (err #(seq-to-map-for-destructuring (list :k0 0 ["ab"])))]])))
+    "#;
+
+    // Separate trailing-record check (no `dissoc`, which currently retains `into`
+    // via `recordMethods.dissoc` until `light-cljs-1214`) so `seqToMap.direct`
+    // runs on trailing records as well.
+    let record_source = r#"
+        (defrecord PairRec [k1 k2])
+        (let [m (seq-to-map-for-destructuring (list :k0 0 (->PairRec 1 2)))]
+          (js/console.log (pr-str
+            [(instance? PersistentArrayMap m)
+             (count m) (:k0 m) (:k1 m) (:k2 m)
+             (count (seq m)) (count (assoc m :k3 3))
+             (reduce-kv (fn [a _ v] (+ a v)) 0 m)
+             (= m {:k0 0 :k1 1 :k2 2}) (= (hash m) (hash {:k0 0 :k1 1 :k2 2}))])))
+    "#;
+
+    for (label, case_src) in [("main", source), ("trailing-record", record_source)] {
+        let adv = prepared(case_src, OptimizationLevel::Advanced);
+        let units: Vec<&str> = adv
+            .retention()
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect();
+        assert!(units.contains(&"seqToMap.direct"), "{label}");
+        assert!(units.contains(&"ArrayMapCell"), "{label}");
+        for forbidden in ["seqToMap.into", "into", "transduce", "transient"] {
+            assert!(
+                !units.contains(&forbidden),
+                "{label}: should omit `{forbidden}`:\n{}",
+                adv.retention()
+            );
+        }
+
+        let none_out = execute(&terse(case_src, OptimizationLevel::None));
+        let prep_out = execute(&terse(case_src, OptimizationLevel::Prepare));
+        let adv_out = execute(&adv.emit_js());
+        assert_eq!(prep_out, none_out, "{label}: Prepare differed from None");
+        assert_eq!(adv_out, none_out, "{label}: Advanced differed from None");
+
+        let with_into = format!("(def _keep_into (into {{}} []))\n{case_src}");
+        let into_adv = prepared(&with_into, OptimizationLevel::Advanced);
+        let into_units: Vec<&str> = into_adv
+            .retention()
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect();
+        assert!(
+            into_units.contains(&"seqToMap.into") && !into_units.contains(&"seqToMap.direct"),
+            "{label}"
+        );
+        assert_eq!(
+            execute(&into_adv.emit_js()),
+            none_out,
+            "{label}: `seqToMap.direct` differed from `seqToMap.into`"
+        );
+    }
+}

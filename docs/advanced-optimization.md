@@ -1582,17 +1582,22 @@ collection's host-facing methods only where it builds another kind of seq.
   binding): when the slice already keeps `into`, `seqToMap.into` (`when: into`)
   builds the base map with `arrayMapFromArray` and delegates odd trailing
   collections to `into`; otherwise `seqToMap.direct` (`unless: into`) merges
-  directly into the fresh array map (promoting past 8 distinct keys into an
-  iteratively built `bitmap`/`array` HAMT trie that keeps separate
-  `array`/`bitmap` `slots[i]` load sites so array-node slots stay
-  `PACKED_ELEMENTS`, delegates only 32-bit hash collisions to `hashNodeAssoc`
-  so persistent `edit = null` feedback stays clean, and reduces arbitrary
-  trailing collections with `assocEntry` / `isVector` / `seq`), omitting
+  into the base pair array and constructs a fresh `ArrayMapCell` in `fin`
+  without mutating `cnt$LKEY` in place (`light-cljs-1215`, preserving V8's
+  `const` field descriptor on `ArrayMapCell.cnt$LKEY` so downstream `count`,
+  `assoc`, `dissoc`, and `seq` code never deoptimizes on field-constness
+  invalidation), promoting past 8 distinct keys into an iteratively built
+  `bitmap`/`array` HAMT trie that keeps separate `array`/`bitmap` `slots[i]`
+  load sites so array-node slots stay `PACKED_ELEMENTS`, delegates only 32-bit
+  hash collisions to `hashNodeAssoc` so persistent `edit = null` feedback stays
+  clean, and reduces arbitrary trailing collections with `assocEntry` /
+  `isVector` / `seq`, omitting
   `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, `assoc`,
-  `mapFromArray`, and map/set transient machinery (`91,510 -> 57,738` raw /
-  `-33,772 B`, `23,785 -> 15,629` `gzip -9` / `-8,156 B`, `626 -> 385` runtime
+  `mapFromArray`, and map/set transient machinery (`91,510 -> 57,737` raw /
+  `-33,773 B`, `23,785 -> 15,624` `gzip -9` / `-8,161 B`, `626 -> 385` runtime
   units on the `seq-to-map-destructuring` ratchet fixture; `117,995 -> 104,711`
-  single-file bytes on `clojure-zip`).
+  single-file bytes on `clojure-zip` in `light-cljs-1210`, `104,726` after
+  `light-cljs-1213` and `light-cljs-1215`).
 - **Transients and `into`.** `persistent!`, `conj!` and transient lookup
   reach a map's or a set's branch through kind hooks (`persistMap`,
   `persistSet`, `conjTransientMap`, `transientEntryIndex`, ...) that the units
