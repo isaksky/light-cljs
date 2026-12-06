@@ -20,10 +20,12 @@
 ;; Usage:
 ;;   Single binary:
 ;;     bb benchmarks/post-construction-writes.bb [--light BIN] [--rounds 11]
-;;       [--levels advanced] [--deopt-only | --time-only]
+;;       [--levels advanced] [--deopt-only | --time-only | --check-deopts]
 ;;   Head-to-head comparison:
 ;;     bb benchmarks/post-construction-writes.bb --base BIN_A --branch BIN_B
 ;;       [--rounds 11] [--levels advanced] [--deopt-only | --time-only]
+;;   Deterministic fixed-site zero-deopt check (exits non-zero if any fixed site deopts):
+;;     bb benchmarks/post-construction-writes.bb --check-deopts [--light BIN]
 ;;
 ;; Never waits for a quiet machine: records the 1-minute load average before
 ;; and after every phase so all figures are labelled unreserved.
@@ -68,18 +70,20 @@
                :scale 1.0
                :deopt true
                :time true
+               :check-deopts false
                :only nil}]
     (cond
       (nil? a) opts
-      (= a "--light")      (recur (rest more) (assoc opts :light (str (fs/absolutize (first more)))))
-      (= a "--base")       (recur (rest more) (assoc opts :base (str (fs/absolutize (first more)))))
-      (= a "--branch")     (recur (rest more) (assoc opts :branch (str (fs/absolutize (first more)))))
-      (= a "--rounds")     (recur (rest more) (assoc opts :rounds (parse-long (first more))))
-      (= a "--levels")     (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
-      (= a "--scale")      (recur (rest more) (assoc opts :scale (parse-double (first more))))
-      (= a "--only")       (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
-      (= a "--deopt-only") (recur more (assoc opts :deopt true :time false))
-      (= a "--time-only")  (recur more (assoc opts :deopt false :time true))
+      (= a "--light")        (recur (rest more) (assoc opts :light (str (fs/absolutize (first more)))))
+      (= a "--base")         (recur (rest more) (assoc opts :base (str (fs/absolutize (first more)))))
+      (= a "--branch")       (recur (rest more) (assoc opts :branch (str (fs/absolutize (first more)))))
+      (= a "--rounds")       (recur (rest more) (assoc opts :rounds (parse-long (first more))))
+      (= a "--levels")       (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
+      (= a "--scale")        (recur (rest more) (assoc opts :scale (parse-double (first more))))
+      (= a "--only")         (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
+      (= a "--deopt-only")   (recur more (assoc opts :deopt true :time false))
+      (= a "--time-only")    (recur more (assoc opts :deopt false :time true))
+      (= a "--check-deopts") (recur more (assoc opts :check-deopts true :deopt false :time false))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
 (defn compile-ns! [bin src-dir ns-name level out-js & {:keys [pseudo-names]}]
@@ -482,6 +486,46 @@
      :constness constness
      :field-type field-type}))
 
+(def fixed-site-probe-ids
+  #{"a1-vec-setmeta"
+    "a3-vecview-setmeta"
+    "b1-subvec-meta"
+    "b2-subvec-hash-no-prior"
+    "b3-subvec-both-with-hash"
+    "b4-subvec-nil-writes"})
+
+(defn check-fixed-site-deopts! [bin tmp-dir]
+  (let [src-dir (fs/path tmp-dir "check-deopt-src")
+        out-dir (fs/path tmp-dir "check-deopt-out")
+        probes (filterv #(contains? fixed-site-probe-ids (:id %)) deopt-probes)
+        failures (atom [])]
+    (fs/create-dirs (fs/path src-dir "deopt_probe"))
+    (fs/create-dirs out-dir)
+    (doseq [{:keys [id site body]} probes]
+      (let [file-stem (str/replace id #"-" "_")
+            ns-name (str "deopt-probe." id)
+            cljs-file (fs/path src-dir "deopt_probe" (str file-stem ".cljs"))
+            js-file (fs/path out-dir (str id ".js"))]
+        (spit (str cljs-file) (str (deopt-header ns-name) body))
+        (compile-ns! bin src-dir ns-name "advanced" js-file)
+        (let [res (process/sh "node" "--trace-deopt" (str js-file))
+              _ (when-not (zero? (:exit res))
+                  (throw (ex-info (str "Node failed for " id ":\n" (:err res) "\n" (:out res)) {})))
+              events (parse-deopt-trace (str (:out res) "\n" (:err res)))
+              {:keys [constness]} (summarize-deopts events)
+              n (count constness)]
+          (println (format "%s (site %s): %d field-constness deopt(s)" id site n))
+          (when (pos? n)
+            (swap! failures conj {:id id :count n})))))
+    (if (seq @failures)
+      (do
+        (binding [*out* *err*]
+          (println (format "FAIL: field-constness deoptimizations detected in %d/%d fixed-site probe(s): %s"
+                           (count @failures) (count probes)
+                           (str/join ", " (map #(str (:id %) "=" (:count %)) @failures)))))
+        (System/exit 1))
+      (println (format "PASS: 0 field-constness deoptimizations across %d fixed-site probes." (count probes))))))
+
 (defn run-deopt-probes! [bin tmp-dir label]
   (let [src-dir (fs/path tmp-dir "deopt-src")
         out-dir (fs/path tmp-dir (str "deopt-out-" label))]
@@ -602,6 +646,26 @@
     :let-bind "vr #'dyn-vec"
     :body "(if (meta vr) 1 0)"}
 
+   ;; Group :a-meta-upd (preserveMeta / preservedMeta update paths on sets, lists, and maps with metadata)
+   {:id "a-hset-conj-meta"     :group :a-meta-upd :site :a :n 300000 :warmup 15000
+    :let-bind "hs (with-meta (dyn-hset) (dyn-meta))"
+    :body "(count (conj hs (+ 100 (bit-and i 7))))"}
+   {:id "a-hset-disj-meta"     :group :a-meta-upd :site :a :n 300000 :warmup 15000
+    :let-bind "hs (with-meta (dyn-hset) (dyn-meta))"
+    :body "(count (disj hs (+ seed (bit-and i 3))))"}
+   {:id "a-sset-conj-meta"     :group :a-meta-upd :site :a :n 200000 :warmup 10000
+    :let-bind "ss (with-meta (dyn-sset) (dyn-meta))"
+    :body "(count (conj ss (+ 100 (bit-and i 7))))"}
+   {:id "a-sset-disj-meta"     :group :a-meta-upd :site :a :n 200000 :warmup 10000
+    :let-bind "ss (with-meta (dyn-sset) (dyn-meta))"
+    :body "(count (disj ss (+ seed (bit-and i 3))))"}
+   {:id "a-list-conj-meta"     :group :a-meta-upd :site :a :n 500000 :warmup 20000
+    :let-bind "ls (with-meta (dyn-list) (dyn-meta))"
+    :body "(count (conj ls i))"}
+   {:id "a-map-assoc-meta"     :group :a-meta-upd :site :a :n 300000 :warmup 15000
+    :let-bind "am (with-meta (dyn-amap) (dyn-meta))"
+    :body "(count (assoc am :e i))"}
+
    ;; Group :b-sv (SubvecCell readers, pure SubvecCell without VectorViewCopy)
    {:id "b-sv-meta"            :group :b-sv   :site :b :n 2000000 :warmup 50000
     :let-bind "sv (subvec (dyn-vec 16) 1 9)"
@@ -657,6 +721,14 @@
    "(defn trigger! []
       (let [mv (with-meta #'dyn-vec (dyn-meta))]
         (if (meta mv) 1 0)))\n"
+   :a-meta-upd
+   "(defn trigger! []
+      (let [m (dyn-meta)
+            hs (conj (with-meta (dyn-hset) m) 99)
+            ss (disj (with-meta (dyn-sset) m) seed)
+            ls (conj (with-meta (dyn-list) m) 99)
+            am (assoc (with-meta (dyn-amap) m) :z 99)]
+        (+ (count hs) (count ss) (count ls) (count am))))\n"
    :b-sv
    "(defn trigger! []
       (let [v (dyn-vec 16)
@@ -684,6 +756,10 @@
     "  (array-map :a seed :b (+ seed 1) :c (+ seed 2) :d (+ seed 3)))\n"
     "(defn dyn-list []\n"
     "  (list seed (+ seed 1) (+ seed 2) (+ seed 3)))\n"
+    "(defn dyn-hset []\n"
+    "  (hash-set seed (+ seed 1) (+ seed 2) (+ seed 3)))\n"
+    "(defn dyn-sset []\n"
+    "  (sorted-set seed (+ seed 1) (+ seed 2) (+ seed 3)))\n"
     "(defn dyn-meta []\n"
     "  (array-map :tag seed))\n"
     "(defn time-run [id n f]\n"
@@ -973,9 +1049,12 @@
           (throw (ex-info (str "No executable binary at " bin) {})))
         (println (format "Binary: %s (SHA-256 %s)" bin (subs (sha256-file bin) 0 16)))
         (println)
-        (when (:deopt opts)
-          (run-deopt-probes! bin tmp-dir "light"))
-        (when (:time opts)
-          (run-single-timing! opts bin tmp-dir selected))))
+        (if (:check-deopts opts)
+          (check-fixed-site-deopts! bin tmp-dir)
+          (do
+            (when (:deopt opts)
+              (run-deopt-probes! bin tmp-dir "light"))
+            (when (:time opts)
+              (run-single-timing! opts bin tmp-dir selected))))))
     (finally
       (fs/delete-tree tmp-dir))))
