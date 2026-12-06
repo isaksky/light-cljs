@@ -763,6 +763,17 @@ impl InteractiveCompiler {
         }
         SavedNamespaceVars { vars, host }
     }
+    /// Commit a successful reload: drop the saved snapshot and unbind `deleted`
+    /// compile-time roots.
+    pub(crate) fn commit_namespace_vars(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        deleted: &[String],
+    ) {
+        self.host
+            .commit_namespace_vars(namespace, saved.host, deleted);
+    }
     /// Restore Vars previously taken by [`Self::take_namespace_vars`],
     /// discarding any Vars in `discard` that were defined in `namespace` during
     /// a failed reload.

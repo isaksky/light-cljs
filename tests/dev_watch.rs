@@ -5595,3 +5595,161 @@ fn watch_one_file_delete_and_rename_unbinds_vars() {
         watch.read("manifest.json")
     );
 }
+
+#[cfg(light_v8)]
+/// Deleting Vars from either half of a two-file namespace (`.cljc` compile-time
+/// half or `.lcljs` runtime half) unbinds them on watch reload:
+/// - Deleting from `.cljc` unbinds the Var at runtime and emits `undeclared-var`
+///   in `.lcljs` / callers; deleting a compile-time helper called by a macro
+///   in the same reload fails immediately and rolls back cleanly.
+/// - Deleting from `.lcljs` unbinds the Var while keeping `.cljc` Vars intact.
+/// - Deleting the whole `.cljc` half unbinds all Vars defined only in `.cljc`.
+#[test]
+fn watch_two_file_delete_vars_from_either_half() {
+    let mut watch = Watch::start_with("dev-watch-two-file-delete-vars", |src| {
+        fs::write(
+            src.join("app/two.cljc"),
+            "(ns app.two)\n\
+             (defn cljc-macro-helper [] \"mh-v1\")\n\
+             (defmacro use-mh [] (cljc-macro-helper))\n\
+             (defn cljc-only [] \"from-cljc\")\n\
+             (defn cljc-kept [] \"kept-cljc\")\n\
+             (defn ^:dev/after-load two-hook [] nil)\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/two.lcljs"),
+            "(ns app.two)\n\
+             (defn rt-only [] #?(:lcljs \"from-lcljs\" :cljs \"wrong\"))\n\
+             (defn rt-kept [] (str \"kept-rt:\" (use-mh)))\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/main.cljs"),
+            "(ns app.main (:require [app.two :as two]))\n\
+             (defn probe [f] (try (f) (catch :default e (str (.-name e) \":\" (.-message e)))))\n\
+             (defn show []\n\
+               (js/console.log\n\
+                 (exists? two/cljc-only) (try (two/cljc-only) (catch :default e (.-name e)))\n\
+                 (exists? two/rt-only) (try (two/rt-only) (catch :default e (.-name e)))\n\
+                 (two/cljc-kept) (two/rt-kept)))\n\
+             (defn ^:dev/after-load reload [] (show))\n\
+             (defn start [] (show))\n\
+             start\n",
+        )
+        .unwrap();
+    });
+    assert!(watch.startup.is_empty(), "{:#?}", watch.startup);
+    assert_eq!(
+        watch.reload(&[]),
+        record("true from-cljc true from-lcljs kept-cljc kept-rt:mh-v1\n")
+    );
+
+    // 1. Delete `cljc-only` from the compile-time `.cljc` half.
+    let (lines, step) = watch.save(
+        "app/two.cljc",
+        "(ns app.two)\n\
+         (defn cljc-macro-helper [] \"mh-v1\")\n\
+         (defmacro use-mh [] (cljc-macro-helper))\n\
+         (defn cljc-kept [] \"kept-cljc\")\n\
+         (defn ^:dev/after-load two-hook [] nil)\n",
+    );
+    assert!(step.starts_with("light-cljs: recompiled app.two"), "{step}");
+    // `app.main` is a macro consumer of `app.two`, so it recompiles too and
+    // must report `undeclared-var` for deleted `app.two/cljc-only`!
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.two/cljc-only [undeclared-var]")),
+        "expected undeclared-var warning for deleted .cljc Var, got {lines:#?}"
+    );
+    // Applying ONLY `app.two.js` onto the original runtime unbinds `cljc-only`
+    // while keeping `rt-only`, `cljc-kept`, and `rt-kept` working.
+    assert_eq!(
+        watch.reload(&["app.two.js"]),
+        record(
+            "true from-cljc true from-lcljs kept-cljc kept-rt:mh-v1\n\
+             false TypeError true from-lcljs kept-cljc kept-rt:mh-v1\n"
+        )
+    );
+
+    // 2. Delete `rt-only` from the runtime `.lcljs` half.
+    let (lines, step) = watch.save(
+        "app/two.lcljs",
+        "(ns app.two)\n\
+         (defn rt-kept [] (str \"kept-rt:\" (use-mh)))\n",
+    );
+    assert!(step.starts_with("light-cljs: recompiled app.two"), "{step}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.two/rt-only [undeclared-var]")),
+        "expected undeclared-var warning for deleted .lcljs Var, got {lines:#?}"
+    );
+    // Applying `app.two.js` onto the original runtime unbinds BOTH `cljc-only`
+    // and `rt-only` while keeping `cljc-kept` and `rt-kept` working.
+    assert_eq!(
+        watch.reload(&["app.two.js"]),
+        record(
+            "true from-cljc true from-lcljs kept-cljc kept-rt:mh-v1\n\
+             false TypeError false TypeError kept-cljc kept-rt:mh-v1\n"
+        )
+    );
+
+    // 3. Delete `cljc-macro-helper` from `.cljc` while `use-mh` (expanded in
+    //    `.lcljs` during the SAME reload!) still calls it: must fail immediately
+    //    with `unavailable definition: app.two/cljc-macro-helper` and roll back!
+    let prev_two_js = watch.read("app.two.js");
+    let (lines, step) = watch.save(
+        "app/two.cljc",
+        "(ns app.two)\n\
+         (defmacro use-mh [] (cljc-macro-helper))\n\
+         (defn cljc-kept [] \"kept-cljc\")\n\
+         (defn ^:dev/after-load two-hook [] nil)\n",
+    );
+    assert!(step.contains("app.two failed"), "{step}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("unavailable definition: app.two/cljc-macro-helper")),
+        "expected compile-time unavailable definition for deleted .cljc helper, got {lines:#?}"
+    );
+    assert_eq!(watch.read("app.two.js"), prev_two_js);
+    assert!(
+        watch.read("manifest.json").contains("\"app.two/two-hook\""),
+        "rollback must keep previous hook: {}",
+        watch.read("manifest.json")
+    );
+
+    // 4. Restore `.cljc` without `use-mh`, update `.lcljs` not to call `use-mh`,
+    //    then delete the entire `.cljc` file: `cljc-kept` and `two-hook` must
+    //    both be unbound!
+    let (_lines, step) = watch.save(
+        "app/two.cljc",
+        "(ns app.two)\n\
+         (defn cljc-kept [] \"kept-cljc\")\n\
+         (defn ^:dev/after-load two-hook [] nil)\n",
+    );
+    assert!(step.starts_with("light-cljs: recompiled app.two"), "{step}");
+    let (_lines, step) = watch.save(
+        "app/two.lcljs",
+        "(ns app.two)\n\
+         (defn rt-kept [] \"rt-solo\")\n",
+    );
+    assert!(step.starts_with("light-cljs: recompiled app.two"), "{step}");
+    fs::remove_file(watch.dir.join("src/app/two.cljc")).unwrap();
+    let (_lines, step) = watch.until("light-cljs: recompiled ");
+    assert!(step.starts_with("light-cljs: recompiled app.two"), "{step}");
+    assert!(
+        !watch.read("manifest.json").contains("\"app.two/two-hook\""),
+        "deleting .cljc half must drop its hook: {}",
+        watch.read("manifest.json")
+    );
+    // `app.two.js` now unbinds `cljc-kept` (and `cljc-only`, `rt-only`, `two-hook`).
+    let two_js = watch.read("app.two.js");
+    assert!(
+        two_js.contains("delete globalThis.__lightApplicationRoots")
+            && two_js.contains("\"app.two/cljc-kept\""),
+        "{two_js}"
+    );
+}

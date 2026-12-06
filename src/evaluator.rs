@@ -638,6 +638,34 @@ pub trait MacroEvaluator {
         let value = self.evaluate_unit(&source)?;
         self.release(value)
     }
+    /// Temporarily hide `names` in the compile-time root registry while a
+    /// namespace reloads, preserving them for `defonce` or error rollback.
+    fn stash_compiler_roots(&self, names: &[String]) -> Result<(), EvalError> {
+        let mut source = String::from("rt => { globalThis.__lightStashCompilerRoots?.([");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                source.push(',');
+            }
+            crate::source_map::json_string(&mut source, name);
+        }
+        source.push_str("]); return null; }");
+        let value = self.evaluate_unit(&source)?;
+        self.release(value)
+    }
+    /// Finish an active compile-time root stash: restore on error (discarding
+    /// `discard`), or drop on success.
+    fn finish_compiler_stash(&self, restore: bool, discard: &[String]) -> Result<(), EvalError> {
+        let mut source = format!("rt => {{ globalThis.__lightFinishCompilerStash?.({restore},[");
+        for (i, name) in discard.iter().enumerate() {
+            if i > 0 {
+                source.push(',');
+            }
+            crate::source_map::json_string(&mut source, name);
+        }
+        source.push_str("]); return null; }");
+        let value = self.evaluate_unit(&source)?;
+        self.release(value)
+    }
     /// Register the declaration bundle of `unit` with its registration
     /// `source` (`BundleRecord::source`). An engine that demands units as
     /// dependency results also registers `unit` as one (light-cljs-478).

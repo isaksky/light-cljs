@@ -4,7 +4,7 @@
   // An extension environment data could reach that the runtime noted before
   // the compiler installed its report service (light-cljs-433).
   if (globalThis.__lightEnvironmentExtended) globalThis.__lightBuildService?.('environment-extension');
-  const units = new Map(), slots = new Map(), overlays = new Map(), path = [], extensions = new Map(), installing = [], frontiers = [];
+  const units = new Map(), slots = new Map(), overlays = new Map(), path = [], extensions = new Map(), installing = [], frontiers = [], stashStack = [];
   let bundleCount = 0;
   // When Rust backs this engine with its catalog RootIndex (`__lightRootService`),
   // roots, :test units and bundles materialize lazily on first lookup instead of
@@ -116,7 +116,15 @@
   }
 
   function applyRoot(name, unit, once, location, test, declFrontier) {
-    const old = slots.get(name);
+    let old = slots.get(name);
+    if (!old && once && stashStack.length > 0) {
+      const frame = stashStack[stashStack.length - 1];
+      if (frame.has(name)) {
+        old = frame.get(name);
+        frame.delete(name);
+        slots.set(name, old);
+      }
+    }
     if (unit === null && old || once && old && old.unit !== null && !old.bundle?.group) return;
     const slot = {unit, test, location, declarationFrontier: declFrontier, state: 'pending', oncePrevious: once ? old : null};
     slots.set(name, slot);
@@ -565,6 +573,25 @@
   globalThis.__lightUnbindCompilerRoot = name => {
     slots.delete(name);
     if (rootService !== null) advanceNameSynced(name, catalogCursor);
+  };
+  globalThis.__lightStashCompilerRoots = names => {
+    const frame = new Map();
+    for (const name of names) {
+      ensureName(name);
+      if (slots.has(name)) {
+        frame.set(name, slots.get(name));
+        slots.delete(name);
+      }
+      if (rootService !== null) advanceNameSynced(name, catalogCursor);
+    }
+    stashStack.push(frame);
+  };
+  globalThis.__lightFinishCompilerStash = (restore, discard) => {
+    const frame = stashStack.pop();
+    if (restore) {
+      if (discard) for (const name of discard) slots.delete(name);
+      if (frame) for (const [name, slot] of frame) slots.set(name, slot);
+    }
   };
   globalThis.__lightCompilerTest = unit => {
     if (!units.has(unit) && rootService !== null) {
