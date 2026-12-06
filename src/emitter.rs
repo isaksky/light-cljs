@@ -4976,8 +4976,9 @@ impl<'a, 's> Emitter<'a, 's> {
     /// protocol slots are runtime-only (so neither `PersistentVector`/
     /// `TransientVector` protocol hooks nor host `Array`/`String`/`nil`
     /// extensions can intercept `vec`), and no program type implements
-    /// `IVector`, `IMapEntry`, `IReduce`, or `IIterable` or constructs an
-    /// `Eduction` or `ArrayChunk`.
+    /// `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an
+    /// `Eduction` or `ArrayChunk`, calls `-chunked-first`/`-drop-first`/
+    /// `.chunk`/`.-chunk`, or lets a `chunk-first`/`chunk` value escape.
     fn direct_vec(&self) -> bool {
         if self.replaced_core.is_none() || self.replaced("vec") {
             return false;

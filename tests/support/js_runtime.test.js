@@ -3289,3 +3289,93 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   );
   console.log('seqToMap_semantics');
 }
+
+{
+  // ArrayChunk respects both off and end across reduce (2/3-arity, reduced early
+  // exit, empty chunks), count, nth (in/out of range), drop-first, chunk-cons,
+  // chunk-buffer with fewer than capacity items, vec, into, and mapv.
+  const add = Object.assign((a, b) => (arguments.length === 0 ? 0 : a + b), {
+    cljs$core$IFn$_invoke$arity$0: () => 0,
+    cljs$core$IFn$_invoke$arity$2: (a, b) => a + b,
+  });
+  const a = [1, 2, 3, 4, 5];
+  const full = c.arrayChunk(a);
+  const tail = c.arrayChunk(a, 1);
+  const mid = c.arrayChunk(a, 1, 3);
+  const single = c.arrayChunk([1, 9, 3], 1, 2);
+  const emptyZero = c.arrayChunk([]);
+  const emptyMid = c.arrayChunk(a, 2, 2);
+  const emptyStart = c.arrayChunk(a, 0, 0);
+  const emptyNeg = c.arrayChunk(a, 3, 1);
+
+  assert.equal(c.reduce(add, full), 15);
+  assert.equal(c.reduce(add, 10, full), 25);
+  assert.equal(c.reduce(add, tail), 14);
+  assert.equal(c.reduce(add, 10, tail), 24);
+  assert.equal(c.reduce(add, mid), 5);
+  assert.equal(c.reduce(add, 10, mid), 15);
+  assert.equal(c.reduce(add, single), 9);
+  assert.equal(c.reduce(add, 10, single), 19);
+  assert.equal(c.reduce(add, emptyZero), 0);
+  assert.equal(c.reduce(add, 10, emptyZero), 10);
+  assert.equal(c.reduce(add, emptyMid), 0);
+  assert.equal(c.reduce(add, 10, emptyMid), 10);
+  assert.equal(c.reduce(add, emptyStart), 0);
+  assert.equal(c.reduce(add, 10, emptyStart), 10);
+  assert.equal(c.reduce(add, emptyNeg), 0);
+  assert.equal(c.reduce(add, 10, emptyNeg), 10);
+
+  // Single-element chunk must not invoke rf in 2-arity reduce.
+  let calls = 0;
+  const counting = (acc, x) => { calls++; return acc + x; };
+  assert.equal(c.reduce(counting, single), 9);
+  assert.equal(calls, 0);
+
+  // Reduced early exit stops before end without touching later elements.
+  const seen = [];
+  const stopAt3 = (acc, x) => { seen.push(x); return x === 3 ? c.reduced(acc) : acc + x; };
+  assert.equal(c.reduce(stopAt3, 0, c.arrayChunk([1, 2, 3, 4, 5], 1, 4)), 2);
+  assert.deepEqual(seen, [2, 3]);
+  seen.length = 0;
+  assert.equal(c.reduce(stopAt3, c.arrayChunk([1, 2, 3, 4, 5], 1, 4)), 2);
+  assert.deepEqual(seen, [3]);
+
+  // Partial chunk-buffer produces a 2-item chunk, not 32 nil-padded items.
+  const buf = c.chunkBuffer(32);
+  c.chunkAppend(buf, 1);
+  c.chunkAppend(buf, 2);
+  const partial = c.chunk(buf);
+  assert.equal(c.count(partial), 2);
+  assert.equal(c.prStr(c.vec(partial)), '[1 2]');
+  assert.equal(c.prStr(c.into(c.vector(), partial)), '[1 2]');
+  assert.equal(c.prStr(c.mapv(x => x * 10, partial)), '[10 20]');
+  assert.equal(c.reduce(add, partial), 3);
+  assert.equal(c.reduce(add, 10, partial), 13);
+
+  // Empty chunk-buffer reduces cleanly.
+  const emptyBuf = c.chunk(c.chunkBuffer(32));
+  assert.equal(c.count(emptyBuf), 0);
+  assert.equal(c.prStr(c.vec(emptyBuf)), '[]');
+  assert.equal(c.reduce(add, emptyBuf), 0);
+  assert.equal(c.reduce(add, 10, emptyBuf), 10);
+
+  // vec/into/mapv of sliced ArrayChunk respect off and end.
+  assert.equal(c.prStr(c.vec(mid)), '[2 3]');
+  assert.equal(c.prStr(c.into(c.vector(), mid)), '[2 3]');
+  assert.equal(c.prStr(c.mapv(x => x + 10, mid)), '[12 13]');
+  assert.equal(c.prStr(c.vec(emptyMid)), '[]');
+
+  // nth in/out of range and drop-first respect off and end.
+  assert.equal(c.nth(mid, 0), 2);
+  assert.equal(c.nth(mid, 1), 3);
+  assert.equal(c.nth(mid, 2, 'missing'), 'missing');
+  assert.equal(c.nth(mid, -1, 'missing'), 'missing');
+  assert.equal(c.nth(emptyMid, 0, 'missing'), 'missing');
+  const dropped = c.dropFirstProtocol(mid);
+  assert.equal(c.count(dropped), 1);
+  assert.equal(c.prStr(c.vec(dropped)), '[3]');
+  const dropped2 = c.dropFirstProtocol(dropped);
+  assert.equal(c.count(dropped2), 0);
+  assert.equal(c.prStr(c.vec(dropped2)), '[]');
+  console.log('arrayChunk_bounds');
+}
