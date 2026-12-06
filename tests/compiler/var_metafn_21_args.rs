@@ -257,3 +257,50 @@ fn ifn_types_and_multimethods_handle_20_to_25_literal_and_applied_args() {
         "\"[true true true true true true true]\"\n"
     );
 }
+
+#[test]
+fn specify_ifn_on_var_and_metafn_with_21_plus_apply_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn vf [& xs] [(count xs) (first xs) (last xs)])
+        (defn lazy-range [start end] (map identity (range start end)))
+        (let [sp-mf (specify! (with-meta vf {}) IFn (-invoke ([_ a] [:sp a])))
+              sp-v (specify! (with-meta #'vf {:k 1}) IFn (-invoke ([_ a] [:spv a])))
+              sp-mf-var (specify! (with-meta vf {}) IFn (-invoke ([_ & xs] [:sp-var (count xs) (last xs)])))
+              sp-v-var (specify! (with-meta #'vf {:k 2}) IFn (-invoke ([_ & xs] [:spv-var (count xs) (last xs)])))
+              sp-mf-21 (specify! (with-meta vf {}) IFn
+                         (-invoke ([_ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 more]
+                                   [:sp21 a20 (vec more)])))
+              sp-v-21 (specify! (with-meta #'vf {:k 3}) IFn
+                        (-invoke ([_ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 more]
+                                  [:spv21 a20 (vec more)])))
+              probe-1 (fn [f]
+                        [(f 1)
+                         (f 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
+                         (f 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)
+                         (f 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)
+                         (apply f (range 1 21))
+                         (apply f (range 1 22))
+                         (apply f (range 1 26))
+                         (apply f (lazy-range 1 22))
+                         (apply f (lazy-range 1 26))])
+              probe-var (fn [f]
+                          [(f 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)
+                           (apply f (range 1 22))
+                           (apply f (range 1 26))
+                           (apply f (lazy-range 1 26))])
+              probe-21 (fn [f]
+                         [(f 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 [21 22])
+                          (apply f (range 1 22))
+                          (apply f (range 1 26))
+                          (apply f (lazy-range 1 26))])]
+          (pr-str
+            [(= (vec (repeat 9 [:sp 1])) (probe-1 sp-mf))
+             (= (vec (repeat 9 [:spv 1])) (probe-1 sp-v))
+             (= [[:sp-var 21 21] [:sp-var 21 21] [:sp-var 25 25] [:sp-var 25 25]] (probe-var sp-mf-var))
+             (= [[:spv-var 21 21] [:spv-var 21 21] [:spv-var 25 25] [:spv-var 25 25]] (probe-var sp-v-var))
+             (= [[:sp21 20 [21 22]] [:sp21 20 [21]] [:sp21 20 [21 22 23 24 25]] [:sp21 20 [21 22 23 24 25]]] (probe-21 sp-mf-21))
+             (= [[:spv21 20 [21 22]] [:spv21 20 [21]] [:spv21 20 [21 22 23 24 25]] [:spv21 20 [21 22 23 24 25]]] (probe-21 sp-v-21))]))"##),
+        "\"[true true true true true true]\"\n"
+    );
+}

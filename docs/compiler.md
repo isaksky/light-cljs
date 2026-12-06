@@ -826,9 +826,9 @@ Metadata functions use callable-object entries that invoke their wrapped functio
 with upstream receiver rules. **Dialect difference:** calling protocol `-invoke`
 with 21 arguments on a `Var` or `MetaFn` (such as `(-invoke #'f a1 ... a20 tail)`)
 routes through `.call` and passes all 21 arguments literally, matching a plain
-function rather than spreading the 21st argument as a rest sequence (direct
-`cljs$core$IFn$_invoke$arity$21` calls still unpack the 21st argument as a rest
-sequence). Duplicate fixed methods, multiple variadic methods,
+call `(f a1 ... a20 tail)` rather than spreading the 21st argument as a rest
+sequence (direct `cljs$core$IFn$_invoke$arity$21` calls still unpack the 21st
+argument as a rest sequence). Duplicate fixed methods, multiple variadic methods,
 and a fixed method wider than the variadic prefix produce located declaration
 errors. (Upstream only warns for duplicate/incompatible signatures and can emit
 invalid JavaScript for multiple variadics.)

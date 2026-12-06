@@ -14624,10 +14624,12 @@
     while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;
     ifnValues.set(p, p);
   }
-  //@unit ifnApply requires: ifnMethods, ifnVariadics
-  // Route >20-arg non-variadic IFn/Var/MetaFn apply through arity$21 (20 values + tail array).
+  //@unit ifnApply requires: ifnMethods, ifnValues, ifnVariadics
+  // Route >20-arg non-variadic IFn/Var/MetaFn apply through arity$21 (20 values + tail array),
+  // skipping inherited arity$21 when the value defines its own IFn methods (e.g. specify!).
   function ifnApply(value, args) {
-    let v = Array.from(args), f = v.length > 20 && !ifnVariadics.has(ifnMethods(value)) && value.cljs$core$IFn$_invoke$arity$21;
+    let v = Array.from(args), m = ifnValues.get(value),
+      f = v.length > 20 && !ifnVariadics.has(m ?? ifnMethods(value)) && (!m || m[21]) && value.cljs$core$IFn$_invoke$arity$21;
     return f ? (v.push(v.splice(20)), f.apply(value, v)) : value.call(null, ...v);
   }
   //@unit boundedCount requires: count, isCounted, next, seq
