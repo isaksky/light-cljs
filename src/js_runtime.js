@@ -15214,6 +15214,51 @@
   function keepIndexed(fn, coll) { if (arguments.length === 1) return indexedTransform(fn, true, true); collectionArity("keep-indexed", arguments.length); return indexedSequence(fn, coll, 0, true); }
   //@unit keep requires: collectionArity, indexedSequence, indexedTransform
   function keep(fn, coll) { if (arguments.length === 1) return indexedTransform(fn, true, false); collectionArity("keep", arguments.length); return indexedSequence(fn, coll, 0, true, false); }
+  //@unit filterSeq
+  let filterSeq;
+  //@unit filterSeq.unchunked effect: filterSeq unless: ChunkedCons, ChunkedSeqValue, extendInstance,
+  //@ extendType, filter, IChunkedSeq, makeVector, rangeNode requires: cons, filterSeq, first,
+  //@ fnCall, lazySequence, rest, seq, truth
+  filterSeq = (pred, coll, p1) => {
+    if (p1 === undefined) p1 = typeof pred === "function" && pred.call === fnCall ? pred.cljs$core$IFn$_invoke$arity$1 || pred : null;
+    return lazySequence(() => {
+      const s = seq(coll);
+      if (s !== null) {
+        const value = first(s), tail = rest(s);
+        if (truth(p1 ? p1(value) : pred.call(null, value))) return cons(value, filterSeq(pred, tail, p1));
+        return filterSeq(pred, tail, p1);
+      }
+      return null;
+    });
+  };
+  //@unit filterSeq.chunked effect: filterSeq when: ChunkedCons, ChunkedSeqValue, extendInstance,
+  //@ extendType, IChunkedSeq, makeVector, rangeNode unless: filter requires: arrayChunk, chunkCons,
+  //@ chunkFirst, chunkItem, chunkRest, chunkStore, cons, count, filterSeq, first, fnCall,
+  //@ isChunkedSeq, lazySequence, rest, seq, truth
+  filterSeq = (pred, coll, p1) => {
+    if (p1 === undefined) p1 = typeof pred === "function" && pred.call === fnCall ? pred.cljs$core$IFn$_invoke$arity$1 || pred : null;
+    return lazySequence(() => {
+      const s = seq(coll);
+      if (s !== null) {
+        if (isChunkedSeq(s)) {
+          const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
+          for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(p1 ? p1(v) : pred.call(null, v))) values.push(v); }
+          return chunkCons(arrayChunk(values), filterSeq(pred, chunkRest(s), p1));
+        }
+        const value = first(s), tail = rest(s);
+        if (truth(p1 ? p1(value) : pred.call(null, value))) return cons(value, filterSeq(pred, tail, p1));
+        return filterSeq(pred, tail, p1);
+      }
+      return null;
+    });
+  };
+  //@unit filterSeq.filter effect: filterSeq when: filter requires: filter, filterSeq
+  filterSeq = filter;
+  //@unit removeSeq requires: filterSeq, fnCall, truth
+  function removeSeq(pred, coll) {
+    const p1 = typeof pred === "function" && pred.call === fnCall ? pred.cljs$core$IFn$_invoke$arity$1 || pred : null;
+    return filterSeq(p1 ? x => !truth(p1(x)) : x => !truth(pred.call(null, x)), coll);
+  }
   //@unit filter requires: arrayChunk, call1, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
   //@ collectionArity, cons, count, first, fixedFn1, fixedFn2, isChunkedSeq, lazySequence,
   //@ reducingFunction, rest, seq, transform, truth
@@ -15234,7 +15279,6 @@
           for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(pred.call(null, v))) values.push(v); }
           return chunkCons(arrayChunk(values), filter(pred, chunkRest(s)));
         }
-        // Upstream obtains rest before invoking the predicate.
         const value = first(s), tail = rest(s);
         if (truth(call1(pred, value))) return cons(value, filter(pred, tail));
         return filter(pred, tail);
@@ -15242,8 +15286,16 @@
       return null;
     });
   }
-  //@unit remove requires: collectionArity, complement, filter
-  function remove(pred, coll) { if (arguments.length === 1) return filter(complement(pred)); collectionArity("remove", arguments.length); return filter(complement(pred), coll); }
+  //@unit remove requires: collectionArity, filter, truth
+  function remove(pred, coll) {
+    const fn = x => !truth(pred.call(null, x));
+    if (arguments.length === 1) {
+      fn.cljs$core$IFn$_invoke$arity$1 = fn;
+      return filter(fn);
+    }
+    collectionArity("remove", arguments.length);
+    return filter(fn, coll);
+  }
   //@unit takeWhile requires: collectionArity, cons, first, fixedFn1, fixedFn2, lazySequence, reduced,
   //@ reducingFunction, rest, seq, transform, truth
   function takeWhile(pred, coll) {

@@ -1426,3 +1426,129 @@ fn clojure_datafy_and_all_five_drop_vary_meta_and_escaped_assoc_at_advanced() {
     }
     assert_eq!(printed(&fn_param.emit_js()), fn_param_fixture.printed);
 }
+
+/// light-cljs-1205: standalone 2-arity `(remove pred coll)` and `(filter pred coll)`
+/// without vectors/ranges/chunks lower to `removeSeq`/`filterSeq` + `filterSeq.unchunked`
+/// and omit `complement`, `apply`, 1-arity transducer machinery, and chunk/range units;
+/// `clojure-data` and `std-all-five` lower `(remove ...)` to `removeSeq` + `filterSeq.chunked`
+/// and drop `remove`, `filter`, `reducingFunction`, `collectionArity`, and `complement`;
+/// `filter-both-arities`, `filter-1arity-only`, and `filter-as-value` keep `filter`
+/// inline and omit `filterSeq` so they stay at 0 B growth vs `master`.
+#[test]
+fn filter_remove_two_arity_split_units_at_advanced() {
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let check_fixture = |name: &str, expected: &[&str], forbidden: &[&str]| {
+        let fixture = NAMESPACE_FIXTURES
+            .iter()
+            .find(|fixture| fixture.name == name)
+            .unwrap();
+        let prepared = prepare_application(
+            &namespace_program(fixture),
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+        );
+        let report = prepared.retention();
+        let units: Vec<&str> = report
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect();
+        for unit in expected {
+            assert!(
+                units.contains(unit),
+                "expected `{unit}` in {name}:\n{report}"
+            );
+        }
+        for unit in forbidden {
+            assert!(
+                !units.contains(unit),
+                "{name} should drop `{unit}`:\n{report}"
+            );
+        }
+        assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+    };
+
+    let unchunked_forbidden = [
+        "filter",
+        "remove",
+        "filterSeq.chunked",
+        "filterSeq.filter",
+        "complement",
+        "callable2",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "transform",
+        "reducingFunction",
+        "fixedFn1",
+        "fixedFn2",
+        "collectionArity",
+        "isChunkedSeq",
+        "arrayChunk",
+        "ArrayChunkCell",
+        "chunkCons",
+        "ChunkedCons",
+        "chunkFirst",
+        "chunkRest",
+        "chunkItem",
+        "chunkStore",
+        "ownedChunkFirst",
+        "ownedChunkRest",
+        "dropFirstChunk",
+        "RangeCell",
+        "RangeValue",
+        "IntegerRangeCell",
+        "IntegerRangeValue",
+        "forceRangeChunk",
+        "rangeNode",
+    ];
+    check_fixture(
+        "remove-2arity-list",
+        &["removeSeq", "filterSeq", "filterSeq.unchunked"],
+        &unchunked_forbidden,
+    );
+    check_fixture(
+        "filter-2arity-list",
+        &["filterSeq", "filterSeq.unchunked"],
+        &unchunked_forbidden,
+    );
+    for name in [
+        "filter-both-arities",
+        "filter-1arity-only",
+        "filter-as-value",
+    ] {
+        check_fixture(
+            name,
+            &[
+                "filter",
+                "transform",
+                "reducingFunction",
+                "fixedFn1",
+                "fixedFn2",
+            ],
+            &[
+                "filterSeq",
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "filterSeq.filter",
+                "remove",
+                "removeSeq",
+                "complement",
+            ],
+        );
+    }
+    for name in ["clojure-data", "std-all-five"] {
+        check_fixture(
+            name,
+            &["removeSeq", "filterSeq", "filterSeq.chunked"],
+            &[
+                "remove",
+                "filter",
+                "filterSeq.unchunked",
+                "filterSeq.filter",
+                "reducingFunction",
+                "collectionArity",
+                "complement",
+            ],
+        );
+    }
+}

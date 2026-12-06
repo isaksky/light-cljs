@@ -3746,3 +3746,478 @@ fn var_construction_and_invocation_keep_make_var_and_apply_across_levels() {
     );
     assert_eq!(execute(&ns_adv.emit_js()), expected_ns);
 }
+
+/// light-cljs-1205 (omission direction): standalone 2-arity `filter` and
+/// `remove` calls without chunked seqs, ranges, vectors, `IChunkedSeq`, or core
+/// protocol extensions select `filterSeq.unchunked` and omit `filter`, `remove`,
+/// `filterSeq.chunked`, `complement`, `apply`, transducer machinery, and
+/// chunk/range units while matching the `None` oracle.
+#[test]
+fn two_arity_filter_and_remove_omit_transducers_complement_and_chunks_at_advanced() {
+    let forbidden = [
+        "filter",
+        "remove",
+        "filterSeq.chunked",
+        "complement",
+        "callable2",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "transform",
+        "reducingFunction",
+        "fixedFn1",
+        "fixedFn2",
+        "collectionArity",
+        "isChunkedSeq",
+        "arrayChunk",
+        "ArrayChunkCell",
+        "chunkCons",
+        "ChunkedCons",
+        "chunkFirst",
+        "chunkRest",
+        "chunkItem",
+        "chunkStore",
+        "ownedChunkFirst",
+        "ownedChunkRest",
+        "dropFirstChunk",
+        "RangeCell",
+        "RangeValue",
+        "IntegerRangeCell",
+        "IntegerRangeValue",
+        "forceRangeChunk",
+        "rangeNode",
+    ];
+    for (label, source, is_remove, expected_out) in [
+        (
+            "remove-list",
+            "(js/console.log (first (remove odd? (quote (1 2 3 4)))))",
+            true,
+            "2\n",
+        ),
+        (
+            "filter-list",
+            "(js/console.log (first (filter odd? (quote (1 2 3 4)))))",
+            false,
+            "1\n",
+        ),
+        (
+            "remove-unchunked-lazy-string-array-nil",
+            "(defn my-lazy [n] (lazy-seq (when (< n 10) (cons n (my-lazy (inc n))))))
+             (def seen #js [0])
+             (def r1 (first (remove (fn [x] (aset seen 0 (inc (aget seen 0))) (<= x 4)) (my-lazy 0))))
+             (defn mp ([x] (odd? x)) ([x y] (= x y)))
+             (js/console.log r1 (aget seen 0) (first (remove mp (quote (1 3 4 5)))) (first (remove odd? nil)) (first (remove #(= % \"a\") \"abc\")) (first (remove odd? #js [1 2 3])))",
+            true,
+            "5 6 4 null b 2\n",
+        ),
+        (
+            "filter-unchunked-lazy-string-array-nil",
+            "(defn my-lazy [n] (lazy-seq (when (< n 10) (cons n (my-lazy (inc n))))))
+             (def seen #js [0])
+             (def f1 (first (filter (fn [x] (aset seen 0 (inc (aget seen 0))) (> x 4)) (my-lazy 0))))
+             (defn mp ([x] (odd? x)) ([x y] (= x y)))
+             (js/console.log f1 (aget seen 0) (first (filter mp (quote (2 4 5 6)))) (first (filter odd? nil)) (first (filter #(= % \"b\") \"abc\")) (first (filter odd? #js [2 3 4])))",
+            false,
+            "5 6 5 null b 3\n",
+        ),
+    ] {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        assert!(
+            units.contains(&"filterSeq") && units.contains(&"filterSeq.unchunked"),
+            "{label} should keep `filterSeq` and `filterSeq.unchunked`:\n{}",
+            adv.retention()
+        );
+        if is_remove {
+            assert!(
+                units.contains(&"removeSeq"),
+                "{label} should keep `removeSeq`:\n{}",
+                adv.retention()
+            );
+        } else {
+            assert!(
+                !units.contains(&"removeSeq"),
+                "{label} should omit `removeSeq`:\n{}",
+                adv.retention()
+            );
+        }
+        for unit in forbidden {
+            assert!(
+                !units.contains(&unit),
+                "{label} should omit `{unit}`:\n{}",
+                adv.retention()
+            );
+        }
+        let none_out = execute(&terse(source, OptimizationLevel::None));
+        let prep_out = execute(&terse(source, OptimizationLevel::Prepare));
+        let adv_out = execute(&adv.emit_js());
+        assert_eq!(none_out, expected_out, "{label}: None vs exact expected");
+        assert_eq!(prep_out, expected_out, "{label}: Prepare vs exact expected");
+        assert_eq!(adv_out, expected_out, "{label}: Advanced vs exact expected");
+    }
+}
+
+/// light-cljs-1205 (opposite direction & conservative proof): every 1-arity
+/// transducer call, escaping value use, wrong-arity call, or replaced core var
+/// keeps the full `filter`/`remove` function; every chunked seq, range, vector,
+/// `IChunkedSeq` implementation, or core protocol extension keeps
+/// `filterSeq.chunked` and omits `filterSeq.unchunked`; and the full behavioral
+/// matrix matches `None` across `Prepare` and `Advanced`.
+#[test]
+fn filter_and_remove_transducers_values_chunks_and_matrix_match_none() {
+    // 1. Transducer, value, wrong-arity, and replacement uses keep full `filter`/`remove`
+    // and omit `filterSeq` when `filter` itself is already kept.
+    for (label, source, expected_units, forbidden_units, expected_out) in [
+        (
+            "filter-transducer-into",
+            "(js/console.log (pr-str (into [] (filter odd?) [1 2 3 4])))",
+            &[
+                "filter",
+                "transform",
+                "reducingFunction",
+                "fixedFn1",
+                "fixedFn2",
+            ][..],
+            &[
+                "filterSeq",
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "filterSeq.filter",
+            ][..],
+            "[1 3]\n",
+        ),
+        (
+            "remove-transducer-transduce",
+            "(js/console.log (transduce (remove odd?) + 0 (range 10)))",
+            &[
+                "remove",
+                "filter",
+                "transform",
+                "reducingFunction",
+                "fixedFn1",
+                "fixedFn2",
+            ][..],
+            &[
+                "filterSeq",
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "filterSeq.filter",
+                "removeSeq",
+                "complement",
+                "apply",
+            ][..],
+            "20\n",
+        ),
+        (
+            "filter-1arity-plus-remove-2arity",
+            "(js/console.log (pr-str [(into [] (filter odd?) [1 2 3 4]) (vec (remove odd? [1 2 3 4]))]))",
+            &["filter", "removeSeq", "filterSeq", "filterSeq.filter"][..],
+            &[
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "remove",
+                "complement",
+            ][..],
+            "[[1 3] [2 4]]\n",
+        ),
+        (
+            "filter-value-map",
+            "(js/console.log (pr-str (mapv vec (map filter [odd? even?] [[1 2 3] [1 2 3]]))))",
+            &["filter", "transform", "reducingFunction"][..],
+            &[
+                "filterSeq",
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "filterSeq.filter",
+            ][..],
+            "[[1 3] [2]]\n",
+        ),
+        (
+            "remove-value-apply",
+            "(js/console.log (pr-str (vec (apply remove [odd? [1 2 3 4]]))))",
+            &["remove", "filter", "transform", "reducingFunction"][..],
+            &[
+                "filterSeq",
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "removeSeq",
+                "complement",
+            ][..],
+            "[2 4]\n",
+        ),
+        (
+            "filter-value-partial",
+            "(js/console.log (pr-str (vec ((partial filter odd?) [1 2 3 4]))))",
+            &["filter", "transform", "reducingFunction"][..],
+            &[
+                "filterSeq",
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "filterSeq.filter",
+            ][..],
+            "[1 3]\n",
+        ),
+        (
+            "remove-value-partial",
+            "(js/console.log (pr-str (vec ((partial remove odd?) [1 2 3 4]))))",
+            &["remove", "filter", "transform", "reducingFunction"][..],
+            &[
+                "filterSeq",
+                "filterSeq.unchunked",
+                "filterSeq.chunked",
+                "removeSeq",
+                "complement",
+            ][..],
+            "[2 4]\n",
+        ),
+        (
+            "filter-wrong-arity",
+            "(js/console.log (try (filter odd? (quote (1)) (quote (2))) (catch :default e (.-message e))))",
+            &["filter", "collectionArity"][..],
+            &["filterSeq", "filterSeq.chunked", "filterSeq.unchunked"][..],
+            "Invalid arity: 3\n",
+        ),
+        (
+            "remove-wrong-arity",
+            "(js/console.log (try (remove) (catch :default e (.-message e))))",
+            &["remove", "collectionArity"][..],
+            &[
+                "filterSeq",
+                "filterSeq.chunked",
+                "filterSeq.unchunked",
+                "complement",
+            ][..],
+            "Invalid arity: 0\n",
+        ),
+        (
+            "replaced-filter-remove",
+            "(def of filter) (def or-fn remove) (def hits (atom 0))
+             (set! filter (fn [p c] (swap! hits inc) (of p c)))
+             (set! remove (fn [p c] (swap! hits inc) (or-fn p c)))
+             (js/console.log (first (filter odd? (quote (2 3)))) (first (remove odd? (quote (1 4)))) @hits)",
+            &["filter", "remove"][..],
+            &["filterSeq", "removeSeq"][..],
+            "3 4 2\n",
+        ),
+    ] {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        for unit in expected_units {
+            assert!(
+                units.contains(unit),
+                "{label} should keep `{unit}`:\n{}",
+                adv.retention()
+            );
+        }
+        for unit in forbidden_units {
+            assert!(
+                !units.contains(unit),
+                "{label} should omit `{unit}`:\n{}",
+                adv.retention()
+            );
+        }
+        let none_out = execute(&terse(source, OptimizationLevel::None));
+        let prep_out = execute(&terse(source, OptimizationLevel::Prepare));
+        let adv_out = execute(&adv.emit_js());
+        assert_eq!(none_out, expected_out, "{label}: None vs exact expected");
+        assert_eq!(prep_out, expected_out, "{label}: Prepare vs exact expected");
+        assert_eq!(adv_out, expected_out, "{label}: Advanced vs exact expected");
+    }
+
+    // 2. Chunked-seq / range / vector / `IChunkedSeq` sources keep `filterSeq.chunked`.
+    for (label, source, extra_expected, expected_out) in [
+        (
+            "chunked-vector",
+            "(defn mp ([x] (odd? x)) ([x y] (= x y)))
+             (js/console.log (first (filter odd? [2 4 5 6])) (first (remove odd? [1 3 4 5])) (first (filter mp [2 4 7])) (first (remove mp [1 3 8])) (pr-str (first (filter :a [{:b 1} {:a 9}]))) (first (filter #{3 5} (quote (1 2 3 4)))) (first (filter {2 :ok} (quote (1 2 3)))))",
+            &["filterSeq.chunked", "ChunkedSeqValue"][..],
+            "5 4 7 8 {:a 9} 3 2\n",
+        ),
+        (
+            "chunked-range",
+            "(defn my-lazy [n] (lazy-seq (when (< n 10) (cons n (my-lazy (inc n))))))
+             (def seen-f (atom 0))
+             (def seen-r (atom 0))
+             (def seen-uf (atom 0))
+             (def seen-ur (atom 0))
+             (def f1 (first (filter (fn [x] (swap! seen-f inc) (> x 35)) (range 70))))
+             (def r1 (first (take 1 (remove (fn [x] (swap! seen-r inc) (<= x 35)) (range 70)))))
+             (def uf1 (first (take 1 (filter (fn [x] (swap! seen-uf inc) (> x 2)) (my-lazy 0)))))
+             (def ur1 (first (take 1 (remove (fn [x] (swap! seen-ur inc) (<= x 2)) (my-lazy 0)))))
+             (js/console.log f1 r1 @seen-f @seen-r uf1 ur1 @seen-uf @seen-ur (chunked-seq? (seq (filter even? (vec (range 32))))) (chunked-seq? (seq (filter even? (vec (range 33))))))",
+            &["filterSeq.chunked", "rangeNode", "IntegerRangeCell", "forceRangeChunk"][..],
+            "36 36 64 64 3 3 4 4 false true\n",
+        ),
+        (
+            "chunked-deftype-IChunkedSeq",
+            "(def touched (atom 0))
+             (deftype MyChunk [arr]
+               ICounted (-count [_] (.-length arr))
+               IIndexed (-nth [_ i] (swap! touched inc) (aget arr i)) (-nth [_ i nf] (if (< i (.-length arr)) (aget arr i) nf)))
+             (deftype MyCSeq [chunks idx]
+               ISeqable (-seq [this] (when (< idx (.-length chunks)) this))
+               ISeq (-first [_] (aget (aget chunks idx) 0)) (-rest [_] (MyCSeq. chunks (inc idx)))
+               IChunkedSeq (-chunked-first [_] (MyChunk. (aget chunks idx))) (-chunked-rest [_] (MyCSeq. chunks (inc idx))))
+             (let [s (MyCSeq. #js [#js [1 2 3] #js [4 5 6]] 0)]
+               (js/console.log (first (filter even? s)) (first (remove odd? s)) @touched))",
+            &["filterSeq.chunked", "IChunkedSeq"][..],
+            "2 2 6\n",
+        ),
+        (
+            "chunked-reify-IChunkedSeq",
+            "(def cs (reify ISeqable (-seq [this] this) ISeq (-first [_] 1) (-rest [_] ())
+                       IChunkedSeq (-chunked-first [_] (array-chunk #js [1 2 3])) (-chunked-rest [_] ())))
+             (js/console.log (first (filter even? cs)) (first (remove odd? cs)))",
+            &["filterSeq.chunked", "IChunkedSeq"][..],
+            "2 2\n",
+        ),
+        (
+            "chunked-extend-type-IChunkedSeq",
+            "(deftype Box [xs] ISeqable (-seq [this] this) ISeq (-first [_] (aget xs 0)) (-rest [_] ()))
+             (extend-type Box IChunkedSeq (-chunked-first [this] (array-chunk (.-xs this))) (-chunked-rest [_] ()))
+             (js/console.log (first (filter even? (Box. #js [1 2 3]))) (first (remove odd? (Box. #js [1 2 3]))))",
+            &["filterSeq.chunked", "IChunkedSeq"][..],
+            "2 2\n",
+        ),
+        (
+            "chunked-specify-IChunkedSeq",
+            "(def o (specify! #js {} ISeqable (-seq [this] this) ISeq (-first [_] 1) (-rest [_] ())
+                      IChunkedSeq (-chunked-first [_] (array-chunk #js [1 2 3])) (-chunked-rest [_] ())))
+             (js/console.log (first (filter even? o)) (first (remove odd? o)))",
+            &["filterSeq.chunked", "IChunkedSeq"][..],
+            "2 2\n",
+        ),
+    ] {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        for unit in extra_expected {
+            assert!(
+                units.contains(unit),
+                "{label} should keep `{unit}`:\n{}",
+                adv.retention()
+            );
+        }
+        assert!(
+            !units.contains(&"filterSeq.unchunked"),
+            "{label} should omit `filterSeq.unchunked`:\n{}",
+            adv.retention()
+        );
+        let none_out = execute(&terse(source, OptimizationLevel::None));
+        let prep_out = execute(&terse(source, OptimizationLevel::Prepare));
+        let adv_out = execute(&adv.emit_js());
+        assert_eq!(none_out, expected_out, "{label}: None vs exact expected");
+        assert_eq!(prep_out, expected_out, "{label}: Prepare vs exact expected");
+        assert_eq!(adv_out, expected_out, "{label}: Advanced vs exact expected");
+    }
+
+    // 3. Full differential matrix covering all collection kinds, transducers,
+    // value uses, non-boolean predicates, IFn predicates, `reduced`, laziness
+    // realization counts, chunk boundaries at 32/33, infinite seqs + `take`,
+    // wrong-arity errors, and unchanged `complement`.
+    let matrix = r#"
+        (defn unchunked-lazy [xs]
+          (lazy-seq (when-let [s (seq xs)] (cons (first s) (unchunked-lazy (rest s))))))
+        (defn multi-pred ([x] (odd? x)) ([x y] (= x y)))
+        (deftype OddIFn [] IFn (-invoke [_ x] (odd? x)))
+        (def log-u (atom []))
+        (def log-c (atom []))
+        (def log-r (atom []))
+        (let [v-small [1 2 3 4 5]
+              v-32 (vec (range 32))
+              v-33 (vec (range 33))
+              v-70 (vec (range 70))
+              lst (quote (1 2 3 4 5))
+              rng (range 10)
+              rng-33 (range 33)
+              rng-70 (range 70)
+              rng-float (range 0 5 0.5)
+              lz-u (unchunked-lazy (range 10))
+              lz-c (map identity (range 40))
+              st #{1 2 3 4 5}
+              mp {:a 1 :b 2 :c 3}
+              s "a1b2c3"
+              arr #js [1 2 3 4 5]
+              _ (first (filter (fn [x] (swap! log-u conj x) (> x 3)) (unchunked-lazy (range 20))))
+              _ (first (filter (fn [x] (swap! log-c conj x) (> x 3)) (range 70)))
+              _ (first (remove (fn [x] (swap! log-r conj x) (<= x 3)) (range 70)))
+              b32-f (filter even? v-32)
+              b33-f (filter even? v-33)
+              b32-r (remove even? v-32)
+              b33-r (remove even? v-33)
+              nb-preds [(fn [x] (when (even? x) 0))
+                        (fn [x] (when (even? x) ""))
+                        (fn [x] (when (even? x) :ok))
+                        (fn [x] (if (even? x) false nil))
+                        (fn [x] (if (even? x) js/undefined true))]
+              red-f (transduce (filter odd?) (fn ([r] r) ([r x] (if (> x 5) (reduced r) (conj r x)))) [] (range 20))
+              red-r (transduce (remove odd?) (fn ([r] r) ([r x] (if (> x 6) (reduced r) (conj r x)))) [] (range 20))
+              xf-comp (comp (filter #(> % 1)) (remove #(= % 4)))
+              as-val [(mapv vec (map filter [odd? even?] [[1 2 3 4] [1 2 3 4]]))
+                      (mapv vec (map remove [odd? even?] [[1 2 3 4] [1 2 3 4]]))
+                      (vec (apply filter [odd? [1 2 3 4]]))
+                      (vec (apply remove [odd? [1 2 3 4]]))
+                      (vec ((partial filter odd?) [1 2 3 4]))
+                      (vec ((partial remove odd?) [1 2 3 4]))
+                      (into [] ((comp (filter odd?) (remove #(= % 3))) conj) [1 2 3 4 5])]
+              ifn-res [(vec (filter :a [{:a 1} {:b 2} {:a false} {:a nil}]))
+                       (vec (remove :a [{:a 1} {:b 2} {:a false} {:a nil}]))
+                       (vec (filter #{2 4} [1 2 3 4 5]))
+                       (vec (remove #{2 4} [1 2 3 4 5]))
+                       (vec (filter {1 :x 3 false 4 nil 5 0} [1 2 3 4 5]))
+                       (vec (remove {1 :x 3 false 4 nil 5 0} [1 2 3 4 5]))
+                       (vec (filter multi-pred lst))
+                       (vec (remove multi-pred lst))
+                       (vec (filter (->OddIFn) lst))
+                       (vec (remove (->OddIFn) lst))]
+              comp-check [((complement (fn [] false)))
+                          ((complement odd?) 2)
+                          ((complement =) 1 2)
+                          ((complement =) 1 1 1 2)]
+              err-f0 (try (filter) (catch :default e (.-message e)))
+              err-f3 (try (filter odd? [1] [2]) (catch :default e (.-message e)))
+              err-r0 (try (remove) (catch :default e (.-message e)))
+              err-r3 (try (remove odd? [1] [2]) (catch :default e (.-message e)))
+              inf-f (vec (take 5 (filter #(zero? (mod % 3)) (range))))
+              inf-r (vec (take 5 (remove even? (iterate inc 0))))]
+          (js/console.log
+            (pr-str
+              [(vec (filter odd? v-small)) (vec (remove odd? v-small)) (filterv odd? v-small)
+               (vec (filter odd? lst)) (vec (remove odd? lst)) (filterv odd? lst)
+               (vec (filter odd? rng)) (vec (remove odd? rng)) (filterv odd? rng)
+               (vec (filter #(== 0 (mod % 1)) rng-float)) (vec (remove #(== 0 (mod % 1)) rng-float))
+               (vec (filter odd? lz-u)) (vec (remove odd? lz-u))
+               (vec (filter odd? lz-c)) (vec (remove odd? lz-c))
+               (sort (filter odd? st)) (sort (remove odd? st))
+               (sort-by key (filter #(odd? (val %)) mp)) (sort-by key (remove #(odd? (val %)) mp))
+               (vec (filter #(= % "1") s)) (vec (remove #(= % "1") s))
+               (vec (filter odd? nil)) (vec (remove odd? nil)) (filterv odd? nil)
+               (vec (filter odd? arr)) (vec (remove odd? arr)) (filterv odd? arr)
+               (vec b32-f) (vec b33-f) (vec b32-r) (vec b33-r)
+               (chunked-seq? (seq b32-f)) (chunked-seq? (seq b33-f))
+               (chunked-seq? (seq b32-r)) (chunked-seq? (seq b33-r))
+               (chunked-seq? (seq (filter odd? rng-33))) (chunked-seq? (seq (remove odd? rng-70)))
+               (vec (filter odd? v-70)) (vec (remove odd? v-70))
+               (mapv #(vec (filter % [1 2 3 4])) nb-preds)
+               (mapv #(vec (remove % [1 2 3 4])) nb-preds)
+               red-f red-r
+               (into [] xf-comp [1 2 3 4 5])
+               (transduce xf-comp + 0 [1 2 3 4 5])
+               (vec (sequence xf-comp [1 2 3 4 5]))
+               (vec (eduction xf-comp [1 2 3 4 5]))
+               as-val ifn-res comp-check
+               @log-u (count @log-c) (count @log-r)
+               inf-f inf-r
+               err-f0 err-f3 err-r0 err-r3])))
+    "#;
+    let adv = prepared(matrix, OptimizationLevel::Advanced);
+    let none_out = execute(&terse(matrix, OptimizationLevel::None));
+    let prep_out = execute(&terse(matrix, OptimizationLevel::Prepare));
+    let adv_out = execute(&adv.emit_js());
+    assert_eq!(prep_out, none_out, "matrix: Prepare vs None mismatch");
+    assert_eq!(adv_out, none_out, "matrix: Advanced vs None mismatch");
+    // Unchunked laziness realizes 0..4 (5 items); chunked laziness realizes one 32-item chunk.
+    assert!(
+        adv_out.contains("[0 1 2 3 4] 32 32"),
+        "expected unchunked [0 1 2 3 4] and chunked 32/32 realization counts:\n{adv_out}"
+    );
+}

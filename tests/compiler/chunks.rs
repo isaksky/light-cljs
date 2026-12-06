@@ -1035,6 +1035,39 @@ fn var_extended_in_startup_and_constructed_in_feature_keeps_extension() {
     );
 }
 
+/// light-cljs-1205: startup calls 2-arity `filter`/`remove` over lists while a
+/// lazy feature builds a range and a 33-element vector and passes them back
+/// into startup's helpers. The shared slice selects `filterSeq.chunked` so
+/// chunked inputs keep chunked realization across chunks.
+#[test]
+fn filter_remove_in_startup_keeps_chunked_step_when_feature_builds_ranges() {
+    static CHUNKED_FILTER: &[(&str, &str)] = &[
+        (
+            "app/main.cljs",
+            "(ns app.main (:require [light.lazy :as lazy]))\n\
+             (defn keep-odd [xs] (filter odd? xs))\n\
+             (defn drop-odd [xs] (remove odd? xs))\n\
+             (def feature (lazy/loadable app.feature/run))\n\
+             (defn start []\n\
+               (-> (lazy/load feature)\n\
+                   (.then (fn [f] (js/console.log (pr-str [(first (keep-odd (quote (2 3 4)))) (first (drop-odd (quote (1 2 3)))) (f keep-odd drop-odd)])) nil))))\n\
+             start\n",
+        ),
+        (
+            "app/feature.cljs",
+            "(ns app.feature)\n\
+             (defn run [ko do-fn]\n\
+               (let [r (range 40)\n\
+                     v (vec r)\n\
+                     fo (ko v)\n\
+                     re (do-fn r)]\n\
+                 [(chunked-seq? (seq fo)) (chunked-seq? (seq re)) (count fo) (count re)]))\n",
+        ),
+    ];
+    let (record, _) = chunk_files(&analyze(CHUNKED_FILTER));
+    assert_eq!(record, printed("app.main.js", r"[3 2 [true true 20 20]]\n"));
+}
+
 /// A feature probing a Var of a namespace without a source imports the
 /// binding from startup, which declares it.
 #[test]
@@ -2954,7 +2987,8 @@ fn the_features_runtime_splits_by_signature() {
         "set",
         "isSet",
         "sort",
-        "filter",
+        "filterSeq",
+        "filterSeq.chunked",
         "mapv",
         "comp",
         "add",
@@ -2962,6 +2996,7 @@ fn the_features_runtime_splits_by_signature() {
     ] {
         assert_eq!(holding(&chunks, name), ["app.reports.js"], "{name}");
     }
+    assert!(holding(&chunks, "filter").is_empty(), "filter");
     for name in [
         "arraySetFromArray",
         "PersistentHashSetValue",

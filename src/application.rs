@@ -247,6 +247,9 @@ pub struct PreparedApplication {
     /// table (`scan_mutable_locals`) shared with [`crate::emitter`] so gate
     /// and emitter evaluate the exact same non-function target predicate.
     vary_meta_mutable_locals: Option<Vec<bool>>,
+    /// `Advanced`: whether reachable code keeps full `filter` or `remove`.
+    keeps_full_filter: bool,
+    keeps_full_remove: bool,
     /// `Advanced`: lookups of constant keys in map literals with constant keys
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
@@ -418,6 +421,8 @@ impl PreparedApplication {
                 .vary_meta_mutable_locals
                 .as_deref()
                 .filter(|_| advanced),
+            keeps_full_filter: !advanced || self.keeps_full_filter,
+            keeps_full_remove: !advanced || self.keeps_full_remove,
             shapes: self.shapes.as_ref().filter(|_| advanced),
             terse: self.terse,
         }
@@ -757,6 +762,8 @@ pub fn prepare_owned_application_with_slots(
         multi_tables: None,
         lean_multi: false,
         vary_meta_mutable_locals: None,
+        keeps_full_filter: false,
+        keeps_full_remove: false,
         shapes: None,
         movable: Vec::new(),
         rejected_defines: Vec::new(),
@@ -958,6 +965,8 @@ pub fn prepare_owned_application_with_slots(
         prepared.loadable_members = analysis.named_loadable_members().to_vec();
         prepared.multi_tables = analysis.needs_multi_tables();
         prepared.lean_multi = analysis.lean_multimethods();
+        prepared.keeps_full_filter = analysis.keeps_full_filter();
+        prepared.keeps_full_remove = analysis.keeps_full_remove();
         prepared.stats.removed_definitions += rewrite.removed_definitions;
         prepared.stats.uninstantiated_types = rewrite.uninstantiated_types;
         prepared.stats.dropped_methods = rewrite.dropped_methods;

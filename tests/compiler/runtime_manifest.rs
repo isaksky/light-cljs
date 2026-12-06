@@ -556,6 +556,13 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "ClassBrand",
     "ClassBrand.types",
     "defineClass",
+    // Direct 2-arity `filter`/`remove` helpers that only `Advanced` output
+    // calls when full `filter`/`remove` are not already kept (light-cljs-1205).
+    "filterSeq",
+    "filterSeq.unchunked",
+    "filterSeq.chunked",
+    "filterSeq.filter",
+    "removeSeq",
 ];
 
 /// The string-literal protocol method keys of `text` (`"IHash/-hash"`), each
@@ -914,6 +921,28 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
             // otherwise uses `recordDissoc.direct` without pulling `into` or
             // transients (light-cljs-1214).
             vec![manifest.unit_of("into").unwrap()]
+        } else if unit.name == "filterSeq.chunked" {
+            // `filterSeq` takes its chunked step when a chunked seq, range,
+            // vector, `IChunkedSeq` implementation, or core protocol extension
+            // can exist, and otherwise uses `filterSeq.unchunked` without chunk
+            // or range machinery (light-cljs-1205).
+            [
+                "ChunkedCons",
+                "ChunkedSeqValue",
+                "IChunkedSeq",
+                "extendInstance",
+                "extendType",
+                "makeVector",
+                "rangeNode",
+            ]
+            .into_iter()
+            .map(|name| manifest.unit_of(name).unwrap())
+            .collect()
+        } else if unit.name == "filterSeq.filter" {
+            // `filterSeq` delegates to `filter` when `filter` is already kept
+            // in the slice (e.g. 1-arity `filter` + 2-arity `remove`,
+            // light-cljs-1205).
+            vec![manifest.unit_of("filter").unwrap()]
         } else if unit.name == "MultiFn.tables" {
             // Multimethods keep their tables in their atoms where a unit other
             // than `addMethod` and `getMethod`, which this one fills in, reads
@@ -1097,9 +1126,10 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `makeVector.toArray` and `makeVector.apply` (light-cljs-1084);
     // `makeMap.intoMap` (light-cljs-1109); `protocolHooks.clearMeta`
     // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203);
-    // `seqToMap.into` (light-cljs-1210); and `recordDissoc.into`
-    // (light-cljs-1214).
-    assert_eq!(checked, 642);
+    // `seqToMap.into` (light-cljs-1210); `recordDissoc.into`
+    // (light-cljs-1214); and `filterSeq.chunked`, `filterSeq.filter`
+    // (light-cljs-1205).
+    assert_eq!(checked, 644);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1781,7 +1811,12 @@ fn protocol_roots_are_the_protocols_effects_wait_for() {
         let Some(effect) = effect_unit.effect.as_ref().filter(|e| !e.when.is_empty()) else {
             continue;
         };
-        for &protocol in effect.targets.iter().filter(|t| protocols.contains(t)) {
+        for &protocol in effect
+            .targets
+            .iter()
+            .chain(&effect.when)
+            .filter(|t| protocols.contains(t))
+        {
             targeted.push(protocol);
             let marker = format!("[\"{protocol}\", 0, null]");
             for installer in &manifest.units {
@@ -1794,8 +1829,10 @@ fn protocol_roots_are_the_protocols_effects_wait_for() {
                     _ => installer.declares.clone(),
                 };
                 assert!(
-                    owners.iter().any(|owner| effect.targets.contains(owner)),
-                    "`{}` implements `{protocol}`, so `{}` targets one of {owners:?}",
+                    owners
+                        .iter()
+                        .any(|owner| effect.targets.contains(owner) || effect.when.contains(owner)),
+                    "`{}` implements `{protocol}`, so `{}` targets or waits on one of {owners:?}",
                     installer.name,
                     manifest.units[index].name
                 );
@@ -1998,6 +2035,9 @@ fn units_assigning_a_binding_share_its_unit() {
             "dissocOf <- operationPaths.dissoc",
             "dissocOf <- slotWrites.dissoc",
             "equalPairOf <- slotWrites.equalPair",
+            "filterSeq <- filterSeq.chunked",
+            "filterSeq <- filterSeq.filter",
+            "filterSeq <- filterSeq.unchunked",
             "firstOf <- operationPaths.first",
             "firstOf <- slotWrites.first",
             "gensymCounter <- gensym",
