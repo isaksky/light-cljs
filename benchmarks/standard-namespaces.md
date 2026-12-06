@@ -58,6 +58,13 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   check and `5.66 -> 5.26` unreserved for the 7-round timing checks, compared
   against `master` `6a6ff77a`, `target/bench/light-cljs-master-6a6ff77a`,
   SHA-256 `3ac00cc34c183ee7...`, load `3.57` unreserved).
+- **light-cljs after constructing a fresh `ArrayMapCell` in `seqToMap.direct` `fin` (`light-cljs-1215`):**
+  release V8 build at commit `b2f154ca` (`target/bench/light-cljs-b2f154ca`,
+  SHA-256 `f901cdeba564d15a...`; 1-minute load `4.77` unreserved for the size
+  check and `3.13-5.42` unreserved for the 7-round timing checks, compared
+  against pre-`1210` `5ab9d3e8`, `target/bench/light-cljs-5ab9d3e8`, SHA-256
+  `62e01b0f9143bc6f...`, and `master` `404b20ce`,
+  `target/bench/light-cljs-master-404b20ce`, SHA-256 `a243884b29f3469c...`).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -358,14 +365,54 @@ omit `into` so `seqToMap.direct` runs):
 | Mixed `seq`: 1 / 8 / 9 / 16 / 33 | 1.01 / 2.99 / 4.60 / 5.43 / 12.22 ms | 1.02 / 3.08 / 4.52 / 5.42 / 12.34 ms | 1.00x / 1.03x / 0.98x / 1.00x / 1.01x |
 | Mixed `reduce-vec` / `odd-promote` / `odd-vp` | 6.83 / 30.40 / 33.98 ms | 6.77 / 22.14 / 24.43 ms | 0.99x / 0.73x / 0.72x |
 
-- **Known order-dependent mixed-program consumer slowdown (independent review,
-  follow-up `light-cljs-1215`):** in a mixed program iterating shapes in forward
-  order, consumers of 2-key maps built by `seqToMap.direct` (1 base pair + 1
-  trailing map) were slower than `master` with no overlap (`seq` `2.07x`,
-  `dissoc` `1.29-1.32x`, `assoc` `1.23-1.24x`; `seq` `1.17x` at sizes `16` and
-  `33`; about `1.3 ms` per `200k` seqs), while the same program in reverse shape
-  order measured `0.96-1.02x` and isolated consumers measured `0.87-1.03x` — an
-  order-dependent V8 JIT feedback effect whose exact cause is unconfirmed.
+- **Order-dependent mixed-program consumer slowdown — diagnosed and FIXED in
+  `light-cljs-1215`:** the independent review of `light-cljs-1210` observed
+  non-overlapping slowdowns in forward shape order (`b.main`, where `even-4`
+  runs before `odd-1`): `seq` `1.98-2.07x`, `dissoc` `1.29-1.37x`, and `assoc`
+  `1.21-1.24x` on `odd-1` (2-key map, 1 base pair + 1 trailing map), plus
+  `seq` `1.17-1.18x` on `odd-16` (while reverse order `b.rev` and isolated
+  consumers stayed at parity). V8 diagnostics (`node --allow-natives-syntax`
+  `%DebugPrint` and `--trace-deopt`) established the exact mechanism: every
+  other `ArrayMapCell` path assigns `cnt$LKEY` only in the constructor, so V8
+  marks `cnt$LKEY` as `const data field 0` on `ArrayMapCell`'s hidden class.
+  During `even-4`, TurboFan compiled `ArrayMapCell`, `count`, `assoc`,
+  `arrayMapAssoc`, `dissoc`, `arrayMapDissoc`, and the `assoc`/`dissoc`/`seq`
+  loop closures (the `seq` loop inlining `count`, whose feedback included
+  `ArrayMapCell`) with a `FieldConst` dependency on `ArrayMapCell.cnt$LKEY`.
+  When `odd-1` ran `seqToMap.direct`'s `fin`, the in-place write
+  `s.b.cnt$LKEY = s.a.length >> 1` downgraded `cnt$LKEY` from `const data
+  field 0` to mutable `data field 0` and triggered **15 `dependent field type
+  constness changed` deoptimizations**, forcing `assoc`, `dissoc`, and `seq`
+  to re-warm and OSR-recompile during `odd-1` and shifting `seq`'s tier-up
+  schedule on `odd-16`. Constructing a fresh `new ArrayMapCell(s.a.length >> 1,
+  s.a)` in `fin` (and dropping `b` from `s`) keeps `cnt$LKEY` as `const data
+  field 0`, eliminates all 15 constness deoptimizations (`15 -> 0`), and
+  shrinks `zip` (`104,941 -> 104,940` raw, `27,981 -> 27,977` `gzip -9`) and
+  `seq-to-map-destructuring` (`57,738 -> 57,737` raw, `15,629 -> 15,624`
+  `gzip -9`) with `0 B` change on every other row.
+
+#### Two-order mixed-program, builder, and size `1/2/8/9/16/33` timings (`light-cljs-1215`, `b2f154ca` vs. `5ab9d3e8` and `master 404b20ce`, 7 alternated rounds, load `3.13-5.42` unreserved)
+
+Measured with Node.js `v26.12.1` on fresh release V8 binaries `5ab9d3e8`
+(SHA-256 `62e01b0f9143bc6f...`), `master` `404b20ce` (SHA-256
+`a243884b29f3469c...`), and `b2f154ca` (SHA-256 `f901cdeba564d15a...`),
+verifying identical checksums on every row (all figures unreserved):
+
+| Repro (`b.main` forward / `b.rev` reverse) | `5ab9d3e8` median (range) | `b2f154ca` median (range) | Ratio vs. `5ab9d3e8` |
+|---|---:|---:|---:|
+| Forward `consume`: `get` (`even-4` / `odd-1` / `odd-8` / `odd-9` / `odd-10` / `odd-16` / `odd-33`) | 43.29 / 33.50 / 52.14 / 30.72 / 35.49 / 29.57 / 30.95 ms | 42.53 / 33.52 / 52.27 / 30.56 / 35.14 / 29.68 / 30.81 ms | 0.98x-1.00x (all overlap) |
+| Forward `consume`: `assoc` (`odd-1` / all 7 shapes) | 17.40 (15.18-17.72) / 16.67-137.21 ms | 15.09 (14.93-15.15) / 16.32-138.53 ms | 0.87x / 0.98x-1.01x |
+| Forward `consume`: `dissoc` (`odd-1` / all 7 shapes; `master` `odd-1` 19.32 ms, `1.29x`) | 15.19 (15.04-15.65) / 21.66-36.76 ms | 15.41 (15.12-20.43) / 21.52-36.79 ms | 1.01x / 0.95x-1.00x |
+| Forward `consume`: `reduce-kv` (all 7 shapes) | 1.04-37.20 ms | 1.03-36.82 ms | 0.99x-1.01x (all overlap) |
+| Forward `consume`: `seq` (`odd-1` / `odd-16` / `odd-33`; `master` `odd-1` 2.53 ms `1.99x`, `odd-16` 3.06 ms `1.18x`) | 1.28 (1.20-1.42) / 2.64 (2.59-2.70) / 4.45 (4.34-4.53) ms | 1.30 (1.27-1.32) / 2.64 (2.60-2.66) / 4.43 (4.41-4.59) ms | 1.02x / 1.00x / 1.00x (all 7: 0.88x-1.03x) |
+| Reverse `consume` (`b.rev`, all 35 rows: `get`, `assoc`, `dissoc`, `rkv`, `seq`) | `odd-1` `seq` 3.12 (3.06-3.43), `dissoc` 17.41, `assoc` 14.70 ms | `odd-1` `seq` 3.09 (3.04-3.20), `dissoc` 16.89, `assoc` 14.81 ms | 0.95x-1.03x (all 35 overlap) |
+| Forward `all` (`b.main`, all 35 consumer rows; `master` `odd-1` `assoc` 1.21x, `dissoc` 1.37x, `seq` 1.98x, `odd-16` `seq` 1.17x) | `odd-1` `assoc` 15.08 / `dissoc` 15.32 / `seq` 1.29; `odd-16` `seq` 2.49 ms | `odd-1` `assoc` 15.05 / `dissoc` 15.47 / `seq` 1.28; `odd-16` `seq` 2.53 ms | 0.98x-1.02x (all 35 overlap) |
+| Reverse `all` (`b.rev`, all 35 consumer rows) | `odd-1` `assoc` 14.26 / `dissoc` 16.67 / `seq` 3.10 ms | `odd-1` `assoc` 14.23 / `dissoc` 16.68 / `seq` 3.06 ms | 0.94x-1.01x (all 35 overlap or faster) |
+| Builders (`b.main all` / `b.rev all` vs. `5ab9d3e8`) | `even-4` 61.71 / 55.90; odd 42.14-433.13 / 40.42-443.61 ms | `even-4` 61.81 / 56.32; odd 32.97-373.93 / 31.31-373.51 ms | `even-4` 1.00x-1.01x; odd 0.77x-0.94x |
+| Builders (`b.main all` / `b.rev all` vs. `master 404b20ce`, load `3.13-3.67`) | `master` `odd-1` 33.32 / 31.40; `odd-8` 113.07 / 115.33; `odd-33` 372.35 / 373.02 ms | `b2f154ca` `odd-1` 33.00 / 31.45; `odd-8` 110.92 / 116.38; `odd-33` 371.07 / 371.76 ms | 0.97x-1.01x across all 14 rows (all overlap) |
+| Extended sizes `1 / 2 / 8 / 9 / 16 / 33` + `even-4`, all 6 consumers incl. `count` (`full-fwd` / `full-rev` vs. `5ab9d3e8`, load `3.52-3.85`) | `count` fwd 7.48-14.26 / rev 7.52-25.84; `s01-1` `seq` 1.45 / 3.11 ms | `count` fwd 7.53-14.37 / rev 7.45-25.74; `s01-1` `seq` 1.34 / 3.09 ms | fwd 0.87x-1.03x / rev 0.96x-1.09x (all 84 overlap or faster) |
+| Extended builders (`1 / even-4 / 2 / 8 / 9 / 16 / 33` vs. `master 404b20ce`, load `5.42`) | `master` 30.56 / 57.82 / 31.88 / 111.09 / 158.45 / 245.29 / 363.83 ms | `b2f154ca` 30.57 / 57.91 / 32.48 / 111.39 / 152.66 / 236.07 / 366.64 ms | 0.96x-1.02x across all 7 sizes (all overlap) |
+| Isolated per-shape consumers (`1 / 2 / 8 / 9 / 16 / 33`, all 6 consumers vs. `5ab9d3e8`, 5 rounds, load `3.18-4.00`) | `s01-1` `seq` 1.46, `s03-2` `assoc`/`dissoc`/`seq` 18.42 / 16.79 / 1.47 ms | `s01-1` `seq` 1.30, `s03-2` `assoc`/`dissoc`/`seq` 15.98 / 15.55 / 1.31 ms | 0.87x-1.11x across all 36 rows (all overlap or faster) |
 
 ## Build time and Node.js load time (unreserved)
 
@@ -485,6 +532,7 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      - Fix (`light-cljs-1203`): at `advanced`, direct 1-arity `(vec x)` calls route through `vecDirect` when `vec` is not replaced, core slots are runtime-only, and emitted program code defines no `IVector`, `IMapEntry`, `IReduce`, or `IIterable` implementation and references no `eduction`, `array-chunk`, `-chunked-first`, or escaping `chunk-first`/`chunk`. In `zip`, `rt$vecDirect(...)` now keeps `2` units (`807 B`: `vecDirect` `688 B` and `makeMap.vec` `119 B`) and demands none of `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, or map/set transients.
      - Fix (`light-cljs-1210`): `seqToMap` splits into `seqToMap.into` (`when: into`) and `seqToMap.direct` (`unless: into`), so `clojure.zip/up` no longer pulls `into`, `transduce`, or map/set transients through `rt$seqToMap(...)` (`154 -> 53` units, `26,220 -> 13,320 B`). `zip` drops from `118,236` (`117,561` pre-`1203`) to **`104,924` raw** (`-13,312 B` vs. `1203`, `-19,939 B` vs. baseline) and from `30,809` (`30,545` pre-`1203`) to **`27,954` `gzip -9`** (`-2,855 B` vs. `1203`, `-4,577 B` vs. baseline), `810 -> 709` runtime units (`116,311 -> 103,027` runtime bytes).
      - Fix (`light-cljs-1213`): `chunkReduce` loops to `chunk.end` and returns `call0(rf)` on empty 2-arity chunks (using ternary `init = i < end ? arr[i++] : call0(rf)`), `vecDirect` guards `-drop-first`/`.chunk`/`.-chunk` and also handles kind `18` (`ArrayChunk`) directly so string-keyed chunk access (`aget`, `unchecked-get`, `js/Reflect.get`) works at `advanced` without disabling `vecDirect`. Re-measured on release V8 binaries `481bccc4` (SHA-256 `b03d6a0cafde9766...`, load `9.71` unreserved) vs. `master` `6a6ff77a` (SHA-256 `3ac00cc34c183ee7...`, load `3.57` unreserved): `prn` (`28,747` / `8,606`), `math` (`28,480` / `8,675`), `core-protocols` (`69,692` / `20,201`), `datafy` (`95,650` / `26,873`), `baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`) are unchanged (`0 B`); `zip` (`104,924 -> 104,941` raw, `27,954 -> 27,981` `gzip -9`), `data` (`142,764 -> 142,781` raw, `38,529 -> 38,549` `gzip -9`), and `all-five` (`182,216 -> 182,233` raw, `49,337 -> 49,359` `gzip -9`) grow `+17 B` raw (`+20` to `+27 B` `gzip -9`; `chunkReduce` shrinks `-5 B` to `237-238 B`, `vecDirect` adds `+22 B` to `710-711 B`), with zero ratchet ceiling changes. Across 7 alternated rounds (load `5.66 -> 5.26` unreserved), isolated (`0.98x-1.02x`), 2-order mixed `vecDirect` (`0.97x-1.06x`), and 2-order mixed chunked walks (`1.00x-1.01x`) stay at parity with `master` with overlapping min-max ranges across every case.
+     - Fix (`light-cljs-1215`): `seqToMap.direct`'s `fin` constructs a fresh `new ArrayMapCell(s.a.length >> 1, s.a)` instead of mutating `s.b.cnt$LKEY` in place (and drops `b` from `s`), keeping `ArrayMapCell.cnt$LKEY` as V8 `const data field 0` and eliminating all 15 `dependent field type constness changed` deoptimizations in forward-order mixed-shape programs. Re-measured on release V8 binary `b2f154ca` (SHA-256 `f901cdeba564d15a...`, load `4.77` unreserved): `zip` drops `104,941 -> 104,940` raw (`-1 B`) and `27,981 -> 27,977` `gzip -9` (`-4 B`), `seq-to-map-destructuring` drops `57,738 -> 57,737` raw (`-1 B`) and `15,629 -> 15,624` `gzip -9` (`-5 B`), every other program is unchanged (`0 B` raw and `gzip -9`), zero ratchet ceilings change, and every consumer row across both shape orders and isolated runs measures within noise of pre-`1210` `5ab9d3e8` while all builder rows stay at parity with `master` `404b20ce`.
 4. **`datafy` (after `light-cljs-1202`, unchanged in `1203`: raw `95,650` vs. `100,196`, `-4,546 B`; `gzip -9` `26,873` vs. `21,718`, `+5,155 B`; baseline `109,883` / `30,972`):**
    - After `light-cljs-1201` (`-14,231 B` raw, `-4,094 B` `gzip -9`,
      `809 -> 706` runtime units, `108,392 -> 94,180` runtime bytes;
