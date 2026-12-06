@@ -725,34 +725,35 @@ and `b518f679` (SHA-256 `0727b24d7b672735...`):
 ### After splitting 2-arity `filter` and `remove` (`light-cljs-1205`)
 
 Re-measured with `bench.bb --only size --light-only --size-report` on the
-rebased `light-cljs-1205` release V8 build at commit `61d02481` (SHA-256
-`c43d12d43e24ccfc...`, 1-minute load `2.99` unreserved) against clean-export
-`master` `bcb51ec7` (SHA-256 `fbb3426dae8e7939...`); shadow-cljs `3.5.3`
-numbers are from the baseline table above. `prn` (`28,747` raw / `8,606`
+rebased `light-cljs-1205` clean-export release V8 build at commit `f2ed7442`
+(SHA-256 `e93b1ff9ed1fb85a...`, 1-minute load `7.37` unreserved) against
+clean-export `master` `bcb51ec7` (SHA-256 `fbb3426dae8e7939...`); shadow-cljs
+`3.5.3` numbers are from the baseline table above. `prn` (`28,747` raw / `8,606`
 `gzip -9`), `math` (`28,480` / `8,675`), `core-protocols` (`69,692` /
 `20,201`), `datafy` (`85,404` / `24,146`), `zip` (`104,940` / `27,977`),
 `baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`) are
 unchanged (`0` bytes difference raw and `gzip -9`); zero `advanced` benchmark
 rows or existing ratchet fixtures grew. Unoptimized `none`/`prepare` output
-grows by **`+1,662` shipped bytes** (`+2,401` annotated bytes in
-`src/js_runtime.js`) because `filter` keeps its inline lazy body alongside
-`filterSeq.unchunked`, `filterSeq.chunked`, `filterSeq.filter`, and
-`removeSeq`.
+grows by **`+1,512` shipped bytes** (`+2,242` annotated bytes in
+`src/js_runtime.js`) because `none`/`prepare` embed `OUT_DIR/js_runtime.js`
+whole (`build.rs` strips only `//@` lines and `src/source_map.rs::whole_runtime`
+maps non-header lines 1:1; manifest `when:`/`unless:` selection runs only at
+`advanced`).
 
 - **Standalone 2-arity `remove` (`(first (remove odd? '(1 2 3 4)))`):** drops
-  **`17,125` raw bytes** (`40,579 -> 23,454`, single-file fixture `23,459 B`,
-  ceiling `24,000`) and **`4,263` `gzip -9` bytes** (`10,305 -> 6,042`), cutting
+  **`17,164` raw bytes** (`40,579 -> 23,415`, single-file fixture `23,420 B`,
+  ceiling `24,000`) and **`4,255` `gzip -9` bytes** (`10,305 -> 6,050`), cutting
   the runtime slice from `266` of `2,356` units (`40,380` runtime bytes) to
-  `174` of `2,361` units (`23,255` runtime bytes) by selecting `removeSeq` ->
+  `174` of `2,361` units (`23,216` runtime bytes) by selecting `removeSeq` ->
   `filterSeq.unchunked` and omitting `complement`/`apply`, transducer units
   (`transform`, `reducingFunction`, `fixedFn1`, `fixedFn2`, `collectionArity`),
   and chunk/range units (`RangeCell`, `IntegerRangeCell`, `forceRangeChunk`,
   `ChunkedCons`, `ArrayChunkCell`, `isChunkedSeq`, `chunkFirst`, `chunkRest`,
   `chunkCons`, `ownedChunkFirst`, `ownedChunkRest`).
 - **Standalone 2-arity `filter` (`(first (filter odd? '(1 2 3 4)))`):** drops
-  **`10,401` raw bytes** (`33,703 -> 23,302`, single-file fixture `23,307 B`,
-  ceiling `24,000`) and **`2,442` `gzip -9` bytes** (`8,464 -> 6,022`), cutting
-  the runtime slice from `253` to `173` units (`33,504 -> 23,103` runtime
+  **`10,413` raw bytes** (`33,703 -> 23,290`, single-file fixture `23,295 B`,
+  ceiling `24,000`) and **`2,448` `gzip -9` bytes** (`8,464 -> 6,016`), cutting
+  the runtime slice from `253` to `173` units (`33,504 -> 23,091` runtime
   bytes).
 - **Both-arity, 1-arity-only, and value-use `filter` programs (`+0 B` growth):**
   because `post_walk_scan` tracks `keeps_full_filter`/`keeps_full_remove` and
@@ -763,69 +764,90 @@ grows by **`+1,662` shipped bytes** (`+2,401` annotated bytes in
   `filter-as-value` (`77,207 -> 77,207` raw / `20,340 -> 20,340` `gzip -9`,
   single-file `77,212 B`, ceiling `78,000`) are all byte-identical to `master`
   (`+0 B` raw and `gzip -9`, omitting `filterSeq`). `remove-both-arities` drops
-  **`6,420` raw bytes** (`76,049 -> 69,629`, `-1,694` `gzip -9`, `494 -> 483`
-  units) and `both-filter-and-remove` drops **`6,420` raw bytes**
-  (`76,082 -> 69,662`, `-1,692` `gzip -9`). Follow-up **`light-cljs-1216`**
+  **`6,395` raw bytes** (`76,049 -> 69,654`, `-1,686` `gzip -9`, `494 -> 483`
+  units) and `both-filter-and-remove` drops **`6,395` raw bytes**
+  (`76,082 -> 69,687`, `-1,686` `gzip -9`). Follow-up **`light-cljs-1216`**
   tracks folding single-alternative `let x; x = ...` manifest bindings in
   `src/runtime_slice.rs`.
-- **`data`** drops **`469` raw bytes** (`142,781 -> 142,312`, single-file
-  `141,886 B`, ceiling `143,000 -> 142,000`) and **`94` `gzip -9` bytes**
-  (`38,549 -> 38,455`), `943 -> 941` runtime units (`138,140 -> 137,673`
+- **`data`** drops **`614` raw bytes** (`142,781 -> 142,167`, single-file
+  `141,744 B`, ceiling `143,000 -> 141,900`) and **`123` `gzip -9` bytes**
+  (`38,549 -> 38,426`), `943 -> 941` runtime units (`138,140 -> 137,531`
   runtime bytes), dropping `remove`, `filter`, `complement`, `reducingFunction`,
   and `collectionArity`. (`transform`, `fixedFn1`, `fixedFn2`, and chunk/range
   units remain independently rooted by `rt$mapSeq(...)`, `rt$reduce(...)`,
   `rt$range(...)`, `rt$partial(...)`, and `rt$vectorOfTail(...)`.)
-- **`all-five`** drops **`466` raw bytes** (`168,207 -> 167,741`, single-file
-  `167,361 B`, ceiling `168,000 -> 167,500`) and **`120` `gzip -9` bytes**
-  (`46,539 -> 46,419`), `1,104 -> 1,102` runtime units (`159,525 -> 159,058`
+- **`all-five`** drops **`610` raw bytes** (`168,207 -> 167,597`, single-file
+  `167,219 B`, ceiling `168,000 -> 167,400`) and **`128` `gzip -9` bytes**
+  (`46,539 -> 46,411`), `1,104 -> 1,102` runtime units (`159,525 -> 158,916`
   runtime bytes).
 
-| Program | light-cljs `bcb51ec7` (`1204`) raw | light-cljs `61d02481` (`1205`) raw | shadow-cljs raw | light-cljs `bcb51ec7` `gzip -9` | light-cljs `61d02481` `gzip -9` | shadow-cljs `gzip -9` |
+| Program | light-cljs `bcb51ec7` (`1204`) raw | light-cljs `f2ed7442` (`1205`) raw | shadow-cljs raw | light-cljs `bcb51ec7` `gzip -9` | light-cljs `f2ed7442` `gzip -9` | shadow-cljs `gzip -9` |
 |---|---:|---:|---:|---:|---:|---:|
-| `data` | 142,781 | 142,312 | 113,587 | 38,549 | 38,455 | 23,969 |
-| `all-five` | 168,207 | 167,741 | 121,229 | 46,539 | 46,419 | 26,295 |
-| `remove-2arity-list` (`debug compile`) | 40,579 | 23,454 | — | 10,305 | 6,042 | — |
-| `filter-2arity-list` (`debug compile`) | 33,703 | 23,302 | — | 8,464 | 6,022 | — |
+| `data` | 142,781 | 142,167 | 113,587 | 38,549 | 38,426 | 23,969 |
+| `all-five` | 168,207 | 167,597 | 121,229 | 46,539 | 46,411 | 26,295 |
+| `remove-2arity-list` (`debug compile`) | 40,579 | 23,415 | — | 10,305 | 6,050 | — |
+| `filter-2arity-list` (`debug compile`) | 33,703 | 23,290 | — | 8,464 | 6,016 | — |
 | `filter-both-arities` (`debug compile`) | 69,463 | 69,463 | — | 18,318 | 18,318 | — |
 | `filter-1arity-only` (`debug compile`) | 68,661 | 68,661 | — | 18,009 | 18,009 | — |
 | `filter-as-value` (`debug compile`) | 77,207 | 77,207 | — | 20,340 | 20,340 | — |
-| `remove-both-arities` (`debug compile`) | 76,049 | 69,629 | — | 20,062 | 18,368 | — |
+| `remove-both-arities` (`debug compile`) | 76,049 | 69,654 | — | 20,062 | 18,376 | — |
 
-#### `filter`/`remove` isolated, consumer, and mixed-program timings (`61d02481` vs. `bcb51ec7`, 7 alternated rounds, load `3.33 -> 2.87` unreserved)
+#### V8 diagnosis and 11-round mixed-order timings (`f2ed7442` vs. `bcb51ec7`, load `6.41 -> 4.32` unreserved)
 
-Measured with Node.js `v26.12.1` across 7 alternated rounds comparing fresh
-clean-export release V8 binaries `bcb51ec7` (SHA-256 `fbb3426dae8e7939...`) and
-`61d02481` (SHA-256 `c43d12d43e24ccfc...`) across 68 cases covering multi-arity
-`(fn ([x] ...) ([x y] ...))`, single-arity `odd?`, keyword `:a`, set, and map
-predicates over lists, vectors, ranges, and chunked/unchunked lazy seqs (exact
-checksum match on all 68 rows; `0` constness `--trace-deopt` lines and fewer
-total deopts than `master` in all four mixed orders: `mixed-2arity-A` `38 -> 34`,
-`mixed-2arity-B` `40 -> 37`, `mixed-full-A` `43 -> 39`, `mixed-full-B` `38 -> 33`).
-Passing resolved `p1 = typeof pred === "function" && pred.call === fnCall ?
-pred.cljs$core$IFn$_invoke$arity$1 || pred : null` as an optional 3rd parameter
-of `filterSeq` keeps one flat closure context (avoiding nested `step` context
-hops) and resolves the 1-arity slot once per `filter`/`remove` call without
-pulling `fixedFn1`; keeping one monomorphic negated arrow in `remove` keeps
-`filter`'s transducer callback monomorphic:
+V8 diagnostics (`--trace-deopt`, `--log-ic`, `--trace-turbo-inlining`, and
+`--print-bytecode`) identified three mechanisms behind the mixed-order
+slowdowns observed on the earlier `61d02481` revision:
 
-- **Solo multi-arity predicate over 200-item list (`filterSeq.unchunked`):**
-  `solo-f-mp-list200` `54.60 (53.75-56.98) -> 39.99 (39.07-41.09) ms` (**`0.73x`**);
-  `solo-r-mp-list200` `77.71 (75.91-80.41) -> 43.13 (41.74-44.53) ms` (**`0.55x`**).
-- **Isolated unchunked 2-arity (`filterSeq.unchunked`, list + lazy seq, `odd?` + multi-arity):**
-  `filter` **`0.80x-0.83x`** (`u-f-odd-list` `23.21 -> 18.56 ms`, `u-f-mp-list` `21.53 -> 17.88 ms`, `u-f-mp-lazy` `25.10 -> 20.49 ms`);
-  `remove` **`0.58x-0.75x`** (`u-r-odd-list` `27.81 -> 19.03 ms`, `u-r-mp-list` `30.54 -> 17.60 ms`, `u-r-mp-lazy` `34.02 -> 21.11 ms`).
-- **Isolated chunked 2-arity (`filterSeq.chunked` + `removeSeq`, all 5 predicates x vector/list/range/chunked-lazy):**
-  `filter` `0.69x-1.01x` on 9/10 cases (`c-f-odd-vec` `0.83x`, `c-f-mp-vec` `0.69x`, `c-f-mp-list` `0.95x`, `c-f-odd-rng` `1.00x`, `c-f-mp-rng` `0.69x`, `c-f-kw-list` `0.81x`, `c-f-set-list` `0.77x`, `c-f-map-list` `0.69x`, `c-f-lazy-ch` `1.01x`), with `1/68` non-overlapping slower case on `c-f-kw-vec` (`7.88 (7.69-8.22) -> 8.60 (8.48-8.81) ms`, `1.09x`, `+0.72 ms` when `:a` is the first `p1 === null` predicate after five function-predicate benchmarks; isolated `solo-f-kw-vec200` across 7 alternated rounds overlaps at `13.49 (13.34-13.93) -> 14.24 (13.69-15.43) ms`, `1.06x`);
-  `remove` **`0.56x-0.94x`** on all 10/10 cases (`c-r-odd-vec` `0.58x`, `c-r-mp-vec` `0.56x`, `c-r-mp-list` `0.80x`, `c-r-kw-vec` `0.81x`, `c-r-kw-list` `0.94x`, `c-r-set-list` `0.89x`, `c-r-map-list` `0.83x`, `c-r-lazy-ch` `0.89x`).
-- **Isolated 1-arity transducers (`into []` over vector with `odd?` + multi-arity, `transduce` over range):**
-  `filter` `1.00x-1.02x` (`xf-f-odd-vec` `1.02x`, `xf-f-mp-vec` `1.00x`, `xf-f-transduce` `1.00x`);
-  `remove` `0.98x-1.01x` (`xf-r-odd-vec` `0.98x`, `xf-r-mp-vec` `1.01x`, `xf-r-transduce` `0.99x`).
-- **Mixed 2-arity programs (`filterSeq.chunked` + `removeSeq`, all 5 predicates, two orders, `0/16` non-overlapping slower):**
-  Order A `0.70x-1.01x` (`m2A-f-mp-list` `0.92x`, `m2A-r-mp-list` `0.70x`, `m2A-f-odd-vec` `0.86x`, `m2A-f-kw-list` `1.01x`, `m2A-f-set-list` `0.98x`, `m2A-f-map-list` `0.92x`, `m2A-r-rng-into` `0.87x`);
-  Order B `0.61x-1.06x` (`m2B-r-rng-into` `0.67x`, `m2B-f-map-list` `1.06x`, `m2B-f-set-list` `1.06x`, `m2B-f-kw-list` `0.99x`, `m2B-r-odd-vec` `0.61x`, `m2B-f-odd-vec` `1.03x`, `m2B-r-mp-list` `0.77x`, `m2B-f-mp-list` `0.85x`).
-- **Mixed full programs (1-arity + 2-arity `filter`/`remove` + `comp`, two orders, `0/16` non-overlapping slower):**
-  Order A `0.81x-1.04x` (`mfA-2f-mp-list` `0.99x`, `mfA-2r-mp-list` `0.94x`, `mfA-xf-f` `1.02x`, `mfA-xf-r` `0.99x`, `mfA-xf-comp` `1.00x`);
-  Order B `0.80x-1.02x` (`mfB-xf-r` `0.99x`, `mfB-xf-f` `0.99x`, `mfB-xf-comp` `0.99x`, `mfB-2r-vec` `0.80x`, `mfB-2f-mp-list` `0.99x`).
+1. **`filterSeq.chunked` (`filter :a` over vector `1.15-1.19x` after function
+   predicates):** reassigning `p1` (`if (p1 === undefined) p1 = ...`) made `p1`
+   a mutable context slot (`LdaCurrentContextSlotNoCell`) reloaded and branched
+   on every chunk element; sharing `pred.call` across the chunked and unchunked
+   branches inside the same thunk merged their `GetNamedProperty "call"`
+   feedback vector slot (`FBV[15]`); and even splitting `if (f)` outside the
+   chunk loop prevented TurboFan from inlining `Keyword.prototype.call` when
+   `else` had lower call weight after function predicates. Matching `master`'s
+   exact single chunk loop (`pred.call(null, v)`) and unchunked `call1(pred,
+   value)` inside a named function expression `function filterSeqChunked`
+   restores TurboFan inlining of `Keyword.prototype.call`, eliminates `let` TDZ
+   checks on recursive calls, and resolves `arity$1` on realization (matching
+   `master`).
+2. **`removeSeq` (`remove :a` over list `1.10x`, `remove odd?` over unchunked
+   lazy seq `1.11x`):** allocating two distinct arrow closures in `removeSeq`
+   plus dispatching all functions through `p1(value)` made the predicate call
+   site megamorphic across single-arity fns, multi-arity fns, and both negating
+   arrows. Using a single `m1 = x => !truth(fn.call(null, x))` wrapped in
+   `neg = function (x) { return m1(x); }` with `neg.cljs$core$IFn$_invoke$arity$1
+   = m1` keeps one monomorphic negator shape.
+3. **`remove` in full programs (`remove :a` over list `1.06x`, and `filter
+   odd-map` over list `1.05-1.08x` when `.arity$1` was attached directly onto
+   `neg`):** omitting `.arity$1` on 2-arity `remove` bypassed `call1`'s fast
+   path, while attaching `.arity$1 = neg` directly onto `neg` introduced a 5th
+   hidden-class map into `call1`'s shared `"call"` `LoadIC` (pushing `PersistentHashMap`
+   from 4-way polymorphic `P->P` to megamorphic `P->N`). Keeping `m1` a plain
+   property-free arrow (exact same hidden class as `master`'s `complement`
+   `m1`) and attaching `neg.cljs$core$IFn$_invoke$arity$1 = m1` keeps `call1`
+   polymorphic at 4 maps and matches `master`'s `"fn.call is not a function"`
+   error text at `none`/`prepare`.
+
+Measured with Node.js `v26.12.1` across **11 alternated rounds** comparing fresh
+clean `git archive` release V8 binaries `bcb51ec7` (SHA-256 `fbb3426dae8e7939...`)
+and `f2ed7442` (SHA-256 `e93b1ff9ed1fb85a...`, distinct from both `bcb51ec7` and
+prior `61d02481` `c43d12d43e24ccfc...`) across **94 cases** covering all 9
+predicate kinds (single-arity `odd?`, multi-arity `mp`, JS `Function`, keyword
+`:a`, set, map, `Var`, `deftype IFn`, multimethod) over all 5 collection kinds
+(list, vector, range, chunked lazy seq, unchunked lazy seq), isolated and in
+both mixed orders (`0/94` non-overlapping slower; exact checksum match on `94/94`):
+
+| Suite / case (`11` alternated rounds, load `6.41 -> 4.32` unreserved) | `bcb51ec7` median (range) | `f2ed7442` median (range) | Ratio |
+|---|---:|---:|---:|
+| Solo unchunked (`filterSeq.unchunked` / `removeSeq`): `f-mp-list` / `r-mp-list` / `f-odd-list` / `r-odd-lazy` | 30.17 / 42.13 / 28.25 / 36.03 ms | 24.71 / 35.30 / 23.36 / 29.56 ms | **0.82x / 0.84x / 0.83x / 0.82x** |
+| Solo chunked: `f-kw-vec` / `r-kw-list` | 12.99 (12.57-13.24) / 25.33 (24.51-25.98) ms | 12.87 (12.63-13.78) / 24.37 (23.21-32.17) ms | 0.99x / 0.96x |
+| Mixed 2-arity Order B (fn-first, 9 rows): `f-kw-vec` / `r-kw-list` / `r-odd-lazy` / `r-odd-vec` | 9.88 (9.76-11.50) / 34.82 (34.10-37.09) / 35.68 (35.04-37.97) / 36.97 ms | 9.88 (9.67-12.55) / 36.17 (33.76-38.55) / 35.60 (35.15-39.86) / 30.10 ms | 1.00x / 1.04x (overlap) / 1.00x / **0.81x** (all 9: 0.81x-1.04x) |
+| Mixed 2-arity Order A (kw-first, 9 rows): `f-kw-vec` / `r-kw-list` / `r-odd-lazy` / `r-odd-vec` | 11.46 / 31.67 / 40.71 / 37.57 ms | 11.28 / 31.22 / 40.55 / 32.28 ms | 0.98x / 0.99x / 1.00x / **0.86x** (all 9: 0.86x-1.02x) |
+| Full program Order B (1-arity + 2-arity, 13 rows): `r-kw-list` / `f-kw-vec` / `r-odd-lazy` / `f-map-list` / `r-odd-vec` | 40.49 (40.10-41.31) / 9.37 / 41.28 / 25.40 / 36.14 ms | 40.57 (40.02-41.56) / 9.47 / 41.52 / 25.76 / 30.44 ms | 1.00x / 1.01x / 1.01x / 1.01x / **0.84x** (all 13: 0.84x-1.02x) |
+| Full program Order A (1-arity + 2-arity, 13 rows): `r-kw-list` / `f-kw-vec` / `r-odd-lazy` / `f-map-list` / `r-odd-vec` | 34.29 / 9.84 / 43.79 / 20.60 / 36.72 ms | 34.22 / 9.84 / 43.12 / 20.58 / 31.06 ms | 1.00x / 1.00x / 0.98x / 1.00x / **0.85x** (all 13: 0.85x-1.01x) |
+| Mixed 2-arity all-9-predicates Order B (22 rows: `odd?`, `mp`, JS fn, `:a`, set, map, `Var`, `deftype IFn`, `defmulti` x vec/rng/ch/list/lazy) | `f-kw-vec` 13.12, `r-kw-list` 32.77, `r-odd-lazy` 33.35, `f-var-list` 64.93, `f-dt-list` 50.04, `f-mm-list` 11.83 ms | `f-kw-vec` 13.07, `r-kw-list` 32.55, `r-odd-lazy` 33.05, `f-var-list` 65.56, `f-dt-list` 50.00, `f-mm-list` 11.86 ms | **0.84x-1.02x** across all 22 rows (`0/22` slower) |
+| Mixed 2-arity all-9-predicates Order A (22 rows, non-fn first) | `f-kw-vec` 12.80, `r-kw-list` 27.57, `r-odd-lazy` 34.87, `f-var-list` 64.63, `f-dt-list` 48.45, `f-mm-list` 11.09 ms | `f-kw-vec` 12.50, `r-kw-list` 27.09, `r-odd-lazy` 34.84, `f-var-list` 64.28, `f-dt-list` 48.26, `f-mm-list` 10.90 ms | **0.85x-1.00x** across all 22 rows (`0/22` slower) |
 
 ## Build time and Node.js load time (unreserved)
 
@@ -966,19 +988,19 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      `rt$assocSite(...)` (`253` units, `34,542 B`), and
      `rt$collectionWithMeta(...)` (`16` units, `3,665 B`; follow-up:
      **`light-cljs-1207`**).
-5. **`data` (after `light-cljs-1205`: raw `142,312` vs. `113,587`, `+28,725 B`; `gzip -9` `38,455` vs. `23,969`, `+14,486 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1205`: raw `167,741` vs. `121,229`, `+46,512 B`; `gzip -9` `46,419` vs. `26,295`, `+20,124 B`; baseline `185,924` / `50,432`):**
+5. **`data` (after `light-cljs-1205`: raw `142,167` vs. `113,587`, `+28,580 B`; `gzip -9` `38,426` vs. `23,969`, `+14,457 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1205`: raw `167,597` vs. `121,229`, `+46,368 B`; `gzip -9` `46,411` vs. `26,295`, `+20,116 B`; baseline `185,924` / `50,432`):**
    - After `light-cljs-1201`, `light-cljs-1202`, `light-cljs-1203`, `light-cljs-1210`, `light-cljs-1213`, `light-cljs-1215`, `light-cljs-1214`, `light-cljs-1206`, `light-cljs-1204`, and `light-cljs-1205` (`data`:
      `1,149 -> 1,052 -> 1,042 -> 943 -> 941` runtime units, `167,619 -> 156,006 ->
-     154,656 -> 138,124 -> 138,140 -> 137,673` runtime bytes; `all-five`:
+     154,656 -> 138,124 -> 138,140 -> 137,531` runtime bytes; `all-five`:
      `1,231 -> 1,211 -> 1,213 -> 1,214 -> 1,116 -> 1,111 -> 1,104 -> 1,102` units,
      `177,209 -> 172,689 -> 172,731 -> 173,538 -> 173,528 -> 160,951 ->
-     160,171 -> 159,525 -> 159,058` runtime bytes, `-12,618 B` raw / `-2,435 B`
+     160,171 -> 159,525 -> 158,916` runtime bytes, `-12,618 B` raw / `-2,435 B`
      `gzip -9` in `1214`, `-786 B` raw / `-165 B` `gzip -9` in `1206`, `-622 B`
-     raw / `-220 B` `gzip -9` in `1204`, then `-469 B` / `-466 B` raw in `1205`
+     raw / `-220 B` `gzip -9` in `1204`, then `-614 B` / `-610 B` raw in `1205`
      as 2-arity `filter`/`remove` lower to `filterSeq`/`removeSeq` and drop
      `remove`, `filter`, `complement`, `reducingFunction`, and
      `collectionArity`), the remaining size comes from:
-     - `rt$remove(...)` — **FIXED in `light-cljs-1205`**: standalone 2-arity `remove` (`-17,125 B` raw / `-4,263 B` `gzip -9`, `266 -> 174` units) and `filter` (`-10,401 B` raw / `-2,442 B` `gzip -9`, `253 -> 173` units) select `filterSeq.unchunked` and drop `complement`/`apply`, transducers, and chunk/range units; `data` (`-469 B` raw / `-94 B` `gzip -9`) and `all-five` (`-466 B` raw / `-120 B` `gzip -9`) drop `remove`, `filter`, `complement`, `reducingFunction`, and `collectionArity` (the earlier 99-unit attribution in `data`/`all-five` was a first-root ordering artifact; `transform`/`fixedFn1`/`fixedFn2` and chunk/range units remain independently rooted by `rt$mapSeq(...)`, `rt$reduce(...)`, `rt$range(...)`, `rt$partial(...)`, and `rt$vectorOfTail(...)`). Follow-up for folding single-alternative `let x; x = ...` manifest bindings: **`light-cljs-1216`**.
+     - `rt$remove(...)` — **FIXED in `light-cljs-1205`**: standalone 2-arity `remove` (`-17,164 B` raw / `-4,255 B` `gzip -9`, `266 -> 174` units) and `filter` (`-10,413 B` raw / `-2,448 B` `gzip -9`, `253 -> 173` units) select `filterSeq.unchunked` and drop `complement`/`apply`, transducers, and chunk/range units; `data` (`-614 B` raw / `-123 B` `gzip -9`) and `all-five` (`-610 B` raw / `-128 B` `gzip -9`) drop `remove`, `filter`, `complement`, `reducingFunction`, and `collectionArity` (the earlier 99-unit attribution in `data`/`all-five` was a first-root ordering artifact; `transform`/`fixedFn1`/`fixedFn2` and chunk/range units remain independently rooted by `rt$mapSeq(...)`, `rt$reduce(...)`, `rt$range(...)`, `rt$partial(...)`, and `rt$vectorOfTail(...)`). Follow-up for folding single-alternative `let x; x = ...` manifest bindings: **`light-cljs-1216`**.
      - `rt$disj` (`100` units, `14,826 B` in `data` / `92` units, `13,952 B` in `all-five`) and `rt$assocSite(...)` (`194` units, `28,884 B` in `data` / `221` units, `34,725 B` in `all-five`): `disjOf` unconditionally requires `setDisjoin` (`PersistentHashSetValue`, `setPrototype`, `PersistentHashSetValue.reduceSlot`, `lookup.sets`, `hashNodeAssoc`, `hashNodeRemove`) and `dissoc` (which in turn activates `arrayMapDissoc` and `hashMapDissoc` on `PersistentArrayMapValue`/`PersistentHashMapValue`), and `collectionWithMeta` (reached via `assocSite`) unconditionally requires `setQueueCopy`, `vectorCellCopy`, `mapCellCopy`, `vars`, `metaFunctions`, and `reifyCells`. Follow-up: **`light-cljs-1207`**.
      - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).
      - Note on property names: keyed runtime property names are already given short per-build names at `advanced` (`light-cljs-1048`); in `data`, only `120` unkeyed host-facing `cljs$*` names (`cljs$lang$maxFixedArity`, `cljs$core$IFn$_invoke$arity$N`, `cljs$lang$applyTo`, and protocol lookup keys) appear, totalling `3,446` raw bytes.
