@@ -74,6 +74,98 @@ pub(crate) trait Interpreter {
     }
     /// Apply `action`; an error stops the compilation.
     fn apply(&mut self, action: Action) -> Result<(), EvalDiagnostic>;
+    /// Enter a nested namespace load whose actions commit independently of an
+    /// enclosing buffered reload.
+    fn enter_nested_load(&mut self) {}
+    /// Leave a nested namespace load entered with [`Self::enter_nested_load`].
+    fn exit_nested_load(&mut self) {}
+    /// Record the `(namespace, name)` Vars defined by the unit about to be
+    /// passed to [`Self::apply`].
+    fn record_defined(&mut self, _names: &[(String, String)]) {}
+}
+
+enum BufferedAction {
+    Other(Action),
+    Load {
+        units: Vec<Unit>,
+        defined: Vec<String>,
+    },
+}
+
+/// Buffers the actions of one namespace while it is being reloaded so a
+/// mid-file compile error delivers no partial units to the runtime, and a
+/// mid-file runtime error reports exactly which Vars executed. Nested
+/// namespace loads pass straight through to `inner` because they commit
+/// independently.
+struct ReloadBuffer<'a> {
+    inner: &'a mut dyn Interpreter,
+    namespace: String,
+    nested_depth: usize,
+    pending_defined: Vec<String>,
+    buffered: Vec<BufferedAction>,
+}
+
+impl<'a> ReloadBuffer<'a> {
+    fn new(inner: &'a mut dyn Interpreter, namespace: &str) -> Self {
+        Self {
+            inner,
+            namespace: namespace.to_owned(),
+            nested_depth: 0,
+            pending_defined: Vec::new(),
+            buffered: Vec::new(),
+        }
+    }
+    fn into_actions(self) -> Vec<BufferedAction> {
+        self.buffered
+    }
+}
+
+impl Interpreter for ReloadBuffer<'_> {
+    fn begin_form(&mut self) -> Result<(), EvalDiagnostic> {
+        if self.nested_depth > 0 {
+            self.inner.begin_form()
+        } else {
+            Ok(())
+        }
+    }
+    fn enter_nested_load(&mut self) {
+        self.nested_depth += 1;
+    }
+    fn exit_nested_load(&mut self) {
+        debug_assert!(self.nested_depth > 0);
+        self.nested_depth -= 1;
+    }
+    fn record_defined(&mut self, names: &[(String, String)]) {
+        if self.nested_depth == 0 {
+            self.pending_defined.extend(
+                names
+                    .iter()
+                    .filter(|(ns, _)| ns == &self.namespace)
+                    .map(|(_, name)| name.clone()),
+            );
+        } else {
+            self.inner.record_defined(names);
+        }
+    }
+    fn apply(&mut self, action: Action) -> Result<(), EvalDiagnostic> {
+        if self.nested_depth > 0 {
+            return self.inner.apply(action);
+        }
+        match action {
+            Action::Error(_) => self.inner.apply(action),
+            Action::Load(units) => {
+                self.buffered.push(BufferedAction::Load {
+                    units,
+                    defined: std::mem::take(&mut self.pending_defined),
+                });
+                Ok(())
+            }
+            other => {
+                self.buffered.push(BufferedAction::Other(other));
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The interpreter of the collecting methods: keeps every action, merging
@@ -193,6 +285,8 @@ type Registration = (Option<RuntimeReaderNamespace>, usize, u64);
 /// definitions after those, so that a `def`'s unit does not grow with the
 /// session (light-cljs-366).
 type Registrations = Vec<(String, Registration, Option<usize>)>;
+
+type AnalyzedForm = (Unit, crate::Program, Registrations, Vec<(String, String)>);
 
 impl DevSession {
     /// A session compiler configured by the compiler fields of `options`:
@@ -822,7 +916,7 @@ impl DevSession {
                 compiler
                     .host
                     .restore_namespace_macros(namespace, saved_macros);
-                compiler.restore_namespace_vars(namespace, saved_vars, &defined);
+                compiler.restore_namespace_vars(namespace, saved_vars, &defined, &HashSet::new());
             } else {
                 let mut deleted: Vec<String> =
                     prev_file_vars.difference(&defined).cloned().collect();
@@ -1301,7 +1395,7 @@ impl DevSession {
             return self.drain_lazy(to);
         }
         self.poll()?;
-        let (unit, program, registration) = self.analyze_loaded(form)?;
+        let (unit, program, registration, defined) = self.analyze_loaded(form)?;
         self.flush_warnings(form, to)?;
         if !program.lazy_targets.is_empty() && !self.loaded.borrow().contains(LAZY_NAMESPACE) {
             // A loadable needs no require of `light.lazy`, but its type must
@@ -1330,6 +1424,7 @@ impl DevSession {
             // The registrations are recorded for every namespace touched.
             self.compiler.borrow_mut().clear_touched();
         }
+        to.record_defined(&defined);
         let applied = to.apply(match mode {
             Mode::Repl => Action::Invoke(unit),
             Mode::Load => Action::Load(vec![unit]),
@@ -1368,10 +1463,7 @@ impl DevSession {
     /// as `compile --entry` completes a namespace's units at its end
     /// (light-cljs-360). A file that compiles form by form is analyzed once,
     /// as before.
-    fn analyze_loaded(
-        &self,
-        form: &Form,
-    ) -> Result<(Unit, crate::Program, Registrations), EvalDiagnostic> {
+    fn analyze_loaded(&self, form: &Form) -> Result<AnalyzedForm, EvalDiagnostic> {
         if self.uses_macros_ahead_of_declared(form) {
             // Before the form's macros run, so that each runs once; a failure
             // is the form's own again below.
@@ -1485,11 +1577,7 @@ impl DevSession {
     /// fragment it was emitted from and what the unit registers
     /// ([`Self::changed_registrations`]): with `adding`, of a namespace
     /// the runtime has the reader context of, only the definitions it adds.
-    fn analyze(
-        &self,
-        form: &Form,
-        adding: bool,
-    ) -> Result<(Unit, crate::Program, Registrations), EvalDiagnostic> {
+    fn analyze(&self, form: &Form, adding: bool) -> Result<AnalyzedForm, EvalDiagnostic> {
         // The session's retained expressions, which the form's program
         // starts with.
         let retained = self
@@ -1512,18 +1600,19 @@ impl DevSession {
             })?;
         // A REPL definition of a previously deleted Var stops unbinding it on
         // subsequent watch steps; file reloads update `unbound_vars` on commit.
-        {
+        let defined = {
             let mut compiler = self.compiler.borrow_mut();
             let defined = compiler.take_last_defined();
             if !compiler.in_file_load() && !defined.is_empty() {
                 let mut unbound = self.unbound_vars.borrow_mut();
-                for (ns, name) in defined {
-                    if let Some(names) = unbound.get_mut(&ns) {
-                        names.remove(&name);
+                for (ns, name) in &defined {
+                    if let Some(names) = unbound.get_mut(ns) {
+                        names.remove(name);
                     }
                 }
             }
-        }
+            defined
+        };
         let namespace = self.namespace();
         let registration = if self.registering.get() {
             self.changed_registrations(&program)
@@ -1569,7 +1658,7 @@ impl DevSession {
             location: form.span(),
             mapping: Some(mapping),
         };
-        Ok((unit, program, registration))
+        Ok((unit, program, registration, defined))
     }
     /// The namespaces of `program`, a form's fragment, that a unit of it
     /// registers, each with what it registers: those whose reader context or
@@ -1683,6 +1772,18 @@ impl DevSession {
         lazy: bool,
         to: &mut dyn Interpreter,
     ) -> Result<(), EvalDiagnostic> {
+        to.enter_nested_load();
+        let outcome = self.load_requests_inner(requests, location, lazy, to);
+        to.exit_nested_load();
+        outcome
+    }
+    fn load_requests_inner(
+        &self,
+        requests: Vec<LoadRequest>,
+        location: &SourceSpan,
+        lazy: bool,
+        to: &mut dyn Interpreter,
+    ) -> Result<(), EvalDiagnostic> {
         for request in requests {
             let name = String::from_utf16_lossy(request.namespace.name());
             // Whether a `:reload-all` that is loading has loaded it already.
@@ -1699,7 +1800,7 @@ impl DevSession {
             }
             if request.reload == Reload::All && reloaded.is_none() {
                 *self.reload_all.borrow_mut() = Some(HashSet::new());
-                let result = self.load_requests(vec![request], location, lazy, to);
+                let result = self.load_requests_inner(vec![request], location, lazy, to);
                 *self.reload_all.borrow_mut() = None;
                 result?;
                 continue;
@@ -1766,10 +1867,21 @@ impl DevSession {
             self.loading.borrow_mut().push(name.clone());
             let previous_exempt = self.compiler.borrow_mut().host.set_budget_exempt(bundled);
             self.compiler.borrow_mut().begin_file_load(&name);
-            let result = if source.compile_half.is_some() {
-                self.run_two_file_source(&name, &source, location, to)
+            let (result, buffered) = if reloading {
+                let mut buffer = ReloadBuffer::new(to, &name);
+                let result = if source.compile_half.is_some() {
+                    self.run_two_file_source(&name, &source, location, &mut buffer)
+                } else {
+                    self.run_source(&source, Mode::Load, &mut buffer)
+                };
+                (result, Some(buffer.into_actions()))
             } else {
-                self.run_source(&source, Mode::Load, to)
+                let result = if source.compile_half.is_some() {
+                    self.run_two_file_source(&name, &source, location, to)
+                } else {
+                    self.run_source(&source, Mode::Load, to)
+                };
+                (result, None)
             };
             let defined = self.compiler.borrow_mut().end_file_load();
             self.compiler
@@ -1779,21 +1891,75 @@ impl DevSession {
             self.loading.borrow_mut().pop();
             if result.is_err() {
                 if let Some((saved_macros, saved_vars)) = saved_reload {
+                    // Deliver any warnings gathered before the failure, while
+                    // dropping buffered Load/Namespace actions so the runtime
+                    // stays untouched and matches full compiler rollback.
+                    for item in buffered.unwrap_or_default() {
+                        if let BufferedAction::Other(action @ Action::Warnings(_)) = item {
+                            to.apply(action)?;
+                        }
+                    }
                     let mut compiler = self.compiler.borrow_mut();
                     compiler.host.restore_namespace_macros(&name, saved_macros);
-                    compiler.restore_namespace_vars(&name, saved_vars, &defined);
-                } else if !defined.is_empty() {
-                    self.compiler.borrow_mut().restore_namespace_vars(
-                        &name,
-                        Default::default(),
-                        &defined,
-                    );
+                    compiler.restore_namespace_vars(&name, saved_vars, &defined, &HashSet::new());
+                    drop(compiler);
+                    self.forget_registrations();
                 }
                 self.compiler.borrow_mut().set_namespace(&namespace);
                 to.apply(Action::Namespace(namespace))?;
                 return result;
             }
             if let Some((_, saved_vars)) = saved_reload {
+                let mut ran_defined = HashSet::new();
+                let mut flush_error = None;
+                for item in buffered.unwrap_or_default() {
+                    match item {
+                        BufferedAction::Other(action) => {
+                            if let Err(err) = to.apply(action) {
+                                flush_error = Some(err);
+                                break;
+                            }
+                        }
+                        BufferedAction::Load {
+                            units,
+                            defined: unit_defined,
+                        } => {
+                            if let Err(err) =
+                                to.begin_form().and_then(|()| to.apply(Action::Load(units)))
+                            {
+                                flush_error = Some(err);
+                                break;
+                            }
+                            ran_defined.extend(unit_defined);
+                        }
+                    }
+                }
+                if let Some(err) = flush_error {
+                    // Keep compiler state for forms that already ran in the
+                    // runtime; restore untouched old Vars and discard forms
+                    // that never ran.
+                    let not_ran: HashSet<String> =
+                        defined.difference(&ran_defined).cloned().collect();
+                    {
+                        let mut compiler = self.compiler.borrow_mut();
+                        compiler.restore_namespace_vars(&name, saved_vars, &not_ran, &ran_defined);
+                        compiler.sync_reader_macros(&name);
+                    }
+                    if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&name) {
+                        for var in &ran_defined {
+                            unbound.remove(var);
+                        }
+                    }
+                    let mut kept_file_vars = prev_file_vars;
+                    kept_file_vars.extend(ran_defined);
+                    self.file_vars
+                        .borrow_mut()
+                        .insert(name.clone(), kept_file_vars);
+                    self.forget_registrations();
+                    self.compiler.borrow_mut().set_namespace(&namespace);
+                    to.apply(Action::Namespace(namespace))?;
+                    return Err(err);
+                }
                 let mut deleted: Vec<String> =
                     prev_file_vars.difference(&defined).cloned().collect();
                 deleted.sort_unstable();

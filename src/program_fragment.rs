@@ -520,6 +520,7 @@ fn append_impl(
             let existing = &mut target.globals[index];
             if global.declared {
                 existing.declared = true;
+                existing.unbound = false;
                 existing.type_descriptor = global.type_descriptor;
                 existing.constant = global.constant;
                 existing.define = global.define;

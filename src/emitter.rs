@@ -3075,7 +3075,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 {
                     if retained(id.0) {
                         let global = &program.globals[id.0];
-                        if global.declared {
+                        if !global.unbound {
                             bindings
                                 .entry(&global.namespace)
                                 .or_default()
@@ -3086,7 +3086,7 @@ impl<'a, 's> Emitter<'a, 's> {
             }
         } else if register_namespaces {
             for (id, global) in program.globals.iter().enumerate() {
-                if retained(id) && global.declared {
+                if retained(id) && !global.unbound {
                     bindings
                         .entry(&global.namespace)
                         .or_default()

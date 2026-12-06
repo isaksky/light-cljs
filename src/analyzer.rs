@@ -2324,6 +2324,9 @@ pub struct GlobalBinding {
     pub type_descriptor: bool,
     /// Existence probes may reserve storage before an actual definition.
     pub declared: bool,
+    /// Removed on a dev watch or REPL reload. Always `false` in release builds
+    /// and for globals never unbound by a reload (such as `exists?` reservations).
+    pub unbound: bool,
     pub constant: bool,
     /// Defined by `goog-define`: a `constant` whose literal initializer a build
     /// may replace (`ApplicationOptions::defines`, `--define`).
@@ -3546,6 +3549,47 @@ pub(crate) fn extend_declared_arities(
     extend_arities(program, from..program.exprs.len(), arities);
 }
 
+/// Replace/update `arities` for every definition in `program.exprs[from..]`,
+/// used by interactive sessions where `retained` drops definition bodies and
+/// deferred top-level definitions wrap their initializer in a 1-element `Do`.
+pub(crate) fn update_declared_arities(
+    program: &Program,
+    from: usize,
+    arities: &mut DiagnosticArities,
+) {
+    for definition in program.exprs.range(from..program.exprs.len()) {
+        match &definition.kind {
+            ExprKind::DefType { layout, .. } => {
+                if let Some(global) = layout.constructor {
+                    arities.insert(global, vec![(layout.fields.len(), false)]);
+                }
+            }
+            ExprKind::Def { global, init, .. } => {
+                arities.remove(global);
+                if let Some(mut init) = *init {
+                    loop {
+                        match &program.exprs[init.0].kind {
+                            ExprKind::WithMeta { value, .. } => init = *value,
+                            ExprKind::Do(items) if items.len() == 1 => init = items[0],
+                            _ => break,
+                        }
+                    }
+                    if let ExprKind::Fn { methods, .. } = &program.exprs[init.0].kind {
+                        arities.insert(
+                            *global,
+                            methods
+                                .iter()
+                                .map(|m| (m.params.len(), m.rest.is_some()))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Add the arities the definitions among `program.exprs[from..]` declare:
 /// each `fn` a `def` binds, and each type constructor's field count.
 fn extend_arities(
@@ -3726,6 +3770,7 @@ fn publish_globals(
                             .or_insert_with(|| GlobalFlags::of(existing));
                     }
                     existing.declared = true;
+                    existing.unbound = false;
                     existing.type_descriptor = global.type_descriptor;
                     existing.constant = global.constant;
                     existing.define = global.define;
@@ -3751,6 +3796,7 @@ fn publish_globals(
 #[derive(Clone, Copy, Debug, Default)]
 struct GlobalFlags {
     declared: bool,
+    unbound: bool,
     type_descriptor: bool,
     constant: bool,
     define: bool,
@@ -3761,6 +3807,7 @@ impl GlobalFlags {
     fn of(binding: &GlobalBinding) -> Self {
         Self {
             declared: binding.declared,
+            unbound: binding.unbound,
             type_descriptor: binding.type_descriptor,
             constant: binding.constant,
             define: binding.define,
@@ -3770,6 +3817,7 @@ impl GlobalFlags {
 
     fn restore(self, binding: &mut GlobalBinding) {
         binding.declared = self.declared;
+        binding.unbound = self.unbound;
         binding.type_descriptor = self.type_descriptor;
         binding.constant = self.constant;
         binding.define = self.define;
@@ -6505,6 +6553,7 @@ fn entry_value(program: &mut Program, root: ExprId, entry: usize) -> ExprId {
     program.globals.push(GlobalBinding {
         type_descriptor: false,
         declared: false,
+        unbound: false,
         constant: false,
         boolean_tag: false,
         define: false,
@@ -9840,6 +9889,7 @@ impl Analyzer<'_> {
             self.program.globals.push(GlobalBinding {
                 type_descriptor: false,
                 declared: true,
+                unbound: false,
                 constant: false,
                 boolean_tag: false,
                 define: false,
@@ -9855,7 +9905,12 @@ impl Analyzer<'_> {
         if !self.withheld.is_empty() {
             self.withheld.remove(&global);
         }
+        let was_unbound = self.program.globals[global.0].unbound;
         self.program.globals[global.0].declared = true;
+        self.program.globals[global.0].unbound = false;
+        if was_unbound {
+            self.rebind_namespace_global(global);
+        }
         self.program.globals[global.0].constant = self.metadata_is(args[0], "const", "true");
         self.program.globals[global.0].boolean_tag = self.metadata_is(args[0], "tag", "boolean");
         let test_form = self.metadata_entry(args[0], "test");
@@ -10478,6 +10533,7 @@ impl Analyzer<'_> {
                     self.program.globals.push(GlobalBinding {
                         type_descriptor: false,
                         declared: false,
+                        unbound: false,
                         constant: false,
                         boolean_tag: false,
                         define: false,
@@ -10642,6 +10698,7 @@ impl Analyzer<'_> {
         self.program.globals.push(GlobalBinding {
             type_descriptor: false,
             declared: false,
+            unbound: false,
             constant: false,
             boolean_tag: false,
             define: false,
@@ -10905,13 +10962,19 @@ impl Analyzer<'_> {
             if !self.withheld.is_empty() {
                 self.withheld.remove(&global);
             }
+            let was_unbound = self.program.globals[global.0].unbound;
             self.program.globals[global.0].declared = true;
+            self.program.globals[global.0].unbound = false;
+            if was_unbound {
+                self.rebind_namespace_global(global);
+            }
             return Ok(global);
         }
         let global = GlobalId(self.program.globals.len());
         self.program.globals.push(GlobalBinding {
             type_descriptor: false,
             declared: true,
+            unbound: false,
             constant: false,
             boolean_tag: false,
             define: false,
@@ -12197,13 +12260,18 @@ impl Analyzer<'_> {
                 if !self.withheld.is_empty() {
                     self.withheld.remove(&global);
                 }
-                self.program.globals[global.0].declared = true;
+                if self.program.globals[global.0].unbound {
+                    self.program.globals[global.0].declared = true;
+                    self.program.globals[global.0].unbound = false;
+                    self.rebind_namespace_global(global);
+                }
                 return global;
             }
             let global = GlobalId(self.program.globals.len());
             self.program.globals.push(GlobalBinding {
                 type_descriptor: false,
                 declared: true,
+                unbound: false,
                 constant: false,
                 boolean_tag: false,
                 define: false,
@@ -13274,6 +13342,26 @@ impl Analyzer<'_> {
             .then(|| alias.to_owned())
     }
 
+    /// Re-insert a previously reload-unbound global of `self.namespace` into
+    /// `self.namespace_globals` if `*seen` has already moved past its ID.
+    fn rebind_namespace_global(&mut self, global: GlobalId) {
+        if global.0 >= self.namespace_globals.0
+            || self.program.globals[global.0].namespace != self.namespace
+        {
+            return;
+        }
+        let ids = &mut self.namespace_globals.1;
+        let mut list: Vec<GlobalId> = ids.iter().copied().collect();
+        match list.binary_search_by_key(&global.0, |id| id.0) {
+            Ok(_) => return,
+            Err(at) => list.insert(at, global),
+        }
+        let mut rebuilt = crate::arena::Arena::new();
+        rebuilt.extend(list);
+        *ids = rebuilt;
+        self.reader_view = None;
+    }
+
     /// Snapshots preserve these namespace member IDs, so a new deferred analyzer only
     /// examines declarations added after its definition-time view.
     fn count_namespace_globals(&mut self, shared: usize) -> usize {
@@ -13283,7 +13371,7 @@ impl Analyzer<'_> {
             (*seen..shared)
                 .zip(self.program.globals.range(*seen..shared))
                 .filter_map(|(index, global)| {
-                    (global.namespace == self.namespace && global.declared)
+                    (global.namespace == self.namespace && !global.unbound)
                         .then_some(GlobalId(index))
                 }),
         );
@@ -13408,12 +13496,12 @@ impl Analyzer<'_> {
                 .1
                 .iter()
                 .map(|id| &self.program.globals[id.0])
-                .filter(|g| g.declared)
+                .filter(|g| !g.unbound)
                 .chain(
                     self.program
                         .globals
                         .range(shared..self.program.globals.len())
-                        .filter(|g| g.namespace == self.namespace && g.declared),
+                        .filter(|g| g.namespace == self.namespace && !g.unbound),
                 )
                 .map(|g| (g.name.clone(), g.namespace.clone(), g.name.clone())),
         );

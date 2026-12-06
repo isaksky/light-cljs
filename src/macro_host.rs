@@ -3429,15 +3429,20 @@ impl MacroHost {
 
     /// Restore runtime Vars previously taken by [`Self::take_namespace_vars`],
     /// discarding any Vars in `discard` registered in `namespace` during a
-    /// failed reload.
+    /// failed reload, while leaving any Vars in `keep` (from forms that
+    /// already executed at runtime) untouched.
     pub(crate) fn restore_namespace_vars(
         &mut self,
         namespace: &str,
         saved: SavedNamespaceVars,
         discard: &std::collections::HashSet<String>,
+        keep: &std::collections::HashSet<String>,
     ) {
         let mut discard_qualified = Vec::with_capacity(discard.len());
         for name in discard {
+            if keep.contains(name) {
+                continue;
+            }
             let key = format!("{namespace}/{name}");
             if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Value) {
                 self.tables.source_bindings.remove(&key);
@@ -3451,6 +3456,9 @@ impl MacroHost {
             runtime_var,
         } in saved.entries
         {
+            if keep.contains(&name) {
+                continue;
+            }
             let key = format!("{namespace}/{name}");
             if let Some(kind) = source_kind {
                 self.tables.source_bindings.insert(key.clone(), kind);
@@ -3460,13 +3468,20 @@ impl MacroHost {
             }
         }
         if let Some(session) = self.session_handle() {
-            session.finish_root_stash(saved.stash, true, &discard_qualified);
+            let keep_qualified = if keep.is_empty() {
+                Vec::new()
+            } else {
+                keep.iter()
+                    .map(|name| format!("{namespace}/{name}"))
+                    .collect()
+            };
+            session.restore_root_stash(saved.stash, &discard_qualified, &keep_qualified);
         }
         self.invalidate_reader_declarations();
     }
 
-    /// Commit a successful reload: drop the compile-time root stash and unbind
-    /// `deleted` Vars in `namespace`.
+    /// Commit a successful reload: drop the compile-time root stash and record
+    /// catalog unbinds for `deleted` Vars in `namespace`.
     pub(crate) fn commit_namespace_vars(
         &self,
         namespace: &str,
@@ -3474,11 +3489,15 @@ impl MacroHost {
         deleted: &[String],
     ) {
         if let Some(session) = self.session_handle() {
-            let qualified = deleted
-                .iter()
-                .map(|name| format!("{namespace}/{name}"))
-                .collect::<Vec<_>>();
-            session.finish_root_stash(saved.stash, false, &qualified);
+            if deleted.is_empty() {
+                session.commit_root_stash(saved.stash, &[]);
+            } else {
+                let qualified = deleted
+                    .iter()
+                    .map(|name| format!("{namespace}/{name}"))
+                    .collect::<Vec<_>>();
+                session.commit_root_stash(saved.stash, &qualified);
+            }
         }
     }
 
@@ -3537,7 +3556,7 @@ impl MacroHost {
             visible,
             bindings: globals
                 .range(shared..globals.len())
-                .filter(|g| g.namespace == namespace && g.declared)
+                .filter(|g| g.namespace == namespace && !g.unbound)
                 .map(|g| g.name.clone())
                 .chain(self.source_macro_names(namespace))
                 .collect(),
@@ -4096,6 +4115,7 @@ mod compiler_pure_tests {
                 name: name.into(),
                 type_descriptor: false,
                 declared: true,
+                unbound: false,
                 constant: false,
                 define: false,
                 boolean_tag: false,

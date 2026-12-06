@@ -333,6 +333,7 @@ pub(crate) fn install_bodies(
                 program.globals.push(ir::GlobalBinding {
                     type_descriptor: false,
                     declared: false,
+                    unbound: false,
                     constant: false,
                     define: false,
                     boolean_tag: false,
@@ -1311,6 +1312,7 @@ impl Installer<'_> {
             let binding = ir::GlobalBinding {
                 type_descriptor: global.flags.type_descriptor,
                 declared: global.flags.declared,
+                unbound: false,
                 constant: global.flags.constant,
                 define: global.flags.define,
                 boolean_tag: global.flags.boolean_tag,
@@ -1560,6 +1562,7 @@ impl Installer<'_> {
             let binding = ir::GlobalBinding {
                 type_descriptor: global.flags.type_descriptor,
                 declared: global.flags.declared,
+                unbound: false,
                 constant: global.flags.constant,
                 define: global.flags.define,
                 boolean_tag: global.flags.boolean_tag,
@@ -1796,6 +1799,7 @@ impl Installer<'_> {
             let binding = ir::GlobalBinding {
                 type_descriptor: global.flags.type_descriptor,
                 declared: global.flags.declared,
+                unbound: false,
                 constant: global.flags.constant,
                 define: global.flags.define,
                 boolean_tag: global.flags.boolean_tag,
@@ -2290,6 +2294,7 @@ impl Installer<'_> {
             globals.push(ir::GlobalBinding {
                 type_descriptor: added.flags.type_descriptor,
                 declared: added.flags.declared,
+                unbound: false,
                 constant: added.flags.constant,
                 define: added.flags.define,
                 boolean_tag: added.flags.boolean_tag,
