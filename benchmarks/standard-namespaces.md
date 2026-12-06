@@ -395,24 +395,52 @@ omit `into` so `seqToMap.direct` runs):
 
 Measured with Node.js `v26.12.1` on fresh release V8 binaries `5ab9d3e8`
 (SHA-256 `62e01b0f9143bc6f...`), `master` `404b20ce` (SHA-256
-`a243884b29f3469c...`), and `b2f154ca` (SHA-256 `f901cdeba564d15a...`),
-verifying identical checksums on every row (all figures unreserved):
+`a243884b29f3469c...`), and `b2f154ca` (SHA-256 `f901cdeba564d15a...` — all
+three binary SHA-256 hashes verified distinct; note that `cargo` can trust
+`git archive` timestamps and reuse a prior binary unless sources are touched),
+verifying identical checksums on every row (all figures unreserved). The
+acceptance reference for consumer speed in `light-cljs-1215` is the pre-`1210`
+commit `5ab9d3e8` (with builder speed checked against `master 404b20ce`):
 
-| Repro (`b.main` forward / `b.rev` reverse) | `5ab9d3e8` median (range) | `b2f154ca` median (range) | Ratio vs. `5ab9d3e8` |
+| Repro (`b.main` forward / `b.rev` reverse) | Baseline median (range) | `b2f154ca` median (range) | Ratio vs. baseline |
 |---|---:|---:|---:|
-| Forward `consume`: `get` (`even-4` / `odd-1` / `odd-8` / `odd-9` / `odd-10` / `odd-16` / `odd-33`) | 43.29 / 33.50 / 52.14 / 30.72 / 35.49 / 29.57 / 30.95 ms | 42.53 / 33.52 / 52.27 / 30.56 / 35.14 / 29.68 / 30.81 ms | 0.98x-1.00x (all overlap) |
-| Forward `consume`: `assoc` (`odd-1` / all 7 shapes) | 17.40 (15.18-17.72) / 16.67-137.21 ms | 15.09 (14.93-15.15) / 16.32-138.53 ms | 0.87x / 0.98x-1.01x |
-| Forward `consume`: `dissoc` (`odd-1` / all 7 shapes; `master` `odd-1` 19.32 ms, `1.29x`) | 15.19 (15.04-15.65) / 21.66-36.76 ms | 15.41 (15.12-20.43) / 21.52-36.79 ms | 1.01x / 0.95x-1.00x |
-| Forward `consume`: `reduce-kv` (all 7 shapes) | 1.04-37.20 ms | 1.03-36.82 ms | 0.99x-1.01x (all overlap) |
-| Forward `consume`: `seq` (`odd-1` / `odd-16` / `odd-33`; `master` `odd-1` 2.53 ms `1.99x`, `odd-16` 3.06 ms `1.18x`) | 1.28 (1.20-1.42) / 2.64 (2.59-2.70) / 4.45 (4.34-4.53) ms | 1.30 (1.27-1.32) / 2.64 (2.60-2.66) / 4.43 (4.41-4.59) ms | 1.02x / 1.00x / 1.00x (all 7: 0.88x-1.03x) |
-| Reverse `consume` (`b.rev`, all 35 rows: `get`, `assoc`, `dissoc`, `rkv`, `seq`) | `odd-1` `seq` 3.12 (3.06-3.43), `dissoc` 17.41, `assoc` 14.70 ms | `odd-1` `seq` 3.09 (3.04-3.20), `dissoc` 16.89, `assoc` 14.81 ms | 0.95x-1.03x (all 35 overlap) |
-| Forward `all` (`b.main`, all 35 consumer rows; `master` `odd-1` `assoc` 1.21x, `dissoc` 1.37x, `seq` 1.98x, `odd-16` `seq` 1.17x) | `odd-1` `assoc` 15.08 / `dissoc` 15.32 / `seq` 1.29; `odd-16` `seq` 2.49 ms | `odd-1` `assoc` 15.05 / `dissoc` 15.47 / `seq` 1.28; `odd-16` `seq` 2.53 ms | 0.98x-1.02x (all 35 overlap) |
-| Reverse `all` (`b.rev`, all 35 consumer rows) | `odd-1` `assoc` 14.26 / `dissoc` 16.67 / `seq` 3.10 ms | `odd-1` `assoc` 14.23 / `dissoc` 16.68 / `seq` 3.06 ms | 0.94x-1.01x (all 35 overlap or faster) |
+| Forward `consume` vs. `5ab9d3e8`: `get` (`even-4` / `odd-1` / `odd-8` / `odd-9` / `odd-10` / `odd-16` / `odd-33`) | 43.29 / 33.50 / 52.14 / 30.72 / 35.49 / 29.57 / 30.95 ms | 42.53 / 33.52 / 52.27 / 30.56 / 35.14 / 29.68 / 30.81 ms | 0.98x-1.00x (all overlap) |
+| Forward `consume` vs. `5ab9d3e8`: `assoc` (`odd-1` / `odd-10-7+3` / all 7 shapes) | 17.40 (15.18-17.72) / 21.68 (18.13-22.07) / 16.67-137.21 ms | 15.09 (14.93-15.15) / 21.46 (18.30-22.05) / 16.32-138.53 ms | 0.87x / 0.99x / 0.98x-1.01x |
+| Forward `consume` vs. `5ab9d3e8`: `dissoc` (`odd-1` / `odd-10-7+3` / `odd-16` / all 7 shapes) | 15.19 (15.04-15.65) / 25.72 / 27.85 / 21.66-36.76 ms | 15.41 (15.12-20.43) / 25.54 / 28.11 / 21.52-36.79 ms | 1.01x / 0.99x / 1.01x / 0.95x-1.00x |
+| Forward `consume` vs. `5ab9d3e8`: `reduce-kv` (all 7 shapes) | 1.04-37.20 ms | 1.03-36.82 ms | 0.99x-1.01x (all overlap) |
+| Forward `consume` vs. `5ab9d3e8`: `seq` (`odd-1` / `odd-16` / `odd-33`) | 1.28 (1.20-1.42) / 2.64 (2.59-2.70) / 4.45 (4.34-4.53) ms | 1.30 (1.27-1.32) / 2.64 (2.60-2.66) / 4.43 (4.41-4.59) ms | 1.02x / 1.00x / 1.00x (all 7: 0.88x-1.03x) |
+| Forward `consume` vs. `master 404b20ce` (load `4.44`): `odd-1` `assoc` / `dissoc` / `seq`, `odd-16` `seq` | 18.48 / 20.14 / 2.65 / 3.11 ms | 15.18 / 15.33 / 1.31 / 2.67 ms | 0.82x / 0.76x / 0.49x (all no-overlap) / 0.86x |
+| Forward `consume` vs. `master 404b20ce` (load `4.44`): post-deopt hash-map rows (`assoc odd-10-7+3` / `dissoc odd-10-7+3` / `dissoc odd-16` / `dissoc odd-33`) | 18.66 (17.96-19.79) / 21.49 (20.59-21.92) / 25.10 (24.80-25.88) / 31.97 (29.85-34.31) ms | 21.52 (18.80-22.35) / 25.41 (25.08-25.78) / 28.10 (27.71-29.19) / 32.00 (31.67-36.48) ms | 1.15x / 1.18x (no-overlap) / 1.12x (no-overlap) / 1.00x (bimodal; see note below) |
+| Reverse `consume` vs. `5ab9d3e8` (`b.rev`, all 35 rows: `get`, `assoc`, `dissoc`, `rkv`, `seq`) | `odd-1` `seq` 3.12 (3.06-3.43), `dissoc` 17.41, `assoc` 14.70 ms | `odd-1` `seq` 3.09 (3.04-3.20), `dissoc` 16.89, `assoc` 14.81 ms | 0.95x-1.03x (all 35 overlap) |
+| Reverse `consume` vs. `master 404b20ce` (`b.rev`, all 35 rows, load `3.59`) | `assoc odd-10-7+3` 17.42, `dissoc odd-10-7+3` 21.54, `dissoc odd-16` 26.09, `dissoc odd-33` 32.30 ms | `assoc odd-10-7+3` 17.46, `dissoc odd-10-7+3` 21.38, `dissoc odd-16` 25.92, `dissoc odd-33` 34.05 ms | 0.96x-1.05x across all 35 rows (all overlap) |
+| Forward `all` (`b.main`, all 35 consumer rows vs. `5ab9d3e8`; `master` `odd-1` `assoc` 1.21x, `dissoc` 1.37x, `seq` 1.98x, `odd-16` `seq` 1.17x) | `odd-1` `assoc` 15.08 / `dissoc` 15.32 / `seq` 1.29; `odd-16` `seq` 2.49 ms | `odd-1` `assoc` 15.05 / `dissoc` 15.47 / `seq` 1.28; `odd-16` `seq` 2.53 ms | 0.98x-1.02x (all 35 overlap) |
+| Reverse `all` (`b.rev`, all 35 consumer rows vs. `5ab9d3e8`) | `odd-1` `assoc` 14.26 / `dissoc` 16.67 / `seq` 3.10 ms | `odd-1` `assoc` 14.23 / `dissoc` 16.68 / `seq` 3.06 ms | 0.94x-1.01x (all 35 overlap or faster) |
 | Builders (`b.main all` / `b.rev all` vs. `5ab9d3e8`) | `even-4` 61.71 / 55.90; odd 42.14-433.13 / 40.42-443.61 ms | `even-4` 61.81 / 56.32; odd 32.97-373.93 / 31.31-373.51 ms | `even-4` 1.00x-1.01x; odd 0.77x-0.94x |
 | Builders (`b.main all` / `b.rev all` vs. `master 404b20ce`, load `3.13-3.67`) | `master` `odd-1` 33.32 / 31.40; `odd-8` 113.07 / 115.33; `odd-33` 372.35 / 373.02 ms | `b2f154ca` `odd-1` 33.00 / 31.45; `odd-8` 110.92 / 116.38; `odd-33` 371.07 / 371.76 ms | 0.97x-1.01x across all 14 rows (all overlap) |
-| Extended sizes `1 / 2 / 8 / 9 / 16 / 33` + `even-4`, all 6 consumers incl. `count` (`full-fwd` / `full-rev` vs. `5ab9d3e8`, load `3.52-3.85`) | `count` fwd 7.48-14.26 / rev 7.52-25.84; `s01-1` `seq` 1.45 / 3.11 ms | `count` fwd 7.53-14.37 / rev 7.45-25.74; `s01-1` `seq` 1.34 / 3.09 ms | fwd 0.87x-1.03x / rev 0.96x-1.09x (all 84 overlap or faster) |
+| Extended sizes `1 / 2 / 8 / 9 / 16 / 33` + `even-4`, all 6 consumers incl. `count` (`full-fwd` / `full-rev` vs. `5ab9d3e8`, load `3.52-3.85`) | `count` fwd 7.48-14.26 / rev 7.52-25.84; `s01-1` `seq` 1.45 / 3.11 ms | `count` fwd 7.53-14.37 / rev 7.45-25.74; `s01-1` `seq` 1.34 / 3.09 ms | fwd 0.87x-1.03x / rev 0.96x-1.09x (all 84 overlap or faster; `1.09x` upper end was noise on re-measurement, no row > `1.04x`) |
 | Extended builders (`1 / even-4 / 2 / 8 / 9 / 16 / 33` vs. `master 404b20ce`, load `5.42`) | `master` 30.56 / 57.82 / 31.88 / 111.09 / 158.45 / 245.29 / 363.83 ms | `b2f154ca` 30.57 / 57.91 / 32.48 / 111.39 / 152.66 / 236.07 / 366.64 ms | 0.96x-1.02x across all 7 sizes (all overlap) |
-| Isolated per-shape consumers (`1 / 2 / 8 / 9 / 16 / 33`, all 6 consumers vs. `5ab9d3e8`, 5 rounds, load `3.18-4.00`) | `s01-1` `seq` 1.46, `s03-2` `assoc`/`dissoc`/`seq` 18.42 / 16.79 / 1.47 ms | `s01-1` `seq` 1.30, `s03-2` `assoc`/`dissoc`/`seq` 15.98 / 15.55 / 1.31 ms | 0.87x-1.11x across all 36 rows (all overlap or faster) |
+| Isolated per-shape consumers (`1 / 2 / 8 / 9 / 16 / 33`, all 6 consumers vs. `5ab9d3e8`, 5 rounds, load `3.18-4.00`) | `s01-1` `seq` 1.46, `s03-2` `assoc`/`dissoc`/`seq` 18.42 / 16.79 / 1.47 ms | `s01-1` `seq` 1.30, `s03-2` `assoc`/`dissoc`/`seq` 15.98 / 15.55 / 1.31 ms | 0.87x-1.11x across all 36 rows (all overlap or faster; `1.11x` upper end was noise on re-measurement, no row > `1.04x`) |
+
+**Comparison against `master 404b20ce` on forward-order hash-map rows:** in
+forward order (`b.main consume`) over 7 alternated rounds, `b2f154ca` is
+faster than `master` with no overlap on `odd-1` (`assoc` `0.82x`, `dissoc`
+`0.76x`, `seq` `0.49x`) and faster on `seq odd-16` (`0.86x`), while four
+subsequent hash-map rows measured slower than `master` with no overlap in the
+independent review's 7-round measurement (`assoc odd-10-7+3` `21.91 vs. 18.81 ms`,
+`1.16x`; `dissoc odd-10-7+3` `25.76 vs. 21.46 ms`, `1.20x`; `dissoc odd-16`
+`29.06 vs. 25.43 ms`, `1.14x`; `dissoc odd-33` `34.71 vs. 30.56 ms`, `1.14x`),
+confirmed by our re-measurement above (`1.15x` / `1.18x` no-overlap / `1.12x`
+no-overlap / `1.00x` bimodal, plus `dissoc odd-9-8+1` `21.32 vs. 19.74 ms`,
+`1.08x` no-overlap; all other forward rows overlap at `0.96x-1.02x`). On every
+one of those rows, `b2f154ca` equals pre-`1210` `5ab9d3e8` (`0.99-1.04x` on
+review; `0.99x-1.04x` and bimodal `32-36 ms` above), and both reverse-order
+(`b.rev`, `0.96x-1.05x`, all 35 rows overlapping) and isolated runs are at
+parity with `master`. Those four rows were incidental speedups that existed
+only on `master` after its `odd-1` `FieldConst` deoptimize-and-recompile in
+that one forward order, not regressions introduced by `light-cljs-1215`; the
+acceptance reference for this pellet is pre-`1210` `5ab9d3e8`. Independent
+re-measurement also confirmed that the initial worker-reported `1.09x` reverse
+and `1.11x` isolated upper ends were run-to-run noise (no row above `1.04x`).
 
 ## Build time and Node.js load time (unreserved)
 
