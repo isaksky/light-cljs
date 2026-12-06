@@ -164,7 +164,7 @@ fn example_dev_build_prints_what_the_none_build_prints() {
     assert!(
         view.starts_with(&format!(
             "globalThis.__lightDev${key}.define(\"app.view\", [\"app.macros\", \"app.state\"], ((__lightInteractiveRuntime) => {{ globalThis.__lightApplicationRoots${key} ??= Object.create(null); return (() => {{\n"
-        )) && view.ends_with("\n; }));\n//# sourceMappingURL=app.view.js.map\n"),
+        )) && view.ends_with("\n; }), [\"->Card\", \"Card\", \"Describe\", \"describe\", \"map->Card\", \"render\"]);\n//# sourceMappingURL=app.view.js.map\n"),
         "{view}"
     );
     // Units read and write the registry; nothing is sealed in a closure.
@@ -791,7 +791,7 @@ fn dev_unit_parenthesizes_define_function_and_preserves_replay_match() {
         "{util_js}"
     );
     assert!(
-        util_js.ends_with("}));\n//# sourceMappingURL=app.util.js.map\n"),
+        util_js.ends_with("}), [\"f\"]);\n//# sourceMappingURL=app.util.js.map\n"),
         "{util_js}"
     );
     let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))

@@ -380,10 +380,14 @@ impl<'a> DevBuildContext<'a> {
         // heuristic, avoiding a pre-parse + lazy re-parse on every namespace
         // file when `define` invokes it immediately.
         define.push_str(", (");
+        let defined = self.units.namespace_declared_names(&namespace.name);
+        let mut after = String::from("), ");
+        json_list(&mut after, &defined);
+        after.push_str(");\n");
         let (unit, mut mapping) = self.units.emit(
             self.entries[namespace.name.as_str()],
             index == 0,
-            [&define, "));\n"],
+            [&define, &after],
         );
         let mut unit = self.key.apply_mapped(&unit, &mut mapping);
         writeln!(unit, "//# sourceMappingURL={map}").unwrap();
@@ -707,8 +711,8 @@ impl DevManifest {
 /// last. In a session's retained program, a redefinition that carries
 /// metadata replaces the global's, so a step that recompiles a namespace
 /// puts its hooks in source order and drops the flag a definition lost; a
-/// definition removed from the source keeps its last metadata, as it stays
-/// defined. A client runs the before-load hooks in reverse.
+/// definition removed from the source is unbound and dropped as a hook too.
+/// A client runs the before-load hooks in reverse.
 pub(crate) fn program_hooks<'a>(
     program: &Program,
     namespaces: impl IntoIterator<Item = &'a String>,
@@ -858,6 +862,7 @@ pub fn namespace_unit(
     // heuristic, matching `emit_namespace`.
     head.push_str(", (");
     let mut setup = session.registration(registered);
+    setup.push_str(&session.unbinds(namespace));
     setup.push_str("  rt.core.currentNs = rt.core.createNs(rt.symbol(null, ");
     json_string(&mut setup, namespace);
     setup.push_str("));\n");
@@ -911,11 +916,16 @@ pub fn namespace_unit(
     if !value || units.is_empty() {
         text.push_str("  return null;\n");
     }
+    let defined = session.file_vars(namespace);
+    let mut close = String::from("), ");
+    json_list(&mut close, &defined);
+    close.push_str(");\n");
     if statements.is_some() {
         text.push_str(crate::emitter::INTERACTIVE_CLOSE);
-        text.push_str("));\n");
+        text.push_str(&close);
     } else {
-        text.push_str("}));\n");
+        text.push_str("}");
+        text.push_str(&close);
     }
     let urls = sources
         .iter()

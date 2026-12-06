@@ -290,6 +290,7 @@ enum AnalysisState {
 pub(crate) enum Registration {
     Root(String, Option<usize>, Option<usize>, bool, String),
     Bundle(Arc<BundleRecord>),
+    Unbind(String),
 }
 #[derive(Clone)]
 enum RegistrationName {
@@ -471,6 +472,10 @@ impl RegistrationJournal {
                     self.active.insert(name.clone(), true);
                 }
             }
+            Registration::Unbind(name) => {
+                self.multifn_targets.remove(name);
+                self.active.remove(name);
+            }
         }
         self.registrations.push(registration);
         self.registrations.len()
@@ -489,12 +494,14 @@ enum RootSlot {
     },
     /// A declaration bundle's product.
     Bundle { group: bool },
+    /// Removed on a watch or REPL reload.
+    Unbound,
 }
 impl RootSlot {
     /// Whether the registry's slot has a unit (`slot.unit !== null`): a
     /// bundle's slot does, with unit -1.
     fn defined(self) -> bool {
-        !matches!(self, Self::Root { unit: None, .. })
+        !matches!(self, Self::Root { unit: None, .. } | Self::Unbound)
     }
 }
 /// Compiler-owned index of compile-time roots, bundles, `:test` units and
@@ -581,7 +588,9 @@ impl RootIndex {
                 if let Some(id) = *unit {
                     self.unit_positions.insert(id, position);
                 }
-                let old = self.current(name);
+                let old = self
+                    .current(name)
+                    .filter(|slot| !matches!(slot, RootSlot::Unbound));
                 // A declaration without a unit never replaces a slot, and a
                 // `defonce` keeps one with a unit unless a group bundle's.
                 if !(unit.is_none() && old.is_some()
@@ -631,6 +640,10 @@ impl RootIndex {
                     }
                 }
             }
+            Registration::Unbind(name) => {
+                redefined |= self.note_position(name, position);
+                self.set(name, position, RootSlot::Unbound);
+            }
         }
         RecordEffect {
             redefined,
@@ -653,7 +666,7 @@ impl RootIndex {
     ) -> bool {
         for reg in registrations.range(limit..installed) {
             match reg {
-                Registration::Root(name, ..) => {
+                Registration::Root(name, ..) | Registration::Unbind(name) => {
                     if self
                         .name_positions
                         .get(name)
@@ -684,7 +697,9 @@ impl RootIndex {
             visible.checked_sub(1).map(|last| history[last].1)
         });
         match slot {
-            None => Err(format!("compiler root is not registered: {name}")),
+            None | Some(RootSlot::Unbound) => {
+                Err(format!("compiler root is not registered: {name}"))
+            }
             Some(RootSlot::Root { unit: None, .. }) => Err(format!(
                 "compiler root is not registered: {name} (declared without a definition)"
             )),
@@ -1483,6 +1498,9 @@ impl SharedCatalog {
                             write_bundle_fields(&mut out, pos, decl_frontier + 1, bundle);
                             out.push(']');
                         }
+                        Registration::Unbind(_) => {
+                            let _ = write!(out, "[2,{pos}]");
+                        }
                     }
                 }
                 out.push_str("]]");
@@ -2243,15 +2261,18 @@ impl CompilationSession {
             .iter()
             .take(registrations.end)
             .skip(registrations.start)
-            .map(|registration| match registration {
-                Registration::Root(name, unit, test, once, location) => RegistrationRecord::Root {
-                    name: name.clone(),
-                    unit: *unit,
-                    test: *test,
-                    once: *once,
-                    location: location.clone(),
-                },
-                Registration::Bundle(bundle) => RegistrationRecord::Bundle(bundle.clone()),
+            .filter_map(|registration| match registration {
+                Registration::Root(name, unit, test, once, location) => {
+                    Some(RegistrationRecord::Root {
+                        name: name.clone(),
+                        unit: *unit,
+                        test: *test,
+                        once: *once,
+                        location: location.clone(),
+                    })
+                }
+                Registration::Bundle(bundle) => Some(RegistrationRecord::Bundle(bundle.clone())),
+                Registration::Unbind(_) => None,
             })
             .collect()
     }
@@ -3104,6 +3125,9 @@ impl CompilationSession {
                                     );
                                     entries_buf.push(']');
                                 }
+                                Registration::Unbind(_) => {
+                                    let _ = write!(entries_buf, "[2,{pos}]");
+                                }
                             }
                         }
                     }
@@ -3144,6 +3168,9 @@ impl CompilationSession {
                                         bundle,
                                     );
                                     entries_buf.push(']');
+                                }
+                                Registration::Unbind(_) => {
+                                    let _ = write!(entries_buf, "[2,{pos}]");
                                 }
                             }
                         }
@@ -3531,6 +3558,7 @@ impl CompilationSession {
                         });
                         Registration::Bundle(canonical_bundle)
                     }
+                    Registration::Unbind(name) => Registration::Unbind(name),
                 };
                 let position = c.journal.registrations.len();
                 let effect = c.roots.record(position, &canonical_reg);
@@ -4123,6 +4151,23 @@ impl CompilationSession {
             self.sync_catalog(None)?;
         }
         Ok(id)
+    }
+    /// Unbind compile-time roots removed by a namespace reload in `watch` or REPL.
+    pub(crate) fn unbind_roots(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let mut sync = false;
+        {
+            let mut c = self.shared.lock();
+            for name in names {
+                let effect = self.record_registration(&mut c, Registration::Unbind(name.clone()));
+                sync |= effect.redefined;
+            }
+        }
+        if sync {
+            let _ = self.sync_catalog(None);
+        }
     }
     /// Mark unit `id`, just registered, as macro-free: its form reaches no
     /// compile-time engine, so a pool worker may analyze it, and every
@@ -5323,6 +5368,9 @@ fn install_registrations(
                 .map_err(|e| e.to_string())?,
             Registration::Bundle(bundle) => engine
                 .register_compiler_bundle(&bundle.source(), bundle.unit)
+                .map_err(|e| e.to_string())?,
+            Registration::Unbind(name) => engine
+                .unbind_compiler_root(name)
                 .map_err(|e| e.to_string())?,
         }
     }
@@ -7755,7 +7803,7 @@ mod root_index_tests {
             .iter()
             .filter_map(|registration| match registration {
                 Registration::Bundle(bundle) => Some((bundle.unit, bundle.products.clone())),
-                Registration::Root(..) => None,
+                Registration::Root(..) | Registration::Unbind(..) => None,
             })
             .collect();
         let view = Rc::new(Recorder {
@@ -7861,7 +7909,7 @@ mod root_index_tests {
             .iter()
             .filter_map(|registration| match registration {
                 Registration::Bundle(bundle) => Some((bundle.unit, bundle.products.clone())),
-                Registration::Root(..) => None,
+                Registration::Root(..) | Registration::Unbind(..) => None,
             })
             .collect();
         let view = Rc::new(LazyRecorder {

@@ -11,6 +11,58 @@ type NamespaceDirective = (
     Option<crate::compiler::SessionNamespaceDirective>,
 );
 
+struct SavedCompilerVar {
+    id: crate::analyzer::GlobalId,
+    declared: bool,
+    type_descriptor: bool,
+    constant: bool,
+    define: bool,
+    boolean_tag: bool,
+    metadata: Option<crate::ExprId>,
+    arity: Option<Vec<(usize, bool)>>,
+    record_fields: Option<usize>,
+    protocol_methods: Option<Vec<crate::analyzer::ProtocolMethod>>,
+    record_constructor: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SavedNamespaceVars {
+    vars: Vec<SavedCompilerVar>,
+    host: crate::macro_host::SavedNamespaceVars,
+}
+
+fn collect_defined_globals(program: &Program, from: usize, out: &mut Vec<(String, String)>) {
+    let mut push = |id: crate::analyzer::GlobalId| {
+        let g = &program.globals[id.0];
+        if g.declared && !g.name.contains('.') && g.name != crate::analyzer::ENTRY_VALUE {
+            out.push((g.namespace.clone(), g.name.clone()));
+        }
+    };
+    for expr in program.exprs.tail_from(from) {
+        match &expr.kind {
+            crate::ExprKind::Def { global, .. } => push(*global),
+            crate::ExprKind::DefType { global, layout, .. } => {
+                push(*global);
+                if let Some(ctor) = layout.constructor {
+                    push(ctor);
+                }
+                if let Some(map_ctor) = layout.map_constructor {
+                    push(map_ctor);
+                }
+            }
+            crate::ExprKind::DefProtocol {
+                global, methods, ..
+            } => {
+                push(*global);
+                for method in methods {
+                    push(method.global);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) struct InteractiveCompiler {
     pub(crate) host: MacroHost,
     program: Option<Program>,
@@ -36,6 +88,15 @@ pub(crate) struct InteractiveCompiler {
     /// [`Self::clear_touched`]: those a form was analyzed in or defined in
     /// ([`crate::dev_session`]).
     touched: std::collections::HashSet<String>,
+    /// Monotonic counter per namespace bumped whenever an existing `GlobalId`
+    /// flips `declared` (unbind or in-place re-declaration), so incremental
+    /// registration knows to emit a full replacement.
+    declaration_versions: std::collections::HashMap<String, u64>,
+    /// Stack of active file loads `(namespace, defined_var_names)` for tracking
+    /// which Vars a file load defines (including macro-expanded definitions).
+    defined_in_load: Vec<(String, std::collections::HashSet<String>)>,
+    /// `(namespace, name)` pairs defined by the most recent [`Self::analyze_form`].
+    last_defined: Vec<(String, String)>,
     namespaces: crate::analyzer::SessionNamespaces,
     indexed: usize,
     /// The arities the retained program's definitions declare.
@@ -96,6 +157,9 @@ impl InteractiveCompiler {
             program_namespaces: Default::default(),
             indexed_namespaces: 0,
             touched: Default::default(),
+            declaration_versions: Default::default(),
+            defined_in_load: Vec::new(),
+            last_defined: Vec::new(),
             namespaces: Default::default(),
             indexed: 0,
             arities: Default::default(),
@@ -275,6 +339,7 @@ impl InteractiveCompiler {
         self.hook_changes = None;
         self.names = Default::default();
         self.namespace_globals.clear();
+        self.declaration_versions.clear();
         self.program_namespaces.clear();
         self.indexed_namespaces = 0;
         self.indexed = 0;
@@ -309,11 +374,13 @@ impl InteractiveCompiler {
                     .insert(global.namespace.clone(), Default::default());
                 self.namespaces.insert(&global.namespace);
             }
-            self.namespace_globals
-                .get_mut(&global.namespace)
-                .expect("namespace")
-                .push(id);
-            touched.insert(&global.namespace);
+            if global.declared {
+                self.namespace_globals
+                    .get_mut(&global.namespace)
+                    .expect("namespace")
+                    .push(id);
+                touched.insert(&global.namespace);
+            }
         }
         self.touched
             .extend(touched.iter().map(|namespace| (*namespace).clone()));
@@ -570,6 +637,215 @@ impl InteractiveCompiler {
     pub(crate) fn clear_touched(&mut self) {
         self.touched.clear();
     }
+    /// Monotonic declaration version for `namespace`, bumped when an existing
+    /// `GlobalId` in `namespace` flips `declared`.
+    pub(crate) fn declaration_version(&self, namespace: &str) -> u64 {
+        self.declaration_versions
+            .get(namespace)
+            .copied()
+            .unwrap_or(0)
+    }
+    fn bump_declaration_version(&mut self, namespace: &str) {
+        let entry = self
+            .declaration_versions
+            .entry(namespace.to_owned())
+            .or_insert(0);
+        *entry += 1;
+    }
+    /// Push a file-load recording frame for `namespace` so every Var defined in
+    /// `namespace` during the load (including macro-expanded definitions) is
+    /// recorded.
+    pub(crate) fn begin_file_load(&mut self, namespace: &str) {
+        self.defined_in_load
+            .push((namespace.to_owned(), std::collections::HashSet::new()));
+    }
+    /// Pop the active file-load recording frame and return the Var names
+    /// defined in its namespace during the load.
+    pub(crate) fn end_file_load(&mut self) -> std::collections::HashSet<String> {
+        self.defined_in_load
+            .pop()
+            .map(|(_, defined)| defined)
+            .unwrap_or_default()
+    }
+    /// Whether a file load recording frame is currently active.
+    pub(crate) fn in_file_load(&self) -> bool {
+        !self.defined_in_load.is_empty()
+    }
+    /// Take the `(namespace, name)` pairs defined by the most recent
+    /// [`Self::analyze_form`].
+    pub(crate) fn take_last_defined(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.last_defined)
+    }
+    fn insert_namespace_global(&mut self, namespace: &str, id: crate::analyzer::GlobalId) {
+        let ids = self
+            .namespace_globals
+            .entry(namespace.to_owned())
+            .or_default();
+        let mut list: Vec<crate::analyzer::GlobalId> = ids.iter().copied().collect();
+        match list.binary_search_by_key(&id.0, |existing| existing.0) {
+            Ok(_) => return,
+            Err(at) => list.insert(at, id),
+        }
+        let mut rebuilt = crate::arena::Arena::new();
+        rebuilt.extend(list);
+        rebuilt.freeze();
+        *ids = rebuilt;
+    }
+    /// Temporarily un-declare the file-defined Vars `names` of `namespace` in
+    /// the retained program, indexes and macro host before reloading
+    /// `namespace` from source, returning them for rollback on compile error.
+    pub(crate) fn take_namespace_vars(
+        &mut self,
+        namespace: &str,
+        names: &std::collections::HashSet<String>,
+    ) -> SavedNamespaceVars {
+        if names.is_empty() {
+            return SavedNamespaceVars::default();
+        }
+        let host = self.host.take_namespace_vars(namespace, names);
+        let mut vars = Vec::new();
+        if let Some(program) = self.program.as_mut() {
+            for name in names {
+                let Some(&id) = self.names.get(&(namespace.to_owned(), name.clone())) else {
+                    continue;
+                };
+                let Some(global) = program.globals.get_mut(id.0) else {
+                    continue;
+                };
+                if !global.declared {
+                    continue;
+                }
+                let entry = SavedCompilerVar {
+                    id,
+                    declared: global.declared,
+                    type_descriptor: global.type_descriptor,
+                    constant: global.constant,
+                    define: global.define,
+                    boolean_tag: global.boolean_tag,
+                    metadata: global.metadata,
+                    arity: self.arities.remove(&id),
+                    record_fields: self.record_layouts.remove(id),
+                    protocol_methods: if program.protocols.contains_key(&id) {
+                        program.protocols.remove(&id)
+                    } else {
+                        None
+                    },
+                    record_constructor: if program.record_constructors.contains(&id) {
+                        program.record_constructors.remove(&id)
+                    } else {
+                        false
+                    },
+                };
+                global.declared = false;
+                global.type_descriptor = false;
+                global.constant = false;
+                global.define = false;
+                global.boolean_tag = false;
+                global.metadata = None;
+                vars.push(entry);
+            }
+            if !vars.is_empty() {
+                program.globals.freeze();
+                if let Some(ids) = self.namespace_globals.get_mut(namespace) {
+                    let mut rebuilt = crate::arena::Arena::new();
+                    rebuilt.extend(
+                        ids.iter()
+                            .copied()
+                            .filter(|id| program.globals[id.0].declared),
+                    );
+                    rebuilt.freeze();
+                    *ids = rebuilt;
+                }
+                self.hook_changes = None;
+                self.bump_declaration_version(namespace);
+                self.touched.insert(namespace.to_owned());
+            }
+        }
+        SavedNamespaceVars { vars, host }
+    }
+    /// Restore Vars previously taken by [`Self::take_namespace_vars`],
+    /// discarding any Vars in `discard` that were defined in `namespace` during
+    /// a failed reload.
+    pub(crate) fn restore_namespace_vars(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        discard: &std::collections::HashSet<String>,
+    ) {
+        self.host
+            .restore_namespace_vars(namespace, saved.host, discard);
+        if saved.vars.is_empty() && discard.is_empty() {
+            return;
+        }
+        if let Some(program) = self.program.as_mut() {
+            for name in discard {
+                if let Some(&id) = self.names.get(&(namespace.to_owned(), name.clone()))
+                    && let Some(global) = program.globals.get_mut(id.0)
+                {
+                    global.declared = false;
+                    global.type_descriptor = false;
+                    global.constant = false;
+                    global.define = false;
+                    global.boolean_tag = false;
+                    global.metadata = None;
+                    self.arities.remove(&id);
+                    self.record_layouts.remove(id);
+                    if program.protocols.contains_key(&id) {
+                        program.protocols.remove(&id);
+                    }
+                    if program.record_constructors.contains(&id) {
+                        program.record_constructors.remove(&id);
+                    }
+                }
+            }
+            let mut restored_ids = Vec::with_capacity(saved.vars.len());
+            for entry in saved.vars {
+                if let Some(global) = program.globals.get_mut(entry.id.0) {
+                    global.declared = entry.declared;
+                    global.type_descriptor = entry.type_descriptor;
+                    global.constant = entry.constant;
+                    global.define = entry.define;
+                    global.boolean_tag = entry.boolean_tag;
+                    global.metadata = entry.metadata;
+                }
+                if let Some(arity) = entry.arity {
+                    self.arities.insert(entry.id, arity);
+                }
+                if let Some(fields) = entry.record_fields {
+                    self.record_layouts.insert(entry.id, fields);
+                }
+                if let Some(methods) = entry.protocol_methods {
+                    program.protocols.insert(entry.id, methods);
+                }
+                if entry.record_constructor {
+                    program.record_constructors.insert(entry.id);
+                }
+                if entry.declared {
+                    restored_ids.push(entry.id);
+                }
+            }
+            program.globals.freeze();
+            let ids = self
+                .namespace_globals
+                .entry(namespace.to_owned())
+                .or_default();
+            let mut merged: Vec<crate::analyzer::GlobalId> = ids
+                .iter()
+                .copied()
+                .chain(restored_ids)
+                .filter(|id| program.globals[id.0].declared)
+                .collect();
+            merged.sort_unstable_by_key(|id| id.0);
+            merged.dedup();
+            let mut rebuilt = crate::arena::Arena::new();
+            rebuilt.extend(merged);
+            rebuilt.freeze();
+            *ids = rebuilt;
+            self.hook_changes = None;
+            self.bump_declaration_version(namespace);
+            self.touched.insert(namespace.to_owned());
+        }
+    }
     fn globals_at(&self, id: crate::analyzer::GlobalId) -> Option<&crate::GlobalBinding> {
         self.program.as_ref()?.globals.get(id.0)
     }
@@ -665,7 +941,17 @@ impl InteractiveCompiler {
     }
     /// Retain the program of a form [`Self::analyze_form`] analyzed.
     fn extend_retained(&mut self, program: Program) -> Result<Program, AnalysisError> {
-        self.check_policy(&program, self.program.as_ref().map_or(0, |p| p.exprs.len()))?;
+        let old_exprs = self.program.as_ref().map_or(0, |p| p.exprs.len());
+        self.check_policy(&program, old_exprs)?;
+        self.last_defined.clear();
+        collect_defined_globals(&program, old_exprs, &mut self.last_defined);
+        if let Some((target_ns, defined)) = self.defined_in_load.last_mut() {
+            for (ns, name) in &self.last_defined {
+                if ns == target_ns {
+                    defined.insert(name.clone());
+                }
+            }
+        }
         // The arities of the retained expressions from `rescan` on are new.
         let (retained, mut rescan, changed_globals) = match &self.program {
             Some(previous) => {
@@ -685,15 +971,27 @@ impl InteractiveCompiler {
                 None,
             ),
         };
-        // Compacting once what no metadata reaches is half of the retained
-        // expressions keeps the cost of extending linear overall.
-        let retained = if self.released * 2 > retained.exprs.len() {
-            self.released = 0;
-            rescan = None;
-            crate::program_fragment::interactive_resolution_snapshot(&retained)
-        } else {
-            retained
+        let redeclared = match &self.program {
+            Some(previous) => retained
+                .globals
+                .changed_entries(&previous.globals, previous.globals.len())
+                .into_iter()
+                .filter(|&i| !previous.globals[i].declared && retained.globals[i].declared)
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
         };
+        // Compacting once what no metadata reaches is half of the retained
+        // expressions keeps the cost of extending linear overall. Skip
+        // compaction while a file reload holds saved metadata ExprIds for
+        // potential rollback.
+        let retained =
+            if self.defined_in_load.is_empty() && self.released * 2 > retained.exprs.len() {
+                self.released = 0;
+                rescan = None;
+                crate::program_fragment::interactive_resolution_snapshot(&retained)
+            } else {
+                retained
+            };
         if rescan.is_none() {
             self.arities.clear();
             self.record_layouts = Default::default();
@@ -716,6 +1014,22 @@ impl InteractiveCompiler {
         self.record_layouts.extend(&retained.exprs);
         self.program = Some(retained);
         self.index_globals();
+        if !redeclared.is_empty() {
+            let mut changed_namespaces = std::collections::HashSet::new();
+            for index in redeclared {
+                let id = crate::analyzer::GlobalId(index);
+                let namespace = self.program.as_ref().unwrap().globals[index]
+                    .namespace
+                    .clone();
+                self.insert_namespace_global(&namespace, id);
+                changed_namespaces.insert(namespace);
+            }
+            for namespace in changed_namespaces {
+                self.bump_declaration_version(&namespace);
+                self.touched.insert(namespace);
+            }
+            self.host.invalidate_reader_declarations();
+        }
         self.touched.insert(self.namespace.clone());
         Ok(program)
     }

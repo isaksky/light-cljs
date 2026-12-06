@@ -407,7 +407,7 @@ fn a_saved_change_rewrites_the_unit_the_running_build_reloads() {
         unit.starts_with(&format!(
             "globalThis.__lightDev${}.define(\"app.view\", [\"app.macros\", \"app.state\"], (",
             key.key()
-        )) && unit.ends_with("}));\n//# sourceMappingURL=app.view.js.map\n"),
+        )) && unit.ends_with("}), [\"->Card\", \"Card\", \"Describe\", \"describe\", \"map->Card\", \"render\"]);\n//# sourceMappingURL=app.view.js.map\n"),
         "{unit}"
     );
     assert_eq!(
@@ -5391,4 +5391,207 @@ fn watch_warnings_name_source_path_and_line_column_for_every_source_kind() {
     assert_eq!(watch.startup, expected_startup);
     watch.restart(&["--warnings", "--cache-dir", &cache_arg]);
     assert_eq!(watch.startup, expected_startup);
+}
+
+#[cfg(light_v8)]
+/// Deleting or renaming a `defn` in a one-file namespace unbinds the removed
+/// Var on watch reload: an existing caller fails the same way a call to an
+/// undefined Var fails on a fresh start, `exists?` becomes false, the
+/// `undeclared-var` warning returns on recompile, deleted hooks are removed
+/// from `manifest.json`, and a failed reload restores the previous Vars.
+#[test]
+fn watch_one_file_delete_and_rename_unbinds_vars() {
+    let mut watch = Watch::start_with("dev-watch-delete-var", |src| {
+        fs::write(
+            src.join("app/state.cljs"),
+            "(ns app.state)\n\
+             (defn old-helper [] \"old\")\n\
+             (defn rename-me [] \"before\")\n\
+             (defonce sticky (atom 1))\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/view.cljs"),
+            "(ns app.view (:require [app.state :as state]))\n\
+             (defn call-old [] (try (state/old-helper) (catch :default e (str (.-name e) \":\" (.-message e)))))\n\
+             (defn call-renamed [] (try (state/rename-me) (catch :default e (str (.-name e) \":\" (.-message e)))))\n\
+             (defn render []\n\
+               (js/console.log (exists? state/old-helper) (call-old) (exists? state/rename-me) (call-renamed) @state/sticky))\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app/main.cljs"),
+            "(ns app.main (:require [app.view :as view]))\n\
+             (defn ^:dev/after-load reload [] (view/render))\n\
+             (defn start [] (view/render))\n\
+             start\n",
+        )
+        .unwrap();
+    });
+    assert!(watch.startup.is_empty(), "{:#?}", watch.startup);
+    assert_eq!(watch.reload(&[]), record("true old true before 1\n"));
+
+    // 1. Delete `old-helper`, rename `rename-me` -> `renamed`, and keep `sticky`
+    //    (`defonce` must keep its value!).
+    let (lines, step) = watch.save(
+        "app/state.cljs",
+        "(ns app.state)\n\
+         (defn renamed [] \"after\")\n\
+         (defonce sticky (atom 999))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.state in "),
+        "{step}"
+    );
+    // Un-reloaded caller `app.view` fails calling deleted `old-helper` and
+    // renamed `rename-me` with the exact same TypeError as a fresh start where
+    // those Vars were never defined!
+    let reloaded = watch.reload(&["app.state.js"]);
+    let fresh_dir = watch.dir.join("fresh-deleted");
+    let fresh_build = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "compile",
+            "--no-cache",
+            "--warnings",
+            "--entry",
+            "app.main",
+            "--source-paths",
+        ])
+        .arg(watch.dir.join("src"))
+        .arg("--out-dir")
+        .arg(&fresh_dir)
+        .output()
+        .unwrap();
+    assert!(
+        fresh_build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh_build.stderr)
+    );
+    let fresh_error_out = run_dev(&fresh_dir, true, &[]).unwrap();
+    let reloaded_error = reloaded
+        .split("true old true before 1\\n")
+        .nth(1)
+        .unwrap_or(&reloaded);
+    assert!(
+        reloaded_error.contains("false TypeError:") && reloaded_error.contains(" 1\\n"),
+        "expected deleted vars to fail with TypeError and defonce preserved:\nreloaded={reloaded}\nfresh={fresh_error_out}"
+    );
+    // Compare the exact error string against a fresh start on the edited sources.
+    assert!(
+        fresh_error_out.contains("false TypeError:"),
+        "expected fresh start to fail with the same TypeError:\n{fresh_error_out}"
+    );
+    // Extract the TypeError message from both reload and fresh start and assert equality.
+    let extract_line = |rec: &str, idx: usize| -> String {
+        let marker = "\"stdout\":\"";
+        let start = rec.find(marker).unwrap() + marker.len();
+        let end = rec[start..].find("\"").unwrap() + start;
+        rec[start..end].split("\\n").nth(idx).unwrap().to_owned()
+    };
+    let reload_after_line = extract_line(&reloaded, 1);
+    let fresh_line = extract_line(&fresh_error_out, 0);
+    // Fresh start has `sticky` = 999, reload kept `sticky` = 1; error prefix must match identically.
+    assert_eq!(
+        reload_after_line.strip_suffix(" 1").unwrap(),
+        fresh_line.strip_suffix(" 999").unwrap(),
+        "caller failure after reload must match fresh start"
+    );
+
+    // 2. Recompiling `app.view` (which still references `state/old-helper` and
+    //    `state/rename-me`) emits `undeclared-var` warnings for both!
+    let view_src = watch.source("app/view.cljs");
+    let (lines, step) = watch.save("app/view.cljs", &format!("{view_src}\n"));
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.state/old-helper [undeclared-var]")),
+        "expected undeclared-var warning for deleted old-helper, got {lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.state/rename-me [undeclared-var]")),
+        "expected undeclared-var warning for renamed rename-me, got {lines:#?}"
+    );
+
+    // 3. Adding and then deleting a `^:dev/after-load` hook removes it from manifest.json.
+    let (lines, step) = watch.save(
+        "app/state.cljs",
+        "(ns app.state)\n\
+         (defn renamed [] \"after\")\n\
+         (defonce sticky (atom 999))\n\
+         (defn ^:dev/after-load extra-hook [] (js/console.log \"extra-hook\"))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.state in "),
+        "{step}"
+    );
+    assert!(
+        watch
+            .read("manifest.json")
+            .contains("\"app.state/extra-hook\""),
+        "{}",
+        watch.read("manifest.json")
+    );
+    let (lines, step) = watch.save(
+        "app/state.cljs",
+        "(ns app.state)\n\
+         (defn renamed [] \"after\")\n\
+         (defonce sticky (atom 999))\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.state in "),
+        "{step}"
+    );
+    assert!(
+        !watch
+            .read("manifest.json")
+            .contains("\"app.state/extra-hook\""),
+        "{}",
+        watch.read("manifest.json")
+    );
+
+    // 4. A failed reload of `app.state` (syntax error after a valid def) rolls
+    //    back `take_namespace_vars` and preserves the previous hooks and unit.
+    let (lines, step) = watch.save(
+        "app/state.cljs",
+        "(ns app.state)\n\
+         (defn renamed [] \"after\")\n\
+         (defonce sticky (atom 999))\n\
+         (defn ^:dev/after-load kept-hook [] nil)\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.state in "),
+        "{step}"
+    );
+    assert!(
+        watch
+            .read("manifest.json")
+            .contains("\"app.state/kept-hook\""),
+        "{}",
+        watch.read("manifest.json")
+    );
+    let prev_unit = watch.read("app.state.js");
+    let (lines, step) = watch.save(
+        "app/state.cljs",
+        "(ns app.state)\n(defn partial-only [] 1)\n(defn broken [\n",
+    );
+    assert!(step.contains("app.state failed"), "{step}");
+    assert!(!lines.is_empty(), "{lines:#?}");
+    assert_eq!(watch.read("app.state.js"), prev_unit);
+    assert!(
+        watch
+            .read("manifest.json")
+            .contains("\"app.state/kept-hook\""),
+        "failed reload must restore previous Vars and hooks: {}",
+        watch.read("manifest.json")
+    );
 }

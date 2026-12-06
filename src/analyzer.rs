@@ -3663,6 +3663,14 @@ impl RecordLayouts {
         self.fields.get(&global).copied()
     }
 
+    pub(crate) fn remove(&mut self, global: GlobalId) -> Option<usize> {
+        self.fields.remove(&global)
+    }
+
+    pub(crate) fn insert(&mut self, global: GlobalId, fields: usize) {
+        self.fields.insert(global, fields);
+    }
+
     pub(crate) fn extend(&mut self, exprs: &crate::arena::Arena<Expr>) {
         if exprs.len() < self.scanned {
             *self = Self::default();
@@ -12189,6 +12197,7 @@ impl Analyzer<'_> {
                 if !self.withheld.is_empty() {
                     self.withheld.remove(&global);
                 }
+                self.program.globals[global.0].declared = true;
                 return global;
             }
             let global = GlobalId(self.program.globals.len());
@@ -13274,7 +13283,8 @@ impl Analyzer<'_> {
             (*seen..shared)
                 .zip(self.program.globals.range(*seen..shared))
                 .filter_map(|(index, global)| {
-                    (global.namespace == self.namespace).then_some(GlobalId(index))
+                    (global.namespace == self.namespace && global.declared)
+                        .then_some(GlobalId(index))
                 }),
         );
         *seen = shared;
@@ -13398,11 +13408,12 @@ impl Analyzer<'_> {
                 .1
                 .iter()
                 .map(|id| &self.program.globals[id.0])
+                .filter(|g| g.declared)
                 .chain(
                     self.program
                         .globals
                         .range(shared..self.program.globals.len())
-                        .filter(|g| g.namespace == self.namespace),
+                        .filter(|g| g.namespace == self.namespace && g.declared),
                 )
                 .map(|g| (g.name.clone(), g.namespace.clone(), g.name.clone())),
         );

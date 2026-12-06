@@ -3075,16 +3075,18 @@ impl<'a, 's> Emitter<'a, 's> {
                 {
                     if retained(id.0) {
                         let global = &program.globals[id.0];
-                        bindings
-                            .entry(&global.namespace)
-                            .or_default()
-                            .push(&global.name);
+                        if global.declared {
+                            bindings
+                                .entry(&global.namespace)
+                                .or_default()
+                                .push(&global.name);
+                        }
                     }
                 }
             }
         } else if register_namespaces {
             for (id, global) in program.globals.iter().enumerate() {
-                if retained(id) {
+                if retained(id) && global.declared {
                     bindings
                         .entry(&global.namespace)
                         .or_default()
@@ -10323,6 +10325,28 @@ impl<'a> NamespaceUnits<'a> {
             namespace_globals,
             namespace_positions,
         }
+    }
+
+    /// The sorted declared Var names of `namespace` (excluding host paths and
+    /// the synthetic entry value), passed to `dev.define` so reloads know which
+    /// Vars the namespace's unit defined.
+    pub(crate) fn namespace_declared_names(&self, namespace: &str) -> Vec<&str> {
+        let mut names = self
+            .namespace_globals
+            .get(namespace)
+            .into_iter()
+            .flat_map(|ids| ids.iter())
+            .filter_map(|id| {
+                let global = &self.program.globals[id.0];
+                (global.declared
+                    && !global.name.contains('.')
+                    && global.name != crate::analyzer::ENTRY_VALUE)
+                    .then_some(global.name.as_str())
+            })
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     /// The unit for the namespace entry `entry` of the program: its
