@@ -271,11 +271,14 @@ are unchanged (`0` bytes difference raw and `gzip -9`).
   `makeMap.conjTransient`, `hashNodeAssocTransient`, and `makeSet.conjTransient`.
 - **`all-five`** shrinks **`28` raw bytes** (`182,244 -> 182,216`) and **`3`
   `gzip -9` bytes** (`49,340 -> 49,337`; `1,214` of `2,352` units / `173,512`
-  runtime bytes). `--size-report` shows `all-five` still retains `into` (`933 B`)
-  solely through `(rt$recordMethods)` — specifically `recordMethods.dissoc`
-  (`src/js_runtime.js:14437-14443`, activated because `all-five` defines
-  `(defrecord Item [v] ...)` and `clojure.data` reaches `dissoc`) — which in
-  turn triggers `seqToMap.into` (`114 B`) rather than `seqToMap.direct`.
+  runtime bytes), but is still larger than before `light-cljs-1203` (`181,433`
+  raw / `49,063` `gzip -9`) because it keeps `into` through
+  `recordMethods.dissoc`. `--size-report` shows `all-five` retains `into`
+  (`933 B`) solely through `(rt$recordMethods)` — specifically
+  `recordMethods.dissoc` (`src/js_runtime.js:14437-14443`, activated because
+  `all-five` defines `(defrecord Item [v] ...)` and `clojure.data` reaches
+  `dissoc`) — which in turn triggers `seqToMap.into` (`114 B`) rather than
+  `seqToMap.direct` (follow-up: **`light-cljs-1214`**).
 - **Standalone `seq-to-map-destructuring`** (single-file `release` fixture)
   drops **`33,772` raw bytes** (`91,510 -> 57,738`) and **`8,156` `gzip -9`
   bytes** (`23,785 -> 15,629`), from `626` to `385` runtime units (`-241` units).
@@ -348,6 +351,15 @@ omit `into` so `seqToMap.direct` runs):
 | Mixed `reduce-kv`: 1 / 8 / 9 / 16 / 33 | 1.21 / 1.42 / 3.92 / 5.31 / 7.45 ms | 1.23 / 1.45 / 3.98 / 5.25 / 7.39 ms | 1.01x / 1.02x / 1.02x / 0.99x / 0.99x |
 | Mixed `seq`: 1 / 8 / 9 / 16 / 33 | 1.01 / 2.99 / 4.60 / 5.43 / 12.22 ms | 1.02 / 3.08 / 4.52 / 5.42 / 12.34 ms | 1.00x / 1.03x / 0.98x / 1.00x / 1.01x |
 | Mixed `reduce-vec` / `odd-promote` / `odd-vp` | 6.83 / 30.40 / 33.98 ms | 6.77 / 22.14 / 24.43 ms | 0.99x / 0.73x / 0.72x |
+
+- **Known order-dependent mixed-program consumer slowdown (independent review,
+  follow-up `light-cljs-1215`):** in a mixed program iterating shapes in forward
+  order, consumers of 2-key maps built by `seqToMap.direct` (1 base pair + 1
+  trailing map) were slower than `master` with no overlap (`seq` `2.07x`,
+  `dissoc` `1.29-1.32x`, `assoc` `1.23-1.24x`; `seq` `1.17x` at sizes `16` and
+  `33`; about `1.3 ms` per `200k` seqs), while the same program in reverse shape
+  order measured `0.96-1.02x` and isolated consumers measured `0.87-1.03x` — an
+  order-dependent V8 JIT feedback effect whose exact cause is unconfirmed.
 
 ## Build time and Node.js load time (unreserved)
 
