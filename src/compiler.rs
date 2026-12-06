@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    fmt, fs,
+    fmt,
     ops::Range,
     path::{Path, PathBuf},
     time::Duration,
@@ -1960,71 +1960,6 @@ pub(crate) fn path_allows_reader_conditionals(path: &Path) -> bool {
         .is_some_and(|ext| ext == "lcljs" || ext == "cljc")
 }
 
-/// The file of namespace `name` in `roots`: each root at the first
-/// extension, then each at the next, until one has a file. With `tried`,
-/// also append each path considered, in that order, and whether it was
-/// present, for a dependency manifest.
-pub(crate) fn locate_source_traced(
-    roots: &[PathBuf],
-    name: &str,
-    extensions: &[&str],
-    mut tried: Option<&mut Vec<crate::dependency_manifest::Candidate>>,
-) -> Result<Option<PathBuf>, NamespaceCompileError> {
-    let relative = name.replace('.', "/").replace('-', "_");
-    for extension in extensions {
-        let mut candidates = Vec::new();
-        for root in roots {
-            let path = root.join(format!("{relative}.{extension}"));
-            let metadata = fs::metadata(&path);
-            if let Some(tried) = tried.as_deref_mut() {
-                tried.push(crate::dependency_manifest::Candidate {
-                    path: path.clone(),
-                    present: metadata.as_ref().is_ok_and(|m| m.is_file()),
-                });
-            }
-            match metadata {
-                Ok(metadata) if metadata.is_file() => {
-                    let canonical = crate::canonical_path::canonicalize(&path).map_err(|e| {
-                        NamespaceCompileError::new(format!(
-                            "cannot resolve {}: {e}",
-                            path.display()
-                        ))
-                    })?;
-                    if !candidates.contains(&canonical) {
-                        candidates.push(canonical);
-                    }
-                }
-                Ok(_) => {
-                    return Err(NamespaceCompileError::new(format!(
-                        "namespace source is not a file: {}",
-                        path.display()
-                    )));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => {
-                    return Err(NamespaceCompileError::new(format!(
-                        "cannot inspect {}: {e}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        if candidates.len() > 1 {
-            return Err(NamespaceCompileError::new(format!(
-                "ambiguous namespace {name}: {}",
-                candidates
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        if let Some(path) = candidates.pop() {
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
-}
 #[derive(Clone, Copy)]
 enum LoadState {
     Unseen,
