@@ -4056,5 +4056,14 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   const ctorMf = function () { return mfArgs.apply(null, arguments); };
   assert.equal(c.equal(c.range(30), ctorV.apply(null, Array.from({length: 30}, (_, i) => i))), true);
   assert.equal(c.equal(c.range(30), ctorMf.apply(null, Array.from({length: 30}, (_, i) => i))), true);
+  // MetaFnCell.prototype inherits from frozen ifnPrototype (kind 66) and keeps its kind key non-enumerable.
+  const mfProto = Object.getPrototypeOf(mfVar);
+  const mfParent = Object.getPrototypeOf(mfProto);
+  assert.equal(Object.isFrozen(mfParent), true);
+  assert.equal(mfParent.cljs$lang$kind$$LKEY, 66);
+  assert.equal(Object.getOwnPropertyDescriptor(mfProto, 'cljs$lang$kind$$LKEY').enumerable, false);
+  const mfForIn = [];
+  for (const key in mfVar) mfForIn.push(key);
+  assert.equal(mfForIn.some(key => key.includes('cljs$lang$kind')), false);
   console.log('var_metafn_21_literal_args');
 }
