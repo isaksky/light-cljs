@@ -796,12 +796,8 @@
   const ifnValues = new WeakMap(), ifnVariadics = new WeakMap();
   //@unit MetaFnCell
   // A function with metadata, upstream's MetaFn, kind 46 (`metaFunctions`,
-  // light-cljs-1038): a callable value (`makeIFn`) whose own keyed field
-  // `afn` is the function it calls, as the `metaFunctions` store held it.
-  // Its metadata is its own `meta` field (light-cljs-1053), not enumerable
-  // either. Its prototype is the callable
-  // values' (`ifnPrototype`) with the kind (`MetaFnCell.type`). The field
-  // is not enumerable, so the value stringifies and enumerates as before.
+  // light-cljs-1038): own non-enumerable `afn` and `meta` fields; `MetaFnCell.type`
+  // installs shared arity 0..21 dispatchers on its `ifnPrototype` prototype.
   function MetaFnCell(afn) { Object.defineProperty(this, "afn$LKEY", {value: afn}); /*@brand*/ }
   //@unit metaFunctions
   // The functions with metadata (`MetaFnCell`): `has` tells one by its kind
@@ -14649,9 +14645,9 @@
   //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, makeIFn, MetaFnCell
   // MetaFnCell prototype (kind 46) with shared arity 0..21 dispatchers.
   {
-    const methods = {21: (self, ...args) => apply(self.afn$LKEY, ...args)};
-    for (let n = 0; n <= 20; n++) methods[n] = (self, ...args) => self.afn$LKEY.call(null, ...args);
-    MetaFnCell.prototype = makeIFn(methods, methods, Object.defineProperty(Object.create(ifnPrototype), "cljs$lang$kind$$LKEY", {value: 46}));
+    const m = {21: (s, ...a) => apply(s.afn$LKEY, ...a)};
+    for (let n = 0; n <= 20; n++) m[n] = (s, ...a) => s.afn$LKEY.call(null, ...a);
+    MetaFnCell.prototype = makeIFn(m, m, Object.create(ifnPrototype, {"cljs$lang$kind$$LKEY": {value: 46}}));
   }
   //@unit ifnApply
   // Unlike Function.apply, an IFn apply must bundle the 21st and later values
@@ -16278,6 +16274,9 @@
   //@unit uuidValue.print effect: uuidValue when: printWriterImpl requires: kindHooks, printKind,
   //@ uuids, write
   kindHooks.print = printKind(kindHooks.print, value => uuids.has(value), (value, writer) => write(writer, '#uuid "' + uuids.get(value) + '"'), [42]);
+  //@unit fnWithMeta.print effect: fnWithMeta when: printWriterImpl requires: kindHooks, metaFunctions,
+  //@ printKind, printWriterImpl
+  kindHooks.print = printKind(kindHooks.print, metaFunctions.has, (v, w, o) => printWriterImpl(v.afn$LKEY, w, o, true), [46]);
   //@unit makeVector.print effect: makeVector, mapEntry when: printWriterImpl requires: holdsVector,
   //@ kindHooks, printKind, printSequential, printWriter, protocolHooks, vectorStorage
   // A vector prints the items `seq` walks, through `seq` where protocol

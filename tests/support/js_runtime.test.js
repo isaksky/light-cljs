@@ -3550,6 +3550,27 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(JSON.stringify(mf1), '{}');
   assert.equal(mf1.constructor, Object);
   assert.equal(mf1.bind, undefined);
+  // Printing delegates to the wrapped function's print path (`#object[...]`)
+  // while `str`, `Object.keys`, `js->clj`, `clj->js`, and `JSON.stringify`
+  // reflect the prototype-shared arity slots (`[]`, `{}`, `mf1`, `'{}'`).
+  const anon = (x => x);
+  const mfAnon = c.withMeta(anon, c.arrayMap(c.keyword(null, 'a'), 1));
+  const mfMax = c.withMeta(Math.max, c.arrayMap(c.keyword(null, 'm'), 2));
+  const metaOpts = c.arrayMap(c.keyword(null, 'meta'), true);
+  assert.equal(c.prStr(mf1), '#object[sum]');
+  assert.equal(c.prStr(mf2), '#object[sum]');
+  assert.equal(c.prStr(mfAnon), '#object[anon]');
+  assert.equal(c.prStr(c.withMeta(x => x, c.arrayMap(c.keyword(null, 'a'), 1))), '#object[Function]');
+  assert.equal(c.prStr(mfMax), '#object[max]');
+  assert.equal(c.prStrWithOpts(c.list(mf1), metaOpts), '^{:a 1} #object[sum]');
+  assert.equal(c.prStrWithOpts(c.list(mf2), metaOpts), '^{:b 2} #object[sum]');
+  assert.equal(c.prnStr(mfMax), '#object[max]\n');
+  assert.equal(c.printlnStr(mfMax), '#object[max]\n');
+  assert.equal(c.str(mf1), '[object Object]');
+  assert.equal(c.prStr(c.jsToClj(mf1)), '{}');
+  assert.equal(c.cljToJs(mf1), mf1);
+  assert.equal(c.prStr({}), '#js {}');
+  assert.equal(c.prStr(Object.create(Object.getPrototypeOf(mf1))), '#js {}');
   for (let n = 0; n <= 21; n++) {
     const slot = 'cljs$core$IFn$_invoke$arity$' + n;
     assert.equal(Object.hasOwn(mf1, slot), false, slot);

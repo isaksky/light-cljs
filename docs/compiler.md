@@ -3575,7 +3575,8 @@ and is reachable as `(var *out*)`; core `print`, `println`, `pr`, `prn`, and
 `with-out-str` ignore `*out*` and continue to go through `*print-fn*`, matching
 upstream ClojureScript. Public `pr-str*`, `StringBufferWriter`, and
 `->StringBufferWriter` execute in applications and macro computations;
-`pr-str*` calls the printing protocol with nil options.
+`pr-str*` calls the printing protocol with nil options. Functions with metadata
+(`MetaFnCell`, `light-cljs-1217`) print via their wrapped function's `#object[...]` form (with `^{...}` when `*print-meta*` is on) instead of an object with 22 arity keys, and because those arity slots live on `MetaFnCell.prototype`, `Object.keys` returns `[]` and `js->clj` returns `{}`.
 
 ## Compiler warnings
 

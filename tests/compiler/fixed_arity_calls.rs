@@ -1265,7 +1265,8 @@ fn meta_fn_prototype_arities_preserve_full_semantics_at_every_level() {
             (satisfies? IFn mfix) (satisfies? IMeta mfix) (satisfies? IWithMeta mfix)]
            [(= mfix mfix) (= mfix (with-meta fixed2 {:tag :fix}))
             (identical? mfix mfix) (integer? (hash mfix)) (= (hash mfix) (hash mfix))
-            (str mfix) (pr-str mfix) (binding [*print-meta* true] (pr-str mfix))
+            (str mfix) (= (pr-str mfix) (pr-str fixed2))
+            (= (binding [*print-meta* true] (pr-str mfix)) (str "^{:tag :fix} " (pr-str fixed2)))
             (= (type mfix) js/Object)]
            [(let [mv (with-meta #'fixed2 {:v 1})] [(meta mv) (mv 2 3) (var? mv)])
             (let [mj (with-meta js/Math.max {:j 1})] [(meta mj) (mj 3 9 2) (apply mj [4 8 1])])
@@ -1274,6 +1275,82 @@ fn meta_fn_prototype_arities_preserve_full_semantics_at_every_level() {
            [(nil? (mst)) (nil? (.call mst #js {})) (nil? (.apply mst #js {} #js [])) (undefined? (.-bind mst))]
            [(m-captured) (target-fn)]
            [(ptag fixed2) (ptag mfix) (ptag spec-mf) (spec-mf) (spec-mf 5) (apply spec-mf [6])]])"#),
-        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [231 325] 253 \\\"Invalid arity: 22\\\" [32 32 true] [:m0 [:m1 7] [:m2 7] \\\"Invalid arity: 3\\\"] [[5 0 0] [5 3 6] [5 3 6] [nil 0 0]] [[:mv1 5] [:mv2 5 6 0] [:mv2 5 6 2] [:mv2 nil nil 0]] [[2 3 4] 10 7 17 [2 4 6] [3 5 7] 15] [{:tag :fix} {:tag :nested} 54 false true true {:tag :fix, :x 2} {:tag :fix, :v 9}] [true true true true true true false true true true] [true false true true true \\\"[object Object]\\\" \\\"#js {}\\\" \\\"^{:tag :fix} #js {}\\\" true] [[{:v 1} 32 true] [{:j 1} 9 8] \\\"value does not support metadata\\\" \\\"value does not support metadata\\\"] [true true true true] [:before :after] [:fn :obj :specified :s0 105 106]]\"\n"
+        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [231 325] 253 \\\"Invalid arity: 22\\\" [32 32 true] [:m0 [:m1 7] [:m2 7] \\\"Invalid arity: 3\\\"] [[5 0 0] [5 3 6] [5 3 6] [nil 0 0]] [[:mv1 5] [:mv2 5 6 0] [:mv2 5 6 2] [:mv2 nil nil 0]] [[2 3 4] 10 7 17 [2 4 6] [3 5 7] 15] [{:tag :fix} {:tag :nested} 54 false true true {:tag :fix, :x 2} {:tag :fix, :v 9}] [true true true true true true false true true true] [true false true true true \\\"[object Object]\\\" true true true] [[{:v 1} 32 true] [{:j 1} 9 8] \\\"value does not support metadata\\\" \\\"value does not support metadata\\\"] [true true true true] [:before :after] [:fn :obj :specified :s0 105 106]]\"\n"
+    );
+}
+
+#[test]
+fn meta_fn_printing_and_enumeration_at_every_level() {
+    let run = |source: &str| super::optimization::json_at_every_level(source);
+
+    // Pin exact printing (`pr-str`, `prn`, `println`, `str`, `*print-meta*`,
+    // `*print-fn-bodies*`, `specify! IPrintWithWriter`) and enumeration / JS
+    // interop (`Object.keys`, `JSON.stringify`, `js->clj`, `clj->js`) for
+    // `MetaFnCell` at `None`, `Prepare`, and `Advanced`, plus plain `#js {}`
+    // and non-MetaFn objects remaining unchanged.
+    assert_eq!(
+        run(r##"
+        (defn named-fn [x] (+ x 1))
+        (def maf (with-meta (fn [x] x) {:a 1}))
+        (def maf2 (with-meta maf {:b 2}))
+        (def mmax (with-meta js/Math.max {:k :max}))
+        (def mnamed (with-meta named-fn {:n 1}))
+        (def mspec (specify! (with-meta (fn [x] x) {:s 1})
+                     IPrintWithWriter
+                     (-pr-writer [_ w _] (-write w "#custom-mf"))))
+        (pr-str
+          [(pr-str maf)
+           (binding [*print-meta* true] (pr-str maf))
+           (binding [*print-meta* true] (pr-str maf2))
+           (with-out-str (prn maf))
+           (with-out-str (println maf))
+           (binding [*print-meta* true] (with-out-str (prn maf)))
+           (binding [*print-meta* true] (with-out-str (println maf)))
+           (str maf)
+           (= (pr-str maf) (pr-str (fn [x] x)))
+           (binding [*print-fn-bodies* true] (= (pr-str mnamed) (pr-str named-fn)))
+           (pr-str mmax)
+           (binding [*print-meta* true] (pr-str mmax))
+           (with-out-str (prn mmax))
+           (with-out-str (println mmax))
+           (str mmax)
+           (= (pr-str mnamed) (pr-str named-fn))
+           (= (binding [*print-meta* true] (pr-str mnamed)) (str "^{:n 1} " (pr-str named-fn)))
+           (= (with-out-str (prn mnamed)) (with-out-str (prn named-fn)))
+           (= (with-out-str (println mnamed)) (with-out-str (println named-fn)))
+           (str mnamed)
+           (pr-str mspec)
+           (binding [*print-meta* true] (pr-str mspec))
+           (vec (js/Object.keys maf))
+           (js/JSON.stringify maf)
+           (js->clj maf)
+           (identical? (clj->js maf) maf)
+           (pr-str #js {})
+           (pr-str #js {:x 1})])"##),
+        "\"[\\\"#object[Function]\\\" \\\"^{:a 1} #object[Function]\\\" \\\"^{:b 2} #object[Function]\\\" \\\"#object[Function]\\\\n\\\" \\\"#object[Function]\\\\n\\\" \\\"^{:a 1} #object[Function]\\\\n\\\" \\\"^{:a 1} #object[Function]\\\\n\\\" \\\"[object Object]\\\" true true \\\"#object[max]\\\" \\\"^{:k :max} #object[max]\\\" \\\"#object[max]\\\\n\\\" \\\"#object[max]\\\\n\\\" \\\"[object Object]\\\" true true true true \\\"[object Object]\\\" \\\"#custom-mf\\\" \\\"^{:s 1} #custom-mf\\\" [] \\\"{}\\\" {} true \\\"#js {}\\\" \\\"#js {:x 1}\\\"]\"\n"
+    );
+
+    // Also verify `pr-str` on a plain `#js {}` without function `with-meta`
+    // omits `fnWithMeta.print` at `Advanced`.
+    let plain_source = "(pr-str #js {})";
+    let program = analyze(plain_source, &parse(plain_source).unwrap()).unwrap();
+    let prepared = prepare_application(
+        &program,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = prepared
+        .retention()
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    assert!(
+        !units.contains(&"fnWithMeta.print"),
+        "unexpected fnWithMeta.print in {units:?}"
+    );
+    assert_eq!(
+        execute(&format!("console.log({});", prepared.emit_js())),
+        "#js {}\n"
     );
 }
