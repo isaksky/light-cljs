@@ -4033,5 +4033,28 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.deepEqual(c.apply(mm, k, c.range(1, n)), [n - 1, 1, n - 1]);
     assert.deepEqual(c.apply(vmm, k, lazyRange(n - 1)), [n - 1, 1, n - 1]);
   }
+  // Large (>20) apply on Var and MetaFn delegates through apply() and stays off the JS call stack.
+  const largeVariadic = (...xs) => xs.length;
+  largeVariadic.cljs$lang$maxFixedArity = 0;
+  largeVariadic.cljs$core$IFn$_invoke$arity$variadic = xs => c.count(xs);
+  largeVariadic.cljs$lang$applyTo = xs => c.count(xs);
+  const vLarge = runtime.makeVar(() => largeVariadic, sym, null);
+  const mfLarge = c.withMeta(largeVariadic, c.arrayMap(c.keyword(null, 'a'), 1));
+  const big = Array(150000).fill(1);
+  assert.equal(vLarge.apply(null, big), 150000);
+  assert.equal(mfLarge.apply(null, big), 150000);
+  assert.equal(c.apply(vLarge, big), 150000);
+  assert.equal(c.apply(mfLarge, big), 150000);
+  // CLJS-3382: forwarding `arguments` with >20 items to Var/MetaFn .apply produces a seq.
+  const argSeqVariadic = (...xs) => c.seq(xs);
+  argSeqVariadic.cljs$lang$maxFixedArity = 0;
+  argSeqVariadic.cljs$core$IFn$_invoke$arity$variadic = xs => xs;
+  argSeqVariadic.cljs$lang$applyTo = xs => c.seq(xs);
+  const vArgs = runtime.makeVar(() => argSeqVariadic, sym, null);
+  const mfArgs = c.withMeta(argSeqVariadic, c.arrayMap(c.keyword(null, 'a'), 1));
+  const ctorV = function () { return vArgs.apply(null, arguments); };
+  const ctorMf = function () { return mfArgs.apply(null, arguments); };
+  assert.equal(c.equal(c.range(30), ctorV.apply(null, Array.from({length: 30}, (_, i) => i))), true);
+  assert.equal(c.equal(c.range(30), ctorMf.apply(null, Array.from({length: 30}, (_, i) => i))), true);
   console.log('var_metafn_21_literal_args');
 }
