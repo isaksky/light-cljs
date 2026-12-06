@@ -13313,9 +13313,9 @@
     else if (value?.integer$LKEY) {
       for (let x = value.first$LKEY, e = value.end$LKEY, d = value.step$LKEY; (x - e) * d < 0; x += d) o.push(x);
     } else {
-      for (let s = seq(value), c, a; s;) {
-        if (a = (c = s.chunk$LKEY)?.arr$LKEY) {
-          o.push(...a.slice(c.off$LKEY, c.end$LKEY));
+      for (let s = seq(value), c; s;) {
+        if ((c = s.chunk$LKEY)?.step$LKEY === null) {
+          o.push(...c.arr$LKEY.slice(c.off$LKEY, c.end$LKEY));
           s = seq(s.more$LKEY);
         } else { o.push(first(s)); s = next(s); }
       }
