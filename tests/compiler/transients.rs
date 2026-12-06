@@ -32,17 +32,7 @@ fn both(source: &str, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    assert_eq!(execute(&script).trim(), expected, "Node: {source}");
 }
 
 fn advanced_with_options(source: &str, expected: &str, options: ApplicationOptions) -> String {
@@ -730,13 +720,7 @@ fn transient_extensions_with_frozen_field_comparisons() {
         "const rt = {sealed_runtime}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&program)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[1 1]");
+    assert_eq!(execute(&script).trim(), "[1 1]");
 }
 
 #[test]
