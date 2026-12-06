@@ -101,16 +101,18 @@
 //! adds `filterSeq` (`filterSeq.unchunked` `unless:` chunked/range/vector/
 //! `IChunkedSeq`/extension/`filter`, `filterSeq.chunked` `when:` chunked/range/
 //! vector/`IChunkedSeq`/extension `unless: filter`, `filterSeq.filter` `when:
-//! filter`), `removeSeq` (direct `!truth(pred)` with hoisted 1-arity fast path,
-//! without `complement`/`apply`), and 2-arity call-site lowering at `advanced`
-//! only when full `filter`/`remove` are not already kept (+2,401 annotated /
-//! +1,662 shipped bytes in unoptimized output). Zero existing `advanced`
-//! ceilings increase; `clojure-data` lowers 143,000 -> 142,000 (141,886 B),
-//! `std-all-five` 168,000 -> 167,500 (167,361 B), and `seq-pipeline`
-//! 52,600 -> 52,400 (52,397 B); `none`/`prepare` ceilings that crossed a
-//! 1,000-byte step move up tightly to the next 1,000. Added fixtures:
-//! `remove-2arity-list` [912_000, 912_000, 24_000] (23,459 B vs 40,584 B),
-//! `filter-2arity-list` [912_000, 912_000, 24_000] (23,307 B vs 33,708 B),
+//! filter`), `removeSeq` (plain-arrow `m1` wrapped in `neg` with
+//! `neg.arity$1 = m1`, matching `complement`'s callable shape without
+//! `complement`/`apply`), and 2-arity call-site lowering at `advanced` only
+//! when full `filter`/`remove` are not already kept (+2,242 annotated /
+//! +1,512 shipped bytes in unoptimized output, since `none`/`prepare` embed
+//! `OUT_DIR/js_runtime.js` whole without manifest slicing). Zero existing
+//! `advanced` ceilings increase; `clojure-data` lowers 143,000 -> 141,900
+//! (141,744 B), `std-all-five` 168,000 -> 167,400 (167,219 B), and
+//! `seq-pipeline` 52,600 -> 52,300 (52,279 B); `none`/`prepare` ceilings that
+//! crossed a 1,000-byte step move up tightly to the next 1,000. Added fixtures:
+//! `remove-2arity-list` [912_000, 912_000, 24_000] (23,420 B vs 40,584 B),
+//! `filter-2arity-list` [912_000, 912_000, 24_000] (23,295 B vs 33,708 B),
 //! `filter-both-arities` [912_000, 912_000, 70_000] (69,468 B, 0 B delta),
 //! `filter-1arity-only` [912_000, 912_000, 69_000] (68,666 B, 0 B delta), and
 //! `filter-as-value` [912_000, 912_000, 78_000] (77,212 B, 0 B delta).
@@ -1656,7 +1658,7 @@ pub const FIXTURES: &[Fixture] = &[
         name: "seq-pipeline",
         source: "(js/console.log (->> (map inc (range 10)) (filter even?) (partition 2) \
                  (drop 1) (mapcat identity) into-array))",
-        ceilings: [912_000, 912_000, 52_400],
+        ceilings: [912_000, 912_000, 52_300],
         removed: [0, 0, 0],
         printed: "[ 6, 8 ]\nundefined\n",
     },
@@ -1690,7 +1692,7 @@ pub const FIXTURES: &[Fixture] = &[
         source: "(defprotocol Area (area [shape]))
                  (defrecord Rect [w h] Area (area [_] (* w h)))
                  (area (->Rect 3 4))",
-        ceilings: [913_000, 913_000, 7_100],
+        ceilings: [912_000, 912_000, 7_100],
         removed: [0, 0, 0],
         printed: "12\n",
     },
@@ -1734,7 +1736,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (reduce + (map (fn [i] (let [r (row i)]
                                           (+ (count (:pos r)) (count (get-in r [:meta :dims])))))
                                 (range 10)))",
-        ceilings: [913_000, 913_000, 47_200],
+        ceilings: [912_000, 912_000, 47_200],
         removed: [0, 0, 1],
         printed: "50\n",
     },
@@ -1765,7 +1767,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (defrecord Circle [r] Shape (area [_] (* 3 r r)) (perimeter [_] (* 6 r)))
                  (defrecord Tri [a b c] Shape (area [_] (* a b)) (perimeter [_] (+ a b c)))
                  (area (->Square 3))",
-        ceilings: [915_000, 915_000, 7_100],
+        ceilings: [914_000, 914_000, 7_100],
         removed: [0, 0, 0],
         printed: "9\n",
     },
@@ -1898,7 +1900,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (defn add ([x] x) ([x y] (+ x y)))
                  (js* "void 0")
                  (add 1 2)"#,
-        ceilings: [913_000, 913_000, 100],
+        ceilings: [912_000, 912_000, 100],
         removed: [0, 0, 2],
         printed: "3\n",
     },
@@ -1993,7 +1995,7 @@ pub const FIXTURES: &[Fixture] = &[
                    (+ (reduce add-cost 0 (filter heavy? items))
                       (reduce + (map (fn [item] (count (:label item))) items))
                       @counter))",
-        ceilings: [914_000, 914_000, 72_000],
+        ceilings: [913_000, 913_000, 72_000],
         removed: [0, 0, 1],
         printed: "26\n",
     },
@@ -2126,7 +2128,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
             FEATURES_EDITOR,
             FEATURES_REPORTS,
         ],
-        ceilings: [931_000, 931_000, 152_600],
+        ceilings: [930_000, 930_000, 152_600],
         removed: [0, 0, 21],
         printed: "menu: Editor | Reports\n#function\n",
     },
@@ -2284,7 +2286,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log 1)
              nil",
         )],
-        ceilings: [957_000, 917_000, 200],
+        ceilings: [956_000, 917_000, 200],
         removed: [0, 56, 79],
         printed: "1\nnull\n",
     },
@@ -2367,7 +2369,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                              {:a 1 :b 3 :c [1 4]}))
              nil",
         )],
-        ceilings: [953_000, 935_000, 142_000],
+        ceilings: [952_000, 934_000, 141_900],
         removed: [0, 15, 15],
         printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
     },
@@ -2397,7 +2399,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_023_000, 954_000, 167_500],
+        ceilings: [1_023_000, 954_000, 167_400],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },

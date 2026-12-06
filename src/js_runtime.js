@@ -15219,45 +15219,45 @@
   //@unit filterSeq.unchunked effect: filterSeq unless: ChunkedCons, ChunkedSeqValue, extendInstance,
   //@ extendType, filter, IChunkedSeq, makeVector, rangeNode requires: cons, filterSeq, first,
   //@ fnCall, lazySequence, rest, seq, truth
-  filterSeq = (pred, coll, p1) => {
-    if (p1 === undefined) p1 = typeof pred === "function" && pred.call === fnCall ? pred.cljs$core$IFn$_invoke$arity$1 || pred : null;
+  filterSeq = function filterSeqUnchunked(pred, coll) {
     return lazySequence(() => {
       const s = seq(coll);
       if (s !== null) {
         const value = first(s), tail = rest(s);
-        if (truth(p1 ? p1(value) : pred.call(null, value))) return cons(value, filterSeq(pred, tail, p1));
-        return filterSeq(pred, tail, p1);
+        const f = typeof pred === "function" && pred.call === fnCall ? pred.cljs$core$IFn$_invoke$arity$1 : null;
+        if (truth(f ? f.call(pred, value) : pred.call(null, value))) return cons(value, filterSeqUnchunked(pred, tail));
+        return filterSeqUnchunked(pred, tail);
       }
       return null;
     });
   };
   //@unit filterSeq.chunked effect: filterSeq when: ChunkedCons, ChunkedSeqValue, extendInstance,
-  //@ extendType, IChunkedSeq, makeVector, rangeNode unless: filter requires: arrayChunk, chunkCons,
-  //@ chunkFirst, chunkItem, chunkRest, chunkStore, cons, count, filterSeq, first, fnCall,
+  //@ extendType, IChunkedSeq, makeVector, rangeNode unless: filter requires: arrayChunk, call1,
+  //@ chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore, cons, count, filterSeq, first,
   //@ isChunkedSeq, lazySequence, rest, seq, truth
-  filterSeq = (pred, coll, p1) => {
-    if (p1 === undefined) p1 = typeof pred === "function" && pred.call === fnCall ? pred.cljs$core$IFn$_invoke$arity$1 || pred : null;
+  filterSeq = function filterSeqChunked(pred, coll) {
     return lazySequence(() => {
       const s = seq(coll);
       if (s !== null) {
         if (isChunkedSeq(s)) {
           const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
-          for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(p1 ? p1(v) : pred.call(null, v))) values.push(v); }
-          return chunkCons(arrayChunk(values), filterSeq(pred, chunkRest(s), p1));
+          for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(pred.call(null, v))) values.push(v); }
+          return chunkCons(arrayChunk(values), filterSeqChunked(pred, chunkRest(s)));
         }
         const value = first(s), tail = rest(s);
-        if (truth(p1 ? p1(value) : pred.call(null, value))) return cons(value, filterSeq(pred, tail, p1));
-        return filterSeq(pred, tail, p1);
+        if (truth(call1(pred, value))) return cons(value, filterSeqChunked(pred, tail));
+        return filterSeqChunked(pred, tail);
       }
       return null;
     });
   };
   //@unit filterSeq.filter effect: filterSeq when: filter requires: filter, filterSeq
   filterSeq = filter;
-  //@unit removeSeq requires: filterSeq, fnCall, truth
-  function removeSeq(pred, coll) {
-    const p1 = typeof pred === "function" && pred.call === fnCall ? pred.cljs$core$IFn$_invoke$arity$1 || pred : null;
-    return filterSeq(p1 ? x => !truth(p1(x)) : x => !truth(pred.call(null, x)), coll);
+  //@unit removeSeq requires: filterSeq, truth
+  function removeSeq(fn, coll) {
+    const m1 = x => !truth(fn.call(null, x)), neg = function (x) { return m1(x); };
+    neg.cljs$core$IFn$_invoke$arity$1 = m1;
+    return filterSeq(neg, coll);
   }
   //@unit filter requires: arrayChunk, call1, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
   //@ collectionArity, cons, count, first, fixedFn1, fixedFn2, isChunkedSeq, lazySequence,
@@ -15287,14 +15287,12 @@
     });
   }
   //@unit remove requires: collectionArity, filter, truth
-  function remove(pred, coll) {
-    const fn = x => !truth(pred.call(null, x));
-    if (arguments.length === 1) {
-      fn.cljs$core$IFn$_invoke$arity$1 = fn;
-      return filter(fn);
-    }
+  function remove(fn, coll) {
+    const m1 = x => !truth(fn.call(null, x)), neg = function (x) { return m1(x); };
+    neg.cljs$core$IFn$_invoke$arity$1 = m1;
+    if (arguments.length === 1) return filter(neg);
     collectionArity("remove", arguments.length);
-    return filter(fn, coll);
+    return filter(neg, coll);
   }
   //@unit takeWhile requires: collectionArity, cons, first, fixedFn1, fixedFn2, lazySequence, reduced,
   //@ reducingFunction, rest, seq, transform, truth
