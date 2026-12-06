@@ -1419,58 +1419,86 @@ Every row whose point estimate is `>= 1.02x` slower overlaps across its 11-round
 
 ## Support 21+ literal arguments on Vars and MetaFns (`light-cljs-1225`)
 
-Measured with [`benchmarks/var-call-cost.bb`](var-call-cost.bb) on fresh release `light-cljs` binaries built from the merge base `master` `5f7276a1` (SHA-256 `e42948585b457d3a`) vs. this branch `09ba636a` (SHA-256 `97f9a74ff4735df9`), Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded for every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders (`23/23` identical checksums).
+Measured with [`benchmarks/var-call-cost.bb`](var-call-cost.bb) on fresh release `light-cljs` binaries built from the merge base `master` `5f7276a1` (SHA-256 `e42948585b457d3a`) vs. this branch `8b51af99` (SHA-256 `a412d120c3caa347`), Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded for every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders (`23/23` identical checksums).
 
 ### Runtime changes and output sizes
 
-- `varPrototype.call` guards the `< 21` path (`a.length < 21 ? d(this).call(null, ...a) : d(this).call(null, ...a)`) so arities `0..20` take the same V8 TurboFan path as `master` while `21+` literal arguments forward directly without treating the 21st scalar as a rest sequence. Removing that `< 21` guard previously slowed all 12 `advanced` `var-held-0..3` rows by `1.024x-1.133x` (even with `50,000` warmup iterations) because TurboFan lowered an unconditional `d(this).call(null, ...a)` differently from a `< 21`-guarded call site.
-- `MetaFnCell.type` creates `MetaFnCell.prototype` on frozen `ifnPrototype` (`Object.create(ifnPrototype, {cljs$lang$kind$$LKEY: {value: 46}, call: {value(_s, ...a) { ... }}})`) so the prototype chain and non-enumerable kind key match `master`, while inheriting `ifnPrototype.apply`. Both `varPrototype` and `MetaFnCell.prototype` keep shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers where direct arity-21 slot calls preserve the 20-arg + rest-seq `IFn` ABI (`apply(d(this), ...a)`).
-- `ifnApply` routes `> 20`-arg non-variadic calls (Vars, MetaFns, fixed-21 `IFn` types) through `cljs$core$IFn$_invoke$arity$21` via `v.push(v.splice(20)); f.apply(value, v)` so large argument lists (e.g. `150,000` elements) stay off the JS call stack and `arguments` (`CLJS-3382`) produce proper seqs, while variadic `reify`/`deftype`/`defrecord` `IFn` implementations (`ifnVariadics.has(ifnMethods(value))`) stay unbundled. `ifnMethods`, `ifnPrototype.call`, and `ifnInvokeEntry` are tightened without semantic changes so non-`MetaFn` fixtures stay below `master`.
-- Full runtime `OUT_DIR/js_runtime.js` (`none`/`prepare`): `897,360 -> 896,971` raw (**`-389 B`**), `215,077 -> 214,989` `gzip -9 -n` (**`-88 B`**), keyed-field placeholders `2,752 -> 2,750` (`-2`, so expanded `none`/`prepare` bundles shrink `-397 B` raw).
-- Size ratchet (`size_ratchet::emitted_sizes_stay_under_their_ceilings` compared directly against `master` `5f7276a1`): **`0/62` fixtures grow raw at any level** and zero ceilings were raised (`cljs-test-one` `160,837 -> 160,418` `-419 B`, `vary-meta-many-sites` `74,862 -> 74,447` `-415 B`, `vary-meta-as-value` `68,884 -> 68,483` `-401 B`, `disj-with-meta-all-types` `189,055 -> 188,968` `-87 B`, `record-dissoc-with-into` `128,875 -> 128,792` `-83 B`, `cljs-pprint-only` `197,852 -> 197,769` `-83 B`, `cljs-pprint-format` `255,192 -> 255,109` `-83 B`, `record-protocol` `7,022 -> 6,982` `-40 B`, `std-all-five` `155,650 -> 155,612` `-38 B`).
+- `varPrototype.call` forwards arbitrary literal argument counts directly to the dereferenced root (`call(_s, ...a) { return d(this).call(null, ...a); }`) instead of routing 21 literal arguments through the rest-seq `arity$21` slot. An earlier identical-arm ternary (`a.length < 21 ? d(this).call(null, ...a) : d(this).call(null, ...a)`) was tested head-to-head against the unguarded call in two fresh 11-round `advanced` A/B runs (`28c39546c47482ba` vs. `a412d120c3caa347`, loads `5.21 -> 9.28` and `9.92 -> 9.33`, unreserved): although `var-held-0..3` medians leaned slower without the guard (`1.006x-1.217x` and `1.018x-1.088x`), **`0/69` rows separated outside the 11-round min-max spread** in either run, so the identical-arm guard was removed.
+- `MetaFnCell.type` creates `MetaFnCell.prototype` on frozen `ifnPrototype` (`Object.create(ifnPrototype, {cljs$lang$kind$$LKEY: {value: 46}, call: {value(_s, ...a) { return d(this).call(null, ...a); }}})`) so the prototype chain and non-enumerable kind key match `master`, while inheriting `ifnPrototype.apply`. Both `varPrototype` and `MetaFnCell.prototype` keep shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers where direct arity-21 slot calls preserve the 20-arg + rest-seq `IFn` ABI (`apply(d(this), ...a)`).
+- `ifnApply` routes `> 20`-arg non-variadic calls through `cljs$core$IFn$_invoke$arity$21` via `v.push(v.splice(20)); f.apply(value, v)` only when the value has no own `IFn` table or defines its own `21` entry (`(!m || m[21])`, where `m = ifnValues.get(value)`). That keeps large argument lists (e.g. `150,000` elements) off the JS call stack and produces proper seqs for `arguments` (`CLJS-3382`) on `Var`, `MetaFn`, and fixed-21 `IFn` types, keeps variadic `reify`/`deftype`/`defrecord` `IFn` implementations (`ifnVariadics.has(m ?? ifnMethods(value))`) unbundled, and preserves `specify!` `IFn` overrides on `Var`/`MetaFn` values whose own `IFn` table omits arity 21. `ifnMethods`, `ifnPrototype.call`, and `ifnInvokeEntry` are tightened without semantic changes so non-`MetaFn` fixtures stay below `master`.
+- Full runtime `OUT_DIR/js_runtime.js` (`none`/`prepare`): `897,360 -> 897,075` raw (**`-285 B`**), `215,077 -> 215,045` `gzip -9 -n` (**`-32 B`**), keyed-field placeholders `2,752 -> 2,750` (`-2`, so expanded `none`/`prepare` bundles shrink `-293 B` raw).
+- Size ratchet (`size_ratchet::emitted_sizes_stay_under_their_ceilings` compared directly against `master` `5f7276a1`): **`0/62` fixtures grow raw at any level** and zero ceilings were raised (`cljs-test-one` `160,837 -> 160,410` `-427 B`, `vary-meta-many-sites` `74,862 -> 74,475` `-387 B`, `vary-meta-as-value` `68,884 -> 68,510` `-374 B`, `implements-with-meta-both-branches` `66,490 -> 66,117` `-373 B`, `vary-meta-dead-assoc-fn` `79,198 -> 78,825` `-373 B`, `disj-with-meta-all-types` `189,055 -> 188,960` `-95 B`, `record-dissoc-with-into` `128,875 -> 128,819` `-56 B`, `cljs-pprint-only` `197,852 -> 197,797` `-55 B`, `cljs-pprint-format` `255,192 -> 255,137` `-55 B`, `record-protocol` `7,022 -> 7,009` `-13 B`, `std-all-five` `155,650 -> 155,640` `-10 B`).
 
 ### `var-call-cost.bb` timings (unreserved, 11 alternated rounds)
 
-Run command: `bb benchmarks/var-call-cost.bb --base target/base-light-cljs --branch target/release/light-cljs --rounds 11` (1-minute load average: compile `4.63`, run `4.66 -> 4.59`, unreserved). Summary: **`0/138` rows non-overlapping slower** across `none` and `advanced`.
+Run command: `bb benchmarks/var-call-cost.bb --base target/base-light-cljs --branch target/release/light-cljs --rounds 11` (1-minute load average: compile `14.82`, run `14.76 -> 10.72`, unreserved). Summary: **`0/138` rows non-overlapping slower** across `none` and `advanced`.
 
-All 12 `advanced` `var-held-0..3` rows (**6 faster `< 1.000x`, 2 ties `1.000x`, 4 slower `1.003x-1.009x`**, max `1.009x`, all overlapping):
+All 12 `advanced` `var-held-0..3` rows (**0 faster, 12 slower `1.016x-1.206x`**, all overlapping across their 11-round min-max ranges):
 
 | Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Sign | Overlap? |
 |---|---|---:|---:|---:|---:|---|---|
-| `iso` | `var-held-0` | 200,000 | 9.00 (8.80-10.27) | 9.05 (8.67-11.27) | 1.005x | slower | overlap |
-| `iso` | `var-held-1` | 200,000 | 8.86 (8.47-9.44) | 8.86 (8.73-9.21) | 1.000x | tie | overlap |
-| `iso` | `var-held-2` | 200,000 | 9.11 (8.89-10.00) | 9.10 (8.86-9.45) | 0.998x | faster | overlap |
-| `iso` | `var-held-3` | 200,000 | 9.02 (8.37-9.30) | 8.96 (8.68-9.17) | 0.993x | faster | overlap |
-| `mix-fwd` | `var-held-0` | 200,000 | 9.72 (9.43-10.49) | 9.57 (9.17-13.43) | 0.984x | faster | overlap |
-| `mix-fwd` | `var-held-1` | 200,000 | 9.79 (9.49-10.44) | 9.78 (9.36-10.18) | 1.000x | tie | overlap |
-| `mix-fwd` | `var-held-2` | 200,000 | 9.91 (9.80-10.64) | 9.95 (9.47-10.53) | 1.003x | slower | overlap |
-| `mix-fwd` | `var-held-3` | 200,000 | 9.88 (9.65-10.66) | 9.97 (9.65-10.51) | 1.009x | slower | overlap |
-| `mix-rev` | `var-held-0` | 200,000 | 9.43 (9.06-12.32) | 9.31 (9.11-10.30) | 0.987x | faster | overlap |
-| `mix-rev` | `var-held-1` | 200,000 | 9.67 (9.52-12.92) | 9.59 (9.49-10.37) | 0.992x | faster | overlap |
-| `mix-rev` | `var-held-2` | 200,000 | 9.94 (9.40-10.29) | 9.89 (9.55-11.63) | 0.996x | faster | overlap |
-| `mix-rev` | `var-held-3` | 200,000 | 9.99 (9.63-12.00) | 10.02 (9.83-10.53) | 1.003x | slower | overlap |
+| `iso` | `var-held-0` | 200,000 | 8.85 (8.65-10.64) | 10.67 (9.04-12.32) | 1.206x | slower | overlap |
+| `iso` | `var-held-1` | 200,000 | 9.15 (8.63-9.51) | 9.56 (9.09-20.35) | 1.045x | slower | overlap |
+| `iso` | `var-held-2` | 200,000 | 9.32 (6.60-18.48) | 9.85 (9.40-11.44) | 1.057x | slower | overlap |
+| `iso` | `var-held-3` | 200,000 | 9.22 (8.62-18.12) | 9.47 (9.25-9.85) | 1.026x | slower | overlap |
+| `mix-fwd` | `var-held-0` | 200,000 | 10.43 (9.40-11.16) | 10.60 (10.16-11.02) | 1.016x | slower | overlap |
+| `mix-fwd` | `var-held-1` | 200,000 | 9.97 (9.48-10.47) | 10.22 (9.87-10.61) | 1.026x | slower | overlap |
+| `mix-fwd` | `var-held-2` | 200,000 | 10.31 (9.61-10.70) | 10.91 (10.21-11.21) | 1.058x | slower | overlap |
+| `mix-fwd` | `var-held-3` | 200,000 | 10.29 (9.85-10.83) | 10.72 (10.35-11.09) | 1.042x | slower | overlap |
+| `mix-rev` | `var-held-0` | 200,000 | 9.70 (9.22-10.25) | 9.88 (9.57-10.75) | 1.019x | slower | overlap |
+| `mix-rev` | `var-held-1` | 200,000 | 10.12 (9.60-10.57) | 10.35 (10.04-10.89) | 1.022x | slower | overlap |
+| `mix-rev` | `var-held-2` | 200,000 | 10.25 (9.79-11.51) | 10.83 (10.39-12.88) | 1.057x | slower | overlap |
+| `mix-rev` | `var-held-3` | 200,000 | 10.29 (9.91-10.67) | 10.88 (10.17-14.33) | 1.057x | slower | overlap |
 
-All rows across `none` and `advanced` with a point estimate of `1.02x` or higher (every row overlaps across its 11-round min-max ranges; in `none` `mix-rev`, unmodified `direct-0..2` shifted by the same `+3.8%` to `+4.5%` alongside `var-held-0..3`):
+All rows across `none` and `advanced` with a point estimate of `1.02x` or higher (every row overlaps across its 11-round min-max ranges):
 
 | Level | Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Overlap? |
 |---|---|---|---:|---:|---:|---:|---|
-| `none` | `iso` | `direct-3` | 2,000,000 | 41.07 (40.81-43.59) | 42.01 (40.97-43.51) | 1.023x | overlap |
-| `none` | `mix-rev` | `direct-0` | 2,000,000 | 40.07 (39.63-42.06) | 41.83 (39.71-45.40) | 1.044x | overlap |
-| `none` | `mix-rev` | `direct-1` | 2,000,000 | 40.34 (40.00-42.31) | 41.85 (40.06-44.19) | 1.038x | overlap |
-| `none` | `mix-rev` | `direct-2` | 2,000,000 | 40.37 (39.75-42.27) | 42.20 (40.04-43.54) | 1.045x | overlap |
-| `none` | `mix-rev` | `var-held-0` | 200,000 | 44.57 (43.32-46.37) | 46.34 (43.64-47.80) | 1.040x | overlap |
-| `none` | `mix-rev` | `var-held-1` | 200,000 | 44.42 (43.36-46.65) | 45.81 (43.97-49.74) | 1.031x | overlap |
-| `none` | `mix-rev` | `var-held-2` | 200,000 | 44.75 (43.95-47.42) | 45.73 (43.86-47.94) | 1.022x | overlap |
-| `none` | `mix-rev` | `var-held-3` | 200,000 | 45.87 (45.18-47.75) | 47.06 (45.14-47.82) | 1.026x | overlap |
-| `none` | `mix-rev` | `deref-held-1` | 500,000 | 68.35 (66.52-71.12) | 69.97 (67.14-73.19) | 1.024x | overlap |
-| `none` | `mix-rev` | `apply-var-lit-3` | 10,000 | 1564 (1558-1733) | 1616 (1538-1841) | 1.033x | overlap |
-| `none` | `mix-rev` | `apply-direct-variadic` | 300,000 | 145.2 (140.4-154.0) | 152.3 (141.5-160.3) | 1.049x | overlap |
-| `advanced` | `iso` | `apply-var-lit-variadic` | 10,000 | 1259 (1235-1609) | 1293 (1250-1539) | 1.027x | overlap |
-| `advanced` | `mix-fwd` | `direct-1` | 2,000,000 | 0.69 (0.65-0.72) | 0.71 (0.68-0.73) | 1.034x | overlap |
-| `advanced` | `mix-fwd` | `var-held-variadic` | 100,000 | 49.76 (47.12-52.58) | 50.74 (48.27-58.26) | 1.020x | overlap |
-| `advanced` | `mix-fwd` | `apply-direct-3` | 500,000 | 16.61 (16.15-37.25) | 16.93 (16.38-20.94) | 1.020x | overlap |
-| `advanced` | `mix-fwd` | `apply-var-held-variadic` | 100,000 | 66.60 (64.24-71.54) | 68.36 (65.28-74.38) | 1.026x | overlap |
-| `advanced` | `mix-rev` | `direct-1` | 2,000,000 | 0.67 (0.65-0.73) | 0.68 (0.64-0.74) | 1.020x | overlap |
+| `none` | `iso` | `direct-0` | 2,000,000 | 40.50 (39.41-43.15) | 41.38 (40.02-45.07) | 1.022x | overlap |
+| `none` | `iso` | `var-held-0` | 200,000 | 45.65 (44.54-51.83) | 46.67 (45.28-48.60) | 1.022x | overlap |
+| `none` | `iso` | `var-held-1` | 200,000 | 45.20 (42.71-47.00) | 46.21 (43.48-50.53) | 1.022x | overlap |
+| `none` | `iso` | `var-held-2` | 200,000 | 44.42 (43.90-46.03) | 46.74 (44.11-48.73) | 1.052x | overlap |
+| `none` | `mix-fwd` | `var-lit-1` | 10,000 | 1185 (1157-1275) | 1222 (1156-1284) | 1.031x | overlap |
+| `none` | `mix-rev` | `direct-3` | 2,000,000 | 41.73 (40.04-48.64) | 42.66 (40.99-84.18) | 1.022x | overlap |
+| `none` | `mix-rev` | `var-held-1` | 200,000 | 44.59 (43.44-60.19) | 45.68 (43.53-71.14) | 1.024x | overlap |
+| `advanced` | `iso` | `var-held-0` | 200,000 | 8.85 (8.65-10.64) | 10.67 (9.04-12.32) | 1.206x | overlap |
+| `advanced` | `iso` | `var-held-1` | 200,000 | 9.15 (8.63-9.51) | 9.56 (9.09-20.35) | 1.045x | overlap |
+| `advanced` | `iso` | `var-held-2` | 200,000 | 9.32 (6.60-18.48) | 9.85 (9.40-11.44) | 1.057x | overlap |
+| `advanced` | `iso` | `var-held-3` | 200,000 | 9.22 (8.62-18.12) | 9.47 (9.25-9.85) | 1.026x | overlap |
+| `advanced` | `iso` | `deref-lit-1` | 10,000 | 1217 (1148-1316) | 1253 (1174-1361) | 1.029x | overlap |
+| `advanced` | `iso` | `apply-direct-variadic` | 300,000 | 31.66 (30.45-51.78) | 33.12 (29.41-60.30) | 1.046x | overlap |
+| `advanced` | `mix-fwd` | `var-held-1` | 200,000 | 9.97 (9.48-10.47) | 10.22 (9.87-10.61) | 1.026x | overlap |
+| `advanced` | `mix-fwd` | `var-held-2` | 200,000 | 10.31 (9.61-10.70) | 10.91 (10.21-11.21) | 1.058x | overlap |
+| `advanced` | `mix-fwd` | `var-held-3` | 200,000 | 10.29 (9.85-10.83) | 10.72 (10.35-11.09) | 1.042x | overlap |
+| `advanced` | `mix-fwd` | `var-lit-0` | 10,000 | 1065 (1040-1120) | 1098 (1006-1119) | 1.031x | overlap |
+| `advanced` | `mix-fwd` | `var-lit-variadic` | 10,000 | 921.1 (887.0-1090) | 952.4 (909.8-1114) | 1.034x | overlap |
+| `advanced` | `mix-rev` | `direct-0` | 2,000,000 | 0.67 (0.65-0.72) | 0.70 (0.62-0.88) | 1.038x | overlap |
+| `advanced` | `mix-rev` | `direct-1` | 2,000,000 | 0.68 (0.66-0.73) | 0.71 (0.66-0.78) | 1.046x | overlap |
+| `advanced` | `mix-rev` | `var-held-1` | 200,000 | 10.12 (9.60-10.57) | 10.35 (10.04-10.89) | 1.022x | overlap |
+| `advanced` | `mix-rev` | `var-held-2` | 200,000 | 10.25 (9.79-11.51) | 10.83 (10.39-12.88) | 1.057x | overlap |
+| `advanced` | `mix-rev` | `var-held-3` | 200,000 | 10.29 (9.91-10.67) | 10.88 (10.17-14.33) | 1.057x | overlap |
+| `advanced` | `mix-rev` | `var-lit-variadic` | 10,000 | 956.6 (945.2-1013) | 1001 (935.5-1069) | 1.046x | overlap |
+
+### Shared call helpers (`MetaFn`, `reify IFn`, `deftype IFn`, keyword; unreserved, 11 alternated rounds)
+
+Head-to-head comparison of `master` `5f7276a1` (`e42948585b457d3a`) vs. branch `8b51af99` (`a412d120c3caa347`) at `advanced` across the callers affected by trimming `ifnMethods`, `ifnPrototype.call`, and `MetaFnCell.prototype.call` (`N = 500,000`, 11 alternated rounds, 1-minute load `18.02 -> 17.24`, unreserved, identical checksums on every row):
+
+| Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Overlap? |
+|---|---|---:|---:|---:|---:|---|
+| `iso` | `metafn-1` | 500,000 | 23.13 (22.73-27.36) | 4.74 (4.55-5.53) | **0.205x** | no-overlap (faster) |
+| `iso` | `reify-ifn-1` | 500,000 | 13.37 (13.19-13.67) | 13.28 (12.94-13.70) | 0.993x | overlap |
+| `iso` | `deftype-ifn-1` | 500,000 | 13.36 (12.34-13.63) | 13.25 (12.77-14.15) | 0.992x | overlap |
+| `iso` | `keyword-1` | 500,000 | 2.10 (1.61-2.21) | 2.11 (1.75-2.19) | 1.007x | overlap |
+| `mix-fwd` | `metafn-1` | 500,000 | 23.18 (22.72-24.19) | 4.67 (4.50-5.29) | **0.202x** | no-overlap (faster) |
+| `mix-fwd` | `reify-ifn-1` | 500,000 | 13.83 (13.67-14.38) | 13.69 (13.46-15.53) | 0.990x | overlap |
+| `mix-fwd` | `deftype-ifn-1` | 500,000 | 13.86 (13.28-14.07) | 13.73 (13.55-15.15) | 0.990x | overlap |
+| `mix-fwd` | `keyword-1` | 500,000 | 2.15 (2.11-2.18) | 2.15 (2.11-2.38) | 1.001x | overlap |
+| `mix-rev` | `metafn-1` | 500,000 | 23.55 (22.61-24.80) | 5.40 (5.29-8.39) | **0.229x** | no-overlap (faster) |
+| `mix-rev` | `reify-ifn-1` | 500,000 | 13.86 (13.37-14.53) | 13.97 (13.26-15.49) | 1.008x | overlap |
+| `mix-rev` | `deftype-ifn-1` | 500,000 | 13.64 (13.06-15.13) | 13.58 (13.29-15.46) | 0.996x | overlap |
+| `mix-rev` | `keyword-1` | 500,000 | 2.04 (1.65-2.14) | 1.67 (1.58-2.07) | 0.819x | overlap |
+
+Direct `MetaFnCell.prototype.call` speeds `metafn-1` calls up by `4.4x-5.0x` (non-overlapping faster in all three modes), while `reify-ifn-1`, `deftype-ifn-1`, and `keyword-1` remain at parity (`0.819x-1.008x`, all overlapping).
 
 
 
