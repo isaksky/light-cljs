@@ -82,13 +82,13 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   `target/bench/light-cljs-master-04cc966c`, SHA-256 `166586b2c25fd413...`,
   load `4.50` unreserved).
 - **light-cljs after lowering fixed-arity `vary-meta` calls (`light-cljs-1204`):**
-  release V8 build rebased onto `master` `029bea11` at commit `b518f679`
-  (`target/bench/light-cljs-b518f679`, SHA-256 `0727b24d7b672735...`; 1-minute
-  load `4.32` unreserved for the size check, `3.22` unreserved for the 5-round
-  compile-cost checks, and `3.05 -> 3.19` unreserved for the 7-round timing
-  checks, compared against `master` `029bea11`,
-  `target/bench/light-cljs-master-029bea11`, SHA-256 `5e155c4d4163a362...`,
-  load `3.72` unreserved for the baseline size check).
+  release V8 build rebased onto `master` `029bea11` at commit `67c0cc16`
+  (`target/bench/light-cljs-67c0cc16`, SHA-256 `674b331fb1a2246b...`; 1-minute
+  load `6.45` unreserved for the size and 55-program sweep checks, compared
+  against `master` `029bea11`, `target/bench/light-cljs-master-029bea11`,
+  SHA-256 `6e2276d02b6aa4d7...`; compile-cost and 7-round timing checks ran on
+  `b518f679`, SHA-256 `0727b24d7b672735...`, vs. `029bea11`, SHA-256
+  `5e155c4d4163a362...`, loads `3.22` and `3.05 -> 3.19` unreserved).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -631,16 +631,18 @@ verifying identical checksums across isolated (`iso-call`, `iso-deref`,
 ### After lowering fixed-arity `vary-meta` calls (`light-cljs-1204`)
 
 Re-measured with `bench.bb --only size --light-only --size-report` on the
-rebased `light-cljs-1204` release V8 build at commit `b518f679` (SHA-256
-`0727b24d7b672735...`, 1-minute load `4.32` unreserved) against `master`
-`029bea11` (SHA-256 `5e155c4d4163a362...`, load `3.72` unreserved); shadow-cljs
-`3.5.3` numbers are from the baseline table above. `prn` (`28,747` raw /
-`8,606` `gzip -9`), `math` (`28,480` / `8,675`), `core-protocols` (`69,692` /
-`20,201`), `zip` (`104,940` / `27,977`), `data` (`142,781` / `38,549`),
-`baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`) are
-unchanged (`0` bytes difference raw and `gzip -9`), and no ratchet fixture
-grows (`cljs-test-one` `161,727 -> 161,727` raw / `43,838 -> 43,838` `gzip -9`,
-single-file `161,316 B`, `+0 B`).
+rebased `light-cljs-1204` release V8 build at commit `67c0cc16` (SHA-256
+`674b331fb1a2246b...`, 1-minute load `6.45` unreserved) against `master`
+`029bea11` (SHA-256 `6e2276d02b6aa4d7...`); shadow-cljs `3.5.3` numbers are
+from the baseline table above. `prn` (`28,747` raw / `8,606` `gzip -9`), `math`
+(`28,480` / `8,675`), `core-protocols` (`69,692` / `20,201`), `zip` (`104,940`
+/ `27,977`), `data` (`142,781` / `38,549`), `baseline-log` (`197` / `192`), and
+`unused-datafy` (`197` / `193`) are unchanged (`0` bytes difference raw and
+`gzip -9`), and `0` of `55` checked programs (all ratchet fixtures, both
+dead-`assoc` function-target repros, the `implements? IWithMeta` two-branch
+repro, and a 48-case `1/5/50/500`-site sweep across `apply` kept/droppable and
+`assoc`/keyword/local/top-level callees) grew (`cljs-test-one` `161,727 ->
+161,727` raw / `43,838 -> 43,838` `gzip -9`, single-file `161,316 B`, `+0 B`).
 
 - **`datafy`** drops **`9,479` raw bytes** (`94,883 -> 85,404`, beating
   shadow-cljs `100,196` by `-14,792 B`) and **`2,526` `gzip -9` bytes**
@@ -663,13 +665,15 @@ single-file `161,316 B`, `+0 B`).
   and bare-collection `(vary-meta [(t :x 1)] assoc (t :a1 :a) (t :a2 1))`
   drops **`1,464` raw bytes** (`84,383 -> 82,919`, `22,765 -> 22,362`
   `gzip -9`) with zero temporaries.
-- **Unprofitable / escaping fixtures** are byte-identical (`+0 B` raw and
-  `gzip -9`): `vary-meta-as-value` (`69,655` raw / `18,327` `gzip -9`),
+- **Unprofitable / escaping / no-growth fixtures** are byte-identical (`+0 B`
+  raw and `gzip -9`): `vary-meta-as-value` (`69,655` raw / `18,327` `gzip -9`),
   `vary-meta-many-sites` (`75,635` / `19,923`, ceiling `76,000`),
+  `vary-meta-dead-assoc-fn` (`79,786` single-file, ceiling `80,000`),
+  `implements-with-meta-both-branches` (`67,074` single-file, ceiling `68,000`),
   `cljs-test-one` (`161,727` / `43,838`), and the 3,000-fn / 6,000-site
   generated `vary-meta` program (`518,097 -> 518,097` raw).
 
-| Program | light-cljs `029bea11` (`1206`) raw | light-cljs `b518f679` (`1204`) raw | shadow-cljs raw | light-cljs `029bea11` `gzip -9` | light-cljs `b518f679` `gzip -9` | shadow-cljs `gzip -9` |
+| Program | light-cljs `029bea11` (`1206`) raw | light-cljs `67c0cc16` (`1204`) raw | shadow-cljs raw | light-cljs `029bea11` `gzip -9` | light-cljs `67c0cc16` `gzip -9` | shadow-cljs `gzip -9` |
 |---|---:|---:|---:|---:|---:|---:|
 | `datafy` | 94,883 | 85,404 | 100,196 | 26,672 | 24,146 | 21,718 |
 | `all-five` | 168,829 | 168,207 | 121,229 | 46,759 | 46,539 | 26,295 |
