@@ -2301,8 +2301,12 @@ fn vec_direct_consistent_across_cache_jobs_and_chunks() {
     let chunk_report = chunk_report.expect("chunked report");
     let chunk_text = chunk_report.to_string();
     assert!(
-        chunk_text.contains("vecDirect") && !chunk_text.contains("rt$into"),
-        "chunked build should use vecDirect and omit into:\n{chunk_text}"
+        chunk_text.contains("vecDirect")
+            && !chunk_text.contains("rt$into")
+            && !chunk_text.lines().any(|line| line
+                .split_whitespace()
+                .any(|tok| tok == "vec" || tok == "rt$vec")),
+        "chunked build should use vecDirect and omit general vec/into:\n{chunk_text}"
     );
 }
 
@@ -2341,9 +2345,9 @@ fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
     assert_eq!(execute(&advanced.emit_js()), expected);
 
     // At `advanced`, `(vec (range 100))` routes through `vecDirect`'s own
-    // unfrozen packed trie builder and produces unfrozen packed leaves
-    // matching `none` (`into`/transients) so V8 consumers keep monomorphic
-    // PACKED_SMI_ELEMENTS access across leaves and tail.
+    // unfrozen packed trie builder, producing unfrozen packed leaves with the
+    // same trie shape as `none` (`into`/transients) while leaving shared
+    // `vectorTrie` untouched.
     let vec_source = r#"
         (defn root-leaf [v]
           (some (fn [k]
@@ -2363,6 +2367,7 @@ fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
     let vec_advanced = prepared(vec_source, OptimizationLevel::Advanced);
     let units = embedded(&vec_advanced);
     assert!(units.contains(&"vecDirect"));
+    assert!(!units.contains(&"vec"));
     assert!(!units.contains(&"into"));
     assert_eq!(execute(&vec_none.emit_js()), "[false 100 0 99]\n");
     assert_eq!(execute(&vec_advanced.emit_js()), "[false 100 0 99]\n");
@@ -2382,4 +2387,142 @@ fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
         execute(&prepared(public_arr_source, OptimizationLevel::Advanced).emit_js()),
         "0\n"
     );
+}
+
+/// light-cljs-1203: vectors built by `vecDirect` across all 14 trie-level
+/// boundary sizes (`0` through `32^4 + 1 = 1,048,577`) and every major input
+/// source (`range`, JS array with post-mutation, realized lazy seq, `(vec v1)`,
+/// and `v1` after transient mutation) behave identically to `(into [] (range n))`
+/// across persistent and transient vector operations, plus large-offset ranges.
+#[test]
+fn vec_direct_boundary_sizes_and_operations_match_into_and_none() {
+    let source = r#"
+        (def full-sizes [0 1 31 32 33 1023 1024 1025 1056 1057 32768 32769 32800])
+        (defn summ [v]
+          [(count v)
+           (hash v)
+           (when (pos? (count v)) [(nth v 0) (peek v)])
+           (reduce + 0 v)])
+        (defn full-ops [v n]
+          [(summ v)
+           (summ (conj v :x))
+           (summ (conj (conj v 1) 2))
+           (when (pos? n) (summ (pop v)))
+           (when (> n 1) (summ (pop (pop v))))
+           (when (pos? n) (summ (assoc v 0 :a (dec n) :z)))
+           (summ (assoc v n :end))
+           (when (> n 1024) (summ (assoc v 31 :q 32 :r 1024 :s)))
+           (summ (subvec v (quot n 3) (- n (quot n 4))))
+           (summ (persistent! (-> (transient v) (conj! 1) (conj! 2) (pop!) (assoc! 0 :t))))
+           (when (pos? n) (summ (persistent! (pop! (transient v)))))
+           (try (nth v n) (catch :default _ :oor))
+           (nth v n :nf)
+           (nth v -1 :nf)
+           (get v n :nf)
+           (= v (into [] (range n)))
+           (= v (vec (range n)))
+           (when (< n 2000) (pr-str v))
+           (count (seq v))
+           (first (rseq v))
+           (reduce-kv (fn [a k x] (+ a k x)) 0 v)
+           (identical? nil (meta v))
+           (meta (with-meta v {:m 1}))
+           (vector? v)
+           (count (into v v))])
+        (defn fast-summ [v]
+          (let [c (count v)]
+            [c
+             (nth v 0)
+             (nth v 31)
+             (nth v 32)
+             (nth v 1024)
+             (nth v 32768)
+             (nth v (min (dec c) 1048544))
+             (peek v)]))
+        (defn fast-ops [v n]
+          [(fast-summ v)
+           (fast-summ (conj v :x))
+           (fast-summ (conj (conj v 1) 2))
+           (fast-summ (pop v))
+           (fast-summ (pop (pop v)))
+           (fast-summ (assoc v 0 :a 31 :q 32 :r 1024 :s 32768 :u 1048544 :w (dec n) :z))
+           (fast-summ (assoc v n :end))
+           (fast-summ (subvec v (quot n 3) (- n (quot n 4))))
+           (fast-summ (persistent! (-> (transient v) (conj! 1) (conj! 2) (pop!) (assoc! 0 :t))))
+           (fast-summ (persistent! (pop! (transient v))))
+           (try (nth v n) (catch :default _ :oor))
+           (nth v n :nf)
+           (nth v -1 :nf)
+           (get v n :nf)
+           (first (seq v))
+           (first (rseq v))
+           (identical? nil (meta v))
+           (meta (with-meta v {:m 1}))
+           (vector? v)])
+        (let [mismatches (atom [])
+              check! (fn [label n actual expected]
+                       (when (not= actual expected)
+                         (swap! mismatches conj [label n])))]
+          (doseq [n full-sizes]
+            (let [a (to-array (range n))
+                  v1 (vec (range n))
+                  v2 (vec a)
+                  v3 (vec (doall (map identity (range n))))
+                  v4 (into [] (range n))
+                  _ (aset a 0 :mutated)
+                  expected (full-ops v4 n)]
+              (check! :vec-range n (full-ops v1 n) expected)
+              (check! :vec-arr n (full-ops v2 n) expected)
+              (check! :vec-lazy n (full-ops v3 n) expected)
+              (let [t (transient v1)]
+                (dotimes [i (min n 40)] (assoc! t i :T))
+                (conj! t :T2))
+              (check! :after-transient n (full-ops v1 n) expected)
+              (check! :vec-of-vec n (full-ops (vec v1) n) expected)))
+          (let [n 1048577
+                a (to-array (range n))
+                v1 (vec (range n))
+                v2 (vec a)
+                v3 (vec (doall (map identity (range n))))
+                v4 (into [] (range n))
+                _ (aset a 0 :mutated)
+                expected (fast-ops v4 n)
+                h4 (hash v4)
+                sum4 (reduce + 0 v4)
+                kv4 (reduce-kv (fn [acc k x] (+ acc k x)) 0 v4)]
+            (check! :big-vec-range n (fast-ops v1 n) expected)
+            (check! :big-vec-arr n (fast-ops v2 n) expected)
+            (check! :big-vec-lazy n (fast-ops v3 n) expected)
+            (check! :big-eq-hash n
+                    [(= v1 v4) (= v2 v4) (= v3 v4)
+                     (= (hash v1) h4) (= (hash v2) h4) (= (hash v3) h4)
+                     (= (reduce + 0 v1) sum4)
+                     (= (reduce-kv (fn [acc k x] (+ acc k x)) 0 v1) kv4)]
+                    [true true true true true true true true])
+            (let [t (transient v1)]
+              (dotimes [i 40] (assoc! t i :T))
+              (conj! t :T2))
+            (check! :big-after-transient n (fast-ops v1 n) expected)
+            (check! :big-vec-of-vec n (fast-ops (vec v1) n) expected))
+          (let [br-vec (vec (range 9007199254740980 9007199254740990))
+                br-into (into [] (range 9007199254740980 9007199254740990))]
+            (check! :bigrange 10 [br-vec (count br-vec)] [br-into 10])
+            (js/console.log (pr-str [@mismatches (count br-vec) (first br-vec) (peek br-vec)]))))
+    "#;
+    let none = prepared(source, OptimizationLevel::None);
+    let advanced = prepared(source, OptimizationLevel::Advanced);
+    let units = embedded(&advanced);
+    assert!(
+        units.contains(&"vecDirect"),
+        "expected vecDirect in boundary test:\n{}",
+        advanced.retention()
+    );
+    assert!(
+        !units.contains(&"vec"),
+        "boundary test should not emit general `vec`:\n{}",
+        advanced.retention()
+    );
+    let expected = "[[] 10 9007199254740980 9007199254740989]\n";
+    assert_eq!(execute(&none.emit_js()), expected);
+    assert_eq!(execute(&advanced.emit_js()), expected);
 }
