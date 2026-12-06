@@ -4988,9 +4988,7 @@ impl<'a, 's> Emitter<'a, 's> {
     /// through `kindHooks.withMetaFn`). Returns `(local, negated)` when `local`
     /// is stable in the enclosing scope.
     fn implements_with_meta_local(&mut self, mut test: ExprId) -> Option<(LocalId, bool)> {
-        if self.replaced_core.is_none() {
-            return None;
-        }
+        self.replaced_core?;
         let inference = self.inference?;
         let facts = inference.facts();
         if !facts.core_slots_runtime_only()

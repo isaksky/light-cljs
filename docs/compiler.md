@@ -276,16 +276,16 @@ callee position rather than escaping as a value root and dropping `rt$varyMeta`
 / `apply`; stable locals guarded by `(implements? IWithMeta local)` when core
 protocol slots are runtime-only also route `with-meta` through
 `collectionWithMeta` (`light-cljs-1204`). Similarly, when `vec` is not
-replaced, core protocol slots are runtime-only, and no emitted program code implements `IVector`, `IMapEntry`,
-`IReduce`, or `IIterable`, constructs an `Eduction` or `ArrayChunk`, calls
-`-chunked-first`/`-drop-first`/`.chunk`/`.-chunk`, or lets a `chunk-first`/
-`chunk` value escape,
-single-argument `(vec x)` calls route through `vecDirect`, which returns
-unannotated vectors/subvectors directly, collects items into a packed array via
-its own walk (map-entry/JS-array `for..of`, conditional `makeMap.vec` and
-`makeSet.vec` hooks, direct `IntegerRange`/`ChunkedCons`/`ArrayChunk` loops,
-and `seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed 32-way
-trie (matching `into`/transients' unfrozen leaves without modifying shared
+replaced, core protocol slots are runtime-only, and no emitted program code
+implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an
+`Eduction` or `ArrayChunk`, calls `-chunked-first`/`-drop-first`/`.chunk`/
+`.-chunk`, or lets a `chunk-first`/`chunk` value escape, single-argument
+`(vec x)` calls route through `vecDirect`, which returns unannotated vectors/
+subvectors directly, collects items into a packed array via its own walk
+(map-entry/JS-array `for..of`, conditional `makeMap.vec` and `makeSet.vec`
+hooks, direct `IntegerRange`/`ChunkedCons`/`ArrayChunk` loops, and `seq`/
+`first`/`next`), and builds a `VectorCell` with an unfrozen packed 32-way trie
+(matching `into`/transients' unfrozen leaves without modifying shared
 `vectorTrie`, calling shared `reduce`, or retaining `into`, `transduce`,
 `transient`, `persistent!`, or map/set transient machinery; `light-cljs-1203`).
 A generic operation's branch for one kind of value is embedded only with a unit
