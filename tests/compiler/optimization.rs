@@ -2286,24 +2286,58 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
         );
     }
 
-    // Lowered direction (2): plain JS function target still drops `varyMeta`
-    // and keeps `withMeta`/`fnWithMeta` (and MetaFnCell through implements? guard).
+    // Function and MetaFnCell targets:
+    // - With `assoc` (no `install:` unit, new `assocSite` helper) and a plain
+    //   JS function target (`withMeta`/`apply` must stay), the profitability
+    //   gate keeps `rt$varyMeta` rather than growing the bundle.
     {
         let source = "(let [f (vary-meta (fn [x] (+ x 1)) assoc :a 1)
                             g (if (implements? IWithMeta f) (vary-meta f assoc :b 2) f)]
                         (pr-str [(f 10) (meta f) (g 10) (meta g)]))";
-        let (adv, out) = check_levels("function and MetaFnCell", source);
+        let (adv, out) = check_levels("function and MetaFnCell (assoc kept)", source);
+        assert_eq!(out, "[11 {:a 1} 11 {:a 1, :b 2}]\n");
+        let units = unit_names(&adv);
+        assert!(units.contains(&"varyMeta"), "{}", adv.retention());
+        assert!(units.contains(&"withMeta"), "{}", adv.retention());
+        assert!(units.contains(&"fnWithMeta"), "{}", adv.retention());
+    }
+    // - With `merge` (drops `merge.variadic` + `variadicCore`, no new `*Site`
+    //   helper), lowering pays even when `withMeta`/`fnWithMeta` stay.
+    {
+        let source = "(let [f (vary-meta (fn [x] (+ x 1)) merge {:a 1})
+                            g (if (implements? IWithMeta f) (vary-meta f merge {:b 2}) f)]
+                        (pr-str [(f 10) (meta f) (g 10) (meta g)]))";
+        let (adv, out) = check_levels("function and MetaFnCell (merge lowered)", source);
         assert_eq!(out, "[11 {:a 1} 11 {:a 1, :b 2}]\n");
         let units = unit_names(&adv);
         assert!(!units.contains(&"varyMeta"), "{}", adv.retention());
         assert!(units.contains(&"withMeta"), "{}", adv.retention());
         assert!(units.contains(&"fnWithMeta"), "{}", adv.retention());
-        assert!(!has_value_root(&adv, "assoc"), "{}", adv.retention());
+        assert!(!units.contains(&"merge.variadic"), "{}", adv.retention());
+    }
+
+    // Bare-collection nil-meta lowering: `(vary-meta [(t :x 1)] assoc (t :a1 :a) (t :a2 1))`
+    // evaluates `x`, `a1`, `a2` in exact order with no `vary_meta_` temporaries and no `meta` call.
+    {
+        let source = "(let [log (atom [])
+                            t (fn [tag v] (swap! log conj tag) v)
+                            r (vary-meta [(t :x 1)] assoc (t :a1 :a) (t :a2 1))]
+                        (pr-str [r (meta r) @log]))";
+        let (adv, out) = check_levels("bare collection nil-meta zero temps", source);
+        assert_eq!(out, "[[1] {:a 1} [:x :a1 :a2]]\n");
+        let units = unit_names(&adv);
+        assert!(!units.contains(&"varyMeta"), "{}", adv.retention());
+        let readable_adv =
+            prepare_application(&program(source), readable(OptimizationLevel::Advanced)).emit_js();
+        assert!(
+            !readable_adv.contains("vary_meta_"),
+            "bare collection site should not introduce temporaries:\n{readable_adv}"
+        );
     }
 
     // Kept direction: `varyMeta` MUST stay when `vary-meta`/`with-meta`/`meta`
-    // is replaced, when `vary-meta` escapes as a value or through `apply`, or
-    // when called at an unlowered arity.
+    // is replaced, when `vary-meta` escapes as a value or through `apply`, when
+    // called at an unlowered arity, or when whole-program lowering does not pay.
     for (label, source) in [
         (
             "vary-meta replaced via set!",
@@ -2354,9 +2388,39 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
                       (meta (vary-meta [2] assoc :b 2))])",
         ),
         (
+            "vary-meta passed through map/partial alongside fixed-arity call",
+            "(pr-str [(mapv meta (map vary-meta [[1]] [assoc] [:a] [1]))
+                      (meta ((partial vary-meta [3]) assoc :c 1))
+                      (meta (vary-meta [2] assoc :b 1))])",
+        ),
+        (
             "vary-meta referenced as var",
             "(pr-str [(meta ((var vary-meta) [1] assoc :a 1))
                       (meta (vary-meta [2] assoc :b 2))])",
+        ),
+        (
+            "vary-meta called at arity 1 alongside fixed-arity call",
+            "(pr-str [(meta (vary-meta [1] assoc :a 1))
+                      (try (vary-meta [1]) (catch :default e (.-name e)))])",
+        ),
+        (
+            "unprofitable: apply + withMeta kept and assocSite would be added",
+            "(defn tag [x] (vary-meta x assoc :block? true))
+             (pr-str [(apply + [1 2 3]) (meta (tag (fn [] 1))) (meta (tag [1]))])",
+        ),
+        (
+            "unprofitable: apply kept and many vary-meta sites",
+            "(defn step [x y]
+               (let [m0 (vary-meta x assoc :k0 y)
+                     m1 (vary-meta m0 assoc :k1 y)
+                     m2 (vary-meta m1 assoc :k2 y)
+                     m3 (vary-meta m2 assoc :k3 y)
+                     m4 (vary-meta m3 assoc :k4 y)
+                     m5 (vary-meta m4 assoc :k5 y)
+                     v0 (vary-meta [y] update :c (fnil + 0) 1)
+                     v1 (vary-meta [y] update :c (fnil + 0) 2)]
+                 [(apply + [y 1]) (count (meta m5)) (:c (meta v0)) (:c (meta v1))]))
+             (pr-str (step {:a 1} 3))",
         ),
     ] {
         let (adv, _) = check_levels(label, source);
@@ -2580,12 +2644,253 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
              :non-meta [non-meta-errs @non-meta-log]
              :js-arg-mut [js-arg-mut (meta js-arg-mut)]}))
     "#;
-    let (adv, _) = check_levels("differential probe matrix", probe);
-    assert!(
-        !unit_names(&adv).contains(&"varyMeta"),
-        "differential probe matrix should omit varyMeta:\n{}",
-        adv.retention()
-    );
+    // Standalone lowered differential cases (each verified to omit `varyMeta`
+    // at Advanced and match the `None` oracle on values, metadata, side-effect
+    // order, and errors): evaluation order across 0..=5 extra args, mid-call
+    // `set!` / `binding` redefinitions, every callable kind, every target kind,
+    // and `implements? IWithMeta` branches.
+    let lowered_cases: &[(&str, &str)] = &[
+        (
+            "order 0 extra args",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) [1])
+                       (do (t :f) (fn [m] (swap! log conj [:call m]) {:z 1})))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "order 1 extra arg (dissoc)",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) (with-meta [1] {:k 1 :j 2}))
+                       (do (t :f) dissoc) (do (t :a1) :k))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "order 2 extra args (assoc)",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) {:a 1})
+                       (do (t :f) assoc) (do (t :a1) :k) (do (t :a2) 1))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "order 3 extra args (conj)",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) '(1))
+                       (do (t :f) conj) (do (t :a1) [:a 1]) (do (t :a2) [:b 2]) (do (t :a3) [:c 3]))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "order 4 extra args (assoc)",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) [])
+                       (do (t :f) assoc) (do (t :a1) :a) (do (t :a2) 1) (do (t :a3) :b) (do (t :a4) 2))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "order 5 extra args (assoc)",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) [])
+                       (do (t :f) assoc)
+                       (do (t :a1) :a) (do (t :a2) 1) (do (t :a3) :b) (do (t :a4) 2) (do (t :a5) :c))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "set! of def'd f inside argument must not be seen",
+            "(def log (atom []))
+             (defn t [k] (swap! log conj k))
+             (defn myf2 [m k] (assoc m :orig k))
+             (let [r (vary-meta (do (t :x) [1]) myf2
+                       (do (set! myf2 (fn [m k] {:redef k})) (t :a1) 1))]
+               (pr-str [r (meta r) @log (myf2 {} 2)]))",
+        ),
+        (
+            "dynamic f under binding with set! inside argument",
+            "(def log (atom []))
+             (defn t [k] (swap! log conj k))
+             (def ^:dynamic *dyn* assoc)
+             (let [r (binding [*dyn* assoc]
+                       (vary-meta (do (t :x) [1]) *dyn*
+                         (do (set! *dyn* dissoc) (t :a1) :k) (do (t :a2) 1)))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "set! of global x inside argument",
+            "(def g-x (with-meta [1] {:g 1}))
+             (let [r (vary-meta g-x merge
+                       (do (set! g-x (with-meta [2] {:other 1})) {:k 1}))]
+               (pr-str [r (meta r) g-x (meta g-x)]))",
+        ),
+        (
+            "f = keyword",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) (with-meta [1] {:k {:hit 1}})) (do (t :f) :k))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "f = map",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) (with-meta [1] {:q 2})) (do (t :f) {{:q 2} {:found 1}}))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "f = set",
+            "(let [log (atom []) t (fn [k] (swap! log conj k))
+                   r (vary-meta (do (t :x) (with-meta [1] {:q 2})) (do (t :f) #{{:q 2}}))]
+               (pr-str [r (meta r) @log]))",
+        ),
+        (
+            "f = multimethod",
+            "(defmulti mm (fn [m & _] :x))
+             (defmethod mm :x [m a] (assoc m :mm a))
+             (let [r (vary-meta {} mm 1)]
+               (pr-str [r (meta r)]))",
+        ),
+        (
+            "f = protocol method",
+            "(defprotocol P (pm [m k]))
+             (extend-type PersistentArrayMap P (pm [m k] (assoc m :pm k)))
+             (extend-type nil P (pm [m k] {:pm k}))
+             (let [r (vary-meta [1] pm 1)]
+               (pr-str [r (meta r)]))",
+        ),
+        (
+            "f = JS fn",
+            "(let [r (vary-meta (with-meta [1] #js {:a 1}) js/Object.keys)]
+               (pr-str [r (vec (meta r))]))",
+        ),
+        (
+            "x = fn with metadata (via merge)",
+            "(let [r (vary-meta (with-meta (fn [] 7) {:b 2}) merge {:a 1})]
+               (pr-str [(r) (meta r)]))",
+        ),
+        (
+            "x = Var (via merge)",
+            "(defn myf [] 1)
+             (let [r (vary-meta #'myf merge {:a 1})]
+               (pr-str [(meta r)]))",
+        ),
+        (
+            "x = record",
+            "(defrecord R [a])
+             (let [r (vary-meta (->R 1) assoc :a 1)]
+               (pr-str [(:a r) (meta r)]))",
+        ),
+        (
+            "x = deftype with IWithMeta and side-effect log",
+            "(def log (atom []))
+             (defn t [k] (swap! log conj k))
+             (deftype WM [m]
+               IMeta (-meta [_] (swap! log conj :meta-called) m)
+               IWithMeta (-with-meta [_ m2] (swap! log conj :withmeta-called) (WM. m2)))
+             (let [r (vary-meta (do (t :x) (WM. {:w 1})) (do (t :f) assoc) (do (t :a1) :a) 1)]
+               (pr-str [(meta r) @log]))",
+        ),
+        (
+            "x = deftype with IFn + IWithMeta",
+            "(def log (atom []))
+             (deftype FW [m]
+               IFn (-invoke [_ a] [:fw a])
+               IMeta (-meta [_] m)
+               IWithMeta (-with-meta [_ m2] (swap! log conj :fw-withmeta) (FW. m2)))
+             (let [r (vary-meta (FW. {:w 1}) assoc :a 1)]
+               (pr-str [(r 3) (meta r) @log]))",
+        ),
+        (
+            "x = deftype with only IMeta (exact same error text and log)",
+            "(def log (atom []))
+             (defn t [k] (swap! log conj k))
+             (deftype OM [m]
+               IMeta (-meta [_] (swap! log conj :meta-called) m))
+             (let [r (try [:ok (vary-meta (do (t :x) (OM. {:w 1})) assoc (do (t :a1) :a) 1)]
+                          (catch :default e [:err (.-name e) (.-message e)]))]
+               (pr-str [r @log]))",
+        ),
+        (
+            "x = non-IMeta number (exact same error text and log)",
+            "(def log (atom []))
+             (defn t [k] (swap! log conj k))
+             (let [r (try [:ok (vary-meta (do (t :x) 5) assoc (do (t :a1) :a) 1)]
+                          (catch :default e [:err (.-name e) (.-message e)]))]
+               (pr-str [r @log]))",
+        ),
+        (
+            "x = nil",
+            "(pr-str (vary-meta nil assoc :a 1))",
+        ),
+        (
+            "implements? IWithMeta on FW, MetaFnCell, plain fn, not, specify!",
+            "(deftype FW [m]
+               IFn (-invoke [_ a] [:fw a])
+               IMeta (-meta [_] m)
+               IWithMeta (-with-meta [_ m2] (FW. m2)))
+             (defn probe [x]
+               (if (implements? IWithMeta x)
+                 (let [r (with-meta x {:z 1})]
+                   [(if (fn? r) (r 4) :non-fn) (meta r)])
+                 :no))
+             (let [sf (specify! (fn [] 5) IWithMeta (-with-meta [_ m] [:spec m]))
+                   so (specify! (js-obj) IWithMeta (-with-meta [_ m] [:spec-obj m]))
+                   n1 (let [x [1]] (if (not (implements? IWithMeta x)) :no (meta (with-meta x {:n 1}))))]
+               (pr-str [(probe (FW. {:w 1}))
+                        (probe (with-meta (fn [a] (+ a 1)) {:z 0}))
+                        (probe (fn [a] a))
+                        (if (implements? IWithMeta sf)
+                          (let [r (with-meta sf {:s 1})] [(if (fn? r) (r) r) (meta r)])
+                          :no)
+                        (if (implements? IWithMeta so) (with-meta so {:o 1}) :no)
+                        n1
+                        (meta (vary-meta [1] assoc :a 1))]))",
+        ),
+    ];
+    for &(label, source) in lowered_cases {
+        let (adv, _) = check_levels(label, source);
+        let units = unit_names(&adv);
+        assert!(
+            !units.contains(&"varyMeta"),
+            "{label}: expected lowered case to omit `varyMeta`:\n{}",
+            adv.retention()
+        );
+    }
+
+    // Accepted nil-callee error wording difference (docs/advanced-optimization.md):
+    // at a lowered site, `f = nil` fails at the exact same point (after `x`,
+    // `f`, all args, and `(meta x)` run) with a TypeError reading `'call'`
+    // instead of `apply`'s `'cljs$lang$applyTo'`.
+    {
+        let source = "(def log (atom []))
+                      (defn t [k] (swap! log conj k))
+                      (deftype WM [m]
+                        IMeta (-meta [_] (swap! log conj :meta-called) m)
+                        IWithMeta (-with-meta [_ m2] (WM. m2)))
+                      (let [r (try [:ok (vary-meta (do (t :x) (WM. {:w 1})) (do (t :f) nil) (do (t :a1) 1))]
+                                   (catch :default e [:err (.-name e) (.-message e)]))]
+                        (pr-str [r @log]))";
+        let p = program(source);
+        let none = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::None));
+        let adv = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Advanced));
+        assert!(
+            !unit_names(&adv).contains(&"varyMeta"),
+            "nil-callee case should lower:\n{}",
+            adv.retention()
+        );
+        let none_out = execute(&format!("console.log({});", none.emit_js()));
+        let adv_out = execute(&format!("console.log({});", adv.emit_js()));
+        assert!(
+            none_out.contains("TypeError")
+                && none_out.contains("cljs$lang$applyTo")
+                && none_out.contains("[:x :f :a1 :meta-called]"),
+            "unexpected None output: {none_out}"
+        );
+        assert!(
+            adv_out.contains("TypeError")
+                && adv_out.contains("call")
+                && adv_out.contains("[:x :f :a1 :meta-called]"),
+            "unexpected Advanced output: {adv_out}"
+        );
+    }
+
+    // Combined differential probe matrix at None, Prepare, and Advanced:
+    // verifies exact semantic equivalence across all kinds/callables together.
+    let _ = check_levels("differential probe matrix", probe);
 
     // Replaced `assoc` mutated mid-call during `a1` evaluation: `f` must
     // capture the pre-mutation `assoc` binding before `a1` mutates it.
@@ -2632,7 +2937,7 @@ fn advanced_vary_meta_consistent_across_cache_jobs_and_chunks() {
     fs::write(
         src.join("worker.cljs"),
         "(ns worker)
-         (defn tag [x k v] (vary-meta x assoc k v))",
+         (defn tag [x k v] (if (implements? IWithMeta x) (vary-meta x assoc k v) x))",
     )
     .unwrap();
     fs::write(
