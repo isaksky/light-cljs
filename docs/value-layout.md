@@ -801,7 +801,11 @@ of its own (after light-cljs-1037's records).
   where another load of the build made it. **Functions with
   metadata** are `MetaFnCell`s (kind 46, `metaFunctions`), callable values
   whose own keyed field `afn` is the function they call, on a prototype of
-  `ifnPrototype` with the kind, not enumerable. **String writers** are
+  `ifnPrototype` with the kind, not enumerable (since light-cljs-1217,
+  `MetaFnCell.type` installs `makeIFn`'s 22 `cljs$core$IFn$_invoke$arity$0..21`
+  dispatchers once on `MetaFnCell.prototype` instead of per instance, and
+  `ifnPrototype.call` checks `methods[args.length]` before `Object.keys` and
+  `ifnVariadics`). **String writers** are
   `StringBufferWriterCell`s (kind 47, `stringBufferWriters`) whose own
   field is upstream's public `sb`; `StringBufferWriter` builds one. Their
   metadata stays in `metadataValues`, as every class's does.
