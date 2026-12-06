@@ -1343,7 +1343,11 @@ fn clojure_datafy_and_all_five_drop_vary_meta_and_escaped_assoc_at_advanced() {
         assert_eq!(printed(&prepared.emit_js()), fixture.printed);
     }
 
-    for kept_name in ["vary-meta-as-value", "vary-meta-many-sites"] {
+    for kept_name in [
+        "vary-meta-as-value",
+        "vary-meta-many-sites",
+        "vary-meta-dead-assoc-fn",
+    ] {
         let kept_fixture = NAMESPACE_FIXTURES
             .iter()
             .find(|fixture| fixture.name == kept_name)
@@ -1368,4 +1372,22 @@ fn clojure_datafy_and_all_five_drop_vary_meta_and_escaped_assoc_at_advanced() {
         );
         assert_eq!(printed(&kept.emit_js()), kept_fixture.printed);
     }
+
+    let both_fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "implements-with-meta-both-branches")
+        .unwrap();
+    let both = prepare_application(
+        &namespace_program(both_fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let both_report = both.retention();
+    assert!(
+        !both_report
+            .roots
+            .iter()
+            .any(|root| root.name.binding == "collectionWithMeta"),
+        "implements-with-meta-both-branches should not root `collectionWithMeta`:\n{both_report}"
+    );
+    assert_eq!(printed(&both.emit_js()), both_fixture.printed);
 }

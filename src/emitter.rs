@@ -332,6 +332,10 @@ pub(crate) struct Application<'a> {
     /// only they implement `IMultiFn` (`crate::rta`), so that `-add-method`
     /// calls `addMethodDirect` rather than the protocol's dispatcher.
     pub lean_multi: bool,
+    /// At `Advanced`: whether `lower_vary_meta` lowered fixed-arity `vary-meta`
+    /// sites (only when `withMeta` is not kept elsewhere), enabling the
+    /// `implements? IWithMeta` non-function guard.
+    pub vary_meta_lowered: bool,
     /// At `Advanced`: calls that name the method they run, and definitions
     /// that bind each method to an entry of its own (`crate::call_shapes`).
     pub shapes: Option<&'a CallShapes>,
@@ -2548,6 +2552,9 @@ struct Emitter<'a, 's> {
     /// At `Advanced`: whether only multimethods implement `IMultiFn`
     /// ([`Application::lean_multi`]).
     lean_multi: bool,
+    /// Whether `lower_vary_meta` lowered fixed-arity `vary-meta` sites
+    /// ([`Application::vary_meta_lowered`]).
+    vary_meta_lowered: bool,
     /// The output-level cells used so far: the core runtime name and the
     /// direct read that initializes `core$<name>`.
     core_cells: Vec<(&'static str, RuntimeName)>,
@@ -2898,6 +2905,8 @@ impl<'a, 's> Emitter<'a, 's> {
             replaced_core: direct,
             lean_multi: direct.is_some()
                 && application.is_some_and(|application| application.lean_multi),
+            vary_meta_lowered: direct.is_some()
+                && application.is_some_and(|application| application.vary_meta_lowered),
             core_cells: Vec::new(),
             constants: direct.map(|_| {
                 let slice_id = setup.constant_slice;
@@ -4988,6 +4997,9 @@ impl<'a, 's> Emitter<'a, 's> {
     /// through `kindHooks.withMetaFn`). Returns `(local, negated)` when `local`
     /// is stable in the enclosing scope.
     fn implements_with_meta_local(&mut self, mut test: ExprId) -> Option<(LocalId, bool)> {
+        if !self.vary_meta_lowered {
+            return None;
+        }
         self.replaced_core?;
         let inference = self.inference?;
         let facts = inference.facts();
