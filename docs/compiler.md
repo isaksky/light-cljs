@@ -273,8 +273,8 @@ are runtime-only, and no emitted program code implements `IVector`, `IMapEntry`,
 single-argument `(vec x)` calls route through `vecDirect`, which returns
 unannotated vectors/subvectors directly, collects items into a packed array via
 its own walk (map-entry/JS-array `for..of`, conditional `makeMap.vec` and
-`makeSet.vec` hooks, direct `IntegerRange`/`ChunkedCons` loops, and
-`seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed 32-way
+`makeSet.vec` hooks, direct `IntegerRange`/`ChunkedCons`/`ArrayChunk` loops,
+and `seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed 32-way
 trie (matching `into`/transients' unfrozen leaves without modifying shared
 `vectorTrie`, calling shared `reduce`, or retaining `into`, `transduce`,
 `transient`, `persistent!`, or map/set transient machinery; `light-cljs-1203`).
@@ -1653,6 +1653,23 @@ exactly, including nested markers.
 Traversal is iterative, uses direct immutable storage offsets and allocates no
 closure or seq wrapper per step. `reduce-kv` dispatches `IKVReduce` and supports
 owned maps, vectors and reducible map-entry sequences.
+
+**Dialect differences (`ArrayChunk` reduction, `light-cljs-1213`):** upstream
+ClojureScript's `ArrayChunk.-reduce` (`cljs/core.cljs:3719-3723`) calls
+`array-reduce` without passing `end`, ignoring the chunk's upper bound.
+`light-cljs` deliberately respects both `off` and `end` in `chunkReduce`
+(matching Clojure's `reduce`/`vec` semantics):
+
+- `reduce`, `vec`, and `into` over `(array-chunk a off end)` stop at `end`
+  (for example, `(vec (array-chunk #js [1 2 3 4 5] 1 3))` returns `[2 3]`,
+  whereas upstream ClojureScript returns `[2 3 4 5]`).
+- Reducing an empty `ArrayChunk` (`off >= end`) with no initial value calls
+  `(rf)` (for example, `(reduce + (array-chunk #js [1 2 3] 2 2))` returns `0`,
+  whereas upstream ClojureScript returns `arr[off]` reduced with the rest of
+  the backing array).
+- `(chunk (chunk-buffer 32))` holding 2 appended items reduces to those 2 items
+  (for example, `(vec (chunk b))` returns `[1 2]`, whereas upstream
+  ClojureScript pads the result to capacity 32 with `nil`).
 
 ### Transducers
 

@@ -2326,6 +2326,43 @@ fn array_chunk_respects_offset_and_end_at_every_level() {
     let prop_chunk =
         r#"(let [s (seq (for [x (range 6) :when (even? x)] x))] (pr-str (vec (.-chunk s))))"#;
     assert_eq!(same_at_every_level(prop_chunk).trim(), "[0 2 4]");
+
+    // String-accessed chunks (`aget`, `unchecked-get`, `js/Reflect.get`) keep
+    // `vecDirect` at `advanced` and still match `none` via `vecDirect`'s own
+    // `ArrayChunk` branch, including sliced, partial, empty, and forced-range
+    // chunks.
+    let string_chunk_access = r#"
+      (let [s (seq (for [x (range 6) :when (even? x)] x))
+            b (chunk-buffer 32)
+            _ (chunk-append b 1)
+            _ (chunk-append b 2)
+            b-empty (chunk-buffer 32)
+            c-part (.call (aget b "chunk") b)
+            c-empty (.call (aget b-empty "chunk") b-empty)
+            s-sliced (next s)
+            r (range 0.5 3.5 1.0)
+            _ (.call (aget r "forceChunk") r)]
+        (pr-str [(vec (aget s "chunk"))
+                 (vec (unchecked-get s "chunk"))
+                 (vec (js/Reflect.get s "chunk"))
+                 (vec (aget s-sliced "chunk"))
+                 (vec c-part)
+                 (vec c-empty)
+                 (vec (aget r "chunk"))]))"#;
+    let adv_str = prepared(string_chunk_access, OptimizationLevel::Advanced);
+    let units_str = embedded(&adv_str);
+    assert!(units_str.contains(&"vecDirect"), "{}", adv_str.retention());
+    assert!(!units_str.contains(&"vec"), "{}", adv_str.retention());
+    assert_eq!(
+        same_at_every_level(string_chunk_access).trim(),
+        "[[0 2 4] [0 2 4] [0 2 4] [2 4] [1 2] [] [0.5 1.5 2.5]]"
+    );
+
+    let range_chunk_err = r#"(pr-str (try (vec (aget (chunk-cons (chunk-first (range 5)) nil) "chunk")) (catch js/Error e (.-message e))))"#;
+    assert_eq!(
+        same_at_every_level(range_chunk_err).trim(),
+        "\"[object Object] is not ISeqable\""
+    );
 }
 
 /// light-cljs-1203: `vecDirect` routing produces identical behaviour and drops

@@ -1625,8 +1625,9 @@ collection's host-facing methods only where it builds another kind of seq.
   vectors and subvectors directly (clearing metadata via `collectionWithMeta`
   when present), collects items into a packed array via its own walk
   (map-entry/JS-array `for..of`, conditional `makeMap.vec`/`makeSet.vec` kind
-  hooks, direct `IntegerRange` and non-integer `ChunkedCons` loops, and
-  `seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed
+  hooks, direct `IntegerRange` and non-integer `ChunkedCons`/`ArrayChunk` loops
+  (including chunks accessed dynamically by string such as `(aget s "chunk")`),
+  and `seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed
   32-way trie matching `into`/transients' trie shape at every size (without
   modifying shared `vectorTrie` or calling shared `reduce`) while dropping
   `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`,

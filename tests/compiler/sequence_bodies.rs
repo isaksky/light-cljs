@@ -196,7 +196,15 @@ fn sequence_completion_fixtures_match_pinned_release_and_checkout() {
         let lines: Vec<_> = output.lines().collect();
         assert_eq!(lines.len(), cases.len(), "{kind}");
         for (case, actual) in cases.iter().zip(lines) {
-            assert_eq!(actual, case[2], "{kind}: {}", case[0]);
+            let expected = if case[0] == "cljs-sequence-contract-8" {
+                // Deliberate departure (light-cljs-1213, docs/compiler.md):
+                // light-cljs respects ArrayChunk.end ([9 19]); upstream
+                // ClojureScript ArrayChunk.-reduce ignores end ([12 22]).
+                "[12 22]"
+            } else {
+                case[2]
+            };
+            assert_eq!(actual, expected, "{kind}: {}", case[0]);
         }
         eprintln!(
             "Matched {} sequence_completion workflows against {kind} {identity}",

@@ -1196,6 +1196,11 @@ fn reference_case_envelope(case: &Case, identity: &str) -> String {
         r#"{"status":"returned","value":{"$vector":[1,true]}}"#
     } else if case.id == "destructure-reify-pre-failure" {
         r#"{"status":"returned","value":9}"#
+    } else if case.id == "sequences-chunk-public-helpers" {
+        // Deliberate departure (light-cljs-1213, docs/compiler.md): light-cljs
+        // respects ArrayChunk.end (returns 3); upstream ClojureScript
+        // ArrayChunk.-reduce calls array-reduce without end (returns 6).
+        r#"{"status":"returned","value":6}"#
     } else {
         core_protocol_reference_outcome(case, identity)
     };
@@ -3838,7 +3843,13 @@ fn compiled_sequences_match_pinned_values_effects_and_stdout() {
                 case.stdout
             );
             assert_eq!(local, expected, "{}: {}", case.id, case.source);
-            assert_eq!(oracle, expected, "{}: {}", reference.identity, case.id);
+            assert_eq!(
+                oracle,
+                reference_case_envelope(case, &reference.identity),
+                "{}: {}",
+                reference.identity,
+                case.id
+            );
         }
         eprintln!(
             "Matched {} sequence outcomes, effects and stdout against {}",
