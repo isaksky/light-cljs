@@ -9868,7 +9868,6 @@ impl Analyzer<'_> {
             }
             raw.to_owned()
         };
-        let key = (self.namespace.to_owned(), name.clone());
         if name.len() > 1
             && name.starts_with('*')
             && name.ends_with('*')
@@ -9876,41 +9875,7 @@ impl Analyzer<'_> {
         {
             self.warn(args[0], "non-dynamic-earmuffed-var", format!("{name} not declared dynamic and thus is not dynamically rebindable, but its name suggests otherwise. Please either indicate ^:dynamic {name} or change the name"));
         }
-        let global = if let Some(&global) = self.globals.get(&key) {
-            if self.program.globals[global.0].constant {
-                return Err(self.error(
-                    args[0],
-                    AnalysisErrorKind::InvalidForm("Can't redefine a constant"),
-                ));
-            }
-            global
-        } else {
-            let global = GlobalId(self.program.globals.len());
-            self.program.globals.push(GlobalBinding {
-                type_descriptor: false,
-                declared: true,
-                unbound: false,
-                constant: false,
-                boolean_tag: false,
-                define: false,
-                metadata: None,
-                namespace: self.namespace.into(),
-                name,
-                span: self.syntax.nodes[args[0].0].span.clone(),
-                source_index: self.source_index,
-            });
-            self.globals.insert(key, global);
-            global
-        };
-        if !self.withheld.is_empty() {
-            self.withheld.remove(&global);
-        }
-        let was_unbound = self.program.globals[global.0].unbound;
-        self.program.globals[global.0].declared = true;
-        self.program.globals[global.0].unbound = false;
-        if was_unbound {
-            self.rebind_namespace_global(global);
-        }
+        let global = self.bind_declared_global(name, args[0], true)?;
         self.program.globals[global.0].constant = self.metadata_is(args[0], "const", "true");
         self.program.globals[global.0].boolean_tag = self.metadata_is(args[0], "tag", "boolean");
         let test_form = self.metadata_entry(args[0], "test");
@@ -10514,38 +10479,11 @@ impl Analyzer<'_> {
                 ..
             }) => {
                 let (namespace, name) = if let Some((ns, name)) = name.split_once('/') {
-                    (
-                        self.aliases
-                            .iter()
-                            .find(|(a, _)| a == ns)
-                            .map(|(_, ns)| ns.as_str())
-                            .unwrap_or(ns),
-                        name,
-                    )
+                    (self.alias_target(ns), name.to_owned())
                 } else {
-                    (self.namespace, name.as_str())
+                    (self.namespace.to_owned(), name)
                 };
-                let key = (namespace.to_owned(), name.to_owned());
-                let global = if let Some(&global) = self.globals.get(&key) {
-                    global
-                } else {
-                    let g = GlobalId(self.program.globals.len());
-                    self.program.globals.push(GlobalBinding {
-                        type_descriptor: false,
-                        declared: false,
-                        unbound: false,
-                        constant: false,
-                        boolean_tag: false,
-                        define: false,
-                        metadata: None,
-                        namespace: namespace.into(),
-                        name: name.into(),
-                        span: self.syntax.nodes[node.0].span.clone(),
-                        source_index: self.source_index,
-                    });
-                    self.globals.insert(key, g);
-                    g
-                };
+                let global = self.reserve_global(&namespace, &name, node);
                 Ok(ExprKind::Global(global))
             }
             Err(error) => Err(error),
@@ -10690,10 +10628,10 @@ impl Analyzer<'_> {
     /// The global `namespace/name`, reserved by name as an existence probe
     /// reserves one when nothing has defined it yet.
     fn reserve_global(&mut self, namespace: &str, name: &str, node: NodeId) -> GlobalId {
-        let key = (namespace.to_owned(), name.to_owned());
-        if let Some(&global) = self.globals.get(&key) {
+        if let Some(&global) = self.globals.get_str(namespace, name) {
             return global;
         }
+        let key = (namespace.to_owned(), name.to_owned());
         let global = GlobalId(self.program.globals.len());
         self.program.globals.push(GlobalBinding {
             type_descriptor: false,
@@ -10940,6 +10878,53 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Bind `self.namespace/name` as a declared global, promoting any existing
+    /// reservation (from `exists?`, `resolve`, `loadable`, or warning mode) or
+    /// reload-unbound entry so later references resolve to it.
+    fn bind_declared_global(
+        &mut self,
+        name: String,
+        node: NodeId,
+        reject_constant: bool,
+    ) -> Result<GlobalId, AnalysisError> {
+        if let Some(&global) = self.globals.get_str(self.namespace, &name) {
+            if reject_constant && self.program.globals[global.0].constant {
+                return Err(self.error(
+                    node,
+                    AnalysisErrorKind::InvalidForm("Can't redefine a constant"),
+                ));
+            }
+            if !self.withheld.is_empty() {
+                self.withheld.remove(&global);
+            }
+            let binding = &mut self.program.globals[global.0];
+            let was_unbound = binding.unbound;
+            binding.declared = true;
+            binding.unbound = false;
+            if was_unbound {
+                self.rebind_namespace_global(global);
+            }
+            return Ok(global);
+        }
+        let global = GlobalId(self.program.globals.len());
+        let key = (self.namespace.to_owned(), name.clone());
+        self.program.globals.push(GlobalBinding {
+            type_descriptor: false,
+            declared: true,
+            unbound: false,
+            constant: false,
+            boolean_tag: false,
+            define: false,
+            metadata: None,
+            namespace: self.namespace.into(),
+            name,
+            span: self.syntax.nodes[node.0].span.clone(),
+            source_index: self.source_index,
+        });
+        self.globals.insert(key, global);
+        Ok(global)
+    }
+
     /// Declare the global `node` names; `function` says whether its value
     /// is a function, as a protocol method's is.
     fn declare_global(&mut self, node: NodeId, function: bool) -> Result<GlobalId, AnalysisError> {
@@ -10957,35 +10942,7 @@ impl Analyzer<'_> {
                 function,
             )
             .map_err(|e| self.error(node, AnalysisErrorKind::MacroExpansion(e)))?;
-        let key = (self.namespace.to_owned(), name.clone());
-        if let Some(&global) = self.globals.get(&key) {
-            if !self.withheld.is_empty() {
-                self.withheld.remove(&global);
-            }
-            let was_unbound = self.program.globals[global.0].unbound;
-            self.program.globals[global.0].declared = true;
-            self.program.globals[global.0].unbound = false;
-            if was_unbound {
-                self.rebind_namespace_global(global);
-            }
-            return Ok(global);
-        }
-        let global = GlobalId(self.program.globals.len());
-        self.program.globals.push(GlobalBinding {
-            type_descriptor: false,
-            declared: true,
-            unbound: false,
-            constant: false,
-            boolean_tag: false,
-            define: false,
-            metadata: None,
-            namespace: self.namespace.into(),
-            name,
-            span: self.syntax.nodes[node.0].span.clone(),
-            source_index: self.source_index,
-        });
-        self.globals.insert(key, global);
-        Ok(global)
+        self.bind_declared_global(name, node, false)
     }
 
     fn protocol_predicate_form(
@@ -12252,41 +12209,12 @@ impl Analyzer<'_> {
             ));
         }
         let name = self.program.globals[global.0].name.clone();
-        let mut declare = |prefix: &str| {
-            let name = format!("{prefix}{name}");
-            let key = (self.namespace.to_owned(), name.clone());
-            if let Some(&global) = self.globals.get(&key) {
-                // The type's factory is the top-level pass's own.
-                if !self.withheld.is_empty() {
-                    self.withheld.remove(&global);
-                }
-                if self.program.globals[global.0].unbound {
-                    self.program.globals[global.0].declared = true;
-                    self.program.globals[global.0].unbound = false;
-                    self.rebind_namespace_global(global);
-                }
-                return global;
-            }
-            let global = GlobalId(self.program.globals.len());
-            self.program.globals.push(GlobalBinding {
-                type_descriptor: false,
-                declared: true,
-                unbound: false,
-                constant: false,
-                boolean_tag: false,
-                define: false,
-                metadata: None,
-                namespace: self.namespace.into(),
-                name,
-                span: self.syntax.nodes[args[0].0].span.clone(),
-                source_index: self.source_index,
-            });
-            self.globals.insert(key, global);
-            global
-        };
-        let constructor = declare("->");
-        let map_constructor = record.then(|| declare("map->"));
+        let constructor = self.bind_declared_global(format!("->{name}"), args[0], false)?;
+        let map_constructor = record
+            .then(|| self.bind_declared_global(format!("map->{name}"), args[0], false))
+            .transpose()?;
         for factory in std::iter::once(constructor).chain(map_constructor) {
+            self.program.globals[factory.0].type_descriptor = false;
             let factory_name = self.program.globals[factory.0].name.clone();
             self.record_or_check_two_file_binding(
                 args[0],
