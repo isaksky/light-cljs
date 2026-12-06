@@ -14434,12 +14434,40 @@
       const Constructor = Type.currentConstructor?.() ?? Type;
       return new Constructor(...Type.members.map((member, i) => i === index ? value : this[member]), this.__meta, this.__extmap, null);
     }]]);
+  //@unit recordDissoc
+  // Plain-map conversion for declared-field record `dissoc`: `into` when kept, else direct.
+  let recordDissoc;
+  //@unit recordDissoc.into effect: recordDissoc when: into requires: into, mapFromArray,
+  //@ recordDissoc
+  recordDissoc = self => into(mapFromArray([]), self);
+  //@unit recordDissoc.direct effect: recordDissoc unless: into requires: ArrayMapCell, assoc,
+  //@ assocEntry, conj, fieldComparisons, first, hash, HashMapCell, hashNodeAssocTransient, hostExt,
+  //@ isEntryCell, isMapEntry, next, recordDissoc, recordKeys, reduce, seq, slotFirst
+  recordDissoc = (self, Type) => {
+    const put = (m, x) => isEntryCell(x) || isMapEntry(x) ? assocEntry(assoc, m, x) : conj(m, x);
+    if (slotFirst.on && fieldComparisons.on && !hostExt.seq && !(hostExt.p0 & 524288) && !(hostExt.p1 & 131072) && !self.cljs$core$IReduce$$LKEY && !self.slots$LKEY) {
+      const keys = recordKeys(Type), members = Type.members, len = members.length;
+      let map;
+      if (len <= 8) {
+        const pairs = [];
+        for (let i = 0; i < len; i++) pairs.push(keys[i], self[members[i]]);
+        map = new ArrayMapCell(len, pairs);
+      } else {
+        let r = null; const ed = {old: false, dead: false};
+        for (let i = 0; i < len; i++) { const k = keys[i], kh = hash(k); r = hashNodeAssocTransient(r, kh, {key: k, value: self[members[i]], hash: kh}, ed); }
+        map = new HashMapCell(len, r, null, null);
+      }
+      if (self.__extmap != null) for (let c = seq(self.__extmap); c !== null; c = next(c)) map = put(map, first(c));
+      return map;
+    }
+    return reduce(put, new ArrayMapCell(0, []), self);
+  };
   //@unit recordMethods.dissoc effect: recordMethods when: dissocOf, dissocPath, dissocProtocol
-  //@ requires: collectionWithMeta, dissoc, into, mapFromArray, recordCopy, recordFieldIndex,
+  //@ requires: collectionWithMeta, dissoc, recordCopy, recordDissoc, recordFieldIndex,
   //@ recordMethodTable, seq
   recordMethodTable.push(Type => [
     ["IMap/-dissoc", 2, function (_self, key) {
-      if (recordFieldIndex(Type, key) >= 0) return dissoc(collectionWithMeta(into(mapFromArray([]), this), this.__meta), key);
+      if (recordFieldIndex(Type, key) >= 0) return dissoc(collectionWithMeta(recordDissoc(this, Type), this.__meta), key);
       const extmap = dissoc(this.__extmap, key);
       return recordCopy(this, Type, this.__meta, seq(extmap) === null ? null : extmap, null);
     }]]);

@@ -3223,3 +3223,225 @@ fn seq_to_map_direct_downstream_operations_and_fresh_array_map_cell() {
         );
     }
 }
+
+#[test]
+fn record_dissoc_drops_into_and_transients_at_advanced() {
+    const FORBIDDEN: &[&str] = &[
+        "recordDissoc.into",
+        "seqToMap.into",
+        "into",
+        "transduce",
+        "transient",
+        "persistentBang",
+        "conjBangOwn",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "makeMap.assocTransient",
+        "makeMap.persist",
+        "makeMap.conjTransient",
+        "makeSet.conjTransient",
+    ];
+
+    let core_source = r#"
+        (defprotocol Extra (extra-val [this]))
+        (defrecord R0 [])
+        (defrecord R1 [a])
+        (defrecord R2 [class z])
+        (defrecord R8 [f0 f1 f2 f3 f4 f5 f6 f7])
+        (defrecord R9 [f0 f1 f2 f3 f4 f5 f6 f7 f8])
+        (defrecord R20 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19])
+        (defrecord RProto [a b]
+          Extra
+          (extra-val [_] (+ a b)))
+        (deftype CustomEntry [k v]
+          IMapEntry
+          (-key [_] k)
+          (-val [_] v))
+        (deftype CustomSeq [xs]
+          ISeqable
+          (-seq [_] (seq xs)))
+        (defn kw-opt [& {:keys [k] :or {k 5}}] k)
+        (let [kind (fn [x]
+                     (cond
+                       (record? x) :record
+                       (instance? PersistentArrayMap x) :array-map
+                       (instance? PersistentHashMap x) :hash-map
+                       :else :other))
+              r0 (assoc (->R0) :x 1)
+              r1 (with-meta (assoc (->R1 nil) :e 2) {:tag :m1})
+              r2 (assoc (->R2 1 2) nil :nv)
+              r8 (with-meta (->R8 0 1 2 3 4 5 6 7) {:tag :m8})
+              r8-dup (R8. 0 1 2 3 4 5 6 7 {:tag :m8d} {:f0 99} nil)
+              r8+1 (with-meta (assoc r8 :e0 100) {:tag :m81})
+              r9 (->R9 0 1 2 3 4 5 6 7 8)
+              r20 (->R20 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19)
+              r20e (assoc r20
+                          :e0 100 :e1 101 :e2 102 :e3 103 :e4 104
+                          :e5 105 :e6 106 :e7 107 :e8 108 :e9 109
+                          nil :nv "Aa" :k1 "BB" :k2 :nilv nil)
+              rp (assoc (->RProto 3 4) :e 9)
+              r-sorted (R1. 1 {:ms 1} (sorted-map :z 3 :a 1 :m 2) nil)
+              r-custom-seq (R1. 1 {:mr 1} (->CustomSeq [[:k1 10] [:k2 20]]) nil)
+              r-custom-entry (R1. 1 {:me 1} (->CustomSeq [(->CustomEntry :ek1 11) (->CustomEntry :ek2 22)]) nil)
+              r-pos-pam (R1. 1 {:mp 1} (PersistentArrayMap. nil 1 #js [:kept 10 :extra 20] nil) nil)
+              d0-miss (dissoc (->R0) :x)
+              d0-ext (dissoc r0 :x)
+              d1-field (dissoc r1 :a)
+              d1-ext (dissoc r1 :e)
+              d1-miss (dissoc r1 :missing)
+              d1-plain (dissoc (->R1 nil) :a)
+              d2-field (dissoc r2 :z)
+              d8-field (dissoc r8 :f0)
+              d8-dup (dissoc r8-dup :f1)
+              d81-field (dissoc r8+1 :f0)
+              d9-field (dissoc r9 :f4)
+              d20-field (dissoc r20 :f10)
+              d20e-field (dissoc r20e :f10)
+              dp-field (dissoc rp :a)
+              dp-ext (dissoc rp :e)
+              dp-miss (dissoc rp :missing)
+              ds-field (dissoc r-sorted :a)
+              dc-field (dissoc r-custom-seq :a)
+              de-field (dissoc r-custom-entry :a)
+              dpam-field (dissoc r-pos-pam :a)]
+          (js/console.log
+            (pr-str
+              [(kw-opt)
+               [(kind d0-miss) (count d0-miss)]
+               [(kind d0-ext) (count d0-ext) (get d0-ext :x)]
+               [(kind d1-field) (meta d1-field) (keys d1-field) (get d1-field :e)]
+               [(kind d1-ext) (meta d1-ext) (get d1-ext :e)]
+               [(kind d1-miss) (meta d1-miss) (get d1-miss :e)]
+               [(kind d1-plain) (count d1-plain)]
+               [(kind d2-field) (keys d2-field) (get d2-field nil) (contains? d2-field nil) (get d2-field :z)]
+               [(kind d8-field) (meta d8-field) (keys d8-field)]
+               [(kind d8-dup) (meta d8-dup) (keys d8-dup) (get d8-dup :f0)]
+               [(kind d81-field) (meta d81-field) (count d81-field) (get d81-field :e0)]
+               [(kind d9-field) (count d9-field) (contains? d9-field :f4) (count (keys d9-field))]
+               [(kind d20-field) (count d20-field) (contains? d20-field :f10) (count (keys d20-field))]
+               [(kind d20e-field) (count d20e-field) (get d20e-field nil) (get d20e-field "Aa")
+                (get d20e-field "BB") (contains? d20e-field :nilv) (get d20e-field :nilv)]
+               [(kind dp-field) (satisfies? Extra dp-field) (get dp-field :b)]
+               [(kind dp-ext) (satisfies? Extra dp-ext) (extra-val dp-ext) (get dp-ext :a)]
+               [(kind dp-miss) (satisfies? Extra dp-miss) (extra-val dp-miss) (get dp-miss :a)]
+               [(kind ds-field) (meta ds-field) (keys ds-field)]
+               [(kind dc-field) (meta dc-field) (seq dc-field)]
+               [(kind de-field) (meta de-field) (seq de-field)]
+               [(kind dpam-field) (meta dpam-field) (seq dpam-field)]])))
+    "#;
+
+    let adv = prepared(core_source, OptimizationLevel::Advanced);
+    let units = embedded(&adv);
+    for expected in [
+        "recordMethods.dissoc",
+        "recordDissoc",
+        "recordDissoc.direct",
+        "seqToMap",
+        "seqToMap.direct",
+    ] {
+        assert!(
+            units.contains(&expected),
+            "expected `{expected}` in slice:\n{}",
+            adv.retention()
+        );
+    }
+    for &forbidden in FORBIDDEN {
+        assert!(
+            !units.contains(&forbidden),
+            "record dissoc should drop `{forbidden}`:\n{}",
+            adv.retention()
+        );
+    }
+
+    let expected_out = "[5 [:record 0] [:record 0 nil] [:array-map {:tag :m1} (:e) 2] [:record {:tag :m1} nil] [:record {:tag :m1} 2] [:array-map 0] [:array-map (:class nil) :nv true nil] [:array-map {:tag :m8} (:f1 :f2 :f3 :f4 :f5 :f6 :f7)] [:array-map {:tag :m8d} (:f0 :f2 :f3 :f4 :f5 :f6 :f7) 99] [:hash-map {:tag :m81} 8 100] [:hash-map 8 false 8] [:hash-map 19 false 19] [:hash-map 33 :nv :k1 :k2 true nil] [:array-map false 4] [:record true 7 3] [:record true 7 3] [:array-map {:ms 1} (:m :z)] [:array-map {:mr 1} ([:k1 10] [:k2 20])] [:array-map {:me 1} ([:ek1 11] [:ek2 22])] [:array-map {:mp 1} ([:kept 10] [:extra 20])]]\n";
+    let none_out = execute(&terse(core_source, OptimizationLevel::None));
+    let prep_out = execute(&terse(core_source, OptimizationLevel::Prepare));
+    let adv_out = execute(&adv.emit_js());
+    assert_eq!(none_out, expected_out, "None output mismatch");
+    assert_eq!(prep_out, expected_out, "Prepare output mismatch");
+    assert_eq!(adv_out, expected_out, "Advanced output mismatch");
+
+    // Verify `recordDissoc.direct` fallback parity without `into`: inline and
+    // extended `IReduce`, `extend-type` `ISeqable`, `specify!`, and global
+    // `extend-type MapEntry IMapEntry` overrides.
+    let direct_override_source = r#"
+        (defrecord R8 [f0 f1 f2 f3 f4 f5 f6 f7])
+        (defrecord RInlineRed [a b]
+          IReduce
+          (-reduce [_ f] (f [:ired 1] [:ired 2]))
+          (-reduce [_ f init] (f (f init [:ired 1]) [:ired 2])))
+        (defrecord RExtRed [a b])
+        (extend-type RExtRed
+          IReduce
+          (-reduce
+            ([_ f] (f [:er 1] [:er 2]))
+            ([_ f init] (f (f init [:er 1]) [:er 2]))))
+        (defrecord RExtSeq [a b])
+        (let [d-ir (dissoc (RInlineRed. 1 2) :a)
+              d-er (dissoc (RExtRed. 1 2) :a)
+              sp (specify! (RExtSeq. 1 2)
+                   ISeqable (-seq [_] (list [:sp 7])))
+              d-sp (dissoc sp :a)]
+          (extend-type RExtSeq
+            ISeqable
+            (-seq [_] (list [:sx 1] [:sy 2])))
+          (let [d-es (dissoc (RExtSeq. 1 2) :a)]
+            (extend-type MapEntry
+              IMapEntry
+              (-key [_] :ov-k)
+              (-val [_] 999))
+            (let [d-ov (dissoc (assoc (->R8 0 1 2 3 4 5 6 7) :e0 100) :f0)]
+              (js/console.log (pr-str [d-ir d-er d-sp d-es d-ov (count d-ov)])))))
+    "#;
+    let ov_adv = prepared(direct_override_source, OptimizationLevel::Advanced);
+    let ov_units = embedded(&ov_adv);
+    assert!(ov_units.contains(&"recordDissoc.direct"));
+    assert!(!ov_units.contains(&"into"));
+    let expected_ov = "[{:ired 2} {:er 2} {:sp 7} {:sx 1, :sy 2} {:ov-k 999} 1]\n";
+    assert_eq!(
+        execute(&terse(direct_override_source, OptimizationLevel::None)),
+        expected_ov
+    );
+    assert_eq!(
+        execute(&terse(direct_override_source, OptimizationLevel::Prepare)),
+        expected_ov
+    );
+    assert_eq!(execute(&ov_adv.emit_js()), expected_ov);
+}
+
+#[test]
+fn record_dissoc_reuses_into_when_program_keeps_into() {
+    let source = r#"
+        (defrecord R9 [f0 f1 f2 f3 f4 f5 f6 f7 f8])
+        (defrecord R3 [a b c])
+        (let [d (dissoc (assoc (->R9 0 1 2 3 4 5 6 7 8) :x 1 nil 2) :f0)
+              d3 (dissoc (assoc (->R3 1 2 3) :x 1) :a)]
+          (js/console.log (pr-str [(count d) (into {} d) (merge d3 {:z 1})])))
+    "#;
+    let adv = prepared(source, OptimizationLevel::Advanced);
+    let units = embedded(&adv);
+    for expected in [
+        "recordMethods.dissoc",
+        "recordDissoc",
+        "recordDissoc.into",
+        "into",
+    ] {
+        assert!(
+            units.contains(&expected),
+            "expected `{expected}` when program keeps `into`:\n{}",
+            adv.retention()
+        );
+    }
+    assert!(
+        !units.contains(&"recordDissoc.direct"),
+        "program keeping `into` should drop `recordDissoc.direct`:\n{}",
+        adv.retention()
+    );
+    let expected = "[10 {nil 2, :f8 8, :f1 1, :f5 5, :f3 3, :f2 2, :f7 7, :x 1, :f6 6, :f4 4} {:b 2, :c 3, :x 1, :z 1}]\n";
+    assert_eq!(execute(&terse(source, OptimizationLevel::None)), expected);
+    assert_eq!(
+        execute(&terse(source, OptimizationLevel::Prepare)),
+        expected
+    );
+    assert_eq!(execute(&adv.emit_js()), expected);
+}

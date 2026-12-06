@@ -549,6 +549,9 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "installUserMethods",
     "extendUserType",
     "mapEntry.lean",
+    // Direct plain-map conversion for declared-field record `dissoc` when
+    // `into` is not kept (`unless: into`, light-cljs-1214).
+    "recordDissoc.direct",
     "TypeBrand",
     "ClassBrand",
     "ClassBrand.types",
@@ -905,6 +908,12 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
             // slice already keeps `into`, and otherwise uses `seqToMap.direct`
             // without pulling `into` or transients (light-cljs-1210).
             vec![manifest.unit_of("into").unwrap()]
+        } else if unit.name == "recordDissoc.into" {
+            // `recordMethods.dissoc` delegates declared-field record->map
+            // conversion to `into` when the slice already keeps `into`, and
+            // otherwise uses `recordDissoc.direct` without pulling `into` or
+            // transients (light-cljs-1214).
+            vec![manifest.unit_of("into").unwrap()]
         } else if unit.name == "MultiFn.tables" {
             // Multimethods keep their tables in their atoms where a unit other
             // than `addMethod` and `getMethod`, which this one fills in, reads
@@ -1087,9 +1096,10 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // the array map seq's `seq` and `drop` hooks (light-cljs-1081);
     // `makeVector.toArray` and `makeVector.apply` (light-cljs-1084);
     // `makeMap.intoMap` (light-cljs-1109); `protocolHooks.clearMeta`
-    // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203); and
-    // `seqToMap.into` (light-cljs-1210).
-    assert_eq!(checked, 641);
+    // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203);
+    // `seqToMap.into` (light-cljs-1210); and `recordDissoc.into`
+    // (light-cljs-1214).
+    assert_eq!(checked, 642);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -2017,6 +2027,8 @@ fn units_assigning_a_binding_share_its_unit() {
             "peekOf <- slotWrites.peek",
             "popOf <- operationPaths.pop",
             "popOf <- slotWrites.pop",
+            "recordDissoc <- recordDissoc.direct",
+            "recordDissoc <- recordDissoc.into",
             "recordMethodTable <- recordMethods.assoc",
             "recordMethodTable <- recordMethods.clone",
             "recordMethodTable <- recordMethods.conj",

@@ -3398,3 +3398,87 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.prStr(c.vec(dropped2)), '[]');
   console.log('arrayChunk_bounds');
 }
+
+{
+  // recordMethods.dissoc / recordDissoc.direct decouples declared-field
+  // record->map conversion from `into` while matching
+  // `dissoc(withMeta(into({}, r), meta(r)), k)` across 0/1/8/9/20 fields,
+  // duplicate declared keys in extmap, nil values/keys, hash collisions,
+  // metadata, map kind threshold, and key order.
+  const k = s => runtime.keyword(null, s);
+  const makeRec = (name, fields) => runtime.makeType(fields, [], true, null, name, null,
+    function (...args) {
+      for (let i = 0; i < fields.length; i++) this[fields[i]] = args[i];
+      this.__meta = args[fields.length] ?? null;
+      this.__extmap = args[fields.length + 1] ?? null;
+      this.__hash = args[fields.length + 2] ?? null;
+    });
+  const R0 = makeRec('rec.t/R0', []);
+  const R1 = makeRec('rec.t/R1', ['a']);
+  const R8 = makeRec('rec.t/R8', ['f0', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7']);
+  const R9 = makeRec('rec.t/R9', ['f0', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8']);
+  const f20 = Array.from({length: 20}, (_, i) => 'f' + i);
+  const R20 = makeRec('rec.t/R20', f20);
+
+  const checkParity = (rec, key, expectRecord, expectKind) => {
+    const actual = c.dissoc(rec, key);
+    assert.equal(c.isRecord(actual), expectRecord);
+    assert.equal(c.isMap(actual), true);
+    assert.equal(c.equal(c.meta(actual), c.meta(rec)), true);
+    if (!expectRecord) {
+      const ref = c.dissoc(c.withMeta(c.into(c.arrayMap(), rec), c.meta(rec)), key);
+      assert.equal(actual.cljs$lang$kind$$LKEY, expectKind);
+      assert.equal(actual.cljs$lang$kind$$LKEY, ref.cljs$lang$kind$$LKEY);
+      assert.equal(c.equal(actual, ref), true);
+      assert.equal(c.prStr(c.seq(actual)), c.prStr(c.seq(ref)));
+    }
+    return actual;
+  };
+
+  // 0-field record: any dissoc keeps record.
+  const r0 = new R0(null, null, null);
+  checkParity(r0, k('x'), true);
+  const r0e = c.assoc(r0, k('x'), 1);
+  assert.equal(checkParity(r0e, k('x'), true).__extmap, null);
+
+  // 1-field record with nil value, extmap, and metadata.
+  const m1 = c.arrayMap(k('tag'), 1);
+  const r1 = new R1(null, m1, c.arrayMap(k('e'), 2), null);
+  const d1 = checkParity(r1, k('a'), false, 28);
+  assert.equal(c.count(d1), 1);
+  assert.equal(c.get(d1, k('e')), 2);
+  assert.equal(c.prStr(c.meta(d1)), '{:tag 1}');
+  checkParity(r1, k('e'), true);
+  checkParity(r1, k('missing'), true);
+
+  // 8-field record: stays array-map without extmap or with duplicate declared key in extmap, promotes to hash-map with +1 distinct extmap key.
+  const r8 = new R8(0, 1, 2, 3, 4, 5, 6, 7, m1, null, null);
+  const d8 = checkParity(r8, k('f0'), false, 28);
+  assert.equal(c.prStr(c.keys(d8)), '(:f1 :f2 :f3 :f4 :f5 :f6 :f7)');
+  const r8dup = new R8(0, 1, 2, 3, 4, 5, 6, 7, m1, c.arrayMap(k('f0'), 99), null);
+  const d8dup = checkParity(r8dup, k('f1'), false, 28);
+  assert.equal(c.get(d8dup, k('f0')), 99);
+  const r8e1 = c.assoc(r8, k('e0'), 100);
+  const d8e1 = checkParity(r8e1, k('f0'), false, 29);
+  assert.equal(c.count(d8e1), 8);
+
+  // 9-field record: promotes to hash-map (kind 29), preserving seq order.
+  const r9 = new R9(0, 1, 2, 3, 4, 5, 6, 7, 8, m1, null, null);
+  const d9 = checkParity(r9, k('f4'), false, 29);
+  assert.equal(c.count(d9), 8);
+  assert.equal(c.contains(d9, k('f4')), false);
+
+  // 20-field record + 10 extmap keys + nil key + hash collision ("Aa"/"BB").
+  let r20 = new R20(...Array.from({length: 20}, (_, i) => i), m1, null, null);
+  for (let i = 0; i < 10; i++) r20 = c.assoc(r20, k('e' + i), 100 + i);
+  r20 = c.assoc(r20, null, 'nv', 'Aa', 'c1', 'BB', 'c2', k('nilv'), null);
+  const d20 = checkParity(r20, k('f10'), false, 29);
+  assert.equal(c.count(d20), 33);
+  assert.equal(c.get(d20, null), 'nv');
+  assert.equal(c.get(d20, 'Aa'), 'c1');
+  assert.equal(c.get(d20, 'BB'), 'c2');
+  assert.equal(c.contains(d20, k('nilv')), true);
+  assert.equal(c.get(d20, k('nilv')), null);
+
+  console.log('recordMethods_dissoc_semantics');
+}
