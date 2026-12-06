@@ -142,19 +142,20 @@
 //! `disj-with-meta-all-types` is added at [913_000, 913_000, 189_300]
 //! (189,099 B) as a no-growth all-types ratchet fixture.
 //!
-//! Prototype-shared `MetaFnCell` arities and `ifnPrototype.call` fast path
-//! (2026-12-06, light-cljs-1217): moves `makeIFn`'s 22-arity table once onto
-//! `MetaFnCell.prototype`, drops unused `metaFunctions.get`, and short-circuits
-//! exact fixed-arity lookup in `ifnPrototype.call` before `Object.keys` and
-//! `ifnVariadics` (-413 bytes in unoptimized output, -26 B `gzip -9`). Zero
-//! ceilings increase; thirteen changed `advanced` ceilings tighten to the next
+//! Prototype-shared `MetaFnCell` arities, `ifnPrototype.call` fast path, and
+//! `fnWithMeta.print` (2026-12-06, light-cljs-1217): moves `makeIFn`'s 22-arity
+//! table once onto `MetaFnCell.prototype`, drops unused `metaFunctions.get`,
+//! short-circuits exact fixed-arity lookup in `ifnPrototype.call` before
+//! `Object.keys` and `ifnVariadics`, and registers kind 46 with `printKind` so
+//! `MetaFnCell` prints via its wrapped function's `#object[...]` path. Zero
+//! ceilings increase; fourteen changed `advanced` ceilings tighten to the next
 //! 100 bytes (`eight-records` 50,000, `callbacks` 71,400, `protocol-params`
 //! 80,800, `cljs-test-one` 160,900, `cljs-pprint-only` 197,900,
-//! `cljs-pprint-format` 255,200, `clojure-core-protocols` 69,700,
+//! `cljs-pprint-format` 255,300, `clojure-core-protocols` 69,700,
 //! `std-all-five` 155,700, `record-dissoc-with-into` 128,900,
-//! `vary-meta-many-sites` 74,900, `vary-meta-dead-assoc-fn` 79,200,
-//! `implements-with-meta-both-branches` 66,500, `disj-with-meta-all-types`
-//! 189,100).
+//! `vary-meta-as-value` 68,900, `vary-meta-many-sites` 74,900,
+//! `vary-meta-dead-assoc-fn` 79,300, `implements-with-meta-both-branches`
+//! 66,500, `disj-with-meta-all-types` 189,200).
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2290,7 +2291,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (cl-format true \"~a is ~:r: ~{~d~^, ~}~%\" \"Bob\" 3 [10 20 30])
              nil",
         )],
-        ceilings: [1_394_000, 1_394_000, 255_200],
+        ceilings: [1_394_000, 1_394_000, 255_300],
         removed: [0, 0, 111],
         printed: "Bob is third: 10, 20, 30\n\nnull\n",
     },
@@ -2519,7 +2520,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (:a (meta a)) (:b (meta b))))
              nil",
         )],
-        ceilings: [912_000, 912_000, 69_000],
+        ceilings: [912_000, 912_000, 68_900],
         removed: [0, 0, 0],
         printed: "1 2\nnull\n",
     },
@@ -2574,7 +2575,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (pr-str [(r) (meta r) @log])))
              nil",
         )],
-        ceilings: [913_000, 913_000, 79_200],
+        ceilings: [913_000, 913_000, 79_300],
         removed: [0, 0, 0],
         printed: "[7 {:a 1} []]\nnull\n",
     },
@@ -2718,7 +2719,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (p (map clone [[1] {:a 1} #{1} (sorted-set 1) #queue [1]]))\n\
              nil",
         )],
-        ceilings: [914_000, 914_000, 189_100],
+        ceilings: [914_000, 914_000, 189_200],
         removed: [0, 0, 0],
         printed: "({:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1})\n({:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:ns app.main, :name f, :n 1, :file \"app/main.cljs\", :column 1, :line 4, :arglists ([x]), :doc nil, :test nil} {:a 1, :n 1} {:n 1} {:n 1} {:n 1})\n[#{3} #{3} #{} {} {0 0, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7, 8 8, 9 9, 10 10, 11 11, 12 12, 13 13, 14 14, 15 15, 16 16, 17 17, 18 18, 19 19}]\n([1] {:a 1} #{1} #{1} #queue [1])\nnull\n",
     },

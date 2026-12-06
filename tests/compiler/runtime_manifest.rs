@@ -1128,10 +1128,11 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203);
     // `seqToMap.into` (light-cljs-1210); `recordDissoc.into`
     // (light-cljs-1214); `filterSeq.chunked`, `filterSeq.filter`
-    // (light-cljs-1205); and `PersistentHashSetValue.disjPath`,
+    // (light-cljs-1205); `PersistentHashSetValue.disjPath`,
     // `treeSetConstructor.disjPath`, `makeReify.meta`, `vectorCellCopy`,
-    // `mapCellCopy`, `setQueueCopy` (light-cljs-1207).
-    assert_eq!(checked, 650);
+    // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); and `fnWithMeta.print`
+    // (light-cljs-1217).
+    assert_eq!(checked, 651);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1513,6 +1514,7 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         Kind::Stores(&["keywords", "symbols", "vars"]),
     ),
     ("print/uuidValue.print", Kind::Stores(&["uuids"])),
+    ("print/fnWithMeta.print", Kind::Stores(&["metaFunctions"])),
     ("print/makeVector.print", Kind::Stores(&["vectors"])),
     (
         "print/cons.print",
