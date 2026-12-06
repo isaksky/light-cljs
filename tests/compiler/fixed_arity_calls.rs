@@ -1354,3 +1354,90 @@ fn meta_fn_printing_and_enumeration_at_every_level() {
         "#js {}\n"
     );
 }
+
+#[test]
+fn var_prototype_shared_arities_at_every_level() {
+    let run = |source: &str| super::optimization::json_at_every_level(source);
+
+    // Pin Var invocation via `(#'f ...)`, held Vars in data, deref-then-call,
+    // `apply`, fixed-arity slot consumers (`map`, `reduce`, `filter`,
+    // `transduce`, `sort-by`), redefinition (`set!`, `with-redefs`, `binding`),
+    // non-function IFn targets, metadata (`meta`, `with-meta`, `vary-meta`),
+    // `0..20` + `21`-arg + `22`-arg invalid arity, `this === null`, `extend-type`,
+    // `specify!`, and JS enumeration (`Object.keys`, `JSON.stringify`, `pr-str`)
+    // identically at `None`, `Prepare`, and `Advanced` (light-cljs-1219).
+    assert_eq!(
+        run(r##"
+        (def ^:dynamic *bias* 10)
+        (defn vsum [& xs] (reduce + 0 xs))
+        (defn v0 [] (+ *bias* 1))
+        (defn v1 [a] (+ a *bias*))
+        (defn v2 [a b] (+ a b))
+        (defn v3 [a b c] (+ a b c))
+        (defn vv [a b & more] (+ a b (if more (first more) 0)))
+        (defn v-inc [x] (+ x 1))
+        (defn v-even [x] (zero? (mod x 2)))
+        (def v-strict (js* "(function(){'use strict'; return this;})"))
+        (def target-fn (fn [x] (+ x 1)))
+        (def ifn-kw :k)
+        (def ifn-map {:k 77})
+        (def ifn-mf (with-meta (fn [a b] (* a b)) {:tag :mf}))
+        (def tbl {:sum #'vsum :v0 #'v0 :v1 #'v1 :v2 #'v2 :v3 #'v3 :vv #'vv
+                  :inc #'v-inc :even #'v-even :strict #'v-strict
+                  :target #'target-fn :kw #'ifn-kw :map #'ifn-map :mf #'ifn-mf})
+        (def err-msg (fn [f] (try (f) (catch :default e (.-message e)))))
+        (defprotocol PVar (ptag [x]))
+        (extend-type Var PVar (ptag [v] [:var (.-sym v)]))
+        (def spec-v (specify! (with-meta #'v1 {:sp 1})
+                      IFn (-invoke ([_] :s0) ([_ x] (+ x 100)))
+                      PVar (ptag [_] :specified)))
+        (let [vs (:sum tbl)
+              f0 (:v0 tbl) f1 (:v1 tbl) f2 (:v2 tbl) f3 (:v3 tbl) fv (:vv tbl)
+              vt (:target tbl)
+              direct-0-to-20
+              [(vs) (vs 1) (vs 1 2) (vs 1 2 3) (vs 1 2 3 4)
+               (vs 1 2 3 4 5) (vs 1 2 3 4 5 6) (vs 1 2 3 4 5 6 7)
+               (vs 1 2 3 4 5 6 7 8) (vs 1 2 3 4 5 6 7 8 9)
+               (vs 1 2 3 4 5 6 7 8 9 10) (vs 1 2 3 4 5 6 7 8 9 10 11)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12) (vs 1 2 3 4 5 6 7 8 9 10 11 12 13)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19)
+               (vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)]
+              before-redef (vt 5)
+              _ (set! target-fn (fn [x] (* x 10)))
+              after-set (vt 5)
+              during-redefs (with-redefs [target-fn (fn [x] (+ x 100))] (vt 5))
+              after-redefs (vt 5)
+              during-binding (binding [*bias* 200] [(f0) (#'v0) (f1 3) (#'v1 3) (@f1 3) (@#'v1 3)])
+              after-binding [(f0) (f1 3)]
+              vm (with-meta f1 {:tag :custom})
+              vvary (vary-meta vm assoc :extra 2)]
+          (pr-str
+            [direct-0-to-20
+             [(#'v0) (#'v1 4) (#'v2 3 4) (#'v3 1 2 3) (#'vv 1 2 3 4)]
+             [(f0) (f1 4) (f2 3 4) (f3 1 2 3) (fv 1 2 3 4)]
+             [(@#'v1 4) (@f1 4)]
+             [(apply #'v3 1 [2 3]) (apply f3 1 [2 3]) (apply #'vv 1 [2 3 4]) (apply fv 1 [2 3 4])]
+             [(apply vs (range 1 22)) (apply vs (range 1 26))]
+             (.call vs nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 (list 21 22))
+             (err-msg #(.call vs nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22))
+             [before-redef after-set during-redefs after-redefs]
+             [during-binding after-binding]
+             [((:kw tbl) {:k 55}) ((:map tbl) :k) ((:mf tbl) 6 7) (apply (:mf tbl) [6 7])]
+             [(vec (map (:inc tbl) [1 2 3]))
+              (reduce f2 0 [1 2 3 4])
+              (vec (filter (:even tbl) [1 2 3 4 5 6]))
+              (into [] (comp (filter (:even tbl)) (map (:inc tbl))) [1 2 3 4 5 6])
+              (transduce (map (:inc tbl)) (completing f2) 0 [1 2 3])
+              (vec (sort-by (:inc tbl) [3 1 2]))]
+             [(meta vm) (meta vvary) (vm 4) (vvary 4) (:name (meta #'v1))]
+             [(nil? ((:strict tbl))) (nil? (.call (:strict tbl) #js {})) (nil? (.apply (:strict tbl) #js {} #js []))]
+             [(vec (js/Object.keys f1)) (js/JSON.stringify f1) (var? f1) (ifn? f1) (fn? f1) (instance? Var f1)]
+             [(ptag f1) (ptag spec-v) (spec-v) (spec-v 5) (apply spec-v [6])]])) "##),
+        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [11 14 7 6 6] [11 14 7 6 6] [14 14] [6 6 6 6] [231 325] 253 \\\"Invalid arity: 22\\\" [6 50 105 50] [[201 201 203 203 203 203] [11 13]] [55 77 42 42] [[2 3 4] 10 [2 4 6] [3 5 7] 9 [1 2 3]] [{:tag :custom} {:tag :custom, :extra 2} 14 14 v1] [true true true] [[] \\\"{}\\\" true true true true] [[:var cljs.user/v1] :specified :s0 105 106]]\"\n"
+    );
+}

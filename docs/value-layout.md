@@ -793,10 +793,13 @@ of its own (after light-cljs-1037's records).
   `setType`, `treeSetMaps` and `deferredEntries` are deleted, and `makeSet`
   builds hash and array sets only.
 - **Vars** are `VarCell`s (kind 45, `vars`) on `Var`'s prototype: callable
-  values (`makeIFn` takes the value to fill) whose own keyed fields are
-  upstream's `val`, the function giving the root, and `sym`, kept as
-  given; the fields of a var and of a function with metadata are not
-  enumerable, so they stringify and enumerate as before. `with-meta` of a
+  values whose own non-enumerable keyed fields are upstream's `val` (the
+  getter function giving the root), `sym` (kept as given), and `meta`
+  (constructed with the cell; since light-cljs-1219, `varPrototype` installs
+  direct `call` and shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers
+  once on the prototype instead of running `makeIFn` per `makeVar` call, so
+  `Object.keys` is `[]`, `JSON.stringify` is `{}`, and `makeVar` no longer
+  depends on `makeIFn` or `ifnPrototype`). `with-meta` of a
   var builds a var of its fields (`makeVar`, `kindHooks.varCopy`), callable
   where another load of the build made it. **Functions with
   metadata** are `MetaFnCell`s (kind 46, `metaFunctions`), callable values

@@ -3783,3 +3783,72 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   }
   console.log('multi_key_disj_custom_sets');
 }
+
+// VarCell prototype-shared arities and direct varPrototype.call dispatch (light-cljs-1219).
+{
+  const c = runtime.core;
+  const sum = (...xs) => xs.reduce((a, b) => a + b, 0);
+  let getterCalls = 0;
+  let target = sum;
+  const getter = function () { assert.equal(this, null); getterCalls++; return target; };
+  const sym = runtime.symbol('demo', 'sum');
+  const v1 = runtime.makeVar(getter, sym, c.arrayMap(c.keyword(null, 'a'), 1));
+  const v2 = new c.Var(getter, sym, c.arrayMap(c.keyword(null, 'b'), 2));
+  assert.deepEqual(Object.keys(v1), []);
+  assert.deepEqual(Object.keys(v2), []);
+  assert.equal(JSON.stringify(v1), '{}');
+  assert.equal(c.prStr(v1), "#'demo/sum");
+  assert.equal(c.str(v1), "#'demo/sum");
+  assert.equal(c.prStr(c.jsToClj(v1)), "#'demo/sum");
+  assert.equal(c.isVar(v1), true);
+  assert.equal(c.isIFn(v1), true);
+  assert.equal(c.isFn(v1), true);
+  for (let n = 0; n <= 21; n++) {
+    const slot = 'cljs$core$IFn$_invoke$arity$' + n;
+    assert.equal(Object.hasOwn(v1, slot), false, slot);
+    assert.equal(typeof v1[slot], 'function', slot);
+    assert.equal(v1[slot], v2[slot], slot);
+  }
+  for (let n = 0; n <= 20; n++) {
+    const args = Array.from({length: n}, (_, i) => i + 1);
+    const expected = (n * (n + 1)) / 2;
+    assert.equal(v1.call(null, ...args), expected, 'var-call-' + n);
+    assert.equal(v1['cljs$core$IFn$_invoke$arity$' + n](...args), expected, 'var-slot-' + n);
+  }
+  const args20 = Array.from({length: 20}, (_, i) => i + 1);
+  assert.equal(v1.call(null, ...args20, c.list(21, 22)), 253);
+  assert.equal(v1.cljs$core$IFn$_invoke$arity$21(...args20, c.list(21, 22)), 253);
+  assert.equal(v1.apply(null, [...args20, 21, 22, 23]), 276);
+  const callsBefore22 = getterCalls;
+  assert.throws(() => v1.call(null, ...args20, 21, 22), /Invalid arity: 22/);
+  assert.equal(getterCalls, callsBefore22, '22-arg invalid arity must not invoke getter');
+  assert.throws(() => v1.call(null, ...args20, 99), /is not ISeqable/);
+
+  // Redefinition and non-function IFn targets (keyword, map, MetaFnCell, nested Var)
+  // are seen on the very next call.
+  target = c.keyword(null, 'k');
+  assert.equal(v1.call(null, c.arrayMap(c.keyword(null, 'k'), 99)), 99);
+  assert.equal(v1.cljs$core$IFn$_invoke$arity$1(c.arrayMap(c.keyword(null, 'k'), 88)), 88);
+  target = c.withMeta((x, y) => x * 10 + y, c.arrayMap(c.keyword(null, 'm'), 1));
+  assert.equal(v1.call(null, 3, 4), 34);
+  assert.equal(c.apply(v1, c.vector(5, 6)), 56);
+  const strictThis = function () { 'use strict'; return this; };
+  target = strictThis;
+  assert.equal(v1.call({x: 1}), null);
+  assert.equal(v1.call(), null);
+  assert.equal(v1.apply({x: 1}, []), null);
+  assert.equal(v1.cljs$core$IFn$_invoke$arity$0(), null);
+
+  // definitionVar with omitted metadata and explicit metadata preserves all standard keys.
+  const defBare = runtime.definitionVar(() => sum, sym);
+  assert.equal(c.equal(c.get(c.meta(defBare), c.keyword(null, 'ns')), runtime.symbol(null, 'demo')), true);
+  assert.equal(c.equal(c.get(c.meta(defBare), c.keyword(null, 'name')), runtime.symbol(null, 'sum')), true);
+  assert.equal(c.get(c.meta(defBare), c.keyword(null, 'doc')), null);
+  assert.equal(c.get(c.meta(defBare), c.keyword(null, 'test')), undefined);
+  const defNull = runtime.definitionVar(() => null, sym);
+  assert.equal(c.get(c.meta(defNull), c.keyword(null, 'test')), null);
+  const defMeta = runtime.definitionVar(() => sum, sym, c.arrayMap(c.keyword(null, 'doc'), 'hi', c.keyword(null, 'ns'), 'ignored'));
+  assert.equal(c.get(c.meta(defMeta), c.keyword(null, 'doc')), 'hi');
+  assert.equal(c.equal(c.get(c.meta(defMeta), c.keyword(null, 'ns')), runtime.symbol(null, 'demo')), true);
+  console.log('var_prototype_shared_arities');
+}
