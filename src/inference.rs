@@ -945,6 +945,8 @@ pub struct ProgramFacts {
     receives_functions: bool,
     /// Some program type, `reify`, or `extend-type` implements `IVector`.
     implements_vector: bool,
+    /// Some program type, `reify`, or `extend-type` implements `IMapEntry`.
+    implements_map_entry: bool,
     /// Some program type, `reify`, or `extend-type` implements `ISet`.
     implements_set: bool,
     /// Some program type, `reify`, or `extend-type` implements
@@ -953,8 +955,8 @@ pub struct ProgramFacts {
     /// Some program type, `reify`, or `extend-type` implements `IWithMeta`.
     implements_with_meta: bool,
     /// Some program type, `reify`, or `extend-type` implements `IReduce` or
-    /// `IIterable`, or the program references `eduction` / `Eduction` (whose
-    /// transducer sees the reduction accumulator).
+    /// `IIterable`, or the program emits `eduction` / `Eduction` /
+    /// `array-chunk` / `chunk`.
     implements_reduce: bool,
     globals: Vec<Definition>,
     /// Type globals the program implements `ILookup` on (in the definition
@@ -1062,6 +1064,7 @@ impl ProgramFacts {
         let mut equiv = false;
         let mut receives_functions = false;
         let mut implements_vector = !full;
+        let mut implements_map_entry = !full;
         let mut implements_set = !full;
         let mut implements_transient = !full;
         let mut implements_with_meta = !full;
@@ -1270,6 +1273,7 @@ impl ProgramFacts {
                         for method in methods {
                             receives_functions |= receives(method);
                             implements_vector |= implements("IVector")(method);
+                            implements_map_entry |= implements("IMapEntry")(method);
                             implements_set |= implements("ISet")(method);
                             implements_transient |= implements("ITransientCollection")(method);
                             implements_with_meta |= implements("IWithMeta")(method);
@@ -1290,6 +1294,7 @@ impl ProgramFacts {
                         for method in methods {
                             receives_functions |= receives(method);
                             implements_vector |= implements("IVector")(method);
+                            implements_map_entry |= implements("IMapEntry")(method);
                             implements_set |= implements("ISet")(method);
                             implements_transient |= implements("ITransientCollection")(method);
                             implements_with_meta |= implements("IWithMeta")(method);
@@ -1302,8 +1307,12 @@ impl ProgramFacts {
                 kind => {
                     match kind {
                         ExprKind::CoreFn(
-                            CoreFnId::Eduction | CoreFnId::EductionType | CoreFnId::EductionFactory,
-                        ) if full => {
+                            CoreFnId::Eduction
+                            | CoreFnId::EductionType
+                            | CoreFnId::EductionFactory
+                            | CoreFnId::ArrayChunk
+                            | CoreFnId::Chunk,
+                        ) if full && emitted[index] => {
                             implements_reduce = true;
                         }
                         ExprKind::Def { .. } => {
@@ -1323,6 +1332,7 @@ impl ProgramFacts {
                                 for method in methods {
                                     receives_functions |= receives(method);
                                     implements_vector |= implements("IVector")(method);
+                                    implements_map_entry |= implements("IMapEntry")(method);
                                     implements_set |= implements("ISet")(method);
                                     implements_transient |=
                                         implements("ITransientCollection")(method);
@@ -1586,6 +1596,7 @@ impl ProgramFacts {
             equiv_by_name,
             receives_functions,
             implements_vector,
+            implements_map_entry,
             implements_set,
             implements_transient,
             implements_with_meta,
@@ -1688,6 +1699,12 @@ impl ProgramFacts {
     /// `IVector`.
     pub fn implements_vector(&self) -> bool {
         self.implements_vector
+    }
+
+    /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
+    /// `IMapEntry`.
+    pub fn implements_map_entry(&self) -> bool {
+        self.implements_map_entry
     }
 
     /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements

@@ -1600,19 +1600,23 @@ collection's host-facing methods only where it builds another kind of seq.
   first-class `with-meta` values, and replaced `with-meta` keep `withMeta` and
   `fnWithMeta`. For `vec` (`light-cljs-1203`), at `Advanced` when `vec` is not
   replaced, core protocol slots are runtime-only
-  (`ProgramFacts::core_slots_runtime_only`), and no program type implements
-  `IReduce` or `IIterable` or references `eduction`/`Eduction`
-  (`!ProgramFacts::implements_reduce`), single-argument `(vec x)` calls route
-  to `vecDirect` (`Emitter::direct_vec`), returning unannotated persistent
-  vectors directly and otherwise building a flat array through its own walk
-  (conditional `makeMap.vec`/`makeSet.vec` kind hooks, direct array/string/
-  `ArrayChunk`/`IntegerRange` loops, and `seq`/`first`/`next`, passed to
-  `makeVector` / `vectorTrie`) without calling the shared `reduce` or retaining
-  `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, or map/set
-  transient machinery. Programs with core protocol extensions, direct core slot
-  writes, custom `IReduce`/`IIterable` implementations, `eduction`, first-class
-  `vec` values, or replaced `vec` keep the general `vec` path
-  (`into(vector(), value)`).
+  (`ProgramFacts::core_slots_runtime_only`), and no emitted program code
+  implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable` or references
+  `eduction`/`Eduction` or `array-chunk`/`ArrayChunk`/`chunk`, single-argument
+  `(vec x)` calls route to `vecDirect` (`Emitter::direct_vec`). It returns
+  unannotated persistent vectors and subvectors directly (clearing metadata via
+  `collectionWithMeta` when present), collects items into a packed array via its
+  own walk (map-entry/JS-array `for..of`, conditional `makeMap.vec`/
+  `makeSet.vec` kind hooks, direct `IntegerRange` and `ChunkedCons` loops, and
+  `seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed
+  32-way trie (matching `into`/transients' unfrozen `PACKED_SMI_ELEMENTS`
+  leaves so downstream consumers stay monomorphic, without modifying shared
+  `vectorTrie` or calling shared `reduce`) while dropping `into`, `transduce`,
+  `transient`, `persistentBang`, `conjBangOwn`, `TransientVectorCell`, and
+  map/set transient machinery. Programs with core protocol extensions, direct
+  core slot writes, custom `IVector`/`IMapEntry`/`IReduce`/`IIterable`
+  implementations, `eduction`, `array-chunk`/`chunk`, first-class `vec` values,
+  or replaced `vec` keep the general `vec` path (`into(vector(), value)`).
 - **Host-facing methods.** Without protocol implementations a vector answers
   iteration, `indexOf`, `lastIndexOf` and its `cnt` field from its items as
   `seq` walks them (`vectorStorage`, which includes the tail that the public

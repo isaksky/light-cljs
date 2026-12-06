@@ -4976,15 +4976,18 @@ impl<'a, 's> Emitter<'a, 's> {
     /// protocol slots are runtime-only (so neither `PersistentVector`/
     /// `TransientVector` protocol hooks nor host `Array`/`String`/`nil`
     /// extensions can intercept `vec`), and no program type implements
-    /// `IReduce` or constructs an `Eduction` (so no custom reduction or
-    /// transducer can inspect or replace the transient accumulator).
+    /// `IVector`, `IMapEntry`, `IReduce`, or `IIterable` or constructs an
+    /// `Eduction` or `ArrayChunk`.
     fn direct_vec(&self) -> bool {
         if self.replaced_core.is_none() || self.replaced("vec") {
             return false;
         }
         self.inference.is_some_and(|inference| {
             let facts = inference.facts();
-            facts.core_slots_runtime_only() && !facts.implements_reduce()
+            facts.core_slots_runtime_only()
+                && !facts.implements_vector()
+                && !facts.implements_map_entry()
+                && !facts.implements_reduce()
         })
     }
 
