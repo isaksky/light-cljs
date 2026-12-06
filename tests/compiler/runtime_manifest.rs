@@ -478,6 +478,9 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "hostExtSeqEscaped.on",
     "hostExtPrintEscaped",
     "hostExtPrintEscaped.on",
+    // Direct odd-trailing merge for `seqToMap` when `into` is not kept
+    // (`unless: into`, light-cljs-1210).
+    "seqToMap.direct",
     "mapValueAt",
     // The constructor of map literals of at most 8 distinct constant keys
     // that only `Advanced` output calls (light-cljs-1080).
@@ -897,6 +900,11 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
             // of their own (`mapEntry.lean`, `MapEntryType.lean`,
             // light-cljs-247).
             vec![manifest.unit_of("makeVector").unwrap()]
+        } else if unit.name == "seqToMap.into" {
+            // `seqToMap` delegates odd trailing collections to `into` when the
+            // slice already keeps `into`, and otherwise uses `seqToMap.direct`
+            // without pulling `into` or transients (light-cljs-1210).
+            vec![manifest.unit_of("into").unwrap()]
         } else if unit.name == "MultiFn.tables" {
             // Multimethods keep their tables in their atoms where a unit other
             // than `addMethod` and `getMethod`, which this one fills in, reads
@@ -1079,8 +1087,9 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // the array map seq's `seq` and `drop` hooks (light-cljs-1081);
     // `makeVector.toArray` and `makeVector.apply` (light-cljs-1084);
     // `makeMap.intoMap` (light-cljs-1109); `protocolHooks.clearMeta`
-    // (light-cljs-1202); and `makeMap.vec`, `makeSet.vec` (light-cljs-1203).
-    assert_eq!(checked, 640);
+    // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203); and
+    // `seqToMap.into` (light-cljs-1210).
+    assert_eq!(checked, 641);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -2032,6 +2041,8 @@ fn units_assigning_a_binding_share_its_unit() {
             "restOf <- slotWrites.rest",
             "seqOf <- operationPaths.seq",
             "seqOf <- slotWrites.seq",
+            "seqToMap <- seqToMap.direct",
+            "seqToMap <- seqToMap.into",
             "setDeclaration <- declarationTransaction",
             "setDeclaration <- extendType",
             "setDeclaration <- protocol",

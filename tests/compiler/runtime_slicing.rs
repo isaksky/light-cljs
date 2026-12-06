@@ -2526,3 +2526,371 @@ fn vec_direct_boundary_sizes_and_operations_match_into_and_none() {
     assert_eq!(execute(&none.emit_js()), expected);
     assert_eq!(execute(&advanced.emit_js()), expected);
 }
+
+/// light-cljs-1210: `seqToMap` (`seq-to-map-for-destructuring`, map
+/// destructuring of rest/seq values, `atom` with options, `clj->js`,
+/// `iteration`) selects `seqToMap.direct` (`unless: into`) when the program
+/// does not keep `into`, omitting `into`, `transduce`, `transient`,
+/// `persistentBang`, `conjBangOwn`, and map/set transient machinery while
+/// matching `None`, `Prepare`, and `seqToMap.into` across every map invariant,
+/// entry shape, bad-entry error message, and protocol override.
+#[test]
+fn seq_to_map_drops_into_and_transients_at_advanced() {
+    let manifest = manifest();
+    let embedded = |app: &PreparedApplication| -> Vec<&str> {
+        app.retention()
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect()
+    };
+    let same_at_every_level = |source: &str| {
+        let none = execute(&terse(source, OptimizationLevel::None));
+        let prepare = execute(&terse(source, OptimizationLevel::Prepare));
+        let advanced = execute(&terse(source, OptimizationLevel::Advanced));
+        assert_eq!(prepare, none, "Prepare differed from None for:\n{source}");
+        assert_eq!(advanced, none, "Advanced differed from None for:\n{source}");
+        none
+    };
+
+    const FORBIDDEN: &[&str] = &[
+        "seqToMap.into",
+        "into",
+        "transduce",
+        "transient",
+        "persistentBang",
+        "conjBangOwn",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "makeMap.assocTransient",
+        "makeMap.persist",
+        "makeMap.conjTransient",
+        "hashNodeAssocTransient",
+        "makeSet.conjTransient",
+    ];
+
+    let drop_cases: &[(&str, &str)] = &[
+        (
+            "keyword-arg rest destructuring and apply",
+            r#"(defn add [& {:keys [a b c] :or {c 0}}] (+ a b c))
+               (js/console.log
+                 (add :a 1 :b 2)
+                 (add :a 1 {:b 2 :c 3})
+                 (add {:a 4 :b 5})
+                 (apply add :a 10 [{:b 20 :c 30}]))"#,
+        ),
+        (
+            "atom with options",
+            r#"(let [a (atom 1 :meta {:tag :ok} :validator pos?)]
+                 (js/console.log (pr-str [@a (meta a)])))"#,
+        ),
+        (
+            "clj->js with options",
+            r#"(js/console.log (js/JSON.stringify (clj->js {:a 1} :keyword-fn #(str "k_" (name %)))))"#,
+        ),
+        (
+            "iteration with options",
+            r#"(js/console.log (pr-str (take 3 (iteration inc :initk 0))))"#,
+        ),
+        (
+            "promotion threshold, key order, duplicates, nil keys, metadata, collisions",
+            r#"(deftype CollideKey [id]
+                 IHash (-hash [_] 42)
+                 IEquiv (-equiv [_ other] (and (instance? CollideKey other) (= id (.-id other)))))
+               (let [m-empty (seq-to-map-for-destructuring (list))
+                     m-nil (seq-to-map-for-destructuring nil)
+                     m-s-nil (seq-to-map-for-destructuring (list nil))
+                     m-s-meta (seq-to-map-for-destructuring (list ^:m {:a 1}))
+                     m-9-even (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9))
+                     m-7-1 (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 {:k8 8}))
+                     m-7-3 (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 {:k8 8 :k9 9 :k10 10 :k1 99}))
+                     m-8-dupe (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 {:k1 99}))
+                     m-8-1 (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 {:k9 9}))
+                     m-2-20 (seq-to-map-for-destructuring (list :k1 1 :k2 2 {:k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :k10 10 :k11 11 :k12 12 :k13 13 :k14 14 :k15 15 :k16 16 :k17 17 :k18 18 :k19 19 :k20 20 :k21 21 :k22 22}))
+                     m-9-empty (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 {}))
+                     m-9-dupe (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 {:k1 77}))
+                     m-9-new (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 {:k10 10}))
+                     m-nil-8 (seq-to-map-for-destructuring (list nil 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 {nil 99}))
+                     m-nil-9 (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 {nil 88}))
+                     m-t-meta (seq-to-map-for-destructuring (list :a 1 ^:m {:b 2}))
+                     k1 (with-meta 'x {:v 1})
+                     k2 (with-meta 'x {:v 2})
+                     m-kmeta-am (seq-to-map-for-destructuring (list k1 10 {k2 20}))
+                     m-kmeta-hm (seq-to-map-for-destructuring (list k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 {:k9 9 k2 20}))
+                     c1 (->CollideKey 1) c2 (->CollideKey 2) c3 (->CollideKey 3)
+                     m-col (seq-to-map-for-destructuring (list c1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 {c2 2 c3 3 c1 10}))]
+                 (js/console.log (pr-str
+                   [m-empty m-nil m-s-nil [m-s-meta (meta m-s-meta)]
+                    [(instance? PersistentArrayMap m-9-even) (count m-9-even)]
+                    [(instance? PersistentArrayMap m-7-1) (keys m-7-1)]
+                    [(instance? PersistentHashMap m-7-3) (count m-7-3) (:k1 m-7-3) (:k10 m-7-3)]
+                    [(instance? PersistentArrayMap m-8-dupe) (:k1 m-8-dupe) (keys m-8-dupe)]
+                    [(instance? PersistentHashMap m-8-1) (count m-8-1) (:k9 m-8-1)]
+                    [(instance? PersistentHashMap m-2-20) (count m-2-20) (:k1 m-2-20) (:k22 m-2-20)]
+                    [(instance? PersistentArrayMap m-9-empty) (count m-9-empty)]
+                    [(instance? PersistentArrayMap m-9-dupe) (:k1 m-9-dupe)]
+                    [(instance? PersistentHashMap m-9-new) (count m-9-new) (:k10 m-9-new)]
+                    [(instance? PersistentArrayMap m-nil-8) (get m-nil-8 nil)]
+                    [(instance? PersistentHashMap m-nil-9) (get m-nil-9 nil)]
+                    [m-t-meta (meta m-t-meta)]
+                    [(get m-kmeta-am 'x) (meta (first (keys m-kmeta-am)))]
+                    [(instance? PersistentHashMap m-kmeta-hm) (get m-kmeta-hm 'x) (meta (key (find m-kmeta-hm 'x)))]
+                    [(instance? PersistentHashMap m-col) (count m-col) (get m-col c1) (get m-col c2) (get m-col c3)]])))"#,
+        ),
+        (
+            "trailing collection types, custom entries, and bad-entry errors",
+            r#"(deftype CustomEntry [k v] IMapEntry (-key [_] k) (-val [_] v))
+               (deftype CustomIndexed [a b] IIndexed (-nth [_ i] (if (= i 0) a b)) (-nth [_ i nf] (if (= i 0) a (if (= i 1) b nf))))
+               (deftype CustomVec [a b] IVector (-assoc-n [this _ _] this) IFn (-invoke [_ i] (if (= i 0) a b)))
+               (defrecord Rec [b c])
+               (defn err [f] (try (pr-str (f)) (catch :default e (str "ERR:" (.-message e)))))
+               (let [hm (hash-map :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :k10 10)]
+                 (js/console.log (pr-str
+                   [(seq-to-map-for-destructuring (list :a 1 nil))
+                    (seq-to-map-for-destructuring (list :a 1 [[:b 2] [:c 3] [:a 9]]))
+                    (seq-to-map-for-destructuring (list :a 1 [nil {:b 2} {:c 3}]))
+                    (seq-to-map-for-destructuring (list :a 1 [(subvec [:x :b 2] 1)]))
+                    (seq-to-map-for-destructuring (list :a 1 (seq {:b 2 :c 3})))
+                    (seq-to-map-for-destructuring (list :a 1 (map identity {:b 2 :c 3})))
+                    (seq-to-map-for-destructuring (list :a 1 #js [[:b 2] [:c 3]]))
+                    (seq-to-map-for-destructuring (list :a 1 (sorted-map :b 2 :c 3)))
+                    (seq-to-map-for-destructuring (list :a 1 (->Rec 2 3)))
+                    (seq-to-map-for-destructuring (list :a 1 (PersistentArrayMap. nil 2 #js [:b 2 :c 3] nil)))
+                    (let [m (seq-to-map-for-destructuring (list :k1 100 :extra 0 hm))]
+                      [(instance? PersistentHashMap m) (count m) (:k1 m) (:extra m) (:k10 m)])
+                    (let [m (seq-to-map-for-destructuring (list :k1 1 :k2 2 :k3 3 :k4 4 [[:k5 5] [:k6 6] [:k7 7] [:k8 8] [:k9 9]]))]
+                      [(instance? PersistentHashMap m) (count m) (:k9 m)])
+                    (seq-to-map-for-destructuring (list :a 1 [(->CustomEntry :b 2)]))
+                    (seq-to-map-for-destructuring (list :a 1 [(->CustomVec :b 2)]))
+                    (seq-to-map-for-destructuring (list :a 1 (reify IReduce (-reduce [_ f init] (f (f init [:b 2]) [:c 3])))))
+                    (seq-to-map-for-destructuring (list :a 1 (reify ISeqable (-seq [_] (list [:b 2] [:c 3])))))
+                    (seq-to-map-for-destructuring (list :a 1 [[:b 2 3]]))
+                    (err #(seq-to-map-for-destructuring (list :a 1 [[:only]])))
+                    (err #(seq-to-map-for-destructuring (list :a 1 [42])))
+                    (err #(seq-to-map-for-destructuring (list :a 1 ["ab"])))
+                    (err #(seq-to-map-for-destructuring (list :a 1 [(list :b 2)])))
+                    (err #(seq-to-map-for-destructuring (list :a 1 [(->CustomIndexed :b 2)])))
+                    (err #(seq-to-map-for-destructuring (list :a 1 42)))
+                    (err #(seq-to-map-for-destructuring (list :a 1 [:b 2])))
+                    (err #(seq-to-map-for-destructuring (list :a 1 (reify IReduce (-reduce [_ f init] (reduced (f init [:b 2])))))))])))"#,
+        ),
+        (
+            "protocol overrides and mid-walk extend-type",
+            r#"(let [e (specify! (first {:b 2}) IMapEntry (-key [_] :k-ov) (-val [_] 99))
+                     m1 (seq-to-map-for-destructuring (list :a 1 [e]))
+                     t (specify! {:b 2} IReduce (-reduce [_ f init] (f init [:ov 77])))
+                     m2 (seq-to-map-for-destructuring (list :a 1 t))]
+                 (js/console.log (pr-str [m1 m2])))
+               (def fired1 (atom false))
+               (deftype TriggerAssoc [id]
+                 IHash (-hash [_] (+ 100 id))
+                 IEquiv (-equiv [_ other]
+                   (when (not @fired1)
+                     (reset! fired1 true)
+                     (extend-type PersistentArrayMap
+                       IAssociative (-assoc [m k v] (js/console.log "custom-assoc") m)))
+                   (and (instance? TriggerAssoc other) (= id (.-id other)))))
+               (let [m (seq-to-map-for-destructuring (list (->TriggerAssoc 1) :v1 {(->TriggerAssoc 2) :v2 :c 3}))]
+                 (js/console.log "mw1" (count m) (:c m)))
+               (def fired2 (atom false))
+               (deftype TriggerEntry [id]
+                 IHash (-hash [_] (+ 200 id))
+                 IEquiv (-equiv [_ other]
+                   (when (not @fired2)
+                     (reset! fired2 true)
+                     (extend-type MapEntry
+                       IMapEntry
+                       (-key [_] :ov-mid)
+                       (-val [_] 555)))
+                   (and (instance? TriggerEntry other) (= id (.-id other)))))
+               (let [m (seq-to-map-for-destructuring (list (->TriggerEntry 1) :v1 {(->TriggerEntry 2) :v2 :c 3}))]
+                 (js/console.log "mw2" (count m) (:ov-mid m) (:c m)))"#,
+        ),
+    ];
+
+    for &(label, source) in drop_cases {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        for expected in ["seqToMap", "seqToMap.direct"] {
+            assert!(
+                units.contains(&expected),
+                "{label}: expected `{expected}` in slice:\n{}",
+                adv.retention()
+            );
+        }
+        for &forbidden in FORBIDDEN {
+            assert!(
+                !units.contains(&forbidden),
+                "{label}: should drop `{forbidden}`:\n{}",
+                adv.retention()
+            );
+        }
+        let direct_out = same_at_every_level(source);
+        // Cross-check `seqToMap.direct` against `seqToMap.into` by keeping
+        // `into` in a companion build so `Advanced` selects `seqToMap.into`.
+        let with_into_source = format!("(def _keep_into (into {{}} []))\n{source}");
+        let into_adv = prepared(&with_into_source, OptimizationLevel::Advanced);
+        let into_units = embedded(&into_adv);
+        assert!(
+            into_units.contains(&"seqToMap.into") && !into_units.contains(&"seqToMap.direct"),
+            "{label}: companion build should select `seqToMap.into`:\n{}",
+            into_adv.retention()
+        );
+        assert_eq!(
+            execute(&into_adv.emit_js()),
+            direct_out,
+            "{label}: `seqToMap.direct` differed from `seqToMap.into`"
+        );
+    }
+}
+
+/// light-cljs-1210 (opposite direction): when the program already keeps `into`,
+/// `seqToMap` reuses it via `seqToMap.into` and omits `seqToMap.direct`,
+/// matching `None` and `Prepare`.
+#[test]
+fn seq_to_map_reuses_into_when_program_keeps_into() {
+    let manifest = manifest();
+    let source = r#"(defn add [& {:keys [a b c] :or {c 0}}] (+ a b c))
+                    (js/console.log (pr-str [(into {} [[:x 1]]) (add :a 1 :b 2) (add :a 1 {:b 2 :c 3})]))"#;
+    let adv = prepared(source, OptimizationLevel::Advanced);
+    let units: Vec<&str> = adv
+        .retention()
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    for expected in ["seqToMap", "seqToMap.into", "into"] {
+        assert!(
+            units.contains(&expected),
+            "expected `{expected}` in slice:\n{}",
+            adv.retention()
+        );
+    }
+    assert!(
+        !units.contains(&"seqToMap.direct"),
+        "should omit `seqToMap.direct` when `into` is kept:\n{}",
+        adv.retention()
+    );
+    let none = execute(&terse(source, OptimizationLevel::None));
+    let prepare = execute(&terse(source, OptimizationLevel::Prepare));
+    let advanced = execute(&terse(source, OptimizationLevel::Advanced));
+    assert_eq!(prepare, none);
+    assert_eq!(advanced, none);
+}
+
+/// light-cljs-1210: `seqToMap.direct` produces identical behaviour and drops
+/// `into` / transients across uncached, cached, parallel `--jobs`, and chunked
+/// builds.
+#[test]
+fn seq_to_map_consistent_across_cache_jobs_and_chunks() {
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compile_cache::{CacheOptions, CompileCache};
+    use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
+    use light_cljs::scheduler::Slots;
+
+    let manifest = manifest();
+    let embedded = |app: &PreparedApplication| -> Vec<&str> {
+        app.retention()
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect()
+    };
+
+    let dir = crate::temp_dir::TempDir::new("cljs-1210-cache-jobs");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("worker.cljs"),
+        "(ns worker)
+         (defn combine [& {:keys [a b c] :or {c 0}}] (+ a b c))",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("app.cljs"),
+        "(ns app (:require [light.lazy :as lazy]))
+         (def loader (lazy/loadable worker/combine))
+         (defn local [& {:keys [x y] :or {y 10}}] (+ x y))
+         (defn main []
+           (js/console.log (pr-str [(local :x 1 {:y 2}) (local :x 5) (some? loader)])))
+         (main)",
+    )
+    .unwrap();
+
+    let build =
+        |jobs: usize, cache_dir: Option<&std::path::Path>| -> (PreparedApplication, String) {
+            let mut host = light_cljs::MacroHost::new();
+            let options = AnalysisOptions::default();
+            let mut cache = cache_dir.map(|dir| {
+                CompileCache::open(
+                    &CacheOptions {
+                        dir: dir.to_path_buf(),
+                        ..Default::default()
+                    },
+                    &host,
+                    options,
+                    "app",
+                )
+            });
+            let mut warnings = Vec::new();
+            let slots = Slots::new(jobs).unwrap();
+            let (program, _) = analyze_namespace_entry_recorded(
+                "app",
+                std::slice::from_ref(&src),
+                &mut host,
+                options,
+                &mut warnings,
+                EntryRecorders {
+                    cache: cache.as_mut(),
+                    slots,
+                    ..Default::default()
+                },
+            )
+            .expect("analyze app");
+            if let Some(mut cache) = cache {
+                cache.finish();
+            }
+            let prepared = light_cljs::prepare_owned_application_with_slots(
+                program,
+                ApplicationOptions::new(OptimizationLevel::Advanced),
+                slots,
+            );
+            let js = prepared.emit_js_with_slots(slots);
+            (prepared, js)
+        };
+
+    let cache_dir = dir.join("cache");
+    let (uncached_j1, js_uncached_j1) = build(1, None);
+    let (cached_cold_j1, js_cached_cold_j1) = build(1, Some(&cache_dir));
+    let (cached_warm_j1, js_cached_warm_j1) = build(1, Some(&cache_dir));
+    let (uncached_j4, js_uncached_j4) = build(4, None);
+    let (cached_warm_j4, js_cached_warm_j4) = build(4, Some(&cache_dir));
+
+    let expected_stdout = execute(&js_uncached_j1);
+    assert_eq!(expected_stdout, "[3 15 true]\n");
+    for (label, built, js) in [
+        ("uncached_j1", &uncached_j1, &js_uncached_j1),
+        ("cached_cold_j1", &cached_cold_j1, &js_cached_cold_j1),
+        ("cached_warm_j1", &cached_warm_j1, &js_cached_warm_j1),
+        ("uncached_j4", &uncached_j4, &js_uncached_j4),
+        ("cached_warm_j4", &cached_warm_j4, &js_cached_warm_j4),
+    ] {
+        let units = embedded(built);
+        assert!(units.contains(&"seqToMap.direct"), "{label}");
+        assert!(!units.contains(&"seqToMap.into"), "{label}");
+        assert!(!units.contains(&"into"), "{label}");
+        assert!(!units.contains(&"transduce"), "{label}");
+        assert!(!units.contains(&"makeMap.intoMap"), "{label}");
+        assert!(!units.contains(&"makeMap.transient"), "{label}");
+        assert!(!units.contains(&"hashNodeAssocTransient"), "{label}");
+        assert_eq!(execute(js), expected_stdout, "{label} stdout mismatch");
+    }
+
+    let (_, chunk_report) = uncached_j1.emit_chunks_reported();
+    let chunk_report = chunk_report.expect("chunked report");
+    let chunk_text = chunk_report.to_string();
+    assert!(
+        chunk_text.contains("seqToMap.direct") && !chunk_text.contains("rt$into"),
+        "chunked build should use seqToMap.direct and omit into:\n{chunk_text}"
+    );
+}
