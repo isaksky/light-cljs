@@ -1675,7 +1675,17 @@ collection's host-facing methods only where it builds another kind of seq.
   `collectionWithMeta` already dispatches it through `kindHooks.withMetaFn`), so
   `Emitter::non_function_with_meta` always agrees with the gate and routes their
   `with-meta` through `collectionWithMeta` without retaining `withMeta` or
-  `fnWithMeta`. For `vec`
+  `fnWithMeta`. For `disj` and `collectionWithMeta`/`clone` (`light-cljs-1207`),
+  hash-set and sorted-set disjoin live on conditional `kindHooks.disjHashSet`
+  (`PersistentHashSetValue.disjoinSlot`) and `kindHooks.disjTreeSet`
+  (`treeSetConstructor.disjoinSlot`) with `when: disj, disjOf`, so programs that
+  call `disj` without constructing sets omit `setDisjoin`, `PersistentHashSetValue`,
+  `setPrototype`, and `dissoc`/`arrayMapDissoc`/`hashMapDissoc`; likewise,
+  `collectionWithMeta` and `clone` dispatch vector, map, set/queue, `Var`, and
+  `ReifyCell` copies through conditional `kindHooks` (`vectorCellCopy`,
+  `mapCellCopy`, `setQueueCopy`, `makeVar.copy`, `makeReify.meta`) and check
+  `MetaFnCell` inline instead of retaining unused collection/var/reify/fn-meta
+  copy units. For `vec`
   (`light-cljs-1203`), at `Advanced` when `vec` is not
   replaced, core protocol slots are runtime-only
   (`ProgramFacts::core_slots_runtime_only`), and no emitted program code
