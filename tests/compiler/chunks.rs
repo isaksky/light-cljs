@@ -1068,6 +1068,75 @@ fn filter_remove_in_startup_keeps_chunked_step_when_feature_builds_ranges() {
     assert_eq!(record, printed("app.main.js", r"[3 2 [true true 20 20]]\n"));
 }
 
+#[test]
+fn disj_and_with_meta_in_startup_work_on_types_constructed_in_lazy_feature() {
+    static LAZY_TYPES: &[(&str, &str)] = &[
+        (
+            "app/main.cljs",
+            "(ns app.main (:require [light.lazy :as lazy]))\n\
+             (defn drop-one [s k] (disj s k))\n\
+             (defn drop-many [s k1 k2 k3] (disj s k1 k2 k3))\n\
+             (defn tag [x m] (with-meta x m))\n\
+             (defn dup [x] (clone x))\n\
+             (def feature (lazy/loadable app.feature/run))\n\
+             (defn start []\n\
+               (-> (lazy/load feature)\n\
+                   (.then (fn [f]\n\
+                            (js/console.log\n\
+                              (pr-str [(drop-one nil :a)\n\
+                                       (drop-many nil :a :b :c)\n\
+                                       (f drop-one drop-many tag dup)]))\n\
+                            nil))))\n\
+             start\n",
+        ),
+        (
+            "app/feature.cljs",
+            "(ns app.feature)\n\
+             (defn target-fn [n] (+ n 1))\n\
+             (defn run [drop-one drop-many tag dup]\n\
+               (let [hs (with-meta #{:a :b :c :d} {:h 1})\n\
+                     hs1 (drop-one hs :b)\n\
+                     hs3 (drop-many hs :a :c :z)\n\
+                     big (with-meta (set (range 12)) {:big true})\n\
+                     big3 (drop-many big 0 5 11)\n\
+                     ss (with-meta (sorted-set :a :b :c :d) {:s 2})\n\
+                     ss1 (drop-one ss :b)\n\
+                     ss3 (drop-many ss :a :c :z)\n\
+                     v (tag [1 2 3] {:v 1})\n\
+                     sv (tag (subvec [10 20 30 40] 1 3) {:sv 2})\n\
+                     am (tag {:x 1} {:am 3})\n\
+                     hm (tag (hash-map :k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8) {:hm 4})\n\
+                     sm (tag (sorted-map :b 2 :a 1) {:sm 5})\n\
+                     q (tag #queue [7 8] {:q 6})\n\
+                     vr (tag #'target-fn {:vr 7})\n\
+                     rf (tag (reify Object (toString [_] \"r\")) {:rf 8})\n\
+                     mf (tag (with-meta target-fn {:m0 0}) {:m1 9})]\n\
+                 [(count hs1) (contains? hs1 :b) (meta hs1)\n\
+                  (count hs3) (contains? hs3 :d) (meta hs3)\n\
+                  (count big3) (contains? big3 5) (meta big3)\n\
+                  (vec ss1) (meta ss1)\n\
+                  (vec ss3) (meta ss3)\n\
+                  (meta v) (meta (dup v)) (dup v)\n\
+                  (meta sv) (dup sv)\n\
+                  (meta am) (dup am)\n\
+                  (meta hm) (count (dup hm))\n\
+                  (meta sm) (vec (keys (dup sm)))\n\
+                  (meta q) (vec (dup q))\n\
+                  (meta vr) (@vr 4)\n\
+                  (meta rf) (str rf)\n\
+                  (meta mf) (mf 4)]))\n",
+        ),
+    ];
+    let (record, _) = chunk_files(&analyze(LAZY_TYPES));
+    assert_eq!(
+        record,
+        printed(
+            "app.main.js",
+            r#"[nil nil [3 false {:h 1} 2 true {:h 1} 9 false {:big true} [:a :c :d] {:s 2} [:b :d] {:s 2} {:v 1} {:v 1} [1 2 3] {:sv 2} [20 30] {:am 3} {:x 1} {:hm 4} 9 {:sm 5} [:a :b] {:q 6} [7 8] {:vr 7} 5 {:rf 8} \"r\" {:m1 9} 5]]\n"#
+        )
+    );
+}
+
 /// A feature probing a Var of a namespace without a source imports the
 /// binding from startup, which declares it.
 #[test]

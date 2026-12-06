@@ -757,14 +757,14 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
         // else its targets, unless this list names the effect itself.
         let conditions_of = |reader: UnitId| -> Vec<UnitId> {
             match &manifest.units[reader.0].effect {
+                // A list may name the effect itself, kept only with a
+                // target, instead of its conditions.
+                Some(_) if manifest.conditions(id).contains(&reader) => vec![reader],
                 Some(effect) if effect.when.is_empty() => effect
                     .targets
                     .iter()
                     .filter_map(|target| manifest.unit_of(target))
                     .collect(),
-                // A list may name the effect itself, kept only with a
-                // target, instead of its conditions.
-                Some(_) if manifest.conditions(id).contains(&reader) => vec![reader],
                 Some(_) => manifest.conditions(reader).to_vec(),
                 None => vec![reader],
             }
@@ -1127,9 +1127,10 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `makeMap.intoMap` (light-cljs-1109); `protocolHooks.clearMeta`
     // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203);
     // `seqToMap.into` (light-cljs-1210); `recordDissoc.into`
-    // (light-cljs-1214); and `filterSeq.chunked`, `filterSeq.filter`
-    // (light-cljs-1205).
-    assert_eq!(checked, 644);
+    // (light-cljs-1214); `filterSeq.chunked`, `filterSeq.filter`
+    // (light-cljs-1205); and `makeReify.meta`, `vectorCellCopy`,
+    // `mapCellCopy`, `setQueueCopy` (light-cljs-1207).
+    assert_eq!(checked, 648);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1559,6 +1560,12 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         "vecSet",
         Kind::Units(&["HashSetCell", "makeSet", "PersistentHashSetValue"]),
     ),
+    ("disjHashSet", Kind::Units(&["PersistentHashSetValue"])),
+    ("disjTreeSet", Kind::Units(&["treeSetConstructor"])),
+    ("reifyCopy", Kind::Units(&["ReifyCell"])),
+    ("vectorCopy", Kind::Stores(&["vectors"])),
+    ("mapCopy", Kind::Maps(&["maps"])),
+    ("setQueueCopy", Kind::Stores(&["sets", "queues"])),
 ];
 
 /// A kind hook is the branch of a generic operation for one kind of value,

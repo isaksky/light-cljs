@@ -117,6 +117,24 @@
 //! `filter-both-arities` [912_000, 912_000, 70_000] (69,468 B, 0 B delta),
 //! `filter-1arity-only` [912_000, 912_000, 69_000] (68,666 B, 0 B delta), and
 //! `filter-as-value` [912_000, 912_000, 78_000] (77,212 B, 0 B delta).
+//!
+//! Condition `disj` set-disjoin and `collectionWithMeta` type-copy hooks
+//! (2026-12-06, light-cljs-1207): moves `setDisjoin`/tree-set `dissoc` in
+//! `disjOf`/`disjPath` behind `kindHooks.disjHashSet`/`disjTreeSet` on
+//! `PersistentHashSetValue.disjoinSlot`/`treeSetConstructor.disjoinSlot`, and
+//! conditions `vectorCellCopy`, `mapCellCopy`, `setQueueCopy`, `makeVar.copy`,
+//! `fnWithMeta.meta`, and `makeReify.meta` in `collectionWithMeta`/`clone` on
+//! their respective type constructors (-416 bytes in unoptimized output). Zero
+//! ceilings increase; `clojure-data` `advanced` lowers 143,000 -> 134,000
+//! (133,442 B), `std-all-five` `advanced` lowers 168,000 -> 157,000
+//! (156,390 B), `clojure-datafy` `advanced` lowers 85,500 -> 85,000
+//! (84,627 B), `clojure-zip` `advanced` lowers 105,000 -> 104,500
+//! (104,018 B), and seven other `advanced` ceilings tighten (`mapv-count`
+//! 69,800 -> 68,600, `constant-keys` 89,700 -> 89,300,
+//! `record-dissoc-with-into` 130,000 -> 129,000, `vary-meta-as-value`
+//! 70,000 -> 69,000, `vary-meta-many-sites` 76,000 -> 75,000,
+//! `implements-with-meta-both-branches` 68,000 -> 67,000,
+//! `implements-with-meta-fn-param` 80,000 -> 79,000).
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -1817,7 +1835,7 @@ pub const FIXTURES: &[Fixture] = &[
                                 (range 36)))
                  (+ (get table {:id 3 :kind :row}) (get table [:pos 5 6]) (get table #{7 :tag})
                     (get table {:id 11 :kind :row} 0))",
-        ceilings: [913_000, 913_000, 89_700],
+        ceilings: [913_000, 913_000, 89_300],
         removed: [0, 0, 0],
         printed: "62\n",
     },
@@ -1889,7 +1907,7 @@ pub const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "mapv-count",
         source: "(js/console.log (count (mapv inc [1 2 3])))",
-        ceilings: [912_000, 912_000, 69_800],
+        ceilings: [912_000, 912_000, 68_600],
         removed: [0, 0, 0],
         printed: "3\nundefined\n",
     },
@@ -2323,7 +2341,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn df (d/nav (first df) :k 1)))
              nil",
         )],
-        ceilings: [916_000, 916_000, 85_500],
+        ceilings: [916_000, 916_000, 85_000],
         removed: [0, 0, 1],
         printed: "[{:k 1}] 1\nnull\n",
     },
@@ -2355,7 +2373,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (z/root loc)))
              nil",
         )],
-        ceilings: [932_000, 919_000, 105_000],
+        ceilings: [932_000, 919_000, 104_500],
         removed: [0, 17, 18],
         printed: "[1 [20 3] 4]\nnull\n",
     },
@@ -2370,7 +2388,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                              {:a 1 :b 3 :c [1 4]}))
              nil",
         )],
-        ceilings: [952_000, 934_000, 141_900],
+        ceilings: [952_000, 934_000, 134_000],
         removed: [0, 15, 15],
         printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
     },
@@ -2400,7 +2418,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_023_000, 954_000, 167_400],
+        ceilings: [1_023_000, 954_000, 157_000],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },
@@ -2441,7 +2459,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (pr-str [t (count t) (hash t) (vec (seq t)) t3 (vec (seq t3)) (into {} d) (merge d3 {:z 1})])))
              nil",
         )],
-        ceilings: [914_000, 914_000, 130_000],
+        ceilings: [914_000, 914_000, 129_000],
         removed: [0, 0, 0],
         printed: "[{nil 2, :f8 8, :f5 5, :f3 3, :f2 2, :f7 7, :t 1, :x 1, :f6 6, :f4 4} 10 -286617326 [[nil 2] [:f8 8] [:f5 5] [:f3 3] [:f2 2] [:f7 7] [:t 1] [:x 1] [:f6 6] [:f4 4]] {:b 2, :c 3, :x 1, :q 1} [[:b 2] [:c 3] [:x 1] [:q 1]] {nil 2, :f8 8, :f1 1, :f5 5, :f3 3, :f2 2, :f7 7, :x 1, :f6 6, :f4 4} {:b 2, :c 3, :x 1, :z 1}]\nnull\n",
     },
@@ -2481,7 +2499,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (:a (meta a)) (:b (meta b))))
              nil",
         )],
-        ceilings: [912_000, 912_000, 70_000],
+        ceilings: [912_000, 912_000, 69_000],
         removed: [0, 0, 0],
         printed: "1 2\nnull\n",
     },
@@ -2513,7 +2531,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (step {:a 1} 3))
              nil",
         )],
-        ceilings: [914_000, 914_000, 76_000],
+        ceilings: [914_000, 914_000, 75_000],
         removed: [0, 0, 0],
         printed: "62\nnull\n",
     },
@@ -2558,7 +2576,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (pr-str [(meta r1) (r2) (meta r2)])))
              nil",
         )],
-        ceilings: [912_000, 912_000, 68_000],
+        ceilings: [912_000, 912_000, 67_000],
         removed: [0, 0, 0],
         printed: "[{:a 1} 9 {:b 2}]\nnull\n",
     },
@@ -2577,7 +2595,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str (dm (fn [] 1)) (dm mm) (dm js/Math.max) (meta (dm [1]))))
              nil",
         )],
-        ceilings: [913_000, 913_000, 80_000],
+        ceilings: [913_000, 913_000, 79_000],
         removed: [0, 0, 0],
         printed: ":no :no :no {:o 1}\nnull\n",
     },
