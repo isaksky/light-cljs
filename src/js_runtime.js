@@ -13113,7 +13113,7 @@
         get sym() { return vars.get(this).sym$LKEY; },
         get _meta() { return meta(this); },
         apply(_s, a) { return ifnApply(this, a); },
-        call(_s, ...a) { return a.length < 21 ? d(this).call(null, ...a) : d(this).call(null, ...a); },
+        call(_s, ...a) { return d(this).call(null, ...a); },
         toString() { return "#'" + this.sym; }
       },
       n = 22;

@@ -797,7 +797,7 @@ of its own (after light-cljs-1037's records).
   getter function giving the root), `sym` (kept as given), and `meta`
   (constructed with the cell; since light-cljs-1219 and light-cljs-1225,
   `varPrototype` installs direct `call` (forwarding arbitrary literal argument
-  counts to the dereferenced root while keeping the `< 21` fast path), `ifnApply`-backed
+  counts to the dereferenced root), `ifnApply`-backed
   `apply`, and shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers (with direct arity-21 slot
   calls preserving the 20-arg + rest-seq `IFn` protocol ABI, while protocol
   `(-invoke v a1 ... a20 tail)` calls route through `.call` and pass all 21
