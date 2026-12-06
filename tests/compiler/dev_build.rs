@@ -2105,11 +2105,11 @@ fn release_build_keeps_exists_reserved_global_in_namespace_registration() {
     assert_eq!(stdout.trim(), "[false demo.core/nope]");
 }
 
-/// Release builds mark a `defrecord` factory (`->T` / `map->T`) declared and
-/// keep it usable after top-level `exists?` reservations before its `defrecord`,
-/// never marking it reload-unbound.
+/// A `defrecord` factory (`->T` / `map->T`) reserved by top-level `exists?`
+/// before its `defrecord` is marked declared (never reload-unbound in release)
+/// and constructs instances at `none`, `prepare` and `advanced`.
 #[test]
-fn release_build_preserves_exists_reserved_record_factory_behavior() {
+fn release_build_declares_exists_reserved_record_factories_at_every_level() {
     let dir = TempDir::new("release-exists-record-factory");
     let root = dir.join("src");
     fs::create_dir_all(root.join("demo")).unwrap();

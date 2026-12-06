@@ -12214,7 +12214,6 @@ impl Analyzer<'_> {
             .then(|| self.bind_declared_global(format!("map->{name}"), args[0], false))
             .transpose()?;
         for factory in std::iter::once(constructor).chain(map_constructor) {
-            self.program.globals[factory.0].type_descriptor = false;
             let factory_name = self.program.globals[factory.0].name.clone();
             self.record_or_check_two_file_binding(
                 args[0],
