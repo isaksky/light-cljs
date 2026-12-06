@@ -13,7 +13,9 @@ type NamespaceDirective = (
 
 struct SavedCompilerVar {
     id: crate::analyzer::GlobalId,
+    name: String,
     declared: bool,
+    unbound: bool,
     type_descriptor: bool,
     constant: bool,
     define: bool,
@@ -374,7 +376,7 @@ impl InteractiveCompiler {
                     .insert(global.namespace.clone(), Default::default());
                 self.namespaces.insert(&global.namespace);
             }
-            if global.declared {
+            if !global.unbound {
                 self.namespace_globals
                     .get_mut(&global.namespace)
                     .expect("namespace")
@@ -717,7 +719,9 @@ impl InteractiveCompiler {
                 }
                 let entry = SavedCompilerVar {
                     id,
+                    name: name.clone(),
                     declared: global.declared,
+                    unbound: global.unbound,
                     type_descriptor: global.type_descriptor,
                     constant: global.constant,
                     define: global.define,
@@ -737,6 +741,7 @@ impl InteractiveCompiler {
                     },
                 };
                 global.declared = false;
+                global.unbound = true;
                 global.type_descriptor = false;
                 global.constant = false;
                 global.define = false;
@@ -751,7 +756,7 @@ impl InteractiveCompiler {
                     rebuilt.extend(
                         ids.iter()
                             .copied()
-                            .filter(|id| program.globals[id.0].declared),
+                            .filter(|id| !program.globals[id.0].unbound),
                     );
                     rebuilt.freeze();
                     *ids = rebuilt;
@@ -776,24 +781,30 @@ impl InteractiveCompiler {
     }
     /// Restore Vars previously taken by [`Self::take_namespace_vars`],
     /// discarding any Vars in `discard` that were defined in `namespace` during
-    /// a failed reload.
+    /// a failed reload while leaving any Vars in `keep` (from forms that
+    /// already executed at runtime) at their new compiler state.
     pub(crate) fn restore_namespace_vars(
         &mut self,
         namespace: &str,
         saved: SavedNamespaceVars,
         discard: &std::collections::HashSet<String>,
+        keep: &std::collections::HashSet<String>,
     ) {
         self.host
-            .restore_namespace_vars(namespace, saved.host, discard);
+            .restore_namespace_vars(namespace, saved.host, discard, keep);
         if saved.vars.is_empty() && discard.is_empty() {
             return;
         }
         if let Some(program) = self.program.as_mut() {
             for name in discard {
+                if keep.contains(name) {
+                    continue;
+                }
                 if let Some(&id) = self.names.get(&(namespace.to_owned(), name.clone()))
                     && let Some(global) = program.globals.get_mut(id.0)
                 {
                     global.declared = false;
+                    global.unbound = true;
                     global.type_descriptor = false;
                     global.constant = false;
                     global.define = false;
@@ -811,8 +822,12 @@ impl InteractiveCompiler {
             }
             let mut restored_ids = Vec::with_capacity(saved.vars.len());
             for entry in saved.vars {
+                if keep.contains(&entry.name) {
+                    continue;
+                }
                 if let Some(global) = program.globals.get_mut(entry.id.0) {
                     global.declared = entry.declared;
+                    global.unbound = entry.unbound;
                     global.type_descriptor = entry.type_descriptor;
                     global.constant = entry.constant;
                     global.define = entry.define;
@@ -831,7 +846,7 @@ impl InteractiveCompiler {
                 if entry.record_constructor {
                     program.record_constructors.insert(entry.id);
                 }
-                if entry.declared {
+                if !entry.unbound {
                     restored_ids.push(entry.id);
                 }
             }
@@ -844,7 +859,7 @@ impl InteractiveCompiler {
                 .iter()
                 .copied()
                 .chain(restored_ids)
-                .filter(|id| program.globals[id.0].declared)
+                .filter(|id| !program.globals[id.0].unbound)
                 .collect();
             merged.sort_unstable_by_key(|id| id.0);
             merged.dedup();
@@ -987,7 +1002,7 @@ impl InteractiveCompiler {
                 .globals
                 .changed_entries(&previous.globals, previous.globals.len())
                 .into_iter()
-                .filter(|&i| !previous.globals[i].declared && retained.globals[i].declared)
+                .filter(|&i| previous.globals[i].unbound && !retained.globals[i].unbound)
                 .collect::<Vec<_>>(),
             None => Vec::new(),
         };
@@ -1004,7 +1019,6 @@ impl InteractiveCompiler {
                 retained
             };
         if rescan.is_none() {
-            self.arities.clear();
             self.record_layouts = Default::default();
         }
         // A hook is a global's metadata: only the globals the form set or
@@ -1021,7 +1035,7 @@ impl InteractiveCompiler {
             }
             _ => self.hook_changes = None,
         }
-        crate::analyzer::extend_declared_arities(&retained, rescan.unwrap_or(0), &mut self.arities);
+        crate::analyzer::update_declared_arities(&program, old_exprs, &mut self.arities);
         self.record_layouts.extend(&retained.exprs);
         self.program = Some(retained);
         self.index_globals();

@@ -1665,3 +1665,155 @@ fn require_reload_unbinds_deleted_vars_and_keeps_repl_defined_vars() {
     );
     assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
 }
+
+/// Mid-file analysis and runtime errors during `:reload` must never leave the
+/// compiler's Var/arity state disagreeing with the running heap, and
+/// `:reload-all` must traverse nested requires (`top` -> `mid` -> `leaf`).
+#[test]
+fn require_reload_mid_file_errors_and_nested_reload_all() {
+    let files = Rc::new(RefCell::new(vec![
+        (
+            "app.leaf".to_owned(),
+            "(ns app.leaf)\n(defn leaf-gone [] :lg)\n(defn leaf-keep [] :lk)\n".to_owned(),
+        ),
+        (
+            "app.mid".to_owned(),
+            "(ns app.mid (:require [app.leaf :as leaf]))\n(defn mid-gone [] (leaf/leaf-gone))\n(defn mid-keep [] (leaf/leaf-keep))\n".to_owned(),
+        ),
+        (
+            "app.top".to_owned(),
+            "(ns app.top (:require [app.mid :as mid]))\n\
+             (defn f [x] (+ x 1))\n\
+             (defn kept [] (mid/mid-keep))\n"
+                .to_owned(),
+        ),
+    ]));
+    let provider_files = files.clone();
+    let warnings = Rc::new(RefCell::new(Vec::<String>::new()));
+    let capture = warnings.clone();
+    let mut session = EvalSession::new(EvalOptions {
+        warning_mode: true,
+        warnings: Some(Rc::new(move |w| {
+            capture.borrow_mut().push(w.message.clone());
+            Ok(())
+        })),
+        source_provider: Some(Rc::new(move |request: &LoadRequest| {
+            let name = String::from_utf16_lossy(request.namespace.name());
+            Ok(provider_files
+                .borrow()
+                .iter()
+                .find(|(ns, _)| *ns == name)
+                .map(|(_, src)| SourceInput::new(format!("{name}.cljs"), src.clone())))
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    fn eval_print(session: &mut EvalSession, code: &str) -> String {
+        let value = session.eval_string(code).unwrap().value;
+        session.print(value).unwrap()
+    }
+
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.top :as top])"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(&mut session, "[(top/f 10) (top/kept)]"),
+        "[11 :lk]"
+    );
+
+    // 1. Mid-file ANALYSIS error after `(defn f [x y] ...)` and `(def partial-new 99)`
+    //    have already been analyzed: neither compiler nor runtime should apply
+    //    the partial reload, so 1-arg `f` still runs with no arity warning and
+    //    `partial-new` does not exist.
+    files.borrow_mut()[2].1 = "(ns app.top (:require [app.mid :as mid]))\n\
+         (defn f [x y] (+ x y))\n\
+         (def partial-new 99)\n\
+         (defn broken [x] (recur))\n"
+        .to_owned();
+    assert!(
+        session
+            .eval_string("(require '[app.top :as top] :reload)")
+            .is_err()
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(&mut session, "[(top/f 10) (top/kept)]"),
+        "[11 :lk]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    warnings.borrow_mut().clear();
+    let _ = session.eval_string("(top/f 10 20)");
+    assert!(
+        warnings.borrow().iter().any(|w| w.contains("[fn-arity]")),
+        "compiler must keep restored 1-arg arity after failed reload: {:#?}",
+        warnings.borrow()
+    );
+    assert_eq!(
+        eval_print(&mut session, "(exists? app.top/partial-new)"),
+        "false"
+    );
+    warnings.borrow_mut().clear();
+    let _ = session.eval_string("app.top/partial-new");
+    assert!(
+        warnings
+            .borrow()
+            .iter()
+            .any(|w| w.contains("Use of undeclared Var app.top/partial-new [undeclared-var]")),
+        "{:#?}",
+        warnings.borrow()
+    );
+
+    // 2. Mid-file RUNTIME error after `(defn f [x y] ...)` and `(def ran-new 20)`
+    //    already executed in V8 before `(throw ...)`, while `(def after-boom 30)`
+    //    never ran: compiler must agree with V8 (2-arg `f`, `ran-new` present,
+    //    `kept` still present, `after-boom` absent).
+    files.borrow_mut()[2].1 = "(ns app.top (:require [app.mid :as mid]))\n\
+         (defn f [x y] (+ x y))\n\
+         (def ran-new 20)\n\
+         (throw (ex-info \"boom\" {}))\n\
+         (def after-boom 30)\n"
+        .to_owned();
+    assert!(
+        session
+            .eval_string("(require '[app.top :as top] :reload)")
+            .is_err()
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(&mut session, "[(top/f 3 4) app.top/ran-new (top/kept)]"),
+        "[7 20 :lk]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    warnings.borrow_mut().clear();
+    let _ = session.eval_string("(top/f 10)");
+    assert!(
+        warnings.borrow().iter().any(|w| w.contains("[fn-arity]")),
+        "compiler must keep executed 2-arg arity after mid-file runtime throw: {:#?}",
+        warnings.borrow()
+    );
+    assert_eq!(
+        eval_print(&mut session, "(exists? app.top/after-boom)"),
+        "false"
+    );
+
+    // 3. `:reload-all` through a nested require chain (`app.top` -> `app.mid` -> `app.leaf`)
+    //    unbinds deleted Vars in both `app.leaf` and `app.mid` (and `ran-new` in `app.top`).
+    files.borrow_mut()[0].1 = "(ns app.leaf)\n(defn leaf-keep [] :lk2)\n".to_owned();
+    files.borrow_mut()[1].1 =
+        "(ns app.mid (:require [app.leaf :as leaf]))\n(defn mid-keep [] (leaf/leaf-keep))\n"
+            .to_owned();
+    files.borrow_mut()[2].1 =
+        "(ns app.top (:require [app.mid :as mid]))\n(defn kept [] (mid/mid-keep))\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.top :as top] :reload-all)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.leaf/leaf-gone) (exists? app.mid/mid-gone) (exists? app.top/ran-new) (top/kept)]"
+        ),
+        "[false false false :lk2]"
+    );
+}

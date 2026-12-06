@@ -1967,6 +1967,46 @@ fn repl_reload_and_watch_unbind_deleted_vars_and_keep_repl_defs() {
         "[\"v2\" \"kept\" 123]"
     );
 
+    // Mid-file analysis error during REPL `:reload`: changing `keep-me` from
+    // 0-arg to 2-arg and defining `partial-new` before a later failing form
+    // must leave both the compiler and running page on the previous 0-arg
+    // `keep-me`, with `partial-new` absent.
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn keep-me [x y] (+ x y))\n\
+         (def partial-new 99)\n\
+         (defn broken [x] (recur))\n",
+    )
+    .unwrap();
+    let mid_err = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        mid_err.iter().any(|l| l.contains("recur")),
+        "expected mid-file analysis error, got {mid_err:#?}"
+    );
+    assert_eq!(
+        repl.value("[(late/keep-me) (late/renamed)]"),
+        "[\"kept\" \"v2\"]"
+    );
+    let bad_arity = repl.eval("(late/keep-me 1 2)");
+    assert!(
+        bad_arity.iter().any(|l| l.contains("[fn-arity]")),
+        "compiler must keep restored 0-arg arity after failed reload: {bad_arity:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? late/partial-new)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    let partial_use = repl.eval("late/partial-new");
+    assert!(
+        partial_use
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.late/partial-new [undeclared-var]")),
+        "{partial_use:#?}"
+    );
+
     // Delete ALL defs from `app/late.cljs` (only `(ns app.late)` remains):
     // file Vars are gone, REPL-only Var is still kept.
     fs::write(&late_path, "(ns app.late)\n").unwrap();
@@ -2054,13 +2094,41 @@ fn repl_reload_and_watch_unbind_deleted_vars_and_keep_repl_defs() {
     );
 
     // 3. Watch reload keeps a REPL-defined Var in `app.state` while unbinding a
-    //    deleted file-defined Var from `app/state.cljs`.
+    //    deleted file-defined Var from `app/state.cljs`, and rolls back a
+    //    mid-file analysis error without desynchronizing compiler and runtime.
     let state_orig = fs::read_to_string(watch.dir.join("src/app/state.cljs")).unwrap();
     watch.append("app/state.cljs", "(defn temp-file-fn [] \"temp\")\n");
     assert_eq!(repl.value("(app.state/temp-file-fn)"), "\"temp\"");
     assert_eq!(repl.value("(in-ns 'app.state)"), "nil");
     assert_eq!(repl.value("(def repl-bonus 77)"), "77");
     assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    // Mid-file analysis error in watch reload: change `temp-file-fn` from 0-arg
+    // to 2-arg and define `partial-watch-var` before a failing `recur`.
+    let state_broken = format!(
+        "{state_orig}\n(defn temp-file-fn [x y] (+ x y))\n(def partial-watch-var 99)\n(defn broken [x] (recur))\n"
+    );
+    let (_, broken_step) = watch.save("app/state.cljs", &state_broken);
+    assert!(broken_step.contains("app.state failed"), "{broken_step}");
+    assert_eq!(repl.value("(app.state/temp-file-fn)"), "\"temp\"");
+    let watch_bad_arity = repl.eval("(app.state/temp-file-fn 1 2)");
+    assert!(
+        watch_bad_arity.iter().any(|l| l.contains("[fn-arity]")),
+        "watch rollback must restore 0-arg arity in compiler: {watch_bad_arity:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? app.state/partial-watch-var)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    let watch_partial = repl.eval("app.state/partial-watch-var");
+    assert!(
+        watch_partial
+            .iter()
+            .any(|l| l
+                .contains("Use of undeclared Var app.state/partial-watch-var [undeclared-var]")),
+        "{watch_partial:#?}"
+    );
     // Delete `temp-file-fn` by restoring original `app/state.cljs` and wait for watch reload.
     file_watch::save(&watch.dir.join("src/app/state.cljs"), &state_orig);
     until(&watch.lines, "light-cljs: recompiled app.state", "watch");

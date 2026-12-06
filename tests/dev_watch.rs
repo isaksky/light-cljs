@@ -5558,8 +5558,11 @@ fn watch_one_file_delete_and_rename_unbinds_vars() {
         watch.read("manifest.json")
     );
 
-    // 4. A failed reload of `app.state` (syntax error after a valid def) rolls
-    //    back `take_namespace_vars` and preserves the previous hooks and unit.
+    // 4. A failed reload of `app.state` (mid-file analysis error after changing
+    //    `renamed`'s arity from 0 to 2 and defining `partial-only`) rolls back
+    //    `take_namespace_vars`, preserves previous hooks/unit, keeps restored
+    //    Vars callable with their original arity and value, and leaves the
+    //    partial Var absent from both compiler and running runtime.
     let (lines, step) = watch.save(
         "app/state.cljs",
         "(ns app.state)\n\
@@ -5572,6 +5575,20 @@ fn watch_one_file_delete_and_rename_unbinds_vars() {
         step.starts_with("light-cljs: recompiled app.state in "),
         "{step}"
     );
+    let (lines, step) = watch.save(
+        "app/view.cljs",
+        "(ns app.view (:require [app.state :as state]))\n\
+         (defn render []\n\
+           (js/console.log (state/renamed) (exists? state/partial-only)))\n",
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("app.state/renamed")),
+        "{lines:#?}"
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
     assert!(
         watch
             .read("manifest.json")
@@ -5582,7 +5599,10 @@ fn watch_one_file_delete_and_rename_unbinds_vars() {
     let prev_unit = watch.read("app.state.js");
     let (lines, step) = watch.save(
         "app/state.cljs",
-        "(ns app.state)\n(defn partial-only [] 1)\n(defn broken [\n",
+        "(ns app.state)\n\
+         (defn renamed [x y] (+ x y))\n\
+         (defn partial-only [] 1)\n\
+         (defn broken [x] (recur))\n",
     );
     assert!(step.contains("app.state failed"), "{step}");
     assert!(!lines.is_empty(), "{lines:#?}");
@@ -5593,6 +5613,51 @@ fn watch_one_file_delete_and_rename_unbinds_vars() {
             .contains("\"app.state/kept-hook\""),
         "failed reload must restore previous Vars and hooks: {}",
         watch.read("manifest.json")
+    );
+    // Running the preserved units calls the restored 0-arg `state/renamed`
+    // (returning `"after"`) and confirms `state/partial-only` is absent.
+    assert_eq!(
+        watch.reload(&["app.state.js", "app.view.js"]),
+        record("true old true before 1\nafter false\n")
+    );
+    // Restore valid `app/state.cljs` without `partial-only` and verify
+    // `app.view` calling `state/renamed` (0-arg) has no arity warning while
+    // calling `state/partial-only` emits `undeclared-var`.
+    let (lines, step) = watch.save(
+        "app/state.cljs",
+        "(ns app.state)\n\
+         (defn renamed [] \"after\")\n\
+         (defonce sticky (atom 999))\n\
+         (defn ^:dev/after-load kept-hook [] nil)\n",
+    );
+    assert!(lines.is_empty(), "{lines:#?}");
+    assert!(
+        step.starts_with("light-cljs: recompiled app.state in "),
+        "{step}"
+    );
+    let (lines, step) = watch.save(
+        "app/view.cljs",
+        "(ns app.view (:require [app.state :as state]))\n\
+         (defn render []\n\
+           (js/console.log (state/renamed) (try (state/partial-only) (catch :default e (.-name e)))))\n",
+    );
+    assert!(
+        step.starts_with("light-cljs: recompiled app.view in "),
+        "{step}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("[fn-arity]")),
+        "restored 0-arg renamed should have no arity warning: {lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.state/partial-only [undeclared-var]")),
+        "partial Var from failed reload must remain undeclared, got {lines:#?}"
+    );
+    assert_eq!(
+        watch.reload(&["app.state.js", "app.view.js"]),
+        record("true old true before 1\nafter TypeError\n")
     );
 }
 

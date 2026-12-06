@@ -565,13 +565,14 @@ error. Warnings print before it as `--warnings` prints them (`WARNING:
 <file>:22:22: Use of undeclared Var app.view/later [undeclared-var] (bytes
 653..658)`). A step changes the manifest's namespaces and requires, and one
 that succeeds finds the hooks again in the program it compiled
-(light-cljs-287, light-cljs-1221): a watch or REPL `:reload` removes a
-namespace's deleted macros and file-defined Vars (for one-file and two-file
-namespaces alike, across both halves), while keeping Vars defined only at
-the REPL. A definition that gains `^:dev/after-load` is listed, and one
-that loses its flag or is deleted from the source is dropped; calling a
-deleted Var emits `undeclared-var` on recompile and fails at run time as
-an undefined Var fails on a fresh start. Without `--serve`, nothing is pushed to a running page, and a client
+(light-cljs-287, light-cljs-1221): a watch or REPL `:reload` / `:reload-all`
+removes a namespace's deleted macros and file-defined Vars (for one-file and
+two-file namespaces alike, across both halves), while keeping Vars defined
+only at the REPL (a file-defined Var redefined at the REPL is still removed
+when the file deletes it). A definition that gains `^:dev/after-load` is
+listed, and one that loses its flag or is deleted from the source is dropped;
+calling a deleted Var emits `undeclared-var` on recompile and fails at run
+time as an undefined Var fails on a fresh start. Without `--serve`, nothing is pushed to a running page, and a client
 applies the rewritten units itself, as `tests/support/dev_execution.mjs` does;
 with it, the [server](#serve) pushes them.
 

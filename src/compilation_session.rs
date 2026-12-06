@@ -4199,12 +4199,11 @@ impl CompilationSession {
             stashed_in_engine,
         }
     }
-    /// Finish a compile-time root stash: on error (`restore == true`), discard
-    /// `names` registered during the failed compile and restore the stashed
-    /// slots; on success (`restore == false`), drop the stash and unbind
-    /// `names` (the deleted Vars).
-    pub(crate) fn finish_root_stash(&self, saved: SavedRootStash, restore: bool, names: &[String]) {
-        if saved.previous.is_empty() && names.is_empty() {
+    /// Commit a compile-time root stash after a successful reload: drop the
+    /// stash and record `Registration::Unbind` for `unbind` (deleted Vars) so
+    /// the catalog index and worker isolates stop seeing them.
+    pub(crate) fn commit_root_stash(&self, saved: SavedRootStash, unbind: &[String]) {
+        if saved.previous.is_empty() && unbind.is_empty() {
             return;
         }
         let mut sync = false;
@@ -4220,22 +4219,49 @@ impl CompilationSession {
                     }
                 }
             }
-            if !restore {
-                for name in names {
-                    let effect =
-                        self.record_registration(&mut c, Registration::Unbind(name.clone()));
-                    sync |= effect.redefined;
+            for name in unbind {
+                let effect = self.record_registration(&mut c, Registration::Unbind(name.clone()));
+                sync |= effect.redefined;
+            }
+        }
+        if saved.stashed_in_engine
+            && let Some(bootstrap) = self.engine.borrow().bootstrap.clone()
+        {
+            let _ = bootstrap.evaluator.drop_compiler_stash();
+        }
+        if sync {
+            let _ = self.sync_catalog(None);
+        }
+    }
+    /// Restore a compile-time root stash after a failed reload: discard
+    /// `discard` registered during the failed compile and restore stashed
+    /// slots other than `keep`.
+    pub(crate) fn restore_root_stash(
+        &self,
+        saved: SavedRootStash,
+        discard: &[String],
+        keep: &[String],
+    ) {
+        if saved.previous.is_empty() && discard.is_empty() {
+            return;
+        }
+        {
+            let mut c = self.shared.lock();
+            for (name, prev) in saved.previous {
+                match prev {
+                    Some(cursor) => {
+                        c.roots.stashed.insert(name, cursor);
+                    }
+                    None => {
+                        c.roots.stashed.remove(&name);
+                    }
                 }
             }
         }
         if saved.stashed_in_engine
             && let Some(bootstrap) = self.engine.borrow().bootstrap.clone()
         {
-            let discard = if restore { names } else { &[] };
-            let _ = bootstrap.evaluator.finish_compiler_stash(restore, discard);
-        }
-        if sync {
-            let _ = self.sync_catalog(None);
+            let _ = bootstrap.evaluator.restore_compiler_stash(discard, keep);
         }
     }
     /// Mark unit `id`, just registered, as macro-free: its form reaches no

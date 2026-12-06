@@ -383,6 +383,7 @@ mod tests {
         GlobalBinding {
             type_descriptor: false,
             declared: false,
+            unbound: false,
             constant: false,
             define: false,
             boolean_tag: false,

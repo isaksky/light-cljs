@@ -652,11 +652,25 @@ pub trait MacroEvaluator {
         let value = self.evaluate_unit(&source)?;
         self.release(value)
     }
-    /// Finish an active compile-time root stash: restore on error (discarding
-    /// `discard`), or drop on success.
-    fn finish_compiler_stash(&self, restore: bool, discard: &[String]) -> Result<(), EvalError> {
-        let mut source = format!("rt => {{ globalThis.__lightFinishCompilerStash?.({restore},[");
+    /// Drop an active compile-time root stash after a successful reload.
+    fn drop_compiler_stash(&self) -> Result<(), EvalError> {
+        let value = self.evaluate_unit(
+            "rt => { globalThis.__lightFinishCompilerStash?.(false); return null; }",
+        )?;
+        self.release(value)
+    }
+    /// Restore an active compile-time root stash after a failed reload,
+    /// discarding `discard` and keeping any roots in `keep` that already ran.
+    fn restore_compiler_stash(&self, discard: &[String], keep: &[String]) -> Result<(), EvalError> {
+        let mut source = String::from("rt => { globalThis.__lightFinishCompilerStash?.(true,[");
         for (i, name) in discard.iter().enumerate() {
+            if i > 0 {
+                source.push(',');
+            }
+            crate::source_map::json_string(&mut source, name);
+        }
+        source.push_str("],[");
+        for (i, name) in keep.iter().enumerate() {
             if i > 0 {
                 source.push(',');
             }

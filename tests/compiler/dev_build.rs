@@ -2054,3 +2054,134 @@ fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
         );
     }
 }
+
+/// Release builds must not change behavior or emitted namespace registration
+/// for globals reserved by `exists?` (which are never unbound by a dev reload).
+#[test]
+fn release_build_keeps_exists_reserved_global_in_namespace_registration() {
+    let dir = TempDir::new("release-exists-registration");
+    let root = dir.join("src");
+    fs::create_dir_all(root.join("demo")).unwrap();
+    fs::write(
+        root.join("demo/core.cljs"),
+        "(ns demo.core)\n\
+         (defn present [] (exists? demo.core/nope))\n\
+         (js/console.log (pr-str [(present) (second (read-string \"`nope\"))]))\n",
+    )
+    .unwrap();
+
+    let (program, _) = analyze_namespace_entry_with_sources(
+        "demo.core",
+        std::slice::from_ref(&root),
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let js = light_cljs::prepare_application(
+        &program,
+        light_cljs::ApplicationOptions {
+            optimize: light_cljs::OptimizationLevel::Advanced,
+            ..light_cljs::ApplicationOptions::default()
+        },
+    )
+    .emit_js();
+    let reg_idx = js
+        .find("registerReaderNamespace(\"demo.core\"")
+        .or_else(|| js.find("(\"demo.core\""))
+        .expect("demo.core namespace registration in release output");
+    let reg_slice = &js[reg_idx..js.len().min(reg_idx + 240)];
+    assert!(
+        reg_slice.contains("\"nope\""),
+        "expected release namespace registration for demo.core to still list \"nope\" as on master:\n{reg_slice}"
+    );
+
+    let out_js = dir.join("out.js");
+    fs::write(&out_js, &js).unwrap();
+    let node_bin = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
+    let run_out = Command::new(&node_bin).arg(&out_js).output().unwrap();
+    assert!(run_out.status.success(), "{run_out:?}");
+    let stdout = String::from_utf8(run_out.stdout).unwrap();
+    assert_eq!(stdout.trim(), "[false demo.core/nope]");
+}
+
+/// Release builds must not change the `declared` flag of a `defrecord` factory
+/// (`->T` / `map->T`) that was reserved by `exists?` before the `defrecord`.
+#[test]
+fn release_build_keeps_exists_reserved_record_factory_undeclared() {
+    let dir = TempDir::new("release-exists-record-factory");
+    let root = dir.join("src");
+    fs::create_dir_all(root.join("demo")).unwrap();
+    fs::write(
+        root.join("demo/core.cljs"),
+        "(ns demo.core)\n\
+         (exists? demo.core/->Foo)\n\
+         (exists? demo.core/map->Foo)\n\
+         (defrecord Foo [x])\n",
+    )
+    .unwrap();
+
+    let (program, _) = analyze_namespace_entry_with_sources(
+        "demo.core",
+        std::slice::from_ref(&root),
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    for factory in ["->Foo", "map->Foo"] {
+        let binding = program
+            .globals
+            .iter()
+            .find(|g| g.namespace == "demo.core" && g.name == factory)
+            .unwrap_or_else(|| panic!("missing global demo.core/{factory}"));
+        assert!(
+            !binding.declared,
+            "release build should not alter `declared` on pre-reserved factory {factory}"
+        );
+        assert!(!binding.unbound);
+    }
+}
+
+/// Reserving a Var with `exists?` before defining it must not cause
+/// `count_namespace_globals` to skip past it so a later macro's syntax-quote
+/// still resolves it in the macro reader context.
+#[test]
+fn exists_before_defn_is_visible_to_later_macro_syntax_quote() {
+    let dir = TempDir::new("exists-before-defn-macro");
+    let root = dir.join("src");
+    fs::create_dir_all(root.join("demo")).unwrap();
+    fs::write(
+        root.join("demo/other.cljs"),
+        "(ns demo.other)\n(defn target [] :other)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("demo/core.cljs"),
+        "(ns demo.core (:require [demo.other :refer [target]]))\n\
+         (exists? demo.core/target)\n\
+         (defmacro probe-first [] (list 'quote (:visible (:light-cljs/reader-context &env))))\n\
+         (js/console.log (pr-str (probe-first)))\n\
+         (defn target [] :core)\n\
+         (defmacro quote-target [] (list 'quote [(:visible (:light-cljs/reader-context &env)) (second (read-string \"`target\"))]))\n\
+         (js/console.log (pr-str [(quote-target) (target)]))\n",
+    )
+    .unwrap();
+
+    let (program, _) = analyze_namespace_entry_with_sources(
+        "demo.core",
+        std::slice::from_ref(&root),
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let js = light_cljs::emitter::emit_js(&program);
+    let out_js = dir.join("out.js");
+    fs::write(&out_js, &js).unwrap();
+    let node_bin = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
+    let run_out = Command::new(&node_bin).arg(&out_js).output().unwrap();
+    assert!(run_out.status.success(), "{run_out:?}");
+    let stdout = String::from_utf8(run_out.stdout).unwrap();
+    assert_eq!(stdout.trim(), "1\n[[1 demo.core/target] :core]");
+}

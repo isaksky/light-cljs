@@ -586,11 +586,16 @@
     }
     stashStack.push(frame);
   };
-  globalThis.__lightFinishCompilerStash = (restore, discard) => {
+  globalThis.__lightFinishCompilerStash = (restore, discard, keep) => {
     const frame = stashStack.pop();
     if (restore) {
       if (discard) for (const name of discard) slots.delete(name);
-      if (frame) for (const [name, slot] of frame) slots.set(name, slot);
+      const keepSet = keep && keep.length > 0 ? new Set(keep) : null;
+      if (frame) {
+        for (const [name, slot] of frame) {
+          if (!keepSet || !keepSet.has(name)) slots.set(name, slot);
+        }
+      }
     }
   };
   globalThis.__lightCompilerTest = unit => {
