@@ -3171,7 +3171,7 @@
     if (chunk.step$LKEY !== null) return seqReduce(chunk, rf, init, arity);
     const arr = chunk.arr$LKEY, end = chunk.end$LKEY;
     let i = chunk.off$LKEY;
-    if (arity === 2) { if (!(i < end)) return call0(rf); init = arr[i++]; }
+    if (arity === 2) init = i < end ? arr[i++] : call0(rf);
     const step = fixedFn2(rf);
     for (; i < end; i++) {
       init = step ? step(init, arr[i]) : rf.call(null, init, arr[i]);
@@ -13391,7 +13391,7 @@
     else if (value?.integer$LKEY) {
       for (let x = value.first$LKEY, e = value.end$LKEY, d = value.step$LKEY; (x - e) * d < 0; x += d) o.push(x);
     } else {
-      for (let s = seq(value), c; s;) {
+      for (let s = k === 18 ? {chunk$LKEY: value} : seq(value), c; s;) {
         if ((c = s.chunk$LKEY)?.step$LKEY === null) {
           o.push(...c.arr$LKEY.slice(c.off$LKEY, c.end$LKEY));
           s = seq(s.more$LKEY);
