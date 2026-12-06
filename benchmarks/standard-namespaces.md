@@ -74,6 +74,13 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   7-round 6-record microbenchmark, `10.23 -> 6.65` 7-round 24-case matrix, all
   unreserved, compared against `master` `404b20ce`,
   `target/bench/light-cljs-master-404b20ce`, SHA-256 `d9dce5649511e258...`).
+- **light-cljs after decoupling `Var` prototype from `makeVar` and `apply` (`light-cljs-1206`):**
+  release V8 build at commit `f344b5a6` (`target/bench/light-cljs-f344b5a6`,
+  SHA-256 `67f8fca7be8e317b...`; 1-minute load `13.31` unreserved for the size
+  check and `13.25 -> 10.72` unreserved for the differential and 7-round
+  timing checks, compared against `master` `04cc966c`,
+  `target/bench/light-cljs-master-04cc966c`, SHA-256 `166586b2c25fd413...`,
+  load `4.50` unreserved).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -550,6 +557,66 @@ shrinking the 6-record benchmark `-14,482 B` and the 24-case matrix `-14,621 B`)
 | Matrix `d`: `dissoc r8-e12` / `r9-e12` | 2533.4 / 2609.2 ns | 1505.8 / 1367.4 ns | 0.59x / 0.52x |
 | Matrix `d`: `dissoc r20-e0` / `r20-e12` | 2209.1 / 3953.3 ns | 583.8 / 1927.4 ns | 0.26x / 0.49x |
 
+### After decoupling `Var` prototype from `makeVar` and `apply` (`light-cljs-1206`)
+
+Re-measured with `bench.bb --only size --light-only --size-report` on the
+`light-cljs-1206` release V8 build at commit `f344b5a6` (SHA-256
+`67f8fca7be8e317b...`, 1-minute load `13.31` unreserved, verified against
+`master` `04cc966c` SHA-256 `166586b2c25fd413...`, load `4.50` unreserved);
+shadow-cljs `3.5.3` numbers are from the baseline table above. `prn` (`28,747`
+raw / `8,606` `gzip -9`), `math` (`28,480` / `8,675`), `core-protocols`
+(`69,692` / `20,201`), `zip` (`104,940` / `27,977`), `data` (`142,781` /
+`38,549`), `baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`)
+are unchanged (`0` bytes difference raw and `gzip -9`).
+
+- **Minimal `extend-type Var` reproduction (`(defprotocol P (m [x])) (extend-type Var P (m [_] 1)) (js/console.log (m (js/Object.)))`):**
+  drops **`27,334` raw bytes** (`32,582 -> 5,248`) and **`7,029` `gzip -9`
+  bytes** (`9,405 -> 2,376`), cutting the runtime slice from `182` of `2,355`
+  units (`32,191` runtime bytes) to `20` of `2,356` units (`4,857` runtime
+  bytes) by omitting `Var.ctor`, `Var.prototype`, `varPrototype`, `VarCell`,
+  `VarCell.type`, `makeVar`, `apply`, `applyDirect`, `applyFixed`,
+  `ifnPrototype`, `ifnApply`, and `makeIFn`. The runnable ratchet fixture
+  `var-extend-only` (adding `default (m [_] 2)`) drops **`27,335` raw bytes**
+  (`32,638 -> 5,303`, single-file `5,305 B`, ceiling `5,400`) and **`7,024`
+  `gzip -9` bytes** (`9,416 -> 2,392`).
+- **`datafy`** drops **`767` raw bytes** (`95,650 -> 94,883`, single-file
+  `94,796 B`, ceiling `96,000 -> 95,000`) and **`201` `gzip -9` bytes**
+  (`26,873 -> 26,672`), cutting `rt$Var (extended)` from `6` units (`781 B`) to
+  `1` unit (`20 B`: `Var` alone; total slice `706 -> 701` units, `94,180 ->
+  93,410` runtime bytes). `datafy` still retains `apply` through
+  `rt$varyMeta(...)` until `light-cljs-1204` lands.
+- **`all-five`** drops **`786` raw bytes** (`169,615 -> 168,829`, single-file
+  `168,472 B`, ceiling `170,000 -> 169,000`) and **`165` `gzip -9` bytes**
+  (`46,924 -> 46,759`), cutting `rt$Var (extended)` from `6` units (`790 B`) to
+  `1` unit (`20 B`; total slice `1,116 -> 1,111` units, `160,951 -> 160,171`
+  runtime bytes).
+
+| Program | light-cljs `04cc966c` (`1214`) raw | light-cljs `f344b5a6` (`1206`) raw | shadow-cljs raw | light-cljs `04cc966c` `gzip -9` | light-cljs `f344b5a6` `gzip -9` | shadow-cljs `gzip -9` |
+|---|---:|---:|---:|---:|---:|---:|
+| `datafy` | 95,650 | 94,883 | 100,196 | 26,873 | 26,672 | 21,718 |
+| `all-five` | 169,615 | 168,829 | 121,229 | 46,924 | 46,759 | 26,295 |
+| Minimal `extend-type Var` (`debug compile`) | 32,582 | 5,248 | — | 9,405 | 2,376 | — |
+| `var-extend-only` (`debug compile`) | 32,638 | 5,303 | — | 9,416 | 2,392 | — |
+
+#### `Var` call, `deref`, `apply`, constructor, and protocol timings (`f344b5a6` vs. `04cc966c`, 7 alternated rounds, load `13.25 -> 10.72` unreserved)
+
+Measured with Node.js `v26.12.1` on fresh release V8 binaries `04cc966c`
+(SHA-256 `166586b2c25fd413...`) and `f344b5a6` (SHA-256 `67f8fca7be8e317b...`),
+verifying identical checksums across isolated (`iso-call`, `iso-deref`,
+`iso-apply`, `iso-ctor`) and two-order mixed programs (`Order A`:
+`call -> deref -> apply -> ctor -> proto -> call2`; `Order B`:
+`proto -> ctor -> apply -> deref -> call`) at both `none` and `advanced`, with
+`0` `Var`/constness `--trace-deopt` lines in all four mixed runs:
+
+- **`none` (15 rows):** `iso-call` `205.16 -> 204.52 ms` (`1.00x`), `iso-deref`
+  `54.94 -> 55.03 ms` (`1.00x`), `iso-apply` `7.27 -> 7.40 ms` (`1.02x`),
+  `iso-ctor` `55.22 -> 55.17 ms` (`1.00x`), `Order A` `0.97x-1.05x`, `Order B`
+  `0.99x-1.02x` (`0/15` non-overlapping slower).
+- **`advanced` (15 rows):** `iso-call` `191.76 -> 193.84 ms` (`1.01x`),
+  `iso-deref` `7.52 -> 7.47 ms` (`0.99x`), `iso-apply` `2.36 -> 2.39 ms`
+  (`1.01x`), `iso-ctor` `52.09 -> 52.24 ms` (`1.00x`), `Order A` `0.99x-1.01x`,
+  `Order B` `1.00x-1.06x` (`0/15` non-overlapping slower).
+
 ## Build time and Node.js load time (unreserved)
 
 ### Clean build (`advanced` / `release`, `89d65bd4`, 5 alternated rounds, unreserved)
@@ -669,19 +736,22 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      - Fix (`light-cljs-1210`): `seqToMap` splits into `seqToMap.into` (`when: into`) and `seqToMap.direct` (`unless: into`), so `clojure.zip/up` no longer pulls `into`, `transduce`, or map/set transients through `rt$seqToMap(...)` (`154 -> 53` units, `26,220 -> 13,320 B`). `zip` drops from `118,236` (`117,561` pre-`1203`) to **`104,924` raw** (`-13,312 B` vs. `1203`, `-19,939 B` vs. baseline) and from `30,809` (`30,545` pre-`1203`) to **`27,954` `gzip -9`** (`-2,855 B` vs. `1203`, `-4,577 B` vs. baseline), `810 -> 709` runtime units (`116,311 -> 103,027` runtime bytes).
      - Fix (`light-cljs-1213`): `chunkReduce` loops to `chunk.end` and returns `call0(rf)` on empty 2-arity chunks (using ternary `init = i < end ? arr[i++] : call0(rf)`), `vecDirect` guards `-drop-first`/`.chunk`/`.-chunk` and also handles kind `18` (`ArrayChunk`) directly so string-keyed chunk access (`aget`, `unchecked-get`, `js/Reflect.get`) works at `advanced` without disabling `vecDirect`. Re-measured on release V8 binaries `481bccc4` (SHA-256 `b03d6a0cafde9766...`, load `9.71` unreserved) vs. `master` `6a6ff77a` (SHA-256 `3ac00cc34c183ee7...`, load `3.57` unreserved): `prn` (`28,747` / `8,606`), `math` (`28,480` / `8,675`), `core-protocols` (`69,692` / `20,201`), `datafy` (`95,650` / `26,873`), `baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`) are unchanged (`0 B`); `zip` (`104,924 -> 104,941` raw, `27,954 -> 27,981` `gzip -9`), `data` (`142,764 -> 142,781` raw, `38,529 -> 38,549` `gzip -9`), and `all-five` (`182,216 -> 182,233` raw, `49,337 -> 49,359` `gzip -9`) grow `+17 B` raw (`+20` to `+27 B` `gzip -9`; `chunkReduce` shrinks `-5 B` to `237-238 B`, `vecDirect` adds `+22 B` to `710-711 B`), with zero ratchet ceiling changes. Across 7 alternated rounds (load `5.66 -> 5.26` unreserved), isolated (`0.98x-1.02x`), 2-order mixed `vecDirect` (`0.97x-1.06x`), and 2-order mixed chunked walks (`1.00x-1.01x`) stay at parity with `master` with overlapping min-max ranges across every case.
      - Fix (`light-cljs-1215`): `seqToMap.direct`'s `fin` constructs a fresh `new ArrayMapCell(s.a.length >> 1, s.a)` instead of mutating `s.b.cnt$LKEY` in place (and drops `b` from `s`), keeping `ArrayMapCell.cnt$LKEY` as V8 `const data field 0` and eliminating all 15 `dependent field type constness changed` deoptimizations in forward-order mixed-shape programs. Re-measured on release V8 binary `b2f154ca` (SHA-256 `f901cdeba564d15a...`, load `4.77` unreserved): `zip` drops `104,941 -> 104,940` raw (`-1 B`) and `27,981 -> 27,977` `gzip -9` (`-4 B`), `seq-to-map-destructuring` drops `57,738 -> 57,737` raw (`-1 B`) and `15,629 -> 15,624` `gzip -9` (`-5 B`), every other program is unchanged (`0 B` raw and `gzip -9`), zero ratchet ceilings change, and every consumer row across both shape orders and isolated runs measures within noise of pre-`1210` `5ab9d3e8` while all builder rows stay at parity with `master` `404b20ce`.
-4. **`datafy` (after `light-cljs-1202`, unchanged in `1203`: raw `95,650` vs. `100,196`, `-4,546 B`; `gzip -9` `26,873` vs. `21,718`, `+5,155 B`; baseline `109,883` / `30,972`):**
+4. **`datafy` (after `light-cljs-1206`: raw `94,883` vs. `100,196`, `-5,313 B`; `gzip -9` `26,672` vs. `21,718`, `+4,954 B`; baseline `109,883` / `30,972`):**
    - After `light-cljs-1201` (`-14,231 B` raw, `-4,094 B` `gzip -9`,
      `809 -> 706` runtime units, `108,392 -> 94,180` runtime bytes;
      `rt$extendUserHost` `1` unit / `1,071 B`, `rt$extendUserType` `2` units /
-     `543 B`) and `light-cljs-1202` (which routes `with-meta` on `[(deref r)]`
-     to `rt$collectionWithMeta(...)`), the remaining size comes from `rt$implementsProtocol(...)`,
-     `rt$varyMeta(...)` (pulling `apply`/`applyDirect`/`applyFixed`/`fnWithMeta`),
-     `rt$assoc` escaped as a first-class value to `(vary-meta v assoc ::obj x)`
+     `543 B`), `light-cljs-1202` (which routes `with-meta` on `[(deref r)]`
+     to `rt$collectionWithMeta(...)`), and `light-cljs-1206` (which splits
+     `Var` into a prototype carrier plus `values` effects `Var.ctor` and
+     `Var.prototype`, cutting `rt$Var (extended)` from `6` units / `781 B` to
+     `1` unit / `20 B`, `-767 B` raw / `-201 B` `gzip -9`, `706 -> 701` units),
+     the remaining size comes from `rt$implementsProtocol(...)`,
+     `rt$varyMeta(...)` (still pulling `apply`/`applyDirect`/`applyFixed`/`fnWithMeta`),
+     and `rt$assoc` escaped as a first-class value to `(vary-meta v assoc ::obj x)`
      (pulling `assoc.variadic`, `PersistentHashMapValue`, `hashNodeAssoc`,
-     `KeySeqCell`), and `rt$Var (extended)` pulling `makeVar` -> `apply`.
-   - Remaining follow-ups: **`light-cljs-1204`** (lower fixed-arity `vary-meta`
-     calls at `advanced`) and **`light-cljs-1206`** (decouple `Var` prototype
-     from `makeVar` and `apply` when `Var` is only extended at `advanced`).
+     `KeySeqCell`).
+   - Remaining follow-up: **`light-cljs-1204`** (lower fixed-arity `vary-meta`
+     calls at `advanced`).
 5. **`data` (after `light-cljs-1213`, unchanged in `1215`/`1214`: raw `142,781` vs. `113,587`, `+29,194 B`; `gzip -9` `38,549` vs. `23,969`, `+14,580 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1214`: raw `169,615` vs. `121,229`, `+48,386 B`; `gzip -9` `46,924` vs. `26,295`, `+20,629 B`; baseline `185,924` / `50,432`):**
    - After `light-cljs-1201`, `light-cljs-1202`, `light-cljs-1203`, `light-cljs-1210`, `light-cljs-1213`, `light-cljs-1215`, and `light-cljs-1214` (`data`:
      `1,149 -> 1,052 -> 1,042 -> 943` runtime units, `167,619 -> 156,006 ->
