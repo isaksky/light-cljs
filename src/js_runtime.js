@@ -13103,9 +13103,11 @@
   //@unit definitionVar requires: assoc, deferredVarMetadata, into, keyword, listFromArray, makeVar,
   //@ mapFromArray, name, namespace, symbolCore, truth
   function definitionVar(get, symbol, metadata, deferredMetadata) {
-    const z = null, root = deferredMetadata ? z : get.call(z), k = s => keyword(z, s),
-      base = mapFromArray([k("doc"), z, k("file"), z, k("line"), z, k("column"), z, k("arglists"), listFromArray([])]),
-      value = makeVar(get, symbol, assoc(into(base, metadata), k("ns"), symbolCore(namespace(symbol)), k("name"), symbolCore(name(symbol)), k("test"), truth(root) ? root.cljs$lang$test : z));
+    const nil = null, root = deferredMetadata ? nil : get.call(nil), kw = s => keyword(nil, s);
+    const nsKey = kw("ns"), nameKey = kw("name"), nsSym = symbolCore(namespace(symbol)), nameSym = symbolCore(name(symbol));
+    const base = mapFromArray([nsKey, nsSym, nameKey, nameSym,
+      kw("doc"), nil, kw("file"), nil, kw("line"), nil, kw("column"), nil, kw("arglists"), listFromArray([])]);
+    const value = makeVar(get, symbol, assoc(into(base, metadata), nsKey, nsSym, nameKey, nameSym, kw("test"), truth(root) ? root.cljs$lang$test : nil));
     if (deferredMetadata) deferredVarMetadata.set(value, deferredMetadata);
     return value;
   }
@@ -13125,7 +13127,7 @@
   //@unit varPrototype requires: apply, ifnApply, invalidArity, meta, Var, vars
   const varPrototype = (() => {
     const g = t => vars.get(t), d = t => t.val$LKEY.call(null),
-      f = function (...a) { return a.length < 21 ? d(this).call(null, ...a) : apply(d(this), ...a); },
+      f = function (...a) { return this.call(null, ...a); },
       p = {
         constructor: Var,
         isMacro() { return d(g(this)).cljs$lang$macro; },

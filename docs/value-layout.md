@@ -798,8 +798,10 @@ of its own (after light-cljs-1037's records).
   (constructed with the cell; since light-cljs-1219, `varPrototype` installs
   direct `call` and shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers
   once on the prototype instead of running `makeIFn` per `makeVar` call, so
-  `Object.keys` is `[]`, `JSON.stringify` is `{}`, and `makeVar` no longer
-  depends on `makeIFn` or `ifnPrototype`). `with-meta` of a
+  `Object.keys` is `[]`, `JSON.stringify` is `{}`, `(extend-type Var IFn ...)`
+  on `Var.prototype` is now honored instead of being shadowed by per-instance
+  own arity properties, `specify!` on a var continues to work identically, and
+  `makeVar` no longer depends on `makeIFn` or `ifnPrototype`). `with-meta` of a
   var builds a var of its fields (`makeVar`, `kindHooks.varCopy`), callable
   where another load of the build made it. **Functions with
   metadata** are `MetaFnCell`s (kind 46, `metaFunctions`), callable values

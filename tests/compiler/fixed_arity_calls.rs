@@ -1440,4 +1440,30 @@ fn var_prototype_shared_arities_at_every_level() {
              [(ptag f1) (ptag spec-v) (spec-v) (spec-v 5) (apply spec-v [6])]])) "##),
         "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [11 14 7 6 6] [11 14 7 6 6] [14 14] [6 6 6 6] [231 325] 253 \\\"Invalid arity: 22\\\" [6 50 105 50] [[201 201 203 203 203 203] [11 13]] [55 77 42 42] [[2 3 4] 10 [2 4 6] [3 5 7] 9 [1 2 3]] [{:tag :custom} {:tag :custom, :extra 2} 14 14 v1] [true true true] [[] \\\"{}\\\" true true true true] [[:var cljs.user/v1] :specified :s0 105 106]]\"\n"
     );
+
+    // Pin exact printed key order of `(meta #'f)` for a plain `defn` across
+    // `None`, `Prepare`, and `Advanced` (array map with 8 keys keeps :ns/:name
+    // first, matching master).
+    assert_eq!(
+        run(r##"
+        (defn plain-fn [x] (inc x))
+        (pr-str [(meta #'plain-fn) (vec (keys (meta #'plain-fn)))])"##),
+        "\"[{:ns cljs.user, :name plain-fn, :doc nil, :file \\\"cljs.user\\\", :line 2, :column 9, :arglists ([x]), :test nil} [:ns :name :doc :file :line :column :arglists :test]]\"\n"
+    );
+
+    // Pin `(extend-type Var IFn ...)` across `None`, `Prepare`, and `Advanced`:
+    // because default Var arity slots now live on `varPrototype` below
+    // `Var.prototype`, extending `IFn` onto `Var` now applies to literal, held,
+    // and `apply` Var calls (on master, per-instance own arity properties and
+    // `ifnValues` entries shadowed `Var.prototype`).
+    assert_eq!(
+        run(r##"
+        (defn f [x] (+ x 1))
+        (def v #'f)
+        (def before [(#'f 5) (v 5) (apply v [5])])
+        (extend-type Var IFn (-invoke ([_ x] (* x 10))))
+        (def after [(#'f 5) (v 5) (apply v [5])])
+        (pr-str [before after])"##),
+        "\"[[6 6 6] [50 50 50]]\"\n"
+    );
 }
