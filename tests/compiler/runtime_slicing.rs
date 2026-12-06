@@ -4555,7 +4555,7 @@ fn disj_and_collection_with_meta_condition_set_dissoc_and_copy_units() {
 
 /// light-cljs-1220: `SubvecValue` constructs `SubvecCell` with its final
 /// `meta$LKEY` and `hash$LKEY` upfront (via `vectorView` / `subvecOfTrie`),
-/// and vector/subvec `conj`/`assoc`/`pop`/`empty` pass `vectorMeta` into
+/// and vector/subvec `conj`/`assoc`/`pop`/`empty` pass `preservedMeta` into
 /// `VectorCell`/`VectorViewCell` construction instead of mutating `meta$LKEY`
 /// via `setMeta` afterwards (eliminating V8 `dependent field type constness
 /// changed` deoptimizations in `meta`, `vectorConj`, `vectorAssoc`, and
@@ -4582,8 +4582,8 @@ fn subvec_and_vector_updates_construct_meta_and_hash_upfront() {
     ] {
         let unit = manifest.unit(manifest.unit_named(unit_name).expect(unit_name));
         assert!(
-            unit.requires.contains(&"vectorMeta"),
-            "`{unit_name}` should pass metadata via `vectorMeta`"
+            unit.requires.contains(&"preservedMeta"),
+            "`{unit_name}` should pass metadata via `preservedMeta`"
         );
         assert!(
             !unit.requires.contains(&"setMeta"),
