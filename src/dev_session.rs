@@ -697,6 +697,61 @@ impl DevSession {
         out.push_str("  }\n");
         out
     }
+    /// Build a runtime cleanup unit for a REPL `:reload` / `:reload-all` that
+    /// deleted `deleted` Vars from `namespace`: deletes them from
+    /// `__lightApplicationRoots`, syncs `__lightDev.units[namespace].defined`,
+    /// and refreshes `namespace`'s reader context registration.
+    fn unbind_unit(&self, namespace: &str, deleted: &[String], location: &SourceSpan) -> Unit {
+        let mut js = String::from(
+            "(__lightInteractiveRuntime) => {\n  const rt = __lightInteractiveRuntime;\n",
+        );
+        js.push_str("  if (globalThis.__lightApplicationRoots$LKEY) {\n");
+        for name in deleted {
+            js.push_str("    delete globalThis.__lightApplicationRoots$LKEY[");
+            json_string(&mut js, &format!("{namespace}/{name}"));
+            js.push_str("];\n");
+        }
+        js.push_str("  }\n");
+        js.push_str("  if (globalThis.__lightDev$LKEY?.units?.[");
+        json_string(&mut js, namespace);
+        js.push_str("]) {\n    globalThis.__lightDev$LKEY.units[");
+        json_string(&mut js, namespace);
+        js.push_str("].defined = [");
+        let file_vars = self.file_vars(namespace);
+        for (i, name) in file_vars.iter().enumerate() {
+            if i > 0 {
+                js.push_str(", ");
+            }
+            json_string(&mut js, name);
+        }
+        js.push_str("];\n  }\n");
+        js.push_str(&self.registration(&[namespace]));
+        js.push_str("  return null;\n}\n//# sourceURL=");
+        js.push_str(&crate::dev_build::unit_file(namespace));
+        js.push('\n');
+        let compiler = self.compiler.borrow();
+        if let Some(program) = compiler.program() {
+            let context = program
+                .reader_contexts
+                .get(namespace)
+                .map(|c| (**c).clone());
+            let count = compiler
+                .namespace_globals()
+                .get(namespace)
+                .map_or(0, |ids| ids.len());
+            let version = compiler.declaration_version(namespace);
+            self.registered
+                .borrow_mut()
+                .insert(namespace.to_owned(), (context, count, version));
+        }
+        Unit {
+            namespace: namespace.to_owned(),
+            js,
+            source_map: None,
+            location: location.clone(),
+            mapping: None,
+        }
+    }
     /// The actions of one top-level form, as a REPL evaluates it: an `Invoke`
     /// of its unit, or for a directive the `Namespace` and `Load` actions of
     /// what it loads. A failing form ends with an `Error`.
@@ -1690,6 +1745,24 @@ impl DevSession {
                 }
             };
             let namespace = self.namespace();
+            let reloading = self.loaded.borrow().contains(&name);
+            let prev_file_vars = if reloading {
+                self.file_vars
+                    .borrow()
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            let saved_reload = if reloading {
+                let mut compiler = self.compiler.borrow_mut();
+                let saved_macros = compiler.host.take_namespace_macros(&name);
+                let saved_vars = compiler.take_namespace_vars(&name, &prev_file_vars);
+                Some((saved_macros, saved_vars))
+            } else {
+                None
+            };
             self.loading.borrow_mut().push(name.clone());
             let previous_exempt = self.compiler.borrow_mut().host.set_budget_exempt(bundled);
             self.compiler.borrow_mut().begin_file_load(&name);
@@ -1704,14 +1777,59 @@ impl DevSession {
                 .host
                 .set_budget_exempt(previous_exempt);
             self.loading.borrow_mut().pop();
+            if result.is_err() {
+                if let Some((saved_macros, saved_vars)) = saved_reload {
+                    let mut compiler = self.compiler.borrow_mut();
+                    compiler.host.restore_namespace_macros(&name, saved_macros);
+                    compiler.restore_namespace_vars(&name, saved_vars, &defined);
+                } else if !defined.is_empty() {
+                    self.compiler.borrow_mut().restore_namespace_vars(
+                        &name,
+                        Default::default(),
+                        &defined,
+                    );
+                }
+                self.compiler.borrow_mut().set_namespace(&namespace);
+                to.apply(Action::Namespace(namespace))?;
+                return result;
+            }
+            if let Some((_, saved_vars)) = saved_reload {
+                let mut deleted: Vec<String> =
+                    prev_file_vars.difference(&defined).cloned().collect();
+                deleted.sort_unstable();
+                {
+                    let mut compiler = self.compiler.borrow_mut();
+                    compiler.commit_namespace_vars(&name, saved_vars, &deleted);
+                    compiler.sync_reader_macros(&name);
+                }
+                if !deleted.is_empty() {
+                    self.registered.borrow_mut().remove(&name);
+                    self.unbound_vars
+                        .borrow_mut()
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(deleted.iter().cloned());
+                }
+                if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&name) {
+                    for var in &defined {
+                        unbound.remove(var);
+                    }
+                }
+                self.file_vars.borrow_mut().insert(name.clone(), defined);
+                if !deleted.is_empty() && self.registering.get() {
+                    let unit = self.unbind_unit(&name, &deleted, location);
+                    to.apply(Action::Load(vec![unit]))?;
+                }
+            } else {
+                if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&name) {
+                    for var in &defined {
+                        unbound.remove(var);
+                    }
+                }
+                self.file_vars.borrow_mut().insert(name.clone(), defined);
+            }
             self.compiler.borrow_mut().set_namespace(&namespace);
             to.apply(Action::Namespace(namespace))?;
-            result?;
-            self.file_vars
-                .borrow_mut()
-                .entry(name.clone())
-                .or_default()
-                .extend(defined);
             self.loaded.borrow_mut().insert(name);
         }
         Ok(())
