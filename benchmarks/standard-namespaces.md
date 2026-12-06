@@ -1320,3 +1320,84 @@ Measured with [`benchmarks/var-call-cost.bb`](var-call-cost.bb) on fresh release
   - After moving arity 0..21 slots onto `varPrototype` and dispatching `varPrototype.call` directly, `var-lit-1` (`~826-1,161 ns/call`) spends 48.7% in `VarCell` (`Object.defineProperties`), ~32% in `definitionVar` metadata map construction (`arrayIndex` 10.2%, `assoc`/`arrayMapAssoc` 10.3%, `keyword`/`keywordOf` 5.7%, `definitionVar` 5.1%, `symbolCore` 1.1%), and 8.3% in GC because every `#'f` evaluation still allocates a fresh `VarCell` and metadata map; `var-held-1` (`~8.98-9.85 ns/call`) spends 45.1% in V8's `Function.prototype.call` trampoline (from `val.call(null)` and `target.call(null, ...a)` preserving strict `this === null`), 13.3% in `varPrototype.call`, 12.9% in `f1`, 12.6% in the getter, and 11.2% in the loop. `deref-held-1` (`~9.88-10.20 ns/call`) stays unchanged because `Var.prototype` has no inline `IDeref/-deref` slot and falls through `derefProtocol`.
 - **Verdict:** Even after this fix, calling a function through a literal Var (`(#'f ...)`) still takes about 915-1,930 times a direct call (about 0.8-1.2 microseconds each), and calling a Var held in data still takes about 7-16 times a direct call (about 9-10 nanoseconds each); follow-ups `light-cljs-1222` and `light-cljs-1223` cover that remaining overhead. Technically, moving Var's 22 arity slots once onto `varPrototype` and dispatching `varPrototype.call` directly removes per-instance `makeIFn` and `ifnValues` WeakMap overhead (cutting held-Var fixed-arity calls 2.0x-2.7x, `apply` on held Vars up to 1.79x, and literal `(#'f ...)` calls 3.0x-3.4x at `advanced`, with `-457 B` unoptimized and `0/62` ratchet growth); `light-cljs-1222` tracks per-evaluation `definitionVar` metadata and `VarCell` allocation on `#'f` (including avoiding duplicate `:ns`/`:name` insertion in `definitionVar`), `light-cljs-1223` tracks `Var` inline `IDeref/-deref` and held-Var `.call(null)` overhead, and `light-cljs-1225` tracks pre-existing 21-literal-argument dispatch on Vars and MetaFns.
 
+## Post-construction metadata and hash field writes (`light-cljs-1220`)
+
+Two runtime sites were measured to test whether writing metadata or cached-hash fields after constructing a collection triggers V8's `dependent field type constness changed` deoptimization (the same mechanism `light-cljs-1215` fixed for array maps) and slows readers:
+
+- **Site (a):** the shared metadata/hash helpers (`metaFields` and `setMeta` in `src/js_runtime.js`).
+- **Site (b):** the public `Subvec` constructor (`SubvecValue`), which built a subvector view with `null` metadata and hash and then overwrote both fields immediately after construction.
+
+Measured with [`benchmarks/post-construction-writes.bb`](post-construction-writes.bb) on fresh release `light-cljs` binaries (`master` `12c8482c` SHA-256 `682509320165f14b...` vs. branch SHA-256 `e7b05a0e05f8b91a...`), Node.js `v26.12.1`, Babashka `v1.13.230`. Every probe and timing row is unreserved (1-minute load average recorded for each phase).
+
+### Field-constness deoptimizations (`node --trace-deopt`, `advanced` and `advanced --pseudo-names`)
+
+Each probe warms up readers (`meta`, `with-meta`, `hash`, `=`, and vector/subvector operations) on dynamically constructed plain values, executes the site under test, and runs the readers again. Identical field-constness deoptimization counts appear in both `advanced --pseudo-names` (used below for readable reader names) and terse `advanced`:
+
+| Site | Probe | Trigger exercised | `master` (`12c8482c`) constness deopts (reader functions) | Branch constness deopts (reader functions) |
+|---|---|---|---|---|
+| (a) | `a1-vec-setmeta` | `conj`/`assoc`/`pop` on a metadata-bearing vector (`setMeta` overwriting `VectorCell.meta$LKEY`) | **12**: `meta` (TurboFan, Maglev), `vectorConj` (TurboFan, Maglev), `vectorAssoc` (TurboFan, Maglev), `VectorCell` (Maglev), reader loop `l13` (TurboFan), 4 slot closures (`metaSlot`/vector slots: 1 TurboFan, 3 Maglev) | **0** (none) |
+| (a) | `a2-vec-withmeta-only` | `(with-meta v m)` only (`VectorCellCopy` + `setMeta`, no `conj`/`assoc` on `mv`) | **0** (none) | **0** (none) |
+| (a) | `a3-vecview-setmeta` | `assoc`/`pop` on a metadata-bearing subvector (`setMeta` overwriting `VectorViewCell.meta$LKEY`) | **8**: `VectorViewCell` (TurboFan, Maglev), `vectorPop` (Maglev), `meta` (Maglev), reader loop `l15` (TurboFan), 3 slot closures (1 TurboFan, 2 Maglev) | **0** (none) |
+| (a) | `a4-sym-setmeta` | `(with-meta sym m)` (`symbolCopy` + `setMeta`) | **0** (none) | **0** (none) |
+| (a) | `a5-var-setmeta` | `(with-meta #'f m)` (`makeVar.copy` + `setMeta` overwriting `VarCell.meta$LKEY`) | **3**: `metaOf` (TurboFan, Maglev), `ownMeta` (Maglev) | **3**: `metaOf` (TurboFan, Maglev), `ownMeta` (Maglev) (unmodified; see verdict) |
+| (a) | `a6-metafields-maps-seqs` | `metaFields`/`setMeta` on maps, lists, conses, empty lists, repeats, chunked seqs (no prior hash) | **0** (none — these cells do not initialize `meta$LKEY` or `hash$LKEY` in their constructors) | **0** (none) |
+| (a) | `a7-metafields-with-hash` | Same as `a6` with `hash` warmed up | **0** (none) | **0** (none) |
+| (b) | `b1-subvec-meta` | `(Subvec. m v 1 9 nil)` (non-nil meta, nil hash) | **4**: `meta` (TurboFan, Maglev), `metaSlot` (Maglev), reader loop `l14` (TurboFan) | **0** (none) |
+| (b) | `b2-subvec-hash-no-prior` | `(Subvec. nil v 1 9 12345)` (nil meta, integer hash; no prior hash) | **4**: `meta` (TurboFan, Maglev), `metaSlot` (Maglev), reader loop `l14` (TurboFan) | **0** (none) |
+| (b) | `b3-subvec-both-with-hash` | `(Subvec. m v 1 9 12345)` (both non-nil; `hash` warmed) | **4**: `meta` (TurboFan, Maglev), `metaSlot` (Maglev), reader loop `l15` (TurboFan) | **0** (none) |
+| (b) | `b4-subvec-nil-writes` | `(Subvec. nil v 1 9 nil)` (even writing `null` over `null`) | **4**: `meta` (TurboFan, Maglev), `metaSlot` (Maglev), reader loop `l14` (TurboFan) | **0** (none) |
+
+### Runtime changes and output sizes
+
+Only the two sites with proven deoptimizations and forward-order reader slowdowns were changed:
+
+- **Site (a) (`VectorCell` / `VectorViewCell` updates):** replaced the duplicate `conjMeta` wrapper with `vectorMeta` (shared by `preserveMeta`), and passed `vectorMeta` directly into `vectorConj`, `vectorAssoc`, `vectorPop`, `empty`, `conjPath`, `makeVector.assoc`, and `popPath` so updated vectors and vector views initialize `meta$LKEY` in their constructors instead of mutating it afterwards via `setMeta`. `metaFields`, `setMeta`, and `makeVar.copy` were left unchanged (see verdicts).
+- **Site (b) (`SubvecValue`):** passed `metadata` and `cachedHash` directly into `vectorView` and `subvecOfTrie` so `SubvecCell` is constructed with its final `meta$LKEY` and `hash$LKEY` upfront instead of overwriting them afterwards.
+
+Size impact (`master` `12c8482c` vs. branch, fixed `--runtime-key TESTKEY0`, `gzip -9 -n`):
+- Full runtime `OUT_DIR/js_runtime.js` (`none`/`prepare`): `897,426 -> 896,934` raw (**`-492 B`**), `215,012 -> 214,960` `gzip -9` (**`-52 B`**).
+- Standard-namespaces ESM bundles: `prn` (`28,747`), `math` (`28,480`), `core-protocols` (`69,678`), `baseline-log` (`197`), and `unused-datafy` (`197`) are byte-identical (`+0 B` raw and `gzip -9`); `datafy` `84,703 -> 84,662` (`-41 B` raw, `-3 B` `gzip -9`), `zip` `104,239 -> 104,188` (`-51 B` raw, `+14 B` `gzip -9`), `data` `133,130 -> 133,079` (`-51 B` raw, `-2 B` `gzip -9`), `all-five` `156,016 -> 155,965` (`-51 B` raw, `-18 B` `gzip -9`).
+- Ratchet fixtures (`size_ratchet::emitted_sizes_stay_under_their_ceilings`): **`0/62` grow raw at any level** (`none`/`prepare`: all `62/62` shrink `-492 B` raw; `advanced`: `mapv-count` `68,437 -> 68,348` `-89 B`, `disj-with-meta-all-types` `189,080 -> 189,018` `-62 B`, `cljs-test-one` `160,852 -> 160,800` `-52 B`, `clojure-zip` `-53 B`, `clojure-data` `-53 B`, `std-all-five` `-53 B`, `clojure-datafy` `-43 B`; zero ceilings raised).
+
+### Consumer timings (unreserved, 11 alternated rounds, `advanced`)
+
+Baseline single-binary control-vs-triggered measurement on `master` `12c8482c` (11 alternated rounds, 1-minute load `11.55 -> 13.77` unreserved, `23/23` identical checksums) confirmed that the forward-order trigger (readers warm up -> late write -> timed readers) slowed `a-vec-meta` `1.18x` (`2.41 -> 2.85 ns/op`, non-overlapping vs. no-trigger control) and `b-sv-meta` `1.09x` (`2.40 -> 2.63 ns/op`, non-overlapping), while `a-map-*` and `a-list-*` stayed at `0.97x-1.04x` parity with their no-trigger controls.
+
+Head-to-head comparison of `master` `12c8482c` (`682509320165f14b`) vs. branch (`e7b05a0e05f8b91a`) across **72 rows** (`24` cases x `3` modes: isolated `iso`, forward mixed `mix-fwd` = warmup -> trigger -> timed fwd, reverse mixed `mix-rev` = trigger -> warmup -> timed rev; 11 alternated rounds, 1-minute load `10.99 -> 10.88` unreserved, `24/24` identical checksums, **`0/72` rows non-overlapping slower**):
+
+| Site | Case (`advanced`, 11 alternated rounds, load `10.99 -> 10.88`, unreserved) | N | Isolated base -> branch `ns/op` (ratio) | Mixed fwd base -> branch `ns/op` (min-max, ratio) | Mixed rev base -> branch `ns/op` (ratio) |
+|---|---|---:|---:|---:|---:|
+| (a) | `a-vec-meta` (`(meta v)`) | 2,000,000 | `2.45 -> 2.46` (1.00x) | `2.82 (2.70-2.86) -> 2.43 (2.38-2.45)` (**0.861x**, no overlap) | `2.38 -> 2.40` (1.01x) |
+| (a) | `a-vec-with-meta-nil` (`(with-meta v nil)`) | 1,000,000 | `7.66 -> 7.67` (1.00x) | `8.24 (8.13-8.63) -> 8.25 (8.10-8.84)` (1.00x) | `7.05 -> 7.06` (1.00x) |
+| (a) | `a-vec-conj` (`(conj v i)`) | 500,000 | `18.93 -> 18.01` (0.95x) | `21.83 (21.14-23.10) -> 21.17 (19.84-26.20)` (0.97x) | `18.84 -> 18.34` (0.97x) |
+| (a) | `a-vec-assoc` (`(assoc v 0 i)`) | 500,000 | `15.52 -> 15.73` (1.01x) | `18.03 (17.68-18.70) -> 18.14 (15.90-19.54)` (1.01x) | `15.72 -> 15.45` (0.98x) |
+| (a) | `a-vec-hash` (`(hash v)`) | 1,000,000 | `2.12 -> 2.15` (1.01x) | `1.96 (1.86-1.99) -> 1.97 (1.86-2.02)` (1.01x) | `1.96 -> 1.97` (1.00x) |
+| (a) | `a-vec-eq` (`(= v1 v2)`) | 500,000 | `32.88 -> 32.84` (1.00x) | `32.07 (31.42-34.64) -> 32.16 (30.57-34.32)` (1.00x) | `32.49 -> 32.34` (1.00x) |
+| (a) | `a-vec-with-meta` (`(with-meta v m)`) | 300,000 | `265.7 -> 266.8` (1.00x) | `266.6 (255.5-277.8) -> 264.4 (254.0-284.8)` (0.99x) | `267.0 -> 264.2` (0.99x) |
+| (a) | `a-map-meta` (`(meta am)`) | 2,000,000 | `2.02 -> 2.04` (1.01x) | `1.97 (1.92-2.10) -> 1.95 (1.89-2.00)` (0.99x) | `2.62 -> 2.57` (0.98x) |
+| (a) | `a-map-with-meta-nil` (`(with-meta am nil)`) | 1,000,000 | `6.85 -> 6.85` (1.00x) | `6.29 (6.18-6.37) -> 6.34 (6.20-6.42)` (1.01x) | `6.25 -> 6.24` (1.00x) |
+| (a) | `a-map-with-meta` (`(with-meta am m)`) | 300,000 | `231.8 -> 230.6` (1.00x) | `243.7 (238.9-268.8) -> 244.9 (236.7-253.5)` (1.01x) | `245.4 -> 246.8` (1.01x) |
+| (a) | `a-map-hash` (`(hash am)`) | 1,000,000 | `1.85 -> 1.86` (1.01x) | `1.69 (1.63-1.72) -> 1.69 (1.61-1.71)` (1.00x) | `1.69 -> 1.69` (1.00x) |
+| (a) | `a-map-eq` (`(= am1 am2)`) | 300,000 | `43.95 -> 43.43` (0.99x) | `43.27 (42.94-43.91) -> 43.35 (40.98-59.53)` (1.00x) | `43.22 -> 43.38` (1.00x) |
+| (a) | `a-list-meta` (`(meta ls)`) | 2,000,000 | `2.03 -> 2.04` (1.01x) | `1.99 (1.94-2.59) -> 1.97 (1.90-2.22)` (0.99x) | `1.96 -> 1.97` (1.00x) |
+| (a) | `a-list-hash` (`(hash ls)`) | 1,000,000 | `1.74 -> 1.80` (1.03x) | `1.69 (1.66-1.92) -> 1.69 (1.61-1.85)` (1.00x) | `1.69 -> 1.69` (1.00x) |
+| (a) | `a-list-eq` (`(= ls1 ls2)`) | 300,000 | `35.32 -> 35.15` (1.00x) | `34.40 (33.84-36.21) -> 35.10 (33.94-35.75)` (1.02x) | `34.53 -> 34.09` (0.99x) |
+| (a) | `a-var-meta` (`(meta #'f)`) | 2,000,000 | `6.19 -> 6.12` (0.99x) | `6.42 (6.11-6.56) -> 6.43 (6.36-6.79)` (1.00x) | `6.15 -> 6.16` (1.00x) |
+| (b) | `b-sv-meta` (`(meta sv)`) | 2,000,000 | `2.47 -> 2.46` (1.00x) | `2.63 (2.58-2.73) -> 2.38 (2.36-2.45)` (**0.905x**, no overlap) | `2.39 -> 2.40` (1.00x) |
+| (b) | `b-sv-with-meta-nil` (`(with-meta sv nil)`) | 1,000,000 | `8.23 -> 8.24` (1.00x) | `8.47 (8.35-8.60) -> 8.41 (8.27-8.57)` (0.99x) | `8.24 -> 8.23` (1.00x) |
+| (b) | `b-sv-hash` (`(hash sv)`) | 1,000,000 | `2.17 -> 2.17` (1.00x) | `2.04 (1.99-2.11) -> 2.04 (1.91-2.18)` (1.00x) | `1.96 -> 1.95` (1.00x) |
+| (b) | `b-sv-eq` (`(= sv1 sv2)`) | 300,000 | `211.2 -> 211.9` (1.00x) | `200.1 (193.4-227.8) -> 199.4 (195.5-216.8)` (1.00x) | `201.9 -> 198.3` (0.98x) |
+| (b) | `b-sv-nth` (`(nth sv i)`) | 2,000,000 | `4.92 -> 4.92` (1.00x) | `4.89 (4.74-4.96) -> 4.90 (4.79-5.04)` (1.00x) | `4.87 -> 4.90` (1.01x) |
+| (b) | `b-sv-count` (`(count sv)`) | 2,000,000 | `1.69 -> 1.68` (1.00x) | `1.70 (1.68-1.73) -> 1.68 (1.60-1.70)` (0.99x) | `1.70 -> 1.68` (0.99x) |
+| (b) | `b-sv-reduce` (`(reduce + 0 sv)`) | 300,000 | `16.36 -> 16.19` (0.99x) | `17.24 (16.82-17.51) -> 17.23 (16.77-17.42)` (1.00x) | `15.48 -> 15.92` (1.03x) |
+| (b) | `b-sv-with-meta` (`(with-meta sv m)`) | 300,000 | `270.8 -> 272.4` (1.01x) | `271.4 (266.0-291.9) -> 274.4 (265.3-306.8)` (1.01x) | `266.5 -> 272.0` (1.02x) |
+
+### Verdicts
+
+- **Site (a) — `metaFields` / `setMeta`:** **Split verdict.**
+  - Writing metadata onto newly updated vectors and subvector views via `setMeta` **did** cause V8 field-constness deoptimizations (**12** on vectors, **8** on subvector views) and slowed forward-order `(meta v)` reads by ~16-18% (`2.82` vs. `2.43 ns/op`). Constructing updated vectors and subvector views with their final metadata upfront eliminates all 20 deoptimizations (`12 -> 0` and `8 -> 0`), restores `(meta v)` to isolated speed (`0.861x`, non-overlapping faster), and shrinks the runtime (`-492 B` raw unoptimized, `-41` to `-89 B` across vector-using `advanced` bundles).
+  - By contrast, `metaFields` (used by public constructors for maps, lists, conses, repeats, queues, and chunked seqs) causes **0** field-constness deoptimizations and **no** measurable slowdown (`0.98x-1.03x` across all map and list rows), because those collection types do not create metadata or hash fields in their constructors — so `metaFields` adds properties on a new object shape rather than mutating an existing constant field. No change was made to `metaFields`.
+  - Calling `with-meta` on a `Var` (`a5-var-setmeta`) triggers 3 constness deoptimizations in `metaOf`/`ownMeta`, with negligible timing delta (`6.19` isolated vs. `6.42 ns/op` forward mixed) and would grow non-Var `with-meta` ratchet fixtures if special-cased in `copyWithMeta`; it is left unchanged and tracked alongside the remaining unmeasured late-write candidates (`hashed`, deferred Var `:test` metadata, public field setters, and `subvec`'s `v` field) in `light-cljs-1227`.
+- **Site (b) — `SubvecValue`:** **Cost confirmed and fixed.** Writing metadata and hash onto a freshly built subvector caused **4** V8 field-constness deoptimizations in every case — even when both values were `nil` (`(Subvec. nil v 1 9 nil)`) — and slowed forward-order `(meta sv)` reads by ~9-10% (`2.63` vs. `2.38 ns/op`). Passing metadata and hash directly into subvector construction eliminates all 4 deoptimizations (`4 -> 0`), restores `(meta sv)` to isolated speed (`0.905x`, non-overlapping faster), and shrinks emitted code with `0/72` rows slower across isolated, forward-mixed, and reverse-mixed runs.
+
+

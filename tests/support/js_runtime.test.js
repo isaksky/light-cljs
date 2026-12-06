@@ -3851,3 +3851,85 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.equal(c.get(c.meta(defMeta), c.keyword(null, 'ns')), runtime.symbol(null, 'demo')), true);
   console.log('var_prototype_shared_arities');
 }
+
+{
+  // light-cljs-1220: SubvecValue and vector/subvec conj/assoc/pop/empty
+  // construct cells with their final meta$LKEY and hash$LKEY upfront while
+  // preserving undefined metadata, custom IMeta, error ordering, printing,
+  // and property enumeration order.
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+  const kw = name => c.keyword(null, name);
+  const m = c.arrayMap(kw('tag'), 1, kw('k'), 2);
+  const v = c.vector(10, 20, 30, 40, 50);
+
+  // SubvecValue: vector-view path with map meta, nil meta, undefined meta, and cached hashes.
+  const svPlain = c.subvec(v, 1, 4);
+  const svMap = new c.Subvec(m, v, 1, 4, 777);
+  const svNil = new c.Subvec(null, v, 1, 4, null);
+  const svUndef = new c.Subvec(undefined, v, 1, 4, undefined);
+  assert.equal(c.equal(c.meta(svMap), m), true);
+  assert.equal(c.hash(svMap), 777);
+  assert.equal(c.meta(svNil), null);
+  assert.equal(c.meta(svUndef), undefined);
+  assert.equal(c.prStr(svMap), '[20 30 40]');
+  assert.equal(c.count(svMap), 3);
+  assert.equal(c.nth(svMap, 1), 30);
+  assert.equal(JSON.stringify(svMap), '{}');
+  // Key order on SubvecValue matches SubvecCell construction order + v + slots.
+  const plainKeys = Object.keys(svPlain);
+  const mapKeys = Object.keys(svMap);
+  assert.deepEqual(mapKeys.slice(0, plainKeys.length), plainKeys);
+  assert.equal(mapKeys.length, plainKeys.length + 1);
+
+  // SubvecValue: non-vector getter fallback path preserves metadata and cached hash.
+  const svFallback = new c.Subvec(m, [100, 200, 300, 400], 1, 3, 888);
+  assert.equal(c.equal(c.meta(svFallback), m), true);
+  assert.equal(c.hash(svFallback), 888);
+  assert.equal(c.prStr(svFallback), '[200 300]');
+  assert.equal(c.nth(svFallback, 0), 200);
+
+  // Vector, subvec, and map-entry conj/assoc/pop/empty preserve map and undefined metadata.
+  const vm = c.withMeta(v, m);
+  const vu = c.withMeta(v, undefined);
+  assert.equal(c.equal(c.meta(c.conj(vm, 60)), m), true);
+  assert.equal(c.equal(c.meta(c.assoc(vm, 0, 99)), m), true);
+  assert.equal(c.equal(c.meta(c.assoc(vm, 0, 99, 1, 88)), m), true);
+  assert.equal(c.equal(c.meta(c.pop(vm)), m), true);
+  assert.equal(c.equal(c.meta(c.empty(vm)), m), true);
+  assert.equal(c.prStr(c.empty(vm)), '[]');
+  assert.equal(c.meta(c.conj(vu, 60)), undefined);
+  assert.equal(c.meta(c.assoc(vu, 0, 99)), undefined);
+  assert.equal(c.meta(c.pop(vu)), undefined);
+  assert.equal(c.meta(c.empty(vu)), undefined);
+  // Pop to empty preserves metadata.
+  const v1m = c.withMeta(c.vector(1), m);
+  assert.equal(c.equal(c.meta(c.pop(v1m)), m), true);
+  assert.equal(c.count(c.pop(v1m)), 0);
+
+  // Subvec with metadata: assoc/pop produce VectorViewCell with metadata upfront.
+  const svm = c.withMeta(svPlain, m);
+  const svAssoc = c.assoc(svm, 0, 99);
+  const svPop = c.pop(svm);
+  const svConj = c.conj(svm, 99);
+  assert.equal(c.equal(c.meta(svAssoc), m), true);
+  assert.equal(c.equal(c.meta(svPop), m), true);
+  assert.equal(c.equal(c.meta(svConj), m), true);
+  assert.equal(c.prStr(svAssoc), '[99 30 40]');
+  assert.equal(c.prStr(svPop), '[20 30]');
+  assert.equal(c.prStr(svConj), '[20 30 40 99]');
+
+  // Error-before-meta ordering on invalid assoc/pop.
+  let metaReads = 0;
+  const vErr = rt.extendInstance(c.vector(1, 2), [['cljs.core/IMeta', 0], ['cljs.core/IMeta/-meta', 1, () => { metaReads++; return m; }]], true);
+  assert.throws(() => c.assoc(vErr, 99, 1), /out of bounds/i);
+  assert.throws(() => c.assoc(vErr, 'k', 1), /number/i);
+  assert.equal(metaReads, 0, 'invalid assoc must throw before reading custom IMeta');
+  const vEmptyErr = rt.extendInstance(c.vector(), [['cljs.core/IMeta', 0], ['cljs.core/IMeta/-meta', 1, () => { metaReads++; return m; }]], true);
+  assert.throws(() => c.pop(vEmptyErr), /empty vector/i);
+  assert.equal(metaReads, 0, 'empty pop must throw before reading custom IMeta');
+  const vOk = c.assoc(vErr, 0, 42);
+  assert.equal(metaReads, 1);
+  assert.equal(c.equal(c.meta(vOk), m), true);
+  console.log('post_construction_meta_and_subvec_upfront');
+}

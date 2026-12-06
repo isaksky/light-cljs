@@ -4552,3 +4552,94 @@ fn disj_and_collection_with_meta_condition_set_dissoc_and_copy_units() {
     );
     assert_eq!(execute(&adv_wm.emit_js()), expected_wm);
 }
+
+/// light-cljs-1220: `SubvecValue` constructs `SubvecCell` with its final
+/// `meta$LKEY` and `hash$LKEY` upfront (via `vectorView` / `subvecOfTrie`),
+/// and vector/subvec `conj`/`assoc`/`pop`/`empty` pass `vectorMeta` into
+/// `VectorCell`/`VectorViewCell` construction instead of mutating `meta$LKEY`
+/// via `setMeta` afterwards (eliminating V8 `dependent field type constness
+/// changed` deoptimizations in `meta`, `vectorConj`, `vectorAssoc`, and
+/// `vectorPop`). Behaviour matches across `None`, `Prepare`, and `Advanced`.
+#[test]
+fn subvec_and_vector_updates_construct_meta_and_hash_upfront() {
+    let manifest = manifest();
+    let subvec_unit = manifest.unit(
+        manifest
+            .unit_named("SubvecValue")
+            .expect("SubvecValue unit"),
+    );
+    let subvec_body = &manifest.source()[subvec_unit.body_range.clone()];
+    assert!(
+        !subvec_body.contains(".meta$LKEY =") && !subvec_body.contains(".hash$LKEY ="),
+        "`SubvecValue` must construct `SubvecCell` with meta/hash upfront:\n{subvec_body}"
+    );
+    for unit_name in [
+        "PersistentVectorValue.conj",
+        "PersistentVectorValue.assoc",
+        "vectorPopSlot",
+        "SubvecValue.popSlot",
+        "SubvecValue.assocSlot",
+    ] {
+        let unit = manifest.unit(manifest.unit_named(unit_name).expect(unit_name));
+        assert!(
+            unit.requires.contains(&"vectorMeta"),
+            "`{unit_name}` should pass metadata via `vectorMeta`"
+        );
+        assert!(
+            !unit.requires.contains(&"setMeta"),
+            "`{unit_name}` should not require `setMeta` for post-construction writes"
+        );
+    }
+
+    let source = r#"
+        (let [m {:tag 1 :k 2}
+              v (with-meta [10 20 30 40 50] m)
+              vu (with-meta [10 20 30] js/undefined)
+              sv (with-meta (subvec [10 20 30 40 50] 1 4) m)
+              sv-ctor (cljs.core/Subvec. m [10 20 30 40 50] 1 4 777)
+              sv-nil (cljs.core/Subvec. nil [10 20 30 40 50] 1 4 nil)
+              sv-undef (cljs.core/Subvec. js/undefined [10 20 30 40 50] 1 4 js/undefined)
+              sv-fb (cljs.core/Subvec. m #js [100 200 300 400] 1 3 888)
+              c1 (conj v 60)
+              a1 (assoc v 0 99)
+              a2 (assoc v 0 99 1 88)
+              p1 (pop v)
+              p0 (pop (with-meta [1] m))
+              e1 (empty v)
+              sva (assoc sv 0 99)
+              svp (pop sv)
+              svc (conj sv 99)]
+          (js/console.log
+            (pr-str
+              [(meta c1) c1
+               (meta a1) a1
+               (meta a2) a2
+               (meta p1) p1
+               (meta p0) p0
+               (meta e1) e1
+               (undefined? (meta (conj vu 40)))
+               (undefined? (meta (assoc vu 0 99)))
+               (undefined? (meta (pop vu)))
+               (undefined? (meta (empty vu)))
+               (meta sva) sva
+               (meta svp) svp
+               (meta svc) svc
+               (meta sv-ctor) (hash sv-ctor) sv-ctor
+               (meta sv-nil) sv-nil
+               (undefined? (meta sv-undef)) sv-undef
+               (meta sv-fb) (hash sv-fb) sv-fb])))
+    "#;
+    let none_out = execute(&terse(source, OptimizationLevel::None));
+    let prep_out = execute(&terse(source, OptimizationLevel::Prepare));
+    let adv_out = execute(&terse(source, OptimizationLevel::Advanced));
+    assert_eq!(prep_out, none_out);
+    assert_eq!(adv_out, none_out);
+    assert!(
+        none_out.contains("{:tag 1, :k 2} 777 [20 30 40]"),
+        "unexpected output: {none_out}"
+    );
+    assert!(
+        none_out.contains("{:tag 1, :k 2} 888 [200 300]"),
+        "unexpected output: {none_out}"
+    );
+}
