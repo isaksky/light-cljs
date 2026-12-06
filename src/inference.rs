@@ -1312,8 +1312,19 @@ impl ProgramFacts {
                             | CoreFnId::EductionType
                             | CoreFnId::EductionFactory
                             | CoreFnId::ArrayChunk
-                            | CoreFnId::ChunkedFirstProtocol,
+                            | CoreFnId::ChunkedFirstProtocol
+                            | CoreFnId::DropFirstProtocol,
                         ) if full && emitted[index] => {
+                            implements_reduce = true;
+                        }
+                        ExprKind::MethodCall { method, .. }
+                            if full && emitted[index] && method == "chunk" =>
+                        {
+                            implements_reduce = true;
+                        }
+                        ExprKind::Property { property, .. }
+                            if full && emitted[index] && property == "chunk" =>
+                        {
                             implements_reduce = true;
                         }
                         ExprKind::CoreFn(CoreFnId::ChunkFirst | CoreFnId::Chunk)

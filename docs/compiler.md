@@ -267,7 +267,9 @@ metadata through `collectionWithMeta` (deferring function targets to
 kept), so non-function metadata sites do not retain `fnWithMeta` or `apply`
 (`light-cljs-1202`). Similarly, when `vec` is not replaced, core protocol slots
 are runtime-only, and no emitted program code implements `IVector`, `IMapEntry`,
-`IReduce`, or `IIterable` or constructs an `Eduction` or `ArrayChunk`,
+`IReduce`, or `IIterable`, constructs an `Eduction` or `ArrayChunk`, calls
+`-chunked-first`/`-drop-first`/`.chunk`/`.-chunk`, or lets a `chunk-first`/
+`chunk` value escape,
 single-argument `(vec x)` calls route through `vecDirect`, which returns
 unannotated vectors/subvectors directly, collects items into a packed array via
 its own walk (map-entry/JS-array `for..of`, conditional `makeMap.vec` and

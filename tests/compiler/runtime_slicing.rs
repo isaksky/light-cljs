@@ -2138,7 +2138,26 @@ fn vec_keeps_general_path_when_direct_proof_is_missing() {
         ),
         (
             "array-chunk (IReduce, not ISeqable) keeps general vec path",
-            r#"(pr-str (vec (array-chunk #js [1 2 3])))"#,
+            r#"(pr-str [(vec (array-chunk #js [1 2 3])) (vec (array-chunk #js [1 2 3 4 5] 1 3))])"#,
+        ),
+        (
+            "chunk-buffer chunk escaping to vec keeps general vec path",
+            r#"(let [b (chunk-buffer 32)]
+                 (chunk-append b 1)
+                 (chunk-append b 2)
+                 (pr-str (vec (chunk b))))"#,
+        ),
+        (
+            "ChunkBuffer .chunk method passed to vec keeps general vec path",
+            r#"(let [b (chunk-buffer 32)]
+                 (chunk-append b 1)
+                 (chunk-append b 2)
+                 (pr-str (vec (.chunk b))))"#,
+        ),
+        (
+            "ChunkedCons .-chunk field passed to vec keeps general vec path",
+            r#"(let [s (seq (for [x (range 6) :when (even? x)] x))]
+                 (pr-str (vec (.-chunk s))))"#,
         ),
         (
             "direct chunk-first passed to vec keeps general vec path",
@@ -2193,6 +2212,120 @@ fn vec_keeps_general_path_when_direct_proof_is_missing() {
         );
         same_at_every_level(source);
     }
+}
+
+/// light-cljs-1213: every `ArrayChunk` consumer (`reduce` with/without init,
+/// `reduced` early exit, `count`, `nth` in/out of range, `-drop-first`,
+/// `chunk-cons`/`chunk-rest`/`chunk-next`, `doseq`, `for`, `vec`, `into`,
+/// `mapv`) respects both `off` and `end` at `none`, `prepare`, and `advanced`,
+/// including partial and empty `chunk-buffer` chunks.
+#[test]
+fn array_chunk_respects_offset_and_end_at_every_level() {
+    let source = r#"
+      (let [a #js [1 2 3 4 5]
+            c-full (array-chunk a)
+            c-off (array-chunk a 1)
+            c-end (array-chunk a 0 3)
+            c-mid (array-chunk a 1 3)
+            c-one (array-chunk #js [1 9 3] 1 2)
+            c-empty-arr (array-chunk #js [])
+            c-empty-0 (array-chunk a 0 0)
+            c-empty-mid (array-chunk a 2 2)
+            c-empty-end (array-chunk a 5 5)
+            c-nil-false (array-chunk #js [:before nil false :after] 1 3)
+            b-part (doto (chunk-buffer 32) (chunk-append 1) (chunk-append 2))
+            c-part (chunk b-part)
+            c-buf-empty (chunk (chunk-buffer 32))
+            s-walk (chunk-cons c-mid (chunk-cons c-part (list 9)))
+            s-for-part (seq (for [x (range 10) :when (even? x)] x))
+            c-for-part (chunk-first s-for-part)
+            seen-3 (atom [])
+            seen-2 (atom [])
+            r3 (reduce (fn [acc x]
+                         (swap! seen-3 conj x)
+                         (if (= x 3) (reduced [:stop acc]) (+ acc x)))
+                       0
+                       (array-chunk a 1 4))
+            r2 (reduce (fn [acc x]
+                         (swap! seen-2 conj x)
+                         (if (= x 3) (reduced [:stop acc]) (+ acc x)))
+                       (array-chunk a 1 4))
+            one-calls (atom 0)
+            r-one (reduce (fn [acc x] (swap! one-calls inc) (+ acc x)) c-one)
+            doseq-out (atom [])
+            _ (doseq [x s-walk] (swap! doseq-out conj x))
+            for-out (vec (for [x s-walk] (* x 10)))
+            d1 (-drop-first c-mid)
+            d2 (-drop-first d1)
+            d-err (try (-drop-first d2) (catch js/Error e (.-message e)))]
+        (pr-str
+          [[:counts [(count c-full) (count c-off) (count c-end) (count c-mid)
+                     (count c-one) (count c-empty-arr) (count c-empty-0)
+                     (count c-empty-mid) (count c-empty-end)
+                     (count c-part) (count c-buf-empty) (count c-for-part)]]
+           [:reduce-no-init [(reduce + c-full) (reduce + c-off) (reduce + c-end)
+                             (reduce + c-mid) (reduce + c-one) (reduce + c-empty-arr)
+                             (reduce + c-empty-0) (reduce + c-empty-mid)
+                             (reduce + c-empty-end) (reduce + c-part)
+                             (reduce + c-buf-empty) (reduce + c-for-part)]]
+           [:reduce-init [(reduce + 10 c-full) (reduce + 10 c-off) (reduce + 10 c-end)
+                          (reduce + 10 c-mid) (reduce + 10 c-one) (reduce + 10 c-empty-arr)
+                          (reduce + 10 c-empty-0) (reduce + 10 c-empty-mid)
+                          (reduce + 10 c-empty-end) (reduce + 10 c-part)
+                          (reduce + 10 c-buf-empty) (reduce + 10 c-for-part)]]
+           [:reduced [r3 @seen-3 r2 @seen-2 r-one @one-calls]]
+           [:vec [(vec c-full) (vec c-off) (vec c-end) (vec c-mid) (vec c-one)
+                  (vec c-empty-arr) (vec c-empty-0) (vec c-empty-mid) (vec c-empty-end)
+                  (vec c-nil-false) (vec c-part) (vec c-buf-empty) (vec c-for-part)]]
+           [:into [(into [] c-mid) (into [0] c-part) (into [:keep] c-empty-mid)
+                   (into [] c-buf-empty)]]
+           [:mapv [(mapv inc c-mid) (mapv #(* % 10) c-part) (mapv inc c-empty-mid)
+                   (mapv inc c-buf-empty)]]
+           [:nth [(nth c-mid 0) (nth c-mid 1) (nth c-mid 2) (nth c-mid 10)
+                  (nth c-mid 0 :x) (nth c-mid 1 :x)
+                  (nth c-mid 2 :x) (nth c-mid -1 :x) (nth c-empty-mid 0 :x)
+                  (nth c-part 0 :x) (nth c-part 1 :x) (nth c-part 2 :x)
+                  (nth c-buf-empty 0 :x)]]
+           [:drop [(count d1) (vec d1) (reduce + d1) (reduce + 10 d1)
+                   (count d2) (vec d2) (reduce + d2) (reduce + 10 d2) d-err]]
+           [:walk [(first s-walk) (vec (rest s-walk)) (vec (next s-walk))
+                   (vec (chunk-first s-walk)) (vec (chunk-rest s-walk))
+                   (vec (chunk-next s-walk)) (chunk-next (chunk-cons c-mid nil))
+                   (vec s-walk) (into [] s-walk) (mapv inc s-walk)
+                   (reduce + s-walk) (reduce + 10 s-walk)]]
+           [:doseq-for [@doseq-out for-out]]]))"#;
+
+    let expected = concat!(
+        "[[:counts [5 4 3 2 1 0 0 0 0 2 0 5]] ",
+        "[:reduce-no-init [15 14 6 5 9 0 0 0 0 3 0 20]] ",
+        "[:reduce-init [25 24 16 15 19 10 10 10 10 13 10 30]] ",
+        "[:reduced [[:stop 2] [2 3] [:stop 2] [3] 9 0]] ",
+        "[:vec [[1 2 3 4 5] [2 3 4 5] [1 2 3] [2 3] [9] [] [] [] [] [nil false] [1 2] [] [0 2 4 6 8]]] ",
+        "[:into [[2 3] [0 1 2] [:keep] []]] ",
+        "[:mapv [[3 4] [10 20] [] []]] ",
+        "[:nth [2 3 4 nil 2 3 :x :x :x 1 2 :x :x]] ",
+        "[:drop [1 [3] 3 13 0 [] 0 10 \"-drop-first of empty chunk\"]] ",
+        "[:walk [2 [3 1 2 9] [3 1 2 9] [2 3] [1 2 9] [1 2 9] nil [2 3 1 2 9] [2 3 1 2 9] [3 4 2 3 10] 17 27]] ",
+        "[:doseq-for [[2 3 1 2 9] [20 30 10 20 90]]]]",
+    );
+    assert_eq!(same_at_every_level(source).trim(), expected);
+
+    // Also verify `vecDirect` remains enabled for `for` producing a partial
+    // chunk inside `ChunkedCons`, and respects its `end` bound.
+    let direct_partial = r#"(pr-str (vec (for [x (range 10) :when (even? x)] x)))"#;
+    let adv = prepared(direct_partial, OptimizationLevel::Advanced);
+    let units = embedded(&adv);
+    assert!(units.contains(&"vecDirect"), "{}", adv.retention());
+    assert!(!units.contains(&"vec"), "{}", adv.retention());
+    assert_eq!(same_at_every_level(direct_partial).trim(), "[0 2 4 6 8]");
+
+    // Verify exact values for `.chunk` and `.-chunk` escaping to `vec` across
+    // all levels (both disable `vecDirect`).
+    let method_chunk = r#"(let [b (chunk-buffer 32)] (chunk-append b 1) (chunk-append b 2) (pr-str (vec (.chunk b))))"#;
+    assert_eq!(same_at_every_level(method_chunk).trim(), "[1 2]");
+    let prop_chunk =
+        r#"(let [s (seq (for [x (range 6) :when (even? x)] x))] (pr-str (vec (.-chunk s))))"#;
+    assert_eq!(same_at_every_level(prop_chunk).trim(), "[0 2 4]");
 }
 
 /// light-cljs-1203: `vecDirect` routing produces identical behaviour and drops

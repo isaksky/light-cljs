@@ -3164,17 +3164,17 @@
     while (n === -1 || i++ < n) { init = step ? step(init, item) : rf.call(null, init, item); if (isReduced(init)) return reducedValue(init); }
     return init;
   }
-  //@unit chunkReduce requires: fixedFn2, isReduced, reducedValue, seqReduce
-  // An array chunk's items from its offset; a range's chunk, whose `step`
-  // is a number, has no items of its own: the walk of its seq, as the old
-  // path.
+  //@unit chunkReduce requires: call0, fixedFn2, isReduced, reducedValue, seqReduce
+  // An array chunk's items from `off` to `end`; a range's chunk (numeric
+  // `step`) walks its seq.
   function chunkReduce(chunk, rf, init, arity) {
     if (chunk.step$LKEY !== null) return seqReduce(chunk, rf, init, arity);
+    const arr = chunk.arr$LKEY, end = chunk.end$LKEY;
     let i = chunk.off$LKEY;
-    if (arity === 2) init = chunk.arr$LKEY[i++];
+    if (arity === 2) { if (!(i < end)) return call0(rf); init = arr[i++]; }
     const step = fixedFn2(rf);
-    for (; i < chunk.arr$LKEY.length; i++) {
-      init = step ? step(init, chunk.arr$LKEY[i]) : rf.call(null, init, chunk.arr$LKEY[i]);
+    for (; i < end; i++) {
+      init = step ? step(init, arr[i]) : rf.call(null, init, arr[i]);
       if (isReduced(init)) return reducedValue(init);
     }
     return init;

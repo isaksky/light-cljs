@@ -1618,8 +1618,9 @@ collection's host-facing methods only where it builds another kind of seq.
   replaced, core protocol slots are runtime-only
   (`ProgramFacts::core_slots_runtime_only`), and no emitted program code
   implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable` or references
-  `eduction`/`Eduction`, `array-chunk`/`ArrayChunk`, `-chunked-first`, or an
-  escaping `chunk-first`/`chunk`, single-argument `(vec x)` calls route to
+  `eduction`/`Eduction`, `array-chunk`/`ArrayChunk`, `-chunked-first`,
+  `-drop-first`, `.chunk`/`.-chunk`, or an escaping `chunk-first`/`chunk`,
+  single-argument `(vec x)` calls route to
   `vecDirect` (`Emitter::direct_vec`). It returns unannotated persistent
   vectors and subvectors directly (clearing metadata via `collectionWithMeta`
   when present), collects items into a packed array via its own walk
@@ -1634,9 +1635,9 @@ collection's host-facing methods only where it builds another kind of seq.
   `IReduce` or `IIterable`, or an escaping `chunk-first`/`chunk` (as well as
   core protocol extensions, direct core slot writes, custom
   `IVector`/`IMapEntry` implementations, `eduction`, `array-chunk`,
-  `-chunked-first`, first-class `vec` values, or replaced `vec`), turns the
-  direct path off for the entire program and keeps the general `vec` path
-  (`into(vector(), value)`).
+  `-chunked-first`, `-drop-first`, `.chunk`/`.-chunk`, first-class `vec`
+  values, or replaced `vec`), turns the direct path off for the entire program
+  and keeps the general `vec` path (`into(vector(), value)`).
 - **Host-facing methods.** Without protocol implementations a vector answers
   iteration, `indexOf`, `lastIndexOf` and its `cnt` field from its items as
   `seq` walks them (`vectorStorage`, which includes the tail that the public

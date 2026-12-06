@@ -180,8 +180,8 @@ fn public_chunk_constructors_retain_backing_storage_and_custom_protocol_demand()
           (assert (= (hash '(9 4)) (hash s) (.-__hash s)))
           (assert (= 123 (hash (ChunkedCons. c nil nil 123))))
           (assert (= {:b 2} (meta (with-meta s {:b 2}))))
-          (assert (= 12 (reduce + c)))
-          (assert (= 22 (reduce + 10 c)))
+          (assert (= 9 (reduce + c)))
+          (assert (= 19 (reduce + 10 c)))
           (assert (= 2 (.add b 8))) (assert (= 2 (count b)))
           (assert (= 8 (nth (.chunk b) 1))) (assert (nil? (.-buf b)))
           true))
@@ -198,6 +198,20 @@ fn public_chunk_constructors_retain_backing_storage_and_custom_protocol_demand()
             s (chunk-cons c nil) before @events]
         [before (identical? c (chunk-first s)) (first s) @events (chunk-next s)])"#,
         "[[:count] true 7 [:count :nth] nil]",
+    );
+    both(
+        r#"
+      (defn bounds-witness []
+        [(vec (array-chunk #js [1 2 3 4 5] 1 3))
+         (let [b (chunk-buffer 32)]
+           (chunk-append b 1)
+           (chunk-append b 2)
+           (vec (chunk b)))
+         (reduce + (array-chunk #js [1 2 3 4 5] 2 2))
+         (reduce + 10 (array-chunk #js [1 2 3 4 5] 2 2))])
+      (defmacro bounds-phase [] (bounds-witness))
+      [(bounds-witness) (bounds-phase)]"#,
+        "[[[2 3] [1 2] 0 10] [[2 3] [1 2] 0 10]]",
     );
 }
 
