@@ -1099,3 +1099,100 @@ fn clojure_zip_drops_into_and_transients_at_advanced() {
     }
     assert_eq!(printed(&prepared.emit_js()), fixture.printed);
 }
+
+/// light-cljs-1214: decoupling `recordMethods.dissoc` from `into` via
+/// manifest-selected `recordDissoc.direct` (`unless: into`) removes the last
+/// `into` root in `std-all-five`, so at `Advanced` it selects both
+/// `recordDissoc.direct` and `seqToMap.direct` and drops `recordDissoc.into`,
+/// `seqToMap.into`, `into`, `transduce`, `transient`, `persistentBang`,
+/// `conjBangOwn`, and map/set transient machinery completely.
+#[test]
+fn std_all_five_selects_seq_to_map_direct_and_drops_into_at_advanced() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "std-all-five")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let report = prepared.retention();
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    for expected in [
+        "recordMethods.dissoc",
+        "recordDissoc",
+        "recordDissoc.direct",
+        "seqToMap",
+        "seqToMap.direct",
+        "vecDirect",
+    ] {
+        assert!(
+            units.contains(&expected),
+            "expected `{expected}` in std-all-five:\n{report}"
+        );
+    }
+    for forbidden in [
+        "recordDissoc.into",
+        "seqToMap.into",
+        "into",
+        "transduce",
+        "transient",
+        "persistentBang",
+        "conjBangOwn",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "makeMap.assocTransient",
+        "makeMap.persist",
+        "makeMap.conjTransient",
+        "makeSet.conjTransient",
+    ] {
+        assert!(
+            !units.contains(&forbidden),
+            "std-all-five should drop `{forbidden}`:\n{report}"
+        );
+    }
+    assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+}
+
+/// light-cljs-1214: when a program keeps `into` for other reasons (such as
+/// `record-dissoc-with-into`), `recordMethods.dissoc` selects the 1-line
+/// `recordDissoc.into` body and omits `recordDissoc.direct` completely.
+#[test]
+fn record_dissoc_with_into_reuses_into_at_advanced() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "record-dissoc-with-into")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let report = prepared.retention();
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    for expected in [
+        "recordMethods.dissoc",
+        "recordDissoc",
+        "recordDissoc.into",
+        "into",
+    ] {
+        assert!(
+            units.contains(&expected),
+            "expected `{expected}` in record-dissoc-with-into:\n{report}"
+        );
+    }
+    assert!(
+        !units.contains(&"recordDissoc.direct"),
+        "record-dissoc-with-into should drop `recordDissoc.direct`:\n{report}"
+    );
+    assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+}
