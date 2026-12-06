@@ -34,13 +34,15 @@ read); duplicate virtual paths report an ambiguous namespace error; a `.lcljs`
 or `.cljs` runtime half pairs with a same-named `.cljc` compile-time half as a
 two-file namespace; and `.lcljs` and `.cljc` files allow reader conditionals
 selecting `:lcljs`, `:cljs`, and `:default` in source order. It then prepares
-the application at the chosen level and emits the JavaScript. Macros expand in the browser's own engine
-(below): the module embeds no JavaScript engine. `compile_chunks(paths, sources, entry,
-optimize, warnings, pseudo_names, size_report)` compiles the same way into a
-chunked build, the CLI's `--out-dir` ([docs/compiler.md, "Chunked
-builds"](../docs/compiler.md#chunked-builds)): its result holds the file
-names (`files`), their ES modules (`chunks`) and `chunks.json` (`manifest`)
-instead of `js`. The page does not call it yet.
+the application at the chosen level and emits the JavaScript. Adding or
+renaming a file in `app.js` validates the path through `namespaceFromPath` and
+refuses extensions other than `.lcljs`, `.cljs`, and `.cljc`. Macros expand in
+the browser's own engine (below): the module embeds no JavaScript engine.
+`compile_chunks(paths, sources, entry, optimize, warnings, pseudo_names,
+size_report)` compiles the same way into a chunked build, the CLI's `--out-dir`
+([docs/compiler.md, "Chunked builds"](../docs/compiler.md#chunked-builds)):
+its result holds the file names (`files`), their ES modules (`chunks`) and
+`chunks.json` (`manifest`) instead of `js`. The page does not call it yet.
 
 The page never runs the compiler on its own thread. It compiles the wasm
 module once (`WebAssembly.compileStreaming`) and hands it to

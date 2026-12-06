@@ -163,16 +163,25 @@ function selectFile(index) {
 function addFile() {
   const path = prompt("File path (.lcljs, .cljs, or .cljc; namespace dots become directories, hyphens underscores):", "demo/util.cljs");
   if (!path) return;
+  const parsed = namespaceFromPath(path);
+  if (!parsed.ok) {
+    setStatus(parsed.error, true);
+    return;
+  }
   if (state.files.some((file) => file.path === path)) return selectFile(state.files.findIndex((f) => f.path === path));
-  const ns = namespaceFromPath(path);
-  state.files.push({ path, source: `(ns ${ns})\n\n` });
+  state.files.push({ path, source: `(ns ${parsed.namespace})\n\n` });
   save();
   selectFile(state.files.length - 1);
 }
 
 function renameFile(index) {
-  const path = prompt("New path:", state.files[index].path);
+  const path = prompt("New path (.lcljs, .cljs, or .cljc):", state.files[index].path);
   if (!path || path === state.files[index].path) return;
+  const parsed = namespaceFromPath(path);
+  if (!parsed.ok) {
+    setStatus(parsed.error, true);
+    return;
+  }
   state.files[index].path = path;
   save();
   renderTabs();

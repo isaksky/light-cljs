@@ -36,9 +36,21 @@
 // onerror) running compiler-worker.js; `module` is the compiled
 // WebAssembly.Module. check.mjs passes a Node worker_threads adapter.
 export const DEADLINE_MS = 10_000;
-// Derives an initial namespace symbol from a virtual playground file path.
+// Validates a virtual playground file path and derives its initial namespace
+// symbol. Returns { ok: true, namespace } for .lcljs/.cljs/.cljc paths, or
+// { ok: false, error } for unsupported extensions (such as .clj).
 export function namespaceFromPath(path) {
-  return path.replace(/\.(?:lcljs|cljs|cljc)$/, "").replace(/\//g, ".").replace(/_/g, "-");
+  const match = /^((?:[^/]+\/)*[^/]+)\.(?:lcljs|cljs|cljc)$/.exec(path);
+  if (!match) {
+    return {
+      ok: false,
+      error: `Unsupported file path "${path}": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)`,
+    };
+  }
+  return {
+    ok: true,
+    namespace: match[1].replace(/\//g, ".").replace(/_/g, "-"),
+  };
 }
 // The compiler starts its clock after the worker posts "started".
 const GRACE_MS = 250;
