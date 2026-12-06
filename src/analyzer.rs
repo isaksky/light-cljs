@@ -10446,33 +10446,30 @@ impl Analyzer<'_> {
     }
 
     /// Target of `(resolve 'sym)`: probes for a local or Var without falling
-    /// back to a host `JsGlobal` under `warning_mode`, and suppresses
-    /// `undeclared-ns`, `undeclared-var`, and `private-var-access` warnings
-    /// (matching upstream `resolve` and Var literals `#'ns/private`), while
-    /// preserving non-probe warnings such as `js-shadowed-by-local`.
+    /// back to a host `JsGlobal` under `warning_mode`, and inherits
+    /// `existence_target`'s suppression of `undeclared-ns`, `undeclared-var`,
+    /// and `private-var-access` warnings (matching upstream `resolve` and Var
+    /// literals `#'ns/private`), while preserving non-probe warnings such as
+    /// `js-shadowed-by-local`.
     fn resolve_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
         let saved_warning_mode = self.options.warning_mode;
-        let warnings_len = self.warnings.len();
         self.options.warning_mode = false;
         let resolved = self.existence_target(node);
         self.options.warning_mode = saved_warning_mode;
-        let mut kept = warnings_len;
-        for i in warnings_len..self.warnings.len() {
-            if !matches!(
-                self.warnings[i].kind,
-                "undeclared-ns" | "undeclared-var" | "private-var-access"
-            ) {
-                self.warnings.swap(kept, i);
-                kept += 1;
-            }
-        }
-        self.warnings.truncate(kept);
         resolved
     }
 
+    /// Target of `(exists? sym)` (and `(resolve 'sym)` with `warning_mode`
+    /// temporarily disabled): resolves `node` or reserves an undeclared global,
+    /// suppressing `undeclared-ns`, `undeclared-var`, and `private-var-access`
+    /// probe warnings (matching upstream `exists?`, `resolve`, and Var literals
+    /// `#'ns/private`) while preserving non-probe warnings such as
+    /// `js-shadowed-by-local`. Under `warning_mode`, `exists?` retains its
+    /// host-global fallback for unloaded namespaces.
     fn existence_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
         let name = self.spelling(node).to_owned();
-        match self.resolve(node, &name) {
+        let warnings_len = self.warnings.len();
+        let resolved = match self.resolve(node, &name) {
             Ok(value) => Ok(value),
             Err(AnalysisError {
                 kind: AnalysisErrorKind::UnresolvedSymbol(_),
@@ -10487,7 +10484,19 @@ impl Analyzer<'_> {
                 Ok(ExprKind::Global(global))
             }
             Err(error) => Err(error),
+        };
+        let mut kept = warnings_len;
+        for i in warnings_len..self.warnings.len() {
+            if !matches!(
+                self.warnings[i].kind,
+                "undeclared-ns" | "undeclared-var" | "private-var-access"
+            ) {
+                self.warnings.swap(kept, i);
+                kept += 1;
+            }
         }
+        self.warnings.truncate(kept);
+        resolved
     }
 
     fn exists_form(

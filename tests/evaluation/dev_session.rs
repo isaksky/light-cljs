@@ -1882,16 +1882,13 @@ fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
         eval_print(&mut session, "(require '[demo.core :as d])"),
         "nil"
     );
-    // Pins existing master behaviour where `exists?` on a not-yet-defined name
-    // warns `undeclared-var` in warning mode (tracked in light-cljs-1226); the
-    // later `(->Foo 1)` and `(map->Foo {:x 2})` calls must not warn.
-    assert_eq!(
-        warnings.borrow().len(),
-        2,
-        "expected warnings only for the two pre-defrecord exists? probes: {:#?}",
+    // `exists?` probes suppress `undeclared-var`, and the later `(->Foo 1)`
+    // and `(map->Foo {:x 2})` calls resolve cleanly without warnings.
+    assert!(
+        warnings.borrow().is_empty(),
+        "expected no warnings on pre-defrecord exists? probes or factory calls: {:#?}",
         warnings.borrow()
     );
-    warnings.borrow_mut().clear();
     assert_eq!(
         eval_print(
             &mut session,
@@ -1902,6 +1899,8 @@ fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
     assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
 
     // Reloading without `defrecord Foo` must unbind `->Foo` and `map->Foo`.
+    // Probing the unbound names with `exists?` stays quiet, while calling one
+    // directly still warns `undeclared-var` and fails.
     *source.borrow_mut() = "(ns demo.core)\n(def kept :ok)\n".to_owned();
     assert_eq!(
         eval_print(&mut session, "(require '[demo.core :as d] :reload)"),
@@ -1914,8 +1913,20 @@ fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
         ),
         "[:ok false false]"
     );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    assert!(session.eval_string("(d/->Foo 1)").is_err());
+    assert!(
+        warnings
+            .borrow()
+            .iter()
+            .any(|w| w.contains("Use of undeclared Var demo.core/->Foo [undeclared-var]")),
+        "{:#?}",
+        warnings.borrow()
+    );
+    warnings.borrow_mut().clear();
 
-    // Reloading with `exists?` before `defrecord Foo` again must rebind cleanly.
+    // Reloading with `exists?` before `defrecord Foo` again must rebind cleanly
+    // with no warnings.
     *source.borrow_mut() = "(ns demo.core)\n\
          (def before (array))\n\
          (.push before (exists? demo.core/->Foo))\n\
@@ -1928,7 +1939,7 @@ fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
         eval_print(&mut session, "(require '[demo.core :as d] :reload)"),
         "nil"
     );
-    warnings.borrow_mut().clear();
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
     assert_eq!(
         eval_print(
             &mut session,
