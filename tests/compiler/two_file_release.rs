@@ -1654,20 +1654,23 @@ fn var_source_location_metadata_differs_and_names_each_half() {
 
     let one_out = eval_js(&one_js);
     let two_out = eval_js(&two_js);
+    let one_cljc = light_cljs::canonical_path::canonicalize(one_dir.join("foo.cljc")).unwrap();
+    let two_cljc = light_cljs::canonical_path::canonicalize(two_dir.join("foo.cljc")).unwrap();
+    let two_cljs = light_cljs::canonical_path::canonicalize(two_dir.join("foo.cljs")).unwrap();
     assert_eq!(
         one_out,
         format!(
             "[{:?} {:?} 2 3]\n",
-            one_dir.join("foo.cljc").to_str().unwrap(),
-            one_dir.join("foo.cljc").to_str().unwrap()
+            one_cljc.to_str().unwrap(),
+            one_cljc.to_str().unwrap()
         )
     );
     assert_eq!(
         two_out,
         format!(
             "[{:?} {:?} 2 2]\n",
-            two_dir.join("foo.cljc").to_str().unwrap(),
-            two_dir.join("foo.cljs").to_str().unwrap()
+            two_cljc.to_str().unwrap(),
+            two_cljs.to_str().unwrap()
         )
     );
 }
