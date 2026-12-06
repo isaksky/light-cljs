@@ -2444,4 +2444,23 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         removed: [0, 0, 0],
         printed: "2\nnull\n",
     },
+    // `vary-meta` kept as a first-class value alongside fixed-arity calls
+    // (light-cljs-1204): pins that a program keeping `vary-meta` as a value
+    // does not pay for both `rt$varyMeta` and lowered call sites.
+    NamespaceFixture {
+        name: "vary-meta-as-value",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (let [g vary-meta
+                   a (g [1 2] assoc :a 1)
+                   b (vary-meta [3 4] assoc :b 2)]
+               (js/console.log (:a (meta a)) (:b (meta b))))
+             nil",
+        )],
+        ceilings: [911_000, 911_000, 70_000],
+        removed: [0, 0, 0],
+        printed: "1 2\nnull\n",
+    },
 ];

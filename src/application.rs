@@ -1,6 +1,9 @@
 //! Conservative, optional application preparation over Rust semantic IR.
 //! Compile-time unit emission never enters this boundary.
-use crate::analyzer::{CoreFnId, ExprId, ExprKind, GlobalId, JsGlobalId, Program};
+use crate::analyzer::{
+    CoreFnId, Expr, ExprContext, ExprId, ExprKind, GlobalId, JsGlobalId, LocalBinding, LocalId,
+    Program,
+};
 use crate::call_shapes::{CallShapes, FunctionShape};
 use crate::compiler_data::CompilerLiteralKind;
 use crate::core_operations::{Calls, Purity, Type};
@@ -872,7 +875,7 @@ pub fn prepare_owned_application_with_slots(
     }
     let Retained {
         top,
-        candidates,
+        mut candidates,
         pinned,
         raw,
         removed: _,
@@ -901,7 +904,16 @@ pub fn prepare_owned_application_with_slots(
             let check: Vec<ExprId> = check.into_iter().map(|(id, _)| id).collect();
             debug_assert_eq!(top, check);
         }
-        let facts = ProgramFacts::new(&prepared.program, &top);
+        let mut facts = ProgramFacts::new(&prepared.program, &top);
+        if facts.has_vary_meta()
+            && !facts.replaced(CoreFnId::VaryMeta)
+            && !facts.replaced(CoreFnId::WithMeta)
+            && !facts.replaced(CoreFnId::Meta)
+            && lower_vary_meta(&mut prepared.program, &facts) > 0
+        {
+            candidates.resize(prepared.program.exprs.len(), false);
+            facts = ProgramFacts::new(&prepared.program, &top);
+        }
         prepared.replaced_core = facts.replaced_names();
         // Parameters of closed functions join the arguments of their calls
         // (light-cljs-229). Which functions are closed needs no types, so it is
@@ -978,6 +990,381 @@ pub fn prepare_owned_application_with_slots(
     prepared.stats.retained_globals = prepared.globals.iter().filter(|b| **b).count();
     prepared.stats.specialized_calls += prepared.calls.len();
     prepared
+}
+
+/// Lower fixed-arity `(vary-meta x f a1 ... an)` calls (`args.len()` in `2..=21`)
+/// at `Advanced` into single-evaluation `(with-meta x' (f' (meta x') a1' ... an'))`
+/// when `vary-meta`, `with-meta`, and `meta` are not replaced and `vary-meta`
+/// does not escape as a value (or appear at an unlowered arity).
+///
+/// Keeping `f` directly in callee position when it is immutable (such as an
+/// unreplaced `CoreFn` like `assoc`, a keyword, a top-level `defn`, a stable
+/// local, or a `fn` literal) prevents `f` from escaping as a `NameUse::Value`
+/// root and drops `rt$varyMeta` / `apply`, while routing the resulting
+/// `with-meta` through `collectionWithMeta` whenever `x` is proven non-function.
+fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
+    let mut visited = vec![false; program.exprs.len()];
+    let mut pending = vec![program.root];
+    let mut calls = Vec::new();
+    while let Some(id) = pending.pop() {
+        if std::mem::replace(&mut visited[id.0], true) {
+            continue;
+        }
+        match &program.exprs[id.0].kind {
+            ExprKind::Call { callee, args }
+                if matches!(
+                    program.exprs[callee.0].kind,
+                    ExprKind::CoreFn(CoreFnId::VaryMeta)
+                ) && (2..=21).contains(&args.len()) =>
+            {
+                calls.push(id);
+                for &arg in args {
+                    if !visited[arg.0] {
+                        pending.push(arg);
+                    }
+                }
+            }
+            ExprKind::CoreFn(CoreFnId::VaryMeta) => {
+                // `vary-meta` escapes as a value or is called at an unlowered
+                // arity: leave fixed-arity sites as `rt$varyMeta` so the bundle
+                // does not pay for both forms.
+                return 0;
+            }
+            kind => {
+                visit_children(kind, |child| {
+                    if !visited[child.0] {
+                        pending.push(child);
+                    }
+                });
+            }
+        }
+    }
+    if calls.is_empty() {
+        return 0;
+    }
+
+    let mutable_locals = scan_mutable_locals(program);
+    let top_defined_once = |global: GlobalId| match facts.definition(global) {
+        Definition::Def(def_id) => facts.top_position(def_id).is_some(),
+        Definition::Type { definition, .. } | Definition::Protocol(definition) => {
+            facts.top_position(definition).is_some()
+        }
+        Definition::Unknown => false,
+    };
+    let is_immutable_operand = |program: &Program, id: ExprId| match program.exprs[id.0].kind {
+        ExprKind::Nil
+        | ExprKind::Bool(_)
+        | ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::Keyword(_)
+        | ExprKind::Symbol(_) => true,
+        ExprKind::Local(local) => !mutable_locals.get(local.0).copied().unwrap_or(false),
+        ExprKind::CoreFn(core) => !facts.replaced(core),
+        ExprKind::Global(global) => top_defined_once(global),
+        _ => false,
+    };
+    let is_inline_callee = |program: &Program, id: ExprId| match program.exprs[id.0].kind {
+        ExprKind::CoreFn(core) => !facts.replaced(core),
+        ExprKind::Keyword(_) | ExprKind::Fn { .. } => true,
+        ExprKind::Local(local) => !mutable_locals.get(local.0).copied().unwrap_or(false),
+        ExprKind::Global(global) => top_defined_once(global),
+        _ => false,
+    };
+    let callee_known_non_null = |program: &Program, id: ExprId| match program.exprs[id.0].kind {
+        ExprKind::CoreFn(core) => !facts.replaced(core),
+        ExprKind::Keyword(_) | ExprKind::Fn { .. } => true,
+        _ => false,
+    };
+
+    for &call_id in &calls {
+        let (args, span, context, source_index, compile_half) = {
+            let expr = &program.exprs[call_id.0];
+            let ExprKind::Call { args, .. } = &expr.kind else {
+                unreachable!("collected vary-meta call must remain a Call");
+            };
+            (
+                args.clone(),
+                expr.span.clone(),
+                expr.context,
+                expr.source_index,
+                expr.compile_half,
+            )
+        };
+        let x = args[0];
+        let f = args[1];
+        let extra = &args[2..];
+
+        let mut bindings: Vec<(LocalId, ExprId)> = Vec::new();
+        let (x_for_meta, x_for_with_meta) = if is_immutable_operand(program, x) {
+            let x_meta = push_expr(
+                program,
+                program.exprs[x.0].kind.clone(),
+                program.exprs[x.0].span.clone(),
+                ExprContext::Value,
+                program.exprs[x.0].source_index,
+                program.exprs[x.0].compile_half,
+            );
+            (x_meta, x)
+        } else {
+            let x_local = push_local(program, "vary_meta_x", span.clone(), source_index);
+            bindings.push((x_local, x));
+            let x_meta = push_expr(
+                program,
+                ExprKind::Local(x_local),
+                span.clone(),
+                ExprContext::Value,
+                source_index,
+                compile_half,
+            );
+            let x_with = push_expr(
+                program,
+                ExprKind::Local(x_local),
+                span.clone(),
+                ExprContext::Value,
+                source_index,
+                compile_half,
+            );
+            (x_meta, x_with)
+        };
+
+        let f_ref = if is_inline_callee(program, f) {
+            f
+        } else {
+            let f_local = push_local(program, "vary_meta_f", span.clone(), source_index);
+            bindings.push((f_local, f));
+            push_expr(
+                program,
+                ExprKind::Local(f_local),
+                span.clone(),
+                ExprContext::Value,
+                source_index,
+                compile_half,
+            )
+        };
+
+        let mut extra_refs = Vec::with_capacity(extra.len());
+        for &arg in extra {
+            if is_immutable_operand(program, arg) {
+                extra_refs.push(arg);
+            } else {
+                let a_local = push_local(program, "vary_meta_a", span.clone(), source_index);
+                bindings.push((a_local, arg));
+                extra_refs.push(push_expr(
+                    program,
+                    ExprKind::Local(a_local),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                ));
+            }
+        }
+
+        let meta_callee = push_expr(
+            program,
+            ExprKind::CoreFn(CoreFnId::Meta),
+            span.clone(),
+            ExprContext::Value,
+            source_index,
+            compile_half,
+        );
+        let meta_call = push_expr(
+            program,
+            ExprKind::Call {
+                callee: meta_callee,
+                args: vec![x_for_meta],
+            },
+            span.clone(),
+            ExprContext::Value,
+            source_index,
+            compile_half,
+        );
+        let meta_arg = if callee_known_non_null(program, f_ref) {
+            meta_call
+        } else {
+            // Evaluate `(meta x)` before dereferencing an arbitrary `f` so
+            // custom `IMeta` side effects run even if `f` is `nil`/non-callable.
+            let m_local = push_local(program, "vary_meta_m", span.clone(), source_index);
+            bindings.push((m_local, meta_call));
+            push_expr(
+                program,
+                ExprKind::Local(m_local),
+                span.clone(),
+                ExprContext::Value,
+                source_index,
+                compile_half,
+            )
+        };
+
+        let mut call_args = Vec::with_capacity(1 + extra_refs.len());
+        call_args.push(meta_arg);
+        call_args.extend(extra_refs);
+        let f_call = push_expr(
+            program,
+            ExprKind::Call {
+                callee: f_ref,
+                args: call_args,
+            },
+            span.clone(),
+            ExprContext::Value,
+            source_index,
+            compile_half,
+        );
+
+        let with_meta_callee = push_expr(
+            program,
+            ExprKind::CoreFn(CoreFnId::WithMeta),
+            span.clone(),
+            ExprContext::Value,
+            source_index,
+            compile_half,
+        );
+        let with_meta_kind = ExprKind::Call {
+            callee: with_meta_callee,
+            args: vec![x_for_with_meta, f_call],
+        };
+        if bindings.is_empty() {
+            program.exprs[call_id.0].kind = with_meta_kind;
+        } else {
+            let body = push_expr(
+                program,
+                with_meta_kind,
+                span,
+                context,
+                source_index,
+                compile_half,
+            );
+            program.exprs[call_id.0].kind = ExprKind::Let { bindings, body };
+        }
+    }
+    calls.len()
+}
+
+fn push_expr(
+    program: &mut Program,
+    kind: ExprKind,
+    span: crate::Span,
+    context: ExprContext,
+    source_index: usize,
+    compile_half: bool,
+) -> ExprId {
+    let id = ExprId(program.exprs.len());
+    program.exprs.push(Expr {
+        kind,
+        span,
+        context,
+        source_index,
+        compile_half,
+    });
+    id
+}
+
+fn push_local(
+    program: &mut Program,
+    name: &str,
+    span: crate::Span,
+    source_index: usize,
+) -> LocalId {
+    let id = LocalId(program.locals.len());
+    program.locals.push(LocalBinding {
+        name: name.to_owned(),
+        span,
+        source_index,
+    });
+    id
+}
+
+/// Locals whose binding value may be mutated after binding: mutable type
+/// fields, `set!`/`binding`/`js*` targets, `reify`/`deftype` captures (which
+/// `recur` can reset), and parameters of methods that read `arguments` or `js*`.
+fn scan_mutable_locals(program: &Program) -> Vec<bool> {
+    let mut mutable = vec![false; program.locals.len()];
+    for &local in program.field_bindings.keys() {
+        if let Some(slot) = mutable.get_mut(local.0) {
+            *slot = true;
+        }
+    }
+    let body_reads_scope = |root: ExprId| -> bool {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            match &program.exprs[id.0].kind {
+                ExprKind::JsArguments
+                | ExprKind::CopyArguments(_)
+                | ExprKind::JsTemplate { .. } => {
+                    return true;
+                }
+                ExprKind::Fn { .. }
+                | ExprKind::Reify { .. }
+                | ExprKind::DefType { .. }
+                | ExprKind::ExtendType { .. } => (),
+                kind => visit_children(kind, |child| stack.push(child)),
+            }
+        }
+        false
+    };
+    for expr in program.exprs.iter() {
+        match &expr.kind {
+            ExprKind::SetGlobal { target, .. } => {
+                if let ExprKind::Local(local) = program.exprs[target.0].kind {
+                    mutable[local.0] = true;
+                }
+            }
+            ExprKind::Binding { bindings, .. } => {
+                for (target, _) in bindings {
+                    if let ExprKind::Local(local) = program.exprs[target.0].kind {
+                        mutable[local.0] = true;
+                    }
+                }
+            }
+            ExprKind::JsTemplate { args, .. } => {
+                for &arg in args {
+                    if let ExprKind::Local(local) = program.exprs[arg.0].kind {
+                        mutable[local.0] = true;
+                    }
+                }
+            }
+            ExprKind::Fn { methods, .. } => {
+                for method in methods {
+                    if body_reads_scope(method.body) {
+                        for &param in method.params.iter().chain(&method.rest) {
+                            mutable[param.0] = true;
+                        }
+                    }
+                }
+            }
+            ExprKind::Reify {
+                captures, methods, ..
+            } => {
+                for &cap in captures {
+                    mutable[cap.0] = true;
+                }
+                for (_, method) in methods {
+                    for &cap in &method.captures {
+                        mutable[cap.0] = true;
+                    }
+                    if body_reads_scope(method.body) {
+                        for &param in method.params.iter().chain(&method.rest) {
+                            mutable[param.0] = true;
+                        }
+                    }
+                }
+            }
+            ExprKind::DefType { methods, .. } | ExprKind::ExtendType { methods, .. } => {
+                for (_, method) in methods {
+                    for &cap in &method.captures {
+                        mutable[cap.0] = true;
+                    }
+                    if body_reads_scope(method.body) {
+                        for &param in method.params.iter().chain(&method.rest) {
+                            mutable[param.0] = true;
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    mutable
 }
 
 /// The most rounds of folding, inlining and removal at `Advanced`. A round

@@ -2180,3 +2180,542 @@ fn advanced_drops_empty_extend_type_on_known_constructors_and_keeps_observable_v
         assert_eq!(outputs[2], outputs[0], "{label}: advanced mismatch");
     }
 }
+
+/// light-cljs-1204: at `Advanced` (when `vary-meta`, `with-meta`, and `meta`
+/// are not replaced and `vary-meta` does not escape as a value), fixed-arity
+/// `(vary-meta x f a1 ... an)` lowers to single-evaluation `with-meta` +
+/// direct `(f (meta x) a1 ... an)` so `rt$varyMeta` / `apply` are dropped and
+/// `f` (e.g. `assoc`) stays a direct call instead of escaping as a value root.
+/// Covers both directions (lowered vs. kept) and full differential parity
+/// against the `None` oracle across value kinds, callable kinds, arities 0..5,
+/// error text, and side-effect evaluation order.
+#[test]
+fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
+    use light_cljs::runtime_manifest::RuntimeManifest;
+    use light_cljs::runtime_slice::NameUse;
+
+    let manifest = RuntimeManifest::embedded();
+    let unit_names = |app: &light_cljs::PreparedApplication| -> Vec<&'static str> {
+        app.retention()
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect()
+    };
+    let has_value_root = |app: &light_cljs::PreparedApplication, binding: &str| -> bool {
+        app.retention()
+            .roots
+            .iter()
+            .any(|root| root.name.binding == binding && root.used == NameUse::Value)
+    };
+    let check_levels = |label: &str, source: &str| -> (light_cljs::PreparedApplication, String) {
+        let p = program(source);
+        let none = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::None));
+        let prepare = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Prepare));
+        let advanced =
+            prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Advanced));
+        let none_out = execute(&format!("console.log({});", none.emit_js()));
+        let prepare_out = execute(&format!("console.log({});", prepare.emit_js()));
+        let advanced_out = execute(&format!("console.log({});", advanced.emit_js()));
+        assert_eq!(prepare_out, none_out, "{label}: prepare differed from none");
+        assert_eq!(
+            advanced_out, none_out,
+            "{label}: advanced differed from none"
+        );
+        (advanced, none_out)
+    };
+
+    // Lowered direction (1): non-function fixed-arity calls drop `varyMeta`,
+    // `withMeta`, `fnWithMeta`, `apply`, and escaped `rt$assoc`.
+    for (label, source) in [
+        (
+            "vector with assoc",
+            "(pr-str (let [v (vary-meta [1 2] assoc :a 1)] [v (meta v)]))",
+        ),
+        (
+            "implements? IWithMeta positive guard",
+            "(defprotocol P (wrap [x]))
+             (extend-protocol P
+               Atom (wrap [a] [(deref a)])
+               default (wrap [x] x))
+             (let [v (wrap (atom 1))
+                   r (if (implements? IWithMeta v) (vary-meta v assoc :k 1) v)]
+               (pr-str [r (meta r)]))",
+        ),
+        (
+            "implements? IWithMeta negated guard",
+            "(defprotocol P (wrap [x]))
+             (extend-protocol P
+               Atom (wrap [a] [(deref a)])
+               default (wrap [x] x))
+             (let [v (wrap (atom 2))
+                   r (if-not (implements? IWithMeta v) v (vary-meta v assoc :k 2))]
+               (pr-str [r (meta r)]))",
+        ),
+        (
+            "dead escaping vary-meta removed by retain",
+            "(defn unused [] vary-meta)
+             (pr-str (meta (vary-meta {:x 1} assoc :a 1)))",
+        ),
+    ] {
+        let (adv, _) = check_levels(label, source);
+        let units = unit_names(&adv);
+        for forbidden in ["varyMeta", "withMeta", "fnWithMeta", "apply"] {
+            assert!(
+                !units.contains(&forbidden),
+                "{label}: expected `{forbidden}` to be dropped:\n{}",
+                adv.retention()
+            );
+        }
+        assert!(
+            !has_value_root(&adv, "assoc"),
+            "{label}: `assoc` should not be a NameUse::Value root:\n{}",
+            adv.retention()
+        );
+        assert!(
+            units.contains(&"collectionWithMeta"),
+            "{label}: expected `collectionWithMeta`:\n{}",
+            adv.retention()
+        );
+        // None and Prepare keep vary-meta unlowered.
+        let p = program(source);
+        let prep_js = prepare_application(&p, readable(OptimizationLevel::Prepare)).emit_js();
+        assert!(
+            prep_js.contains("varyMeta"),
+            "{label}: Prepare should keep varyMeta unlowered"
+        );
+    }
+
+    // Lowered direction (2): plain JS function target still drops `varyMeta`
+    // and keeps `withMeta`/`fnWithMeta` (and MetaFnCell through implements? guard).
+    {
+        let source = "(let [f (vary-meta (fn [x] (+ x 1)) assoc :a 1)
+                            g (if (implements? IWithMeta f) (vary-meta f assoc :b 2) f)]
+                        (pr-str [(f 10) (meta f) (g 10) (meta g)]))";
+        let (adv, out) = check_levels("function and MetaFnCell", source);
+        assert_eq!(out, "[11 {:a 1} 11 {:a 1, :b 2}]\n");
+        let units = unit_names(&adv);
+        assert!(!units.contains(&"varyMeta"), "{}", adv.retention());
+        assert!(units.contains(&"withMeta"), "{}", adv.retention());
+        assert!(units.contains(&"fnWithMeta"), "{}", adv.retention());
+        assert!(!has_value_root(&adv, "assoc"), "{}", adv.retention());
+    }
+
+    // Kept direction: `varyMeta` MUST stay when `vary-meta`/`with-meta`/`meta`
+    // is replaced, when `vary-meta` escapes as a value or through `apply`, or
+    // when called at an unlowered arity.
+    for (label, source) in [
+        (
+            "vary-meta replaced via set!",
+            "(let [orig vary-meta]
+               (set! cljs.core/vary-meta (fn [x f & xs] (with-meta x {:replaced-vm true})))
+               (let [r (meta (vary-meta [1] assoc :a 1))]
+                 (set! cljs.core/vary-meta orig)
+                 (pr-str r)))",
+        ),
+        (
+            "vary-meta replaced via with-redefs",
+            "(with-redefs [vary-meta (fn [x f & xs] (with-meta x {:redef-vm true}))]
+               (pr-str (meta (vary-meta [1] assoc :a 1))))",
+        ),
+        (
+            "with-meta replaced via with-redefs",
+            "(with-redefs [with-meta (fn [x m] [:wrapped x m])]
+               (pr-str (vary-meta [1] assoc :a 1)))",
+        ),
+        (
+            "meta replaced via with-redefs",
+            "(with-redefs [meta (fn [_] {:fake 9})]
+               (pr-str (meta (vary-meta [1] assoc :a 1))))",
+        ),
+        (
+            "vary-meta passed to js* hole",
+            "(let [_ (js* \"(~{})\" vary-meta)]
+               (pr-str (meta (vary-meta [1] assoc :a 1))))",
+        ),
+        (
+            "with-meta passed to js* hole",
+            "(let [_ (js* \"(~{})\" with-meta)]
+               (pr-str (meta (vary-meta [1] assoc :a 1))))",
+        ),
+        (
+            "meta passed to js* hole",
+            "(let [_ (js* \"(~{})\" meta)]
+               (pr-str (meta (vary-meta [1] assoc :a 1))))",
+        ),
+        (
+            "vary-meta escapes as local value alongside fixed-arity call",
+            "(let [g vary-meta]
+               (pr-str [(meta (g [1] assoc :a 1)) (meta (vary-meta [2] assoc :b 2))]))",
+        ),
+        (
+            "vary-meta passed through apply alongside fixed-arity call",
+            "(pr-str [(meta (apply vary-meta [1] assoc [:a 1]))
+                      (meta (vary-meta [2] assoc :b 2))])",
+        ),
+        (
+            "vary-meta referenced as var",
+            "(pr-str [(meta ((var vary-meta) [1] assoc :a 1))
+                      (meta (vary-meta [2] assoc :b 2))])",
+        ),
+    ] {
+        let (adv, _) = check_levels(label, source);
+        let units = unit_names(&adv);
+        assert!(
+            units.contains(&"varyMeta"),
+            "{label}: expected `varyMeta` to be kept:\n{}",
+            adv.retention()
+        );
+    }
+
+    // Shadowed by local (`let`, `fn` param) and `:refer-clojure :exclude`:
+    for (label, source) in [
+        (
+            "shadowed by let local",
+            "(let [vary-meta (fn [x f & xs] [:shadowed x (count xs)])]
+               (pr-str (vary-meta [1] assoc :a 1)))",
+        ),
+        (
+            "shadowed by fn parameter",
+            "((fn [vary-meta] (pr-str (vary-meta [1] assoc :a 1)))
+               (fn [x f & xs] [:param x (count xs)]))",
+        ),
+    ] {
+        let (adv, _) = check_levels(label, source);
+        let units = unit_names(&adv);
+        assert!(
+            !units.contains(&"varyMeta"),
+            "{label}: shadowed call should not embed `varyMeta`:\n{}",
+            adv.retention()
+        );
+    }
+    {
+        use light_cljs::analyzer::AnalysisOptions;
+        use light_cljs::compiler::analyze_namespace_entry_with_provider;
+        use light_cljs::source_provider::{LoadError, LoadRequest, SourceInput};
+        let provider = |request: &LoadRequest| -> Result<Option<SourceInput>, LoadError> {
+            if String::from_utf16_lossy(request.namespace.name()) == "shadow-vm" {
+                Ok(Some(SourceInput::new(
+                    "shadow_vm.cljs",
+                    "(ns shadow-vm (:refer-clojure :exclude [vary-meta]))
+                     (defn vary-meta [x f & xs] [:excluded x (count xs)])
+                     (pr-str (vary-meta [1] assoc :a 1))",
+                )))
+            } else {
+                Ok(None)
+            }
+        };
+        let p = analyze_namespace_entry_with_provider(
+            "shadow-vm",
+            &provider,
+            &mut MacroHost::new(),
+            AnalysisOptions::default(),
+            &mut Vec::new(),
+        )
+        .expect("analyze shadow-vm");
+        let none = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::None));
+        let prep = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Prepare));
+        let adv = prepare_application(&p, ApplicationOptions::new(OptimizationLevel::Advanced));
+        let none_out = execute(&format!("console.log({});", none.emit_js()));
+        assert_eq!(
+            execute(&format!("console.log({});", prep.emit_js())),
+            none_out
+        );
+        assert_eq!(
+            execute(&format!("console.log({});", adv.emit_js())),
+            none_out
+        );
+        assert_eq!(none_out, "[:excluded [1] 2]\n");
+        assert!(
+            !unit_names(&adv).contains(&"varyMeta"),
+            "excluded vary-meta should not embed `varyMeta`:\n{}",
+            adv.retention()
+        );
+    }
+
+    // `implements? IWithMeta` guard must NOT bypass `withMeta` when
+    // `extend-type function IWithMeta` or replaced `implements?` applies.
+    for (label, source) in [
+        (
+            "extend-type function IWithMeta",
+            "(extend-type function
+               IMeta (-meta [_] {:ext true})
+               IWithMeta (-with-meta [f m] (with-meta [m] {:from-fn true})))
+             (let [v (fn [x] x)
+                   r (if (implements? IWithMeta v) (vary-meta v assoc :k 1) :no)]
+               (pr-str [r (meta r)]))",
+        ),
+        (
+            "implements? replaced via with-redefs",
+            "(with-redefs [implements? (fn [_ _] true)]
+               (let [v (fn [x] (+ x 5))
+                     r (if (implements? IWithMeta v) (vary-meta v assoc :k 1) :no)]
+                 (pr-str [(r 2) (meta r)])))",
+        ),
+    ] {
+        let _ = check_levels(label, source);
+    }
+
+    // Comprehensive differential probe matrix at None, Prepare, and Advanced:
+    // - x: array-map, hash-map, vector, set, list, symbol, function, MetaFnCell,
+    //   Var, record, deftype (IMeta+IWithMeta / IMeta-only), reify, nil,
+    //   non-IMeta values (same error text).
+    // - f: assoc, dissoc, merge, update, local fn, inline fn, top-level defn,
+    //   keyword (0 & 1 extra), map (0 & 1 extra), set, multimethod, Var,
+    //   redefined Var, replaced core fn (tested separately below), js/obj.method.
+    // - extra arities 0..5, nested vary-meta, side effects in every position,
+    //   and nil callee with custom IMeta side effects.
+    let probe = r#"
+        (def probe-var 42)
+        (defrecord Rec [a b])
+        (deftype CustomMeta [v m log]
+          IMeta (-meta [_] (when log (swap! log conj :meta)) m)
+          IWithMeta (-with-meta [_ nm]
+            (when log (swap! log conj [:with-meta nm]))
+            (CustomMeta. v nm log)))
+        (deftype OnlyIMeta [v m log]
+          IMeta (-meta [_] (when log (swap! log conj :only-meta)) m))
+        (defn top-fn
+          ([m] (assoc m :top 0))
+          ([m a] (assoc m :top a))
+          ([m a b] (assoc m :top [a b])))
+        (defmulti mm (fn [m & _] (:kind m)))
+        (defmethod mm :inc [m k n] (update m k (fnil + 0) n))
+        (defmethod mm :default [m & xs] (assoc m :def (vec xs)))
+        (def redef-f (fn [m a] (assoc m :ver 1 :a a)))
+        (def js-box #js {:tag "BOX" :m (fn [m k] (this-as t (assoc m :this-tag (when t (.-tag t)) :k k)))})
+        (defn capture-err [thunk]
+          (try
+            [:ok (thunk)]
+            (catch :default e [:err (.-name e) (.-message e)])))
+        (let [am (with-meta {:a 1} {:m 1})
+              hm (with-meta {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9} {:m 2})
+              vc (with-meta [1 2 3] {:m 3 :sub {:inner 7}})
+              st (with-meta #{1 2} {:m 4})
+              ls (with-meta '(1 2) {:m 5})
+              sy (with-meta 'foo/bar {:m 6})
+              fn0 (fn [x] (+ x 10))
+              fnm (with-meta (fn [x] (+ x 20)) {:m 7})
+              vr (with-meta #'probe-var {:m 8})
+              rc (with-meta (->Rec 1 2) {:m 9})
+              dt (CustomMeta. :dt {:m 10} nil)
+              rf (reify
+                   IMeta (-meta [_] {:m 11})
+                   IWithMeta (-with-meta [_ nm] [:reify-wm nm]))
+              local-f (fn [m & xs] (assoc m :local (vec xs)))
+              order-log (atom [])
+              order-target (CustomMeta. :ord {:init 0} order-log)
+              order-res (vary-meta
+                          (do (swap! order-log conj :x) order-target)
+                          (do (swap! order-log conj :f)
+                              (fn [m a b c]
+                                (swap! order-log conj [:call m a b c])
+                                (assoc m :a a :b b :c c)))
+                          (do (swap! order-log conj :a1) 1)
+                          (do (swap! order-log conj :a2) 2)
+                          (do (swap! order-log conj :a3) 3))
+              redef-res (vary-meta [1] redef-f
+                          (do (set! redef-f (fn [m a] (assoc m :ver 2 :a a))) :arg))
+              nil-call-log (atom [])
+              nil-call-err (capture-err
+                             #(vary-meta (OnlyIMeta. :x {:ok 1} nil-call-log) nil))
+              non-meta-log (atom [])
+              non-meta-errs (mapv (fn [bad]
+                                    (capture-err
+                                      #(vary-meta bad
+                                         (fn [m] (swap! non-meta-log conj [bad m]) {:k 1}))))
+                                  [42 "hi" :kw true #js {}])
+              nil-log (atom [])
+              nil-res (vary-meta nil (fn [m a] (swap! nil-log conj [m a]) {:k a}) :z)
+              js-arg-mut ((fn [x]
+                            (let [a (js-arguments)]
+                              (vary-meta x
+                                (fn [m k v] (assoc m k v))
+                                (do (aset a 0 [999]) :k)
+                                1)))
+                          [1 2])
+              arities (mapv meta
+                        [(vary-meta vc local-f)
+                         (vary-meta vc local-f 1)
+                         (vary-meta vc local-f 1 2)
+                         (vary-meta vc local-f 1 2 3)
+                         (vary-meta vc local-f 1 2 3 4)
+                         (vary-meta vc local-f 1 2 3 4 5)])
+              nested (vary-meta (vary-meta [1] assoc :a 1) assoc :b 2)]
+          (pr-str
+            {:kinds [(meta (vary-meta am assoc :k 1))
+                     (meta (vary-meta hm assoc :k 2))
+                     (meta (vary-meta vc assoc :k 3))
+                     (meta (vary-meta st assoc :k 4))
+                     (meta (vary-meta ls assoc :k 5))
+                     (meta (vary-meta sy assoc :k 6))
+                     (let [r (vary-meta fn0 assoc :k 7)] [(r 5) (meta r)])
+                     (let [r (vary-meta fnm assoc :k 8)] [(r 5) (meta r)])
+                     (meta (vary-meta vr assoc :k 9))
+                     (meta (vary-meta rc assoc :k 10))
+                     (meta (vary-meta dt assoc :k 11))
+                     (vary-meta rf assoc :k 12)]
+             :callables [(meta (vary-meta vc dissoc :m))
+                         (meta (vary-meta vc merge {:x 1} {:y 2}))
+                         (meta (vary-meta vc update :m + 5))
+                         (meta (vary-meta vc top-fn))
+                         (meta (vary-meta vc top-fn :one))
+                         (meta (vary-meta vc top-fn :one :two))
+                         (meta (vary-meta vc (fn [m a] (assoc m :inl a)) :ok))
+                         (meta (vary-meta vc :sub))
+                         (meta (vary-meta am :sub {:fallback true}))
+                         (meta (vary-meta am {nil {:from-nil true} {:m 1} {:from-m 1}}))
+                         (meta (vary-meta am {:other 1} {:map-nf true}))
+                         (meta (vary-meta am #{{:m 1}}))
+                         (meta (vary-meta (with-meta [1] {:kind :inc :n 2}) mm :n 3))
+                         (meta (vary-meta vc mm :p :q))
+                         (meta (vary-meta vc #'assoc :via-var 1))
+                         (meta redef-res)
+                         (meta (vary-meta am (.-m js-box) :js))]
+             :arities arities
+             :nested [(vec nested) (meta nested)]
+             :order [(meta order-res) @order-log]
+             :nil [nil-res @nil-log]
+             :nil-callee [(first nil-call-err) (second nil-call-err) @nil-call-log]
+             :non-meta [non-meta-errs @non-meta-log]
+             :js-arg-mut [js-arg-mut (meta js-arg-mut)]}))
+    "#;
+    let (adv, _) = check_levels("differential probe matrix", probe);
+    assert!(
+        !unit_names(&adv).contains(&"varyMeta"),
+        "differential probe matrix should omit varyMeta:\n{}",
+        adv.retention()
+    );
+
+    // Replaced `assoc` mutated mid-call during `a1` evaluation: `f` must
+    // capture the pre-mutation `assoc` binding before `a1` mutates it.
+    let replaced_f_source = r#"
+        (let [orig assoc]
+          (with-redefs [assoc (fn [m k v] {:first [m k v]})]
+            (let [r (vary-meta [1] assoc
+                      (do (set! cljs.core/assoc (fn [m k v] {:second [m k v]})) :k)
+                      9)]
+              (set! cljs.core/assoc orig)
+              (pr-str (meta r)))))
+    "#;
+    let (adv_rf, _) = check_levels("replaced f mutated during arg eval", replaced_f_source);
+    assert!(
+        !unit_names(&adv_rf).contains(&"varyMeta"),
+        "{}",
+        adv_rf.retention()
+    );
+}
+
+/// light-cljs-1204: `vary-meta` lowering drops `varyMeta` and produces
+/// identical output across uncached, cached, parallel `--jobs`, and chunked
+/// builds.
+#[test]
+fn advanced_vary_meta_consistent_across_cache_jobs_and_chunks() {
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compile_cache::{CacheOptions, CompileCache};
+    use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
+    use light_cljs::runtime_manifest::RuntimeManifest;
+    use light_cljs::scheduler::Slots;
+
+    let manifest = RuntimeManifest::embedded();
+    let embedded = |app: &light_cljs::PreparedApplication| -> Vec<&str> {
+        app.retention()
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect()
+    };
+
+    let dir = TempDir::new("cljs-1204-cache-jobs");
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("worker.cljs"),
+        "(ns worker)
+         (defn tag [x k v] (vary-meta x assoc k v))",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app.cljs"),
+        "(ns app (:require [clojure.datafy :as d] [light.lazy :as lazy]))
+         (def loader (lazy/loadable worker/tag))
+         (defn main []
+           (let [df (d/datafy (atom {:k 1}))
+                 v (vary-meta [1 2] assoc :tag :ok)]
+             (js/console.log (pr-str [df (meta v) (some? loader)]))))
+         (main)",
+    )
+    .unwrap();
+
+    let build = |jobs: usize,
+                 cache_dir: Option<&std::path::Path>|
+     -> (light_cljs::PreparedApplication, String) {
+        let mut host = MacroHost::new();
+        let options = AnalysisOptions::default();
+        let mut cache = cache_dir.map(|dir| {
+            CompileCache::open(
+                &CacheOptions {
+                    dir: dir.to_path_buf(),
+                    ..Default::default()
+                },
+                &host,
+                options,
+                "app",
+            )
+        });
+        let mut warnings = Vec::new();
+        let slots = Slots::new(jobs).unwrap();
+        let (program, _) = analyze_namespace_entry_recorded(
+            "app",
+            std::slice::from_ref(&src),
+            &mut host,
+            options,
+            &mut warnings,
+            EntryRecorders {
+                cache: cache.as_mut(),
+                slots,
+                ..Default::default()
+            },
+        )
+        .expect("analyze app");
+        if let Some(mut cache) = cache {
+            cache.finish();
+        }
+        let prepared = light_cljs::prepare_owned_application_with_slots(
+            program,
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+            slots,
+        );
+        let js = prepared.emit_js_with_slots(slots);
+        (prepared, js)
+    };
+
+    let cache_dir = dir.join("cache");
+    let (uncached_j1, js_uncached_j1) = build(1, None);
+    let (cached_cold_j1, js_cached_cold_j1) = build(1, Some(&cache_dir));
+    let (cached_warm_j1, js_cached_warm_j1) = build(1, Some(&cache_dir));
+    let (uncached_j4, js_uncached_j4) = build(4, None);
+    let (cached_warm_j4, js_cached_warm_j4) = build(4, Some(&cache_dir));
+
+    let expected_stdout = execute(&js_uncached_j1);
+    assert_eq!(expected_stdout, "[[{:k 1}] {:tag :ok} true]\n");
+    for (label, built, js) in [
+        ("uncached_j1", &uncached_j1, &js_uncached_j1),
+        ("cached_cold_j1", &cached_cold_j1, &js_cached_cold_j1),
+        ("cached_warm_j1", &cached_warm_j1, &js_cached_warm_j1),
+        ("uncached_j4", &uncached_j4, &js_uncached_j4),
+        ("cached_warm_j4", &cached_warm_j4, &js_cached_warm_j4),
+    ] {
+        let units = embedded(built);
+        assert!(!units.contains(&"varyMeta"), "{label}");
+        assert_eq!(execute(js), expected_stdout, "{label} stdout mismatch");
+    }
+
+    let (_, chunk_report) = uncached_j1.emit_chunks_reported();
+    let chunk_report = chunk_report.expect("chunked report");
+    let chunk_text = chunk_report.to_string();
+    assert!(
+        !chunk_text.contains("varyMeta"),
+        "chunked build should omit varyMeta:\n{chunk_text}"
+    );
+}

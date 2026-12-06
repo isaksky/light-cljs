@@ -265,7 +265,17 @@ through `collectionWithMeta` instead of `withMeta`, and `vec`/`set` strip
 metadata through `collectionWithMeta` (deferring function targets to
 `protocolHooks.clearMeta` only when `extendType` or `extendInstance` is
 kept), so non-function metadata sites do not retain `fnWithMeta` or `apply`
-(`light-cljs-1202`). Similarly, when `vec` is not replaced, core protocol slots
+(`light-cljs-1202`). When `vary-meta`, `with-meta`, and `meta` are not
+replaced and `vary-meta` does not escape as a value or appear at an unlowered
+arity, fixed-arity `(vary-meta x f a1 ... an)` calls (`2..=21` arguments)
+lower at `advanced` to single-evaluation `with-meta` plus a direct call
+`(f (meta x) a1 ... an)` (preserving exact left-to-right single evaluation and
+evaluating `(meta x)` before invoking an arbitrary `f`), keeping immutable `f`
+(such as unreplaced `assoc`, keywords, stable locals, or top-level `defn`s) in
+callee position rather than escaping as a value root and dropping `rt$varyMeta`
+/ `apply`; stable locals guarded by `(implements? IWithMeta local)` when core
+protocol slots are runtime-only also route `with-meta` through
+`collectionWithMeta` (`light-cljs-1204`). Similarly, when `vec` is not replaced, core protocol slots
 are runtime-only, and no emitted program code implements `IVector`, `IMapEntry`,
 `IReduce`, or `IIterable`, constructs an `Eduction` or `ArrayChunk`, calls
 `-chunked-first`/`-drop-first`/`.chunk`/`.-chunk`, or lets a `chunk-first`/
