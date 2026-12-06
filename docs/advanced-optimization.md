@@ -1676,10 +1676,12 @@ collection's host-facing methods only where it builds another kind of seq.
   `Emitter::non_function_with_meta` always agrees with the gate and routes their
   `with-meta` through `collectionWithMeta` without retaining `withMeta` or
   `fnWithMeta`. For `disj` and `collectionWithMeta`/`clone` (`light-cljs-1207`),
-  multi-key `disjOf` and `disjPath` dispatch directly through the existing
-  `ISet/-disjoin` prototype slots (`PersistentHashSetValue.disjoinSlot` and
-  `treeSetConstructor.disjoinSlot`, `when: disj, disjOf, disjPath`, with one
-  shared tree-set disjoin body serving both arity-2 and multi-key calls), so
+  multi-key `disjOf` dispatches directly through the existing `ISet/-disjoin`
+  prototype slots (`PersistentHashSetValue.disjoinSlot` and
+  `treeSetConstructor.disjoinSlot`, `when: disj, disjOf`, sharing
+  `hashSetDisjoin` and `treeSetDisjoin` with `disjPath`'s conditional
+  `PersistentHashSetValue.disjPath` / `treeSetConstructor.disjPath` `kindHooks`
+  so `slotWrites` still works when a program clears the prototype slot), so
   programs that call `disj` without constructing sets omit `setDisjoin`,
   `PersistentHashSetValue`, `setPrototype`, and
   `dissoc`/`arrayMapDissoc`/`hashMapDissoc`; likewise, `collectionWithMeta` and
