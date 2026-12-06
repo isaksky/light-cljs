@@ -151,7 +151,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::analyzer::{
-    CoreFnId, ExprId, ExprKind, FnMethod, GlobalId, LocalId, MethodDispatch, Program,
+    CoreFnId, ExprId, ExprKind, FnMethod, GlobalId, LocalId, MethodDispatch, Program, RecurTargetId,
 };
 use crate::call_shapes::ClosedFunctions;
 use crate::compiler_data::CompilerLiteralKind;
@@ -1069,6 +1069,7 @@ impl ProgramFacts {
         let mut implements_transient = !full;
         let mut implements_with_meta = !full;
         let mut implements_reduce = !full;
+        let mut has_chunk_op = false;
         // Assigning a property of a core value (`PersistentHashMap.fromArrays`)
         // counts as replacing it. Returns whether a core operation was marked
         // and, in lightweight mode, records global assignments so compaction
@@ -1311,9 +1312,14 @@ impl ProgramFacts {
                             | CoreFnId::EductionType
                             | CoreFnId::EductionFactory
                             | CoreFnId::ArrayChunk
-                            | CoreFnId::Chunk,
+                            | CoreFnId::ChunkedFirstProtocol,
                         ) if full && emitted[index] => {
                             implements_reduce = true;
+                        }
+                        ExprKind::CoreFn(CoreFnId::ChunkFirst | CoreFnId::Chunk)
+                            if full && emitted[index] =>
+                        {
+                            has_chunk_op = true;
                         }
                         ExprKind::Def { .. } => {
                             if emitted[index] {
@@ -1379,6 +1385,9 @@ impl ProgramFacts {
             if !full && pessimistic {
                 pessimistic_exprs.push(ExprId(index));
             }
+        }
+        if full && !implements_reduce && has_chunk_op && chunk_escapes(program, &emitted) {
+            implements_reduce = true;
         }
         drop(emitted);
         let mut globals = vec![Definition::Unknown; program.globals.len()];
@@ -1726,8 +1735,9 @@ impl ProgramFacts {
     }
 
     /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
-    /// `IReduce` or `IIterable`, or the program references `eduction` /
-    /// `Eduction` (whose transducer sees the reduction accumulator).
+    /// `IReduce` or `IIterable`, or emitted code references `eduction` /
+    /// `Eduction`, `array-chunk`, `-chunked-first`, or an escaping
+    /// `chunk-first` / `chunk`.
     pub fn implements_reduce(&self) -> bool {
         self.implements_reduce
     }
@@ -1782,6 +1792,138 @@ impl ProgramFacts {
     pub fn implementors(&self, key: &str) -> Option<Implementors> {
         self.protocols.get(key).copied()
     }
+}
+
+/// Whether any emitted `chunk-first` or `chunk` expression can escape to a
+/// consumer other than `doseq`/`for`'s internal `count`/`-count`/`nth`/`-nth`
+/// and `chunk-cons` uses (so an `ArrayChunk`, which implements `IReduce` but
+/// not `ISeqable`, could reach `vec`).
+fn chunk_escapes(program: &Program, emitted: &[bool]) -> bool {
+    let mut loop_params: HashMap<RecurTargetId, Vec<LocalId>> = HashMap::new();
+    let mut let_inits: HashMap<ExprId, LocalId> = HashMap::new();
+    let mut call_of_callee: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut safe_chunk_exprs: HashSet<ExprId> = HashSet::new();
+    let mut safe_local_exprs: HashSet<ExprId> = HashSet::new();
+    let mut recur_edges: HashMap<ExprId, Option<LocalId>> = HashMap::new();
+    let mut local_uses: HashMap<LocalId, Vec<ExprId>> = HashMap::new();
+
+    for (index, expr) in program.exprs.iter().enumerate() {
+        if !emitted[index] {
+            continue;
+        }
+        let id = ExprId(index);
+        match &expr.kind {
+            ExprKind::Loop {
+                target, bindings, ..
+            } => {
+                loop_params.insert(*target, bindings.iter().map(|(l, _)| *l).collect());
+                for &(local, init) in bindings {
+                    let_inits.insert(init, local);
+                }
+            }
+            ExprKind::Let { bindings, .. } => {
+                for &(local, init) in bindings {
+                    let_inits.insert(init, local);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                call_of_callee.insert(*callee, id);
+                if let (ExprKind::CoreFn(core), Some(&first_arg)) =
+                    (&program.exprs[callee.0].kind, args.first())
+                {
+                    match core {
+                        CoreFnId::ChunkCons => {
+                            safe_chunk_exprs.insert(first_arg);
+                        }
+                        CoreFnId::Count
+                        | CoreFnId::CountProtocol
+                        | CoreFnId::Nth
+                        | CoreFnId::NthProtocol => {
+                            safe_local_exprs.insert(first_arg);
+                        }
+                        _ => (),
+                    }
+                }
+            }
+            ExprKind::Local(local) => {
+                local_uses.entry(*local).or_default().push(id);
+            }
+            _ => (),
+        }
+    }
+
+    for (index, expr) in program.exprs.iter().enumerate() {
+        if !emitted[index] {
+            continue;
+        }
+        if let ExprKind::Recur { target, args } = &expr.kind {
+            let params = loop_params.get(target);
+            for (slot, &arg) in args.iter().enumerate() {
+                let dest = params.and_then(|ps| ps.get(slot).copied());
+                recur_edges.insert(arg, dest);
+            }
+        }
+    }
+
+    let mut chunk_locals: HashSet<LocalId> = HashSet::new();
+    let mut worklist: Vec<LocalId> = Vec::new();
+
+    for (index, expr) in program.exprs.iter().enumerate() {
+        if !emitted[index] {
+            continue;
+        }
+        let id = ExprId(index);
+        match expr.kind {
+            ExprKind::CoreFn(CoreFnId::Chunk) => {
+                let Some(&call_expr) = call_of_callee.get(&id) else {
+                    return true;
+                };
+                if !safe_chunk_exprs.contains(&call_expr) {
+                    return true;
+                }
+            }
+            ExprKind::CoreFn(CoreFnId::ChunkFirst) => {
+                let Some(&call_expr) = call_of_callee.get(&id) else {
+                    return true;
+                };
+                let Some(&local) = let_inits.get(&call_expr) else {
+                    return true;
+                };
+                if chunk_locals.insert(local) {
+                    worklist.push(local);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    while let Some(local) = worklist.pop() {
+        if let Some(uses) = local_uses.get(&local) {
+            for &use_expr in uses {
+                if safe_local_exprs.contains(&use_expr) {
+                    continue;
+                }
+                if let Some(&dest) = recur_edges.get(&use_expr) {
+                    let Some(dest_local) = dest else {
+                        return true;
+                    };
+                    if chunk_locals.insert(dest_local) {
+                        worklist.push(dest_local);
+                    }
+                    continue;
+                }
+                if let Some(&dest_local) = let_inits.get(&use_expr) {
+                    if chunk_locals.insert(dest_local) {
+                        worklist.push(dest_local);
+                    }
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// The result of [`Inference::new`]; see the module documentation.

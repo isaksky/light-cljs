@@ -1942,6 +1942,7 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
              (vec (range 5))
              (count (vec (range 45)))
              (vec (range 0 3 0.5))
+             (vec (concat [:quux] (range 16 47) [:foo] [:quux] (range 41 57) [:bar]))
              (vec (repeat 4 :r))
              (count (vec (repeat 40 :r)))
              (vec {})
@@ -2140,6 +2141,17 @@ fn vec_keeps_general_path_when_direct_proof_is_missing() {
             r#"(pr-str (vec (array-chunk #js [1 2 3])))"#,
         ),
         (
+            "direct chunk-first passed to vec keeps general vec path",
+            r#"(let [v (into [] (range 40))]
+                 (pr-str (vec (chunk-first (seq v)))))"#,
+        ),
+        (
+            "let-bound chunk-first escaping to vec keeps general vec path",
+            r#"(let [v (into [] (range 40))
+                     c (chunk-first (seq v))]
+                 (pr-str (vec c)))"#,
+        ),
+        (
             "deftype implementing IMapEntry keeps general vec path",
             r#"(deftype CustomEntry [k v]
                  IMapEntry
@@ -2333,14 +2345,17 @@ fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
     // matching `none` (`into`/transients) so V8 consumers keep monomorphic
     // PACKED_SMI_ELEMENTS access across leaves and tail.
     let vec_source = r#"
-        (defn leaf-array [v]
-          (let [chunk (chunk-first (seq v))]
-            (some (fn [k]
-                    (let [x (aget chunk k)]
-                      (when (and (js/Array.isArray x) (= 32 (.-length x))) x)))
-                  (js/Object.keys chunk))))
+        (defn root-leaf [v]
+          (some (fn [k]
+                  (let [x (aget v k)]
+                    (when (and (js/Array.isArray x)
+                               (pos? (.-length x))
+                               (js/Array.isArray (aget x 0))
+                               (= 32 (.-length (aget x 0))))
+                      (aget x 0))))
+                (js/Object.keys v)))
         (let [v (vec (range 100))
-              leaf (leaf-array v)
+              leaf (root-leaf v)
               frozen? (js/Object.isFrozen leaf)]
           (js/console.log (pr-str [frozen? (count v) (first v) (nth v 99)])))
     "#;

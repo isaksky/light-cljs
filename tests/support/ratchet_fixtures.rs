@@ -58,7 +58,7 @@
 //! conditional `makeMap.vec`/`makeSet.vec` hooks (1,630 readable bytes in
 //! `src/js_runtime.js`, embedded whole at `none` and `prepare`). Zero
 //! `advanced` ceilings increase; `clojure-data` `advanced` lowers from 159,000
-//! to 143,000 (158,869 -> 142,323 B).
+//! to 143,000 (158,869 -> 142,337 B).
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
