@@ -4240,4 +4240,314 @@ fn filter_and_remove_transducers_values_chunks_and_matrix_match_none() {
         execute(&terse(bad_remove, OptimizationLevel::Prepare)),
         "fn.call is not a function\n"
     );
+
+#[test]
+fn disj_and_collection_with_meta_condition_set_dissoc_and_copy_units() {
+    // 1. Standalone `disj` without constructing sets omits set-disjoin,
+    // hash-set constructor/prototype, and map-dissoc units.
+    let disj_no_sets = r#"
+        (let [f (fn [s] [(disj) (disj s) (disj s :a) (disj s :a :b) (disj s :a :b :c)])]
+          (js/console.log (pr-str (f nil))))
+    "#;
+    let adv_disj = prepared(disj_no_sets, OptimizationLevel::Advanced);
+    let disj_units = embedded(&adv_disj);
+    for forbidden in [
+        "setDisjoin",
+        "PersistentHashSetValue",
+        "PersistentHashSetValue.disjoinSlot",
+        "treeSetConstructor",
+        "treeSetConstructor.disjoinSlot",
+        "setPrototype",
+        "makeSet",
+        "HashSetCell",
+        "dissoc",
+        "dissocOf",
+        "dissocEntries",
+        "arrayMapDissoc",
+        "hashMapDissoc",
+        "hashNodeRemove",
+    ] {
+        assert!(
+            !disj_units.contains(&forbidden),
+            "disj without sets should omit `{forbidden}`:\n{}",
+            adv_disj.retention()
+        );
+    }
+    let expected_disj_nil = "[nil nil nil nil nil]\n";
+    assert_eq!(
+        execute(&terse(disj_no_sets, OptimizationLevel::None)),
+        expected_disj_nil
+    );
+    assert_eq!(
+        execute(&terse(disj_no_sets, OptimizationLevel::Prepare)),
+        expected_disj_nil
+    );
+    assert_eq!(execute(&adv_disj.emit_js()), expected_disj_nil);
+
+    // 2. `with-meta` on a symbol without constructing vectors, maps, sets,
+    // queues, vars, reify, or meta-functions omits all unrelated copy units.
+    let wm_sym_only = r#"
+        (let [s (with-meta 'foo/bar nil)]
+          (js/console.log (name s) (namespace s) (nil? (meta s))))
+    "#;
+    let adv_sym = prepared(wm_sym_only, OptimizationLevel::Advanced);
+    let sym_units = embedded(&adv_sym);
+    for forbidden in [
+        "vectorCellCopy",
+        "mapCellCopy",
+        "setQueueCopy",
+        "vars",
+        "makeVar.copy",
+        "metaFunctions",
+        "fnWithMeta.meta",
+        "reifyCells",
+        "ReifyCell",
+        "makeReify.meta",
+    ] {
+        assert!(
+            !sym_units.contains(&forbidden),
+            "with-meta on symbol should omit `{forbidden}`:\n{}",
+            adv_sym.retention()
+        );
+    }
+    let expected_sym = "bar foo true\n";
+    assert_eq!(
+        execute(&terse(wm_sym_only, OptimizationLevel::None)),
+        expected_sym
+    );
+    assert_eq!(
+        execute(&terse(wm_sym_only, OptimizationLevel::Prepare)),
+        expected_sym
+    );
+    assert_eq!(execute(&adv_sym.emit_js()), expected_sym);
+
+    // 3. `with-meta` on a vector without maps keeps `vectorCellCopy` and omits
+    // `mapCellCopy`, `setQueueCopy`, `metaFunctions`, `reifyCells`, `ReifyCell`.
+    let wm_vec_only = r#"
+        (let [v (with-meta [1 2 3] nil)]
+          (js/console.log (count v) (nth v 1) (nil? (meta v))))
+    "#;
+    let adv_vec = prepared(wm_vec_only, OptimizationLevel::Advanced);
+    let vec_units = embedded(&adv_vec);
+    assert!(vec_units.contains(&"vectorCellCopy"));
+    for forbidden in [
+        "mapCellCopy",
+        "setQueueCopy",
+        "metaFunctions",
+        "reifyCells",
+        "ReifyCell",
+        "makeReify.meta",
+    ] {
+        assert!(
+            !vec_units.contains(&forbidden),
+            "with-meta on vector should omit `{forbidden}`:\n{}",
+            adv_vec.retention()
+        );
+    }
+    assert_eq!(execute(&adv_vec.emit_js()), "3 2 true\n");
+
+    // 4. `with-meta` on a map keeps `mapCellCopy` and omits `setQueueCopy`,
+    // `metaFunctions`, `reifyCells`, `ReifyCell`, and `makeReify.meta` (maps
+    // pull `mapEntry` -> `mapEntry.meta` -> `makeVector` -> `vectorCellCopy`
+    // because `(with-meta map-entry m)` returns a vector).
+    let wm_map_only = r#"
+        (let [m (with-meta {:a 1} nil)]
+          (js/console.log (:a m) (nil? (meta m))))
+    "#;
+    let adv_map = prepared(wm_map_only, OptimizationLevel::Advanced);
+    let map_units = embedded(&adv_map);
+    assert!(map_units.contains(&"mapCellCopy"));
+    for forbidden in [
+        "setQueueCopy",
+        "metaFunctions",
+        "reifyCells",
+        "ReifyCell",
+        "makeReify.meta",
+    ] {
+        assert!(
+            !map_units.contains(&forbidden),
+            "with-meta on map should omit `{forbidden}`:\n{}",
+            adv_map.retention()
+        );
+    }
+    assert_eq!(execute(&adv_map.emit_js()), "1 true\n");
+
+    // 5. Positive direction: `disj` on hash sets (array/trie/public ctor),
+    // sorted sets (default/custom comparator/public ctor), nil, and custom
+    // `ISet` with 0..3 keys, missing keys, and metadata preserved.
+    let disj_matrix = r#"
+        (deftype CustomSet [xs]
+          ISet
+          (-disjoin [_ k] (CustomSet. (vec (remove #(= % k) xs)))))
+        (let [hs (with-meta #{:a :b :c :d} {:m :hs})
+              hs-miss (disj hs :z)
+              hs-miss2 (disj hs :z :y)
+              hs1 (disj hs :b)
+              hs2 (disj hs :a :c)
+              hs3 (disj hs :a :b :c)
+              big (with-meta (set (conj (vec (range 12)) nil)) {:m :big})
+              big1 (disj big nil)
+              big3 (disj big 0 5 11)
+              big-miss (disj big 99 100)
+              phs (PersistentHashSet. {:m :phs} {:x 1 :y 2 :z 3} nil)
+              phs2 (disj phs :x :z)
+              ss (with-meta (sorted-set :a :b :c :d) {:m :ss})
+              ss-miss (disj ss :z)
+              ss-miss2 (disj ss :z :y)
+              ss1 (disj ss :b)
+              ss2 (disj ss :a :c)
+              ss3 (disj ss :a :b :c)
+              ss-rev (with-meta (sorted-set-by > 1 2 3 4) {:m :rev})
+              ss-rev2 (disj ss-rev 2 4)
+              pts (PersistentTreeSet. {:m :pts} (sorted-map :p 1 :q 2 :r 3) nil)
+              pts2 (disj pts :p :r)
+              cs (disj (CustomSet. [1 2 3 4]) 2 4)
+              applied (apply disj hs [:a :d])]
+          (js/console.log
+            (pr-str
+              [(identical? hs hs-miss) (identical? hs hs-miss2)
+               (count hs1) (contains? hs1 :b) (meta hs1)
+               (count hs2) (contains? hs2 :d) (meta hs2)
+               (vec hs3) (meta hs3)
+               (count big1) (contains? big1 nil) (meta big1)
+               (count big3) (contains? big3 5) (meta big3)
+               (identical? big big-miss)
+               (vec phs2) (meta phs2)
+               (identical? ss ss-miss) (identical? ss ss-miss2)
+               (vec ss1) (meta ss1)
+               (vec ss2) (meta ss2)
+               (vec ss3) (meta ss3)
+               (vec ss-rev2) (meta ss-rev2)
+               (vec pts2) (meta pts2)
+               (.-xs cs)
+               (count applied) (contains? applied :b) (contains? applied :a) (meta applied)
+               (disj nil :a) (disj nil :a :b :c)])))
+    "#;
+    let adv_disj_pos = prepared(disj_matrix, OptimizationLevel::Advanced);
+    let disj_pos_units = embedded(&adv_disj_pos);
+    for required in [
+        "setDisjoin",
+        "PersistentHashSetValue",
+        "PersistentHashSetValue.disjoinSlot",
+        "treeSetConstructor",
+        "treeSetConstructor.disjoinSlot",
+        "setPrototype",
+        "dissoc",
+        "arrayMapDissoc",
+        "hashMapDissoc",
+    ] {
+        assert!(
+            disj_pos_units.contains(&required),
+            "disj matrix should keep `{required}`:\n{}",
+            adv_disj_pos.retention()
+        );
+    }
+    let expected_disj_matrix = "[true true 3 false {:m :hs} 2 true {:m :hs} [:d] {:m :hs} 12 false {:m :big} 10 false {:m :big} true [:y] {:m :phs} true true [:a :c :d] {:m :ss} [:b :d] {:m :ss} [:d] {:m :ss} [3 1] {:m :rev} [:q] {:m :pts} [1 3] 2 true false {:m :hs} nil nil]\n";
+    assert_eq!(
+        execute(&terse(disj_matrix, OptimizationLevel::None)),
+        expected_disj_matrix
+    );
+    assert_eq!(
+        execute(&terse(disj_matrix, OptimizationLevel::Prepare)),
+        expected_disj_matrix
+    );
+    assert_eq!(execute(&adv_disj_pos.emit_js()), expected_disj_matrix);
+
+    // 6. Positive direction: `with-meta`, `vary-meta`, `clone`, and `dissoc`
+    // across every collection kind, Var, reify, record, fn, and MetaFn.
+    let wm_dissoc_matrix = r#"
+        (defrecord Box [a b])
+        (defn inc1 [n] (+ n 1))
+        (let [v-small (with-meta [1 2 3] {:k :vs})
+              v-big (vary-meta (vec (range 40)) assoc :k :vb)
+              sv (with-meta (subvec v-big 5 8) {:k :sv})
+              sv-ctor (with-meta (Subvec. nil [10 20 30] 1 3 nil) {:k :svc})
+              me (with-meta (first {:x 1}) {:k :me})
+              am (with-meta {:a 1 :b 2} {:k :am})
+              hm (with-meta (zipmap (range 12) (range 12)) {:k :hm})
+              sm (with-meta (sorted-map :b 2 :a 1) {:k :sm})
+              hs (with-meta #{:a :b} {:k :hs})
+              ts (with-meta (sorted-set :b :a) {:k :ts})
+              q (with-meta #queue [4 5] {:k :q})
+              lst (with-meta '(7 8) {:k :lst})
+              elst (with-meta '() {:k :elst})
+              cs (with-meta (cons 9 '(10)) {:k :cs})
+              ls (with-meta (lazy-seq [11 12]) {:k :ls})
+              rng (with-meta (range 3) {:k :rng})
+              rep (with-meta (repeat 2 :r) {:k :rep})
+              it (with-meta (iterate inc 0) {:k :it})
+              cyc (with-meta (cycle [1 2]) {:k :cyc})
+              sym (with-meta 'ns/s {:k :sym})
+              vr (with-meta #'inc1 {:k :vr})
+              rf (with-meta (reify Object (toString [_] "rf")) {:k :rf})
+              rec (with-meta (->Box 1 2) {:k :rec})
+              f1 (with-meta inc1 {:k :f1})
+              f2 (with-meta f1 {:k :f2})
+              dam (dissoc am :a)
+              dhm (dissoc hm 0 5 11)
+              dsm (dissoc sm :a)
+              drec-decl (dissoc (assoc rec :c 3) :a)
+              drec-ext (dissoc (assoc rec :c 3) :c)]
+          (js/console.log
+            (pr-str
+              [(meta v-small) (meta (clone v-small)) (clone v-small)
+               (meta v-big) (count (clone v-big))
+               (meta sv) (clone sv)
+               (meta sv-ctor) (clone sv-ctor)
+               (meta me) me
+               (meta am) (clone am)
+               (meta hm) (count (clone hm))
+               (meta sm) (vec (keys (clone sm)))
+               (meta hs) (count (clone hs))
+               (meta ts) (vec (clone ts))
+               (meta q) (vec (clone q))
+               (meta lst) lst (meta elst) elst
+               (meta cs) (vec cs)
+               (meta ls) (vec ls)
+               (meta rng) (vec (clone rng))
+               (meta rep) (vec rep)
+               (meta it) (vec (take 2 it))
+               (meta cyc) (vec (take 3 cyc))
+               (meta sym) sym
+               (meta vr) (@vr 9)
+               (meta rf) (str rf)
+               (meta rec) (meta (clone rec)) (:a rec)
+               (meta f1) (f1 3) (meta f2) (f2 4)
+               dam (meta dam)
+               (count dhm) (contains? dhm 5) (meta dhm)
+               (vec (keys dsm)) (meta dsm)
+               (map? drec-decl) (record? drec-decl) (:b drec-decl) (:c drec-decl) (meta drec-decl)
+               (record? drec-ext) (:a drec-ext) (contains? drec-ext :c) (meta drec-ext)])))
+    "#;
+    let adv_wm = prepared(wm_dissoc_matrix, OptimizationLevel::Advanced);
+    let wm_units = embedded(&adv_wm);
+    for required in [
+        "vectorCellCopy",
+        "mapCellCopy",
+        "setQueueCopy",
+        "makeVar.copy",
+        "fnWithMeta.meta",
+        "vars",
+        "metaFunctions",
+        "arrayMapDissoc",
+        "hashMapDissoc",
+        "treeMapDissoc",
+        "recordMethods.dissoc",
+    ] {
+        assert!(
+            wm_units.contains(&required),
+            "with-meta/dissoc matrix should keep `{required}`:\n{}",
+            adv_wm.retention()
+        );
+    }
+    let expected_wm = "[{:k :vs} {:k :vs} [1 2 3] {:k :vb} 40 {:k :sv} [5 6 7] {:k :svc} [20 30] {:k :me} [:x 1] {:k :am} {:a 1, :b 2} {:k :hm} 12 {:k :sm} [:a :b] {:k :hs} 2 {:k :ts} [:a :b] {:k :q} [4 5] {:k :lst} (7 8) {:k :elst} () {:k :cs} [9 10] {:k :ls} [11 12] {:k :rng} [0 1 2] {:k :rep} [:r :r] {:k :it} [0 1] {:k :cyc} [1 2 1] {:k :sym} ns/s {:k :vr} 10 {:k :rf} \"rf\" {:k :rec} {:k :rec} 1 {:k :f1} 4 {:k :f2} 5 {:b 2} {:k :am} 9 false {:k :hm} [:b] {:k :sm} true false 2 3 {:k :rec} true 1 false {:k :rec}]\n";
+    assert_eq!(
+        execute(&terse(wm_dissoc_matrix, OptimizationLevel::None)),
+        expected_wm
+    );
+    assert_eq!(
+        execute(&terse(wm_dissoc_matrix, OptimizationLevel::Prepare)),
+        expected_wm
+    );
+    assert_eq!(execute(&adv_wm.emit_js()), expected_wm);
 }

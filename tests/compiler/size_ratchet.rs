@@ -1102,10 +1102,12 @@ fn clojure_zip_drops_into_and_transients_at_advanced() {
 
 /// light-cljs-1214: decoupling `recordMethods.dissoc` from `into` via
 /// manifest-selected `recordDissoc.direct` (`unless: into`) removes the last
-/// `into` root in `std-all-five`, so at `Advanced` it selects both
-/// `recordDissoc.direct` and `seqToMap.direct` and drops `recordDissoc.into`,
-/// `seqToMap.into`, `into`, `transduce`, `transient`, `persistentBang`,
-/// `conjBangOwn`, and map/set transient machinery completely.
+/// light-cljs-1214 + light-cljs-1207: `std-all-five` selects `seqToMap.direct`
+/// and `vecDirect`, drops `into`/transients completely, and (after
+/// `light-cljs-1207` conditions `disj` set/dissoc hooks and `collectionWithMeta`
+/// type-copy hooks) also drops `dissoc`, `recordMethods.dissoc`, `recordDissoc`,
+/// `setDisjoin`, `PersistentHashSetValue`, `setPrototype`, `arrayMapDissoc`,
+/// `hashMapDissoc`, `setQueueCopy`, `metaFunctions`, and `ReifyCell`.
 #[test]
 fn std_all_five_selects_seq_to_map_direct_and_drops_into_at_advanced() {
     let fixture = NAMESPACE_FIXTURES
@@ -1123,20 +1125,16 @@ fn std_all_five_selects_seq_to_map_direct_and_drops_into_at_advanced() {
         .iter()
         .map(|entry| manifest.unit(entry.unit).name)
         .collect();
-    for expected in [
-        "recordMethods.dissoc",
-        "recordDissoc",
-        "recordDissoc.direct",
-        "seqToMap",
-        "seqToMap.direct",
-        "vecDirect",
-    ] {
+    for expected in ["seqToMap", "seqToMap.direct", "vecDirect"] {
         assert!(
             units.contains(&expected),
             "expected `{expected}` in std-all-five:\n{report}"
         );
     }
     for forbidden in [
+        "recordMethods.dissoc",
+        "recordDissoc",
+        "recordDissoc.direct",
         "recordDissoc.into",
         "seqToMap.into",
         "into",
@@ -1150,10 +1148,67 @@ fn std_all_five_selects_seq_to_map_direct_and_drops_into_at_advanced() {
         "makeMap.persist",
         "makeMap.conjTransient",
         "makeSet.conjTransient",
+        "setDisjoin",
+        "PersistentHashSetValue",
+        "setPrototype",
+        "makeSet",
+        "dissoc",
+        "dissocOf",
+        "arrayMapDissoc",
+        "hashMapDissoc",
+        "setQueueCopy",
+        "metaFunctions",
+        "ReifyCell",
     ] {
         assert!(
             !units.contains(&forbidden),
             "std-all-five should drop `{forbidden}`:\n{report}"
+        );
+    }
+    assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+}
+
+/// light-cljs-1207: `clojure-data` omits set-disjoin, map-dissoc, and
+/// unreachable type-copy units at `Advanced`.
+#[test]
+fn clojure_data_drops_disj_set_dissoc_and_unused_copy_units_at_advanced() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "clojure-data")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let report = prepared.retention();
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    for forbidden in [
+        "setDisjoin",
+        "PersistentHashSetValue",
+        "PersistentHashSetValue.disjoinSlot",
+        "setPrototype",
+        "makeSet",
+        "HashSetCell",
+        "dissoc",
+        "dissocOf",
+        "dissocEntries",
+        "arrayMapDissoc",
+        "hashMapDissoc",
+        "hashNodeRemove",
+        "setQueueCopy",
+        "metaFunctions",
+        "reifyCells",
+        "ReifyCell",
+        "makeReify.meta",
+    ] {
+        assert!(
+            !units.contains(&forbidden),
+            "clojure-data should drop `{forbidden}`:\n{report}"
         );
     }
     assert_eq!(printed(&prepared.emit_js()), fixture.printed);
