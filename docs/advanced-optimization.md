@@ -1647,11 +1647,12 @@ collection's host-facing methods only where it builds another kind of seq.
   non-function and no other expression keeps `rt$withMeta` (so `withMeta`,
   `fnWithMeta`, `MetaFnCell`, and `varyMeta` drop, and `apply` also drops when
   nothing else reaches `apply` in `RuntimeManifest::embedded()`), and the
-  estimated per-site expansion stays strictly below the dropped runtime size
-  (`6,000 B` when `apply` drops, `350 B` when only `withMeta` drops, charging
-  `12 B` per direct `CoreFn`/literal `fn`/top-level `defn` site, `50 B` per
-  keyword site, `110 B` per dynamic `IFn` site, and `18 B` per temporary `let`
-  binding). When lowered, sites rewrite to single-evaluation
+  estimated per-site expansion stays strictly below the budget (a pessimistic
+  `6,000 B` estimate when `apply` drops, not a measured growth point, and
+  `350 B` when only `withMeta` drops, charging `12 B` per direct
+  `CoreFn`/literal `fn`/top-level `defn` site, `50 B` per keyword site,
+  `110 B` per dynamic `IFn` site, and `18 B` per temporary `let` binding). When
+  lowered, sites rewrite to single-evaluation
   `(with-meta x' (f' (meta x') a1' ... an'))` (omitting temporaries for
   single-evaluation-safe operands, folding `(meta x)` to `nil` on bare
   collection literals when core protocols and slots are intact, binding
@@ -1662,15 +1663,19 @@ collection's host-facing methods only where it builds another kind of seq.
   at the exact same point (after `x`, `f`, arguments, and `(meta x)` evaluate)
   as a `TypeError` whose property-access wording reflects the direct call
   (`reading 'call'`) rather than `apply`'s (`reading 'cljs$lang$applyTo'`),
-  matching other direct calls across optimization levels. When `lower_vary_meta`
-  lowers sites (so `withMeta` is not kept elsewhere), core protocol slots are
-  runtime-only, and neither `implements?` nor `IWithMeta` is replaced, stable
-  locals in the matching branch of `(if (implements? IWithMeta local) ...)`
-  (and its `not` negation) are also known not to be plain JavaScript functions
-  (`typeof !== "function"`; `MetaFnCell` has `typeof === "object"` and
-  `collectionWithMeta` already dispatches it through `kindHooks.withMetaFn`),
-  so `Emitter::non_function_with_meta` routes their `with-meta` through
-  `collectionWithMeta` without retaining `withMeta` or `fnWithMeta`. For `vec`
+  matching other direct calls across optimization levels. Gate and emitter share
+  one predicate pair (`implements_with_meta_local` and
+  `is_non_fn_with_meta_target` in `src/application.rs`) plus the same
+  `scan_mutable_locals` table whenever `lower_vary_meta` lowers sites: when core
+  protocol slots are runtime-only and neither `implements?` nor `IWithMeta` is
+  replaced, immutable locals (including function parameters that do not alias
+  `arguments`/`js*`) in the matching branch of `(if (implements? IWithMeta
+  local) ...)` (and its `not` negation) are known not to be plain JavaScript
+  functions (`typeof !== "function"`; `MetaFnCell` has `typeof === "object"` and
+  `collectionWithMeta` already dispatches it through `kindHooks.withMetaFn`), so
+  `Emitter::non_function_with_meta` always agrees with the gate and routes their
+  `with-meta` through `collectionWithMeta` without retaining `withMeta` or
+  `fnWithMeta`. For `vec`
   (`light-cljs-1203`), at `Advanced` when `vec` is not
   replaced, core protocol slots are runtime-only
   (`ProgramFacts::core_slots_runtime_only`), and no emitted program code

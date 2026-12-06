@@ -332,10 +332,11 @@ pub(crate) struct Application<'a> {
     /// only they implement `IMultiFn` (`crate::rta`), so that `-add-method`
     /// calls `addMethodDirect` rather than the protocol's dispatcher.
     pub lean_multi: bool,
-    /// At `Advanced`: whether `lower_vary_meta` lowered fixed-arity `vary-meta`
-    /// sites (only when `withMeta` is not kept elsewhere), enabling the
-    /// `implements? IWithMeta` non-function guard.
-    pub vary_meta_lowered: bool,
+    /// At `Advanced`: when `lower_vary_meta` lowered fixed-arity `vary-meta`
+    /// sites (only when `withMeta` is not kept elsewhere), the immutable-local
+    /// table shared with the gate so emission evaluates the exact same
+    /// non-function target predicate.
+    pub vary_meta_mutable_locals: Option<&'a [bool]>,
     /// At `Advanced`: calls that name the method they run, and definitions
     /// that bind each method to an entry of its own (`crate::call_shapes`).
     pub shapes: Option<&'a CallShapes>,
@@ -2552,9 +2553,9 @@ struct Emitter<'a, 's> {
     /// At `Advanced`: whether only multimethods implement `IMultiFn`
     /// ([`Application::lean_multi`]).
     lean_multi: bool,
-    /// Whether `lower_vary_meta` lowered fixed-arity `vary-meta` sites
-    /// ([`Application::vary_meta_lowered`]).
-    vary_meta_lowered: bool,
+    /// When `lower_vary_meta` lowered fixed-arity `vary-meta` sites, the shared
+    /// immutable-local table ([`Application::vary_meta_mutable_locals`]).
+    vary_meta_mutable_locals: Option<&'a [bool]>,
     /// The output-level cells used so far: the core runtime name and the
     /// direct read that initializes `core$<name>`.
     core_cells: Vec<(&'static str, RuntimeName)>,
@@ -2567,8 +2568,9 @@ struct Emitter<'a, 's> {
     reify_receivers: Vec<RecurTargetId>,
     capture_resets: Vec<RecurTargetId>,
     field_resets: Vec<RecurTargetId>,
-    /// Stable locals known to satisfy `typeof local !== "function"` in the
-    /// active branch of an enclosing `(if (implements? IWithMeta local) ...)`.
+    /// Immutable locals known to satisfy `typeof local !== "function"` in the
+    /// active scope (`implements? IWithMeta` branch or non-function `let`
+    /// binding), matching `crate::application::lower_vary_meta`.
     non_fn_locals: Vec<LocalId>,
     /// Whether this emission emitted any raw `js*` template.
     has_raw_js: bool,
@@ -2905,8 +2907,8 @@ impl<'a, 's> Emitter<'a, 's> {
             replaced_core: direct,
             lean_multi: direct.is_some()
                 && application.is_some_and(|application| application.lean_multi),
-            vary_meta_lowered: direct.is_some()
-                && application.is_some_and(|application| application.vary_meta_lowered),
+            vary_meta_mutable_locals: direct
+                .and_then(|_| application.and_then(|app| app.vary_meta_mutable_locals)),
             core_cells: Vec::new(),
             constants: direct.map(|_| {
                 let slice_id = setup.constant_slice;
@@ -4975,79 +4977,61 @@ impl<'a, 's> Emitter<'a, 's> {
         if self.replaced_core.is_none() || self.replaced("withMeta") {
             return false;
         }
-        if let ExprKind::Local(local) = self.program.exprs[value.0].kind
-            && self.non_fn_locals.contains(&local)
-        {
-            return true;
-        }
         let Some(inference) = self.inference else {
             return false;
         };
+        if let Some(mutable_locals) = self.vary_meta_mutable_locals
+            && crate::application::is_non_fn_with_meta_target(
+                self.program,
+                inference.facts(),
+                mutable_locals,
+                &self.non_fn_locals,
+                value,
+                4,
+            )
+        {
+            return true;
+        }
         inference
             .ty(value)
             .intersection(Type::FN.union(Type::HOST))
             .is_never()
     }
 
-    /// When `test` is `(implements? IWithMeta local)` (or its negation via
-    /// `not`), and core protocol slots are runtime-only with neither
-    /// `implements?` nor `IWithMeta` replaced, no plain JavaScript function
-    /// (`typeof === "function"`) satisfies `IWithMeta` (a `MetaFnCell` has
-    /// `typeof === "object"` and `collectionWithMeta` already dispatches it
-    /// through `kindHooks.withMetaFn`). Returns `(local, negated)` when `local`
-    /// is stable in the enclosing scope.
-    fn implements_with_meta_local(&mut self, mut test: ExprId) -> Option<(LocalId, bool)> {
-        if !self.vary_meta_lowered {
-            return None;
-        }
+    /// Delegate to the shared `implements? IWithMeta` branch guard predicate in
+    /// `crate::application` when `vary-meta` lowering ran.
+    fn implements_with_meta_local(&self, test: ExprId) -> Option<(LocalId, bool)> {
+        let mutable_locals = self.vary_meta_mutable_locals?;
         self.replaced_core?;
         let inference = self.inference?;
-        let facts = inference.facts();
-        if !facts.core_slots_runtime_only()
-            || facts.replaced(crate::CoreFnId::Implements)
-            || facts.replaced(crate::CoreFnId::IWithMeta)
-        {
-            return None;
+        crate::application::implements_with_meta_local(
+            self.program,
+            inference.facts(),
+            mutable_locals,
+            test,
+        )
+    }
+
+    /// Whether a `let` binding `(local, init)` establishes an immutable
+    /// non-function local under the shared `crate::application` predicate.
+    fn is_non_fn_binding(&self, local: LocalId, init: ExprId) -> bool {
+        let Some(mutable_locals) = self.vary_meta_mutable_locals else {
+            return false;
+        };
+        if self.replaced_core.is_none() || mutable_locals.get(local.0).copied().unwrap_or(false) {
+            return false;
         }
-        let not_replaced = facts.replaced(crate::CoreFnId::Not);
-        let mut negated = false;
-        for _ in 0..8 {
-            match &self.program.exprs[test.0].kind {
-                ExprKind::BooleanHint(inner)
-                | ExprKind::DefinitionTest { value: inner, .. }
-                | ExprKind::NamespaceView { value: inner, .. } => test = *inner,
-                ExprKind::Do(items) if items.len() == 1 => test = items[0],
-                ExprKind::Call { callee, args }
-                    if args.len() == 1
-                        && matches!(
-                            self.program.exprs[callee.0].kind,
-                            ExprKind::CoreFn(crate::CoreFnId::Not)
-                        )
-                        && !not_replaced =>
-                {
-                    negated = !negated;
-                    test = args[0];
-                }
-                ExprKind::Call { callee, args }
-                    if args.len() == 2
-                        && matches!(
-                            self.program.exprs[callee.0].kind,
-                            ExprKind::CoreFn(crate::CoreFnId::Implements)
-                        )
-                        && matches!(
-                            self.program.exprs[args[0].0].kind,
-                            ExprKind::CoreFn(crate::CoreFnId::IWithMeta)
-                        ) =>
-                {
-                    let ExprKind::Local(local) = self.program.exprs[args[1].0].kind else {
-                        return None;
-                    };
-                    return self.stable_local(local).then_some((local, negated));
-                }
-                _ => return None,
-            }
-        }
-        None
+        let Some(inference) = self.inference else {
+            return false;
+        };
+        crate::application::is_non_fn_with_meta_target(
+            self.program,
+            inference.facts(),
+            mutable_locals,
+            &self.non_fn_locals,
+            init,
+            4,
+        )
     }
 
     /// Whether `cljs.core/vec` calls at `Advanced` may route to `vecDirect`
@@ -6270,6 +6254,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.membership_switch(&membership, *yes, *no, context);
             }
             ExprKind::If { test, yes, no } if self.lifts(*test) => {
+                let guard = self.implements_with_meta_local(*test);
                 let operand = self.lifted_operand(*test);
                 self.indentation();
                 self.output.push_str("if (");
@@ -6284,12 +6269,24 @@ impl<'a, 's> Emitter<'a, 's> {
                 }
                 self.output.push_str(") {\n");
                 self.indent += 1;
+                if let Some((local, false)) = guard {
+                    self.non_fn_locals.push(local);
+                }
                 self.emit(*yes, context);
+                if matches!(guard, Some((_, false))) {
+                    self.non_fn_locals.pop();
+                }
                 self.indent -= 1;
                 self.indentation();
                 self.output.push_str("} else {\n");
                 self.indent += 1;
+                if let Some((local, true)) = guard {
+                    self.non_fn_locals.push(local);
+                }
                 self.emit(*no, context);
+                if matches!(guard, Some((_, true))) {
+                    self.non_fn_locals.pop();
+                }
                 self.indent -= 1;
                 self.indentation();
                 self.output.push_str("}\n");
@@ -6364,32 +6361,36 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.indentation();
                 self.output.push_str("{\n");
                 self.indent += 1;
+                let non_fn_base = self.non_fn_locals.len();
                 for &(local, init) in bindings {
+                    let non_fn = self.is_non_fn_binding(local, init);
                     if let Some(function) = self.local_function(local) {
                         self.local_entries(init, function, false);
-                        continue;
-                    }
-                    if self.lifts(init) {
+                    } else if self.lifts(init) {
                         self.indentation();
                         self.output.push_str("let ");
                         self.local(local);
                         self.output.push_str(";\n");
                         self.lifted(init, Lifted::Local(local));
-                        continue;
+                    } else {
+                        let head = self.lift_head(init);
+                        let keyword = self.local_declaration_keyword(local);
+                        self.indentation();
+                        self.output.push_str(keyword);
+                        self.local(local);
+                        self.output.push_str(" = ");
+                        self.value(init);
+                        self.output.push_str(";\n");
+                        self.head_written(head);
                     }
-                    let head = self.lift_head(init);
-                    let keyword = self.local_declaration_keyword(local);
-                    self.indentation();
-                    self.output.push_str(keyword);
-                    self.local(local);
-                    self.output.push_str(" = ");
-                    self.value(init);
-                    self.output.push_str(";\n");
-                    self.head_written(head);
+                    if non_fn {
+                        self.non_fn_locals.push(local);
+                    }
                 }
                 // A `var` in the block declares a global for the program.
                 self.top_statement = top;
                 self.emit(*body, context);
+                self.non_fn_locals.truncate(non_fn_base);
                 self.indent -= 1;
                 self.indentation();
                 self.output.push_str("}\n");
@@ -7499,11 +7500,13 @@ impl<'a, 's> Emitter<'a, 's> {
     /// better than a fresh name per `let`.
     fn hoisted_let(&mut self, id: ExprId, bindings: &[(LocalId, ExprId)], body: ExprId) {
         self.output.push('(');
+        let non_fn_base = self.non_fn_locals.len();
         if self.scope_flags(id) & SCOPE_CLOSURE == 0 {
             let operands = self.operands.as_ref().expect("a function body hoists");
             let base = operands.live;
             let saved_undo = self.operand_undo.len();
             for &(local, init) in bindings {
+                let non_fn = self.is_non_fn_binding(local, init);
                 let operand = self.operands.as_ref().unwrap().live;
                 write!(self.output, "operand{operand} = ").unwrap();
                 self.value(init);
@@ -7513,8 +7516,12 @@ impl<'a, 's> Emitter<'a, 's> {
                 operands.declared = operands.declared.max(operand + 1);
                 let prev = self.operand_locals.insert(local, operand as u32);
                 self.operand_undo.push((local, prev));
+                if non_fn {
+                    self.non_fn_locals.push(local);
+                }
             }
             self.value(body);
+            self.non_fn_locals.truncate(non_fn_base);
             for (local, prev) in self.operand_undo.drain(saved_undo..).rev() {
                 match prev {
                     Some(operand) => {
@@ -7530,17 +7537,22 @@ impl<'a, 's> Emitter<'a, 's> {
             return;
         }
         for &(local, init) in bindings {
+            let non_fn = self.is_non_fn_binding(local, init);
             if let Some(function) = self.local_function(local) {
                 self.local_entries(init, function, true);
-                continue;
+            } else {
+                self.hoist(local, None);
+                self.local(local);
+                self.output.push_str(" = ");
+                self.value(init);
+                self.output.push_str(", ");
             }
-            self.hoist(local, None);
-            self.local(local);
-            self.output.push_str(" = ");
-            self.value(init);
-            self.output.push_str(", ");
+            if non_fn {
+                self.non_fn_locals.push(local);
+            }
         }
         self.value(body);
+        self.non_fn_locals.truncate(non_fn_base);
         self.output.push(')');
     }
 

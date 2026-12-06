@@ -278,10 +278,10 @@ evaluating `(meta x)` before invoking an arbitrary `f`; a `nil` callee fails at
 the same point with direct-call `TypeError` wording `reading 'call'` instead of
 `reading 'cljs$lang$applyTo'`), keeping immutable `f` in callee position rather
 than escaping as a value root and dropping `rt$varyMeta` / `withMeta` /
-`apply`; when lowering is active, stable locals guarded by `(implements?
-IWithMeta local)` when core protocol slots are runtime-only also route
-`with-meta` through `collectionWithMeta` (`light-cljs-1204`). Similarly, when
-`vec` is not
+`apply`; when lowering is active, gate and emitter share one predicate over
+immutable locals guarded by `(implements? IWithMeta local)` when core protocol
+slots are runtime-only so those sites also route `with-meta` through
+`collectionWithMeta` (`light-cljs-1204`). Similarly, when `vec` is not
 replaced, core protocol slots are runtime-only, and no emitted program code
 implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an
 `Eduction` or `ArrayChunk`, calls `-chunked-first`/`-drop-first`/`.chunk`/

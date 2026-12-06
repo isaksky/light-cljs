@@ -1390,4 +1390,39 @@ fn clojure_datafy_and_all_five_drop_vary_meta_and_escaped_assoc_at_advanced() {
         "implements-with-meta-both-branches should not root `collectionWithMeta`:\n{both_report}"
     );
     assert_eq!(printed(&both.emit_js()), both_fixture.printed);
+
+    let fn_param_fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "implements-with-meta-fn-param")
+        .unwrap();
+    let fn_param = prepare_application(
+        &namespace_program(fn_param_fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let fn_param_report = fn_param.retention();
+    let fn_param_units: Vec<&str> = fn_param_report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    assert!(
+        fn_param_units.contains(&"collectionWithMeta"),
+        "implements-with-meta-fn-param should use `collectionWithMeta`:\n{fn_param_report}"
+    );
+    for forbidden in [
+        "varyMeta",
+        "withMeta",
+        "fnWithMeta",
+        "MetaFnCell",
+        "fnWithMeta.meta",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+    ] {
+        assert!(
+            !fn_param_units.contains(&forbidden),
+            "implements-with-meta-fn-param should omit `{forbidden}`:\n{fn_param_report}"
+        );
+    }
+    assert_eq!(printed(&fn_param.emit_js()), fn_param_fixture.printed);
 }

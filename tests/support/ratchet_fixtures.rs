@@ -2540,4 +2540,23 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         removed: [0, 0, 0],
         printed: "[{:a 1} 9 {:b 2}]\nnull\n",
     },
+    // Repro 3 (light-cljs-1204): function parameter guarded by
+    // `(implements? IWithMeta v)` with `fn`, multimethod, and JS function
+    // callers must agree between gate and emitter so `withMeta`, `fnWithMeta`,
+    // `MetaFnCell`, `varyMeta`, and `apply` all drop.
+    NamespaceFixture {
+        name: "implements-with-meta-fn-param",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (defmulti mm (fn [x] x))
+             (defn dm [v] (if (implements? IWithMeta v) (vary-meta v assoc :o 1) :no))
+             (js/console.log (pr-str (dm (fn [] 1)) (dm mm) (dm js/Math.max) (meta (dm [1]))))
+             nil",
+        )],
+        ceilings: [911_000, 911_000, 80_000],
+        removed: [0, 0, 0],
+        printed: ":no :no :no {:o 1}\nnull\n",
+    },
 ];
