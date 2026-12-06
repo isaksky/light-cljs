@@ -1004,6 +1004,16 @@ impl ProgramFacts {
         self.pessimistic_exprs = Vec::new();
     }
 
+    /// Extend expression-indexed tables after an in-place rewrite that only
+    /// appends non-top-level expressions without changing definitions,
+    /// assignments, protocol implementations, or replaced core operations.
+    pub(crate) fn extend_exprs(&mut self, expr_count: usize) {
+        if self.top.len() < expr_count {
+            self.top.resize(expr_count, u32::MAX);
+        }
+        self.has_vary_meta = false;
+    }
+
     /// Whether any expression that contributed a pessimistic summary flag
     /// (`replaced`, `core_protocols`, `equiv`, `equiv_by_name`) was dropped by
     /// `compact_expressions` (`ids[old] == ExprId(usize::MAX)`).

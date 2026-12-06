@@ -912,7 +912,7 @@ pub fn prepare_owned_application_with_slots(
             && lower_vary_meta(&mut prepared.program, &facts) > 0
         {
             candidates.resize(prepared.program.exprs.len(), false);
-            facts = ProgramFacts::new(&prepared.program, &top);
+            facts.extend_exprs(prepared.program.exprs.len());
         }
         prepared.replaced_core = facts.replaced_names();
         // Parameters of closed functions join the arguments of their calls
@@ -992,10 +992,310 @@ pub fn prepare_owned_application_with_slots(
     prepared
 }
 
+/// Manifest facts for [`lower_vary_meta`], computed once from the embedded
+/// runtime manifest so profitability tracks runtime unit changes automatically.
+struct VaryMetaManifestInfo {
+    /// Indexed by [`CoreFnId::table_row`]: whether calling this core operation
+    /// transitively requires `apply`.
+    core_reaches_apply: Vec<bool>,
+    /// Indexed by [`CoreFnId::table_row`]: whether this core operation's unit
+    /// has at least one `install:` unit (`.variadic` / `.arity`).
+    core_has_install: Vec<bool>,
+    /// Whether `extend-type Var` (`RootUse::Extend`) reaches `apply`.
+    var_extend_reaches_apply: bool,
+}
+
+fn vary_meta_manifest_info() -> &'static VaryMetaManifestInfo {
+    use std::sync::OnceLock;
+    static INFO: OnceLock<VaryMetaManifestInfo> = OnceLock::new();
+    INFO.get_or_init(|| {
+        use crate::runtime_manifest::{CoreReference, RootUse, RuntimeManifest, UnitId};
+        let manifest = RuntimeManifest::embedded();
+        let count = manifest.unit_count();
+        let apply_unit = manifest.unit_of("apply");
+
+        // Reverse edges from `apply`: `u` reaches `v` if `v` is a dependency
+        // of `u` or an unconditional attached effect of `u`.
+        let mut reaches_apply = vec![false; count];
+        if let Some(apply_id) = apply_unit {
+            let mut reverse: Vec<Vec<UnitId>> = vec![Vec::new(); count];
+            for raw in 0..count {
+                let unit = UnitId(raw);
+                for &dep in manifest.dependencies(unit) {
+                    reverse[dep.0].push(unit);
+                }
+                for &effect in manifest.attached_effects(unit) {
+                    if manifest.conditions(effect).is_empty()
+                        && manifest.blockers(effect).is_empty()
+                    {
+                        reverse[effect.0].push(unit);
+                    }
+                }
+            }
+            let mut stack = vec![apply_id];
+            reaches_apply[apply_id.0] = true;
+            while let Some(id) = stack.pop() {
+                for &pred in &reverse[id.0] {
+                    if !reaches_apply[pred.0] {
+                        reaches_apply[pred.0] = true;
+                        stack.push(pred);
+                    }
+                }
+            }
+        }
+
+        let mut core_reaches_apply = vec![false; CoreFnId::ALL.len()];
+        let mut core_has_install = vec![false; CoreFnId::ALL.len()];
+        for core in CoreFnId::ALL {
+            let row = core.table_row();
+            let unit = match manifest.core_reference(core.runtime_name()) {
+                Some(CoreReference::Binding(b) | CoreReference::Member(b, _)) => {
+                    manifest.unit_of(b)
+                }
+                _ => None,
+            };
+            if let Some(unit) = unit {
+                core_reaches_apply[row] = reaches_apply[unit.0];
+                core_has_install[row] = !manifest.attached_installs(unit).is_empty();
+            }
+        }
+
+        let var_extend_reaches_apply =
+            manifest
+                .unit_of("Var")
+                .zip(apply_unit)
+                .is_some_and(|(var_unit, apply_id)| {
+                    manifest.reached_by_uses(&[(var_unit, RootUse::Extend)])[apply_id.0].is_some()
+                });
+
+        VaryMetaManifestInfo {
+            core_reaches_apply,
+            core_has_install,
+            var_extend_reaches_apply,
+        }
+    })
+}
+
+/// Bitmask index matching `Emitter::site_call` (`src/emitter.rs`).
+fn site_helper_bit(core: CoreFnId, arity: usize) -> Option<u16> {
+    use CoreFnId as C;
+    let index = match (core, arity) {
+        (C::Count, 1) => 0,
+        (C::Nth, 2) => 1,
+        (C::Nth, 3) => 2,
+        (C::Get, 2) => 3,
+        (C::Get, 3) => 4,
+        (C::First, 1) => 5,
+        (C::Rest, 1) => 6,
+        (C::Next, 1) => 7,
+        (C::Seq, 1) => 8,
+        (C::Peek, 1) => 9,
+        (C::Conj, 2) => 10,
+        (C::Assoc, 3) => 11,
+        (C::Dissoc, 2) => 12,
+        (C::Contains, 2) => 13,
+        (C::Deref, 1) => 14,
+        _ => return None,
+    };
+    Some(1u16 << index)
+}
+
+#[derive(Clone, Copy)]
+enum NonFnTarget {
+    Always,
+    IfImmutable(LocalId),
+    Unknown,
+}
+
+fn is_bare_collection_expr(program: &Program, id: ExprId) -> bool {
+    matches!(
+        program.exprs[id.0].kind,
+        ExprKind::Vector(_)
+            | ExprKind::Map(_)
+            | ExprKind::Set(_)
+            | ExprKind::List(_)
+            | ExprKind::LiteralMap(_)
+            | ExprKind::LiteralSet(_)
+    )
+}
+
+fn implements_with_meta_local_ir(
+    program: &Program,
+    facts: &ProgramFacts,
+    mut test: ExprId,
+) -> Option<(LocalId, bool)> {
+    if !facts.core_slots_runtime_only()
+        || facts.replaced(CoreFnId::Implements)
+        || facts.replaced(CoreFnId::IWithMeta)
+    {
+        return None;
+    }
+    let not_replaced = facts.replaced(CoreFnId::Not);
+    let mut negated = false;
+    for _ in 0..8 {
+        match &program.exprs[test.0].kind {
+            ExprKind::BooleanHint(inner)
+            | ExprKind::DefinitionTest { value: inner, .. }
+            | ExprKind::NamespaceView { value: inner, .. } => test = *inner,
+            ExprKind::Do(items) if items.len() == 1 => test = items[0],
+            ExprKind::Call { callee, args }
+                if args.len() == 1
+                    && matches!(
+                        program.exprs[callee.0].kind,
+                        ExprKind::CoreFn(CoreFnId::Not)
+                    )
+                    && !not_replaced =>
+            {
+                negated = !negated;
+                test = args[0];
+            }
+            ExprKind::Call { callee, args }
+                if args.len() == 2
+                    && matches!(
+                        program.exprs[callee.0].kind,
+                        ExprKind::CoreFn(CoreFnId::Implements)
+                    )
+                    && matches!(
+                        program.exprs[args[0].0].kind,
+                        ExprKind::CoreFn(CoreFnId::IWithMeta)
+                    ) =>
+            {
+                let ExprKind::Local(local) = program.exprs[args[1].0].kind else {
+                    return None;
+                };
+                return Some((local, negated));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn non_fn_target(
+    program: &Program,
+    facts: &ProgramFacts,
+    non_fn_locals: &[LocalId],
+    id: ExprId,
+    depth: u8,
+) -> NonFnTarget {
+    if depth == 0 {
+        return NonFnTarget::Unknown;
+    }
+    match &program.exprs[id.0].kind {
+        ExprKind::Nil
+        | ExprKind::Bool(_)
+        | ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::Keyword(_)
+        | ExprKind::Symbol(_)
+        | ExprKind::Vector(_)
+        | ExprKind::Map(_)
+        | ExprKind::Set(_)
+        | ExprKind::List(_)
+        | ExprKind::LiteralMap(_)
+        | ExprKind::LiteralSet(_)
+        | ExprKind::ReaderLiteral { .. }
+        | ExprKind::Construct { .. }
+        | ExprKind::Reify { .. } => NonFnTarget::Always,
+        ExprKind::WithMeta { value, .. } => {
+            non_fn_target(program, facts, non_fn_locals, *value, depth - 1)
+        }
+        ExprKind::Local(local) => {
+            if non_fn_locals.contains(local) {
+                NonFnTarget::IfImmutable(*local)
+            } else {
+                NonFnTarget::Unknown
+            }
+        }
+        ExprKind::Global(global) => match facts.definition(*global) {
+            Definition::Def(def_id) if facts.top_position(def_id).is_some() => {
+                if let ExprKind::Def {
+                    init: Some(init), ..
+                } = program.exprs[def_id.0].kind
+                    && matches!(
+                        non_fn_target(program, facts, non_fn_locals, init, depth - 1),
+                        NonFnTarget::Always
+                    )
+                {
+                    NonFnTarget::Always
+                } else {
+                    NonFnTarget::Unknown
+                }
+            }
+            _ => NonFnTarget::Unknown,
+        },
+        ExprKind::Call { callee, args } => match program.exprs[callee.0].kind {
+            ExprKind::CoreFn(CoreFnId::VaryMeta) if !args.is_empty() => {
+                non_fn_target(program, facts, non_fn_locals, args[0], depth - 1)
+            }
+            ExprKind::CoreFn(CoreFnId::WithMeta) if args.len() == 2 => {
+                non_fn_target(program, facts, non_fn_locals, args[0], depth - 1)
+            }
+            ExprKind::Global(global)
+                if matches!(facts.definition(global), Definition::Type { .. }) =>
+            {
+                NonFnTarget::Always
+            }
+            ExprKind::CoreFn(core)
+                if !facts.replaced(core)
+                    && facts.core_protocols_intact()
+                    && matches!(
+                        core,
+                        CoreFnId::Vector
+                            | CoreFnId::List
+                            | CoreFnId::HashMap
+                            | CoreFnId::ArrayMap
+                            | CoreFnId::HashSet
+                            | CoreFnId::SortedMap
+                            | CoreFnId::SortedSet
+                            | CoreFnId::Atom
+                            | CoreFnId::Volatile
+                            | CoreFnId::Keyword
+                            | CoreFnId::Symbol
+                            | CoreFnId::Vec
+                            | CoreFnId::Set
+                            | CoreFnId::Subvec
+                            | CoreFnId::Range
+                            | CoreFnId::Seq
+                            | CoreFnId::Cons
+                            | CoreFnId::ListStar
+                            | CoreFnId::Assoc
+                            | CoreFnId::Dissoc
+                            | CoreFnId::Merge
+                    ) =>
+            {
+                NonFnTarget::Always
+            }
+            _ => NonFnTarget::Unknown,
+        },
+        ExprKind::Do(items) => items.last().map_or(NonFnTarget::Always, |&last| {
+            non_fn_target(program, facts, non_fn_locals, last, depth - 1)
+        }),
+        ExprKind::If { yes, no, .. } => {
+            if matches!(
+                non_fn_target(program, facts, non_fn_locals, *yes, depth - 1),
+                NonFnTarget::Always
+            ) && matches!(
+                non_fn_target(program, facts, non_fn_locals, *no, depth - 1),
+                NonFnTarget::Always
+            ) {
+                NonFnTarget::Always
+            } else {
+                NonFnTarget::Unknown
+            }
+        }
+        ExprKind::DefinitionTest { value, .. } | ExprKind::NamespaceView { value, .. } => {
+            non_fn_target(program, facts, non_fn_locals, *value, depth - 1)
+        }
+        _ => NonFnTarget::Unknown,
+    }
+}
+
 /// Lower fixed-arity `(vary-meta x f a1 ... an)` calls (`args.len()` in `2..=21`)
 /// at `Advanced` into single-evaluation `(with-meta x' (f' (meta x') a1' ... an'))`
-/// when `vary-meta`, `with-meta`, and `meta` are not replaced and `vary-meta`
-/// does not escape as a value (or appear at an unlowered arity).
+/// when `vary-meta`, `with-meta`, and `meta` are not replaced, `vary-meta` does
+/// not escape as a value (or appear at an unlowered arity), and a conservative
+/// whole-program byte-budget check confirms lowering shrinks the output.
 ///
 /// Keeping `f` directly in callee position when it is immutable (such as an
 /// unreplaced `CoreFn` like `assoc`, a keyword, a top-level `defn`, a stable
@@ -1003,39 +1303,285 @@ pub fn prepare_owned_application_with_slots(
 /// root and drops `rt$varyMeta` / `apply`, while routing the resulting
 /// `with-meta` through `collectionWithMeta` whenever `x` is proven non-function.
 fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
+    // Conservative minified-byte estimates (lower bounds on savings, upper
+    // bounds on additions) for the whole-program profitability decision.
+    const VARY_META_UNIT_BYTES: usize = 45;
+    const WITH_META_CLUSTER_BYTES: usize = 400;
+    const APPLY_CLUSTER_BYTES: usize = 7_000;
+    const INSTALL_VARIADIC_BYTES: usize = 80;
+    const NEW_SITE_HELPER_BYTES: usize = 140;
+    const NEW_META_EXPORT_BYTES: usize = 10;
+    const PER_SITE_DIRECT_BYTES: usize = 12;
+    const PER_SITE_KEYWORD_BYTES: usize = 60;
+    const PER_SITE_DYNAMIC_BYTES: usize = 110;
+    const PER_BINDING_BYTES: usize = 18;
+
+    let manifest_info = vary_meta_manifest_info();
+    let core_slots_only = facts.core_slots_runtime_only();
+    let fold_bare_meta = facts.core_protocols_intact() && core_slots_only;
+
+    struct VaryMetaSite {
+        call_id: ExprId,
+        x_non_fn: NonFnTarget,
+        x_nil_meta: bool,
+        f_core: Option<CoreFnId>,
+    }
+
+    enum Step {
+        Visit(ExprId),
+        PushNonFn(LocalId),
+        PopNonFn,
+    }
+
     let mut visited = vec![false; program.exprs.len()];
-    let mut pending = vec![program.root];
-    let mut calls = Vec::new();
-    while let Some(id) = pending.pop() {
-        if std::mem::replace(&mut visited[id.0], true) {
-            continue;
-        }
-        match &program.exprs[id.0].kind {
-            ExprKind::Call { callee, args }
-                if matches!(
-                    program.exprs[callee.0].kind,
-                    ExprKind::CoreFn(CoreFnId::VaryMeta)
-                ) && (2..=21).contains(&args.len()) =>
-            {
-                calls.push(id);
-                for &arg in args {
-                    if !visited[arg.0] {
-                        pending.push(arg);
+    let mut stack = vec![Step::Visit(program.root)];
+    let mut non_fn_locals: Vec<LocalId> = Vec::new();
+    let mut calls: Vec<VaryMetaSite> = Vec::new();
+    let mut with_meta_kept_elsewhere = false;
+    let mut with_meta_guard_locals: Vec<LocalId> = Vec::new();
+    let mut apply_kept_elsewhere = false;
+    let mut meta_used_elsewhere = false;
+    let mut core_value_elsewhere = vec![false; CoreFnId::ALL.len()];
+    let mut site_helper_elsewhere: u16 = 0;
+    let mut lowered_site_helpers: u16 = 0;
+    let mut lowered_core_callees = vec![false; CoreFnId::ALL.len()];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::PushNonFn(local) => {
+                non_fn_locals.push(local);
+            }
+            Step::PopNonFn => {
+                non_fn_locals.pop();
+            }
+            Step::Visit(id) => {
+                if std::mem::replace(&mut visited[id.0], true) {
+                    continue;
+                }
+                match &program.exprs[id.0].kind {
+                    ExprKind::Call { callee, args } => match program.exprs[callee.0].kind {
+                        ExprKind::CoreFn(CoreFnId::VaryMeta) => {
+                            if !(2..=21).contains(&args.len()) {
+                                return 0;
+                            }
+                            let x = args[0];
+                            let f = args[1];
+                            let x_non_fn = non_fn_target(program, facts, &non_fn_locals, x, 4);
+                            let x_nil_meta = fold_bare_meta && is_bare_collection_expr(program, x);
+                            let f_core = match program.exprs[f.0].kind {
+                                ExprKind::CoreFn(core) if !facts.replaced(core) => {
+                                    let row = core.table_row();
+                                    lowered_core_callees[row] = true;
+                                    if manifest_info.core_reaches_apply[row] {
+                                        apply_kept_elsewhere = true;
+                                    }
+                                    if core_slots_only
+                                        && let Some(bit) = site_helper_bit(core, args.len() - 1)
+                                    {
+                                        lowered_site_helpers |= bit;
+                                    }
+                                    Some(core)
+                                }
+                                _ => None,
+                            };
+                            calls.push(VaryMetaSite {
+                                call_id: id,
+                                x_non_fn,
+                                x_nil_meta,
+                                f_core,
+                            });
+                            for &arg in args[2..].iter().rev() {
+                                if !visited[arg.0] {
+                                    stack.push(Step::Visit(arg));
+                                }
+                            }
+                            if f_core.is_none() && !visited[f.0] {
+                                stack.push(Step::Visit(f));
+                            }
+                            if !visited[x.0] {
+                                stack.push(Step::Visit(x));
+                            }
+                        }
+                        ExprKind::CoreFn(CoreFnId::WithMeta) => {
+                            if args.len() == 2 {
+                                match non_fn_target(program, facts, &non_fn_locals, args[0], 4) {
+                                    NonFnTarget::Always => (),
+                                    NonFnTarget::IfImmutable(local) => {
+                                        with_meta_guard_locals.push(local);
+                                    }
+                                    NonFnTarget::Unknown => {
+                                        with_meta_kept_elsewhere = true;
+                                        apply_kept_elsewhere = true;
+                                    }
+                                }
+                            } else {
+                                with_meta_kept_elsewhere = true;
+                                apply_kept_elsewhere = true;
+                            }
+                            for &arg in args.iter().rev() {
+                                if !visited[arg.0] {
+                                    stack.push(Step::Visit(arg));
+                                }
+                            }
+                        }
+                        ExprKind::CoreFn(core) => {
+                            let row = core.table_row();
+                            if core == CoreFnId::Meta {
+                                meta_used_elsewhere = true;
+                            }
+                            if manifest_info.core_reaches_apply[row] {
+                                apply_kept_elsewhere = true;
+                            }
+                            if core_slots_only
+                                && !facts.replaced(core)
+                                && let Some(bit) = site_helper_bit(core, args.len())
+                            {
+                                site_helper_elsewhere |= bit;
+                            }
+                            for &arg in args.iter().rev() {
+                                if !visited[arg.0] {
+                                    stack.push(Step::Visit(arg));
+                                }
+                            }
+                        }
+                        _ => {
+                            for &arg in args.iter().rev() {
+                                if !visited[arg.0] {
+                                    stack.push(Step::Visit(arg));
+                                }
+                            }
+                            if !visited[callee.0] {
+                                stack.push(Step::Visit(*callee));
+                            }
+                        }
+                    },
+                    ExprKind::CoreFn(core) => {
+                        if *core == CoreFnId::VaryMeta {
+                            return 0;
+                        }
+                        if *core == CoreFnId::WithMeta {
+                            with_meta_kept_elsewhere = true;
+                            apply_kept_elsewhere = true;
+                        }
+                        if *core == CoreFnId::Meta {
+                            meta_used_elsewhere = true;
+                        }
+                        let row = core.table_row();
+                        if manifest_info.core_reaches_apply[row] {
+                            apply_kept_elsewhere = true;
+                        }
+                        core_value_elsewhere[row] = true;
+                    }
+                    ExprKind::If { test, yes, no } => {
+                        if let Some((local, negated)) =
+                            implements_with_meta_local_ir(program, facts, *test)
+                        {
+                            if negated {
+                                stack.push(Step::PopNonFn);
+                                stack.push(Step::Visit(*no));
+                                stack.push(Step::PushNonFn(local));
+                                stack.push(Step::Visit(*yes));
+                            } else {
+                                stack.push(Step::Visit(*no));
+                                stack.push(Step::PopNonFn);
+                                stack.push(Step::Visit(*yes));
+                                stack.push(Step::PushNonFn(local));
+                            }
+                        } else {
+                            stack.push(Step::Visit(*no));
+                            stack.push(Step::Visit(*yes));
+                        }
+                        stack.push(Step::Visit(*test));
+                    }
+                    ExprKind::Let { bindings, body } => {
+                        let mut pushed = 0usize;
+                        let mut non_fn_flags = Vec::with_capacity(bindings.len());
+                        for &(local, init) in bindings {
+                            let is_nf = matches!(
+                                non_fn_target(program, facts, &non_fn_locals, init, 2),
+                                NonFnTarget::Always
+                            );
+                            non_fn_flags.push(is_nf);
+                            if is_nf {
+                                non_fn_locals.push(local);
+                                pushed += 1;
+                            }
+                        }
+                        non_fn_locals.truncate(non_fn_locals.len() - pushed);
+                        for _ in 0..pushed {
+                            stack.push(Step::PopNonFn);
+                        }
+                        stack.push(Step::Visit(*body));
+                        for (&(local, init), &is_nf) in
+                            bindings.iter().rev().zip(non_fn_flags.iter().rev())
+                        {
+                            if is_nf {
+                                stack.push(Step::PushNonFn(local));
+                            }
+                            stack.push(Step::Visit(init));
+                        }
+                    }
+                    ExprKind::Var { .. } => {
+                        apply_kept_elsewhere = true;
+                        visit_children(&program.exprs[id.0].kind, |child| {
+                            if !visited[child.0] {
+                                stack.push(Step::Visit(child));
+                            }
+                        });
+                    }
+                    ExprKind::Def { test, .. } => {
+                        if test.is_some() {
+                            apply_kept_elsewhere = true;
+                        }
+                        visit_children(&program.exprs[id.0].kind, |child| {
+                            if !visited[child.0] {
+                                stack.push(Step::Visit(child));
+                            }
+                        });
+                    }
+                    ExprKind::ExtendType {
+                        target, methods, ..
+                    } => {
+                        if let ExprKind::CoreFn(core) = program.exprs[target.0].kind {
+                            if core == CoreFnId::VarClass && manifest_info.var_extend_reaches_apply
+                            {
+                                apply_kept_elsewhere = true;
+                            }
+                        } else if !visited[target.0] {
+                            stack.push(Step::Visit(*target));
+                        }
+                        for (_, method) in methods.iter().rev() {
+                            if !visited[method.body.0] {
+                                stack.push(Step::Visit(method.body));
+                            }
+                        }
+                    }
+                    ExprKind::WithMeta { value, metadata } => {
+                        if matches!(
+                            program.exprs[value.0].kind,
+                            ExprKind::ReaderLiteral {
+                                kind: CompilerLiteralKind::JsArray | CompilerLiteralKind::JsObject,
+                                ..
+                            }
+                        ) {
+                            with_meta_kept_elsewhere = true;
+                            apply_kept_elsewhere = true;
+                        }
+                        if !visited[metadata.0] {
+                            stack.push(Step::Visit(*metadata));
+                        }
+                        if !visited[value.0] {
+                            stack.push(Step::Visit(*value));
+                        }
+                    }
+                    kind => {
+                        visit_children(kind, |child| {
+                            if !visited[child.0] {
+                                stack.push(Step::Visit(child));
+                            }
+                        });
                     }
                 }
-            }
-            ExprKind::CoreFn(CoreFnId::VaryMeta) => {
-                // `vary-meta` escapes as a value or is called at an unlowered
-                // arity: leave fixed-arity sites as `rt$varyMeta` so the bundle
-                // does not pay for both forms.
-                return 0;
-            }
-            kind => {
-                visit_children(kind, |child| {
-                    if !visited[child.0] {
-                        pending.push(child);
-                    }
-                });
             }
         }
     }
@@ -1043,13 +1589,62 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
         return 0;
     }
 
+    let dropped_install_count = (0..CoreFnId::ALL.len())
+        .filter(|&row| {
+            lowered_core_callees[row]
+                && manifest_info.core_has_install[row]
+                && !core_value_elsewhere[row]
+        })
+        .count();
+
+    // Fast exit before `scan_mutable_locals` when site count alone already
+    // exceeds the maximum possible runtime saving (e.g., thousands of sites).
+    let max_possible_saving = VARY_META_UNIT_BYTES
+        + WITH_META_CLUSTER_BYTES
+        + APPLY_CLUSTER_BYTES
+        + dropped_install_count * INSTALL_VARIADIC_BYTES;
+    if calls.len().saturating_mul(PER_SITE_DIRECT_BYTES) >= max_possible_saving {
+        return 0;
+    }
+
     let mutable_locals = scan_mutable_locals(program);
+    if with_meta_guard_locals
+        .iter()
+        .any(|local| mutable_locals.get(local.0).copied().unwrap_or(false))
+    {
+        with_meta_kept_elsewhere = true;
+        apply_kept_elsewhere = true;
+    }
+    let all_sites_non_fn = calls.iter().all(|site| match site.x_non_fn {
+        NonFnTarget::Always => true,
+        NonFnTarget::IfImmutable(local) => !mutable_locals.get(local.0).copied().unwrap_or(false),
+        NonFnTarget::Unknown => false,
+    });
+
+    let mut saved_bytes = VARY_META_UNIT_BYTES + dropped_install_count * INSTALL_VARIADIC_BYTES;
+    if !with_meta_kept_elsewhere && all_sites_non_fn {
+        saved_bytes += WITH_META_CLUSTER_BYTES;
+        if !apply_kept_elsewhere {
+            saved_bytes += APPLY_CLUSTER_BYTES;
+        }
+    }
+
     let top_defined_once = |global: GlobalId| match facts.definition(global) {
         Definition::Def(def_id) => facts.top_position(def_id).is_some(),
         Definition::Type { definition, .. } | Definition::Protocol(definition) => {
             facts.top_position(definition).is_some()
         }
         Definition::Unknown => false,
+    };
+    let is_top_defn_fn = |program: &Program, global: GlobalId| match facts.definition(global) {
+        Definition::Def(def_id) if facts.top_position(def_id).is_some() => matches!(
+            program.exprs[def_id.0].kind,
+            ExprKind::Def {
+                init: Some(init),
+                ..
+            } if matches!(program.exprs[init.0].kind, ExprKind::Fn { .. })
+        ),
+        _ => false,
     };
     let is_immutable_operand = |program: &Program, id: ExprId| match program.exprs[id.0].kind {
         ExprKind::Nil
@@ -1063,6 +1658,47 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
         ExprKind::Global(global) => top_defined_once(global),
         _ => false,
     };
+    fn is_pure_extra(
+        program: &Program,
+        facts: &ProgramFacts,
+        mutable_locals: &[bool],
+        top_defined_once: &impl Fn(GlobalId) -> bool,
+        id: ExprId,
+        depth: u8,
+    ) -> bool {
+        match &program.exprs[id.0].kind {
+            ExprKind::Nil
+            | ExprKind::Bool(_)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Keyword(_)
+            | ExprKind::Symbol(_)
+            | ExprKind::Fn { .. } => true,
+            ExprKind::Local(local) => !mutable_locals.get(local.0).copied().unwrap_or(false),
+            ExprKind::CoreFn(core) => !facts.replaced(*core),
+            ExprKind::Global(global) => top_defined_once(*global),
+            ExprKind::Vector(items)
+            | ExprKind::Map(items)
+            | ExprKind::Set(items)
+            | ExprKind::List(items)
+            | ExprKind::LiteralMap(items)
+            | ExprKind::LiteralSet(items)
+                if depth > 0 =>
+            {
+                items.iter().all(|&item| {
+                    is_pure_extra(
+                        program,
+                        facts,
+                        mutable_locals,
+                        top_defined_once,
+                        item,
+                        depth - 1,
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
     let is_inline_callee = |program: &Program, id: ExprId| match program.exprs[id.0].kind {
         ExprKind::CoreFn(core) => !facts.replaced(core),
         ExprKind::Keyword(_) | ExprKind::Fn { .. } => true,
@@ -1076,9 +1712,55 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
         _ => false,
     };
 
-    for &call_id in &calls {
+    let new_site_helpers = (lowered_site_helpers & !site_helper_elsewhere).count_ones() as usize;
+    let any_site_calls_meta = calls.iter().any(|site| !site.x_nil_meta);
+    let mut added_bytes = new_site_helpers * NEW_SITE_HELPER_BYTES;
+    if any_site_calls_meta && !meta_used_elsewhere {
+        added_bytes += NEW_META_EXPORT_BYTES;
+    }
+
+    for site in &calls {
+        let ExprKind::Call { args, .. } = &program.exprs[site.call_id.0].kind else {
+            unreachable!("collected vary-meta call must remain a Call");
+        };
+        let x = args[0];
+        let f = args[1];
+        let extra = &args[2..];
+
+        let f_inline = is_inline_callee(program, f);
+        let f_non_null = f_inline && callee_known_non_null(program, f);
+        let hoist_extra = |arg: ExprId| {
+            !(site.x_nil_meta && f_non_null)
+                && !is_pure_extra(program, facts, &mutable_locals, &top_defined_once, arg, 3)
+        };
+        let extra_bindings = extra.iter().filter(|&&arg| hoist_extra(arg)).count();
+        let meta_binding = usize::from(!site.x_nil_meta && !f_non_null);
+        let f_binding = usize::from(!f_inline);
+        let x_binding = if site.x_nil_meta {
+            usize::from((f_binding > 0 || extra_bindings > 0) && !is_immutable_operand(program, x))
+        } else {
+            usize::from(!is_immutable_operand(program, x))
+        };
+        let total_bindings = x_binding + f_binding + extra_bindings + meta_binding;
+        let base_cost = if site.f_core.is_some()
+            || matches!(program.exprs[f.0].kind, ExprKind::Fn { .. })
+            || matches!(program.exprs[f.0].kind, ExprKind::Global(g) if is_top_defn_fn(program, g))
+        {
+            PER_SITE_DIRECT_BYTES
+        } else if matches!(program.exprs[f.0].kind, ExprKind::Keyword(_)) {
+            PER_SITE_KEYWORD_BYTES
+        } else {
+            PER_SITE_DYNAMIC_BYTES
+        };
+        added_bytes += base_cost + total_bindings * PER_BINDING_BYTES;
+        if added_bytes >= saved_bytes {
+            return 0;
+        }
+    }
+
+    for site in &calls {
         let (args, span, context, source_index, compile_half) = {
-            let expr = &program.exprs[call_id.0];
+            let expr = &program.exprs[site.call_id.0];
             let ExprKind::Call { args, .. } = &expr.kind else {
                 unreachable!("collected vary-meta call must remain a Call");
             };
@@ -1094,28 +1776,42 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
         let f = args[1];
         let extra = &args[2..];
 
+        let f_inline = is_inline_callee(program, f);
+        let f_non_null = f_inline && callee_known_non_null(program, f);
+        let hoist_extra = |program: &Program, arg: ExprId| {
+            !(site.x_nil_meta && f_non_null)
+                && !is_pure_extra(program, facts, &mutable_locals, &top_defined_once, arg, 3)
+        };
+        let any_later_binding = !f_inline || extra.iter().any(|&arg| hoist_extra(program, arg));
+
         let mut bindings: Vec<(LocalId, ExprId)> = Vec::new();
-        let (x_for_meta, x_for_with_meta) = if is_immutable_operand(program, x) {
-            let x_meta = push_expr(
-                program,
-                program.exprs[x.0].kind.clone(),
-                program.exprs[x.0].span.clone(),
-                ExprContext::Value,
-                program.exprs[x.0].source_index,
-                program.exprs[x.0].compile_half,
-            );
+        let (x_for_meta, x_for_with_meta) = if site.x_nil_meta && !any_later_binding {
+            (None, x)
+        } else if is_immutable_operand(program, x) {
+            let x_meta = (!site.x_nil_meta).then(|| {
+                push_expr(
+                    program,
+                    program.exprs[x.0].kind.clone(),
+                    program.exprs[x.0].span.clone(),
+                    ExprContext::Value,
+                    program.exprs[x.0].source_index,
+                    program.exprs[x.0].compile_half,
+                )
+            });
             (x_meta, x)
         } else {
             let x_local = push_local(program, "vary_meta_x", span.clone(), source_index);
             bindings.push((x_local, x));
-            let x_meta = push_expr(
-                program,
-                ExprKind::Local(x_local),
-                span.clone(),
-                ExprContext::Value,
-                source_index,
-                compile_half,
-            );
+            let x_meta = (!site.x_nil_meta).then(|| {
+                push_expr(
+                    program,
+                    ExprKind::Local(x_local),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                )
+            });
             let x_with = push_expr(
                 program,
                 ExprKind::Local(x_local),
@@ -1127,7 +1823,7 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
             (x_meta, x_with)
         };
 
-        let f_ref = if is_inline_callee(program, f) {
+        let f_ref = if f_inline {
             f
         } else {
             let f_local = push_local(program, "vary_meta_f", span.clone(), source_index);
@@ -1144,7 +1840,7 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
 
         let mut extra_refs = Vec::with_capacity(extra.len());
         for &arg in extra {
-            if is_immutable_operand(program, arg) {
+            if !hoist_extra(program, arg) {
                 extra_refs.push(arg);
             } else {
                 let a_local = push_local(program, "vary_meta_a", span.clone(), source_index);
@@ -1160,35 +1856,46 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
             }
         }
 
-        let meta_callee = push_expr(
-            program,
-            ExprKind::CoreFn(CoreFnId::Meta),
-            span.clone(),
-            ExprContext::Value,
-            source_index,
-            compile_half,
-        );
-        let meta_call = push_expr(
-            program,
-            ExprKind::Call {
-                callee: meta_callee,
-                args: vec![x_for_meta],
-            },
-            span.clone(),
-            ExprContext::Value,
-            source_index,
-            compile_half,
-        );
-        let meta_arg = if callee_known_non_null(program, f_ref) {
-            meta_call
+        let meta_arg = if let Some(x_meta) = x_for_meta {
+            let meta_callee = push_expr(
+                program,
+                ExprKind::CoreFn(CoreFnId::Meta),
+                span.clone(),
+                ExprContext::Value,
+                source_index,
+                compile_half,
+            );
+            let meta_call = push_expr(
+                program,
+                ExprKind::Call {
+                    callee: meta_callee,
+                    args: vec![x_meta],
+                },
+                span.clone(),
+                ExprContext::Value,
+                source_index,
+                compile_half,
+            );
+            if f_non_null {
+                meta_call
+            } else {
+                // Evaluate `(meta x)` before dereferencing an arbitrary `f` so
+                // custom `IMeta` side effects run even if `f` is `nil`/non-callable.
+                let m_local = push_local(program, "vary_meta_m", span.clone(), source_index);
+                bindings.push((m_local, meta_call));
+                push_expr(
+                    program,
+                    ExprKind::Local(m_local),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                )
+            }
         } else {
-            // Evaluate `(meta x)` before dereferencing an arbitrary `f` so
-            // custom `IMeta` side effects run even if `f` is `nil`/non-callable.
-            let m_local = push_local(program, "vary_meta_m", span.clone(), source_index);
-            bindings.push((m_local, meta_call));
             push_expr(
                 program,
-                ExprKind::Local(m_local),
+                ExprKind::Nil,
                 span.clone(),
                 ExprContext::Value,
                 source_index,
@@ -1224,7 +1931,7 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
             args: vec![x_for_with_meta, f_call],
         };
         if bindings.is_empty() {
-            program.exprs[call_id.0].kind = with_meta_kind;
+            program.exprs[site.call_id.0].kind = with_meta_kind;
         } else {
             let body = push_expr(
                 program,
@@ -1234,7 +1941,7 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
                 source_index,
                 compile_half,
             );
-            program.exprs[call_id.0].kind = ExprKind::Let { bindings, body };
+            program.exprs[site.call_id.0].kind = ExprKind::Let { bindings, body };
         }
     }
     calls.len()

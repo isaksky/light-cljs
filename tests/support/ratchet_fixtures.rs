@@ -2301,7 +2301,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn df (d/nav (first df) :k 1)))
              nil",
         )],
-        ceilings: [915_000, 915_000, 95_000],
+        ceilings: [915_000, 915_000, 85_500],
         removed: [0, 0, 1],
         printed: "[{:k 1}] 1\nnull\n",
     },
@@ -2378,7 +2378,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_022_000, 952_000, 169_000],
+        ceilings: [1_022_000, 952_000, 168_000],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },
@@ -2462,5 +2462,37 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         ceilings: [911_000, 911_000, 70_000],
         removed: [0, 0, 0],
         printed: "1 2\nnull\n",
+    },
+    // Many fixed-arity `vary-meta` sites where `apply` is already kept by
+    // another operation (`apply` / `update` / `fnil`, light-cljs-1204): pins
+    // that the whole-program profitability gate keeps `rt$varyMeta` rather
+    // than expanding every site and growing the bundle.
+    NamespaceFixture {
+        name: "vary-meta-many-sites",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (defn step [x y]
+               (let [m0 (vary-meta x assoc :k0 y)
+                     m1 (vary-meta m0 assoc :k1 (+ y 1))
+                     m2 (vary-meta m1 assoc :k2 (+ y 2))
+                     m3 (vary-meta m2 assoc :k3 (+ y 3))
+                     m4 (vary-meta m3 assoc :k4 (+ y 4))
+                     m5 (vary-meta m4 assoc :k5 (+ y 5))
+                     m6 (vary-meta m5 assoc :k6 (+ y 6))
+                     m7 (vary-meta m6 assoc :k7 (+ y 7))
+                     v0 (vary-meta [y] update :c (fnil + 0) 1)
+                     v1 (vary-meta [y] update :c (fnil + 0) 2)
+                     v2 (vary-meta [y] update :c (fnil + 0) 3)
+                     v3 (vary-meta [y] update :c (fnil + 0) 4)]
+                 (+ (apply + (vals (meta m7)))
+                    (:c (meta v0)) (:c (meta v1)) (:c (meta v2)) (:c (meta v3)))))
+             (js/console.log (step {:a 1} 3))
+             nil",
+        )],
+        ceilings: [912_000, 912_000, 76_000],
+        removed: [0, 0, 0],
+        printed: "62\nnull\n",
     },
 ];

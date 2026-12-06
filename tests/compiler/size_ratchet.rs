@@ -1343,27 +1343,29 @@ fn clojure_datafy_and_all_five_drop_vary_meta_and_escaped_assoc_at_advanced() {
         assert_eq!(printed(&prepared.emit_js()), fixture.printed);
     }
 
-    let kept_fixture = NAMESPACE_FIXTURES
-        .iter()
-        .find(|fixture| fixture.name == "vary-meta-as-value")
-        .unwrap();
-    let kept = prepare_application(
-        &namespace_program(kept_fixture),
-        ApplicationOptions::new(OptimizationLevel::Advanced),
-    );
-    let kept_report = kept.retention();
-    let kept_units: Vec<&str> = kept_report
-        .units
-        .iter()
-        .map(|entry| manifest.unit(entry.unit).name)
-        .collect();
-    assert!(
-        kept_units.contains(&"varyMeta"),
-        "vary-meta-as-value should keep `varyMeta`:\n{kept_report}"
-    );
-    assert!(
-        !kept_units.contains(&"assocSite"),
-        "vary-meta-as-value should not also pull `assocSite`:\n{kept_report}"
-    );
-    assert_eq!(printed(&kept.emit_js()), kept_fixture.printed);
+    for kept_name in ["vary-meta-as-value", "vary-meta-many-sites"] {
+        let kept_fixture = NAMESPACE_FIXTURES
+            .iter()
+            .find(|fixture| fixture.name == kept_name)
+            .unwrap();
+        let kept = prepare_application(
+            &namespace_program(kept_fixture),
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+        );
+        let kept_report = kept.retention();
+        let kept_units: Vec<&str> = kept_report
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect();
+        assert!(
+            kept_units.contains(&"varyMeta"),
+            "{kept_name} should keep `varyMeta`:\n{kept_report}"
+        );
+        assert!(
+            !kept_units.contains(&"assocSite"),
+            "{kept_name} should not also pull `assocSite`:\n{kept_report}"
+        );
+        assert_eq!(printed(&kept.emit_js()), kept_fixture.printed);
+    }
 }

@@ -701,6 +701,10 @@ impl<'a> RuntimeManifest<'a> {
         &self.units[id.0]
     }
 
+    pub fn unit_count(&self) -> usize {
+        self.units.len()
+    }
+
     /// The unit declaring a top-level runtime binding.
     pub fn unit_of(&self, binding: &str) -> Option<UnitId> {
         self.bindings.get(binding).copied()
