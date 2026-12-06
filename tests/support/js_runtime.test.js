@@ -3533,3 +3533,81 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.prStr(c.meta(r2)), '{:m 1}');
   console.log('reify_with_meta_single_define_properties');
 }
+
+// MetaFnCell shares arity 0..21 methods on MetaFnCell.prototype instead of
+// creating 44 closures and 22 own properties per with-meta call, while keeping
+// makeIFn callers and ifnPrototype.call semantics unchanged (light-cljs-1217).
+{
+  const c = runtime.core;
+  const sum = (...xs) => xs.reduce((a, b) => a + b, 0);
+  sum.toJSON = () => 7;
+  const mf1 = c.withMeta(sum, c.arrayMap(c.keyword(null, 'a'), 1));
+  const mf2 = c.withMeta(mf1, c.arrayMap(c.keyword(null, 'b'), 2));
+  assert.equal(mf1.afn$LKEY, sum);
+  assert.equal(mf2.afn$LKEY, sum);
+  assert.notEqual(mf1, mf2);
+  assert.deepEqual(Object.keys(mf1), []);
+  assert.equal(JSON.stringify(mf1), '{}');
+  assert.equal(mf1.constructor, Object);
+  assert.equal(mf1.bind, undefined);
+  for (let n = 0; n <= 21; n++) {
+    const slot = 'cljs$core$IFn$_invoke$arity$' + n;
+    assert.equal(Object.hasOwn(mf1, slot), false, slot);
+    assert.equal(typeof mf1[slot], 'function', slot);
+    assert.equal(mf1[slot], mf2[slot], slot);
+  }
+  for (let n = 0; n <= 20; n++) {
+    const args = Array.from({length: n}, (_, i) => i + 1);
+    const expected = (n * (n + 1)) / 2;
+    assert.equal(mf1.call(null, ...args), expected, 'call-' + n);
+    assert.equal(mf1['cljs$core$IFn$_invoke$arity$' + n](...args), expected, 'slot-' + n);
+  }
+  const args20 = Array.from({length: 20}, (_, i) => i + 1);
+  assert.equal(mf1.call(null, ...args20, c.list(21, 22)), 253);
+  assert.equal(mf1.apply(null, [...args20, 21, 22, 23]), 276);
+  assert.throws(() => mf1.call(null, ...args20, 21, 22), /Invalid arity: 22/);
+  assert.throws(() => mf1.call(null, ...args20, 99), /is not ISeqable/);
+  const strictThis = function () { 'use strict'; return this; };
+  const mfThis = c.withMeta(strictThis, c.arrayMap(c.keyword(null, 't'), 1));
+  assert.equal(mfThis.call({x: 1}), null);
+  assert.equal(mfThis.apply({x: 1}, []), null);
+  assert.equal(mfThis.cljs$core$IFn$_invoke$arity$0(), null);
+  assert.equal(mfThis.apply({x: 1}, Array(22).fill(0)), strictThis);
+  assert.equal(c.meta(c.withMeta(sum, undefined)), undefined);
+  assert.equal(c.meta(Object.create(Object.getPrototypeOf(mf1))), null);
+
+  // Two loads of the same build interoperate on MetaFnCell values.
+  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  for (const [from, to] of [[runtime, other], [other, runtime]]) {
+    const wrapped = from.core.withMeta((x, y) => x * 10 + y, from.core.hashMap(1, 2));
+    const rewrapped = to.core.withMeta(wrapped, to.core.hashMap(3, 4));
+    assert.equal(to.core.prStr(to.core.meta(wrapped)), '{1 2}');
+    assert.equal(to.core.prStr(to.core.meta(rewrapped)), '{3 4}');
+    assert.equal(rewrapped.call(null, 2, 5), 25);
+    assert.equal(to.core.apply(rewrapped, [3, 6]), 36);
+    assert.equal(rewrapped.cljs$core$IFn$_invoke$arity$2(4, 7), 47);
+  }
+
+  // Existing makeIFn callers keep exact ifnPrototype.call dispatch semantics
+  // (single-method, multi-arity fixed, variadic-only, and overloaded variadic).
+  const single = runtime.makeIFn({1: (self, x) => [self === single, x]});
+  assert.deepEqual(single.call(null, 9), [true, 9]);
+  assert.deepEqual(single.call(null), [true, undefined]);
+  const fixed2 = runtime.makeIFn({0: self => [self === fixed2, 0], 2: (self, a, b) => [self === fixed2, a + b]});
+  assert.deepEqual(fixed2.call(null), [true, 0]);
+  assert.deepEqual(fixed2.call(null, 3, 4), [true, 7]);
+  assert.throws(() => fixed2.call(null, 1), /Invalid arity: 1/);
+  const varDelegate = (self, a, more) => ['var', self === varMethod, a, c.prStr(more)];
+  const varMethod = (self, a, ...rest) => varDelegate.call(self, self, a, rest.length ? c.list(...rest) : null);
+  varMethod.cljs$core$IFn$_invoke$arity$variadic = varDelegate;
+  varMethod.cljs$lang$maxFixedArity = 2;
+  const rVariadic = runtime.makeReify([
+    ['IFn/-invoke', 1, self => ['fixed', self === rVariadic]],
+    ['IFn/-invoke', 2, varMethod, varMethod, 1]
+  ]);
+  assert.deepEqual(rVariadic.call(null), ['fixed', true]);
+  assert.deepEqual(rVariadic.call(null, 1, 2), ['var', true, 1, '(2)']);
+  const rVariadicOnly = runtime.makeReify([['IFn/-invoke', 2, varMethod, varMethod, 1]]);
+  assert.deepEqual(rVariadicOnly.call(null, 1, 2), ['var', false, 1, '(2)']);
+  console.log('meta_fn_prototype_shared_arities');
+}

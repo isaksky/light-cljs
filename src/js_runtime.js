@@ -805,10 +805,9 @@
   function MetaFnCell(afn) { Object.defineProperty(this, "afn$LKEY", {value: afn}); /*@brand*/ }
   //@unit metaFunctions
   // The functions with metadata (`MetaFnCell`): `has` tells one by its kind
-  // and own `afn` field, `get` reads the function it calls.
+  // and own `afn` field.
   const metaFunctions = {
-    has: value => value != null && value.cljs$lang$kind$$LKEY === 46 && value.afn$LKEY !== undefined,
-    get(value) { if (metaFunctions.has(value)) return value.afn$LKEY; }
+    has: value => value != null && value.cljs$lang$kind$$LKEY === 46 && value.afn$LKEY !== undefined
   };
   //@unit typeNames
   const typeNames = new WeakMap();
@@ -9898,9 +9897,9 @@
   //@unit compilerFormBridge compile-time requires: atoms, cellOf, chunkedConsFirst, chunkedConsOf,
   //@ chunkedConsRest, EmptyListCell, generatedNames, holdsVector, ifnValues, isCell, isChunkedCons,
   //@ isLazy, isTypeValue, isView, jsObject, keyword, lazyOf, lazyStep, listFromArray, mapFromArray,
-  //@ maps, mapTraversal, name, namedOf, ownMeta, queueFromArray, queues, rePattern, setFromArray,
-  //@ setMeta, sets, setTraversal, stamped, symbol, symbolOf, toArray, uuid, uuids, vars,
-  //@ vectorFromArray, vectorItems, vectorNth, vectorStore, viewAt, viewOf, volatiles
+  //@ maps, mapTraversal, metaFunctions, name, namedOf, ownMeta, queueFromArray, queues, rePattern,
+  //@ setFromArray, setMeta, sets, setTraversal, stamped, symbol, symbolOf, toArray, uuid, uuids,
+  //@ vars, vectorFromArray, vectorItems, vectorNth, vectorStore, viewAt, viewOf, volatiles
   // Versioned in-process compiler bridge. Descriptors are private arrays,
   // never printed text or JSON. Only brands above authorize language values.
   function compilerFormBridge() {
@@ -10052,7 +10051,7 @@
           else if (stamped(v) && vars.has(v)) fail("Var", path);
           else if (stamped(v) && atoms.has(v)) fail("atom", path);
           else if (stamped(v) && volatiles.has(v)) fail("volatile", path);
-          else if (stamped(v) && isTypeValue(v) || ifnValues.has(v)) fail("protocol/type instance", path);
+          else if (stamped(v) && (isTypeValue(v) || metaFunctions.has(v)) || ifnValues.has(v)) fail("protocol/type instance", path);
           else if (stamped(v) && namedOf(v) !== undefined) {
             const n = namedOf(v); tag = symbolOf(v) !== undefined ? "symbol" : "keyword";
             a = n.ns$LKEY == null ? null : n.ns$LKEY; b = n.name$LKEY;
@@ -12833,14 +12832,10 @@
   function withMeta(value, metadata) {
     return typeof value === "function" ? fnWithMeta(value, metadata) : collectionWithMeta(value, metadata);
   }
-  //@unit fnWithMeta requires: apply, makeIFn, MetaFnCell, metaFunctions, setMeta
+  //@unit fnWithMeta requires: MetaFnCell, metaFunctions, setMeta
   // A function, or a function with metadata, with `metadata`.
   function fnWithMeta(value, metadata) {
-    const original = metaFunctions.get(value) || value;
-    const methods = {};
-    for (let n = 0; n <= 20; n++) methods[n] = function (_self, ...args) { return original.call(null, ...args); };
-    methods[21] = function (_self, ...args) { return apply(original, ...args); };
-    const result = makeIFn(methods, methods, new MetaFnCell(original));
+    const result = new MetaFnCell(metaFunctions.has(value) ? value.afn$LKEY : value);
     setMeta(result, metadata);
     return result;
   }
@@ -14641,23 +14636,23 @@
   // (66, `kinds`, not enumerable): they implement `IMeta` natively.
   const ifnPrototype = Object.freeze(Object.defineProperty({
     call(_self, ...args) {
-      const methods = ifnMethods(this), keys = Object.keys(methods);
-      const variadic = ifnVariadics.get(methods);
-      const method = variadic ? methods[args.length] ?? variadic : keys.length === 1 ? methods[keys[0]] : methods[args.length];
+      const methods = ifnMethods(this), exact = methods[args.length];
+      const keys = !exact && Object.keys(methods), variadic = !exact && ifnVariadics.get(methods);
+      const method = exact || variadic || keys.length === 1 && methods[keys[0]];
       if (!method) return invalidArity(args.length);
-      // The pinned overloaded dispatcher calls its variadic delegate as a
-      // function property, just like overloaded Object methods. Single-method
-      // variadics and fixed entries keep the actual instance receiver.
-      const receiver = variadic && keys.length && !methods[args.length] ? variadic : this;
+      // Overloaded variadics pass the delegate as receiver; fixed and single-method keep this.
+      const receiver = variadic && keys.length ? variadic : this;
       return method.call(receiver, receiver, ...args);
     },
     apply(_self, args) { return ifnApply(this, args); }
   }, "cljs$lang$kind$$LKEY", {value: 66}));
-  //@unit MetaFnCell.type effect: MetaFnCell requires: ifnPrototype, MetaFnCell
-  // A function with metadata's prototype (light-cljs-1038): the callable
-  // values' with its own kind, a runtime class's (below 64, `kinds`) where
-  // it had a `reify`'s, which no enumeration lists.
-  MetaFnCell.prototype = Object.defineProperty(Object.create(ifnPrototype), "cljs$lang$kind$$LKEY", {value: 46});
+  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, makeIFn, MetaFnCell
+  // MetaFnCell prototype (kind 46) with shared arity 0..21 dispatchers.
+  {
+    const methods = {21: (self, ...args) => apply(self.afn$LKEY, ...args)};
+    for (let n = 0; n <= 20; n++) methods[n] = (self, ...args) => self.afn$LKEY.call(null, ...args);
+    MetaFnCell.prototype = makeIFn(methods, methods, Object.defineProperty(Object.create(ifnPrototype), "cljs$lang$kind$$LKEY", {value: 46}));
+  }
   //@unit ifnApply
   // Unlike Function.apply, an IFn apply must bundle the 21st and later values
   // exactly once. Keep that path independent of .call's already-expanded ABI.

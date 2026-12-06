@@ -1166,3 +1166,114 @@ fn advanced_apply_bypasses_slow_for_startup_shapes() {
         "0,true,32,7,5,5,6,100\n"
     );
 }
+
+#[test]
+fn meta_fn_prototype_arities_preserve_full_semantics_at_every_level() {
+    let run = |source: &str| super::optimization::json_at_every_level(source);
+
+    // Arities 0..20 direct, 21+ via apply and .call, arity error at 22, fixed/multi/variadic
+    // wrapped functions, higher-order combinators, predicates, transducers, metadata/nesting,
+    // protocols, specify!, identity/equality/hash/printing/type, Var/JS fn/multimethod/keyword,
+    // JS this/.call/.apply/.bind, redefinition capture, and vary-meta / kindHooks.isMetaFn.
+    assert_eq!(
+        run(r#"
+        (defn sum-all [& xs] (reduce + 0 xs))
+        (defn fixed2 [a b] (+ a (* 10 b)))
+        (defn multi
+          ([] :m0)
+          ([a] [:m1 a])
+          ([a b] [:m2 (+ a b)]))
+        (defn vari [a & more] [a (count more) (reduce + 0 more)])
+        (defn mvari
+          ([a] [:mv1 a])
+          ([a b & more] [:mv2 a b (count more)]))
+        (def msum (with-meta sum-all {:tag :sum}))
+        (def mfix (with-meta fixed2 {:tag :fix}))
+        (def mmul (with-meta multi {:tag :mul}))
+        (def mvar (with-meta vari {:tag :var}))
+        (def mmvar (with-meta mvari {:tag :mvar}))
+        (defn err-msg [thunk] (try (thunk) :ok (catch :default e (.-message e))))
+        (def direct-0-to-20
+          [(msum)
+           (msum 1)
+           (msum 1 2)
+           (msum 1 2 3)
+           (msum 1 2 3 4)
+           (msum 1 2 3 4 5)
+           (msum 1 2 3 4 5 6)
+           (msum 1 2 3 4 5 6 7)
+           (msum 1 2 3 4 5 6 7 8)
+           (msum 1 2 3 4 5 6 7 8 9)
+           (msum 1 2 3 4 5 6 7 8 9 10)
+           (msum 1 2 3 4 5 6 7 8 9 10 11)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19)
+           (msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)])
+        (def m-inc (with-meta inc {:k :inc}))
+        (def m-add (with-meta + {:k :add}))
+        (def m-even (with-meta even? {:k :even}))
+        (def m-xf (with-meta (comp (filter m-even) (map m-inc)) {:k :xf}))
+        (def m-step (with-meta (fn ([] 0) ([acc] acc) ([acc x] (+ acc x))) {:k :step}))
+        (def m-nest (with-meta mfix {:tag :nested}))
+        (def m-undef (with-meta fixed2 js/undefined))
+        (def m-nil (with-meta fixed2 nil))
+        (defn poly-vary [x] (vary-meta x assoc :v 9))
+        (defmulti mm identity)
+        (def st (js* "function(){ 'use strict'; return this; }"))
+        (def mst (with-meta st {:s 1}))
+        (defn target-fn [] :before)
+        (def m-captured (with-meta target-fn {:c 1}))
+        (set! target-fn (fn [] :after))
+        (defprotocol PTag (ptag [this]))
+        (extend-type function PTag (ptag [_] :fn))
+        (extend-type object PTag (ptag [_] :obj))
+        (def spec-mf (specify! (with-meta fixed2 {:sp 1})
+                       PTag (ptag [_] :specified)
+                       IFn (-invoke ([_] :s0) ([_ x] (+ x 100)))))
+        (pr-str
+          [direct-0-to-20
+           [(apply msum (range 1 22)) (apply msum (range 1 26))]
+           (.call msum nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 (list 21 22))
+           (err-msg #(.call msum nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22))
+           [(mfix 2 3) (apply mfix [2 3]) (js/isNaN (mfix 1))]
+           [(mmul) (mmul 7) (mmul 3 4) (err-msg #(mmul 1 2 3))]
+           [(mvar 5) (mvar 5 1 2 3) (apply mvar 5 [1 2 3]) (mvar)]
+           [(mmvar 5) (mmvar 5 6) (mmvar 5 6 7 8) (mmvar)]
+           [(vec (map m-inc [1 2 3]))
+            (reduce m-add 0 [1 2 3 4])
+            ((comp m-inc m-inc) 5)
+            ((partial m-add 10) 7)
+            (vec (filter m-even [1 2 3 4 5 6]))
+            (into [] m-xf [1 2 3 4 5 6])
+            (transduce m-xf m-step [1 2 3 4 5 6])]
+           [(meta mfix) (meta m-nest) (m-nest 4 5)
+            (identical? mfix (with-meta mfix (meta mfix)))
+            (undefined? (meta m-undef))
+            (nil? (meta m-nil))
+            (meta (vary-meta mfix assoc :x 2))
+            (meta (poly-vary mfix))]
+           [(fn? mfix) (ifn? mfix)
+            (implements? IFn mfix) (implements? Fn mfix)
+            (implements? IMeta mfix) (implements? IWithMeta mfix)
+            (implements? IWithMeta fixed2)
+            (satisfies? IFn mfix) (satisfies? IMeta mfix) (satisfies? IWithMeta mfix)]
+           [(= mfix mfix) (= mfix (with-meta fixed2 {:tag :fix}))
+            (identical? mfix mfix) (integer? (hash mfix)) (= (hash mfix) (hash mfix))
+            (str mfix) (pr-str mfix) (binding [*print-meta* true] (pr-str mfix))
+            (= (type mfix) js/Object)]
+           [(let [mv (with-meta #'fixed2 {:v 1})] [(meta mv) (mv 2 3) (var? mv)])
+            (let [mj (with-meta js/Math.max {:j 1})] [(meta mj) (mj 3 9 2) (apply mj [4 8 1])])
+            (err-msg #(with-meta mm {:x 1}))
+            (err-msg #(with-meta :kw {:x 1}))]
+           [(nil? (mst)) (nil? (.call mst #js {})) (nil? (.apply mst #js {} #js [])) (undefined? (.-bind mst))]
+           [(m-captured) (target-fn)]
+           [(ptag fixed2) (ptag mfix) (ptag spec-mf) (spec-mf) (spec-mf 5) (apply spec-mf [6])]])"#),
+        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [231 325] 253 \\\"Invalid arity: 22\\\" [32 32 true] [:m0 [:m1 7] [:m2 7] \\\"Invalid arity: 3\\\"] [[5 0 0] [5 3 6] [5 3 6] [nil 0 0]] [[:mv1 5] [:mv2 5 6 0] [:mv2 5 6 2] [:mv2 nil nil 0]] [[2 3 4] 10 7 17 [2 4 6] [3 5 7] 15] [{:tag :fix} {:tag :nested} 54 false true true {:tag :fix, :x 2} {:tag :fix, :v 9}] [true true true true true true false true true true] [true false true true true \\\"[object Object]\\\" \\\"#js {}\\\" \\\"^{:tag :fix} #js {}\\\" true] [[{:v 1} 32 true] [{:j 1} 9 8] \\\"value does not support metadata\\\" \\\"value does not support metadata\\\"] [true true true true] [:before :after] [:fn :obj :specified :s0 105 106]]\"\n"
+    );
+}
