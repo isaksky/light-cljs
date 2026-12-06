@@ -146,6 +146,10 @@
   //@unit vectorCells requires: holdsVector
   const vectorCells = Object.freeze({has: holdsVector});
   //@unit VectorCellCopy
+  // A new value of a vector cell's prototype with its fields, its metadata
+  // and hash included, built by a constructor (so the compile-time runtime
+  // stamps it), for `withMeta` and `clone`; the copy constructors keep no
+  // vector type. A view's copy shares the trie it built.
   function VectorCellCopy(v) {
     this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.shift$LKEY = v.shift$LKEY; this.root$LKEY = v.root$LKEY; this.tail$LKEY = v.tail$LKEY; this.hash$LKEY = v.hash$LKEY;
     if (v.callerTail$LKEY) this.callerTail$LKEY = true;
@@ -7471,20 +7475,10 @@
   //@unit treeSetConstructor.conjSlot effect: treeSetConstructor when: conj, conjOf, conjOwn,
   //@ conjSite, treeMapSeqConstructor requires: setConjSlot, treeSetConstructor
   treeSetConstructor.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = setConjSlot;
-  // A set's `-disjoin` (light-cljs-1068), upstream's: a hash set's removes
-  // the key from its members (`setDisjoin`), a sorted set's from its tree
-  // map, each itself where it does not hold the key, as `disj` gave them
-  // before.
   //@unit hashSetDisjoin requires: setDisjoin
   function hashSetDisjoin(self, ...keys) {
     return setDisjoin(self, self.entries$LKEY, keys);
   }
-  //@unit PersistentHashSetValue.disjoinSlot effect: PersistentHashSetValue when: disj, disjOf
-  //@ requires: builtinSlot, hashSetDisjoin, PersistentHashSetValue
-  PersistentHashSetValue.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(hashSetDisjoin);
-  //@unit PersistentHashSetValue.disjPath effect: PersistentHashSetValue when: disjPath requires:
-  //@ hashSetDisjoin, kindHooks
-  kindHooks.disjHashSet = hashSetDisjoin;
   //@unit treeSetDisjoin requires: conjMeta, dissoc
   function treeSetDisjoin(self, key) {
     const map = self.treeMap$LKEY;
@@ -7492,6 +7486,16 @@
     for (let i = 2; i < arguments.length; i++) updated = dissoc(updated, arguments[i]);
     return updated === map ? self : conjMeta(self, new self.cljs$lang$cell$$LKEY(updated));
   }
+  // A set's `-disjoin` (light-cljs-1068), upstream's: a hash set's removes
+  // the key from its members (`setDisjoin`), a sorted set's from its tree
+  // map, each itself where it does not hold the key, as `disj` gave them
+  // before.
+  //@unit PersistentHashSetValue.disjoinSlot effect: PersistentHashSetValue when: disj, disjOf
+  //@ requires: builtinSlot, hashSetDisjoin, PersistentHashSetValue
+  PersistentHashSetValue.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(hashSetDisjoin);
+  //@unit PersistentHashSetValue.disjPath effect: PersistentHashSetValue when: disjPath requires:
+  //@ hashSetDisjoin, kindHooks
+  kindHooks.disjHashSet = hashSetDisjoin;
   //@unit treeSetConstructor.disjoinSlot effect: treeSetConstructor when: disj, disjOf requires:
   //@ builtinSlot, treeSetConstructor, treeSetDisjoin
   treeSetConstructor.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(treeSetDisjoin);

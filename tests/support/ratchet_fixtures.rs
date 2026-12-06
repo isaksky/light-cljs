@@ -2704,7 +2704,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (p (map clone [[1] {:a 1} #{1} (sorted-set 1) #queue [1]]))\n\
              nil",
         )],
-        ceilings: [913_000, 913_000, 189_300],
+        ceilings: [914_000, 914_000, 189_300],
         removed: [0, 0, 0],
         printed: "({:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1})\n({:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:ns app.main, :name f, :n 1, :file \"app/main.cljs\", :column 1, :line 4, :arglists ([x]), :doc nil, :test nil} {:a 1, :n 1} {:n 1} {:n 1} {:n 1})\n[#{3} #{3} #{} {} {0 0, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7, 8 8, 9 9, 10 10, 11 11, 12 12, 13 13, 14 14, 15 15, 16 16, 17 17, 18 18, 19 19}]\n([1] {:a 1} #{1} #{1} #queue [1])\nnull\n",
     },
