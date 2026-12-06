@@ -3990,6 +3990,16 @@ fn filter_and_remove_transducers_values_chunks_and_matrix_match_none() {
             "Invalid arity: 0\n",
         ),
         (
+            "filter-realization-time-arity1-slot",
+            "(def p (fn [x] (= x 1)))
+             (def s (filter p (quote (1 2 3 4))))
+             (set! (.-cljs$core$IFn$_invoke$arity$1 p) (fn [x] (= x 3)))
+             (js/console.log (first s))",
+            &["filterSeq.unchunked"][..],
+            &["filter", "filterSeq.chunked", "removeSeq"][..],
+            "3\n",
+        ),
+        (
             "replaced-filter-remove",
             "(def of filter) (def or-fn remove) (def hits (atom 0))
              (set! filter (fn [p c] (swap! hits inc) (of p c)))
@@ -4219,5 +4229,15 @@ fn filter_and_remove_transducers_values_chunks_and_matrix_match_none() {
     assert!(
         adv_out.contains("[0 1 2 3 4] 32 32"),
         "expected unchunked [0 1 2 3 4] and chunked 32/32 realization counts:\n{adv_out}"
+    );
+    // At None/Prepare, non-function remove predicate preserves master's `fn.call` error text.
+    let bad_remove = "(js/console.log (try (first (remove 123 (quote (1 2)))) (catch :default e (.-message e))))";
+    assert_eq!(
+        execute(&terse(bad_remove, OptimizationLevel::None)),
+        "fn.call is not a function\n"
+    );
+    assert_eq!(
+        execute(&terse(bad_remove, OptimizationLevel::Prepare)),
+        "fn.call is not a function\n"
     );
 }

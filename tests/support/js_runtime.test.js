@@ -3500,6 +3500,11 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.throws(() => c.filter(isOdd, c.list(1), c.list(2)), /Invalid arity/);
   assert.throws(() => c.remove(), /Invalid arity/);
   assert.throws(() => c.remove(isOdd, c.list(1), c.list(2)), /Invalid arity/);
+  assert.throws(() => c.first(c.remove(123, c.list(1, 2))), /fn\.call is not a function/);
+  const late = function (x) { return x === 1; };
+  const lateSeq = c.filter(late, c.list(1, 2, 3, 4));
+  late.cljs$core$IFn$_invoke$arity$1 = function (x) { return x === 3; };
+  assert.equal(c.prStr(lateSeq), '(3)');
   const notEq = c.complement(c.equal);
   assert.equal(notEq(1, 1), false);
   assert.equal(notEq(1, 2), true);
