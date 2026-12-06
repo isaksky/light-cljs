@@ -792,8 +792,7 @@
   const ifnValues = new WeakMap(), ifnVariadics = new WeakMap();
   //@unit MetaFnCell
   // A function with metadata, upstream's MetaFn, kind 46 (`metaFunctions`,
-  // light-cljs-1038): own non-enumerable `afn` and `meta` fields; `MetaFnCell.type`
-  // installs shared arity 0..21 dispatchers on its `ifnPrototype` prototype.
+  // light-cljs-1038): own non-enumerable `afn` and `meta` fields.
   function MetaFnCell(afn) { Object.defineProperty(this, "afn$LKEY", {value: afn}); /*@brand*/ }
   //@unit metaFunctions
   // The functions with metadata (`MetaFnCell`): `has` tells one by its kind
@@ -13103,18 +13102,18 @@
     if (truth(fn)) { fn.call(null); return keyword(null, "ok"); }
     return keyword(null, "no-test");
   }
-  //@unit varPrototype requires: apply, ifnApply, invalidArity, meta, Var, vars
+  //@unit varPrototype requires: apply, meta, Var, vars
   const varPrototype = (() => {
     const g = t => vars.get(t), d = t => t.val$LKEY.call(null),
-      f = function (...a) { return this.call(null, ...a); },
+      f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
       p = {
         constructor: Var,
         isMacro() { return d(g(this)).cljs$lang$macro; },
         get val() { return g(this).val$LKEY; },
         get sym() { return g(this).sym$LKEY; },
         get _meta() { return meta(this); },
-        apply(_s, a) { return ifnApply(this, a); },
-        call(_s, ...a) { const n = a.length; return n < 21 ? d(this).call(null, ...a) : n === 21 ? apply(d(this), ...a) : invalidArity(n); },
+        apply(_s, a) { return d(this).apply(null, a); },
+        call(_s, ...a) { return d(this).call(null, ...a); },
         toString() { return "#'" + g(this).sym$LKEY; }
       };
     for (let n = 22; n--;) p["cljs$core$IFn$_invoke$arity$" + n] = f;
@@ -13573,9 +13572,7 @@
     return entry;
   }
   //@unit makeIFn requires: ifnInvokeEntry, ifnPrototype, ifnValues
-  // A value of `ifnPrototype`, whose kind is a `reify`'s (66, `kinds`), by
-  // default; a var and a function with metadata pass their class's value
-  // (`VarCell`, `MetaFnCell`, light-cljs-1038).
+  // A callable `ifnPrototype` value (kind 66, `kinds`).
   function makeIFn(methods, invokeMethods = methods, value = Object.create(ifnPrototype)) {
     ifnValues.set(value, methods);
     for (const [arity, method] of Object.entries(invokeMethods)) {
@@ -14617,19 +14614,25 @@
     },
     apply(_self, args) { return ifnApply(this, args); }
   }, "cljs$lang$kind$$LKEY", {value: 66}));
-  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, makeIFn, MetaFnCell
-  // MetaFnCell prototype (kind 46) with shared arity 0..21 dispatchers.
+  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnValues, MetaFnCell
+  // MetaFnCell prototype (kind 46) with direct call/apply and arity 0..21 dispatchers.
   {
-    const m = {21: (s, ...a) => apply(s.afn$LKEY, ...a)};
-    for (let n = 0; n <= 20; n++) m[n] = (s, ...a) => s.afn$LKEY.call(null, ...a);
-    MetaFnCell.prototype = makeIFn(m, m, Object.create(ifnPrototype, {"cljs$lang$kind$$LKEY": {value: 46}}));
+    const d = t => t.afn$LKEY,
+      f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
+      p = MetaFnCell.prototype = {
+        cljs$lang$kind$$LKEY: 46,
+        apply(_s, a) { return d(this).apply(a?.length > 20 ? d(this) : null, a); },
+        call(_s, ...a) { return d(this).call(null, ...a); }
+      };
+    for (let n = 22; n--;) p["cljs$core$IFn$_invoke$arity$" + n] = f;
+    ifnValues.set(p, p);
   }
-  //@unit ifnApply
-  // Unlike Function.apply, an IFn apply must bundle the 21st and later values
-  // exactly once. Keep that path independent of .call's already-expanded ABI.
+  //@unit ifnApply requires: ifnMethods, ifnVariadics
+  // Fixed-arity IFn apply bundles >20 args; variadic IFn receives them unbundled.
   function ifnApply(value, args) {
-    const values = Array.from(args);
-    return value.call(null, ...values.slice(0, 20), ...(values.length > 20 ? [values.slice(20)] : []));
+    const v = Array.from(args);
+    if (v.length > 20 && !ifnVariadics.has(ifnMethods(value))) v.push(v.splice(20));
+    return value.call(null, ...v);
   }
   //@unit boundedCount requires: count, isCounted, next, seq
   function boundedCount(n, value) {

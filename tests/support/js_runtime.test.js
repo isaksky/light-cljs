@@ -3584,10 +3584,11 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(mf1['cljs$core$IFn$_invoke$arity$' + n](...args), expected, 'slot-' + n);
   }
   const args20 = Array.from({length: 20}, (_, i) => i + 1);
-  assert.equal(mf1.call(null, ...args20, c.list(21, 22)), 253);
+  assert.equal(mf1.call(null, ...args20, 21), 231);
+  assert.equal(mf1.call(null, ...args20, 21, 22), 253);
+  assert.equal(mf1.cljs$core$IFn$_invoke$arity$21(...args20, c.list(21, 22)), 253);
   assert.equal(mf1.apply(null, [...args20, 21, 22, 23]), 276);
-  assert.throws(() => mf1.call(null, ...args20, 21, 22), /Invalid arity: 22/);
-  assert.throws(() => mf1.call(null, ...args20, 99), /is not ISeqable/);
+  assert.equal(mf1.call(null, ...args20, 99), 309);
   const strictThis = function () { 'use strict'; return this; };
   const mfThis = c.withMeta(strictThis, c.arrayMap(c.keyword(null, 't'), 1));
   assert.equal(mfThis.call({x: 1}), null);
@@ -3816,12 +3817,13 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(v1['cljs$core$IFn$_invoke$arity$' + n](...args), expected, 'var-slot-' + n);
   }
   const args20 = Array.from({length: 20}, (_, i) => i + 1);
-  assert.equal(v1.call(null, ...args20, c.list(21, 22)), 253);
+  assert.equal(v1.call(null, ...args20, 21), 231);
+  assert.equal(v1.call(null, ...args20, 21, 22), 253);
   assert.equal(v1.cljs$core$IFn$_invoke$arity$21(...args20, c.list(21, 22)), 253);
   assert.equal(v1.apply(null, [...args20, 21, 22, 23]), 276);
-  const callsBefore22 = getterCalls;
-  assert.throws(() => v1.call(null, ...args20, 21, 22), /Invalid arity: 22/);
-  assert.equal(getterCalls, callsBefore22, '22-arg invalid arity must not invoke getter');
+  const callsBefore25 = getterCalls;
+  assert.equal(v1.call(null, ...args20, 21, 22, 23, 24, 25), 325);
+  assert.equal(getterCalls, callsBefore25 + 1, '25-arg Var call invokes getter once');
 
   // Redefinition and non-function IFn targets (keyword, map, MetaFnCell, nested Var)
   // are seen on the very next call.
@@ -3932,4 +3934,104 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(metaReads, 1);
   assert.equal(c.equal(c.meta(vOk), m), true);
   console.log('post_construction_meta_and_subvec_upfront');
+}
+
+// light-cljs-1225: 20, 21, 22, and 25 literal args and apply (finite + lazy) on
+// Vars, MetaFns, fixed 21-param functions, keyword/map/set Vars, IFn types, and MultiFn.
+{
+  const c = runtime.core;
+  const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
+  const lazyRange = n => c.mapSeq(x => x, c.range(1, n + 1));
+  const variadicFn = (...xs) => [xs.length, xs[0], xs[xs.length - 1]];
+  const fixed21 = (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21) => [a1, a20, a21];
+  const sym = runtime.symbol('demo', 'f');
+  const vVar = runtime.makeVar(() => variadicFn, sym, null);
+  const vFix = runtime.makeVar(() => fixed21, sym, null);
+  const mfVar = c.withMeta(variadicFn, c.arrayMap(c.keyword(null, 'a'), 1));
+  const mfFix = c.withMeta(fixed21, c.arrayMap(c.keyword(null, 'a'), 1));
+
+  for (const n of [20, 21, 22, 25]) {
+    const args = seqRange(n);
+    const expected = [n, 1, n];
+    assert.deepEqual(variadicFn.call(null, ...args), expected);
+    assert.deepEqual(vVar.call(null, ...args), expected);
+    assert.deepEqual(mfVar.call(null, ...args), expected);
+    const expFix = fixed21.call(null, ...args);
+    assert.deepEqual(vFix.call(null, ...args), expFix);
+    assert.deepEqual(mfFix.call(null, ...args), expFix);
+  }
+  for (const n of [20, 21, 25]) {
+    const expected = [n, 1, n];
+    for (const coll of [c.range(1, n + 1), lazyRange(n)]) {
+      assert.deepEqual(c.apply(variadicFn, coll), expected);
+      assert.deepEqual(c.apply(vVar, coll), expected);
+      assert.deepEqual(c.apply(mfVar, coll), expected);
+      const expFix = c.apply(fixed21, coll);
+      assert.deepEqual(c.apply(vFix, coll), expFix);
+      assert.deepEqual(c.apply(mfFix, coll), expFix);
+    }
+  }
+  // arity$21 protocol slot preserves 20 values + rest-seq ABI.
+  assert.deepEqual(vVar.cljs$core$IFn$_invoke$arity$21(...seqRange(20), c.list(21, 22)), [22, 1, 22]);
+  assert.deepEqual(mfVar.cljs$core$IFn$_invoke$arity$21(...seqRange(20), c.list(21, 22)), [22, 1, 22]);
+  assert.equal(c.satisfies(c.IFn, mfVar), true);
+  assert.equal(c.isIFn(mfVar), true);
+
+  // Non-function IFn targets (keyword, map, set) through Var preserve exact master arity errors.
+  for (const target of [c.keyword(null, 'k'), c.arrayMap(c.keyword(null, 'k'), 1), c.set(c.vector(c.keyword(null, 'k')))]) {
+    const vt = runtime.makeVar(() => target, sym, null);
+    for (const n of [20, 21, 22, 25]) {
+      const re = new RegExp(`Invalid arity: ${n}$`);
+      assert.throws(() => target.call(null, ...seqRange(n)), re);
+      assert.throws(() => vt.call(null, ...seqRange(n)), re);
+    }
+    for (const n of [20, 21, 25]) {
+      const re = new RegExp(`Invalid arity: ${n}$`);
+      assert.throws(() => c.apply(vt, c.range(1, n + 1)), re);
+      assert.throws(() => c.apply(vt, lazyRange(n)), re);
+    }
+  }
+
+  // Variadic reify IFn receives 21+ args unbundled under apply; fixed-21 reify IFn receives bundled rest.
+  const reifyVarDelegate = (_self, more) => [c.count(more), c.first(more), c.last(more)];
+  const reifyVarMethod = function (_self, ...args) { return reifyVarDelegate.call(this, this, runtime.fnRest(args, 0)); };
+  reifyVarMethod.cljs$core$IFn$_invoke$arity$variadic = reifyVarDelegate;
+  reifyVarMethod.cljs$lang$maxFixedArity = 1;
+  const rVar = runtime.makeReify([['IFn/-invoke', 2, reifyVarMethod, reifyVarMethod, 0]]);
+  const vrVar = runtime.makeVar(() => rVar, sym, null);
+  for (const n of [20, 21, 22, 25]) {
+    assert.deepEqual(rVar.call(null, ...seqRange(n)), [n, 1, n]);
+    assert.deepEqual(vrVar.call(null, ...seqRange(n)), [n, 1, n]);
+  }
+  for (const n of [20, 21, 25]) {
+    assert.deepEqual(c.apply(rVar, c.range(1, n + 1)), [n, 1, n]);
+    assert.deepEqual(c.apply(rVar, lazyRange(n)), [n, 1, n]);
+    assert.deepEqual(c.apply(vrVar, c.range(1, n + 1)), [n, 1, n]);
+  }
+  const rFix = runtime.makeReify([
+    ['IFn/-invoke', 21, (_s, ...xs) => ['fixed20', xs.length, xs[19]]],
+    ['IFn/-invoke', 22, (_s, ...xs) => ['rest21', xs[19], Array.from(xs[20])]]
+  ]);
+  const vrFix = runtime.makeVar(() => rFix, sym, null);
+  assert.deepEqual(c.apply(rFix, c.range(1, 21)), ['fixed20', 20, 20]);
+  assert.deepEqual(c.apply(rFix, c.range(1, 22)), ['rest21', 20, [21]]);
+  assert.deepEqual(c.apply(rFix, c.range(1, 26)), ['rest21', 20, [21, 22, 23, 24, 25]]);
+  assert.deepEqual(c.apply(vrFix, c.range(1, 26)), ['rest21', 20, [21, 22, 23, 24, 25]]);
+
+  // MultiFn directly and through a Var with 20, 21, 22, 25 literal and applied args.
+  const mm = new c.MultiFn(runtime.symbol('demo', 'mm'), (k, ..._xs) => k, c.keyword(null, 'default'),
+    c.atom(c.makeHierarchy()), c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(null));
+  c.addMethod(mm, c.keyword(null, 'k'), (_k, ...xs) => [xs.length, xs[0], xs[xs.length - 1]]);
+  const vmm = runtime.makeVar(() => mm, sym, null);
+  const k = c.keyword(null, 'k');
+  for (const n of [20, 21, 22, 25]) {
+    const rest = seqRange(n - 1);
+    assert.deepEqual(mm.call(null, k, ...rest), [n - 1, 1, n - 1]);
+    assert.deepEqual(vmm.call(null, k, ...rest), [n - 1, 1, n - 1]);
+  }
+  for (const n of [20, 21, 25]) {
+    assert.deepEqual(c.apply(mm, k, c.range(1, n)), [n - 1, 1, n - 1]);
+    assert.deepEqual(c.apply(vmm, k, lazyRange(n - 1)), [n - 1, 1, n - 1]);
+  }
+  console.log('var_metafn_21_literal_args');
 }

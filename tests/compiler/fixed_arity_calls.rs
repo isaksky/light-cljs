@@ -1239,8 +1239,9 @@ fn meta_fn_prototype_arities_preserve_full_semantics_at_every_level() {
         (pr-str
           [direct-0-to-20
            [(apply msum (range 1 22)) (apply msum (range 1 26))]
-           (.call msum nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 (list 21 22))
-           (err-msg #(.call msum nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22))
+           (.cljs$core$IFn$_invoke$arity$21 msum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 (list 21 22))
+           [(.call msum nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)
+            (.call msum nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)]
            [(mfix 2 3) (apply mfix [2 3]) (js/isNaN (mfix 1))]
            [(mmul) (mmul 7) (mmul 3 4) (err-msg #(mmul 1 2 3))]
            [(mvar 5) (mvar 5 1 2 3) (apply mvar 5 [1 2 3]) (mvar)]
@@ -1275,7 +1276,7 @@ fn meta_fn_prototype_arities_preserve_full_semantics_at_every_level() {
            [(nil? (mst)) (nil? (.call mst #js {})) (nil? (.apply mst #js {} #js [])) (undefined? (.-bind mst))]
            [(m-captured) (target-fn)]
            [(ptag fixed2) (ptag mfix) (ptag spec-mf) (spec-mf) (spec-mf 5) (apply spec-mf [6])]])"#),
-        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [231 325] 253 \\\"Invalid arity: 22\\\" [32 32 true] [:m0 [:m1 7] [:m2 7] \\\"Invalid arity: 3\\\"] [[5 0 0] [5 3 6] [5 3 6] [nil 0 0]] [[:mv1 5] [:mv2 5 6 0] [:mv2 5 6 2] [:mv2 nil nil 0]] [[2 3 4] 10 7 17 [2 4 6] [3 5 7] 15] [{:tag :fix} {:tag :nested} 54 false true true {:tag :fix, :x 2} {:tag :fix, :v 9}] [true true true true true true false true true true] [true false true true true \\\"[object Object]\\\" true true true] [[{:v 1} 32 true] [{:j 1} 9 8] \\\"value does not support metadata\\\" \\\"value does not support metadata\\\"] [true true true true] [:before :after] [:fn :obj :specified :s0 105 106]]\"\n"
+        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [231 325] 253 [231 253] [32 32 true] [:m0 [:m1 7] [:m2 7] \\\"Invalid arity: 3\\\"] [[5 0 0] [5 3 6] [5 3 6] [nil 0 0]] [[:mv1 5] [:mv2 5 6 0] [:mv2 5 6 2] [:mv2 nil nil 0]] [[2 3 4] 10 7 17 [2 4 6] [3 5 7] 15] [{:tag :fix} {:tag :nested} 54 false true true {:tag :fix, :x 2} {:tag :fix, :v 9}] [true true true true true true false true true true] [true false true true true \\\"[object Object]\\\" true true true] [[{:v 1} 32 true] [{:j 1} 9 8] \\\"value does not support metadata\\\" \\\"value does not support metadata\\\"] [true true true true] [:before :after] [:fn :obj :specified :s0 105 106]]\"\n"
     );
 }
 
@@ -1423,8 +1424,9 @@ fn var_prototype_shared_arities_at_every_level() {
              [(@#'v1 4) (@f1 4)]
              [(apply #'v3 1 [2 3]) (apply f3 1 [2 3]) (apply #'vv 1 [2 3 4]) (apply fv 1 [2 3 4])]
              [(apply vs (range 1 22)) (apply vs (range 1 26))]
-             (.call vs nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 (list 21 22))
-             (err-msg #(.call vs nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22))
+             (.cljs$core$IFn$_invoke$arity$21 vs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 (list 21 22))
+             [(.call vs nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)
+              (.call vs nil 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)]
              [before-redef after-set during-redefs after-redefs]
              [during-binding after-binding]
              [((:kw tbl) {:k 55}) ((:map tbl) :k) ((:mf tbl) 6 7) (apply (:mf tbl) [6 7])]
@@ -1438,7 +1440,7 @@ fn var_prototype_shared_arities_at_every_level() {
              [(nil? ((:strict tbl))) (nil? (.call (:strict tbl) #js {})) (nil? (.apply (:strict tbl) #js {} #js []))]
              [(vec (js/Object.keys f1)) (js/JSON.stringify f1) (var? f1) (ifn? f1) (fn? f1) (instance? Var f1)]
              [(ptag f1) (ptag spec-v) (spec-v) (spec-v 5) (apply spec-v [6])]])) "##),
-        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [11 14 7 6 6] [11 14 7 6 6] [14 14] [6 6 6 6] [231 325] 253 \\\"Invalid arity: 22\\\" [6 50 105 50] [[201 201 203 203 203 203] [11 13]] [55 77 42 42] [[2 3 4] 10 [2 4 6] [3 5 7] 9 [1 2 3]] [{:tag :custom} {:tag :custom, :extra 2} 14 14 v1] [true true true] [[] \\\"{}\\\" true true true true] [[:var cljs.user/v1] :specified :s0 105 106]]\"\n"
+        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [11 14 7 6 6] [11 14 7 6 6] [14 14] [6 6 6 6] [231 325] 253 [231 253] [6 50 105 50] [[201 201 203 203 203 203] [11 13]] [55 77 42 42] [[2 3 4] 10 [2 4 6] [3 5 7] 9 [1 2 3]] [{:tag :custom} {:tag :custom, :extra 2} 14 14 v1] [true true true] [[] \\\"{}\\\" true true true true] [[:var cljs.user/v1] :specified :s0 105 106]]\"\n"
     );
 
     // Pin exact printed key order of `(meta #'f)` for a plain `defn` across
