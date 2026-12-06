@@ -55,10 +55,10 @@
 //! Direct vector builder `vecDirect` (2026-12-05, light-cljs-1203): twenty
 //! none/prepare ceilings in `NAMESPACE_FIXTURES` move up 1,000-2,000 bytes
 //! (tight to next 1,000) for the new advanced-only `vecDirect` unit and its
-//! conditional `makeMap.vec`/`makeSet.vec` hooks (1,700 readable bytes in
+//! conditional `makeMap.vec`/`makeSet.vec` hooks (1,630 readable bytes in
 //! `src/js_runtime.js`, embedded whole at `none` and `prepare`). Zero
 //! `advanced` ceilings increase; `clojure-data` `advanced` lowers from 159,000
-//! to 143,000 (158,869 -> 142,519 B).
+//! to 143,000 (158,869 -> 142,323 B).
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2148,7 +2148,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"no tests\")
              nil",
         )],
-        ceilings: [997_000, 938_000, 200],
+        ceilings: [996_000, 938_000, 200],
         removed: [0, 40, 77],
         printed: "no tests\nnull\n",
     },
@@ -2278,7 +2278,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"ok\")
              nil",
         )],
-        ceilings: [909_000, 909_000, 200],
+        ceilings: [909_000, 908_000, 200],
         removed: [0, 2, 3],
         printed: "ok\nnull\n",
     },

@@ -1877,10 +1877,10 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
     }
 
     // 2. Comprehensive parity across every input kind, small and >32/>1056
-    // sizes, user types implementing ISeqable/IVector/IMapEntry/ICounted, JS
-    // iterables, sparse/mutated arrays, surrogate-pair strings, ArrayChunk,
-    // public PersistentArrayMap/List constructors, transients passed to `vec`,
-    // and values that only look like collections.
+    // sizes, user types implementing ISeqable/ICounted, JS iterables,
+    // sparse/mutated arrays, surrogate-pair strings, public
+    // PersistentArrayMap/List constructors, transients passed to `vec`, and
+    // values that only look like collections.
     let all_inputs = r#"
         (deftype CustomSeq [xs]
           ISeqable
@@ -1890,20 +1890,6 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
           (-count [_] 999)
           ISeqable
           (-seq [_] (seq xs)))
-        (deftype CustomEntry [k v]
-          IMapEntry
-          (-key [_] k)
-          (-val [_] v))
-        (deftype CustomVecWithMeta [m]
-          IVector
-          (-assoc-n [this _ _] this)
-          IMeta
-          (-meta [_] m)
-          IWithMeta
-          (-with-meta [_ m2] (CustomVecWithMeta. m2)))
-        (deftype CustomVecNoMeta []
-          IVector
-          (-assoc-n [this _ _] this))
         (defrecord Rec [a b])
         (let [attempt (fn [f] (try [:ok (f)] (catch :default e [:err (.-message e)])))
               mut-arr #js [1 2 3]
@@ -1917,13 +1903,13 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
               v-big (vec (range 1100))
               v-big-meta (with-meta v-big {:big true})
               sv (subvec v-big 10 50)
+              sv-meta (with-meta sv {:sv true})
               pv-ctor (PersistentVector. {:ctor true} 2 5 PersistentVector.EMPTY_NODE #js [7 8] nil)
               q (conj cljs.core/PersistentQueue.EMPTY :q1 :q2 :q3)
               js-set (js/Set. #js [10 20 30])
               js-map (js/Map. #js [#js ["x" 1] #js ["y" 2]])
               typed (js/Int32Array. #js [4 5 6])
               fake-vec (js/Object.create (.-prototype PersistentVector))
-              cv (vec (CustomVecWithMeta. {:keep 1}))
               big-map (zipmap (range 40) (range 40))
               big-set (set (range 40))]
           (pr-str
@@ -1934,10 +1920,10 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
              (let [u (vector 1 2)] (identical? u (vec u)))
              (count v-big) (nth v-big 0) (nth v-big 32) (nth v-big 1056) (nth v-big 1099)
              (meta (vec v-big-meta)) (count (vec v-big-meta))
-             (vec sv)
+             (vec sv) (meta (vec sv-meta)) (vec sv-meta)
              (vec pv-ctor) (meta (vec pv-ctor))
              (vec (first {:k :v}))
-             (vec (CustomEntry. :ek :ev))
+             (vec (first (sorted-map :a 1 :b 2)))
              v-mut
              (vec #js [])
              (vec big-arr)
@@ -1973,14 +1959,11 @@ fn vec_direct_drops_into_and_transients_and_matches_none() {
              (vec typed)
              (vec (CustomSeq. [7 8 9]))
              (vec (CustomCountedSeq. [4 5]))
-             (vec (array-chunk #js [1 2 3 4] 1 3))
              (vec (PersistentArrayMap. nil 1 #js [:a 1 :b 2] nil))
              (vec (List. nil 1 [2 3] 99 nil))
              (count (vec (rest (range 40))))
              (vec (rseq [1 2 3 4]))
              (count (vec (next (seq v-big))))
-             (meta cv)
-             (attempt #(vec (CustomVecNoMeta.)))
              (attempt #(vec (transient [1 2])))
              (attempt #(vec (transient {:a 1})))
              (attempt #(vec (transient #{1})))
@@ -2152,6 +2135,35 @@ fn vec_keeps_general_path_when_direct_proof_is_missing() {
                        "next" (fn [] (let [v (aget xs @i)] (swap! i inc) v))))))
                (pr-str (vec (CustomIter. #js [11 12 13])))"#,
         ),
+        (
+            "array-chunk (IReduce, not ISeqable) keeps general vec path",
+            r#"(pr-str (vec (array-chunk #js [1 2 3])))"#,
+        ),
+        (
+            "deftype implementing IMapEntry keeps general vec path",
+            r#"(deftype CustomEntry [k v]
+                 IMapEntry
+                 (-key [_] k)
+                 (-val [_] v))
+               (pr-str (vec (CustomEntry. :ek :ev)))"#,
+        ),
+        (
+            "deftype implementing IVector keeps general vec path",
+            r#"(deftype CustomVecWithMeta [m]
+                 IVector
+                 (-assoc-n [this _ _] this)
+                 IMeta
+                 (-meta [_] m)
+                 IWithMeta
+                 (-with-meta [_ m2] (CustomVecWithMeta. m2)))
+               (deftype CustomVecNoMeta []
+                 IVector
+                 (-assoc-n [this _ _] this))
+               (let [cv (vec (CustomVecWithMeta. {:keep 1}))
+                     err (try [:ok (vec (CustomVecNoMeta.))]
+                              (catch :default e [:err (.-message e)]))]
+                 (pr-str [(meta cv) err]))"#,
+        ),
     ];
 
     for &(label, source) in cases {
@@ -2284,9 +2296,9 @@ fn vec_direct_consistent_across_cache_jobs_and_chunks() {
 
 #[test]
 fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
-    // Vectors built through `vectorTrie` (`apply vector`, 34+ element literals,
-    // and `vecDirect` at `advanced`) freeze their 32-element trie leaves so
-    // shared seq chunks cannot mutate a persistent vector.
+    // Vectors built through `vectorTrie` (`apply vector` and 34+ element
+    // literals) still freeze their 32-element trie leaves so shared seq chunks
+    // cannot mutate a persistent vector.
     let shared_source = r#"
         (defn leaf-array [v]
           (let [chunk (chunk-first (seq v))]
@@ -2316,8 +2328,10 @@ fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
     assert_eq!(execute(&none.emit_js()), expected);
     assert_eq!(execute(&advanced.emit_js()), expected);
 
-    // At `advanced`, `(vec (range 100))` routes through `vecDirect` -> `makeVector`
-    // -> `vectorTrie`, so its leaves are frozen too.
+    // At `advanced`, `(vec (range 100))` routes through `vecDirect`'s own
+    // unfrozen packed trie builder and produces unfrozen packed leaves
+    // matching `none` (`into`/transients) so V8 consumers keep monomorphic
+    // PACKED_SMI_ELEMENTS access across leaves and tail.
     let vec_source = r#"
         (defn leaf-array [v]
           (let [chunk (chunk-first (seq v))]
@@ -2327,19 +2341,16 @@ fn vec_direct_and_vector_trie_preserve_frozen_leaves() {
                   (js/Object.keys chunk))))
         (let [v (vec (range 100))
               leaf (leaf-array v)
-              frozen? (js/Object.isFrozen leaf)
-              _ (try (aset leaf 0 :boom) (catch js/TypeError _ nil))
-              strict-outcome (try
-                               ((js/Function. "a" "\"use strict\"; a[0] = 99;") leaf)
-                               :no-throw
-                               (catch js/TypeError _ :frozen))]
-          (js/console.log (pr-str [frozen? strict-outcome (first v)])))
+              frozen? (js/Object.isFrozen leaf)]
+          (js/console.log (pr-str [frozen? (count v) (first v) (nth v 99)])))
     "#;
+    let vec_none = prepared(vec_source, OptimizationLevel::None);
     let vec_advanced = prepared(vec_source, OptimizationLevel::Advanced);
     let units = embedded(&vec_advanced);
     assert!(units.contains(&"vecDirect"));
     assert!(!units.contains(&"into"));
-    assert_eq!(execute(&vec_advanced.emit_js()), "[true :frozen 0]\n");
+    assert_eq!(execute(&vec_none.emit_js()), "[false 100 0 99]\n");
+    assert_eq!(execute(&vec_advanced.emit_js()), "[false 100 0 99]\n");
 
     // Mutating the public `.-arr` copy never mutates the persistent vector at
     // either `none` or `advanced`.
