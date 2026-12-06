@@ -1,4 +1,4 @@
-import { createCompiler } from "./compiler.js";
+import { createCompiler, namespaceFromPath } from "./compiler.js";
 import { EXAMPLES } from "./examples.js";
 
 const STORAGE_KEY = "light-cljs-playground";
@@ -161,10 +161,10 @@ function selectFile(index) {
 }
 
 function addFile() {
-  const path = prompt("File path (namespace dots become directories, hyphens underscores):", "demo/util.cljs");
+  const path = prompt("File path (.lcljs, .cljs, or .cljc; namespace dots become directories, hyphens underscores):", "demo/util.cljs");
   if (!path) return;
   if (state.files.some((file) => file.path === path)) return selectFile(state.files.findIndex((f) => f.path === path));
-  const ns = path.replace(/\.clj[sc]$/, "").replace(/\//g, ".").replace(/_/g, "-");
+  const ns = namespaceFromPath(path);
   state.files.push({ path, source: `(ns ${ns})\n\n` });
   save();
   selectFile(state.files.length - 1);

@@ -4,13 +4,12 @@
 //! expand in that engine too, through the page's macro host
 //! (playground/macro-host.js): the module embeds no JavaScript engine of its
 //! own (light-cljs-357, docs/browser-macros.md).
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::compiler::analyze_namespace_entry_with_provider;
 use light_cljs::host_evaluator::ScriptHost;
-use light_cljs::source_provider::{LoadError, LoadRequest, SourceInput, SourceProvider};
+use light_cljs::source_provider::MemorySourceProvider;
 use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, PreparedApplication, prepare_application,
 };
@@ -98,26 +97,6 @@ fn start() {
 #[wasm_bindgen]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
-}
-
-/// The page's files by path (`demo/main.cljs`), resolved the way source roots
-/// are: dots become directories, hyphens underscores, `.cljs` before `.cljc`.
-struct MemorySources {
-    files: HashMap<String, String>,
-}
-
-impl SourceProvider for MemorySources {
-    fn load(&self, request: &LoadRequest) -> Result<Option<SourceInput>, LoadError> {
-        let name = String::from_utf16_lossy(request.namespace.name());
-        let relative = name.replace('.', "/").replace('-', "_");
-        for extension in ["cljs", "cljc"] {
-            let path = format!("{relative}.{extension}");
-            if let Some(source) = self.files.get(&path) {
-                return Ok(Some(SourceInput::new(path, source.clone())));
-            }
-        }
-        Ok(None)
-    }
 }
 
 /// What one compilation produced. Exactly one of `error` and the output is
@@ -235,9 +214,7 @@ fn prepare(
             return result;
         }
     };
-    let files = MemorySources {
-        files: paths.into_iter().zip(sources).collect(),
-    };
+    let files = MemorySourceProvider::new(paths.into_iter().zip(sources));
     let analysis = AnalysisOptions {
         warning_mode: options.warnings,
         ..AnalysisOptions::default()

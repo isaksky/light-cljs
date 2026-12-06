@@ -26,12 +26,15 @@ playground/
 
 `crate/src/lib.rs` exports `compile(paths, sources, entry, optimize,
 warnings, pseudo_names, size_report, esm)`. It feeds the files to
-`light_cljs::compiler::analyze_namespace_entry_with_provider` through an
-in-memory `SourceProvider` (namespace dots become directories, hyphens
-underscores; the playground's in-memory provider currently resolves `.cljs`
-before `.cljc`, with `.cljc` selecting `:lcljs`, `:cljs`, and `:default`
-reader-conditional branches), prepares the application at the chosen
-level and emits the JavaScript. Macros expand in the browser's own engine
+`light_cljs::compiler::analyze_namespace_entry_with_provider` through
+`light_cljs::source_provider::MemorySourceProvider`, which shares the CLI's
+namespace resolution rules: dots become directories, hyphens underscores;
+`.lcljs` resolves ahead of `.cljs`, then `.cljc` (`.clj` files are never
+read); duplicate virtual paths report an ambiguous namespace error; a `.lcljs`
+or `.cljs` runtime half pairs with a same-named `.cljc` compile-time half as a
+two-file namespace; and `.lcljs` and `.cljc` files allow reader conditionals
+selecting `:lcljs`, `:cljs`, and `:default` in source order. It then prepares
+the application at the chosen level and emits the JavaScript. Macros expand in the browser's own engine
 (below): the module embeds no JavaScript engine. `compile_chunks(paths, sources, entry,
 optimize, warnings, pseudo_names, size_report)` compiles the same way into a
 chunked build, the CLI's `--out-dir` ([docs/compiler.md, "Chunked
@@ -86,7 +89,12 @@ log the same lines, and that `compile_chunks` writes each as one file, its
 `compile_chunks` at every level, checks `manifest` against `files` and
 `chunks`, and runs the modules through the compiler tests' Node driver
 (`tests/support/chunked_execution.mjs`), which must print what the single
-file prints; a failed compilation must leave every output empty. Last it
+file prints; a failed compilation must leave every output empty. It also checks
+`.lcljs` resolution and shadowing over `.cljs`, two-file namespaces (`.cljc`
+compile-time half paired with `.cljs` or `.lcljs`, including cross-namespace
+macros, per-half warnings, conflict diagnostics, and chunked builds), `.clj`
+exclusion, duplicate-path ambiguity errors, and `namespaceFromPath` for
+`.lcljs`/`.cljs`/`.cljc`. Last it
 loads `compiler.js` and runs `compiler-worker.js` in a `worker_threads`
 worker: the worker's results must be the direct compile's, a superseded
 request must resolve `stale`, and a compile that spins in a macro, stopped

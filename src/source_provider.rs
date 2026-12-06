@@ -376,36 +376,171 @@ impl ResourceProvider for FileSourceProvider {
         })
     }
 }
+/// Resolve a namespace's active file(s) using the shared light-cljs rules:
+/// validate `name`, map dots to `/` and hyphens to `_`, try
+/// `crate::compiler::SOURCE_EXTENSIONS` (`.lcljs`, `.cljs`, `.cljc`) in order,
+/// reject multiple matches for the same extension as an ambiguous namespace,
+/// and pair a runtime half (`.lcljs` or `.cljs`) with a same-named `.cljc`
+/// compile-time half when present.
+fn resolve_namespace_halves<T>(
+    name: &str,
+    mut locate_for_extension: impl FnMut(&str, &str) -> Result<Vec<T>, LoadError>,
+    display: impl Fn(&T) -> String,
+    is_cljc: impl Fn(&T) -> bool,
+) -> Result<Option<(T, Option<T>)>, LoadError> {
+    if !crate::compiler::valid_namespace(name) {
+        return Err(LoadError::Provider(format!("invalid namespace {name}")));
+    }
+    let relative = name.replace('.', "/").replace('-', "_");
+    let mut locate = |extensions: &[&str]| -> Result<Option<T>, LoadError> {
+        for extension in extensions {
+            let mut candidates = locate_for_extension(&relative, extension)?;
+            if candidates.len() > 1 {
+                return Err(LoadError::Provider(format!(
+                    "ambiguous namespace {name}: {}",
+                    candidates
+                        .iter()
+                        .map(&display)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            if let Some(found) = candidates.pop() {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    };
+    let Some(primary) = locate(crate::compiler::SOURCE_EXTENSIONS)? else {
+        return Ok(None);
+    };
+    // A runtime half (`.lcljs` or `.cljs`) pairs with a same-named `.cljc`
+    // compile-time half if one resolves. A sole `.cljc` is already the whole
+    // namespace and probes nothing extra.
+    let compile_half = if is_cljc(&primary) {
+        None
+    } else {
+        locate(&["cljc"])?
+    };
+    Ok(Some((primary, compile_half)))
+}
+
+/// Explicit in-memory virtual source files, resolved with the same `.lcljs` >
+/// `.cljs` > `.cljc` precedence, duplicate-path ambiguity check, and two-file
+/// `.cljc` compile-time half pairing as [`FileSourceProvider`].
+#[derive(Clone, Debug, Default)]
+pub struct MemorySourceProvider {
+    files: Vec<(String, String)>,
+    index: HashMap<String, Vec<usize>>,
+}
+
+impl MemorySourceProvider {
+    pub fn new(files: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut entries = Vec::new();
+        let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+        for (path, source) in files {
+            let idx = entries.len();
+            index.entry(path.clone()).or_default().push(idx);
+            entries.push((path, source));
+        }
+        Self {
+            files: entries,
+            index,
+        }
+    }
+
+    fn resolve_halves(
+        &self,
+        request: &LoadRequest,
+    ) -> Result<Option<(usize, Option<usize>)>, LoadError> {
+        let name = String::from_utf16_lossy(request.namespace.name());
+        resolve_namespace_halves(
+            &name,
+            |relative, extension| {
+                let path = format!("{relative}.{extension}");
+                Ok(self.index.get(&path).cloned().unwrap_or_default())
+            },
+            |&idx| self.files[idx].0.clone(),
+            |&idx| {
+                Path::new(&self.files[idx].0)
+                    .extension()
+                    .is_some_and(|ext| ext == "cljc")
+            },
+        )
+    }
+}
+
+impl SourceProvider for MemorySourceProvider {
+    fn load(&self, request: &LoadRequest) -> Result<Option<SourceInput>, LoadError> {
+        let Some((primary, compile_half)) = self.resolve_halves(request)? else {
+            return Ok(None);
+        };
+        let (file, source) = &self.files[primary];
+        let mut input = SourceInput::new(file.clone(), source.clone());
+        if let Some(cljc_idx) = compile_half {
+            let (cljc_file, cljc_source) = &self.files[cljc_idx];
+            input = input.with_compile_half(cljc_file.clone(), cljc_source.clone());
+        }
+        Ok(Some(input))
+    }
+}
+
 impl FileSourceProvider {
+    fn locate_extension(
+        &self,
+        relative: &str,
+        extension: &str,
+        mut tried: Option<&mut Vec<crate::dependency_manifest::Candidate>>,
+    ) -> Result<Vec<PathBuf>, LoadError> {
+        let mut candidates = Vec::new();
+        for root in self.roots.iter() {
+            let path = root.join(format!("{relative}.{extension}"));
+            let metadata = std::fs::metadata(&path);
+            if let Some(tried) = tried.as_deref_mut() {
+                tried.push(crate::dependency_manifest::Candidate {
+                    path: path.clone(),
+                    present: metadata.as_ref().is_ok_and(|m| m.is_file()),
+                });
+            }
+            match metadata {
+                Ok(metadata) if metadata.is_file() => {
+                    let canonical = crate::canonical_path::canonicalize(&path).map_err(|e| {
+                        LoadError::Provider(format!("cannot resolve {}: {e}", path.display()))
+                    })?;
+                    if !candidates.contains(&canonical) {
+                        candidates.push(canonical);
+                    }
+                }
+                Ok(_) => {
+                    return Err(LoadError::Provider(format!(
+                        "namespace source is not a file: {}",
+                        path.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => {
+                    return Err(LoadError::Provider(format!(
+                        "cannot inspect {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     fn resolve_halves(
         &self,
         request: &LoadRequest,
         mut tried: Option<&mut Vec<crate::dependency_manifest::Candidate>>,
     ) -> Result<Option<(PathBuf, Option<PathBuf>)>, LoadError> {
         let name = String::from_utf16_lossy(request.namespace.name());
-        if !crate::compiler::valid_namespace(&name) {
-            return Err(LoadError::Provider(format!("invalid namespace {name}")));
-        }
-        let Some(path) = crate::compiler::locate_source_traced(
-            &self.roots,
+        resolve_namespace_halves(
             &name,
-            crate::compiler::SOURCE_EXTENSIONS,
-            tried.as_deref_mut(),
+            |relative, extension| self.locate_extension(relative, extension, tried.as_deref_mut()),
+            |path| path.display().to_string(),
+            |path| path.extension().is_some_and(|ext| ext == "cljc"),
         )
-        .map_err(|e| LoadError::Provider(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        // A runtime half (`.lcljs` or `.cljs`) pairs with a same-named `.cljc`
-        // compile-time half if one resolves across the source roots. A sole
-        // `.cljc` is already the whole namespace and probes nothing extra.
-        let compile_half = if path.extension().is_some_and(|ext| ext == "cljc") {
-            None
-        } else {
-            crate::compiler::locate_source_traced(&self.roots, &name, &["cljc"], tried)
-                .map_err(|e| LoadError::Provider(e.to_string()))?
-        };
-        Ok(Some((path, compile_half)))
     }
 
     fn read_verified(&self, path: &Path) -> Result<String, LoadError> {
@@ -562,5 +697,94 @@ mod tests {
         assert_eq!(locate_tried, load_tried);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_source_provider_matches_file_source_provider_rules() {
+        let provider = MemorySourceProvider::new([
+            ("app/only_lcljs.lcljs".into(), "(ns app.only-lcljs)".into()),
+            ("app/only_cljs.cljs".into(), "(ns app.only-cljs)".into()),
+            ("app/only_cljc.cljc".into(), "(ns app.only-cljc)".into()),
+            ("app/only_clj.clj".into(), "(ns app.only-clj)".into()),
+            ("app/shadow.cljs".into(), "(((broken".into()),
+            ("app/shadow.lcljs".into(), "(ns app.shadow)".into()),
+            ("app/two_cljs.cljs".into(), "(ns app.two-cljs)".into()),
+            (
+                "app/two_cljs.cljc".into(),
+                "(ns app.two-cljs) ; cljc".into(),
+            ),
+            ("app/two_lcljs.cljs".into(), "(((broken".into()),
+            ("app/two_lcljs.lcljs".into(), "(ns app.two-lcljs)".into()),
+            (
+                "app/two_lcljs.cljc".into(),
+                "(ns app.two-lcljs) ; cljc".into(),
+            ),
+            ("app/with_clj.cljs".into(), "(ns app.with-clj)".into()),
+            ("app/with_clj.clj".into(), "(((broken".into()),
+            ("app/dup.lcljs".into(), "(ns app.dup) ; first".into()),
+            ("app/dup.lcljs".into(), "(ns app.dup) ; second".into()),
+            ("app/dup_cljc.cljs".into(), "(ns app.dup-cljc)".into()),
+            ("app/dup_cljc.cljc".into(), "(ns app.dup-cljc) ; a".into()),
+            ("app/dup_cljc.cljc".into(), "(ns app.dup-cljc) ; b".into()),
+        ]);
+
+        let only_lcljs = provider.load(&req("app.only-lcljs")).unwrap().unwrap();
+        assert_eq!(only_lcljs.file, "app/only_lcljs.lcljs");
+        assert!(only_lcljs.compile_half.is_none());
+
+        let only_cljs = provider.load(&req("app.only-cljs")).unwrap().unwrap();
+        assert_eq!(only_cljs.file, "app/only_cljs.cljs");
+        assert!(only_cljs.compile_half.is_none());
+
+        let only_cljc = provider.load(&req("app.only-cljc")).unwrap().unwrap();
+        assert_eq!(only_cljc.file, "app/only_cljc.cljc");
+        assert!(only_cljc.compile_half.is_none());
+
+        assert!(provider.load(&req("app.only-clj")).unwrap().is_none());
+        assert!(provider.load(&req("app.missing")).unwrap().is_none());
+
+        let shadow = provider.load(&req("app.shadow")).unwrap().unwrap();
+        assert_eq!(shadow.file, "app/shadow.lcljs");
+        assert_eq!(shadow.source, "(ns app.shadow)");
+        assert!(shadow.compile_half.is_none());
+
+        let two_cljs = provider.load(&req("app.two-cljs")).unwrap().unwrap();
+        assert_eq!(two_cljs.file, "app/two_cljs.cljs");
+        assert_eq!(
+            two_cljs.compile_half.as_deref(),
+            Some(&(
+                "app/two_cljs.cljc".to_owned(),
+                "(ns app.two-cljs) ; cljc".to_owned()
+            ))
+        );
+
+        let two_lcljs = provider.load(&req("app.two-lcljs")).unwrap().unwrap();
+        assert_eq!(two_lcljs.file, "app/two_lcljs.lcljs");
+        assert_eq!(
+            two_lcljs.compile_half.as_deref(),
+            Some(&(
+                "app/two_lcljs.cljc".to_owned(),
+                "(ns app.two-lcljs) ; cljc".to_owned()
+            ))
+        );
+
+        let with_clj = provider.load(&req("app.with-clj")).unwrap().unwrap();
+        assert_eq!(with_clj.file, "app/with_clj.cljs");
+        assert!(with_clj.compile_half.is_none());
+
+        assert_eq!(
+            provider.load(&req("app.dup")).unwrap_err(),
+            LoadError::Provider("ambiguous namespace app.dup: app/dup.lcljs, app/dup.lcljs".into())
+        );
+        assert_eq!(
+            provider.load(&req("app.dup-cljc")).unwrap_err(),
+            LoadError::Provider(
+                "ambiguous namespace app.dup-cljc: app/dup_cljc.cljc, app/dup_cljc.cljc".into()
+            )
+        );
+        assert_eq!(
+            provider.load(&req("invalid..ns")).unwrap_err(),
+            LoadError::Provider("invalid namespace invalid..ns".into())
+        );
     }
 }

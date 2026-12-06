@@ -36,6 +36,10 @@
 // onerror) running compiler-worker.js; `module` is the compiled
 // WebAssembly.Module. check.mjs passes a Node worker_threads adapter.
 export const DEADLINE_MS = 10_000;
+// Derives an initial namespace symbol from a virtual playground file path.
+export function namespaceFromPath(path) {
+  return path.replace(/\.(?:lcljs|cljs|cljc)$/, "").replace(/\//g, ".").replace(/_/g, "-");
+}
 // The compiler starts its clock after the worker posts "started".
 const GRACE_MS = 250;
 export const ALLOWANCE_MS = 3000;
