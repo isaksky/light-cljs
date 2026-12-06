@@ -119,22 +119,28 @@
 //! `filter-as-value` [912_000, 912_000, 78_000] (77,212 B, 0 B delta).
 //!
 //! Condition `disj` set-disjoin and `collectionWithMeta` type-copy hooks
-//! (2026-12-06, light-cljs-1207): moves `setDisjoin`/tree-set `dissoc` in
-//! `disjOf`/`disjPath` behind `kindHooks.disjHashSet`/`disjTreeSet` on
-//! `PersistentHashSetValue.disjoinSlot`/`treeSetConstructor.disjoinSlot`, and
+//! (2026-12-06, light-cljs-1207, rebased on `27f49d9d`): routes multi-key
+//! `disjOf` and `disjPath` through the existing `ISet/-disjoin` prototype
+//! slots (`PersistentHashSetValue.disjoinSlot`,
+//! `treeSetConstructor.disjoinSlot`) with one shared tree-set body, and
 //! conditions `vectorCellCopy`, `mapCellCopy`, `setQueueCopy`, `makeVar.copy`,
-//! `fnWithMeta.meta`, and `makeReify.meta` in `collectionWithMeta`/`clone` on
-//! their respective type constructors (-416 bytes in unoptimized output). Zero
-//! ceilings increase; `clojure-data` `advanced` lowers 143,000 -> 134,000
-//! (133,442 B), `std-all-five` `advanced` lowers 168,000 -> 157,000
-//! (156,390 B), `clojure-datafy` `advanced` lowers 85,500 -> 85,000
-//! (84,627 B), `clojure-zip` `advanced` lowers 105,000 -> 104,500
-//! (104,018 B), and seven other `advanced` ceilings tighten (`mapv-count`
-//! 69,800 -> 68,600, `constant-keys` 89,700 -> 89,300,
-//! `record-dissoc-with-into` 130,000 -> 129,000, `vary-meta-as-value`
-//! 70,000 -> 69,000, `vary-meta-many-sites` 76,000 -> 75,000,
-//! `implements-with-meta-both-branches` 68,000 -> 67,000,
-//! `implements-with-meta-fn-param` 80,000 -> 79,000).
+//! `fnWithMeta.meta` (`kindHooks.isMetaFn = metaFunctions.has`), and
+//! `makeReify.meta` in `collectionWithMeta`/`copyCollection`/`clone` on their
+//! respective type constructors (-499 bytes in unoptimized output). Zero
+//! ceilings increase; `clojure-data` `advanced` lowers 141,900 -> 133,000
+//! (132,732 B), `std-all-five` `advanced` lowers 167,400 -> 156,000
+//! (155,680 B), `clojure-datafy` `advanced` lowers 85,500 -> 85,000
+//! (84,634 B), `clojure-zip` `advanced` lowers 105,000 -> 104,500
+//! (104,025 B), sixteen other `advanced` ceilings tighten (`mapv-count`
+//! 68,600, `constant-keys` 89,300, `features` 151,000, `features-direct`
+//! 150,000, `cljs-test-one` 161,000, `cljs-pprint-only` 198,000,
+//! `cljs-pprint-format` 255,500, `record-dissoc-with-into` 129,000,
+//! `vary-meta-as-value` 69,000, `vary-meta-many-sites` 75,000,
+//! `vary-meta-dead-assoc-fn` 79,500, `implements-with-meta-both-branches`
+//! 67,000, `implements-with-meta-fn-param` 79,000, `filter-both-arities`
+//! 69,000, `filter-1arity-only` 68,000, `filter-as-value` 77,000), and
+//! `disj-with-meta-all-types` is added at [913_000, 913_000, 189_300]
+//! (189,099 B) as a no-growth all-types ratchet fixture.
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2147,7 +2153,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
             FEATURES_EDITOR,
             FEATURES_REPORTS,
         ],
-        ceilings: [930_000, 930_000, 152_600],
+        ceilings: [930_000, 930_000, 151_000],
         removed: [0, 0, 21],
         printed: "menu: Editor | Reports\n#function\n",
     },
@@ -2171,7 +2177,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
             FEATURES_EDITOR,
             FEATURES_REPORTS,
         ],
-        ceilings: [930_000, 930_000, 152_300],
+        ceilings: [930_000, 930_000, 150_000],
         removed: [0, 0, 20],
         printed: "menu: Editor | Reports\n#function\n",
     },
@@ -2238,7 +2244,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (test-vars [#'one])
              nil",
         )],
-        ceilings: [1_007_000, 964_000, 162_000],
+        ceilings: [1_007_000, 964_000, 161_000],
         removed: [0, 25, 43],
         printed: "true\nnull\n",
     },
@@ -2256,7 +2262,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (pprint {:a 1 :b (vec (range 20)) :c #{:x :y :z} :d '(foo bar baz)})
              nil",
         )],
-        ceilings: [1_394_000, 1_394_000, 199_000],
+        ceilings: [1_394_000, 1_394_000, 198_000],
         removed: [0, 0, 227],
         printed: "{:a 1,\n :b [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19],\n :c #{:y :z :x}, \n :d (foo bar baz)}\n\nnull\n",
     },
@@ -2270,7 +2276,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (cl-format true \"~a is ~:r: ~{~d~^, ~}~%\" \"Bob\" 3 [10 20 30])
              nil",
         )],
-        ceilings: [1_394_000, 1_394_000, 256_000],
+        ceilings: [1_394_000, 1_394_000, 255_500],
         removed: [0, 0, 111],
         printed: "Bob is third: 10, 20, 30\n\nnull\n",
     },
@@ -2388,7 +2394,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                              {:a 1 :b 3 :c [1 4]}))
              nil",
         )],
-        ceilings: [952_000, 934_000, 134_000],
+        ceilings: [952_000, 934_000, 133_000],
         removed: [0, 15, 15],
         printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
     },
@@ -2418,7 +2424,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_023_000, 954_000, 157_000],
+        ceilings: [1_023_000, 954_000, 156_000],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },
@@ -2554,7 +2560,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (pr-str [(r) (meta r) @log])))
              nil",
         )],
-        ceilings: [913_000, 913_000, 80_000],
+        ceilings: [913_000, 913_000, 79_500],
         removed: [0, 0, 0],
         printed: "[7 {:a 1} []]\nnull\n",
     },
@@ -2643,7 +2649,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str [(into [] (filter odd?) [1 2 3 4]) (vec (filter even? [1 2 3 4]))]))
              nil",
         )],
-        ceilings: [912_000, 912_000, 70_000],
+        ceilings: [912_000, 912_000, 69_000],
         removed: [0, 0, 0],
         printed: "[[1 3] [2 4]]\nnull\n",
     },
@@ -2658,7 +2664,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str (into [] (filter odd?) [1 2 3 4])))
              nil",
         )],
-        ceilings: [912_000, 912_000, 69_000],
+        ceilings: [912_000, 912_000, 68_000],
         removed: [0, 0, 0],
         printed: "[1 3]\nnull\n",
     },
@@ -2673,8 +2679,33 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str (mapv vec (map filter [odd? even?] [[1 2 3 4] [1 2 3 4]]))))
              nil",
         )],
-        ceilings: [912_000, 912_000, 78_000],
+        ceilings: [912_000, 912_000, 77_000],
         removed: [0, 0, 0],
         printed: "[[1 3] [2 4]]\nnull\n",
+    },
+    // All-types `disj`, `dissoc`, `with-meta`, `vary-meta`, and `clone`
+    // no-growth fixture (light-cljs-1207): keeps every collection kind, record,
+    // `reify`, `Var`, and metadata-bearing `fn` so conditional hooks stay
+    // smaller than `master` even when every type is live.
+    NamespaceFixture {
+        name: "disj-with-meta-all-types",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)\n\
+             (defn p [x] (.log js/console (pr-str x)))\n\
+             (defrecord R [a])\n\
+             (defn f [x] x)\n\
+             (def all [#{1 2} (sorted-set 1 2) [1 2] (subvec [1 2 3] 1) {:a 1} (zipmap (range 20) (range 20)) (sorted-map 1 2)\n\
+                       #queue [1] (->R 1) (reify ILookup (-lookup [_ k] k) (-lookup [_ k nf] nf)) #'f (with-meta f {:a 1}) 'sym (list 1) (map inc [1])])\n\
+             (p (map #(meta (with-meta % {:m 1})) all))\n\
+             (p (map #(meta (vary-meta % assoc :n 1)) all))\n\
+             (p [(disj #{1 2 3} 1 2) (disj (sorted-set 1 2 3) 1 2) (disj #{1} 1) (dissoc {:a 1} :a) (dissoc (zipmap (range 20) (range 20)) 1)])\n\
+             (p (map clone [[1] {:a 1} #{1} (sorted-set 1) #queue [1]]))\n\
+             nil",
+        )],
+        ceilings: [913_000, 913_000, 189_300],
+        removed: [0, 0, 0],
+        printed: "({:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1})\n({:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:ns app.main, :name f, :n 1, :file \"app/main.cljs\", :column 1, :line 4, :arglists ([x]), :doc nil, :test nil} {:a 1, :n 1} {:n 1} {:n 1} {:n 1})\n[#{3} #{3} #{} {} {0 0, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7, 8 8, 9 9, 10 10, 11 11, 12 12, 13 13, 14 14, 15 15, 16 16, 17 17, 18 18, 19 19}]\n([1] {:a 1} #{1} #{1} #queue [1])\nnull\n",
     },
 ];

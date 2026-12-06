@@ -3506,6 +3506,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(notEq(1, 2), true);
   assert.equal(notEq(1, 1, 1, 2), true);
   console.log('filter_remove_split_semantics');
+}
 
 // Callable ReifyCell (`makeReify` + `IFn`, in both `reifyCells` and `ifnValues`)
 // runs `Object.defineProperties` once in `copyWithMeta` after `extraFields`
