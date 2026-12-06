@@ -2279,7 +2279,9 @@ fn two_file_revalidation_and_resolution_invalidation_contract() {
         },
     )
     .unwrap();
-    let provider = FileSourceProvider::new(roots.clone());
+    let provider = FileSourceProvider::new(vec![
+        light_cljs::canonical_path::canonicalize(&src).unwrap(),
+    ]);
     let foo_id = manifest.id("foo").unwrap();
     let foo_rt = &files[foo_id.0 as usize].1;
     let foo_cljc = &files[manifest.namespaces.len()].1;
