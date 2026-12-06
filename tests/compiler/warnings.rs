@@ -637,12 +637,15 @@ fn extend_type_warns_of_ungrouped_method_arities() {
     }
 }
 
-/// `exists?` preserves master's warning-mode host-global fallback and warnings:
-/// under `--warnings` and reloadable dev builds, `(exists? ext.lib/f)` checks
-/// `globalThis.ext.lib.f`, and `exists?` on unloaded namespaces, undeclared
-/// Vars, and shadowed `js/` locals keeps emitting its warnings.
+/// `exists?` is a quiet binding probe that suppresses `undeclared-ns`,
+/// `undeclared-var`, and `private-var-access` warnings for the symbol it
+/// probes (whether defined later, never defined, private, or in an unloaded
+/// namespace), while preserving its warning-mode host-global fallback
+/// (`(exists? ext.lib/f)` checks `globalThis.ext.lib.f`), non-probe warnings
+/// such as `js-shadowed-by-local`, and warnings from any other use of the same
+/// symbol outside the probe.
 #[test]
-fn exists_preserves_warning_mode_host_fallback_and_warnings() {
+fn exists_probes_quietly_while_preserving_host_fallback_and_non_probe_warnings() {
     use std::{fs, process::Command};
 
     let host_probe = "(enable-console-print!) \
@@ -661,13 +664,14 @@ fn exists_preserves_warning_mode_host_fallback_and_warnings() {
     );
     let warn_stderr = String::from_utf8_lossy(&warn_compile.stderr);
     assert!(
-        warn_stderr.contains("undeclared-ns") && warn_stderr.contains("undeclared-var"),
-        "expected undeclared-ns and undeclared-var warnings on exists? host probe: {warn_stderr}"
+        warn_stderr.is_empty(),
+        "expected no warnings on exists? host probe: {warn_stderr}"
     );
     let js = String::from_utf8(warn_compile.stdout).unwrap();
     assert_eq!(crate::canonical_json::node_stdout(&js), "true\n");
 
-    // Reloadable dev build (which uses warning mode) must also return true.
+    // Reloadable dev build (which uses warning mode) must also return true
+    // without emitting undeclared-ns/undeclared-var warnings.
     let src = dir.join("src");
     let out = dir.join("out");
     fs::create_dir_all(src.join("app")).unwrap();
@@ -695,6 +699,12 @@ fn exists_preserves_warning_mode_host_fallback_and_warnings() {
         "{}",
         String::from_utf8_lossy(&reloadable.stderr)
     );
+    let reloadable_stderr = String::from_utf8_lossy(&reloadable.stderr);
+    assert!(
+        !reloadable_stderr.contains("undeclared-ns")
+            && !reloadable_stderr.contains("undeclared-var"),
+        "expected no probe warnings in reloadable dev build: {reloadable_stderr}"
+    );
     let dev_run = Command::new("node")
         .current_dir(&out)
         .args([
@@ -716,14 +726,109 @@ fn exists_preserves_warning_mode_host_fallback_and_warnings() {
             .map(|w| w.kind)
             .collect()
     };
-    assert_eq!(
-        kinds("(exists? app.utlis/x)"),
-        ["undeclared-ns", "undeclared-var"]
-    );
-    assert_eq!(kinds("(exists? typo)"), ["undeclared-var"]);
+    assert!(kinds("(exists? app.utlis/x)").is_empty());
+    assert!(kinds("(exists? typo)").is_empty());
+    assert!(kinds("(exists? cljs.user/typo)").is_empty());
     assert_eq!(
         kinds("(let [x 1] (exists? js/x))"),
         ["js-shadowed-by-local"]
+    );
+
+    // Probing a symbol defined later in the file emits no warnings and observes
+    // false before definition and true afterwards.
+    let forward_root = TempDir::new("warnings-exists-forward");
+    fs::create_dir_all(forward_root.join("demo")).unwrap();
+    fs::write(
+        forward_root.join("demo/core.cljs"),
+        "(ns demo.core)\n\
+         (def before [(exists? demo.core/->Foo) (exists? demo.core/x) (exists? y)])\n\
+         (defrecord Foo [v])\n\
+         (def x 10)\n\
+         (def y 20)\n\
+         (pr-str [before (exists? demo.core/->Foo) (exists? demo.core/x) (exists? y) (:v (->Foo 1)) (+ x y)])\n",
+    )
+    .unwrap();
+    let mut forward_diags = Vec::new();
+    let forward_js = light_cljs::compiler::compile_namespace_with_warnings(
+        "demo.core",
+        std::slice::from_ref(forward_root.path()),
+        AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: false,
+            ..AnalysisOptions::default()
+        },
+        &mut forward_diags,
+    )
+    .unwrap();
+    assert!(forward_diags.is_empty(), "{forward_diags:#?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({forward_js}));")),
+        "[[false false false] true true true 1 30]\n"
+    );
+
+    // Other uses of the same symbol outside the probe still warn, as do
+    // non-symbolic expressions passed to `exists?`.
+    assert_eq!(kinds("(do (exists? typo) typo)"), ["undeclared-var"]);
+    assert_eq!(
+        kinds("(do (exists? app.utlis/x) app.utlis/x)"),
+        ["undeclared-ns", "undeclared-var"]
+    );
+    assert_eq!(
+        kinds("(do (exists? later) later (def later 1) later)"),
+        ["undeclared-var"]
+    );
+    assert_eq!(kinds("(exists? (missing-fn))"), ["undeclared-var"]);
+
+    // Private Var access via `exists?` suppresses `private-var-access`,
+    // matching `resolve` and `#'ns/private`, while direct use still warns.
+    let priv_root = TempDir::new("warnings-exists-private");
+    fs::create_dir_all(priv_root.join("priv")).unwrap();
+    fs::write(
+        priv_root.join("priv/a.cljs"),
+        "(ns priv.a)\n(defn- secret [] 42)\n",
+    )
+    .unwrap();
+    fs::write(
+        priv_root.join("priv/b.cljs"),
+        "(ns priv.b (:require [priv.a :as pa]))\n(defn has-secret? [] [(exists? priv.a/secret) (exists? priv.a.secret) (exists? pa/missing)])\n(pr-str (has-secret?))\n",
+    )
+    .unwrap();
+    let mut priv_diags = Vec::new();
+    let priv_js = light_cljs::compiler::compile_namespace_with_warnings(
+        "priv.b",
+        std::slice::from_ref(priv_root.path()),
+        AnalysisOptions {
+            warning_mode: true,
+            ..AnalysisOptions::default()
+        },
+        &mut priv_diags,
+    )
+    .unwrap();
+    assert!(priv_diags.is_empty(), "{priv_diags:#?}");
+    assert_eq!(
+        crate::canonical_json::node_stdout(&format!("console.log(({priv_js}));")),
+        "[true true false]\n"
+    );
+
+    fs::write(
+        priv_root.join("priv/c.cljs"),
+        "(ns priv.c (:require [priv.a]))\n(defn use-secret [] [(exists? priv.a/secret) (priv.a/secret)])\n",
+    )
+    .unwrap();
+    let mut priv_use_diags = Vec::new();
+    light_cljs::compiler::compile_namespace_with_warnings(
+        "priv.c",
+        std::slice::from_ref(priv_root.path()),
+        AnalysisOptions {
+            warning_mode: true,
+            ..AnalysisOptions::default()
+        },
+        &mut priv_use_diags,
+    )
+    .unwrap();
+    assert_eq!(
+        priv_use_diags.iter().map(|w| w.kind).collect::<Vec<_>>(),
+        ["private-var-access"]
     );
 }
 
