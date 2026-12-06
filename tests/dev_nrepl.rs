@@ -1575,3 +1575,84 @@ fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
         "expected nREPL error naming app/late.lcljs, got {bad_lcljs:#?}"
     );
 }
+
+#[cfg(light_v8)]
+/// nREPL `:reload` removes deleted Vars from the runtime, `lookup`, and
+/// `completions`, while keeping Vars defined at the REPL.
+#[test]
+fn nrepl_reload_removes_deleted_vars_from_runtime_completions_and_lookup() {
+    let watch = Watch::start("dev-nrepl-unbind-vars");
+    let (_rt, _rt_lines) = watch.runtime();
+    let mut client = watch.client(&watch.nrepl);
+    let session = client.clone_session();
+
+    let late = watch.dir.join("src/app/late.cljs");
+    fs::write(
+        &late,
+        "(ns app.late)\n\
+         (defn deleted-fn \"Old doc\" [] \"gone\")\n\
+         (defn kept-fn \"Kept doc\" [] \"ok\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late])"),
+        "nil"
+    );
+    assert_eq!(client.value(&session, "(in-ns 'app.late)"), "nil");
+    assert_eq!(client.value(&session, "(def repl-kept 99)"), "99");
+
+    // Before reload: `deleted-fn`, `kept-fn`, and `repl-kept` all resolve.
+    let before_lookup = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"deleted-fn\""
+    ));
+    assert_eq!(text(before_lookup.get("info").unwrap(), "doc"), "Old doc");
+    let before_comp = client.one(&format!(
+        "\"op\":\"completions\",\"session\":\"{session}\",\"prefix\":\"deleted-\""
+    ));
+    assert!(
+        format!("{before_comp:?}").contains("deleted-fn"),
+        "{before_comp:?}"
+    );
+
+    // Delete `deleted-fn` and `:reload`.
+    fs::write(
+        &late,
+        "(ns app.late)\n(defn kept-fn \"Kept doc\" [] \"ok\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late] :reload)"),
+        "nil"
+    );
+
+    // Runtime call fails, `lookup` returns no-info, `completions` drops it.
+    let call_deleted = client.eval(&session, "(deleted-fn)", "");
+    assert!(
+        call_deleted.iter().any(|s| s.contains("TypeError:")),
+        "expected TypeError for deleted-fn, got {call_deleted:#?}"
+    );
+    let after_lookup = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"deleted-fn\""
+    ));
+    assert!(
+        format!("{after_lookup:?}").contains("no-info"),
+        "expected no-info for deleted-fn, got {after_lookup:?}"
+    );
+    let after_comp = client.one(&format!(
+        "\"op\":\"completions\",\"session\":\"{session}\",\"prefix\":\"deleted-\""
+    ));
+    assert!(
+        !format!("{after_comp:?}").contains("deleted-fn"),
+        "expected deleted-fn absent from completions, got {after_comp:?}"
+    );
+
+    // `kept-fn` and REPL-defined `repl-kept` both stay callable and discoverable.
+    assert_eq!(
+        client.value(&session, "[(kept-fn) repl-kept]"),
+        "[\"ok\" 99]"
+    );
+    let repl_lookup = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"repl-kept\""
+    ));
+    assert_eq!(text(repl_lookup.get("info").unwrap(), "name"), "repl-kept");
+}

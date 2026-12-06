@@ -1498,3 +1498,170 @@ fn defining_ahead_keeps_macro_generations_expansions_and_reads_in_order() {
         );
     }
 }
+
+/// REPL `:reload` and `:reload-all` unbind Vars deleted or renamed in a source
+/// file (including when all defs are deleted), emit `undeclared-var` again,
+/// roll back on compile error, and keep Vars defined only at the REPL.
+#[test]
+fn require_reload_unbinds_deleted_vars_and_keeps_repl_defined_vars() {
+    let files = Rc::new(RefCell::new(vec![
+        (
+            "app.dep".to_owned(),
+            "(ns app.dep)\n(defn dep-old [] \"d1\")\n(defn dep-keep [] \"dk\")\n".to_owned(),
+        ),
+        (
+            "app.lib".to_owned(),
+            "(ns app.lib (:require [app.dep :as dep]))\n\
+             (defn old-fn [] \"old\")\n\
+             (defn rename-me [] \"before\")\n\
+             (defn keep-fn [] (dep/dep-keep))\n\
+             (defonce sticky (atom 1))\n"
+                .to_owned(),
+        ),
+    ]));
+    let provider_files = files.clone();
+    let warnings = Rc::new(RefCell::new(Vec::new()));
+    let received = warnings.clone();
+    let options = EvalOptions {
+        warning_mode: true,
+        warnings: Some(Rc::new(move |warning| {
+            received.borrow_mut().push(warning.to_string());
+            Ok(())
+        })),
+        source_provider: Some(Rc::new(move |request: &LoadRequest| {
+            let name = String::from_utf16_lossy(request.namespace.name());
+            Ok(provider_files
+                .borrow()
+                .iter()
+                .find(|(ns, _)| *ns == name)
+                .map(|(_, text)| SourceInput::new(format!("{name}.cljs"), text.clone())))
+        })),
+        ..Default::default()
+    };
+    let mut session = EvalSession::new(options.clone()).unwrap();
+    let eval_print = |session: &mut EvalSession, code: &str| {
+        let value = session.eval_source(&input(code)).unwrap().value;
+        session.print(value).unwrap()
+    };
+
+    // Initial load and a caller that closes over `app.lib/old-fn`.
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "(require '[app.lib :as lib] '[app.dep :as dep])\n\
+             (defn call-old [] (lib/old-fn))\n\
+             [(call-old) (lib/rename-me) (lib/keep-fn) @lib/sticky (dep/dep-old)]"
+        ),
+        r#"["old" "before" "dk" 1 "d1"]"#
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+
+    // Define a Var at the REPL inside `app.lib` (not in `app.lib.cljs`).
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "(in-ns 'app.lib) (def repl-only 42) (defn repl-fn [] (+ repl-only 1)) (in-ns 'cljs.user) (app.lib/repl-fn)"
+        ),
+        "43"
+    );
+
+    // Delete `old-fn`, rename `rename-me` -> `new-name`, keep `keep-fn` and `sticky`.
+    files.borrow_mut()[1].1 = "(ns app.lib (:require [app.dep :as dep]))\n\
+        (defn new-name [] \"after\")\n\
+        (defn keep-fn [] (dep/dep-keep))\n\
+        (defonce sticky (atom 999))\n"
+        .to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload)"),
+        "nil"
+    );
+
+    // Existing caller fails with the exact same error as calling an undefined
+    // Var on a fresh start.
+    let err_after_reload = session.eval_string("(call-old)").unwrap_err().message;
+    let mut fresh = EvalSession::new(EvalOptions {
+        warning_mode: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let err_fresh = fresh.eval_string("(never-defined-fn)").unwrap_err().message;
+    assert_eq!(err_after_reload, err_fresh);
+
+    // `exists?`, renamed Var, `defonce`, and REPL-only Var all behave as expected.
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.lib/old-fn) (exists? app.lib/rename-me) (exists? app.lib/new-name) \
+              (app.lib/new-name) @app.lib/sticky app.lib/repl-only (app.lib/repl-fn)]"
+        ),
+        r#"[false false true "after" 1 42 43]"#
+    );
+    // Calling the deleted Var directly now emits `undeclared-var`.
+    warnings.borrow_mut().clear();
+    assert!(session.eval_string("(app.lib/old-fn)").is_err());
+    assert!(
+        warnings
+            .borrow()
+            .iter()
+            .any(|w| w.contains("Use of undeclared Var app.lib/old-fn [undeclared-var]")),
+        "{:#?}",
+        warnings.borrow()
+    );
+
+    // Failed reload rolls back and keeps `app.lib/new-name` and `app.lib/keep-fn`.
+    files.borrow_mut()[1].1 = "(ns app.lib)\n(defn broken [\n".to_owned();
+    assert!(
+        session
+            .eval_string("(require '[app.lib :as lib] :reload)")
+            .is_err()
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(&mut session, "[(app.lib/new-name) app.lib/repl-only]"),
+        r#"["after" 42]"#
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+
+    // Delete ALL defs from `app.lib` (only `(ns app.lib)` left) and `:reload`:
+    // file Vars are gone, REPL-only Var is still kept!
+    files.borrow_mut()[1].1 = "(ns app.lib (:require [app.dep :as dep]))\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.lib/new-name) (exists? app.lib/keep-fn) app.lib/repl-only]"
+        ),
+        "[false false 42]"
+    );
+
+    // `:reload-all` unbinds Vars deleted from transitive dependency `app.dep`.
+    files.borrow_mut()[0].1 = "(ns app.dep)\n(defn dep-keep [] \"dk2\")\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload-all)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.dep/dep-old) (app.dep/dep-keep)]"
+        ),
+        r#"[false "dk2"]"#
+    );
+
+    // Re-adding a previously deleted Var works cleanly with no stale warning.
+    files.borrow_mut()[1].1 = "(ns app.lib)\n(defn old-fn [] \"back\")\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload)"),
+        "nil"
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(&mut session, "[(app.lib/old-fn) app.lib/repl-only]"),
+        r#"["back" 42]"#
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+}

@@ -1884,3 +1884,216 @@ fn repl_reload_two_file_namespace_reports_each_warning_once() {
     check_warnings(&reloaded);
     assert_eq!(repl.value("[(w/half-c) (w/half-r)]"), "[\"cc2\" \"rr\"]");
 }
+
+#[cfg(light_v8)]
+/// Connected REPL `:reload` and `watch` reload unbind Vars deleted or renamed
+/// in one-file and two-file namespaces, fail callers as on a fresh start,
+/// emit `undeclared-var` again, and keep Vars defined only at the REPL.
+#[test]
+fn repl_reload_and_watch_unbind_deleted_vars_and_keep_repl_defs() {
+    let watch = Watch::start("dev-repl-unbind-vars");
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    // 1. One-file REPL `:reload` on `app.late` (not in watch's build graph).
+    let late_path = watch.dir.join("src/app/late.cljs");
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn gone [] \"old\")\n\
+         (defn rename-me [] \"v1\")\n\
+         (defn keep-me [] \"kept\")\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late])"), "nil");
+    assert_eq!(
+        repl.value("[(late/gone) (late/rename-me) (late/keep-me)]"),
+        "[\"old\" \"v1\" \"kept\"]"
+    );
+    // Define a Var at the REPL in `app.late` (not in `app/late.cljs`).
+    assert_eq!(repl.value("(in-ns 'app.late)"), "nil");
+    assert_eq!(repl.value("(def repl-only 123)"), "123");
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    // Capture a caller before reload.
+    repl.eval("(defn call-late-gone [] (late/gone))");
+    assert_eq!(repl.value("(call-late-gone)"), "\"old\"");
+
+    // Delete `gone` and rename `rename-me` -> `renamed`, then `:reload`.
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn renamed [] \"v2\")\n\
+         (defn keep-me [] \"kept\")\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late] :reload)"), "nil");
+    // Caller fails with TypeError, just like calling an undefined Var on a fresh start.
+    let err = repl.eval("(call-late-gone)");
+    assert!(
+        err.iter().any(|l| l.contains("TypeError:")),
+        "expected TypeError calling deleted Var, got {err:#?}"
+    );
+    let fresh_err = repl.eval("(never-defined-repl-fn)");
+    assert!(
+        fresh_err.iter().any(|l| l.contains("TypeError:")),
+        "expected TypeError on fresh undefined Var, got {fresh_err:#?}"
+    );
+    // Direct call emits `undeclared-var` warning and fails.
+    let direct_gone = repl.eval("(late/gone)");
+    assert!(
+        direct_gone
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.late/gone [undeclared-var]"))
+            && direct_gone.iter().any(|l| l.contains("TypeError:")),
+        "expected undeclared-var + TypeError for late/gone, got {direct_gone:#?}"
+    );
+    let direct_renamed = repl.eval("(late/rename-me)");
+    assert!(
+        direct_renamed
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.late/rename-me [undeclared-var]"))
+            && direct_renamed.iter().any(|l| l.contains("TypeError:")),
+        "expected undeclared-var + TypeError for late/rename-me, got {direct_renamed:#?}"
+    );
+    // Renamed Var, kept Var, and REPL-only Var all work with no warnings.
+    assert_eq!(
+        repl.eval("[(exists? late/gone) (exists? late/rename-me)]")
+            .last()
+            .map(String::as_str),
+        Some("[false false]")
+    );
+    assert_eq!(
+        repl.value("[(late/renamed) (late/keep-me) late/repl-only]"),
+        "[\"v2\" \"kept\" 123]"
+    );
+
+    // Delete ALL defs from `app/late.cljs` (only `(ns app.late)` remains):
+    // file Vars are gone, REPL-only Var is still kept.
+    fs::write(&late_path, "(ns app.late)\n").unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late] :reload)"), "nil");
+    assert_eq!(
+        repl.eval("[(exists? late/renamed) (exists? late/keep-me)]")
+            .last()
+            .map(String::as_str),
+        Some("[false false]")
+    );
+    assert_eq!(repl.value("late/repl-only"), "123");
+
+    // 2. Two-file REPL `:reload` on `app.two` (`.cljc` + `.lcljs`).
+    let two_cljc = watch.dir.join("src/app/two.cljc");
+    let two_lcljs = watch.dir.join("src/app/two.lcljs");
+    fs::write(
+        &two_cljc,
+        "(ns app.two)\n\
+         (defn cljc-gone [] \"cg\")\n\
+         (defn cljc-kept [] \"ck\")\n",
+    )
+    .unwrap();
+    fs::write(
+        &two_lcljs,
+        "(ns app.two)\n\
+         (defn rt-gone [] #?(:lcljs \"rg\" :cljs \"wrong\"))\n\
+         (defn rt-kept [] #?(:lcljs \"rk\" :cljs \"wrong\"))\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.two :as two])"), "nil");
+    assert_eq!(repl.value("(in-ns 'app.two)"), "nil");
+    assert_eq!(repl.value("(def two-repl-only :kept)"), ":kept");
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    assert_eq!(
+        repl.value(
+            "[(two/cljc-gone) (two/cljc-kept) (two/rt-gone) (two/rt-kept) two/two-repl-only]"
+        ),
+        "[\"cg\" \"ck\" \"rg\" \"rk\" :kept]"
+    );
+    // Delete `cljc-gone` from the compile-time half.
+    fs::write(&two_cljc, "(ns app.two)\n(defn cljc-kept [] \"ck\")\n").unwrap();
+    assert_eq!(repl.value("(require '[app.two :as two] :reload)"), "nil");
+    let gone_cljc = repl.eval("(two/cljc-gone)");
+    assert!(
+        gone_cljc
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.two/cljc-gone [undeclared-var]"))
+            && gone_cljc.iter().any(|l| l.contains("TypeError:")),
+        "{gone_cljc:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? two/cljc-gone)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        repl.value("[(two/cljc-kept) (two/rt-gone) (two/rt-kept) two/two-repl-only]"),
+        "[\"ck\" \"rg\" \"rk\" :kept]"
+    );
+    // Delete `rt-gone` from the runtime half.
+    fs::write(
+        &two_lcljs,
+        "(ns app.two)\n(defn rt-kept [] #?(:lcljs \"rk\" :cljs \"wrong\"))\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.two :as two] :reload)"), "nil");
+    let gone_rt = repl.eval("(two/rt-gone)");
+    assert!(
+        gone_rt
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.two/rt-gone [undeclared-var]"))
+            && gone_rt.iter().any(|l| l.contains("TypeError:")),
+        "{gone_rt:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? two/rt-gone)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        repl.value("[(two/cljc-kept) (two/rt-kept) two/two-repl-only]"),
+        "[\"ck\" \"rk\" :kept]"
+    );
+
+    // 3. Watch reload keeps a REPL-defined Var in `app.state` while unbinding a
+    //    deleted file-defined Var from `app/state.cljs`.
+    let state_orig = fs::read_to_string(watch.dir.join("src/app/state.cljs")).unwrap();
+    watch.append("app/state.cljs", "(defn temp-file-fn [] \"temp\")\n");
+    assert_eq!(repl.value("(app.state/temp-file-fn)"), "\"temp\"");
+    assert_eq!(repl.value("(in-ns 'app.state)"), "nil");
+    assert_eq!(repl.value("(def repl-bonus 77)"), "77");
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    // Delete `temp-file-fn` by restoring original `app/state.cljs` and wait for watch reload.
+    file_watch::save(&watch.dir.join("src/app/state.cljs"), &state_orig);
+    until(&watch.lines, "light-cljs: recompiled app.state", "watch");
+    let deleted_state = repl.eval("(app.state/temp-file-fn)");
+    assert!(
+        deleted_state
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.state/temp-file-fn [undeclared-var]"))
+            && deleted_state.iter().any(|l| l.contains("TypeError:")),
+        "{deleted_state:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? app.state/temp-file-fn)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(repl.value("app.state/repl-bonus"), "77");
+    // Defining `temp-file-fn` at the REPL after it was deleted from the file is
+    // kept across a subsequent watch save of `app/state.cljs`.
+    assert_eq!(repl.value("(in-ns 'app.state)"), "nil");
+    assert_eq!(
+        repl.value("(def temp-file-fn \"from-repl\")"),
+        "\"from-repl\""
+    );
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    file_watch::save(
+        &watch.dir.join("src/app/state.cljs"),
+        &format!("{state_orig}\n;; touch\n"),
+    );
+    until(&watch.lines, "light-cljs: recompiled app.state", "watch");
+    assert_eq!(
+        repl.value("[app.state/temp-file-fn app.state/repl-bonus]"),
+        "[\"from-repl\" 77]"
+    );
+}
