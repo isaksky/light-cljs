@@ -53,10 +53,11 @@
 //! rationale in the eventual commit message; see phase32 evidence.
 
 //! Direct vector builder `vecDirect` (2026-12-05, light-cljs-1203): thirteen
-//! none/prepare ceilings in `NAMESPACE_FIXTURES` move up 1,000 bytes for the
-//! new advanced-only `vecDirect` unit (~556 readable bytes in `src/js_runtime.js`,
-//! embedded whole at `none` and `prepare`). Zero `advanced` ceilings increase;
-//! `clojure-data` `advanced` lowers from 159,000 to 142,000 (141,842 B).
+//! none/prepare ceilings in `NAMESPACE_FIXTURES` move up 1,000 bytes (tight to
+//! next 1,000) for the new advanced-only `vecDirect` unit (549 readable bytes
+//! in `src/js_runtime.js`, embedded whole at `none` and `prepare`). Zero
+//! `advanced` ceilings increase; `clojure-data` `advanced` lowers from 159,000
+//! to 142,000 (158,869 -> 141,842 B).
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument

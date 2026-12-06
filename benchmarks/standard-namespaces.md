@@ -41,9 +41,10 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   `src/inference.rs`, and `src/emitter.rs` identical; SHA-256
   `3f8136e7d045ea23...`; 1-minute load `6.12` unreserved for the size re-check).
 - **light-cljs after direct `vecDirect` routing (`light-cljs-1203`):** release
-  V8 build at commit `2e2972f6` (`src/js_runtime.js`, `src/inference.rs`, and
-  `src/emitter.rs` identical; SHA-256 `47ab733a6149a37e...`; 1-minute load
-  `7.02` unreserved for the size re-check).
+  V8 build at commit `902407e7` (`src/js_runtime.js`, `src/inference.rs`, and
+  `src/emitter.rs` identical; SHA-256 `eb063502a09c8bcb...`; 1-minute load
+  `237.90` unreserved for the size re-check, compared against `master`
+  `23b597d6`, SHA-256 `55b4a884f41f5969...`).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -117,8 +118,9 @@ non-function branch in `src/js_runtime.js` while `rt$varyMeta(...)` (left to
 ### After routing `vec` calls to `vecDirect` (`light-cljs-1203`)
 
 Re-measured with `bench.bb --only size --light-only` on the `light-cljs-1203`
-release V8 build at commit `2e2972f6` (SHA-256 `47ab733a6149a37e...`,
-1-minute load `7.02` unreserved); shadow-cljs `3.5.3` numbers are from the
+release V8 build at commit `902407e7` (SHA-256 `eb063502a09c8bcb...`,
+1-minute load `237.90` unreserved, verified against `master` `23b597d6`
+SHA-256 `55b4a884f41f5969...`); shadow-cljs `3.5.3` numbers are from the
 baseline table above. `prn` (`28,747` raw / `8,606` `gzip -9`), `math`
 (`28,480` / `8,675`), `core-protocols` (`69,692` / `20,201`), `datafy`
 (`95,650` / `26,873`), `baseline-log` (`197` / `192`), and `unused-datafy`
