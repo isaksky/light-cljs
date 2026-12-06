@@ -1468,4 +1468,64 @@ fn var_prototype_shared_arities_at_every_level() {
         (pr-str [before after])"##),
         "\"[[6 6 6] [50 50 50]]\"\n"
     );
+
+    // Pin light-cljs-1222 semantics across `None`, `Prepare`, and `Advanced`:
+    // separate Var identity (`(identical? #'f #'f)` is `false`), cached
+    // `(meta v)` per Var instance, `:test` snapshot taken when `#'f` is
+    // evaluated, `with-meta` on unrealized `definitionVar`, `alter-meta!` /
+    // `reset-meta!` isolation, and `extend-type Var` on `IMeta` and `IDeref`.
+    assert_eq!(
+        run(r##"
+        (defn g {:doc "g-doc" :test (fn [] :old)} [x] (+ x 1))
+        (let [v1 #'g
+              v2 #'g
+              _ (set! (.-cljs$lang$test g) (fn [] :new))
+              v3 #'g
+              _ (set! g (fn [x] (* x 10)))
+              m1 (meta v1)
+              m1-again (meta v1)
+              wm (with-meta v2 {:custom 1})
+              _ (reset-meta! v1 {:ignored 1})
+              _ (alter-meta! v1 assoc :ignored 2)]
+          (pr-str [(identical? v1 v2)
+                   (= v1 v2)
+                   (= (hash v1) (hash v2))
+                   (identical? m1 m1-again)
+                   (= m1 (meta v1))
+                   ((:test m1))
+                   ((:test (meta v3)))
+                   (nil? (:test (meta #'g)))
+                   (:doc m1)
+                   (vec (keys m1))
+                   (meta wm)
+                   (wm 5)
+                   (v1 5)
+                   (@v1 5)
+                   (vec (js/Object.keys v2))
+                   (js/JSON.stringify v2)]))"##),
+        "\"[false true true true true :old :new true \\\"g-doc\\\" [:ns :name :doc :file :line :column :arglists :test] {:custom 1} 50 50 50 [] \\\"{}\\\"]\"\n"
+    );
+
+    assert_eq!(
+        run(r##"
+        (defn h [x] (+ x 2))
+        (def before [(:name (meta #'h)) (@#'h 5)])
+        (extend-type Var
+          IMeta (-meta [_] {:ext true})
+          IDeref (-deref [_] (fn [x] (* x 100))))
+        (def after [(meta #'h) (@#'h 5)])
+        (pr-str [before after])"##),
+        "\"[[h 7] [{:ext true} 500]]\"\n"
+    );
+
+    // Pin `(with-meta (specify! #'f IFn ...) m)`: copied Var keeps both the
+    // specified `IFn` dispatch and the new metadata without mutating VarCell.
+    assert_eq!(
+        run(r##"
+        (defn s [x] (+ x 1))
+        (let [sp (specify! #'s IFn (-invoke ([_ x] (+ x 100))))
+              wm (with-meta sp {:custom 1})]
+          (pr-str [(sp 5) (wm 5) (apply wm [5]) (meta wm) (:name (meta sp))]))"##),
+        "\"[105 105 105 {:custom 1} s]\"\n"
+    );
 }

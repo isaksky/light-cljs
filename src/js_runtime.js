@@ -728,19 +728,22 @@
     has: value => value != null && value.cljs$lang$kind$$LKEY === 42 && "uuid$LKEY" in value,
     get(value) { if (uuids.has(value)) return value.uuid$LKEY; }
   };
-  //@unit VarCell
-  // A var, upstream's Var, kind 45 (`vars`, light-cljs-1038): own non-enumerable
-  // `val`, `sym`, and `meta` fields; `varPrototype` shares direct `call` and arity 0..21 slots.
-  function VarCell(val, sym, meta) { Object.defineProperties(this, {val$LKEY: {value: val}, sym$LKEY: {value: sym}, meta$LKEY: {value: meta, writable: true, configurable: true}}); /*@brand*/ }
-  //@unit vars
-  // The vars (`VarCell`): `has` tells one by its kind and own `sym` field
-  // (by its presence where a public constructor gave it undefined), `get`
-  // gives it, whose `val` and `sym` its
-  // readers read.
+  //@unit varVal
+  const varVal = Symbol.for("val$LKEY");
+  //@unit varSym
+  const varSym = Symbol.for("sym$LKEY");
+  //@unit varMeta
+  const varMeta = Symbol.for("meta$LKEY");
+  //@unit varTest
+  const varTest = Symbol.for("test$LKEY");
+  //@unit vars requires: varSym
+  // The vars (`VarCell`): `has` tells one by its kind and own `varSym` field.
   const vars = {
-    has: value => value != null && value.cljs$lang$kind$$LKEY === 45 && (value.sym$LKEY !== undefined || "sym$LKEY" in value),
-    get(value) { if (vars.has(value)) return value; }
+    has: value => value != null && value.cljs$lang$kind$$LKEY === 45 && (value[varSym] !== undefined || varSym in value)
   };
+  //@unit VarCell requires: varMeta, varSym, varTest, varVal
+  // A var (`Var`, kind 45): own symbol-keyed fields, never written after construction.
+  function VarCell(val, sym, meta, test) { this[varVal] = val; this[varSym] = sym; this[varMeta] = meta; this[varTest] = test; /*@brand*/ }
   //@unit isAtomCell
   // Whether a value is an atom of this runtime's class (`Atom`, kind 38,
   // with its own `state` field).
@@ -1760,12 +1763,12 @@
     return new SymbolCell(namespace, name, namespace == null ? name : namespace + "/" + name, null, null);
   }
 
-  //@unit symbolCore requires: invalidArity, keywordOf, symbol, symbolOf, vars
+  //@unit symbolCore requires: invalidArity, keywordOf, symbol, symbolOf, vars, varSym
   function symbolCore(namespace, name) {
     switch (arguments.length) {
       case 1: {
         if (symbolOf(namespace) !== undefined) return namespace;
-        if (vars.has(namespace)) return vars.get(namespace).sym$LKEY;
+        if (vars.has(namespace)) return namespace[varSym];
         const kw = keywordOf(namespace);
         if (kw) namespace = kw.fqn$LKEY;
         if (typeof namespace !== "string") throw new Error("no conversion to symbol");
@@ -2393,7 +2396,7 @@
     return derefProtocol(value);
   }
   //@unit derefProtocol requires: atoms, deferredValue, delays, isAtomCell, isReduced, kindHooks,
-  //@ methodKeys, protocolHooks, reducedValues, vars, volatiles
+  //@ methodKeys, protocolHooks, reducedValues, vars, varVal, volatiles
   // Fallback for values without an inline `-deref` slot, `Loadable` values,
   // `slotFirst.on === false` (compile-time demand sessions), or when a runtime
   // class's `builtinSlot` (tagged `true`) was copied onto a value's `-deref`.
@@ -2407,7 +2410,7 @@
       return value.state;
     }
     if (delays.has(value)) return deferredValue(delays.get(value));
-    if (vars.has(value)) return vars.get(value).val$LKEY.call(null);
+    if (vars.has(value)) return value[varVal].call(null);
     if (atoms.has(value) || volatiles.has(value)) return value.state;
     if (!isReduced(value)) throw new Error("No protocol method IDeref.-deref defined for this value");
     return reducedValues.get(value);
@@ -9238,18 +9241,18 @@
     return !!rightSymbol && leftSymbol.str$LKEY === rightSymbol.str$LKEY;
   })(structuralEqualPair);
   //@unit uuidValue.equiv effect: uuidValue, makeVar when: equalPairOf, structuralEqualPair
-  //@ requires: equalPair, kindHooks, uuids, vars
+  //@ requires: equalPair, kindHooks, uuids, vars, varSym
   // A UUID or a Var, or undefined for another value. They have no `-equiv`
   // or `-hash` slot of their own, so that an `extend-type` of `js/Object`
   // answers them through their prototypes, as before light-cljs-1074.
   kindHooks.equivNamed = (left, right) => uuids.has(left) ? uuids.has(right) && uuids.get(left) === uuids.get(right)
-    : vars.has(left) ? vars.has(right) && equalPair(vars.get(left).sym$LKEY, vars.get(right).sym$LKEY) : undefined;
+    : vars.has(left) ? vars.has(right) && equalPair(left[varSym], right[varSym]) : undefined;
   //@unit uuidValue.hash effect: uuidValue, makeVar when: hashOf requires: hash, kindHooks, uuids,
-  //@ vars
+  //@ vars, varSym
   // A UUID's hash, its text's, cached in its `hash` field, or a Var's, its
   // symbol's, as `hashStructural` hashes them; undefined for another value.
   kindHooks.hashNamed = value => uuids.has(value) ? value.hash$LKEY ?? (value.hash$LKEY = hash(value.uuid$LKEY))
-    : vars.has(value) ? hash(vars.get(value).sym$LKEY) : undefined;
+    : vars.has(value) ? hash(value[varSym]) : undefined;
   //@unit makeMap.equiv effect: ArrayMapCell, makeMap, treeMapConstructor when: mapEquiv,
   //@ structuralEqualPair requires: equalPair, get, kindHooks, mapCount, mapKinds, mapPairs, maps,
   //@ methodKeys, missing, protocolHooks
@@ -9525,7 +9528,7 @@
   //@unit hashStructural requires: builtinSlots, collectionTraversal, comparedSequential, hash,
   //@ hashNamed, heldHash, holdHash, keywordOf, kindHooks, maps, mapTraversal, methodKeys,
   //@ mixCollectionHash, objectHash, primitiveHash, protocolHooks, setKinds, sets, symbolOf, uuids,
-  //@ vars
+  //@ vars, varSym
   // `hash` of a non-nil value without a program's `IHash` method: what the
   // runtime's classes' `-hash` slots answer (light-cljs-1014), as
   // `structuralEqualPair` is `equalPair` without one.
@@ -9536,7 +9539,7 @@
       if (value.hash$LKEY == null) value.hash$LKEY = hash(value.uuid$LKEY);
       return value.hash$LKEY;
     }
-    if (vars.has(value)) return hash(vars.get(value).sym$LKEY);
+    if (vars.has(value)) return hash(value[varSym]);
     // A keyword or a symbol caches its hash in its own field on its first
     // `hash`, a literal's too (light-cljs-1050).
     const kw = keywordOf(value), named = kw ?? symbolOf(value);
@@ -10386,28 +10389,18 @@
     if (inherited) return inherited.call(self, self, metadata);
     return meta(self) === metadata ? self : copyWithMeta(self, metadata, true);
   };
-  //@unit metaOf requires: atoms, deferredVarMetadata, kindHooks, methodKeys, ownMeta, protocolHooks
-  // `meta`'s own path: a program's method that the lookup finds (a host
-  // value's, or one in a slot a program cleared, which the class's
-  // field then answers as before), else the value's own `meta` field
-  // (`ownMeta`), where a var's deferred `:test` (kind 45) joins it when
-  // first read, else an atom's.
+  //@unit metaOf requires: atoms, kindHooks, methodKeys, ownMeta, protocolHooks
+  // `meta`'s own path: a program's method, else own `meta`, else a Var's, else an atom's.
   function metaOf(value) {
     const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys[35], 1);
     if (method) return method.call(value, value);
-    if (ownMeta(value)) {
-      if (value.cljs$lang$kind$$LKEY === 45) { const deferred = deferredVarMetadata.get(value); if (deferred) kindHooks.metaDeferred(value, deferred); }
-      return value.meta$LKEY;
-    }
+    if (ownMeta(value)) return value.meta$LKEY;
+    if (value?.cljs$lang$kind$$LKEY === 45 && kindHooks.varMeta) return kindHooks.varMeta(value);
     return atoms.has(value) ? value.meta : null;
   }
-  //@unit definitionVar.meta effect: definitionVar when: metaOf requires: assoc,
-  //@ deferredVarMetadata, keyword, kindHooks
-  // A Var's deferred :test metadata; only `definitionVar` defers it.
-  kindHooks.metaDeferred = (value, deferred) => {
-    value.meta$LKEY = assoc(value.meta$LKEY, keyword(null, "test"), deferred());
-    deferredVarMetadata.delete(value);
-  };
+  //@unit VarCell.meta effect: VarCell when: metaOf requires: kindHooks, varMeta, vars, varSym,
+  //@ varTest
+  kindHooks.varMeta = value => vars.has(value) ? value[varTest] === varSym ? value[varMeta] : kindHooks.metaDeferred(value) : null;
   //@unit empty requires: cellOf, collectionWithMeta, comparatorOf, emptyList, holdsVector,
   //@ isArrayMap, isCell, isChunkedCons, isEntryCell, isLazy, isTreeMap, isView, makeMap, makeSet,
   //@ makeVector, mapKinds, maps, mapTypes, meta, methodKeys, PersistentHashSetValue, preserveMeta,
@@ -12858,12 +12851,14 @@
     else {
       const vector = holdsVector(value);
       if (!vector && !withMetaCopies(value)) throw new Error("value does not support metadata");
+      let varCopied;
       result = copyCollection(value, vector) ?? kindHooks.symbolCopy?.(value)
-        ?? kindHooks.varCopy?.(value) ?? kindHooks.reifyCopy?.(value) ?? Object.create(Object.getPrototypeOf(value));
+        ?? (varCopied = kindHooks.varCopy?.(value, metadata)) ?? kindHooks.reifyCopy?.(value) ?? Object.create(Object.getPrototypeOf(value));
       for (const key of extraFields) if (key in value) result[key] = value[key];
       const impl = protocolImplementations.get(value), fn = ifnValues.get(value);
       if (impl) protocolImplementations.set(result, impl);
       if (fn) ifnValues.set(result, fn);
+      if (varCopied) return result;
       if (fn || value.cljs$lang$kind$$LKEY === 66) Object.defineProperties(result, Object.getOwnPropertyDescriptors(value));
     }
     setMeta(result, metadata);
@@ -13076,25 +13071,41 @@
       }
     } finally { tapQueue.length = 0; tapDraining = false; tapDelivered = 0; }
   }
-  //@unit makeVar requires: VarCell
-  function makeVar(get, symbol, metadata = null) { return new VarCell(get, symbol, metadata); }
-  //@unit definitionVar requires: assoc, deferredVarMetadata, into, keyword, listFromArray, makeVar,
-  //@ mapFromArray, name, namespace, symbolCore, truth
+  //@unit makeVar requires: VarCell, varMeta, varSym
+  function makeVar(get, symbol, metadata, def, test) { return new VarCell(get, symbol, arguments.length < 3 ? null : metadata, def === varMeta ? test : varSym); }
+  //@unit definitionVar requires: deferredVarMetadata, makeVar, truth, varMeta
   function definitionVar(get, symbol, metadata, deferredMetadata) {
-    const nil = null, root = deferredMetadata ? nil : get.call(nil), kw = s => keyword(nil, s);
-    const nsKey = kw("ns"), nameKey = kw("name"), nsSym = symbolCore(namespace(symbol)), nameSym = symbolCore(name(symbol));
+    const nil = null, root = deferredMetadata ? nil : get.call(nil),
+      value = makeVar(get, symbol, metadata, varMeta, truth(root) ? root.cljs$lang$test : nil);
+    return deferredMetadata && deferredVarMetadata.set(value, deferredMetadata), value;
+  }
+  //@unit definitionVar.meta effect: definitionVar when: metaOf requires: assoc,
+  //@ deferredVarMetadata, into, keyword, kindHooks, listFromArray, mapFromArray, name, namespace,
+  //@ symbolCore, varMeta, varSym, varTest
+  kindHooks.metaDeferred = value => {
+    const cached = deferredVarMetadata.get(value);
+    if (cached && typeof cached === "object") return cached;
+    const nil = null, kw = s => keyword(nil, s), sym = value[varSym];
+    const nsKey = kw("ns"), nameKey = kw("name"), nsSym = symbolCore(namespace(sym)), nameSym = symbolCore(name(sym));
     const base = mapFromArray([nsKey, nsSym, nameKey, nameSym,
       kw("doc"), nil, kw("file"), nil, kw("line"), nil, kw("column"), nil, kw("arglists"), listFromArray([])]);
-    const value = makeVar(get, symbol, assoc(into(base, metadata), nsKey, nsSym, nameKey, nameSym, kw("test"), truth(root) ? root.cljs$lang$test : nil));
-    if (deferredMetadata) deferredVarMetadata.set(value, deferredMetadata);
-    return value;
-  }
-  //@unit makeVar.copy effect: makeVar when: collectionWithMeta requires: kindHooks, makeVar, vars
-  kindHooks.varCopy = value => vars.has(value) ? makeVar(value.val$LKEY, value.sym$LKEY) : undefined;
+    const built = assoc(into(base, value[varMeta]), nsKey, nsSym, nameKey, nameSym, kw("test"), cached ? cached() : value[varTest]);
+    return deferredVarMetadata.set(value, built), built;
+  };
+  //@unit makeVar.copy effect: makeVar when: collectionWithMeta requires: kindHooks, makeVar, vars,
+  //@ varSym, varVal
+  kindHooks.varCopy = (v, m) => vars.has(v) ? (kindHooks.varSpecify ?? makeVar)(v[varVal], v[varSym], m, v, makeVar) : null;
+  //@unit extendInstance.varCopy effect: extendInstance when: collectionWithMeta requires: ifnValues,
+  //@ kindHooks
+  kindHooks.varSpecify = (val, sym, meta, v, build) => {
+    const c = build(val, sym, meta);
+    if (ifnValues.has(v)) for (const k of Object.getOwnPropertyNames(v)) Object.defineProperty(c, k, Object.getOwnPropertyDescriptor(v, k));
+    return c;
+  };
   //@unit Var
   let Var = function () {};
-  //@unit Var.ctor values effect: Var requires: hostExt, makeVar, Var, VarCell
-  Var = function (get, symbol, metadata) { return metadata === void 0 ? (hostExt.imeta.on = true, new VarCell(get, symbol)) : makeVar(get, symbol, metadata); };
+  //@unit Var.ctor values effect: Var requires: makeVar, Var
+  Var = function (get, symbol, metadata) { return makeVar(get, symbol, metadata); };
   //@unit test requires: get, keyword, meta, truth, vars
   function test(value) {
     const fn = vars.has(value) ? get(meta(value), keyword(null, "test"))
@@ -13102,19 +13113,19 @@
     if (truth(fn)) { fn.call(null); return keyword(null, "ok"); }
     return keyword(null, "no-test");
   }
-  //@unit varPrototype requires: apply, ifnApply, meta, Var, vars
+  //@unit varPrototype requires: apply, ifnApply, meta, Var, vars, varSym, varVal
   const varPrototype = (() => {
-    let d = t => t.val$LKEY.call(null),
+    let g = t => vars.has(t) ? t : null, d = t => t[varVal].call(null),
       f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
       p = {
         constructor: Var,
-        isMacro() { return d(vars.get(this)).cljs$lang$macro; },
-        get val() { return vars.get(this).val$LKEY; },
-        get sym() { return vars.get(this).sym$LKEY; },
+        isMacro() { return d(g(this)).cljs$lang$macro; },
+        get val() { return g(this)[varVal]; },
+        get sym() { return g(this)[varSym]; },
         get _meta() { return meta(this); },
         apply(_s, a) { return ifnApply(this, a); },
         call(_s, ...a) { return d(this).call(null, ...a); },
-        toString() { return "#'" + this.sym; }
+        toString() { return "#'" + g(this)[varSym]; }
       },
       n = 22;
     while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;

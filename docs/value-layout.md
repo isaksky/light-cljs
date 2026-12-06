@@ -793,35 +793,53 @@ of its own (after light-cljs-1037's records).
   `setType`, `treeSetMaps` and `deferredEntries` are deleted, and `makeSet`
   builds hash and array sets only.
 - **Vars** are `VarCell`s (kind 45, `vars`) on `Var`'s prototype: callable
-  values whose own non-enumerable keyed fields are upstream's `val` (the
-  getter function giving the root), `sym` (kept as given), and `meta`
-  (constructed with the cell; since light-cljs-1219 and light-cljs-1225,
-  `varPrototype` installs direct `call` (forwarding arbitrary literal argument
-  counts to the dereferenced root), `ifnApply`-backed
-  `apply`, and shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers (with direct arity-21 slot
-  calls preserving the 20-arg + rest-seq `IFn` protocol ABI, while protocol
-  `(-invoke v a1 ... a20 tail)` calls route through `.call` and pass all 21
-  arguments literally, matching a plain call `(f a1 ... a20 tail)`) once on the prototype instead of
-  running `makeIFn` per `makeVar` call, so `Object.keys` is `[]`,
-  `JSON.stringify` is `{}`, `(extend-type Var IFn ...)` on `Var.prototype` is
-  now honored instead of being shadowed by per-instance own arity properties,
-  `specify!` on a var continues to work identically, and `makeVar` no longer
-  depends on `makeIFn` or `ifnPrototype`). `with-meta` of a var builds a var of
-  its fields (`makeVar`, `kindHooks.varCopy`), callable where another load of
-  the build made it. **Functions with metadata** are `MetaFnCell`s (kind 46,
-  `metaFunctions`), callable values whose own keyed field `afn` is the function
-  they call (since light-cljs-1217 and light-cljs-1225, `MetaFnCell.type`
-  creates `MetaFnCell.prototype` on `ifnPrototype` with non-enumerable kind 46
-  and direct `call` (inheriting `ifnPrototype.apply` via `ifnApply`) plus shared
+  values whose own enumerable, writable symbol-keyed fields (`varVal`, `varSym`,
+  `varMeta`, and `varTest`, keyed via `Symbol.for` with `$LKEY` since
+  light-cljs-1222 to avoid per-instance `Object.defineProperties`) hold
+  upstream's `val` (the getter function giving the root), `sym` (kept as
+  given), `meta` (final metadata for `makeVar`/`Var`, or raw source metadata
+  for `definitionVar`), and the snapshotted `:test` value (or `varSym` sentinel
+  for non-definition Vars). The runtime never writes any cell field after
+  construction. Because these fields are enumerable, writable symbol properties
+  rather than non-enumerable string properties, `Object.keys`, `for..in`,
+  `JSON.stringify`, and `pr-str` still do not see them (unchanged), while
+  `Object.getOwnPropertyNames` now returns `[]` instead of listing the three
+  internal string-keyed field names (`val`, `sym`, `meta`) that `master`
+  exposed. Meanwhile, `Object.getOwnPropertySymbols`, `Reflect.ownKeys`, Node's
+  `console.log`/`util.inspect`, object spread `{...v}`, and `Object.assign({},
+  v)` do see or copy the symbol-keyed fields, and the underlying `val` and
+  `sym` symbol-keyed fields are writable rather than read-only. `definitionVar`
+  defers building the full metadata map until `(meta v)` is first read, caching
+  the built map in `deferredVarMetadata` without mutating the cell. Since
+  light-cljs-1219 and light-cljs-1225, `varPrototype` installs direct `call`
+  (forwarding arbitrary literal argument counts to the dereferenced root),
+  `ifnApply`-backed `apply`, and shared `cljs$core$IFn$_invoke$arity$0..21`
+  dispatchers (with direct arity-21 slot calls preserving the 20-arg + rest-seq
+  `IFn` protocol ABI, while protocol `(-invoke v a1 ... a20 tail)` calls route
+  through `.call` and pass all 21 arguments literally, matching a plain call
+  `(f a1 ... a20 tail)`) once on the prototype instead of running `makeIFn` per
+  `makeVar` call, so `Object.keys` is `[]`, `JSON.stringify` is `{}`,
+  `(extend-type Var IFn ...)` on `Var.prototype` is honored instead of being
+  shadowed by per-instance own arity properties, `specify!` on a var continues
+  to work identically, and `makeVar` no longer depends on `makeIFn` or
+  `ifnPrototype`. `with-meta` of a var builds a var of its fields with its
+  final metadata upfront (`makeVar`, `kindHooks.varCopy`), callable where
+  another load of the build made it. **Functions with metadata** are
+  `MetaFnCell`s (kind 46, `metaFunctions`), callable values whose own keyed
+  field `afn` is the function they call (since light-cljs-1217 and
+  light-cljs-1225, `MetaFnCell.type` creates `MetaFnCell.prototype` on
+  `ifnPrototype` with non-enumerable kind 46 and direct `call` (inheriting
+  `ifnPrototype.apply` via `ifnApply`) plus shared
   `cljs$core$IFn$_invoke$arity$0..21` dispatchers once on the prototype instead
   of running `makeIFn` per instance, forwarding arbitrary literal argument
   counts directly to `afn` while keeping direct arity-21 slot calls on the
   rest-seq ABI—protocol `(-invoke mf a1 ... a20 tail)` routes through `.call`
-  and passes all 21 arguments literally, matching a plain call `(f a1 ... a20 tail)`—and `fnWithMeta.print`
-  registers kind 46 with `printKind` so printing delegates to the wrapped
-  function's `#object[...]` form—with `^{...}` when `*print-meta*` is on—rather
-  than a `#js` object with 22 own arity keys; because the arity slots live on
-  the prototype, `Object.keys` is now `[]` and `js->clj` is `{}`). **String writers** are
+  and passes all 21 arguments literally, matching a plain call `(f a1 ... a20
+  tail)`—and `fnWithMeta.print` registers kind 46 with `printKind` so printing
+  delegates to the wrapped function's `#object[...]` form—with `^{...}` when
+  `*print-meta*` is on—rather than a `#js` object with 22 own arity keys;
+  because the arity slots live on the prototype, `Object.keys` is now `[]` and
+  `js->clj` is `{}`). **String writers** are
   `StringBufferWriterCell`s (kind 47, `stringBufferWriters`) whose own
   field is upstream's public `sb`; `StringBufferWriter` builds one. Their
   metadata stays in `metadataValues`, as every class's does.
