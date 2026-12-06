@@ -1327,8 +1327,8 @@ impl ProgramFacts {
                                     implements_transient |=
                                         implements("ITransientCollection")(method);
                                     implements_with_meta |= implements("IWithMeta")(method);
-                                    implements_reduce |=
-                                implements("IReduce")(method) || implements("IIterable")(method);
+                                    implements_reduce |= implements("IReduce")(method)
+                                        || implements("IIterable")(method);
                                 }
                             }
                             if emitted[index] {
