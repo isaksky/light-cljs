@@ -10392,15 +10392,12 @@
   //@unit metaOf requires: atoms, kindHooks, methodKeys, ownMeta, protocolHooks
   // `meta`'s own path: a program's method, else own `meta`, else a Var's, else an atom's.
   function metaOf(value) {
-    const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys[35], 1);
+    const method = value != null && protocolHooks.programMethod?.(value, methodKeys[35], 1);
     if (method) return method.call(value, value);
     if (ownMeta(value)) return value.meta$LKEY;
-    if (value?.cljs$lang$kind$$LKEY === 45 && kindHooks.varMeta) return kindHooks.varMeta(value);
+    if (kindHooks.varMeta && value != null && value.cljs$lang$kind$$LKEY === 45) return kindHooks.varMeta(value);
     return atoms.has(value) ? value.meta : null;
   }
-  //@unit VarCell.meta effect: VarCell when: metaOf requires: kindHooks, varMeta, vars, varSym,
-  //@ varTest
-  kindHooks.varMeta = value => vars.has(value) ? value[varTest] === varSym ? value[varMeta] : kindHooks.metaDeferred(value) : null;
   //@unit empty requires: cellOf, collectionWithMeta, comparatorOf, emptyList, holdsVector,
   //@ isArrayMap, isCell, isChunkedCons, isEntryCell, isLazy, isTreeMap, isView, makeMap, makeSet,
   //@ makeVector, mapKinds, maps, mapTypes, meta, methodKeys, PersistentHashSetValue, preserveMeta,
@@ -13079,19 +13076,6 @@
       value = makeVar(get, symbol, metadata, varMeta, truth(root) ? root.cljs$lang$test : nil);
     return deferredMetadata && deferredVarMetadata.set(value, deferredMetadata), value;
   }
-  //@unit definitionVar.meta effect: definitionVar when: metaOf requires: assoc,
-  //@ deferredVarMetadata, into, keyword, kindHooks, listFromArray, mapFromArray, name, namespace,
-  //@ symbolCore, varMeta, varSym, varTest
-  kindHooks.metaDeferred = value => {
-    const cached = deferredVarMetadata.get(value);
-    if (cached && typeof cached === "object") return cached;
-    const nil = null, kw = s => keyword(nil, s), sym = value[varSym];
-    const nsKey = kw("ns"), nameKey = kw("name"), nsSym = symbolCore(namespace(sym)), nameSym = symbolCore(name(sym));
-    const base = mapFromArray([nsKey, nsSym, nameKey, nameSym,
-      kw("doc"), nil, kw("file"), nil, kw("line"), nil, kw("column"), nil, kw("arglists"), listFromArray([])]);
-    const built = assoc(into(base, value[varMeta]), nsKey, nsSym, nameKey, nameSym, kw("test"), cached ? cached() : value[varTest]);
-    return deferredVarMetadata.set(value, built), built;
-  };
   //@unit makeVar.copy effect: makeVar when: collectionWithMeta requires: kindHooks, makeVar, vars,
   //@ varSym, varVal
   kindHooks.varCopy = (v, m) => vars.has(v) ? (kindHooks.varSpecify ?? makeVar)(v[varVal], v[varSym], m, v, makeVar) : null;
@@ -13138,6 +13122,21 @@
   //@unit VarCell.type effect: VarCell requires: Var, VarCell, viewType
   // A var is a class of its type's prototype, kind 45 (light-cljs-1038).
   viewType(Var, VarCell, 45);
+  //@unit VarCell.meta effect: VarCell when: metaOf unless: definitionVar requires: kindHooks,
+  //@ varMeta, vars
+  kindHooks.varMeta = v => vars.has(v) ? v[varMeta] : null;
+  //@unit definitionVar.meta effect: definitionVar when: metaOf requires: assoc,
+  //@ deferredVarMetadata, into, keyword, kindHooks, listFromArray, mapFromArray, name, namespace,
+  //@ symbolCore, varMeta, vars, varSym, varTest
+  kindHooks.varMeta = v => {
+    if (!vars.has(v)) return null;
+    if (v[varTest] === varSym) return v[varMeta];
+    const c = deferredVarMetadata.get(v);
+    if (c && typeof c === "object") return c;
+    const n = null, k = s => keyword(n, s), s = v[varSym], nk = k("ns"), mk = k("name"), ns = symbolCore(namespace(s)), nm = symbolCore(name(s));
+    const b = assoc(into(mapFromArray([nk, ns, mk, nm, k("doc"), n, k("file"), n, k("line"), n, k("column"), n, k("arglists"), listFromArray([])]), v[varMeta]), nk, ns, mk, nm, k("test"), c ? c() : v[varTest]);
+    return deferredVarMetadata.set(v, b), b;
+  };
   //@unit namespaces compile-time
   // Namespace identities are session-owned, with source registration from emitted units.
   const namespaces = new Map();

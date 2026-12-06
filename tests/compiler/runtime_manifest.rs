@@ -536,6 +536,9 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "protocolFallback",
     "multiTables",
     "addMethodDirect",
+    // Non-definition Var metadata reader, omitted when `definitionVar` is live
+    // (`unless: definitionVar`, light-cljs-1222).
+    "VarCell.meta",
     // Direct vector-building `vec` helper and its map/set kind hooks that only
     // `Advanced` output calls (light-cljs-1203).
     "vecDirect",
@@ -1321,8 +1324,13 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("varCopy", Kind::Units(&["makeVar"])),
     // Copying `specify! IFn` slots onto a `with-meta` Var copy (light-cljs-1222).
     ("varSpecify", Kind::Units(&["extendInstance"])),
-    // A var's metadata read (`metaOf`), which only `VarCell` builds (light-cljs-1222).
-    ("varMeta", Kind::Units(&["VarCell"])),
+    // A var's metadata read (`metaOf`), installed directly by `definitionVar.meta`
+    // or by `VarCell.meta` when `definitionVar` is absent (light-cljs-1222).
+    ("varMeta/VarCell.meta", Kind::Units(&["VarCell"])),
+    (
+        "varMeta/definitionVar.meta",
+        Kind::Units(&["definitionVar"]),
+    ),
     ("treeSetComparator", Kind::Units(&["TreeSetCell"])),
     ("treeSetCount", Kind::Units(&["TreeSetCell"])),
     ("treeSetLookup", Kind::Units(&["TreeSetCell"])),
@@ -1380,7 +1388,6 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ),
     ("equivNamed", Kind::Stores(&["uuids", "vars"])),
     ("hashNamed", Kind::Stores(&["uuids", "vars"])),
-    ("metaDeferred", Kind::Stores(&["deferredVarMetadata"])),
     ("conjQueue", Kind::Stores(&["queues"])),
     ("conjVector", Kind::Stores(&["vectors"])),
     // Vectors with slots and a source, which the public Subvec constructor
