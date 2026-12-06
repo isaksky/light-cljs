@@ -432,14 +432,24 @@ globalThis.__lightDev = globalThis.__lightDev$LKEY = (() => {
     // The build's runtime and its definitions by `ns/name`.
     get runtime() { return globalThis.__lightRuntime$LKEY; },
     get roots() { return globalThis.__lightApplicationRoots$LKEY; },
-    define(namespace, requires, unit) {
+    define(namespace, requires, unit, defined) {
       // index.js requests a page's files at once; once one failed, the
       // later units it still runs are skipped until they have all settled,
       // as if they had not loaded.
       if (globalThis.__lightDevHalted$LKEY === true) return undefined;
+      const previous = units[namespace];
+      if (previous?.defined && defined) {
+        const next = new Set(defined);
+        const roots = globalThis.__lightApplicationRoots$LKEY;
+        if (roots) {
+          for (const name of previous.defined) {
+            if (!next.has(name)) delete roots[namespace + "/" + name];
+          }
+        }
+      }
       // A unit counts as loaded once it has run to its end, so a replay
       // runs again one that threw.
-      const record = { requires, unit, loaded: false };
+      const record = { requires, unit, loaded: false, defined: defined ?? previous?.defined };
       units[namespace] = record;
       values[namespace] = unit(globalThis.__lightRuntime$LKEY);
       record.loaded = true;

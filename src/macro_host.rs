@@ -860,6 +860,18 @@ struct SavedMacroEntry {
 #[derive(Default)]
 pub(crate) struct SavedNamespaceMacros(Vec<SavedMacroEntry>);
 
+/// One runtime Var removed from `MacroHost` by [`MacroHost::take_namespace_vars`].
+struct SavedVarEntry {
+    name: String,
+    source_kind: Option<SourceBindingKind>,
+    runtime_var: Option<RuntimeVar>,
+}
+
+/// Runtime Vars removed from one namespace by [`MacroHost::take_namespace_vars`]
+/// while a watch or REPL reload recompiles it from source, kept for rollback on error.
+#[derive(Default)]
+pub(crate) struct SavedNamespaceVars(Vec<SavedVarEntry>);
+
 /// The per-thread part of a [`MacroHost`]: its compile-time engines, the
 /// session they serve, and the caches and counters its analysis frames
 /// share. Neither `Send` nor `Sync`: it is made, used and dropped on one
@@ -3365,6 +3377,95 @@ impl MacroHost {
         self.tables.macro_version = next_macro_version();
     }
 
+    /// Force the next macro reader environment to send a fresh declaration list
+    /// to the compile-time JS engine (after Vars are unbound or re-declared in
+    /// place).
+    pub(crate) fn invalidate_reader_declarations(&mut self) {
+        self.engine.reader_declared.borrow_mut().clear();
+        *self.engine.reader_environment.borrow_mut() = None;
+        self.tables.reader_generation =
+            READER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Temporarily remove the file-defined runtime Vars `names` of `namespace`
+    /// from `source_bindings` and `runtime_vars`, returning them so a failed
+    /// reload can restore them.
+    pub(crate) fn take_namespace_vars(
+        &mut self,
+        namespace: &str,
+        names: &std::collections::HashSet<String>,
+    ) -> SavedNamespaceVars {
+        if names.is_empty() {
+            return SavedNamespaceVars::default();
+        }
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let key = format!("{namespace}/{name}");
+            let source_kind =
+                if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Value) {
+                    self.tables.source_bindings.remove(&key)
+                } else {
+                    None
+                };
+            let runtime_var = self.tables.runtime_vars.remove(&key);
+            entries.push(SavedVarEntry {
+                name: name.clone(),
+                source_kind,
+                runtime_var,
+            });
+        }
+        self.invalidate_reader_declarations();
+        SavedNamespaceVars(entries)
+    }
+
+    /// Restore runtime Vars previously taken by [`Self::take_namespace_vars`],
+    /// discarding any Vars in `discard` registered in `namespace` during a
+    /// failed reload.
+    pub(crate) fn restore_namespace_vars(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        discard: &std::collections::HashSet<String>,
+    ) {
+        for name in discard {
+            let key = format!("{namespace}/{name}");
+            if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Value) {
+                self.tables.source_bindings.remove(&key);
+            }
+            self.tables.runtime_vars.remove(&key);
+        }
+        for SavedVarEntry {
+            name,
+            source_kind,
+            runtime_var,
+        } in saved.0
+        {
+            let key = format!("{namespace}/{name}");
+            if let Some(kind) = source_kind {
+                self.tables.source_bindings.insert(key.clone(), kind);
+            }
+            if let Some(var) = runtime_var {
+                self.tables.runtime_vars.insert(key, var);
+            }
+        }
+        self.invalidate_reader_declarations();
+    }
+
+    /// Unbind compile-time roots for `names` in `namespace` after a reload
+    /// deletes them from source.
+    pub(crate) fn unbind_namespace_vars(&self, namespace: &str, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        if let Some(session) = self.session_handle() {
+            let qualified = names
+                .iter()
+                .map(|name| format!("{namespace}/{name}"))
+                .collect::<Vec<_>>();
+            session.unbind_roots(&qualified);
+        }
+    }
+
     /// Add the reader context of `namespace` to a macro's environment. The
     /// first `shared` globals are the compilation's, in its order, of which
     /// `namespace_globals` identifies the members of `namespace`: the session registers each of those
@@ -3420,7 +3521,7 @@ impl MacroHost {
             visible,
             bindings: globals
                 .range(shared..globals.len())
-                .filter(|g| g.namespace == namespace)
+                .filter(|g| g.namespace == namespace && g.declared)
                 .map(|g| g.name.clone())
                 .chain(self.source_macro_names(namespace))
                 .collect(),

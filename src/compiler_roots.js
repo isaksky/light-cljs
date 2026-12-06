@@ -200,6 +200,9 @@
       if (entry[0] === 0) {
         advanceNameSynced(name, pos + 1);
         applyRoot(name, entry[2], entry[4], entry[5], entry[3], entry[6]);
+      } else if (entry[0] === 2) {
+        advanceNameSynced(name, pos + 1);
+        slots.delete(name);
       } else {
         advanceNameSynced(name, pos);
         materializeBundle(pos, entry[2], entry[3], entry[4], entry[5], entry[6], entry[7], entry[8]);
@@ -557,6 +560,10 @@
   globalThis.__lightRegisterUnit = (name, unit, once, location, test) => {
     ensureName(name);
     applyRoot(name, unit, once, location, test, bundleCount);
+    if (rootService !== null) advanceNameSynced(name, catalogCursor);
+  };
+  globalThis.__lightUnbindCompilerRoot = name => {
+    slots.delete(name);
     if (rootService !== null) advanceNameSynced(name, catalogCursor);
   };
   globalThis.__lightCompilerTest = unit => {

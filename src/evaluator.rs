@@ -629,6 +629,15 @@ pub trait MacroEvaluator {
         let value = self.evaluate_unit(&compiler_root_source(name, unit, once, location, test))?;
         self.release(value)
     }
+    /// Remove `name` from the compile-time root registry on a reload that
+    /// deleted the Var from its source file.
+    fn unbind_compiler_root(&self, name: &str) -> Result<(), EvalError> {
+        let mut source = String::from("rt => { globalThis.__lightUnbindCompilerRoot?.(");
+        crate::source_map::json_string(&mut source, name);
+        source.push_str("); return null; }");
+        let value = self.evaluate_unit(&source)?;
+        self.release(value)
+    }
     /// Register the declaration bundle of `unit` with its registration
     /// `source` (`BundleRecord::source`). An engine that demands units as
     /// dependency results also registers `unit` as one (light-cljs-478).
