@@ -13137,7 +13137,6 @@
   // this runtime knows (`ifnValues`).
   kindHooks.varCopy = value => makeVar(value.val$LKEY, value.sym$LKEY);
   //@unit Var
-  // Prototype carrier (light-cljs-1206).
   let Var = function () {};
   //@unit Var.ctor values effect: Var requires: hostExt, makeVar, Var
   // Its metadata is kept as given, an undefined one too.

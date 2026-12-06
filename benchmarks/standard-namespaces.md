@@ -567,7 +567,10 @@ shadow-cljs `3.5.3` numbers are from the baseline table above. `prn` (`28,747`
 raw / `8,606` `gzip -9`), `math` (`28,480` / `8,675`), `core-protocols`
 (`69,692` / `20,201`), `zip` (`104,940` / `27,977`), `data` (`142,781` /
 `38,549`), `baseline-log` (`197` / `192`), and `unused-datafy` (`197` / `193`)
-are unchanged (`0` bytes difference raw and `gzip -9`).
+are unchanged (`0` bytes difference raw and `gzip -9`); no `advanced` row grew
+(unoptimized `none`/`prepare` output grows `+32` bytes for
+`let Var = function () {};` and the `Var =` reassignment, `+82` readable bytes
+in `src/js_runtime.js`).
 
 - **Minimal `extend-type Var` reproduction (`(defprotocol P (m [x])) (extend-type Var P (m [_] 1)) (js/console.log (m (js/Object.)))`):**
   drops **`27,334` raw bytes** (`32,582 -> 5,248`) and **`7,029` `gzip -9`
@@ -752,15 +755,18 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      `KeySeqCell`).
    - Remaining follow-up: **`light-cljs-1204`** (lower fixed-arity `vary-meta`
      calls at `advanced`).
-5. **`data` (after `light-cljs-1213`, unchanged in `1215`/`1214`: raw `142,781` vs. `113,587`, `+29,194 B`; `gzip -9` `38,549` vs. `23,969`, `+14,580 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1214`: raw `169,615` vs. `121,229`, `+48,386 B`; `gzip -9` `46,924` vs. `26,295`, `+20,629 B`; baseline `185,924` / `50,432`):**
-   - After `light-cljs-1201`, `light-cljs-1202`, `light-cljs-1203`, `light-cljs-1210`, `light-cljs-1213`, `light-cljs-1215`, and `light-cljs-1214` (`data`:
+5. **`data` (after `light-cljs-1213`, unchanged in `1215`/`1214`/`1206`: raw `142,781` vs. `113,587`, `+29,194 B`; `gzip -9` `38,549` vs. `23,969`, `+14,580 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1206`: raw `168,829` vs. `121,229`, `+47,600 B`; `gzip -9` `46,759` vs. `26,295`, `+20,464 B`; baseline `185,924` / `50,432`):**
+   - After `light-cljs-1201`, `light-cljs-1202`, `light-cljs-1203`, `light-cljs-1210`, `light-cljs-1213`, `light-cljs-1215`, `light-cljs-1214`, and `light-cljs-1206` (`data`:
      `1,149 -> 1,052 -> 1,042 -> 943` runtime units, `167,619 -> 156,006 ->
      154,656 -> 138,124` runtime bytes in `1203`, `+17 B` in `1213`; `all-five`:
-     `1,231 -> 1,211 -> 1,213 -> 1,214 -> 1,116` units, `177,209 -> 172,689 ->
-     172,731 -> 173,538 -> 173,528 -> 160,951` runtime bytes, `-12,618 B` raw /
-     `-2,435 B` `gzip -9` in `1214` as `recordDissoc.direct` (`555 B`) drops
-     `into` and lets `seqToMap.direct` (`2,458 B`) take over, eliminating
-     `into`, `transduce`, and map/vector/set transient machinery), the remaining size comes from (baseline `--size-report` roots):
+     `1,231 -> 1,211 -> 1,213 -> 1,214 -> 1,116 -> 1,111` units, `177,209 ->
+     172,689 -> 172,731 -> 173,538 -> 173,528 -> 160,951 -> 160,171` runtime
+     bytes, `-12,618 B` raw / `-2,435 B` `gzip -9` in `1214` as
+     `recordDissoc.direct` (`555 B`) drops `into` and lets `seqToMap.direct`
+     (`2,458 B`) take over, eliminating `into`, `transduce`, and map/vector/set
+     transient machinery, then `-786 B` raw / `-165 B` `gzip -9` in `1206` as
+     `rt$Var (extended)` drops `Var.ctor`, `Var.prototype`, `varPrototype`,
+     `VarCell`, `VarCell.type`, and `makeVar`), the remaining size comes from (baseline `--size-report` roots):
      - `rt$remove(...)` (`99` units, `14,133 B` in `data` / `13,726 B` in `all-five`): `remove` delegates to `filter`, whose single unit unconditionally requires 1-arity transducer units (`transform`, `reducingFunction`, `fixedFn1`, `fixedFn2`) and chunked-sequence/range units (`ChunkedCons`, `ArrayChunkCell`, `RangeCell`, `IntegerRangeCell`, `forceRangeChunk`, `ownedChunkFirst`, `ownedChunkRest`) even when only 2-arity `(remove nil? ...)` is called. Follow-up: **`light-cljs-1205`**.
      - `rt$disj` (`100` units, `14,826 B` in `data` / `92` units, `13,952 B` in `all-five`) and `rt$assocSite(...)` (`194` units, `28,884 B` in `data` / `221` units, `34,725 B` in `all-five`): `disjOf` unconditionally requires `setDisjoin` (`PersistentHashSetValue`, `setPrototype`, `PersistentHashSetValue.reduceSlot`, `lookup.sets`, `hashNodeAssoc`, `hashNodeRemove`) and `dissoc` (which in turn activates `arrayMapDissoc` and `hashMapDissoc` on `PersistentArrayMapValue`/`PersistentHashMapValue`), and `collectionWithMeta` (reached via `assocSite`) unconditionally requires `setQueueCopy`, `vectorCellCopy`, `mapCellCopy`, `vars`, `metaFunctions`, and `reifyCells`. Follow-up: **`light-cljs-1207`**.
      - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).
