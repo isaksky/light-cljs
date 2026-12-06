@@ -65,6 +65,15 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   against pre-`1210` `5ab9d3e8`, `target/bench/light-cljs-5ab9d3e8`, SHA-256
   `62e01b0f9143bc6f...`, and `master` `404b20ce`,
   `target/bench/light-cljs-master-404b20ce`, SHA-256 `a243884b29f3469c...`).
+- **light-cljs after decoupling `recordMethods.dissoc` from `into` (`light-cljs-1214`):**
+  release V8 build rebased onto `master` `2afeffc7` at commit `66664f7d`
+  (`target/bench/light-cljs-66664f7d`, SHA-256 `0482bc323fbed802...`; 1-minute
+  load `26.24` unreserved for the rebased size check); pre-rebase timing and
+  differential checks ran on commit `b85c9bcc` (`target/bench/light-cljs-b85c9bcc`,
+  SHA-256 `17aeff4cf44b8db1...`; loads `3.48` differential, `3.65 -> 5.46`
+  7-round 6-record microbenchmark, `10.23 -> 6.65` 7-round 24-case matrix, all
+  unreserved, compared against `master` `404b20ce`,
+  `target/bench/light-cljs-master-404b20ce`, SHA-256 `d9dce5649511e258...`).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -442,6 +451,105 @@ acceptance reference for this pellet is pre-`1210` `5ab9d3e8`. Independent
 re-measurement also confirmed that the initial worker-reported `1.09x` reverse
 and `1.11x` isolated upper ends were run-to-run noise (no row above `1.04x`).
 
+### After decoupling `recordMethods.dissoc` from `into` (`light-cljs-1214`)
+
+Re-measured with `bench.bb --only size --light-only --size-report` on the
+rebased `light-cljs-1214` release V8 build at commit `66664f7d` (SHA-256
+`0482bc323fbed802...`, 1-minute load `26.24` unreserved, over `master`
+`2afeffc7`); shadow-cljs `3.5.3` numbers are from the baseline table above.
+`prn` (`28,747` raw / `8,606` `gzip -9`), `math` (`28,480` / `8,675`),
+`core-protocols` (`69,692` / `20,201`), `datafy` (`95,650` / `26,873`), `zip`
+(`104,940` / `27,977`), `data` (`142,781` / `38,549`), `baseline-log` (`197` /
+`192`), and `unused-datafy` (`197` / `193`) are unchanged (`0` bytes difference
+raw and `gzip -9` vs. `master` `2afeffc7`).
+
+- **`all-five`** drops **`12,618` raw bytes** (`182,233 -> 169,615`, `-11,818`
+  raw bytes below pre-`1203` `181,433`) and **`2,435` `gzip -9` bytes**
+  (`49,359 -> 46,924`, `-2,139` `gzip -9` bytes below pre-`1203` `49,063`),
+  cutting the runtime slice from `1,214` of `2,352` units (`173,528` runtime
+  bytes) to `1,116` of `2,355` units (`160,951` runtime bytes; single-file
+  `169,252 B`, ceiling `182,000 -> 170,000`). Both `recordDissoc.direct`
+  (`555 B`) and `seqToMap.direct` (`2,458 B`) are selected, omitting `into`,
+  `transduce`, `transient`, `persistentBang`, `conjBangOwn`, and map/vector/set
+  transient machinery.
+- **`record-dissoc-with-into`** (a program that keeps `into` for other reasons
+  alongside record `dissoc`, pinned as a ratchet fixture) selects
+  `recordDissoc.into` (`19 B`) and drops `recordDissoc.direct` completely,
+  growing by **`+21` raw bytes** (`129,651 -> 129,672` `release`, `+23` `gzip -9`
+  bytes `35,593 -> 35,616`; `129,392 -> 129,413` single-file, `+12` `gzip -9`
+  bytes `35,603 -> 35,615`; `826 -> 828` runtime units for the `recordDissoc`
+  slot and `recordDissoc.into` binding). Programs that retain `into` and record
+  `dissoc` therefore pay this small `+21 B` raw wrapper cost rather than zero.
+- **Minimal record `dissoc` (`(defrecord R [a]) (pr-str (dissoc (->R 1) :a))`)**
+  drops **`20,445` raw bytes** (`122,840 -> 102,395`) and **`4,837` `gzip -9`
+  bytes** (`33,562 -> 28,725`).
+
+| Program | light-cljs `2afeffc7` (`1213`/`1215`) raw | light-cljs `66664f7d` (`1214`) raw | shadow-cljs raw | light-cljs `2afeffc7` `gzip -9` | light-cljs `66664f7d` `gzip -9` | shadow-cljs `gzip -9` |
+|---|---:|---:|---:|---:|---:|---:|
+| `all-five` | 182,233 | 169,615 | 121,229 | 49,359 | 46,924 | 26,295 |
+| `record-dissoc-with-into` (`release`) | 129,651 | 129,672 | — | 35,593 | 35,616 | — |
+| `record-dissoc-with-into` (single-file) | 129,392 | 129,413 | — | 35,603 | 35,615 | — |
+| Minimal record `dissoc` (`release`) | 122,840 | 102,395 | — | 33,562 | 28,725 | — |
+
+#### `recordDissoc.direct` isolated and mixed-program timings (`b85c9bcc` vs. `404b20ce`, 7 alternated rounds, unreserved)
+
+Measured with Node.js `v26.12.1` across 7 alternated rounds comparing release V8
+binaries `404b20ce` (SHA-256 `d9dce5649511e258...`) and `b85c9bcc` (SHA-256
+`17aeff4cf44b8db1...`) on no-`into` programs (so `recordDissoc.direct` runs,
+shrinking the 6-record benchmark `-14,482 B` and the 24-case matrix `-14,621 B`):
+
+- **6-record microbenchmark (`r1`, `r4`, `r4e`, `r8`, `r8e`, `r20`, modes `d` /
+  `c` / `dc` / `cd`, load `3.65 -> 5.46` unreserved):**
+  - `dissoc` (declared field): **`0.26x-0.55x`** in `d`, **`0.27x-0.57x`** in
+    `dc`, and **`0.21x-0.47x`** in `cd` (2x-4.8x faster at every record size).
+  - Isolated consumers (`mode c`): `get` `0.97x-1.04x`, `assoc` `0.97x-1.05x`,
+    `dissoc-map` `0.97x-1.02x`, `seq` `0.95x-1.02x`, `reduce-kv` `0.98x-1.03x`
+    (`0/30` non-overlapping slower).
+  - Mixed consumers-then-dissoc (`mode cd`): `get` `0.96x-1.02x`, `assoc`
+    `0.97x-1.02x`, `dissoc-map` `0.99x-1.01x`, `seq` `0.95x-1.01x`, `reduce-kv`
+    `1.00x-1.04x` (`reduce-kv r8e` bimodal in both binaries: `40.4 (33.1-64.0)`
+    vs. `63.4 (36.2-64.7) ns`, overlapping; `0/30` non-overlapping slower).
+  - Mixed dissoc-then-consumers (`mode dc`): `get` `0.88x-0.99x`, `dissoc-map`
+    `1.00x-1.05x`, `seq` `0.89x-1.05x`, `reduce-kv` overlapping (`r4`/`r4e`/`r8`
+    bimodal in both binaries: `18.3-77.0` vs. `18.5-72.4 ns`), `assoc`
+    `0.99x-1.05x` except `assoc r20` at `289.8 (284.9-294.9)` vs.
+    `320.6 (304.0-329.6) ns` (`1.11x`, `+30.8 ns`; about `1.08x` in independent
+    review, vs. `0.99x`/`1.00x` consumers-only and `1.00x` dissoc-after-consumers).
+    The cause of that one mixed-order gap is unconfirmed: independent review
+    established that the trie's node shapes and hidden classes are identical in
+    both builds, the new code writes no cell field after construction, and
+    `master` in that one `dc` mode runs faster than its own consumers-only time
+    (`332.5 ns` here; `337.7 ns` in independent review) while `recordDissoc.direct`
+    equals it.
+- **24-case record-size matrix (`0`/`1`/`7`/`8`/`9`/`20` fields x `0`/`1`/`3`/`12`
+  extmap entries, identical checksums, modes `d` / `c` / `dc` / `cd`, load
+  `10.23 -> 6.65` unreserved):**
+  - `dissoc`: **`0.21x-0.91x`** on every declared-field case (`r1`/`r7`/`r8`/
+    `r9`/`r20` x `e0`/`e1`/`e3`/`e12`) and `0.98x-1.05x` on `r0-*` across `d`,
+    `dc`, and `cd` (`0/72` non-overlapping slower).
+  - Consumers in `mode c` (`get` `0.95x-1.02x`, `assoc` `0.96x-1.09x`,
+    `dissoc-map` `0.95x-1.02x`, `seq` `0.79x-1.03x`, `reduce-kv` `0.98x-1.02x`)
+    and `mode cd` (`get` `0.96x-1.03x`, `assoc` `0.95x-1.08x`, `dissoc-map`
+    `0.97x-1.06x`, `seq` `0.74x-1.02x`, `reduce-kv` `0.96x-1.04x`): `0/240`
+    non-overlapping slower.
+  - Consumers in `mode dc`: `get` `0.89x-1.05x`, `dissoc-map` `0.97x-1.03x`,
+    `seq` `0.85x-1.04x`, `reduce-kv` `0.80x-1.11x` (`0/96` non-overlapping
+    slower), and `assoc` `0.86x-1.10x` with `1/24` non-overlapping (`assoc r0-e1`
+    `33.5 (32.4-34.7)` vs. `36.7 (35.6-37.1) ns`, `+3.2 ns`, `1.10x`, while all
+    `r1`/`r7`/`r8`/`r9`/`r20` `assoc` rows are `0.86x-1.04x`).
+
+| Suite / representative case | `404b20ce` median (range) | `b85c9bcc` median (range) | Ratio |
+|---|---:|---:|---:|
+| 6-record `d`: `dissoc r1` / `r4` / `r8` | 197.5 / 364.0 / 598.2 ns | 58.7 / 99.3 / 154.1 ns | 0.30x / 0.27x / 0.26x |
+| 6-record `d`: `dissoc r4e` / `r8e` / `r20` | 587.6 / 941.5 / 1486.3 ns | 299.3 / 517.5 / 496.8 ns | 0.51x / 0.55x / 0.33x |
+| 6-record `c`: `assoc r20` / `seq r20` / `reduce-kv r20` | 332.5 / 1483.2 / 122.5 ns | 332.1 / 1517.4 / 122.2 ns | 1.00x / 1.02x / 1.00x |
+| 6-record `dc`: `assoc r20` | 289.8 (284.9-294.9) ns | 320.6 (304.0-329.6) ns | 1.11x |
+| 6-record `cd`: `assoc r20` / `dissoc r20` | 333.1 / 1959.3 ns | 332.0 / 497.6 ns | 1.00x / 0.25x |
+| Matrix `d`: `dissoc r1-e0` / `r1-e12` | 275.2 / 1997.7 ns | 85.1 / 1508.3 ns | 0.31x / 0.76x |
+| Matrix `d`: `dissoc r7-e0` / `r8-e0` / `r9-e0` | 813.9 / 899.0 / 1192.4 ns | 181.6 / 192.2 / 328.3 ns | 0.22x / 0.21x / 0.28x |
+| Matrix `d`: `dissoc r8-e12` / `r9-e12` | 2533.4 / 2609.2 ns | 1505.8 / 1367.4 ns | 0.59x / 0.52x |
+| Matrix `d`: `dissoc r20-e0` / `r20-e12` | 2209.1 / 3953.3 ns | 583.8 / 1927.4 ns | 0.26x / 0.49x |
+
 ## Build time and Node.js load time (unreserved)
 
 ### Clean build (`advanced` / `release`, `89d65bd4`, 5 alternated rounds, unreserved)
@@ -574,17 +682,15 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
    - Remaining follow-ups: **`light-cljs-1204`** (lower fixed-arity `vary-meta`
      calls at `advanced`) and **`light-cljs-1206`** (decouple `Var` prototype
      from `makeVar` and `apply` when `Var` is only extended at `advanced`).
-5. **`data` (after `light-cljs-1203`, unchanged in `1210`: raw `142,764` vs. `113,587`, `+29,177 B`; `gzip -9` `38,529` vs. `23,969`, `+14,560 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1210`: raw `182,216` vs. `121,229`, `+60,987 B`; `gzip -9` `49,337` vs. `26,295`, `+23,042 B`; baseline `185,924` / `50,432`):**
-   - After `light-cljs-1201`, `light-cljs-1202`, `light-cljs-1203`, and `light-cljs-1210` (`data`:
+5. **`data` (after `light-cljs-1213`, unchanged in `1215`/`1214`: raw `142,781` vs. `113,587`, `+29,194 B`; `gzip -9` `38,549` vs. `23,969`, `+14,580 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1214`: raw `169,615` vs. `121,229`, `+48,386 B`; `gzip -9` `46,924` vs. `26,295`, `+20,629 B`; baseline `185,924` / `50,432`):**
+   - After `light-cljs-1201`, `light-cljs-1202`, `light-cljs-1203`, `light-cljs-1210`, `light-cljs-1213`, `light-cljs-1215`, and `light-cljs-1214` (`data`:
      `1,149 -> 1,052 -> 1,042 -> 943` runtime units, `167,619 -> 156,006 ->
-     154,656 -> 138,124` runtime bytes; `-16,573 B` raw / `-3,804 B` `gzip -9`
-     in `1203` as `rt$vecDirect(...)` takes `3` units / `942 B` and drops
-     `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`,
-     `TransientVectorCell`, and map/set transient helpers; `all-five`:
-     `1,231 -> 1,211 -> 1,213 -> 1,214` units, `177,209 -> 172,689 -> 172,731 -> 173,538 -> 173,512`
-     runtime bytes, `-28 B` raw / `-3 B` `gzip -9` in `1210` as `seqToMap.into`
-     stays active because `(rt$recordMethods)` / `recordMethods.dissoc` at
-     `src/js_runtime.js:14437-14443` still retains `into` `933 B`), the remaining size comes from (baseline `--size-report` roots):
+     154,656 -> 138,124` runtime bytes in `1203`, `+17 B` in `1213`; `all-five`:
+     `1,231 -> 1,211 -> 1,213 -> 1,214 -> 1,116` units, `177,209 -> 172,689 ->
+     172,731 -> 173,538 -> 173,528 -> 160,951` runtime bytes, `-12,618 B` raw /
+     `-2,435 B` `gzip -9` in `1214` as `recordDissoc.direct` (`555 B`) drops
+     `into` and lets `seqToMap.direct` (`2,458 B`) take over, eliminating
+     `into`, `transduce`, and map/vector/set transient machinery), the remaining size comes from (baseline `--size-report` roots):
      - `rt$remove(...)` (`99` units, `14,133 B` in `data` / `13,726 B` in `all-five`): `remove` delegates to `filter`, whose single unit unconditionally requires 1-arity transducer units (`transform`, `reducingFunction`, `fixedFn1`, `fixedFn2`) and chunked-sequence/range units (`ChunkedCons`, `ArrayChunkCell`, `RangeCell`, `IntegerRangeCell`, `forceRangeChunk`, `ownedChunkFirst`, `ownedChunkRest`) even when only 2-arity `(remove nil? ...)` is called. Follow-up: **`light-cljs-1205`**.
      - `rt$disj` (`100` units, `14,826 B` in `data` / `92` units, `13,952 B` in `all-five`) and `rt$assocSite(...)` (`194` units, `28,884 B` in `data` / `221` units, `34,725 B` in `all-five`): `disjOf` unconditionally requires `setDisjoin` (`PersistentHashSetValue`, `setPrototype`, `PersistentHashSetValue.reduceSlot`, `lookup.sets`, `hashNodeAssoc`, `hashNodeRemove`) and `dissoc` (which in turn activates `arrayMapDissoc` and `hashMapDissoc` on `PersistentArrayMapValue`/`PersistentHashMapValue`), and `collectionWithMeta` (reached via `assocSite`) unconditionally requires `setQueueCopy`, `vectorCellCopy`, `mapCellCopy`, `vars`, `metaFunctions`, and `reifyCells`. Follow-up: **`light-cljs-1207`**.
      - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).

@@ -1571,7 +1571,7 @@ collection's host-facing methods only where it builds another kind of seq.
   `printHooks.optionsWriter` (`:alt-impl`), which the entries' `printOptions`
   effects install. A program that prints without options keeps no `assoc`,
   map lookup or keyword construction for them.
-- **`str`, `atom`, and `seqToMap`.** `str` prints a collection through
+- **`str`, `atom`, `seqToMap`, and `recordDissoc`.** `str` prints a collection through
   `kindHooks.strCollection`, which the units building collections install,
   so `(str 1 2)` keeps no printer. At `Advanced` the emitter writes
   `(atom x)`, an atom without options, as `new rt$Atom(x, null, null, null)`
@@ -1597,7 +1597,24 @@ collection's host-facing methods only where it builds another kind of seq.
   `-33,773 B`, `23,785 -> 15,624` `gzip -9` / `-8,161 B`, `626 -> 385` runtime
   units on the `seq-to-map-destructuring` ratchet fixture; `117,995 -> 104,711`
   single-file bytes on `clojure-zip` in `light-cljs-1210`, `104,726` after
-  `light-cljs-1213` and `light-cljs-1215`).
+  `light-cljs-1213` and `light-cljs-1215`). Similarly, `recordMethods.dissoc`
+  delegates declared-field record conversion to `recordDissoc`, which has two
+  manifest-selected whole bodies (`light-cljs-1214`): when the slice already
+  keeps `into`, `recordDissoc.into` (`when: into`, `19 B`) delegates to
+  `into(mapFromArray([]), self)` so programs retaining `into` pay only `+21 B`
+  raw (`+23 B` `gzip -9` on the `release` bundle; `+12 B` `gzip -9` single-file
+  on the `record-dissoc-with-into` ratchet fixture); otherwise
+  `recordDissoc.direct` (`unless: into`, `555 B`) builds a packed
+  `ArrayMapCell` (`len <= 8`, populated with `push` so the backing array stays
+  `PACKED_ELEMENTS`) or `HashMapCell` (`len > 8`, via `hashNodeAssocTransient`)
+  from the record's declared fields, folds `self.__extmap` entries through
+  `assocEntry` / `conj`, and falls back to `reduce` when core seq, reduce,
+  iterable, or map-entry protocols or instance slots are extended. This lets
+  `std-all-five` (`all-five`) select both `recordDissoc.direct` and
+  `seqToMap.direct`, omitting `into`, `transduce`, and transient machinery
+  (`182,233 -> 169,615` ESM raw / `-12,618 B`, `49,359 -> 46,924` `gzip -9` /
+  `-2,435 B`, `1,214 -> 1,116` runtime units; `169,252` single-file bytes,
+  ceiling `182,000 -> 170,000`).
 - **Transients and `into`.** `persistent!`, `conj!` and transient lookup
   reach a map's or a set's branch through kind hooks (`persistMap`,
   `persistSet`, `conjTransientMap`, `transientEntryIndex`, ...) that the units
