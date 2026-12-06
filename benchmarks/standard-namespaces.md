@@ -152,20 +152,24 @@ Two subtle V8 performance traps were caught and fixed during review:
    programs calling both `vec` and `into` (slowing `(into [] (range 1000))` by
    `+60-75%`). Giving `vecDirect` its own walk eliminates the shared-`reduce`
    polymorphism.
-2. **Downstream consumer slowdown (`PACKED_FROZEN_ELEMENTS` vs.
-   `PACKED_SMI_ELEMENTS`):** `master`'s `vec` (`into` -> `transient` ->
-   `conjVectorBang` -> `persistVector`) leaves `>32`-element trie leaves
-   unfrozen with `PACKED_SMI_ELEMENTS` matching the `tail` map (confirmed via
-   `node --allow-natives-syntax`: `Object.isFrozen(leaf0) === false`,
-   `%HasSmiElements(leaf0) === true`, `%HasHoleyElements(leaf0) === false`,
-   `%HaveSameMap(leaf0, tail) === true`). An earlier `vecDirect` delegated to
-   `makeVector`/`vectorTrie`, which calls `Object.freeze` on every leaf
-   (`PACKED_FROZEN_ELEMENTS`) and used `new Array(n)` (`HOLEY_SMI_ELEMENTS`),
-   slowing downstream `reduce`/`mapv`/`transduce` on `vec`-built vectors by
-   `1.20x-1.65x`. Building an unfrozen packed 32-way trie directly inside
-   `vecDirect` (leaving shared `vectorTrie` untouched so vector literals and
-   `apply vector` keep frozen leaves) restores `1.00x` consumer parity while
-   matching `master`'s `vec` invariants.
+2. **Downstream consumer slowdown (frozen/holey leaves vs. unfrozen packed
+   leaves):** `master`'s `vec` (`into` -> `transient` -> `conjVectorBang` ->
+   `persistVector`) leaves `>32`-element trie leaves unfrozen and packed
+   (`Object.isFrozen(leaf0) === false`, `%HasHoleyElements(leaf0) === false`).
+   An earlier `vecDirect` delegated to `makeVector`/`vectorTrie`, which calls
+   `Object.freeze` on every leaf (`PACKED_FROZEN_ELEMENTS`) and used
+   `new Array(n)` (`HOLEY_SMI_ELEMENTS`), slowing downstream
+   `reduce`/`mapv`/`transduce` on `vec`-built vectors by `1.20x-1.65x`.
+   Building an unfrozen packed 32-way trie directly inside `vecDirect`
+   (leaving shared `vectorTrie` untouched so vector literals and
+   `apply vector` keep frozen leaves) matches `master`'s trie shape at every
+   size and brings downstream consumers to `0.92-1.05x` of `master`. Note that
+   after `vecDirect` builds a multi-leaf vector, V8 transitions later leaves
+   and tails — and `into`-built vectors in the same program — to plain
+   `PACKED_ELEMENTS`, whereas `master` keeps `PACKED_SMI_ELEMENTS`; the one
+   known consumer regression from that transition is `pop` on a `32769`-element
+   vector in a mixed-size program (`1.13-1.25x`, about `30 ns`, vs. `1.01x`
+   when run alone).
 
 Measured with Node.js `v26.12.1` across 7 alternated rounds comparing release
 V8 binaries `ca10c663` (SHA-256 `c6da5d0e4959ede9...`, compiler/runtime
@@ -235,6 +239,7 @@ identical to `master` `588e19a5`) and `1383a1ba` (SHA-256
 | Mixed `reduce` (1000): `array` / `set` | 6.00 (5.7-6.1) / 5.62 (5.4-6.0) ms | 5.75 (5.3-6.1) / 5.63 (5.4-6.9) ms | 0.96x / 1.00x |
 | Mixed `mapv` (1000): `vec` / `into` | 23.59 (23.1-25.7) / 23.52 (23.2-24.5) ms | 23.63 (23.3-24.4) / 23.63 (23.2-24.2) ms | 1.00x / 1.00x |
 | Mixed `transduce` (1000): `vec` / `into` | 43.19 (42.1-44.0) / 43.71 (42.1-45.6) ms | 43.79 (42.7-45.1) / 43.77 (43.1-45.9) ms | 1.01x / 1.00x |
+| Mixed-size `pop` (32769 elements; `1.01x` alone) | baseline | +~30 ns | 1.13-1.25x |
 
 ## Build time and Node.js load time (unreserved)
 

@@ -1610,15 +1610,17 @@ collection's host-facing methods only where it builds another kind of seq.
   (map-entry/JS-array `for..of`, conditional `makeMap.vec`/`makeSet.vec` kind
   hooks, direct `IntegerRange` and non-integer `ChunkedCons` loops, and
   `seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed
-  32-way trie (matching `into`/transients' unfrozen `PACKED_SMI_ELEMENTS`
-  leaves so downstream consumers stay monomorphic, without modifying shared
-  `vectorTrie` or calling shared `reduce`) while dropping `into`, `transduce`,
-  `transient`, `persistentBang`, `conjBangOwn`, `TransientVectorCell`, and
-  map/set transient machinery. Programs with core protocol extensions, direct
-  core slot writes, custom `IVector`/`IMapEntry`/`IReduce`/`IIterable`
-  implementations, `eduction`, `array-chunk`, `-chunked-first`, escaping
-  `chunk-first`/`chunk`, first-class `vec` values, or replaced `vec` keep the
-  general `vec` path (`into(vector(), value)`).
+  32-way trie matching `into`/transients' trie shape at every size (without
+  modifying shared `vectorTrie` or calling shared `reduce`) while dropping
+  `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`,
+  `TransientVectorCell`, and map/set transient machinery. Routing to
+  `vecDirect` is a whole-program decision: any emitted type implementing
+  `IReduce` or `IIterable`, or an escaping `chunk-first`/`chunk` (as well as
+  core protocol extensions, direct core slot writes, custom
+  `IVector`/`IMapEntry` implementations, `eduction`, `array-chunk`,
+  `-chunked-first`, first-class `vec` values, or replaced `vec`), turns the
+  direct path off for the entire program and keeps the general `vec` path
+  (`into(vector(), value)`).
 - **Host-facing methods.** Without protocol implementations a vector answers
   iteration, `indexOf`, `lastIndexOf` and its `cnt` field from its items as
   `seq` walks them (`vectorStorage`, which includes the tail that the public
