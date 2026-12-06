@@ -1915,13 +1915,9 @@ fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
     );
     assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
     assert!(session.eval_string("(d/->Foo 1)").is_err());
-    assert!(
-        warnings
-            .borrow()
-            .iter()
-            .any(|w| w.contains("Use of undeclared Var demo.core/->Foo [undeclared-var]")),
-        "{:#?}",
-        warnings.borrow()
+    assert_eq!(
+        *warnings.borrow(),
+        ["Use of undeclared Var demo.core/->Foo [undeclared-var]"]
     );
     warnings.borrow_mut().clear();
 

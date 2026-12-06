@@ -700,10 +700,9 @@ fn exists_probes_quietly_while_preserving_host_fallback_and_non_probe_warnings()
         String::from_utf8_lossy(&reloadable.stderr)
     );
     let reloadable_stderr = String::from_utf8_lossy(&reloadable.stderr);
-    assert!(
-        !reloadable_stderr.contains("undeclared-ns")
-            && !reloadable_stderr.contains("undeclared-var"),
-        "expected no probe warnings in reloadable dev build: {reloadable_stderr}"
+    assert_eq!(
+        reloadable_stderr, "",
+        "expected no warnings in reloadable dev build: {reloadable_stderr}"
     );
     let dev_run = Command::new("node")
         .current_dir(&out)
