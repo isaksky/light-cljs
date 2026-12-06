@@ -1,9 +1,9 @@
 //! Public positional construction in both canonical execution phases.
+use super::optimization::execute;
 use light_cljs::evaluator::RUNTIME_SOURCE;
 #[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn both(source: &str, expected: &str) {
     let program = analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new())
@@ -19,26 +19,11 @@ fn both(source: &str, expected: &str) {
             "embedded engine: {source}"
         );
     }
-    let output = Command::new("node")
-        .args([
-            "-e",
-            &format!(
-                "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
-                emit_js_unit(&program)
-            ),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let script = format!(
+        "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
+        emit_js_unit(&program)
     );
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    assert_eq!(execute(&script).trim(), expected, "Node: {source}");
 }
 
 #[test]
