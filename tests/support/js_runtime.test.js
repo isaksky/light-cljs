@@ -4067,3 +4067,117 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(mfForIn.some(key => key.includes('cljs$lang$kind')), false);
   console.log('var_metafn_21_literal_args');
 }
+
+{
+  // light-cljs-1222: symbol-keyed VarCell fields (no Object.defineProperties,
+  // no post-construction cell writes) and deferred definitionVar metadata.
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+  const kw = name => c.keyword(null, name);
+  const sym = rt.symbol('demo', 'f');
+  let target = x => x + 1;
+  target.cljs$lang$test = () => 'old-test';
+  const getter = function () { assert.equal(this, null); return target; };
+  const rawMeta = c.arrayMap(kw('doc'), 'd', kw('ns'), 'ignored', kw('name'), 'ignored');
+
+  // definitionVar snapshots root.cljs$lang$test at construction time, defers
+  // map construction until meta(v) is read, caches the realized map in the
+  // WeakMap without mutating the VarCell, and keeps Object.keys/JSON empty.
+  const dv = rt.definitionVar(getter, sym, rawMeta);
+  const dv2 = rt.definitionVar(getter, sym, rawMeta);
+  assert.notEqual(dv, dv2);
+  assert.equal(c.equal(dv, dv2), true);
+  assert.equal(c.hash(dv), c.hash(dv2));
+  for (const v of [dv, rt.makeVar(getter, sym), new c.Var(getter, sym)]) {
+    assert.deepEqual(Object.keys(v), []);
+    assert.deepEqual(Object.getOwnPropertyNames(v), []);
+    assert.equal(JSON.stringify(v), '{}');
+    const ownIn = [];
+    for (const k in v) if (Object.hasOwn(v, k)) ownIn.push(k);
+    assert.deepEqual(ownIn, []);
+  }
+  // Mutate target and target.cljs$lang$test AFTER dv construction, BEFORE meta(dv).
+  target.cljs$lang$test = () => 'mutated-test';
+  target = x => x * 10;
+  assert.equal(dv.call(null, 4), 40);
+  assert.equal(c.deref(dv)(4), 40);
+  const m1 = c.meta(dv);
+  const m2 = c.meta(dv);
+  assert.equal(m1, m2, 'repeated meta(dv) returns cached identical map');
+  assert.equal(dv._meta, m1);
+  assert.equal(c.get(m1, kw('test'))(), 'old-test', 'test snapshot taken at definitionVar time');
+  assert.equal(c.get(m1, kw('doc')), 'd');
+  assert.equal(c.equal(c.get(m1, kw('ns')), rt.symbol(null, 'demo')), true);
+  assert.equal(c.equal(c.get(m1, kw('name')), rt.symbol(null, 'f')), true);
+  assert.deepEqual(Object.keys(dv), []);
+  assert.deepEqual(Object.getOwnPropertyNames(dv), []);
+  assert.equal(JSON.stringify(dv), '{}');
+
+  // Deferred definitionVar: with-meta before meta never invokes deferred callback,
+  // and with-meta with undefined preserves undefined metadata.
+  let defDemands = 0, metaDemands = 0;
+  const deferred = rt.definitionVar(
+    () => { defDemands++; return target; },
+    sym,
+    rawMeta,
+    () => { metaDemands++; return () => 'deferred-test'; }
+  );
+  const copiedBeforeMeta = c.withMeta(deferred, c.arrayMap(kw('k'), 1));
+  const copiedUndef = c.withMeta(deferred, undefined);
+  assert.equal(defDemands, 0);
+  assert.equal(metaDemands, 0);
+  assert.equal(c.get(c.meta(copiedBeforeMeta), kw('k')), 1);
+  assert.equal(c.meta(copiedUndef), undefined);
+  assert.equal(copiedBeforeMeta.call(null, 5), 50);
+  assert.equal(defDemands, 1);
+  assert.equal(metaDemands, 0);
+  const realized = c.meta(deferred);
+  assert.equal(metaDemands, 1);
+  assert.equal(c.meta(deferred), realized);
+  assert.equal(metaDemands, 1);
+  assert.equal(c.get(realized, kw('test'))(), 'deferred-test');
+
+  // Cross-load interop for both makeVar and unrealized definitionVar.
+  for (const [from, to] of [[rt, other], [other, rt]]) {
+    const fSym = from.symbol('cross', 'g');
+    const fDef = from.definitionVar(() => x => x + 2, fSym, from.core.arrayMap(from.keyword(null, 'doc'), 'cross-doc'));
+    assert.equal(to.core.isVar(fDef), true);
+    assert.equal(fDef.call(null, 3), 5);
+    assert.equal(to.core.deref(fDef)(3), 5);
+    assert.equal(to.core.get(to.core.meta(fDef), to.keyword(null, 'doc')), 'cross-doc');
+    assert.equal(to.core.prStr(to.core.get(to.core.meta(fDef), to.keyword(null, 'ns'))), 'cross');
+    assert.equal(to.core.prStr(to.core.get(to.core.meta(fDef), to.keyword(null, 'name'))), 'g');
+    const fCopy = to.core.withMeta(fDef, to.core.arrayMap(to.keyword(null, 'x'), 9));
+    assert.equal(to.core.isVar(fCopy), true);
+    assert.equal(from.core.get(from.core.meta(fCopy), from.keyword(null, 'x')), 9);
+  }
+
+  // Prototype-only fake Var still behaves identically (not a Var, nil meta, copyable with-meta).
+  const fakeVar = Object.create(c.Var.prototype);
+  assert.equal(c.isVar(fakeVar), false);
+  assert.equal(c.meta(fakeVar), null);
+  const fakeCopy = c.withMeta(fakeVar, c.arrayMap(kw('f'), 1));
+  assert.equal(c.get(c.meta(fakeCopy), kw('f')), 1);
+
+  // reset-meta! / alter-meta! do not change (meta v).
+  c.resetMeta(dv, c.arrayMap(kw('r'), 1));
+  assert.equal(c.meta(dv), m1);
+  c.alterMeta(dv, c.assoc, kw('r'), 2);
+  assert.equal(c.meta(dv), m1);
+
+  // specify! IFn on a definitionVar followed by with-meta preserves both
+  // specified IFn dispatch and the new metadata without mutating VarCell.
+  const spVar = rt.extendInstance(
+    rt.definitionVar(getter, sym, rawMeta),
+    [['IFn/-invoke', 2, (_self, x) => x + 100]],
+    true
+  );
+  const spCopy = c.withMeta(spVar, c.arrayMap(kw('custom'), 1));
+  assert.equal(spVar.call(null, 5), 105);
+  assert.equal(spCopy.call(null, 5), 105);
+  assert.equal(c.apply(spCopy, c.vector(5)), 105);
+  assert.equal(c.get(c.meta(spCopy), kw('custom')), 1);
+  assert.equal(c.get(c.meta(spCopy), kw('doc')), null);
+  console.log('symbol_keyed_var_cell_and_deferred_definition_meta');
+}

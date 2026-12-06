@@ -1130,9 +1130,9 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // (light-cljs-1214); `filterSeq.chunked`, `filterSeq.filter`
     // (light-cljs-1205); `PersistentHashSetValue.disjPath`,
     // `treeSetConstructor.disjPath`, `makeReify.meta`, `vectorCellCopy`,
-    // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); and `fnWithMeta.print`
-    // (light-cljs-1217).
-    assert_eq!(checked, 651);
+    // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); `fnWithMeta.print`
+    // (light-cljs-1217); and `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222).
+    assert_eq!(checked, 653);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1319,6 +1319,10 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("treeSetSeq", Kind::Units(&["TreeSetCell"])),
     // A var's copy for `with-meta`, which only `makeVar` builds (light-cljs-1038).
     ("varCopy", Kind::Units(&["makeVar"])),
+    // Copying `specify! IFn` slots onto a `with-meta` Var copy (light-cljs-1222).
+    ("varSpecify", Kind::Units(&["extendInstance"])),
+    // A var's metadata read (`metaOf`), which only `VarCell` builds (light-cljs-1222).
+    ("varMeta", Kind::Units(&["VarCell"])),
     ("treeSetComparator", Kind::Units(&["TreeSetCell"])),
     ("treeSetCount", Kind::Units(&["TreeSetCell"])),
     ("treeSetLookup", Kind::Units(&["TreeSetCell"])),
@@ -2151,7 +2155,7 @@ fn units_calling_name_or_namespace_are_known() {
             "isQualifiedSymbol",
             "compilerFormBridge",
             "derive",
-            "definitionVar",
+            "definitionVar.meta",
             "compilerMacroVar",
             "makeKeyword.namespaceOf",
             "cljToJs",

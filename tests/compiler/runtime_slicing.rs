@@ -3610,6 +3610,22 @@ fn var_construction_and_invocation_keep_make_var_and_apply_across_levels() {
         }
     }
 
+    // Calling a literal Var without `specify!` omits `extendInstance.varCopy`
+    // and `makeIFn` at `advanced` (light-cljs-1222).
+    let call_only = prepared(
+        "(defn f [x] (+ x 1)) (js/console.log (#'f 41))",
+        OptimizationLevel::Advanced,
+    );
+    let call_only_units = embedded(&call_only);
+    for omitted in ["extendInstance.varCopy", "makeIFn"] {
+        assert!(
+            !call_only_units.contains(&omitted),
+            "literal Var call without `specify!` should omit `{omitted}`:\n{}",
+            call_only.retention()
+        );
+    }
+    assert_eq!(execute(&call_only.emit_js()), "42\n");
+
     // Full behavioral matrix: `(var x)`, `#'x` calls (0..5 args, variadic, and
     // `apply` with >20 args), `deref`, `set!`/`with-redefs`/`binding`, metadata
     // (`meta`, `with-meta`, `vary-meta`, `:doc`, `:test`, `(test #'...)`),
