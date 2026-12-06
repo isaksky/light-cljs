@@ -12184,10 +12184,13 @@
     // A function here has metadata, or a protocol implementation.
     return typeof value === "function" ? (protocolHooks.fnWithMeta ?? kindHooks.withMetaFn)(value, metadata) : collectionWithMeta(value, metadata);
   }
-  //@unit preserveMeta requires: preservedMeta, setMeta
-  // `result` with the metadata of `original` where it has some.
+  //@unit preserveMeta requires: hostExt, preservedMeta, setMeta, slotFirst
+  // `result` with the metadata of `original` where it has some: read
+  // `original.meta$LKEY` directly when no `IMeta` extension or explicit
+  // `undefined` metadata applies (`!hostExt.imeta`), else fall back to
+  // `preservedMeta` (light-cljs-1116, light-cljs-1220).
   function preserveMeta(original, result) {
-    const metadata = preservedMeta(original);
+    const metadata = slotFirst.on && !hostExt.imeta.on ? original.meta$LKEY ?? null : preservedMeta(original);
     if (metadata !== null) setMeta(result, metadata);
     return result;
   }
