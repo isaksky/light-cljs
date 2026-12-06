@@ -14137,23 +14137,24 @@
     // extension's, so only they are kept and copied: an `extend-type` of a
     // record copies no Map per protocol it already has (light-cljs-1017).
     const implementations = new Map(), calls = {}, invokes = {}, objectVariadics = new Map();
+    let variadic, fixed;
     if (oldImplementations) for (const [key, entries] of oldImplementations) if (key.startsWith("Object/")) implementations.set(key, new Map(entries));
     if (transaction) transaction.push({
       undo: () => { if (oldImplementations) protocolImplementations.set(value, oldImplementations); else protocolImplementations.delete(value); if (oldCalls) ifnValues.set(value, oldCalls); else ifnValues.delete(value); },
-      redo: () => { protocolImplementations.set(value, implementations); if (Object.keys(calls).length || ifnVariadics.has(calls)) ifnValues.set(value, calls); },
+      redo: () => { protocolImplementations.set(value, implementations); if (fixed || variadic) ifnValues.set(value, calls); },
       snapshot: () => { const methods = protocolImplementations.get(value), functions = ifnValues.get(value); return () => { if (methods) protocolImplementations.set(value, methods); else protocolImplementations.delete(value); if (functions) ifnValues.set(value, functions); else ifnValues.delete(value); }; }
     });
     for (let i = 0; i < methods.length; i++) {
-      const entry = methods[i], dispatch = entry[0], arity = entry[1], method = entry[2], fourth = entry[3], variadic = entry[4];
+      const entry = methods[i], dispatch = entry[0], arity = entry[1], method = entry[2], fourth = entry[3], restArity = entry[4];
       const key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch), invoke = fourth === undefined ? method : fourth;
       if (key.startsWith("Object/")) {
         let entries = implementations.get(key);
         if (!entries) implementations.set(key, entries = new Map());
-        if (variadic != null) objectVariadics.set(key, [variadic, method]);
+        if (restArity != null) objectVariadics.set(key, [restArity, method]);
         else entries.set(arity, method);
       }
       if (key === "IFn/-invoke") {
-        if (variadic != null) ifnVariadics.set(calls, method);
+        if (restArity != null) variadic = method;
         else calls[arity - 1] = method;
         invokes[arity - 1] = invoke;
       }
@@ -14180,13 +14181,15 @@
       };
       patchDeclaration(value, mungeMember(key.slice(7)), {value: fn, writable: true, configurable: true});
     }
-    if (Object.keys(calls).length || ifnVariadics.has(calls)) {
+    fixed = Object.keys(calls).length;
+    if (fixed || variadic) {
       ifnValues.set(value, calls);
       let call = ifnPrototype.call;
-      const variadic = ifnVariadics.get(calls);
       if (variadic) {
-        call = Object.keys(calls).length ? function (_self, ...args) { return ifnPrototype.call.call(this, _self, ...args); } : variadic;
-        call.cljs$lang$maxFixedArity = variadic.cljs$lang$maxFixedArity;
+        const max = variadic.cljs$lang$maxFixedArity;
+        ifnVariadics.set(calls, [variadic, max - 1]);
+        call = function (_s, ...a) { return fixed ? ifnPrototype.call.call(this, _s, ...a) : variadic.call(this, this, ...a); };
+        call.cljs$lang$maxFixedArity = max;
         call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
         call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
         for (const [arity, method] of Object.entries(calls)) call["cljs$core$IFn$_invoke$arity$" + (+arity + 1)] = method;
@@ -14615,9 +14618,9 @@
   // (66, `kinds`, not enumerable): they implement `IMeta` natively.
   const ifnPrototype = Object.freeze(Object.defineProperty({
     call(_self, ...args) {
-      let n = args.length, m = ifnMethods(this), f = m[n], k, v;
-      return (f || (k = Object.keys(m), v = ifnVariadics.get(m), f = v || k.length == 1 && m[k[0]]))
-        ? f.call(v = v && k.length ? v : this, v, ...args) : invalidArity(n);
+      let n = args.length, m = ifnMethods(this), f = m[n], v;
+      return (f ||= (v = ifnVariadics.get(m)) ? n >= v[1] && v[0] : (v = Object.keys(m)).length == 1 && m[v[0]])
+        ? f.call(this, this, ...args) : invalidArity(n);
     },
     apply(_self, args) { return ifnApply(this, args); }
   }, "cljs$lang$kind$$LKEY", {value: 66}));

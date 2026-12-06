@@ -3619,8 +3619,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(fixed2.call(null), [true, 0]);
   assert.deepEqual(fixed2.call(null, 3, 4), [true, 7]);
   assert.throws(() => fixed2.call(null, 1), /Invalid arity: 1/);
-  const varDelegate = (self, a, more) => ['var', self === varMethod, a, c.prStr(more)];
-  const varMethod = (self, a, ...rest) => varDelegate.call(self, self, a, rest.length ? c.list(...rest) : null);
+  const varDelegate = function (self, a, more) { return ['var', this === self, self, a, c.prStr(more)]; };
+  const varMethod = function (self, a, ...rest) { return varDelegate.call(this, self, a, rest.length ? c.list(...rest) : null); };
   varMethod.cljs$core$IFn$_invoke$arity$variadic = varDelegate;
   varMethod.cljs$lang$maxFixedArity = 2;
   const rVariadic = runtime.makeReify([
@@ -3628,9 +3628,10 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     ['IFn/-invoke', 2, varMethod, varMethod, 1]
   ]);
   assert.deepEqual(rVariadic.call(null), ['fixed', true]);
-  assert.deepEqual(rVariadic.call(null, 1, 2), ['var', true, 1, '(2)']);
+  assert.deepEqual(rVariadic.call(null, 1, 2), ['var', true, rVariadic, 1, '(2)']);
   const rVariadicOnly = runtime.makeReify([['IFn/-invoke', 2, varMethod, varMethod, 1]]);
-  assert.deepEqual(rVariadicOnly.call(null, 1, 2), ['var', false, 1, '(2)']);
+  assert.deepEqual(rVariadicOnly.call(null, 1, 2), ['var', true, rVariadicOnly, 1, '(2)']);
+  assert.deepEqual(rVariadicOnly.call(null), ['var', true, rVariadicOnly, undefined, 'nil']);
   console.log('meta_fn_prototype_shared_arities');
 }
 
@@ -4181,4 +4182,86 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.get(c.meta(spCopy), kw('custom')), 1);
   assert.equal(c.get(c.meta(spCopy), kw('doc')), null);
   console.log('symbol_keyed_var_cell_and_deferred_definition_meta');
+}
+
+// light-cljs-1229: overloaded variadic IFn preserves receiver/fields and throws
+// "Invalid arity: N" on under-arity calls; variadic-only specify! preserves receiver.
+{
+  const c = runtime.core;
+  const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
+  const lazyRange = n => c.mapSeq(x => x, c.range(1, n + 1));
+  const makeVarMethod = (prefixLen, body) => {
+    const delegate = function (...args) { return body.apply(this, args); };
+    const fn = function (...args) {
+      const fixed = args.slice(0, prefixLen + 1);
+      while (fixed.length < prefixLen + 1) fixed.push(undefined);
+      return delegate.call(this, ...fixed, runtime.fnRest(args, prefixLen + 1));
+    };
+    fn.cljs$core$IFn$_invoke$arity$variadic = delegate;
+    fn.cljs$lang$maxFixedArity = prefixLen + 1;
+    fn.cljs$lang$applyTo = runtime.fnApplyTo(delegate, prefixLen + 1);
+    return fn;
+  };
+
+  // Overloaded deftype-style makeType: fixed 1 + variadic prefix 1
+  const vOver1 = makeVarMethod(1, function (self, x, xs) {
+    return ['over', this === self, self.tag, x, c.count(xs), c.last(xs)];
+  });
+  const DOver = runtime.makeType(['tag'], [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, x) { return ['one', this === self, self.tag, x]; }],
+    ['IFn/-invoke', 4, vOver1, vOver1, 2]
+  ], false, null, 'demo/DOver', null, function (tag) { this.tag = tag; });
+  const d = new DOver('dt');
+  const vd = runtime.makeVar(() => d, runtime.symbol('demo', 'd'), null);
+  assert.throws(() => d.call(null), /Invalid arity: 0$/);
+  assert.throws(() => vd.call(null), /Invalid arity: 0$/);
+  assert.throws(() => c.apply(d, c.vector()), /Invalid arity: 0$/);
+  assert.throws(() => c.apply(vd, c.vector()), /Invalid arity: 0$/);
+  assert.deepEqual(d.call(null, 1), ['one', true, 'dt', 1]);
+  assert.deepEqual(d.call(null, 1, 2), ['over', true, 'dt', 1, 1, 2]);
+  assert.deepEqual(d.call(null, ...seqRange(25)), ['over', true, 'dt', 1, 24, 25]);
+  assert.deepEqual(vd.call(null, ...seqRange(25)), ['over', true, 'dt', 1, 24, 25]);
+  assert.deepEqual(c.apply(d, c.range(1, 26)), ['over', true, 'dt', 1, 24, 25]);
+  assert.deepEqual(c.apply(d, lazyRange(25)), ['over', true, 'dt', 1, 24, 25]);
+  assert.deepEqual(c.apply(vd, lazyRange(25)), ['over', true, 'dt', 1, 24, 25]);
+
+  // Gap between fixed 0 and variadic prefix 2: arity 1 must throw Invalid arity: 1
+  const vGap = makeVarMethod(2, function (self, x, y, xs) {
+    return ['gap', this === self, self.tag, x, y, c.count(xs)];
+  });
+  const DGap = runtime.makeType(['tag'], [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 1, function (self) { return ['zero', this === self, self.tag]; }],
+    ['IFn/-invoke', 5, vGap, vGap, 3]
+  ], false, null, 'demo/DGap', null, function (tag) { this.tag = tag; });
+  const g = new DGap('gap');
+  assert.deepEqual(g.call(null), ['zero', true, 'gap']);
+  assert.throws(() => g.call(null, 1), /Invalid arity: 1$/);
+  assert.throws(() => c.apply(g, c.vector(1)), /Invalid arity: 1$/);
+  assert.deepEqual(g.call(null, 1, 2), ['gap', true, 'gap', 1, 2, 0]);
+  assert.deepEqual(g.call(null, 1, 2, 3), ['gap', true, 'gap', 1, 2, 1]);
+
+  // Overloaded with 0-arg variadic prefix + fixed 1: 0 args enters variadic without throwing
+  const vZero = makeVarMethod(0, function (self, xs) {
+    return ['zv', this === self, self.tag, c.count(xs)];
+  });
+  const spZv = runtime.extendInstance({tag: 'sp-zv'}, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, x) { return ['one', this === self, self.tag, x]; }],
+    ['IFn/-invoke', 3, vZero, vZero, 1]
+  ], true);
+  assert.deepEqual(spZv.call(null), ['zv', true, 'sp-zv', 0]);
+  assert.deepEqual(spZv.call(null, 9), ['one', true, 'sp-zv', 9]);
+  assert.deepEqual(spZv.call(null, 9, 10), ['zv', true, 'sp-zv', 2]);
+
+  // specify! variadic-only preserves receiver in both `this` and `self` param
+  const spVarOnly = runtime.extendInstance({tag: 'sp-vo'}, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 4, vOver1, vOver1, 2]
+  ], true);
+  assert.deepEqual(spVarOnly.call(null), ['over', true, 'sp-vo', undefined, 0, null]);
+  assert.deepEqual(spVarOnly.call(null, 1, 2), ['over', true, 'sp-vo', 1, 1, 2]);
+  assert.deepEqual(c.apply(spVarOnly, lazyRange(25)), ['over', true, 'sp-vo', 1, 24, 25]);
+  console.log('overloaded_variadic_ifn_receiver_and_arity');
 }

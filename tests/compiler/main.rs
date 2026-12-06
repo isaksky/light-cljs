@@ -126,6 +126,7 @@ mod hosted_import_source_context;
 mod hosted_namespace_source_context;
 mod ifn_public_context;
 mod ifn_rest;
+mod ifn_variadic_overloads;
 mod integer_predicates;
 mod interop;
 mod invoke_program_scope;
