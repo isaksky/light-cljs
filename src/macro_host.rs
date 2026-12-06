@@ -870,7 +870,10 @@ struct SavedVarEntry {
 /// Runtime Vars removed from one namespace by [`MacroHost::take_namespace_vars`]
 /// while a watch or REPL reload recompiles it from source, kept for rollback on error.
 #[derive(Default)]
-pub(crate) struct SavedNamespaceVars(Vec<SavedVarEntry>);
+pub(crate) struct SavedNamespaceVars {
+    entries: Vec<SavedVarEntry>,
+    stash: crate::compilation_session::SavedRootStash,
+}
 
 /// The per-thread part of a [`MacroHost`]: its compile-time engines, the
 /// session they serve, and the caches and counters its analysis frames
@@ -3399,6 +3402,7 @@ impl MacroHost {
             return SavedNamespaceVars::default();
         }
         let mut entries = Vec::with_capacity(names.len());
+        let mut qualified = Vec::with_capacity(names.len());
         for name in names {
             let key = format!("{namespace}/{name}");
             let source_kind =
@@ -3413,9 +3417,14 @@ impl MacroHost {
                 source_kind,
                 runtime_var,
             });
+            qualified.push(key);
         }
+        let stash = self
+            .session_handle()
+            .map(|session| session.stash_roots(&qualified))
+            .unwrap_or_default();
         self.invalidate_reader_declarations();
-        SavedNamespaceVars(entries)
+        SavedNamespaceVars { entries, stash }
     }
 
     /// Restore runtime Vars previously taken by [`Self::take_namespace_vars`],
@@ -3427,18 +3436,20 @@ impl MacroHost {
         saved: SavedNamespaceVars,
         discard: &std::collections::HashSet<String>,
     ) {
+        let mut discard_qualified = Vec::with_capacity(discard.len());
         for name in discard {
             let key = format!("{namespace}/{name}");
             if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Value) {
                 self.tables.source_bindings.remove(&key);
             }
             self.tables.runtime_vars.remove(&key);
+            discard_qualified.push(key);
         }
         for SavedVarEntry {
             name,
             source_kind,
             runtime_var,
-        } in saved.0
+        } in saved.entries
         {
             let key = format!("{namespace}/{name}");
             if let Some(kind) = source_kind {
@@ -3448,21 +3459,26 @@ impl MacroHost {
                 self.tables.runtime_vars.insert(key, var);
             }
         }
+        if let Some(session) = self.session_handle() {
+            session.finish_root_stash(saved.stash, true, &discard_qualified);
+        }
         self.invalidate_reader_declarations();
     }
 
-    /// Unbind compile-time roots for `names` in `namespace` after a reload
-    /// deletes them from source.
-    pub(crate) fn unbind_namespace_vars(&self, namespace: &str, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
+    /// Commit a successful reload: drop the compile-time root stash and unbind
+    /// `deleted` Vars in `namespace`.
+    pub(crate) fn commit_namespace_vars(
+        &self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        deleted: &[String],
+    ) {
         if let Some(session) = self.session_handle() {
-            let qualified = names
+            let qualified = deleted
                 .iter()
                 .map(|name| format!("{namespace}/{name}"))
                 .collect::<Vec<_>>();
-            session.unbind_roots(&qualified);
+            session.finish_root_stash(saved.stash, false, &qualified);
         }
     }
 

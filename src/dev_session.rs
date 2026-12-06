@@ -774,7 +774,7 @@ impl DevSession {
                 deleted.sort_unstable();
                 {
                     let mut compiler = self.compiler.borrow_mut();
-                    compiler.host.unbind_namespace_vars(namespace, &deleted);
+                    compiler.commit_namespace_vars(namespace, saved_vars, &deleted);
                     compiler.sync_reader_macros(namespace);
                 }
                 if !deleted.is_empty() {

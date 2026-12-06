@@ -534,6 +534,17 @@ pub(crate) struct RootIndex {
     /// Append-only log of `(journal_pos, protocol)` the first time each
     /// protocol is extended by any bundle.
     extended_protocols: Vec<(usize, String)>,
+    /// Roots temporarily hidden during an interactive reload (`name -> journal
+    /// cursor when stashed`), so macros expanded in the same reload cannot see
+    /// deleted Vars from earlier generations while `defonce` and rollback can.
+    stashed: HashMap<String, usize>,
+}
+
+/// Saved compile-time root stash state for rollback or commit after a reload.
+#[derive(Default)]
+pub(crate) struct SavedRootStash {
+    previous: Vec<(String, Option<usize>)>,
+    stashed_in_engine: bool,
 }
 /// Summary of what a single [`RootIndex::record`] call changed, so the
 /// coordinator knows whether its attached engine needs an immediate cursor
@@ -587,6 +598,9 @@ impl RootIndex {
                 redefined |= self.note_position(name, position);
                 if let Some(id) = *unit {
                     self.unit_positions.insert(id, position);
+                }
+                if *once {
+                    self.stashed.remove(name);
                 }
                 let old = self
                     .current(name)
@@ -1469,7 +1483,12 @@ impl SharedCatalog {
                 let Some(positions) = c.roots.name_positions.get(name) else {
                     return String::new();
                 };
-                let start = positions.partition_point(|&pos| pos < from);
+                let effective_from = c
+                    .roots
+                    .stashed
+                    .get(name)
+                    .map_or(from, |&stash_at| from.max(stash_at));
+                let start = positions.partition_point(|&pos| pos < effective_from);
                 let end = positions.partition_point(|&pos| pos < to_pos);
                 if start >= end {
                     return String::new();
@@ -4152,18 +4171,68 @@ impl CompilationSession {
         }
         Ok(id)
     }
-    /// Unbind compile-time roots removed by a namespace reload in `watch` or REPL.
-    pub(crate) fn unbind_roots(&self, names: &[String]) {
+    /// Temporarily hide compile-time roots `names` while a namespace reloads,
+    /// preserving them for `defonce` or rollback on error.
+    pub(crate) fn stash_roots(&self, names: &[String]) -> SavedRootStash {
         if names.is_empty() {
+            return SavedRootStash::default();
+        }
+        let _ = self.sync_catalog(None);
+        let mut previous = Vec::with_capacity(names.len());
+        {
+            let mut c = self.shared.lock();
+            let cursor = c.journal.registrations.len();
+            for name in names {
+                let prev = c.roots.stashed.insert(name.clone(), cursor);
+                previous.push((name.clone(), prev));
+            }
+        }
+        let bootstrap = self.engine.borrow().bootstrap.clone();
+        let stashed_in_engine = if let Some(bootstrap) = bootstrap {
+            let _ = bootstrap.evaluator.stash_compiler_roots(names);
+            true
+        } else {
+            false
+        };
+        SavedRootStash {
+            previous,
+            stashed_in_engine,
+        }
+    }
+    /// Finish a compile-time root stash: on error (`restore == true`), discard
+    /// `names` registered during the failed compile and restore the stashed
+    /// slots; on success (`restore == false`), drop the stash and unbind
+    /// `names` (the deleted Vars).
+    pub(crate) fn finish_root_stash(&self, saved: SavedRootStash, restore: bool, names: &[String]) {
+        if saved.previous.is_empty() && names.is_empty() {
             return;
         }
         let mut sync = false;
         {
             let mut c = self.shared.lock();
-            for name in names {
-                let effect = self.record_registration(&mut c, Registration::Unbind(name.clone()));
-                sync |= effect.redefined;
+            for (name, prev) in saved.previous {
+                match prev {
+                    Some(cursor) => {
+                        c.roots.stashed.insert(name, cursor);
+                    }
+                    None => {
+                        c.roots.stashed.remove(&name);
+                    }
+                }
             }
+            if !restore {
+                for name in names {
+                    let effect =
+                        self.record_registration(&mut c, Registration::Unbind(name.clone()));
+                    sync |= effect.redefined;
+                }
+            }
+        }
+        if saved.stashed_in_engine
+            && let Some(bootstrap) = self.engine.borrow().bootstrap.clone()
+        {
+            let discard = if restore { names } else { &[] };
+            let _ = bootstrap.evaluator.finish_compiler_stash(restore, discard);
         }
         if sync {
             let _ = self.sync_catalog(None);
