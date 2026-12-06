@@ -242,6 +242,10 @@ pub struct PreparedApplication {
     /// `Advanced`: whether multimethods keep their tables as arrays, where
     /// only they implement `IMultiFn` (`crate::rta`).
     lean_multi: bool,
+    /// `Advanced`: whether [`lower_vary_meta`] lowered fixed-arity `vary-meta`
+    /// sites (which only happens when `withMeta` is not kept elsewhere),
+    /// enabling the `implements? IWithMeta` non-function guard in emission.
+    vary_meta_lowered: bool,
     /// `Advanced`: lookups of constant keys in map literals with constant keys
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
@@ -409,6 +413,7 @@ impl PreparedApplication {
             },
             multi_tables: self.multi_tables.filter(|_| advanced),
             lean_multi: advanced && self.lean_multi,
+            vary_meta_lowered: advanced && self.vary_meta_lowered,
             shapes: self.shapes.as_ref().filter(|_| advanced),
             terse: self.terse,
         }
@@ -747,6 +752,7 @@ pub fn prepare_owned_application_with_slots(
         loadable_members: Vec::new(),
         multi_tables: None,
         lean_multi: false,
+        vary_meta_lowered: false,
         shapes: None,
         movable: Vec::new(),
         rejected_defines: Vec::new(),
@@ -911,6 +917,7 @@ pub fn prepare_owned_application_with_slots(
             && !facts.replaced(CoreFnId::Meta)
             && lower_vary_meta(&mut prepared.program, &facts) > 0
         {
+            prepared.vary_meta_lowered = true;
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs(prepared.program.exprs.len());
         }
@@ -993,14 +1000,11 @@ pub fn prepare_owned_application_with_slots(
 }
 
 /// Manifest facts for [`lower_vary_meta`], computed once from the embedded
-/// runtime manifest so profitability tracks runtime unit changes automatically.
+/// runtime manifest so `apply`-reachability tracks runtime changes directly.
 struct VaryMetaManifestInfo {
     /// Indexed by [`CoreFnId::table_row`]: whether calling this core operation
     /// transitively requires `apply`.
     core_reaches_apply: Vec<bool>,
-    /// Indexed by [`CoreFnId::table_row`]: whether this core operation's unit
-    /// has at least one `install:` unit (`.variadic` / `.arity`).
-    core_has_install: Vec<bool>,
     /// Whether `extend-type Var` (`RootUse::Extend`) reaches `apply`.
     var_extend_reaches_apply: bool,
 }
@@ -1014,8 +1018,6 @@ fn vary_meta_manifest_info() -> &'static VaryMetaManifestInfo {
         let count = manifest.unit_count();
         let apply_unit = manifest.unit_of("apply");
 
-        // Reverse edges from `apply`: `u` reaches `v` if `v` is a dependency
-        // of `u` or an unconditional attached effect of `u`.
         let mut reaches_apply = vec![false; count];
         if let Some(apply_id) = apply_unit {
             let mut reverse: Vec<Vec<UnitId>> = vec![Vec::new(); count];
@@ -1045,9 +1047,7 @@ fn vary_meta_manifest_info() -> &'static VaryMetaManifestInfo {
         }
 
         let mut core_reaches_apply = vec![false; CoreFnId::ALL.len()];
-        let mut core_has_install = vec![false; CoreFnId::ALL.len()];
         for core in CoreFnId::ALL {
-            let row = core.table_row();
             let unit = match manifest.core_reference(core.runtime_name()) {
                 Some(CoreReference::Binding(b) | CoreReference::Member(b, _)) => {
                     manifest.unit_of(b)
@@ -1055,8 +1055,7 @@ fn vary_meta_manifest_info() -> &'static VaryMetaManifestInfo {
                 _ => None,
             };
             if let Some(unit) = unit {
-                core_reaches_apply[row] = reaches_apply[unit.0];
-                core_has_install[row] = !manifest.attached_installs(unit).is_empty();
+                core_reaches_apply[core.table_row()] = reaches_apply[unit.0];
             }
         }
 
@@ -1070,34 +1069,9 @@ fn vary_meta_manifest_info() -> &'static VaryMetaManifestInfo {
 
         VaryMetaManifestInfo {
             core_reaches_apply,
-            core_has_install,
             var_extend_reaches_apply,
         }
     })
-}
-
-/// Bitmask index matching `Emitter::site_call` (`src/emitter.rs`).
-fn site_helper_bit(core: CoreFnId, arity: usize) -> Option<u16> {
-    use CoreFnId as C;
-    let index = match (core, arity) {
-        (C::Count, 1) => 0,
-        (C::Nth, 2) => 1,
-        (C::Nth, 3) => 2,
-        (C::Get, 2) => 3,
-        (C::Get, 3) => 4,
-        (C::First, 1) => 5,
-        (C::Rest, 1) => 6,
-        (C::Next, 1) => 7,
-        (C::Seq, 1) => 8,
-        (C::Peek, 1) => 9,
-        (C::Conj, 2) => 10,
-        (C::Assoc, 3) => 11,
-        (C::Dissoc, 2) => 12,
-        (C::Contains, 2) => 13,
-        (C::Deref, 1) => 14,
-        _ => return None,
-    };
-    Some(1u16 << index)
 }
 
 #[derive(Clone, Copy)]
@@ -1294,37 +1268,28 @@ fn non_fn_target(
 /// Lower fixed-arity `(vary-meta x f a1 ... an)` calls (`args.len()` in `2..=21`)
 /// at `Advanced` into single-evaluation `(with-meta x' (f' (meta x') a1' ... an'))`
 /// when `vary-meta`, `with-meta`, and `meta` are not replaced, `vary-meta` does
-/// not escape as a value (or appear at an unlowered arity), and a conservative
-/// whole-program byte-budget check confirms lowering shrinks the output.
-///
-/// Keeping `f` directly in callee position when it is immutable (such as an
-/// unreplaced `CoreFn` like `assoc`, a keyword, a top-level `defn`, a stable
-/// local, or a `fn` literal) prevents `f` from escaping as a `NameUse::Value`
-/// root and drops `rt$varyMeta` / `apply`, while routing the resulting
-/// `with-meta` through `collectionWithMeta` whenever `x` is proven non-function.
+/// not escape as a value (or appear at an unlowered arity), lowering eliminates
+/// `withMeta`/`fnWithMeta`/`MetaFnCell` (every `vary-meta` target is statically
+/// non-function and no other expression keeps `rt$withMeta`, also eliminating
+/// `apply` whenever nothing else reaches `apply`), and per-site expansion stays
+/// strictly below the dropped runtime size (`6,000 B` when `apply` drops,
+/// `350 B` when only `withMeta` drops).
 fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
-    // Conservative minified-byte estimates (lower bounds on savings, upper
-    // bounds on additions) for the whole-program profitability decision.
-    const VARY_META_UNIT_BYTES: usize = 45;
-    const WITH_META_CLUSTER_BYTES: usize = 400;
-    const APPLY_CLUSTER_BYTES: usize = 7_000;
-    const INSTALL_VARIADIC_BYTES: usize = 80;
-    const NEW_SITE_HELPER_BYTES: usize = 140;
-    const NEW_META_EXPORT_BYTES: usize = 10;
-    const PER_SITE_DIRECT_BYTES: usize = 12;
-    const PER_SITE_KEYWORD_BYTES: usize = 60;
-    const PER_SITE_DYNAMIC_BYTES: usize = 110;
-    const PER_BINDING_BYTES: usize = 18;
+    const APPLY_DROP_BUDGET: usize = 6_000;
+    const WITH_META_DROP_BUDGET: usize = 350;
+    const PER_SITE_DIRECT: usize = 12;
+    const PER_SITE_KEYWORD: usize = 50;
+    const PER_SITE_DYNAMIC: usize = 110;
+    const PER_BINDING: usize = 18;
 
     let manifest_info = vary_meta_manifest_info();
-    let core_slots_only = facts.core_slots_runtime_only();
-    let fold_bare_meta = facts.core_protocols_intact() && core_slots_only;
+    let fold_bare_meta = facts.core_protocols_intact() && facts.core_slots_runtime_only();
 
     struct VaryMetaSite {
         call_id: ExprId,
         x_non_fn: NonFnTarget,
         x_nil_meta: bool,
-        f_core: Option<CoreFnId>,
+        f_is_core: bool,
     }
 
     enum Step {
@@ -1337,20 +1302,12 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
     let mut stack = vec![Step::Visit(program.root)];
     let mut non_fn_locals: Vec<LocalId> = Vec::new();
     let mut calls: Vec<VaryMetaSite> = Vec::new();
-    let mut with_meta_kept_elsewhere = false;
     let mut with_meta_guard_locals: Vec<LocalId> = Vec::new();
     let mut apply_kept_elsewhere = false;
-    let mut meta_used_elsewhere = false;
-    let mut core_value_elsewhere = vec![false; CoreFnId::ALL.len()];
-    let mut site_helper_elsewhere: u16 = 0;
-    let mut lowered_site_helpers: u16 = 0;
-    let mut lowered_core_callees = vec![false; CoreFnId::ALL.len()];
 
     while let Some(step) = stack.pop() {
         match step {
-            Step::PushNonFn(local) => {
-                non_fn_locals.push(local);
-            }
+            Step::PushNonFn(local) => non_fn_locals.push(local),
             Step::PopNonFn => {
                 non_fn_locals.pop();
             }
@@ -1367,35 +1324,31 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
                             let x = args[0];
                             let f = args[1];
                             let x_non_fn = non_fn_target(program, facts, &non_fn_locals, x, 4);
+                            if matches!(x_non_fn, NonFnTarget::Unknown) {
+                                return 0;
+                            }
                             let x_nil_meta = fold_bare_meta && is_bare_collection_expr(program, x);
-                            let f_core = match program.exprs[f.0].kind {
+                            let f_is_core = match program.exprs[f.0].kind {
                                 ExprKind::CoreFn(core) if !facts.replaced(core) => {
-                                    let row = core.table_row();
-                                    lowered_core_callees[row] = true;
-                                    if manifest_info.core_reaches_apply[row] {
+                                    if manifest_info.core_reaches_apply[core.table_row()] {
                                         apply_kept_elsewhere = true;
                                     }
-                                    if core_slots_only
-                                        && let Some(bit) = site_helper_bit(core, args.len() - 1)
-                                    {
-                                        lowered_site_helpers |= bit;
-                                    }
-                                    Some(core)
+                                    true
                                 }
-                                _ => None,
+                                _ => false,
                             };
                             calls.push(VaryMetaSite {
                                 call_id: id,
                                 x_non_fn,
                                 x_nil_meta,
-                                f_core,
+                                f_is_core,
                             });
                             for &arg in args[2..].iter().rev() {
                                 if !visited[arg.0] {
                                     stack.push(Step::Visit(arg));
                                 }
                             }
-                            if f_core.is_none() && !visited[f.0] {
+                            if !f_is_core && !visited[f.0] {
                                 stack.push(Step::Visit(f));
                             }
                             if !visited[x.0] {
@@ -1409,14 +1362,10 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
                                     NonFnTarget::IfImmutable(local) => {
                                         with_meta_guard_locals.push(local);
                                     }
-                                    NonFnTarget::Unknown => {
-                                        with_meta_kept_elsewhere = true;
-                                        apply_kept_elsewhere = true;
-                                    }
+                                    NonFnTarget::Unknown => return 0,
                                 }
                             } else {
-                                with_meta_kept_elsewhere = true;
-                                apply_kept_elsewhere = true;
+                                return 0;
                             }
                             for &arg in args.iter().rev() {
                                 if !visited[arg.0] {
@@ -1425,18 +1374,8 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
                             }
                         }
                         ExprKind::CoreFn(core) => {
-                            let row = core.table_row();
-                            if core == CoreFnId::Meta {
-                                meta_used_elsewhere = true;
-                            }
-                            if manifest_info.core_reaches_apply[row] {
+                            if manifest_info.core_reaches_apply[core.table_row()] {
                                 apply_kept_elsewhere = true;
-                            }
-                            if core_slots_only
-                                && !facts.replaced(core)
-                                && let Some(bit) = site_helper_bit(core, args.len())
-                            {
-                                site_helper_elsewhere |= bit;
                             }
                             for &arg in args.iter().rev() {
                                 if !visited[arg.0] {
@@ -1456,21 +1395,12 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
                         }
                     },
                     ExprKind::CoreFn(core) => {
-                        if *core == CoreFnId::VaryMeta {
+                        if matches!(*core, CoreFnId::VaryMeta | CoreFnId::WithMeta) {
                             return 0;
                         }
-                        if *core == CoreFnId::WithMeta {
-                            with_meta_kept_elsewhere = true;
+                        if manifest_info.core_reaches_apply[core.table_row()] {
                             apply_kept_elsewhere = true;
                         }
-                        if *core == CoreFnId::Meta {
-                            meta_used_elsewhere = true;
-                        }
-                        let row = core.table_row();
-                        if manifest_info.core_reaches_apply[row] {
-                            apply_kept_elsewhere = true;
-                        }
-                        core_value_elsewhere[row] = true;
                     }
                     ExprKind::If { test, yes, no } => {
                         if let Some((local, negated)) =
@@ -1564,8 +1494,7 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
                                 ..
                             }
                         ) {
-                            with_meta_kept_elsewhere = true;
-                            apply_kept_elsewhere = true;
+                            return 0;
                         }
                         if !visited[metadata.0] {
                             stack.push(Step::Visit(*metadata));
@@ -1589,21 +1518,12 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
         return 0;
     }
 
-    let dropped_install_count = (0..CoreFnId::ALL.len())
-        .filter(|&row| {
-            lowered_core_callees[row]
-                && manifest_info.core_has_install[row]
-                && !core_value_elsewhere[row]
-        })
-        .count();
-
-    // Fast exit before `scan_mutable_locals` when site count alone already
-    // exceeds the maximum possible runtime saving (e.g., thousands of sites).
-    let max_possible_saving = VARY_META_UNIT_BYTES
-        + WITH_META_CLUSTER_BYTES
-        + APPLY_CLUSTER_BYTES
-        + dropped_install_count * INSTALL_VARIADIC_BYTES;
-    if calls.len().saturating_mul(PER_SITE_DIRECT_BYTES) >= max_possible_saving {
+    let budget = if apply_kept_elsewhere {
+        WITH_META_DROP_BUDGET
+    } else {
+        APPLY_DROP_BUDGET
+    };
+    if calls.len().saturating_mul(PER_SITE_DIRECT) >= budget {
         return 0;
     }
 
@@ -1611,22 +1531,15 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
     if with_meta_guard_locals
         .iter()
         .any(|local| mutable_locals.get(local.0).copied().unwrap_or(false))
+        || calls.iter().any(|site| match site.x_non_fn {
+            NonFnTarget::Always => false,
+            NonFnTarget::IfImmutable(local) => {
+                mutable_locals.get(local.0).copied().unwrap_or(false)
+            }
+            NonFnTarget::Unknown => true,
+        })
     {
-        with_meta_kept_elsewhere = true;
-        apply_kept_elsewhere = true;
-    }
-    let all_sites_non_fn = calls.iter().all(|site| match site.x_non_fn {
-        NonFnTarget::Always => true,
-        NonFnTarget::IfImmutable(local) => !mutable_locals.get(local.0).copied().unwrap_or(false),
-        NonFnTarget::Unknown => false,
-    });
-
-    let mut saved_bytes = VARY_META_UNIT_BYTES + dropped_install_count * INSTALL_VARIADIC_BYTES;
-    if !with_meta_kept_elsewhere && all_sites_non_fn {
-        saved_bytes += WITH_META_CLUSTER_BYTES;
-        if !apply_kept_elsewhere {
-            saved_bytes += APPLY_CLUSTER_BYTES;
-        }
+        return 0;
     }
 
     let top_defined_once = |global: GlobalId| match facts.definition(global) {
@@ -1712,13 +1625,7 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
         _ => false,
     };
 
-    let new_site_helpers = (lowered_site_helpers & !site_helper_elsewhere).count_ones() as usize;
-    let any_site_calls_meta = calls.iter().any(|site| !site.x_nil_meta);
-    let mut added_bytes = new_site_helpers * NEW_SITE_HELPER_BYTES;
-    if any_site_calls_meta && !meta_used_elsewhere {
-        added_bytes += NEW_META_EXPORT_BYTES;
-    }
-
+    let mut site_cost = 0usize;
     for site in &calls {
         let ExprKind::Call { args, .. } = &program.exprs[site.call_id.0].kind else {
             unreachable!("collected vary-meta call must remain a Call");
@@ -1742,18 +1649,18 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> usize {
             usize::from(!is_immutable_operand(program, x))
         };
         let total_bindings = x_binding + f_binding + extra_bindings + meta_binding;
-        let base_cost = if site.f_core.is_some()
+        let base_cost = if site.f_is_core
             || matches!(program.exprs[f.0].kind, ExprKind::Fn { .. })
             || matches!(program.exprs[f.0].kind, ExprKind::Global(g) if is_top_defn_fn(program, g))
         {
-            PER_SITE_DIRECT_BYTES
+            PER_SITE_DIRECT
         } else if matches!(program.exprs[f.0].kind, ExprKind::Keyword(_)) {
-            PER_SITE_KEYWORD_BYTES
+            PER_SITE_KEYWORD
         } else {
-            PER_SITE_DYNAMIC_BYTES
+            PER_SITE_DYNAMIC
         };
-        added_bytes += base_cost + total_bindings * PER_BINDING_BYTES;
-        if added_bytes >= saved_bytes {
+        site_cost += base_cost + total_bindings * PER_BINDING;
+        if site_cost >= budget {
             return 0;
         }
     }

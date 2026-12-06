@@ -267,19 +267,21 @@ metadata through `collectionWithMeta` (deferring function targets to
 kept), so non-function metadata sites do not retain `fnWithMeta` or `apply`
 (`light-cljs-1202`). When `vary-meta`, `with-meta`, and `meta` are not
 replaced, `vary-meta` does not escape as a value or appear outside `2..=21`
-arguments, and a conservative whole-program byte-budget check confirms lowering
-shrinks the output (see [advanced-optimization.md](advanced-optimization.md)),
-fixed-arity `(vary-meta x f a1 ... an)` calls lower at `advanced` to
-single-evaluation `with-meta` plus a direct call `(f (meta x) a1 ... an)`
-(preserving exact left-to-right single evaluation, omitting temporaries for
+arguments, lowering eliminates `withMeta` (and `apply` when nothing else
+reaches it), and per-site expansion stays below the dropped runtime size (see
+[advanced-optimization.md](advanced-optimization.md)), fixed-arity
+`(vary-meta x f a1 ... an)` calls lower at `advanced` to single-evaluation
+`with-meta` plus a direct call `(f (meta x) a1 ... an)` (preserving exact
+left-to-right single evaluation, omitting temporaries for
 single-evaluation-safe operands and bare collection `nil` metadata, and
 evaluating `(meta x)` before invoking an arbitrary `f`; a `nil` callee fails at
 the same point with direct-call `TypeError` wording `reading 'call'` instead of
 `reading 'cljs$lang$applyTo'`), keeping immutable `f` in callee position rather
-than escaping as a value root and dropping `rt$varyMeta` / `apply`; stable
-locals guarded by `(implements? IWithMeta local)` when core protocol slots are
-runtime-only also route `with-meta` through `collectionWithMeta`
-(`light-cljs-1204`). Similarly, when `vec` is not
+than escaping as a value root and dropping `rt$varyMeta` / `withMeta` /
+`apply`; when lowering is active, stable locals guarded by `(implements?
+IWithMeta local)` when core protocol slots are runtime-only also route
+`with-meta` through `collectionWithMeta` (`light-cljs-1204`). Similarly, when
+`vec` is not
 replaced, core protocol slots are runtime-only, and no emitted program code
 implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an
 `Eduction` or `ArrayChunk`, calls `-chunked-first`/`-drop-first`/`.chunk`/

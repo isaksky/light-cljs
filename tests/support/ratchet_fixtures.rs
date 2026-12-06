@@ -2495,4 +2495,49 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         removed: [0, 0, 0],
         printed: "62\nnull\n",
     },
+    // Repro 1 (light-cljs-1204): unused protocol method calling `assoc` plus a
+    // function-targeted `vary-meta` (`withMeta` stays) must keep `rt$varyMeta`
+    // and not pull `assocSite` or grow.
+    NamespaceFixture {
+        name: "vary-meta-dead-assoc-fn",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (def log (atom []))
+             (deftype WM [m]
+               IMeta (-meta [_] (swap! log conj :meta-called) m)
+               IWithMeta (-with-meta [_ m2] (swap! log conj :withmeta-called) (WM. m2)))
+             (defprotocol P (pm [m k]))
+             (extend-type PersistentArrayMap P (pm [m k] (assoc m :pm k)))
+             (let [r (vary-meta (fn [] 7) assoc :a 1)]
+               (js/console.log (pr-str [(r) (meta r) @log])))
+             nil",
+        )],
+        ceilings: [912_000, 912_000, 80_000],
+        removed: [0, 0, 0],
+        printed: "[7 {:a 1} []]\nnull\n",
+    },
+    // Repro 2 (light-cljs-1204): `implements? IWithMeta` with `with-meta` in
+    // both branches and no lowered `vary-meta` must not root `collectionWithMeta`
+    // alongside `withMeta`.
+    NamespaceFixture {
+        name: "implements-with-meta-both-branches",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (defn probe [x]
+               (if (implements? IWithMeta x)
+                 (with-meta x {:a 1})
+                 (with-meta x {:b 2})))
+             (let [r1 (probe [1])
+                   r2 (probe (fn [] 9))]
+               (js/console.log (pr-str [(meta r1) (r2) (meta r2)])))
+             nil",
+        )],
+        ceilings: [911_000, 911_000, 68_000],
+        removed: [0, 0, 0],
+        printed: "[{:a 1} 9 {:b 2}]\nnull\n",
+    },
 ];

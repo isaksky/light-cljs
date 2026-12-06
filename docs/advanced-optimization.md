@@ -1641,46 +1641,37 @@ collection's host-facing methods only where it builds another kind of seq.
   `src/application.rs` makes a whole-program decision in one walk before
   inference, rapid type analysis, and call shapes (extending `ProgramFacts` in
   place without rebuilding it, and skipping the pass entirely when no emitted
-  form references `vary-meta`). If `vary-meta` escapes as a value or is called
-  outside `2..=21` arguments, all sites keep `rt$varyMeta`. Otherwise, it
-  compares conservative minified-byte bounds derived from `ProgramFacts` and
-  `RuntimeManifest::embedded()`:
-  - Saved runtime bytes: `varyMeta` (`45 B`), plus the `withMeta`/`fnWithMeta`/
-    `MetaFnCell` cluster (`400 B`) when no other expression keeps `rt$withMeta`
-    and every `vary-meta` target is statically non-function (literal, bare
-    collection, symbol, type/record construction, or stable local guarded by
-    `implements? IWithMeta` or bound to one), plus `apply` (`7,000 B`) when
-    `withMeta` drops and nothing else reaches `apply` in the manifest (no other
-    `apply`-reaching core operation, `Var` literal, test `def`, or
-    `extend-type Var` while `Var` reaches `apply`), plus `80 B` per distinct
-    core callee with an `install:` unit (`.variadic`/`.arity`) that does not
-    escape as a value elsewhere.
-  - Added runtime and per-site bytes: `140 B` per distinct `*Site` helper
-    (`assocSite`, `dissocSite`, `conjSite`, etc.) emitted by lowered callees
-    that is not already emitted elsewhere, `10 B` if `meta` is newly exported,
-    plus per-site expansion (`12 B` for a direct core, literal `fn`, or
-    top-level `defn` callee; `60 B` for a keyword; `110 B` for a dynamic callee
-    needing `IFn` dispatch; plus `18 B` per temporary `let` binding).
-  Only when saved bytes strictly exceed added bytes are the fixed-arity sites
-  rewritten into single-evaluation `(with-meta x' (f' (meta x') a1' ... an'))`
-  (omitting temporaries for immutable/single-evaluation-safe operands, folding
-  `(meta x)` to `nil` on bare collection literals when core protocols and slots
-  are intact, binding impure/mutable operands left-to-right, and evaluating
-  `(meta x')` before invoking an arbitrary `f`), keeping immutable callees such
-  as unreplaced `assoc` in callee position (`rt$assocSite`) instead of escaping
-  as a `NameUse::Value` root. When `f` is `nil` at a lowered site, the error
-  occurs at the exact same point (after `x`, `f`, arguments, and `(meta x)`
-  evaluate) as a `TypeError` whose property-access wording reflects the direct
-  call (`reading 'call'`) rather than `apply`'s (`reading 'cljs$lang$applyTo'`),
-  matching other direct calls across optimization levels. When core protocol
-  slots are runtime-only and neither `implements?` nor `IWithMeta` is replaced,
-  stable locals in the matching branch of `(if (implements? IWithMeta local)
-  ...)` (and its `not` negation) are also known not to be plain JavaScript
-  functions (`typeof !== "function"`; `MetaFnCell` has `typeof === "object"`
-  and `collectionWithMeta` already dispatches it through
-  `kindHooks.withMetaFn`), so `Emitter::non_function_with_meta` routes their
-  `with-meta` through `collectionWithMeta` without retaining `withMeta` or
-  `fnWithMeta`. For `vec` (`light-cljs-1203`), at `Advanced` when `vec` is not
+  form references `vary-meta`). Fixed-arity `(vary-meta x f a1 ... an)` sites
+  (`2..=21` arguments) are lowered only when `vary-meta` never escapes as a
+  value or appears at an unlowered arity, every site's target is statically
+  non-function and no other expression keeps `rt$withMeta` (so `withMeta`,
+  `fnWithMeta`, `MetaFnCell`, and `varyMeta` drop, and `apply` also drops when
+  nothing else reaches `apply` in `RuntimeManifest::embedded()`), and the
+  estimated per-site expansion stays strictly below the dropped runtime size
+  (`6,000 B` when `apply` drops, `350 B` when only `withMeta` drops, charging
+  `12 B` per direct `CoreFn`/literal `fn`/top-level `defn` site, `50 B` per
+  keyword site, `110 B` per dynamic `IFn` site, and `18 B` per temporary `let`
+  binding). When lowered, sites rewrite to single-evaluation
+  `(with-meta x' (f' (meta x') a1' ... an'))` (omitting temporaries for
+  single-evaluation-safe operands, folding `(meta x)` to `nil` on bare
+  collection literals when core protocols and slots are intact, binding
+  impure/mutable operands left-to-right, and evaluating `(meta x')` before
+  invoking an arbitrary `f`), keeping immutable callees such as unreplaced
+  `assoc` in callee position (`rt$assocSite`) instead of escaping as a
+  `NameUse::Value` root. When `f` is `nil` at a lowered site, the error occurs
+  at the exact same point (after `x`, `f`, arguments, and `(meta x)` evaluate)
+  as a `TypeError` whose property-access wording reflects the direct call
+  (`reading 'call'`) rather than `apply`'s (`reading 'cljs$lang$applyTo'`),
+  matching other direct calls across optimization levels. When `lower_vary_meta`
+  lowers sites (so `withMeta` is not kept elsewhere), core protocol slots are
+  runtime-only, and neither `implements?` nor `IWithMeta` is replaced, stable
+  locals in the matching branch of `(if (implements? IWithMeta local) ...)`
+  (and its `not` negation) are also known not to be plain JavaScript functions
+  (`typeof !== "function"`; `MetaFnCell` has `typeof === "object"` and
+  `collectionWithMeta` already dispatches it through `kindHooks.withMetaFn`),
+  so `Emitter::non_function_with_meta` routes their `with-meta` through
+  `collectionWithMeta` without retaining `withMeta` or `fnWithMeta`. For `vec`
+  (`light-cljs-1203`), at `Advanced` when `vec` is not
   replaced, core protocol slots are runtime-only
   (`ProgramFacts::core_slots_runtime_only`), and no emitted program code
   implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable` or references

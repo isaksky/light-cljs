@@ -2286,34 +2286,89 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
         );
     }
 
-    // Function and MetaFnCell targets:
-    // - With `assoc` (no `install:` unit, new `assocSite` helper) and a plain
-    //   JS function target (`withMeta`/`apply` must stay), the profitability
-    //   gate keeps `rt$varyMeta` rather than growing the bundle.
-    {
-        let source = "(let [f (vary-meta (fn [x] (+ x 1)) assoc :a 1)
-                            g (if (implements? IWithMeta f) (vary-meta f assoc :b 2) f)]
-                        (pr-str [(f 10) (meta f) (g 10) (meta g)]))";
-        let (adv, out) = check_levels("function and MetaFnCell (assoc kept)", source);
-        assert_eq!(out, "[11 {:a 1} 11 {:a 1, :b 2}]\n");
+    // Function and MetaFnCell targets: when `withMeta`/`fnWithMeta` must stay,
+    // `lower_vary_meta` keeps `rt$varyMeta` rather than growing the bundle.
+    for (label, source) in [
+        (
+            "function and MetaFnCell (assoc kept)",
+            "(let [f (vary-meta (fn [x] (+ x 1)) assoc :a 1)
+                   g (if (implements? IWithMeta f) (vary-meta f assoc :b 2) f)]
+               (pr-str [(f 10) (meta f) (g 10) (meta g)]))",
+        ),
+        (
+            "function and MetaFnCell (merge kept when withMeta stays)",
+            "(let [f (vary-meta (fn [x] (+ x 1)) merge {:a 1})
+                   g (if (implements? IWithMeta f) (vary-meta f merge {:b 2}) f)]
+               (pr-str [(f 10) (meta f) (g 10) (meta g)]))",
+        ),
+        (
+            "dead protocol method assoc must not fool gate on fn target (repro 1)",
+            "(def log (atom []))
+             (deftype WM [m]
+               IMeta (-meta [_] (swap! log conj :meta-called) m)
+               IWithMeta (-with-meta [_ m2] (swap! log conj :withmeta-called) (WM. m2)))
+             (defprotocol P (pm [m k]))
+             (extend-type PersistentArrayMap P (pm [m k] (assoc m :pm k)))
+             (let [r (vary-meta (fn [] 7) assoc :a 1)]
+               (pr-str [(r) (meta r) @log]))",
+        ),
+        (
+            "dead protocol method assoc with fn-with-meta target (repro 2)",
+            "(defprotocol P (pm [m k]))
+             (extend-type PersistentArrayMap P (pm [m k] (assoc m :pm k)))
+             (let [r (vary-meta (with-meta (fn [] 7) {:b 2}) assoc :a 1)]
+               (pr-str [(r) (meta r)]))",
+        ),
+        (
+            "set! of global x inside argument",
+            "(def g-x (with-meta [1] {:g 1}))
+             (let [r (vary-meta g-x merge
+                       (do (set! g-x (with-meta [2] {:other 1})) {:k 1}))]
+               (pr-str [r (meta r) g-x (meta g-x)]))",
+        ),
+        (
+            "x = fn with metadata",
+            "(let [r (vary-meta (with-meta (fn [] 7) {:b 2}) merge {:a 1})]
+               (pr-str [(r) (meta r)]))",
+        ),
+        (
+            "x = Var",
+            "(defn myf [] 1)
+             (let [r (vary-meta #'myf merge {:a 1})]
+               (pr-str [(meta r)]))",
+        ),
+    ] {
+        let (adv, _) = check_levels(label, source);
         let units = unit_names(&adv);
-        assert!(units.contains(&"varyMeta"), "{}", adv.retention());
-        assert!(units.contains(&"withMeta"), "{}", adv.retention());
-        assert!(units.contains(&"fnWithMeta"), "{}", adv.retention());
+        assert!(
+            units.contains(&"varyMeta"),
+            "{label}: expected `varyMeta` to be kept:\n{}",
+            adv.retention()
+        );
     }
-    // - With `merge` (drops `merge.variadic` + `variadicCore`, no new `*Site`
-    //   helper), lowering pays even when `withMeta`/`fnWithMeta` stay.
+
+    // Emitter `implements? IWithMeta` guard must stay inactive when no
+    // `vary-meta` was lowered (no extra `collectionWithMeta` export on a
+    // program with `with-meta` in both branches).
     {
-        let source = "(let [f (vary-meta (fn [x] (+ x 1)) merge {:a 1})
-                            g (if (implements? IWithMeta f) (vary-meta f merge {:b 2}) f)]
-                        (pr-str [(f 10) (meta f) (g 10) (meta g)]))";
-        let (adv, out) = check_levels("function and MetaFnCell (merge lowered)", source);
-        assert_eq!(out, "[11 {:a 1} 11 {:a 1, :b 2}]\n");
-        let units = unit_names(&adv);
-        assert!(!units.contains(&"varyMeta"), "{}", adv.retention());
-        assert!(units.contains(&"withMeta"), "{}", adv.retention());
-        assert!(units.contains(&"fnWithMeta"), "{}", adv.retention());
-        assert!(!units.contains(&"merge.variadic"), "{}", adv.retention());
+        let source = "(defn probe [x]
+                        (if (implements? IWithMeta x)
+                          (with-meta x {:a 1})
+                          (with-meta x {:b 2})))
+                      (let [r1 (probe [1])
+                            r2 (probe (fn [] 9))]
+                        (pr-str [(meta r1) (r2) (meta r2)]))";
+        let (adv, out) = check_levels("implements? IWithMeta both branches no vary-meta", source);
+        assert_eq!(out, "[{:a 1} 9 {:b 2}]\n");
+        let js = adv.emit_js();
+        assert!(
+            !adv.retention()
+                .roots
+                .iter()
+                .any(|root| root.name.binding == "collectionWithMeta"),
+            "should not root `collectionWithMeta` when `withMeta` is kept:\n{}\n{js}",
+            adv.retention()
+        );
     }
 
     // Bare-collection nil-meta lowering: `(vary-meta [(t :x 1)] assoc (t :a1 :a) (t :a2 1))`
@@ -2713,13 +2768,6 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
                (pr-str [r (meta r) @log]))",
         ),
         (
-            "set! of global x inside argument",
-            "(def g-x (with-meta [1] {:g 1}))
-             (let [r (vary-meta g-x merge
-                       (do (set! g-x (with-meta [2] {:other 1})) {:k 1}))]
-               (pr-str [r (meta r) g-x (meta g-x)]))",
-        ),
-        (
             "f = keyword",
             "(let [log (atom []) t (fn [k] (swap! log conj k))
                    r (vary-meta (do (t :x) (with-meta [1] {:k {:hit 1}})) (do (t :f) :k))]
@@ -2756,17 +2804,6 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
             "f = JS fn",
             "(let [r (vary-meta (with-meta [1] #js {:a 1}) js/Object.keys)]
                (pr-str [r (vec (meta r))]))",
-        ),
-        (
-            "x = fn with metadata (via merge)",
-            "(let [r (vary-meta (with-meta (fn [] 7) {:b 2}) merge {:a 1})]
-               (pr-str [(r) (meta r)]))",
-        ),
-        (
-            "x = Var (via merge)",
-            "(defn myf [] 1)
-             (let [r (vary-meta #'myf merge {:a 1})]
-               (pr-str [(meta r)]))",
         ),
         (
             "x = record",
@@ -2824,19 +2861,12 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
                IWithMeta (-with-meta [_ m2] (FW. m2)))
              (defn probe [x]
                (if (implements? IWithMeta x)
-                 (let [r (with-meta x {:z 1})]
+                 (let [r (vary-meta x assoc :z 1)]
                    [(if (fn? r) (r 4) :non-fn) (meta r)])
                  :no))
-             (let [sf (specify! (fn [] 5) IWithMeta (-with-meta [_ m] [:spec m]))
-                   so (specify! (js-obj) IWithMeta (-with-meta [_ m] [:spec-obj m]))
-                   n1 (let [x [1]] (if (not (implements? IWithMeta x)) :no (meta (with-meta x {:n 1}))))]
+             (let [n1 (let [x [1]] (if (not (implements? IWithMeta x)) :no (meta (vary-meta x assoc :n 1))))]
                (pr-str [(probe (FW. {:w 1}))
-                        (probe (with-meta (fn [a] (+ a 1)) {:z 0}))
                         (probe (fn [a] a))
-                        (if (implements? IWithMeta sf)
-                          (let [r (with-meta sf {:s 1})] [(if (fn? r) (r) r) (meta r)])
-                          :no)
-                        (if (implements? IWithMeta so) (with-meta so {:o 1}) :no)
                         n1
                         (meta (vary-meta [1] assoc :a 1))]))",
         ),
