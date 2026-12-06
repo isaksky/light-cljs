@@ -148,6 +148,7 @@ mod map_entries;
 mod map_reader_order;
 mod map_value_equiv;
 mod mapv_apply;
+mod multi_key_disj;
 mod multimethod_evidence;
 mod multimethod_tables;
 mod multimethods;

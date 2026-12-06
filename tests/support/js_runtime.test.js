@@ -3632,3 +3632,154 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(rVariadicOnly.call(null, 1, 2), ['var', false, 1, '(2)']);
   console.log('meta_fn_prototype_shared_arities');
 }
+
+// Multi-key `disj` (2-4 keys) on `specify!`-customised and `extend-type`-extended
+// sets matches repeated single-key `disj` in both slot-first (`disjOf`) and
+// declaration-demand (`setDeclarationDemand` / `disjPath`) runtimes (light-cljs-1218).
+{
+  const loadFresh = demand => {
+    const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    if (demand) rt.setDeclarationDemand(null);
+    return rt;
+  };
+  const stepByStep = (c, set, keys) => keys.reduce((acc, k) => c.disj(acc, k), set);
+  const errorKind = fn => {
+    try { fn(); return 'no-throw'; }
+    catch (e) { return `${e.name}:${e.message}`; }
+  };
+
+  for (const demand of [false, true]) {
+    const mode = demand ? 'demand' : 'slot-first';
+
+    // 1. `specify!` on hash sets (small array set + >8-item trie set) and sorted sets
+    //    returning a plain set, re-specified set, nil, or non-set (2-4 keys).
+    for (const [label, makeSet, makePlain] of [
+      ['hash-small', c => c.hashSet(1, 2, 3, 4, 5), c => c.hashSet(10, 20, 30, 40)],
+      ['hash-trie', c => c.set(c.range(16)), c => c.hashSet(10, 20, 30, 40)],
+      ['sorted', c => c.sortedSet(1, 2, 3, 4, 5), c => c.sortedSet(10, 20, 30, 40)],
+      ['sorted-by', c => c.sortedSetBy((a, b) => b - a, 1, 2, 3, 4, 5), c => c.sortedSet(10, 20, 30, 40)]
+    ]) {
+      // Returning a plain set
+      {
+        const rt = loadFresh(demand), c = rt.core, log = [];
+        const s = makeSet(c);
+        rt.extendInstance(s, [['ISet', 0], ['ISet/-disjoin', 2, (_self, k) => { log.push(k); return makePlain(c); }]], true);
+        assert.equal(c.disj(s), s, `${mode} ${label} 0-key`);
+        for (const ks of [[1, 20], [1, 20, 30], [1, 20, 30, 40]]) {
+          log.length = 0;
+          const got = c.disj(s, ...ks), gotLog = log.slice();
+          log.length = 0;
+          const want = stepByStep(c, s, ks), wantLog = log.slice();
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} ${label} plain ${ks.length}k`);
+          assert.deepEqual(gotLog, wantLog, `${mode} ${label} plain log ${ks.length}k`);
+          assert.deepEqual(gotLog, [1], `${mode} ${label} plain single custom call`);
+        }
+      }
+      // Returning a re-specified set (chains across all 2-4 keys)
+      {
+        const rt = loadFresh(demand), c = rt.core, log = [];
+        const wrap = base => {
+          const s = base;
+          rt.extendInstance(s, [['ISet', 0], ['ISet/-disjoin', 2, (self, k) => {
+            log.push(k);
+            return wrap(c.set(c.remove(x => c.equal(x, k), self)));
+          }]], true);
+          return s;
+        };
+        const s = wrap(makeSet(c));
+        for (const ks of [[1, 2], [1, 2, 3], [1, 2, 3, 4]]) {
+          log.length = 0;
+          const got = c.disj(s, ...ks), gotLog = log.slice();
+          log.length = 0;
+          const want = stepByStep(c, s, ks), wantLog = log.slice();
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} ${label} respec ${ks.length}k`);
+          assert.deepEqual(gotLog, ks, `${mode} ${label} respec log ${ks.length}k`);
+          assert.deepEqual(gotLog, wantLog, `${mode} ${label} respec log eq`);
+        }
+      }
+      // Returning nil
+      {
+        const rt = loadFresh(demand), c = rt.core, log = [];
+        const s = makeSet(c);
+        rt.extendInstance(s, [['ISet', 0], ['ISet/-disjoin', 2, (_self, k) => { log.push(k); return null; }]], true);
+        for (const ks of [[1, 2], [1, 2, 3], [1, 2, 3, 4]]) {
+          log.length = 0;
+          const got = c.disj(s, ...ks), gotLog = log.slice();
+          log.length = 0;
+          const want = stepByStep(c, s, ks), wantLog = log.slice();
+          assert.equal(got, null, `${mode} ${label} nil ${ks.length}k`);
+          assert.equal(want, null);
+          assert.deepEqual(gotLog, [1]);
+          assert.deepEqual(gotLog, wantLog);
+        }
+      }
+      // Returning a non-set throws Error("disj not supported on this type"), not TypeError
+      {
+        const rt = loadFresh(demand), c = rt.core;
+        const s = makeSet(c);
+        rt.extendInstance(s, [['ISet', 0], ['ISet/-disjoin', 2, (_self, k) => c.vector(k)]], true);
+        assert.equal(c.prStr(c.disj(s, 1)), '[1]', `${mode} ${label} non-set 1k`);
+        assert.equal(errorKind(() => c.disj(s, 1, 2)), 'Error:disj not supported on this type', `${mode} ${label} non-set 2k`);
+        assert.equal(errorKind(() => c.disj(s, 1, 2, 3)), 'Error:disj not supported on this type', `${mode} ${label} non-set 3k`);
+      }
+    }
+
+    // 2. `extend-type` on PersistentHashSet and PersistentTreeSet replacing `-disjoin`
+    //    (same set type, other set type, nil, and non-set; 2-4 keys).
+    for (const [label, targetOf, makeSet, makeSame, makeOther] of [
+      ['PersistentHashSet', c => c.PersistentHashSet, c => c.hashSet(1, 2, 3, 4, 5), (c, k) => c.hashSet(100 + k), c => c.sortedSet(10, 20, 30, 40)],
+      ['PersistentTreeSet', c => c.PersistentTreeSet, c => c.sortedSet(1, 2, 3, 4, 5), (c, k) => c.sortedSet(200 + k), c => c.hashSet(10, 20, 30, 40)]
+    ]) {
+      // Returning same set type (calls extended `-disjoin` for every key)
+      {
+        const rt = loadFresh(demand), c = rt.core, log = [];
+        rt.extendType(targetOf(c), [['ISet', 0], ['ISet/-disjoin', 2, (_self, k) => { log.push(k); return makeSame(c, k); }]]);
+        const s = makeSet(c);
+        for (const ks of [[1, 2], [1, 2, 3], [1, 2, 3, 4]]) {
+          log.length = 0;
+          const got = c.disj(s, ...ks), gotLog = log.slice();
+          log.length = 0;
+          const want = stepByStep(c, s, ks), wantLog = log.slice();
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} ${label} same ${ks.length}k`);
+          assert.deepEqual(gotLog, ks, `${mode} ${label} same log ${ks.length}k`);
+          assert.deepEqual(gotLog, wantLog);
+        }
+      }
+      // Returning the other set type (plain built-in disjoin on keys 2..4)
+      {
+        const rt = loadFresh(demand), c = rt.core, log = [];
+        rt.extendType(targetOf(c), [['ISet', 0], ['ISet/-disjoin', 2, (_self, k) => { log.push(k); return makeOther(c); }]]);
+        const s = makeSet(c);
+        for (const ks of [[1, 20], [1, 20, 30], [1, 20, 30, 40]]) {
+          log.length = 0;
+          const got = c.disj(s, ...ks), gotLog = log.slice();
+          log.length = 0;
+          const want = stepByStep(c, s, ks), wantLog = log.slice();
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} ${label} other ${ks.length}k`);
+          assert.deepEqual(gotLog, [1]);
+          assert.deepEqual(gotLog, wantLog);
+        }
+      }
+      // Returning nil
+      {
+        const rt = loadFresh(demand), c = rt.core, log = [];
+        rt.extendType(targetOf(c), [['ISet', 0], ['ISet/-disjoin', 2, (_self, k) => { log.push(k); return null; }]]);
+        const s = makeSet(c);
+        for (const ks of [[1, 2], [1, 2, 3], [1, 2, 3, 4]]) {
+          log.length = 0;
+          assert.equal(c.disj(s, ...ks), null, `${mode} ${label} nil ${ks.length}k`);
+          assert.deepEqual(log, [1]);
+        }
+      }
+      // Returning a non-set throws Error("disj not supported on this type")
+      {
+        const rt = loadFresh(demand), c = rt.core;
+        rt.extendType(targetOf(c), [['ISet', 0], ['ISet/-disjoin', 2, (_self, k) => c.vector(k)]]);
+        const s = makeSet(c);
+        assert.equal(c.prStr(c.disj(s, 1)), '[1]', `${mode} ${label} non-set 1k`);
+        assert.equal(errorKind(() => c.disj(s, 1, 2)), 'Error:disj not supported on this type', `${mode} ${label} non-set 2k`);
+      }
+    }
+  }
+  console.log('multi_key_disj_custom_sets');
+}
