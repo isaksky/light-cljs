@@ -13102,7 +13102,7 @@
     if (truth(fn)) { fn.call(null); return keyword(null, "ok"); }
     return keyword(null, "no-test");
   }
-  //@unit varPrototype requires: apply, meta, Var, vars
+  //@unit varPrototype requires: apply, ifnApply, meta, Var, vars
   const varPrototype = (() => {
     let d = t => t.val$LKEY.call(null),
       f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
@@ -13112,8 +13112,8 @@
         get val() { return vars.get(this).val$LKEY; },
         get sym() { return vars.get(this).sym$LKEY; },
         get _meta() { return meta(this); },
-        apply(_s, a) { return a?.length > 20 ? apply(d(this), [...a]) : d(this).apply(null, a); },
-        call(_s, ...a) { return d(this).call(null, ...a); },
+        apply(_s, a) { return ifnApply(this, a); },
+        call(_s, ...a) { return a.length < 21 ? d(this).call(null, ...a) : d(this).call(null, ...a); },
         toString() { return "#'" + this.sym; }
       },
       n = 22;
@@ -13563,12 +13563,12 @@
   // This is the callable object ABI used by IFn and metadata wrappers.
   // The last method receives twenty values followed by a sequence tail.
   function ifnInvokeEntry(method) {
-    const entry = function (...args) { return method.call(this, this, ...args); };
-    const delegate = method.cljs$core$IFn$_invoke$arity$variadic;
+    let entry = function (...args) { return method.call(this, this, ...args); },
+      delegate = method.cljs$core$IFn$_invoke$arity$variadic, v, m;
     if (delegate) {
-      entry.cljs$core$IFn$_invoke$arity$variadic = function (...args) { return delegate.call(this, this, ...args); };
-      entry.cljs$lang$maxFixedArity = method.cljs$lang$maxFixedArity - 1;
-      entry.cljs$lang$applyTo = args => typeHooks.applyTo(entry.cljs$core$IFn$_invoke$arity$variadic, entry.cljs$lang$maxFixedArity, args);
+      v = entry.cljs$core$IFn$_invoke$arity$variadic = function (...args) { return delegate.call(this, this, ...args); };
+      m = entry.cljs$lang$maxFixedArity = method.cljs$lang$maxFixedArity - 1;
+      entry.cljs$lang$applyTo = args => typeHooks.applyTo(v, m, args);
     }
     return entry;
   }
@@ -14598,43 +14598,37 @@
   }
   //@unit ifnMethods requires: ifnValues
   function ifnMethods(value) {
-    return ifnValues.get(value) ?? (value == null ? undefined : ifnValues.get(Object.getPrototypeOf(value)));
+    if (value != null) return ifnValues.get(value) ?? ifnValues.get(Object.getPrototypeOf(value));
   }
   //@unit ifnPrototype requires: ifnApply, ifnMethods, ifnVariadics, invalidArity
   // The prototype of the values `makeIFn` builds, whose kind is a `reify`'s
   // (66, `kinds`, not enumerable): they implement `IMeta` natively.
   const ifnPrototype = Object.freeze(Object.defineProperty({
     call(_self, ...args) {
-      const methods = ifnMethods(this), exact = methods[args.length];
-      const keys = !exact && Object.keys(methods), variadic = !exact && ifnVariadics.get(methods);
-      const method = exact || variadic || keys.length === 1 && methods[keys[0]];
-      if (!method) return invalidArity(args.length);
-      // Overloaded variadics pass the delegate as receiver; fixed and single-method keep this.
-      const receiver = variadic && keys.length ? variadic : this;
-      return method.call(receiver, receiver, ...args);
+      let n = args.length, m = ifnMethods(this), f = m[n], k, v;
+      return (f || (k = Object.keys(m), v = ifnVariadics.get(m), f = v || k.length == 1 && m[k[0]]))
+        ? f.call(v = v && k.length ? v : this, v, ...args) : invalidArity(n);
     },
     apply(_self, args) { return ifnApply(this, args); }
   }, "cljs$lang$kind$$LKEY", {value: 66}));
-  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnValues, MetaFnCell
-  // MetaFnCell prototype (kind 46) with direct call/apply and arity 0..21 dispatchers.
+  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, ifnValues, MetaFnCell
+  // MetaFnCell prototype (kind 46) on `ifnPrototype` with direct call and shared arity 0..21 dispatchers.
   {
     let d = t => t.afn$LKEY,
       f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
-      p = MetaFnCell.prototype = {
-        cljs$lang$kind$$LKEY: 46,
-        apply(_s, a) { return a?.length > 20 ? apply(d(this), [...a]) : d(this).apply(null, a); },
-        call(_s, ...a) { return d(this).call(null, ...a); }
-      },
+      p = MetaFnCell.prototype = Object.create(ifnPrototype, {
+        cljs$lang$kind$$LKEY: {value: 46},
+        call: {value(_s, ...a) { return d(this).call(null, ...a); }}
+      }),
       n = 22;
     while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;
     ifnValues.set(p, p);
   }
   //@unit ifnApply requires: ifnMethods, ifnVariadics
-  // Fixed-arity IFn apply bundles >20 args; variadic IFn receives them unbundled.
+  // Route >20-arg non-variadic IFn/Var/MetaFn apply through arity$21 (20 values + tail array).
   function ifnApply(value, args) {
-    let v = Array.from(args);
-    v.length > 20 && !ifnVariadics.has(ifnMethods(value)) && v.push(v.splice(20));
-    return value.call(null, ...v);
+    let v = Array.from(args), f = v.length > 20 && !ifnVariadics.has(ifnMethods(value)) && value.cljs$core$IFn$_invoke$arity$21;
+    return f ? (v.push(v.splice(20)), f.apply(value, v)) : value.call(null, ...v);
   }
   //@unit boundedCount requires: count, isCounted, next, seq
   function boundedCount(n, value) {

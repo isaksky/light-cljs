@@ -796,10 +796,12 @@ of its own (after light-cljs-1037's records).
   values whose own non-enumerable keyed fields are upstream's `val` (the
   getter function giving the root), `sym` (kept as given), and `meta`
   (constructed with the cell; since light-cljs-1219 and light-cljs-1225,
-  `varPrototype` installs direct `call`/`apply` (forwarding arbitrary literal
-  argument counts directly to the dereferenced root) and shared
-  `cljs$core$IFn$_invoke$arity$0..21` dispatchers (with arity 21 preserving the
-  20-arg + rest-seq `IFn` protocol ABI) once on the prototype instead of
+  `varPrototype` installs direct `call` (forwarding arbitrary literal argument
+  counts to the dereferenced root while keeping the `< 21` fast path), `ifnApply`-backed
+  `apply`, and shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers (with direct arity-21 slot
+  calls preserving the 20-arg + rest-seq `IFn` protocol ABI, while protocol
+  `(-invoke v a1 ... a20 tail)` calls route through `.call` and pass all 21
+  arguments literally, matching plain functions) once on the prototype instead of
   running `makeIFn` per `makeVar` call, so `Object.keys` is `[]`,
   `JSON.stringify` is `{}`, `(extend-type Var IFn ...)` on `Var.prototype` is
   now honored instead of being shadowed by per-instance own arity properties,
@@ -809,10 +811,13 @@ of its own (after light-cljs-1037's records).
   the build made it. **Functions with metadata** are `MetaFnCell`s (kind 46,
   `metaFunctions`), callable values whose own keyed field `afn` is the function
   they call (since light-cljs-1217 and light-cljs-1225, `MetaFnCell.type`
-  installs direct `call`/`apply` and shared `cljs$core$IFn$_invoke$arity$0..21`
-  dispatchers once on `MetaFnCell.prototype` instead of running `makeIFn` per
-  instance, forwarding arbitrary literal argument counts directly to `afn`
-  while keeping arity 21's rest-seq protocol ABI, and `fnWithMeta.print`
+  creates `MetaFnCell.prototype` on `ifnPrototype` with non-enumerable kind 46
+  and direct `call` (inheriting `ifnPrototype.apply` via `ifnApply`) plus shared
+  `cljs$core$IFn$_invoke$arity$0..21` dispatchers once on the prototype instead
+  of running `makeIFn` per instance, forwarding arbitrary literal argument
+  counts directly to `afn` while keeping direct arity-21 slot calls on the
+  rest-seq ABI—protocol `(-invoke mf a1 ... a20 tail)` routes through `.call`
+  and passes all 21 arguments literally, matching plain functions—and `fnWithMeta.print`
   registers kind 46 with `printKind` so printing delegates to the wrapped
   function's `#object[...]` form—with `^{...}` when `*print-meta*` is on—rather
   than a `#js` object with 22 own arity keys; because the arity slots live on
