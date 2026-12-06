@@ -403,12 +403,15 @@ are read from the metadata of each namespace's last `ns` form in the
 session's macro host, and the hooks from the retained program after the
 build and after each step that succeeds (`DevSession::hooks`,
 `dev_build::program_hooks`), ordered by namespace in load order, then by
-definition. A watch reload removes a namespace's deleted macros (for one-file
-and two-file namespaces alike), but does not remove its deleted Vars: a
-redefinition replaces a global's metadata, so a definition that loses its flag
-stops being a hook, while one deleted from the source stays defined in the
-retained program (emitting no `undeclared-var` warning on reload and keeping
-its last metadata as a hook). A `^:dev/once`
+definition. A watch or REPL `:reload` removes a namespace's deleted macros
+and file-defined Vars (for one-file and two-file namespaces alike, across
+both halves): a redefinition replaces a global's metadata, so a definition
+that loses its flag stops being a hook, and one deleted from the source is
+unbound from the retained program, compile-time catalog, and running
+application registry (emitting `undeclared-var` on recompile, failing
+existing callers the same way an undefined Var fails on a fresh start, and
+dropping its hook). Vars defined only at the REPL (not in a source file)
+are kept across reloads. A `^:dev/once`
 namespace loads once: with the build, or with the step that adds it to the
 build; after that a step rewrites its unit (a page loaded later runs it) and
 loads nothing of it, and under `--reload-dependents` it passes no change on
@@ -1082,11 +1085,12 @@ The deliberate differences between a dev build (and the session) and a
   `with-redefs` are unchanged.
 - Reloading a namespace re-runs all of its top-level forms. `def` values
   are reinitialized, `defonce` values are kept (nil and false included),
-  top-level effects run again. A definition removed from the source stays
-  defined until the page is reloaded, as upstream; a removed hook function
-  stays a hook too (shadow-cljs, which forgets a namespace's definitions
-  before it recompiles it, drops it), while one whose definition loses its
-  `^:dev/...` flag stops being one.
+  top-level effects run again. A file-defined Var removed from the source
+  (in either half of a two-file namespace) is unbound on watch or REPL
+  `:reload` from both the compiler and the running registry, so callers fail
+  as on a fresh start, `undeclared-var` warnings return, and a removed hook
+  function stops being one (as does one whose definition loses its
+  `^:dev/...` flag). Vars defined only at the REPL are kept across reloads.
 - Redefining a record or type creates a new constructor; old instances
   keep their methods and saved factories follow the new Var. Redefining a
   protocol keeps existing extensions usable. `defmulti` keeps its existing
