@@ -145,6 +145,16 @@
   const isEntryCell = value => value != null && value.cljs$lang$kind$$LKEY === 3 && (value.cnt$LKEY !== undefined || "cnt$LKEY" in value);
   //@unit vectorCells requires: holdsVector
   const vectorCells = Object.freeze({has: holdsVector});
+  //@unit VectorCellCopy
+  function VectorCellCopy(v) {
+    this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.shift$LKEY = v.shift$LKEY; this.root$LKEY = v.root$LKEY; this.tail$LKEY = v.tail$LKEY; this.hash$LKEY = v.hash$LKEY;
+    if (v.callerTail$LKEY) this.callerTail$LKEY = true;
+    /*@brand*/
+  }
+  //@unit VectorViewCopy
+  function VectorViewCopy(v) {
+    this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.sub$LKEY = v.sub$LKEY; this.begin$LKEY = v.begin$LKEY; this.built$LKEY = v.built$LKEY; this.hash$LKEY = v.hash$LKEY; /*@brand*/
+  }
   //@unit VectorCell
   // A persistent vector, upstream's PersistentVector: its own keyed fields
   // are its metadata, its store's `cnt`, `shift`, `root` and `tail` (see
@@ -826,39 +836,34 @@
   //@unit kindHooks
   // Generic operations' branches for one kind, installed by the kind's builders.
   const kindHooks = {};
-  //@unit vectorCellCopy effect: makeVector, mapEntry, SubvecValue when: clone, collectionWithMeta
-  //@ requires: kindHooks
-  kindHooks.vectorCopy = (() => {
-    function VectorCellCopy(v) {
-      this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.shift$LKEY = v.shift$LKEY; this.root$LKEY = v.root$LKEY; this.tail$LKEY = v.tail$LKEY; this.hash$LKEY = v.hash$LKEY;
-      if (v.callerTail$LKEY) this.callerTail$LKEY = true;
-      /*@brand*/
-    }
-    function VectorViewCopy(v) {
-      this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.sub$LKEY = v.sub$LKEY; this.begin$LKEY = v.begin$LKEY; this.built$LKEY = v.built$LKEY; this.hash$LKEY = v.hash$LKEY; /*@brand*/
-    }
-    return value => {
-      const Type = function () {};
-      Type.prototype = Object.getPrototypeOf(value);
-      return value.sub$LKEY !== undefined ? Reflect.construct(VectorViewCopy, [value], Type) : Reflect.construct(VectorCellCopy, [value], Type);
-    };
-  })();
+  //@unit vectorCellCopy effect: makeVector, mapEntry, SubvecValue when: copyCollection
+  //@ requires: kindHooks, VectorCellCopy, VectorViewCopy
+  kindHooks.vectorCopy = value => {
+    const Type = function () {};
+    Type.prototype = Object.getPrototypeOf(value);
+    return value.sub$LKEY !== undefined ? Reflect.construct(VectorViewCopy, [value], Type) : Reflect.construct(VectorCellCopy, [value], Type);
+  };
   //@unit mapCellCopy effect: ArrayMapCell, makeMap, PersistentArrayMapValue, PersistentHashMapValue,
-  //@ treeMapConstructor when: clone, collectionWithMeta requires: kindHooks, mapKinds, mapTypes
+  //@ treeMapConstructor when: copyCollection requires: kindHooks, mapKinds, mapTypes
   kindHooks.mapCopy = value => {
     const Cell = mapTypes[mapKinds.get(value)].prototype.cljs$lang$cell$$LKEY, kind = value.cljs$lang$kind$$LKEY;
     return kind === 28 ? new Cell(value.cnt$LKEY, value.arr$LKEY)
       : kind === 29 ? new Cell(value.cnt$LKEY, value.root$LKEY, value.nil$LKEY, value.lit$LKEY)
       : new Cell(value.comp$LKEY, value.tree$LKEY, value.cnt$LKEY);
   };
-  //@unit setQueueCopy effect: makeSet, queueFromArray, treeSetConstructor when: clone,
-  //@ collectionWithMeta requires: kindHooks, queues, setCellOf, treeSetOf
+  //@unit setQueueCopy effect: makeSet, queueFromArray, treeSetConstructor when: copyCollection
+  //@ requires: kindHooks, queues, setCellOf, treeSetOf
   kindHooks.setQueueCopy = value => {
     const set = setCellOf(value);
     return set !== undefined ? new set.cljs$lang$cell$$LKEY(set.entries$LKEY, set.skind$LKEY)
       : treeSetOf(value) !== undefined ? new value.cljs$lang$cell$$LKEY(value.treeMap$LKEY)
       : queues.has(value) ? new value.cljs$lang$cell$$LKEY(value.arr$LKEY) : undefined;
   };
+  //@unit copyCollection requires: cellCopy, isCell, isView, kindHooks, maps, viewAt
+  function copyCollection(value, vector) {
+    return vector ? kindHooks.vectorCopy(value) : isView(value) ? viewAt(value, value.i$LKEY) : isCell(value) ? cellCopy(value)
+      : maps.has(value) ? kindHooks.mapCopy(value) : kindHooks.setQueueCopy?.(value);
+  }
   //@unit noBranch
   // What a slot gives for a value it leaves to the operation (a value made
   // by reflection from its class's prototype): a marker of its own, which no
@@ -5032,7 +5037,7 @@
     if (own) return own.call(value, value, key);
     throw new Error("disj not supported on this type");
   }
-  //@unit disjOf requires: disj, fallbackMethod, kindHooks, methodKeys, protocolHooks, unsupported
+  //@unit disjOf requires: disj, fallbackMethod, methodKeys, protocolHooks, unsupported
   // Upstream's `disj`: none or one argument, each key in turn, nil nil; a
   // value of a runtime class whose instance slot holds nil or false takes
   // its class's slot, as the old path answered by the class. A set without a
@@ -5045,9 +5050,8 @@
     if (arity !== 2) {
       const kind = value.cljs$lang$kind$$LKEY;
       if ((kind === 33 || kind === 44) && arity > 2 && !protocolHooks.builtin?.(value, methodKeys[54], 2)) {
-        const keys = Array.prototype.slice.call(arguments, 1);
-        if (kind === 33) { if (kindHooks.disjHashSet) return kindHooks.disjHashSet(value, value.entries$LKEY, keys); }
-        else if (kindHooks.disjTreeSet) return kindHooks.disjTreeSet(value, keys);
+        const own = value.cljs$core$ISet$_disjoin$arity$2$LKEY;
+        if (own) return own.apply(value, arguments);
       }
       let result = value;
       for (let i = 1; i < arity; i++) result = disj(result, arguments[i]);
@@ -5057,7 +5061,7 @@
     if (own) return own.call(value, value, key);
     return unsupported("disj");
   }
-  //@unit disjPath requires: kindHooks, methodKeys, protocolHooks, sets, treeSetOf
+  //@unit disjPath requires: methodKeys, protocolHooks, sets, treeSetOf
   // `disj`'s own path over the runtime's classes (`operationPaths`).
   function disjPath(value, ...keys) {
     if (value != null && protocolHooks.builtin?.(value, methodKeys[54], 2)) return keys.reduce((result, key) => protocolHooks.builtin?.(result, methodKeys[54], 2).call(result, result, key), value);
@@ -5065,11 +5069,8 @@
     if (keys.length === 0) return value;
     if (value == null) return null;
     // A sorted set's tree map removes each key, upstream's (light-cljs-1038).
-    const tree = treeSetOf(value);
-    if (tree !== undefined) return kindHooks.disjTreeSet(value, keys, true);
-    const original = sets.get(value);
-    if (!original) throw new Error("disj not supported on this type");
-    return kindHooks.disjHashSet(value, original, keys);
+    if (treeSetOf(value) === undefined && !sets.get(value)) throw new Error("disj not supported on this type");
+    return Object.getPrototypeOf(value).cljs$core$ISet$_disjoin$arity$2$LKEY(value, ...keys);
   }
   //@unit setDisjoin requires: collectionEntryIndex, copyEntries, dissoc, hashRoots, kindHooks,
   //@ makeSet, meta, PersistentHashSetValue, preserveMeta, removeHashEntry, setKinds
@@ -7473,22 +7474,19 @@
   // the key from its members (`setDisjoin`), a sorted set's from its tree
   // map, each itself where it does not hold the key, as `disj` gave them
   // before.
-  //@unit PersistentHashSetValue.disjoinSlot effect: PersistentHashSetValue when: disj, disjOf
-  //@ requires: builtinSlot, kindHooks, PersistentHashSetValue, setDisjoin
-  PersistentHashSetValue.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(function (self, key) {
-    return setDisjoin(self, self.entries$LKEY, [key]);
+  //@unit PersistentHashSetValue.disjoinSlot effect: PersistentHashSetValue when: disj, disjOf,
+  //@ disjPath requires: builtinSlot, PersistentHashSetValue, setDisjoin
+  PersistentHashSetValue.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(function (self, ...keys) {
+    return setDisjoin(self, self.entries$LKEY, keys);
   });
-  kindHooks.disjHashSet = setDisjoin;
-  //@unit treeSetConstructor.disjoinSlot effect: treeSetConstructor when: disj, disjOf requires: builtinSlot,
-  //@ conjMeta, dissoc, kindHooks, preserveMeta, treeSetConstructor
+  //@unit treeSetConstructor.disjoinSlot effect: treeSetConstructor when: disj, disjOf, disjPath
+  //@ requires: builtinSlot, conjMeta, dissoc, treeSetConstructor
   treeSetConstructor.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(function (self, key) {
-    const map = self.treeMap$LKEY, updated = dissoc(map, key);
+    const map = self.treeMap$LKEY;
+    let updated = dissoc(map, key);
+    for (let i = 2; i < arguments.length; i++) updated = dissoc(updated, arguments[i]);
     return updated === map ? self : conjMeta(self, new self.cljs$lang$cell$$LKEY(updated));
   });
-  kindHooks.disjTreeSet = (value, keys, preserve) => {
-    const map = value.treeMap$LKEY, updated = dissoc(map, ...keys);
-    return updated === map ? value : (preserve ? preserveMeta : conjMeta)(value, new value.cljs$lang$cell$$LKEY(updated));
-  };
   //@unit setLookup requires: kindHooks
   // `get` of a hash or array set: its members' trie, or the entry its
   // members' array holds, as `lookup` reads them (`lookup.sets`).
@@ -12844,10 +12842,9 @@
   // maps, the sets, the queues, the vars and `reify` values, by kind as
   // `withMetaKeeps`.
   const withMetaCopies = kindPredicate(2145452000, 12306, 4);
-  //@unit collectionWithMeta requires: cellCopy, cellOf, extraFields, holdsVector, ifnValues,
-  //@ isCell, isChunkedCons, isEntryCell, isLazy, isView, kindHooks, maps, meta, methodKeys,
-  //@ protocolHooks, protocolImplementations, recordCells, setMeta, viewAt, viewOf, withMetaCopies,
-  //@ withMetaKeeps
+  //@unit collectionWithMeta requires: cellOf, copyCollection, extraFields, holdsVector, ifnValues,
+  //@ isChunkedCons, isEntryCell, isLazy, kindHooks, meta, methodKeys, protocolHooks,
+  //@ protocolImplementations, recordCells, setMeta, viewOf, withMetaCopies, withMetaKeeps
   // `withMeta` of a value other than a function, for callers that pass no
   // function.
   function collectionWithMeta(value, metadata) {
@@ -12866,7 +12863,7 @@
     let result;
     if (isEntryCell(value)) return collectionWithMeta(kindHooks.entryVector(value), metadata);
     const kind = cellOf(value)?.cell$LKEY;
-    if (value.cljs$lang$kind$$LKEY === 46 && value.afn$LKEY !== undefined) return kindHooks.withMetaFn(value, metadata);
+    if (kindHooks.isMetaFn?.(value)) return kindHooks.withMetaFn(value, metadata);
     else if (isLazy(value)) result = kindHooks.withMetaLazy(value, metadata);
     else if (kind === "range") result = kindHooks.withMetaRange(value, metadata);
     else if (isChunkedCons(value)) result = kindHooks.withMetaChunkedCons(value, metadata);
@@ -12878,22 +12875,21 @@
     else {
       const vector = holdsVector(value);
       if (!vector && !withMetaCopies(value)) throw new Error("value does not support metadata");
-      result = vector ? kindHooks.vectorCopy(value) : isView(value) ? viewAt(value, value.i$LKEY) : isCell(value) ? cellCopy(value) : maps.has(value) ? kindHooks.mapCopy(value)
-        : kindHooks.setQueueCopy?.(value) ?? kindHooks.symbolCopy?.(value)
+      result = copyCollection(value, vector) ?? kindHooks.symbolCopy?.(value)
         ?? kindHooks.varCopy?.(value) ?? kindHooks.reifyCopy?.(value) ?? Object.create(Object.getPrototypeOf(value));
       for (const key of extraFields) if (key in value) result[key] = value[key];
-      if (protocolImplementations.has(value)) protocolImplementations.set(result, protocolImplementations.get(value));
-      if (ifnValues.has(value)) {
-        ifnValues.set(result, ifnValues.get(value));
-        Object.defineProperties(result, Object.getOwnPropertyDescriptors(value));
-      }
+      const impl = protocolImplementations.get(value), fn = ifnValues.get(value);
+      if (impl) protocolImplementations.set(result, impl);
+      if (fn) ifnValues.set(result, fn);
+      if (fn || value.cljs$lang$kind$$LKEY === 66) Object.defineProperties(result, Object.getOwnPropertyDescriptors(value));
     }
     setMeta(result, metadata);
     return result;
   }
   //@unit fnWithMeta.meta effect: fnWithMeta when: collectionWithMeta, withMetaProtocol requires: fnWithMeta,
-  //@ kindHooks
+  //@ kindHooks, metaFunctions
   kindHooks.withMetaFn = fnWithMeta;
+  kindHooks.isMetaFn = metaFunctions.has;
   //@unit SymbolCell.meta effect: symbol, SymbolValue when: collectionWithMeta requires: kindHooks,
   //@ SymbolCell, symbolOf
   // A symbol's metadata copy: a symbol cell of its prototype with its
@@ -12962,13 +12958,12 @@
   // `slots`, a subvector's source `v` and a vector's root `token`; its
   // metadata is given by `setMeta`.
   const extraFields = Object.freeze(["hash$LKEY", "slots$LKEY", "v$LKEY", "token$LKEY"]);
-  //@unit makeReify.meta effect: ReifyCell when: collectionWithMeta requires: kindHooks, ReifyCell,
-  //@ reifyCells
+  //@unit makeReify.meta effect: ReifyCell when: collectionWithMeta requires: kindHooks, ReifyCell
   kindHooks.reifyCopy = value => {
-    if (!reifyCells.has(value)) return undefined;
+    if (value.cljs$lang$kind$$LKEY !== 66) return undefined;
     const Copy = function () {};
     Copy.prototype = Object.getPrototypeOf(value);
-    return Object.defineProperties(Reflect.construct(ReifyCell, [], Copy), Object.getOwnPropertyDescriptors(value));
+    return Reflect.construct(ReifyCell, [], Copy);
   };
   //@unit uuidPrototype requires: unkeyedJSON, uuids
   const uuidPrototype = Object.freeze({
@@ -16716,10 +16711,9 @@
   const flushWriter = coreMethod("IWriter/-flush", [1], () => null, writerValue);
   //@unit prWriter effect requires: coreMethod, printableValue, printWriterImpl
   const prWriter = coreMethod("IPrintWithWriter/-pr-writer", [3], (value, writer, options) => printWriterImpl(value, writer, options, true), printableValue);
-  //@unit clone effect requires: cellCopy, cellOf, cloneablePayload, coreMethod, extraFields,
-  //@ holdsVector, IntegerRangeValue, isCell, isView, kindHooks, maps, meta, ownMeta,
-  //@ protocolStores, rangeChunks, RangeValue, seqCells, setMeta, transientCells, vectorCells,
-  //@ viewAt, viewCells
+  //@unit clone effect requires: cellOf, cloneablePayload, copyCollection, coreMethod, extraFields,
+  //@ holdsVector, IntegerRangeValue, maps, meta, ownMeta, protocolStores, rangeChunks, RangeValue,
+  //@ seqCells, setMeta, transientCells, vectorCells, viewCells
   const clone = coreMethod("ICloneable/-clone", [1], value => {
     if (cellOf(value)?.cell$LKEY === "range") {
       const c = cellOf(value), state = rangeChunks.get(c);
@@ -16727,8 +16721,7 @@
         : RangeValue(meta(value), c.first$LKEY, c.end$LKEY, c.step$LKEY, state?.chunk, state?.tail, value.hash$LKEY);
     }
     if (!cloneablePayload(value)) throw new Error("No protocol method ICloneable.-clone defined for this value");
-    const result = holdsVector(value) ? kindHooks.vectorCopy(value) : isView(value) ? viewAt(value, value.i$LKEY) : isCell(value) ? cellCopy(value) : maps.has(value) ? kindHooks.mapCopy(value)
-      : kindHooks.setQueueCopy?.(value) ?? Object.create(Object.getPrototypeOf(value));
+    const result = copyCollection(value, holdsVector(value)) ?? Object.create(Object.getPrototypeOf(value));
     // The class layout's tests, which hold nothing, are no stores.
     for (const store of protocolStores) if (store.set !== undefined && store !== vectorCells && store !== transientCells && store !== viewCells && store !== seqCells && store !== maps && store.has(value)) store.set(result, store.get(value));
     for (const key of extraFields) if (key in value) result[key] = value[key];

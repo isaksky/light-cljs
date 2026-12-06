@@ -3506,4 +3506,29 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(notEq(1, 2), true);
   assert.equal(notEq(1, 1, 1, 2), true);
   console.log('filter_remove_split_semantics');
+
+// Callable ReifyCell (`makeReify` + `IFn`, in both `reifyCells` and `ifnValues`)
+// runs `Object.defineProperties` once in `copyWithMeta` after `extraFields`
+// (light-cljs-1207).
+{
+  const c = runtime.core;
+  const r = runtime.makeReify([['IFn/-invoke', 2, (_self, x) => x + 1]]);
+  Object.defineProperty(r, 'hash$LKEY', {value: 42, writable: false, configurable: true});
+  const origDefineProperties = Object.defineProperties;
+  let defineCalls = 0;
+  Object.defineProperties = function (...args) {
+    defineCalls++;
+    return origDefineProperties.apply(this, args);
+  };
+  let r2;
+  try {
+    r2 = c.withMeta(r, c.arrayMap(c.keyword(null, 'm'), 1));
+  } finally {
+    Object.defineProperties = origDefineProperties;
+  }
+  assert.equal(defineCalls, 1);
+  assert.equal(r2.call(null, 41), 42);
+  assert.equal(r2.hash$LKEY, 42);
+  assert.equal(c.prStr(c.meta(r2)), '{:m 1}');
+  console.log('reify_with_meta_single_define_properties');
 }

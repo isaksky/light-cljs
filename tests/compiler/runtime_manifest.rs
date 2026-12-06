@@ -757,14 +757,14 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
         // else its targets, unless this list names the effect itself.
         let conditions_of = |reader: UnitId| -> Vec<UnitId> {
             match &manifest.units[reader.0].effect {
-                // A list may name the effect itself, kept only with a
-                // target, instead of its conditions.
-                Some(_) if manifest.conditions(id).contains(&reader) => vec![reader],
                 Some(effect) if effect.when.is_empty() => effect
                     .targets
                     .iter()
                     .filter_map(|target| manifest.unit_of(target))
                     .collect(),
+                // A list may name the effect itself, kept only with a
+                // target, instead of its conditions.
+                Some(_) if manifest.conditions(id).contains(&reader) => vec![reader],
                 Some(_) => manifest.conditions(reader).to_vec(),
                 None => vec![reader],
             }
@@ -1560,8 +1560,7 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         "vecSet",
         Kind::Units(&["HashSetCell", "makeSet", "PersistentHashSetValue"]),
     ),
-    ("disjHashSet", Kind::Units(&["PersistentHashSetValue"])),
-    ("disjTreeSet", Kind::Units(&["treeSetConstructor"])),
+    ("isMetaFn", Kind::Stores(&["metaFunctions"])),
     ("reifyCopy", Kind::Units(&["ReifyCell"])),
     ("vectorCopy", Kind::Stores(&["vectors"])),
     ("mapCopy", Kind::Maps(&["maps"])),
