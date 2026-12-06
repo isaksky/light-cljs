@@ -1023,7 +1023,10 @@ Measured on clean `git archive` release V8 binaries `2ad03730` (SHA-256
       `+1`, `vary-meta-many-sites` `+3`; `none`: `clojure-core-protocols` `+4`,
       `pure-defs` `+6`), accepted as compression noise.
     - With `fnWithMeta.print` (`2ad03730`), `8/62` `advanced` fixtures grow
-      `+1` to `+30 B` under `gzip -9` while shrinking `-8` to `-78 B` raw
+      `+1` to `+30 B` under `gzip -9` (`+1` to `+31 B`, largest `cljs-test-one`
+      `+31 B`, in independent review; about `10-30 B` is the real `gzip -9`
+      cost of the conditional `fnWithMeta.print` unit, accepted in exchange for
+      `#object[...]` printing) while shrinking `-8` to `-78 B` raw
       (`std-all-five` `+1`, `vary-meta-many-sites` `+10`,
       `implements-with-meta-both-branches` `+10`, `cljs-pprint-format` `+11`,
       `record-dissoc-with-into` `+18`, `disj-with-meta-all-types` `+19`,
