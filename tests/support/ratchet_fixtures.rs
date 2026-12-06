@@ -84,6 +84,17 @@
 //! `transduce`, and transients), and `record-dissoc-with-into` is added at
 //! [913_000, 913_000, 130_000] (129,418 B, reusing `into` via
 //! `recordDissoc.into`).
+//!
+//! Decouple `Var` prototype from `makeVar`/`apply` (2026-12-06, light-cljs-1206):
+//! splits `Var` into a prototype carrier (`let Var = function () {}`) plus
+//! `values` effects `Var.ctor` and `Var.prototype` (+124 readable bytes in
+//! `src/js_runtime.js`, +74 bytes in unoptimized output). Zero existing `advanced` ceilings increase; `clojure-datafy`
+//! `advanced` lowers 96,000 -> 95,000 (94,796 B) and `std-all-five` `advanced`
+//! lowers 170,000 -> 169,000 (168,472 B); `cljs-test-require` (`prepare`,
+//! 943,010 B) and `clojure-datafy` (`none`/`prepare`, 914,047 B) move up 1,000
+//! to stay tight; `var-extend-only` is added at [911_000, 911_000, 5_400]
+//! (5,305 B) to pin extending a called protocol onto `Var` without constructing
+//! any `Var`.
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2173,7 +2184,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"no tests\")
              nil",
         )],
-        ceilings: [1_002_000, 943_000, 200],
+        ceilings: [1_002_000, 944_000, 200],
         removed: [0, 40, 77],
         printed: "no tests\nnull\n",
     },
@@ -2290,7 +2301,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn df (d/nav (first df) :k 1)))
              nil",
         )],
-        ceilings: [914_000, 914_000, 96_000],
+        ceilings: [915_000, 915_000, 95_000],
         removed: [0, 0, 1],
         printed: "[{:k 1}] 1\nnull\n",
     },
@@ -2367,7 +2378,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_022_000, 952_000, 170_000],
+        ceilings: [1_022_000, 952_000, 169_000],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },
@@ -2411,5 +2422,26 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         ceilings: [913_000, 913_000, 130_000],
         removed: [0, 0, 0],
         printed: "[{nil 2, :f8 8, :f5 5, :f3 3, :f2 2, :f7 7, :t 1, :x 1, :f6 6, :f4 4} 10 -286617326 [[nil 2] [:f8 8] [:f5 5] [:f3 3] [:f2 2] [:f7 7] [:t 1] [:x 1] [:f6 6] [:f4 4]] {:b 2, :c 3, :x 1, :q 1} [[:b 2] [:c 3] [:x 1] [:q 1]] {nil 2, :f8 8, :f1 1, :f5 5, :f3 3, :f2 2, :f7 7, :x 1, :f6 6, :f4 4} {:b 2, :c 3, :x 1, :z 1}]\nnull\n",
+    },
+    // Extending a called protocol onto `Var` without constructing any `Var`
+    // (light-cljs-1206): keeps only `Var`'s prototype carrier and omits
+    // `Var.ctor`, `Var.prototype`, `varPrototype`, `VarCell`, `makeVar`,
+    // `apply`, `applyDirect`, and `applyFixed`.
+    NamespaceFixture {
+        name: "var-extend-only",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)
+             (defprotocol P (m [x]))
+             (extend-protocol P
+               Var (m [_] 1)
+               default (m [_] 2))
+             (js/console.log (m (js/Object.)))
+             nil",
+        )],
+        ceilings: [911_000, 911_000, 5_400],
+        removed: [0, 0, 0],
+        printed: "2\nnull\n",
     },
 ];

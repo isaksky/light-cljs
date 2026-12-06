@@ -1196,3 +1196,87 @@ fn record_dissoc_with_into_reuses_into_at_advanced() {
     );
     assert_eq!(printed(&prepared.emit_js()), fixture.printed);
 }
+
+/// light-cljs-1206: extending a called protocol onto `Var` without constructing
+/// any `Var` (`var-extend-only`, `clojure-datafy`, `std-all-five`) keeps only
+/// `Var`'s prototype carrier and drops `Var.ctor`, `Var.prototype`,
+/// `varPrototype`, `VarCell`, `VarCell.type`, and `makeVar` (and in
+/// `var-extend-only`, also drops `apply`, `applyDirect`, `applyFixed`,
+/// `ifnPrototype`, `ifnApply`, and `makeIFn`).
+#[test]
+fn var_extend_only_and_datafy_drop_make_var_at_advanced() {
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let var_fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "var-extend-only")
+        .unwrap();
+    let var_prepared = prepare_application(
+        &namespace_program(var_fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let var_report = var_prepared.retention();
+    let var_units: Vec<&str> = var_report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    assert!(
+        var_units.contains(&"Var"),
+        "expected `Var` in var-extend-only:\n{var_report}"
+    );
+    for forbidden in [
+        "Var.ctor",
+        "Var.prototype",
+        "varPrototype",
+        "VarCell",
+        "VarCell.type",
+        "makeVar",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "ifnPrototype",
+        "ifnApply",
+        "makeIFn",
+    ] {
+        assert!(
+            !var_units.contains(&forbidden),
+            "var-extend-only should drop `{forbidden}`:\n{var_report}"
+        );
+    }
+    assert_eq!(printed(&var_prepared.emit_js()), var_fixture.printed);
+
+    for name in ["clojure-datafy", "std-all-five"] {
+        let fixture = NAMESPACE_FIXTURES
+            .iter()
+            .find(|fixture| fixture.name == name)
+            .unwrap();
+        let prepared = prepare_application(
+            &namespace_program(fixture),
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+        );
+        let report = prepared.retention();
+        let units: Vec<&str> = report
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect();
+        assert!(
+            units.contains(&"Var"),
+            "expected `Var` in {name}:\n{report}"
+        );
+        for forbidden in [
+            "Var.ctor",
+            "Var.prototype",
+            "varPrototype",
+            "VarCell",
+            "VarCell.type",
+            "makeVar",
+        ] {
+            assert!(
+                !units.contains(&forbidden),
+                "{name} should drop `{forbidden}`:\n{report}"
+            );
+        }
+        assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+    }
+}

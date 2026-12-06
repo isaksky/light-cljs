@@ -13136,9 +13136,12 @@
   // methods (light-cljs-1038): one another load of the build made has none
   // this runtime knows (`ifnValues`).
   kindHooks.varCopy = value => makeVar(value.val$LKEY, value.sym$LKEY);
-  //@unit Var requires: hostExt, makeVar
+  //@unit Var
+  // Prototype carrier (light-cljs-1206).
+  let Var = function () {};
+  //@unit Var.ctor values effect: Var requires: hostExt, makeVar, Var
   // Its metadata is kept as given, an undefined one too.
-  function Var(get, symbol, metadata) { if (metadata === undefined) hostExt.imeta.on = true; const value = makeVar(get, symbol); value.meta$LKEY = metadata; return value; }
+  Var = function (get, symbol, metadata) { if (metadata === undefined) hostExt.imeta.on = true; const value = makeVar(get, symbol); value.meta$LKEY = metadata; return value; };
   //@unit test requires: get, keyword, meta, truth, vars
   function test(value) {
     const fn = vars.has(value) ? get(meta(value), keyword(null, "test"))
@@ -13157,7 +13160,7 @@
     call(_self, ...args) { return ifnPrototype.call.call(this, _self, ...args); },
     toString() { return "#'" + vars.get(this).sym$LKEY; }
   });
-  //@unit Var.prototype effect: Var requires: builtinType, Var, varPrototype
+  //@unit Var.prototype values effect: Var requires: builtinType, Var, varPrototype
   // Extensible, like every builtin type's: `extend-type Var` installs methods
   // here, above the frozen base every Var inherits through it.
   builtinType(Var, varPrototype);

@@ -3445,3 +3445,304 @@ fn record_dissoc_reuses_into_when_program_keeps_into() {
     );
     assert_eq!(execute(&adv.emit_js()), expected);
 }
+
+#[test]
+fn var_extended_alone_omits_make_var_and_apply() {
+    let omitted = [
+        "Var.ctor",
+        "Var.prototype",
+        "varPrototype",
+        "VarCell",
+        "VarCell.type",
+        "makeVar",
+        "definitionVar",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "applyFixedLiveArray",
+        "applyTo",
+        "ifnPrototype",
+        "ifnApply",
+        "ifnMethods",
+        "makeIFn",
+    ];
+
+    // Exact minimal reproduction from light-cljs-1206: extending a called
+    // protocol onto `Var` without constructing any `Var` keeps only `Var`'s
+    // prototype carrier (`RootUse::Extend`).
+    let minimal =
+        "(defprotocol P (m [x])) (extend-type Var P (m [_] 1)) (js/console.log (m (js/Object.)))";
+    let minimal_adv = prepared(minimal, OptimizationLevel::Advanced);
+    let report = minimal_adv.retention();
+    let root = report
+        .roots
+        .iter()
+        .find(|root| root.name.binding == "Var")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(root.root_use(), RootUse::Extend);
+    assert!(report.to_string().contains("rt$Var (extended)"));
+    let units = embedded(&minimal_adv);
+    assert!(units.contains(&"Var"), "expected `Var` carrier:\n{report}");
+    for forbidden in omitted {
+        assert!(
+            !units.contains(&forbidden),
+            "extending Var alone should omit `{forbidden}`:\n{report}"
+        );
+    }
+
+    // Executable user-protocol form with `default` (no Var constructed):
+    // identical output at all three levels and omits all 16 units.
+    let runnable_user = r#"
+        (defprotocol P (m [x]))
+        (extend-protocol P
+          Var (m [_] :var)
+          default (m [_] :other))
+        (js/console.log (pr-str [(m (js/Object.)) (m 42) (satisfies? P (js/Object.))]))
+    "#;
+    let runnable_user_adv = prepared(runnable_user, OptimizationLevel::Advanced);
+    let runnable_user_units = embedded(&runnable_user_adv);
+    assert!(runnable_user_units.contains(&"Var"));
+    for forbidden in omitted {
+        assert!(
+            !runnable_user_units.contains(&forbidden),
+            "user extend-protocol Var should omit `{forbidden}`:\n{}",
+            runnable_user_adv.retention()
+        );
+    }
+    let expected_user = "[:other :other true]\n";
+    assert_eq!(
+        execute(&terse(runnable_user, OptimizationLevel::None)),
+        expected_user
+    );
+    assert_eq!(
+        execute(&terse(runnable_user, OptimizationLevel::Prepare)),
+        expected_user
+    );
+    assert_eq!(execute(&runnable_user_adv.emit_js()), expected_user);
+
+    // Core-protocol extension on `Var` without constructing any `Var`:
+    // `extendType` keeps `installMethods`/`ifnPrototype` for general core
+    // dispatch, while `rt$Var (extended)` still drops `Var.ctor`,
+    // `Var.prototype`, `varPrototype`, `VarCell`, `makeVar`, and `apply`.
+    let runnable_core = r#"
+        (extend-type Var
+          ICounted (-count [_] 99))
+        (js/console.log (pr-str [(count [1 2 3]) (count "ab")]))
+    "#;
+    let runnable_core_adv = prepared(runnable_core, OptimizationLevel::Advanced);
+    let runnable_core_units = embedded(&runnable_core_adv);
+    assert!(runnable_core_units.contains(&"Var"));
+    for forbidden in [
+        "Var.ctor",
+        "Var.prototype",
+        "varPrototype",
+        "VarCell",
+        "VarCell.type",
+        "makeVar",
+        "definitionVar",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+        "applyFixedLiveArray",
+        "applyTo",
+        "makeIFn",
+    ] {
+        assert!(
+            !runnable_core_units.contains(&forbidden),
+            "core extend-type Var should omit `{forbidden}`:\n{}",
+            runnable_core_adv.retention()
+        );
+    }
+    let expected_core = "[3 2]\n";
+    assert_eq!(
+        execute(&terse(runnable_core, OptimizationLevel::None)),
+        expected_core
+    );
+    assert_eq!(
+        execute(&terse(runnable_core, OptimizationLevel::Prepare)),
+        expected_core
+    );
+    assert_eq!(execute(&runnable_core_adv.emit_js()), expected_core);
+}
+
+#[test]
+fn var_construction_and_invocation_keep_make_var_and_apply_across_levels() {
+    let required = [
+        "Var",
+        "Var.ctor",
+        "Var.prototype",
+        "varPrototype",
+        "VarCell",
+        "VarCell.type",
+        "makeVar",
+        "apply",
+        "applyDirect",
+        "applyFixed",
+    ];
+
+    // Every Var construction or value-use site keeps `Var.ctor`, `Var.prototype`,
+    // `makeVar`, and `apply`.
+    for (label, source) in [
+        ("var-special", "(def x 10) (js/console.log @(var x))"),
+        ("reader-var", "(def x 10) (js/console.log @#'x)"),
+        (
+            "positional-factory",
+            "(js/console.log ((->Var (fn [] (fn [a] (+ a 1))) 'ns/f {:k 1}) 5))",
+        ),
+        (
+            "constructor-new",
+            "(js/console.log ((Var. (fn [] (fn [a] (+ a 1))) 'ns/f {:k 1}) 5))",
+        ),
+        ("resolve-form", "(def x 10) (js/console.log @(resolve 'x))"),
+        (
+            "var-as-value",
+            "(let [f Var] (js/console.log ((f (fn [] (fn [a] (+ a 1))) 'ns/f nil) 5)))",
+        ),
+    ] {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        for kept in required {
+            assert!(
+                units.contains(&kept),
+                "{label} should keep `{kept}`:\n{}",
+                adv.retention()
+            );
+        }
+    }
+
+    // Full behavioral matrix: `(var x)`, `#'x` calls (0..5 args, variadic, and
+    // `apply` with >20 args), `deref`, `set!`/`with-redefs`/`binding`, metadata
+    // (`meta`, `with-meta`, `vary-meta`, `:doc`, `:test`, `(test #'...)`),
+    // `var?`, `instance? Var`, `(type #'x)`, `=`/`hash`, vars as map keys,
+    // printing, and `extend-type`/`extend-protocol` on `Var` called on both a
+    // real Var and a non-Var in the same program.
+    let matrix = r#"
+        (defprotocol P (m [x]))
+        (extend-protocol P
+          Var (m [v] [:var (.-sym v) @v])
+          default (m [x] [:other x]))
+        (def ^:dynamic *dyn* 1)
+        (def ^{:doc "counter"} x 10)
+        (defn ^{:test (fn [] :tested)} f
+          ([] :a0)
+          ([a] [:a1 a])
+          ([a b] [:a2 (+ a b)])
+          ([a b c] [:a3 (+ a b c)])
+          ([a b c d] [:a4 (+ a b c d)])
+          ([a b c d e] [:a5 (+ a b c d e)])
+          ([a b c d e & more] [:am (+ a b c d e (count more))]))
+        (let [vx (var x)
+              vf #'f
+              v-ctor (->Var (fn [] (fn [k] (* k 2))) (.-sym vx) {:tag :ctor})
+              v-new (Var. (fn [] (fn [k] (* k 3))) 'custom/v {:tag :new})
+              v-res (resolve 'x)
+              v-meta (with-meta vx {:w 1})
+              v-vary (vary-meta v-meta assoc :v 2)
+              v-type ((type vx) (fn [] 77) 'typed/v {:t true})
+              before-set @vx
+              _ (set! x 11)
+              after-set @vx
+              during-redef (with-redefs [x 99] [x @vx])
+              after-redef @vx
+              during-bind (binding [*dyn* 22] [*dyn* @#'*dyn*])
+              after-bind @#'*dyn*
+              mp {vx :hit v-new :new-hit}]
+          (js/console.log
+            (pr-str
+              [(vf)
+               (vf 1)
+               (vf 1 2)
+               (vf 1 2 3)
+               (vf 1 2 3 4)
+               (vf 1 2 3 4 5)
+               (apply vf [])
+               (apply vf [1 2 3])
+               (apply vf (range 22))
+               before-set after-set during-redef after-redef during-bind after-bind
+               (:doc (meta vx))
+               (:name (meta vx))
+               (meta v-meta)
+               (meta v-vary)
+               (.-_meta v-ctor)
+               (test vf) (test vx)
+               (var? vx) (var? v-ctor) (var? v-new) (var? v-res) (var? (js/Object.))
+               (instance? Var vx) (instance? Var v-ctor) (instance? Var v-new) (instance? Var (js/Object.))
+               (= (type vx) Var) @v-type (meta v-type)
+               (= vx v-ctor) (= vx v-res) (= vx v-new)
+               (= (hash vx) (hash v-ctor))
+               (get mp v-ctor) (get mp v-new)
+               (str vx) (pr-str v-new)
+               (m vx) (m v-new) (m 42)
+               (satisfies? P vx) (satisfies? P 42)
+               (v-ctor 4) (v-new 4)])))
+    "#;
+    let adv = prepared(matrix, OptimizationLevel::Advanced);
+    let units = embedded(&adv);
+    for kept in required {
+        assert!(
+            units.contains(&kept),
+            "matrix should keep `{kept}`:\n{}",
+            adv.retention()
+        );
+    }
+    let none_out = execute(&terse(matrix, OptimizationLevel::None));
+    let prep_out = execute(&terse(matrix, OptimizationLevel::Prepare));
+    let adv_out = execute(&adv.emit_js());
+    let expected_matrix = "[:a0 [:a1 1] [:a2 3] [:a3 6] [:a4 10] [:a5 15] :a0 [:a3 6] [:am 27] 10 11 [99 99] 11 [22 22] 1 \"counter\" x {:w 1} {:w 1, :v 2} {:tag :ctor} :ok :no-test true true true true false true true true false true 77 {:t true} true true false true :hit :new-hit \"#'cljs.user/x\" \"#'custom/v\" [:var cljs.user/x 11] [:var custom/v #object[Function]] [:other 42] true true 8 12]\n";
+    assert_eq!(none_out, expected_matrix, "None output mismatch");
+    assert_eq!(prep_out, expected_matrix, "Prepare vs None mismatch");
+    assert_eq!(adv_out, expected_matrix, "Advanced vs None mismatch");
+
+    // Multi-namespace: a library namespace returns a Var while `app.main`
+    // extends `Var` without constructing one itself.
+    let provider = |request: &light_cljs::source_provider::LoadRequest| {
+        let ns = String::from_utf16_lossy(request.namespace.name());
+        let src = match ns.as_str() {
+            "lib.vars" => Some((
+                "lib/vars.cljs",
+                "(ns lib.vars)\n(defn bump [n] (+ n 10))\n(defn get-var [] #'bump)\n",
+            )),
+            "app.main" => Some((
+                "app/main.cljs",
+                "(ns app.main (:require [lib.vars :as lv]))\n\
+                 (defprotocol P (m [x]))\n\
+                 (extend-protocol P Var (m [v] [(v 5) (@v 6) (var? v) (instance? Var v)]) default (m [_] :other))\n\
+                 (js/console.log (pr-str [(m (lv/get-var)) (m :k)]))\n",
+            )),
+            _ => None,
+        };
+        Ok(src.map(|(file, text)| light_cljs::source_provider::SourceInput::new(file, text)))
+    };
+    let prog = light_cljs::compiler::analyze_namespace_entry_with_provider(
+        "app.main",
+        &provider,
+        &mut light_cljs::MacroHost::new(),
+        light_cljs::analyzer::AnalysisOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let ns_adv = prepare_application(&prog, readable(OptimizationLevel::Advanced));
+    let ns_units = embedded(&ns_adv);
+    for kept in required {
+        assert!(
+            ns_units.contains(&kept),
+            "library-returned Var should keep `{kept}`:\n{}",
+            ns_adv.retention()
+        );
+    }
+    let expected_ns = "[[15 16 true true] :other]\n";
+    assert_eq!(
+        execute(
+            &prepare_application(&prog, ApplicationOptions::new(OptimizationLevel::None)).emit_js()
+        ),
+        expected_ns
+    );
+    assert_eq!(
+        execute(
+            &prepare_application(&prog, ApplicationOptions::new(OptimizationLevel::Prepare))
+                .emit_js()
+        ),
+        expected_ns
+    );
+    assert_eq!(execute(&ns_adv.emit_js()), expected_ns);
+}
