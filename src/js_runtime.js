@@ -1654,7 +1654,7 @@
   // A subvector whose store is the vector `trie`'s trie, not a view: of the
   // items a protocol implementation gave (`subvec`), or of getters
   // (`SubvecValue`).
-  const subvecOfTrie = trie => Reflect.construct(VectorCell, [null, trie.cnt$LKEY, trie.shift$LKEY, trie.root$LKEY, trie.tail$LKEY, null], SubvecCell);
+  const subvecOfTrie = (trie, meta, hash) => Reflect.construct(VectorCell, [meta, trie.cnt$LKEY, trie.shift$LKEY, trie.root$LKEY, trie.tail$LKEY, hash], SubvecCell);
   //@unit SubvecValue requires: hostExt, methodKeys, nth, protocolHooks, subvecOfTrie, vectorStore,
   //@ vectorTrie, vectorView
   function SubvecValue(metadata, source, start, end, cachedHash) {
@@ -1664,7 +1664,7 @@
     // A view of a vector's store holding every index it names, as `subvec`;
     // else items that ask `nth` of the source when read.
     if (store && Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start + cnt <= store.cnt$LKEY
-      && !protocolHooks.programMethod?.(source, methodKeys[25], 2, true, true)) value = vectorView(store, start, cnt);
+      && !protocolHooks.programMethod?.(source, methodKeys[25], 2, true, true)) value = vectorView(store, start, cnt, metadata, cachedHash);
     else {
       // Every leaf keeps the getters, and the store is marked as reading a
       // caller's array (`callerTail`), so that no copy of an item is kept.
@@ -1674,11 +1674,9 @@
         Object.defineProperty(node, "callerArr$LKEY", {value: true});
         return node;
       };
-      value = subvecOfTrie(vectorTrie(getters(0, cnt), getters));
+      value = subvecOfTrie(vectorTrie(getters(0, cnt), getters), metadata, cachedHash);
       value.callerTail$LKEY = true;
     }
-    value.meta$LKEY = metadata;
-    value.hash$LKEY = cachedHash;
     value.v$LKEY = source;
     value.slots$LKEY = {start, end};
     return value;
@@ -3474,8 +3472,8 @@
     // A view of a vector's store, as upstream's Subvec, unless a protocol
     // implementation answers its `nth`: then a copy of what that answers.
     const store = !protocolHooks.programMethod?.(value, methodKeys[25], 2, true, true) && vectorStore(value);
-    const result = store ? vectorView(store, start, end - start)
-      : subvecOfTrie(vectorStore(vectorFromArray(Array.from({length: end - start}, (_, i) => nth(value, start + i)))));
+    const result = store ? vectorView(store, start, end - start, null, null)
+      : subvecOfTrie(vectorStore(vectorFromArray(Array.from({length: end - start}, (_, i) => nth(value, start + i)))), null, null);
     result.v$LKEY = value.v$LKEY ?? value;
     return result;
   }
@@ -3603,19 +3601,15 @@
     if (isCell(coll) || isChunkedCons(coll) || isView(coll) || isLazy(coll)) return cons(item, coll, "cons");
     return unsupported("conj");
   }
-  //@unit conjPath requires: cellOf, cons, emptyList, holdsVector, isCell, isChunkedCons, isLazy,
+  //@unit conjPath requires: cellOf, cons, emptyList, isCell, isChunkedCons, isLazy,
   //@ isView, kindHooks, makeVector, maps, methodKeys, missing, ownMeta, preserveMeta,
-  //@ protocolHooks, queues, setMeta, sets, vectorStore
+  //@ protocolHooks, queues, setMeta, sets, vectorMeta, vectorStore
   // `conj`'s own path over the runtime's classes (`operationPaths`).
   function conjPath(coll, item) {
     // One item onto a vector, where no protocol implementation or public
     // constructor can intervene: the hot path of building one.
     const store = arguments.length === 2 && !protocolHooks.builtin ? vectorStore(coll) : undefined;
-    if (store && coll.v$LKEY === undefined) {
-      const built = kindHooks.conjVector(store, item);
-      if (ownMeta(coll) && coll.meta$LKEY !== null) setMeta(built, coll.meta$LKEY);
-      return built;
-    }
+    if (store && coll.v$LKEY === undefined) return kindHooks.conjVector(store, item, ownMeta(coll) ? coll.meta$LKEY : null);
     // Likewise one member onto a set (light-cljs-236).
     if (arguments.length === 2 && !protocolHooks.builtin && sets.has(coll)) {
       const built = kindHooks.conjSet(coll, coll, item);
@@ -3632,7 +3626,7 @@
       if (custom) { result = custom.call(result, result, args[i]); continue; }
       const items = vectorStore(result);
       if (queues.has(result)) result = kindHooks.conjQueue(result, args[i]);
-      else if (items) result = result.slots$LKEY && result.v$LKEY !== undefined ? kindHooks.conjSubvec(result, args[i]) : kindHooks.conjVector(items, args[i]);
+      else if (items) result = result.slots$LKEY && result.v$LKEY !== undefined ? kindHooks.conjSubvec(result, args[i]) : kindHooks.conjVector(items, args[i], vectorMeta(result));
       else if (maps.has(result)) result = kindHooks.conjMap(result, args[i]);
       else if (sets.has(result)) {
         const updated = kindHooks.conjSet(previous, result, args[i]);
@@ -3643,7 +3637,7 @@
       else if (isCell(result) || isChunkedCons(result) || isView(result) || isLazy(result))
         result = cons(args[i], result, cellOf(result)?.cell$LKEY === "list" ? "list" : "cons");
       else throw new Error("conj not supported on this type");
-      if (holdsVector(previous) || maps.has(previous) || sets.has(previous) || queues.has(previous) || cellOf(previous)?.cell$LKEY === "list") result = preserveMeta(previous, result);
+      if (maps.has(previous) || sets.has(previous) || queues.has(previous) || cellOf(previous)?.cell$LKEY === "list") result = preserveMeta(previous, result);
     }
     return result;
   }
@@ -3657,7 +3651,7 @@
   };
   //@unit makeVector.conj effect: makeVector, mapEntry when: conjPath requires: kindHooks,
   //@ makeVector, vectorConj
-  kindHooks.conjVector = (store, item) => makeVector(null, vectorConj(store, item));
+  kindHooks.conjVector = (store, item, meta) => makeVector(null, vectorConj(store, item, meta));
   //@unit SubvecValue.conj effect: SubvecValue when: conj, conjOf, conjOwn, conjPath, conjSite,
   //@ treeMapSeqConstructor requires: assoc, kindHooks, meta, SubvecValue
   // A vector with slots and a source is a Subvec its public constructor built.
@@ -3689,18 +3683,13 @@
     if (members.length === original.length) return missing;
     return makeSet(PersistentHashSetValue, members, Array.isArray(members) ? "array-map" : "hash-map");
   };
-  //@unit conjMeta requires: hostExt, preserveMeta, setMeta, slotFirst
-  // What `conj` and `assoc` of a vector, or `conj` of a set, give `built`
-  // from `coll`: its metadata, read directly from `coll.meta$LKEY` when no
-  // `IMeta` extension or explicit `undefined` metadata applies, else through
-  // `preserveMeta` (light-cljs-1060, light-cljs-1116).
-  function conjMeta(coll, built) {
-    if (slotFirst.on && !hostExt.imeta.on) {
-      const metadata = coll.meta$LKEY;
-      if (metadata != null) setMeta(built, metadata);
-      return built;
-    }
-    return preserveMeta(coll, built);
+  //@unit vectorMeta requires: hostExt, meta, ownMeta, slotFirst
+  // Metadata of `coll` to pass into a fresh cell constructor so `meta$LKEY`
+  // is initialized once and never overwritten after construction (light-cljs-1220).
+  function vectorMeta(coll) {
+    if (slotFirst.on && !hostExt.imeta.on) return coll.meta$LKEY ?? null;
+    const m = meta(coll);
+    return m != null || m === undefined && ownMeta(coll) ? m : null;
   }
   //@unit assoc requires: assocOf, slotFirst
   function assoc(value, key, item) {
@@ -3799,19 +3788,19 @@
     return collectionWithMeta(assoc(normalized, key, item, ...pairs), meta(value));
   };
   //@unit makeVector.assoc effect: makeVector, mapEntry when: assocOf, assocPath requires: kindHooks,
-  //@ makeVector, outOfBounds, preserveMeta, vectorAssoc, vectorConj
+  //@ makeVector, outOfBounds, vectorAssoc, vectorConj, vectorMeta
   kindHooks.assocVector = (value, store, key, item, pairs) => {
-    const assign = (index, value) => {
+    const assign = (index, val, last) => {
       if (typeof index !== "number") throw new Error("Vector key must be a number");
-      if (index >= 0 && index < store.cnt$LKEY) store = vectorAssoc(store, index, value);
-      else if (index === store.cnt$LKEY) store = vectorConj(store, value);
+      if (index >= 0 && index < store.cnt$LKEY) store = vectorAssoc(store, index, val, last ? vectorMeta(value) : null);
+      else if (index === store.cnt$LKEY) store = vectorConj(store, val, last ? vectorMeta(value) : null);
       else outOfBounds();
     };
     // The fixed arity follows JS argument binding, including missing item.
-    assign(key, item);
+    assign(key, item, !pairs.length);
     for (let i = 0; i < pairs.length; i += 2)
-      assign(pairs[i], i + 1 < pairs.length ? pairs[i + 1] : null);
-    return preserveMeta(value, makeVector(null, store));
+      assign(pairs[i], i + 1 < pairs.length ? pairs[i + 1] : null, i + 2 >= pairs.length);
+    return makeVector(null, store);
   };
 
   //@unit ownMap requires: maps, protocolHooks, recordCells
@@ -5884,9 +5873,9 @@
   // one views. `nth`, `reduce`, `pop` and `assoc` read or update the store
   // it views; an operation that reads the fields of a trie (`shift`,
   // `root`, `tail`) reads those of one it builds of its items (`viewTrie`).
-  function vectorView(store, start, cnt, Cell = SubvecCell) {
+  function vectorView(store, start, cnt, meta, hash) {
     const sub = store.sub$LKEY;
-    return sub ? new Cell(null, cnt, sub, store.begin$LKEY + start, null) : new Cell(null, cnt, store, start, null);
+    return sub ? new SubvecCell(meta, cnt, sub, store.begin$LKEY + start, hash) : new SubvecCell(meta, cnt, store, start, hash);
   }
   //@unit viewTrie requires: vectorSlice, vectorTrie
   // A store with the trie's fields: itself, or for a view a vector of its
@@ -5984,7 +5973,7 @@
   // `item`, or else with the tail of one item after a frozen copy of the
   // full tail moves into the trie, which grows a level where its root is
   // full.
-  function vectorConj(store, item) {
+  function vectorConj(store, item, meta) {
     if (store.sub$LKEY) store = viewTrie(store);
     const cnt = store.cnt$LKEY, shift = store.shift$LKEY, root = store.root$LKEY, tail = store.tail$LKEY;
     if (cnt - vectorTailOffset(cnt) < 32) {
@@ -5992,10 +5981,10 @@
       const length = tail.length, copy = new Array(length + 1);
       for (let i = 0; i < length; i++) copy[i] = tail[i];
       copy[length] = item;
-      return new VectorCell(null, cnt + 1, shift, root, copy, null);
+      return new VectorCell(meta, cnt + 1, shift, root, copy, null);
     }
     const grow = (cnt >>> 5) > (1 << shift), leaf = Object.freeze(tail.slice());
-    return new VectorCell(null, cnt + 1, grow ? shift + 5 : shift,
+    return new VectorCell(meta, cnt + 1, grow ? shift + 5 : shift,
       grow ? [root, vectorPath(shift, leaf)] : vectorPushTail(cnt, shift, root, leaf), [item], null);
   }
   //@unit conjVectorBang requires: vectorPath, vectorPushTail, vectorTailOffset
@@ -6029,18 +6018,18 @@
   // A vector of `store`'s items with `item` at its index `i`; of a view, a
   // view (`VectorViewCell`) of the store it views with that item. A tail the
   // caller gave (`callerTail`) stays marked where it is kept.
-  function vectorAssoc(store, i, item) {
+  function vectorAssoc(store, i, item, meta) {
     const cnt = store.cnt$LKEY;
-    if (store.sub$LKEY) return new VectorViewCell(null, cnt, vectorAssoc(store.sub$LKEY, store.begin$LKEY + i, item), store.begin$LKEY, null);
+    if (store.sub$LKEY) return new VectorViewCell(meta, cnt, vectorAssoc(store.sub$LKEY, store.begin$LKEY + i, item, null), store.begin$LKEY, null);
     const shift = store.shift$LKEY;
     if (i < vectorTailOffset(cnt)) {
-      const result = new VectorCell(null, cnt, shift, vectorAssocNode(shift, store.root$LKEY, i, item), store.tail$LKEY, null);
+      const result = new VectorCell(meta, cnt, shift, vectorAssocNode(shift, store.root$LKEY, i, item), store.tail$LKEY, null);
       if (store.callerTail$LKEY) result.callerTail$LKEY = true;
       return result;
     }
     const tail = store.tail$LKEY.slice();
     tail[i & 31] = item;
-    return new VectorCell(null, cnt, shift, store.root$LKEY, tail, null);
+    return new VectorCell(meta, cnt, shift, store.root$LKEY, tail, null);
   }
   //@unit vectorPopTail requires: vectorEditor
   // `node`, `level` above the leaves of a store of `cnt` items, without its
@@ -6054,20 +6043,19 @@
     if (child) copy.push(child);
     return copy;
   }
-  //@unit vectorPop requires: VectorCell, vectorLeaf, vectorPopTail, vectorTailOffset, vectorTrie,
-  //@ VectorViewCell
+  //@unit vectorPop requires: VectorCell, vectorLeaf, vectorPopTail, vectorTailOffset, VectorViewCell
   // A vector of `store`'s items, of which it has at least one, without its
   // last: where the tail empties, the trie's last leaf becomes the tail and
   // the trie loses a level where its root is left with one child. Of a
   // view, a view (`VectorViewCell`) of one item fewer.
-  function vectorPop(store) {
+  function vectorPop(store, meta) {
     const cnt = store.cnt$LKEY;
-    if (store.sub$LKEY) return new VectorViewCell(null, cnt - 1, store.sub$LKEY, store.begin$LKEY, null);
+    if (store.sub$LKEY) return new VectorViewCell(meta, cnt - 1, store.sub$LKEY, store.begin$LKEY, null);
     const shift = store.shift$LKEY, root = store.root$LKEY, tail = store.tail$LKEY;
-    if (cnt === 1) return vectorTrie([]);
-    if (cnt - vectorTailOffset(cnt) > 1) return new VectorCell(null, cnt - 1, shift, root, tail.slice(0, -1), null);
+    if (cnt === 1) return new VectorCell(meta, 0, 5, [], [], null);
+    if (cnt - vectorTailOffset(cnt) > 1) return new VectorCell(meta, cnt - 1, shift, root, tail.slice(0, -1), null);
     const popped = vectorPopTail(cnt, shift, root) ?? [], shrink = shift > 5 && popped.length < 2;
-    return new VectorCell(null, cnt - 1, shrink ? shift - 5 : shift, shrink ? popped[0] : popped, vectorLeaf(store, cnt - 2), null);
+    return new VectorCell(meta, cnt - 1, shrink ? shift - 5 : shift, shrink ? popped[0] : popped, vectorLeaf(store, cnt - 2), null);
   }
   //@unit vector requires: makeVector
   function vector(...items) {
@@ -6597,30 +6585,27 @@
     return store.cnt$LKEY ? vectorNth(store, store.cnt$LKEY - 1, null) : null;
   });
   //@unit PersistentVectorValue.conj effect: PersistentVectorValue when: conj, conjOf, conjOwn,
-  //@ conjSite, treeMapSeqConstructor requires: builtinSlot, conjMeta, makeVector,
-  //@ PersistentVectorValue, vectorConj
+  //@ conjSite, treeMapSeqConstructor requires: builtinSlot, makeVector,
+  //@ PersistentVectorValue, vectorConj, vectorMeta
   PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
-    const store = self;
-    return conjMeta(self, makeVector(null, vectorConj(store, item)));
+    return makeVector(null, vectorConj(self, item, vectorMeta(self)));
   });
   //@unit PersistentVectorValue.assoc effect: PersistentVectorValue when: assoc, assocOf, assocSite,
-  //@ treeMapConjSlot requires: builtinSlot, conjMeta, makeVector, outOfBounds,
-  //@ PersistentVectorValue, vectorAssoc, vectorConj
+  //@ treeMapConjSlot requires: builtinSlot, makeVector, outOfBounds,
+  //@ PersistentVectorValue, vectorAssoc, vectorConj, vectorMeta
   PersistentVectorValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) {
-    let store = self;
     if (typeof key !== "number") throw new Error("Vector key must be a number");
-    if (key >= 0 && key < store.cnt$LKEY) store = vectorAssoc(store, key, item);
-    else if (key === store.cnt$LKEY) store = vectorConj(store, item);
-    else outOfBounds();
-    return conjMeta(self, makeVector(null, store));
+    if (key >= 0 && key < self.cnt$LKEY) return makeVector(null, vectorAssoc(self, key, item, vectorMeta(self)));
+    if (key === self.cnt$LKEY) return makeVector(null, vectorConj(self, item, vectorMeta(self)));
+    outOfBounds();
   });
   // A vector's and a map entry's `-pop` (light-cljs-1068), upstream's: the
   // vector of all but its last item with its metadata, as `pop` gave it
   // before.
-  //@unit vectorPopSlot requires: builtinSlot, conjMeta, makeVector, vectorPop
+  //@unit vectorPopSlot requires: builtinSlot, makeVector, vectorMeta, vectorPop
   const vectorPopSlot = builtinSlot(function (self) {
     if (!self.cnt$LKEY) throw new Error("Can't pop empty vector");
-    return conjMeta(self, makeVector(null, vectorPop(self)));
+    return makeVector(null, vectorPop(self, vectorMeta(self)));
   });
   //@unit PersistentVectorValue.popSlot effect: PersistentVectorValue when: pop, popOf requires: PersistentVectorValue,
   //@ vectorPopSlot
@@ -6662,14 +6647,14 @@
     return self.cnt$LKEY ? vectorNth(self, self.cnt$LKEY - 1, null) : null;
   });
   //@unit SubvecValue.conjSlot effect: SubvecValue when: conj, conjOf, conjOwn, conjSite,
-  //@ treeMapSeqConstructor requires: builtinSlot, conjMeta, kindHooks, makeVector, preserveMeta,
-  //@ SubvecValue, vectorConj
+  //@ treeMapSeqConstructor requires: builtinSlot, kindHooks, makeVector, preserveMeta,
+  //@ SubvecValue, vectorConj, vectorMeta
   SubvecValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
     if (self.slots$LKEY) return preserveMeta(self, kindHooks.conjSubvec(self, item));
-    return conjMeta(self, makeVector(null, vectorConj(self, item)));
+    return makeVector(null, vectorConj(self, item, vectorMeta(self)));
   });
-  //@unit SubvecValue.popSlot effect: SubvecValue when: pop, popOf requires: builtinSlot, conjMeta,
-  //@ makeVector, meta, SubvecValue, vectorPop
+  //@unit SubvecValue.popSlot effect: SubvecValue when: pop, popOf requires: builtinSlot,
+  //@ makeVector, meta, SubvecValue, vectorMeta, vectorPop
   // Its `-pop` (light-cljs-1068), upstream's Subvec's: a public
   // constructor's subvector one shorter over the same vector, else the
   // vector of all but its last item, as `pop` gave it before.
@@ -6677,19 +6662,17 @@
     if (!self.cnt$LKEY) throw new Error("Can't pop empty vector");
     const slots = self.slots$LKEY;
     if (slots && self.v$LKEY !== undefined) return SubvecValue(meta(self), self.v$LKEY, slots.start, slots.end - 1, null);
-    return conjMeta(self, makeVector(null, vectorPop(self)));
+    return makeVector(null, vectorPop(self, vectorMeta(self)));
   });
   //@unit SubvecValue.assocSlot effect: SubvecValue when: assoc, assocOf, assocSite, treeMapConjSlot
-  //@ requires: builtinSlot, conjMeta, kindHooks, makeVector, outOfBounds, SubvecValue, vectorAssoc,
-  //@ vectorConj
+  //@ requires: builtinSlot, kindHooks, makeVector, outOfBounds, SubvecValue, vectorAssoc,
+  //@ vectorConj, vectorMeta
   SubvecValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) {
     if (self.slots$LKEY) return kindHooks.assocSubvec(self, key, item, []);
     if (typeof key !== "number") throw new Error("Vector key must be a number");
-    let store = self;
-    if (key >= 0 && key < store.cnt$LKEY) store = vectorAssoc(store, key, item);
-    else if (key === store.cnt$LKEY) store = vectorConj(store, item);
-    else outOfBounds();
-    return conjMeta(self, makeVector(null, store));
+    if (key >= 0 && key < self.cnt$LKEY) return makeVector(null, vectorAssoc(self, key, item, vectorMeta(self)));
+    if (key === self.cnt$LKEY) return makeVector(null, vectorConj(self, item, vectorMeta(self)));
+    outOfBounds();
   });
   //@unit SubvecValue.lookup effect: SubvecValue when: arrayMapContains, get, getOf, getSite,
   //@ getSite3 requires: builtinSlot, SubvecValue, vectorNth
@@ -6748,23 +6731,21 @@
     return tail[1];
   });
   //@unit MapEntryType.conjSlot effect: MapEntryType when: conj, conjOf, conjOwn, conjSite,
-  //@ treeMapSeqConstructor requires: builtinSlot, conjMeta, makeVector, MapEntryType, vectorConj
+  //@ treeMapSeqConstructor requires: builtinSlot, makeVector, MapEntryType, vectorConj, vectorMeta
   MapEntryType.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
-    return conjMeta(self, makeVector(null, vectorConj(self, item)));
+    return makeVector(null, vectorConj(self, item, vectorMeta(self)));
   });
   //@unit MapEntryType.popSlot effect: MapEntryType when: pop, popOf requires: MapEntryType,
   //@ vectorPopSlot
   MapEntryType.prototype.cljs$core$IStack$_pop$arity$1$LKEY = vectorPopSlot;
   //@unit MapEntryType.assocSlot effect: MapEntryType when: assoc, assocOf, assocSite,
-  //@ treeMapConjSlot requires: builtinSlot, conjMeta, makeVector, MapEntryType, outOfBounds,
-  //@ vectorAssoc, vectorConj
+  //@ treeMapConjSlot requires: builtinSlot, makeVector, MapEntryType, outOfBounds,
+  //@ vectorAssoc, vectorConj, vectorMeta
   MapEntryType.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) {
     if (typeof key !== "number") throw new Error("Vector key must be a number");
-    let store = self;
-    if (key >= 0 && key < 2) store = vectorAssoc(store, key, item);
-    else if (key === 2) store = vectorConj(store, item);
-    else outOfBounds();
-    return conjMeta(self, makeVector(null, store));
+    if (key >= 0 && key < 2) return makeVector(null, vectorAssoc(self, key, item, vectorMeta(self)));
+    if (key === 2) return makeVector(null, vectorConj(self, item, vectorMeta(self)));
+    outOfBounds();
   });
   //@unit MapEntryType.lookup effect: MapEntryType when: arrayMapContains, get, getOf, getSite,
   //@ getSite3 requires: builtinSlot, MapEntryType
@@ -7458,10 +7439,10 @@
   // A set's `-conj`, the sorted set's too (light-cljs-1068): itself where
   // it holds the item, else the set with it and its metadata, as `conj`
   // gave them before.
-  //@unit setConjSlot requires: builtinSlot, conjMeta, kindHooks, missing
+  //@unit setConjSlot requires: builtinSlot, kindHooks, missing, preserveMeta
   const setConjSlot = builtinSlot(function (self, item) {
     const built = kindHooks.conjSet(self, self, item);
-    return built === missing ? self : conjMeta(self, built);
+    return built === missing ? self : preserveMeta(self, built);
   });
   //@unit PersistentHashSetValue.conjSlot effect: PersistentHashSetValue when: conj, conjOf,
   //@ conjOwn, conjSite, treeMapSeqConstructor requires: PersistentHashSetValue, setConjSlot
@@ -7473,12 +7454,12 @@
   function hashSetDisjoin(self, ...keys) {
     return setDisjoin(self, self.entries$LKEY, keys);
   }
-  //@unit treeSetDisjoin requires: conjMeta, dissoc
+  //@unit treeSetDisjoin requires: dissoc, preserveMeta
   function treeSetDisjoin(self, key) {
     const map = self.treeMap$LKEY;
     let updated = dissoc(map, key);
     for (let i = 2; i < arguments.length; i++) updated = dissoc(updated, arguments[i]);
-    return updated === map ? self : conjMeta(self, new self.cljs$lang$cell$$LKEY(updated));
+    return updated === map ? self : preserveMeta(self, new self.cljs$lang$cell$$LKEY(updated));
   }
   // A set's `-disjoin` (light-cljs-1068), upstream's: a hash set's removes
   // the key from its members (`setDisjoin`), a sorted set's from its tree
@@ -8423,9 +8404,9 @@
   // EmptyList's: the list of the item onto it, with its metadata, and its
   // rest, which an empty list's count refuses, as `conj` and `pop` gave
   // them before.
-  //@unit listConjSlot requires: builtinSlot, conjMeta, listCons
+  //@unit listConjSlot requires: builtinSlot, listCons, preserveMeta
   const listConjSlot = builtinSlot(function (self, item) {
-    return conjMeta(self, listCons(item, self));
+    return preserveMeta(self, listCons(item, self));
   });
   //@unit ListValue.conjSlot effect: ListValue when: conj, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: listConjSlot, ListValue
@@ -10428,14 +10409,15 @@
   };
   //@unit empty requires: cellOf, collectionWithMeta, comparatorOf, emptyList, holdsVector,
   //@ isArrayMap, isCell, isChunkedCons, isEntryCell, isLazy, isTreeMap, isView, makeMap, makeSet,
-  //@ mapKinds, maps, mapTypes, meta, methodKeys, PersistentHashSetValue, preserveMeta,
-  //@ protocolHooks, queueFromArray, queues, recordTypeOf, setKinds, sets, treeSetOf, vector, viewOf
+  //@ makeVector, mapKinds, maps, mapTypes, meta, methodKeys, PersistentHashSetValue, preserveMeta,
+  //@ protocolHooks, queueFromArray, queues, recordTypeOf, setKinds, sets, treeSetOf, VectorCell,
+  //@ vectorMeta, viewOf
   function empty(value) {
     const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys[15], 1);
     if (method) return method.call(value, value);
     if (value == null) return null;
     if (recordTypeOf(value) !== undefined || isEntryCell(value)) return null;
-    if (holdsVector(value)) return preserveMeta(value, vector());
+    if (holdsVector(value)) return makeVector(null, new VectorCell(vectorMeta(value), 0, 5, [], [], null));
     if (maps.has(value)) return preserveMeta(value, makeMap(mapTypes[mapKinds.get(value)], isArrayMap(value) || isTreeMap(value) || Array.isArray(maps.get(value)) ? [] : {root: null, nil: null, length: 0}, mapKinds.get(value), comparatorOf(value)));
     // A sorted set's empty tree map keeps its comparator (light-cljs-1038).
     const tree = treeSetOf(value);
@@ -10502,7 +10484,7 @@
   }
   //@unit popPath requires: cellOf, count, holdsVector, makeVector, meta, methodKeys, next,
   //@ PersistentQueueValue, preserveMeta, protocolHooks, queueFromArray, queues, rest, seq,
-  //@ SubvecValue, vector, vectorPop, vectorStore
+  //@ SubvecValue, vector, vectorMeta, vectorPop, vectorStore
   // `pop`'s own path over the runtime's classes (`operationPaths`).
   function popPath(value) {
     const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys[58], 1);
@@ -10513,7 +10495,7 @@
       if (!store.cnt$LKEY) throw new Error("Can't pop empty vector");
       const slots = value.slots$LKEY;
       if (slots && value.v$LKEY !== undefined) return SubvecValue(meta(value), value.v$LKEY, slots.start, slots.end - 1, null);
-      return preserveMeta(value, makeVector(null, vectorPop(store)));
+      return makeVector(null, vectorPop(store, vectorMeta(value)));
     }
     if (queues.has(value)) {
       const q = value?.slots$LKEY;
@@ -12200,19 +12182,11 @@
     // A function here has metadata, or a protocol implementation.
     return typeof value === "function" ? (protocolHooks.fnWithMeta ?? kindHooks.withMetaFn)(value, metadata) : collectionWithMeta(value, metadata);
   }
-  //@unit preserveMeta requires: hostExt, meta, ownMeta, setMeta, slotFirst
-  // `result` with the metadata of `original` where it has some: read
-  // `original.meta$LKEY` directly when no `IMeta` extension or explicit
-  // `undefined` metadata applies (`!hostExt.imeta`), else fall back to `meta`
-  // (light-cljs-1116).
+  //@unit preserveMeta requires: setMeta, vectorMeta
+  // `result` with the metadata of `original` where it has some.
   function preserveMeta(original, result) {
-    if (slotFirst.on && !hostExt.imeta.on) {
-      const metadata = original.meta$LKEY;
-      if (metadata != null) setMeta(result, metadata);
-      return result;
-    }
-    const metadata = meta(original);
-    if (metadata != null || metadata === undefined && ownMeta(original)) setMeta(result, metadata);
+    const metadata = vectorMeta(original);
+    if (metadata !== null) setMeta(result, metadata);
     return result;
   }
   //@unit setMeta requires: hostExt
