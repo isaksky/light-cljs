@@ -1213,13 +1213,17 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
 
 ## After multi-key `disjPath` per-key fallback (`light-cljs-1218`, `7c1d5764` vs. `513d978a`)
 
-`disjPath` (`operationPaths.disj`, active under `setDeclarationDemand` in the
-demand-driven compiler/macro runtime and runtime test oracle) now reuses its
-initial `protocolHooks.builtin(value, methodKeys[54], 2)` lookup for the first
-key and falls back to `disj(r, k)` on subsequent keys whenever the per-key
-lookup returns falsy (matching `dissocPath` and repeated single-key `disj`),
-fixing the `TypeError: Cannot read properties of undefined (reading 'call')`
-thrown when a `specify!`-customised or `extend-type`-extended set's `-disjoin`
+Multi-key `disj` inside macros and demand-driven runtime sessions threw on
+customised sets; it now behaves like repeated single-key `disj`.
+
+Specifically, `disjPath` (`operationPaths.disj`, active under
+`setDeclarationDemand` in the demand-driven compiler/macro runtime and runtime
+test oracle) now reuses its initial
+`protocolHooks.builtin(value, methodKeys[54], 2)` lookup for the first key and
+falls back to `disj(r, k)` on subsequent keys whenever the per-key lookup
+returns falsy (matching `dissocPath` and repeated single-key `disj`), fixing
+the `TypeError: Cannot read properties of undefined (reading 'call')` thrown
+when a `specify!`-customised or `extend-type`-extended set's `-disjoin`
 returned a plain set, `nil`, or a non-set on 2-4 key `disj`. Slot-first
 multi-key `disjOf` on `master` (`513d978a`) already skips its single-call
 shortcut whenever `protocolHooks.builtin` returns a custom `-disjoin` (both
@@ -1231,22 +1235,33 @@ vs. clean `git archive` `master` `513d978a` (SHA-256 `1f4ff7d2ed4950b2...`),
 Node.js `v26.12.1`, Babashka `v1.13.230`:
 
 - **Sizes (load `66.71` / `46.65` unreserved):**
-  - `OUT_DIR/js_runtime.js` (`none`/`prepare`): `897,894 -> 897,883` raw
-    (`-11 B`), `214,950 -> 215,002` `gzip -9` (`+52 B`).
+  - Full runtime file `OUT_DIR/js_runtime.js` (`none`/`prepare`):
+    `897,894 -> 897,883` raw (`-11 B`), `214,950 -> 215,002` `gzip -9`
+    (`+52 B`; accepted as the compression cost of the per-key fallback in
+    `disjPath`, analogous to `1217`'s accepted `gzip -9` cost for
+    `fnWithMeta.print`).
   - Standard-namespaces ESM bundles (`prn`, `math`, `core-protocols`, `datafy`,
     `zip`, `data`, `all-five`, `baseline-log`, `unused-datafy`): all `9/9`
     byte-identical (`+0 B` raw and `gzip -9`).
   - Ratchet fixtures (`size_ratchet::emitted_sizes_stay_under_their_ceilings`):
     `0` fixtures grow raw at any level (`none` and `prepare`: all shrink `-11 B`
     raw; `advanced`: all unchanged `+0 B` raw; zero ceilings changed).
-  - Plain multi-key `disj` advanced output (both `(disj (into #{} (range 32)) 1 2 3 4)`
-    at `103,781 B` and `(disj (apply sorted-set (range 32)) 1 2 3 4)` at
-    `97,399 B`): byte-identical modulo per-build runtime key (`disjPath` is
-    unreferenced without `slotWrites` or `setDeclarationDemand`).
+  - Plain multi-key `disj` `advanced` output (both
+    `(disj (into #{} (range 32)) 1 2 3 4)` at `103,781 B` and
+    `(disj (apply sorted-set (range 32)) 1 2 3 4)` at `97,399 B`):
+    byte-identical apart from the per-build runtime key (`disjPath` is never
+    referenced without `slotWrites` or `setDeclarationDemand` hooks).
 - **11-round alternated runtime timings on plain hash and sorted sets
   (1-4 keys; 12 isolated + 12 mixed forward + 12 mixed reverse = `36` rows;
-  load `76.26 -> 118.17` unreserved; `36/36` identical checksums, `0/36`
-  non-overlapping slower):**
+  load `76.26 -> 118.17` unreserved; `36/36` identical checksums):**
+  - The no-slowdown conclusion rests on the fact that plain `advanced` output
+    is byte-identical apart from the per-build runtime key (`disjPath` is never
+    referenced without hooks). The unreserved timings below were collected
+    under heavy machine load (`76.26 -> 118.17`) and are too noisy to carry a
+    strong timing claim on their own (spreads up to ~7x within a single cell,
+    with some higher branch medians such as `fwd-disj3-sorted` at `1.233x` and
+    `iso-disj4-hash` at `1.140x`); they only show no clear slowdown (all `36`
+    min-max ranges overlap).
 
 | Case (`11` alternated rounds, load `76.26 -> 118.17`, unreserved) | `513d978a` median (min-max) ms | `7c1d5764` median (min-max) ms | Ratio |
 |---|---:|---:|---:|
