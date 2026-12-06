@@ -801,7 +801,7 @@ of its own (after light-cljs-1037's records).
   `apply`, and shared `cljs$core$IFn$_invoke$arity$0..21` dispatchers (with direct arity-21 slot
   calls preserving the 20-arg + rest-seq `IFn` protocol ABI, while protocol
   `(-invoke v a1 ... a20 tail)` calls route through `.call` and pass all 21
-  arguments literally, matching plain functions) once on the prototype instead of
+  arguments literally, matching a plain call `(f a1 ... a20 tail)`) once on the prototype instead of
   running `makeIFn` per `makeVar` call, so `Object.keys` is `[]`,
   `JSON.stringify` is `{}`, `(extend-type Var IFn ...)` on `Var.prototype` is
   now honored instead of being shadowed by per-instance own arity properties,
@@ -817,7 +817,7 @@ of its own (after light-cljs-1037's records).
   of running `makeIFn` per instance, forwarding arbitrary literal argument
   counts directly to `afn` while keeping direct arity-21 slot calls on the
   rest-seq ABI—protocol `(-invoke mf a1 ... a20 tail)` routes through `.call`
-  and passes all 21 arguments literally, matching plain functions—and `fnWithMeta.print`
+  and passes all 21 arguments literally, matching a plain call `(f a1 ... a20 tail)`—and `fnWithMeta.print`
   registers kind 46 with `printKind` so printing delegates to the wrapped
   function's `#object[...]` form—with `^{...}` when `*print-meta*` is on—rather
   than a `#js` object with 22 own arity keys; because the arity slots live on
