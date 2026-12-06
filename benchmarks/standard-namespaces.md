@@ -41,10 +41,10 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   `src/inference.rs`, and `src/emitter.rs` identical; SHA-256
   `3f8136e7d045ea23...`; 1-minute load `6.12` unreserved for the size re-check).
 - **light-cljs after direct `vecDirect` routing (`light-cljs-1203`):** release
-  V8 build at commit `902407e7` (`src/js_runtime.js`, `src/inference.rs`, and
-  `src/emitter.rs` identical; SHA-256 `eb063502a09c8bcb...`; 1-minute load
-  `237.90` unreserved for the size re-check, compared against `master`
-  `23b597d6`, SHA-256 `55b4a884f41f5969...`).
+  V8 build at commit `8ef73358` (`src/js_runtime.js`, `src/inference.rs`, and
+  `src/emitter.rs` identical; SHA-256 `240fe922ef1a6af0...`; 1-minute load
+  `2.79` unreserved for the size and timing checks, compared against `master`
+  `ca10c663`, SHA-256 `486fb3f6ffd3be23...`).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -118,27 +118,71 @@ non-function branch in `src/js_runtime.js` while `rt$varyMeta(...)` (left to
 ### After routing `vec` calls to `vecDirect` (`light-cljs-1203`)
 
 Re-measured with `bench.bb --only size --light-only` on the `light-cljs-1203`
-release V8 build at commit `902407e7` (SHA-256 `eb063502a09c8bcb...`,
-1-minute load `237.90` unreserved, verified against `master` `23b597d6`
-SHA-256 `55b4a884f41f5969...`); shadow-cljs `3.5.3` numbers are from the
+release V8 build at commit `8ef73358` (SHA-256 `240fe922ef1a6af0...`,
+1-minute load `2.79` unreserved, verified against `master` `ca10c663`
+SHA-256 `486fb3f6ffd3be23...`); shadow-cljs `3.5.3` numbers are from the
 baseline table above. `prn` (`28,747` raw / `8,606` `gzip -9`), `math`
 (`28,480` / `8,675`), `core-protocols` (`69,692` / `20,201`), `datafy`
 (`95,650` / `26,873`), `baseline-log` (`197` / `192`), and `unused-datafy`
-(`197` / `193`) are unchanged (`0` bytes difference). `data` drops `17,071`
-raw bytes (`4,020` `gzip -9`, `1,042 -> 942` runtime units) by eliminating
+(`197` / `193`) are unchanged (`0` bytes difference). `data` drops `16,392`
+raw bytes (`3,804` `gzip -9`, `1,042 -> 944` runtime units) by eliminating
 `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`,
-`TransientVectorCell`, and map/set transient helpers. `zip` grows by `140` raw
-bytes (`+38` `gzip -9`) and `all-five` grows by `139` raw bytes (`+18`
-`gzip -9`) because `clojure.zip/up` still retains `into` and map transients
-through `rt$seqToMap` (filed as `light-cljs-1210`), so keeping `vecDirect`
-alongside the still-kept `into` path nets `+139-140` raw bytes until
-`light-cljs-1210` lands.
+`TransientVectorCell`, and map/set transient helpers. `zip` grows by `653` raw
+bytes (`+198` `gzip -9`, single-file `117,974 / 118,000`) and `all-five` grows
+by `819` raw bytes (`+259` `gzip -9`, single-file `181,851 / 182,000`) because
+`vecDirect` carries its own direct walk (`611` bytes) plus conditional
+`makeMap.vec` (`175` bytes) and `makeSet.vec` (`165` bytes) kind hooks while
+`clojure.zip/up` still retains `into` and map transients through `rt$seqToMap`
+until `light-cljs-1210` lands.
 
 | Program | light-cljs after `1202` raw | light-cljs after (`light-cljs-1203`) raw | shadow-cljs raw | light-cljs after `1202` `gzip -9` | light-cljs after `gzip -9` | shadow-cljs `gzip -9` |
 |---|---:|---:|---:|---:|---:|---:|
-| `zip` | 117,561 | 117,701 | 97,037 | 30,545 | 30,583 | 20,782 |
-| `data` | 159,337 | 142,266 | 113,587 | 42,333 | 38,313 | 23,969 |
-| `all-five` | 181,433 | 181,572 | 121,229 | 49,063 | 49,081 | 26,295 |
+| `zip` | 117,561 | 118,214 | 97,037 | 30,545 | 30,743 | 20,782 |
+| `data` | 159,337 | 142,945 | 113,587 | 42,333 | 38,529 | 23,969 |
+| `all-five` | 181,433 | 182,252 | 121,229 | 49,063 | 49,322 | 26,295 |
+
+#### `vec` isolated and mixed-program timing (`8ef73358` vs. `ca10c663`, 7 alternated rounds, load `2.79` unreserved)
+
+Isolated-only `vec` timings were insufficient: an earlier `vecDirect` passed
+its own `push` callback to the shared `reduce`, which looked faster in isolated
+processes but made `reduce` polymorphic across `push` and `conjBangOwn` in
+programs calling both `vec` and `into` (slowing `(into [] (range 1000))` by
+`+60-75%`). Giving `vecDirect` its own walk eliminates the shared-`reduce`
+polymorphism. Measured with Node.js `v26.12.1` across 7 alternated rounds
+comparing release V8 binaries `ca10c663` (SHA-256 `486fb3f6ffd3be23...`) and
+`8ef73358` (SHA-256 `240fe922ef1a6af0...`):
+
+- **Isolated `vec` (22 cases):** every case is at parity or faster (`0.33x-1.00x`),
+  including `vec-3elem-30m` `573.1 -> 242.3 ms` (`0.42x`), `array-large`
+  `15.8 -> 5.3 ms` (`0.34x`), `str-large` `15.4 -> 5.1 ms` (`0.33x`),
+  `range-large` `5.0 -> 4.1 ms` (`0.81x`), `list-large` `9.6 -> 7.1 ms`
+  (`0.74x`), `set-large` `10.5 -> 7.7 ms` (`0.73x`), `map-large` `3.6 -> 2.9 ms`
+  (`0.82x`), `lazy-realized-large` `15.8 -> 13.5 ms` (`0.85x`), `vec-meta-small`
+  `135.6 -> 135.0 ms` (`1.00x`), and `vec-meta-large` `131.0 -> 129.9 ms`
+  (`0.99x`).
+- **Mixed programs (`vec`, `into`, `set`, `reduce`, `mapv`, `transduce` in one
+  process, three execution orders):**
+
+| Suite / case | `ca10c663` median (range) | `8ef73358` median (range) | Ratio |
+|---|---:|---:|---:|
+| Order A (`vec` warmed first): `into-range1000` | 37.45 ms (36.5-42.0) | 38.66 ms (37.6-40.1) | 1.03x |
+| Order A: `vec-range1000` | 38.23 ms (36.7-41.8) | 24.59 ms (24.1-25.5) | 0.64x |
+| Order A: `vec-list1000` | 43.89 ms (42.8-46.8) | 37.49 ms (37.1-38.3) | 0.85x |
+| Order A: `vec-lazy1000` | 33.94 ms (32.3-35.3) | 28.96 ms (28.5-29.8) | 0.85x |
+| Order A: `vec-set1000` | 9.93 ms (9.6-10.5) | 6.30 ms (6.3-6.4) | 0.63x |
+| Order A: `vec-map200` | 3.87 ms (3.7-4.2) | 3.36 ms (3.2-3.6) | 0.87x |
+| Order A: `vec-array1000` | 59.83 ms (58.7-61.2) | 13.33 ms (13.1-13.6) | 0.22x |
+| Order A: `reduce-range1000` | 23.70 ms (23.0-23.9) | 23.61 ms (22.9-24.4) | 1.00x |
+| Order A: `mapv-range1000` | 22.94 ms (22.5-24.1) | 23.11 ms (22.9-24.2) | 1.01x |
+| Order A: `transduce-r1000` | 42.02 ms (41.0-42.5) | 41.70 ms (41.1-42.3) | 0.99x |
+| Order A: `set-range200` | 21.43 ms (21.0-23.0) | 21.40 ms (21.1-21.8) | 1.00x |
+| Order B (`into`/`reduce` warmed first): `into-range1000` | 37.22 ms (36.0-38.9) | 37.50 ms (36.4-38.6) | 1.01x |
+| Order B: `into-after-vec` | 36.10 ms (35.3-37.3) | 35.88 ms (35.4-36.9) | 0.99x |
+| Order B: `vec-range1000` | 36.78 ms (36.4-38.3) | 21.87 ms (21.5-23.4) | 0.59x |
+| Order B: `vec-list1000` | 42.38 ms (42.0-43.0) | 35.22 ms (34.4-36.2) | 0.83x |
+| Order B: `vec-set1000` | 9.73 ms (9.7-11.1) | 5.98 ms (5.9-6.2) | 0.61x |
+| Order B: `vec-map200` | 4.21 ms (4.0-4.5) | 3.21 ms (3.1-3.3) | 0.76x |
+| Interleaved loop (`vec`/`into`/`reduce`/`mapv`/`transduce`/`set`) | 33.85 ms (33.6-36.4) | 30.48 ms (30.0-32.1) | 0.90x |
 
 ## Build time and Node.js load time (unreserved)
 
@@ -251,11 +295,11 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      with `rt$extendUserHost` keeping `1` unit (`1,071 B`). The remaining
      `+40,945 B` delta over `prn` comes from `defrecord` (`rt$defineType` /
      `rt$recordMethods`) plus `rt$arrayMapOfLiteral(...)`.
-3. **`zip` (after `light-cljs-1203`: raw `117,701` vs. `97,037`, `+20,664 B`; `gzip -9` `30,583` vs. `20,782`, `+9,801 B`; baseline `124,863` / `32,531`) — `withMeta` root FIXED in `light-cljs-1202`, `vec` root FIXED in `light-cljs-1203`:**
+3. **`zip` (after `light-cljs-1203`: raw `118,214` vs. `97,037`, `+21,177 B`; `gzip -9` `30,743` vs. `20,782`, `+9,961 B`; baseline `124,863` / `32,531`) — `withMeta` root FIXED in `light-cljs-1202`, `vec` root FIXED in `light-cljs-1203`:**
    - Baseline `--size-report`: `828` of `2,342` runtime units (`122,930` runtime bytes) driven by two independent roots:
      - `rt$withMeta` kept `202` units (`31,910 B`, including shared collection/seq units also reached by `rt$seq` and `rt$vec(...)`), pulling `fnWithMeta` -> `apply` (`2,538 B`), `applyDirect` (`1,376 B`), `applyFixed` (`816 B`), `ifnInvokeEntry` (`368 B`), `ifnPrototype` (`305 B`), `makeIFn`, `MetaFnCell`, and `applyTo`.
      - Fix (`light-cljs-1202`): at `advanced`, when `with-meta` is not replaced, `with-meta` calls, reader metadata (`ExprKind::WithMeta`), and constant-pool `Composite::WithMeta` entries whose target's inferred type contains neither `fn` nor `host` route through `collectionWithMeta`, `inference.rs` preserves non-function return types for `vec`/`set`/`with-meta` when core slots are runtime-only and no custom `IVector`/`ITransientCollection`/`ISet`/`IWithMeta` exists, and `vec`/`set` strip metadata through `collectionWithMeta` (deferring extended function targets to `protocolHooks.clearMeta`). `zip` drops from `124,845` to **`117,561` raw** (`-7,284 B`, `-7,302 B` vs. baseline) and from `32,526` to **`30,545` `gzip -9`** (`-1,981 B`), `828 -> 809` runtime units (`122,912 -> 115,639` runtime bytes), with `rt$collectionWithMeta(...)` keeping `51` units (`6,731 B`) and omitting `withMeta`, `fnWithMeta`, `apply`, `applyDirect`, `applyFixed`, `applyTo`, `makeIFn`, `MetaFnCell`, `ifnPrototype`, and `ifnInvokeEntry`.
-     - Fix (`light-cljs-1203`): at `advanced`, direct 1-arity `(vec x)` calls route through `vecDirect` when `vec` is not replaced, core slots are runtime-only, and the program defines no `IReduce` implementation and uses no `eduction`. In `zip`, `rt$vecDirect(...)` now keeps `42` units (`8,778 B`) and demands none of `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, or map/set transients. However, `clojure.zip/up` also reaches `into` and map transients through `rt$seqToMap(...)` (`109` units, `16,454 B`), which was previously hidden behind `rt$vec` in first-demand attribution; as a result, `zip` grows `+140` raw bytes (`+38` `gzip -9`, `809` units / `115,778` runtime bytes) until `seqToMap` is decoupled from `into` and map transients. Follow-up: **`light-cljs-1210`**.
+     - Fix (`light-cljs-1203`): at `advanced`, direct 1-arity `(vec x)` calls route through `vecDirect` when `vec` is not replaced, core slots are runtime-only, and the program defines no `IReduce` or `IIterable` implementation and uses no `eduction`. In `zip`, `rt$vecDirect(...)` now keeps `11` units (`1,718 B`, including `vecDirect` `611 B` and `makeMap.vec` `175 B`) and demands none of `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, or map/set transients. However, `clojure.zip/up` also reaches `into` and map transients through `rt$seqToMap(...)` (`145` units, `25,288 B`), which was previously hidden behind `rt$vec` in first-demand attribution; as a result, `zip` grows `+653` raw bytes (`+198` `gzip -9`, `810` units / `116,290` runtime bytes) until `seqToMap` is decoupled from `into` and map transients. Follow-up: **`light-cljs-1210`**.
 4. **`datafy` (after `light-cljs-1202`, unchanged in `1203`: raw `95,650` vs. `100,196`, `-4,546 B`; `gzip -9` `26,873` vs. `21,718`, `+5,155 B`; baseline `109,883` / `30,972`):**
    - After `light-cljs-1201` (`-14,231 B` raw, `-4,094 B` `gzip -9`,
      `809 -> 706` runtime units, `108,392 -> 94,180` runtime bytes;
@@ -269,15 +313,15 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
    - Remaining follow-ups: **`light-cljs-1204`** (lower fixed-arity `vary-meta`
      calls at `advanced`) and **`light-cljs-1206`** (decouple `Var` prototype
      from `makeVar` and `apply` when `Var` is only extended at `advanced`).
-5. **`data` (after `light-cljs-1203`: raw `142,266` vs. `113,587`, `+28,679 B`; `gzip -9` `38,313` vs. `23,969`, `+14,344 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1203`: raw `181,572` vs. `121,229`, `+60,343 B`; `gzip -9` `49,081` vs. `26,295`, `+22,786 B`; baseline `185,924` / `50,432`):**
+5. **`data` (after `light-cljs-1203`: raw `142,945` vs. `113,587`, `+29,358 B`; `gzip -9` `38,529` vs. `23,969`, `+14,560 B`; baseline `172,334` / `46,298`) and `all-five` (after `light-cljs-1203`: raw `182,252` vs. `121,229`, `+61,023 B`; `gzip -9` `49,322` vs. `26,295`, `+23,027 B`; baseline `185,924` / `50,432`):**
    - After `light-cljs-1201`, `light-cljs-1202`, and `light-cljs-1203` (`data`:
-     `1,149 -> 1,052 -> 1,042 -> 942` runtime units, `167,619 -> 156,006 ->
-     154,656 -> 137,629` runtime bytes; `-17,071 B` raw / `-4,020 B` `gzip -9`
-     in `1203` as `rt$vecDirect(...)` takes `8` units / `944 B` and drops
+     `1,149 -> 1,052 -> 1,042 -> 944` runtime units, `167,619 -> 156,006 ->
+     154,656 -> 138,306` runtime bytes; `-16,392 B` raw / `-3,804 B` `gzip -9`
+     in `1203` as `rt$vecDirect(...)` takes `10` units / `1,621 B` and drops
      `vec`, `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`,
      `TransientVectorCell`, and map/set transient helpers; `all-five`:
-     `1,231 -> 1,211 -> 1,211` units, `177,209 -> 172,689 -> 172,731 -> 172,871`
-     runtime bytes, `+139 B` raw / `+18 B` `gzip -9` in `1203` because
+     `1,231 -> 1,211 -> 1,213` units, `177,209 -> 172,689 -> 172,731 -> 173,549`
+     runtime bytes, `+819 B` raw / `+259 B` `gzip -9` in `1203` because
      `clojure.zip/up` still retains `into` via `rt$seqToMap` until
      `light-cljs-1210`), the remaining size comes from (baseline `--size-report` roots):
      - `rt$remove(...)` (`99` units, `14,133 B` in `data` / `13,726 B` in `all-five`): `remove` delegates to `filter`, whose single unit unconditionally requires 1-arity transducer units (`transform`, `reducingFunction`, `fixedFn1`, `fixedFn2`) and chunked-sequence/range units (`ChunkedCons`, `ArrayChunkCell`, `RangeCell`, `IntegerRangeCell`, `forceRangeChunk`, `ownedChunkFirst`, `ownedChunkRest`) even when only 2-arity `(remove nil? ...)` is called. Follow-up: **`light-cljs-1205`**.
