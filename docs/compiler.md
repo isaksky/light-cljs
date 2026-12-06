@@ -1687,6 +1687,26 @@ ClojureScript's `ArrayChunk.-reduce` (`cljs/core.cljs:3719-3723`) calls
   (for example, `(vec (chunk b))` returns `[1 2]`, whereas upstream
   ClojureScript pads the result to capacity 32 with `nil`).
 
+**Why these differences are kept (decided 2026-12-06):** we treat the upstream
+behaviour as a bug in ClojureScript, not as a design to follow. Upstream's
+`ArrayChunk` is inconsistent with itself: its `-count` returns `end - off` and
+its bounds-checked `-nth` refuses indexes past `end`, while its `-reduce`
+calls `(array-reduce arr f start off)`, which walks to the end of the whole
+backing array and never reads `end`. So a chunk that counts 2 elements reduces
+over 4, and a chunk taken from a 32-slot chunk buffer holding 2 items reduces
+over 32. Upstream's own chunked sequence walks go through `count` and `nth`,
+so the mismatch only shows when a chunk is reduced directly, which is rare.
+
+The upstream comparison tests record this behaviour for the pinned 1.12.134
+release, and it was re-checked on 2026-12-06 against upstream `master` at
+`0e692e66` (2026-11-30) by reading the source, not by running it
+(`src/main/cljs/cljs/core.cljs`: `ArrayChunk` at lines 3701-3723 and
+`array-reduce` from line 1570); `-reduce` still ignores `end` there. The upstream issue tracker was not searched for an existing
+report. If upstream fixes `-reduce` to respect `end`, the three differences
+disappear and the known-difference entries in the upstream comparison tests
+(`reference_case_envelope` in `tests/execution.rs` and the override in
+`tests/compiler/sequence_bodies.rs`) should be removed.
+
 ### Transducers
 
 `transduce` supports both three- and four-argument forms; `completing` adds
