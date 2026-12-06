@@ -230,13 +230,9 @@ fn ifn_types_and_multimethods_handle_20_to_25_literal_and_applied_args() {
                         [20 1 20] [21 1 21] [25 1 25] [20 1 20] [21 1 21] [25 1 25]]
               exp-dt [[:dt 20 1 20] [:dt 21 1 21] [:dt 22 1 22] [:dt 25 1 25]
                       [:dt 20 1 20] [:dt 21 1 21] [:dt 25 1 25] [:dt 20 1 20] [:dt 21 1 21] [:dt 25 1 25]]
-              ;; Pre-existing on master (light-cljs-1229): overloaded variadic IFn deftypes
-              ;; lose `this`/`tag` in the variadic arm and do not reject under-arity calls.
-              ;; Assert only rest count and last element here rather than pinning `tag = nil`.
-              exp-over [[19 20] [20 21] [21 22] [24 25]
-                        [19 20] [20 21] [24 25]
-                        [19 20] [20 21] [24 25]]
-              over-tail #(mapv (fn [r] (subvec r 3)) (probe-var %))
+              exp-over [[:over :do 1 19 20] [:over :do 1 20 21] [:over :do 1 21 22] [:over :do 1 24 25]
+                        [:over :do 1 19 20] [:over :do 1 20 21] [:over :do 1 24 25]
+                        [:over :do 1 19 20] [:over :do 1 20 21] [:over :do 1 24 25]]
               exp-rec [[:rec 20 1 20] [:rec 21 1 21] [:rec 22 1 22] [:rec 25 1 25]
                        [:rec 20 1 20] [:rec 21 1 21] [:rec 25 1 25] [:rec 20 1 20] [:rec 21 1 21] [:rec 25 1 25]]
               exp-rfix [[:20 1 20] [:21+ 1 20 [21 22]] [:20 1 20] [:21+ 1 20 [21]] [:21+ 1 20 [21 22 23 24 25]]
@@ -249,7 +245,7 @@ fn ifn_types_and_multimethods_handle_20_to_25_literal_and_applied_args() {
           (pr-str
             [(= exp-rvar (probe-var r-var) (probe-var (with-meta r-var {:m 1})) (probe-var #'r-var))
              (= exp-dt (probe-var dt-var) (probe-var #'dt-var))
-             (= exp-over (over-tail dt-over) (over-tail #'dt-over))
+             (= exp-over (probe-var dt-over) (probe-var #'dt-over))
              (= exp-rec (probe-var rec-var) (probe-var (with-meta rec-var {:m 1})) (probe-var #'rec-var))
              (= exp-rfix (probe-fix r-fix) (probe-fix (with-meta r-fix {:m 1})) (probe-fix #'r-fix))
              (= exp-recfix (probe-fix rec-fix) (probe-fix (with-meta rec-fix {:m 1})) (probe-fix #'rec-fix))
