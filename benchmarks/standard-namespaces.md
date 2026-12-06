@@ -742,7 +742,7 @@ maps non-header lines 1:1; manifest `when:`/`unless:` selection runs only at
 
 - **Standalone 2-arity `remove` (`(first (remove odd? '(1 2 3 4)))`):** drops
   **`17,164` raw bytes** (`40,579 -> 23,415`, single-file fixture `23,420 B`,
-  ceiling `24,000`) and **`4,255` `gzip -9` bytes** (`10,305 -> 6,050`), cutting
+  ceiling `23,600`) and **`4,255` `gzip -9` bytes** (`10,305 -> 6,050`), cutting
   the runtime slice from `266` of `2,356` units (`40,380` runtime bytes) to
   `174` of `2,361` units (`23,216` runtime bytes) by selecting `removeSeq` ->
   `filterSeq.unchunked` and omitting `complement`/`apply`, transducer units
@@ -752,7 +752,7 @@ maps non-header lines 1:1; manifest `when:`/`unless:` selection runs only at
   `chunkCons`, `ownedChunkFirst`, `ownedChunkRest`).
 - **Standalone 2-arity `filter` (`(first (filter odd? '(1 2 3 4)))`):** drops
   **`10,413` raw bytes** (`33,703 -> 23,290`, single-file fixture `23,295 B`,
-  ceiling `24,000`) and **`2,448` `gzip -9` bytes** (`8,464 -> 6,016`), cutting
+  ceiling `23,400`) and **`2,448` `gzip -9` bytes** (`8,464 -> 6,016`), cutting
   the runtime slice from `253` to `173` units (`33,504 -> 23,091` runtime
   bytes).
 - **Both-arity, 1-arity-only, and value-use `filter` programs (`+0 B` growth):**
