@@ -1094,7 +1094,10 @@ The deliberate differences between a dev build (and the session) and a
   a removed hook function stops being one (as does one whose definition loses
   its `^:dev/...` flag). Vars defined only at the REPL are kept across
   reloads, whereas a file-defined Var redefined at the REPL is still removed
-  when the source file deletes it.
+  when the source file deletes it. If a reloaded file compiles cleanly but
+  throws at run time on a connected page (under `watch` or a page REPL
+  `:reload`), the compiler has already committed the file while the page ran
+  only the forms before the throw.
 - Redefining a record or type creates a new constructor; old instances
   keep their methods and saved factories follow the new Var. Redefining a
   protocol keeps existing extensions usable. `defmulti` keeps its existing

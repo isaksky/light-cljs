@@ -896,6 +896,9 @@ pub(crate) struct EngineBinding {
     /// last checked for elision, by identity (`crate::compiler_bootstrap`).
     pub(crate) elidable_sizes: std::rc::Rc<crate::compiler_bootstrap::ElidableSizes>,
     pub(crate) session: Option<std::rc::Rc<crate::compilation_session::CompilationSession>>,
+    /// When `Some`, records `(namespace, name)` of every source macro declared
+    /// during the current interactive form analysis (for reload rollback).
+    recorded_macros: Option<Vec<(String, String)>>,
     pub(crate) session_ref: std::rc::Weak<crate::compilation_session::CompilationSession>,
     pub(crate) expansions: std::rc::Rc<std::cell::Cell<usize>>,
     pub(crate) generated_nodes: std::rc::Rc<std::cell::Cell<usize>>,
@@ -995,6 +998,7 @@ impl EngineBinding {
             reader_environment: self.reader_environment.clone(),
             elidable_sizes: self.elidable_sizes.clone(),
             session: None,
+            recorded_macros: None,
             session_ref: self
                 .session_handle()
                 .map_or_else(std::rc::Weak::new, |s| std::rc::Rc::downgrade(&s)),
@@ -3277,12 +3281,29 @@ impl MacroHost {
             .is_some_and(|names| !names.is_empty())
     }
 
+    /// Start recording `(namespace, name)` of every source macro declared
+    /// until [`Self::take_recorded_macros`].
+    pub(crate) fn begin_recording_macros(&mut self) {
+        self.engine.recorded_macros = Some(Vec::new());
+    }
+
+    /// Stop recording source macros and return those declared since
+    /// [`Self::begin_recording_macros`].
+    pub(crate) fn take_recorded_macros(&mut self) -> Vec<(String, String)> {
+        self.engine.recorded_macros.take().unwrap_or_default()
+    }
+
     /// Declare the source macro `key` (`namespace/name`).
     pub(crate) fn insert_javascript_macro(
         &mut self,
         key: String,
         declaration: crate::compiler_bootstrap::CompiledMacro,
     ) {
+        if let Some(recorded) = &mut self.engine.recorded_macros
+            && let Some((namespace, name)) = key.split_once('/')
+        {
+            recorded.push((namespace.to_owned(), name.to_owned()));
+        }
         if !self.tables.javascript_macros.contains_key(&key)
             && let Some((namespace, name)) = key.split_once('/')
         {
@@ -3347,17 +3368,42 @@ impl MacroHost {
         namespace: &str,
         saved: SavedNamespaceMacros,
     ) {
-        let _ = self.take_namespace_macros(namespace);
-        if saved.0.is_empty() {
+        self.restore_namespace_macros_keeping(namespace, saved, &std::collections::HashSet::new());
+    }
+
+    /// Restore macros previously taken by [`Self::take_namespace_macros`] while
+    /// keeping the newly declared definitions of macros in `keep` (from forms
+    /// that already executed before a runtime throw). Macros declared after the
+    /// throw are discarded, and macros not in `keep` (including those deleted
+    /// by the new file) keep their saved definitions.
+    pub(crate) fn restore_namespace_macros_keeping(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceMacros,
+        keep: &std::collections::HashSet<String>,
+    ) {
+        let current = self.take_namespace_macros(namespace);
+        let mut entries: Vec<SavedMacroEntry> = current
+            .0
+            .into_iter()
+            .filter(|entry| keep.contains(&entry.name))
+            .collect();
+        entries.extend(
+            saved
+                .0
+                .into_iter()
+                .filter(|entry| !keep.contains(&entry.name)),
+        );
+        if entries.is_empty() {
             return;
         }
-        let mut names = Vec::with_capacity(saved.0.len());
+        let mut names = Vec::with_capacity(entries.len());
         for SavedMacroEntry {
             name,
             declaration,
             binding,
             source_kind,
-        } in saved.0
+        } in entries
         {
             let key = format!("{namespace}/{name}");
             if let Some(declaration) = declaration {
