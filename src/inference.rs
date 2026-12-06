@@ -952,9 +952,9 @@ pub struct ProgramFacts {
     implements_transient: bool,
     /// Some program type, `reify`, or `extend-type` implements `IWithMeta`.
     implements_with_meta: bool,
-    /// Some program type, `reify`, or `extend-type` implements `IReduce`, or
-    /// the program references `eduction` / `Eduction` (whose transducer sees
-    /// the reduction accumulator).
+    /// Some program type, `reify`, or `extend-type` implements `IReduce` or
+    /// `IIterable`, or the program references `eduction` / `Eduction` (whose
+    /// transducer sees the reduction accumulator).
     implements_reduce: bool,
     globals: Vec<Definition>,
     /// Type globals the program implements `ILookup` on (in the definition
@@ -1273,7 +1273,8 @@ impl ProgramFacts {
                             implements_set |= implements("ISet")(method);
                             implements_transient |= implements("ITransientCollection")(method);
                             implements_with_meta |= implements("IWithMeta")(method);
-                            implements_reduce |= implements("IReduce")(method);
+                            implements_reduce |=
+                                implements("IReduce")(method) || implements("IIterable")(method);
                         }
                     }
                 }
@@ -1292,7 +1293,8 @@ impl ProgramFacts {
                             implements_set |= implements("ISet")(method);
                             implements_transient |= implements("ITransientCollection")(method);
                             implements_with_meta |= implements("IWithMeta")(method);
-                            implements_reduce |= implements("IReduce")(method);
+                            implements_reduce |=
+                                implements("IReduce")(method) || implements("IIterable")(method);
                         }
                     }
                 }
@@ -1325,7 +1327,8 @@ impl ProgramFacts {
                                     implements_transient |=
                                         implements("ITransientCollection")(method);
                                     implements_with_meta |= implements("IWithMeta")(method);
-                                    implements_reduce |= implements("IReduce")(method);
+                                    implements_reduce |=
+                                implements("IReduce")(method) || implements("IIterable")(method);
                                 }
                             }
                             if emitted[index] {
@@ -1706,8 +1709,8 @@ impl ProgramFacts {
     }
 
     /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
-    /// `IReduce`, or the program references `eduction` / `Eduction` (whose
-    /// transducer sees the reduction accumulator).
+    /// `IReduce` or `IIterable`, or the program references `eduction` /
+    /// `Eduction` (whose transducer sees the reduction accumulator).
     pub fn implements_reduce(&self) -> bool {
         self.implements_reduce
     }

@@ -13302,18 +13302,51 @@
     if (isVector(value)) return typeof value === "function" ? protocolHooks.clearMeta(value, null) : collectionWithMeta(value, null);
     return into(vector(), value);
   }
-  //@unit vecDirect requires: collectionWithMeta, isMapEntry, isVector, keyProtocol, makeVector,
-  //@ reduce, valProtocol
-  const vecDirect = (() => {
-    const push = (a, x) => (a[a.length] = x, a);
-    push.cljs$core$IFn$_invoke$arity$2 = push;
-    return value => {
-      if (value != null && value.cljs$lang$kind$$LKEY === 1 && value.cnt$LKEY !== undefined) return value.meta$LKEY === null ? value : collectionWithMeta(value, null);
-      if (isMapEntry(value)) return makeVector([keyProtocol(value), valProtocol(value)]);
-      if (isVector(value)) return collectionWithMeta(value, null);
-      return makeVector(reduce(push, [], value));
-    };
-  })();
+  //@unit vecDirect requires: collectionWithMeta, first, isMapEntry, isVector, keyProtocol,
+  //@ kindHooks, makeVector, next, seq, valProtocol
+  function vecDirect(value) {
+    const k = value?.cljs$lang$kind$$LKEY;
+    if (k === 1 && "cnt$LKEY" in value) return value.meta$LKEY === null ? value : collectionWithMeta(value, null);
+    if (isMapEntry(value)) return makeVector([keyProtocol(value), valProtocol(value)]);
+    if (isVector(value)) return collectionWithMeta(value, null);
+    let out;
+    if (k >= 28 && k <= 30 && (out = kindHooks.vecMap?.(value))) ;
+    else if (k === 33 && (out = kindHooks.vecSet?.(value))) ;
+    else if (Array.isArray(value) || typeof value === "string") {
+      out = new Array(value.length);
+      for (let i = 0; i < out.length; i++) out[i] = value[i];
+    } else if (k === 18 && value.step$LKEY === null && value.arr$LKEY) {
+      out = value.arr$LKEY.slice(value.off$LKEY);
+    } else {
+      out = [];
+      let n = 0;
+      if (value?.integer$LKEY) {
+        for (let x = value.first$LKEY, e = value.end$LKEY, d = value.step$LKEY; d > 0 ? x < e : x > e; x += d) out[n++] = x;
+      } else {
+        for (let s = seq(value); s !== null; s = next(s)) out[n++] = first(s);
+      }
+    }
+    return makeVector(out);
+  }
+  //@unit makeMap.vec effect: ArrayMapCell, HashMapCell, makeMap, PersistentArrayMapValue,
+  //@ PersistentHashMapValue, treeMapConstructor when: vecDirect requires: kindHooks, mapEntry,
+  //@ mapPairs
+  kindHooks.vecMap = v => {
+    const s = v.slots$LKEY?.arr, a = s || mapPairs(v);
+    if (!a) return 0;
+    const l = s ? v.slots$LKEY.cnt * 2 : a.length, o = new Array(l >> 1);
+    for (let i = 0; i < l; i += 2) o[i >> 1] = mapEntry(a[i], a[i + 1]);
+    return o;
+  };
+  //@unit makeSet.vec effect: HashSetCell, makeSet, PersistentHashSetValue when: vecDirect requires:
+  //@ collectionTraversal, kindHooks, setKinds
+  kindHooks.vecSet = v => {
+    const e = v.entries$LKEY;
+    if (!e) return 0;
+    const a = Array.isArray(e) ? e : collectionTraversal(e, setKinds.get(v)), o = new Array(a.length);
+    for (let i = 0; i < o.length; i++) o[i] = a[i].key;
+    return o;
+  };
   //@unit concatTwo requires: chunkCons, chunkFirst, chunkRest, cons, first, isChunkedSeq,
   //@ lazySequence, rest, seq
   function concatTwo(x, y) {
