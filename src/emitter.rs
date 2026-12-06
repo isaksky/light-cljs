@@ -2560,6 +2560,9 @@ struct Emitter<'a, 's> {
     reify_receivers: Vec<RecurTargetId>,
     capture_resets: Vec<RecurTargetId>,
     field_resets: Vec<RecurTargetId>,
+    /// Stable locals known to satisfy `typeof local !== "function"` in the
+    /// active branch of an enclosing `(if (implements? IWithMeta local) ...)`.
+    non_fn_locals: Vec<LocalId>,
     /// Whether this emission emitted any raw `js*` template.
     has_raw_js: bool,
     /// Below `Advanced`: whether any emitted expression requires the runtime.
@@ -2933,6 +2936,7 @@ impl<'a, 's> Emitter<'a, 's> {
             reify_receivers: Vec::new(),
             capture_resets: Vec::new(),
             field_resets: Vec::new(),
+            non_fn_locals: Vec::new(),
             has_raw_js: false,
             needs_runtime: false,
             returned_definition: None,
@@ -4962,6 +4966,11 @@ impl<'a, 's> Emitter<'a, 's> {
         if self.replaced_core.is_none() || self.replaced("withMeta") {
             return false;
         }
+        if let ExprKind::Local(local) = self.program.exprs[value.0].kind
+            && self.non_fn_locals.contains(&local)
+        {
+            return true;
+        }
         let Some(inference) = self.inference else {
             return false;
         };
@@ -4969,6 +4978,66 @@ impl<'a, 's> Emitter<'a, 's> {
             .ty(value)
             .intersection(Type::FN.union(Type::HOST))
             .is_never()
+    }
+
+    /// When `test` is `(implements? IWithMeta local)` (or its negation via
+    /// `not`), and core protocol slots are runtime-only with neither
+    /// `implements?` nor `IWithMeta` replaced, no plain JavaScript function
+    /// (`typeof === "function"`) satisfies `IWithMeta` (a `MetaFnCell` has
+    /// `typeof === "object"` and `collectionWithMeta` already dispatches it
+    /// through `kindHooks.withMetaFn`). Returns `(local, negated)` when `local`
+    /// is stable in the enclosing scope.
+    fn implements_with_meta_local(&mut self, mut test: ExprId) -> Option<(LocalId, bool)> {
+        if self.replaced_core.is_none() {
+            return None;
+        }
+        let inference = self.inference?;
+        let facts = inference.facts();
+        if !facts.core_slots_runtime_only()
+            || facts.replaced(crate::CoreFnId::Implements)
+            || facts.replaced(crate::CoreFnId::IWithMeta)
+        {
+            return None;
+        }
+        let not_replaced = facts.replaced(crate::CoreFnId::Not);
+        let mut negated = false;
+        for _ in 0..8 {
+            match &self.program.exprs[test.0].kind {
+                ExprKind::BooleanHint(inner)
+                | ExprKind::DefinitionTest { value: inner, .. }
+                | ExprKind::NamespaceView { value: inner, .. } => test = *inner,
+                ExprKind::Do(items) if items.len() == 1 => test = items[0],
+                ExprKind::Call { callee, args }
+                    if args.len() == 1
+                        && matches!(
+                            self.program.exprs[callee.0].kind,
+                            ExprKind::CoreFn(crate::CoreFnId::Not)
+                        )
+                        && !not_replaced =>
+                {
+                    negated = !negated;
+                    test = args[0];
+                }
+                ExprKind::Call { callee, args }
+                    if args.len() == 2
+                        && matches!(
+                            self.program.exprs[callee.0].kind,
+                            ExprKind::CoreFn(crate::CoreFnId::Implements)
+                        )
+                        && matches!(
+                            self.program.exprs[args[0].0].kind,
+                            ExprKind::CoreFn(crate::CoreFnId::IWithMeta)
+                        ) =>
+                {
+                    let ExprKind::Local(local) = self.program.exprs[args[1].0].kind else {
+                        return None;
+                    };
+                    return self.stable_local(local).then_some((local, negated));
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Whether `cljs.core/vec` calls at `Advanced` may route to `vecDirect`
@@ -6216,6 +6285,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.output.push_str("}\n");
             }
             ExprKind::If { test, yes, no } => {
+                let guard = self.implements_with_meta_local(*test);
                 let head = self.lift_head(*test);
                 self.indentation();
                 self.output.push_str("if (");
@@ -6223,12 +6293,24 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.output.push_str(") {\n");
                 self.head_written(head);
                 self.indent += 1;
+                if let Some((local, false)) = guard {
+                    self.non_fn_locals.push(local);
+                }
                 self.emit(*yes, context);
+                if matches!(guard, Some((_, false))) {
+                    self.non_fn_locals.pop();
+                }
                 self.indent -= 1;
                 self.indentation();
                 self.output.push_str("} else {\n");
                 self.indent += 1;
+                if let Some((local, true)) = guard {
+                    self.non_fn_locals.push(local);
+                }
                 self.emit(*no, context);
+                if matches!(guard, Some((_, true))) {
+                    self.non_fn_locals.pop();
+                }
                 self.indent -= 1;
                 self.indentation();
                 self.output.push_str("}\n");
@@ -8518,12 +8600,25 @@ impl<'a, 's> Emitter<'a, 's> {
             ExprKind::InstanceOf { .. } => self.instance_of_value(id),
             ExprKind::Property { .. } | ExprKind::MethodCall { .. } => self.member_value(id),
             ExprKind::If { test, yes, no } => {
+                let guard = self.implements_with_meta_local(*test);
                 self.output.push('(');
                 self.condition(*test);
                 self.output.push_str(" ? ");
+                if let Some((local, false)) = guard {
+                    self.non_fn_locals.push(local);
+                }
                 self.value(*yes);
+                if matches!(guard, Some((_, false))) {
+                    self.non_fn_locals.pop();
+                }
                 self.output.push_str(" : ");
+                if let Some((local, true)) = guard {
+                    self.non_fn_locals.push(local);
+                }
                 self.value(*no);
+                if matches!(guard, Some((_, true))) {
+                    self.non_fn_locals.pop();
+                }
                 self.output.push(')');
             }
             ExprKind::ThisAs { .. } => {

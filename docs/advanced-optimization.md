@@ -1636,7 +1636,26 @@ collection's host-facing methods only where it builds another kind of seq.
   `with-meta` (for built-in classes, and for records/objects when no type
   implements `IWithMeta`). Sites whose target may be a function or host value,
   first-class `with-meta` values, and replaced `with-meta` keep `withMeta` and
-  `fnWithMeta`. For `vec` (`light-cljs-1203`), at `Advanced` when `vec` is not
+  `fnWithMeta`. For `vary-meta` (`light-cljs-1204`), at `Advanced` when
+  `vary-meta`, `with-meta`, and `meta` are not replaced and `vary-meta` does
+  not escape as a value (or appear at an unlowered arity outside `2..=21`
+  arguments), `lower_vary_meta` in `src/application.rs` rewrites fixed-arity
+  `(vary-meta x f a1 ... an)` before inference, rapid type analysis, and call
+  shapes into single-evaluation `(with-meta x' (f' (meta x') a1' ... an'))`
+  (binding impure/mutable operands in left-to-right order and evaluating
+  `(meta x')` before dereferencing an arbitrary `f`), so immutable callees such
+  as unreplaced `assoc` stay in callee position (`rt$assocSite`) instead of
+  escaping as a `NameUse::Value` root and `rt$varyMeta` is omitted. When core
+  protocol slots are runtime-only and neither `implements?` nor `IWithMeta` is
+  replaced, stable locals in the matching branch of `(if (implements? IWithMeta
+  local) ...)` (and its `not` negation) are also known not to be plain
+  JavaScript functions (`typeof !== "function"`; `MetaFnCell` has
+  `typeof === "object"` and `collectionWithMeta` already dispatches it through
+  `kindHooks.withMetaFn`), so `Emitter::non_function_with_meta` routes their
+  `with-meta` through `collectionWithMeta` without retaining `withMeta` or
+  `fnWithMeta`. Programs where `vary-meta`, `with-meta`, or `meta` is replaced
+  or where `vary-meta` escapes as a value keep `rt$varyMeta` without paying for
+  both forms. For `vec` (`light-cljs-1203`), at `Advanced` when `vec` is not
   replaced, core protocol slots are runtime-only
   (`ProgramFacts::core_slots_runtime_only`), and no emitted program code
   implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable` or references

@@ -1280,3 +1280,90 @@ fn var_extend_only_and_datafy_drop_make_var_at_advanced() {
         assert_eq!(printed(&prepared.emit_js()), fixture.printed);
     }
 }
+
+/// light-cljs-1204: lowering fixed-arity `(vary-meta x f a1 ... an)` at
+/// `Advanced` eliminates `varyMeta`, `withMeta`, `fnWithMeta`, `MetaFnCell`,
+/// `fnWithMeta.meta`, and escaped `rt$assoc` value roots in `clojure-datafy`
+/// and `std-all-five` (and drops `apply` in `clojure-datafy`), while keeping
+/// `varyMeta` without paying for both forms when `vary-meta` escapes as a value
+/// (`vary-meta-as-value`).
+#[test]
+fn clojure_datafy_and_all_five_drop_vary_meta_and_escaped_assoc_at_advanced() {
+    use light_cljs::runtime_slice::NameUse;
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+
+    for name in ["clojure-datafy", "std-all-five"] {
+        let fixture = NAMESPACE_FIXTURES
+            .iter()
+            .find(|fixture| fixture.name == name)
+            .unwrap();
+        let prepared = prepare_application(
+            &namespace_program(fixture),
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+        );
+        let report = prepared.retention();
+        let units: Vec<&str> = report
+            .units
+            .iter()
+            .map(|entry| manifest.unit(entry.unit).name)
+            .collect();
+        for expected in ["collectionWithMeta", "assocSite", "meta"] {
+            assert!(
+                units.contains(&expected),
+                "{name}: expected `{expected}` in slice:\n{report}"
+            );
+        }
+        for forbidden in [
+            "varyMeta",
+            "withMeta",
+            "fnWithMeta",
+            "MetaFnCell",
+            "fnWithMeta.meta",
+        ] {
+            assert!(
+                !units.contains(&forbidden),
+                "{name}: should omit `{forbidden}`:\n{report}"
+            );
+        }
+        if name == "clojure-datafy" {
+            for forbidden in ["apply", "applyDirect", "applyFixed"] {
+                assert!(
+                    !units.contains(&forbidden),
+                    "{name}: should omit `{forbidden}`:\n{report}"
+                );
+            }
+            assert!(
+                !report
+                    .roots
+                    .iter()
+                    .any(|root| root.name.binding == "assoc" && root.used == NameUse::Value),
+                "{name}: should not root `rt$assoc` as an escaped value:\n{report}"
+            );
+        }
+        assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+    }
+
+    let kept_fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "vary-meta-as-value")
+        .unwrap();
+    let kept = prepare_application(
+        &namespace_program(kept_fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let kept_report = kept.retention();
+    let kept_units: Vec<&str> = kept_report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    assert!(
+        kept_units.contains(&"varyMeta"),
+        "vary-meta-as-value should keep `varyMeta`:\n{kept_report}"
+    );
+    assert!(
+        !kept_units.contains(&"assocSite"),
+        "vary-meta-as-value should not also pull `assocSite`:\n{kept_report}"
+    );
+    assert_eq!(printed(&kept.emit_js()), kept_fixture.printed);
+}

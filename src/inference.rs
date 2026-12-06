@@ -958,6 +958,8 @@ pub struct ProgramFacts {
     /// `IIterable`, or the program emits `eduction` / `Eduction` /
     /// `array-chunk` / `chunk`.
     implements_reduce: bool,
+    /// Emitted code references `cljs.core/vary-meta`.
+    has_vary_meta: bool,
     globals: Vec<Definition>,
     /// Type globals the program implements `ILookup` on (in the definition
     /// or with `extend-type`).
@@ -1070,6 +1072,7 @@ impl ProgramFacts {
         let mut implements_with_meta = !full;
         let mut implements_reduce = !full;
         let mut has_chunk_op = false;
+        let mut has_vary_meta = false;
         // Assigning a property of a core value (`PersistentHashMap.fromArrays`)
         // counts as replacing it. Returns whether a core operation was marked
         // and, in lightweight mode, records global assignments so compaction
@@ -1307,6 +1310,9 @@ impl ProgramFacts {
                 ExprKind::Global(_) => (),
                 kind => {
                     match kind {
+                        ExprKind::CoreFn(CoreFnId::VaryMeta) if full && emitted[index] => {
+                            has_vary_meta = true;
+                        }
                         ExprKind::CoreFn(
                             CoreFnId::Eduction
                             | CoreFnId::EductionType
@@ -1621,6 +1627,7 @@ impl ProgramFacts {
             implements_transient,
             implements_with_meta,
             implements_reduce,
+            has_vary_meta,
             globals,
             lookups,
             top: top_positions,
@@ -1751,6 +1758,11 @@ impl ProgramFacts {
     /// `chunk-first` / `chunk`.
     pub fn implements_reduce(&self) -> bool {
         self.implements_reduce
+    }
+
+    /// Whether any emitted expression references `cljs.core/vary-meta`.
+    pub fn has_vary_meta(&self) -> bool {
+        self.has_vary_meta
     }
 
     /// Whether the table's description of calls of `core` holds: the program
