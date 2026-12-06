@@ -1210,3 +1210,52 @@ Measured in one resident Java Virtual Machine (`975.7 MB` process peak memory) a
      - `rt$apply(...)` (`155` units, `25,108 B` in `data`, where `clojure.data` calls `(apply max (keys m))` and `(apply max-key ...)`; `36` units, `7,731 B` in `all-five` where shared units are attributed earlier to `rt$extendType`).
      - Note on property names: keyed runtime property names are already given short per-build names at `advanced` (`light-cljs-1048`); in `data`, only `120` unkeyed host-facing `cljs$*` names (`cljs$lang$maxFixedArity`, `cljs$core$IFn$_invoke$arity$N`, `cljs$lang$applyTo`, and protocol lookup keys) appear, totalling `3,446` raw bytes.
 6. **Node.js load peak memory:** light-cljs uses higher peak memory than shadow-cljs with non-overlapping min-max ranges on `data` (`46.5` vs. `44.0 MB`, `+2.5 MB`, ranges `46.0-47.2` vs. `43.6-45.8 MB`) and `all-five` (`47.1` vs. `44.6 MB`, `+2.5 MB`, ranges `46.7-49.0` vs. `44.1-46.4 MB`), a `+2.1 MB` higher median on `datafy` (`45.2` vs. `43.1 MB`, ranges `45.0-45.7` vs. `43.0-45.5 MB`), and smaller higher medians within overlapping ranges on `zip` (`44.2` vs. `43.6 MB`, `+0.6 MB`), `core-protocols` (`44.5` vs. `44.1 MB`, `+0.4 MB`), and `prn` (`43.1` vs. `43.0 MB`, `+0.1 MB`). Only `math` has a lower median (`42.7` vs. `43.2 MB`, `-0.5 MB`, overlapping ranges). The larger peak memory on `datafy`, `data`, and `all-five` tracks their larger emitted bundles (`109.9-185.9 KB` vs. `100.2-121.2 KB`).
+
+## After multi-key `disjPath` per-key fallback (`light-cljs-1218`, `7c1d5764` vs. `513d978a`)
+
+`disjPath` (`operationPaths.disj`, active under `setDeclarationDemand` in the
+demand-driven compiler/macro runtime and runtime test oracle) now reuses its
+initial `protocolHooks.builtin(value, methodKeys[54], 2)` lookup for the first
+key and falls back to `disj(r, k)` on subsequent keys whenever the per-key
+lookup returns falsy (matching `dissocPath` and repeated single-key `disj`),
+fixing the `TypeError: Cannot read properties of undefined (reading 'call')`
+thrown when a `specify!`-customised or `extend-type`-extended set's `-disjoin`
+returned a plain set, `nil`, or a non-set on 2-4 key `disj`. Slot-first
+multi-key `disjOf` on `master` (`513d978a`) already skips its single-call
+shortcut whenever `protocolHooks.builtin` returns a custom `-disjoin` (both
+`specify!` and `extend-type` on `PersistentHashSet` and `PersistentTreeSet`)
+and loops `disj` per key.
+
+Measured on fresh release V8 binaries `7c1d5764` (SHA-256 `9614072de2a8c43a...`)
+vs. clean `git archive` `master` `513d978a` (SHA-256 `1f4ff7d2ed4950b2...`),
+Node.js `v26.12.1`, Babashka `v1.13.230`:
+
+- **Sizes (load `66.71` / `46.65` unreserved):**
+  - `OUT_DIR/js_runtime.js` (`none`/`prepare`): `897,894 -> 897,883` raw
+    (`-11 B`), `214,950 -> 215,002` `gzip -9` (`+52 B`).
+  - Standard-namespaces ESM bundles (`prn`, `math`, `core-protocols`, `datafy`,
+    `zip`, `data`, `all-five`, `baseline-log`, `unused-datafy`): all `9/9`
+    byte-identical (`+0 B` raw and `gzip -9`).
+  - Ratchet fixtures (`size_ratchet::emitted_sizes_stay_under_their_ceilings`):
+    `0` fixtures grow raw at any level (`none` and `prepare`: all shrink `-11 B`
+    raw; `advanced`: all unchanged `+0 B` raw; zero ceilings changed).
+  - Plain multi-key `disj` advanced output (both `(disj (into #{} (range 32)) 1 2 3 4)`
+    at `103,781 B` and `(disj (apply sorted-set (range 32)) 1 2 3 4)` at
+    `97,399 B`): byte-identical modulo per-build runtime key (`disjPath` is
+    unreferenced without `slotWrites` or `setDeclarationDemand`).
+- **11-round alternated runtime timings on plain hash and sorted sets
+  (1-4 keys; 12 isolated + 12 mixed forward + 12 mixed reverse = `36` rows;
+  load `76.26 -> 118.17` unreserved; `36/36` identical checksums, `0/36`
+  non-overlapping slower):**
+
+| Case (`11` alternated rounds, load `76.26 -> 118.17`, unreserved) | `513d978a` median (min-max) ms | `7c1d5764` median (min-max) ms | Ratio |
+|---|---:|---:|---:|
+| Isolated array set `iso-disj2` / `disj3` / `disj4` / `disj5` (`200k` ops) | 29.86 (13.91-151.66) / 25.07 (19.44-84.31) / 37.08 (26.63-174.27) / 44.43 (34.12-239.09) | 23.26 (13.63-79.32) / 26.00 (20.06-47.32) / 29.95 (26.91-64.23) / 35.70 (34.09-77.35) | 0.779x / 1.037x / 0.808x / 0.804x (all overlap) |
+| Isolated trie hash set `iso-disj2` / `disj3` / `disj4` / `disj5` (`100k` ops) | 25.29 (9.57-38.17) / 35.98 (17.33-213.06) / 47.35 (24.76-118.64) / 58.80 (30.75-155.70) | 25.27 (9.86-42.67) / 40.39 (17.18-64.62) / 53.96 (24.55-103.78) / 56.25 (31.00-187.55) | 0.999x / 1.123x / 1.140x / 0.957x (all overlap) |
+| Isolated sorted set `iso-disj2` / `disj3` / `disj4` / `disj5` (`100k` ops) | 37.22 (14.21-48.22) / 61.78 (25.37-273.97) / 98.33 (35.90-225.15) / 113.10 (45.32-145.04) | 35.98 (12.61-61.71) / 55.05 (23.73-88.06) / 71.66 (34.22-148.74) / 91.88 (43.96-243.58) | 0.967x / 0.891x / 0.729x / 0.812x (all overlap) |
+| Mixed forward (array -> hash -> sorted) `fwd-disj2..5-arrset` | 35.19 / 21.70 / 30.93 / 41.74 (mins 14.26 / 19.14 / 26.66 / 32.91) | 23.00 / 23.45 / 32.22 / 44.12 (mins 13.42 / 19.08 / 25.78 / 33.69) | 0.654x / 1.081x / 1.042x / 1.057x (all overlap) |
+| Mixed forward `fwd-disj2..5-hash` | 29.83 / 41.81 / 36.44 / 42.50 (mins 11.23 / 15.88 / 21.76 / 26.47) | 13.86 / 33.42 / 37.58 / 44.07 (mins 10.79 / 15.30 / 21.55 / 26.02) | 0.465x / 0.799x / 1.031x / 1.037x (all overlap) |
+| Mixed forward `fwd-disj2..5-sorted` | 26.15 / 41.38 / 54.23 / 73.00 (mins 11.36 / 22.36 / 28.84 / 37.10) | 27.61 / 51.03 / 61.97 / 73.64 (mins 11.22 / 20.95 / 27.70 / 36.02) | 1.056x / 1.233x / 1.143x / 1.009x (all overlap) |
+| Mixed reverse (sorted -> hash -> array) `rev-disj2..5-arrset` | 18.02 / 28.47 / 32.50 / 44.90 (mins 11.87 / 18.75 / 26.82 / 35.50) | 17.99 / 23.69 / 32.09 / 46.75 (mins 11.73 / 20.70 / 28.60 / 34.86) | 0.998x / 0.832x / 0.987x / 1.041x (all overlap) |
+| Mixed reverse `rev-disj2..5-hash` | 13.62 / 27.52 / 27.09 / 42.05 (mins 8.27 / 14.25 / 20.53 / 28.39) | 12.10 / 17.47 / 25.23 / 38.15 (mins 7.89 / 14.07 / 20.34 / 27.81) | 0.888x / 0.635x / 0.931x / 0.907x (all overlap) |
+| Mixed reverse `rev-disj2..5-sorted` | 21.46 / 39.56 / 49.68 / 106.31 (mins 9.83 / 18.75 / 28.49 / 45.21) | 14.28 / 23.49 / 52.37 / 78.29 (mins 9.72 / 18.60 / 27.59 / 45.10) | 0.666x / 0.594x / 1.054x / 0.736x (all overlap) |
