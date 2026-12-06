@@ -2007,6 +2007,28 @@ fn repl_reload_and_watch_unbind_deleted_vars_and_keep_repl_defs() {
         "{partial_use:#?}"
     );
 
+    // Mid-file runtime throw during connected page REPL `:reload`: forms before
+    // the throw run in the page while forms after the throw do not; calling
+    // Vars afterwards observes the executed definition and previous untouched
+    // definitions, and a clean `:reload` recovers.
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn renamed [] \"before-throw\")\n\
+         (throw (ex-info \"reload-runtime-boom\" {}))\n\
+         (defn keep-me [] \"after-throw\")\n",
+    )
+    .unwrap();
+    let rt_throw = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        rt_throw.iter().any(|l| l.contains("reload-runtime-boom")),
+        "expected mid-file runtime throw from page, got {rt_throw:#?}"
+    );
+    assert_eq!(
+        repl.value("[(late/renamed) (late/keep-me) late/repl-only]"),
+        "[\"before-throw\" \"kept\" 123]"
+    );
+
     // Delete ALL defs from `app/late.cljs` (only `(ns app.late)` remains):
     // file Vars are gone, REPL-only Var is still kept.
     fs::write(&late_path, "(ns app.late)\n").unwrap();

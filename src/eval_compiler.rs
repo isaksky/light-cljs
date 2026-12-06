@@ -99,6 +99,9 @@ pub(crate) struct InteractiveCompiler {
     defined_in_load: Vec<(String, std::collections::HashSet<String>)>,
     /// `(namespace, name)` pairs defined by the most recent [`Self::analyze_form`].
     last_defined: Vec<(String, String)>,
+    /// `(namespace, name)` source macros defined by the most recent
+    /// [`Self::analyze_form`] during a file load.
+    last_defined_macros: Vec<(String, String)>,
     namespaces: crate::analyzer::SessionNamespaces,
     indexed: usize,
     /// The arities the retained program's definitions declare.
@@ -162,6 +165,7 @@ impl InteractiveCompiler {
             declaration_versions: Default::default(),
             defined_in_load: Vec::new(),
             last_defined: Vec::new(),
+            last_defined_macros: Vec::new(),
             namespaces: Default::default(),
             indexed: 0,
             arities: Default::default(),
@@ -678,6 +682,11 @@ impl InteractiveCompiler {
     pub(crate) fn take_last_defined(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.last_defined)
     }
+    /// Take the `(namespace, name)` source macros defined by the most recent
+    /// [`Self::analyze_form`].
+    pub(crate) fn take_last_defined_macros(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.last_defined_macros)
+    }
     fn insert_namespace_global(&mut self, namespace: &str, id: crate::analyzer::GlobalId) {
         let ids = self
             .namespace_globals
@@ -917,7 +926,17 @@ impl InteractiveCompiler {
         }
     }
     pub(crate) fn analyze_form(&mut self, form: &Form) -> Result<Program, AnalysisError> {
-        let program = self.analyze_forms(std::slice::from_ref(form), false)?;
+        let record_macros = self.in_file_load();
+        if record_macros {
+            self.host.begin_recording_macros();
+        }
+        let analyzed = self.analyze_forms(std::slice::from_ref(form), false);
+        self.last_defined_macros = if record_macros {
+            self.host.take_recorded_macros()
+        } else {
+            Vec::new()
+        };
+        let program = analyzed?;
         self.extend_retained(program)
     }
     /// Analyze `forms`, top-level forms of one source, in turn as one program

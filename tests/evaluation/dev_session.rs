@@ -1683,6 +1683,9 @@ fn require_reload_mid_file_errors_and_nested_reload_all() {
         (
             "app.top".to_owned(),
             "(ns app.top (:require [app.mid :as mid]))\n\
+             (defmacro before-m [] :old-before-m)\n\
+             (defmacro after-m [] :old-after-m)\n\
+             (defmacro deleted-m [] :old-deleted-m)\n\
              (defn f [x] (+ x 1))\n\
              (defn kept [] (mid/mid-keep))\n"
                 .to_owned(),
@@ -1764,14 +1767,18 @@ fn require_reload_mid_file_errors_and_nested_reload_all() {
         warnings.borrow()
     );
 
-    // 2. Mid-file RUNTIME error after `(defn f [x y] ...)` and `(def ran-new 20)`
-    //    already executed in V8 before `(throw ...)`, while `(def after-boom 30)`
-    //    never ran: compiler must agree with V8 (2-arg `f`, `ran-new` present,
-    //    `kept` still present, `after-boom` absent).
+    // 2. Mid-file RUNTIME error after `before-m`, `(defn f [x y] ...)` and `(def ran-new 20)`
+    //    already executed in V8 before `(throw ...)`, while `after-m`, `new-after-m`,
+    //    and `(def after-boom 30)` never ran: compiler must agree with V8 for
+    //    both Vars and macros (`before-m` is new, `after-m` and `deleted-m` keep
+    //    their old definitions, `new-after-m` is discarded).
     files.borrow_mut()[2].1 = "(ns app.top (:require [app.mid :as mid]))\n\
+         (defmacro before-m [] :new-before-m)\n\
          (defn f [x y] (+ x y))\n\
          (def ran-new 20)\n\
          (throw (ex-info \"boom\" {}))\n\
+         (defmacro after-m [] :new-after-m)\n\
+         (defmacro new-after-m [] :never-ran)\n\
          (def after-boom 30)\n"
         .to_owned();
     assert!(
@@ -1781,10 +1788,23 @@ fn require_reload_mid_file_errors_and_nested_reload_all() {
     );
     warnings.borrow_mut().clear();
     assert_eq!(
-        eval_print(&mut session, "[(top/f 3 4) app.top/ran-new (top/kept)]"),
-        "[7 20 :lk]"
+        eval_print(
+            &mut session,
+            "[(top/f 3 4) app.top/ran-new (top/kept) (top/before-m) (top/after-m) (top/deleted-m)]"
+        ),
+        "[7 20 :lk :new-before-m :old-after-m :old-deleted-m]"
     );
     assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    warnings.borrow_mut().clear();
+    assert!(session.eval_string("(top/new-after-m)").is_err());
+    assert!(
+        warnings
+            .borrow()
+            .iter()
+            .any(|w| w.contains("Use of undeclared Var app.top/new-after-m [undeclared-var]")),
+        "macro defined after runtime throw must be discarded: {:#?}",
+        warnings.borrow()
+    );
     warnings.borrow_mut().clear();
     let _ = session.eval_string("(top/f 10)");
     assert!(

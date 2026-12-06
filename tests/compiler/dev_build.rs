@@ -2105,19 +2105,20 @@ fn release_build_keeps_exists_reserved_global_in_namespace_registration() {
     assert_eq!(stdout.trim(), "[false demo.core/nope]");
 }
 
-/// Release builds must not change the `declared` flag of a `defrecord` factory
-/// (`->T` / `map->T`) that was reserved by `exists?` before the `defrecord`.
+/// Release builds must preserve master's output and runtime behaviour when a
+/// `defrecord` factory (`->T` / `map->T`) is referenced by `exists?` before
+/// its `defrecord` (never marked reload-unbound in release).
 #[test]
-fn release_build_keeps_exists_reserved_record_factory_undeclared() {
+fn release_build_preserves_exists_reserved_record_factory_behavior() {
     let dir = TempDir::new("release-exists-record-factory");
     let root = dir.join("src");
     fs::create_dir_all(root.join("demo")).unwrap();
     fs::write(
         root.join("demo/core.cljs"),
         "(ns demo.core)\n\
-         (exists? demo.core/->Foo)\n\
-         (exists? demo.core/map->Foo)\n\
-         (defrecord Foo [x])\n",
+         (def before [(exists? demo.core/->Foo) (exists? demo.core/map->Foo)])\n\
+         (defrecord Foo [x])\n\
+         (js/console.log (pr-str [before (exists? demo.core/->Foo) (exists? demo.core/map->Foo) (second (read-string \"`->Foo\"))]))\n",
     )
     .unwrap();
 
@@ -2135,12 +2136,32 @@ fn release_build_keeps_exists_reserved_record_factory_undeclared() {
             .iter()
             .find(|g| g.namespace == "demo.core" && g.name == factory)
             .unwrap_or_else(|| panic!("missing global demo.core/{factory}"));
-        assert!(
-            !binding.declared,
-            "release build should not alter `declared` on pre-reserved factory {factory}"
-        );
         assert!(!binding.unbound);
     }
+    let js = light_cljs::prepare_application(
+        &program,
+        light_cljs::ApplicationOptions {
+            optimize: light_cljs::OptimizationLevel::Advanced,
+            ..light_cljs::ApplicationOptions::default()
+        },
+    )
+    .emit_js();
+    let reg_idx = js
+        .find("registerReaderNamespace(\"demo.core\"")
+        .or_else(|| js.find("(\"demo.core\""))
+        .expect("demo.core namespace registration in release output");
+    let reg_slice = &js[reg_idx..js.len().min(reg_idx + 240)];
+    assert!(
+        reg_slice.contains("\"->Foo\"") && reg_slice.contains("\"map->Foo\""),
+        "expected release namespace registration to list record factories:\n{reg_slice}"
+    );
+    let out_js = dir.join("out.js");
+    fs::write(&out_js, &js).unwrap();
+    let node_bin = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
+    let run_out = Command::new(&node_bin).arg(&out_js).output().unwrap();
+    assert!(run_out.status.success(), "{run_out:?}");
+    let stdout = String::from_utf8(run_out.stdout).unwrap();
+    assert_eq!(stdout.trim(), "[[false false] true true demo.core/->Foo]");
 }
 
 /// Reserving a Var with `exists?` before defining it must not cause
