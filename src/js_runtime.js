@@ -5060,16 +5060,19 @@
     if (own) return own.call(value, value, key);
     return unsupported("disj");
   }
-  //@unit disjPath requires: kindHooks, methodKeys, protocolHooks, sets, treeSetOf
+  //@unit disjPath requires: disj, kindHooks, methodKeys, protocolHooks, sets, treeSetOf,
+  //@ unsupported
   // `disj`'s own path over the runtime's classes (`operationPaths`).
   function disjPath(value, ...keys) {
-    if (value != null && protocolHooks.builtin?.(value, methodKeys[54], 2)) return keys.reduce((result, key) => protocolHooks.builtin?.(result, methodKeys[54], 2).call(result, result, key), value);
-    if (arguments.length === 0) return null;
-    if (keys.length === 0) return value;
+    const b = protocolHooks.builtin, mk = methodKeys[54];
+    let m = value != null && b?.(value, mk, 2);
+    if (m) return keys.reduce((r, k, i) => (i ? m = r != null && b(r, mk, 2) : m) ? m.call(r, r, k) : disj(r, k), value);
+    if (!arguments.length) return null;
+    if (!keys.length) return value;
     if (value == null) return null;
     // A sorted set's tree map removes each key, upstream's (light-cljs-1038).
     if (treeSetOf(value) !== undefined) return kindHooks.disjTreeSet(value, ...keys);
-    if (!sets.get(value)) throw new Error("disj not supported on this type");
+    if (!sets.get(value)) unsupported("disj");
     return kindHooks.disjHashSet(value, ...keys);
   }
   //@unit setDisjoin requires: collectionEntryIndex, copyEntries, dissoc, hashRoots, kindHooks,
