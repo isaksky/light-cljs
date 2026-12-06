@@ -2,6 +2,16 @@
 //! set types at `none`, `prepare`, and `advanced`, both at runtime (`disjOf`)
 //! and during demand-driven macro expansion (`setDeclarationDemand` /
 //! `disjPath`, light-cljs-1218).
+//!
+//! Coverage note: the multi-key bug existed only on the compile-time /
+//! demand-driven `disjPath` path (`setDeclarationDemand`), so the macro tests
+//! in `demand_session_macro_disj_matches_repeated_single_key_at_every_level`
+//! (along with the `setDeclarationDemand` cases in
+//! `tests/support/js_runtime.test.js`) are the ones that fail on revert;
+//! emitting the expanded macro result at `none`/`prepare`/`advanced` adds no
+//! extra coverage of the fix itself. The runtime tests below pass on `master`
+//! and guard the already-correct slot-first `disjOf` path across `none`,
+//! `prepare`, and `advanced`.
 use super::optimization::execute;
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::compiler::analyze_namespace_entry_with_provider;
