@@ -1959,6 +1959,7 @@ fn units_assigning_a_binding_share_its_unit() {
         [
             "MapEntryType <- MapEntryType.lean",
             "MapEntryType <- MapEntryType.vector",
+            "Var <- Var.ctor",
             "assocOf <- operationPaths.assoc",
             "assocOf <- slotWrites.assoc",
             "conjOf <- operationPaths.conj",

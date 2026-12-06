@@ -997,6 +997,44 @@ fn a_class_startup_extends_and_a_feature_builds_keeps_the_extension() {
     assert_eq!(record, printed("app.main.js", r"42 -1939225835\n"));
 }
 
+/// light-cljs-1206: startup extends `Var` alone (`RootUse::Extend`), while a
+/// lazy feature constructs Vars via `#'` and `->Var`. `Var.ctor` and
+/// `Var.prototype` still load with startup before `extend-type Var` runs, so
+/// the feature's Vars see the extension, invoke, and satisfy `instance? Var`.
+#[test]
+fn var_extended_in_startup_and_constructed_in_feature_keeps_extension() {
+    static EXTENDED_VAR: &[(&str, &str)] = &[
+        (
+            "app/main.cljs",
+            "(ns app.main (:require [light.lazy :as lazy]))\n\
+             (defprotocol P (m [x]))\n\
+             (extend-protocol P\n\
+               Var (m [v] [:var (v 3) (@v 4) (instance? Var v)])\n\
+               default (m [_] :other))\n\
+             (def editor (lazy/loadable app.editor/start))\n\
+             (defn start []\n\
+               (-> (lazy/load editor)\n\
+                   (.then (fn [f] (js/console.log (pr-str [(m :k) (f m)])) nil))))\n\
+             start\n",
+        ),
+        (
+            "app/editor.cljs",
+            "(ns app.editor)\n\
+             (defn bump [n] (+ n 10))\n\
+             (defn start [call-m]\n\
+               [(call-m #'bump) (call-m (->Var (fn [] (fn [n] (* n 2))) 'app.editor/dbl {:k 1}))])\n",
+        ),
+    ];
+    let (record, _) = chunk_files(&analyze(EXTENDED_VAR));
+    assert_eq!(
+        record,
+        printed(
+            "app.main.js",
+            r"[:other [[:var 13 14 true] [:var 6 8 true]]]\n"
+        )
+    );
+}
+
 /// A feature probing a Var of a namespace without a source imports the
 /// binding from startup, which declares it.
 #[test]
