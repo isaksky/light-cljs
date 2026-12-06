@@ -13104,19 +13104,20 @@
   }
   //@unit varPrototype requires: apply, meta, Var, vars
   const varPrototype = (() => {
-    const g = t => vars.get(t), d = t => t.val$LKEY.call(null),
+    let d = t => t.val$LKEY.call(null),
       f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
       p = {
         constructor: Var,
-        isMacro() { return d(g(this)).cljs$lang$macro; },
-        get val() { return g(this).val$LKEY; },
-        get sym() { return g(this).sym$LKEY; },
+        isMacro() { return d(vars.get(this)).cljs$lang$macro; },
+        get val() { return vars.get(this).val$LKEY; },
+        get sym() { return vars.get(this).sym$LKEY; },
         get _meta() { return meta(this); },
-        apply(_s, a) { return d(this).apply(null, a); },
+        apply(_s, a) { return a?.length > 20 ? apply(d(this), [...a]) : d(this).apply(null, a); },
         call(_s, ...a) { return d(this).call(null, ...a); },
-        toString() { return "#'" + g(this).sym$LKEY; }
-      };
-    for (let n = 22; n--;) p["cljs$core$IFn$_invoke$arity$" + n] = f;
+        toString() { return "#'" + this.sym; }
+      },
+      n = 22;
+    while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;
     return Object.freeze(p);
   })();
   //@unit Var.prototype values effect: Var requires: builtinType, Var, varPrototype
@@ -14617,21 +14618,22 @@
   //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnValues, MetaFnCell
   // MetaFnCell prototype (kind 46) with direct call/apply and arity 0..21 dispatchers.
   {
-    const d = t => t.afn$LKEY,
+    let d = t => t.afn$LKEY,
       f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
       p = MetaFnCell.prototype = {
         cljs$lang$kind$$LKEY: 46,
-        apply(_s, a) { return d(this).apply(a?.length > 20 ? d(this) : null, a); },
+        apply(_s, a) { return a?.length > 20 ? apply(d(this), [...a]) : d(this).apply(null, a); },
         call(_s, ...a) { return d(this).call(null, ...a); }
-      };
-    for (let n = 22; n--;) p["cljs$core$IFn$_invoke$arity$" + n] = f;
+      },
+      n = 22;
+    while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;
     ifnValues.set(p, p);
   }
   //@unit ifnApply requires: ifnMethods, ifnVariadics
   // Fixed-arity IFn apply bundles >20 args; variadic IFn receives them unbundled.
   function ifnApply(value, args) {
-    const v = Array.from(args);
-    if (v.length > 20 && !ifnVariadics.has(ifnMethods(value))) v.push(v.splice(20));
+    let v = Array.from(args);
+    v.length > 20 && !ifnVariadics.has(ifnMethods(value)) && v.push(v.splice(20));
     return value.call(null, ...v);
   }
   //@unit boundedCount requires: count, isCounted, next, seq
