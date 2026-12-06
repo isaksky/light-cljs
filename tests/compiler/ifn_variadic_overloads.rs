@@ -184,6 +184,25 @@ fn specify_extend_type_and_variadic_only_ifn_preserve_receiver_at_every_level() 
             IFn
             (-invoke
               ([this x & xs] [:var (.-tag this) x (count xs) (last xs)]))))
+        (defn base-fn [& xs] [:base (count xs)])
+        (def sp-meta-reify
+          (specify! (with-meta (reify IFn (-invoke [_ x] [:orig x])) {:tag :sp-reify})
+            IFn
+            (-invoke
+              ([this x] [:one (:tag (meta this)) x])
+              ([this x & xs] [:over (:tag (meta this)) x (count xs) (last xs)]))))
+        (def sp-meta-fn
+          (specify! (with-meta base-fn {:tag :sp-mf})
+            IFn
+            (-invoke
+              ([this x] [:one (:tag (meta this)) x])
+              ([this x & xs] [:over (:tag (meta this)) x (count xs) (last xs)]))))
+        (def sp-meta-var
+          (specify! (with-meta #'base-fn {:tag :sp-v})
+            IFn
+            (-invoke
+              ([this x] [:one (:tag (meta this)) x])
+              ([this x & xs] [:over (:tag (meta this)) x (count xs) (last xs)]))))
         (def ext-over (ExtOver. :eo))
         (def ext-var (ExtVarOnly. :ev))
         (def dt-var-only (DVarOnly. :dv))
@@ -240,6 +259,9 @@ fn specify_extend_type_and_variadic_only_ifn_preserve_receiver_at_every_level() 
                             [:var tag 1 24 25]])]
           (pr-str
             [(= (exp-over :sp-over) (probe-over sp-over) (probe-over #'sp-over))
+             (= (exp-over :sp-reify) (probe-over sp-meta-reify) (probe-over #'sp-meta-reify))
+             (= (exp-over :sp-mf) (probe-over sp-meta-fn) (probe-over #'sp-meta-fn))
+             (= (exp-over :sp-v) (probe-over sp-meta-var) (probe-over #'sp-meta-var))
              (= (exp-over :eo) (probe-over ext-over) (probe-over #'ext-over))
              (= (exp-sp-var :sp-var) (probe-sp-var sp-var-only) (probe-sp-var #'sp-var-only))
              (= (exp-sp-var :ev) (probe-sp-var ext-var) (probe-sp-var #'ext-var))
@@ -247,6 +269,6 @@ fn specify_extend_type_and_variadic_only_ifn_preserve_receiver_at_every_level() 
              [(rec-var-only) (rec-var-only 1) (apply rec-var-only (lazy-range 1 26))]
              [(reify-var-only) ((with-meta reify-var-only {:k 1}) 1 2)]
              [(dt-single) (dt-single 7) (safe #(dt-multi)) (dt-multi 1) (dt-multi 1 2) (safe #(dt-multi 1 2 3))]]))"##),
-        "\"[true true true true [[:dv true nil true 0 nil] [:dv true 1 true 0 nil] [:dv true 1 false 2 3] [:dv true 1 false 24 25]] [[:rv :rv nil true 0 nil] [:rv :rv 1 true 0 nil] [:rv :rv 1 false 24 25]] [[:re-v nil nil true 0 nil] [:re-v {:k 1} 1 false 1 2]] [[:fs nil] [:fs 7] [:err \\\"Invalid arity: 0\\\"] [:one :fm 1] [:two :fm 1 2] [:err \\\"Invalid arity: 3\\\"]]]\"\n"
+        "\"[true true true true true true true [[:dv true nil true 0 nil] [:dv true 1 true 0 nil] [:dv true 1 false 2 3] [:dv true 1 false 24 25]] [[:rv :rv nil true 0 nil] [:rv :rv 1 true 0 nil] [:rv :rv 1 false 24 25]] [[:re-v nil nil true 0 nil] [:re-v {:k 1} 1 false 1 2]] [[:fs nil] [:fs 7] [:err \\\"Invalid arity: 0\\\"] [:one :fm 1] [:two :fm 1 2] [:err \\\"Invalid arity: 3\\\"]]]\"\n"
     );
 }
