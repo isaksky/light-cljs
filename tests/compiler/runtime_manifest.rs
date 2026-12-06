@@ -1128,9 +1128,10 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203);
     // `seqToMap.into` (light-cljs-1210); `recordDissoc.into`
     // (light-cljs-1214); `filterSeq.chunked`, `filterSeq.filter`
-    // (light-cljs-1205); and `makeReify.meta`, `vectorCellCopy`,
+    // (light-cljs-1205); and `PersistentHashSetValue.disjPath`,
+    // `treeSetConstructor.disjPath`, `makeReify.meta`, `vectorCellCopy`,
     // `mapCellCopy`, `setQueueCopy` (light-cljs-1207).
-    assert_eq!(checked, 648);
+    assert_eq!(checked, 650);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1560,6 +1561,8 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         "vecSet",
         Kind::Units(&["HashSetCell", "makeSet", "PersistentHashSetValue"]),
     ),
+    ("disjHashSet", Kind::Units(&["PersistentHashSetValue"])),
+    ("disjTreeSet", Kind::Units(&["treeSetConstructor"])),
     ("isMetaFn", Kind::Stores(&["metaFunctions"])),
     ("reifyCopy", Kind::Units(&["ReifyCell"])),
     ("vectorCopy", Kind::Stores(&["vectors"])),

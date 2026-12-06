@@ -6179,12 +6179,15 @@ fn update_fallbacks_keep_metadata_reads_and_selected_dispatch() {
     every_level(
         "(set! (.. PersistentVector -prototype -cljs$core$IStack$_pop$arity$1) nil)
          (set! (.. PersistentHashSet -prototype -cljs$core$ISet$_disjoin$arity$2) nil)
+         (set! (.. PersistentTreeSet -prototype -cljs$core$ISet$_disjoin$arity$2) nil)
          (set! (.. PersistentArrayMap -prototype -cljs$core$IMap$_dissoc$arity$2) false)
          (set! (.. List -prototype -cljs$core$ICollection$_conj$arity$2) nil)
          (set! (.. List -prototype -cljs$core$IStack$_pop$arity$1) false)
-         (pr-str [(pop [1 2 3]) (disj (hash-set 1 2) 1) (dissoc {:a 1 :b 2} :a) (conj (list 1 2) 0)
+         (pr-str [(pop [1 2 3]) (disj (hash-set 1 2) 1) (disj (hash-set 1 2 3) 1 2)
+                  (disj (sorted-set 1 2) 1) (disj (sorted-set 1 2 3) 1 2)
+                  (dissoc {:a 1 :b 2} :a) (conj (list 1 2) 0)
                   (pop (list 1 2)) (list? (conj (list 1 2) 0))])",
-        "[[1 2] #{2} {:b 2} (0 1 2) (2) true]",
+        "[[1 2] #{2} #{3} #{2} #{3} {:b 2} (0 1 2) (2) true]",
     );
 }
 

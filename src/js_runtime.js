@@ -5061,7 +5061,7 @@
     if (own) return own.call(value, value, key);
     return unsupported("disj");
   }
-  //@unit disjPath requires: methodKeys, protocolHooks, sets, treeSetOf
+  //@unit disjPath requires: kindHooks, methodKeys, protocolHooks, sets, treeSetOf
   // `disj`'s own path over the runtime's classes (`operationPaths`).
   function disjPath(value, ...keys) {
     if (value != null && protocolHooks.builtin?.(value, methodKeys[54], 2)) return keys.reduce((result, key) => protocolHooks.builtin?.(result, methodKeys[54], 2).call(result, result, key), value);
@@ -5069,8 +5069,9 @@
     if (keys.length === 0) return value;
     if (value == null) return null;
     // A sorted set's tree map removes each key, upstream's (light-cljs-1038).
-    if (treeSetOf(value) === undefined && !sets.get(value)) throw new Error("disj not supported on this type");
-    return Object.getPrototypeOf(value).cljs$core$ISet$_disjoin$arity$2$LKEY(value, ...keys);
+    if (treeSetOf(value) !== undefined) return kindHooks.disjTreeSet(value, ...keys);
+    if (!sets.get(value)) throw new Error("disj not supported on this type");
+    return kindHooks.disjHashSet(value, ...keys);
   }
   //@unit setDisjoin requires: collectionEntryIndex, copyEntries, dissoc, hashRoots, kindHooks,
   //@ makeSet, meta, PersistentHashSetValue, preserveMeta, removeHashEntry, setKinds
@@ -7474,19 +7475,29 @@
   // the key from its members (`setDisjoin`), a sorted set's from its tree
   // map, each itself where it does not hold the key, as `disj` gave them
   // before.
-  //@unit PersistentHashSetValue.disjoinSlot effect: PersistentHashSetValue when: disj, disjOf,
-  //@ disjPath requires: builtinSlot, PersistentHashSetValue, setDisjoin
-  PersistentHashSetValue.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(function (self, ...keys) {
+  //@unit hashSetDisjoin requires: setDisjoin
+  function hashSetDisjoin(self, ...keys) {
     return setDisjoin(self, self.entries$LKEY, keys);
-  });
-  //@unit treeSetConstructor.disjoinSlot effect: treeSetConstructor when: disj, disjOf, disjPath
-  //@ requires: builtinSlot, conjMeta, dissoc, treeSetConstructor
-  treeSetConstructor.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(function (self, key) {
+  }
+  //@unit PersistentHashSetValue.disjoinSlot effect: PersistentHashSetValue when: disj, disjOf
+  //@ requires: builtinSlot, hashSetDisjoin, PersistentHashSetValue
+  PersistentHashSetValue.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(hashSetDisjoin);
+  //@unit PersistentHashSetValue.disjPath effect: PersistentHashSetValue when: disjPath requires:
+  //@ hashSetDisjoin, kindHooks
+  kindHooks.disjHashSet = hashSetDisjoin;
+  //@unit treeSetDisjoin requires: conjMeta, dissoc
+  function treeSetDisjoin(self, key) {
     const map = self.treeMap$LKEY;
     let updated = dissoc(map, key);
     for (let i = 2; i < arguments.length; i++) updated = dissoc(updated, arguments[i]);
     return updated === map ? self : conjMeta(self, new self.cljs$lang$cell$$LKEY(updated));
-  });
+  }
+  //@unit treeSetConstructor.disjoinSlot effect: treeSetConstructor when: disj, disjOf requires:
+  //@ builtinSlot, treeSetConstructor, treeSetDisjoin
+  treeSetConstructor.prototype.cljs$core$ISet$_disjoin$arity$2$LKEY = builtinSlot(treeSetDisjoin);
+  //@unit treeSetConstructor.disjPath effect: treeSetConstructor when: disjPath requires: kindHooks,
+  //@ treeSetDisjoin
+  kindHooks.disjTreeSet = treeSetDisjoin;
   //@unit setLookup requires: kindHooks
   // `get` of a hash or array set: its members' trie, or the entry its
   // members' array holds, as `lookup` reads them (`lookup.sets`).
