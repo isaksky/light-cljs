@@ -3216,3 +3216,76 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.out, null);
   console.log('core_out_cell_root_and_independence');
 }
+
+{
+  // seqToMap (direct implementation) builds array maps for small results,
+  // promotes past 8 keys (including 8+1, 7+3, 10+1, and 2+20 array-node
+  // expansion), preserves duplicate-key last-wins and nil trailing, and throws
+  // the exact upstream bad-entry errors.
+  const k = s => runtime.keyword(null, s);
+  const empty = c.seqToMap(null);
+  assert.equal(c.count(empty), 0);
+  assert.equal(c.seqToMap(runtime.listFromArray([null])), null);
+  assert.equal(c.get(c.seqToMap(runtime.listFromArray([k('a'), 1, null])), k('a')), 1);
+  assert.equal(c.count(c.seqToMap(runtime.listFromArray([k('a'), 1, null]))), 1);
+
+  // Duplicate keys (last-wins) and key order in array-map stay below threshold.
+  const trailing = runtime.arrayMapFromArray([k('b'), 2, k('a'), 9]);
+  const merged = c.seqToMap(runtime.listFromArray([k('a'), 1, trailing]));
+  assert.equal(c.count(merged), 2);
+  assert.equal(c.get(merged, k('a')), 9);
+  assert.equal(c.get(merged, k('b')), 2);
+  assert.equal(c.prStr(c.keys(merged)), '(:a :b)');
+
+  // Promotion at 8+1.
+  const pairs8 = [];
+  for (let i = 1; i <= 8; i++) pairs8.push(k('k' + i), i);
+  pairs8.push(runtime.arrayMapFromArray([k('k9'), 9]));
+  const p81 = c.seqToMap(runtime.listFromArray(pairs8));
+  assert.equal(c.count(p81), 9);
+  assert.equal(c.get(p81, k('k1')), 1);
+  assert.equal(c.get(p81, k('k8')), 8);
+  assert.equal(c.get(p81, k('k9')), 9);
+
+  // Promotion at 7+3 with duplicate overwrite on existing key.
+  const pairs7 = [];
+  for (let i = 1; i <= 7; i++) pairs7.push(k('k' + i), i);
+  pairs7.push(runtime.arrayMapFromArray([k('k8'), 8, k('k9'), 9, k('k10'), 10, k('k1'), 99]));
+  const p73 = c.seqToMap(runtime.listFromArray(pairs7));
+  assert.equal(c.count(p73), 10);
+  assert.equal(c.get(p73, k('k1')), 99);
+  assert.equal(c.get(p73, k('k8')), 8);
+  assert.equal(c.get(p73, k('k10')), 10);
+
+  // Promotion from >8 initial pairs (10+1) and >16 root-slot array-node expansion (2+20).
+  const pairs10 = [];
+  for (let i = 1; i <= 10; i++) pairs10.push(k('k' + i), i);
+  pairs10.push(runtime.arrayMapFromArray([k('k11'), 11]));
+  const p101 = c.seqToMap(runtime.listFromArray(pairs10));
+  assert.equal(c.count(p101), 11);
+  assert.equal(c.get(p101, k('k10')), 10);
+  assert.equal(c.get(p101, k('k11')), 11);
+
+  const big = [];
+  for (let i = 3; i <= 24; i++) big.push(k('k' + i), i);
+  const pBig = c.seqToMap(runtime.listFromArray([k('k1'), 1, k('k2'), 2, c.hashMap(...big)]));
+  assert.equal(c.count(pBig), 24);
+  assert.equal(c.get(pBig, k('k1')), 1);
+  assert.equal(c.get(pBig, k('k24')), 24);
+
+  // Non-map trailing and bad-entry errors match `into` verbatim.
+  const errOf = fn => { try { fn(); return null; } catch (e) { return e.message; } };
+  assert.equal(
+    errOf(() => c.seqToMap(runtime.listFromArray([k('a'), 1, 42]))),
+    errOf(() => c.into(runtime.arrayMapFromArray([k('a'), 1]), 42)),
+  );
+  assert.equal(
+    errOf(() => c.seqToMap(runtime.listFromArray([k('a'), 1, c.vector(42)]))),
+    errOf(() => c.into(runtime.arrayMapFromArray([k('a'), 1]), c.vector(42))),
+  );
+  assert.equal(
+    errOf(() => c.seqToMap(runtime.listFromArray([k('a'), 1, c.vector('ab')]))),
+    errOf(() => c.into(runtime.arrayMapFromArray([k('a'), 1]), c.vector('ab'))),
+  );
+  console.log('seqToMap_semantics');
+}

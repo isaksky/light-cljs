@@ -993,3 +993,109 @@ fn vec_direct_drops_into_and_transients_in_standard_namespace_fixtures() {
     }
     assert_eq!(printed(&zip_prepared.emit_js()), zip_fixture.printed);
 }
+
+/// light-cljs-1210: at `Advanced`, `seq-to-map-destructuring` uses `seqToMap`
+/// without `into`, so `seqToMap.direct` (`unless: into`) runs and drops
+/// `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, `assoc`,
+/// `mapFromArray`, `makeMap.intoMap`, `makeMap.transient`, `makeMap.assocTransient`,
+/// `makeMap.persist`, `makeMap.conjTransient`, `hashNodeAssocTransient`, and
+/// `makeSet.conjTransient`.
+#[test]
+fn seq_to_map_destructuring_drops_into_and_transients_at_advanced() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "seq-to-map-destructuring")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let report = prepared.retention();
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    for expected in ["seqToMap", "seqToMap.direct"] {
+        assert!(
+            units.contains(&expected),
+            "expected `{expected}` in seq-to-map-destructuring:\n{report}"
+        );
+    }
+    for forbidden in [
+        "seqToMap.into",
+        "into",
+        "transduce",
+        "transient",
+        "persistentBang",
+        "conjBangOwn",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "makeMap.assocTransient",
+        "makeMap.persist",
+        "makeMap.conjTransient",
+        "hashNodeAssocTransient",
+        "makeSet.conjTransient",
+        "assoc",
+        "mapFromArray",
+    ] {
+        assert!(
+            !units.contains(&forbidden),
+            "seq-to-map-destructuring should drop `{forbidden}`:\n{report}"
+        );
+    }
+    assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+}
+
+/// light-cljs-1210: with `vecDirect` (`light-cljs-1203`) and `seqToMap.direct`
+/// both in place, `clojure-zip` at `Advanced` drops `into`, `transduce`,
+/// `transient`, `persistentBang`, `conjBangOwn`, `makeMap.intoMap`,
+/// `makeMap.transient`, `makeMap.assocTransient`, `makeMap.persist`,
+/// `makeMap.conjTransient`, `hashNodeAssocTransient`, and
+/// `makeSet.conjTransient` completely from its runtime slice.
+#[test]
+fn clojure_zip_drops_into_and_transients_at_advanced() {
+    let fixture = NAMESPACE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == "clojure-zip")
+        .unwrap();
+    let prepared = prepare_application(
+        &namespace_program(fixture),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let report = prepared.retention();
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let units: Vec<&str> = report
+        .units
+        .iter()
+        .map(|entry| manifest.unit(entry.unit).name)
+        .collect();
+    for expected in ["seqToMap", "seqToMap.direct", "vecDirect"] {
+        assert!(
+            units.contains(&expected),
+            "expected `{expected}` in clojure-zip:\n{report}"
+        );
+    }
+    for forbidden in [
+        "seqToMap.into",
+        "into",
+        "transduce",
+        "transient",
+        "persistentBang",
+        "conjBangOwn",
+        "makeMap.intoMap",
+        "makeMap.transient",
+        "makeMap.assocTransient",
+        "makeMap.persist",
+        "makeMap.conjTransient",
+        "hashNodeAssocTransient",
+        "makeSet.conjTransient",
+    ] {
+        assert!(
+            !units.contains(&forbidden),
+            "clojure-zip should drop `{forbidden}`:\n{report}"
+        );
+    }
+    assert_eq!(printed(&prepared.emit_js()), fixture.printed);
+}

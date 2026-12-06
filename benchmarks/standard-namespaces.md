@@ -46,6 +46,8 @@ bb benchmarks/standard-namespaces/bench.bb --light "target/bench/light-cljs-$(gi
   `2.59` unreserved for the size check and `2.31` unreserved for the timing
   checks, compared against `master` `588e19a5` / `ca10c663` with identical
   compiler/runtime sources, SHA-256 `c6da5d0e4959ede9...`).
+- **light-cljs after decoupling `seqToMap` from `into` (`light-cljs-1210`):**
+  TBD (re-measured after rebasing onto `light-cljs-1203`).
 - **shadow-cljs:** `3.5.3` (ClojureScript `1.12.145`), run via `clojure -M:shadow release|compile <id>` and resident `shadow.cljs.devtools.api/compile`. Note on ClojureScript version: `thheller/shadow-cljs` `3.5.3` declares `org.clojure/clojurescript` `1.12.145` as its transitive dependency (which `bench.bb` reads directly from the classpath, matching `benchmarks/cljs-pprint/deps.edn`), whereas the differential conformance corpus and group specification pin upstream ClojureScript `1.12.134` directly.
 - **Other tools:** Node.js `v26.12.1`, Clojure Command Line Interface `1.12.7.1681`, OpenJDK `25.0.2`, Babashka `1.13.230`.
 - **Machine:** macOS `15.7.3`, Apple M3 Ultra (Virtual, `VirtualMac2,1`), 24 processor cores, 32 GiB memory.
@@ -240,6 +242,10 @@ identical to `master` `588e19a5`) and `1383a1ba` (SHA-256
 | Mixed `mapv` (1000): `vec` / `into` | 23.59 (23.1-25.7) / 23.52 (23.2-24.5) ms | 23.63 (23.3-24.4) / 23.63 (23.2-24.2) ms | 1.00x / 1.00x |
 | Mixed `transduce` (1000): `vec` / `into` | 43.19 (42.1-44.0) / 43.71 (42.1-45.6) ms | 43.79 (42.7-45.1) / 43.77 (43.1-45.9) ms | 1.01x / 1.00x |
 | Mixed-size `pop` (32769 elements; `1.01x` alone) | baseline | +~30 ns | 1.13-1.25x |
+
+### After decoupling `seqToMap` from `into` (`light-cljs-1210`)
+
+TBD (re-measured after rebasing onto `light-cljs-1203`).
 
 ## Build time and Node.js load time (unreserved)
 

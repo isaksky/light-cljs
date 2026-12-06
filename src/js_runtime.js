@@ -2293,15 +2293,93 @@
     return seq(rest(value));
   }
 
-  //@unit seqToMap requires: first, into, mapFromArray, next, seq, toArray
-  function seqToMap(value) {
-    // Upstream first probes next, then realizes exactly this argument sequence.
-    // A singleton is its value (including nil); an odd trailing value is conjoined.
-    if (next(value) === null) return seq(value) === null ? mapFromArray([]) : first(value);
-    const values = toArray(value), trailing = values.length % 2 ? values.pop() : null;
-    const base = mapFromArray(values, "array-map");
-    return trailing == null ? base : into(base, trailing);
-  }
+  //@unit seqToMap
+  // Singleton or odd-trailing merge: `into` when kept, else direct.
+  let seqToMap;
+  //@unit seqToMap.into effect: seqToMap when: into requires: arrayMapFromArray, first, into, next,
+  //@ seq, seqToMap, toArray
+  seqToMap = v => {
+    if (!next(v)) return seq(v) ? first(v) : arrayMapFromArray([]);
+    const a = toArray(v), t = a.length % 2 ? a.pop() : null, b = arrayMapFromArray(a);
+    return t == null ? b : into(b, t);
+  };
+  //@unit seqToMap.direct effect: seqToMap unless: into requires: arrayIndex, arrayMapFromArray,
+  //@ assocEntry, bitmapNode, fieldComparisons, first, hash, hashKeyTest, HashMapCell, hashNodeAssoc,
+  //@ hostExt, isEntryCell, isMapEntry, isVector, mapEntry, mapPairs, next, reduce, seq, seqToMap,
+  //@ slotFirst, toArray, truth
+  seqToMap = (() => {
+    const fast = () => slotFirst.on && fieldComparisons.on && !hostExt.seq && !(hostExt.p0 & 526352) && !(hostExt.p1 & 131072);
+    const leaf = (h, sh, x, ed) => { const j = (h >>> sh) & 31, a = new Array(j + 1); a[j] = x; return bitmapNode(a, ed, 4, 1); };
+    const putH = (s, k, v) => {
+      if (k == null) { s.c += !s.n; s.n = {key: s.n ? s.n.key : k, value: v, hash: 0}; return; }
+      const kh = hash(k), ent = {key: k, value: v, hash: kh};
+      if (!s.r) { s.r = leaf(kh, 0, ent, s.e); s.c++; return; }
+      let n = s.r, sh = 0, p = null, pi = 0;
+      for (;;) {
+        if (n.kind === "collision") { const res = {}, nx = hashNodeAssoc(n, sh, kh, ent, s.e, res); if (p) p.slots[pi] = nx; else s.r = nx; if (!res.old) s.c++; return; }
+        const i = (kh >>> sh) & 31, sl = n.slots;
+        if (n.kind === "array") {
+          const o = sl[i];
+          if (o == null) { sl[i] = leaf(kh, sh + 5, ent, s.e); n.count++; s.c++; return; }
+          p = n; pi = i; n = o; sh += 5; continue;
+        }
+        const o = sl[i];
+        if (o == null) {
+          if (n.count < 16 || n.count < n.capacity) { sl[i] = ent; if (n.count >= n.capacity) n.capacity = n.count + 4; n.count++; s.c++; return; }
+          const ns = new Array(32).fill(null);
+          for (let j = 0; j < sl.length; j++) if (sl[j] != null) ns[j] = sl[j];
+          ns[i] = leaf(kh, sh + 5, ent, s.e);
+          for (let j = 0; j < 32; j++) { const x = ns[j]; if (x !== null && x.kind === undefined) ns[j] = leaf(hash(x.key), sh + 5, x, s.e); }
+          const an = {kind: "array", slots: ns, edit: s.e, capacity: 0, count: n.count + 1};
+          if (p) p.slots[pi] = an; else s.r = an; s.c++; return;
+        }
+        if (o.kind !== undefined) { p = n; pi = i; n = o; sh += 5; continue; }
+        if (hashKeyTest(k, o.key)) { sl[i] = {key: o.key, value: v, hash: o.hash}; return; }
+        const oh = hash(o.key);
+        if (oh === kh) { sl[i] = {kind: "collision", hash: kh, entries: [o, ent]}; s.c++; return; }
+        let nsh = sh + 5, a = (oh >>> nsh) & 31, b = (kh >>> nsh) & 31, dst = sl, di = i;
+        while (a === b) { const cs = new Array(a + 1); dst[di] = bitmapNode(cs, s.e, 4, 1); dst = cs; di = a; nsh += 5; a = (oh >>> nsh) & 31; b = (kh >>> nsh) & 31; }
+        const cs = new Array((a > b ? a : b) + 1); cs[a] = o; cs[b] = ent; dst[di] = bitmapNode(cs, s.e, 4, 2); s.c++; return;
+      }
+    };
+    const put = (s, k, v) => {
+      if (!s.e) {
+        const a = s.a, i = arrayIndex(a, k);
+        if (i >= 0) { a[i + 1] = v; return s; }
+        if (a.length < 16) { a.push(k, v); return s; }
+        s.e = {}; for (let j = 0; j < a.length; j += 2) putH(s, a[j], a[j + 1]);
+      }
+      putH(s, k, v); return s;
+    };
+    const fin = s => s.e ? new HashMapCell(s.c, s.r, s.n, null) : (s.b.cnt$LKEY = s.a.length >> 1, s.b);
+    const step = (s, x) => {
+      if (isEntryCell(x) || isMapEntry(x)) return assocEntry(put, s, x);
+      if (isVector(x)) return put(s, x.call(null, 0), x.call(null, 1));
+      for (let c = seq(x); c !== null && truth(first(c)); c = next(c)) assocEntry(put, s, first(c));
+      return s;
+    };
+    step.cljs$core$IFn$_invoke$arity$2 = step;
+    const merge = (b, t) => {
+      const s = {b, a: b.arr$LKEY, r: null, n: null, c: 0, e: null}, k = t.cljs$lang$kind$$LKEY;
+      if (fast() && (k === 28 || k === 29) && !t.slots$LKEY) {
+        const src = k === 28 ? t.arr$LKEY : mapPairs(t);
+        if (src) {
+          for (let i = 0; i < src.length; i += 2) {
+            put(s, src[i], src[i + 1]);
+            if (!fast()) { for (i += 2; i < src.length; i += 2) step(s, mapEntry(src[i], src[i + 1])); return fin(s); }
+          }
+          return fin(s);
+        }
+      }
+      if (reduce(step, s, t) !== s) throw new Error("No protocol method ITransientCollection/-persistent! defined for this value");
+      return fin(s);
+    };
+    return v => {
+      if (!next(v)) return seq(v) ? first(v) : arrayMapFromArray([]);
+      const a = toArray(v), t = a.length % 2 ? a.pop() : null, b = arrayMapFromArray(a);
+      return t == null ? b : merge(b, t);
+    };
+  })();
 
   //@unit reduced requires: ReducedCell
   function reduced(value) { return new ReducedCell(value); }
