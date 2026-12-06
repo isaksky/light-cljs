@@ -1837,3 +1837,103 @@ fn require_reload_mid_file_errors_and_nested_reload_all() {
         "[false false false :lk2]"
     );
 }
+
+#[test]
+fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
+    let source = Rc::new(RefCell::new(
+        "(ns demo.core)\n\
+         (def before (array))\n\
+         (.push before (exists? demo.core/->Foo))\n\
+         (.push before (exists? demo.core/map->Foo))\n\
+         (defrecord Foo [x])\n\
+         (def made (->Foo 1))\n\
+         (def made-map (map->Foo {:x 2}))\n"
+            .to_owned(),
+    ));
+    let warnings = Rc::new(RefCell::new(Vec::<String>::new()));
+    let provider_source = Rc::clone(&source);
+    let warning_sink = Rc::clone(&warnings);
+    let mut session = EvalSession::new(EvalOptions {
+        warning_mode: true,
+        warnings: Some(Rc::new(move |warning| {
+            warning_sink.borrow_mut().push(warning.message.clone());
+            Ok(())
+        })),
+        source_provider: Some(Rc::new(move |request: &LoadRequest| {
+            let name = String::from_utf16_lossy(request.namespace.name());
+            if name == "demo.core" {
+                Ok(Some(SourceInput::new(
+                    "demo/core.cljs",
+                    provider_source.borrow().clone(),
+                )))
+            } else {
+                Ok(None)
+            }
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    fn eval_print(session: &mut EvalSession, code: &str) -> String {
+        let value = session.eval_string(code).unwrap().value;
+        session.print(value).unwrap()
+    }
+
+    assert_eq!(
+        eval_print(&mut session, "(require '[demo.core :as d])"),
+        "nil"
+    );
+    // Only the two pre-defrecord `exists?` probes warn; the later `(->Foo 1)`
+    // and `(map->Foo {:x 2})` calls must resolve without undeclared-var warnings.
+    assert_eq!(
+        warnings.borrow().len(),
+        2,
+        "expected warnings only for the two pre-defrecord exists? probes: {:#?}",
+        warnings.borrow()
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(vec d/before) (exists? demo.core/->Foo) (exists? demo.core/map->Foo) (instance? d/Foo d/made) (:x d/made) (instance? d/Foo d/made-map) (:x d/made-map) (:x (d/->Foo 3)) (:x (d/map->Foo {:x 4}))]"
+        ),
+        "[[false false] true true true 1 true 2 3 4]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+
+    // Reloading without `defrecord Foo` must unbind `->Foo` and `map->Foo`.
+    *source.borrow_mut() = "(ns demo.core)\n(def kept :ok)\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[demo.core :as d] :reload)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[d/kept (exists? demo.core/->Foo) (exists? demo.core/map->Foo)]"
+        ),
+        "[:ok false false]"
+    );
+
+    // Reloading with `exists?` before `defrecord Foo` again must rebind cleanly.
+    *source.borrow_mut() = "(ns demo.core)\n\
+         (def before (array))\n\
+         (.push before (exists? demo.core/->Foo))\n\
+         (.push before (exists? demo.core/map->Foo))\n\
+         (defrecord Foo [x])\n\
+         (def made (->Foo 9))\n\
+         (def made-map (map->Foo {:x 10}))\n"
+        .to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[demo.core :as d] :reload)"),
+        "nil"
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(vec d/before) (instance? d/Foo d/made) (:x d/made) (instance? d/Foo d/made-map) (:x d/made-map)]"
+        ),
+        "[[false false] true 9 true 10]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+}
