@@ -3482,3 +3482,27 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   console.log('recordMethods_dissoc_semantics');
 }
+
+{
+  // light-cljs-1205: 2-arity and 1-arity filter/remove match upstream semantics
+  // (chunked and unchunked laziness, non-boolean truthiness, arity errors,
+  // transducers, and unchanged complement).
+  const isOdd = x => (x & 1) === 1;
+  assert.equal(c.prStr(c.filter(isOdd, c.list(1, 2, 3, 4))), '(1 3)');
+  assert.equal(c.prStr(c.remove(isOdd, c.list(1, 2, 3, 4))), '(2 4)');
+  assert.equal(c.prStr(c.filter(x => x === 2 ? 0 : x === 4 ? '' : false, c.vector(1, 2, 3, 4))), '(2 4)');
+  assert.equal(c.prStr(c.remove(x => x === 2 ? 0 : x === 4 ? '' : null, c.vector(1, 2, 3, 4))), '(1 3)');
+  assert.equal(c.prStr(c.into(c.vector(), c.filter(isOdd), c.range(6))), '[1 3 5]');
+  assert.equal(c.prStr(c.into(c.vector(), c.remove(isOdd), c.range(6))), '[0 2 4]');
+  assert.equal(c.isChunkedSeq(c.seq(c.filter(isOdd, c.range(40)))), true);
+  assert.equal(c.isChunkedSeq(c.seq(c.remove(isOdd, c.range(40)))), true);
+  assert.throws(() => c.filter(), /Invalid arity/);
+  assert.throws(() => c.filter(isOdd, c.list(1), c.list(2)), /Invalid arity/);
+  assert.throws(() => c.remove(), /Invalid arity/);
+  assert.throws(() => c.remove(isOdd, c.list(1), c.list(2)), /Invalid arity/);
+  const notEq = c.complement(c.equal);
+  assert.equal(notEq(1, 1), false);
+  assert.equal(notEq(1, 2), true);
+  assert.equal(notEq(1, 1, 1, 2), true);
+  console.log('filter_remove_split_semantics');
+}

@@ -337,6 +337,11 @@ pub(crate) struct Application<'a> {
     /// table shared with the gate so emission evaluates the exact same
     /// non-function target predicate.
     pub vary_meta_mutable_locals: Option<&'a [bool]>,
+    /// At `Advanced`: whether reachable code keeps full `filter` or `remove`
+    /// (`crate::rta`), in which case 2-arity calls invoke them directly instead
+    /// of emitting a separate `filterSeq`/`removeSeq`.
+    pub keeps_full_filter: bool,
+    pub keeps_full_remove: bool,
     /// At `Advanced`: calls that name the method they run, and definitions
     /// that bind each method to an entry of its own (`crate::call_shapes`).
     pub shapes: Option<&'a CallShapes>,
@@ -2556,6 +2561,9 @@ struct Emitter<'a, 's> {
     /// When `lower_vary_meta` lowered fixed-arity `vary-meta` sites, the shared
     /// immutable-local table ([`Application::vary_meta_mutable_locals`]).
     vary_meta_mutable_locals: Option<&'a [bool]>,
+    /// At `Advanced`: whether full `filter` / `remove` are already kept.
+    keeps_full_filter: bool,
+    keeps_full_remove: bool,
     /// The output-level cells used so far: the core runtime name and the
     /// direct read that initializes `core$<name>`.
     core_cells: Vec<(&'static str, RuntimeName)>,
@@ -2909,6 +2917,10 @@ impl<'a, 's> Emitter<'a, 's> {
                 && application.is_some_and(|application| application.lean_multi),
             vary_meta_mutable_locals: direct
                 .and_then(|_| application.and_then(|app| app.vary_meta_mutable_locals)),
+            keeps_full_filter: direct.is_none()
+                || application.is_some_and(|application| application.keeps_full_filter),
+            keeps_full_remove: direct.is_none()
+                || application.is_some_and(|application| application.keeps_full_remove),
             core_cells: Vec::new(),
             constants: direct.map(|_| {
                 let slice_id = setup.constant_slice;
@@ -5226,6 +5238,36 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.output.push_str(&text);
                 self.output.push('(');
                 self.value(*value);
+                self.output.push(')');
+            }
+            (C::Filter, [pred, coll])
+                if self.replaced_core.is_some() && !self.keeps_full_filter =>
+            {
+                let text = self.runtime_read(
+                    RuntimeName::direct("filterSeq", None),
+                    self.site,
+                    NameUse::Call,
+                );
+                self.output.push_str(&text);
+                self.output.push('(');
+                self.value(*pred);
+                self.output.push_str(", ");
+                self.value(*coll);
+                self.output.push(')');
+            }
+            (C::Remove, [pred, coll])
+                if self.replaced_core.is_some() && !self.keeps_full_remove =>
+            {
+                let text = self.runtime_read(
+                    RuntimeName::direct("removeSeq", None),
+                    self.site,
+                    NameUse::Call,
+                );
+                self.output.push_str(&text);
+                self.output.push('(');
+                self.value(*pred);
+                self.output.push_str(", ");
+                self.value(*coll);
                 self.output.push(')');
             }
             (C::Get, [receiver, key]) => {

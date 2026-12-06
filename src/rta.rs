@@ -168,6 +168,12 @@ pub(crate) struct TypeAnalysis {
     /// Whether multimethods are named by the text of their symbols (see
     /// [`post_walk_scan`]).
     names: bool,
+    /// Whether reachable code keeps full `filter` (1-arity, wrong-arity, value,
+    /// replacement, `flatten`, `random-sample`, or full `remove`).
+    keeps_full_filter: bool,
+    /// Whether reachable code keeps full `remove` (1-arity, wrong-arity, value,
+    /// or replacement).
+    keeps_full_remove: bool,
 }
 
 /// What a rewrite removed, for [`crate::ApplicationStats`].
@@ -451,6 +457,8 @@ pub(crate) fn analyze_with_slots(
         tables,
         lean_multi,
         names,
+        keeps_full_filter,
+        keeps_full_remove,
     } = post_walk_scan(
         program,
         &live,
@@ -478,6 +486,8 @@ pub(crate) fn analyze_with_slots(
         tables,
         lean_multi,
         names,
+        keeps_full_filter,
+        keeps_full_remove,
     }
 }
 
@@ -1007,6 +1017,18 @@ impl TypeAnalysis {
         self.lean_multi
     }
 
+    /// Whether reachable code keeps full `filter` (so 2-arity `(filter p c)`
+    /// should call `filter` directly rather than emitting a separate `filterSeq`).
+    pub(crate) fn keeps_full_filter(&self) -> bool {
+        self.keeps_full_filter
+    }
+
+    /// Whether reachable code keeps full `remove` (so 2-arity `(remove p c)`
+    /// should call `remove` directly rather than emitting a separate `removeSeq`).
+    pub(crate) fn keeps_full_remove(&self) -> bool {
+        self.keeps_full_remove
+    }
+
     /// Rewrite `program` as the analysis decided (see the module docs) and
     /// update `retained`, the globals emission declares.
     pub(crate) fn apply(
@@ -1254,6 +1276,8 @@ struct PostWalkResult {
     tables: Option<ExprId>,
     lean_multi: bool,
     names: bool,
+    keeps_full_filter: bool,
+    keeps_full_remove: bool,
 }
 
 struct PostWalkChunk {
@@ -1267,6 +1291,11 @@ struct PostWalkChunk {
     multi_direct_site: Option<ExprId>,
     multi_core_candidates: Vec<(ExprId, CoreFnId)>,
     allowed_exprs: Vec<ExprId>,
+    total_filter: usize,
+    direct2_filter: usize,
+    total_remove: usize,
+    direct2_remove: usize,
+    has_filter_caller: bool,
 }
 
 fn record_method_slots() -> &'static [(String, usize)] {
@@ -1394,6 +1423,11 @@ fn post_walk_scan(
             multi_direct_site: None,
             multi_core_candidates: Vec::new(),
             allowed_exprs: Vec::new(),
+            total_filter: 0,
+            direct2_filter: 0,
+            total_remove: 0,
+            direct2_remove: 0,
+            has_filter_caller: false,
         };
 
         let core = |id: ExprId, op: CoreFnId| {
@@ -1513,6 +1547,14 @@ fn post_walk_scan(
             let site = ExprId(index);
             match &exprs[index].kind {
                 ExprKind::CoreFn(op) => {
+                    match op {
+                        CoreFnId::Filter => chunk.total_filter += 1,
+                        CoreFnId::Remove => chunk.total_remove += 1,
+                        CoreFnId::Flatten | CoreFnId::RandomSample => {
+                            chunk.has_filter_caller = true;
+                        }
+                        _ => (),
+                    }
                     if matches!(
                         op,
                         CoreFnId::Name
@@ -1539,6 +1581,15 @@ fn post_walk_scan(
                         }
                     }
                 }
+                ExprKind::Call { callee, args } if args.len() == 2 => match exprs[callee.0].kind {
+                    ExprKind::CoreFn(CoreFnId::Filter) if live[callee.0] => {
+                        chunk.direct2_filter += 1;
+                    }
+                    ExprKind::CoreFn(CoreFnId::Remove) if live[callee.0] => {
+                        chunk.direct2_remove += 1;
+                    }
+                    _ => (),
+                },
                 ExprKind::Construct { callee, args } => {
                     if has_multifn
                         && core(*callee, CoreFnId::MultiFn)
@@ -1660,9 +1711,19 @@ fn post_walk_scan(
     let mut multi_direct_site: Option<ExprId> = None;
     let mut allowed: HashSet<ExprId> = HashSet::new();
     let mut multi_core_candidates: Vec<(ExprId, CoreFnId)> = Vec::new();
+    let mut total_filter = 0usize;
+    let mut direct2_filter = 0usize;
+    let mut total_remove = 0usize;
+    let mut direct2_remove = 0usize;
+    let mut has_filter_caller = false;
 
     for chunk in chunks {
         basis |= chunk.basis;
+        total_filter += chunk.total_filter;
+        direct2_filter += chunk.direct2_filter;
+        total_remove += chunk.total_remove;
+        direct2_remove += chunk.direct2_remove;
+        has_filter_caller |= chunk.has_filter_caller;
         if statics.is_none() {
             statics = chunk.statics;
         }
@@ -1764,6 +1825,11 @@ fn post_walk_scan(
 
     let lean_multi = has_multifn && tables.is_none();
     let names = tables.is_none() && !blocks_multi_names;
+    let keeps_full_remove = facts.replaced(CoreFnId::Remove) || total_remove > direct2_remove;
+    let keeps_full_filter = facts.replaced(CoreFnId::Filter)
+        || keeps_full_remove
+        || has_filter_caller
+        || total_filter > direct2_filter;
     PostWalkResult {
         basis,
         statics,
@@ -1774,6 +1840,8 @@ fn post_walk_scan(
         tables,
         lean_multi,
         names,
+        keeps_full_filter,
+        keeps_full_remove,
     }
 }
 

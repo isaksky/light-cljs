@@ -256,7 +256,7 @@ pub const TYPE_STATICS_UNIT: &str = "typeStatics";
 /// `installMethods` are targets themselves. Records, which implement
 /// `ISeqable`, count through their own `ICounted` method first. The
 /// `runtime_manifest` suite checks the list against those targets.
-pub const PROTOCOL_ROOTS: &[&str] = &["ISeqable", "ISequential"];
+pub const PROTOCOL_ROOTS: &[&str] = &["IChunkedSeq", "ISeqable", "ISequential"];
 
 /// The core protocol methods the runtime gives every record, each with the
 /// arities of its slots (receiver included) and a unit of the `when:` list
