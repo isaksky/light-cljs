@@ -729,13 +729,9 @@
     get(value) { if (uuids.has(value)) return value.uuid$LKEY; }
   };
   //@unit VarCell
-  // A var, upstream's Var, with `Var`'s prototype, kind 45 (`vars`,
-  // light-cljs-1038): a callable value (`makeIFn`) whose own keyed fields
-  // are upstream's `val`, the function that gives its value, and `sym`, its
-  // symbol, as the `vars` store held them, and `meta`, its metadata
-  // (light-cljs-1053). The fields are not enumerable, so a var stringifies and enumerates as before, when it held
-  // only its functions (`makeIFn`).
-  function VarCell(val, sym) { Object.defineProperties(this, {val$LKEY: {value: val}, sym$LKEY: {value: sym}}); /*@brand*/ }
+  // A var, upstream's Var, kind 45 (`vars`, light-cljs-1038): own non-enumerable
+  // `val`, `sym`, and `meta` fields; `varPrototype` shares direct `call` and arity 0..21 slots.
+  function VarCell(val, sym, meta) { Object.defineProperties(this, {val$LKEY: {value: val}, sym$LKEY: {value: sym}, meta$LKEY: {value: meta, writable: true, configurable: true}}); /*@brand*/ }
   //@unit vars
   // The vars (`VarCell`): `has` tells one by its kind and own `sym` field
   // (by its presence where a public constructor gave it undefined), `get`
@@ -13102,24 +13098,14 @@
       }
     } finally { tapQueue.length = 0; tapDraining = false; tapDelivered = 0; }
   }
-  //@unit makeVar requires: apply, makeIFn, setMeta, VarCell
-  // A var of the class layout (`VarCell`, light-cljs-1038), callable as its
-  // value.
-  function makeVar(get, symbol, metadata = null) {
-    const methods = {};
-    for (let n = 0; n <= 20; n++) methods[n] = function (_self, ...args) { return get.call(null).call(null, ...args); };
-    methods[21] = function (_self, ...args) { return apply(get.call(null), ...args); };
-    const value = makeIFn(methods, methods, new VarCell(get, symbol));
-    setMeta(value, metadata);
-    return value;
-  }
+  //@unit makeVar requires: VarCell
+  function makeVar(get, symbol, metadata = null) { return new VarCell(get, symbol, metadata); }
   //@unit definitionVar requires: assoc, deferredVarMetadata, into, keyword, listFromArray, makeVar,
   //@ mapFromArray, name, namespace, symbolCore, truth
-  function definitionVar(get, symbol, metadata = null, deferredMetadata = null) {
-    const root = deferredMetadata ? null : get.call(null);
-    const base = mapFromArray([keyword(null, "ns"), symbolCore(namespace(symbol)), keyword(null, "name"), symbolCore(name(symbol)),
-      keyword(null, "doc"), null, keyword(null, "file"), null, keyword(null, "line"), null, keyword(null, "column"), null, keyword(null, "arglists"), listFromArray([])]);
-    const value = makeVar(get, symbol, assoc(into(base, metadata), keyword(null, "ns"), symbolCore(namespace(symbol)), keyword(null, "name"), symbolCore(name(symbol)), keyword(null, "test"), truth(root) ? root.cljs$lang$test : null));
+  function definitionVar(get, symbol, metadata, deferredMetadata) {
+    const z = null, root = deferredMetadata ? z : get.call(z), k = s => keyword(z, s),
+      base = mapFromArray([k("doc"), z, k("file"), z, k("line"), z, k("column"), z, k("arglists"), listFromArray([])]),
+      value = makeVar(get, symbol, assoc(into(base, metadata), k("ns"), symbolCore(namespace(symbol)), k("name"), symbolCore(name(symbol)), k("test"), truth(root) ? root.cljs$lang$test : z));
     if (deferredMetadata) deferredVarMetadata.set(value, deferredMetadata);
     return value;
   }
@@ -13127,9 +13113,8 @@
   kindHooks.varCopy = value => vars.has(value) ? makeVar(value.val$LKEY, value.sym$LKEY) : undefined;
   //@unit Var
   let Var = function () {};
-  //@unit Var.ctor values effect: Var requires: hostExt, makeVar, Var
-  // Its metadata is kept as given, an undefined one too.
-  Var = function (get, symbol, metadata) { if (metadata === undefined) hostExt.imeta.on = true; const value = makeVar(get, symbol); value.meta$LKEY = metadata; return value; };
+  //@unit Var.ctor values effect: Var requires: hostExt, makeVar, Var, VarCell
+  Var = function (get, symbol, metadata) { return metadata === void 0 ? (hostExt.imeta.on = true, new VarCell(get, symbol)) : makeVar(get, symbol, metadata); };
   //@unit test requires: get, keyword, meta, truth, vars
   function test(value) {
     const fn = vars.has(value) ? get(meta(value), keyword(null, "test"))
@@ -13137,17 +13122,23 @@
     if (truth(fn)) { fn.call(null); return keyword(null, "ok"); }
     return keyword(null, "no-test");
   }
-  //@unit varPrototype requires: ifnApply, ifnPrototype, meta, Var, vars
-  const varPrototype = Object.freeze({
-    constructor: Var,
-    isMacro() { return vars.get(this).val$LKEY.call(null).cljs$lang$macro; },
-    get val() { return vars.get(this).val$LKEY; },
-    get sym() { return vars.get(this).sym$LKEY; },
-    get _meta() { return meta(this); },
-    apply(_self, args) { return ifnApply(this, args); },
-    call(_self, ...args) { return ifnPrototype.call.call(this, _self, ...args); },
-    toString() { return "#'" + vars.get(this).sym$LKEY; }
-  });
+  //@unit varPrototype requires: apply, ifnApply, invalidArity, meta, Var, vars
+  const varPrototype = (() => {
+    const g = t => vars.get(t), d = t => t.val$LKEY.call(null),
+      f = function (...a) { return a.length < 21 ? d(this).call(null, ...a) : apply(d(this), ...a); },
+      p = {
+        constructor: Var,
+        isMacro() { return d(g(this)).cljs$lang$macro; },
+        get val() { return g(this).val$LKEY; },
+        get sym() { return g(this).sym$LKEY; },
+        get _meta() { return meta(this); },
+        apply(_s, a) { return ifnApply(this, a); },
+        call(_s, ...a) { const n = a.length; return n < 21 ? d(this).call(null, ...a) : n === 21 ? apply(d(this), ...a) : invalidArity(n); },
+        toString() { return "#'" + g(this).sym$LKEY; }
+      };
+    for (let n = 22; n--;) p["cljs$core$IFn$_invoke$arity$" + n] = f;
+    return Object.freeze(p);
+  })();
   //@unit Var.prototype values effect: Var requires: builtinType, Var, varPrototype
   // Extensible, like every builtin type's: `extend-type Var` installs methods
   // here, above the frozen base every Var inherits through it.

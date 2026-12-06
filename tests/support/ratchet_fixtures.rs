@@ -156,6 +156,14 @@
 //! `vary-meta-as-value` 68,900, `vary-meta-many-sites` 74,900,
 //! `vary-meta-dead-assoc-fn` 79,300, `implements-with-meta-both-branches`
 //! 66,500, `disj-with-meta-all-types` 189,200).
+//!
+//! Prototype-shared `Var` arities and direct `varPrototype.call` (2026-12-06,
+//! light-cljs-1219): moves `Var` arity 0..21 dispatchers once onto
+//! `varPrototype`, dispatches `varPrototype.call` directly without `makeIFn` or
+//! `ifnPrototype.call`, constructs `VarCell` with `meta$LKEY` upfront, and drops
+//! duplicate `:ns`/`:name` entries in `definitionVar` (`-566` B unoptimized;
+//! `cljs-test-one` `160,873 -> 160,859`, `disj-with-meta-all-types`
+//! `189,103 -> 189,088`, ceiling `189,200 -> 189,100`). Zero ceilings increase.
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2719,7 +2727,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (p (map clone [[1] {:a 1} #{1} (sorted-set 1) #queue [1]]))\n\
              nil",
         )],
-        ceilings: [914_000, 914_000, 189_200],
+        ceilings: [914_000, 914_000, 189_100],
         removed: [0, 0, 0],
         printed: "({:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1})\n({:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:ns app.main, :name f, :n 1, :file \"app/main.cljs\", :column 1, :line 4, :arglists ([x]), :doc nil, :test nil} {:a 1, :n 1} {:n 1} {:n 1} {:n 1})\n[#{3} #{3} #{} {} {0 0, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7, 8 8, 9 9, 10 10, 11 11, 12 12, 13 13, 14 14, 15 15, 16 16, 17 17, 18 18, 19 19}]\n([1] {:a 1} #{1} #{1} #queue [1])\nnull\n",
     },
