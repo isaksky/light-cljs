@@ -87,14 +87,14 @@
 //!
 //! Decouple `Var` prototype from `makeVar`/`apply` (2026-12-06, light-cljs-1206):
 //! splits `Var` into a prototype carrier (`let Var = function () {}`) plus
-//! `values` effects `Var.ctor` and `Var.prototype` (+124 readable bytes in
-//! `src/js_runtime.js`, +74 bytes in unoptimized output). Zero existing `advanced` ceilings increase; `clojure-datafy`
-//! `advanced` lowers 96,000 -> 95,000 (94,796 B) and `std-all-five` `advanced`
-//! lowers 170,000 -> 169,000 (168,472 B); `cljs-test-require` (`prepare`,
-//! 943,010 B) and `clojure-datafy` (`none`/`prepare`, 914,047 B) move up 1,000
-//! to stay tight; `var-extend-only` is added at [911_000, 911_000, 5_400]
-//! (5,305 B) to pin extending a called protocol onto `Var` without constructing
-//! any `Var`.
+//! `values` effects `Var.ctor` and `Var.prototype` (+82 readable bytes in
+//! `src/js_runtime.js`, +32 bytes in unoptimized output). Zero existing
+//! `advanced` ceilings increase; `clojure-datafy` `advanced` lowers
+//! 96,000 -> 95,000 (94,796 B) and `std-all-five` `advanced` lowers
+//! 170,000 -> 169,000 (168,472 B); `clojure-datafy` (`none`/`prepare`,
+//! 914,005 B) moves up 1,000 to stay tight; `var-extend-only` is added at
+//! [911_000, 911_000, 5_400] (910,178 / 910,178 / 5,305 B) to pin extending a
+//! called protocol onto `Var` without constructing any `Var`.
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2184,7 +2184,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"no tests\")
              nil",
         )],
-        ceilings: [1_002_000, 944_000, 200],
+        ceilings: [1_002_000, 943_000, 200],
         removed: [0, 40, 77],
         printed: "no tests\nnull\n",
     },
