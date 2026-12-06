@@ -160,10 +160,12 @@
 //! Prototype-shared `Var` arities and direct `varPrototype.call` (2026-12-06,
 //! light-cljs-1219): moves `Var` arity 0..21 dispatchers once onto
 //! `varPrototype`, dispatches `varPrototype.call` directly without `makeIFn` or
-//! `ifnPrototype.call`, constructs `VarCell` with `meta$LKEY` upfront, and drops
-//! duplicate `:ns`/`:name` entries in `definitionVar` (`-566` B unoptimized;
-//! `cljs-test-one` `160,873 -> 160,859`, `disj-with-meta-all-types`
-//! `189,103 -> 189,088`, ceiling `189,200 -> 189,100`). Zero ceilings increase.
+//! `ifnPrototype.call`, constructs `VarCell` with `meta$LKEY` upfront, and
+//! reuses local `nil`/`kw`/`nsKey`/`nameKey`/`nsSym`/`nameSym` bindings in
+//! `definitionVar` while keeping `:ns`/`:name` first in `base` (`-457` B
+//! unoptimized; `cljs-test-one` `160,873 -> 160,852`,
+//! `disj-with-meta-all-types` `189,103 -> 189,080`, ceiling `189,200 -> 189,100`).
+//! Zero ceilings increase.
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument

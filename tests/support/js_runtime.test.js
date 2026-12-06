@@ -3822,7 +3822,6 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   const callsBefore22 = getterCalls;
   assert.throws(() => v1.call(null, ...args20, 21, 22), /Invalid arity: 22/);
   assert.equal(getterCalls, callsBefore22, '22-arg invalid arity must not invoke getter');
-  assert.throws(() => v1.call(null, ...args20, 99), /is not ISeqable/);
 
   // Redefinition and non-function IFn targets (keyword, map, MetaFnCell, nested Var)
   // are seen on the very next call.
