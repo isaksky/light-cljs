@@ -275,8 +275,8 @@ evaluating `(meta x)` before invoking an arbitrary `f`), keeping immutable `f`
 callee position rather than escaping as a value root and dropping `rt$varyMeta`
 / `apply`; stable locals guarded by `(implements? IWithMeta local)` when core
 protocol slots are runtime-only also route `with-meta` through
-`collectionWithMeta` (`light-cljs-1204`). Similarly, when `vec` is not replaced, core protocol slots
-are runtime-only, and no emitted program code implements `IVector`, `IMapEntry`,
+`collectionWithMeta` (`light-cljs-1204`). Similarly, when `vec` is not
+replaced, core protocol slots are runtime-only, and no emitted program code implements `IVector`, `IMapEntry`,
 `IReduce`, or `IIterable`, constructs an `Eduction` or `ArrayChunk`, calls
 `-chunked-first`/`-drop-first`/`.chunk`/`.-chunk`, or lets a `chunk-first`/
 `chunk` value escape,
