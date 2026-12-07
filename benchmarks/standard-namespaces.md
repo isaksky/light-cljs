@@ -2892,7 +2892,7 @@ Measured on `master` `cb6d41eae` (Node `v26.12.1`, Babashka `v1.13.230`) using `
 ### Binaries and embedded-runtime proof
 - Both release binaries were built after `touch src/js_runtime.js build.rs`:
   - Base (`master` `cb6d41eae`): `target/bench/light-cljs-master-cb6d41ea`, SHA-256 `aa55bc39a1189a104630e18060a1ee06da5fd275e3782808b748436d220f9e54` (`OUT_DIR/js_runtime.js` `896,268 B` raw).
-  - Branch (`e9bfe3c47`): `target/bench/light-cljs-branch-e9bfe3c4`, SHA-256 `36b52cbfd4586470d2efed8ca544512e437af994f2bc4b46c724950bd768a98c` (`OUT_DIR/js_runtime.js` `896,166 B` raw, **`-102 B`**, `215,543 B` `gzip -9 -n`).
+  - Branch (`e9bfe3c47`; subsequent `??=` -> `||=` fix in `vectorTrie` is byte-identical across `OUT_DIR/js_runtime.js` and all 63 ratchet fixtures): `target/bench/light-cljs-branch-e9bfe3c4`, SHA-256 `36b52cbfd4586470d2efed8ca544512e437af994f2bc4b46c724950bd768a98c` (`OUT_DIR/js_runtime.js` `896,166 B` raw, **`-102 B`**, `215,543 B` `gzip -9 -n`).
 - Probe snippet `(ns t.p) (def v [1 2]) (def u (uuid "550e8400-e29b-41d4-a716-446655440000")) (js/console.log (pr-str [(hash v) (.-uuid u) (Object/hasOwn u "uuid")]))`:
   - Base: `none` `908,022 B` (`Object.defineProperties(this, {uuid:` present), `advanced --pseudo-names` `112,543 B` (`rt$hashed(` present, `rt$vectorFromArray([1, 2], 1185709346)` absent), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" true]`.
   - Branch: `none` `907,920 B` (`-102 B`, `Object.defineProperties(this, {uuid:` absent), `advanced --pseudo-names` `111,119 B` (`-1,424 B`, `rt$hashed(` absent, `rt$vectorFromArray([1, 2], 1185709346)` present), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" false]`.
