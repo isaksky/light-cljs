@@ -1796,5 +1796,112 @@ All `var-call-cost.bb` rows across `none` and `advanced` with a point estimate o
 | `advanced` | `mix-rev` | `var-lit-2` | 10,000 | 69.57 (53.93-125.4) | 71.54 (56.45-118.5) | 1.028x | slower | overlap |
 | `advanced` | `mix-rev` | `apply-direct-variadic` | 300,000 | 33.36 (30.80-44.20) | 35.17 (31.78-39.76) | 1.054x | slower | overlap |
 
+## Calling protocol `-invoke` directly passes each argument once (`light-cljs-1233`)
+
+Measured on fresh release `light-cljs` V8 binaries built from the baseline commit `master` `9ae7a7d6` (`target/bench/light-cljs-master-9ae7a7d6`, SHA-256 `f943158476c26299`) and branch commit `b3f723db` (`target/bench/light-cljs-branch-b3f723db`, SHA-256 `4cd3aa8cc7b79bca`), Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded for every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders.
+
+### Root cause, runtime changes, and output sizes
+
+- **Root cause:** `cljs$core$IFn$_invoke$arity$N` slots carry the callable ABI (keyed by user-argument count, implicit JS `this`) rather than the protocol slot ABI (receiver-inclusive arity and explicit `self`). On `master`, `invokeProtocol` used `coreMethod("IFn/-invoke", [1..22], ...)`, so `builtin` looked up `value["cljs$core$IFn$_invoke$arity$" + arguments.length]` (shifted by one from user-argument count) and `coreMethod` called `method.call(value, value, ...args)` — passing `value` as the first user argument to fixed/variadic `IFn` slots, keywords, `Var`s, `MetaFn`s, and multi-arity plain functions — and rejected 22+ user arguments with `Invalid arity: N`. In addition, `extendUserHost` ignored the variadic rest entry (`entry[4]`) on host-type `extend-type` `IFn` definitions and reported receiver-inclusive `n` on arity errors.
+- **Changes (`src/js_runtime.js` only; no post-construction field writes):**
+  - `invokeProtocol` passes `arities = null` to `coreMethod("IFn/-invoke", null, (value, ...args) => value.call(null, ...args), ifnValue)`.
+  - `coreMethod` passes `-arguments.length` to `protocolHooks.builtin` when `arities == null` (throwing `Invalid arity: 0` when called with zero total arguments), and `builtin` demands the protocol while skipping the callable-ABI slot read for negative arity and delegating directly to `protocolHooks.externalMethod(value, key, -arity)` for host-type `extend-type` dispatchers; callable values (`ifnValue`) then run `value.call(null, ...args)` across arbitrary argument counts (0..25+), preserving `light-cljs-1225`'s literal 21-argument `-invoke` rule for `Var` and `MetaFn`, while non-callable values and plain functions without `IFn` keep `master`'s `"No protocol method IFn/-invoke defined for this value"` error.
+  - `extendUserHost` records variadic `entry[4]` entries under key `-1`, dispatches overloaded host-type `IFn` variadic calls once `arguments.length >= restArity`, and reports user-argument counts (`n - 1`) on `IFn/-invoke` host arity mismatches without altering non-IFn protocol arity errors or single-arity host dispatch.
+  - Fixed-site zero-deopt check (`bb benchmarks/post-construction-writes.bb --check-deopts`): `PASS: 0 field-constness deoptimizations across 6 fixed-site probes`.
+- Full runtime `OUT_DIR/js_runtime.js` (`none`/`prepare`): `896,926 -> 896,455` raw (**`-471 B`**), `215,074 -> 215,048` `gzip -9 -n` (**`-26 B`**).
+- Size ratchet (`size_ratchet::emitted_sizes_stay_under_their_ceilings` compared directly against `master` `9ae7a7d6`): **`0/62` fixtures grow raw at any level** and zero ceilings were raised (`none`/`prepare`: all `62/62` shrink `-471 B` raw; `advanced`: `35/62` fixtures shrink `-4 B` to `-43 B` raw — `clojure-core-protocols` `69,482 -> 69,439`, `disj-with-meta-all-types` `188,910 -> 188,867`, `std-all-five` `155,569 -> 155,526` `-43 B`; `clojure-data` `132,686 -> 132,657`, `clojure-datafy` `84,596 -> 84,567`, `extended-classes` `69,936 -> 69,907` `-29 B`; `var-extend-only` `5,305 -> 5,280` `-25 B`; `callbacks`, `cljs-pprint-format`, `cljs-pprint-only`, `eight-records`, `protocol-params`, `record-dissoc-with-into` `-18 B`; `closed-params` `-14 B`; 21 fixtures `-4 B`; remaining `27/62` unchanged at `0 B`).
+
+### Ordinary IFn and shared non-IFn protocol dispatch (9 cases; unreserved, 11 alternated rounds)
+
+Head-to-head comparison of `master` `9ae7a7d6` (`f943158476c26299`) vs. branch `b3f723db` (`4cd3aa8cc7b79bca`) across ordinary IFn calls (`deftype-ifn-2`, `reify-ifn-2`, `record-ifn-2`, `keyword-1`, `keyword-2`, `metafn-2`) and shared non-IFn protocol dispatch (`proto-record-2` polymorphic `defprotocol` on records, `proto-host-2` host `extend-type number` via `extendUserHost`, and `proto-core-lookup` core `-lookup` via `coreMethod`/`builtin`). 11 alternated rounds, 1-minute load average: compile `5.10`, run `5.01 -> 4.17`, unreserved, `9/9` identical checksums. Summary: **`0/54` rows non-overlapping slower**, all `54/54` rows overlapping at parity.
+
+#### Level `advanced`
+
+| Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Sign | Overlap? |
+|---|---|---:|---:|---:|---:|---|---|
+| `iso` | `deftype-ifn-2` | 500,000 | 13.09 (12.74-13.40) | 13.15 (12.78-13.79) | 1.005x | slower | overlap |
+| `iso` | `reify-ifn-2` | 500,000 | 13.21 (12.75-15.38) | 12.97 (12.55-13.39) | 0.982x | faster | overlap |
+| `iso` | `record-ifn-2` | 500,000 | 13.04 (12.67-13.38) | 13.11 (12.75-14.15) | 1.005x | slower | overlap |
+| `iso` | `keyword-1` | 500,000 | 4.22 (3.96-4.38) | 4.18 (4.07-4.29) | 0.990x | faster | overlap |
+| `iso` | `keyword-2` | 500,000 | 5.40 (5.31-5.47) | 5.39 (5.27-5.51) | 0.997x | faster | overlap |
+| `iso` | `metafn-2` | 500,000 | 5.03 (4.81-5.23) | 5.06 (4.95-5.23) | 1.007x | slower | overlap |
+| `iso` | `proto-record-2` | 500,000 | 2.37 (2.22-2.41) | 2.35 (2.25-2.52) | 0.992x | faster | overlap |
+| `iso` | `proto-host-2` | 300,000 | 10.42 (9.70-11.21) | 10.30 (9.85-11.10) | 0.988x | faster | overlap |
+| `iso` | `proto-core-lookup` | 300,000 | 18.82 (18.38-19.04) | 18.88 (17.95-19.65) | 1.003x | slower | overlap |
+| `mix-fwd` | `deftype-ifn-2` | 500,000 | 12.99 (12.66-13.23) | 12.96 (12.55-13.29) | 0.998x | faster | overlap |
+| `mix-fwd` | `reify-ifn-2` | 500,000 | 13.21 (13.00-13.49) | 13.50 (12.96-16.07) | 1.022x | slower | overlap |
+| `mix-fwd` | `record-ifn-2` | 500,000 | 13.11 (12.84-13.49) | 13.22 (12.75-15.64) | 1.008x | slower | overlap |
+| `mix-fwd` | `keyword-1` | 500,000 | 4.48 (4.25-4.72) | 4.58 (4.44-5.41) | 1.023x | slower | overlap |
+| `mix-fwd` | `keyword-2` | 500,000 | 5.79 (5.67-6.15) | 5.85 (5.81-6.04) | 1.009x | slower | overlap |
+| `mix-fwd` | `metafn-2` | 500,000 | 5.62 (5.38-5.75) | 5.67 (5.44-5.86) | 1.008x | slower | overlap |
+| `mix-fwd` | `proto-record-2` | 500,000 | 2.69 (2.51-2.79) | 2.65 (2.49-2.84) | 0.984x | faster | overlap |
+| `mix-fwd` | `proto-host-2` | 300,000 | 10.44 (9.95-11.04) | 10.37 (9.77-10.83) | 0.993x | faster | overlap |
+| `mix-fwd` | `proto-core-lookup` | 300,000 | 18.83 (18.31-19.24) | 18.91 (18.07-20.89) | 1.005x | slower | overlap |
+| `mix-rev` | `deftype-ifn-2` | 500,000 | 13.13 (12.61-13.85) | 13.13 (12.93-13.68) | 1.000x | slower | overlap |
+| `mix-rev` | `reify-ifn-2` | 500,000 | 13.17 (12.71-15.25) | 13.29 (12.92-15.41) | 1.009x | slower | overlap |
+| `mix-rev` | `record-ifn-2` | 500,000 | 13.00 (12.55-13.48) | 13.08 (12.65-14.34) | 1.006x | slower | overlap |
+| `mix-rev` | `keyword-1` | 500,000 | 4.75 (4.68-4.89) | 4.77 (4.71-4.86) | 1.003x | slower | overlap |
+| `mix-rev` | `keyword-2` | 500,000 | 5.84 (5.69-6.39) | 5.83 (5.76-6.28) | 0.998x | faster | overlap |
+| `mix-rev` | `metafn-2` | 500,000 | 5.41 (5.25-5.71) | 5.37 (5.21-5.56) | 0.994x | faster | overlap |
+| `mix-rev` | `proto-record-2` | 500,000 | 2.63 (2.53-2.80) | 2.64 (2.49-2.73) | 1.002x | slower | overlap |
+| `mix-rev` | `proto-host-2` | 300,000 | 10.64 (10.43-11.24) | 10.42 (9.96-10.93) | 0.979x | faster | overlap |
+| `mix-rev` | `proto-core-lookup` | 300,000 | 18.35 (17.58-20.22) | 18.22 (17.64-19.60) | 0.993x | faster | overlap |
+
+#### Level `none`
+
+| Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Sign | Overlap? |
+|---|---|---:|---:|---:|---:|---|---|
+| `iso` | `deftype-ifn-2` | 500,000 | 50.22 (48.95-52.54) | 50.54 (48.33-52.12) | 1.006x | slower | overlap |
+| `iso` | `reify-ifn-2` | 500,000 | 50.97 (48.19-55.61) | 50.12 (47.97-54.18) | 0.983x | faster | overlap |
+| `iso` | `record-ifn-2` | 500,000 | 50.04 (48.88-54.88) | 50.61 (48.23-56.69) | 1.011x | slower | overlap |
+| `iso` | `keyword-1` | 500,000 | 35.51 (33.77-37.35) | 35.10 (33.94-36.80) | 0.989x | faster | overlap |
+| `iso` | `keyword-2` | 500,000 | 36.64 (35.44-38.07) | 36.42 (35.56-38.97) | 0.994x | faster | overlap |
+| `iso` | `metafn-2` | 500,000 | 40.78 (39.60-43.67) | 40.61 (39.65-41.68) | 0.996x | faster | overlap |
+| `iso` | `proto-record-2` | 500,000 | 85.66 (82.84-88.11) | 83.92 (82.12-88.90) | 0.980x | faster | overlap |
+| `iso` | `proto-host-2` | 300,000 | 59.69 (58.80-64.17) | 61.17 (58.83-68.51) | 1.025x | slower | overlap |
+| `iso` | `proto-core-lookup` | 300,000 | 58.61 (57.64-63.09) | 59.63 (58.39-61.98) | 1.017x | slower | overlap |
+| `mix-fwd` | `deftype-ifn-2` | 500,000 | 50.24 (48.19-53.11) | 49.71 (48.09-51.56) | 0.990x | faster | overlap |
+| `mix-fwd` | `reify-ifn-2` | 500,000 | 50.08 (48.07-52.70) | 50.98 (48.94-54.50) | 1.018x | slower | overlap |
+| `mix-fwd` | `record-ifn-2` | 500,000 | 50.11 (49.21-53.08) | 50.84 (49.06-51.95) | 1.015x | slower | overlap |
+| `mix-fwd` | `keyword-1` | 500,000 | 35.56 (34.40-36.82) | 35.84 (34.36-38.01) | 1.008x | slower | overlap |
+| `mix-fwd` | `keyword-2` | 500,000 | 38.90 (37.62-40.96) | 39.08 (38.04-41.30) | 1.005x | slower | overlap |
+| `mix-fwd` | `metafn-2` | 500,000 | 40.73 (40.17-43.91) | 41.47 (39.60-42.38) | 1.018x | slower | overlap |
+| `mix-fwd` | `proto-record-2` | 500,000 | 85.21 (80.85-89.43) | 85.19 (82.46-90.06) | 1.000x | faster | overlap |
+| `mix-fwd` | `proto-host-2` | 300,000 | 90.05 (88.54-94.11) | 90.74 (89.04-121.09) | 1.008x | slower | overlap |
+| `mix-fwd` | `proto-core-lookup` | 300,000 | 65.94 (64.47-68.20) | 67.68 (66.05-69.99) | 1.026x | slower | overlap |
+| `mix-rev` | `deftype-ifn-2` | 500,000 | 49.32 (48.36-55.24) | 49.76 (48.14-53.55) | 1.009x | slower | overlap |
+| `mix-rev` | `reify-ifn-2` | 500,000 | 49.92 (48.19-54.65) | 49.98 (49.25-54.01) | 1.001x | slower | overlap |
+| `mix-rev` | `record-ifn-2` | 500,000 | 49.36 (48.23-55.52) | 50.10 (48.11-53.84) | 1.015x | slower | overlap |
+| `mix-rev` | `keyword-1` | 500,000 | 35.99 (34.70-40.58) | 35.77 (33.84-37.46) | 0.994x | faster | overlap |
+| `mix-rev` | `keyword-2` | 500,000 | 38.53 (37.27-42.83) | 39.24 (37.55-40.87) | 1.018x | slower | overlap |
+| `mix-rev` | `metafn-2` | 500,000 | 40.85 (39.52-45.32) | 40.51 (39.93-44.15) | 0.992x | faster | overlap |
+| `mix-rev` | `proto-record-2` | 500,000 | 103.87 (101.75-108.75) | 105.37 (102.62-108.71) | 1.014x | slower | overlap |
+| `mix-rev` | `proto-host-2` | 300,000 | 60.43 (59.77-66.48) | 61.29 (59.61-65.11) | 1.014x | slower | overlap |
+| `mix-rev` | `proto-core-lookup` | 300,000 | 59.06 (55.18-64.05) | 60.05 (58.15-62.93) | 1.017x | slower | overlap |
+
+Every row across all 54 with a point estimate `>= 1.02x` (`4/54` total — **all 4 slower, all 4 overlapping** across their 11-round min-max ranges): `none` `iso` `proto-host-2` (`1.025x`, slower), `none` `mix-fwd` `proto-core-lookup` (`1.026x`, slower), `advanced` `mix-fwd` `reify-ifn-2` (`1.022x`, slower), `advanced` `mix-fwd` `keyword-1` (`1.023x`, slower).
+
+### `var-call-cost.bb` timings (unreserved, 11 alternated rounds)
+
+Run command: `bb benchmarks/var-call-cost.bb --base target/bench/light-cljs-master-9ae7a7d6 --branch target/bench/light-cljs-branch-b3f723db --rounds 11` (1-minute load average: compile `4.32`, run `4.32 -> 4.20`, unreserved, `23/23` identical checksums). Summary: **`0/138` rows non-overlapping slower** across `none` and `advanced`.
+
+All `var-call-cost.bb` rows across `none` and `advanced` with a point estimate of `1.02x` or higher (`13/138` total — **all 13 slower, every row overlapping** across its 11-round min-max ranges):
+
+| Level | Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Sign | Overlap? |
+|---|---|---|---:|---:|---:|---:|---|---|
+| `none` | `iso` | `direct-variadic` | 500,000 | 80.66 (78.90-88.97) | 82.58 (78.80-87.74) | 1.024x | slower | overlap |
+| `none` | `iso` | `var-held-0` | 200,000 | 44.38 (43.22-46.76) | 45.40 (43.75-47.75) | 1.023x | slower | overlap |
+| `none` | `iso` | `var-lit-2` | 10,000 | 316.2 (308.9-336.0) | 329.5 (314.6-349.5) | 1.042x | slower | overlap |
+| `none` | `mix-fwd` | `var-held-3` | 200,000 | 45.54 (44.39-47.54) | 46.90 (44.98-48.94) | 1.030x | slower | overlap |
+| `advanced` | `iso` | `apply-var-held-3` | 200,000 | 29.47 (28.94-31.49) | 30.11 (29.40-30.83) | 1.022x | slower | overlap |
+| `advanced` | `iso` | `apply-var-lit-3` | 10,000 | 134.0 (128.2-160.6) | 137.4 (132.1-162.3) | 1.025x | slower | overlap |
+| `advanced` | `mix-fwd` | `direct-2` | 2,000,000 | 0.64 (0.61-0.68) | 0.66 (0.61-0.69) | 1.025x | slower | overlap |
+| `advanced` | `mix-fwd` | `deref-lit-1` | 10,000 | 69.02 (63.69-78.86) | 73.67 (64.83-88.30) | 1.067x | slower | overlap |
+| `advanced` | `mix-fwd` | `var-lit-2` | 10,000 | 59.88 (51.47-70.70) | 61.31 (50.46-65.30) | 1.024x | slower | overlap |
+| `advanced` | `mix-fwd` | `var-lit-3` | 10,000 | 57.12 (51.53-61.26) | 62.07 (52.39-68.76) | 1.087x | slower | overlap |
+| `advanced` | `mix-rev` | `deref-lit-1` | 10,000 | 65.75 (54.94-72.52) | 68.00 (56.37-83.92) | 1.034x | slower | overlap |
+| `advanced` | `mix-rev` | `var-lit-0` | 10,000 | 54.89 (48.19-68.33) | 56.22 (48.35-62.07) | 1.024x | slower | overlap |
+| `advanced` | `mix-rev` | `var-lit-1` | 10,000 | 56.75 (52.18-65.80) | 58.88 (52.04-68.34) | 1.038x | slower | overlap |
+
 
 
