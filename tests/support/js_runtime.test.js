@@ -4852,6 +4852,12 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(Object.hasOwn(u1, 'uuid'), false);
   assert.equal(Object.hasOwn(u1, '__hash'), false);
   assert.deepEqual(Object.keys(u1), ['uuid$LKEY', 'hash$LKEY']);
+  const forInKeys = [];
+  for (const k in u1) forInKeys.push(k);
+  assert.deepEqual(forInKeys, ['uuid$LKEY', 'hash$LKEY', 'cljs$lang$cell$$LKEY', 'cljs$lang$kind$$LKEY', 'toString', 'toJSON']);
+  assert.deepEqual(c.jsKeys(u1), forInKeys);
+  assert.equal(forInKeys.includes('uuid'), false);
+  assert.equal(forInKeys.includes('__hash'), false);
   assert.equal(JSON.stringify(u1), '{}');
   assert.equal(u1.uuid, '550e8400-e29b-41d4-a716-446655440000');
   assert.equal(u1.__hash, null);

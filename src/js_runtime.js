@@ -12934,14 +12934,14 @@
     return Reflect.construct(ReifyCell, [], Copy);
   };
   //@unit uuidPrototype requires: unkeyedJSON, uuids
-  const uuidPrototype = Object.freeze({
-    get uuid() { return this.uuid$LKEY; },
-    get __hash() { return this.hash$LKEY; },
-    set __hash(hash) { this.hash$LKEY = hash; },
+  const uuidPrototype = Object.freeze(Object.defineProperties({
     toString() { return uuids.get(this); },
     // JSON of a UUID (`UUIDCell`): its own properties but its keyed fields.
     toJSON() { return unkeyedJSON(this); }
-  });
+  }, {
+    uuid: {get() { return this.uuid$LKEY; }},
+    __hash: {get() { return this.hash$LKEY; }, set(hash) { this.hash$LKEY = hash; }}
+  }));
   //@unit UUIDType effect requires: builtinType, UUIDCell, uuidPrototype, uuidValue, viewType
   // A UUID is a class of its type's prototype (`UUIDCell`, light-cljs-1013).
   const UUIDType = viewType(builtinType(function (text, cachedHash) { return uuidValue(text, cachedHash); }, uuidPrototype), UUIDCell, 42);

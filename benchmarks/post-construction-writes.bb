@@ -904,7 +904,9 @@
     "b2-subvec-hash-no-prior"
     "b3-subvec-both-with-hash"
     "b4-subvec-nil-writes"
-    "c1-hashed-vec-no-hash"})
+    "c1-hashed-vec-no-hash"
+    "e1-uuid-hash-setter"
+    "e1b-uuid-hash-setter-hashed"})
 
 (defn check-fixed-site-deopts! [bin tmp-dir]
   (let [src-dir (fs/path tmp-dir "check-deopt-src")

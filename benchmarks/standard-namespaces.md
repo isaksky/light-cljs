@@ -2884,21 +2884,22 @@ Measured on `master` `cb6d41eae` (Node `v26.12.1`, Babashka `v1.13.230`) using `
   - **Constant vectors (`c1-hashed-vec-no-hash`):** Real cost shown — `7` field-constness deopts on `master` (`VectorCell`, `vectorConj`, `vectorAssoc`, `<anon>` x2) and `1.10x` / `1.16x` slowdowns on `c-vec-conj` / `c-vec-assoc` (`mix-fwd`) when a lazy constant vector initializes `hash$LKEY` via `rt$hashed` after hot vector readers warm up. **Fixed in `28c02ef30`** by passing the precomputed constant hash directly to `rt$vectorFromArray([...], h)` -> `makeVector(items, store, hash)` -> `vectorTrie(items, hash, slice)`.
   - **Constant maps/lists/sets (`c3-hashed-map-list-set`):** `0` field-constness deopts from `hashed` in `[trigger]` (the `4` constness deopts reported are `KeywordCell` lazy hashing in `[init]`). **Measured, no change.**
 - **Site `e` — Public field setters and `UUIDCell` accessors:**
-  - **`UUIDCell` (`e1`/`e1b`):** Real cost shown — per-instance `Object.defineProperties(this, {uuid, __hash})` in `UUIDCell(uuid, hash)` made `uuid` creation ~`426`–`500 ns/op`, slowed `e-uuid-field` ~`20x` once `__hash` was mutated (`0.55` iso -> `10.72`/`11.73 ns/op` mixed), and slowed `e-uuid-eq` `1.21x` (`47.5 -> 57.3`/`57.5 ns/op`). **Fixed in `e9bfe3c47`** by moving `get uuid()`, `get __hash()`, and `set __hash(hash)` onto `uuidPrototype`.
-  - **Other public setters (`e2` Symbol/Keyword `.-meta`/`.-_hash`, `e3` Cons/List/EmptyList, `e4` LazySeq/ChunkedCons, `e5` Vector/Subvec `.-__hash`):** `e3` has `0` constness deopts (`0.98x`–`1.01x`), `e4` has `3` constness deopts on `ChunkedConsCell` (`0.99x`–`1.01x`), `e2` has `3` constness deopts (`meta`), `e5` has `5` constness deopts (`VectorCell`/`vectorConj`/`vectorAssoc`). All are explicit user JS-interop `set!` mutations on already-constructed cells (and `__hash`/`_hash` mutates the same slot as lazy hash caching). **Measured, no change.**
+  - **`UUIDCell` (`e1`/`e1b`):** Real cost shown — per-instance `Object.defineProperties(this, {uuid, __hash})` in `UUIDCell(uuid, hash)` made `uuid` creation ~`426`–`500 ns/op`, slowed `e-uuid-field` ~`20x` once `__hash` was mutated (`0.55` iso -> `10.72`/`11.73 ns/op` mixed), and slowed `e-uuid-eq` `1.21x` (`47.5 -> 57.3`/`57.5 ns/op`). **Fixed in `e9bfe3c47`** by moving `uuid` and `__hash` accessors onto `uuidPrototype`, and made non-enumerable via `Object.defineProperties` on `uuidPrototype` in review close-out so `for...in` and `(js-keys u)` match `master`.
+  - **Other public setters (`e2` Symbol/Keyword `.-meta`/`.-_hash`, `e3` Cons/List/EmptyList, `e4` LazySeq/ChunkedCons, `e5` Vector/Subvec `.-__hash`):** `e3` has `0` constness deopts (`0.98x`–`1.01x`), `e4` has `3` constness deopts on `ChunkedConsCell` (`0.99x`–`1.01x`), `e2` has `3` constness deopts (`meta`; master `mix-rev` `1.19x` on `e-sym-eq`, `1.20x` on `e-kw-eq`; follow-up filed as `light-cljs-1239`), `e5` has `5` constness deopts (`VectorCell`/`vectorConj`/`vectorAssoc`). All are explicit user JS-interop `set!` mutations on already-constructed cells (and `__hash`/`_hash` mutates the same slot as lazy hash caching). **Measured, no change.**
 - **Site `f` — `subvec` `v$LKEY` (`f1`) and `VectorCell` `callerTail$LKEY` (`f2`):** `0` field-constness deopts on both (`f1-subvec-v-field` and `f2-vec-callertail`). An ablation initializing `this.v$LKEY = v` in `SubvecCell` grew `OUT_DIR/js_runtime.js` by `+31 B` raw (`896,255 -> 896,286`) with no speedup (`f-subvec-create` `1.055x` iso/fwd, overlapping) and was reverted. **Measured, no change.**
 - **Site `z` — Lazy-cache controls (stay by design):** `z1-lazy-hash-vec-control` (`7` field-constness deopts; `z-vec-conj` `1.15x`, `z-vec-assoc` `1.18x`) and `z2-lazy-viewtrie-control` (`0` field-constness deopts). Measured only as controls; untouched by design.
 
 ### Binaries and embedded-runtime proof
-- Both release binaries were built after `touch src/js_runtime.js build.rs`:
+- All release binaries were built after `touch src/js_runtime.js build.rs`:
   - Base (`master` `cb6d41eae`): `target/bench/light-cljs-master-cb6d41ea`, SHA-256 `aa55bc39a1189a104630e18060a1ee06da5fd275e3782808b748436d220f9e54` (`OUT_DIR/js_runtime.js` `896,268 B` raw).
-  - Branch (`e9bfe3c47`; subsequent `??=` -> `||=` fix in `vectorTrie` is byte-identical across `OUT_DIR/js_runtime.js` and all 63 ratchet fixtures): `target/bench/light-cljs-branch-e9bfe3c4`, SHA-256 `36b52cbfd4586470d2efed8ca544512e437af994f2bc4b46c724950bd768a98c` (`OUT_DIR/js_runtime.js` `896,166 B` raw, **`-102 B`**, `215,543 B` `gzip -9 -n`).
-- Probe snippet `(ns t.p) (def v [1 2]) (def u (uuid "550e8400-e29b-41d4-a716-446655440000")) (js/console.log (pr-str [(hash v) (.-uuid u) (Object/hasOwn u "uuid")]))`:
-  - Base: `none` `908,022 B` (`Object.defineProperties(this, {uuid:` present), `advanced --pseudo-names` `112,543 B` (`rt$hashed(` present, `rt$vectorFromArray([1, 2], 1185709346)` absent), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" true]`.
-  - Branch: `none` `907,920 B` (`-102 B`, `Object.defineProperties(this, {uuid:` absent), `advanced --pseudo-names` `111,119 B` (`-1,424 B`, `rt$hashed(` absent, `rt$vectorFromArray([1, 2], 1185709346)` present), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" false]`.
+  - Measured 11-round branch binary (`e9bfe3c47`): `target/bench/light-cljs-branch-e9bfe3c4`, SHA-256 `36b52cbfd4586470d2efed8ca544512e437af994f2bc4b46c724950bd768a98c` (`OUT_DIR/js_runtime.js` `896,166 B` raw, `-102 B`, `215,543 B` `gzip -9 -n`).
+  - Final `HEAD` binary (phase B close-out): `target/bench/light-cljs-branch-phaseb`, SHA-256 `f0c93a3798b361c2143b11ff027f57495896c76d8485b2c641e881f7936d711b` (`OUT_DIR/js_runtime.js` `896,192 B` raw, **`-76 B`** vs `master`, `215,552 B` `gzip -9 -n`). `src/` at `HEAD` differs from the 11-round measured commit `e9bfe3c47` in two narrow lines in `src/js_runtime.js`: (1) `535a52c09` changed `slice ??=` -> `slice ||=` in `vectorTrie` (same size, text differs; avoids matching chunk tests' `" ??= "` lazy-cell check), and (2) the phase B commit defined `uuid` and `__hash` via `Object.defineProperties` on `uuidPrototype` so they remain non-enumerable in `for...in`/`js-keys` (`+26 B` raw vs `e9bfe3c47`, still `-76 B` vs `master`, `0 of 63` grow raw). A 5-round alternating check against `e9bfe3c47` verified no slowdown on `e-uuid`/`e-uuid-h` (`0/12` non-overlapping slower; no new 11-round run needed for that one-line prototype definition).
+- Probe snippet `(ns t.p) (def v [1 2]) (def u (uuid "550e8400-e29b-41d4-a716-446655440000")) (js/console.log (pr-str [(hash v) (.-uuid u) (js/Object.hasOwn u "uuid") (some #{"uuid" "__hash"} (js-keys u))]))`:
+  - Base (`cb6d41eae`): `none` `908,119 B` (`Object.defineProperties(this, {uuid:` present, `Object.freeze(Object.defineProperties({` absent), `advanced --pseudo-names` `169,391 B` (`rt$vectorFromArray([1, 2], 1185709346)` absent), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" true nil]`.
+  - Final `HEAD` (`f0c93a3798b361c2`): `none` `908,043 B` (`-76 B`, `Object.defineProperties(this, {uuid:` absent, `Object.freeze(Object.defineProperties({` present), `advanced --pseudo-names` `169,298 B` (`-93 B`, `rt$vectorFromArray([1, 2], 1185709346)` present), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" false nil]`.
 
-### Part 1: V8 `--trace-deopt` probes (`master` `cb6d41eae` vs branch `e9bfe3c47`)
-`bb benchmarks/post-construction-writes.bb --check-deopts --light target/bench/light-cljs-branch-e9bfe3c4`: **`PASS: 0 field-constness deoptimizations across 7 fixed-site probes`** (`a1`–`a5`, `b2`, `c1`; both `advanced --pseudo-names` and `advanced`).
+### Part 1: V8 `--trace-deopt` probes (`master` `cb6d41eae` vs branch `e9bfe3c47` / `HEAD`)
+`bb benchmarks/post-construction-writes.bb --check-deopts --light target/bench/light-cljs-branch-phaseb` (verified deterministic across two consecutive runs): **`PASS: 0 field-constness deoptimizations across 9 fixed-site probes`** (`a1`, `a3`, `b1`–`b4`, `c1`, `e1`, `e1b`; both `advanced --pseudo-names` and `advanced`).
 
 | Probe | Site | Build | Base constness (other) | Branch constness (other) | Invalidated readers (constness) |
 |---|---|---|---:|---:|---|
@@ -2960,74 +2961,74 @@ Run command: `bb benchmarks/post-construction-writes.bb --time-only --light targ
 | z | `z-vec-conj` | 16.90 | 17.93 -> 20.58 (**1.15x**) | 17.27 -> 17.70 (1.03x) |
 | z | `z-vec-assoc` | 15.27 | 14.63 -> 17.22 (**1.18x**) | 15.46 -> 15.24 (0.99x) |
 
-### Size ratchet: all 63 fixtures (`master` `cb6d41eae` -> branch `e9bfe3c47`)
-**0 of 63 grow raw** at `none`, `prepare`, or `advanced` (zero ceilings raised). All `63/63` shrink **`-102 B`** raw at `none` and `prepare`; at `advanced`, `30/63` shrink **`-14 B` to `-84 B`** raw and `33/63` are byte-identical (`0 B`).
+### Size ratchet: all 63 fixtures (`master` `cb6d41eae` -> final `HEAD`)
+**0 of 63 grow raw** at `none`, `prepare`, or `advanced` (zero ceilings raised). All `63/63` shrink **`-76 B`** raw at `none` and `prepare` (`-102 B` at `e9bfe3c47` before non-enumerable `Object.defineProperties` on `uuidPrototype`); at `advanced`, `30/63` shrink **`-14 B` to `-84 B`** raw and `33/63` are unchanged (`0 B`).
 
 | Fixture | `none` bytes (delta) | `prepare` bytes (delta) | `advanced` bytes (delta) | Ceilings (`none`/`prep`/`adv`) |
 |---|---:|---:|---:|---:|
-| `console-log-sum` | 907,658 -> 907,556 (-102) | 907,658 -> 907,556 (-102) | 151 (0) | 912,000 / 912,000 / 200 |
-| `println-hi` | 907,545 -> 907,443 (-102) | 907,545 -> 907,443 (-102) | 6,100 (0) | 912,000 / 912,000 / 6,200 |
-| `vector-printed` | 907,570 -> 907,468 (-102) | 907,570 -> 907,468 (-102) | 14,794 -> 14,730 (-64) | 912,000 / 912,000 / 14,900 |
-| `map-printed` | 907,573 -> 907,471 (-102) | 907,573 -> 907,471 (-102) | 23,539 (0) | 912,000 / 912,000 / 23,700 |
-| `seq-pipeline` | 907,889 -> 907,787 (-102) | 907,889 -> 907,787 (-102) | 52,068 (0) | 912,000 / 912,000 / 52,300 |
-| `add` | 907,498 -> 907,396 (-102) | 907,498 -> 907,396 (-102) | 19 (0) | 912,000 / 912,000 / 100 |
-| `rest-fn` | 907,826 -> 907,724 (-102) | 907,826 -> 907,724 (-102) | 18,488 (0) | 912,000 / 912,000 / 18,600 |
-| `keyword-case` | 908,110 -> 908,008 (-102) | 908,110 -> 908,008 (-102) | 4,886 (0) | 912,000 / 912,000 / 5,000 |
-| `record-protocol` | 908,407 -> 908,305 (-102) | 908,407 -> 908,305 (-102) | 6,715 (0) | 912,000 / 912,000 / 7,100 |
-| `pure-defs` | 908,898 -> 908,796 (-102) | 908,820 -> 908,718 (-102) | 6,646 (0) | 913,000 / 913,000 / 7,000 |
-| `keyword-lookups` | 908,572 -> 908,470 (-102) | 908,572 -> 908,470 (-102) | 68,231 -> 68,208 (-23) | 913,000 / 913,000 / 68,600 |
-| `constant-literals` | 908,379 -> 908,277 (-102) | 908,379 -> 908,277 (-102) | 46,870 (0) | 912,000 / 912,000 / 47,200 |
-| `constant-lookups` | 908,742 -> 908,640 (-102) | 908,742 -> 908,640 (-102) | 5,337 (0) | 913,000 / 913,000 / 5,400 |
-| `three-records` | 910,416 -> 910,314 (-102) | 910,416 -> 910,314 (-102) | 6,708 (0) | 914,000 / 914,000 / 7,100 |
-| `eight-records` | 918,533 -> 918,431 (-102) | 918,533 -> 918,431 (-102) | 49,607 -> 49,593 (-14) | 923,000 / 923,000 / 50,000 |
-| `constant-keys` | 908,590 -> 908,488 (-102) | 908,590 -> 908,488 (-102) | 88,923 -> 88,906 (-17) | 913,000 / 913,000 / 89,300 |
-| `event-maps` | 908,112 -> 908,010 (-102) | 908,112 -> 908,010 (-102) | 66,165 (0) | 912,000 / 912,000 / 66,500 |
-| `vector-only` | 907,697 -> 907,595 (-102) | 907,697 -> 907,595 (-102) | 7,568 -> 7,506 (-62) | 912,000 / 912,000 / 7,600 |
-| `keyword-only` | 907,665 -> 907,563 (-102) | 907,665 -> 907,563 (-102) | 4,819 (0) | 912,000 / 912,000 / 4,900 |
-| `map-only` | 907,703 -> 907,601 (-102) | 907,703 -> 907,601 (-102) | 16,571 (0) | 912,000 / 912,000 / 16,700 |
-| `atom-str` | 907,713 -> 907,611 (-102) | 907,713 -> 907,611 (-102) | 5,697 (0) | 912,000 / 912,000 / 5,800 |
-| `set-only` | 907,734 -> 907,632 (-102) | 907,734 -> 907,632 (-102) | 9,638 (0) | 912,000 / 912,000 / 9,700 |
-| `mapv-count` | 907,725 -> 907,623 (-102) | 907,725 -> 907,623 (-102) | 68,170 -> 68,106 (-64) | 912,000 / 912,000 / 68,600 |
-| `raw-js` | 908,452 -> 908,350 (-102) | 908,452 -> 908,350 (-102) | 26 (0) | 912,000 / 912,000 / 100 |
-| `multi-arity` | 910,266 -> 910,164 (-102) | 910,266 -> 910,164 (-102) | 312 (0) | 914,000 / 914,000 / 400 |
-| `closed-params` | 909,952 -> 909,850 (-102) | 909,952 -> 909,850 (-102) | 18,886 -> 18,822 (-64) | 914,000 / 914,000 / 19,300 |
-| `debug-logging` | 908,711 -> 908,609 (-102) | 908,711 -> 908,609 (-102) | 31 (0) | 913,000 / 913,000 / 100 |
-| `local-arities` | 910,724 -> 910,622 (-102) | 910,724 -> 910,622 (-102) | 486 (0) | 915,000 / 915,000 / 500 |
-| `callbacks` | 909,398 -> 909,296 (-102) | 909,398 -> 909,296 (-102) | 70,777 -> 70,763 (-14) | 913,000 / 913,000 / 71,400 |
-| `protocol-params` | 910,675 -> 910,573 (-102) | 910,675 -> 910,573 (-102) | 80,169 -> 80,155 (-14) | 915,000 / 915,000 / 80,800 |
-| `defmulti` | 908,223 -> 908,121 (-102) | 908,223 -> 908,121 (-102) | 20,473 (0) | 912,000 / 912,000 / 20,600 |
-| `extended-classes` | 908,824 -> 908,722 (-102) | 908,824 -> 908,722 (-102) | 69,694 -> 69,677 (-17) | 913,000 / 913,000 / 71,000 |
-| `features` | 926,466 -> 926,364 (-102) | 926,466 -> 926,364 (-102) | 150,027 -> 150,010 (-17) | 930,000 / 930,000 / 151,000 |
-| `features-direct` | 925,657 -> 925,555 (-102) | 925,657 -> 925,555 (-102) | 149,637 -> 149,620 (-17) | 930,000 / 930,000 / 150,000 |
-| `loadable-site` | 908,768 -> 908,666 (-102) | 908,638 -> 908,536 (-102) | 923 (0) | 913,000 / 913,000 / 1,000 |
-| `direct-site` | 908,200 -> 908,098 (-102) | 908,200 -> 908,098 (-102) | 272 (0) | 912,000 / 912,000 / 300 |
-| `cljs-test-require` | 999,225 -> 999,123 (-102) | 941,002 -> 940,900 (-102) | 165 (0) | 1,003,000 / 945,000 / 200 |
-| `cljs-test-one` | 1,002,717 -> 1,002,615 (-102) | 959,753 -> 959,651 (-102) | 160,366 -> 160,310 (-56) | 1,007,000 / 964,000 / 160,900 |
-| `cljs-pprint-only` | 1,383,211 -> 1,383,109 (-102) | 1,383,211 -> 1,383,109 (-102) | 197,277 -> 197,263 (-14) | 1,394,000 / 1,394,000 / 197,900 |
-| `cljs-pprint-format` | 1,382,816 -> 1,382,714 (-102) | 1,382,816 -> 1,382,714 (-102) | 254,616 -> 254,532 (-84) | 1,394,000 / 1,394,000 / 255,300 |
-| `cljs-math-basic` | 952,564 -> 952,462 (-102) | 914,719 -> 914,617 (-102) | 28,411 (0) | 957,000 / 919,000 / 29,000 |
-| `cljs-math-require` | 952,420 -> 952,318 (-102) | 912,525 -> 912,423 (-102) | 156 (0) | 956,000 / 917,000 / 200 |
-| `clojure-core-protocols` | 909,869 -> 909,767 (-102) | 909,869 -> 909,767 (-102) | 69,183 -> 69,169 (-14) | 914,000 / 914,000 / 69,600 |
-| `clojure-datafy` | 912,039 -> 911,937 (-102) | 912,039 -> 911,937 (-102) | 84,530 -> 84,516 (-14) | 916,000 / 916,000 / 85,000 |
-| `clojure-datafy-require` | 911,757 -> 911,655 (-102) | 911,157 -> 911,055 (-102) | 159 (0) | 916,000 / 915,000 / 200 |
-| `clojure-zip` | 927,724 -> 927,622 (-102) | 914,781 -> 914,679 (-102) | 103,980 -> 103,913 (-67) | 932,000 / 919,000 / 104,500 |
-| `clojure-data` | 948,472 -> 948,370 (-102) | 930,407 -> 930,305 (-102) | 132,445 -> 132,422 (-23) | 952,000 / 934,000 / 133,000 |
-| `std-all-five` | 1,019,309 -> 1,019,207 (-102) | 949,730 -> 949,628 (-102) | 155,028 -> 154,955 (-73) | 1,023,000 / 954,000 / 155,700 |
-| `seq-to-map-destructuring` | 908,824 -> 908,722 (-102) | 908,824 -> 908,722 (-102) | 57,730 (0) | 913,000 / 913,000 / 58,000 |
-| `record-dissoc-with-into` | 910,209 -> 910,107 (-102) | 910,209 -> 910,107 (-102) | 128,320 -> 128,303 (-17) | 914,000 / 914,000 / 128,900 |
-| `var-extend-only` | 908,212 -> 908,110 (-102) | 908,212 -> 908,110 (-102) | 5,277 (0) | 912,000 / 912,000 / 5,400 |
-| `vary-meta-as-value` | 908,081 -> 907,979 (-102) | 908,081 -> 907,979 (-102) | 68,363 -> 68,296 (-67) | 912,000 / 912,000 / 68,900 |
-| `vary-meta-many-sites` | 909,887 -> 909,785 (-102) | 909,887 -> 909,785 (-102) | 74,328 -> 74,305 (-23) | 914,000 / 914,000 / 74,900 |
-| `vary-meta-dead-assoc-fn` | 909,306 -> 909,204 (-102) | 909,306 -> 909,204 (-102) | 78,634 -> 78,611 (-23) | 913,000 / 913,000 / 79,300 |
-| `implements-with-meta-both-branches` | 908,338 -> 908,236 (-102) | 908,338 -> 908,236 (-102) | 65,944 -> 65,927 (-17) | 912,000 / 912,000 / 66,500 |
-| `implements-with-meta-fn-param` | 908,650 -> 908,548 (-102) | 908,650 -> 908,548 (-102) | 78,742 -> 78,678 (-64) | 913,000 / 913,000 / 79,000 |
-| `remove-2arity-list` | 907,802 -> 907,700 (-102) | 907,802 -> 907,700 (-102) | 23,420 (0) | 912,000 / 912,000 / 23,600 |
-| `filter-2arity-list` | 907,802 -> 907,700 (-102) | 907,802 -> 907,700 (-102) | 23,295 (0) | 912,000 / 912,000 / 23,400 |
-| `filter-both-arities` | 907,990 -> 907,888 (-102) | 907,990 -> 907,888 (-102) | 68,208 -> 68,144 (-64) | 912,000 / 912,000 / 69,000 |
-| `filter-1arity-only` | 907,863 -> 907,761 (-102) | 907,863 -> 907,761 (-102) | 67,406 -> 67,342 (-64) | 912,000 / 912,000 / 68,000 |
-| `filter-as-value` | 907,954 -> 907,852 (-102) | 907,954 -> 907,852 (-102) | 75,743 -> 75,676 (-67) | 912,000 / 912,000 / 77,000 |
-| `disj-with-meta-all-types` | 910,807 -> 910,705 (-102) | 910,807 -> 910,705 (-102) | 188,750 -> 188,729 (-21) | 914,000 / 914,000 / 189,100 |
-| `literal-var-direct` | 908,432 -> 908,330 (-102) | 908,432 -> 908,330 (-102) | 196 (0) | 912,000 / 912,000 / 200 |
+| `console-log-sum` | 907,658 -> 907,582 (-76) | 907,658 -> 907,582 (-76) | 151 (0) | 912,000 / 912,000 / 200 |
+| `println-hi` | 907,545 -> 907,469 (-76) | 907,545 -> 907,469 (-76) | 6,100 (0) | 912,000 / 912,000 / 6,200 |
+| `vector-printed` | 907,570 -> 907,494 (-76) | 907,570 -> 907,494 (-76) | 14,794 -> 14,730 (-64) | 912,000 / 912,000 / 14,900 |
+| `map-printed` | 907,573 -> 907,497 (-76) | 907,573 -> 907,497 (-76) | 23,539 (0) | 912,000 / 912,000 / 23,700 |
+| `seq-pipeline` | 907,889 -> 907,813 (-76) | 907,889 -> 907,813 (-76) | 52,068 (0) | 912,000 / 912,000 / 52,300 |
+| `add` | 907,498 -> 907,422 (-76) | 907,498 -> 907,422 (-76) | 19 (0) | 912,000 / 912,000 / 100 |
+| `rest-fn` | 907,826 -> 907,750 (-76) | 907,826 -> 907,750 (-76) | 18,488 (0) | 912,000 / 912,000 / 18,600 |
+| `keyword-case` | 908,110 -> 908,034 (-76) | 908,110 -> 908,034 (-76) | 4,886 (0) | 912,000 / 912,000 / 5,000 |
+| `record-protocol` | 908,407 -> 908,331 (-76) | 908,407 -> 908,331 (-76) | 6,715 (0) | 912,000 / 912,000 / 7,100 |
+| `pure-defs` | 908,898 -> 908,822 (-76) | 908,820 -> 908,744 (-76) | 6,646 (0) | 913,000 / 913,000 / 7,000 |
+| `keyword-lookups` | 908,572 -> 908,496 (-76) | 908,572 -> 908,496 (-76) | 68,231 -> 68,208 (-23) | 913,000 / 913,000 / 68,600 |
+| `constant-literals` | 908,379 -> 908,303 (-76) | 908,379 -> 908,303 (-76) | 46,870 (0) | 912,000 / 912,000 / 47,200 |
+| `constant-lookups` | 908,742 -> 908,666 (-76) | 908,742 -> 908,666 (-76) | 5,337 (0) | 913,000 / 913,000 / 5,400 |
+| `three-records` | 910,416 -> 910,340 (-76) | 910,416 -> 910,340 (-76) | 6,708 (0) | 914,000 / 914,000 / 7,100 |
+| `eight-records` | 918,533 -> 918,457 (-76) | 918,533 -> 918,457 (-76) | 49,607 -> 49,593 (-14) | 923,000 / 923,000 / 50,000 |
+| `constant-keys` | 908,590 -> 908,514 (-76) | 908,590 -> 908,514 (-76) | 88,923 -> 88,906 (-17) | 913,000 / 913,000 / 89,300 |
+| `event-maps` | 908,112 -> 908,036 (-76) | 908,112 -> 908,036 (-76) | 66,165 (0) | 912,000 / 912,000 / 66,500 |
+| `vector-only` | 907,697 -> 907,621 (-76) | 907,697 -> 907,621 (-76) | 7,568 -> 7,506 (-62) | 912,000 / 912,000 / 7,600 |
+| `keyword-only` | 907,665 -> 907,589 (-76) | 907,665 -> 907,589 (-76) | 4,819 (0) | 912,000 / 912,000 / 4,900 |
+| `map-only` | 907,703 -> 907,627 (-76) | 907,703 -> 907,627 (-76) | 16,571 (0) | 912,000 / 912,000 / 16,700 |
+| `atom-str` | 907,713 -> 907,637 (-76) | 907,713 -> 907,637 (-76) | 5,697 (0) | 912,000 / 912,000 / 5,800 |
+| `set-only` | 907,734 -> 907,658 (-76) | 907,734 -> 907,658 (-76) | 9,638 (0) | 912,000 / 912,000 / 9,700 |
+| `mapv-count` | 907,725 -> 907,649 (-76) | 907,725 -> 907,649 (-76) | 68,170 -> 68,106 (-64) | 912,000 / 912,000 / 68,600 |
+| `raw-js` | 908,452 -> 908,376 (-76) | 908,452 -> 908,376 (-76) | 26 (0) | 912,000 / 912,000 / 100 |
+| `multi-arity` | 910,266 -> 910,190 (-76) | 910,266 -> 910,190 (-76) | 312 (0) | 914,000 / 914,000 / 400 |
+| `closed-params` | 909,952 -> 909,876 (-76) | 909,952 -> 909,876 (-76) | 18,886 -> 18,822 (-64) | 914,000 / 914,000 / 19,300 |
+| `debug-logging` | 908,711 -> 908,635 (-76) | 908,711 -> 908,635 (-76) | 31 (0) | 913,000 / 913,000 / 100 |
+| `local-arities` | 910,724 -> 910,648 (-76) | 910,724 -> 910,648 (-76) | 486 (0) | 915,000 / 915,000 / 500 |
+| `callbacks` | 909,398 -> 909,322 (-76) | 909,398 -> 909,322 (-76) | 70,777 -> 70,763 (-14) | 913,000 / 913,000 / 71,400 |
+| `protocol-params` | 910,675 -> 910,599 (-76) | 910,675 -> 910,599 (-76) | 80,169 -> 80,155 (-14) | 915,000 / 915,000 / 80,800 |
+| `defmulti` | 908,223 -> 908,147 (-76) | 908,223 -> 908,147 (-76) | 20,473 (0) | 912,000 / 912,000 / 20,600 |
+| `extended-classes` | 908,824 -> 908,748 (-76) | 908,824 -> 908,748 (-76) | 69,694 -> 69,677 (-17) | 913,000 / 913,000 / 71,000 |
+| `features` | 926,466 -> 926,390 (-76) | 926,466 -> 926,390 (-76) | 150,027 -> 150,010 (-17) | 930,000 / 930,000 / 151,000 |
+| `features-direct` | 925,657 -> 925,581 (-76) | 925,657 -> 925,581 (-76) | 149,637 -> 149,620 (-17) | 930,000 / 930,000 / 150,000 |
+| `loadable-site` | 908,768 -> 908,692 (-76) | 908,638 -> 908,562 (-76) | 923 (0) | 913,000 / 913,000 / 1,000 |
+| `direct-site` | 908,200 -> 908,124 (-76) | 908,200 -> 908,124 (-76) | 272 (0) | 912,000 / 912,000 / 300 |
+| `cljs-test-require` | 999,225 -> 999,149 (-76) | 941,002 -> 940,926 (-76) | 165 (0) | 1,003,000 / 945,000 / 200 |
+| `cljs-test-one` | 1,002,717 -> 1,002,641 (-76) | 959,753 -> 959,677 (-76) | 160,366 -> 160,310 (-56) | 1,007,000 / 964,000 / 160,900 |
+| `cljs-pprint-only` | 1,383,211 -> 1,383,135 (-76) | 1,383,211 -> 1,383,135 (-76) | 197,277 -> 197,263 (-14) | 1,394,000 / 1,394,000 / 197,900 |
+| `cljs-pprint-format` | 1,382,816 -> 1,382,740 (-76) | 1,382,816 -> 1,382,740 (-76) | 254,616 -> 254,532 (-84) | 1,394,000 / 1,394,000 / 255,300 |
+| `cljs-math-basic` | 952,564 -> 952,488 (-76) | 914,719 -> 914,643 (-76) | 28,411 (0) | 957,000 / 919,000 / 29,000 |
+| `cljs-math-require` | 952,420 -> 952,344 (-76) | 912,525 -> 912,449 (-76) | 156 (0) | 956,000 / 917,000 / 200 |
+| `clojure-core-protocols` | 909,869 -> 909,793 (-76) | 909,869 -> 909,793 (-76) | 69,183 -> 69,169 (-14) | 914,000 / 914,000 / 69,600 |
+| `clojure-datafy` | 912,039 -> 911,963 (-76) | 912,039 -> 911,963 (-76) | 84,530 -> 84,516 (-14) | 916,000 / 916,000 / 85,000 |
+| `clojure-datafy-require` | 911,757 -> 911,681 (-76) | 911,157 -> 911,081 (-76) | 159 (0) | 916,000 / 915,000 / 200 |
+| `clojure-zip` | 927,724 -> 927,648 (-76) | 914,781 -> 914,705 (-76) | 103,980 -> 103,913 (-67) | 932,000 / 919,000 / 104,500 |
+| `clojure-data` | 948,472 -> 948,396 (-76) | 930,407 -> 930,331 (-76) | 132,445 -> 132,422 (-23) | 952,000 / 934,000 / 133,000 |
+| `std-all-five` | 1,019,309 -> 1,019,233 (-76) | 949,730 -> 949,654 (-76) | 155,028 -> 154,955 (-73) | 1,023,000 / 954,000 / 155,700 |
+| `seq-to-map-destructuring` | 908,824 -> 908,748 (-76) | 908,824 -> 908,748 (-76) | 57,730 (0) | 913,000 / 913,000 / 58,000 |
+| `record-dissoc-with-into` | 910,209 -> 910,133 (-76) | 910,209 -> 910,133 (-76) | 128,320 -> 128,303 (-17) | 914,000 / 914,000 / 128,900 |
+| `var-extend-only` | 908,212 -> 908,136 (-76) | 908,212 -> 908,136 (-76) | 5,277 (0) | 912,000 / 912,000 / 5,400 |
+| `vary-meta-as-value` | 908,081 -> 908,005 (-76) | 908,081 -> 908,005 (-76) | 68,363 -> 68,296 (-67) | 912,000 / 912,000 / 68,900 |
+| `vary-meta-many-sites` | 909,887 -> 909,811 (-76) | 909,887 -> 909,811 (-76) | 74,328 -> 74,305 (-23) | 914,000 / 914,000 / 74,900 |
+| `vary-meta-dead-assoc-fn` | 909,306 -> 909,230 (-76) | 909,306 -> 909,230 (-76) | 78,634 -> 78,611 (-23) | 913,000 / 913,000 / 79,300 |
+| `implements-with-meta-both-branches` | 908,338 -> 908,262 (-76) | 908,338 -> 908,262 (-76) | 65,944 -> 65,927 (-17) | 912,000 / 912,000 / 66,500 |
+| `implements-with-meta-fn-param` | 908,650 -> 908,574 (-76) | 908,650 -> 908,574 (-76) | 78,742 -> 78,678 (-64) | 913,000 / 913,000 / 79,000 |
+| `remove-2arity-list` | 907,802 -> 907,726 (-76) | 907,802 -> 907,726 (-76) | 23,420 (0) | 912,000 / 912,000 / 23,600 |
+| `filter-2arity-list` | 907,802 -> 907,726 (-76) | 907,802 -> 907,726 (-76) | 23,295 (0) | 912,000 / 912,000 / 23,400 |
+| `filter-both-arities` | 907,990 -> 907,914 (-76) | 907,990 -> 907,914 (-76) | 68,208 -> 68,144 (-64) | 912,000 / 912,000 / 69,000 |
+| `filter-1arity-only` | 907,863 -> 907,787 (-76) | 907,863 -> 907,787 (-76) | 67,406 -> 67,342 (-64) | 912,000 / 912,000 / 68,000 |
+| `filter-as-value` | 907,954 -> 907,878 (-76) | 907,954 -> 907,878 (-76) | 75,743 -> 75,676 (-67) | 912,000 / 912,000 / 77,000 |
+| `disj-with-meta-all-types` | 910,807 -> 910,731 (-76) | 910,807 -> 910,731 (-76) | 188,750 -> 188,729 (-21) | 914,000 / 914,000 / 189,100 |
+| `literal-var-direct` | 908,432 -> 908,356 (-76) | 908,432 -> 908,356 (-76) | 196 (0) | 912,000 / 912,000 / 200 |
 
 ### Part 2b: Head-to-head timing comparison (`cb6d41eae` vs `e9bfe3c47`, unreserved, 11 alternated rounds)
 Run command: `bb benchmarks/post-construction-writes.bb --time-only --base target/bench/light-cljs-master-cb6d41ea --branch target/bench/light-cljs-branch-e9bfe3c4 --groups c-hashed,c-hashed-h,e-uuid,e-uuid-h,b-sv --rounds 11` (1-min load average, unreserved: compile `3.39`, run `3.28 -> 3.34`; `19/19` checksums identical across base, branch, levels, modes, and rounds). Covers every value kind passing through the modified helpers (`makeVector`/`vectorTrie`/`vectorFromArray`: plain small & large vectors, constant vectors, `subvec`; `UUIDCell`: create, `=`, `.-uuid`, `hash`).
@@ -3198,4 +3199,7 @@ Note on `c-vec-build-small` (`advanced` `mix-rev` `1.267x`, `9.49` vs `12.03 ns/
 | `advanced` | `mix-rev` | `c-vec-nth` | 2000000 | 2.62 (2.51-3.15) | 2.74 (2.59-3.04) | 1.047x | overlap | 1.000x (slower) | 1.017x (slower) | 1.047x (slower) |
 | `advanced` | `mix-rev` | `c-vec-build-small` | 500000 | 9.49 (9.02-11.53) | 12.03 (9.17-13.87) | 1.267x | overlap | 1.009x (slower) | 1.007x (slower) | 1.267x (slower) |
 
-- **Verdict:** Zero raw size growth (**0 of 63 grow raw** at `none`, `prepare`, or `advanced`; `63/63` shrink `-102 B` at `none`/`prepare`, `30/63` shrink `-14 B` to `-84 B` at `advanced`, `33/63` unchanged; zero ceilings raised), constant-vector `c1-hashed-vec-no-hash` field-constness deopts reduced **`7 -> 0`** (all `7` fixed-site probes pass with `0` field-constness deopts), **`0/114` rows non-overlapping slower**, and **`16/114` rows non-overlapping faster** (`e-uuid-create` `9.4x`–`40.0x` faster, `e-uuid-eq` `1.52x`–`5.26x` faster, mixed `e-uuid-field` `1.36x`–`20.7x` faster). All other surviving candidates (`e2`–`e5`, `f1`, `f2`, non-vector `hashed`) and lazy-cache controls (`z1`, `z2`) were measured and left unchanged.
+#### Non-enumerable `uuidPrototype` spot-check (`e9bfe3c47` vs `f0c93a3798b361c2`, `advanced`, unreserved, 5 alternated rounds)
+Run command: `bb benchmarks/post-construction-writes.bb --time-only --base target/bench/light-cljs-branch-e9bfe3c4 --branch target/bench/light-cljs-branch-phaseb --groups e-uuid,e-uuid-h --rounds 5` (1-min load `5.75 -> 5.61`, `4/4` checksums identical; no new 11-round run needed for moving `uuid`/`__hash` to `Object.defineProperties` on `uuidPrototype`). Summary: **`0/12` rows non-overlapping slower** (`e-uuid-create`: `0.924x` iso `13.23 -> 12.22`, `0.948x` fwd `14.90 -> 14.12`, `0.970x` rev `11.57 -> 11.22`; `e-uuid-eq`: `0.953x` iso `9.12 -> 8.69`, `1.045x` fwd `16.21 -> 16.94`, `1.015x` rev `16.94 -> 17.20`, all overlapping).
+
+- **Verdict:** Zero raw size growth (**0 of 63 grow raw** at `none`, `prepare`, or `advanced`; `63/63` shrink `-76 B` at `none`/`prepare`, `30/63` shrink `-14 B` to `-84 B` at `advanced`, `33/63` unchanged; zero ceilings raised), constant-vector `c1-hashed-vec-no-hash` field-constness deopts reduced **`7 -> 0`** (all `9` fixed-site probes `a1`, `a3`, `b1`–`b4`, `c1`, `e1`, `e1b` pass deterministically with `0` field-constness deopts), **`0/114` rows non-overlapping slower** in the 11-round comparison on `e9bfe3c47`, **`16/114` rows non-overlapping faster** (`e-uuid-create` `9.4x`–`40.0x` faster, `e-uuid-eq` `1.52x`–`5.26x` faster, mixed `e-uuid-field` `1.36x`–`20.7x` faster), and `0/12` non-overlapping slower in the 5-round spot-check for non-enumerable `uuidPrototype`. All other surviving candidates (`e2`–`e5`, `f1`, `f2`, non-vector `hashed`; `e2` tracked in follow-up `light-cljs-1239`) and lazy-cache controls (`z1`, `z2`) were measured and left unchanged.
