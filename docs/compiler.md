@@ -301,17 +301,22 @@ indexing; spelled `Object.prototype`, `Object.getPrototypeOf`,
 `Object.defineProperty`, `Object.defineProperties`, `Object.setPrototypeOf`,
 `Reflect.getPrototypeOf`, `Reflect.defineProperty`, `Reflect.setPrototypeOf`,
 `Reflect.set`, `Reflect.deleteProperty`, `.__proto__`, `(aget js/Object ...)`,
-or `.prototype` from `(type x)` / `(.-constructor x)` where `x` may be a `Var`;
+or `.prototype` from a `def` or `let` of `(type x)` / `(.-constructor x)`
+where `x` may be a `Var`;
 and dynamic code loading (`eval`, `load-file`, `js/eval`, `.eval`,
 `js/Function`, or `js*` containing `eval`, `Function`, `import(`, `prototype`,
 `Reflect.set`, `Reflect.deleteProperty`, `cljs$core$IFn`, `cljs$core$IDeref`,
 or `cljs$lang$applyTo`). The gate is all-or-nothing per program, so one such
 form in any required library disables lowering everywhere (for example, a
 library calling `Object.defineProperty` disables it for a `re-frame`/`reagent`
-program). The lowering assumes no code overwrites a Var's hidden runtime fields
-by reflection; those field names are random per build, so only code that
-enumerates a Var's own properties can do it, and such a program may behave
-differently at `advanced` than at `none` (`light-cljs-1228`).
+program). The lowering assumes no code deletes or overwrites a Var's hidden
+runtime fields or its prototype's own methods by reflection: a Var's prototype
+reached through a function parameter or through any data flow other than a
+`def` or `let` of `(type x)`/`(.-constructor x)` is not caught (for example,
+`(defn nuke [c] (let [p (.-prototype c)] (doseq [k (js/Object.getOwnPropertyNames p)] (js-delete p k)))) (nuke (type #'f))`
+followed by `(@#'f 5)` throws at `none` and returns normally at `advanced`),
+and external JavaScript or unspelled reflection is likewise not caught; such a
+program may behave differently at `advanced` than at `none` (`light-cljs-1228`).
 Similarly, when `vec` is not
 replaced, core protocol slots are runtime-only, and no emitted program code
 implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an

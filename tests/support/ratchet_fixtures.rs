@@ -190,7 +190,7 @@
 //! non-escaping `(#'f ...)`, `(@#'f ...)` / `(deref #'f)`, and `(apply #'f ...)`
 //! to direct live-binding reads and calls before inference and call-shape
 //! analysis. `none`, `prepare`, and all 62 existing `advanced` fixtures are
-//! byte-identical to `master` `9ae7a7d6` (`0/62` grow raw; `0` ceilings
+//! byte-identical to `master` `6a9a6661` (`0/62` grow raw; `0` ceilings
 //! raised), and new fixture `literal-var-direct` pins the lowered size (`196 B`,
 //! ceiling `200`, vs. `100,589+ B` un-lowered).
 

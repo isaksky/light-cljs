@@ -1696,8 +1696,9 @@ collection's host-facing methods only where it builds another kind of seq.
     `Object.defineProperty`, `Object.defineProperties`,
     `Object.setPrototypeOf`, `Reflect.getPrototypeOf`, `Reflect.defineProperty`,
     `Reflect.setPrototypeOf`, `Reflect.set`, `Reflect.deleteProperty`,
-    `.__proto__`, `(aget js/Object ...)`, or `.prototype` taken from `(type x)`
-    or `(.-constructor x)` where `x` may be a `Var`;
+    `.__proto__`, `(aget js/Object ...)`, or `.prototype` taken directly or
+    through a `def`/`let` from `(type x)` or `(.-constructor x)` where `x` may
+    be a `Var`;
   - dynamic code loading (`eval`, `load-file`, `js/eval`, `.eval`,
     `js/Function`, or `js*` text containing `eval`, `Function`, `import(`,
     `prototype`, `Reflect.set`, `Reflect.deleteProperty`, `cljs$core$IFn`,
@@ -1705,11 +1706,15 @@ collection's host-facing methods only where it builds another kind of seq.
   The gate is all-or-nothing per program: one matching form in any required
   library disables the lowering everywhere in that build (for example, a
   required library that calls `Object.defineProperty` disables it across a
-  `re-frame`/`reagent` program). The lowering assumes no code overwrites a
-  Var's hidden runtime fields by reflection; those field names are random per
-  build, so only code that enumerates a Var's own properties (or mutates a
-  Var's prototype through unspelled reflection or external JavaScript) can do
-  it, and such a program may behave differently at `Advanced` than at `None`.
+  `re-frame`/`reagent` program). The lowering assumes no code deletes or
+  overwrites a Var's hidden runtime fields or its prototype's own methods by
+  reflection: a Var's prototype reached through a function parameter, or
+  through any data flow other than a `def` or `let` of
+  `(type x)`/`(.-constructor x)`, is not caught (for example,
+  `(defn nuke [c] (let [p (.-prototype c)] (doseq [k (js/Object.getOwnPropertyNames p)] (js-delete p k)))) (nuke (type #'f))`
+  followed by `(@#'f 5)` throws at `None` and returns normally at `Advanced`),
+  nor is external JavaScript or unspelled reflection; such a program may behave
+  differently at `Advanced` than at `None`.
   When no emitted form is a `Var`, the pass is skipped at zero cost. Otherwise,
   before inference, rapid type analysis, and call shapes,
   `lower_literal_var_invocations` in `src/application.rs` rewrites:
