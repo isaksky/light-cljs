@@ -103,7 +103,51 @@
    {:id "reify-create"      :n 100000 :warmup 5000  :uses :create
     :body "(let [r (reify IFn (-invoke [_ a & xs] (+ a i (if xs (first xs) 0))))] (if (identical? r r) 1 0))"}
    {:id "specify-create"    :n 50000  :warmup 2500  :uses :create
-    :body "(let [s (specify! #js {:v i} IFn (-invoke ([this a & xs] (+ (.-v this) a (if xs (first xs) 0)))))] (.-v s))"}])
+    :body "(let [s (specify! #js {:v i} IFn (-invoke ([this a & xs] (+ (.-v this) a (if xs (first xs) 0)))))] (.-v s))"}
+
+   ;; Finite lazy-tail ((map identity [...])) rows across existing and new roots (light-cljs-1236)
+   {:id "plain-fix-lazy-3"    :n 100000 :warmup 5000 :uses :lazy-plain
+    :let-bind "s lazy3"       :body "(apply f3 s)"}
+   {:id "plain-var-lazy-3"    :n 100000 :warmup 5000 :uses :lazy-plain
+    :let-bind "s lazy3"       :body "(apply fv-lazy s)"}
+   {:id "plain-var-lazy-25"   :n 100000 :warmup 5000 :uses :lazy-plain
+    :let-bind "s lazy25v"     :body "(apply fv-lazy s)"}
+   {:id "kw-lazy-2"           :n 100000 :warmup 5000 :uses :lazy-kw
+    :let-bind "s lazy-kw2"    :body "(apply :a s)"}
+   {:id "map-lazy-2"          :n 100000 :warmup 5000 :uses :lazy-kw
+    :let-bind "s lazy-map2"   :body "(apply kw-map-lazy s)"}
+   {:id "vec-lazy-1"          :n 100000 :warmup 5000 :uses :lazy-vec
+    :let-bind "s lazy-vec1"   :body "(apply int-vec-lazy s)"}
+   {:id "set-lazy-2"          :n 100000 :warmup 5000 :uses :lazy-set
+    :let-bind "s lazy-set2"   :body "(apply int-set-lazy s)"}
+   {:id "var-fix-lazy-3"      :n 100000 :warmup 5000 :uses :lazy-var
+    :let-bind "s lazy3 f (:f3 lazy-var-data)" :body "(apply f s)"}
+   {:id "var-var-lazy-3"      :n 100000 :warmup 5000 :uses :lazy-var
+    :let-bind "s lazy3 f (:fv lazy-var-data)" :body "(apply f s)"}
+   {:id "var-var-lazy-25"     :n 80000  :warmup 4000 :uses :lazy-var
+    :let-bind "s lazy25v f (:fv lazy-var-data)" :body "(apply f s)"}
+   {:id "meta-fix-lazy-3"     :n 100000 :warmup 5000 :uses :lazy-meta
+    :let-bind "s lazy3 f meta-f3" :body "(apply f s)"}
+   {:id "meta-var-lazy-3"     :n 100000 :warmup 5000 :uses :lazy-meta
+    :let-bind "s lazy3 f meta-fv" :body "(apply f s)"}
+   {:id "meta-var-lazy-25"    :n 80000  :warmup 4000 :uses :lazy-meta
+    :let-bind "s lazy25v f meta-fv" :body "(apply f s)"}
+   {:id "dt-fix-lazy-3"       :n 100000 :warmup 5000 :uses :lazy-dt-fix
+    :let-bind "s lazy3 d dt-fix3" :body "(apply d s)"}
+   {:id "reify-var-lazy-3"    :n 100000 :warmup 5000 :uses :lazy-reify-var
+    :let-bind "s lazy3 r reify-var-lazy" :body "(apply r s)"}
+   {:id "reify-var-lazy-25"   :n 80000  :warmup 4000 :uses :lazy-reify-var
+    :let-bind "s lazy25v r reify-var-lazy" :body "(apply r s)"}
+   {:id "deftype-var-lazy-3"  :n 100000 :warmup 5000 :uses :lazy-dt-var
+    :let-bind "s lazy3 d dt-var-lazy" :body "(apply d s)"}
+   {:id "deftype-var-lazy-25" :n 80000  :warmup 4000 :uses :lazy-dt-var
+    :let-bind "s lazy25v d dt-var-lazy" :body "(apply d s)"}
+   {:id "mm-fix-lazy-3"       :n 80000  :warmup 4000 :uses :lazy-mm
+    :let-bind "s lazy-mm3"    :body "(apply mm-fix3-lazy s)"}
+   {:id "mm-var-lazy-3"       :n 80000  :warmup 4000 :uses :lazy-mm
+    :let-bind "s lazy-mm3"    :body "(apply mm-var-lazy s)"}
+   {:id "mm-var-lazy-25"      :n 80000  :warmup 4000 :uses :lazy-mm
+    :let-bind "s lazy-mm25"   :body "(apply mm-var-lazy s)"}])
 
 (defn log [& parts]
   (binding [*out* *err*]
@@ -188,7 +232,43 @@
         "(def sp-var (specify! #js {:v 5} IFn (-invoke ([this a & xs] (+ (.-v this) a (if xs (first xs) 0) seed)))))\n")
       (when (has? :mm-var)
         (str "(defmulti mm-var (fn [k & _] k))\n"
-             "(defmethod mm-var :a [_ & xs] (+ (if xs (first xs) 0) seed))\n")))))
+             "(defmethod mm-var :a [_ & xs] (+ (if xs (first xs) 0) seed))\n"))
+      (when (or (has? :lazy-plain) (has? :lazy-var) (has? :lazy-meta) (has? :lazy-dt-fix) (has? :lazy-reify-var) (has? :lazy-dt-var))
+        (str "(def lazy3 (map identity [1 2 3]))\n"
+             "(def lazy25v (map identity [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24]))\n"))
+      (when (or (has? :lazy-plain) (has? :lazy-var) (has? :lazy-meta))
+        (str "(defn f3 [a b c] (+ a b c seed))\n"
+             "(defn fv-lazy [a b & more] (+ a b (if more (first more) 0) seed))\n"))
+      (when (has? :lazy-kw)
+        (str "(def kw-map-lazy {:a 11 :b 22})\n"
+             "(def lazy-kw2 (map identity [kw-map-lazy 9]))\n"
+             "(def lazy-map2 (map identity [:a 9]))\n"))
+      (when (has? :lazy-vec)
+        (str "(def int-vec-lazy [10 20 30])\n"
+             "(def lazy-vec1 (map identity [1]))\n"))
+      (when (has? :lazy-set)
+        (str "(def int-set-lazy #{11 22})\n"
+             "(def lazy-set2 (map identity [11 9]))\n"))
+      (when (has? :lazy-var)
+        "(def lazy-var-data {:f3 #'f3 :fv #'fv-lazy})\n")
+      (when (has? :lazy-meta)
+        (str "(def meta-f3 (with-meta f3 {:m 1}))\n"
+             "(def meta-fv (with-meta fv-lazy {:m 1}))\n"))
+      (when (has? :lazy-dt-fix)
+        (str "(deftype FixDt3 [v] IFn (-invoke [_ a b c] (+ v a b c seed)))\n"
+             "(def dt-fix3 (FixDt3. 5))\n"))
+      (when (has? :lazy-reify-var)
+        "(def reify-var-lazy (let [v 5] (reify IFn (-invoke [_ a & xs] (+ v a (if xs (first xs) 0) seed)))))\n")
+      (when (has? :lazy-dt-var)
+        (str "(deftype VarDtLazy [v] IFn (-invoke [_ a & xs] (+ v a (if xs (first xs) 0) seed)))\n"
+             "(def dt-var-lazy (VarDtLazy. 5))\n"))
+      (when (has? :lazy-mm)
+        (str "(defmulti mm-fix3-lazy (fn [k _ _] k))\n"
+             "(defmethod mm-fix3-lazy :a [_ x y] (+ x y seed))\n"
+             "(defmulti mm-var-lazy (fn [k & _] k))\n"
+             "(defmethod mm-var-lazy :a [_ & xs] (+ (if xs (first xs) 0) seed))\n"
+             "(def lazy-mm3 (map identity [:a 7 8]))\n"
+             "(def lazy-mm25 (map identity [:a 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23]))\n")))))
 
 (defn common-header [ns-name uses-set]
   (str
