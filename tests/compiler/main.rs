@@ -172,6 +172,7 @@ mod prim_seq;
 mod primitives;
 mod print_install;
 mod printing_completion;
+mod protocol_invoke;
 mod protocols;
 mod public_constructors;
 mod public_print_helper_gap;
