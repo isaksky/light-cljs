@@ -967,8 +967,9 @@ fn single_top_level_var_symbol_stays_inline_and_loop_var_allocates_symbol_once()
         "single top-level Var symbol should stay inline:\n{single_js}"
     );
     assert!(
-        single_js.contains("rt$definitionVar(() =>"),
-        "escaping Var must still emit definitionVar"
+        single_js.contains("rt$definitionVar(() =>")
+            && single_js.contains(", rt$symbol(\"app.main\", \"f\")"),
+        "single top-level Var must keep rt$symbol inline inside definitionVar:\n{single_js}"
     );
 
     // When the same symbol also appears as a quoted literal at top level, both
@@ -1085,4 +1086,51 @@ fn chunked_escaping_var_shares_pooled_symbol_across_chunks() {
         1,
         "chunked Advanced output should construct app.shared/f once across chunks:\n{all_adv}"
     );
+
+    // Cross-chunk symbol identity: startup `#'s/f` and lazy-chunk `#'s/f` share
+    // one pooled `SymbolCell` at `Advanced` (and stay distinct at `None`/`Prepare`).
+    let ident_files = [
+        files[0],
+        files[1],
+        (
+            "app/main.cljs",
+            r##"
+            (ns app.main (:require [app.shared :as s] [light.lazy :as lazy]))
+            (def chunk (lazy/loadable app.lazy-part/read-var))
+            (def startup-var #'s/f)
+            (.then (lazy/load chunk)
+                   (fn [read-var]
+                     (let [lazy-var (read-var)]
+                       (js/console.log
+                         (pr-str
+                           [(identical? startup-var lazy-var)
+                            (identical? (.-sym startup-var) (.-sym lazy-var))])))))
+            "##,
+        ),
+    ];
+    let ident_program = analyze_files("app.main", &ident_files);
+    for (level, expected_sym_ident) in [
+        (OptimizationLevel::None, false),
+        (OptimizationLevel::Prepare, false),
+        (OptimizationLevel::Advanced, true),
+    ] {
+        let prepared = prepare_application(&ident_program, ApplicationOptions::new(level));
+        let output = prepared.emit_chunks();
+        let startup = output.files[0].name.as_str();
+        let single = prepared.emit_esm();
+        let oracle = run_modules(&[(startup, single.as_str())], startup)
+            .unwrap_or_else(|error| panic!("{level}: {error}"));
+        let chunk_files = output
+            .files
+            .iter()
+            .map(|file| (file.name.as_str(), file.source.as_str()))
+            .collect::<Vec<_>>();
+        let record =
+            run_modules(&chunk_files, startup).unwrap_or_else(|error| panic!("{level}: {error}"));
+        assert_eq!(record, oracle, "{level} chunked vs single-file mismatch");
+        assert!(
+            record.contains(&format!("\"stdout\":\"[false {expected_sym_ident}]\\n\"")),
+            "cross-chunk symbol identity mismatch at {level}: {record}"
+        );
+    }
 }

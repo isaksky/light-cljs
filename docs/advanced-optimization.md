@@ -937,7 +937,9 @@ literals (Pellets 218-221) extend the same table.
   (`light-cljs-1232`), keeping `(identical? #'f #'f)` `false` while making
   `(identical? (.-sym #'f) (.-sym #'f))` and `(identical? (.-sym #'f) 'ns/f)`
   `true` at `Advanced`; a single once-evaluated top-level `#'f` with a unique
-  symbol stays inline to avoid constant-table size overhead.
+  symbol stays inline to avoid constant-table size overhead. Calling
+  `reset-meta!` or `specify!` on `(.-sym #'f)` mutates the same cell as the
+  quoted `'ns/f` at `Advanced`, as already holds between two quoted symbols.
 - **Measured.** The shared runtime grows by 590 bytes, and every `Advanced`
   slice that reaches `keyword` grows by 442; at the time that was every
   slice, through the namespace registration (since step 5, only slices that
