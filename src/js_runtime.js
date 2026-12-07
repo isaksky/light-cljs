@@ -12612,12 +12612,12 @@
   multiHooks.getMethod = (mf, dispatch) => {
     demandMulti(mf);
     for (;;) {
-      const dh = mf.hierarchy, dc = mf.cached_hierarchy, mc = mf.method_cache,
-        h = deref(dh), mt = deref(mf.method_table), isa = (x, y) => isaIn(h, x, y);
+      const dh = mf.hierarchy, dc = mf.cached_hierarchy, mc = mf.method_cache, h = deref(dh);
       if (!equalPair(deref(dc), h)) resetMultiCache(mf);
       const cached = get(deref(mc), dispatch);
       if (truth(cached)) return cached;
-      const best = bestMethod(mf, dispatch, toArray(mt), e => nth(e, 0), isa, (x, y) => multiPrefers(mf, x, y) || isa(x, y)),
+      const mt = deref(mf.method_table), isa = (x, y) => isaIn(h, x, y),
+        best = bestMethod(mf, dispatch, toArray(mt), e => nth(e, 0), isa, (x, y) => multiPrefers(mf, x, y) || isa(x, y)),
         target = best ? nth(best, 1) : get(mt, mf.default_dispatch_val);
       if (!truth(target)) return null;
       if (!equalPair(deref(dc), deref(dh))) { resetMultiCache(mf); continue; }
@@ -14646,7 +14646,7 @@
     for (; n--; args = rest(args)) values.push(first(args));
     return fn.call(null, ...values);
   }
-  //@unit applyDirect requires: applyTo, ConsCell, ListCell
+  //@unit applyDirect requires: applyPrefix, applyTo, ConsCell, ListCell
   function applyDirect(fn, p, a, b, c, len, at, tailSeq) {
     const fixed = fn.cljs$lang$maxFixedArity, total = p + len;
     if (total <= fixed) {
@@ -14674,12 +14674,13 @@
       : delegate.call(null, applyTailCell(a, more, nl));
   }
   function applyTailCell(x, m, nl) { return nl && !m ? new ListCell(x, null, 1) : new ConsCell(x, m); }
+  //@unit applyPrefix
   function applyPrefix(p, a, b, c, n, at) {
     const o = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
     for (let i = 0; i < n; i++) o.push(at(i));
     return o;
   }
-  //@unit applyFixed
+  //@unit applyFixed requires: applyCall, applyPrefix
   function applyFixed(fn, p, a, b, c, len, at) {
     const total = p + len;
     let e;
@@ -14688,17 +14689,16 @@
     if (total === 2) return (a = p ? a : at(0), b = p === 2 ? b : at(1 - p), (e = fn.cljs$core$IFn$_invoke$arity$2) ? e.call(fn, a, b) : fn.call(fn, a, b));
     if (total === 3) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), (e = fn.cljs$core$IFn$_invoke$arity$3) ? e.call(fn, a, b, c) : fn.call(fn, a, b, c));
     if (total === 4) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), p = at(3 - p), (e = fn.cljs$core$IFn$_invoke$arity$4) ? e.call(fn, a, b, c, p) : fn.call(fn, a, b, c, p));
-    const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
-    for (let i = 0; i < len; i++) out.push(at(i));
-    return applyCall(fn, fn, out);
+    return applyCall(fn, fn, applyPrefix(p, a, b, c, len, at));
   }
+  //@unit applyCall
   function applyCall(fn, r, v) {
     const n = v.length;
     return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
   }
-  //@unit applyFixedLiveArray requires: applyCall
+  //@unit applyFixedLiveArray requires: applyCall, applyPrefix
   function applyFixedLiveArray(fn, p, a, b, c, arr, start) {
-    const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
+    const out = applyPrefix(p, a, b, c, 0);
     for (; start < arr.length; ) out.push(arr[start++]);
     return applyCall(fn, fn, out);
   }
@@ -14809,9 +14809,11 @@
       const fixed = fn.cljs$lang$maxFixedArity, n = m + boundedCount(fixed + 1 - m, tail);
       return n <= fixed ? applyTo(fn, n, l) : a.call(fn, l);
     }
-    let c, h;
-    if (fn.cljs$lang$kind$$LKEY === 41 && (h = kindHooks.applyMulti) && (c = h(fn, args, tail))) return c[0];
-    if ((h = kindHooks.applyIFn) && (c = fn.call) && (c = c.cljs$core$IFn$_invoke$arity$variadic) && (c = h(fn, args, tail, c))) return c[0];
+    let c, h, k;
+    if (tail && (!fieldComparisons.on || ((k = tail.cljs$lang$kind$$LKEY) !== 1 && k !== 12 && k !== 13))) {
+      if (fn.cljs$lang$kind$$LKEY === 41 && (h = kindHooks.applyMulti) && (c = h(fn, args, tail))) return c[0];
+      if ((h = kindHooks.applyIFn) && (c = fn.call) && (c = c.cljs$core$IFn$_invoke$arity$variadic) && (c = h(fn, args, tail, c))) return c[0];
+    }
     return applyCall(fn, r, args.concat(toArray(tail)));
   }
   //@unit listStar requires: cons, seq

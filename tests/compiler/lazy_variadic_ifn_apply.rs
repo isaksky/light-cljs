@@ -748,4 +748,3 @@ fn extend_type_var_and_multifn_variadic_ifn_lazy_at_every_level() {
         "\"[true true true true true true]\"\n"
     );
 }
-
