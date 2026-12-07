@@ -1128,10 +1128,16 @@
     :let-bind "v (dyn-vec 8)"
     :body "(nth v (bit-and i 7))"}
 
-   ;; Group :c-hashed-h (VectorCell hash reader + lazy 1024-elem constant vector trigger)
+   ;; Group :c-hashed-h (VectorCell hash & build readers + lazy 1024-elem constant vector trigger)
    {:id "c-vec-hash"           :group :c-hashed-h :site :c :n 1000000 :warmup 30000
     :let-bind "v (dyn-vec 8)"
     :body "(hash v)"}
+   {:id "c-vec-build-small"    :group :c-hashed-h :site :c :n 500000  :warmup 20000
+    :let-bind "a seed b (+ seed 1) c (+ seed 2) d (+ seed 3)"
+    :body "(count (vector a b c d))"}
+   {:id "c-vec-build-large"    :group :c-hashed-h :site :c :n 100000  :warmup 5000
+    :let-bind "xs (vec (range 40))"
+    :body "(count (apply vector xs))"}
 
    ;; Group :e-uuid (UUID readers + .-__hash setter trigger)
    {:id "e-uuid-eq"            :group :e-uuid :site :e :n 1000000 :warmup 30000
@@ -1140,6 +1146,14 @@
    {:id "e-uuid-field"         :group :e-uuid :site :e :n 1000000 :warmup 30000
     :let-bind "u1 (dyn-uuid 0)"
     :body "(.-length (.-uuid u1))"}
+   {:id "e-uuid-create"        :group :e-uuid :site :e :n 200000  :warmup 10000
+    :let-bind "s (str \"00000000-0000-0000-0000-00000000000\" seed)"
+    :body "(.-length (.-uuid (uuid s)))"}
+
+   ;; Group :e-uuid-h (UUID hash reader + .-__hash setter trigger)
+   {:id "e-uuid-hash"          :group :e-uuid-h :site :e :n 1000000 :warmup 30000
+    :let-bind "u1 (dyn-uuid 0)"
+    :body "(hash u1)"}
 
    ;; Group :e-sym-kw (Symbol & Keyword readers + .-_hash/.-_meta setters trigger)
    {:id "e-sym-eq"             :group :e-sym-kw :site :e :n 1000000 :warmup 30000
@@ -1290,6 +1304,11 @@
    (str "(defn get-const-vec [] " lazy-const-vec-src ")\n"
         "(defn trigger! [] (+ (nth (get-const-vec) seed) (hash (get-const-vec))))\n")
    :e-uuid
+   "(defn trigger! []
+      (let [u3 (dyn-uuid 1)]
+        (set! (.-__hash u3) 12345)
+        (.-__hash u3)))\n"
+   :e-uuid-h
    "(defn trigger! []
       (let [u3 (dyn-uuid 1)]
         (set! (.-__hash u3) 12345)

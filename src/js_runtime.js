@@ -713,14 +713,8 @@
   // A UUID, upstream's UUID, with `UUIDType`'s prototype, kind 42 (`uuids`,
   // light-cljs-1013): its own keyed fields are its text, `uuid`, and its
   // `hash`, null until computed, which the public `uuid` and `__hash`
-  // accessors of the value read, as the `uuids` and `uuidHashes` stores
-  // held them.
-  function UUIDCell(uuid, hash) {
-    this.uuid$LKEY = uuid; this.hash$LKEY = hash;
-    Object.defineProperties(this, {uuid: {get() { return this.uuid$LKEY; }},
-      __hash: {get() { return this.hash$LKEY; }, set(hash) { this.hash$LKEY = hash; }}});
-    /*@brand*/
-  }
+  // accessors on `uuidPrototype` read.
+  function UUIDCell(uuid, hash) { this.uuid$LKEY = uuid; this.hash$LKEY = hash; /*@brand*/ }
   //@unit uuids
   // The UUIDs (`UUIDCell`): `has` tells one by its kind and own `uuid`
   // field, `get` reads its text.
@@ -12941,6 +12935,9 @@
   };
   //@unit uuidPrototype requires: unkeyedJSON, uuids
   const uuidPrototype = Object.freeze({
+    get uuid() { return this.uuid$LKEY; },
+    get __hash() { return this.hash$LKEY; },
+    set __hash(hash) { this.hash$LKEY = hash; },
     toString() { return uuids.get(this); },
     // JSON of a UUID (`UUIDCell`): its own properties but its keyed fields.
     toJSON() { return unkeyedJSON(this); }
