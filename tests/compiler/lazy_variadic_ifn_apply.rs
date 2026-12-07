@@ -753,7 +753,7 @@ fn extend_type_var_and_multifn_variadic_ifn_lazy_at_every_level() {
 fn own_keys_receiver_infinite_seqs_and_multifn_cache_invalidation_at_every_level() {
     assert_eq!(
         run(r##"
-        ;; 1. Own keys of variadic reify, defrecord, and specify! must not gain applyLazy
+        ;; 1. Own keys of variadic reify, defrecord, and specify! must not gain lazy$ / applyLazy
         (defrecord OwnRec [x]
           IFn
           (-invoke [this a & xs] [x a (first xs)]))
@@ -761,7 +761,8 @@ fn own_keys_receiver_infinite_seqs_and_multifn_cache_invalidation_at_every_level
         (def own-rei (reify IFn (-invoke [this a & xs] [a (first xs)])))
         (def own-sp (specify! #js {:v 1} IFn (-invoke ([this a & xs] [(.-v this) a (first xs)]))))
         (defn no-apply-lazy-own? [obj]
-          (not (some #(.includes % "applyLazy") (array-seq (js/Object.getOwnPropertyNames obj)))))
+          (not (some #(or (.includes % "applyLazy") (.startsWith % "lazy$"))
+                     (array-seq (js/Object.getOwnPropertyNames obj)))))
 
         (def own-keys-ok
           (and

@@ -4996,8 +4996,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.ok(lzOver0.count() < 8);
 
   // Own keys of reify (makeReify & rt.reify), defrecord, and specify! target must match master
-  // (no applyLazy property added onto instances or user objects; it lives on .call).
-  const hasApplyLazy = obj => Object.getOwnPropertyNames(obj).some(k => k.includes('applyLazy'));
+  // (no lazy$ / applyLazy property added onto instances or user objects; it lives on .call).
+  const hasApplyLazy = obj => Object.getOwnPropertyNames(obj).some(k => k.includes('applyLazy') || k.startsWith('lazy$'));
   assert.equal(hasApplyLazy(rVar), false);
   assert.equal(hasApplyLazy(rOver), false);
   assert.equal(hasApplyLazy(rec), false);
