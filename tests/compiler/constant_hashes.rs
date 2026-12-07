@@ -5,7 +5,7 @@
 //! The runtime keeps the hash of every persistent vector, map, set, list and
 //! queue once computed. At `Advanced` each composite constant of the pool is
 //! declared with the hash `src/value_hash.rs` computes for it,
-//! `rt$hashed(rt$vectorFromArray([1, 2]), 1185709346)`, so its first hash is a
+//! `rt$vectorFromArray([1, 2], 1185709346)` or `rt$hashed(rt$listFromArray([1, 2]), 1185709346)`, so its first hash is a
 //! lookup too. The embedded hashes must be the runtime's own, bit for bit:
 //! [`checks`] rewrites the output's `hashed` to compare the embedded hash with
 //! the one the runtime computes instead of storing it, and runs the output in
@@ -114,6 +114,28 @@ const SHAPE_CHECK: &str = "keys.forEach((key, i) => { const actual = hash(key); 
      globalThis.lightHashed.checked++; if (actual !== hashes[i]) \
      globalThis.lightHashed.mismatches.push(hashes[i] + \" != \" + actual + \" (a shape key)\"); }); ";
 
+/// The check that replaces the body of `vectorFromArray` when checking
+/// embedded vector hashes: builds the vector without seeding its hash, hashes
+/// it with the runtime's `hash`, and compares with `cached` when supplied.
+const VECTOR_CHECK: &str = "const value = makeVector(Array.isArray(items) ? items.slice() : Array.from(items), null, null); \
+     if (h !== undefined) { const actual = hash(value); globalThis.lightHashed.checked++; \
+     if (actual !== h) globalThis.lightHashed.mismatches.push(h + \" != \" + actual); } \
+     return value; ";
+
+/// The number of embedded hashes passed directly to `rt$vectorFromArray([...], hash)`.
+fn vector_hashes(js: &str) -> usize {
+    js.lines()
+        .filter(|line| {
+            let trimmed = line.trim_end();
+            trimmed.contains("rt$vectorFromArray([")
+                && trimmed.ends_with(");")
+                && trimmed
+                    .rsplit_once("], ")
+                    .is_some_and(|(_, tail)| tail.strip_suffix(");").is_some_and(|h| h.parse::<i32>().is_ok()))
+        })
+        .count()
+}
+
 /// The map key shape constructors whose embedded hashes [`SHAPE_CHECK`] checks.
 const SHAPES: [&str; 2] = [
     "  function mapShape(keys, hashes) {",
@@ -145,6 +167,15 @@ fn checks(js: &str) -> Vec<Checks> {
         assert_eq!(js.matches(header).count(), 1, "the output embeds `hashed`");
         js = js.replacen(header, &format!("{header}{CHECK}"), 1);
     }
+    if vector_hashes(&js) > 0 {
+        let header = "  function vectorFromArray(items, h) { ";
+        assert_eq!(
+            js.matches(header).count(),
+            1,
+            "the output embeds `vectorFromArray`"
+        );
+        js = js.replacen(header, &format!("{header}{VECTOR_CHECK}"), 1);
+    }
     for header in SHAPES {
         assert!(js.matches(header).count() <= 1, "{header}");
         js = js.replacen(header, &format!("{header} {SHAPE_CHECK}"), 1);
@@ -174,7 +205,7 @@ fn checks(js: &str) -> Vec<Checks> {
 /// mismatch names its declaration. Since light-cljs-220 the key hashes of map
 /// key shapes count too.
 pub(crate) fn agrees(js: &str, context: &str) -> usize {
-    let embedded = js.matches("rt$hashed(").count() + shape_hashes(js);
+    let embedded = js.matches("rt$hashed(").count() + vector_hashes(js) + shape_hashes(js);
     if embedded == 0 {
         return 0;
     }
@@ -242,8 +273,8 @@ fn edge_case_constants_embed_the_runtime_hash() {
    [[7 8 9] {big}]]"##
     );
     let js = emit_readable(&kept(&items), OptimizationLevel::Advanced);
-    // The lazy cell is hashed too.
-    assert!(js.contains("??= rt$hashed(rt$vectorFromArray([k"));
+    // The lazy cell is hashed too (passed directly to `vectorFromArray`).
+    assert!(js.contains("??= rt$vectorFromArray([k"));
     let checked = agrees(&js, "edge cases");
     assert!(checked > 100, "{checked}");
 }
@@ -618,11 +649,11 @@ fn hashes_are_embedded_only_at_advanced_with_intact_core_protocols() {
             "  const k1 = rt$hashed(rt$arraySetFromArray([2]), -2073014043);",
             "  const k2 = rt$hashed(rt$arrayMapFromArray([k0, k1]), -689938007);",
             "  const k3 = rt$hashed(rt$listFromArray([3]), -1025653387);",
-            "  const k4 = rt$hashed(rt$vectorFromArray([4]), 385458271);",
+            "  const k4 = rt$vectorFromArray([4], 385458271);",
             "  const k5 = rt$keyword(null, \"m\");",
             "  const k6 = rt$hashed(rt$arrayMapFromArray([k5, true]), 1882657429);",
             "  const k7 = rt$collectionWithMeta(k4, k6);",
-            "  const k8 = rt$hashed(rt$vectorFromArray([1, k2, k3, k7]), 318764438);",
+            "  const k8 = rt$vectorFromArray([1, k2, k3, k7], 318764438);",
         ]
     );
     // The hash of the pooled vector is the one every level computes.
