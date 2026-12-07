@@ -12133,7 +12133,7 @@ impl Analyzer<'_> {
                 )?;
                 if !native && !strict {
                     self.program.recur_targets[parsed.target.0].receiver_from_this =
-                        kind != MethodKind::IFn;
+                        kind != MethodKind::IFn || parsed.rest.is_some();
                     if !self.raw_type
                         && matches!(&dispatch, MethodDispatch::Builtin(name) if name == "IFn/-invoke")
                         && self.program.recur_targets[parsed.target.0].used
