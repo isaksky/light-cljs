@@ -748,3 +748,153 @@ fn extend_type_var_and_multifn_variadic_ifn_lazy_at_every_level() {
         "\"[true true true true true true]\"\n"
     );
 }
+
+#[test]
+fn own_keys_receiver_infinite_seqs_and_multifn_cache_invalidation_at_every_level() {
+    assert_eq!(
+        run(r##"
+        ;; 1. Own keys of variadic reify, defrecord, and specify! must not gain applyLazy
+        (defrecord OwnRec [x]
+          IFn
+          (-invoke [this a & xs] [x a (first xs)]))
+        (def own-rec (->OwnRec 1))
+        (def own-rei (reify IFn (-invoke [this a & xs] [a (first xs)])))
+        (def own-sp (specify! #js {:v 1} IFn (-invoke ([this a & xs] [(.-v this) a (first xs)]))))
+        (defn no-apply-lazy-own? [obj]
+          (not (some #(.includes % "applyLazy") (array-seq (js/Object.getOwnPropertyNames obj)))))
+
+        (def own-keys-ok
+          (and
+            (no-apply-lazy-own? own-rec)
+            (no-apply-lazy-own? (js/Object.getPrototypeOf own-rec))
+            (no-apply-lazy-own? own-rei)
+            (no-apply-lazy-own? (js/Object.getPrototypeOf own-rei))
+            (no-apply-lazy-own? own-sp)
+            (= (set (array-seq (js/Object.keys own-sp))) #{"v" "cljs$core$IFn$_invoke$arity$3"})
+            (= (set (filter #(not (.startsWith % "cljs$core$IFn$$"))
+                            (array-seq (js/Object.getOwnPropertyNames own-sp))))
+               #{"v" "call" "apply" "cljs$core$IFn$_invoke$arity$3"})))
+
+        ;; 2. Receiver (this-as / this) matches target identically on every lazy path
+        (def recv-log (atom nil))
+        (def r-recv
+          (reify IFn
+            (-invoke [this a & xs]
+              (this-as me
+                (reset! recv-log [me this])
+                [a (first xs)]))))
+        (deftype DtRecv [tag]
+          IFn
+          (-invoke [this a & xs]
+            (this-as me
+              (reset! recv-log [me this])
+              [tag a (first xs)])))
+        (def dt-recv (DtRecv. :d))
+        (defrecord RecRecv [tag]
+          IFn
+          (-invoke [this a & xs]
+            (this-as me
+              (reset! recv-log [me this])
+              [tag a (first xs)])))
+        (def rec-recv (->RecRecv :r))
+        (def HostRecv (js/eval "(class HostRecv { constructor(tag) { this.tag = tag; } })"))
+        (extend-type HostRecv
+          IFn
+          (-invoke ([this a & xs]
+                    (this-as me
+                      (reset! recv-log [me this])
+                      [(.-tag this) a (first xs)]))))
+        (def host-recv (HostRecv. :h))
+        (def sp-recv
+          (specify! #js {:tag :s}
+            IFn
+            (-invoke ([this a & xs]
+                      (this-as me
+                        (reset! recv-log [me this])
+                        [(.-tag this) a (first xs)])))))
+        (defn check-recv [target expected]
+          (reset! recv-log nil)
+          (let [res (apply target :k (range))
+                [me th] @recv-log]
+            (and (= res expected)
+                 (identical? me target)
+                 (identical? th target))))
+        (def recv-ok
+          (and
+            (check-recv r-recv [:k 0])
+            (check-recv dt-recv [:d :k 0])
+            (check-recv rec-recv [:r :k 0])
+            (check-recv host-recv [:h :k 0])
+            (check-recv sp-recv [:s :k 0])
+            ;; Through held Var and MetaFn wrappers
+            (do (reset! recv-log nil)
+                (and (= (apply #'dt-recv :k (range)) [:d :k 0])
+                     (identical? (first @recv-log) dt-recv)
+                     (identical? (second @recv-log) dt-recv)))
+            (do (reset! recv-log nil)
+                (and (= (apply (with-meta #'rec-recv {:m 1}) :k (range)) [:r :k 0])
+                     (identical? (first @recv-log) rec-recv)
+                     (identical? (second @recv-log) rec-recv)))))
+
+        ;; 3. MultiFn with variadic dispatch fn and variadic method on infinite
+        ;; (range), (repeat x), (cycle ...), (iterate ...) tails (bounded consumption)
+        (defmulti mm-inf (fn [k & _] k))
+        (defmethod mm-inf :k [k & xs] [k (vec (take 3 xs))])
+        (def inf-ok
+          (and
+            (= (apply mm-inf :k (range)) [:k [0 1 2]])
+            (= (apply mm-inf :k (repeat :x)) [:k [:x :x :x]])
+            (= (apply mm-inf :k (cycle [10 20])) [:k [10 20 10]])
+            (= (apply mm-inf :k (iterate inc 100)) [:k [100 101 102]])
+            ;; Also with 0 leading args where dispatch key is the head of an infinite seq
+            (= (apply mm-inf (cons :k (range))) [:k [0 1 2]])
+            (= (apply mm-inf (cons :k (repeat :y))) [:k [:y :y :y]])
+            (= (apply mm-inf (cons :k (cycle [7 8]))) [:k [7 8 7]])
+            (= (apply mm-inf (cons :k (iterate #(+ % 5) 10))) [:k [10 15 20]])))
+
+        ;; Fixed-dispatch MultiFn with finite lazy tail works cleanly
+        (defmulti mm-fix (fn [k a b] k))
+        (defmethod mm-fix :k [_ a b] (+ a b))
+        (def mm-fix-ok (= (apply mm-fix (map identity [:k 3 4])) 7))
+
+        ;; 4. Multimethod cache invalidation after defmethod / derive / remove-method / prefer-method
+        ;; following an apply dispatch with an infinite lazy tail
+        (def inv-h (atom (make-hierarchy)))
+        (defmulti mm-inv (fn [k & _] k) :hierarchy inv-h)
+        (defmethod mm-inv :default [k & xs] [:default k (first xs)])
+        (defmethod mm-inv :parent-a [k & xs] [:a1 k (first xs)])
+
+        (let [r0 (apply mm-inv :parent-a (range))
+              r1 (apply mm-inv :child (repeat :z))
+              ;; defmethod replacement after apply
+              _ (defmethod mm-inv :parent-a [k & xs] [:a2 k (first xs)])
+              r2 (apply mm-inv :parent-a (range))
+              ;; derive after apply
+              _ (swap! inv-h derive :child :parent-a)
+              r3 (apply mm-inv :child (repeat :z))
+              ;; prefer-method after apply + ambiguous derive
+              _ (defmethod mm-inv :parent-b [k & xs] [:b1 k (first xs)])
+              _ (swap! inv-h derive :child :parent-b)
+              _ (prefer-method mm-inv :parent-b :parent-a)
+              r4 (apply mm-inv :child (cycle [42 99]))
+              ;; remove-method after apply
+              _ (remove-method mm-inv :parent-b)
+              r5 (apply mm-inv :child (iterate inc 5))
+              _ (remove-method mm-inv :parent-a)
+              r6 (apply mm-inv :child (range))]
+          (pr-str
+            [own-keys-ok
+             recv-ok
+             inf-ok
+             mm-fix-ok
+             (= r0 [:a1 :parent-a 0])
+             (= r1 [:default :child :z])
+             (= r2 [:a2 :parent-a 0])
+             (= r3 [:a2 :child :z])
+             (= r4 [:b1 :child 42])
+             (= r5 [:a2 :child 5])
+             (= r6 [:default :child 0])]))
+        "##),
+        "\"[true true true true true true true true true true true]\"\n"
+    );
+}

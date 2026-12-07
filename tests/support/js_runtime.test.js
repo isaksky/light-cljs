@@ -4986,9 +4986,77 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(c.apply(rOver, makeFiniteLazy([7]).seq), ['one', true, 'reify-over', 7]);
   assert.deepEqual(c.apply(rOver, makeFiniteLazy([7, 8]).seq), [true, 'reify-over', 7, 8, null]);
   assert.deepEqual(c.apply(rOver, makeFiniteLazy([7, 8, 9]).seq), ['three', true, 'reify-over', 7, 8, 9]);
+  assert.deepEqual(c.apply(rOver, 7, makeFiniteLazy([8, 9]).seq), ['three', true, 'reify-over', 7, 8, 9]);
+  assert.deepEqual(c.apply(rOver, 7, 8, makeFiniteLazy([9]).seq), ['three', true, 'reify-over', 7, 8, 9]);
   const lzOver = makeCountedLazy(10);
   assert.deepEqual(c.apply(rOver, 7, 8, lzOver.seq), [true, 'reify-over', 7, 8, 0]);
   assert.ok(lzOver.count() < 6);
+  const lzOver0 = makeCountedLazy(10);
+  assert.deepEqual(c.apply(rOver, lzOver0.seq), [true, 'reify-over', 0, 1, 2]);
+  assert.ok(lzOver0.count() < 8);
+
+  // Own keys of reify (makeReify & rt.reify), defrecord, and specify! target must match master
+  // (no applyLazy property added onto instances or user objects; it lives on .call).
+  const hasApplyLazy = obj => Object.getOwnPropertyNames(obj).some(k => k.includes('applyLazy'));
+  assert.equal(hasApplyLazy(rVar), false);
+  assert.equal(hasApplyLazy(rOver), false);
+  assert.equal(hasApplyLazy(rec), false);
+  assert.equal(hasApplyLazy(dt), false);
+  assert.equal(hasApplyLazy(sp), false);
+  assert.equal(hasApplyLazy(HostClass.prototype), false);
+  assert.equal(hasApplyLazy(c.MultiFn.prototype), false);
+  const compiledReify = rt.reify('own-key-site', ['x'], [42], () => [
+    ['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]
+  ]);
+  assert.equal(hasApplyLazy(compiledReify), false);
+  assert.equal(hasApplyLazy(Object.getPrototypeOf(compiledReify)), false);
+  assert.deepEqual(Object.keys(sp), ['tag', 'cljs$core$IFn$_invoke$arity$4']);
+  assert.deepEqual(
+    Object.getOwnPropertyNames(sp).filter(k => !k.startsWith('cljs$core$IFn$$')),
+    ['tag', 'call', 'apply', 'cljs$core$IFn$_invoke$arity$4']
+  );
+  assert.deepEqual(Object.keys(rec), [
+    'tag', '__meta', '__extmap', '__hash',
+    'cljs$lang$protocol_mask$partition0$$LKEY', 'cljs$lang$protocol_mask$partition1$$LKEY'
+  ]);
+  assert.deepEqual(Object.getOwnPropertyNames(rec), [
+    'tag', '__meta', '__extmap', '__hash',
+    'cljs$lang$protocol_mask$partition0$$LKEY', 'cljs$lang$protocol_mask$partition1$$LKEY'
+  ]);
+  assert.deepEqual(Object.keys(compiledReify), [
+    'x', 'cljs$lang$protocol_mask$partition0$$LKEY', 'cljs$lang$protocol_mask$partition1$$LKEY'
+  ]);
+  assert.deepEqual(
+    Object.getOwnPropertyNames(compiledReify).filter(k => !k.startsWith('meta$')),
+    ['x', 'cljs$lang$protocol_mask$partition0$$LKEY', 'cljs$lang$protocol_mask$partition1$$LKEY']
+  );
+
+  // Receiver identity check (this === target) on every lazy path
+  const makeSelfCheckVar = () => {
+    let seen = null;
+    const del = function (self, a, xs) { seen = [this, self]; return [this === self, a, c.first(xs)]; };
+    return { fn: makeMethodVariadic(1, del), seen: () => seen };
+  };
+  const scReify = makeSelfCheckVar();
+  const scR = rt.makeReify([['IFn', 0, null], ['IFn/-invoke', 4, scReify.fn, scReify.fn, 2]]);
+  const scDt = makeSelfCheckVar();
+  const ScDtType = rt.makeType([], [['IFn', 0, null], ['IFn/-invoke', 4, scDt.fn, scDt.fn, 2]], false, null, 'demo/ScDt', null, function () {});
+  const scD = new ScDtType();
+  const scRec = makeSelfCheckVar();
+  const ScRecType = rt.makeType([], [['IFn', 0, null], ['IFn/-invoke', 4, scRec.fn, scRec.fn, 2]], true, null, 'demo/ScRec', null, function () { this.__meta = null; this.__extmap = null; this.__hash = null; });
+  const scRc = new ScRecType();
+  const scHost = makeSelfCheckVar();
+  class ScHost { }
+  rt.extendType(ScHost, [['IFn', 0, null], ['IFn/-invoke', 4, scHost.fn, scHost.fn, 2]]);
+  const scH = new ScHost();
+  const scSp = makeSelfCheckVar();
+  const scS = rt.extendInstance({k: 1}, [['IFn', 0, null], ['IFn/-invoke', 4, scSp.fn, scSp.fn, 2]], true);
+  for (const [obj, tracker] of [[scR, scReify], [scD, scDt], [scRc, scRec], [scH, scHost], [scS, scSp]]) {
+    const lz = makeCountedLazy(10);
+    assert.deepEqual(c.apply(obj, 7, lz.seq), [true, 7, 0]);
+    assert.strictEqual(tracker.seen()[0], obj);
+    assert.strictEqual(tracker.seen()[1], obj);
+  }
 
   // Falsy and undefined returns from variadic IFn do not fall through to toArray
   const falsyVar = makeMethodVariadic(1, (_s, k, _xs) => k);
@@ -5037,6 +5105,45 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.deepEqual(c.apply(target, 'k', ...Array.from({length: 24}, (_, i) => i), lz25.seq), ['k', 'k', 0]);
     assert.ok(lz25.count() < 5);
   }
+
+  // MultiFn on built-in infinite sequences: range, repeat, cycle, iterate (bounded consumption)
+  assert.deepEqual(c.apply(mf, 'k', c.range()), ['k', 'k', 0]);
+  assert.deepEqual(c.apply(mf, 'k', c.repeat('rep')), ['k', 'k', 'rep']);
+  assert.deepEqual(c.apply(mf, 'k', c.cycle(c.vector(10, 20, 30))), ['k', 'k', 10]);
+  assert.deepEqual(c.apply(mf, 'k', c.iterate(x => x + 1, 100)), ['k', 'k', 100]);
+
+  // Fixed-dispatch MultiFn with finite lazy tail works cleanly via fallthrough
+  const mfFix = new c.MultiFn(c.symbol('demo', 'mfix'), (a, b, d) => a, c.keyword(null, 'default'),
+    c.atom(c.makeHierarchy()), c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(null));
+  c.addMethod(mfFix, 'k', (a, b, d) => ['fix', a, b, d]);
+  assert.deepEqual(c.apply(mfFix, makeFiniteLazy(['k', 2, 3]).seq), ['fix', 'k', 2, 3]);
+
+  // MultiFn cache invalidation after defmethod/derive/remove-method/prefer-method following apply dispatch
+  const hRef = c.atom(c.makeHierarchy());
+  const mfInv = new c.MultiFn(c.symbol('demo', 'minv'), disp, c.keyword(null, 'default'),
+    hRef, c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(null));
+  const kA = c.keyword(null, 'a'), kB = c.keyword(null, 'b'), kChild = c.keyword(null, 'child'), kDef = c.keyword(null, 'default');
+  c.addMethod(mfInv, kDef, makePlainVariadic(1, (d, xs) => ['def', d, c.first(xs)]));
+  c.addMethod(mfInv, kA, makePlainVariadic(1, (d, xs) => ['a1', d, c.first(xs)]));
+  // Warm cache on kA and kChild via apply with infinite (range)
+  assert.deepEqual(c.apply(mfInv, kA, c.range()), ['a1', kA, 0]);
+  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['def', kChild, 0]);
+  // defmethod replacement invalidates cache
+  c.addMethod(mfInv, kA, makePlainVariadic(1, (d, xs) => ['a2', d, c.first(xs)]));
+  assert.deepEqual(c.apply(mfInv, kA, c.range()), ['a2', kA, 0]);
+  // derive invalidates cache
+  c.swap(hRef, h => c.derive(h, kChild, kA));
+  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['a2', kChild, 0]);
+  // prefer-method invalidates cache when ambiguous hierarchy arises
+  c.addMethod(mfInv, kB, makePlainVariadic(1, (d, xs) => ['b1', d, c.first(xs)]));
+  c.swap(hRef, h => c.derive(h, kChild, kB));
+  c.preferMethod(mfInv, kB, kA);
+  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['b1', kChild, 0]);
+  // remove-method invalidates cache
+  c.removeMethod(mfInv, kB);
+  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['a2', kChild, 0]);
+  c.removeMethod(mfInv, kA);
+  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['def', kChild, 0]);
 
   // Slow path with invalidated fast-path flags (hostExt.seq) still stays lazy
   const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
