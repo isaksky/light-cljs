@@ -13118,7 +13118,7 @@
   //@unit varPrototype requires: apply, ifnApply, meta, Var, varDeref, vars, varSym, varVal
   const varPrototype = (() => {
     let g = t => vars.has(t) ? t : null,
-      f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(varDeref(this), ...a); },
+      f = function (...a) { return a.length < 21 ? this.call(this, ...a) : apply(varDeref(this), ...a); },
       p = {
         constructor: Var,
         isMacro() { return varDeref(g(this)).cljs$lang$macro; },
@@ -14648,7 +14648,7 @@
   // MetaFnCell prototype (kind 46) on `ifnPrototype` with direct call and shared arity 0..21 dispatchers.
   {
     let d = t => t.afn$LKEY,
-      f = function (...a) { return a.length < 21 ? this.call(null, ...a) : apply(d(this), ...a); },
+      f = function (...a) { return a.length < 21 ? this.call(this, ...a) : apply(d(this), ...a); },
       p = MetaFnCell.prototype = Object.create(ifnPrototype, {
         cljs$lang$kind$$LKEY: {value: 46},
         call: {value(_s, ...a) { return d(this).call(null, ...a); }}
@@ -14662,10 +14662,10 @@
   //@unit ifnApply requires: ifnMethods, ifnValues, ifnVariadics
   // Route >20-arg non-variadic IFn/Var/MetaFn apply through arity$21 (20 values + tail array),
   // skipping inherited arity$21 when the value defines its own IFn methods (e.g. specify!).
-  function ifnApply(value, args) {
-    let v = Array.from(args), m = ifnValues.get(value),
-      f = v.length > 20 && !ifnVariadics.has(m ?? ifnMethods(value)) && (!m || m[21]) && value.cljs$core$IFn$_invoke$arity$21;
-    return f ? (v.push(v.splice(20)), f.apply(value, v)) : value.call(null, ...v);
+  function ifnApply(t, args) {
+    let v = Array.from(args), m = ifnValues.get(t),
+      f = v.length > 20 && !ifnVariadics.has(m ?? ifnMethods(t)) && (!m || m[21]) && t.cljs$core$IFn$_invoke$arity$21;
+    return f ? (v.push(v.splice(20)), f.apply(t, v)) : t.call(t, ...v);
   }
   //@unit boundedCount requires: count, isCounted, next, seq
   function boundedCount(n, value) {
