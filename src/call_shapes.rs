@@ -2697,10 +2697,11 @@ fn method_for(methods: &[FnMethod], arguments: usize) -> Option<usize> {
 }
 
 /// The method a call with `arguments` arguments runs, through the dispatcher
-/// or directly: the fixed method of that count, else the variadic method, which
-/// the dispatcher also runs for fewer arguments than its fixed parameters
-/// (they are `undefined`). `None` when the call throws. A call that
-/// [`method_for`] resolves runs the same method.
+/// or directly: the fixed method of that count, else the variadic method when
+/// it is the sole method (fewer arguments than its fixed parameters are
+/// `undefined`) or when `arguments` is at least its fixed parameters. `None`
+/// when the call throws. A call that [`method_for`] resolves runs the same
+/// method.
 pub(crate) fn dispatched_method(methods: &[FnMethod], arguments: usize) -> Option<usize> {
     if single(methods) {
         return Some(0);
@@ -2708,7 +2709,11 @@ pub(crate) fn dispatched_method(methods: &[FnMethod], arguments: usize) -> Optio
     methods
         .iter()
         .position(|method| method.rest.is_none() && method.params.len() == arguments)
-        .or_else(|| methods.iter().position(|method| method.rest.is_some()))
+        .or_else(|| {
+            methods.iter().position(|method| {
+                method.rest.is_some() && (methods.len() == 1 || method.params.len() <= arguments)
+            })
+        })
 }
 
 /// Whether the value of `id` is discarded: it is a `do` form other than the
