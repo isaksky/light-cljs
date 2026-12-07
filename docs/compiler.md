@@ -824,8 +824,8 @@ The emitter exposes `cljs$core$IFn$_invoke$arity$N`, the variadic delegate,
 `cljs$lang$maxFixedArity`, and `cljs$lang$applyTo` where ClojureScript does.
 Metadata functions use callable-object entries that invoke their wrapped function
 with upstream receiver rules. **Dialect difference:** calling protocol `-invoke`
-with 21 arguments on a `Var` or `MetaFn` (such as `(-invoke #'f a1 ... a20 tail)`)
-routes through `.call` and passes all 21 arguments literally, matching a plain
+on a `Var` or `MetaFn` (including with 21 arguments, such as `(-invoke #'f a1 ... a20 tail)`)
+routes through `.call` and passes all arguments literally, matching a plain
 call `(f a1 ... a20 tail)` rather than spreading the 21st argument as a rest
 sequence (direct `cljs$core$IFn$_invoke$arity$21` calls still unpack the 21st
 argument as a rest sequence). Duplicate fixed methods, multiple variadic methods,
@@ -864,7 +864,13 @@ variadic-only `IFn` called below its fixed prefix—still enters the variadic ar
 with `nil` for the missing fixed parameters rather than throwing. A variadic
 `IFn` method on `extend-type` or `specify!` takes its receiver from `this`, as
 `deftype` methods already do, so a JS-level detached call (`(let [f (.-call o)]
-(f o 1 2 3))`) no longer sees the instance fields. Declared
+(f o 1 2 3))`) no longer sees the instance fields. Calling protocol `-invoke`
+directly (`(-invoke x a1 ... an)`) dispatches callable `IFn` values through
+`.call(null, ...args)` across arbitrary argument counts (0..25+) without
+re-reading the callable-ABI `cljs$core$IFn$_invoke$arity$N` slots, supports
+fixed, variadic, and overloaded host-type `extend-type` `IFn` dispatchers, and
+throws `No protocol method IFn/-invoke defined for this value` for plain
+functions and non-callable values without an `IFn` extension. Declared
 `defprotocol` methods and `reify` implementations dispatch fixed and overloaded
 methods with stable namespace-qualified keys. Marker and partial implementations
 retain protocol membership independently of method availability. Declarations

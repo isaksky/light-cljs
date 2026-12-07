@@ -13691,10 +13691,12 @@
   // holds a runtime method is read again (light-cljs-1075).
   function builtin(value, key, arity) {
     demandMethod(key.key, arity, value);
-    const method = value == null ? undefined : value[keySlot(key, arity)];
-    if (method === undefined || !builtinSlots.has(method)) { if (method != null) return method; }
-    else if (key.bit !== 0 && value.cljs$lang$kind$$LKEY < 64 && value[key.mask] & key.bit) return undefined;
-    return protocolHooks.externalMethod?.(value, key, arity);
+    if (arity > 0) {
+      const method = value?.[keySlot(key, arity)];
+      if (method === undefined || !builtinSlots.has(method)) { if (method != null) return method; }
+      else if (key.bit && value.cljs$lang$kind$$LKEY < 64 && value[key.mask] & key.bit) return;
+    }
+    return protocolHooks.externalMethod?.(value, key, arity < 0 ? -arity : arity);
   }
   //@unit externalMethod requires: builtinCoreImplementation, coreProtocolsByName, dispatchCell,
   //@ nativeMethods, nativeType
@@ -13989,42 +13991,29 @@
   //@unit extendUserHost mutator requires: fnApply, fnCall, invalidArity, protocolGetters,
   //@ protocolValues
   function extendUserHost(target, methods, patch = Object.defineProperty, onEntry, getProto, getDispatch, onGroup) {
-    let result = null;
-    const desc = value => ({value, writable: true, configurable: true, enumerable: true}), grouped = new Map();
-    for (let i = 0; i < methods.length; i++) {
-      const entry = methods[i], key = entry[0], arity = entry[1];
+    let result = null, desc = value => ({value, writable: true, configurable: true, enumerable: true}), grouped = new Map(), value;
+    for (const [key, arity, fn, , rest] of methods) {
       onEntry?.(key, desc);
-      if (arity === 0) {
-        const value = protocolValues.get(key) ?? getProto?.(key);
-        if (value) { patch(value, target, desc(true)); result = true; }
-      }
+      if (!arity && (value = protocolValues.get(key) ?? getProto?.(key))) { patch(value, target, desc(true)); result = true; }
       let impls = grouped.get(key);
       if (!impls) grouped.set(key, impls = new Map());
-      impls.set(arity, entry[2]);
+      impls.set(rest != null ? -1 : arity, rest != null ? [fn, rest] : fn);
     }
     for (const [key, impls] of grouped) {
       if (impls.has(0)) continue;
-      const dispatch = protocolGetters.get(key)?.() ?? getDispatch?.(key);
-      const only = impls.size === 1 ? impls.values().next().value : undefined;
-      let implementation;
+      let dispatch = protocolGetters.get(key)?.() ?? getDispatch?.(key), v = impls.get(-1),
+        only = impls.size === 1 && (v ? v[0] : impls.values().next().value), implementation;
       if (only) {
         implementation = function (a, b, c, d) {
-          const n = arguments.length, ap = only.apply;
-          if (ap === fnApply) {
-            if (n === 1) return fnCall.call(only, null, a);
-            if (n === 2) return fnCall.call(only, null, a, b);
-            if (n === 3) return fnCall.call(only, null, a, b, c);
-            if (n === 4) return fnCall.call(only, null, a, b, c, d);
-          }
-          return ap.call(only, null, arguments);
+          let n = arguments.length, ap = only.apply;
+          return ap === fnApply && n && n < 5 ? (n === 1 ? fnCall.call(only, null, a) : n === 2 ? fnCall.call(only, null, a, b) : n === 3 ? fnCall.call(only, null, a, b, c) : fnCall.call(only, null, a, b, c, d)) : ap.call(only, null, arguments);
         };
       } else {
-        const m1 = impls.get(1), m2 = impls.get(2), m3 = impls.get(3), m4 = impls.get(4);
+        let m1 = impls.get(1), m2 = impls.get(2), m3 = impls.get(3), m4 = impls.get(4), shift = +(key === "IFn/-invoke");
         implementation = function (a, b, c, d) {
-          const n = arguments.length, m = n === 1 ? m1 : n === 2 ? m2 : n === 3 ? m3 : n === 4 ? m4 : impls.get(n);
-          if (!m) return invalidArity(n);
-          const ap = m.apply;
-          return ap === fnApply && n <= 4 ? (n === 1 ? fnCall.call(m, null, a) : n === 2 ? fnCall.call(m, null, a, b) : n === 3 ? fnCall.call(m, null, a, b, c) : fnCall.call(m, null, a, b, c, d)) : ap.call(m, null, arguments);
+          let n = arguments.length, m = (n === 1 ? m1 : n === 2 ? m2 : n === 3 ? m3 : n === 4 ? m4 : impls.get(n)) || (v && n >= v[1] && v[0]), ap;
+          if (!m) return invalidArity(n - shift);
+          return (ap = m.apply) === fnApply && n < 5 ? (n === 1 ? fnCall.call(m, null, a) : n === 2 ? fnCall.call(m, null, a, b) : n === 3 ? fnCall.call(m, null, a, b, c) : fnCall.call(m, null, a, b, c, d)) : ap.call(m, null, arguments);
         };
       }
       result = implementation;
@@ -16664,25 +16653,18 @@
   }
 
   //@unit coreMethod mutator requires: dispatchCell, invalidArity, protocolHooks
-  // A protocol implementation (`protocolHooks`), else `fallback` where the
-  // protocol's own test (`countedValue`) answers it.
+  // Protocol dispatcher: `protocolHooks` lookup, else `fallback` when `native(value)` holds.
   function coreMethod(key, arities, fallback, native) {
-    // The key, resolved (`methodKey`) as the dispatcher is made where the
-    // protocol machinery (`installMethods`), which alone resolves keys, has
-    // loaded, else on the first call that can find an implementation (a
-    // chunk can load the machinery after the dispatcher's own).
     let resolved = protocolHooks.methodKey?.(key);
-    const dispatch = function (value, ...args) {
-      const arity = arities.length === 1 ? arities[0] : arguments.length;
-      if (!arities.includes(arity)) return invalidArity(arguments.length);
-      if (arities.length === 1) args = args.slice(0, arity - 1);
-      const method = protocolHooks.builtin?.(value, resolved || (resolved = protocolHooks.methodKey(key)), arity);
-      if (method != null) return method.call(value, value, ...args);
+    return dispatchCell(key).dispatcher = function (value, ...args) {
+      let arity = arguments.length, method;
+      if (!arities) if (arity) arity = -arity; else return invalidArity(0);
+      else if (arities.length == 1) { arity = arities[0]; args = args.slice(0, arity - 1); }
+      else if (!arities.includes(arity)) return invalidArity(arity);
+      if ((method = protocolHooks.builtin?.(value, resolved ||= protocolHooks.methodKey(key), arity)) != null) return method.call(value, value, ...args);
       if (native(value)) return fallback(value, ...args);
       throw new Error("No protocol method " + key + " defined for this value");
     };
-    dispatchCell(key).dispatcher = dispatch;
-    return dispatch;
   }
   //@unit everyValue
   const everyValue = () => true;
@@ -17743,7 +17725,7 @@
   //@unit chunkedRestProtocol effect requires: chunkedSeqValue, coreMethod, ownedChunkRest
   const chunkedRestProtocol = coreMethod("IChunkedSeq/-chunked-rest", [1], ownedChunkRest, chunkedSeqValue);
   //@unit invokeProtocol effect requires: coreMethod, ifnValue
-  const invokeProtocol = coreMethod("IFn/-invoke", Array.from({length: 22}, (_, i) => i + 1), (value, ...args) => value.call(null, ...args), ifnValue);
+  const invokeProtocol = coreMethod("IFn/-invoke", null, (value, ...args) => value.call(null, ...args), ifnValue);
   //@unit evalCore compile-time
   const evalCore = Object.defineProperty(() => { throw new Error("compiler eval service is not installed"); }, "name", {value: "eval"});
   //@unit isCloneable requires: cloneablePayload, methodKeys, protocolHooks

@@ -4272,3 +4272,111 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(c.apply(spVarOnly, lazyRange(25)), ['var-only', 'sp-vo', 1, 24, 25]);
   console.log('overloaded_variadic_ifn_receiver_and_arity');
 }
+
+// light-cljs-1233: calling protocol -invoke directly passes each argument once
+// across callable types, arities 0..25, host extend-type, and transaction rollback.
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+  const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
+  const makeVarMethod = (prefixLen, body) => {
+    const delegate = function (...args) { return body.apply(this, args); };
+    const fn = function (...args) {
+      const fixed = args.slice(0, prefixLen + 1);
+      while (fixed.length < prefixLen + 1) fixed.push(undefined);
+      return delegate.call(this, ...fixed, rt.fnRest(args, prefixLen + 1));
+    };
+    fn.cljs$core$IFn$_invoke$arity$variadic = delegate;
+    fn.cljs$lang$maxFixedArity = prefixLen + 1;
+    fn.cljs$lang$applyTo = rt.fnApplyTo(delegate, prefixLen + 1);
+    return fn;
+  };
+
+  // Fixed multi-arity and overloaded variadic makeType.
+  const D2 = rt.makeType(['x'], [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, a) { return ['one', this === self, self.x, a]; }],
+    ['IFn/-invoke', 3, function (self, a, b) { return ['two', this === self, self.x, a, b]; }]
+  ], false, null, 'demo/D2', null, function (x) { this.x = x; });
+  const d2 = new D2(1);
+  assert.throws(() => c.invokeProtocol(d2), /Invalid arity: 0$/);
+  assert.deepEqual(c.invokeProtocol(d2, 5), ['one', true, 1, 5]);
+  assert.deepEqual(c.invokeProtocol(d2, 5, 6), ['two', true, 1, 5, 6]);
+  assert.throws(() => c.invokeProtocol(d2, 5, 6, 7), /Invalid arity: 3$/);
+
+  const vOver = makeVarMethod(1, function (self, x, xs) {
+    return ['over', this === self, self.tag, x, c.count(xs), c.last(xs)];
+  });
+  const DO = rt.makeType(['tag'], [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, x) { return ['one', this === self, self.tag, x]; }],
+    ['IFn/-invoke', 4, vOver, vOver, 2]
+  ], false, null, 'demo/DO', null, function (tag) { this.tag = tag; });
+  const dOver = new DO('do');
+  assert.throws(() => c.invokeProtocol(dOver), /Invalid arity: 0$/);
+  assert.deepEqual(c.invokeProtocol(dOver, 1), ['one', true, 'do', 1]);
+  assert.deepEqual(c.invokeProtocol(dOver, 1, 2), ['over', true, 'do', 1, 1, 2]);
+  assert.deepEqual(c.invokeProtocol(dOver, 1, 2, 3), ['over', true, 'do', 1, 2, 3]);
+  assert.deepEqual(c.invokeProtocol(dOver, ...seqRange(25)), ['over', true, 'do', 1, 24, 25]);
+
+  // specify! on plain function and on MetaFn.
+  const vSp = makeVarMethod(1, function (_self, x, xs) {
+    return ['sp', this === spFn, x, c.count(xs), c.last(xs)];
+  });
+  const spFn = rt.extendInstance((...xs) => xs, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 4, vSp, vSp, 2]
+  ], true);
+  assert.deepEqual(c.invokeProtocol(spFn, 1, 2), ['sp', true, 1, 1, 2]);
+  assert.deepEqual(c.invokeProtocol(spFn, 1, 2, 3), ['sp', true, 1, 2, 3]);
+  assert.deepEqual(c.invokeProtocol(spFn, ...seqRange(25)), ['sp', true, 1, 24, 25]);
+
+  const rawFn = (...xs) => [xs.length, xs[0], xs[xs.length - 1]];
+  const mf = c.withMeta(rawFn, c.arrayMap(c.keyword(null, 'm'), 1));
+  const v = rt.makeVar(() => rawFn, rt.symbol('demo', 'raw'), null);
+  for (const target of [mf, v]) {
+    assert.deepEqual(c.invokeProtocol(target), [0, undefined, undefined]);
+    assert.deepEqual(c.invokeProtocol(target, 10, 20), [2, 10, 20]);
+    assert.deepEqual(c.invokeProtocol(target, ...seqRange(20), [21, 22]), [21, 1, [21, 22]]);
+    assert.deepEqual(c.invokeProtocol(target, ...seqRange(25)), [25, 1, 25]);
+  }
+
+  // Keyword, map, set, vector.
+  const kw = c.keyword(null, 'a');
+  const mp = c.arrayMap(kw, 42);
+  assert.equal(c.invokeProtocol(kw, mp), 42);
+  assert.equal(c.invokeProtocol(kw, c.arrayMap(), 'nf'), 'nf');
+  assert.throws(() => c.invokeProtocol(kw), /Invalid arity: 0$/);
+  assert.equal(c.invokeProtocol(mp, kw), 42);
+  assert.equal(c.invokeProtocol(c.set(c.vector(kw)), kw), kw);
+  assert.equal(c.invokeProtocol(c.vector(10, 20), 1), 20);
+
+  // Non-callable and plain functions (including multi-arity slots) throw No protocol method;
+  // 0-arg invokeProtocol() throws Invalid arity: 0.
+  const multiPlain = function (a, b) { return arguments.length === 1 ? ['a', a] : ['ab', a, b]; };
+  multiPlain.cljs$core$IFn$_invoke$arity$1 = a => ['a', a];
+  multiPlain.cljs$core$IFn$_invoke$arity$2 = (a, b) => ['ab', a, b];
+  assert.throws(() => c.invokeProtocol(), /Invalid arity: 0$/);
+  for (const bad of [5, null, rawFn, multiPlain]) {
+    assert.throws(() => c.invokeProtocol(bad), /No protocol method IFn\/-invoke defined for this value/);
+    assert.throws(() => c.invokeProtocol(bad, 1), /No protocol method IFn\/-invoke defined for this value/);
+    assert.throws(() => c.invokeProtocol(bad, ...seqRange(25)), /No protocol method IFn\/-invoke defined for this value/);
+  }
+
+  // Host extend-type IFn with overloaded fixed + variadic and declarationTransaction rollback.
+  const numVar = makeVarMethod(1, (n, x, xs) => ['nv', n, x, c.count(xs), c.last(xs)]);
+  const install = rt.declarationTransaction(() => rt.extendType('number', [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (n, x) => ['n1', n, x]],
+    ['IFn/-invoke', 4, numVar, numVar, 2]
+  ]), true);
+  assert.throws(() => c.invokeProtocol(5), /Invalid arity: 0$/);
+  assert.deepEqual(c.invokeProtocol(5, 1), ['n1', 5, 1]);
+  assert.deepEqual(c.invokeProtocol(5, 1, 2), ['nv', 5, 1, 1, 2]);
+  assert.deepEqual(c.invokeProtocol(5, ...seqRange(25)), ['nv', 5, 1, 24, 25]);
+  rt.applyDeclarationPatches(install.patches, false);
+  assert.throws(() => c.invokeProtocol(5, 1), /No protocol method IFn\/-invoke defined for this value/);
+  rt.applyDeclarationPatches(install.patches, true);
+  assert.deepEqual(c.invokeProtocol(5, 1, 2), ['nv', 5, 1, 1, 2]);
+  console.log('protocol_invoke_direct_dispatch');
+}
