@@ -963,7 +963,11 @@ a nullish callee fails before argument effects, while numbers, booleans, and pla
 host objects evaluate arguments before the invocation fails. Explicit `recur` is
 stack-safe; ordinary self-calls continue to use JavaScript calls.
 
-`apply` supports all fixed prefixes and a sequence tail. The standard function
+`apply` supports all fixed prefixes and a sequence tail. **Dialect difference:**
+`apply` through a `Var` reads the Var's root before realizing the tail sequence
+(preserving lazy tails on variadic roots), so a `set!` executed while realizing
+the tail does not redirect the in-flight `apply` (matching `apply` on the
+function value). The standard function
 combinators `identity`, `constantly`, `complement`, `comp`, `partial`, `juxt`, and
 `fnil` retain their public arities, evaluation order, and lazy variadic tails.
 `this-as`, `js-arguments`, and `copy-arguments` preserve receiver and argument
