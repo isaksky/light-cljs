@@ -521,3 +521,97 @@ fn literal_apply_var_lowered_at_advanced_matches_held_var() {
         "non-escaping literal (apply #'f ...) should stay lowered at Advanced"
     );
 }
+
+#[test]
+fn unbound_and_nil_var_20_plus_arg_apply_throws_type_error() {
+    assert_eq!(
+        run(r##"
+        (declare unb)
+        (def nil-root nil)
+        (let [h-unb #'unb
+              h-nil #'nil-root
+              v25 (vec (range 25))
+              l25 (apply list (range 25))
+              is-te (fn [thunk]
+                      (try (thunk) false
+                           (catch :default e (instance? js/TypeError e))))]
+          (pr-str [(is-te #(apply h-unb v25))
+                   (is-te #(apply h-unb l25))
+                   (is-te #(apply h-unb (map identity v25)))
+                   (is-te #(apply h-nil v25))
+                   (is-te #(apply h-nil l25))
+                   (is-te #(apply h-nil (map identity v25)))]))
+        "##),
+        "\"[true true true true true true]\"\n"
+    );
+}
+
+#[test]
+fn lazy_apply_unwrap_hooks_are_manifest_gated_by_var_metafn_and_apply() {
+    let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
+    let var_apply = manifest.unit_named("VarCell.apply").unwrap();
+    let meta_apply = manifest.unit_named("MetaFnCell.apply").unwrap();
+    let apply_unit = manifest.unit_named("apply").unwrap();
+    assert!(
+        manifest.conditions(var_apply).contains(&apply_unit),
+        "VarCell.apply must be gated on `when: apply`"
+    );
+    assert!(
+        manifest.conditions(meta_apply).contains(&apply_unit),
+        "MetaFnCell.apply must be gated on `when: apply`"
+    );
+    // `apply` alone keeps neither unwrap hook.
+    let apply_only_kept = manifest.reachable([apply_unit]);
+    assert!(!apply_only_kept[var_apply.0]);
+    assert!(!apply_only_kept[meta_apply.0]);
+
+    let embedded_units = |source: &str| -> Vec<&'static str> {
+        let program = light_cljs::analyze(source, &light_cljs::parse(source).unwrap()).unwrap();
+        let app = light_cljs::prepare_application(
+            &program,
+            light_cljs::ApplicationOptions::new(light_cljs::OptimizationLevel::Advanced),
+        );
+        app.retention().units.iter().map(|u| u.name).collect()
+    };
+
+    // (i) `Var` kept without `apply` (`extend-type Var`) omits both hooks and `apply`.
+    let var_no_apply = embedded_units(
+        "(defprotocol P (m [x])) (extend-type Var P (m [_] 1)) (js/console.log (m (js/Object.)))",
+    );
+    assert!(var_no_apply.contains(&"Var"));
+    assert!(!var_no_apply.contains(&"apply"));
+    assert!(!var_no_apply.contains(&"VarCell.apply"));
+    assert!(!var_no_apply.contains(&"MetaFnCell.apply"));
+
+    // (ii) `apply` without `Var` or `MetaFnCell` omits both unwrap hooks.
+    let apply_no_var_or_meta = embedded_units(
+        "(defn f [a b & xs] (+ a b (first xs))) (js/console.log (apply f 1 2 [3 4]))",
+    );
+    assert!(apply_no_var_or_meta.contains(&"apply"));
+    assert!(!apply_no_var_or_meta.contains(&"VarCell.apply"));
+    assert!(!apply_no_var_or_meta.contains(&"MetaFnCell.apply"));
+
+    // (iii-a) `apply` + `Var` (no `MetaFnCell`) keeps only `VarCell.apply`.
+    let apply_with_var = embedded_units(
+        "(defn f [a & xs] (+ a (first xs))) (let [v (first [#'f])] (js/console.log (apply v 1 (range))))",
+    );
+    assert!(apply_with_var.contains(&"apply"));
+    assert!(apply_with_var.contains(&"VarCell.apply"));
+    assert!(!apply_with_var.contains(&"MetaFnCell.apply"));
+
+    // (iii-b) `apply` + `MetaFnCell` (no `Var`) keeps only `MetaFnCell.apply`.
+    let apply_with_meta = embedded_units(
+        "(defn f [a & xs] (+ a (first xs))) (let [mf (with-meta f {:k 1})] (js/console.log (apply mf 1 (range))))",
+    );
+    assert!(apply_with_meta.contains(&"apply"));
+    assert!(!apply_with_meta.contains(&"VarCell.apply"));
+    assert!(apply_with_meta.contains(&"MetaFnCell.apply"));
+
+    // (iii-c) `apply` + both `Var` and `MetaFnCell` keeps both hooks.
+    let apply_with_both = embedded_units(
+        "(defn f [a & xs] (+ a (first xs))) (let [v (first [#'f]) mf (with-meta f {:k 1})] (js/console.log [(apply v 1 (range)) (apply mf 1 (range))]))",
+    );
+    assert!(apply_with_both.contains(&"apply"));
+    assert!(apply_with_both.contains(&"VarCell.apply"));
+    assert!(apply_with_both.contains(&"MetaFnCell.apply"));
+}
