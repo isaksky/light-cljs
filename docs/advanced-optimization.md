@@ -1680,11 +1680,22 @@ collection's host-facing methods only where it builds another kind of seq.
   `ProgramFacts` scans the whole emitted program (including every code-split
   and `light.lazy` chunk) to determine whether anything extends or patches
   `Var`, `Object`, `object`, or `default` on `IFn` / JS callability
-  (`var_ifn_extended`) or `IDeref` (`var_deref_extended`), or may load dynamic
-  code (`eval`, `load-file`, `js/eval`, `js/Function`, `js*` prototype/import
-  text, or `Object`/`Reflect` prototype reflection). When no emitted form is a
-  `Var`, the pass is skipped at zero cost. Otherwise, before inference, rapid
-  type analysis, and call shapes, `lower_literal_var_invocations` in
+  (`var_ifn_extended`) or `IDeref` (`var_deref_extended`). The gate also
+  disables lowering whenever emitted ClojureScript code accesses `.prototype`
+  or `.__proto__`, references `Reflect` (`Reflect.set`, `Reflect.deleteProperty`,
+  `Reflect.defineProperty`, `Reflect.getPrototypeOf`, `Reflect.setPrototypeOf`),
+  uses `Object.defineProperty`, `Object.defineProperties`,
+  `Object.setPrototypeOf`, `Object.getPrototypeOf`, `eval`, `load-file`,
+  `js/eval`, `js/Function`, `js*` prototype/reflection/delete/computed-bracket
+  text, first-class `aset`/`unchecked-set`/`js-delete`/`js-invoke`, or applies
+  `Object.assign` or a computed-key `aset`/`unchecked-set`/`js-delete` to a
+  target that is not provably a freshly constructed non-`Var` object or array
+  (such as `#js {}` or typed arrays in `cljs.math`). Code outside the compiled
+  ClojureScript program (for example an imported external JavaScript module or
+  a host callback that mutates `Object.prototype` or an escaping Var's
+  prototype) is not inspected by this gate. When no emitted form is a `Var`,
+  the pass is skipped at zero cost. Otherwise, before inference, rapid type
+  analysis, and call shapes, `lower_literal_var_invocations` in
   `src/application.rs` rewrites:
   - `(deref #'f)` / `@#'f` (when `!var_deref_extended` and `deref` is not
     replaced) directly to the live binding `f`, so `(@#'f args...)` becomes a
@@ -1693,13 +1704,19 @@ collection's host-facing methods only where it builds another kind of seq.
     `f` is a fixed initialized function or all arguments are immutable operands,
     and otherwise binds non-immutable arguments in left-to-right `let`
     temporaries before reading live `f` so argument side effects (`set!`,
-    throws) and unbound/nullish errors occur in the exact un-lowered order;
+    throws) and unbound/nullish errors occur in the exact un-lowered order
+    (forward-declared `defn` sites before their definition bind `f` to a local
+    so `call_shapes` does not devirtualize them);
   - `(apply #'f a0 ... tail)` (when `!var_ifn_extended` and `apply` is not
     replaced) directly to `(apply f a0 ... tail)` when `f` is a fixed
     initialized non-nullish binding, and otherwise evaluates arguments first,
     reads live `f`, and guards `f == null` by realizing `tail` with `to-array`
     and calling `f.call(null)` so unbound and `nil` Vars throw the exact same
     `Cannot read properties of undefined/null (reading 'call')` error.
+  For a Var whose root value is not callable (such as a number), the `TypeError`
+  message at `Advanced` differs from the un-lowered call only in the minified
+  callee spelling (`U.call is not a function` instead of `b(...).call is not a
+  function`).
   For `disj` and `collectionWithMeta`/`clone` (`light-cljs-1207`),
   multi-key `disjOf` dispatches directly through the existing `ISet/-disjoin`
   prototype slots (`PersistentHashSetValue.disjoinSlot` and

@@ -190,9 +190,9 @@
 //! non-escaping `(#'f ...)`, `(@#'f ...)` / `(deref #'f)`, and `(apply #'f ...)`
 //! to direct live-binding reads and calls before inference and call-shape
 //! analysis. `none`, `prepare`, and all 62 existing `advanced` fixtures are
-//! byte-identical to `master` `c5558227` (`0/62` grow raw; `0` ceilings
+//! byte-identical to `master` `9ae7a7d6` (`0/62` grow raw; `0` ceilings
 //! raised), and new fixture `literal-var-direct` pins the lowered size (`196 B`,
-//! ceiling `300`, vs. `100,608+ B` un-lowered).
+//! ceiling `200`, vs. `100,589+ B` un-lowered).
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2773,7 +2773,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (#'f 41) (@#'f 41))\n\
              nil",
         )],
-        ceilings: [912_000, 912_000, 300],
+        ceilings: [912_000, 912_000, 200],
         removed: [0, 0, 0],
         printed: "42 42\nnull\n",
     },
