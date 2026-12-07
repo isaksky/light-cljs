@@ -1454,7 +1454,7 @@ fn swap_callback_parameters_join_atom_contents() {
         "(let [a (atom 0) v [a]] (reset! (first v) \"s\") (swap! a (fn [n] n)))",
         "(loop [a (atom 0) i 0] (if (< i 1) (recur (atom \"s\") (inc i)) (swap! a (fn [n] n))))",
         "(def a (atom 0)) (def b a) (reset! b \"s\") (swap! a (fn [n] n))",
-        "(def a (atom 0)) (reset! @#'a \"s\") (swap! a (fn [n] n))",
+        "(def a (atom 0)) (let [v #'a] (reset! @v \"s\")) (swap! a (fn [n] n))",
         "(def ^:dynamic *a* (atom 0)) (binding [*a* (atom \"s\")] (swap! *a* (fn [n] n)))",
         "(let [a (atom 0) r (reify Object (toString [_] \"r\"))] (swap! a (fn [n] n)))",
         "(let [a (atom 0)] (js* \"~{}.state = 's'\" a) (swap! a (fn [n] n)))",
@@ -1472,6 +1472,14 @@ fn swap_callback_parameters_join_atom_contents() {
     ] {
         assert_eq!(local(source, "n"), Inferred::ANY, "{source}");
     }
+    // Non-escaping `@#'a` lowers to `a` before inference (light-cljs-1228), so
+    // the reset is visible to atom inference and joins `number|string`.
+    let lowered_var_deref = "(def a (atom 0)) (reset! @#'a \"s\") (swap! a (fn [n] n))";
+    assert_eq!(
+        local(lowered_var_deref, "n"),
+        Inferred::of(Type::NUMBER.union(Type::STRING)),
+        "{lowered_var_deref}"
+    );
     // A program type implementing `ISwap` receives the function `swap!` is
     // given when it is the target, but an atom the program makes every use of
     // is the runtime's.

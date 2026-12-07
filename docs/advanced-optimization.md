@@ -1675,7 +1675,32 @@ collection's host-facing methods only where it builds another kind of seq.
   `collectionWithMeta` already dispatches it through `kindHooks.withMetaFn`), so
   `Emitter::non_function_with_meta` always agrees with the gate and routes their
   `with-meta` through `collectionWithMeta` without retaining `withMeta` or
-  `fnWithMeta`. For `disj` and `collectionWithMeta`/`clone` (`light-cljs-1207`),
+  `fnWithMeta`. For non-escaping literal Var invocations (`light-cljs-1228`),
+  at `Advanced` only (never dev builds, watch, REPL, `None`, or `Prepare`),
+  `ProgramFacts` scans the whole emitted program (including every code-split
+  and `light.lazy` chunk) to determine whether anything extends or patches
+  `Var`, `Object`, `object`, or `default` on `IFn` / JS callability
+  (`var_ifn_extended`) or `IDeref` (`var_deref_extended`), or may load dynamic
+  code (`eval`, `load-file`, `js/eval`, `js/Function`, `js*` prototype/import
+  text, or `Object`/`Reflect` prototype reflection). When no emitted form is a
+  `Var`, the pass is skipped at zero cost. Otherwise, before inference, rapid
+  type analysis, and call shapes, `lower_literal_var_invocations` in
+  `src/application.rs` rewrites:
+  - `(deref #'f)` / `@#'f` (when `!var_deref_extended` and `deref` is not
+    replaced) directly to the live binding `f`, so `(@#'f args...)` becomes a
+    direct call `(f args...)`;
+  - `(#'f args...)` (when `!var_ifn_extended`) directly to `(f args...)` when
+    `f` is a fixed initialized function or all arguments are immutable operands,
+    and otherwise binds non-immutable arguments in left-to-right `let`
+    temporaries before reading live `f` so argument side effects (`set!`,
+    throws) and unbound/nullish errors occur in the exact un-lowered order;
+  - `(apply #'f a0 ... tail)` (when `!var_ifn_extended` and `apply` is not
+    replaced) directly to `(apply f a0 ... tail)` when `f` is a fixed
+    initialized non-nullish binding, and otherwise evaluates arguments first,
+    reads live `f`, and guards `f == null` by realizing `tail` with `to-array`
+    and calling `f.call(null)` so unbound and `nil` Vars throw the exact same
+    `Cannot read properties of undefined/null (reading 'call')` error.
+  For `disj` and `collectionWithMeta`/`clone` (`light-cljs-1207`),
   multi-key `disjOf` dispatches directly through the existing `ISet/-disjoin`
   prototype slots (`PersistentHashSetValue.disjoinSlot` and
   `treeSetConstructor.disjoinSlot`, `when: disj, disjOf`, sharing

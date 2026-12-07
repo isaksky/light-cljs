@@ -3580,11 +3580,17 @@ fn var_construction_and_invocation_keep_make_var_and_apply_across_levels() {
         "applyFixed",
     ];
 
-    // Every Var construction or value-use site keeps `Var.ctor`, `Var.prototype`,
-    // `makeVar`, and `apply`.
+    // Every escaping Var construction or value-use site keeps `Var.ctor`,
+    // `Var.prototype`, `makeVar`, and `apply`.
     for (label, source) in [
-        ("var-special", "(def x 10) (js/console.log @(var x))"),
-        ("reader-var", "(def x 10) (js/console.log @#'x)"),
+        (
+            "var-special-escaping",
+            "(def x 10) (let [v (var x)] (js/console.log @v))",
+        ),
+        (
+            "reader-var-escaping",
+            "(def x 10) (let [v #'x] (js/console.log @v))",
+        ),
         (
             "positional-factory",
             "(js/console.log ((->Var (fn [] (fn [a] (+ a 1))) 'ns/f {:k 1}) 5))",
@@ -3610,21 +3616,43 @@ fn var_construction_and_invocation_keep_make_var_and_apply_across_levels() {
         }
     }
 
-    // Calling a literal Var without `specify!` omits `extendInstance.varCopy`
-    // and `makeIFn` at `advanced` (light-cljs-1222).
-    let call_only = prepared(
-        "(defn f [x] (+ x 1)) (js/console.log (#'f 41))",
-        OptimizationLevel::Advanced,
-    );
-    let call_only_units = embedded(&call_only);
-    for omitted in ["extendInstance.varCopy", "makeIFn"] {
-        assert!(
-            !call_only_units.contains(&omitted),
-            "literal Var call without `specify!` should omit `{omitted}`:\n{}",
-            call_only.retention()
-        );
+    // Non-escaping `@(var x)`, `@#'x`, and `(#'f 41)` lower directly to live
+    // binding reads/calls at `advanced` (light-cljs-1228) and drop Var units.
+    for (label, source, expected) in [
+        (
+            "var-special-deref",
+            "(def x 10) (js/console.log @(var x))",
+            "10\n",
+        ),
+        (
+            "reader-var-deref",
+            "(def x 10) (js/console.log @#'x)",
+            "10\n",
+        ),
+        (
+            "literal-var-call",
+            "(defn f [x] (+ x 1)) (js/console.log (#'f 41))",
+            "42\n",
+        ),
+    ] {
+        let adv = prepared(source, OptimizationLevel::Advanced);
+        let units = embedded(&adv);
+        for omitted in [
+            "definitionVar",
+            "makeVar",
+            "VarCell",
+            "varPrototype",
+            "extendInstance.varCopy",
+            "makeIFn",
+        ] {
+            assert!(
+                !units.contains(&omitted),
+                "{label} should omit `{omitted}`:\n{}",
+                adv.retention()
+            );
+        }
+        assert_eq!(execute(&adv.emit_js()), expected, "{label}");
     }
-    assert_eq!(execute(&call_only.emit_js()), "42\n");
 
     // Full behavioral matrix: `(var x)`, `#'x` calls (0..5 args, variadic, and
     // `apply` with >20 args), `deref`, `set!`/`with-redefs`/`binding`, metadata

@@ -922,6 +922,13 @@ pub fn prepare_owned_application_with_slots(
             debug_assert_eq!(top, check);
         }
         let mut facts = ProgramFacts::new(&prepared.program, &top);
+        if facts.has_var()
+            && (!facts.var_ifn_extended() || !facts.var_deref_extended())
+            && lower_literal_var_invocations(&mut prepared.program, &facts, &top)
+        {
+            candidates.resize(prepared.program.exprs.len(), false);
+            facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
+        }
         if facts.has_vary_meta()
             && !facts.replaced(CoreFnId::VaryMeta)
             && !facts.replaced(CoreFnId::WithMeta)
@@ -1942,6 +1949,569 @@ fn lower_vary_meta(program: &mut Program, facts: &ProgramFacts) -> Option<Vec<bo
         }
     }
     Some(mutable_locals)
+}
+
+/// Lower non-escaping literal Var invocations (`(#'f ...)`, `(@#'f ...)` /
+/// `(deref #'f)`, and `(apply #'f ...)`) at `Advanced` into direct live-binding
+/// reads and calls (light-cljs-1228).
+///
+/// Only runs when [`ProgramFacts`] proves that nothing in the whole program
+/// (including code-split / `light.lazy` chunks) extends or patches `Var`,
+/// `Object`, `object`, or `default` on `IFn` (or `IDeref` for `deref`), and
+/// preserves live-binding reads (`set!`, `with-redefs`, `binding`), argument
+/// evaluation order, 21+ argument counts, callable non-function roots
+/// (keywords, maps, sets), and unbound/nullish error text.
+fn lower_literal_var_invocations(
+    program: &mut Program,
+    facts: &ProgramFacts,
+    top: &[ExprId],
+) -> bool {
+    let can_lower_ifn = !facts.var_ifn_extended();
+    let can_lower_deref = !facts.var_deref_extended() && !facts.replaced(CoreFnId::Deref);
+    let can_lower_apply = can_lower_ifn && !facts.replaced(CoreFnId::Apply);
+    if !can_lower_ifn && !can_lower_deref {
+        return false;
+    }
+
+    enum Step {
+        Enter(ExprId, usize, bool),
+        Exit(ExprId, usize, bool),
+    }
+
+    let mut visited = vec![false; program.exprs.len()];
+    let mut order: Vec<(ExprId, usize, bool)> = Vec::new();
+    let mut stack: Vec<Step> = Vec::new();
+    for (top_pos, &root_id) in top.iter().enumerate().rev() {
+        stack.push(Step::Enter(root_id, top_pos, false));
+    }
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(id, top_pos, inside_fn) => {
+                if visited[id.0] {
+                    continue;
+                }
+                visited[id.0] = true;
+                stack.push(Step::Exit(id, top_pos, inside_fn));
+                let child_in_fn = inside_fn
+                    || matches!(
+                        program.exprs[id.0].kind,
+                        ExprKind::Fn { .. }
+                            | ExprKind::Reify { .. }
+                            | ExprKind::DefType { .. }
+                            | ExprKind::ExtendType { .. }
+                    );
+                // Keep non-method children of DefType/ExtendType/Reify at the
+                // current `inside_fn` (targets and metadata evaluate eagerly),
+                // while method bodies run inside a function.
+                match &program.exprs[id.0].kind {
+                    ExprKind::ExtendType {
+                        target, methods, ..
+                    } => {
+                        for (_, method) in methods.iter().rev() {
+                            stack.push(Step::Enter(method.body, top_pos, true));
+                        }
+                        stack.push(Step::Enter(*target, top_pos, inside_fn));
+                    }
+                    ExprKind::Reify {
+                        metadata, methods, ..
+                    } => {
+                        for (_, method) in methods.iter().rev() {
+                            stack.push(Step::Enter(method.body, top_pos, true));
+                        }
+                        if let Some(meta) = metadata {
+                            stack.push(Step::Enter(*meta, top_pos, inside_fn));
+                        }
+                    }
+                    kind => {
+                        let mut children = Vec::new();
+                        visit_children(kind, |child| children.push(child));
+                        for child in children.into_iter().rev() {
+                            stack.push(Step::Enter(child, top_pos, child_in_fn));
+                        }
+                    }
+                }
+            }
+            Step::Exit(id, top_pos, inside_fn) => {
+                if matches!(program.exprs[id.0].kind, ExprKind::Call { .. }) {
+                    order.push((id, top_pos, inside_fn));
+                }
+            }
+        }
+    }
+
+    let eligible_var_value = |program: &Program, id: ExprId| -> Option<ExprId> {
+        let ExprKind::Var { value, .. } = program.exprs[id.0].kind else {
+            return None;
+        };
+        match program.exprs[value.0].kind {
+            ExprKind::Global(g) if !program.globals[g.0].name.contains('.') => Some(value),
+            ExprKind::CoreFn(_) | ExprKind::Local(_) => Some(value),
+            _ => None,
+        }
+    };
+
+    let is_fn_init = |program: &Program, mut id: ExprId| -> bool {
+        loop {
+            match &program.exprs[id.0].kind {
+                ExprKind::Fn { .. } => return true,
+                ExprKind::Do(items) if items.len() == 1 => id = items[0],
+                _ => return false,
+            }
+        }
+    };
+
+    let is_non_nullish_init = |program: &Program, mut id: ExprId| -> bool {
+        loop {
+            match &program.exprs[id.0].kind {
+                ExprKind::Fn { .. }
+                | ExprKind::Bool(_)
+                | ExprKind::Number(_)
+                | ExprKind::String(_)
+                | ExprKind::Keyword(_)
+                | ExprKind::Symbol(_)
+                | ExprKind::List(_)
+                | ExprKind::Vector(_)
+                | ExprKind::Map(_)
+                | ExprKind::LiteralMap(_)
+                | ExprKind::Set(_)
+                | ExprKind::LiteralSet(_)
+                | ExprKind::Reify { .. } => return true,
+                ExprKind::Do(items) if items.len() == 1 => id = items[0],
+                _ => return false,
+            }
+        }
+    };
+
+    let is_fixed_initialized_fn =
+        |program: &Program, value: ExprId, top_pos: usize, inside_fn: bool| -> bool {
+            match program.exprs[value.0].kind {
+                ExprKind::Global(g) => {
+                    if dynamic(program, g) {
+                        return false;
+                    }
+                    let Definition::Def(def_id) = facts.definition(g) else {
+                        return false;
+                    };
+                    let ExprKind::Def {
+                        init: Some(init_id),
+                        once: false,
+                        ..
+                    } = program.exprs[def_id.0].kind
+                    else {
+                        return false;
+                    };
+                    if !is_fn_init(program, init_id) {
+                        return false;
+                    }
+                    facts.top_position(def_id).is_some_and(|def_pos| {
+                        def_pos < top_pos || (def_pos == top_pos && inside_fn)
+                    })
+                }
+                ExprKind::CoreFn(core) => {
+                    !facts.replaced(core) && core.operation().value == Type::FN
+                }
+                _ => false,
+            }
+        };
+
+    let is_fixed_initialized_non_nullish =
+        |program: &Program, value: ExprId, top_pos: usize, inside_fn: bool| -> bool {
+            if is_fixed_initialized_fn(program, value, top_pos, inside_fn) {
+                return true;
+            }
+            match program.exprs[value.0].kind {
+                ExprKind::Global(g) => {
+                    if dynamic(program, g) {
+                        return false;
+                    }
+                    match facts.definition(g) {
+                        Definition::Def(def_id) => {
+                            let ExprKind::Def {
+                                init: Some(init_id),
+                                once: false,
+                                ..
+                            } = program.exprs[def_id.0].kind
+                            else {
+                                return false;
+                            };
+                            is_non_nullish_init(program, init_id)
+                                && facts
+                                    .top_position(def_id)
+                                    .is_some_and(|def_pos| def_pos < top_pos)
+                        }
+                        Definition::Type { definition, .. } | Definition::Protocol(definition) => {
+                            facts
+                                .top_position(definition)
+                                .is_some_and(|def_pos| def_pos < top_pos)
+                        }
+                        Definition::Unknown => false,
+                    }
+                }
+                ExprKind::CoreFn(core) => {
+                    !facts.replaced(core) && !core.operation().value.contains(Type::NIL)
+                }
+                _ => false,
+            }
+        };
+
+    // Whether `value` is a sole `Def` of an `ExprKind::Fn` that might not have
+    // executed yet at `(top_pos, inside_fn)`. `call_shapes` devirtualizes direct
+    // calls to bare `Global(g)` even before `def_id` runs (which would throw
+    // `"g is not a function"` instead of `"Cannot read properties of undefined
+    // (reading 'call')"`). Binding `fv = value` in a `Let` keeps the call direct
+    // via `fv.call(null, ...)` (zero Var allocation, drops `Var` units) while
+    // preserving the exact unbound-Var error text when `f` is `undefined`.
+    let may_be_uninitialized_fn_def =
+        |program: &Program, value: ExprId, top_pos: usize, inside_fn: bool| -> bool {
+            let ExprKind::Global(g) = program.exprs[value.0].kind else {
+                return false;
+            };
+            let Definition::Def(def_id) = facts.definition(g) else {
+                return false;
+            };
+            let ExprKind::Def {
+                init: Some(init_id),
+                ..
+            } = program.exprs[def_id.0].kind
+            else {
+                return false;
+            };
+            is_fn_init(program, init_id)
+                && facts
+                    .top_position(def_id)
+                    .is_none_or(|def_pos| !(def_pos < top_pos || (def_pos == top_pos && inside_fn)))
+        };
+
+    let mut mutable_locals: Option<Vec<bool>> = None;
+    let mut is_immutable_arg = |program: &Program, id: ExprId| -> bool {
+        match program.exprs[id.0].kind {
+            ExprKind::Nil
+            | ExprKind::Bool(_)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Keyword(_)
+            | ExprKind::Symbol(_) => true,
+            ExprKind::Local(local) => {
+                let table = mutable_locals.get_or_insert_with(|| scan_mutable_locals(program));
+                !table.get(local.0).copied().unwrap_or(false)
+            }
+            _ => false,
+        }
+    };
+
+    let mut lowered_any = false;
+    for (call_id, top_pos, inside_fn) in order {
+        let (callee, args, span, context, source_index, compile_half) = {
+            let expr = &program.exprs[call_id.0];
+            let ExprKind::Call { callee, args } = &expr.kind else {
+                continue;
+            };
+            (
+                *callee,
+                args.clone(),
+                expr.span.clone(),
+                expr.context,
+                expr.source_index,
+                expr.compile_half,
+            )
+        };
+
+        // 1. `(deref #'f)` / `@#'f` -> `f` (or `(let [fv f] fv)` before `f`'s
+        //    top-level `defn` so a parent call `(@#'f ...)` keeps `.call(null, ...)`
+        //    and unbound-Var error text instead of devirtualizing to `f(...)`).
+        if can_lower_deref
+            && args.len() == 1
+            && matches!(
+                program.exprs[callee.0].kind,
+                ExprKind::CoreFn(CoreFnId::Deref)
+            )
+            && let Some(value) = eligible_var_value(program, args[0])
+        {
+            if may_be_uninitialized_fn_def(program, value, top_pos, inside_fn) {
+                let fv_local = push_local(program, "var_fn", span.clone(), source_index);
+                let fv_body = push_expr(
+                    program,
+                    ExprKind::Local(fv_local),
+                    span,
+                    context,
+                    source_index,
+                    compile_half,
+                );
+                program.exprs[call_id.0].kind = ExprKind::Let {
+                    bindings: vec![(fv_local, value)],
+                    body: fv_body,
+                };
+            } else {
+                program.exprs[call_id.0].kind = program.exprs[value.0].kind.clone();
+            }
+            lowered_any = true;
+            continue;
+        }
+
+        // 2. `(#'f arg0 ... argN)` -> `(f arg0 ... argN)` (evaluating
+        //    non-immutable args before reading `f` when `f` may mutate or be
+        //    unbound/non-callable, and binding `fv = f` when `f`'s `defn` may
+        //    not have run yet).
+        if can_lower_ifn && let Some(value) = eligible_var_value(program, callee) {
+            let need_local_fn = may_be_uninitialized_fn_def(program, value, top_pos, inside_fn);
+            if !need_local_fn
+                && (args.is_empty()
+                    || is_fixed_initialized_fn(program, value, top_pos, inside_fn)
+                    || args.iter().all(|&arg| is_immutable_arg(program, arg)))
+            {
+                program.exprs[call_id.0].kind = ExprKind::Call {
+                    callee: value,
+                    args,
+                };
+            } else {
+                let last_non_imm = args
+                    .iter()
+                    .rposition(|&arg| !is_immutable_arg(program, arg));
+                let mut bindings = Vec::new();
+                let mut new_args = Vec::with_capacity(args.len());
+                for (i, &arg) in args.iter().enumerate() {
+                    if last_non_imm.is_some_and(|last| i <= last) && !is_immutable_arg(program, arg)
+                    {
+                        let tmp = push_local(program, "var_arg", span.clone(), source_index);
+                        bindings.push((tmp, arg));
+                        new_args.push(push_expr(
+                            program,
+                            ExprKind::Local(tmp),
+                            span.clone(),
+                            ExprContext::Value,
+                            source_index,
+                            compile_half,
+                        ));
+                    } else {
+                        new_args.push(arg);
+                    }
+                }
+                let call_callee = if need_local_fn {
+                    let fv_local = push_local(program, "var_fn", span.clone(), source_index);
+                    bindings.push((fv_local, value));
+                    push_expr(
+                        program,
+                        ExprKind::Local(fv_local),
+                        span.clone(),
+                        ExprContext::Value,
+                        source_index,
+                        compile_half,
+                    )
+                } else {
+                    value
+                };
+                let call_expr = push_expr(
+                    program,
+                    ExprKind::Call {
+                        callee: call_callee,
+                        args: new_args,
+                    },
+                    span,
+                    context,
+                    source_index,
+                    compile_half,
+                );
+                program.exprs[call_id.0].kind = ExprKind::Let {
+                    bindings,
+                    body: call_expr,
+                };
+            }
+            lowered_any = true;
+            continue;
+        }
+
+        // 3. `(apply #'f a0 ... tail)` -> `(apply f a0 ... tail)` (when `f` is
+        //    a fixed initialized non-nullish binding), else evaluate args first,
+        //    read live `f`, and preserve unbound/nil `reading 'call'` error text.
+        if can_lower_apply
+            && args.len() >= 2
+            && matches!(
+                program.exprs[callee.0].kind,
+                ExprKind::CoreFn(CoreFnId::Apply)
+            )
+            && let Some(value) = eligible_var_value(program, args[0])
+        {
+            if is_fixed_initialized_non_nullish(program, value, top_pos, inside_fn) {
+                let mut new_args = args;
+                new_args[0] = value;
+                program.exprs[call_id.0].kind = ExprKind::Call {
+                    callee,
+                    args: new_args,
+                };
+                lowered_any = true;
+            } else if !facts.replaced(CoreFnId::IsSome) && !facts.replaced(CoreFnId::ToArray) {
+                let call_args = &args[1..];
+                let last_idx = call_args.len() - 1;
+                let last_non_imm = call_args
+                    .iter()
+                    .rposition(|&arg| !is_immutable_arg(program, arg));
+                let mut bindings = Vec::new();
+                let mut apply_args = Vec::with_capacity(args.len());
+                let fv_local = push_local(program, "var_fn", span.clone(), source_index);
+                let fv_yes = push_expr(
+                    program,
+                    ExprKind::Local(fv_local),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                );
+                apply_args.push(fv_yes);
+                let mut tail_no = None;
+                for (i, &arg) in call_args.iter().enumerate() {
+                    let bind = last_non_imm.is_some_and(|last| i <= last)
+                        && !is_immutable_arg(program, arg);
+                    if bind {
+                        let tmp = push_local(program, "var_arg", span.clone(), source_index);
+                        bindings.push((tmp, arg));
+                        apply_args.push(push_expr(
+                            program,
+                            ExprKind::Local(tmp),
+                            span.clone(),
+                            ExprContext::Value,
+                            source_index,
+                            compile_half,
+                        ));
+                        if i == last_idx {
+                            tail_no = Some(push_expr(
+                                program,
+                                ExprKind::Local(tmp),
+                                span.clone(),
+                                ExprContext::Value,
+                                source_index,
+                                compile_half,
+                            ));
+                        }
+                    } else {
+                        apply_args.push(arg);
+                        if i == last_idx {
+                            let arg_kind = program.exprs[arg.0].kind.clone();
+                            tail_no = Some(push_expr(
+                                program,
+                                arg_kind,
+                                span.clone(),
+                                ExprContext::Value,
+                                source_index,
+                                compile_half,
+                            ));
+                        }
+                    }
+                }
+                // Read `value` AFTER all argument bindings have evaluated so
+                // argument side effects (`set!`) are visible to the call.
+                bindings.push((fv_local, value));
+
+                let is_some_callee = push_expr(
+                    program,
+                    ExprKind::CoreFn(CoreFnId::IsSome),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                );
+                let fv_test = push_expr(
+                    program,
+                    ExprKind::Local(fv_local),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                );
+                let test = push_expr(
+                    program,
+                    ExprKind::Call {
+                        callee: is_some_callee,
+                        args: vec![fv_test],
+                    },
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                );
+                let yes = push_expr(
+                    program,
+                    ExprKind::Call {
+                        callee,
+                        args: apply_args,
+                    },
+                    span.clone(),
+                    context,
+                    source_index,
+                    compile_half,
+                );
+                let to_array_callee = push_expr(
+                    program,
+                    ExprKind::CoreFn(CoreFnId::ToArray),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                );
+                let realize_tail = push_expr(
+                    program,
+                    ExprKind::Call {
+                        callee: to_array_callee,
+                        args: vec![tail_no.expect("tail_no set for last arg")],
+                    },
+                    span.clone(),
+                    ExprContext::Discard,
+                    source_index,
+                    compile_half,
+                );
+                let fv_no = push_expr(
+                    program,
+                    ExprKind::Local(fv_local),
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                );
+                let nil_arg = push_expr(
+                    program,
+                    ExprKind::Nil,
+                    span.clone(),
+                    ExprContext::Value,
+                    source_index,
+                    compile_half,
+                );
+                let call_nullish = push_expr(
+                    program,
+                    ExprKind::MethodCall {
+                        receiver: fv_no,
+                        method: "call".to_owned(),
+                        args: vec![nil_arg],
+                    },
+                    span.clone(),
+                    context,
+                    source_index,
+                    compile_half,
+                );
+                let no = push_expr(
+                    program,
+                    ExprKind::Do(vec![realize_tail, call_nullish]),
+                    span.clone(),
+                    context,
+                    source_index,
+                    compile_half,
+                );
+                let if_expr = push_expr(
+                    program,
+                    ExprKind::If { test, yes, no },
+                    span,
+                    context,
+                    source_index,
+                    compile_half,
+                );
+                program.exprs[call_id.0].kind = ExprKind::Let {
+                    bindings,
+                    body: if_expr,
+                };
+                lowered_any = true;
+            }
+        }
+    }
+
+    lowered_any
 }
 
 fn push_expr(
