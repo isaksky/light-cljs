@@ -197,7 +197,7 @@ overload-same-prefix	(let [f (fn ([x] :fixed) ([x & xs] xs))] (= [:fixed (list 2
 overload-zero-prefix	(let [f (fn ([] :fixed) ([& xs] xs))] (= [:fixed (list 1 2)] [(f) (f 1 2)]))	{"status":"returned","value":true}	[]	""
 overload-few-fixed	((fn ([x] x) ([x y] y)))	{"status":"threw","error":{"category":"error"}}	[]	""
 overload-extra-fixed	((fn ([x] x) ([x y] y)) (observe 1) (observe 2) (observe 3))	{"status":"threw","error":{"category":"error"}}	[1,2,3]	""
-overload-few-variadic	(let [f (fn ([x] :fixed) ([a b c & xs] [a b c xs]))] (= [js/undefined js/undefined js/undefined nil] (f)))	{"status":"returned","value":true}	[]	""
+overload-few-variadic	(let [f (fn ([x] :fixed) ([a b c & xs] [a b c xs]))] (f))	{"status":"threw","error":{"category":"error"}}	[]	""
 overload-few-single-variadic	(= [1 js/undefined nil] ((fn [a b & xs] [a b xs]) 1))	{"status":"returned","value":true}	[]	""
 overload-rest-sequence	(let [f (fn [& xs] [(seq? xs) (vector? xs) (array? xs) (indexed? xs) (first xs) (count xs)])] (= [true false false false 0 40] (apply f (vec (concat [0 1 2 3 4 5 6 7 8 9] [10 11 12 13 14 15 16 17 18 19] [20 21 22 23 24 25 26 27 28 29] [30 31 32 33 34 35 36 37 38 39])))))	{"status":"returned","value":true}	[]	""
 overload-undefined-rest	(= [js/undefined 1 2] ((fn [& more] more) js/undefined 1 2))	{"status":"returned","value":true}	[]	""

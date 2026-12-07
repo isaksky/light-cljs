@@ -1089,10 +1089,10 @@ fn apply_preserves_public_list_count() {
                      ([a b & xs] [:var a b (vec xs)]))]
           (pr-str
             [(apply f0 z)
-             (apply f2 z)
+             (try (apply f2 z) (catch :default e (.-message e)))
              (apply f2 over)
              (apply f2 under)]))"#),
-        "\"[true [:var nil nil []] [:var :a nil []] [:one :a]]\"\n"
+        "\"[true \\\"Invalid arity: 0\\\" [:var :a nil []] [:one :a]]\"\n"
     );
 }
 
@@ -1245,7 +1245,7 @@ fn meta_fn_prototype_arities_preserve_full_semantics_at_every_level() {
            [(mfix 2 3) (apply mfix [2 3]) (js/isNaN (mfix 1))]
            [(mmul) (mmul 7) (mmul 3 4) (err-msg #(mmul 1 2 3))]
            [(mvar 5) (mvar 5 1 2 3) (apply mvar 5 [1 2 3]) (mvar)]
-           [(mmvar 5) (mmvar 5 6) (mmvar 5 6 7 8) (mmvar)]
+           [(mmvar 5) (mmvar 5 6) (mmvar 5 6 7 8) (err-msg #(mmvar))]
            [(vec (map m-inc [1 2 3]))
             (reduce m-add 0 [1 2 3 4])
             ((comp m-inc m-inc) 5)
@@ -1276,7 +1276,7 @@ fn meta_fn_prototype_arities_preserve_full_semantics_at_every_level() {
            [(nil? (mst)) (nil? (.call mst #js {})) (nil? (.apply mst #js {} #js [])) (undefined? (.-bind mst))]
            [(m-captured) (target-fn)]
            [(ptag fixed2) (ptag mfix) (ptag spec-mf) (spec-mf) (spec-mf 5) (apply spec-mf [6])]])"#),
-        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [231 325] 253 [231 253] [32 32 true] [:m0 [:m1 7] [:m2 7] \\\"Invalid arity: 3\\\"] [[5 0 0] [5 3 6] [5 3 6] [nil 0 0]] [[:mv1 5] [:mv2 5 6 0] [:mv2 5 6 2] [:mv2 nil nil 0]] [[2 3 4] 10 7 17 [2 4 6] [3 5 7] 15] [{:tag :fix} {:tag :nested} 54 false true true {:tag :fix, :x 2} {:tag :fix, :v 9}] [true true true true true true false true true true] [true false true true true \\\"[object Object]\\\" true true true] [[{:v 1} 32 true] [{:j 1} 9 8] \\\"value does not support metadata\\\" \\\"value does not support metadata\\\"] [true true true true] [:before :after] [:fn :obj :specified :s0 105 106]]\"\n"
+        "\"[[0 1 3 6 10 15 21 28 36 45 55 66 78 91 105 120 136 153 171 190 210] [231 325] 253 [231 253] [32 32 true] [:m0 [:m1 7] [:m2 7] \\\"Invalid arity: 3\\\"] [[5 0 0] [5 3 6] [5 3 6] [nil 0 0]] [[:mv1 5] [:mv2 5 6 0] [:mv2 5 6 2] \\\"Invalid arity: 0\\\"] [[2 3 4] 10 7 17 [2 4 6] [3 5 7] 15] [{:tag :fix} {:tag :nested} 54 false true true {:tag :fix, :x 2} {:tag :fix, :v 9}] [true true true true true true false true true true] [true false true true true \\\"[object Object]\\\" true true true] [[{:v 1} 32 true] [{:j 1} 9 8] \\\"value does not support metadata\\\" \\\"value does not support metadata\\\"] [true true true true] [:before :after] [:fn :obj :specified :s0 105 106]]\"\n"
     );
 }
 
