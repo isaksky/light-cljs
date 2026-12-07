@@ -42,6 +42,15 @@
    {:id "nogap-disp-var-5"    :group :nogap-disp :n 300000  :warmup 15000 :uses-data true
     :let-bind "f (:nogap fns)" :body "(f i 7 13 19 23)"}
 
+   ;; Large-gap multi-arity variadic function ([a] and [a b c d e f g & xs],
+   ;; 6 uncovered counts 0, 2, 3, 4, 5, 6) through dispatcher
+   {:id "wide-disp-fixed-1"   :group :wide-disp  :n 1000000 :warmup 40000 :uses-data true
+    :let-bind "f (:wide fns)" :body "(f i)"}
+   {:id "wide-disp-var-7"     :group :wide-disp  :n 500000  :warmup 20000 :uses-data true
+    :let-bind "f (:wide fns)" :body "(f i 2 3 4 5 6 7)"}
+   {:id "wide-disp-var-9"     :group :wide-disp  :n 300000  :warmup 15000 :uses-data true
+    :let-bind "f (:wide fns)" :body "(f i 2 3 4 5 6 7 8 9)"}
+
    ;; `apply` on the gapped multi-arity variadic function
    {:id "apply-gap-fixed-2"   :group :apply      :n 400000  :warmup 20000
     :let-bind "t1 [7]"        :body "(apply f-gap i t1)"}
@@ -124,8 +133,11 @@
     "  ([] seed)\n"
     "  ([a] (+ a seed))\n"
     "  ([a b & xs] (+ a b (if xs (first xs) 0) seed)))\n"
+    "(defn f-wide\n"
+    "  ([a] (+ a seed))\n"
+    "  ([a b c d e f g & xs] (+ a b c d e f g (if xs (first xs) 0) seed)))\n"
     (when include-data?
-      "(def fns {:gap f-gap :nogap f-nogap})\n")
+      "(def fns {:gap f-gap :nogap f-nogap :wide f-wide})\n")
     "(defn report [id n warmup f]\n"
     "  (let [w (f warmup)\n"
     "        t0 (js/performance.now)\n"

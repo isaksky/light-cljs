@@ -399,14 +399,15 @@ fn gapless_and_single_arity_variadic_omit_redundant_prefix_check() {
         (def zerop (fn ([] :z) ([& xs] xs)))
         (def single (fn [a b c & xs] [a b c xs]))
         (def gapped-small (fn ([a b] [a b]) ([a b c & xs] [a b c xs])))
-        (def gapped-wide (fn ([a] a) ([a b c d e f & xs] [a f xs])))
+        (def gapped-wide (fn ([a] a) ([a b c d e f g & xs] [a g xs])))
         [nogap zerop single gapped-small gapped-wide]
     "#;
     let program = analyze(source, &parse(source).unwrap()).unwrap();
     let js =
         prepare_application(&program, ApplicationOptions::new(OptimizationLevel::None)).emit_js();
-    // Only `gapped-small` (via switch cases) and `gapped-wide` (via `default:` guard)
-    // emit an arity throw; `nogap`, `zerop`, and `single` omit it completely.
+    // Only `gapped-small` and `gapped-wide` emit arity throws (both via switch
+    // `case` labels, with no `default: if (arguments.length < ...)` guard);
+    // `nogap`, `zerop`, and `single` omit it completely.
     assert_eq!(
         js.matches("throw new Error(\"Invalid arity: \" + arguments.length);")
             .count(),
@@ -414,10 +415,143 @@ fn gapless_and_single_arity_variadic_omit_redundant_prefix_check() {
         "{js}"
     );
     assert!(
-        js.contains(
-            "default: if (arguments.length < 6) throw new Error(\"Invalid arity: \" + arguments.length);"
-        ),
-        "{js}"
+        !js.contains("default: if (arguments.length <"),
+        "expected switch cases, not default guard: {js}"
+    );
+    for arity in [0, 2, 3, 4, 5, 6] {
+        assert!(
+            js.contains(&format!("case {arity}:\n")),
+            "missing case {arity} for wide-gap function"
+        );
+    }
+}
+
+#[test]
+fn wide_gap_zero_gap_and_underfilled_undefined_boundary() {
+    assert_eq!(
+        run(r##"
+        (defn safe [thunk]
+          (try (thunk) (catch :default e [:err (.-message e)])))
+        (defn lazy-vec [xs] (map identity xs))
+
+        ;; Wide gap (> 4 uncovered counts: 0, 2, 3, 4, 5, 6)
+        (defn wide-gap
+          ([a] [:one a])
+          ([a b c d e f g & xs] [:var7 a g (vec xs)]))
+
+        ;; Gap at 0 only: ([a] ...) ([a & xs] ...)
+        (defn gap-at-zero
+          ([a] [:one a])
+          ([a & xs] [:var a (vec xs)]))
+
+        ;; Single-arity variadic fn and variadic-only IFn boundary:
+        ;; missing fixed params receive js/undefined, absent rest receives nil
+        (defn inspect-val [v]
+          [(nil? v) (undefined? v) (identical? v nil) (identical? v js/undefined)])
+        (defn sv [a b c & xs]
+          [a (inspect-val b) (inspect-val c) (inspect-val xs)])
+        (def r-ifn
+          (reify IFn
+            (-invoke [_ a b c & xs]
+              [a (inspect-val b) (inspect-val c) (inspect-val xs)])))
+        (deftype DVar []
+          IFn
+          (-invoke [_ a b c & xs]
+            [a (inspect-val b) (inspect-val c) (inspect-val xs)]))
+        (deftype EVar [])
+        (extend-type EVar
+          IFn
+          (-invoke
+            ([_ a b c & xs]
+             [a (inspect-val b) (inspect-val c) (inspect-val xs)])))
+        (deftype SVar [])
+        (def s-ifn
+          (specify! (SVar.)
+            IFn
+            (-invoke
+              ([_ a b c & xs]
+               [a (inspect-val b) (inspect-val c) (inspect-val xs)]))))
+
+        (defn probe-wide [g]
+          [(safe #(g))
+           (g 1)
+           (safe #(g 1 2))
+           (safe #(g 1 2 3))
+           (safe #(g 1 2 3 4))
+           (safe #(g 1 2 3 4 5))
+           (safe #(g 1 2 3 4 5 6))
+           (g 1 2 3 4 5 6 7)
+           (g 1 2 3 4 5 6 7 8 9)
+           (safe #((partial g) 1 2 3 4 5))
+           (safe #((partial g 1 2) 3 4 5 6))
+           ((partial g 1 2) 3 4 5 6 7 8)
+           (safe #(mapv g [1] [2] [3]))
+           (safe #(apply g []))
+           (safe #(apply g [1 2 3 4 5 6]))
+           (safe #(apply g (lazy-vec [1 2 3 4 5 6])))
+           (apply g [1 2 3 4 5 6 7 8])
+           (apply g (lazy-vec [1 2 3 4 5 6 7 8]))
+           (safe #((comp identity g) 1 2 3 4 5 6))
+           ((comp identity g) 1 2 3 4 5 6 7 8)])
+
+        (defn probe-zero [g]
+          [(safe #(g))
+           (g 1)
+           (g 1 2)
+           (g 1 2 3)
+           (safe #((partial g)))
+           ((partial g) 1)
+           ((partial g 1) 2 3)
+           (safe #(apply g []))
+           (safe #(apply g (lazy-vec [])))
+           (apply g [1])
+           (apply g [1 2 3])
+           (apply g (lazy-vec [1 2 3]))
+           (safe #((comp identity g)))
+           ((comp identity g) 1)
+           ((comp identity g) 1 2 3)])
+
+        (let [exp-wide [[:err "Invalid arity: 0"]
+                        [:one 1]
+                        [:err "Invalid arity: 2"]
+                        [:err "Invalid arity: 3"]
+                        [:err "Invalid arity: 4"]
+                        [:err "Invalid arity: 5"]
+                        [:err "Invalid arity: 6"]
+                        [:var7 1 7 []]
+                        [:var7 1 7 [8 9]]
+                        [:err "Invalid arity: 5"]
+                        [:err "Invalid arity: 6"]
+                        [:var7 1 7 [8]]
+                        [:err "Invalid arity: 3"]
+                        [:err "Invalid arity: 0"]
+                        [:err "Invalid arity: 6"]
+                        [:err "Invalid arity: 6"]
+                        [:var7 1 7 [8]]
+                        [:var7 1 7 [8]]
+                        [:err "Invalid arity: 6"]
+                        [:var7 1 7 [8]]]
+              exp-zero [[:err "Invalid arity: 0"]
+                        [:one 1]
+                        [:var 1 [2]]
+                        [:var 1 [2 3]]
+                        [:err "Invalid arity: 0"]
+                        [:one 1]
+                        [:var 1 [2 3]]
+                        [:err "Invalid arity: 0"]
+                        [:err "Invalid arity: 0"]
+                        [:one 1]
+                        [:var 1 [2 3]]
+                        [:var 1 [2 3]]
+                        [:err "Invalid arity: 0"]
+                        [:one 1]
+                        [:var 1 [2 3]]]
+              exp-undef [1 [true true false true] [true true false true] [true false true false]]]
+          (pr-str
+            [(= exp-wide (probe-wide wide-gap) (probe-wide #'wide-gap) (probe-wide (with-meta wide-gap {:m 1})))
+             (= exp-zero (probe-zero gap-at-zero) (probe-zero #'gap-at-zero) (probe-zero (with-meta gap-at-zero {:m 2})))
+             (= exp-undef (sv 1) (r-ifn 1) ((DVar.) 1) ((EVar.) 1) (s-ifn 1))]))"##),
+        "\"[true true true]\"\n"
     );
 }
 

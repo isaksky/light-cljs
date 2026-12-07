@@ -7026,11 +7026,10 @@ impl<'a, 's> Emitter<'a, 's> {
         if let Some((entry, method)) = entries.iter().zip(methods).find(|(_, m)| m.rest.is_some()) {
             // A multi-arity variadic function rejects counts that match no fixed
             // arity and are below the variadic arm's fixed prefix (light-cljs-1231).
-            // Omit the check when every count below the prefix already has a
-            // fixed `case` (and for single-arity variadic functions, which keep
-            // underfilled calls binding `undefined`). Up to four uncovered counts
-            // emit `case` labels in the switch so V8 keeps a single Smi dispatch
-            // without extra bytecode in `default:`; larger gaps guard `default:`.
+            // Emit `case` labels for every uncovered count below the prefix so V8
+            // keeps a single Smi dispatch with no extra bytecode in `default:`;
+            // omit them when every count below the prefix already has a fixed
+            // `case` or when the function is single-arity variadic.
             let prefix = method.params.len();
             let min_arity = if macro_function { 2 } else { 0 };
             let uncovered: Vec<usize> = if methods.len() > 1 {
@@ -7044,12 +7043,12 @@ impl<'a, 's> Emitter<'a, 's> {
             } else {
                 Vec::new()
             };
-            let arity_expr = if macro_function {
-                "(arguments.length - 2)"
-            } else {
-                "arguments.length"
-            };
-            if !uncovered.is_empty() && uncovered.len() <= 4 {
+            if !uncovered.is_empty() {
+                let arity_expr = if macro_function {
+                    "(arguments.length - 2)"
+                } else {
+                    "arguments.length"
+                };
                 for arity in &uncovered {
                     writeln!(self.output, "case {arity}:").unwrap();
                     self.indentation();
@@ -7060,18 +7059,8 @@ impl<'a, 's> Emitter<'a, 's> {
                 )
                 .unwrap();
                 self.indentation();
-                write!(self.output, "default: return {entry}.call(this, ").unwrap();
-            } else if !uncovered.is_empty() {
-                writeln!(
-                    self.output,
-                    "default: if (arguments.length < {prefix}) throw new Error(\"Invalid arity: \" + {arity_expr});"
-                )
-                .unwrap();
-                self.indentation();
-                write!(self.output, "  return {entry}.call(this, ").unwrap();
-            } else {
-                write!(self.output, "default: return {entry}.call(this, ").unwrap();
             }
+            write!(self.output, "default: return {entry}.call(this, ").unwrap();
             for i in 0..prefix {
                 write!(self.output, "arguments[{i}], ").unwrap();
             }
