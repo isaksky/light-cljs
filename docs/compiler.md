@@ -972,7 +972,10 @@ the tail does not redirect the in-flight `apply` (matching `apply` on the
 function value). `apply` on variadic `IFn` values (`reify`, `deftype`,
 `defrecord`, `extend-type`, `specify!`) and `MultiFn`s likewise realizes only
 as much of a lazy tail as dispatch and body consume, matching plain variadic
-functions. The standard function
+functions (a `MultiFn` whose dispatch function is fixed-arity — including a
+keyword, map, or `Var` holding a fixed-arity function — still consumes the whole
+tail, matching ClojureScript; an `IFn` whose largest fixed arity exceeds its
+variadic prefix is malformed). The standard function
 combinators `identity`, `constantly`, `complement`, `comp`, `partial`, `juxt`, and
 `fnil` retain their public arities, evaluation order, and lazy variadic tails.
 `this-as`, `js-arguments`, and `copy-arguments` preserve receiver and argument

@@ -812,9 +812,22 @@ fn own_keys_receiver_infinite_seqs_and_multifn_cache_invalidation_at_every_level
                       (this-as me
                         (reset! recv-log [me this])
                         [(.-tag this) a (first xs)])))))
+        (defn boom-tail []
+          (lazy-seq (throw (js/Error. "over-realized"))))
+        (defn bounded-range []
+          (concat (range 0 5) (boom-tail)))
+        (defn bounded-chunked-range []
+          (map (fn [x] (when (>= x 40) (throw (js/Error. "over-realized"))) x) (range)))
+        (defn bounded-repeat [v]
+          (concat (repeat 5 v) (boom-tail)))
+        (defn bounded-cycle [a b]
+          (cycle (cons a (cons b (cons a (cons b (boom-tail)))))))
+        (defn bounded-iterate [f start limit]
+          (iterate (fn [x] (when (>= x limit) (throw (js/Error. "over-realized"))) (f x)) start))
+
         (defn check-recv [target expected]
           (reset! recv-log nil)
-          (let [res (apply target :k (range))
+          (let [res (apply target :k (bounded-range))
                 [me th] @recv-log]
             (and (= res expected)
                  (identical? me target)
@@ -828,29 +841,31 @@ fn own_keys_receiver_infinite_seqs_and_multifn_cache_invalidation_at_every_level
             (check-recv sp-recv [:s :k 0])
             ;; Through held Var and MetaFn wrappers
             (do (reset! recv-log nil)
-                (and (= (apply #'dt-recv :k (range)) [:d :k 0])
+                (and (= (apply #'dt-recv :k (bounded-range)) [:d :k 0])
                      (identical? (first @recv-log) dt-recv)
                      (identical? (second @recv-log) dt-recv)))
             (do (reset! recv-log nil)
-                (and (= (apply (with-meta #'rec-recv {:m 1}) :k (range)) [:r :k 0])
+                (and (= (apply (with-meta #'rec-recv {:m 1}) :k (bounded-range)) [:r :k 0])
                      (identical? (first @recv-log) rec-recv)
                      (identical? (second @recv-log) rec-recv)))))
 
-        ;; 3. MultiFn with variadic dispatch fn and variadic method on infinite
-        ;; (range), (repeat x), (cycle ...), (iterate ...) tails (bounded consumption)
+        ;; 3. MultiFn with variadic dispatch fn and variadic method on bounded
+        ;; Range, Repeat, Cycle, and Iterate tails that throw if over-realized
         (defmulti mm-inf (fn [k & _] k))
         (defmethod mm-inf :k [k & xs] [k (vec (take 3 xs))])
         (def inf-ok
           (and
-            (= (apply mm-inf :k (range)) [:k [0 1 2]])
-            (= (apply mm-inf :k (repeat :x)) [:k [:x :x :x]])
-            (= (apply mm-inf :k (cycle [10 20])) [:k [10 20 10]])
-            (= (apply mm-inf :k (iterate inc 100)) [:k [100 101 102]])
-            ;; Also with 0 leading args where dispatch key is the head of an infinite seq
-            (= (apply mm-inf (cons :k (range))) [:k [0 1 2]])
-            (= (apply mm-inf (cons :k (repeat :y))) [:k [:y :y :y]])
-            (= (apply mm-inf (cons :k (cycle [7 8]))) [:k [7 8 7]])
-            (= (apply mm-inf (cons :k (iterate #(+ % 5) 10))) [:k [10 15 20]])))
+            (= (apply mm-inf :k (bounded-range)) [:k [0 1 2]])
+            (= (apply mm-inf :k (bounded-chunked-range)) [:k [0 1 2]])
+            (= (apply mm-inf :k (bounded-repeat :x)) [:k [:x :x :x]])
+            (= (apply mm-inf :k (bounded-cycle 10 20)) [:k [10 20 10]])
+            (= (apply mm-inf :k (bounded-iterate inc 100 105)) [:k [100 101 102]])
+            ;; Also with 0 leading args where dispatch key is the head of the bounded tail
+            (= (apply mm-inf (cons :k (bounded-range))) [:k [0 1 2]])
+            (= (apply mm-inf (cons :k (bounded-chunked-range))) [:k [0 1 2]])
+            (= (apply mm-inf (cons :k (bounded-repeat :y))) [:k [:y :y :y]])
+            (= (apply mm-inf (cons :k (bounded-cycle 7 8))) [:k [7 8 7]])
+            (= (apply mm-inf (cons :k (bounded-iterate #(+ % 5) 10 35))) [:k [10 15 20]])))
 
         ;; Fixed-dispatch MultiFn with finite lazy tail works cleanly
         (defmulti mm-fix (fn [k a b] k))
@@ -858,30 +873,30 @@ fn own_keys_receiver_infinite_seqs_and_multifn_cache_invalidation_at_every_level
         (def mm-fix-ok (= (apply mm-fix (map identity [:k 3 4])) 7))
 
         ;; 4. Multimethod cache invalidation after defmethod / derive / remove-method / prefer-method
-        ;; following an apply dispatch with an infinite lazy tail
+        ;; following an apply dispatch with a bounded lazy tail
         (def inv-h (atom (make-hierarchy)))
         (defmulti mm-inv (fn [k & _] k) :hierarchy inv-h)
         (defmethod mm-inv :default [k & xs] [:default k (first xs)])
         (defmethod mm-inv :parent-a [k & xs] [:a1 k (first xs)])
 
-        (let [r0 (apply mm-inv :parent-a (range))
-              r1 (apply mm-inv :child (repeat :z))
+        (let [r0 (apply mm-inv :parent-a (bounded-range))
+              r1 (apply mm-inv :child (bounded-repeat :z))
               ;; defmethod replacement after apply
               _ (defmethod mm-inv :parent-a [k & xs] [:a2 k (first xs)])
-              r2 (apply mm-inv :parent-a (range))
+              r2 (apply mm-inv :parent-a (bounded-range))
               ;; derive after apply
               _ (swap! inv-h derive :child :parent-a)
-              r3 (apply mm-inv :child (repeat :z))
+              r3 (apply mm-inv :child (bounded-repeat :z))
               ;; prefer-method after apply + ambiguous derive
               _ (defmethod mm-inv :parent-b [k & xs] [:b1 k (first xs)])
               _ (swap! inv-h derive :child :parent-b)
               _ (prefer-method mm-inv :parent-b :parent-a)
-              r4 (apply mm-inv :child (cycle [42 99]))
+              r4 (apply mm-inv :child (bounded-cycle 42 99))
               ;; remove-method after apply
               _ (remove-method mm-inv :parent-b)
-              r5 (apply mm-inv :child (iterate inc 5))
+              r5 (apply mm-inv :child (bounded-iterate inc 5 10))
               _ (remove-method mm-inv :parent-a)
-              r6 (apply mm-inv :child (range))]
+              r6 (apply mm-inv :child (bounded-range))]
           (pr-str
             [own-keys-ok
              recv-ok
