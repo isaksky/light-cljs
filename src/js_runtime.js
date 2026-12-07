@@ -14035,6 +14035,7 @@
   }
   //@unit extendUserType mutator requires: extendUserHost, installUserMethods
   function extendUserType(target, methods) {
+    // User protocols only (emitter never routes IFn here), so onSingle is omitted.
     if (typeof target === "string") return extendUserHost(target, methods);
     if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
     return installUserMethods(target.prototype, methods);
