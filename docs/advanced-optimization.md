@@ -930,7 +930,14 @@ literals (Pellets 218-221) extend the same table.
   equal symbol literals are one value, which is the contract's "equal
   constant literals may be `identical?`". Below `Advanced` each evaluation
   builds a new symbol. A symbol with metadata keeps its per-site `with-meta`
-  around the shared symbol.
+  around the shared symbol. Escaping `#'f` / `(resolve ...)` sites
+  (`definitionVar` / `makeVar`) that appear inside a repeatable scope (`fn`,
+  method, `loop`, `js*`, or Var getter) or share their `(ns, name)` spelling
+  with another Var or symbol literal reuse the same constant-table entry
+  (`light-cljs-1232`), keeping `(identical? #'f #'f)` `false` while making
+  `(identical? (.-sym #'f) (.-sym #'f))` and `(identical? (.-sym #'f) 'ns/f)`
+  `true` at `Advanced`; a single once-evaluated top-level `#'f` with a unique
+  symbol stays inline to avoid constant-table size overhead.
 - **Measured.** The shared runtime grows by 590 bytes, and every `Advanced`
   slice that reaches `keyword` grows by 442; at the time that was every
   slice, through the namespace registration (since step 5, only slices that

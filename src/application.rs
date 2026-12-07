@@ -2,14 +2,14 @@
 //! Compile-time unit emission never enters this boundary.
 use crate::analyzer::{
     CoreFnId, Expr, ExprContext, ExprId, ExprKind, GlobalId, JsGlobalId, LocalBinding, LocalId,
-    Program,
+    NamedLiteralId, Program,
 };
 use crate::call_shapes::{CallShapes, FunctionShape};
 use crate::compiler_data::CompilerLiteralKind;
 use crate::core_operations::{Calls, Purity, Type};
 use crate::inference::{Definition, Inference, ProgramFacts, TypeRole};
 use crate::program_fragment::visit_children;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
 thread_local! {
@@ -250,6 +250,9 @@ pub struct PreparedApplication {
     /// `Advanced`: whether reachable code keeps full `filter` or `remove`.
     keeps_full_filter: bool,
     keeps_full_remove: bool,
+    /// `Advanced`: `ExprKind::Var` symbol literals whose symbol should be
+    /// hoisted into the constant table (repeated scope or shared spelling).
+    pooled_var_symbols: HashSet<NamedLiteralId>,
     /// `Advanced`: lookups of constant keys in map literals with constant keys
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
@@ -423,6 +426,7 @@ impl PreparedApplication {
                 .filter(|_| advanced),
             keeps_full_filter: !advanced || self.keeps_full_filter,
             keeps_full_remove: !advanced || self.keeps_full_remove,
+            pooled_var_symbols: advanced.then_some(&self.pooled_var_symbols),
             shapes: self.shapes.as_ref().filter(|_| advanced),
             terse: self.terse,
         }
@@ -764,6 +768,7 @@ pub fn prepare_owned_application_with_slots(
         vary_meta_mutable_locals: None,
         keeps_full_filter: false,
         keeps_full_remove: false,
+        pooled_var_symbols: HashSet::new(),
         shapes: None,
         movable: Vec::new(),
         rejected_defines: Vec::new(),
@@ -1007,6 +1012,10 @@ pub fn prepare_owned_application_with_slots(
         // (light-cljs-221).
         prepared.entry_lookups =
             crate::folding::entry_lookups_with_slots(&prepared.program, inference.facts(), slots);
+        if inference.facts().has_var() {
+            prepared.pooled_var_symbols =
+                collect_pooled_var_symbols(&prepared.program, &prepared.entry_lookups);
+        }
         prepared.inference = Some(inference);
         prepared.movable = candidates
             .iter()
@@ -2512,6 +2521,136 @@ fn lower_literal_var_invocations(
     }
 
     lowered_any
+}
+
+/// Returns the `NamedLiteralId`s of `ExprKind::Var` sites whose symbol should
+/// be pooled into the `Advanced` constant table:
+/// - any `Var` inside a repeatable scope (`fn`, type/protocol method or
+///   constructor body, `loop` body, `Var` getter thunk, `def` test, or `js*`
+///   template argument), so repeated evaluations reuse one pooled `SymbolCell`;
+/// - any `Var` whose `(namespace, name)` spelling appears more than once across
+///   emitted `ExprKind::Var` and `ExprKind::Symbol` expressions, so duplicate
+///   sites share one entry (shrinking output size and preserving `identical?`
+///   with other `#'f` sites and quoted `'ns/f`).
+///
+/// A single once-evaluated top-level `#'f` whose symbol appears nowhere else
+/// stays inline, avoiding constant-table overhead with zero runtime allocation
+/// savings or observable difference.
+fn collect_pooled_var_symbols(
+    program: &Program,
+    entry_lookups: &HashMap<ExprId, usize>,
+) -> HashSet<NamedLiteralId> {
+    type SymbolKey<'a> = (Option<&'a [u16]>, &'a [u16]);
+    let mut counts: HashMap<SymbolKey<'_>, (usize, bool)> = HashMap::new();
+    let mut var_symbols: Vec<(NamedLiteralId, SymbolKey<'_>)> = Vec::new();
+    let mut stack: Vec<(ExprId, bool)> = vec![(program.root, false)];
+
+    let key_of = |lit: NamedLiteralId| -> SymbolKey<'_> {
+        let named = &program.named_literals[lit.0];
+        (
+            named.namespace.map(|s| program.strings[s.0].as_slice()),
+            program.strings[named.name.0].as_slice(),
+        )
+    };
+
+    while let Some((id, repeatable)) = stack.pop() {
+        match &program.exprs[id.0].kind {
+            ExprKind::Var {
+                value,
+                symbol,
+                metadata,
+                ..
+            } => {
+                let key = key_of(*symbol);
+                let entry = counts.entry(key).or_insert((0, false));
+                entry.0 += 1;
+                entry.1 |= repeatable;
+                var_symbols.push((*symbol, key));
+                stack.push((*value, true));
+                if let Some(meta) = metadata {
+                    stack.push((*meta, repeatable));
+                }
+            }
+            ExprKind::Symbol(symbol) => {
+                let key = key_of(*symbol);
+                counts.entry(key).or_insert((0, false)).0 += 1;
+            }
+            ExprKind::Fn { methods, .. } => {
+                for method in methods {
+                    stack.push((method.body, true));
+                }
+            }
+            ExprKind::Loop { bindings, body, .. } => {
+                for &(_, init) in bindings {
+                    stack.push((init, repeatable));
+                }
+                stack.push((*body, true));
+            }
+            ExprKind::DefType {
+                methods, layout, ..
+            } => {
+                for (_, method) in methods {
+                    stack.push((method.body, true));
+                }
+                if let Some(body) = layout.body {
+                    stack.push((body, true));
+                }
+                if let Some(masks) = layout.masks {
+                    stack.push((masks, repeatable));
+                }
+            }
+            ExprKind::ExtendType {
+                target, methods, ..
+            } => {
+                stack.push((*target, repeatable));
+                for (_, method) in methods {
+                    stack.push((method.body, true));
+                }
+            }
+            ExprKind::Reify {
+                metadata, methods, ..
+            } => {
+                if let Some(meta) = metadata {
+                    stack.push((*meta, repeatable));
+                }
+                for (_, method) in methods {
+                    stack.push((method.body, true));
+                }
+            }
+            ExprKind::JsTemplate { args, .. } => {
+                for &arg in args {
+                    stack.push((arg, true));
+                }
+            }
+            ExprKind::Def { init, test, .. } => {
+                if let Some(init) = init {
+                    stack.push((*init, repeatable));
+                }
+                if let Some(test) = test {
+                    stack.push((*test, true));
+                }
+            }
+            ExprKind::DefinitionTest { value, .. } => {
+                stack.push((*value, true));
+            }
+            ExprKind::Call { callee, args } if entry_lookups.contains_key(&id) => {
+                if matches!(program.exprs[callee.0].kind, ExprKind::Local(_)) {
+                    stack.push((*callee, repeatable));
+                } else if let Some(&map) = args.first() {
+                    stack.push((map, repeatable));
+                }
+            }
+            kind => {
+                visit_children(kind, |child| stack.push((child, repeatable)));
+            }
+        }
+    }
+
+    var_symbols
+        .into_iter()
+        .filter(|(_, key)| counts.get(key).is_some_and(|&(n, rep)| n > 1 || rep))
+        .map(|(lit, _)| lit)
+        .collect()
 }
 
 fn push_expr(

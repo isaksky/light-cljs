@@ -835,3 +835,254 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         "Clean lazy chunk should allow lowering literal Var calls across chunks"
     );
 }
+
+#[test]
+fn escaping_var_pools_symbol_while_preserving_var_identity_and_hashes() {
+    // Pooling the constant symbol passed to `definitionVar` / `makeVar` at
+    // `Advanced` (light-cljs-1232):
+    // - `(identical? #'f #'f)` stays `false` at every level (Var identity unchanged).
+    // - `(identical? (.-sym #'f) (.-sym #'f))` and `(identical? (.-sym #'f) 'ns/f)`
+    //   are `true` at `Advanced` (and stay `false` at `None` and `Prepare`).
+    // - `(hash (.-sym #'f))`, `(hash #'f)`, `with-meta`, `meta`, and `(symbol #'f)`
+    //   agree across all levels without mutating the pooled symbol.
+    let files = [(
+        "app/main.cljs",
+        r##"
+        (ns app.main)
+        (defn f [x] (+ x 1))
+        (defn get-var [] #'f)
+        (defn local-var [a] (resolve 'a))
+        (defn loop-syms []
+          (loop [i 0 prev nil same true]
+            (if (< i 4)
+              (let [s (.-sym #'f)]
+                (recur (inc i) s (and same (or (nil? prev) (identical? prev s)))))
+              same)))
+        (let [v1 (get-var)
+              v2 (get-var)
+              lv1 (local-var 1)
+              lv2 (local-var 2)
+              s1 (.-sym v1)
+              s2 (.-sym v2)
+              ms (with-meta s1 {:m 1})]
+          (js/console.log
+            (pr-str
+              [(identical? v1 v2)
+               (identical? #'f #'f)
+               (identical? lv1 lv2)
+               (identical? s1 s2)
+               (identical? s1 'app.main/f)
+               (identical? (.-sym lv1) (.-sym lv2))
+               (identical? (.-sym lv1) 'a)
+               (loop-syms)
+               (identical? (symbol v1) s1)
+               (= (hash s1) (hash 'app.main/f) (hash (symbol "app.main" "f")) (hash v1) (hash v2))
+               (= (hash (.-sym lv1)) (hash 'a) (hash (symbol "a")) (hash lv1))
+               [(meta ms) (meta s1) (meta s2) (meta 'app.main/f)]
+               [(= (:ns (meta v1)) 'app.main) (= (:name (meta v1)) 'f)]
+               (str v1)
+               (v1 41)])))
+        "##,
+    )];
+    let program = analyze_files("app.main", &files);
+    for (level, expected_sym_ident) in [
+        (OptimizationLevel::None, false),
+        (OptimizationLevel::Prepare, false),
+        (OptimizationLevel::Advanced, true),
+    ] {
+        let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
+        let out = super::optimization::execute(&format!("{js};"));
+        let expected = format!(
+            "[false false false {expected_sym_ident} {expected_sym_ident} \
+             {expected_sym_ident} {expected_sym_ident} {expected_sym_ident} \
+             true true true [{{:m 1}} nil nil nil] [true true] \"#'app.main/f\" 42]\n"
+        );
+        assert_eq!(out, expected, "mismatch at {level}");
+    }
+
+    // Readable Advanced JS hoists `rt$symbol("app.main", "f")` and
+    // `rt$symbol(null, "a")` once each in the constant table.
+    let mut adv_opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    adv_opts.pseudo_names = true;
+    let adv_js = prepare_application(&program, adv_opts).emit_js();
+    assert_eq!(
+        adv_js.matches("rt$symbol(\"app.main\", \"f\")").count(),
+        1,
+        "app.main/f symbol should be constructed once in constant table:\n{adv_js}"
+    );
+    assert_eq!(
+        adv_js.matches("rt$symbol(null, \"a\")").count(),
+        1,
+        "local var symbol 'a should be constructed once in constant table:\n{adv_js}"
+    );
+
+    // Parallel emission matches serial emission byte-for-byte.
+    let serial = prepare_application(
+        &program,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js_with_slots(light_cljs::scheduler::Slots::ONE);
+    let parallel = prepare_application(
+        &program,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js_with_slots(light_cljs::scheduler::Slots::new(4).unwrap());
+    assert_eq!(
+        serial, parallel,
+        "parallel emission must match serial emission for pooled Var symbols"
+    );
+
+    // Dev builds stay unpooled.
+    let dev_out = emit_dev_build(&program, &[]);
+    let main_unit = dev_out
+        .iter()
+        .find(|f| f.name == "app.main.js")
+        .expect("app.main.js");
+    assert!(
+        main_unit
+            .text
+            .matches("rt.symbol(\"app.main\", \"f\")")
+            .count()
+            >= 3,
+        "dev build should keep Var symbols inline"
+    );
+}
+
+#[test]
+fn single_top_level_var_symbol_stays_inline_and_loop_var_allocates_symbol_once() {
+    // A single once-evaluated top-level `#'f` whose symbol appears nowhere else
+    // stays inline at `Advanced` (no constant-table overhead).
+    let single = analyze_files(
+        "app.main",
+        &[(
+            "app/main.cljs",
+            "(ns app.main) (defn f [x] x) (js/console.log (str #'f))",
+        )],
+    );
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let single_js = prepare_application(&single, opts).emit_js();
+    assert!(
+        !single_js.contains("= rt$symbol(\"app.main\", \"f\");"),
+        "single top-level Var symbol should stay inline:\n{single_js}"
+    );
+    assert!(
+        single_js.contains("rt$definitionVar(() =>"),
+        "escaping Var must still emit definitionVar"
+    );
+
+    // When the same symbol also appears as a quoted literal at top level, both
+    // share one constant table entry.
+    let shared = analyze_files(
+        "app.main",
+        &[(
+            "app/main.cljs",
+            "(ns app.main) (defn f [x] x) (js/console.log (identical? (.-sym #'f) 'app.main/f))",
+        )],
+    );
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let shared_js = prepare_application(&shared, opts).emit_js();
+    assert_eq!(
+        shared_js.matches("rt$symbol(\"app.main\", \"f\")").count(),
+        1,
+        "Var symbol shared with quoted symbol should pool into one entry:\n{shared_js}"
+    );
+    let shared_terse = prepare_application(
+        &shared,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    assert_eq!(
+        super::optimization::execute(&format!("{shared_terse};")),
+        "true\n"
+    );
+
+    // An escaping `#'f` in a loop builds `SymbolCell` once at load time (not per
+    // iteration), while `definitionVar` still runs on every iteration, and a
+    // non-escaping `(#'g 41)` in the same program still lowers via 1228.
+    let looped = analyze_files(
+        "app.main",
+        &[(
+            "app/main.cljs",
+            r##"
+            (ns app.main)
+            (defn f [x] (+ x 1))
+            (defn g [x] (+ x 2))
+            (def sink (fn [v] (if (var? v) 1 0)))
+            (when (= (.-length js/process.argv) 999) (set! sink (fn [v] (if v 2 0))))
+            (let [acc (loop [i 0 a 0]
+                        (if (< i 50)
+                          (recur (inc i) (+ a (sink #'f)))
+                          a))]
+              (pr-str [acc (#'g 40)]))
+            "##,
+        )],
+    );
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let looped_js = prepare_application(&looped, opts).emit_js();
+    assert!(
+        !looped_js.contains("rt$symbol(\"app.main\", \"g\")"),
+        "non-escaping (#'g 40) must still lower without constructing a Var or symbol:\n{looped_js}"
+    );
+    let (value, counts) = super::constant_pool::calls(&looped_js, &["symbol", "definitionVar"]);
+    assert_eq!(value, "[50 42]");
+    // Exactly two constant-table `symbol` calls at load time (`app.main/f` and
+    // `:arglists` parameter symbol `x`), zero per-iteration calls across 50
+    // `definitionVar` evaluations.
+    assert_eq!(
+        counts, r#"{"symbol":2,"definitionVar":50}"#,
+        "looped escaping #'f must allocate its SymbolCell once at load time, not 50 times"
+    );
+}
+
+#[test]
+fn chunked_escaping_var_shares_pooled_symbol_across_chunks() {
+    let files = [
+        (
+            "app/shared.cljs",
+            r##"
+            (ns app.shared)
+            (defn f [x] (+ x 1))
+            "##,
+        ),
+        (
+            "app/lazy_part.cljs",
+            r##"
+            (ns app.lazy-part (:require [app.shared :as s]))
+            (defn read-var [] #'s/f)
+            (def lazy-sym 'app.shared/f)
+            "##,
+        ),
+        (
+            "app/main.cljs",
+            r##"
+            (ns app.main (:require [app.shared :as s] [light.lazy :as lazy]))
+            (def chunk (lazy/loadable app.lazy-part/read-var))
+            (def startup-var #'s/f)
+            (.then (lazy/load chunk)
+                   (fn [read-var]
+                     (let [lazy-var (read-var)]
+                       (js/console.log
+                         (pr-str
+                           [(identical? startup-var lazy-var)
+                            (= (.-sym startup-var) (.-sym lazy-var))
+                            (= (hash (.-sym startup-var)) (hash (.-sym lazy-var)))
+                            (startup-var 41)
+                            (lazy-var 41)])))))
+            "##,
+        ),
+    ];
+    let adv_chunks = run_chunked_all_levels(&files);
+    let all_adv: String = adv_chunks
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        all_adv.matches("rt$symbol(\"app.shared\", \"f\")").count(),
+        1,
+        "chunked Advanced output should construct app.shared/f once across chunks:\n{all_adv}"
+    );
+}
