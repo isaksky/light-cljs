@@ -331,8 +331,8 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
     assert_eq!(run(s1), "\"[105 105 6]\"\n");
     let s1_adv = emit_readable(s1, OptimizationLevel::Advanced);
     assert!(
-        s1_adv.contains("definitionVar") || s1_adv.contains("constVar"),
-        "extend-type Var IFn must fall back"
+        s1_adv.contains("rt$constVar(") && !s1_adv.contains("definitionVar"),
+        "extend-type Var IFn must fall back to constVar (not lower, not definitionVar):\n{s1_adv}"
     );
 
     // 2. extend-protocol IFn Var
@@ -356,8 +356,8 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
     assert_eq!(run(s3), "\"[:custom-deref :custom-deref 6]\"\n");
     let s3_adv = emit_readable(s3, OptimizationLevel::Advanced);
     assert!(
-        s3_adv.contains("definitionVar") || s3_adv.contains("constVar"),
-        "extend-type Var IDeref must fall back"
+        s3_adv.contains("rt$constVar(") && !s3_adv.contains("definitionVar"),
+        "extend-type Var IDeref must fall back to constVar (not lower, not definitionVar):\n{s3_adv}"
     );
 
     // 4. extend-protocol IDeref Var
@@ -391,8 +391,8 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
     assert_eq!(run(s6), "\"[:jsobj-deref :jsobj-deref]\"\n");
     let s6_adv = emit_readable(s6, OptimizationLevel::Advanced);
     assert!(
-        s6_adv.contains("definitionVar") || s6_adv.contains("constVar"),
-        "extend-type js/Object IDeref must fall back"
+        s6_adv.contains("rt$constVar(") && !s6_adv.contains("definitionVar"),
+        "extend-type js/Object IDeref must fall back to constVar:\n{s6_adv}"
     );
 
     // 7. extend-type default / object / js/Object on IFn and IDeref must fall back.
@@ -409,8 +409,8 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         let _ = run(&src);
         let adv = emit_readable(&src, OptimizationLevel::Advanced);
         assert!(
-            adv.contains("definitionVar") || adv.contains("constVar"),
-            "extend-type {target} {proto} must prevent lowering"
+            adv.contains("rt$constVar(") && !adv.contains("definitionVar"),
+            "extend-type {target} {proto} must prevent lowering and emit constVar:\n{adv}"
         );
     }
 
@@ -445,8 +445,8 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
     assert_eq!(run(s10), "\"605\"\n");
     let s10_adv = emit_readable(s10, OptimizationLevel::Advanced);
     assert!(
-        s10_adv.contains("definitionVar") || s10_adv.contains("constVar"),
-        "Object.defineProperty on Var.prototype must prevent lowering"
+        s10_adv.contains("rt$constVar(") && !s10_adv.contains("definitionVar"),
+        "Object.defineProperty on Var.prototype must prevent lowering and emit constVar:\n{s10_adv}"
     );
 
     let s11 = r##"
@@ -477,9 +477,10 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         (pr-str [(#'f 5) (@#'f 5) (apply #'f [5])])
     "##;
     assert_eq!(run(s13), "\"[6 6 6]\"\n");
+    let s13_adv = emit_readable(s13, OptimizationLevel::Advanced);
     assert!(
-        emit_readable(s13, OptimizationLevel::Advanced).contains("definitionVar"),
-        "js/eval must prevent lowering"
+        s13_adv.contains("definitionVar") && !s13_adv.contains("constVar"),
+        "js/eval must prevent lowering and disable constVar:\n{s13_adv}"
     );
 
     let s14 = r##"
@@ -490,8 +491,8 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
     assert_eq!(run(s14), "\"[6 6]\"\n");
     let s14_adv = emit_readable(s14, OptimizationLevel::Advanced);
     assert!(
-        s14_adv.contains("definitionVar") || s14_adv.contains("constVar"),
-        "aget js/Object \"prototype\" must prevent lowering"
+        s14_adv.contains("rt$constVar(") && !s14_adv.contains("definitionVar"),
+        "aget js/Object \"prototype\" must prevent lowering and emit constVar:\n{s14_adv}"
     );
 
     let s15 = r##"
@@ -502,8 +503,8 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
     assert_eq!(run(s15), "\"[6 6]\"\n");
     let s15_adv = emit_readable(s15, OptimizationLevel::Advanced);
     assert!(
-        s15_adv.contains("definitionVar") || s15_adv.contains("constVar"),
-        ".-__proto__ must prevent lowering"
+        s15_adv.contains("rt$constVar(") && !s15_adv.contains("definitionVar"),
+        ".-__proto__ must prevent lowering and emit constVar:\n{s15_adv}"
     );
 }
 
@@ -756,8 +757,8 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         ),
     ]);
     assert!(
-        adv_ifn[0].1.contains("definitionVar") || adv_ifn[0].1.contains("constVar"),
-        "Lazy chunk extending Var on IFn must disable startup lowering"
+        adv_ifn[0].1.contains("rt$constVar(") && !adv_ifn[0].1.contains("definitionVar"),
+        "Lazy chunk extending Var on IFn must disable startup lowering and emit constVar"
     );
 
     // Case B: lazy chunk extends Var on IDeref -> startup must NOT lower @#'f.
@@ -786,8 +787,8 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         ),
     ]);
     assert!(
-        adv_deref[0].1.contains("definitionVar") || adv_deref[0].1.contains("constVar"),
-        "Lazy chunk extending Var on IDeref must disable startup deref lowering"
+        adv_deref[0].1.contains("rt$constVar(") && !adv_deref[0].1.contains("definitionVar"),
+        "Lazy chunk extending Var on IDeref must disable startup deref lowering and emit constVar"
     );
 
     // Case C: lazy chunk extends js/Object on IDeref -> startup must NOT lower @#'x.
@@ -816,8 +817,8 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         ),
     ]);
     assert!(
-        adv_obj[0].1.contains("definitionVar") || adv_obj[0].1.contains("constVar"),
-        "Lazy chunk extending js/Object on IDeref must disable startup deref lowering"
+        adv_obj[0].1.contains("rt$constVar(") && !adv_obj[0].1.contains("definitionVar"),
+        "Lazy chunk extending js/Object on IDeref must disable startup deref lowering and emit constVar"
     );
 
     // Case D: lazy chunk does NOT extend Var/Object/default -> startup DOES lower and drops Var units.
@@ -1492,6 +1493,11 @@ fn const_var_late_extend_type_and_specify_after_warm_sites() {
         run(s_ext_deref),
         "\"[1000 :extended-deref :extended-deref :extended-deref 6]\"\n"
     );
+    let s_ext_deref_adv = emit_readable(s_ext_deref, OptimizationLevel::Advanced);
+    assert!(
+        s_ext_deref_adv.contains("rt$constVar(") && !s_ext_deref_adv.contains("definitionVar"),
+        "Late extend-type Var IDeref should still construct immutable #'f via constVar:\n{s_ext_deref_adv}"
+    );
 
     // 2. extend-type Var IFn applied AFTER Vars exist and call/apply sites are warm.
     let s_ext_ifn = r##"
@@ -1509,6 +1515,11 @@ fn const_var_late_extend_type_and_specify_after_warm_sites() {
         (pr-str [warm (call-v v 5) (apply-v v 5) (v 5) (@v 5)])
     "##;
     assert_eq!(run(s_ext_ifn), "\"[2000 105 105 105 6]\"\n");
+    let s_ext_ifn_adv = emit_readable(s_ext_ifn, OptimizationLevel::Advanced);
+    assert!(
+        s_ext_ifn_adv.contains("rt$constVar(") && !s_ext_ifn_adv.contains("definitionVar"),
+        "Late extend-type Var IFn should still construct immutable #'f via constVar:\n{s_ext_ifn_adv}"
+    );
 
     // 3. specify! IDeref and IFn on a constVar AFTER warm sites, plus with-meta preservation.
     let s_specify = r##"
