@@ -217,16 +217,20 @@ fn fixed_arity_keyword_map_set_redefined_and_unbound_vars_match_root_and_master(
               d3 (apply h-dyn [{:a 42}])
               _ (set! dyn fix-multi)
               d4 (safe #(apply h-dyn [1 2 3]))
-              ;; Unbound and nil-rooted Vars throw without realizing lazy tail
-              u-res (let [[n s] (bounded-lazy 0)
-                          r (safe #(apply h-unb 1 2 s))]
-                      [(first r) (boolean (re-find #"undefined" (second r))) @n])
-              n-res (let [[n s] (bounded-lazy 0)
-                          r (safe #(apply h-nil 1 2 s))]
-                      [(first r) (boolean (re-find #"null" (second r))) @n])]
+              ;; Unbound and nil-rooted Vars preserve master's errors (matching literal Var lowering)
+              u-res (let [r (safe #(apply h-unb 1 2 [3]))
+                          r-lit (safe #(apply #'unb 1 2 [3]))
+                          r-lazy (safe #(apply h-unb (map (fn [_] (throw (js/Error. "lazy-boom"))) [1])))
+                          r-nonseq (safe #(apply h-unb 42))]
+                      [(= r r-lit [:err "Cannot read properties of undefined (reading 'call')"])
+                       (= r-lazy [:err "lazy-boom"])
+                       (= r-nonseq [:err "42 is not ISeqable"])])
+              n-res (let [r (safe #(apply h-nil 1 2 [3]))
+                          r-lit (safe #(apply #'nil-root 1 2 [3]))]
+                      (= r r-lit [:err "Cannot read properties of null (reading 'call')"]))]
           (pr-str [fs-2 fm-ok fm-err kw-ok kw-err mp-ok mp-err st-ok st-err
                    d1 d2 d3 d4 u-res n-res]))"##),
-        "\"[true true true true true true true true true [[:v1 1 2 0] true] [[:v2 1 2 1] true] 42 [:err \\\"Invalid arity: 3\\\"] [:err true 0] [:err true 0]]\"\n"
+        "\"[true true true true true true true true true [[:v1 1 2 0] true] [[:v2 1 2 1] true] 42 [:err \\\"Invalid arity: 3\\\"] [true true true] true]\"\n"
     );
 }
 
