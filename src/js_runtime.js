@@ -13097,7 +13097,7 @@
     if (truth(fn)) { fn.call(null); return keyword(null, "ok"); }
     return keyword(null, "no-test");
   }
-  //@unit varPrototype requires: meta, Var, vars, varSym, varVal, wrapApply
+  //@unit varPrototype requires: meta, Var, vars, varSym, varVal, wrapSlots
   const varPrototype = (() => {
     let g = t => vars.has(t) ? t : null, d = t => t[varVal].call(null),
       p = {
@@ -13106,7 +13106,6 @@
         get val() { return g(this)[varVal]; },
         get sym() { return g(this)[varSym]; },
         get _meta() { return meta(this); },
-        apply: wrapApply,
         call(_s, ...a) { return d(this).call(null, ...a); },
         toString() { return "#'" + this.sym; }
       };
@@ -14613,20 +14612,23 @@
     },
     apply(_self, args) { return ifnApply(this, args); }
   }, "cljs$lang$kind$$LKEY", {value: 66}));
-  //@unit MetaFnCell.type effect: MetaFnCell requires: ifnPrototype, ifnValues, MetaFnCell, wrapApply
+  //@unit MetaFnCell.type effect: MetaFnCell requires: ifnPrototype, ifnValues, MetaFnCell, wrapSlots
   // MetaFnCell prototype (kind 46) on `ifnPrototype` with direct call and shared arity 0..21 dispatchers.
   {
     let d = t => t.afn$LKEY,
       c = function (_s, ...a) { return d(this).call(null, ...a); },
       p = MetaFnCell.prototype = Object.create(ifnPrototype, {
         cljs$lang$kind$$LKEY: {value: 46},
-        apply: {value: wrapApply},
         call: {value: c}
       });
     wrapSlots(p, c, d);
     ifnValues.set(p, p);
   }
-  //@unit wrapApply requires: apply, ifnApply, IndexedSeqCell
+  //@unit wrapSlots requires: apply, ifnApply, IndexedSeqCell
+  function wrapSlots(p, c, d) {
+    Object.defineProperties(p, {u$LKEY: {value: [c, d]}, apply: {value: wrapApply}});
+    for (let n = 22; n--; ) p["cljs$core$IFn$_invoke$arity$" + n] = wrapArity;
+  }
   function wrapApply(_s, a) {
     let u = this.u$LKEY;
     if (this.call !== u[0]) return ifnApply(this, a);
@@ -14636,10 +14638,6 @@
       : t.apply(w ? t : null, a);
   }
   function wrapArity(...a) { return a.length < 21 ? this.call(null, ...a) : apply(this.u$LKEY[1](this), ...a); }
-  function wrapSlots(p, c, d) {
-    Object.defineProperty(p, "u$LKEY", {value: [c, d]});
-    for (let n = 22; n--; ) p["cljs$core$IFn$_invoke$arity$" + n] = wrapArity;
-  }
   //@unit ifnApply requires: ifnMethods, ifnValues, ifnVariadics
   // Route >20-arg non-variadic IFn/Var/MetaFn apply through arity$21 (20 values + tail array),
   // skipping inherited arity$21 when the value defines its own IFn methods (e.g. specify!).
