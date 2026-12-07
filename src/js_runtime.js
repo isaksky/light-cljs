@@ -5822,7 +5822,7 @@
   function vectorTrie(items, hash = null, slice) {
     const cnt = items.length;
     if (cnt <= 32) return new VectorCell(null, cnt, 5, [], items, hash);
-    slice ??= (from, to) => items.slice(from, to);
+    slice ||= (from, to) => items.slice(from, to);
     const end = vectorTailOffset(cnt);
     // The frozen leaves, then each level of their parents up to the root.
     let nodes = [], shift = 5;
