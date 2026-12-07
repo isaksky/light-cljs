@@ -4621,15 +4621,16 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.throws(() => c.apply(vHeld, c.vector(1, 2, 3)), /Invalid arity: 3$/);
   }
 
-  // Unbound Var (undefined) and nil-rooted Var throw as on master without realizing tail.
+  // Unbound Var (undefined) and nil-rooted Var preserve master's errors (including
+  // tail realization / non-seq checks matching lowered literal Var calls).
   currentTarget = undefined;
-  const lzUnbound = makeCountedLazy(0);
-  assert.throws(() => c.apply(vHeld, 1, 2, lzUnbound.seq), /Cannot read properties of undefined \(reading 'call'\)/);
-  assert.equal(lzUnbound.count(), 0);
+  assert.throws(() => c.apply(vHeld, c.vector(1, 2)), /Cannot read properties of undefined \(reading 'call'\)/);
+  assert.throws(() => c.apply(vHeld, 1, 2, c.vector(3)), /Cannot read properties of undefined \(reading 'call'\)/);
+  assert.throws(() => c.apply(vHeld, makeCountedLazy(0).seq), /over-realized: 1/);
+  assert.throws(() => c.apply(vHeld, 42), /42 is not ISeqable/);
   currentTarget = null;
-  const lzNil = makeCountedLazy(0);
-  assert.throws(() => c.apply(vHeld, 1, 2, lzNil.seq), /Cannot read properties of null \(reading 'call'\)/);
-  assert.equal(lzNil.count(), 0);
+  assert.throws(() => c.apply(vHeld, c.vector(1, 2)), /Cannot read properties of null \(reading 'call'\)/);
+  assert.throws(() => c.apply(vHeld, 1, 2, c.vector(3)), /Cannot read properties of null \(reading 'call'\)/);
 
   // Self-referential Var hits stack overflow rather than hanging.
   let selfVar;

@@ -14799,7 +14799,7 @@
     if (!u || fn.call !== u[0]) return fn;
     if (n > 999) throw new RangeError();
     const r = u[1](fn);
-    if (r == null) r.call(null);
+    if (r == null) return fn;
     return typeof r === "object" && r !== fn ? unwrapFn(r, (n | 0) + 1) : r;
   }
   function applySlow(fn, ...args) {
