@@ -12435,9 +12435,10 @@
   //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, applyVar, kindHooks, MultiFn,
   //@ multiTarget, seq
   {
-    const p = MultiFn.prototype, c = p.call, a1 = (f, a, t, x) => (x = f?.cljs$lang$applyTo) ? applyVar(f, a, t, x) : apply(f, ...a, t);
-    p.cljs$lang$applyLazy$LKEY = 1;
-    kindHooks.applyMulti = (mf, a, t) => mf.call === c && [a1(multiTarget(mf, a1(mf.dispatch_fn, a, t = seq(t))), a, t)];
+    const a1 = (f, a, t, x) => (x = f?.cljs$lang$applyTo) ? applyVar(f, a, t, x) : apply(f, ...a, t);
+    MultiFn.prototype.call.cljs$lang$applyLazy$LKEY = 1;
+    kindHooks.applyMulti = (mf, a, t, d) => (typeof (d = mf.dispatch_fn) !== "function" || d.cljs$lang$applyTo)
+      && [a1(multiTarget(mf, a1(d, a, t = seq(t))), a, t)];
   }
   //@unit multiState requires: atoms, declarationJournal, reset
   function multiState(ref, value) {
@@ -12446,7 +12447,7 @@
     const transaction = declarationJournal;
     if (transaction && atoms.has(ref)) {
       const previous = ref.state;
-      transaction.push({undo: () => { ref.state = previous; }, redo: () => { ref.state = value; }, snapshot: () => { const saved = ref.state; return () => { ref.state = saved; }; }});
+      transaction.push({undo: () => ref.state = previous, redo: () => ref.state = value, snapshot: (s = ref.state) => () => ref.state = s});
     }
     return reset(ref, value);
   }
@@ -12608,7 +12609,7 @@
     // Bundle installation must not demand itself or later method declarations.
     if (!declarationJournal) demandMulti(mf);
     const mt = mf.method_table;
-    multiState(mt, assoc(deref(mt), dispatch, method)); return resetMultiCache(mf), mf;
+    return multiState(mt, assoc(deref(mt), dispatch, method)), resetMultiCache(mf), mf;
   };
   multiHooks.getMethod = (mf, dispatch) => {
     demandMulti(mf);
@@ -12621,8 +12622,8 @@
         best = bestMethod(mf, dispatch, toArray(mt), e => nth(e, 0), isa, (x, y) => multiPrefers(mf, x, y) || isa(x, y)),
         target = best ? nth(best, 1) : get(mt, mf.default_dispatch_val);
       if (!truth(target)) return null;
-      if (!equalPair(deref(dc), deref(dh))) { resetMultiCache(mf); continue; }
-      return multiState(mc, assoc(deref(mc), dispatch, target)), target;
+      if (equalPair(deref(dc), deref(dh))) return multiState(mc, assoc(deref(mc), dispatch, target)), target;
+      resetMultiCache(mf);
     }
   };
 
@@ -14164,7 +14165,7 @@
         call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
         call.cljs$lang$maxFixedArity = max;
         call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
-        patch("cljs$lang$applyLazy$LKEY", call[vk] = variadic[vk]);
+        call.cljs$lang$applyLazy$LKEY = call[vk] = variadic[vk];
         for (let a of fixedKeys) call[pre + (+a + 1)] = calls[a];
       } else if (strict && fixed === 1) {
         let k = +fixedKeys[0], fn = calls[k];
@@ -14811,7 +14812,7 @@
     let tail = args.pop(), a = fn.cljs$lang$applyTo, h;
     if (args.length > 3) tail = seq(tail);
     if (a) return applyVar(fn, args, tail, a);
-    if (typeof fn === "object" && tail && (h = fn.cljs$lang$applyLazy$LKEY) && (h = applyLazy(fn, args, tail, h))) return h[0];
+    if (typeof fn === "object" && tail && (h = fn.call?.cljs$lang$applyLazy$LKEY) && (h = applyLazy(fn, args, tail, h))) return h[0];
     const v = args.concat(toArray(tail)), n = v.length;
     return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
   }

@@ -179,7 +179,8 @@
          opts {:rounds 11
                :levels ["none" "advanced"]
                :scale 1.0
-               :only nil}]
+               :only nil
+               :allow-same-probe false}]
     (cond
       (nil? a) opts
       (= a "--base")   (recur (rest more) (assoc opts :base (str (fs/absolutize (first more)))))
@@ -188,6 +189,7 @@
       (= a "--levels") (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
       (= a "--scale")  (recur (rest more) (assoc opts :scale (parse-double (first more))))
       (= a "--only")   (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
+      (= a "--allow-same-probe") (recur more (assoc opts :allow-same-probe true))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
 (defn scaled-n [n scale]
@@ -333,7 +335,7 @@
                   chk (parse-long chk-s)]
               [id {:n n :ms ms :ns-per-call (/ (* ms 1e6) (double n)) :chk chk}])))))
 
-(defn verify-embedded-runtime! [tmp-dir base-bin branch-bin]
+(defn verify-embedded-runtime! [tmp-dir base-bin branch-bin allow-same-probe?]
   (let [src-dir (fs/path tmp-dir "probe-src")
         _ (fs/create-dirs (fs/path src-dir "probe"))
         probe-src
@@ -360,10 +362,11 @@
             (let [b0 (run-probe "base" base-bin lvl)
                   b1 (run-probe "branch" branch-bin lvl)]
               (log (format "Runtime embed probe (%s): base=%s | branch=%s" lvl b0 b1))
-              (when-not (= b0 "[\"over-realized\" \"over-realized\"]")
-                (throw (ex-info (str "Base binary unexpected probe output at " lvl ": " b0) {})))
-              (when-not (= b1 "[[1 0] [:k 0]]")
-                (throw (ex-info (str "Branch binary unexpected probe output at " lvl ": " b1) {})))
+              (when-not allow-same-probe?
+                (when-not (= b0 "[\"over-realized\" \"over-realized\"]")
+                  (throw (ex-info (str "Base binary unexpected probe output at " lvl ": " b0) {})))
+                (when-not (= b1 "[[1 0] [:k 0]]")
+                  (throw (ex-info (str "Branch binary unexpected probe output at " lvl ": " b1) {}))))
               [lvl {:base b0 :branch b1}])))))
 
 (defn stats [xs]
@@ -423,7 +426,7 @@
             (throw (ex-info "Both --base and --branch must be executable binaries" {})))
         tmp-dir (fs/create-temp-dir {:prefix "light-cljs-apply-cmp-"})]
     (try
-      (let [probe (verify-embedded-runtime! tmp-dir base-bin branch-bin)
+      (let [probe (verify-embedded-runtime! tmp-dir base-bin branch-bin (:allow-same-probe opts))
             load0 (load-average)
             _ (log (format "Compiling base (%s) and branch (%s) at %s (load %.2f)..."
                            (subs (sha256-file base-bin) 0 16)
