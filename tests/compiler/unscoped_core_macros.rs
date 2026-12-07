@@ -383,7 +383,7 @@ fn rejected_core_macro_calls_report_the_definitions_errors() {
         ("(if-let [a 1])", "if-let: Error: Unsupported macro result undefined at $[2][2][2]; definition compiler_core_macros.cljs:49:1".into()),
         ("(if-not 1 2 3 4)", "if-not: Error: Invalid arity: 6; definition compiler_core_macros.cljs:24:1".into()),
         ("(memfn)", "memfn: Error: Unsupported macro result undefined at $[2][2][0]; definition compiler_core_macros.cljs:207:1".into()),
-        ("(unchecked-max)", "unchecked-max: Error: Unsupported macro result undefined at $[1][1]; definition compiler_core_macros.cljs:258:1".into()),
+        ("(unchecked-max)", "unchecked-max: Error: Invalid arity: 2; definition compiler_core_macros.cljs:258:1".into()),
         ("(dotimes [a] 1)", "dotimes: Error: dotimes requires exactly two binding forms; definition compiler_core_macros.cljs:160:1".into()),
         ("(cond-> 1 2)", "cond->: Error: conditional threading requires test/step pairs; definition compiler_core_macros.cljs:120:1".into()),
         ("(selector {:select nil})", "selector: Error: form must contain at least one of :select :excess :missing :all; definition compiler_core_macros.cljs:282:1".into()),
