@@ -192,15 +192,18 @@ fn variadic_ifn_apply_preserves_receiver_and_raw_self_over_20_args_at_every_leve
                       lead-counts))
                   (mk-tails)))
               ;; For spied targets, check raw (this, self) on every path that
-              ;; enters `.call` (especially all >20-arg paths from pellet 1240).
+              ;; enters `.call`. When `all-arities?` is true (direct variadic
+              ;; IFn targets including specify! on Var/MetaFn), check both
+              ;; <=20 and >20; for Var-wrapped targets, check >20 (compiled
+              ;; methods rebind `self = this` on Var direct-call <=20).
               check-spied
-              (fn [f expected-receiver]
+              (fn [f expected-receiver all-arities?]
                 (every?
                   (fn [[_ tail tlen t0 t1]]
                     (every?
                       (fn [lc]
                         (let [total (+ lc tlen)]
-                          (if (<= total 20)
+                          (if (if all-arities? (< total 2) (<= total 20))
                             true
                             (do
                               (reset! last-seen :none)
@@ -251,13 +254,21 @@ fn variadic_ifn_apply_preserves_receiver_and_raw_self_over_20_args_at_every_leve
                 (= (apply dt-over [9]) [:f1 :over true :over 9])
                 (= (apply dt-over 1 [2 3]) [:f3 :over true :over 1 2 3])
                 (= (apply dt-over 1 '(2 3)) [:f3 :over true :over 1 2 3])
-                (= (apply dt-over 0 1 2 vec30) [:var :over true :over 0 1 31])
-                (= (apply dt-over 0 1 2 list30) [:var :over true :over 0 1 31])
-                (= (apply dt-over 0 1 2 3 list30) [:var :over true :over 0 1 32])
-                (= (apply dt-over 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 nil)
-                   [:var :over true :over 0 1 19])
-                (= (apply v-over 0 1 2 vec30) [:var :over true :over 0 1 31])
-                (= (apply v-over 0 1 2 list30) [:var :over true :over 0 1 31]))]
+                (every?
+                  (fn [[_ tail tlen t0 t1]]
+                    (every?
+                      (fn [lc]
+                        (let [total (+ lc tlen)]
+                          (if (or (< total 2) (= total 3))
+                            true
+                            (let [ea (if (>= lc 1) 0 t0)
+                                  eb (if (>= lc 2) 1 (if (= lc 1) t0 t1))]
+                              (and (= (call-with-lead dt-over lc tail)
+                                      [:var :over true :over ea eb (- total 2)])
+                                   (= (call-with-lead v-over lc tail)
+                                      [:var :over true :over ea eb (- total 2)]))))))
+                      lead-counts))
+                  (mk-tails)))]
           (pr-str
             [(check-target reify-var [:reify true nil])
              (check-target reify-var-meta [:reify true {:m :re}])
@@ -276,16 +287,16 @@ fn variadic_ifn_apply_preserves_receiver_and_raw_self_over_20_args_at_every_leve
              (check-target v-sp [:sp true])
              (check-target sp-var [:sp-v true])
              (check-target sp-mf [:sp-mf true])
-             (check-spied spy-reify spy-reify)
-             (check-spied spy-dt spy-dt)
-             (check-spied spy-rec spy-rec)
-             (check-spied spy-host spy-host)
-             (check-spied spy-sp spy-sp)
-             (check-spied spy-sp-var spy-sp-var)
-             (check-spied spy-sp-mf spy-sp-mf)
-             (check-spied v-spy-dt spy-dt)
-             (check-spied mv-spy-dt spy-dt)
-             (check-spied mf-spy-dt spy-dt)
+             (check-spied spy-reify spy-reify true)
+             (check-spied spy-dt spy-dt true)
+             (check-spied spy-rec spy-rec true)
+             (check-spied spy-host spy-host true)
+             (check-spied spy-sp spy-sp true)
+             (check-spied spy-sp-var spy-sp-var true)
+             (check-spied spy-sp-mf spy-sp-mf true)
+             (check-spied v-spy-dt spy-dt false)
+             (check-spied mv-spy-dt spy-dt false)
+             (check-spied mf-spy-dt spy-dt false)
              pellet-cases-ok
              over-ok]))"##),
         "\"[true true true true true true true true true true true true true true true true true true true true true true true true true true true true true]\"\n"
@@ -364,6 +375,9 @@ fn unchanged_plain_fixed_arity_errors_and_lazy_counts_at_every_level() {
              (= (apply fo [5 6]) [:f2 :fo :fo 5 6])
              (= (safe #(apply fo vec30)) [:err "Invalid arity: 30"])
              ;; Plain / Var / MetaFn strict `this` handling (matches master)
+             (= (vec (strict-plain 1 2 3)) [true false 3 1 3])
+             (= (vec (v-plain 1 2 3)) [true false 3 1 3])
+             (= (vec (mf-plain 1 2 3)) [true false 3 1 3])
              (= (vec (apply v-plain [1 2 3])) [true false 3 1 3])
              (= (vec (apply mf-plain [1 2 3])) [true false 3 1 3])
              (= (vec (apply strict-plain vec30)) [false true 30 0 29])
@@ -383,6 +397,6 @@ fn unchanged_plain_fixed_arity_errors_and_lazy_counts_at_every_level() {
              (= [r1 @rn1] [[1 2 0] @ref-n])
              (= [r2 @rn2] [[1 2 0] @ref-n])
              (= [r3 @rn3] [[1 2 0] @ref-n])]))"##),
-        "\"[true true true true true true true true true true true true true true true true true true true true true true true true true true true]\"\n"
+        "\"[true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true]\"\n"
     );
 }
