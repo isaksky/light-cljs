@@ -509,7 +509,8 @@ fn literal_apply_var_lowered_at_advanced_matches_held_var() {
           (pr-str [(= r-lit r-root [1 2 0]) (= @n1 @n2)]))
     "##;
     assert_eq!(run(literal_only), "\"[true true]\"\n");
-    let program = light_cljs::analyze(literal_only, &light_cljs::parse(literal_only).unwrap()).unwrap();
+    let program =
+        light_cljs::analyze(literal_only, &light_cljs::parse(literal_only).unwrap()).unwrap();
     let adv_js = light_cljs::prepare_application(
         &program,
         light_cljs::ApplicationOptions::new(light_cljs::OptimizationLevel::Advanced),
