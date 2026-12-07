@@ -906,6 +906,8 @@
   function transientDead() { throw new Error("Transient used after persistent!"); }
   //@unit emptyChunk
   function emptyChunk() { throw new Error("-drop-first of empty chunk"); }
+  //@unit expectedType
+  function expectedType(name) { throw new Error("Expected " + name); }
   //@unit fieldComparisons
   // Whether the classes' comparisons and hashes by their fields hold
   // (`classEquiv`, `vectorHash`, `mapEquiv`, light-cljs-1014), and a sorted
@@ -1509,7 +1511,7 @@
   //@unit outOfBounds
   const outOfBounds = () => { throw new Error("Index out of bounds"); };
 
-  //@unit keywordPrototype requires: get, invalidArity, keywordOf, objectEquiv
+  //@unit keywordPrototype requires: expectedType, get, invalidArity, keywordOf, objectEquiv
   // A keyword called as a function is `get` of its argument by itself
   // (upstream's `-invoke`); it reads its own `fqn`, no store. Its `IFn`
   // arity entries, which `apply` calls, are its `call`, so that an
@@ -1520,7 +1522,7 @@
     equiv(other) { return objectEquiv(this, other); },
     apply(_self, args) { return this.call(null, ...Array.from(args)); },
     call(_self, collection, notFound) {
-      if (keywordOf(this) === undefined) throw new Error("Expected keyword");
+      if (keywordOf(this) === undefined) expectedType("keyword");
       switch (arguments.length) {
         case 2: return get(collection, this);
         case 3: return get(collection, this, notFound);
@@ -1532,7 +1534,7 @@
     toJSON() { const {ns$LKEY: _n, name$LKEY: _m, fqn$LKEY: _f, hash$LKEY: _h, ...json} = this; return json; },
     toString() {
       const value = keywordOf(this);
-      if (!value) throw new Error("Expected keyword");
+      if (!value) expectedType("keyword");
       return ":" + value.fqn$LKEY;
     }
   });
@@ -1545,12 +1547,12 @@
   KeywordValue.prototype.cljs$lang$kind$$LKEY = 20;
   KeywordCell.prototype = KeywordValue.prototype;
 
-  //@unit symbolPrototype requires: get, invalidArity, objectEquiv, symbolOf
+  //@unit symbolPrototype requires: expectedType, get, invalidArity, objectEquiv, symbolOf
   const symbolPrototype = Object.freeze({
     equiv(other) { return objectEquiv(this, other); },
     apply(_self, args) { return this.call(null, ...Array.from(args)); },
     call(_self, collection, notFound) {
-      if (symbolOf(this) === undefined) throw new Error("Expected symbol");
+      if (symbolOf(this) === undefined) expectedType("symbol");
       switch (arguments.length) {
         case 2: return get(collection, this);
         case 3: return get(collection, this, notFound);
@@ -1560,7 +1562,7 @@
     toJSON() { const {ns$LKEY: _n, name$LKEY: _m, str$LKEY: _s, hash$LKEY: _h, meta$LKEY: _t, ...json} = this; return json; },
     toString() {
       const value = symbolOf(this);
-      if (!value) throw new Error("Expected symbol");
+      if (!value) expectedType("symbol");
       return value.str$LKEY;
     }
   });
@@ -12441,13 +12443,20 @@
   // A multimethod is a class of the class layout, kind 41 (`multiFns`,
   // light-cljs-1013).
   MultiFn.prototype.cljs$lang$kind$$LKEY = 41;
-  //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, fieldComparisons, kindHooks,
-  //@ MultiFn, multiTarget, seq
-  MultiFn.prototype.call.lazy$LKEY = 1;
-  kindHooks.applyMulti = (mf, a, t, k, d) =>
-    (!fieldComparisons.on || ((k = t.cljs$lang$kind$$LKEY) !== 1 && (k | 1) !== 13))
-      && (typeof (d = mf.dispatch_fn) !== "function" || d.cljs$lang$applyTo)
-      && [apply(multiTarget(mf, apply(d, ...a, t = seq(t))), ...a, t)];
+  //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, applyTo, boundedCount, cons,
+  //@ kindHooks, MultiFn, multiTarget, seq
+  {
+    const a1 = (f, a, t, x) => {
+      if (!(x = f?.cljs$lang$applyTo)) return apply(f, ...a, t);
+      let l = t, m = a.length, i = m, n = f.cljs$lang$maxFixedArity;
+      while (i--) l = cons(a[i], l);
+      return (i = m + boundedCount(n + 1 - m, t)) <= n ? applyTo(f, i, l) : x.call(f, l);
+    };
+    MultiFn.prototype.call.lazy$LKEY = 1;
+    kindHooks.applyMulti = (mf, a, t, d) =>
+      (typeof (d = mf.dispatch_fn) !== "function" || d.cljs$lang$applyTo)
+        && [a1(multiTarget(mf, a1(d, a, t = seq(t))), a, t)];
+  }
   //@unit multiState requires: atoms, declarationJournal, reset
   function multiState(ref, value) {
     // Journal compiler declaration table/cache writes for failed bundles and
@@ -14201,14 +14210,13 @@
     return value;
   }
   //@unit installMethods.apply effect: installMethods when: apply requires: boundedCount, cons,
-  //@ fieldComparisons, ifnMethods, ifnVariadics, kindHooks, typeHooks
+  //@ ifnMethods, ifnVariadics, kindHooks, typeHooks
   // Compiled variadic methods always emit `fnApplyTo`, which installs
   // `typeHooks.applyTo` whenever `installMethods.apply` is active; calling
   // through `typeHooks.applyTo` avoids pulling `fnApplyTo` into programs with
   // `installMethods` + `apply` that define no variadic functions.
-  kindHooks.applyIFn = (fn, a, t, k, h, v, d, f, x, m) => {
-    if ((!fieldComparisons.on || ((k = t.cljs$lang$kind$$LKEY) !== 1 && (k | 1) !== 13))
-      && (h = ifnMethods(fn)) && (v = ifnVariadics.get(h)) && (d = v[0].cljs$lang$applyTo?.delegate$LKEY)
+  kindHooks.applyIFn = (fn, a, t, h, v, d, f, x, m) => {
+    if ((h = ifnMethods(fn)) && (v = ifnVariadics.get(h)) && (d = v[0].cljs$lang$applyTo?.delegate$LKEY)
       && (m = a.length) + boundedCount((x = Math.max(f = v[1], ...Object.keys(h))) + 1 - m, t) > x) {
       while (m--) t = cons(a[m], t);
       return [typeHooks.applyTo(d, f, t, fn)];
@@ -14835,7 +14843,7 @@
       const fixed = fn.cljs$lang$maxFixedArity, n = m + boundedCount(fixed + 1 - m, tail);
       return n <= fixed ? applyTo(fn, n, l) : a.call(fn, l);
     }
-    if (typeof fn === "object" && tail && (h = fn.call) && (h = h.lazy$LKEY ? kindHooks.applyMulti : h.cljs$lang$applyTo && kindHooks.applyIFn) && (h = h(fn, args, tail))) return h[0];
+    if (typeof fn === "object" && tail && (!fieldComparisons.on || ((m = tail.cljs$lang$kind$$LKEY) !== 1 && (m | 1) !== 13)) && (h = fn.call) && (h = h.lazy$LKEY ? kindHooks.applyMulti : h.cljs$lang$applyTo && kindHooks.applyIFn) && (h = h(fn, args, tail))) return h[0];
     const v = args.concat(toArray(tail)), n = v.length;
     return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
   }
