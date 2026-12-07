@@ -376,6 +376,12 @@ fn host_extend_protocol_js_array_and_deftype_boundary_at_every_level() {
         (extend-type ExtendedD
           IFn
           (-invoke ([this a] [:ext (.-x this) (undefined? a) a])))
+        (def SubD
+          (let [ctor (js/eval "(function(Base) { function SubD(x) { this.x = x; } SubD.prototype = Object.create(Base.prototype); SubD.prototype.constructor = SubD; return SubD; })")]
+            (ctor ExtendedD)))
+        (extend-type SubD
+          IFn
+          (-invoke ([this a] [:sub (.-x this) (undefined? a) a])))
         (extend-protocol IFn
           array
           (-invoke ([a x] [:p-arr (alength a) x]))
@@ -386,7 +392,8 @@ fn host_extend_protocol_js_array_and_deftype_boundary_at_every_level() {
         (let [arr #js [1 2]
               dt (js/Date. 500)
               id (InlineD. 1)
-              ed (ExtendedD. 2)]
+              ed (ExtendedD. 2)
+              sd (SubD. 3)]
           (pr-str
             [(safe #(-invoke arr))
              (-invoke arr :a)
@@ -400,14 +407,17 @@ fn host_extend_protocol_js_array_and_deftype_boundary_at_every_level() {
              (safe #(-invoke dt))
              (-invoke dt :c)
              (safe #(-invoke dt :c :d))
-             ;; deftype single fixed IFn (both inline and extend-type) stays unchecked
+             ;; deftype single fixed IFn (inline, extend-type, and JS subclass of deftype) stays unchecked
              (id)
              (id 10)
              (id 10 20)
              (ed)
              (ed 10)
-             (ed 10 20)]))"##),
-        "\"[[:err \\\"Invalid arity: 0\\\"] [:p-arr 2 :a] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 0\\\"] [:p-str \\\"x\\\" :b] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 0\\\"] [:p-date 500 :c] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 0\\\"] [:p-date 500 :c] [:err \\\"Invalid arity: 2\\\"] [:inline 1 true nil] [:inline 1 false 10] [:inline 1 false 10] [:ext 2 true nil] [:ext 2 false 10] [:ext 2 false 10]]\"\n"
+             (ed 10 20)
+             (sd)
+             (sd 10)
+             (sd 10 20)]))"##),
+        "\"[[:err \\\"Invalid arity: 0\\\"] [:p-arr 2 :a] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 0\\\"] [:p-str \\\"x\\\" :b] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 0\\\"] [:p-date 500 :c] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 0\\\"] [:p-date 500 :c] [:err \\\"Invalid arity: 2\\\"] [:inline 1 true nil] [:inline 1 false 10] [:inline 1 false 10] [:ext 2 true nil] [:ext 2 false 10] [:ext 2 false 10] [:sub 3 true nil] [:sub 3 false 10] [:sub 3 false 10]]\"\n"
     );
 
     // extend-type js/Array IFn (callable both directly and via -invoke)
