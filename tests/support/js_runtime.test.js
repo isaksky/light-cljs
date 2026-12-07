@@ -4842,3 +4842,31 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   console.log('vector_from_array_upfront_hash');
 }
+
+// light-cljs-1227: UUIDCell accessors live on uuidPrototype rather than per-instance defineProperties
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+  const u1 = c.uuid('550E8400-E29B-41D4-A716-446655440000');
+  const u2 = c.uuid('550e8400-e29b-41d4-a716-446655440000');
+  assert.equal(Object.hasOwn(u1, 'uuid'), false);
+  assert.equal(Object.hasOwn(u1, '__hash'), false);
+  assert.deepEqual(Object.keys(u1), ['uuid$LKEY', 'hash$LKEY']);
+  assert.equal(JSON.stringify(u1), '{}');
+  assert.equal(u1.uuid, '550e8400-e29b-41d4-a716-446655440000');
+  assert.equal(u1.__hash, null);
+  assert.equal(c.equal(u1, u2), true);
+  assert.throws(() => { 'use strict'; u1.uuid = 'other'; }, TypeError);
+  u1.__hash = 74;
+  assert.equal(u1.__hash, 74);
+  assert.equal(c.hash(u1), 74);
+  u1.__hash = null;
+  assert.equal(c.hash(u1), c.hash(u1.uuid));
+  assert.equal(u1.__hash, c.hash(u1.uuid));
+  const forged = Object.create(c.UUID.prototype);
+  assert.equal(c.isUuid(forged), false);
+  assert.equal(forged.uuid, undefined);
+  assert.equal(forged.__hash, undefined);
+
+  console.log('uuid_prototype_accessors');
+}
