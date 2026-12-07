@@ -77,7 +77,13 @@
    {:id "apply-var-held-variadic" :ref "apply-direct-variadic" :group :apply :n 100000 :warmup 5000 :uses-data true
     :let-bind "vv (:fv var-data) t3 [7 13 19]" :body "(apply vv i t3)"}
    {:id "apply-var-lit-variadic"  :ref "apply-direct-variadic" :group :apply :n 10000 :warmup 1000
-    :let-bind "t3 [7 13 19]"      :body "(apply #'fv i t3)"}])
+    :let-bind "t3 [7 13 19]"      :body "(apply #'fv i t3)"}
+
+   ;; Escaping literal Var in a loop (not lowered by 1228; pools symbol at advanced)
+   {:id "var-escape-call-1"       :ref "direct-1"        :group :var-escape :n 100000 :warmup 10000 :uses-escape true
+    :body "(escape-call #'f1 i)"}
+   {:id "var-escape-sym-hash"     :ref "direct-1"        :group :var-escape :n 100000 :warmup 10000 :uses-escape true
+    :body "(escape-hash #'f1)"}])
 
 (def case-by-id (into {} (map (juxt :id identity) cases)))
 
@@ -126,7 +132,7 @@
 (defn scaled-n [n scale]
   (max 100 (long (Math/round (* (double n) (double scale))))))
 
-(defn common-header [ns-name include-data?]
+(defn common-header [ns-name include-data? include-escape?]
   (str
     "(ns " ns-name ")\n"
     "(def seed 1)\n"
@@ -138,6 +144,11 @@
     "(defn fv [a b & more] (+ a b (if more (first more) 0)))\n"
     (when include-data?
       "(def var-data {:f0 #'f0 :f1 #'f1 :f2 #'f2 :f3 #'f3 :fv #'fv})\n")
+    (when include-escape?
+      (str "(def escape-call (fn [v a] (v a)))\n"
+           "(when (= (.-length js/process.argv) 999) (set! escape-call (fn [_ a] (+ a 1))))\n"
+           "(def escape-hash (fn [v] (hash (.-sym v))))\n"
+           "(when (= (.-length js/process.argv) 999) (set! escape-hash (fn [_] 0)))\n"))
     "(defn report [id n warmup f]\n"
     "  (let [w (f warmup)\n"
     "        t0 (js/performance.now)\n"
@@ -158,7 +169,7 @@
   (let [ns-name (str "var-bench.iso-" (str/replace (:id c) #"[^a-zA-Z0-9_-]" "-"))
         n (scaled-n (:n c) scale)
         w (scaled-n (:warmup c) scale)]
-    (str (common-header ns-name (:uses-data c))
+    (str (common-header ns-name (:uses-data c) (:uses-escape c))
          "(report \"" (:id c) "\" " n " " w " " (case-fn-src c) ")\n")))
 
 (defn mixed-ns-source [selected-cases scale]
@@ -168,7 +179,7 @@
                        (case-fn-src c) "))\n"))
         fwd-calls (str/join "\n    " (for [c selected-cases] (str "(run-" (:id c) ")")))
         rev-calls (str/join "\n    " (for [c (reverse selected-cases)] (str "(run-" (:id c) ")")))]
-    (str (common-header "var-bench.mixed" true)
+    (str (common-header "var-bench.mixed" true (boolean (some :uses-escape selected-cases)))
          (apply str fn-defs)
          "(let [ord (aget js/process.argv 2)]\n"
          "  (if (= ord \"rev\")\n"

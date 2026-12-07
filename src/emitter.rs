@@ -342,6 +342,9 @@ pub(crate) struct Application<'a> {
     /// of emitting a separate `filterSeq`/`removeSeq`.
     pub keeps_full_filter: bool,
     pub keeps_full_remove: bool,
+    /// At `Advanced`: `ExprKind::Var` symbol literals whose symbol is hoisted
+    /// into the constant table (repeated scope or shared spelling).
+    pub pooled_var_symbols: Option<&'a HashSet<NamedLiteralId>>,
     /// At `Advanced`: calls that name the method they run, and definitions
     /// that bind each method to an entry of its own (`crate::call_shapes`).
     pub shapes: Option<&'a CallShapes>,
@@ -2564,6 +2567,8 @@ struct Emitter<'a, 's> {
     /// At `Advanced`: whether full `filter` / `remove` are already kept.
     keeps_full_filter: bool,
     keeps_full_remove: bool,
+    /// At `Advanced`: `ExprKind::Var` symbol literals hoisted into the constant table.
+    pooled_var_symbols: Option<&'a HashSet<NamedLiteralId>>,
     /// The output-level cells used so far: the core runtime name and the
     /// direct read that initializes `core$<name>`.
     core_cells: Vec<(&'static str, RuntimeName)>,
@@ -2921,6 +2926,8 @@ impl<'a, 's> Emitter<'a, 's> {
                 || application.is_some_and(|application| application.keeps_full_filter),
             keeps_full_remove: direct.is_none()
                 || application.is_some_and(|application| application.keeps_full_remove),
+            pooled_var_symbols: direct
+                .and_then(|_| application.and_then(|app| app.pooled_var_symbols)),
             core_cells: Vec::new(),
             constants: direct.map(|_| {
                 let slice_id = setup.constant_slice;
@@ -9636,17 +9643,14 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.output.push_str("(() => ");
                 self.without_operands(|emitter| emitter.value(*value));
                 self.output.push_str(", ");
-                self.rt(RuntimeName::export("symbol"));
-                self.output.push('(');
-                let literal = &self.program.named_literals[symbol.0];
-                if let Some(namespace) = literal.namespace {
-                    self.string(namespace);
+                if self
+                    .pooled_var_symbols
+                    .is_some_and(|symbols| symbols.contains(symbol))
+                {
+                    self.named_literal(*symbol, true);
                 } else {
-                    self.output.push_str("null");
+                    self.construct_named(*symbol, true);
                 }
-                self.output.push_str(", ");
-                self.string(literal.name);
-                self.output.push(')');
                 if let Some(metadata) = metadata {
                     self.output.push_str(", ");
                     self.value(*metadata);
@@ -9657,6 +9661,7 @@ impl<'a, 's> Emitter<'a, 's> {
                     }
                     self.output
                         .push_str(", globalThis.__lightCompilerVarMetadata(");
+                    let literal = &self.program.named_literals[symbol.0];
                     let namespace = literal
                         .namespace
                         .map(|id| String::from_utf16_lossy(&self.program.strings[id.0]))
