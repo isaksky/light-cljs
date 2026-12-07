@@ -4,8 +4,7 @@ use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, compile_namespace_with_macros, compile_with_macros};
 use std::io::Write;
 use std::process::{Command, Stdio};
-const ORIGINAL: &str =
-    include_str!("../../research/clojurescript/src/test/cljs/cljs/invoke_test.cljs");
+const ORIGINAL_PATH: &str = "clojurescript/src/test/cljs/cljs/invoke_test.cljs";
 fn quote(value: &str) -> String {
     format!(
         "\"{}\"",
@@ -50,6 +49,9 @@ fn node(source: &str) -> String {
 #[test]
 #[ignore = "exact unchanged optimizer source with genuine pin Closure dependency profile"]
 fn unchanged_invoke_fixture_preserves_its_original_declared_call_failure() {
+    let Some(original) = crate::research::read_to_string(ORIGINAL_PATH) else {
+        return;
+    };
     let loader =
         std::fs::read_to_string(std::env::var("LIGHT_INVOKE_SCOPE_LOADER").unwrap()).unwrap();
     let root = std::path::PathBuf::from(std::env::var("LIGHT_INVOKE_SCOPE_ARTIFACTS").unwrap());
@@ -64,7 +66,7 @@ fn unchanged_invoke_fixture_preserves_its_original_declared_call_failure() {
     for lifecycle in ["fresh", "reused"] {
         let sources = root.join(lifecycle);
         std::fs::create_dir_all(sources.join("cljs")).unwrap();
-        std::fs::write(sources.join("cljs/invoke_test.cljs"), ORIGINAL).unwrap();
+        std::fs::write(sources.join("cljs/invoke_test.cljs"), &original).unwrap();
         let mut fresh = MacroHost::new();
         let host = if lifecycle == "fresh" {
             &mut fresh

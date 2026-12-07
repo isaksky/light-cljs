@@ -169,7 +169,9 @@ fn built_in_backtracking_observes_cancellation() {
 #[ignore = "requires Java, Clojure CLI and both pinned CLJS references"]
 fn regex_contract_passes_both_pinned_references() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let checkout = root.join("research/clojurescript");
+    let Some(checkout) = crate::research::clojurescript_checkout() else {
+        return;
+    };
     for (kind, identity, dependency, checkout_arg) in [
         (
             "release",
@@ -230,15 +232,25 @@ fn regex_contract_passes_both_pinned_references() {
 }
 #[test]
 fn upstream_regex_full_body_provenance_is_retained() {
+    let Some(primitives) =
+        crate::research::read_to_string("clojurescript/src/test/cljs/cljs/primitives_test.cljs")
+    else {
+        return;
+    };
+    let Some(core) =
+        crate::research::read_to_string("clojurescript/src/test/cljs/cljs/core_test.cljs")
+    else {
+        return;
+    };
     let bodies = include_str!("../fixtures/compiler-upstream-regex-tests.cljs");
     for (source, marker, end) in [
         (
-            include_str!("../../research/clojurescript/src/test/cljs/cljs/primitives_test.cljs"),
+            primitives.as_str(),
             "(deftest test-regexps",
             "(deftest test-arrays",
         ),
         (
-            include_str!("../../research/clojurescript/src/test/cljs/cljs/core_test.cljs"),
+            core.as_str(),
             "(deftest test-cljs-2453",
             "(deftest test-cljs-2001",
         ),

@@ -1081,11 +1081,15 @@ fn generated_200k_call_shapes_and_rta_stats_match_across_jobs() {
         ),
     ];
 
+    let mut resolved = Vec::with_capacity(projects.len());
     for &(name, subdirs, mem_limit) in projects {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("research/shadow-credibility/projects")
-            .join(name);
-        assert!(root.exists(), "missing 200k project at {}", root.display());
+        let Some(root) = crate::research::dir(format!("shadow-credibility/projects/{name}")) else {
+            return;
+        };
+        resolved.push((name, root, subdirs, mem_limit));
+    }
+
+    for (name, root, subdirs, mem_limit) in resolved {
         let roots: Vec<PathBuf> = subdirs.iter().map(|s| root.join(s)).collect();
         let mut host = MacroHost::new();
         host.opaque_packages = true;

@@ -419,7 +419,9 @@ fn verbatim_pinned_upstream_string_api_and_capitalization_property_execute() {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn full_upstream_bodies_pass_both_pinned_cljs_references() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let checkout = root.join("research/clojurescript");
+    let Some(checkout) = crate::research::clojurescript_checkout() else {
+        return;
+    };
     let revision = "a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e";
     let mut seeded_samples = None;
     for (kind, identity, dependency, checkout_arg) in [

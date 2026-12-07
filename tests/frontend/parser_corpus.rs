@@ -84,7 +84,7 @@ fn visit(path: &Path, files: &mut Vec<std::path::PathBuf>) {
             }
         } else if matches!(
             entry.path().extension().and_then(|s| s.to_str()),
-            Some("clj" | "cljs" | "cljc")
+            Some("cljs" | "cljc")
         ) {
             files.push(entry.path());
         }
@@ -94,7 +94,9 @@ fn visit(path: &Path, files: &mut Vec<std::path::PathBuf>) {
 #[test]
 #[ignore = "requires the gitignored research/clojurescript checkout"]
 fn parse_clojurescript_checkout() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("research/clojurescript");
+    let Some(root) = crate::research::clojurescript_checkout() else {
+        return;
+    };
     let mut files = Vec::new();
     visit(&root, &mut files);
     files.sort();

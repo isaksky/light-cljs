@@ -121,9 +121,9 @@ fn reference_node(script: &str) -> String {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn equality_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let checkout = std::env::var_os("LIGHT_CLJS_REFERENCE_CHECKOUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("research/clojurescript"));
+    let Some(checkout) = crate::research::clojurescript_checkout() else {
+        return;
+    };
     let fixtures = format!("{FIXTURES}\n{KEYWORD_MAP_FIXTURES}");
     let cases: Vec<_> = fixtures
         .lines()
