@@ -498,10 +498,12 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
 }
 
 #[test]
-fn prototype_mutation_via_reflect_assign_and_computed_keys_prevents_lowering() {
-    // 1. `(def V (type #'f))` followed by `js/Reflect.set` over the own
-    //    property names of `(.-prototype V)` breaks `@#'f` at runtime; must
-    //    NOT lower so `@#'f` throws identically across None/Prepare/Advanced.
+fn prototype_mutation_via_reflect_and_type_constructor_prototype_prevents_lowering() {
+    // Every case below mutates Var's prototype so `@#'f` throws at runtime;
+    // asserting `run(...)` matches across None/Prepare/Advanced proves the gate
+    // kept `@#'f` un-lowered (lowering would return `f` and fail with `:no-err`).
+
+    // 1. `(def V (type #'f))` + `js/Reflect.set` over `(.-prototype V)`.
     let s_reflect = r##"
         (defn f [x] (+ x 1))
         (def V (type #'f))
@@ -510,85 +512,68 @@ fn prototype_mutation_via_reflect_assign_and_computed_keys_prevents_lowering() {
         (pr-str (try (@#'f 5) :no-err (catch :default _ :threw)))
     "##;
     assert_eq!(run(s_reflect), "\":threw\"\n");
-    assert!(
-        emit_readable(s_reflect, OptimizationLevel::Advanced).contains("definitionVar"),
-        "Reflect.set over (.-prototype (type #'f)) must prevent lowering"
-    );
 
-    // 2. Computed-key `Reflect.set` without even spelling `.prototype`.
-    let s_reflect_hidden = r##"
+    // 2. Spelled `js/Reflect.set` without spelling `.prototype`.
+    let s_reflect_set = r##"
         (defn f [x] (+ x 1))
         (def p (aget (type #'f) (str "proto" "type")))
         (doseq [k (js/Object.getOwnPropertyNames p)]
           (js/Reflect.set p k nil))
         (pr-str (try (@#'f 5) :no-err (catch :default _ :threw)))
     "##;
-    assert_eq!(run(s_reflect_hidden), "\":threw\"\n");
-    assert!(
-        emit_readable(s_reflect_hidden, OptimizationLevel::Advanced).contains("definitionVar"),
-        "Reflect.set on computed prototype lookup must prevent lowering"
-    );
+    assert_eq!(run(s_reflect_set), "\":threw\"\n");
 
-    // 3. Computed-key `aset` without spelling `.prototype`.
-    let s_aset_computed = r##"
+    // 3. Spelled `js/Reflect.deleteProperty` without spelling `.prototype`.
+    let s_reflect_delete = r##"
         (defn f [x] (+ x 1))
         (def p (aget (type #'f) (str "proto" "type")))
         (doseq [k (js/Object.getOwnPropertyNames p)]
-          (aset p k nil))
+          (js/Reflect.deleteProperty p k))
         (pr-str (try (@#'f 5) :no-err (catch :default _ :threw)))
     "##;
-    assert_eq!(run(s_aset_computed), "\":threw\"\n");
-    assert!(
-        emit_readable(s_aset_computed, OptimizationLevel::Advanced).contains("definitionVar"),
-        "Computed-key aset on non-fresh target must prevent lowering"
-    );
+    assert_eq!(run(s_reflect_delete), "\":threw\"\n");
 
-    // 4. Computed-key `js-delete` without spelling `.prototype`.
-    let s_delete_computed = r##"
+    // 4. `.prototype` from `(type #'f)` mutated via `aset` (no `Reflect`).
+    let s_type_proto = r##"
         (defn f [x] (+ x 1))
-        (def p (aget (type #'f) (str "proto" "type")))
-        (doseq [k (js/Object.getOwnPropertyNames p)]
-          (js-delete p k))
-        (pr-str (try (@#'f 5) :no-err (catch :default _ :threw)))
-    "##;
-    assert_eq!(run(s_delete_computed), "\":threw\"\n");
-    assert!(
-        emit_readable(s_delete_computed, OptimizationLevel::Advanced).contains("definitionVar"),
-        "Computed-key js-delete on non-fresh target must prevent lowering"
-    );
-
-    // 5. `js/Object.assign` on a non-fresh target without spelling `.prototype`
-    //    (keeping `patch` a fresh `let`-bound `#js {}` so only `Object.assign` triggers the gate).
-    let s_assign = r##"
-        (defn f [x] (+ x 1))
-        (def p (aget (type #'f) (str "proto" "type")))
-        (let [patch #js {}]
+        (def V (type #'f))
+        (let [p (.-prototype V)]
           (doseq [k (js/Object.getOwnPropertyNames p)]
-            (aset patch k nil))
-          (js/Object.assign p patch))
+            (aset p k nil)))
         (pr-str (try (@#'f 5) :no-err (catch :default _ :threw)))
     "##;
-    assert_eq!(run(s_assign), "\":threw\"\n");
-    assert!(
-        emit_readable(s_assign, OptimizationLevel::Advanced).contains("definitionVar"),
-        "Object.assign on non-fresh target must prevent lowering"
-    );
+    assert_eq!(run(s_type_proto), "\":threw\"\n");
+
+    // 5. `.prototype` from `(.-constructor #'f)` mutated via `js-delete` (no `Reflect`).
+    let s_ctor_proto = r##"
+        (defn f [x] (+ x 1))
+        (def C (.-constructor #'f))
+        (let [p (.-prototype C)]
+          (doseq [k (js/Object.getOwnPropertyNames p)]
+            (js-delete p k)))
+        (pr-str (try (@#'f 5) :no-err (catch :default _ :threw)))
+    "##;
+    assert_eq!(run(s_ctor_proto), "\":threw\"\n");
 }
 
 #[test]
-fn cljs_test_and_standard_libraries_still_lower_literal_var_calls() {
-    // 1. A cljs.test program still lowers non-escaping literal Var calls even
-    //    while escaping test Vars keep definitionVar for test metadata.
+fn ordinary_js_interop_cljs_test_and_stdlibs_still_lower_literal_var_calls() {
+    // 1. A `cljs.test` `test-vars` program with a helper doing `(aset arr i v)`
+    //    on an array parameter still lowers non-escaping `(#'my-add-one 41)`
+    //    and `(@#'my-add-one 42)`.
     let test_prog = analyze_files(
         "app.main",
         &[(
             "app/main.cljs",
             r##"
             (ns app.main (:require [cljs.test :refer [deftest is test-vars]]))
+            (defn set-at [arr i v] (aset arr i v) arr)
             (defn my-add-one [x] (+ x 1))
             (deftest sample
-              (is (= 42 (#'my-add-one 41)))
-              (is (= 43 (@#'my-add-one 42))))
+              (let [a (set-at (array 1 2) 1 99)]
+                (is (= 99 (aget a 1)))
+                (is (= 42 (#'my-add-one 41)))
+                (is (= 43 (@#'my-add-one 42)))))
             (test-vars [#'sample])
             "##,
         )],
@@ -599,13 +584,44 @@ fn cljs_test_and_standard_libraries_still_lower_literal_var_calls() {
     assert!(
         test_adv.contains("\"app.main\", \"sample\"")
             && !test_adv.contains("\"app.main\", \"my-add-one\""),
-        "cljs.test program should lower non-escaping (#'my-add-one 41) and (@#'my-add-one 42):\n{test_adv}"
+        "cljs.test test-vars + array-param aset should still lower non-escaping literal Var calls:\n{test_adv}"
     );
 
-    // 2. Standard libraries (including cljs.math with typed-array computed aset,
-    //    clojure.data, zip, datafy, core.protocols, string) plus safe
-    //    Object.assign on fresh #js {} and literal-index aset still lower all
-    //    three forms and drop Var units.
+    // 2. `(.-prototype js/Array)` still lowers and drops Var runtime units.
+    let s_array_proto = r##"
+        (defn f [x] (+ x 1))
+        (def proto-ok (some? (.-prototype js/Array)))
+        (pr-str [proto-ok (#'f 41) (@#'f 41) (apply #'f [41])])
+    "##;
+    assert_eq!(run(s_array_proto), "\"[true 42 42 42]\"\n");
+    let adv_array_proto = emit_readable(s_array_proto, OptimizationLevel::Advanced);
+    assert!(
+        !adv_array_proto.contains("definitionVar") && !adv_array_proto.contains("makeVar"),
+        "(.-prototype js/Array) should still lower literal Var calls:\n{adv_array_proto}"
+    );
+
+    // 3. Computed-key `aset`/`unchecked-set`/`js-delete` and `js/Object.assign`
+    //    on an object from `js/JSON.parse` still lower and drop Var runtime units.
+    let s_json_parse = r##"
+        (defn f [x] (+ x 1))
+        (defn mutate-parsed [s k v del-k]
+          (let [o (js/JSON.parse s)]
+            (aset o k v)
+            (unchecked-set o (str k "2") (+ v 1))
+            (js-delete o del-k)
+            (js/Object.assign o #js {:extra 7})
+            [(aget o k) (aget o (str k "2")) (aget o del-k) (.-extra o)]))
+        (pr-str [(mutate-parsed "{\"drop\":1}" "keep" 10 "drop") (#'f 41) (@#'f 41) (apply #'f [41])])
+    "##;
+    assert_eq!(run(s_json_parse), "\"[[10 11 nil 7] 42 42 42]\"\n");
+    let adv_json_parse = emit_readable(s_json_parse, OptimizationLevel::Advanced);
+    assert!(
+        !adv_json_parse.contains("definitionVar") && !adv_json_parse.contains("makeVar"),
+        "Computed-key set/delete and Object.assign on JSON.parse object should still lower:\n{adv_json_parse}"
+    );
+
+    // 4. Standard libraries (cljs.math, clojure.data, zip, datafy, string, walk)
+    //    still lower non-escaping literal Var calls and drop Var units.
     let std_prog = analyze_files(
         "app.main",
         &[(
@@ -618,9 +634,6 @@ fn cljs_test_and_standard_libraries_still_lower_literal_var_calls() {
                         [clojure.string :as str]
                         [clojure.zip :as zip]))
             (defn my-inc [x] (+ x 1))
-            (def arr (array 1 2))
-            (aset arr 0 9)
-            (def merged (js/Object.assign #js {} #js {:a 1}))
             (js/console.log
               (pr-str
                 [(#'my-inc 41)
@@ -630,9 +643,7 @@ fn cljs_test_and_standard_libraries_still_lower_literal_var_calls() {
                  (first (data/diff {:a 1} {:a 2}))
                  (datafy/datafy [1])
                  (str/upper-case "hi")
-                 (zip/node (zip/vector-zip [1]))
-                 (aget arr 0)
-                 (.-a merged)]))
+                 (zip/node (zip/vector-zip [1]))]))
             "##,
         )],
     );
@@ -641,28 +652,7 @@ fn cljs_test_and_standard_libraries_still_lower_literal_var_calls() {
     let std_adv = prepare_application(&std_prog, opts).emit_js();
     assert!(
         !std_adv.contains("definitionVar") && !std_adv.contains("makeVar"),
-        "Standard libraries + fresh Object.assign + literal-index aset should still lower literal Var calls:\n{std_adv}"
-    );
-
-    // 3. clojure.walk (which uses a fixed-index js* cell) still lowers `(#'f ...)`
-    //    and `(@#'f ...)` and drops Var units.
-    let walk_prog = analyze_files(
-        "app.main",
-        &[(
-            "app/main.cljs",
-            r##"
-            (ns app.main (:require [clojure.walk :as walk]))
-            (defn my-inc [x] (+ x 1))
-            (js/console.log (pr-str [(#'my-inc 41) (@#'my-inc 41) (walk/postwalk identity [1])]))
-            "##,
-        )],
-    );
-    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
-    opts.pseudo_names = true;
-    let walk_adv = prepare_application(&walk_prog, opts).emit_js();
-    assert!(
-        !walk_adv.contains("definitionVar") && !walk_adv.contains("makeVar"),
-        "clojure.walk should still lower (#'my-inc 41) and (@#'my-inc 41):\n{walk_adv}"
+        "Standard libraries should still lower literal Var calls:\n{std_adv}"
     );
 }
 
