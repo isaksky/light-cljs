@@ -969,7 +969,10 @@ stack-safe; ordinary self-calls continue to use JavaScript calls.
 `apply` through a `Var` reads the Var's root before realizing the tail sequence
 (preserving lazy tails on variadic roots), so a `set!` executed while realizing
 the tail does not redirect the in-flight `apply` (matching `apply` on the
-function value). The standard function
+function value). `apply` on variadic `IFn` values (`reify`, `deftype`,
+`defrecord`, `extend-type`, `specify!`) and `MultiFn`s likewise realizes only
+as much of a lazy tail as dispatch and body consume, matching plain variadic
+functions. The standard function
 combinators `identity`, `constantly`, `complement`, `comp`, `partial`, `juxt`, and
 `fnil` retain their public arities, evaluation order, and lazy variadic tails.
 `this-as`, `js-arguments`, and `copy-arguments` preserve receiver and argument

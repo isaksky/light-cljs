@@ -82,6 +82,7 @@
       (= a "--levels") (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
       (= a "--scale")  (recur (rest more) (assoc opts :scale (parse-double (first more))))
       (= a "--only")   (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
+      (= a "--allow-same-probe") (recur more (assoc opts :allow-same-probe true))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
 (defn scaled-n [n scale]
@@ -222,7 +223,7 @@
                   chk (parse-long chk-s)]
               [id {:n n :ms ms :ns-per-call (/ (* ms 1e6) (double n)) :chk chk}])))))
 
-(defn verify-embedded-runtime! [tmp-dir base-bin branch-bin]
+(defn verify-embedded-runtime! [tmp-dir base-bin branch-bin allow-same?]
   (let [src-dir (fs/path tmp-dir "probe-src")
         _ (fs/create-dirs (fs/path src-dir "probe"))
         probe-src "(ns probe.check)\n(extend-type array IFn (-invoke ([a x] [(alength a) x])))\n(def B (js/eval \"(class B { constructor(v) { this.v = v; } })\"))\n(extend-type B IFn (-invoke ([b x] [(.-v b) x])))\n(defn safe [f] (try (f) (catch :default e (.-message e))))\n(js/console.log (pr-str [(safe #(-invoke #js [1] 1 2)) (safe #((B. 1) 1 2))]))\n"
@@ -236,7 +237,7 @@
     (log (format "Runtime embed probe: base=%s | branch=%s" base-out branch-out))
     (when-not (= branch-out "[\"Invalid arity: 2\" \"Invalid arity: 2\"]")
       (throw (ex-info (str "Branch binary did not embed strict host IFn runtime: " branch-out) {})))
-    (when (= base-out branch-out)
+    (when (and (not allow-same?) (= base-out branch-out))
       (throw (ex-info (str "Base binary unexpectedly matched branch probe: " base-out) {})))
     {:base base-out :branch branch-out}))
 
@@ -297,7 +298,7 @@
             (throw (ex-info "Both --base and --branch must be executable binaries" {})))
         tmp-dir (fs/create-temp-dir {:prefix "light-cljs-hi-cmp-"})]
     (try
-      (let [probe (verify-embedded-runtime! tmp-dir base-bin branch-bin)
+      (let [probe (verify-embedded-runtime! tmp-dir base-bin branch-bin (:allow-same-probe opts))
             load0 (load-average)
             _ (log (format "Compiling base (%s) and branch (%s) at %s (load %.2f)..."
                            (subs (sha256-file base-bin) 0 16)
