@@ -13124,8 +13124,8 @@
   viewType(Var, VarCell, 45);
   //@unit VarCell.apply effect: VarCell when: apply requires: kindHooks, varPrototype, varVal
   kindHooks.unwrapVar = t => {
-    let c = t.call, g = Object.getPrototypeOf;
-    return c === varPrototype.call ? t[varVal].call(null) : c && c === g(g(t))?.call ? t.val.call(null) : t;
+    let c = t.call, g = Object.getPrototypeOf, v = c === varPrototype.call ? t[varVal] : c && c === g(g(t))?.call ? t.val : 0;
+    return v ? v.call(null) : t;
   };
   //@unit VarCell.meta effect: VarCell when: metaOf unless: definitionVar requires: kindHooks,
   //@ varMeta, vars
@@ -14680,7 +14680,7 @@
       const need = fixed - p, more = tailSeq(need);
       if (fixed === 0) return delegate.call(null, more);
       if (fixed === 1) return delegate.call(null, p ? a : at(0), more);
-      if (fixed === 2) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), more);
+      if (fixed === 2) return p > 1 ? delegate.call(null, a, b, more) : delegate.call(null, p ? a : at(0), at(1 - p), more);
       if (fixed === 3) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), more);
       const args = applyPrefix(p, a, b, c);
       for (let i = 0; i < need; i++) args.push(at(i));
@@ -14711,7 +14711,7 @@
   //@unit applyFixedLiveArray
   function applyFixedLiveArray(fn, p, a, b, c, arr, start) {
     const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
-    for (let i = start; i < arr.length; i++) out.push(arr[i]);
+    for (; start < arr.length; ) out.push(arr[start++]);
     const total = out.length;
     return total > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + total] || fn).call(fn, ...out);
   }
@@ -14817,8 +14817,8 @@
     let tail = args.pop(), m = args.length, a = fn.cljs$lang$applyTo;
     if (m > 3) tail = seq(tail);
     if (a) {
-      let l = tail;
-      for (let i = m; i--; ) l = cons(args[i], l);
+      let l = tail, i = m;
+      while (i--) l = cons(args[i], l);
       const fixed = fn.cljs$lang$maxFixedArity, n = m + boundedCount(fixed + 1 - m, tail);
       return n <= fixed ? applyTo(fn, n, l) : a.call(fn, l);
     }
