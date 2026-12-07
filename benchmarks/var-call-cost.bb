@@ -147,8 +147,8 @@
     (when include-escape?
       (str "(def escape-call (fn [v a] (v a)))\n"
            "(when (= (.-length js/process.argv) 999) (set! escape-call (fn [_ a] (+ a 1))))\n"
-           "(def escape-hash (fn [v] (hash (.-sym v))))\n"
-           "(when (= (.-length js/process.argv) 999) (set! escape-hash (fn [_] 0)))\n"))
+           "(def escape-hash (fn [v] (if (== (hash (.-sym v)) 0) 0 1)))\n"
+           "(when (= (.-length js/process.argv) 999) (set! escape-hash (fn [_] 2)))\n"))
     "(defn report [id n warmup f]\n"
     "  (let [w (f warmup)\n"
     "        t0 (js/performance.now)\n"
