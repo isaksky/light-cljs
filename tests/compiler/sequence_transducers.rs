@@ -129,9 +129,7 @@ fn lazy_sequence_values_effects_and_errors_match_in_embedded_and_node() {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn lazy_sequence_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Some(checkout) = crate::research::clojurescript_checkout() else {
-        return;
-    };
+    let checkout = crate::research::require_clojurescript_checkout();
     let cases = cases();
     for (kind, identity, dependency, checkout_arg) in [
         (

@@ -8,11 +8,8 @@ use std::{fs, io::Write};
 #[test]
 #[ignore = "explicit original eval source diagnostic; no semantic coverage credit"]
 fn whole_original_eval_body_uses_installed_application_service() {
-    let Some(original) =
-        crate::research::read_to_string("clojurescript/src/test/cljs/cljs/eval_test.cljs")
-    else {
-        return;
-    };
+    let original =
+        crate::research::require_read_to_string("clojurescript/src/test/cljs/cljs/eval_test.cljs");
     let source = fs::read_to_string(std::env::var("LIGHT_ORIGINAL_EVAL_SOURCE").unwrap()).unwrap();
     let retained = original.split_once(";;; This test namespace").unwrap().1;
     assert!(

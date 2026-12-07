@@ -38,12 +38,8 @@ use crate::canonical_json::canonical;
 #[test]
 #[ignore = "Explicit exact original source and current both-pin provenance helper"]
 fn complete_custom_reader_source_executes_in_both_phases_and_lifecycles() {
-    let Some(original) = crate::research::read_to_string(ORIGINAL_PATH) else {
-        return;
-    };
-    let Some(config) = crate::research::read_to_string(CONFIG_PATH) else {
-        return;
-    };
+    let original = crate::research::require_read_to_string(ORIGINAL_PATH);
+    let config = crate::research::require_read_to_string(CONFIG_PATH);
     let input =
         fs::read_to_string(std::env::var("LIGHT_CONFIGURED_CUSTOM_SOURCE_INPUT").unwrap()).unwrap();
     let rows: Vec<_> = input.lines().collect();

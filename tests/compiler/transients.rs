@@ -192,9 +192,7 @@ fn reference_node(script: &str) -> String {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn transient_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Some(checkout) = crate::research::clojurescript_checkout() else {
-        return;
-    };
+    let checkout = crate::research::require_clojurescript_checkout();
     let cases: Vec<_> = include_str!("../fixtures/compiler-transients.tsv")
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))

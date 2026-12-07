@@ -244,11 +244,9 @@ mod original_record_tags {
     #[test]
     #[ignore = "explicit unchanged record-tag diagnostic; no completion credit"]
     fn unchanged_record_tag_namespace_records_current_read_failures() {
-        let Some(source) = crate::research::read_to_string(
+        let source = crate::research::require_read_to_string(
             "clojurescript/src/test/cljs/data_readers_test/records.cljc",
-        ) else {
-            return;
-        };
+        );
         let root = std::path::PathBuf::from(std::env::var("LIGHT_RECORD_TAGS_ARTIFACTS").unwrap());
         let fixture = root.join("source/data_readers_test/records.cljc");
         std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
