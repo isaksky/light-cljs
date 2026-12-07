@@ -4876,3 +4876,186 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   console.log('uuid_prototype_accessors');
 }
+
+// light-cljs-1236: lazy sequence tails in `apply` on variadic IFn (`reify`,
+// `deftype`, `defrecord`, `extend-type` host class, `specify!`) and `MultiFn`.
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+
+  const makeCountedLazy = limit => {
+    let count = 0;
+    const step = i => new c.LazySeq(null, () => {
+      if (++count > limit) throw new Error('over-realized: ' + count);
+      return c.cons(i, step(i + 1));
+    }, null, null);
+    return { seq: step(0), count: () => count };
+  };
+
+  const makeFiniteLazy = items => {
+    let count = 0;
+    const step = idx => new c.LazySeq(null, () => {
+      if (idx >= items.length) return null;
+      count++;
+      return c.cons(items[idx], step(idx + 1));
+    }, null, null);
+    return { seq: step(0), count: () => count };
+  };
+
+  const makePlainVariadic = (fixed, delegate) => {
+    const fn = function (...args) {
+      return delegate(...args.slice(0, fixed), args.length > fixed ? c.list(...args.slice(fixed)) : null);
+    };
+    fn.cljs$core$IFn$_invoke$arity$variadic = delegate;
+    fn.cljs$lang$maxFixedArity = fixed;
+    fn.cljs$lang$applyTo = rt.fnApplyTo(delegate, fixed);
+    return fn;
+  };
+
+  const makeMethodVariadic = (userFixed, delegate) => {
+    const fn = function (...args) {
+      return delegate.call(this, ...args.slice(0, userFixed + 1), args.length > userFixed + 1 ? c.list(...args.slice(userFixed + 1)) : null);
+    };
+    fn.cljs$core$IFn$_invoke$arity$variadic = delegate;
+    fn.cljs$lang$maxFixedArity = userFixed + 1;
+    fn.cljs$lang$applyTo = rt.fnApplyTo(delegate, userFixed + 1);
+    return fn;
+  };
+
+  const plainRef = makePlainVariadic(2, (a, b, xs) => [a, b, c.first(xs)]);
+  const ref2 = makeCountedLazy(10);
+  c.apply(plainRef, 10, 20, ref2.seq);
+  const ref0 = makeCountedLazy(10);
+  c.apply(plainRef, ref0.seq);
+  const ref25 = makeCountedLazy(10);
+  c.apply(plainRef, ...Array.from({length: 25}, (_, i) => i), ref25.seq);
+
+  const varMethod2 = makeMethodVariadic(2, function (self, a, b, xs) {
+    return [this === self, self.tag, a, b, c.first(xs)];
+  });
+  const fixed1 = function (self, a) { return ['one', this === self, self.tag, a]; };
+  const fixed3 = function (self, a, b, d) { return ['three', this === self, self.tag, a, b, d]; };
+
+  // 1. makeReify (variadic-only and overloaded)
+  const rVar = rt.makeReify([['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]]);
+  rVar.tag = 'reify';
+  const rOver = rt.makeReify([
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, fixed1, fixed1],
+    ['IFn/-invoke', 4, fixed3, fixed3],
+    ['IFn/-invoke', 5, varMethod2, varMethod2, 3]
+  ]);
+  rOver.tag = 'reify-over';
+
+  // 2. deftype and defrecord via makeType
+  const DtType = rt.makeType(['tag'], [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], false, null, 'demo/Dt', null, function (tag) { this.tag = tag; });
+  const dt = new DtType('dt');
+  const RecType = rt.makeType(['tag'], [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], true, null, 'demo/Rec', null, function (tag) { this.tag = tag; this.__meta = null; this.__extmap = null; this.__hash = null; });
+  const rec = new RecType('rec');
+
+  // 3. extendType on a host JS class
+  class HostClass { constructor(tag) { this.tag = tag; } }
+  rt.extendType(HostClass, [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]]);
+  const host = new HostClass('host');
+
+  // 4. specify! (extendInstance)
+  const sp = rt.extendInstance({tag: 'sp'}, [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], true);
+
+  // 5. Var and MetaFn wrappers around variadic IFn
+  const vDt = rt.makeVar(() => dt, c.symbol('demo', 'dt'), null);
+  const mfDt = c.withMeta(vDt, c.arrayMap(c.keyword(null, 'm'), 1));
+
+  for (const [target, tag] of [
+    [rVar, 'reify'], [dt, 'dt'], [rec, 'rec'], [host, 'host'], [sp, 'sp'], [vDt, 'dt'], [mfDt, 'dt']
+  ]) {
+    const lz2 = makeCountedLazy(10);
+    assert.deepEqual(c.apply(target, 10, 20, lz2.seq), [true, tag, 10, 20, 0]);
+    assert.equal(lz2.count(), ref2.count());
+    const lz0 = makeCountedLazy(10);
+    assert.deepEqual(c.apply(target, lz0.seq), [true, tag, 0, 1, 2]);
+    assert.equal(lz0.count(), ref0.count());
+    const lz25 = makeCountedLazy(10);
+    assert.deepEqual(c.apply(target, ...Array.from({length: 25}, (_, i) => i), lz25.seq), [true, tag, 0, 1, 2]);
+    assert.equal(lz25.count(), ref25.count());
+    assert.deepEqual(c.apply(target, 10, 20, [30, 40]), [true, tag, 10, 20, 30]);
+    assert.deepEqual(c.apply(target, 10, 20, null), [true, tag, 10, 20, null]);
+  }
+
+  // Overloaded IFn: fixed arities (1 and 3) win, arity 0 throws Invalid arity: 0, 4+ is lazy
+  assert.throws(() => c.apply(rOver, makeFiniteLazy([]).seq), /Invalid arity: 0$/);
+  assert.deepEqual(c.apply(rOver, makeFiniteLazy([7]).seq), ['one', true, 'reify-over', 7]);
+  assert.deepEqual(c.apply(rOver, makeFiniteLazy([7, 8]).seq), [true, 'reify-over', 7, 8, null]);
+  assert.deepEqual(c.apply(rOver, makeFiniteLazy([7, 8, 9]).seq), ['three', true, 'reify-over', 7, 8, 9]);
+  const lzOver = makeCountedLazy(10);
+  assert.deepEqual(c.apply(rOver, 7, 8, lzOver.seq), [true, 'reify-over', 7, 8, 0]);
+  assert.ok(lzOver.count() < 6);
+
+  // Falsy and undefined returns from variadic IFn do not fall through to toArray
+  const falsyVar = makeMethodVariadic(1, (_s, k, _xs) => k);
+  const rFalsy = rt.makeReify([['IFn', 0, null], ['IFn/-invoke', 4, falsyVar, falsyVar, 2]]);
+  for (const val of [undefined, null, false, 0, '']) {
+    const lz = makeCountedLazy(10);
+    assert.strictEqual(c.apply(rFalsy, val, lz.seq), val);
+    assert.ok(lz.count() < 5);
+  }
+
+  // Manual non-installMethods object with a plain variadic fn as .call falls through safely
+  const manual = { call: makePlainVariadic(1, (a, xs) => ['manual', a, c.first(xs)]) };
+  assert.deepEqual(c.apply(manual, makeFiniteLazy([1, 2]).seq), ['manual', manual, 1]);
+
+  // Custom cljs$lang$applyTo on a variadic IFn is respected
+  const customIfn = rt.makeReify([['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]]);
+  customIfn.cljs$lang$applyTo = args => ['custom-ifn', c.first(args)];
+  customIfn.cljs$lang$maxFixedArity = 0;
+  const lzCust = makeCountedLazy(10);
+  assert.deepEqual(c.apply(customIfn, lzCust.seq), ['custom-ifn', 0]);
+
+  // MultiFn: lazy dispatch + lazy method + default + Var wrapper + falsy return
+  const disp = makePlainVariadic(1, (a, _xs) => a);
+  const mK = makePlainVariadic(1, (a, xs) => ['k', a, c.first(xs)]);
+  const mDef = makePlainVariadic(1, (a, xs) => ['def', a, c.first(xs)]);
+  const mFalsy = makePlainVariadic(1, (a, _xs) => a === 'u' ? undefined : a);
+  const mf = new c.MultiFn(c.symbol('demo', 'm'), disp, c.keyword(null, 'default'),
+    c.atom(c.makeHierarchy()), c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(c.arrayMap()), c.atom(null));
+  c.addMethod(mf, 'k', mK);
+  c.addMethod(mf, c.keyword(null, 'default'), mDef);
+  c.addMethod(mf, false, mFalsy);
+  c.addMethod(mf, 'u', mFalsy);
+  const vMf = rt.makeVar(() => mf, c.symbol('demo', 'mf'), null);
+  for (const target of [mf, vMf]) {
+    const lzM = makeCountedLazy(10);
+    assert.deepEqual(c.apply(target, 'k', lzM.seq), ['k', 'k', 0]);
+    assert.ok(lzM.count() < 5);
+    const lzD = makeCountedLazy(10);
+    assert.deepEqual(c.apply(target, 'other', lzD.seq), ['def', 'other', 0]);
+    assert.ok(lzD.count() < 5);
+    const lzF = makeCountedLazy(10);
+    assert.strictEqual(c.apply(target, false, lzF.seq), false);
+    const lzU = makeCountedLazy(10);
+    assert.strictEqual(c.apply(target, 'u', lzU.seq), undefined);
+    const lz25 = makeCountedLazy(10);
+    assert.deepEqual(c.apply(target, 'k', ...Array.from({length: 24}, (_, i) => i), lz25.seq), ['k', 'k', 0]);
+    assert.ok(lz25.count() < 5);
+  }
+
+  // Slow path with invalidated fast-path flags (hostExt.seq) still stays lazy
+  const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  rtSlow.extendType('string', [['ISeqable', 0, null], ['ISeqable/-seq', 1, s => rtSlow.core.seq(s)]]);
+  const slowVar = function (...args) {
+    return slowDel.call(this, ...args.slice(0, 2), args.length > 2 ? rtSlow.core.list(...args.slice(2)) : null);
+  };
+  const slowDel = function (self, a, xs) { return [this === self, a, rtSlow.core.first(xs)]; };
+  slowVar.cljs$core$IFn$_invoke$arity$variadic = slowDel;
+  slowVar.cljs$lang$maxFixedArity = 2;
+  slowVar.cljs$lang$applyTo = rtSlow.fnApplyTo(slowDel, 2);
+  const rSlow = rtSlow.makeReify([['IFn', 0, null], ['IFn/-invoke', 4, slowVar, slowVar, 2]]);
+  let slowCnt = 0;
+  const slowStep = i => new rtSlow.core.LazySeq(null, () => {
+    if (++slowCnt > 10) throw new Error('over-realized');
+    return rtSlow.core.cons(i, slowStep(i + 1));
+  }, null, null);
+  assert.deepEqual(rtSlow.core.apply(rSlow, 9, slowStep(0)), [true, 9, 0]);
+  assert.ok(slowCnt < 5);
+
+  console.log('lazy_variadic_ifn_and_multifn_apply');
+}

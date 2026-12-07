@@ -1138,9 +1138,10 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `treeSetConstructor.disjPath`, `makeReify.meta`, `vectorCellCopy`,
     // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); `fnWithMeta.print`
     // (light-cljs-1217); `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222);
-    // `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230); and
-    // `VarCell.deref` (light-cljs-1223).
-    assert_eq!(checked, 656);
+    // `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230);
+    // `VarCell.deref` (light-cljs-1223); and `MultiFn.apply`,
+    // `installMethods.apply` (light-cljs-1236).
+    assert_eq!(checked, 658);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1343,6 +1344,9 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     // Lazy-tail `apply` unwrap hooks for Vars (kind 45) and MetaFns (kind 46) (light-cljs-1230).
     ("unwrapVar", Kind::Units(&["VarCell"])),
     ("unwrapMeta", Kind::Units(&["MetaFnCell"])),
+    // Lazy-tail `apply` hooks for MultiFn (kind 41) and variadic IFn types (light-cljs-1236).
+    ("applyMulti", Kind::Units(&["MultiFn"])),
+    ("applyIFn", Kind::Units(&["installMethods"])),
     ("treeSetComparator", Kind::Units(&["TreeSetCell"])),
     ("treeSetCount", Kind::Units(&["TreeSetCell"])),
     ("treeSetLookup", Kind::Units(&["TreeSetCell"])),

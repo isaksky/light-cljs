@@ -143,6 +143,7 @@ mod key_shapes;
 mod keyword_calls;
 mod language_namespace;
 mod lazy;
+mod lazy_variadic_ifn_apply;
 mod library_bodies;
 mod literal_char_string;
 mod literal_map_traversal;
