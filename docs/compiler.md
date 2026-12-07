@@ -284,13 +284,17 @@ slots are runtime-only so those sites also route `with-meta` through
 `collectionWithMeta` (`light-cljs-1204`). For non-escaping literal Var
 invocations (`(#'f ...)`, `(@#'f ...)` / `(deref #'f)`, and `(apply #'f ...)`),
 at `advanced` only (never dev builds, watch, REPL, `none`, or `prepare`), when
-nothing in the whole program (including code-split / `light.lazy` chunks)
-extends or patches `Var`, `Object`, `object`, or `default` on `IFn` (`IDeref`
-for `deref`) and no dynamic code loading is reachable, the compiler rewrites
-those sites directly to live-binding reads and calls before inference and
-call-shape analysis while preserving live `set!`/`with-redefs`/`binding`
-updates, argument evaluation order, 0..25+ argument counts, callable
-non-function roots, and unbound/nullish error text (`light-cljs-1228`).
+nothing in the whole compiled ClojureScript program (including code-split /
+`light.lazy` chunks) extends `Var`, `Object`, `object`, or `default` on `IFn`
+(`IDeref` for `deref`), accesses `.prototype`/`__proto__`, mutates a
+non-fresh target via `Reflect`/`Object.assign`/computed-key `aset`/`js-delete`,
+or loads dynamic code, the compiler rewrites those sites directly to
+live-binding reads and calls before inference and call-shape analysis while
+preserving live `set!`/`with-redefs`/`binding` updates, argument evaluation
+order, 0..25+ argument counts, callable non-function roots, and
+unbound/nullish error text (for a non-callable non-null root, the `TypeError`
+message at `advanced` differs only in the minified callee name; external JS
+modules outside the compiled program are not inspected) (`light-cljs-1228`).
 Similarly, when `vec` is not
 replaced, core protocol slots are runtime-only, and no emitted program code
 implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an
