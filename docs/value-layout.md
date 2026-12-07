@@ -822,20 +822,28 @@ of its own (after light-cljs-1037's records).
   `(extend-type Var IFn ...)` on `Var.prototype` is honored instead of being
   shadowed by per-instance own arity properties, `specify!` on a var continues
   to work identically, and `makeVar` no longer depends on `makeIFn` or
-  `ifnPrototype`. `with-meta` of a var builds a var of its fields with its
-  final metadata upfront (`makeVar`, `kindHooks.varCopy`), callable where
-  another load of the build made it. **Functions with metadata** are
-  `MetaFnCell`s (kind 46, `metaFunctions`), callable values whose own keyed
-  field `afn` is the function they call (since light-cljs-1217 and
-  light-cljs-1225, `MetaFnCell.type` creates `MetaFnCell.prototype` on
-  `ifnPrototype` with non-enumerable kind 46 and direct `call` (inheriting
-  `ifnPrototype.apply` via `ifnApply`) plus shared
+  `ifnPrototype`; `varPrototype` also carries a non-enumerable keyed unwrap
+  hook (`u$LKEY: [call, deref]`) that `apply` and `applySlow` use when no
+  custom `cljs$lang$applyTo` or `IFn` override (`call` replacement) is present
+  so `apply` on a var delegates directly to the root function without eagerly
+  realizing lazy sequence tails (`light-cljs-1230`). `with-meta` of a var builds
+  a var of its fields with its final metadata upfront (`makeVar`,
+  `kindHooks.varCopy`), callable where another load of the build made it.
+  **Functions with metadata** are `MetaFnCell`s (kind 46, `metaFunctions`),
+  callable values whose own keyed field `afn` is the function they call (since
+  light-cljs-1217 and light-cljs-1225, `MetaFnCell.type` creates
+  `MetaFnCell.prototype` on `ifnPrototype` with non-enumerable kind 46 and
+  direct `call` (inheriting `ifnPrototype.apply` via `ifnApply`) plus shared
   `cljs$core$IFn$_invoke$arity$0..21` dispatchers once on the prototype instead
   of running `makeIFn` per instance, forwarding arbitrary literal argument
   counts directly to `afn` while keeping direct arity-21 slot calls on the
   rest-seq ABI—protocol `(-invoke mf a1 ... a20 tail)` routes through `.call`
   and passes all 21 arguments literally, matching a plain call `(f a1 ... a20
-  tail)`—and `fnWithMeta.print` registers kind 46 with `printKind` so printing
+  tail)`—with the same non-enumerable `u$LKEY` unwrap hook on
+  `MetaFnCell.prototype` so `apply` and `applySlow` delegate directly to `afn`
+  (keeping `null` receiver for `<= 20` args and `afn` for `> 20`, matching
+  `Var` and `ifnApply`) and preserve lazy sequence tails on metadata-wrapped
+  functions too, and `fnWithMeta.print` registers kind 46 with `printKind` so printing
   delegates to the wrapped function's `#object[...]` form—with `^{...}` when
   `*print-meta*` is on—rather than a `#js` object with 22 own arity keys;
   because the arity slots live on the prototype, `Object.keys` is now `[]` and

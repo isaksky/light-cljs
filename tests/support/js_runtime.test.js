@@ -4490,3 +4490,232 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(ct.call(null, 5), [3, 5]);
   console.log('host_single_fixed_ifn_arity');
 }
+
+// Lazy sequence tails in `apply` through Vars, MetaFns, `partial`, and `comp`
+// (light-cljs-1230).
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+
+  const makeCountedLazy = (limit, start = 0) => {
+    let realized = 0;
+    const step = i => new c.LazySeq(null, () => {
+      realized++;
+      if (realized > limit) throw new Error('over-realized: ' + realized);
+      return c.cons(i, step(i + 1));
+    }, null, null);
+    return {seq: step(start), count: () => realized};
+  };
+
+  const makeFiniteLazy = items => {
+    let realized = 0;
+    const step = i => new c.LazySeq(null, () => {
+      if (i >= items.length) return null;
+      realized++;
+      return c.cons(items[i], step(i + 1));
+    }, null, null);
+    return {seq: step(0), count: () => realized};
+  };
+
+  const makeVariadic = (fixed, body, fixedSlots = {}) => {
+    const fn = function (...args) {
+      const slot = fixedSlots[args.length];
+      if (slot) return slot(...args);
+      if (args.length <= fixed) return body(...args, null);
+      return body(...args.slice(0, fixed), rt.fnRest(args, fixed));
+    };
+    for (const [k, v] of Object.entries(fixedSlots)) fn['cljs$core$IFn$_invoke$arity$' + k] = v;
+    fn.cljs$lang$maxFixedArity = fixed;
+    fn.cljs$core$IFn$_invoke$arity$variadic = body;
+    fn.cljs$lang$applyTo = rt.fnApplyTo(body, fixed);
+    return fn;
+  };
+
+  const f = makeVariadic(2, (a, b, xs) => [a, b, c.first(xs)]);
+  const f0 = makeVariadic(0, xs => c.first(xs));
+  const fMulti = makeVariadic(
+    2,
+    (a, b, xs) => ['var', a, b, c.first(xs)],
+    {1: a => ['one', a], 2: (a, b) => ['two', a, b]}
+  );
+
+  // Measure reference realization counts on the root functions directly.
+  const measure = (target, prefix, limit = 10, start = 0) => {
+    const lz = makeCountedLazy(limit, start);
+    const val = c.apply(target, ...prefix, lz.seq);
+    return {val, realized: lz.count()};
+  };
+
+  const refF = measure(f, [1, 2]);
+  const refF6 = measure(f, [1, 2, 3, 4, 5]);
+  const refF0 = measure(f0, []);
+  const refFMultiVar = measure(fMulti, [1, 2]);
+
+  let getterCalls = 0;
+  let currentTarget = f;
+  const vHeld = rt.makeVar(() => { getterCalls++; return currentTarget; }, rt.symbol('demo', 'f'), null);
+  const vDef = rt.definitionVar(() => f, rt.symbol('demo', 'fdef'));
+  const vMeta = c.withMeta(vHeld, c.arrayMap(c.keyword(null, 'tag'), 1));
+  const vNested = rt.makeVar(() => vHeld, rt.symbol('demo', 'v2'), null);
+  const mf = c.withMeta(f, c.arrayMap(c.keyword(null, 'm'), 1));
+  const mf2 = c.withMeta(mf, c.arrayMap(c.keyword(null, 'm'), 2));
+  const vMetaRoot = rt.makeVar(() => mf, rt.symbol('demo', 'mf'), null);
+  const vInColl = [vHeld];
+
+  for (const target of [vHeld, vDef, vMeta, vNested, mf, mf2, vMetaRoot, vInColl[0]]) {
+    assert.deepEqual(measure(target, [1, 2]), refF);
+    assert.deepEqual(measure(target, [1, 2, 3, 4, 5]), refF6);
+  }
+  assert.equal(mf.cljs$lang$applyTo, undefined);
+
+  // Var getter is called exactly once per apply on both fast path and lazy slow path.
+  const g0 = getterCalls;
+  assert.deepEqual(c.apply(vHeld, 1, 2, c.vector(3, 4)), [1, 2, 3]);
+  assert.equal(getterCalls, g0 + 1, 'fast path vector apply calls getter once');
+  const lzOnce = makeCountedLazy(10);
+  assert.deepEqual(c.apply(vHeld, 1, 2, lzOnce.seq), [1, 2, 0]);
+  assert.equal(getterCalls, g0 + 2, 'lazy slow path (argc <= 5) calls getter once');
+  const lzOnce6 = makeCountedLazy(10);
+  assert.deepEqual(c.apply(vHeld, 1, 2, 3, 4, 5, lzOnce6.seq), [1, 2, 3]);
+  assert.equal(getterCalls, g0 + 3, 'lazy slow path (argc > 5) calls getter once');
+
+  // 0-fixed-arity variadic root and multi-arity root with variadic arm.
+  currentTarget = f0;
+  assert.deepEqual(measure(vHeld, []), refF0);
+  assert.deepEqual(measure(c.withMeta(f0, null), []), refF0);
+
+  currentTarget = fMulti;
+  assert.deepEqual(measure(vHeld, [1, 2]), refFMultiVar);
+  assert.deepEqual(measure(c.withMeta(fMulti, null), [1, 2]), refFMultiVar);
+  const fl1 = makeFiniteLazy([10]), fl1v = makeFiniteLazy([10]);
+  assert.deepEqual(c.apply(vHeld, fl1v.seq), c.apply(fMulti, fl1.seq));
+  assert.equal(fl1v.count(), fl1.count());
+  const fl2 = makeFiniteLazy([10, 20]), fl2v = makeFiniteLazy([10, 20]);
+  assert.deepEqual(c.apply(vHeld, fl2v.seq), c.apply(fMulti, fl2.seq));
+  assert.equal(fl2v.count(), fl2.count());
+
+  // Fixed-arity root (multi-arity throwing Invalid arity): same error and realization count.
+  const fFixed = function (a, b) {
+    if (arguments.length === 1) return ['fix1', a];
+    if (arguments.length === 2) return ['fix2', a, b];
+    throw new Error('Invalid arity: ' + arguments.length);
+  };
+  fFixed.cljs$core$IFn$_invoke$arity$1 = a => ['fix1', a];
+  fFixed.cljs$core$IFn$_invoke$arity$2 = (a, b) => ['fix2', a, b];
+  currentTarget = fFixed;
+  const flFixR = makeFiniteLazy([1, 2]), flFixV = makeFiniteLazy([1, 2]);
+  assert.deepEqual(c.apply(vHeld, flFixV.seq), c.apply(fFixed, flFixR.seq));
+  assert.equal(flFixV.count(), flFixR.count());
+  const flErrR = makeFiniteLazy([1, 2, 3]), flErrV = makeFiniteLazy([1, 2, 3]);
+  assert.throws(() => c.apply(fFixed, flErrR.seq), /Invalid arity: 3$/);
+  assert.throws(() => c.apply(vHeld, flErrV.seq), /Invalid arity: 3$/);
+  assert.equal(flErrV.count(), flErrR.count());
+
+  // Keyword, map, and set roots in a Var.
+  const kw = c.keyword(null, 'a');
+  const mp = c.arrayMap(kw, 99);
+  const st = c.set(c.vector(kw));
+  for (const [root, okArgs] of [[kw, [mp]], [mp, [kw]], [st, [kw]]]) {
+    currentTarget = root;
+    assert.equal(c.apply(vHeld, c.vector(...okArgs)), c.apply(root, c.vector(...okArgs)));
+    assert.throws(() => c.apply(vHeld, c.vector(1, 2, 3)), /Invalid arity: 3$/);
+  }
+
+  // Unbound Var (undefined) and nil-rooted Var throw as on master without realizing tail.
+  currentTarget = undefined;
+  const lzUnbound = makeCountedLazy(0);
+  assert.throws(() => c.apply(vHeld, 1, 2, lzUnbound.seq), /Cannot read properties of undefined \(reading 'call'\)/);
+  assert.equal(lzUnbound.count(), 0);
+  currentTarget = null;
+  const lzNil = makeCountedLazy(0);
+  assert.throws(() => c.apply(vHeld, 1, 2, lzNil.seq), /Cannot read properties of null \(reading 'call'\)/);
+  assert.equal(lzNil.count(), 0);
+
+  // Self-referential Var hits stack overflow rather than hanging.
+  let selfVar;
+  selfVar = rt.makeVar(() => selfVar, rt.symbol('demo', 'cycle'), null);
+  assert.throws(() => c.apply(selfVar, c.vector(1)), RangeError);
+
+  // partial and comp with plain fn, Var, MetaFn, and with-meta wrapper all stay lazy.
+  currentTarget = f;
+  for (const [fn, prefix, expected] of [
+    [c.partial(f, 1), [2], [1, 2, 0]],
+    [c.partial(vHeld, 1), [2], [1, 2, 0]],
+    [c.partial(mf, 1), [2], [1, 2, 0]],
+    [c.partial(vHeld, 1, 2, 3, 4), [], [1, 2, 3]],
+    [c.withMeta(c.partial(f, 1), null), [2], [1, 2, 0]],
+    [c.comp(x => ['c', x], f), [1, 2], ['c', [1, 2, 0]]],
+    [c.comp(x => ['c', x], vHeld), [1, 2], ['c', [1, 2, 0]]],
+    [c.comp(x => ['c', x], mf), [1, 2], ['c', [1, 2, 0]]],
+    [c.comp(x => ['c', x], x => x, x => x, vHeld), [1, 2], ['c', [1, 2, 0]]],
+    [c.withMeta(c.comp(x => ['c', x], f), null), [1, 2], ['c', [1, 2, 0]]],
+    [c.comp(vHeld), [1, 2], [1, 2, 0]],
+    [c.comp(mf), [1, 2], [1, 2, 0]]
+  ]) {
+    const lz = makeCountedLazy(10);
+    assert.deepEqual(c.apply(fn, ...prefix, lz.seq), expected);
+  }
+
+  // Slow path with invalidated fast-path flags (hostExt.seq) still unwraps lazily.
+  const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  rtSlow.extendType('string', [['ISeqable', 0, null], ['ISeqable/-seq', 1, s => rtSlow.core.seq(s)]]);
+  const vSlow = rtSlow.makeVar(() => f, rtSlow.symbol('demo', 's'), null);
+  const lzSlow = makeCountedLazy(10);
+  assert.deepEqual(rtSlow.core.apply(vSlow, 1, 2, lzSlow.seq), [1, 2, 0]);
+
+  // Cross-load interop: another runtime copy unwraps Var and MetaFn lazily.
+  const rt2 = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const lzCross1 = makeCountedLazy(10), lzCross2 = makeCountedLazy(10);
+  assert.deepEqual(rt2.core.apply(vHeld, 1, 2, lzCross1.seq), [1, 2, 0]);
+  assert.deepEqual(rt2.core.apply(mf, 1, 2, lzCross2.seq), [1, 2, 0]);
+
+  // specify! IFn on Var / MetaFn and extend-type Var IFn are NOT bypassed by unwrap.
+  const spVar = rt.extendInstance(c.withMeta(vHeld, c.arrayMap(c.keyword(null, 's'), 1)), [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (_s, x) => ['sp-var', x]]
+  ], true);
+  assert.deepEqual(c.apply(spVar, c.vector(7)), ['sp-var', 7]);
+  const spVarCopy = c.withMeta(spVar, c.arrayMap(c.keyword(null, 's'), 2));
+  assert.deepEqual(c.apply(spVarCopy, c.vector(8)), ['sp-var', 8]);
+  const spMf = rt.extendInstance(c.withMeta(f, null), [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (_s, x) => ['sp-mf', x]]
+  ], true);
+  assert.deepEqual(c.apply(spMf, c.vector(9)), ['sp-mf', 9]);
+
+  // Custom cljs$lang$applyTo on a Var is respected rather than unwrapped.
+  const customVar = c.withMeta(vHeld, null);
+  customVar.cljs$lang$applyTo = args => ['custom', c.first(args)];
+  customVar.cljs$lang$maxFixedArity = 0;
+  const lzCustom = makeCountedLazy(10);
+  assert.deepEqual(c.apply(customVar, lzCustom.seq), ['custom', 0]);
+
+  // extend-type Var IFn in an isolated runtime copy is NOT bypassed; non-IFn extend-type still unwraps.
+  const rtExt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const vExt = rtExt.makeVar(() => f, rtExt.symbol('demo', 'e'), null);
+  rtExt.extendType(rtExt.core.Var, [['ICounted', 0, null], ['ICounted/-count', 1, () => 42]]);
+  const lzNonIfn = makeCountedLazy(10);
+  assert.deepEqual(rtExt.core.apply(vExt, 1, 2, lzNonIfn.seq), [1, 2, 0]);
+  rtExt.extendType(rtExt.core.Var, [['IFn', 0, null], ['IFn/-invoke', 2, (_s, x) => ['ext-var', x]]]);
+  assert.deepEqual(rtExt.core.apply(vExt, rtExt.core.vector(5)), ['ext-var', 5]);
+
+  // Var and MetaFn wrapping a host JS function keep `this === null` for <= 20 args
+  // across fast path, fast-to-slow fallthrough (lazy seq), and argc > 5 applySlow,
+  // and `this === fn` for > 20 args (matching metadata-var-host-arity).
+  const hostFn = function () { return [arguments.length, this]; };
+  const vHost = rt.makeVar(() => hostFn, c.symbol('demo', 'host'), null);
+  const mfHost = c.withMeta(hostFn, c.arrayMap(c.keyword(null, 'h'), 1));
+  const lazyTwo = () => makeFiniteLazy([1, 2]).seq;
+  for (const w of [vHost, mfHost]) {
+    assert.deepEqual(c.apply(w, c.vector(1, 2)), [2, null]);
+    assert.deepEqual(c.apply(w, lazyTwo()), [2, null]);
+    assert.deepEqual(c.apply(w, 1, 2, 3, 4, lazyTwo()), [6, null]);
+    const wide = c.apply(w, c.vector(...Array.from({length: 25}, (_, i) => i)));
+    assert.equal(wide[0], 25);
+    assert.equal(wide[1], hostFn);
+  }
+  assert.deepEqual(c.apply(hostFn, c.vector(1, 2)), [2, hostFn]);
+  assert.deepEqual(c.apply(hostFn, lazyTwo()), [2, hostFn]);
+
+  console.log('var_metafn_lazy_apply_tails');
+}
