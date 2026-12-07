@@ -826,7 +826,9 @@ of its own (after light-cljs-1037's records).
   hook (`u$LKEY: [call, deref]`) that `apply` and `applySlow` use when no
   custom `cljs$lang$applyTo` or `IFn` override (`call` replacement) is present
   so `apply` on a var delegates directly to the root function without eagerly
-  realizing lazy sequence tails (`light-cljs-1230`). `with-meta` of a var builds
+  realizing lazy sequence tails (`light-cljs-1230`); because the var root is
+  read before tail realization, a `set!` triggered while realizing the tail
+  takes effect on the next call rather than redirecting the in-flight `apply`. `with-meta` of a var builds
   a var of its fields with its final metadata upfront (`makeVar`,
   `kindHooks.varCopy`), callable where another load of the build made it.
   **Functions with metadata** are `MetaFnCell`s (kind 46, `metaFunctions`),

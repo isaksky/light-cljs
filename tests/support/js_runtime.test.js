@@ -4718,5 +4718,18 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(c.apply(hostFn, c.vector(1, 2)), [2, hostFn]);
   assert.deepEqual(c.apply(hostFn, lazyTwo()), [2, hostFn]);
 
+  // Dialect rule: set! during tail realization does not redirect in-flight apply.
+  let tailRedefRoot = makeVariadic(1, (a, xs) => ['old', a, c.first(xs)]);
+  const tailRedefNew = makeVariadic(1, (a, xs) => ['new', a, c.first(xs)]);
+  const vTailRedef = rt.makeVar(() => tailRedefRoot, c.symbol('demo', 'tail-redef'), null);
+  const mutatingTail = new c.LazySeq(null, () => { tailRedefRoot = tailRedefNew; return c.list(99); }, null, null);
+  assert.deepEqual(c.apply(vTailRedef, 1, mutatingTail), ['old', 1, 99]);
+  assert.deepEqual(c.apply(vTailRedef, 1, c.vector(88)), ['new', 1, 88]);
+
+  // Non-callable non-nil Var throws TypeError (pin error type only, not message text).
+  const vNonCallable = rt.makeVar(() => 5, c.symbol('demo', 'non-callable'), null);
+  assert.throws(() => c.apply(vNonCallable, c.vector(1)), TypeError);
+  assert.throws(() => c.apply(vNonCallable, lazyTwo()), TypeError);
+
   console.log('var_metafn_lazy_apply_tails');
 }

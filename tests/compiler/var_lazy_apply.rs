@@ -58,7 +58,22 @@ fn var_and_metafn_apply_realize_same_lazy_tail_prefix_as_root() {
                 res (apply target s)]
             [res @n]))
 
-        (let [ref2 (measure-2 f)
+        (defn bounded-chunked [limit]
+          (let [n (atom 0)]
+            [n (map (fn [x]
+                      (let [c (swap! n inc)]
+                        (when (> c limit)
+                          (throw (js/Error. (str "over-realized:" c))))
+                        x))
+                    (range))]))
+
+        (defn measure-chunked [target]
+          (let [[n s] (bounded-chunked 40)
+                res (apply target 1 2 s)]
+            [res @n]))
+
+        (let [ref-ch (measure-chunked f)
+              ref2 (measure-2 f)
               ref6 (measure-6 f)
               ref0 (measure-0 f0)
               ref-mvar (measure-2 f-multi)
@@ -75,20 +90,20 @@ fn var_and_metafn_apply_realize_same_lazy_tail_prefix_as_root() {
               held-f0 #'f0
               held-multi #'f-multi]
           (pr-str
-            [;; Exact reproduction with infinite chunked lazy seq (map identity (range))
-             (= [1 2 0]
-                (apply f 1 2 (map identity (range)))
-                (apply #'f 1 2 (map identity (range)))
-                (apply held 1 2 (map identity (range)))
-                (apply (:v in-map) 1 2 (map identity (range)))
-                (apply (first in-vec) 1 2 (map identity (range)))
-                (apply meta-var 1 2 (map identity (range)))
-                (apply v2 1 2 (map identity (range)))
-                (apply mf 1 2 (map identity (range)))
-                (apply mf2 1 2 (map identity (range)))
-                (apply #'fm 1 2 (map identity (range)))
-                (apply held-fm 1 2 (map identity (range)))
-                (apply meta-fm-var 1 2 (map identity (range))))
+            [;; Bounded chunked (map ... (range)) reproduction: fails fast on master,
+             ;; realizes the exact same prefix as the root function on the branch
+             (= ref-ch
+                (let [[n s] (bounded-chunked 40)] [(apply #'f 1 2 s) @n])
+                (measure-chunked held)
+                (measure-chunked (:v in-map))
+                (measure-chunked (first in-vec))
+                (measure-chunked meta-var)
+                (measure-chunked v2)
+                (measure-chunked mf)
+                (measure-chunked mf2)
+                (measure-chunked #'fm)
+                (measure-chunked held-fm)
+                (measure-chunked meta-fm-var))
              ;; Exact unchunked realization counts match root for argc=4 and argc=7
              (= ref2
                 (let [[n s] (bounded-lazy 12)] [(apply #'f 1 2 s) @n])
@@ -263,7 +278,12 @@ fn partial_comp_and_specify_ifn_with_lazy_tails_at_every_level() {
               cm (with-meta c1 {:c 1})
               c-one (comp held)
               sp-v (specify! (with-meta #'f {:s 1}) IFn (-invoke ([_ a] [:sp-v a])))
-              sp-mf (specify! (with-meta f {:s 2}) IFn (-invoke ([_ a] [:sp-mf a])))]
+              sp-mf (specify! (with-meta f {:s 2}) IFn (-invoke ([_ a] [:sp-mf a])))
+              sp-v-wide (specify! (with-meta #'f {:sw 1})
+                          IFn
+                          (-invoke ([_ a] [:sp-few a])
+                                   ([_ a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 tail]
+                                    [:sp-wide a0 a19 (count tail) (first tail)])))]
           (pr-str
             [(= [1 2 0]
                 (let [[_ s] (bounded-lazy 12)] (apply p1 2 s))
@@ -278,9 +298,225 @@ fn partial_comp_and_specify_ifn_with_lazy_tails_at_every_level() {
                 (let [[_ s] (bounded-lazy 12)] (apply c3 1 2 s))
                 (let [[_ s] (bounded-lazy 12)] (apply c4 1 2 s))
                 (let [[_ s] (bounded-lazy 12)] (apply cm 1 2 s)))
-             ;; specify! IFn on Var / MetaFn is not bypassed by unwrap
-             (= [[:sp-v 9] [:sp-mf 10]]
-                [(apply sp-v [9]) (apply sp-mf [10])])]))"##),
+             ;; specify! IFn on Var / MetaFn is not bypassed by unwrap (few and 21+ args)
+             (= [[:sp-v 9] [:sp-mf 10] [:sp-few 7] [:sp-wide 0 19 5 20]]
+                [(apply sp-v [9])
+                 (apply sp-mf [10])
+                 (apply sp-v-wide [7])
+                 (apply sp-v-wide (range 25))])]))"##),
         "\"[true true true true]\"\n"
+    );
+}
+
+#[test]
+fn var_roots_record_deftype_multimethod_arity_gaps_host_ifn_and_tail_redef() {
+    assert_eq!(
+        run(r##"
+        (defrecord Rec [k]
+          IFn
+          (-invoke [this x] [:rec k x])
+          (-invoke [this x y] [:rec k x y]))
+        (deftype DtFixed [k]
+          IFn
+          (-invoke [this x] [:dtf k x]))
+        (deftype DtVar [k]
+          IFn
+          (-invoke [this a & xs] [:dtv k a (vec xs)]))
+        (deftype DtOver [k]
+          IFn
+          (-invoke [this a] [:dto1 k a])
+          (-invoke [this a b c & xs] [:dtov k a b c (vec xs)]))
+        (defmulti mm (fn [tag & _] tag))
+        (defmethod mm :a [_ x] [:mm-a x])
+        (defmethod mm :b [_ x y] [:mm-b x y])
+        (defn gap-fn
+          ([a] [:gap1 a])
+          ([a b c & xs] [:gapv a b c (first xs)]))
+        (extend-type js/Date
+          IFn
+          (-invoke
+            ([this x] [:date1 (.getTime this) x])
+            ([this x y & xs] [:datev (.getTime this) x y (vec xs)])))
+
+        (def r-rec (->Rec 10))
+        (def r-dtf (DtFixed. 20))
+        (def r-dtv (DtVar. 30))
+        (def r-dto (DtOver. 40))
+        (def r-mm mm)
+        (def r-gap gap-fn)
+        (def r-host (js/Date. 5000))
+        (def non-callable #js {:plain true})
+
+        ;; Dialect rule: set! during tail realization does not redirect in-flight apply
+        (defn old-root [a & xs] [:old a (first xs)])
+        (defn new-root [a & xs] [:new a (first xs)])
+        (def redef-during-tail old-root)
+
+        (defn bounded-lazy [limit]
+          (let [n (atom 0)
+                step (fn step [i]
+                       (lazy-seq
+                         (let [c (swap! n inc)]
+                           (when (> c limit)
+                             (throw (js/Error. (str "over-realized:" c))))
+                           (cons i (step (inc i))))))]
+            [n (step 0)]))
+
+        (defn safe-msg [thunk]
+          (try [:ok (thunk)] (catch :default e [:err (.-message e)])))
+
+        (let [h-rec #'r-rec
+              h-dtf #'r-dtf
+              h-dtv #'r-dtv
+              h-dto #'r-dto
+              h-mm #'r-mm
+              h-gap #'r-gap
+              h-host #'r-host
+              h-nc #'non-callable
+              h-redef #'redef-during-tail
+              ;; Record IFn
+              rec-ok (= [[:rec 10 1] [:rec 10 1 2]]
+                        [(apply h-rec [1]) (apply h-rec 1 [2])]
+                        [(apply #'r-rec [1]) (apply #'r-rec 1 [2])])
+              ;; deftype IFn (fixed, variadic, overloaded + gap arity error)
+              dtf-ok (= [:dtf 20 7] (apply h-dtf [7]) (apply #'r-dtf [7]))
+              dtv-ok (= [:dtv 30 1 [2 3]] (apply h-dtv 1 [2 3]) (apply #'r-dtv 1 [2 3]))
+              dto-ok (and (= [:dto1 40 9] (apply h-dto [9]) (apply #'r-dto [9]))
+                          (= [:dtov 40 1 2 3 [4 5]] (apply h-dto 1 2 [3 4 5]) (apply #'r-dto 1 2 [3 4 5]))
+                          (= (safe-msg #(apply r-dto [1 2]))
+                             (safe-msg #(apply h-dto [1 2]))
+                             [:err "Invalid arity: 2"]))
+              ;; Multimethod
+              mm-ok (= [[:mm-a 3] [:mm-b 3 4]]
+                       [(apply h-mm [:a 3]) (apply h-mm :b [3 4])]
+                       [(apply #'r-mm [:a 3]) (apply #'r-mm :b [3 4])])
+              ;; Function with arity gaps (pellet 1231) + lazy variadic arm
+              gap-ok (and (= [:gap1 7] (apply h-gap [7]) (apply #'r-gap [7]))
+                          (= (safe-msg #(apply gap-fn []))
+                             (safe-msg #(apply h-gap []))
+                             (safe-msg #(apply #'r-gap []))
+                             [:err "Invalid arity: 0"])
+                          (= (safe-msg #(apply gap-fn [1 2]))
+                             (safe-msg #(apply h-gap [1 2]))
+                             (safe-msg #(apply #'r-gap [1 2]))
+                             [:err "Invalid arity: 2"])
+                          (let [[n1 s1] (bounded-lazy 12)
+                                [n2 s2] (bounded-lazy 12)
+                                [n3 s3] (bounded-lazy 12)
+                                r1 (apply gap-fn 1 2 3 s1)
+                                r2 (apply h-gap 1 2 3 s2)
+                                r3 (apply #'r-gap 1 2 3 s3)]
+                            (and (= r1 r2 r3 [:gapv 1 2 3 0])
+                                 (= @n1 @n2 @n3))))
+              ;; Host type extended with IFn
+              host-ok (= [[:date1 5000 9] [:datev 5000 9 8 [7 6]]]
+                         [(apply h-host [9]) (apply h-host 9 [8 7 6])]
+                         [(apply #'r-host [9]) (apply #'r-host 9 [8 7 6])])
+              ;; Non-callable non-nil Var throws TypeError (pin error type only, not message)
+              nc-ok (let [is-te (fn [thunk]
+                                  (try (thunk) false
+                                       (catch :default e (instance? js/TypeError e))))]
+                      (and (is-te #(apply h-nc [1]))
+                           (is-te #(apply #'non-callable [1]))))
+              ;; Redefinition during lazy tail realization calls root read before realization;
+              ;; subsequent call sees the new root
+              redef-ok (let [tail (lazy-seq (set! redef-during-tail new-root) (list 99))
+                             first-res (apply h-redef 1 tail)
+                             second-res (apply h-redef 1 [88])]
+                         (= [first-res second-res] [[:old 1 99] [:new 1 88]]))]
+          (pr-str [rec-ok dtf-ok dtv-ok dto-ok mm-ok gap-ok host-ok nc-ok redef-ok]))"##),
+        "\"[true true true true true true true true true]\"\n"
+    );
+}
+
+#[test]
+fn non_callable_number_var_throws_type_error() {
+    assert_eq!(
+        run(r##"
+        (def x 5)
+        (let [v #'x
+              is-te (fn [thunk]
+                      (try (thunk) false
+                           (catch :default e (instance? js/TypeError e))))]
+          (pr-str [(is-te #(apply #'x [1]))
+                   (is-te #(apply v [1]))
+                   (is-te #(apply v (lazy-seq (list 1))))]))
+        "##),
+        "\"[true true true]\"\n"
+    );
+}
+
+#[test]
+fn extend_type_var_ifn_override_is_honored_for_few_and_21_plus_args() {
+    assert_eq!(
+        run(r##"
+        (defn base [a & xs] [:base a (first xs)])
+        (extend-type Var
+          IFn
+          (-invoke
+            ([this a] [:ext-1 a])
+            ([this a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 tail]
+             [:ext-wide a0 a19 (count tail) (first tail)])))
+        (let [held #'base
+              copy (with-meta #'base {:m 1})]
+          (pr-str
+            [(= [:ext-1 42] (apply #'base [42]) (apply held [42]) (apply copy [42]))
+             (= [:ext-wide 0 19 5 20]
+                (apply #'base (range 25))
+                (apply held (range 25))
+                (apply copy (range 25)))]))
+        "##),
+        "\"[true true]\"\n"
+    );
+}
+
+#[test]
+fn literal_apply_var_lowered_at_advanced_matches_held_var() {
+    let source = r##"
+        (defn f [a b & xs] [a b (first xs)])
+        (defn bounded-lazy [limit]
+          (let [n (atom 0)
+                step (fn step [i]
+                       (lazy-seq
+                         (let [c (swap! n inc)]
+                           (when (> c limit)
+                             (throw (js/Error. (str "over-realized:" c))))
+                           (cons i (step (inc i))))))]
+            [n (step 0)]))
+        (let [held (first [#'f])
+              [n1 s1] (bounded-lazy 12)
+              [n2 s2] (bounded-lazy 12)
+              r-lit (apply #'f 1 2 s1)
+              r-held (apply held 1 2 s2)]
+          (pr-str [(= r-lit r-held [1 2 0]) (= @n1 @n2)]))
+    "##;
+    assert_eq!(run(source), "\"[true true]\"\n");
+    let literal_only = r##"
+        (defn f [a b & xs] [a b (first xs)])
+        (defn bounded-lazy [limit]
+          (let [n (atom 0)
+                step (fn step [i]
+                       (lazy-seq
+                         (let [c (swap! n inc)]
+                           (when (> c limit)
+                             (throw (js/Error. (str "over-realized:" c))))
+                           (cons i (step (inc i))))))]
+            [n (step 0)]))
+        (let [[n1 s1] (bounded-lazy 12)
+              [n2 s2] (bounded-lazy 12)
+              r-lit (apply #'f 1 2 s1)
+              r-root (apply f 1 2 s2)]
+          (pr-str [(= r-lit r-root [1 2 0]) (= @n1 @n2)]))
+    "##;
+    assert_eq!(run(literal_only), "\"[true true]\"\n");
+    let program = light_cljs::analyze(literal_only, &light_cljs::parse(literal_only).unwrap()).unwrap();
+    let adv_js = light_cljs::prepare_application(
+        &program,
+        light_cljs::ApplicationOptions::new(light_cljs::OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    assert!(
+        !adv_js.contains("definitionVar") && !adv_js.contains("VarCell"),
+        "non-escaping literal (apply #'f ...) should stay lowered at Advanced"
     );
 }
