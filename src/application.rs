@@ -2533,11 +2533,13 @@ fn lower_literal_var_invocations(
 /// Returns the `ExprId`s of `ExprKind::Var` (`definition: true`) sites at
 /// `Advanced` whose target is guaranteed immutable and already initialized
 /// before the Var expression can execute (no `set!`, `binding`, `with-redefs`,
-/// `js*` hole, `^:dynamic`, or dynamic `eval`/`Function`/`load-file`, and for
-/// program globals a sole top-level `def`/`deftype`/`defrecord`/`defprotocol`
-/// strictly before the Var's enclosing top-level form). Such Vars may be built
-/// with `constVar(target, sym, meta)` so invocation, `deref`, and `apply` read
-/// the root directly without invoking the getter closure.
+/// `js*` hole, `^:dynamic`, dynamic/mutable core cell, or dynamic
+/// `eval`/`Function`/`load-file`, and for program globals a sole top-level
+/// `def`/`deftype`/`defrecord`/`defprotocol` strictly before the Var's
+/// enclosing top-level form, or inside a non-calling `def` body's nested `fn`).
+/// Such Vars may be built with `constVar(target, sym, meta)` so invocation,
+/// `deref`, and `apply` read the root directly without invoking the getter
+/// closure.
 fn collect_const_vars(program: &Program, facts: &ProgramFacts) -> HashSet<ExprId> {
     let mut const_vars = HashSet::new();
     if facts.has_dynamic_eval() {
@@ -2593,7 +2595,10 @@ fn collect_const_vars(program: &Program, facts: &ProgramFacts) -> HashSet<ExprId
         }
     }
     let mut visited = vec![false; program.exprs.len()];
-    for (top_pos, root_id) in top.into_iter().enumerate() {
+    for root_id in top {
+        let Some(top_pos) = facts.top_position(root_id) else {
+            continue;
+        };
         let mut stack = vec![(root_id, false)];
         while let Some((id, inside_fn)) = stack.pop() {
             if std::mem::replace(&mut visited[id.0], true) {
@@ -2630,13 +2635,23 @@ fn collect_const_vars(program: &Program, facts: &ProgramFacts) -> HashSet<ExprId
                                     }
                                 }
                                 Definition::Type { definition, .. }
-                                | Definition::Protocol(definition) => facts
-                                    .top_position(definition)
-                                    .is_some_and(|def_pos| def_pos < top_pos),
+                                | Definition::Protocol(definition) => {
+                                    matches!(
+                                        program.exprs[definition.0].kind,
+                                        ExprKind::DefType { .. } | ExprKind::DefProtocol { .. }
+                                    ) && facts
+                                        .top_position(definition)
+                                        .is_some_and(|def_pos| def_pos < top_pos)
+                                }
                                 Definition::Unknown => false,
                             }
                     }
-                    ExprKind::CoreFn(core) => !facts.replaced(core),
+                    ExprKind::CoreFn(core) => {
+                        let op = core.operation();
+                        !facts.replaced(core)
+                            && op.value != crate::core_operations::Type::ANY
+                            && !op.units.contains(&crate::runtime_manifest::CORE_CELLS)
+                    }
                     _ => false,
                 };
                 if eligible {

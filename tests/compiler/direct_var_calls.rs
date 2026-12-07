@@ -1154,3 +1154,483 @@ fn chunked_escaping_var_shares_pooled_symbol_across_chunks() {
         );
     }
 }
+
+#[test]
+fn const_var_emitted_at_advanced_only_for_immutable_initialized_defs() {
+    let source = r##"
+        (defrecord Pair [a b])
+        (defprotocol Greet (greet [this]))
+        (extend-type Pair Greet (greet [this] (+ (.-a this) (.-b this))))
+        (defn f [x] (+ x 1))
+        (defn self-ref [n]
+          (if (zero? n) #'self-ref (self-ref (dec n))))
+        (def n 41)
+        (def held {:f #'f :n #'n :inc #'inc :ctor #'->Pair :map #'map->Pair :proto #'greet})
+        (let [p ((:ctor held) 10 20)
+              p2 ((:map held) {:a 3 :b 4})
+              sv (self-ref 2)]
+          (pr-str
+            [((:f held) @(:n held))
+             ((:inc held) @(:n held))
+             ((:proto held) p)
+             ((:proto held) p2)
+             (var? sv)
+             (= sv #'self-ref)
+             (#'f 99)]))
+    "##;
+    assert_eq!(run(source), "\"[42 42 30 7 true true 100]\"\n");
+
+    let none_js = emit_readable(source, OptimizationLevel::None);
+    let prep_js = emit_readable(source, OptimizationLevel::Prepare);
+    let adv_js = emit_readable(source, OptimizationLevel::Advanced);
+    assert!(
+        !none_js.contains("constVar(") && none_js.contains("rt.definitionVar("),
+        "None must not emit constVar calls"
+    );
+    assert!(
+        !prep_js.contains("constVar(") && prep_js.contains("rt.definitionVar("),
+        "Prepare must not emit constVar calls"
+    );
+    assert!(
+        adv_js.contains("rt$constVar(") && !adv_js.contains("definitionVar"),
+        "Advanced should emit constVar for all immutable initialized defs here:\n{adv_js}"
+    );
+    // 1228 lowering still fires for the non-escaping (#'f 99) call alongside escaping #'f.
+    assert!(
+        adv_js.matches("rt$constVar(").count() == 8,
+        "Expected 8 constVar sites (6 in held + 2 for self-ref) and lowered (#'f 99):\n{adv_js}"
+    );
+
+    // Dev builds never emit constVar.
+    let dev_prog = analyze_files(
+        "app.main",
+        &[(
+            "app/main.cljs",
+            "(ns app.main) (defn f [x] (+ x 1)) (def v #'f)",
+        )],
+    );
+    let dev_out = emit_dev_build(&dev_prog, &[]);
+    let main_unit = dev_out
+        .iter()
+        .find(|f| f.name == "app.main.js")
+        .expect("app.main.js unit");
+    assert!(
+        !main_unit.text.contains("constVar") && main_unit.text.contains("definitionVar"),
+        "Dev build must not emit constVar"
+    );
+}
+
+#[test]
+fn const_var_soundness_mutable_rebound_forward_unbound_and_dynamic_core() {
+    // 1. set! on user def, property write on user def, set! on core fn.
+    let s_set = r##"
+        (def f (fn [x] (+ x 1)))
+        (def vf #'f)
+        (def before [(vf 5) (@vf 5)])
+        (set! f (fn [x] (+ x 100)))
+        (def after [(vf 5) (@vf 5)])
+        (def tfn (fn [] :ok))
+        (def vt #'tfn)
+        (set! (.-cljs$lang$test tfn) (fn [] :tested))
+        (def vinc #'inc)
+        (def inc-before (vinc 5))
+        (set! inc (fn [x] (+ x 50)))
+        (def inc-after [(vinc 5) (@vinc 5)])
+        (pr-str [before after (fn? (:test (meta #'tfn))) inc-before inc-after])
+    "##;
+    assert_eq!(run(s_set), "\"[[6 6] [105 105] true 6 [55 55]]\"\n");
+    let s_set_adv = emit_readable(s_set, OptimizationLevel::Advanced);
+    assert!(
+        !s_set_adv.contains("constVar"),
+        "set! on user def, def property, or core fn must not emit constVar:\n{s_set_adv}"
+    );
+
+    // 2. Mutable coreCells / dynamic core vars mutated via runtime helpers (no set!/binding).
+    let s_core_cells = r##"
+        (def v-pf #'*print-fn*)
+        (def v-pr #'*print-readably*)
+        (def v-in #'*in*)
+        (def v-out #'*out*)
+        (def v-rand #'rand)
+        (def v-flush #'flush)
+        (def pf-before @v-pf)
+        (def logged (atom []))
+        (set-print-fn! (fn [s] (swap! logged conj s)))
+        (def pf-after (fn? @v-pf))
+        ((deref v-pf) "hi")
+        (def pr-seen (atom nil))
+        (deftype Probe []
+          IPrintWithWriter
+          (-pr-writer [_ writer _]
+            (reset! pr-seen @v-pr)
+            (-write writer "P")))
+        (def printed (print-str (Probe.)))
+        (def in-seen (with-in-str "abc" (some? @v-in)))
+        (pr-str [(nil? pf-before) pf-after @logged printed @pr-seen in-seen (nil? @v-out) (fn? @v-rand) (fn? @v-flush)])
+    "##;
+    assert_eq!(
+        run(s_core_cells),
+        "\"[true true [\\\"hi\\\"] \\\"P\\\" false true true true true]\"\n"
+    );
+    let s_core_cells_adv = emit_readable(s_core_cells, OptimizationLevel::Advanced);
+    assert!(
+        !s_core_cells_adv.contains("constVar"),
+        "Dynamic/coreCells core vars must never emit constVar:\n{s_core_cells_adv}"
+    );
+
+    // 3. Redefinition (`def` again), `with-redefs`, `defonce`, `^:dynamic` + `binding`.
+    let s_redef = r##"
+        (defn r [x] (+ x 1))
+        (def vr #'r)
+        (def r1 (vr 5))
+        (defn r [x] (+ x 10))
+        (def r2 [(vr 5) (@vr 5)])
+
+        (defn w [x] (+ x 2))
+        (def vw #'w)
+        (def w-res [(vw 5) (with-redefs [w (fn [x] (+ x 200))] [(vw 5) (@vw 5) (apply vw [5])]) (vw 5)])
+
+        (def vdec #'dec)
+        (def dec-res [(vdec 5) (with-redefs [dec (fn [x] (- x 10))] [(vdec 5) (@vdec 5)]) (vdec 5)])
+
+        (defonce once-fn (fn [x] (* x 2)))
+        (def vo #'once-fn)
+
+        (def ^:dynamic *dyn* (fn [x] (+ x 3)))
+        (def vd #'*dyn*)
+        (def dyn-res [(vd 5) (binding [*dyn* (fn [x] (+ x 300))] [(vd 5) (@vd 5)]) (vd 5)])
+
+        (def ^:dynamic *dyn-unbound-use* 7)
+        (def vdu #'*dyn-unbound-use*)
+
+        (pr-str [r1 r2 w-res dec-res (vo 6) dyn-res @vdu])
+    "##;
+    assert_eq!(
+        run(s_redef),
+        "\"[6 [15 15] [7 [205 205 205] 7] [4 [-5 -5] 4] 12 [8 [305 305] 8] 7]\"\n"
+    );
+    let s_redef_adv = emit_readable(s_redef, OptimizationLevel::Advanced);
+    assert!(
+        !s_redef_adv.contains("constVar"),
+        "Redefined, with-redefs, defonce, and ^:dynamic vars must not emit constVar:\n{s_redef_adv}"
+    );
+
+    // 4. `declare` then `def`: Var captured BEFORE `def` runs (direct + via helper) vs AFTER.
+    let s_forward = r##"
+        (declare fwd)
+        (def v-before #'fwd)
+        (defn get-v [] #'fwd)
+        (def v-helper (get-v))
+        (def before-undef [(undefined? @v-before) (undefined? @v-helper)])
+        (defn fwd [x] (+ x 40))
+        (def v-after #'fwd)
+        (pr-str [before-undef (v-before 2) (@v-before 2) (v-helper 2) (v-after 2) (= v-before v-after)])
+    "##;
+    assert_eq!(run(s_forward), "\"[[true true] 42 42 42 42 true]\"\n");
+    let s_forward_adv = emit_readable(s_forward, OptimizationLevel::Advanced);
+    assert!(
+        s_forward_adv.contains("definitionVar") && s_forward_adv.contains("rt$constVar("),
+        "Pre-def captures must use definitionVar while post-def capture may use constVar:\n{s_forward_adv}"
+    );
+
+    // 5. Non-top-level `def`, `def` whose initializer calls out before assignment, and unbound Vars.
+    let s_late = r##"
+        (declare local-def)
+        (def v-local #'local-def)
+        (defn init-local! [] (def local-def (fn [x] (* x 3))))
+        (def local-before (undefined? @v-local))
+        (init-local!)
+        (def local-after (v-local 7))
+
+        (def leaked (atom nil))
+        (defn capture! [f] (reset! leaked f) nil)
+        (def escaping-init
+          (let [getter (fn [] #'escaping-init)
+                _ (capture! (getter))]
+            (fn [x] (+ x 9))))
+        (def leaked-res (@leaked 1))
+
+        (declare unbound-decl)
+        (def unbound-bare)
+        (def vu1 #'unbound-decl)
+        (def vu2 #'unbound-bare)
+
+        (pr-str [local-before local-after leaked-res (var? vu1) (undefined? @vu1) (var? vu2) (undefined? @vu2)])
+    "##;
+    assert_eq!(run(s_late), "\"[true 21 10 true true true true]\"\n");
+    let s_late_adv = emit_readable(s_late, OptimizationLevel::Advanced);
+    assert!(
+        !s_late_adv.contains("constVar"),
+        "Non-top-level def, calling initializer self-capture, and unbound vars must not emit constVar:\n{s_late_adv}"
+    );
+
+    // 6. Nullish and falsy immutable roots (`nil`, `false`, `0`, `""`, `js/undefined`).
+    let s_falsy = r##"
+        (def r-nil nil)
+        (def r-false false)
+        (def r-zero 0)
+        (def r-empty "")
+        (def r-undef js/undefined)
+        (def vs [#'r-nil #'r-false #'r-zero #'r-empty #'r-undef])
+        (pr-str [(nil? @(nth vs 0))
+                 (false? @(nth vs 1))
+                 (= 0 @(nth vs 2))
+                 (= "" @(nth vs 3))
+                 (undefined? @(nth vs 4))])
+    "##;
+    assert_eq!(run(s_falsy), "\"[true true true true true]\"\n");
+    let s_falsy_adv = emit_readable(s_falsy, OptimizationLevel::Advanced);
+    assert!(
+        s_falsy_adv.contains("rt$constVar("),
+        "Immutable falsy/nil defs should still work via constVar:\n{s_falsy_adv}"
+    );
+}
+
+#[test]
+fn const_var_strict_this_null_custom_getters_21_args_lazy_apply_and_meta() {
+    let source = r##"
+        (def strict-fn (js* "(function () { 'use strict'; return [this === null, arguments.length, arguments[0], arguments[arguments.length - 1]]; })"))
+        (def v-strict #'strict-fn)
+
+        (def custom-getter-calls (atom []))
+        (def custom-fn-var
+          (cljs.core/Var.
+            ((js* "(function (log, f) { return function () { 'use strict'; log(this === null); return f; }; })")
+              (fn [ok] (swap! custom-getter-calls conj ok))
+              strict-fn)
+            'cljs.user/strict-fn
+            {:from :ctor}))
+
+        (defn ^{:doc "sum variadic" :test (fn [] (+ 1 1))} sum-var
+          ([a] a)
+          ([a b & more] (+ a b (reduce + 0 more))))
+        (def v-sum #'sum-var)
+
+        (def realized (atom 0))
+        (defn make-lazy [n]
+          (letfn [(step [i]
+                    (lazy-seq
+                      (when (< i n)
+                        (swap! realized inc)
+                        (cons i (step (inc i))))))]
+            (step 0)))
+        (defn take-first-two [a b & more]
+          [a b (first more)])
+        (def v-take #'take-first-two)
+        (def lz-res (apply v-take 10 20 (make-lazy 20)))
+        (def lz-count @realized)
+
+        (def fixed-21
+          (fn [a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21]
+            (+ a1 a10 a21)))
+        (def v-fixed-21 #'fixed-21)
+
+        (def vm (with-meta v-sum {:tag :custom}))
+        (def vm2 (vary-meta vm assoc :extra 2))
+
+        (pr-str
+          [(js->clj (v-strict 1 2))
+           (js->clj (@v-strict 3 4))
+           (js->clj (apply v-strict [5 6]))
+           (js->clj (-invoke v-strict 7 8))
+           (js->clj (custom-fn-var 9 10))
+           (fn? @custom-fn-var)
+           (js->clj (apply custom-fn-var [11 12]))
+           (every? true? @custom-getter-calls)
+           (>= (count @custom-getter-calls) 3)
+           (v-sum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)
+           (v-sum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+           (-invoke v-sum 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)
+           (v-fixed-21 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)
+           (apply v-fixed-21 (range 1 22))
+           lz-res
+           (< lz-count 5)
+           (:doc (meta v-sum))
+           (:ns (meta v-sum))
+           (:name (meta v-sum))
+           (cljs.core/test v-sum)
+           (meta vm)
+           (meta vm2)
+           (vm 3 4 5)
+           (pr-str v-sum)
+           (str v-sum)
+           (= v-strict custom-fn-var)
+           (= (hash v-strict) (hash custom-fn-var))
+           (identical? v-strict custom-fn-var)
+           (= v-sum vm)
+           (fn? (.-val v-sum))
+           (= ((.-val v-sum)) sum-var)])
+    "##;
+    assert_eq!(
+        run(source),
+        "\"[[true 2 1 2] [true 2 3 4] [true 2 5 6] [true 2 7 8] [true 2 9 10] true [true 2 11 12] true true 231 325 231 32 32 [10 20 0] true \\\"sum variadic\\\" cljs.user sum-var :ok {:tag :custom} {:tag :custom, :extra 2} 12 \\\"#'cljs.user/sum-var\\\" \\\"#'cljs.user/sum-var\\\" true true false true true true]\"\n"
+    );
+    let adv_js = emit_readable(source, OptimizationLevel::Advanced);
+    assert!(
+        adv_js.contains("rt$constVar("),
+        "Immutable held Vars in strict/21+/lazy/meta test should use constVar:\n{adv_js}"
+    );
+}
+
+#[test]
+fn const_var_late_extend_type_and_specify_after_warm_sites() {
+    // 1. extend-type Var IDeref applied AFTER Vars exist and deref call site is warm.
+    let s_ext_deref = r##"
+        (defn f [x] (+ x 1))
+        (def v #'f)
+        (defn read-v [x] @x)
+        (def warm (loop [i 0 acc 0]
+                    (if (< i 500)
+                      (recur (inc i) (+ acc ((read-v v) 1)))
+                      acc)))
+        (extend-type cljs.core/Var
+          IDeref
+          (-deref [_] :extended-deref))
+        (pr-str [warm (read-v v) @v (deref v) (v 5)])
+    "##;
+    assert_eq!(
+        run(s_ext_deref),
+        "\"[1000 :extended-deref :extended-deref :extended-deref 6]\"\n"
+    );
+
+    // 2. extend-type Var IFn applied AFTER Vars exist and call/apply sites are warm.
+    let s_ext_ifn = r##"
+        (defn f [x] (+ x 1))
+        (def v #'f)
+        (defn call-v [vf x] (vf x))
+        (defn apply-v [vf x] (apply vf [x]))
+        (def warm (loop [i 0 acc 0]
+                    (if (< i 500)
+                      (recur (inc i) (+ acc (call-v v 1) (apply-v v 1)))
+                      acc)))
+        (extend-type cljs.core/Var
+          IFn
+          (-invoke ([_ x] (+ x 100))))
+        (pr-str [warm (call-v v 5) (apply-v v 5) (v 5) (@v 5)])
+    "##;
+    assert_eq!(run(s_ext_ifn), "\"[2000 105 105 105 6]\"\n");
+
+    // 3. specify! IDeref and IFn on a constVar AFTER warm sites, plus with-meta preservation.
+    let s_specify = r##"
+        (defn f [x] (+ x 1))
+        (def v1 #'f)
+        (def v2 #'f)
+        (defn call-v [vf x] (vf x))
+        (defn deref-v [vf] @vf)
+        (def warm (loop [i 0 acc 0]
+                    (if (< i 500)
+                      (recur (inc i) (+ acc (call-v v1 1) ((deref-v v2) 1)))
+                      acc)))
+        (specify! v1
+          IFn
+          (-invoke ([_ x] (+ x 200))))
+        (specify! v2
+          IDeref
+          (-deref [_] :specified-deref))
+        (def v1-copy (with-meta v1 {:k 1}))
+        (pr-str [warm (call-v v1 5) (apply v1 [5]) (v1-copy 5) (apply v1-copy [5]) (meta v1-copy) (deref-v v2) (call-v v2 5)])
+    "##;
+    assert_eq!(
+        run(s_specify),
+        "\"[2000 205 205 205 205 {:k 1} :specified-deref 6]\"\n"
+    );
+    let s_specify_adv = emit_readable(s_specify, OptimizationLevel::Advanced);
+    assert!(
+        s_specify_adv.contains("rt$constVar("),
+        "Escaping #'f with specify! should still construct constVar and honour specify!:\n{s_specify_adv}"
+    );
+}
+
+#[test]
+fn const_var_across_code_split_chunks() {
+    // 1. Immutable Var defined in startup/shared chunk, used via constVar in lazy chunk.
+    let imm_files = [
+        (
+            "app/shared.cljs",
+            r##"
+            (ns app.shared)
+            (defn f [x] (+ x 1))
+            (def n 41)
+            "##,
+        ),
+        (
+            "app/lazy_part.cljs",
+            r##"
+            (ns app.lazy-part (:require [app.shared :as s]))
+            (defn use-vars []
+              (let [vf #'s/f
+                    vn #'s/n]
+                [(vf @vn) (@vf @vn) (apply vf [@vn]) (pr-str vf) (= vf #'s/f)]))
+            "##,
+        ),
+        (
+            "app/main.cljs",
+            r##"
+            (ns app.main (:require [app.shared :as s] [light.lazy :as lazy]))
+            (def chunk (lazy/loadable app.lazy-part/use-vars))
+            (def startup-vf #'s/f)
+            (.then (lazy/load chunk)
+                   (fn [use-vars]
+                     (js/console.log (pr-str [(startup-vf 9) (use-vars)]))))
+            "##,
+        ),
+    ];
+    let adv_imm = run_chunked_all_levels(&imm_files);
+    let adv_imm_all: String = adv_imm
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        adv_imm_all.contains("rt$constVar(") && !adv_imm_all.contains("definitionVar"),
+        "Immutable cross-chunk Vars should use constVar:\n{adv_imm_all}"
+    );
+
+    // 2. Mutable Var (`set!` + `with-redefs`) across chunks must NOT use constVar.
+    let mut_files = [
+        (
+            "app/shared.cljs",
+            r##"
+            (ns app.shared)
+            (def f (fn [x] (+ x 1)))
+            (defn swap-f! [] (set! f (fn [x] (+ x 100))))
+            "##,
+        ),
+        (
+            "app/lazy_part.cljs",
+            r##"
+            (ns app.lazy-part (:require [app.shared :as s]))
+            (def lazy-vf #'s/f)
+            (defn run-lazy []
+              (let [a (lazy-vf 5)
+                    b (with-redefs [s/f (fn [x] (+ x 500))] [(lazy-vf 5) (@lazy-vf 5)])]
+                (s/swap-f!)
+                [a b (lazy-vf 5) (@lazy-vf 5)]))
+            "##,
+        ),
+        (
+            "app/main.cljs",
+            r##"
+            (ns app.main (:require [app.shared :as s] [light.lazy :as lazy]))
+            (def chunk (lazy/loadable app.lazy-part/run-lazy))
+            (def startup-vf #'s/f)
+            (.then (lazy/load chunk)
+                   (fn [run-lazy]
+                     (let [before (startup-vf 5)
+                           res (run-lazy)
+                           after [(startup-vf 5) (@startup-vf 5)]]
+                       (js/console.log (pr-str [before res after])))))
+            "##,
+        ),
+    ];
+    let adv_mut = run_chunked_all_levels(&mut_files);
+    let adv_mut_all: String = adv_mut
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !adv_mut_all.contains("constVar") && adv_mut_all.contains("definitionVar"),
+        "Mutable cross-chunk Vars must use definitionVar, not constVar:\n{adv_mut_all}"
+    );
+}
