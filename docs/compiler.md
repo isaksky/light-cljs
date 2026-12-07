@@ -848,11 +848,14 @@ about known local/global arity mismatches at compile time, while the light-cljs
 strict analyzer does not. Multiple fixed methods throw `Error("Invalid arity: N")`
 for unmatched counts. When a multi-arity function also has a variadic method,
 counts matching no fixed arity and below the variadic arm's fixed prefix throw
-`Error("Invalid arity: N")`; counts at or above the fixed prefix enter the
-variadic method with an absent rest bound to nil. A single-arity variadic
-function (`(fn [a b & xs] ...)`) still receives underfilled calls without
-throwing: missing fixed parameters receive `undefined`, and an absent rest
-receives nil. Direct rest arguments are indexed sequences
+`Error("Invalid arity: N")` (including a gap at 0 such as `(fn ([a] ...) ([a & xs] ...))`
+called with no arguments, which throws `Invalid arity: 0`); counts at or above
+the fixed prefix enter the variadic method with an absent rest bound to `nil`
+(`null`). A single-arity variadic function (`(fn [a b & xs] ...)`) still
+receives underfilled calls without throwing: missing fixed parameters receive
+JavaScript `undefined` (both `(nil? x)` and `(undefined? x)` are `true`,
+`(identical? x js/undefined)` is `true`), and an absent rest receives `nil`
+(`null`, `(nil? xs)` is `true` and `(undefined? xs)` is `false`). Direct rest arguments are indexed sequences
 over one fresh array of the arguments (`IndexedSeq` class values, neither
 frozen nor copied twice, light-cljs-1010), not JavaScript arrays; `apply` can retain its existing sequence tail.
 Prefix lengths are unrestricted. Upstream's `apply` helper has a separate
@@ -898,10 +901,14 @@ implementations supply custom callable receivers for both fixed and variadic
 fixed arity and is below the variadic arm's fixed prefix throws
 `Invalid arity: N` (for example, `([_ a] ...)` and `([_ a b c & xs] ...)` called
 with 2 arguments throws `Invalid arity: 2`), matching plain multi-arity variadic
-functions such as `(fn ([a b] ...) ([a b c & xs] ...))`. By contrast, a
-single-arity variadic function (`(fn [a b c & xs] ...)`) and a variadic-only
-`IFn` called below their fixed prefix still enter the variadic arm with `nil`
-for the missing fixed parameters rather than throwing. A variadic
+functions such as `(fn ([a b] ...) ([a b c & xs] ...))` and `(fn ([a] ...) ([a & xs] ...))`
+(where a 0-argument call hits the gap at 0 and throws `Invalid arity: 0`). By
+contrast, a single-arity variadic function (`(fn [a b c & xs] ...)`) and a
+variadic-only `IFn` called below their fixed prefix still enter the variadic arm
+without throwing: missing fixed parameters receive JavaScript `undefined` (both
+`(nil? x)` and `(undefined? x)` are `true`, `(identical? x js/undefined)` is
+`true`), and an absent rest receives `nil` (`null`, `(undefined? xs)` is
+`false`). A variadic
 `IFn` method on `extend-type` or `specify!` takes its receiver from `this`, as
 `deftype` methods already do, so a JS-level detached call (`(let [f (.-call o)]
 (f o 1 2 3))`) no longer sees the instance fields. Calling protocol `-invoke`
