@@ -2475,3 +2475,49 @@ fn protocol_lookups_take_keys_resolved_at_load() {
         }
     }
 }
+
+/// `installMethods.apply` invokes `typeHooks.applyTo` rather than requiring
+/// `fnApplyTo` directly so programs with `installMethods` + `apply` and no
+/// variadic methods do not pull `fnApplyTo` in. Compiled variadic methods
+/// always root `fnApplyTo`, which activates `fnApplyTo.install` whenever
+/// `installMethods.apply` is selected (light-cljs-1236).
+#[test]
+fn install_methods_apply_relies_on_fn_apply_to_install() {
+    let manifest = manifest();
+    let unit = |name: &str| {
+        UnitId(
+            manifest
+                .units
+                .iter()
+                .position(|u| u.name == name)
+                .unwrap_or_else(|| panic!("unit `{name}`")),
+        )
+    };
+    let install_apply = unit("installMethods.apply");
+    let fn_apply_to = unit("fnApplyTo");
+    let fn_apply_to_install = unit("fnApplyTo.install");
+    let body = &ANNOTATED_RUNTIME[manifest.units[install_apply.0].body_range.clone()];
+    assert!(
+        reads_hook(body, "typeHooks.applyTo"),
+        "`installMethods.apply` should dispatch through `typeHooks.applyTo`"
+    );
+    assert!(
+        !manifest.dependencies(install_apply).contains(&fn_apply_to),
+        "`installMethods.apply` must not require `fnApplyTo` directly"
+    );
+    assert!(
+        manifest
+            .conditions(fn_apply_to_install)
+            .contains(&install_apply),
+        "`fnApplyTo.install` must wait on `installMethods.apply`"
+    );
+
+    let with_variadic = manifest.reachable([unit("installMethods"), unit("apply"), fn_apply_to]);
+    assert!(with_variadic[install_apply.0]);
+    assert!(with_variadic[fn_apply_to_install.0]);
+
+    let fixed_only = manifest.reachable([unit("installMethods"), unit("apply")]);
+    assert!(fixed_only[install_apply.0]);
+    assert!(!fixed_only[fn_apply_to.0]);
+    assert!(!fixed_only[fn_apply_to_install.0]);
+}

@@ -12432,11 +12432,12 @@
   // A multimethod is a class of the class layout, kind 41 (`multiFns`,
   // light-cljs-1013).
   MultiFn.prototype.cljs$lang$kind$$LKEY = 41;
-  //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, kindHooks, MultiFn,
+  //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, applyVar, kindHooks, MultiFn,
   //@ multiTarget, seq
   {
-    const c = MultiFn.prototype.call;
-    kindHooks.applyMulti = (mf, a, t) => mf.call === c && [apply(multiTarget(mf, apply(mf.dispatch_fn, ...a, t = seq(t))), ...a, t)];
+    const p = MultiFn.prototype, c = p.call, a1 = (f, a, t, x) => (x = f?.cljs$lang$applyTo) ? applyVar(f, a, t, x) : apply(f, ...a, t);
+    p.cljs$lang$applyLazy$LKEY = 1;
+    kindHooks.applyMulti = (mf, a, t) => mf.call === c && [a1(multiTarget(mf, a1(mf.dispatch_fn, a, t = seq(t))), a, t)];
   }
   //@unit multiState requires: atoms, declarationJournal, reset
   function multiState(ref, value) {
@@ -12521,13 +12522,12 @@
   // The entry of a method table, in table order, whose key (`keyOf`)
   // `dispatch` isa and that dominates every other one.
   function bestMethod(mf, dispatch, entries, keyOf, isa, dominates) {
-    let best = null;
+    let best = null, t, key, c;
     for (const entry of entries) {
-      const key = keyOf(entry);
-      if (!isa(dispatch, key)) continue;
-      const candidate = best === null || dominates(key, keyOf(best)) ? entry : best;
-      if (!dominates(keyOf(candidate), key)) throw new Error("Multiple methods in multimethod '" + printHooks.text(mf.name) + "' match dispatch value: " + printHooks.text(dispatch) + " -> " + printHooks.text(key) + " and " + printHooks.text(keyOf(candidate)) + ", and neither is preferred");
-      best = candidate;
+      if (!isa(dispatch, key = keyOf(entry))) continue;
+      if (!dominates(keyOf(c = !best || dominates(key, keyOf(best)) ? entry : best), key))
+        throw new Error("Multiple methods in multimethod '" + (t = printHooks.text)(mf.name) + "' match dispatch value: " + t(dispatch) + " -> " + t(key) + " and " + t(keyOf(c)) + ", and neither is preferred");
+      best = c;
     }
     return best;
   }
@@ -12607,7 +12607,8 @@
   multiHooks.addMethod = (mf, dispatch, method) => {
     // Bundle installation must not demand itself or later method declarations.
     if (!declarationJournal) demandMulti(mf);
-    multiState(mf.method_table, assoc(deref(mf.method_table), dispatch, method)); resetMultiCache(mf); return mf;
+    const mt = mf.method_table;
+    multiState(mt, assoc(deref(mt), dispatch, method)); return resetMultiCache(mf), mf;
   };
   multiHooks.getMethod = (mf, dispatch) => {
     demandMulti(mf);
@@ -12621,7 +12622,7 @@
         target = best ? nth(best, 1) : get(mt, mf.default_dispatch_val);
       if (!truth(target)) return null;
       if (!equalPair(deref(dc), deref(dh))) { resetMultiCache(mf); continue; }
-      multiState(mc, assoc(deref(mc), dispatch, target)); return target;
+      return multiState(mc, assoc(deref(mc), dispatch, target)), target;
     }
   };
 
@@ -13552,7 +13553,7 @@
       f.fixed$LKEY = fixed;
       return f;
     }
-    const p = [];
+    const p = self ? [self] : [];
     for (let i = fixed; i--; ) p.push(first(args)), args = i ? next(args) : rest(args);
     return delegate.call(self ?? null, ...p, fixed ? args : seq(args));
   }
@@ -14103,8 +14104,8 @@
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
     const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
     let rest = null;
-    for (let i = 0; i < methods.length; i++) {
-      const entry = methods[i], dispatch = entry[0], arity = entry[1];
+    for (let entry of methods) {
+      const dispatch = entry[0], arity = entry[1];
       let slot = entry[3], key = "";
       if (typeof slot !== "string") {
         key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch);
@@ -14158,12 +14159,12 @@
       ifnValues.set(value, calls);
       let call = ifnPrototype.call, pre = "cljs$core$IFn$_invoke$arity$";
       if (variadic) {
-        let max = variadic.cljs$lang$maxFixedArity;
+        let max = variadic.cljs$lang$maxFixedArity, vk = pre + "variadic";
         ifnVariadics.set(calls, [variadic, max - 1]);
         call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
         call.cljs$lang$maxFixedArity = max;
         call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
-        call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
+        patch("cljs$lang$applyLazy$LKEY", call[vk] = variadic[vk]);
         for (let a of fixedKeys) call[pre + (+a + 1)] = calls[a];
       } else if (strict && fixed === 1) {
         let k = +fixedKeys[0], fn = calls[k];
@@ -14177,12 +14178,16 @@
     return value;
   }
   //@unit installMethods.apply effect: installMethods when: apply requires: boundedCount, cons,
-  //@ ifnMethods, ifnVariadics, kindHooks, seq, typeHooks
+  //@ ifnMethods, ifnVariadics, kindHooks, typeHooks
+  // Compiled variadic methods always emit `fnApplyTo`, which installs
+  // `typeHooks.applyTo` whenever `installMethods.apply` is active; calling
+  // through `typeHooks.applyTo` avoids pulling `fnApplyTo` into programs with
+  // `installMethods` + `apply` that define no variadic functions.
   kindHooks.applyIFn = (fn, a, t, d) => {
-    let h = ifnMethods(fn), v = h && ifnVariadics.get(h), f, x, m = a.length, l = t, i = m;
+    let h = ifnMethods(fn), v = h && ifnVariadics.get(h), f, x, m = a.length, l = t;
     if (v && m + boundedCount((x = Math.max(f = v[1], ...Object.keys(h))) + 1 - m, t) > x) {
-      while (i--) l = cons(a[i], l);
-      return [typeHooks.applyTo(d, f + 1, cons(fn, f ? l : seq(l)), fn)];
+      while (m--) l = cons(a[m], l);
+      return [typeHooks.applyTo(d, f, l, fn)];
     }
   };
   //@unit ReifyCell effect
@@ -14689,18 +14694,18 @@
     if (total === 2) return (a = p ? a : at(0), b = p === 2 ? b : at(1 - p), (e = fn.cljs$core$IFn$_invoke$arity$2) ? e.call(fn, a, b) : fn.call(fn, a, b));
     if (total === 3) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), (e = fn.cljs$core$IFn$_invoke$arity$3) ? e.call(fn, a, b, c) : fn.call(fn, a, b, c));
     if (total === 4) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), p = at(3 - p), (e = fn.cljs$core$IFn$_invoke$arity$4) ? e.call(fn, a, b, c, p) : fn.call(fn, a, b, c, p));
-    return applyCall(fn, fn, applyPrefix(p, a, b, c, len, at));
+    return applyCall(fn, applyPrefix(p, a, b, c, len, at));
   }
   //@unit applyCall
-  function applyCall(fn, r, v) {
+  function applyCall(fn, v) {
     const n = v.length;
-    return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
+    return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(fn, ...v);
   }
   //@unit applyFixedLiveArray requires: applyCall, applyPrefix
   function applyFixedLiveArray(fn, p, a, b, c, arr, start) {
     const out = applyPrefix(p, a, b, c, 0);
     for (; start < arr.length; ) out.push(arr[start++]);
-    return applyCall(fn, fn, out);
+    return applyCall(fn, out);
   }
   //@unit makeVector.apply effect: makeVector, mapEntry when: apply requires: applyDirect,
   //@ applyFixed, ChunkedSeqCell, IndexedSeqCell, kindHooks, vectorChunk, vectorNth
@@ -14712,32 +14717,30 @@
           i => len <= 32 ? new IndexedSeqCell(vectorChunk(tail, 0), i, tail.callerTail$LKEY ? true : 2, "indexed")
             : new ChunkedSeqCell(vectorChunk(tail, i & -32), i & 31, tail, i & -32));
   };
-  //@unit apply requires: applyCall, applyDirect, applyFixed, applyFixedLiveArray, applyTo,
-  //@ boundedCount, cons, fieldComparisons, fnCall, hostExt, IndexedSeqCell, kindHooks, ownSeqs,
-  //@ protocolSentinel, seq, slotFirst, toArray
+  //@unit applyVar requires: applyTo, boundedCount, cons
+  function applyVar(fn, args, tail, a) {
+    let l = tail, m = args.length, i = m, f = fn.cljs$lang$maxFixedArity;
+    while (i--) l = cons(args[i], l);
+    return (i = m + boundedCount(f + 1 - m, tail)) <= f ? applyTo(fn, i, l) : a.call(fn, l);
+  }
+  //@unit apply requires: applyDirect, applyFixed, applyFixedLiveArray, applyVar, fieldComparisons,
+  //@ fnCall, hostExt, IndexedSeqCell, kindHooks, ownSeqs, protocolSentinel, seq, slotFirst, toArray
   function apply(fn, a, b, c, d) {
     const argc = arguments.length;
-    if (argc >= 2 && argc <= 5 && fn != null && slotFirst.on && !ownSeqs.on && !hostExt.seq) {
+    if (argc > 1 && argc < 6 && fn != null && slotFirst.on && !ownSeqs.on && !hostExt.seq) {
       const applyToFn = fn.cljs$lang$applyTo;
       if (!applyToFn || directVariadic(fn, applyToFn)) {
         let p = argc - 2, a0 = a, a1 = b, a2 = c, tail = argc === 2 ? a : argc === 3 ? b : argc === 4 ? c : d;
         const limit = applyToFn ? Math.min(3, fn.cljs$lang$maxFixedArity) : 3;
         while (p < limit && tail != null && fieldComparisons.on) {
-          const k = tail.cljs$lang$kind$$LKEY;
-          if (k === 14 && tail.rest$LKEY !== void 0) {
-            const v = tail.first$LKEY;
-            if (p === 0) a0 = v; else if (p === 1) a1 = v; else a2 = v;
-            p++;
-            tail = tail.rest$LKEY;
-          } else if (k === 12 && tail.rest$LKEY !== void 0) {
-            const cnt = tail.count$LKEY, r = tail.rest$LKEY;
-            if (cnt === 1 ? (r == null || r.cljs$lang$kind$$LKEY === 13) : (cnt > 1 && r != null && r.cljs$lang$kind$$LKEY === 12 && r.count$LKEY === cnt - 1)) {
-              const v = tail.first$LKEY;
-              if (p === 0) a0 = v; else if (p === 1) a1 = v; else a2 = v;
-              p++;
-              tail = cnt === 1 ? null : r;
-            } else break;
+          let k = tail.cljs$lang$kind$$LKEY, r, cnt;
+          if (k === 14 && (r = tail.rest$LKEY) !== void 0) {}
+          else if (k === 12 && (r = tail.rest$LKEY) !== void 0 && ((cnt = tail.count$LKEY) === 1 ? (r == null || r.cljs$lang$kind$$LKEY === 13) : (cnt > 1 && r != null && r.cljs$lang$kind$$LKEY === 12 && r.count$LKEY === cnt - 1))) {
+            if (cnt === 1) r = null;
           } else break;
+          const v = tail.first$LKEY;
+          if (!p) a0 = v; else if (p === 1) a1 = v; else a2 = v;
+          p++; tail = r;
         }
         if (tail == null) {
           return applyToFn ? applyDirect(fn, p, a0, a1, a2, 0, null, null) : applyFixed(fn, p, a0, a1, a2, 0, null);
@@ -14789,11 +14792,15 @@
     return typeof fn === "object" && (fn = unwrapFn(fn)) && directVariadic(fn, fn.cljs$lang$applyTo) ? fn : 0;
   }
   function unwrapFn(fn, n) {
-    let k = fn.cljs$lang$kind$$LKEY, u = k === 45 ? kindHooks.unwrapVar : k === 46 ? kindHooks.unwrapMeta : 0;
+    let k = fn.cljs$lang$kind$$LKEY, u = k === 45 ? kindHooks.unwrapVar : k === 46 && kindHooks.unwrapMeta, r;
     if (!u || fn.cljs$lang$applyTo) return fn;
     if (n > 999) throw new RangeError();
-    const r = u(fn);
-    return r && typeof r === "object" && r !== fn ? unwrapFn(r, -~n) : r ?? fn;
+    return (r = u(fn)) && typeof r === "object" && r !== fn ? unwrapFn(r, -~n) : r ?? fn;
+  }
+  function applyLazy(fn, args, tail, h) {
+    let k;
+    return (!fieldComparisons.on || ((k = tail.cljs$lang$kind$$LKEY) !== 1 && k !== 12 && k !== 13))
+      && (h === 1 ? kindHooks.applyMulti : kindHooks.applyIFn)?.(fn, args, tail, h);
   }
   function applySlow(fn, ...args) {
     // The upstream variadic default also receives calls with fewer than two
@@ -14801,20 +14808,12 @@
     if (!args.length) args = [,,,, null];
     let r = fn;
     if (fn && typeof fn === "object" && (fn = unwrapFn(fn)) !== r) r = typeof fn === "function" ? null : fn;
-    let tail = args.pop(), m = args.length, a = fn.cljs$lang$applyTo;
-    if (m > 3) tail = seq(tail);
-    if (a) {
-      let l = tail, i = m;
-      while (i--) l = cons(args[i], l);
-      const fixed = fn.cljs$lang$maxFixedArity, n = m + boundedCount(fixed + 1 - m, tail);
-      return n <= fixed ? applyTo(fn, n, l) : a.call(fn, l);
-    }
-    let c, h, k;
-    if (tail && (!fieldComparisons.on || ((k = tail.cljs$lang$kind$$LKEY) !== 1 && k !== 12 && k !== 13))) {
-      if (fn.cljs$lang$kind$$LKEY === 41 && (h = kindHooks.applyMulti) && (c = h(fn, args, tail))) return c[0];
-      if ((h = kindHooks.applyIFn) && (c = fn.call) && (c = c.cljs$core$IFn$_invoke$arity$variadic) && (c = h(fn, args, tail, c))) return c[0];
-    }
-    return applyCall(fn, r, args.concat(toArray(tail)));
+    let tail = args.pop(), a = fn.cljs$lang$applyTo, h;
+    if (args.length > 3) tail = seq(tail);
+    if (a) return applyVar(fn, args, tail, a);
+    if (typeof fn === "object" && tail && (h = fn.cljs$lang$applyLazy$LKEY) && (h = applyLazy(fn, args, tail, h))) return h[0];
+    const v = args.concat(toArray(tail)), n = v.length;
+    return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
   }
   //@unit listStar requires: cons, seq
   function listStar(...args) {
