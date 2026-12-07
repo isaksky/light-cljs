@@ -89,6 +89,20 @@ fn variadic_ifn_apply_preserves_receiver_and_raw_self_over_20_args_at_every_leve
             IFn
             (-invoke ([this a b & xs]
                       [(:tag (meta this)) (identical? this (js* "this")) a b (count xs)]))))
+        ;; Direct calls (1 and 21 args) on specify!-ed Var and MetaFn held in locals
+        (defn plain-base [& _] :orig)
+        (def sp-var-direct
+          (specify! #'plain-base
+            IFn
+            (-invoke ([this & xs] [this (identical? this (js* "this")) (count xs) (first xs) (last xs)]))))
+        (def sp-meta-var-direct
+          (specify! (with-meta #'plain-base {:tag :sp-mv})
+            IFn
+            (-invoke ([this & xs] [(:tag (meta this)) (identical? this (js* "this")) (count xs) (first xs) (last xs)]))))
+        (def sp-mf-direct
+          (specify! (with-meta (fn [& _] :orig) {:tag :sp-md})
+            IFn
+            (-invoke ([this & xs] [(:tag (meta this)) (identical? this (js* "this")) (count xs) (first xs) (last xs)]))))
 
         ;; 6. Overloaded IFn (fixed arities + variadic)
         (deftype DtOver [tag]
@@ -268,7 +282,22 @@ fn variadic_ifn_apply_preserves_receiver_and_raw_self_over_20_args_at_every_leve
                                    (= (call-with-lead v-over lc tail)
                                       [:var :over true :over ea eb (- total 2)]))))))
                       lead-counts))
-                  (mk-tails)))]
+                  (mk-tails)))
+              ;; Direct 1-arg and 21-arg calls on specify!-ed Var and MetaFn held in locals
+              direct-specify-ok
+              (let [v1 sp-var-direct
+                    v2 sp-meta-var-direct
+                    m  sp-mf-direct
+                    r1 (v1 1)
+                    r2 (v1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)]
+                (and (identical? (first r1) v1)
+                     (= (subvec r1 1) [true 1 1 1])
+                     (identical? (first r2) v1)
+                     (= (subvec r2 1) [true 21 1 21])
+                     (= (v2 1) [:sp-mv true 1 1 1])
+                     (= (v2 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21) [:sp-mv true 21 1 21])
+                     (= (m 1) [:sp-md true 1 1 1])
+                     (= (m 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21) [:sp-md true 21 1 21])))]
           (pr-str
             [(check-target reify-var [:reify true nil])
              (check-target reify-var-meta [:reify true {:m :re}])
@@ -298,8 +327,9 @@ fn variadic_ifn_apply_preserves_receiver_and_raw_self_over_20_args_at_every_leve
              (check-spied mv-spy-dt spy-dt false)
              (check-spied mf-spy-dt spy-dt false)
              pellet-cases-ok
-             over-ok]))"##),
-        "\"[true true true true true true true true true true true true true true true true true true true true true true true true true true true true true]\"\n"
+             over-ok
+             direct-specify-ok]))"##),
+        "\"[true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true]\"\n"
     );
 }
 
