@@ -386,6 +386,22 @@
                                  (fmt-ns (:median b1)) (fmt-ns (:min b1)) (fmt-ns (:max b1))
                                  ratio sign overlap)))))
           (println)
+          (println "### Sign of all 3 orders for every `host-ifn-*` row")
+          (println "| Level | Case | `iso` | `mix-fwd` | `mix-rev` |")
+          (println "|---|---|---|---|---|")
+          (doseq [lvl (:levels opts)
+                  c selected-cases
+                  :when (str/starts-with? (:id c) "host-ifn-")]
+            (let [id (:id c)
+                  fmt-sign (fn [mode]
+                             (let [b0 (stats (map :ns-per-call (get @samples [:base lvl mode id])))
+                                   b1 (stats (map :ns-per-call (get @samples [:branch lvl mode id])))
+                                   ratio (/ (:median b1) (:median b0))
+                                   sign (cond (> ratio 1.0) "slower" (< ratio 1.0) "faster" :else "same")]
+                               (format "%.3fx (%s)" ratio sign)))]
+              (println (format "| `%s` | `%s` | %s | %s | %s |"
+                               lvl id (fmt-sign :iso) (fmt-sign :mix-fwd) (fmt-sign :mix-rev)))))
+          (println)
           (println (format "Summary: %d/%d rows non-overlapping slower." @slower-non-overlap @total-rows))))
       (finally
         (fs/delete-tree tmp-dir)))))
