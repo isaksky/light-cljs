@@ -224,6 +224,8 @@
                :levels ["none" "advanced"]
                :scale 1.0
                :only nil
+               :probe "auto"
+               :probe-only false
                :allow-same-probe false}]
     (cond
       (nil? a) opts
@@ -233,6 +235,8 @@
       (= a "--levels") (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
       (= a "--scale")  (recur (rest more) (assoc opts :scale (parse-double (first more))))
       (= a "--only")   (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
+      (= a "--probe")  (recur (rest more) (assoc opts :probe (first more)))
+      (= a "--probe-only") (recur more (assoc opts :probe-only true))
       (= a "--allow-same-probe") (recur more (assoc opts :allow-same-probe true))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
@@ -383,11 +387,25 @@
                   chk (parse-long chk-s)]
               [id {:n n :ms ms :ns-per-call (/ (* ms 1e6) (double n)) :chk chk}])))))
 
-(defn verify-embedded-runtime! [tmp-dir base-bin branch-bin allow-same-probe?]
+(defn verify-embedded-runtime! [tmp-dir base-bin branch-bin probe-mode allow-same-probe?]
   (let [src-dir (fs/path tmp-dir "probe-src")
         _ (fs/create-dirs (fs/path src-dir "probe"))
-        probe-src
-        (str "(ns probe.check)\n"
+        probe-1236-src
+        (str "(ns probe.check-lazy)\n"
+             "(defn bounded []\n"
+             "  (let [n (atom 0)\n"
+             "        step (fn step [i]\n"
+             "               (lazy-seq\n"
+             "                 (let [c (swap! n inc)]\n"
+             "                   (when (> c 5) (throw (js/Error. \"over-realized\")))\n"
+             "                   (cons i (step (inc i))))))] (step 0)))\n"
+             "(def r (reify IFn (-invoke [_ a & xs] [a (first xs)])))\n"
+             "(defmulti m (fn [a & _] a))\n"
+             "(defmethod m :k [a & xs] [a (first xs)])\n"
+             "(defn safe [f] (try (f) (catch :default e (.-message e))))\n"
+             "(js/console.log (pr-str [(safe #(apply r 1 (bounded))) (safe #(apply m :k (bounded)))]))\n")
+        probe-1240-src
+        (str "(ns probe.check-self)\n"
              "(def r (reify IFn (-invoke [_ a b & xs] [a b (count xs)])))\n"
              "(def seen (atom :unset))\n"
              "(let [orig (.-call r)\n"
@@ -396,22 +414,40 @@
              "  (set! (.-call r) spy)\n"
              "  (apply r 0 1 2 (vec (range 30)))\n"
              "  (js/console.log (pr-str [(identical? @seen r) (nil? @seen)])))\n")
-        _ (spit (str (fs/path src-dir "probe" "check.cljs")) probe-src)
-        run-probe (fn [label bin lvl]
-                    (let [out-js (fs/path tmp-dir (str "probe-" label "-" lvl ".js"))]
-                      (compile-ns! bin src-dir "probe.check" lvl out-js)
+        _ (spit (str (fs/path src-dir "probe" "check_lazy.cljs")) probe-1236-src)
+        _ (spit (str (fs/path src-dir "probe" "check_self.cljs")) probe-1240-src)
+        run-probe (fn [ns-name stem label bin lvl]
+                    (let [out-js (fs/path tmp-dir (str "probe-" stem "-" label "-" lvl ".js"))]
+                      (compile-ns! bin src-dir ns-name lvl out-js)
                       (str/trim (:out (process/sh "node" (str out-js))))))]
+    (when-not (contains? #{"auto" "1236" "1240"} probe-mode)
+      (throw (ex-info (str "Unknown --probe mode (expected auto, 1236, or 1240): " probe-mode) {})))
     (into {}
           (for [lvl ["none" "prepare" "advanced"]]
-            (let [b0 (run-probe "base" base-bin lvl)
-                  b1 (run-probe "branch" branch-bin lvl)]
-              (log (format "Runtime embed probe (%s): base=%s | branch=%s" lvl b0 b1))
+            (let [b0-1236 (run-probe "probe.check-lazy" "1236" "base" base-bin lvl)
+                  b1-1236 (run-probe "probe.check-lazy" "1236" "branch" branch-bin lvl)
+                  b0-1240 (run-probe "probe.check-self" "1240" "base" base-bin lvl)
+                  b1-1240 (run-probe "probe.check-self" "1240" "branch" branch-bin lvl)
+                  diff-1236? (and (= b0-1236 "[\"over-realized\" \"over-realized\"]")
+                                  (= b1-1236 "[[1 0] [:k 0]]"))
+                  diff-1240? (and (= b0-1240 "[false true]")
+                                  (= b1-1240 "[true false]"))]
+              (log (format "Runtime embed probe 1236 (%s): base=%s | branch=%s" lvl b0-1236 b1-1236))
+              (log (format "Runtime embed probe 1240 (%s): base=%s | branch=%s" lvl b0-1240 b1-1240))
               (when-not allow-same-probe?
-                (when-not (= b0 "[false true]")
-                  (throw (ex-info (str "Base binary unexpected probe output at " lvl ": " b0) {})))
-                (when-not (= b1 "[true false]")
-                  (throw (ex-info (str "Branch binary unexpected probe output at " lvl ": " b1) {}))))
-              [lvl {:base b0 :branch b1}])))))
+                (case probe-mode
+                  "1236" (when-not diff-1236?
+                           (throw (ex-info (str "1236 probe did not distinguish binaries at " lvl
+                                                ": base=" b0-1236 " branch=" b1-1236) {})))
+                  "1240" (when-not diff-1240?
+                           (throw (ex-info (str "1240 probe did not distinguish binaries at " lvl
+                                                ": base=" b0-1240 " branch=" b1-1240) {})))
+                  "auto" (when-not (or diff-1236? diff-1240?)
+                           (throw (ex-info (str "Neither 1236 nor 1240 probe distinguished binaries at " lvl
+                                                ": 1236=(" b0-1236 " -> " b1-1236
+                                                ") 1240=(" b0-1240 " -> " b1-1240 ")") {})))))
+              [lvl {:base-1236 b0-1236 :branch-1236 b1-1236
+                    :base-1240 b0-1240 :branch-1240 b1-1240}])))))
 
 (defn stats [xs]
   (let [s (vec (sort xs))
@@ -470,8 +506,17 @@
             (throw (ex-info "Both --base and --branch must be executable binaries" {})))
         tmp-dir (fs/create-temp-dir {:prefix "light-cljs-apply-cmp-"})]
     (try
-      (let [probe (verify-embedded-runtime! tmp-dir base-bin branch-bin (:allow-same-probe opts))
-            load0 (load-average)
+      (let [probe (verify-embedded-runtime! tmp-dir base-bin branch-bin (:probe opts) (:allow-same-probe opts))]
+        (if (:probe-only opts)
+          (do
+            (println (format "Base: %s (SHA-256 %s)" base-bin (sha256-file base-bin)))
+            (println (format "Branch: %s (SHA-256 %s)" branch-bin (sha256-file branch-bin)))
+            (doseq [lvl ["none" "prepare" "advanced"]]
+              (println (format "Embedded-runtime probe 1236 (%s): base=%s | branch=%s"
+                               lvl (get-in probe [lvl :base-1236]) (get-in probe [lvl :branch-1236])))
+              (println (format "Embedded-runtime probe 1240 (%s): base=%s | branch=%s"
+                               lvl (get-in probe [lvl :base-1240]) (get-in probe [lvl :branch-1240])))))
+          (let [load0 (load-average)
             _ (log (format "Compiling base (%s) and branch (%s) at %s (load %.2f)..."
                            (subs (sha256-file base-bin) 0 16)
                            (subs (sha256-file branch-bin) 0 16)
@@ -511,8 +556,10 @@
           (println (format "Base: %s (SHA-256 %s)" base-bin (sha256-file base-bin)))
           (println (format "Branch: %s (SHA-256 %s)" branch-bin (sha256-file branch-bin)))
           (doseq [lvl ["none" "prepare" "advanced"]]
-            (println (format "Embedded-runtime probe (%s): base=%s | branch=%s"
-                             lvl (get-in probe [lvl :base]) (get-in probe [lvl :branch]))))
+            (println (format "Embedded-runtime probe 1236 (%s): base=%s | branch=%s"
+                             lvl (get-in probe [lvl :base-1236]) (get-in probe [lvl :branch-1236])))
+            (println (format "Embedded-runtime probe 1240 (%s): base=%s | branch=%s"
+                             lvl (get-in probe [lvl :base-1240]) (get-in probe [lvl :branch-1240]))))
           (println (format "Node: %s | Babashka: %s | Rounds: %d | Scale: %.2f" node-ver bb-ver rounds (:scale opts)))
           (println (format "1-min load average (unreserved): compile %.2f, run %.2f -> %.2f"
                            (first load0) (first load-run-start) (first load-end)))
@@ -571,7 +618,7 @@
                                  ratio overlap all-three)))))
           (println)
           (println (format "Summary: %d/%d rows non-overlapping slower, %d/%d rows non-overlapping faster."
-                           @slower-non-overlap @total-rows @faster-non-overlap @total-rows))))
+                           @slower-non-overlap @total-rows @faster-non-overlap @total-rows))))))
       (finally
         (fs/delete-tree tmp-dir)))))
 
