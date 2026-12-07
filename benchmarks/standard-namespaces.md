@@ -2108,3 +2108,73 @@ Run command: `bb benchmarks/multi-arity-variadic-cost.bb --base target/light-clj
 | `assoc-5` | 200000 | `78.62 (77.07-86.08) -> 78.31 (76.75-79.40)` (0.996x) | `59.83 (58.57-63.92) -> 59.77 (57.84-61.49)` (0.999x) | `78.60 (77.43-81.10) -> 80.03 (78.07-113.6)` (1.018x) |
 
 - **Verdict:** Zero size growth (`0/63` ratchet fixtures and `0/9` standard-namespaces `advanced` bundles change at all) and zero non-overlapping timing regressions (`0/132` rows non-overlapping slower, including all `9` rows of the 6-uncovered-count large-gap function `f-wide`). Emitting switch `case` labels for every uncovered count below the variadic prefix keeps fixed-arity and variadic dispatch at parity while avoiding the `+4.6%` to `+9.8%` slowdown observed with the `default:` guard variant (`dc818b8a`).
+
+## Single-arity fixed host `extend-type` `IFn` argument-count check (`light-cljs-1234`)
+
+Measured on fresh release `light-cljs` V8 binaries built from the baseline commit `master` `ccf11cc3` (`target/bench/light-cljs-master-ccf11cc3`, SHA-256 `c933831152510f8f`) and branch commit `0a6b6f5c` (`target/bench/light-cljs-branch-0a6b6f5c`, SHA-256 `67ef731ed1f431fa`), after `touch src/js_runtime.js build.rs` before each build. Embedded-runtime probe (`(-invoke #js [1] 1 2)` and `((B. 1) 1 2)` at `advanced`): base `[[1 1] [1 1]]` vs branch `["Invalid arity: 2" "Invalid arity: 2"]`. Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded before and after every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders.
+
+### Changes, non-IFn verification, and output sizes
+
+- **Changes (`src/js_runtime.js` only; no post-construction field writes):**
+  - `extendUserHost` routes single fixed-arity `IFn/-invoke` host extensions (`array`, `string`, `number`, `boolean`, `nil`, `object`, `default`, `function`, `symbol`, `bigint`) into its arity-checking branch (reporting user-argument count `n - 1`), while single variadic `IFn` arities and single-arity implementations of every other protocol stay on the unchanged `if (only)` fast path.
+  - `extendType` passes `strict = p.cljs$lang$kind$$LKEY == null` to `installMethods` for JavaScript class prototypes (`js/Date`, `js/Array`, `js/Object`, user JS classes); for a single fixed `IFn` arity on such a prototype, `installMethods` installs a strict single-arity `call` wrapper closing directly over the target arity and method so `(x ...)`, `(-invoke x ...)`, `apply`, `partial`, and `map` throw `Invalid arity: N` on any other argument count. Single variadic `IFn` arities and CLJS types (`deftype`, `defrecord`, `reify`, `specify!`) keep their existing behavior.
+  - Fixed-site zero-deopt check (`bb benchmarks/post-construction-writes.bb --check-deopts --light target/bench/light-cljs-branch-0a6b6f5c`): `PASS: 0 field-constness deoptimizations across 6 fixed-site probes`.
+- **Non-IFn single-arity host protocol emitted/runtime verification:** Comparing `advanced` output for `(defprotocol P (-m [this a])) (extend-type array P (-m [this a] [(alength this) a]))` between `master` `ccf11cc3` and `0a6b6f5c` confirms the emitted user protocol code and `extendUserHost`'s `if (only)` fast-path closure are byte-identical (bundle shrinks `-2 B`, `18,394 -> 18,392 B`).
+- **Output sizes:**
+  - Full runtime `OUT_DIR/js_runtime.js`: `896,455 -> 896,288` raw (**`-167 B`**), `215,043 -> 215,176` `gzip -9 -n`.
+  - Size ratchet (`size_ratchet::emitted_sizes_stay_under_their_ceilings` compared directly against `master` `ccf11cc3`): **`0/63` fixtures grow raw at any level** and zero ceilings were raised (`none` and `prepare`: all `63/63` shrink `-163 B` raw; `advanced`: `17/63` shrink `-2 B` to `-124 B` raw — `disj-with-meta-all-types` `188,864 -> 188,740` `-124 B`, `std-all-five` `155,523 -> 155,421` `-102 B`, `cljs-pprint-format` `-100 B`, `cljs-pprint-only` `-100 B`, `clojure-core-protocols` `69,436 -> 69,338` `-98 B`, `record-dissoc-with-into` `-98 B`, `callbacks` `-97 B`, `protocol-params` `-97 B`, `closed-params`/`eight-records`/`pure-defs`/`record-protocol`/`three-records` `-96 B`, `clojure-data`/`clojure-datafy`/`extended-classes`/`var-extend-only` `-2 B`; remaining `46/63` unchanged `0 B`).
+
+### `host-ifn-arity-cost.bb` timings (unreserved, 11 alternated rounds)
+
+Run command: `bb benchmarks/host-ifn-arity-cost.bb --base target/bench/light-cljs-master-ccf11cc3 --branch target/bench/light-cljs-branch-0a6b6f5c --rounds 11` (1-minute load average, unreserved: compile `5.23`, run `5.21 -> 4.03`, `11/11` identical checksums across base, branch, levels, modes, and rounds).
+
+#### Level `none` (unreserved, 11 alternated rounds vs. `ccf11cc3`)
+
+| Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) |
+|---|---:|---:|---:|---:|
+| `host-ifn-single-array` | 300000 | `103.7 (97.36-106.5) -> 105.5 (101.9-143.9)` (1.017x) | `101.3 (97.74-105.0) -> 103.5 (99.75-112.4)` (1.021x) | `129.0 (123.1-134.5) -> 129.6 (127.9-136.6)` (1.005x) |
+| `host-ifn-single-default` | 300000 | `100.6 (95.94-104.8) -> 101.6 (96.68-107.7)` (1.010x) | `108.5 (104.7-113.0) -> 109.5 (106.5-119.1)` (1.009x) | `110.6 (106.3-115.7) -> 113.1 (108.2-118.1)` (1.022x) |
+| `host-ifn-single-jsclass-call` | 400000 | `49.48 (47.30-51.00) -> 40.09 (38.49-45.19)` (0.810x) | `49.81 (49.15-57.34) -> 39.13 (38.17-41.70)` (0.785x) | `50.67 (48.25-53.01) -> 39.88 (38.43-43.57)` (0.787x) |
+| `host-ifn-single-jsclass-invoke` | 300000 | `129.9 (123.0-133.3) -> 112.2 (107.7-116.8)` (0.864x) | `139.7 (135.5-146.4) -> 122.6 (120.4-127.0)` (0.878x) | `141.5 (137.7-146.1) -> 125.8 (121.0-129.6)` (0.889x) |
+| `host-ifn-over-string` | 300000 | `99.48 (97.21-103.7) -> 98.63 (96.72-102.2)` (0.992x) | `119.1 (115.6-122.4) -> 118.6 (116.4-121.3)` (0.996x) | `110.0 (105.3-113.1) -> 109.4 (106.4-117.1)` (0.995x) |
+| `host-ifn-over-number-var` | 200000 | `152.4 (147.8-195.2) -> 153.3 (148.5-160.4)` (1.006x) | `174.8 (170.6-177.9) -> 173.3 (170.5-186.5)` (0.991x) | `151.4 (145.8-156.3) -> 151.4 (146.8-154.2)` (1.000x) |
+| `host-ifn-over-jsclass` | 400000 | `49.93 (47.36-54.57) -> 49.79 (48.59-51.73)` (0.997x) | `49.50 (48.12-52.43) -> 49.53 (48.47-52.63)` (1.001x) | `49.88 (48.55-52.20) -> 51.44 (48.82-56.68)` (1.031x) |
+| `host-proto-single-array` | 400000 | `62.61 (60.00-63.40) -> 63.69 (60.75-68.04)` (1.017x) | `72.76 (70.40-74.29) -> 63.45 (61.57-68.49)` (0.872x) | `74.25 (71.73-79.45) -> 65.17 (63.00-71.82)` (0.878x) |
+| `host-proto-single-jsclass` | 400000 | `53.55 (51.68-55.14) -> 53.11 (50.93-56.39)` (0.992x) | `52.92 (51.65-55.66) -> 53.34 (51.24-54.72)` (1.008x) | `53.49 (52.13-56.29) -> 53.95 (51.79-60.20)` (1.009x) |
+| `deftype-proto-call` | 500000 | `52.94 (51.23-56.83) -> 54.50 (51.90-58.23)` (1.030x) | `52.73 (51.41-55.28) -> 52.12 (51.37-56.19)` (0.988x) | `53.88 (51.65-57.50) -> 54.08 (51.27-57.85)` (1.004x) |
+| `deftype-ifn-call` | 500000 | `50.05 (49.01-52.56) -> 48.89 (48.03-51.66)` (0.977x) | `49.15 (48.04-51.09) -> 49.32 (48.03-52.45)` (1.004x) | `50.18 (47.55-53.53) -> 51.34 (47.98-54.12)` (1.023x) |
+
+#### Level `advanced` (unreserved, 11 alternated rounds vs. `ccf11cc3`)
+
+| Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) |
+|---|---:|---:|---:|---:|
+| `host-ifn-single-array` | 300000 | `41.16 (38.76-43.41) -> 42.64 (40.59-44.80)` (1.036x) | `41.81 (39.77-43.29) -> 43.23 (41.57-49.59)` (1.034x) | `66.95 (64.33-73.29) -> 69.84 (66.93-72.62)` (1.043x) |
+| `host-ifn-single-default` | 300000 | `41.70 (39.96-44.65) -> 42.73 (40.94-46.67)` (1.025x) | `51.16 (47.67-52.11) -> 51.63 (49.09-61.03)` (1.009x) | `53.96 (50.83-59.64) -> 58.50 (55.06-61.43)` (1.084x) |
+| `host-ifn-single-jsclass-call` | 400000 | `13.04 (12.31-13.38) -> 4.76 (4.72-5.44)` (0.365x) | `13.46 (13.20-14.07) -> 5.81 (5.35-6.14)` (0.432x) | `13.38 (13.02-13.70) -> 5.67 (5.44-6.43)` (0.424x) |
+| `host-ifn-single-jsclass-invoke` | 300000 | `56.86 (54.44-59.33) -> 46.78 (45.64-49.23)` (0.823x) | `67.40 (64.93-68.53) -> 61.09 (60.02-63.60)` (0.906x) | `69.95 (66.01-72.23) -> 58.13 (57.33-62.22)` (0.831x) |
+| `host-ifn-over-string` | 300000 | `42.63 (41.04-47.02) -> 42.48 (40.32-45.16)` (0.996x) | `51.28 (48.98-54.65) -> 49.06 (46.83-58.70)` (0.957x) | `51.45 (49.53-54.58) -> 51.58 (48.35-53.63)` (1.003x) |
+| `host-ifn-over-number-var` | 200000 | `86.03 (83.30-98.66) -> 86.70 (83.58-94.32)` (1.008x) | `123.9 (113.1-128.2) -> 112.1 (107.7-114.9)` (0.905x) | `86.54 (84.14-92.20) -> 86.87 (81.95-91.82)` (1.004x) |
+| `host-ifn-over-jsclass` | 400000 | `12.98 (12.85-13.51) -> 13.05 (12.64-13.73)` (1.006x) | `13.37 (13.21-14.18) -> 13.59 (13.05-15.34)` (1.016x) | `13.50 (13.15-13.93) -> 13.58 (12.88-13.93)` (1.007x) |
+| `host-proto-single-array` | 400000 | `10.97 (10.78-11.49) -> 11.23 (10.35-12.38)` (1.023x) | `17.22 (16.53-18.14) -> 11.98 (11.49-13.09)` (0.696x) | `17.64 (16.88-18.78) -> 12.94 (12.29-13.35)` (0.733x) |
+| `host-proto-single-jsclass` | 400000 | `2.22 (2.13-2.30) -> 2.18 (2.14-2.26)` (0.980x) | `4.46 (4.23-4.79) -> 4.47 (4.24-4.72)` (1.002x) | `2.94 (2.69-3.16) -> 2.87 (2.62-2.92)` (0.978x) |
+| `deftype-proto-call` | 500000 | `0.99 (0.91-1.09) -> 1.04 (0.85-1.14)` (1.052x) | `1.33 (1.22-1.56) -> 1.32 (1.25-1.38)` (0.995x) | `1.49 (1.42-1.66) -> 1.50 (1.38-1.66)` (1.006x) |
+| `deftype-ifn-call` | 500000 | `12.90 (12.42-13.43) -> 13.10 (12.09-13.58)` (1.016x) | `13.44 (12.92-14.62) -> 13.46 (13.04-14.86)` (1.002x) | `12.97 (12.63-13.95) -> 13.18 (12.69-14.50)` (1.016x) |
+
+#### Every row at `1.02x` or higher (`12/66` rows — all `12` slower, every row overlapping)
+
+| Level | Mode | Case | N | Base `ns/call` (min-max) | Branch `ns/call` (min-max) | Branch/Base | Sign | Overlap? |
+|---|---|---|---:|---:|---:|---:|---|---|
+| `none` | `mix-fwd` | `host-ifn-single-array` | 300000 | 101.3 (97.74-105.0) | 103.5 (99.75-112.4) | 1.021x | slower | overlap |
+| `none` | `mix-rev` | `host-ifn-single-default` | 300000 | 110.6 (106.3-115.7) | 113.1 (108.2-118.1) | 1.022x | slower | overlap |
+| `none` | `mix-rev` | `host-ifn-over-jsclass` | 400000 | 49.88 (48.55-52.20) | 51.44 (48.82-56.68) | 1.031x | slower | overlap |
+| `none` | `iso` | `deftype-proto-call` | 500000 | 52.94 (51.23-56.83) | 54.50 (51.90-58.23) | 1.030x | slower | overlap |
+| `none` | `mix-rev` | `deftype-ifn-call` | 500000 | 50.18 (47.55-53.53) | 51.34 (47.98-54.12) | 1.023x | slower | overlap |
+| `advanced` | `iso` | `host-ifn-single-array` | 300000 | 41.16 (38.76-43.41) | 42.64 (40.59-44.80) | 1.036x | slower | overlap |
+| `advanced` | `mix-fwd` | `host-ifn-single-array` | 300000 | 41.81 (39.77-43.29) | 43.23 (41.57-49.59) | 1.034x | slower | overlap |
+| `advanced` | `mix-rev` | `host-ifn-single-array` | 300000 | 66.95 (64.33-73.29) | 69.84 (66.93-72.62) | 1.043x | slower | overlap |
+| `advanced` | `iso` | `host-ifn-single-default` | 300000 | 41.70 (39.96-44.65) | 42.73 (40.94-46.67) | 1.025x | slower | overlap |
+| `advanced` | `mix-rev` | `host-ifn-single-default` | 300000 | 53.96 (50.83-59.64) | 58.50 (55.06-61.43) | 1.084x | slower | overlap |
+| `advanced` | `iso` | `host-proto-single-array` | 400000 | 10.97 (10.78-11.49) | 11.23 (10.35-12.38) | 1.023x | slower | overlap |
+| `advanced` | `iso` | `deftype-proto-call` | 500000 | 0.99 (0.91-1.09) | 1.04 (0.85-1.14) | 1.052x | slower | overlap |
+
+- **Verdict:** Zero raw size growth (`0/63` ratchet fixtures grow raw; `63/63` shrink `-163 B` at `none`/`prepare`, `17/63` shrink `-2 B` to `-124 B` at `advanced`) and **`0/66` rows non-overlapping slower**. Direct and protocol calls on single-arity JS class `IFn` extensions are non-overlapping faster across all 12 rows (`0.365x`-`0.432x` direct call at `advanced`, `0.785x`-`0.810x` at `none`; `0.823x`-`0.906x` `-invoke`), and single-arity non-IFn array protocol calls in mixed programs are non-overlapping faster (`0.696x`-`0.733x` at `advanced`, `0.872x` at `none`) because `extendUserHost`'s `if (only)` closure no longer shares a call site with single-arity `IFn` extensions.
