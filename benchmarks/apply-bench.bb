@@ -74,18 +74,42 @@
     :let-bind "l '(:a 7)"   :body "(apply mm-fix l)"}
 
    ;; Variadic IFn implementations and variadic MultiFn (vector and list tails)
-   {:id "reify-var-vec-2"   :n 200000 :warmup 10000 :uses :reify-var
+   {:id "reify-var-vec-2"    :n 200000 :warmup 10000 :uses :reify-var
     :let-bind "v [1 2] r reify-var" :body "(apply r v)"}
-   {:id "reify-var-list-2"  :n 200000 :warmup 10000 :uses :reify-var
+   {:id "reify-var-list-2"   :n 200000 :warmup 10000 :uses :reify-var
     :let-bind "l '(1 2) r reify-var" :body "(apply r l)"}
-   {:id "deftype-var-vec-2" :n 200000 :warmup 10000 :uses :dt-var
+   {:id "reify-var-vec-3"    :n 200000 :warmup 10000 :uses :reify-var
+    :let-bind "v [1 2 3] r reify-var" :body "(apply r v)"}
+   {:id "reify-var-list-3"   :n 200000 :warmup 10000 :uses :reify-var
+    :let-bind "l '(1 2 3) r reify-var" :body "(apply r l)"}
+   {:id "reify-var-vec-6"    :n 200000 :warmup 10000 :uses :reify-var
+    :let-bind "v [1 2 3 4 5 6] r reify-var" :body "(apply r v)"}
+   {:id "reify-var-list-6"   :n 200000 :warmup 10000 :uses :reify-var
+    :let-bind "l '(1 2 3 4 5 6) r reify-var" :body "(apply r l)"}
+   {:id "deftype-var-vec-2"  :n 200000 :warmup 10000 :uses :dt-var
     :let-bind "v [1 2] d dt-var" :body "(apply d v)"}
    {:id "deftype-var-list-2" :n 200000 :warmup 10000 :uses :dt-var
     :let-bind "l '(1 2) d dt-var" :body "(apply d l)"}
-   {:id "record-var-vec-2"  :n 200000 :warmup 10000 :uses :rec-var
+   {:id "deftype-var-vec-3"  :n 200000 :warmup 10000 :uses :dt-var
+    :let-bind "v [1 2 3] d dt-var" :body "(apply d v)"}
+   {:id "deftype-var-list-3" :n 200000 :warmup 10000 :uses :dt-var
+    :let-bind "l '(1 2 3) d dt-var" :body "(apply d l)"}
+   {:id "deftype-var-vec-6"  :n 200000 :warmup 10000 :uses :dt-var
+    :let-bind "v [1 2 3 4 5 6] d dt-var" :body "(apply d v)"}
+   {:id "deftype-var-list-6" :n 200000 :warmup 10000 :uses :dt-var
+    :let-bind "l '(1 2 3 4 5 6) d dt-var" :body "(apply d l)"}
+   {:id "record-var-vec-2"   :n 200000 :warmup 10000 :uses :rec-var
     :let-bind "v [1 2] r rec-var" :body "(apply r v)"}
-   {:id "record-var-list-2" :n 200000 :warmup 10000 :uses :rec-var
+   {:id "record-var-list-2"  :n 200000 :warmup 10000 :uses :rec-var
     :let-bind "l '(1 2) r rec-var" :body "(apply r l)"}
+   {:id "record-var-vec-3"   :n 200000 :warmup 10000 :uses :rec-var
+    :let-bind "v [1 2 3] r rec-var" :body "(apply r v)"}
+   {:id "record-var-list-3"  :n 200000 :warmup 10000 :uses :rec-var
+    :let-bind "l '(1 2 3) r rec-var" :body "(apply r l)"}
+   {:id "record-var-vec-6"   :n 200000 :warmup 10000 :uses :rec-var
+    :let-bind "v [1 2 3 4 5 6] r rec-var" :body "(apply r v)"}
+   {:id "record-var-list-6"  :n 200000 :warmup 10000 :uses :rec-var
+    :let-bind "l '(1 2 3 4 5 6) r rec-var" :body "(apply r l)"}
    {:id "host-var-vec-2"    :n 200000 :warmup 10000 :uses :host-var
     :let-bind "v [1 2] h host-var" :body "(apply h v)"}
    {:id "host-var-list-2"   :n 200000 :warmup 10000 :uses :host-var

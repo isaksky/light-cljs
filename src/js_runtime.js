@@ -15,8 +15,8 @@
   // register nothing.
   const runtimeKey = ((key, hash) => {
     if (key.slice(1) === "LKEY") return key;
-    const name = Symbol.for("light-cljs.runtime-keys"), keys = globalThis[name] || (globalThis[name] = new Map()), known = keys.get(key);
-    if (known === undefined) keys.set(key, hash);
+    const name = Symbol.for("light-cljs.runtime-keys"), keys = globalThis[name] ||= new Map(), known = keys.get(key);
+    if (known === void 0) keys.set(key, hash);
     else if (known !== hash) throw new Error(`Two light-cljs builds share the runtime key ${key.slice(1)}: give one a different :runtime-key`);
     return key;
   })("$LKEY", "$LHASH");
@@ -900,6 +900,12 @@
   //@unit unsupported
   // The upstream-shaped paths' error for a value without the operation.
   function unsupported(operation) { throw new Error(operation + " not supported on this type"); }
+  //@unit noMethod
+  function noMethod(name) { throw new Error("No protocol method " + name + " defined for this value"); }
+  //@unit transientDead
+  function transientDead() { throw new Error("Transient used after persistent!"); }
+  //@unit emptyChunk
+  function emptyChunk() { throw new Error("-drop-first of empty chunk"); }
   //@unit fieldComparisons
   // Whether the classes' comparisons and hashes by their fields hold
   // (`classEquiv`, `vectorHash`, `mapEquiv`, light-cljs-1014), and a sorted
@@ -1005,6 +1011,8 @@
       method = rem.slice(sep + 1),
       prefix = mungeMember(ns).replaceAll(".", "$") + "$" + mungeMember(name) + "$",
       stem = !arity ? prefix : prefix + (method === "/" ? "_SLASH_" : mungeMember(method)) + "$arity$" + arity,
+      // The functions' invoke convention is not keyed (docs/value-layout.md,
+      // section 1), as `installMethods` writes it and the analyzer reads it.
       code = protocolSlotCodes.indexOf(" " + stem + " ") + stem.length + 2,
       slot = arity && stem.startsWith("cljs$core$IFn$_invoke$arity$") ? stem
         : code > stem.length + 1 ? runtimeKey + protocolSlotCodes.slice(code, protocolSlotCodes.indexOf(" ", code)) : stem + "$LKEY";
@@ -2139,7 +2147,7 @@
     return firstSeq(isCell(value) || isChunkedCons(value) || isView(value) || iteratorSeqs.has(value) ? value : seq(value));
   }
   //@unit firstSeq requires: cellOf, chunkedConsOf, iteratorSeqs, kindHooks, methodKeys,
-  //@ protocolHooks, viewOf
+  //@ protocolHooks, unsupported, viewOf
   // `first`'s steps once it has the seq `current` of its value, which the
   // collections' branches take too (`seqBranch`, light-cljs-375).
   function firstSeq(current) {
@@ -2154,7 +2162,7 @@
     if (own) return own.first$LKEY;
     const firstMethod = protocolHooks.builtin?.(current, methodKeys[48], 1);
     if (firstMethod) return firstMethod.call(current, current);
-    throw new Error("ISeq.-first not supported on this type");
+    unsupported("ISeq.-first");
   }
 
   //@unit firstSeq.own effect: extendType, extendInstance when: firstOf requires: firstSeq,
@@ -2203,7 +2211,7 @@
     return restSeq(isCell(value) || isChunkedCons(value) || isView(value) || iteratorSeqs.has(value) ? value : seq(value));
   }
   //@unit restSeq requires: cellOf, chunkedConsOf, emptyList, iteratorSeq, iteratorSeqs, kindHooks,
-  //@ methodKeys, protocolHooks, viewAt, viewOf
+  //@ methodKeys, protocolHooks, unsupported, viewAt, viewOf
   // `rest`'s steps once it has the seq `current` of its value, as `firstSeq`.
   function restSeq(current) {
     if (current === null) return emptyList;
@@ -2217,7 +2225,7 @@
       if (own) return own.tail$LKEY ?? (own.tail$LKEY = iteratorSeq(own.iter$LKEY));
       const restMethod = protocolHooks.builtin?.(current, methodKeys[50], 1);
       if (restMethod) return restMethod.call(current, current);
-      throw new Error("ISeq.-rest not supported on this type");
+      unsupported("ISeq.-rest");
     }
     if (!(slice.i$LKEY < slice.arr$LKEY.length)) return emptyList;
     if (slice.vec$LKEY) return kindHooks.restChunkedSeq(slice);
@@ -3598,7 +3606,7 @@
   }
   //@unit conjPath requires: cellOf, cons, emptyList, isCell, isChunkedCons, isLazy,
   //@ isView, kindHooks, makeVector, maps, methodKeys, missing, ownMeta, preserveMeta,
-  //@ protocolHooks, queues, setMeta, sets, preservedMeta, vectorStore
+  //@ protocolHooks, queues, setMeta, sets, preservedMeta, unsupported, vectorStore
   // `conj`'s own path over the runtime's classes (`operationPaths`).
   function conjPath(coll, item) {
     // One item onto a vector, where no protocol implementation or public
@@ -3631,7 +3639,7 @@
       else if (result == null) result = cons(args[i], emptyList, "list");
       else if (isCell(result) || isChunkedCons(result) || isView(result) || isLazy(result))
         result = cons(args[i], result, cellOf(result)?.cell$LKEY === "list" ? "list" : "cons");
-      else throw new Error("conj not supported on this type");
+      else unsupported("conj");
       if (maps.has(previous) || sets.has(previous) || queues.has(previous) || cellOf(previous)?.cell$LKEY === "list") result = preserveMeta(previous, result);
     }
     return result;
@@ -3723,8 +3731,8 @@
     return unsupported("assoc");
   }
   //@unit assocPath requires: assoc, copyEntries, holdsVector, isArrayMap, isHashMap, isTreeMap,
-  //@ kindHooks, maps, methodKeys, missing, protocolHooks, putCollectionEntry, updatedMap,
-  //@ vectorStore
+  //@ kindHooks, maps, methodKeys, missing, protocolHooks, putCollectionEntry, unsupported,
+  //@ updatedMap, vectorStore
   // `assoc`'s own path over the runtime's classes (`operationPaths`).
   function assocPath(value, key, item, ...pairs) {
     const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys[1], 3);
@@ -3761,7 +3769,7 @@
       return result;
     }
     const original = vectorStore(value);
-    if (!original) throw new Error("assoc not supported on this type");
+    if (!original) unsupported("assoc");
     return kindHooks.assocVector(value, original, key, item, pairs);
   }
   //@unit SubvecValue.assoc effect: SubvecValue when: assoc, assocOf, assocPath, assocSite,
@@ -3988,7 +3996,7 @@
   function bitmapNode(slots, edit, capacity, count) {
     return {kind: "bitmap", slots, edit, capacity, count};
   }
-  //@unit hashNodeAssoc requires: bitmapNode, equalPair, hash, hashKeyTest
+  //@unit hashNodeAssoc requires: bitmapNode, equalPair, hash, hashKeyTest, transientDead
   function hashNodeAssoc(node, shift, keyHash, entry, edit, result, effects = true) {
     if (!node) {
       // Upstream's empty node grows to 4 pairs for an edit, 1 otherwise.
@@ -3998,7 +4006,7 @@
     if (node.kind === "collision") {
       if (keyHash === node.hash) {
         const index = node.entries.findIndex(old => effects ? hashKeyTest(entry.key, old.key) : entry.key === old.key);
-        if (edit?.dead) throw new Error("Transient used after persistent!");
+        if (edit?.dead) transientDead();
         const entries = node.entries.slice();
         if (index < 0) entries.push(entry);
         else {
@@ -4038,7 +4046,7 @@
           const old = nodes[i];
           if (old && !old.kind) nodes[i] = hashNodeAssoc(null, shift + 5, effects ? hash(old.key) : old.hash, old, edit, null, effects);
         }
-        if (edit?.dead) throw new Error("Transient used after persistent!");
+        if (edit?.dead) transientDead();
         return {kind: "array", slots: nodes, edit, capacity: 0, count: n + 1};
       }
       slots[index] = entry;
@@ -4048,13 +4056,13 @@
     }
     if (slot.kind) slots[index] = hashNodeAssoc(slot, shift + 5, keyHash, entry, edit, result, effects);
     else if (effects ? hashKeyTest(entry.key, slot.key) : entry.key === slot.key) {
-      if (edit?.dead) throw new Error("Transient used after persistent!");
+      if (edit?.dead) transientDead();
       result.old = slot;
       result.entry = {key: slot.key, value: entry.value, hash: slot.hash};
       slots[index] = result.entry;
     } else {
       const oldHash = effects ? hash(slot.key) : slot.hash;
-      if (edit?.dead) throw new Error("Transient used after persistent!");
+      if (edit?.dead) transientDead();
       let child;
       if (oldHash === keyHash) child = {kind: "collision", hash: keyHash, entries: [slot, entry]};
       else {
@@ -4065,7 +4073,8 @@
     }
     return owned ? node : bitmapNode(slots, edit, edit ? n + 1 : node.capacity, n);
   }
-  //@unit hashNodeAssocTransient requires: bitmapNode, hash, hashKeyTest, hashNodeAssoc
+  //@unit hashNodeAssocTransient requires: bitmapNode, hash, hashKeyTest, hashNodeAssoc,
+  //@ transientDead
   // Iterative hot path for owned transient hash-trie inserts: descends owned
   // array and bitmap nodes in place, expands into packed 32-slot array nodes,
   // and handles owned leaf updates/splits without recursion or per-insert
@@ -4118,7 +4127,7 @@
                 nodes[i] = bitmapNode(oslots, edit, 4, 1);
               }
             }
-            if (edit.dead) throw new Error("Transient used after persistent!");
+            if (edit.dead) transientDead();
             const arrNode = {kind: "array", slots: nodes, edit, capacity: 0, count: n + 1};
             if (parent === null) return arrNode;
             parent.slots[parentIndex] = arrNode;
@@ -4129,13 +4138,13 @@
             continue;
           }
           if (hashKeyTest(entry.key, slot.key)) {
-            if (edit.dead) throw new Error("Transient used after persistent!");
+            if (edit.dead) transientDead();
             edit.old = true;
             slots[index] = {key: slot.key, value: entry.value, hash: slot.hash};
             return root;
           }
           const oldHash = hash(slot.key);
-          if (edit.dead) throw new Error("Transient used after persistent!");
+          if (edit.dead) transientDead();
           let child;
           if (oldHash === keyHash) child = {kind: "collision", hash: keyHash, entries: [slot, entry]};
           else {
@@ -4749,7 +4758,7 @@
     return unsupported("dissoc");
   }
   //@unit dissocPath requires: dissoc, dissocEntries, isArrayMap, isHashMap, isTreeMap, kindHooks,
-  //@ maps, methodKeys, protocolHooks
+  //@ maps, methodKeys, protocolHooks, unsupported
   // `dissoc`'s own path over the runtime's classes (`operationPaths`).
   function dissocPath(value, ...keys) {
     if (value != null && protocolHooks.builtin?.(value, methodKeys[31], 2)) return keys.reduce((result, key) => {
@@ -4768,7 +4777,7 @@
       return result;
     }
     const original = maps.get(value);
-    if (!original) throw new Error("dissoc not supported on this type");
+    if (!original) unsupported("dissoc");
     return dissocEntries(value, original, keys);
   }
   //@unit dissocEntries requires: collectionEntryIndex, copyEntries, equalPair, hashRoots,
@@ -4998,7 +5007,7 @@
   //@unit hashSet requires: setFromArray
   function hashSet(...items) { return setFromArray(items); }
 
-  //@unit disj requires: disjOf, methodKeys, protocolHooks, slotFirst
+  //@unit disj requires: disjOf, methodKeys, protocolHooks, slotFirst, unsupported
   function disj(value, key) {
     return arguments.length === 2 ? disj2(value, key) : disjOf.apply(null, arguments);
   }
@@ -5016,7 +5025,7 @@
   function programDisj(value, key, read) {
     const own = protocolHooks.builtin && (read != null ? read : protocolHooks.externalMethod?.(value, methodKeys[54], 2));
     if (own) return own.call(value, value, key);
-    throw new Error("disj not supported on this type");
+    unsupported("disj");
   }
   //@unit disjOf requires: disj, fallbackMethod, methodKeys, protocolHooks, unsupported
   // Upstream's `disj`: none or one argument, each key in turn, nil nil; a
@@ -6179,7 +6188,7 @@
     return unsupported("count");
   }
   //@unit countPath requires: cellOf, chunkBufferOf, chunkOf, count, isLazy, isTransient, kindHooks,
-  //@ maps, methodKeys, protocolHooks, queues, seqableValue, sets, vectorStore, viewOf
+  //@ maps, methodKeys, protocolHooks, queues, seqableValue, sets, unsupported, vectorStore, viewOf
   // `count`'s own path over the runtime's classes (`operationPaths`).
   function countPath(value) {
     // As `seq`'s.
@@ -6234,7 +6243,7 @@
     if (protocolHooks.implements?.(methodKeys[51], value) ?? seqableValue(value)) return kindHooks.countSeq(value);
     const nativeCount = protocolHooks.builtin?.(value, methodKeys[10], 1);
     if (nativeCount) return nativeCount.call(value, value);
-    throw new Error("count not supported on this type");
+    unsupported("count");
   }
 
   //@unit count.host effect: count, extendType, extendInstance when: entryPrototype, member___hash,
@@ -6360,7 +6369,7 @@
   }
   //@unit nthPath requires: cellOf, chunkOf, first, indexedValue, invalidArity, isEntryCell,
   //@ isTransient, kindHooks, methodKeys, missing, next, nth, outOfBounds, protocolHooks, seq,
-  //@ sequential, seqValue, vectorNth, vectorStore, viewOf
+  //@ sequential, seqValue, unsupported, vectorNth, vectorStore, viewOf
   // `nth`'s own path over the runtime's classes (`operationPaths`).
   function nthPath(value, index, notFound) {
     const arity = arguments.length;
@@ -6412,7 +6421,7 @@
     }
     const nativeNth = protocolHooks.programMethod?.(value, methodKeys[25], arity);
     if (nativeNth) return nativeNth.call(value, ...arguments);
-    throw new Error("nth not supported on this type");
+    unsupported("nth");
   }
 
   //@unit nth.protocol effect: installMethods when: nthPath requires: methodKeys, nthPath,
@@ -8137,7 +8146,7 @@
   });
   //@unit ChunkedCons.rest effect: ChunkedCons when: rest, restOf, restSite requires: ArrayChunkCell,
   //@ arrayChunkCountSlot, arrayChunkDropFirstSlot, builtinSlot, chunkDropFirst, ChunkedCons,
-  //@ ChunkedConsCell, chunkedConsRest, countOf, dropFirstProtocol, emptyList, noBranch,
+  //@ ChunkedConsCell, chunkedConsRest, countOf, dropFirstProtocol, emptyChunk, emptyList, noBranch,
   //@ protocolHooks, slotFirst
   ChunkedCons.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = builtinSlot(function (self) {
     if (slotFirst.on) {
@@ -8151,7 +8160,7 @@
               if (protocolHooks.programMethod) {
                 const cm2 = chunk.cljs$core$ICounted$_count$arity$1$LKEY;
                 const size = cm2 === arrayChunkCountSlot ? chunk.end$LKEY - chunk.off$LKEY : cm2 ? cm2.call(chunk, chunk) : countOf(chunk);
-                if (chunk.step$LKEY !== null ? size <= 1 : size === 0) throw new Error("-drop-first of empty chunk");
+                if (chunk.step$LKEY !== null ? size <= 1 : size === 0) emptyChunk();
               }
               const nextChunk = new ArrayChunkCell(chunk.arr$LKEY, chunk.off$LKEY + 1, chunk.end$LKEY,
                 chunk.step$LKEY !== null ? chunk.first$LKEY + chunk.step$LKEY : chunk.first$LKEY, chunk.step$LKEY);
@@ -8170,7 +8179,7 @@
   });
   //@unit ChunkedCons.next effect: ChunkedCons when: next, nextSite requires: ArrayChunkCell,
   //@ arrayChunkCountSlot, arrayChunkDropFirstSlot, builtinSlot, chunkDropFirst, ChunkedCons,
-  //@ ChunkedConsCell, countOf, dropFirstProtocol, emptyList, emptySeqSlot, noBranch,
+  //@ ChunkedConsCell, countOf, dropFirstProtocol, emptyChunk, emptyList, emptySeqSlot, noBranch,
   //@ protocolHooks, rest, restOf, selfSeqSlot, seq, seqOf, slotFirst
   ChunkedCons.prototype.cljs$core$INext$_next$arity$1$LKEY = builtinSlot((ownRest => function (self) {
     if (slotFirst.on) {
@@ -8189,7 +8198,7 @@
                 if (protocolHooks.programMethod) {
                   const cm2 = chunk.cljs$core$ICounted$_count$arity$1$LKEY;
                   const size = cm2 === arrayChunkCountSlot ? chunk.end$LKEY - chunk.off$LKEY : cm2 ? cm2.call(chunk, chunk) : countOf(chunk);
-                  if (chunk.step$LKEY !== null ? size <= 1 : size === 0) throw new Error("-drop-first of empty chunk");
+                  if (chunk.step$LKEY !== null ? size <= 1 : size === 0) emptyChunk();
                 }
                 nextChunk = new ArrayChunkCell(chunk.arr$LKEY, chunk.off$LKEY + 1, chunk.end$LKEY,
                   chunk.step$LKEY !== null ? chunk.first$LKEY + chunk.step$LKEY : chunk.first$LKEY, chunk.step$LKEY);
@@ -10417,16 +10426,16 @@
     }
     return peekOf(value);
   }
-  //@unit peekOf requires: fallbackMethod, protocolHooks
+  //@unit peekOf requires: fallbackMethod, noMethod, protocolHooks
   // Upstream's `peek`: nil, else the value's `-peek`; a value of a runtime
   // class whose instance slot holds nil or false takes its class's slot.
   function peekOf(value) {
     if (value == null) return null;
     const own = fallbackMethod(value, "cljs$core$IStack$_peek$arity$1$LKEY", protocolHooks.builtin, 57, 1);
     if (own) return own.call(value, value);
-    throw new Error("No protocol method IStack.-peek defined for this value");
+    noMethod("IStack.-peek");
   }
-  //@unit peekPath requires: cellOf, first, holdsVector, methodKeys, protocolHooks, queues,
+  //@unit peekPath requires: cellOf, first, holdsVector, methodKeys, noMethod, protocolHooks, queues,
   //@ vectorNth, vectorStore
   // `peek`'s own path over the runtime's classes (`operationPaths`).
   function peekPath(value) {
@@ -10436,9 +10445,9 @@
     if (holdsVector(value)) { const store = vectorStore(value); return store.cnt$LKEY ? vectorNth(store, store.cnt$LKEY - 1, null) : null; }
     if (queues.has(value) && value.slots$LKEY) return first(value.slots$LKEY.front);
     if (queues.has(value) || cellOf(value)?.cell$LKEY === "list") return first(value);
-    throw new Error("No protocol method IStack.-peek defined for this value");
+    noMethod("IStack.-peek");
   }
-  //@unit pop requires: methodKeys, popOf, protocolHooks, slotFirst
+  //@unit pop requires: methodKeys, noMethod, popOf, protocolHooks, slotFirst
   function pop(value) {
     if (value != null && slotFirst.on && value.cljs$lang$kind$$LKEY !== undefined) {
       const method = value.cljs$core$IStack$_pop$arity$1$LKEY;
@@ -10451,18 +10460,18 @@
   function programPop(value, read) {
     const own = protocolHooks.builtin && (read != null ? read : protocolHooks.externalMethod?.(value, methodKeys[58], 1));
     if (own) return own.call(value, value);
-    throw new Error("No protocol method IStack.-pop defined for this value");
+    noMethod("IStack.-pop");
   }
-  //@unit popOf requires: fallbackMethod, protocolHooks
+  //@unit popOf requires: fallbackMethod, noMethod, protocolHooks
   // Upstream's `pop`: nil, else the value's `-pop`; a value of a runtime
   // class whose instance slot holds nil or false takes its class's slot.
   function popOf(value) {
     if (value == null) return null;
     const own = fallbackMethod(value, "cljs$core$IStack$_pop$arity$1$LKEY", protocolHooks.builtin, 58, 1);
     if (own) return own.call(value, value);
-    throw new Error("No protocol method IStack.-pop defined for this value");
+    noMethod("IStack.-pop");
   }
-  //@unit popPath requires: cellOf, count, holdsVector, makeVector, meta, methodKeys, next,
+  //@unit popPath requires: cellOf, count, holdsVector, makeVector, meta, methodKeys, next, noMethod,
   //@ PersistentQueueValue, preserveMeta, protocolHooks, queueFromArray, queues, rest, seq,
   //@ SubvecValue, vector, preservedMeta, vectorPop, vectorStore
   // `pop`'s own path over the runtime's classes (`operationPaths`).
@@ -10487,17 +10496,17 @@
       if (!count(value)) throw new Error("Can't pop empty list");
       return rest(value);
     }
-    throw new Error("No protocol method IStack.-pop defined for this value");
+    noMethod("IStack.-pop");
   }
   //@unit rseq requires: comparatorOf, holdsVector, IndexedSeqValue, isTreeMap, kindHooks,
-  //@ methodKeys, protocolHooks, RSeqType, toArray, vectorItems, view, viewOf
+  //@ methodKeys, noMethod, protocolHooks, RSeqType, toArray, vectorItems, view, viewOf
   function rseq(value) {
     const method = protocolHooks.builtin?.(value, methodKeys[47], 1);
     if (method) return method.call(value, value);
     // A sorted map's walks its tree from its last node (light-cljs-1035).
     if (isTreeMap(value)) return kindHooks.seqTree(value, false);
     if (!holdsVector(value) && viewOf(value)?.view$LKEY !== "indexed" && comparatorOf(value) === undefined)
-      throw new Error("No protocol method IReversible.-rseq defined for this value");
+      noMethod("IReversible.-rseq");
     // A vector's items copy leaf by leaf; one a public constructor built, or
     // whose seq a protocol implementation replaces, walks its seq, as before.
     const items = Object.freeze((holdsVector(value) && !value.slots$LKEY
@@ -12137,12 +12146,12 @@
   //@ volatileValue, watchableValue, withMetaValue, writerValue
   function builtinCoreImplementation(protocol, value) { return !!nativeImplementations.get(protocol)?.(value); }
   const nativeImplementations = new Map([[Inst, instValue], [IUUID, uuidImplementation], [ASeq, aseqValue], [INamed, namedValue], [IMultiFn, multiFnValue], [IFn, ifnValue], [IEditableCollection, editableValue], [ITransientCollection, transientValue], [ITransientAssociative, transientAssociativeValue], [ITransientVector, transientVectorValue], [ITransientMap, transientMapValue], [ITransientSet, transientSetValue], [Fn, fnValue], [IList, listValue], [IChunk, chunkValue], [IChunkedNext, chunkedSeqValue], [IDrop, dropValue], [IReduce, reduceValue], [IKVReduce, kvReduceValue], [IPrintWithWriter, printableValue], [IHash, hashableValue], [IEquiv, hashableValue], [IMapEntry, mapEntryValue], [IFind, findValue], [ISorted, sortedValue], [IChunkedSeq, chunkedSeqValue], [ICloneable, cloneablePayload], [IVector, vectorValue], [IMap, mapValue], [ISet, setValue], [ICollection, collectionValue], [IEmptyableCollection, emptyableValue], [IStack, stackValue], [IReversible, reversibleValue], [IIterable, iterableValue], [IComparable, comparableValue], [ISeqable, seqableValue], [ISeq, seqValue], [INext, nextValue], [ISequential, sequential], [ICounted, countedValue], [IIndexed, indexedValue], [ILookup, lookupValue], [IAssociative, associativeValue], [IMeta, metaValue], [IWithMeta, withMetaValue], [IAtom, atomValue], [IPending, pendingValue], [IDeref, derefValue], [IVolatile, volatileValue], [IWatchable, watchableValue], [IWriter, writerValue]]);
-  //@unit metaProtocol requires: meta, metaSupported
+  //@unit metaProtocol requires: meta, metaSupported, noMethod
   function metaProtocol(value) {
-    if (!metaSupported(value)) throw new Error("No protocol method IMeta.-meta defined for this value");
+    if (!metaSupported(value)) noMethod("IMeta.-meta");
     return meta(value);
   }
-  //@unit withMetaProtocol requires: collectionWithMeta, kindHooks, protocolHooks, slotFirst,
+  //@unit withMetaProtocol requires: collectionWithMeta, kindHooks, noMethod, protocolHooks, slotFirst,
   //@ withMetaSupported
   // Upstream's `-with-meta`, which `into` calls with its target's metadata:
   // an object with a keyed kind calls its slot, a program's (`extend-type`,
@@ -12158,7 +12167,7 @@
     return withMetaOf(value, metadata);
   }
   function withMetaOf(value, metadata) {
-    if (!withMetaSupported(value)) throw new Error("No protocol method IWithMeta.-with-meta defined for this value");
+    if (!withMetaSupported(value)) noMethod("IWithMeta.-with-meta");
     // A function here has metadata, or a protocol implementation.
     return typeof value === "function" ? (protocolHooks.fnWithMeta ?? kindHooks.withMetaFn)(value, metadata) : collectionWithMeta(value, metadata);
   }
@@ -12432,14 +12441,13 @@
   // A multimethod is a class of the class layout, kind 41 (`multiFns`,
   // light-cljs-1013).
   MultiFn.prototype.cljs$lang$kind$$LKEY = 41;
-  //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, applyVar, kindHooks, MultiFn,
-  //@ multiTarget, seq
-  {
-    const a1 = (f, a, t, x) => (x = f?.cljs$lang$applyTo) ? applyVar(f, a, t, x) : apply(f, ...a, t);
-    MultiFn.prototype.call.cljs$lang$applyLazy$LKEY = 1;
-    kindHooks.applyMulti = (mf, a, t, d) => (typeof (d = mf.dispatch_fn) !== "function" || d.cljs$lang$applyTo)
-      && [a1(multiTarget(mf, a1(d, a, t = seq(t))), a, t)];
-  }
+  //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, fieldComparisons, kindHooks,
+  //@ MultiFn, multiTarget, seq
+  MultiFn.prototype.call.lazy$LKEY = 1;
+  kindHooks.applyMulti = (mf, a, t, k, d) =>
+    (!fieldComparisons.on || ((k = t.cljs$lang$kind$$LKEY) !== 1 && (k | 1) !== 13))
+      && (typeof (d = mf.dispatch_fn) !== "function" || d.cljs$lang$applyTo)
+      && [apply(multiTarget(mf, apply(d, ...a, t = seq(t))), ...a, t)];
   //@unit multiState requires: atoms, declarationJournal, reset
   function multiState(ref, value) {
     // Journal compiler declaration table/cache writes for failed bundles and
@@ -12447,7 +12455,7 @@
     const transaction = declarationJournal;
     if (transaction && atoms.has(ref)) {
       const previous = ref.state;
-      transaction.push({undo: () => ref.state = previous, redo: () => ref.state = value, snapshot: (s = ref.state) => () => ref.state = s});
+      transaction.push({undo: () => { ref.state = previous; }, redo: () => { ref.state = value; }, snapshot: () => { const saved = ref.state; return () => { ref.state = saved; }; }});
     }
     return reset(ref, value);
   }
@@ -12523,12 +12531,13 @@
   // The entry of a method table, in table order, whose key (`keyOf`)
   // `dispatch` isa and that dominates every other one.
   function bestMethod(mf, dispatch, entries, keyOf, isa, dominates) {
-    let best = null, t, key, c;
+    let best = null;
     for (const entry of entries) {
-      if (!isa(dispatch, key = keyOf(entry))) continue;
-      if (!dominates(keyOf(c = !best || dominates(key, keyOf(best)) ? entry : best), key))
-        throw new Error("Multiple methods in multimethod '" + (t = printHooks.text)(mf.name) + "' match dispatch value: " + t(dispatch) + " -> " + t(key) + " and " + t(keyOf(c)) + ", and neither is preferred");
-      best = c;
+      const key = keyOf(entry);
+      if (!isa(dispatch, key)) continue;
+      const candidate = best === null || dominates(key, keyOf(best)) ? entry : best;
+      if (!dominates(keyOf(candidate), key)) throw new Error("Multiple methods in multimethod '" + printHooks.text(mf.name) + "' match dispatch value: " + printHooks.text(dispatch) + " -> " + printHooks.text(key) + " and " + printHooks.text(keyOf(candidate)) + ", and neither is preferred");
+      best = candidate;
     }
     return best;
   }
@@ -12568,15 +12577,16 @@
   function leanMethod(mf, found, dispatch) {
     const tables = found ?? {methods: [], cache: [], fns: new Map(), more: null};
     const fn = typeof dispatch === "function", plain = !fn && leanPlain(dispatch), cache = fn || plain || leanCached(dispatch);
-    let code, cached = cache && ((fn && tables.fns.get(dispatch)) || leanGet(tables.cache, dispatch)
-      || (plain && tables.more?.get(code = leanCode(dispatch))));
+    let code;
+    const cached = cache && ((fn ? tables.fns.get(dispatch) : undefined) ?? leanGet(tables.cache, dispatch)
+      ?? (plain && tables.more ? tables.more.get(code = leanCode(dispatch)) : undefined));
     if (truth(cached)) return cached;
-    const best = bestMethod(mf, dispatch, tables.methods, e => e.key, isaPlain, isaPlain),
-      target = best ? best.value : leanGet(tables.methods, mf.default_dispatch_val);
+    const best = bestMethod(mf, dispatch, tables.methods, entry => entry.key, isaPlain, isaPlain);
+    const target = best === null ? leanGet(tables.methods, mf.default_dispatch_val) : best.value;
     if (!truth(target)) return null;
     if (fn) tables.fns.set(dispatch, target);
     else if (!plain || tables.cache.length < 16) { if (cache) leanPut(tables.cache, dispatch, target); }
-    else if ((code ??= leanCode(dispatch)) !== void 0) (tables.more ??= new Map()).set(code, target);
+    else if ((code ??= leanCode(dispatch)) !== undefined) (tables.more ??= new Map()).set(code, target);
     return target;
   }
   //@unit leanCode requires: isaItems, keywordOf, symbolOf
@@ -12586,15 +12596,14 @@
   // without a string spelling, which `more` then does not cache.
   function leanCode(value, nested) {
     if (value == null) return "n";
-    const t = typeof value;
-    if (t === "string") return "s" + value;
-    if (t === "number") return "d" + value;
-    if (t === "boolean") return value ? "t" : "f";
-    const kw = keywordOf(value), sym = kw === void 0 ? symbolOf(value) : void 0,
-      sp = kw !== void 0 ? kw.fqn$LKEY : sym?.str$LKEY;
-    if (kw !== void 0 || sym !== void 0) return typeof sp === "string" ? (kw !== void 0 ? "k" : "y") + sp : void 0;
+    if (typeof value === "string") return "s" + value;
+    if (typeof value === "number") return "d" + value;
+    if (typeof value === "boolean") return value ? "t" : "f";
+    const keyword = keywordOf(value), symbol = keyword === undefined ? symbolOf(value) : undefined;
+    const spelling = keyword !== undefined ? keyword.fqn$LKEY : symbol?.str$LKEY;
+    if (keyword !== undefined || symbol !== undefined) return typeof spelling === "string" ? (keyword !== undefined ? "k" : "y") + spelling : undefined;
     const out = isaItems(value).map(item => leanCode(item, true));
-    return out.includes(void 0) ? void 0 : nested ? out : "v" + JSON.stringify(out);
+    return out.includes(undefined) ? undefined : nested ? out : "v" + JSON.stringify(out);
   }
   //@unit MultiFn.tables effect: multiHooks when: methods, MultiFnFactory, multiTables, prefers,
   //@ preferMethod, removeMethod, resetMulti requires: assoc, bestMethod, declarationJournal,
@@ -12608,22 +12617,20 @@
   multiHooks.addMethod = (mf, dispatch, method) => {
     // Bundle installation must not demand itself or later method declarations.
     if (!declarationJournal) demandMulti(mf);
-    const mt = mf.method_table;
-    return multiState(mt, assoc(deref(mt), dispatch, method)), resetMultiCache(mf), mf;
+    multiState(mf.method_table, assoc(deref(mf.method_table), dispatch, method)); resetMultiCache(mf); return mf;
   };
   multiHooks.getMethod = (mf, dispatch) => {
     demandMulti(mf);
     for (;;) {
-      const dh = mf.hierarchy, dc = mf.cached_hierarchy, mc = mf.method_cache, h = deref(dh);
-      if (!equalPair(deref(dc), h)) resetMultiCache(mf);
-      const cached = get(deref(mc), dispatch);
+      const h = deref(mf.hierarchy);
+      if (!equalPair(deref(mf.cached_hierarchy), h)) resetMultiCache(mf);
+      const cached = get(deref(mf.method_cache), dispatch);
       if (truth(cached)) return cached;
-      const mt = deref(mf.method_table), isa = (x, y) => isaIn(h, x, y),
-        best = bestMethod(mf, dispatch, toArray(mt), e => nth(e, 0), isa, (x, y) => multiPrefers(mf, x, y) || isa(x, y)),
-        target = best ? nth(best, 1) : get(mt, mf.default_dispatch_val);
+      const best = bestMethod(mf, dispatch, toArray(deref(mf.method_table)), entry => nth(entry, 0), (x, y) => isaIn(h, x, y), (x, y) => multiPrefers(mf, x, y) || isaIn(h, x, y));
+      const target = best === null ? get(deref(mf.method_table), mf.default_dispatch_val) : nth(best, 1);
       if (!truth(target)) return null;
-      if (equalPair(deref(dc), deref(dh))) return multiState(mc, assoc(deref(mc), dispatch, target)), target;
-      resetMultiCache(mf);
+      if (!equalPair(deref(mf.cached_hierarchy), deref(mf.hierarchy))) { resetMultiCache(mf); continue; }
+      multiState(mf.method_cache, assoc(deref(mf.method_cache), dispatch, target)); return target;
     }
   };
 
@@ -13549,14 +13556,16 @@
   //@unit fnApplyTo requires: first, next, rest, seq
   function fnApplyTo(delegate, fixed, args, self) {
     if (arguments.length === 2) {
-      const f = r => fnApplyTo(delegate, fixed, r);
-      f.delegate$LKEY = delegate;
-      f.fixed$LKEY = fixed;
-      return f;
+      const applyToFn = rest => fnApplyTo(delegate, fixed, rest);
+      applyToFn.delegate$LKEY = delegate;
+      applyToFn.fixed$LKEY = fixed;
+      return applyToFn;
     }
-    const p = self ? [self] : [];
-    for (let i = fixed; i--; ) p.push(first(args)), args = i ? next(args) : rest(args);
-    return delegate.call(self ?? null, ...p, fixed ? args : seq(args));
+    const prefix = self ? [self] : [];
+    // The final rest preserves sequence identity and laziness. For a positive
+    // prefix, CLJS uses rest after the last fixed argument, not next.
+    for (let i = fixed; i--; ) prefix.push(first(args)), args = i ? next(args) : rest(args);
+    return delegate.call(self ?? null, ...prefix, fixed ? args : seq(args));
   }
   //@unit typeHooks
   const typeHooks = {};
@@ -13869,7 +13878,7 @@
     const declared = key.bit !== 0 && value != null && (value[key.mask] & key.bit) !== 0 && !(value.cljs$lang$kind$$LKEY < 64) || keyMarker(value, key);
     return declared || meta ? ownDeclared(value, key, arity, keyMethod(value, key, arity)) : undefined;
   }
-  //@unit ownDeclared requires: reifyCells
+  //@unit ownDeclared requires: noMethod, reifyCells
   // The rest of `ownMethod` once the value declares the key's protocol (or,
   // for `IMeta`, is a function), given the `method` its slot held: that, else
   // nothing for the natively implemented `IMeta` of a function or a `reify`,
@@ -13882,7 +13891,7 @@
     // 3), with slots for some operations only: where no program method is
     // there, the operation answers it natively.
     if (value != null && value.cljs$lang$kind$$LKEY < 64) return undefined;
-    throw new Error("No protocol method " + key.key + " defined for this value");
+    noMethod(key.key);
   }
   //@unit metadataMethod requires: get, meta, symbolCore, truth
   // A protocol method's implementation in the receiver's metadata, or null.
@@ -14104,6 +14113,14 @@
   function installMethods(value, methods, onSlot, strict) {
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
     const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
+    // A protocol method's or marker's entry is its slot alone: at
+    // `:advanced` a program protocol's entry names its slot in place of its
+    // key (a method's holds a slash) or as its fourth item. Only the
+    // `Object/` and `IFn/-invoke` methods (`rest`) and a journal need the
+    // records below, which are left as they are without them: a definition
+    // runs once, mostly before V8 optimizes this, where every step counts
+    // (light-cljs-1069). Indexed reads rather than a destructuring
+    // `for...of`, which costs an iterator per entry there (light-cljs-1017).
     let rest = null;
     for (let i = 0; i < methods.length; i++) {
       const entry = methods[i], dispatch = entry[0], arity = entry[1];
@@ -14124,6 +14141,9 @@
       impls = new Map(), calls = {}, invokes = {}, objVars = new Map(), variadic, fixed,
       setMap = (m, v) => v ? m.set(value, v) : m.delete(value),
       restore = (im, fn) => { setMap(protocolImplementations, im); setMap(ifnValues, fn); };
+    // Only the `Object/` methods' entries are read back, to merge a later
+    // extension's, so only they are kept and copied: an `extend-type` of a
+    // record copies no Map per protocol it already has (light-cljs-1017).
     if (oldImpls) for (let [key, entries] of oldImpls) if (isObj(key)) impls.set(key, new Map(entries));
     transaction && transaction.push({
       undo: () => restore(oldImpls, oldCalls),
@@ -14149,6 +14169,8 @@
           return n < 1 ? single.call(this, this) : n < 2 ? single.call(this, this, a) : n < 3 ? single.call(this, this, a, b) : n < 4 ? single.call(this, this, a, b, c) : n < 5 ? single.call(this, this, a, b, c, d) : single.call(this, this, ...arguments);
         } : function (...args) {
           let hit = entries.get(args.length + 1), method = hit ?? variadic?.[1],
+            // The pinned CLJS multi-arity Object dispatcher calls the variadic
+            // entry as a property of its delegate function, losing the instance.
             receiver = !hit && variadic && entries.size ? method : this;
           return method ? method.call(receiver, receiver, ...args) : invalidArity(args.length);
         };
@@ -14179,16 +14201,17 @@
     return value;
   }
   //@unit installMethods.apply effect: installMethods when: apply requires: boundedCount, cons,
-  //@ ifnMethods, ifnVariadics, kindHooks, typeHooks
+  //@ fieldComparisons, ifnMethods, ifnVariadics, kindHooks, typeHooks
   // Compiled variadic methods always emit `fnApplyTo`, which installs
   // `typeHooks.applyTo` whenever `installMethods.apply` is active; calling
   // through `typeHooks.applyTo` avoids pulling `fnApplyTo` into programs with
   // `installMethods` + `apply` that define no variadic functions.
-  kindHooks.applyIFn = (fn, a, t, d) => {
-    let h = ifnMethods(fn), v = h && ifnVariadics.get(h), f, x, m = a.length, l = t;
-    if (v && m + boundedCount((x = Math.max(f = v[1], ...Object.keys(h))) + 1 - m, t) > x) {
-      while (m--) l = cons(a[m], l);
-      return [typeHooks.applyTo(d, f, l, fn)];
+  kindHooks.applyIFn = (fn, a, t, k, h, v, d, f, x, m) => {
+    if ((!fieldComparisons.on || ((k = t.cljs$lang$kind$$LKEY) !== 1 && (k | 1) !== 13))
+      && (h = ifnMethods(fn)) && (v = ifnVariadics.get(h)) && (d = v[0].cljs$lang$applyTo?.delegate$LKEY)
+      && (m = a.length) + boundedCount((x = Math.max(f = v[1], ...Object.keys(h))) + 1 - m, t) > x) {
+      while (m--) t = cons(a[m], t);
+      return [typeHooks.applyTo(d, f, t, fn)];
     }
   };
   //@unit ReifyCell effect
@@ -14489,24 +14512,23 @@
   // defines some 20 slots where it defined 35 (light-cljs-1069). The
   // program's own entries keep their markers.
   function decorateType(Type, fields, methods, record, name, currentConstructor, markers = true, kit = null) {
-    const masks = [0, 0], recordMasks = record && !markers;
+    const recordMasks = record && !markers, masks = recordMasks ? typeHooks.recordMasks.slice() : [0, 0], p = Type.prototype;
     Type.fieldNames = fields;
     Type.members = fields.map(mungeMember);
     if (currentConstructor) Type.currentConstructor = currentConstructor;
     if (name) typeNames.set(Type, name);
-    if (recordMasks) { masks[0] = typeHooks.recordMasks[0]; masks[1] = typeHooks.recordMasks[1]; }
     let implementations = record ? methods.concat(typeHooks.recordMethods(Type, !recordMasks)) : methods;
     if (kit) implementations = implementations.concat(kit);
     // A marker's mask bit by its name's last place in the names
     // (`protocolMasks`), found in a Map where each marker searched the
     // names (light-cljs-1017).
     for (let i = 0; i < implementations.length; i++) {
-      const entry = implementations[i], mask = entry[1] === 0 ? protocolMasks.get(entry[0]) : undefined;
-      if (mask !== undefined) masks[mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? 0 : 1] |= mask[1];
+      const entry = implementations[i], mask = !entry[1] ? protocolMasks.get(entry[0]) : void 0;
+      if (mask) masks[mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? 0 : 1] |= mask[1];
     }
-    installMethods(Type.prototype, implementations);
+    installMethods(p, implementations);
     Type.prototype.cljs$lang$kind$$LKEY = record ? 65 : 64;
-    if (record) Type.prototype.cljs$lang$record$$LKEY = Type;
+    if (record) p.cljs$lang$record$$LKEY = Type;
     return masks;
   }
   //@unit makeType requires: decorateType
@@ -14540,10 +14562,10 @@
   // only with `markers`, where the program names a protocol member or mask
   // (`decorateType`).
   function defineType(Type, names, methods, record, currentConstructor, kit, markers) {
-    const parts = names.split?.(" ") ?? names, name = parts[0], fields = parts.slice(1);
-    const masks = decorateType(Type, fields, methods, record, name, currentConstructor, markers === true, kit);
-    Type.prototype.cljs$lang$protocol_mask$partition0$$LKEY = masks[0];
-    Type.prototype.cljs$lang$protocol_mask$partition1$$LKEY = masks[1];
+    const [name, ...fields] = names.split?.(" ") ?? names, p = Type.prototype,
+      masks = decorateType(Type, fields, methods, record, name, currentConstructor, markers === true, kit);
+    p.cljs$lang$protocol_mask$partition0$$LKEY = masks[0];
+    p.cljs$lang$protocol_mask$partition1$$LKEY = masks[1];
     Type.cljs$lang$type = true;
     if (!record) Type.cljs$lang$ctorStr = name;
     return Type;
@@ -14646,13 +14668,13 @@
   }
   //@unit applyTo requires: first, rest, seq
   function applyTo(fn, n, args) {
-    args = seq(args);
     if ((n >>> 0) !== n || n > 20) throw new Error("Only up to 20 arguments supported on functions");
+    args = seq(args);
     const values = [];
     for (; n--; args = rest(args)) values.push(first(args));
     return fn.call(null, ...values);
   }
-  //@unit applyDirect requires: applyPrefix, applyTo, ConsCell, ListCell
+  //@unit applyDirect requires: applyTo, ConsCell, ListCell
   function applyDirect(fn, p, a, b, c, len, at, tailSeq) {
     const fixed = fn.cljs$lang$maxFixedArity, total = p + len;
     if (total <= fixed) {
@@ -14662,16 +14684,21 @@
       if (total === 2) return fn.call(null, p ? a : at(0), p > 1 ? b : at(1 - p));
       if (total === 3) return fn.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p));
       if (total === 4) return fn.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), at(3 - p));
-      return fn.call(null, ...applyPrefix(p, a, b, c, len, at));
+      const out = applyPrefix(p, a, b, c);
+      for (let i = 0; i < len; i++) out.push(at(i));
+      return fn.call(null, ...out);
     }
     const delegate = fn.cljs$core$IFn$_invoke$arity$variadic;
     if (p <= fixed) {
       const need = fixed - p, more = tailSeq(need);
       if (fixed === 0) return delegate.call(null, more);
       if (fixed === 1) return delegate.call(null, p ? a : at(0), more);
-      if (fixed === 2) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), more);
+      if (fixed === 2) return p === 0 ? delegate.call(null, at(0), at(1), more) : p === 1 ? delegate.call(null, a, at(0), more) : delegate.call(null, a, b, more);
       if (fixed === 3) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), more);
-      return delegate.call(null, ...applyPrefix(p, a, b, c, need, at), more);
+      const args = applyPrefix(p, a, b, c);
+      for (let i = 0; i < need; i++) args.push(at(i));
+      args.push(more);
+      return delegate.call(null, ...args);
     }
     let more = len ? tailSeq(0) : null, nl = !len && !tailSeq;
     if (p === 3 && fixed < 3) more = applyTailCell(c, more, nl);
@@ -14680,13 +14707,8 @@
       : delegate.call(null, applyTailCell(a, more, nl));
   }
   function applyTailCell(x, m, nl) { return nl && !m ? new ListCell(x, null, 1) : new ConsCell(x, m); }
-  //@unit applyPrefix
-  function applyPrefix(p, a, b, c, n, at) {
-    const o = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
-    for (let i = 0; i < n; i++) o.push(at(i));
-    return o;
-  }
-  //@unit applyFixed requires: applyCall, applyPrefix
+  function applyPrefix(p, a, b, c) { return p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : []; }
+  //@unit applyFixed
   function applyFixed(fn, p, a, b, c, len, at) {
     const total = p + len;
     let e;
@@ -14695,18 +14717,16 @@
     if (total === 2) return (a = p ? a : at(0), b = p === 2 ? b : at(1 - p), (e = fn.cljs$core$IFn$_invoke$arity$2) ? e.call(fn, a, b) : fn.call(fn, a, b));
     if (total === 3) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), (e = fn.cljs$core$IFn$_invoke$arity$3) ? e.call(fn, a, b, c) : fn.call(fn, a, b, c));
     if (total === 4) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), p = at(3 - p), (e = fn.cljs$core$IFn$_invoke$arity$4) ? e.call(fn, a, b, c, p) : fn.call(fn, a, b, c, p));
-    return applyCall(fn, applyPrefix(p, a, b, c, len, at));
+    const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
+    for (let i = 0; i < len; i++) out.push(at(i));
+    return total > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + total] || fn).call(fn, ...out);
   }
-  //@unit applyCall
-  function applyCall(fn, v) {
-    const n = v.length;
-    return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(fn, ...v);
-  }
-  //@unit applyFixedLiveArray requires: applyCall, applyPrefix
+  //@unit applyFixedLiveArray
   function applyFixedLiveArray(fn, p, a, b, c, arr, start) {
-    const out = applyPrefix(p, a, b, c, 0);
+    const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
     for (; start < arr.length; ) out.push(arr[start++]);
-    return applyCall(fn, out);
+    const total = out.length;
+    return total > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + total] || fn).call(fn, ...out);
   }
   //@unit makeVector.apply effect: makeVector, mapEntry when: apply requires: applyDirect,
   //@ applyFixed, ChunkedSeqCell, IndexedSeqCell, kindHooks, vectorChunk, vectorNth
@@ -14718,30 +14738,32 @@
           i => len <= 32 ? new IndexedSeqCell(vectorChunk(tail, 0), i, tail.callerTail$LKEY ? true : 2, "indexed")
             : new ChunkedSeqCell(vectorChunk(tail, i & -32), i & 31, tail, i & -32));
   };
-  //@unit applyVar requires: applyTo, boundedCount, cons
-  function applyVar(fn, args, tail, a) {
-    let l = tail, m = args.length, i = m, f = fn.cljs$lang$maxFixedArity;
-    while (i--) l = cons(args[i], l);
-    return (i = m + boundedCount(f + 1 - m, tail)) <= f ? applyTo(fn, i, l) : a.call(fn, l);
-  }
-  //@unit apply requires: applyDirect, applyFixed, applyFixedLiveArray, applyVar, fieldComparisons,
-  //@ fnCall, hostExt, IndexedSeqCell, kindHooks, ownSeqs, protocolSentinel, seq, slotFirst, toArray
+  //@unit apply requires: applyDirect, applyFixed, applyFixedLiveArray, applyTo, boundedCount, cons,
+  //@ fieldComparisons, fnCall, hostExt, IndexedSeqCell, kindHooks, ownSeqs, protocolSentinel, seq,
+  //@ slotFirst, toArray
   function apply(fn, a, b, c, d) {
     const argc = arguments.length;
-    if (argc > 1 && argc < 6 && fn != null && slotFirst.on && !ownSeqs.on && !hostExt.seq) {
+    if (argc >= 2 && argc <= 5 && fn != null && slotFirst.on && !ownSeqs.on && !hostExt.seq) {
       const applyToFn = fn.cljs$lang$applyTo;
       if (!applyToFn || directVariadic(fn, applyToFn)) {
         let p = argc - 2, a0 = a, a1 = b, a2 = c, tail = argc === 2 ? a : argc === 3 ? b : argc === 4 ? c : d;
         const limit = applyToFn ? Math.min(3, fn.cljs$lang$maxFixedArity) : 3;
         while (p < limit && tail != null && fieldComparisons.on) {
-          let k = tail.cljs$lang$kind$$LKEY, r, cnt;
-          if (k === 14 && (r = tail.rest$LKEY) !== void 0) {}
-          else if (k === 12 && (r = tail.rest$LKEY) !== void 0 && ((cnt = tail.count$LKEY) === 1 ? (r == null || r.cljs$lang$kind$$LKEY === 13) : (cnt > 1 && r != null && r.cljs$lang$kind$$LKEY === 12 && r.count$LKEY === cnt - 1))) {
-            if (cnt === 1) r = null;
+          const k = tail.cljs$lang$kind$$LKEY;
+          if (k === 14 && tail.rest$LKEY !== void 0) {
+            const v = tail.first$LKEY;
+            if (p === 0) a0 = v; else if (p === 1) a1 = v; else a2 = v;
+            p++;
+            tail = tail.rest$LKEY;
+          } else if (k === 12 && tail.rest$LKEY !== void 0) {
+            const cnt = tail.count$LKEY, r = tail.rest$LKEY;
+            if (cnt === 1 ? (r == null || r.cljs$lang$kind$$LKEY === 13) : (cnt > 1 && r != null && r.cljs$lang$kind$$LKEY === 12 && r.count$LKEY === cnt - 1)) {
+              const v = tail.first$LKEY;
+              if (p === 0) a0 = v; else if (p === 1) a1 = v; else a2 = v;
+              p++;
+              tail = cnt === 1 ? null : r;
+            } else break;
           } else break;
-          const v = tail.first$LKEY;
-          if (!p) a0 = v; else if (p === 1) a1 = v; else a2 = v;
-          p++; tail = r;
         }
         if (tail == null) {
           return applyToFn ? applyDirect(fn, p, a0, a1, a2, 0, null, null) : applyFixed(fn, p, a0, a1, a2, 0, null);
@@ -14750,7 +14772,7 @@
         let arr, sub, av;
         if ((kind === 14 || (kind === 12 && tail.count$LKEY > 0)) && fc && (arr = tail.rest$LKEY) !== void 0) {
           let tf = fn, rk;
-          if ((applyToFn || (tf = unwrapDirect(tf))) && p >= tf.cljs$lang$maxFixedArity && (!arr || (rk = arr.cljs$lang$kind$$LKEY) === 5 || (rk > 11 && rk < 15))) {
+          if ((applyToFn || (tf = unwrapDirect(tf))) && p >= tf.cljs$lang$maxFixedArity && (arr == null || (rk = arr.cljs$lang$kind$$LKEY) === 5 || rk === 12 || rk === 13 || rk === 14)) {
             return applyDirect(tf, p, a0, a1, a2, 1, null, () => tail);
           }
         }
@@ -14793,15 +14815,11 @@
     return typeof fn === "object" && (fn = unwrapFn(fn)) && directVariadic(fn, fn.cljs$lang$applyTo) ? fn : 0;
   }
   function unwrapFn(fn, n) {
-    let k = fn.cljs$lang$kind$$LKEY, u = k === 45 ? kindHooks.unwrapVar : k === 46 && kindHooks.unwrapMeta, r;
+    let k = fn.cljs$lang$kind$$LKEY, u = k === 45 ? kindHooks.unwrapVar : k === 46 ? kindHooks.unwrapMeta : 0;
     if (!u || fn.cljs$lang$applyTo) return fn;
     if (n > 999) throw new RangeError();
-    return (r = u(fn)) && typeof r === "object" && r !== fn ? unwrapFn(r, -~n) : r ?? fn;
-  }
-  function applyLazy(fn, args, tail, h) {
-    let k;
-    return (!fieldComparisons.on || ((k = tail.cljs$lang$kind$$LKEY) !== 1 && (k | 1) !== 13))
-      && (h === 1 ? kindHooks.applyMulti : kindHooks.applyIFn)?.(fn, args, tail, h);
+    const r = u(fn);
+    return r && typeof r === "object" && r !== fn ? unwrapFn(r, -~n) : r ?? fn;
   }
   function applySlow(fn, ...args) {
     // The upstream variadic default also receives calls with fewer than two
@@ -14809,10 +14827,15 @@
     if (!args.length) args = [,,,, null];
     let r = fn;
     if (fn && typeof fn === "object" && (fn = unwrapFn(fn)) !== r) r = typeof fn === "function" ? null : fn;
-    let tail = args.pop(), a = fn.cljs$lang$applyTo, h;
-    if (args.length > 3) tail = seq(tail);
-    if (a) return applyVar(fn, args, tail, a);
-    if (typeof fn === "object" && tail && (h = fn.call) && (h = h.cljs$core$IFn$_invoke$arity$variadic || h.cljs$lang$applyLazy$LKEY) && (h = applyLazy(fn, args, tail, h))) return h[0];
+    let tail = args.pop(), m = args.length, a = fn.cljs$lang$applyTo, h;
+    if (m > 3) tail = seq(tail);
+    if (a) {
+      let l = tail, i = m;
+      while (i--) l = cons(args[i], l);
+      const fixed = fn.cljs$lang$maxFixedArity, n = m + boundedCount(fixed + 1 - m, tail);
+      return n <= fixed ? applyTo(fn, n, l) : a.call(fn, l);
+    }
+    if (typeof fn === "object" && tail && (h = fn.call) && (h = h.lazy$LKEY ? kindHooks.applyMulti : h.cljs$lang$applyTo && kindHooks.applyIFn) && (h = h(fn, args, tail))) return h[0];
     const v = args.concat(toArray(tail)), n = v.length;
     return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
   }
@@ -14974,12 +14997,12 @@
   //@unit chunkItem requires: nth
   // Item `i` of a chunk, below its count: from `store`, its `chunkStore`.
   function chunkItem(chunk, store, i) { return store === undefined ? nth(chunk, i) : store.step$LKEY !== null ? store.first$LKEY + i * store.step$LKEY : store.arr$LKEY[store.off$LKEY + i]; }
-  //@unit dropFirstChunk requires: arrayChunk, chunkOf, count, protocolHooks
+  //@unit dropFirstChunk requires: arrayChunk, chunkOf, count, emptyChunk, protocolHooks
   // A runtime chunk without its first item.
   function dropFirstChunk(value) {
     const c = chunkOf(value), integer = c.step$LKEY !== null;
     const size = protocolHooks.programMethod ? count(value) : c.end$LKEY - c.off$LKEY;
-    if (integer ? size <= 1 : size === 0) throw new Error("-drop-first of empty chunk");
+    if (integer ? size <= 1 : size === 0) emptyChunk();
     const result = arrayChunk(c.arr$LKEY, c.off$LKEY + 1, c.end$LKEY);
     if (integer) { result.first$LKEY = c.first$LKEY + c.step$LKEY; result.step$LKEY = c.step$LKEY; }
     else if (c.first$LKEY !== null) result.first$LKEY = c.first$LKEY;
@@ -15721,7 +15744,7 @@
     if (defaults.length === 1) methods[1] = x => run(x);
     return callable(3, methods, (x, y, z, tail) => apply(fn, ...patch([x, y, z]), tail));
   }
-  //@unit conjOwn requires: builtinSlots, collectionValue, conj, conjProtocol, methodKeys,
+  //@unit conjOwn requires: builtinSlots, collectionValue, conj, conjProtocol, methodKeys, noMethod,
   //@ protocolHooks, slotFirst
   // Upstream's `-conj` of one item, as `into` calls it onto a target that
   // is no editable collection (light-cljs-1076): a value with a keyed kind
@@ -15754,7 +15777,7 @@
     const own = protocolHooks.builtin && (read != null && !builtinSlots.has(read) ? read : protocolHooks.externalMethod?.(value, methodKeys[7], 2));
     if (own != null) return own.call(value, value, item);
     if (collectionValue(value)) return conj(value, item);
-    throw new Error("No protocol method ICollection/-conj defined for this value");
+    noMethod("ICollection/-conj");
   }
   //@unit conjOwn.arity install: conjOwn requires: conjOwn
   conjOwn.cljs$core$IFn$_invoke$arity$2 = conjOwn;
@@ -16692,15 +16715,15 @@
   //@unit prWriter effect requires: coreMethod, printableValue, printWriterImpl
   const prWriter = coreMethod("IPrintWithWriter/-pr-writer", [3], (value, writer, options) => printWriterImpl(value, writer, options, true), printableValue);
   //@unit clone effect requires: cellOf, cloneablePayload, copyCollection, coreMethod, extraFields,
-  //@ holdsVector, IntegerRangeValue, maps, meta, ownMeta, protocolStores, rangeChunks, RangeValue,
-  //@ seqCells, setMeta, transientCells, vectorCells, viewCells
+  //@ holdsVector, IntegerRangeValue, maps, meta, noMethod, ownMeta, protocolStores, rangeChunks,
+  //@ RangeValue, seqCells, setMeta, transientCells, vectorCells, viewCells
   const clone = coreMethod("ICloneable/-clone", [1], value => {
     if (cellOf(value)?.cell$LKEY === "range") {
       const c = cellOf(value), state = rangeChunks.get(c);
       return c.integer$LKEY ? IntegerRangeValue(meta(value), c.first$LKEY, c.end$LKEY, c.step$LKEY, c.count$LKEY, value.hash$LKEY)
         : RangeValue(meta(value), c.first$LKEY, c.end$LKEY, c.step$LKEY, state?.chunk, state?.tail, value.hash$LKEY);
     }
-    if (!cloneablePayload(value)) throw new Error("No protocol method ICloneable.-clone defined for this value");
+    if (!cloneablePayload(value)) noMethod("ICloneable.-clone");
     const result = copyCollection(value, holdsVector(value)) ?? Object.create(Object.getPrototypeOf(value));
     // The class layout's tests, which hold nothing, are no stores.
     for (const store of protocolStores) if (store.set !== undefined && store !== vectorCells && store !== transientCells && store !== viewCells && store !== seqCells && store !== maps && store.has(value)) store.set(result, store.get(value));
@@ -17497,16 +17520,16 @@
   const keyProtocol = coreMethod("IMapEntry/-key", [1], entryKey, mapEntryValue);
   //@unit valProtocol effect requires: coreMethod, entryVal, mapEntryValue
   const valProtocol = coreMethod("IMapEntry/-val", [1], entryVal, mapEntryValue);
-  //@unit entryKey requires: isEntryCell, nth
+  //@unit entryKey requires: isEntryCell, noMethod, nth
   // `-key` and `-val` of the runtime's map entries, which are all that
   // implement IMapEntry where no protocol implementation exists.
   function entryKey(entry) {
-    if (!isEntryCell(entry)) throw new Error("No protocol method IMapEntry/-key defined for this value");
+    if (!isEntryCell(entry)) noMethod("IMapEntry/-key");
     return nth(entry, 0);
   }
-  //@unit entryVal requires: isEntryCell, nth
+  //@unit entryVal requires: isEntryCell, noMethod, nth
   function entryVal(entry) {
-    if (!isEntryCell(entry)) throw new Error("No protocol method IMapEntry/-val defined for this value");
+    if (!isEntryCell(entry)) noMethod("IMapEntry/-val");
     return nth(entry, 1);
   }
   //@unit protocolHooks.builtin effect: installMethods when: addWatchProtocol, assocOf, assocPath,
@@ -17762,8 +17785,8 @@
   const iteratorProtocol = coreMethod("IIterable/-iterator", [1], iterator, iterableValue);
   //@unit imul
   const imul = Math.imul;
-  //@unit nameProtocol effect requires: coreMethod, name, namedValue
-  const nameProtocol = coreMethod("INamed/-name", [1], value => { if (!namedValue(value)) throw new Error("No protocol method INamed.-name defined for this value"); return name(value); }, namedValue);
+  //@unit nameProtocol effect requires: coreMethod, name, namedValue, noMethod
+  const nameProtocol = coreMethod("INamed/-name", [1], value => { if (!namedValue(value)) noMethod("INamed.-name"); return name(value); }, namedValue);
   //@unit namespaceProtocol effect requires: coreMethod, namedValue, namespace
   const namespaceProtocol = coreMethod("INamed/-namespace", [1], namespace, namedValue);
   //@unit hashProtocol effect requires: coreMethod, everyValue, hash

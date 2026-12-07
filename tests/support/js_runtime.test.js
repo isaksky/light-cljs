@@ -5106,11 +5106,18 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.ok(lz25.count() < 5);
   }
 
-  // MultiFn on built-in infinite sequences: range, repeat, cycle, iterate (bounded consumption)
-  assert.deepEqual(c.apply(mf, 'k', c.range()), ['k', 'k', 0]);
-  assert.deepEqual(c.apply(mf, 'k', c.repeat('rep')), ['k', 'k', 'rep']);
-  assert.deepEqual(c.apply(mf, 'k', c.cycle(c.vector(10, 20, 30))), ['k', 'k', 10]);
-  assert.deepEqual(c.apply(mf, 'k', c.iterate(x => x + 1, 100)), ['k', 'k', 100]);
+  // MultiFn on bounded Range/Repeat/Cycle/Iterate sequences that throw if over-realized
+  const boomTail = () => new c.LazySeq(null, () => { throw new Error('over-realized'); }, null, null);
+  const boundedRange = () => c.concat(c.range(0, 5), boomTail());
+  const boundedChunkedRange = () => c.mapSeq(x => { if (x >= 40) throw new Error('over-realized'); return x; }, c.range());
+  const boundedRepeat = v => c.concat(c.repeat(5, v), boomTail());
+  const boundedCycle = () => c.cycle(c.cons(10, c.cons(20, c.cons(30, boomTail()))));
+  const boundedIterate = () => c.iterate(x => { if (x >= 105) throw new Error('over-realized'); return x + 1; }, 100);
+  assert.deepEqual(c.apply(mf, 'k', boundedRange()), ['k', 'k', 0]);
+  assert.deepEqual(c.apply(mf, 'k', boundedChunkedRange()), ['k', 'k', 0]);
+  assert.deepEqual(c.apply(mf, 'k', boundedRepeat('rep')), ['k', 'k', 'rep']);
+  assert.deepEqual(c.apply(mf, 'k', boundedCycle()), ['k', 'k', 10]);
+  assert.deepEqual(c.apply(mf, 'k', boundedIterate()), ['k', 'k', 100]);
 
   // Fixed-dispatch MultiFn with finite lazy tail works cleanly via fallthrough
   const mfFix = new c.MultiFn(c.symbol('demo', 'mfix'), (a, b, d) => a, c.keyword(null, 'default'),
@@ -5125,25 +5132,25 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   const kA = c.keyword(null, 'a'), kB = c.keyword(null, 'b'), kChild = c.keyword(null, 'child'), kDef = c.keyword(null, 'default');
   c.addMethod(mfInv, kDef, makePlainVariadic(1, (d, xs) => ['def', d, c.first(xs)]));
   c.addMethod(mfInv, kA, makePlainVariadic(1, (d, xs) => ['a1', d, c.first(xs)]));
-  // Warm cache on kA and kChild via apply with infinite (range)
-  assert.deepEqual(c.apply(mfInv, kA, c.range()), ['a1', kA, 0]);
-  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['def', kChild, 0]);
+  // Warm cache on kA and kChild via apply with bounded Range tail
+  assert.deepEqual(c.apply(mfInv, kA, boundedRange()), ['a1', kA, 0]);
+  assert.deepEqual(c.apply(mfInv, kChild, boundedRange()), ['def', kChild, 0]);
   // defmethod replacement invalidates cache
   c.addMethod(mfInv, kA, makePlainVariadic(1, (d, xs) => ['a2', d, c.first(xs)]));
-  assert.deepEqual(c.apply(mfInv, kA, c.range()), ['a2', kA, 0]);
+  assert.deepEqual(c.apply(mfInv, kA, boundedRange()), ['a2', kA, 0]);
   // derive invalidates cache
   c.swap(hRef, h => c.derive(h, kChild, kA));
-  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['a2', kChild, 0]);
+  assert.deepEqual(c.apply(mfInv, kChild, boundedRange()), ['a2', kChild, 0]);
   // prefer-method invalidates cache when ambiguous hierarchy arises
   c.addMethod(mfInv, kB, makePlainVariadic(1, (d, xs) => ['b1', d, c.first(xs)]));
   c.swap(hRef, h => c.derive(h, kChild, kB));
   c.preferMethod(mfInv, kB, kA);
-  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['b1', kChild, 0]);
+  assert.deepEqual(c.apply(mfInv, kChild, boundedRange()), ['b1', kChild, 0]);
   // remove-method invalidates cache
   c.removeMethod(mfInv, kB);
-  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['a2', kChild, 0]);
+  assert.deepEqual(c.apply(mfInv, kChild, boundedRange()), ['a2', kChild, 0]);
   c.removeMethod(mfInv, kA);
-  assert.deepEqual(c.apply(mfInv, kChild, c.range()), ['def', kChild, 0]);
+  assert.deepEqual(c.apply(mfInv, kChild, boundedRange()), ['def', kChild, 0]);
 
   // Slow path with invalidated fast-path flags (hostExt.seq) still stays lazy
   const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
