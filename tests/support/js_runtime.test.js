@@ -4733,3 +4733,86 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   console.log('var_metafn_lazy_apply_tails');
 }
+
+{
+  // light-cljs-1223: VarCell[varRoot] / varDeref / kindHooks.varDeref semantics:
+  // strict this === null for custom getters and called roots, falsy/nullish roots,
+  // warm-then-late extend-type Var IDeref / IFn and specify!, with-meta copy,
+  // meta/pr-str/equality/21+ args/lazy apply.
+  const loadFresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+
+  // 1. Custom new Var(getter, ...) preserves strict this === null on deref, call, apply, isMacro, and 21+ args.
+  const rt = loadFresh();
+  const c = rt.core;
+  const getterThis = [];
+  const strictRoot = function () { 'use strict'; return [this === null, arguments.length, arguments[0], arguments[arguments.length - 1]]; };
+  strictRoot.cljs$lang$macro = true;
+  const customGetter = function () { 'use strict'; getterThis.push(this === null); return strictRoot; };
+  const sym = rt.symbol('demo', 'strict');
+  const vCustom = new c.Var(customGetter, sym, c.arrayMap(c.keyword(null, 'a'), 1));
+  assert.equal(c.deref(vCustom), strictRoot);
+  assert.deepEqual(vCustom.call({bad: 1}, 10, 20), [true, 2, 10, 20]);
+  assert.deepEqual(vCustom.cljs$core$IFn$_invoke$arity$2(30, 40), [true, 2, 30, 40]);
+  const a25 = Array.from({length: 25}, (_, i) => i + 1);
+  assert.deepEqual(vCustom.call(null, ...a25), [true, 25, 1, 25]);
+  assert.deepEqual(c.apply(vCustom, c.vector(7, 8)), [true, 2, 7, 8]);
+  assert.equal(vCustom.isMacro(), true);
+  assert.equal(getterThis.length, 6);
+  assert.equal(getterThis.every(Boolean), true);
+
+  // 2. Nullish and falsy roots via definitionVar and new Var.
+  for (const [label, val] of [['null', null], ['undef', undefined], ['false', false], ['zero', 0], ['empty', '']]) {
+    const vd = rt.definitionVar(() => val, rt.symbol('demo', label));
+    const vc = new c.Var(() => val, rt.symbol('demo', label), null);
+    assert.strictEqual(c.deref(vd), val, 'definitionVar ' + label);
+    assert.strictEqual(c.deref(vc), val, 'Var ' + label);
+  }
+
+  // 3. Late extend-type Var IDeref after Vars exist and deref site is warm.
+  const rtDeref = loadFresh();
+  const cd = rtDeref.core;
+  const add1 = x => x + 1;
+  const vdWarm = rtDeref.definitionVar(() => add1, rtDeref.symbol('demo', 'add1'));
+  let sum = 0;
+  for (let i = 0; i < 500; i++) sum += cd.deref(vdWarm).call(null, 1);
+  assert.equal(sum, 1000);
+  rtDeref.extendType(cd.Var, [['IDeref', 0, null], ['IDeref/-deref', 1, () => 'late-deref']]);
+  assert.equal(cd.deref(vdWarm), 'late-deref');
+  assert.equal(vdWarm.call(null, 5), 6);
+
+  // 4. Late extend-type Var IFn after Vars exist and call/apply sites are warm.
+  const rtIfn = loadFresh();
+  const ci = rtIfn.core;
+  const viWarm = rtIfn.definitionVar(() => add1, rtIfn.symbol('demo', 'add1'));
+  let isum = 0;
+  for (let i = 0; i < 500; i++) isum += viWarm.call(null, 1) + ci.apply(viWarm, ci.vector(1));
+  assert.equal(isum, 2000);
+  rtIfn.extendType(ci.Var, [['IFn', 0, null], ['IFn/-invoke', 2, (_s, x) => x + 100]]);
+  assert.equal(viWarm.call(null, 5), 105);
+  assert.equal(ci.apply(viWarm, ci.vector(5)), 105);
+  assert.equal(ci.deref(viWarm).call(null, 5), 6);
+
+  // 5. Late specify! IDeref and IFn on existing Vars after warm calls, plus with-meta copy.
+  const rtSp = loadFresh();
+  const cs = rtSp.core;
+  const vSp1 = rtSp.definitionVar(() => add1, rtSp.symbol('demo', 'sp1'));
+  const vSp2 = rtSp.definitionVar(() => add1, rtSp.symbol('demo', 'sp2'));
+  for (let i = 0; i < 200; i++) {
+    assert.equal(vSp1.call(null, 1), 2);
+    assert.equal(cs.deref(vSp2).call(null, 1), 2);
+  }
+  rtSp.extendInstance(vSp1, [['IFn', 0, null], ['IFn/-invoke', 2, (_s, x) => x + 200]], true);
+  rtSp.extendInstance(vSp2, [['IDeref', 0, null], ['IDeref/-deref', 1, () => 'sp-deref']], true);
+  assert.equal(vSp1.call(null, 5), 205);
+  assert.equal(cs.apply(vSp1, cs.vector(5)), 205);
+  assert.equal(cs.deref(vSp2), 'sp-deref');
+  const vSp1Copy = cs.withMeta(vSp1, cs.arrayMap(cs.keyword(null, 'm'), 9));
+  assert.equal(vSp1Copy.call(null, 5), 205);
+  assert.equal(cs.apply(vSp1Copy, cs.vector(5)), 205);
+  assert.equal(cs.get(cs.meta(vSp1Copy), cs.keyword(null, 'm')), 9);
+  assert.equal(cs.equal(vSp1, vSp1Copy), true);
+  assert.equal(cs.hash(vSp1), cs.hash(vSp1Copy));
+  assert.equal(cs.prStr(vSp1Copy), "#'demo/sp1");
+
+  console.log('var_fast_deref_and_late_extensions');
+}
