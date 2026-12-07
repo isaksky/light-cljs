@@ -129,9 +129,10 @@ fn vector_hashes(js: &str) -> usize {
             let trimmed = line.trim_end();
             trimmed.contains("rt$vectorFromArray([")
                 && trimmed.ends_with(");")
-                && trimmed
-                    .rsplit_once("], ")
-                    .is_some_and(|(_, tail)| tail.strip_suffix(");").is_some_and(|h| h.parse::<i32>().is_ok()))
+                && trimmed.rsplit_once("], ").is_some_and(|(_, tail)| {
+                    tail.strip_suffix(");")
+                        .is_some_and(|h| h.parse::<i32>().is_ok())
+                })
         })
         .count()
 }

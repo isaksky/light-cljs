@@ -4141,8 +4141,10 @@ tier 4 (light-cljs-220); tier 5 (light-cljs-221) has a section of its own,
   hashes, ordered and unordered collections, map entries) and
   `ConstantHashes` applies it to the pool: parts precede their entries, so
   each composite's hash is computed from its parts' hashes as it is
-  declared. Its initializer stores it, `rt$hashed(rt$vectorFromArray([1,
-  k0]), -1713415597)`, where the runtime's `hashed` seeds the cache, so the
+  declared. Its initializer stores it directly for vectors
+  (`rt$vectorFromArray([1, k0], -1713415597)`, avoiding a post-construction
+  `VectorCell.hash` write) and via `rt$hashed(..., hash)` for lists, maps and
+  sets, so the
   first hash of a pooled constant is a lookup too. `withMeta` entries inherit
   their value's hash, and `#uuid` entries cache their own on first use. Map
   and set literals merge equal keys as their builders do (first key, last
