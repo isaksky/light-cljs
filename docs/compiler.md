@@ -283,18 +283,35 @@ immutable locals guarded by `(implements? IWithMeta local)` when core protocol
 slots are runtime-only so those sites also route `with-meta` through
 `collectionWithMeta` (`light-cljs-1204`). For non-escaping literal Var
 invocations (`(#'f ...)`, `(@#'f ...)` / `(deref #'f)`, and `(apply #'f ...)`),
-at `advanced` only (never dev builds, watch, REPL, `none`, or `prepare`), when
-nothing in the whole compiled ClojureScript program (including code-split /
-`light.lazy` chunks) extends `Var`, `Object`, `object`, or `default` on `IFn`
-(`IDeref` for `deref`), accesses `.prototype`/`__proto__`, mutates a
-non-fresh target via `Reflect`/`Object.assign`/computed-key `aset`/`js-delete`,
-or loads dynamic code, the compiler rewrites those sites directly to
-live-binding reads and calls before inference and call-shape analysis while
-preserving live `set!`/`with-redefs`/`binding` updates, argument evaluation
-order, 0..25+ argument counts, callable non-function roots, and
-unbound/nullish error text (for a non-callable non-null root, the `TypeError`
-message at `advanced` differs only in the minified callee name; external JS
-modules outside the compiled program are not inspected) (`light-cljs-1228`).
+at `advanced` only (never dev builds, watch, REPL, `none`, or `prepare`), the
+compiler rewrites those sites directly to live-binding reads and calls before
+inference and call-shape analysis while preserving live
+`set!`/`with-redefs`/`binding` updates, argument evaluation order, 0..25+
+argument counts, callable non-function roots, and unbound/nullish error text
+(for a non-callable non-null root, the `TypeError` message at `advanced`
+differs only in the minified callee name). The whole-program gate (including
+code-split and `light.lazy` chunks) turns lowering off on: `extend-type`,
+`extend-protocol`, or `specify`/`specify!` extending `IFn` or `IDeref` (or
+`Object/call`, `Object/apply`, `Object/cljs$lang$applyTo`,
+`Object/cljs$core$IFn*`, `Object/cljs$core$IDeref*`) on `Var`, `Object`,
+`object`, `default`, or any target not provably disjoint from `Var`; escaped
+or replaced `Var`; core slot writes or `set!`/`binding` on `call`, `apply`,
+`cljs$lang$applyTo`, `cljs$core$IFn$*`, `cljs$core$IDeref$*`, or `.prototype`
+indexing; spelled `Object.prototype`, `Object.getPrototypeOf`,
+`Object.defineProperty`, `Object.defineProperties`, `Object.setPrototypeOf`,
+`Reflect.getPrototypeOf`, `Reflect.defineProperty`, `Reflect.setPrototypeOf`,
+`Reflect.set`, `Reflect.deleteProperty`, `.__proto__`, `(aget js/Object ...)`,
+or `.prototype` from `(type x)` / `(.-constructor x)` where `x` may be a `Var`;
+and dynamic code loading (`eval`, `load-file`, `js/eval`, `.eval`,
+`js/Function`, or `js*` containing `eval`, `Function`, `import(`, `prototype`,
+`Reflect.set`, `Reflect.deleteProperty`, `cljs$core$IFn`, `cljs$core$IDeref`,
+or `cljs$lang$applyTo`). The gate is all-or-nothing per program, so one such
+form in any required library disables lowering everywhere (for example, a
+library calling `Object.defineProperty` disables it for a `re-frame`/`reagent`
+program). The lowering assumes no code overwrites a Var's hidden runtime fields
+by reflection; those field names are random per build, so only code that
+enumerates a Var's own properties can do it, and such a program may behave
+differently at `advanced` than at `none` (`light-cljs-1228`).
 Similarly, when `vec` is not
 replaced, core protocol slots are runtime-only, and no emitted program code
 implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an

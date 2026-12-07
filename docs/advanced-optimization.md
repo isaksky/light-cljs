@@ -1678,25 +1678,41 @@ collection's host-facing methods only where it builds another kind of seq.
   `fnWithMeta`. For non-escaping literal Var invocations (`light-cljs-1228`),
   at `Advanced` only (never dev builds, watch, REPL, `None`, or `Prepare`),
   `ProgramFacts` scans the whole emitted program (including every code-split
-  and `light.lazy` chunk) to determine whether anything extends or patches
-  `Var`, `Object`, `object`, or `default` on `IFn` / JS callability
-  (`var_ifn_extended`) or `IDeref` (`var_deref_extended`). The gate also
-  disables lowering whenever emitted ClojureScript code accesses `.prototype`
-  or `.__proto__`, references `Reflect` (`Reflect.set`, `Reflect.deleteProperty`,
-  `Reflect.defineProperty`, `Reflect.getPrototypeOf`, `Reflect.setPrototypeOf`),
-  uses `Object.defineProperty`, `Object.defineProperties`,
-  `Object.setPrototypeOf`, `Object.getPrototypeOf`, `eval`, `load-file`,
-  `js/eval`, `js/Function`, `js*` prototype/reflection/delete/computed-bracket
-  text, first-class `aset`/`unchecked-set`/`js-delete`/`js-invoke`, or applies
-  `Object.assign` or a computed-key `aset`/`unchecked-set`/`js-delete` to a
-  target that is not provably a freshly constructed non-`Var` object or array
-  (such as `#js {}` or typed arrays in `cljs.math`). Code outside the compiled
-  ClojureScript program (for example an imported external JavaScript module or
-  a host callback that mutates `Object.prototype` or an escaping Var's
-  prototype) is not inspected by this gate. When no emitted form is a `Var`,
-  the pass is skipped at zero cost. Otherwise, before inference, rapid type
-  analysis, and call shapes, `lower_literal_var_invocations` in
-  `src/application.rs` rewrites:
+  and `light.lazy` chunk) and turns the lowering off if any of the following
+  appear:
+  - `extend-type`, `extend-protocol`, or `specify`/`specify!` extending `IFn`
+    (or `Object/call`, `Object/apply`, `Object/cljs$lang$applyTo`,
+    `Object/cljs$core$IFn*`) or `IDeref` (or `Object/cljs$core$IDeref*`) on
+    `Var`, `Object`, `object`, `default`, or any target not provably disjoint
+    from `Var` (only `IFn` sites are disabled by `IFn` extensions, and only
+    `deref` sites by `IDeref` extensions);
+  - `Var` (`CoreFnId::VarClass`) replaced or used outside `instance?` /
+    `instanceof` / `extend-type` target position;
+  - core protocol slot writes by name (`core_slots_by_name`), or `set!` /
+    `binding` targeting `.call`, `.apply`, `.cljs$lang$applyTo`,
+    `.cljs$core$IFn$*`, `.cljs$core$IDeref$*`, or a `JsIndex` write directly on
+    `.prototype`;
+  - spelled `Object.prototype`, `Object.getPrototypeOf`,
+    `Object.defineProperty`, `Object.defineProperties`,
+    `Object.setPrototypeOf`, `Reflect.getPrototypeOf`, `Reflect.defineProperty`,
+    `Reflect.setPrototypeOf`, `Reflect.set`, `Reflect.deleteProperty`,
+    `.__proto__`, `(aget js/Object ...)`, or `.prototype` taken from `(type x)`
+    or `(.-constructor x)` where `x` may be a `Var`;
+  - dynamic code loading (`eval`, `load-file`, `js/eval`, `.eval`,
+    `js/Function`, or `js*` text containing `eval`, `Function`, `import(`,
+    `prototype`, `Reflect.set`, `Reflect.deleteProperty`, `cljs$core$IFn`,
+    `cljs$core$IDeref`, or `cljs$lang$applyTo`).
+  The gate is all-or-nothing per program: one matching form in any required
+  library disables the lowering everywhere in that build (for example, a
+  required library that calls `Object.defineProperty` disables it across a
+  `re-frame`/`reagent` program). The lowering assumes no code overwrites a
+  Var's hidden runtime fields by reflection; those field names are random per
+  build, so only code that enumerates a Var's own properties (or mutates a
+  Var's prototype through unspelled reflection or external JavaScript) can do
+  it, and such a program may behave differently at `Advanced` than at `None`.
+  When no emitted form is a `Var`, the pass is skipped at zero cost. Otherwise,
+  before inference, rapid type analysis, and call shapes,
+  `lower_literal_var_invocations` in `src/application.rs` rewrites:
   - `(deref #'f)` / `@#'f` (when `!var_deref_extended` and `deref` is not
     replaced) directly to the live binding `f`, so `(@#'f args...)` becomes a
     direct call `(f args...)`;
