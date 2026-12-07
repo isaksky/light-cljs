@@ -2195,153 +2195,178 @@ Run command: `bb benchmarks/host-ifn-arity-cost.bb --base target/bench/light-clj
 
 ## Support lazy sequence tails in `apply` through Vars and MetaFns (`light-cljs-1230`)
 
-Measured on fresh release `light-cljs` V8 binaries built after `touch src/js_runtime.js build.rs`: baseline `master` `98b7e8585` (`src/`, `build.rs`, and `Cargo.toml` byte-identical to `631a4ee94`; `target/bench/light-cljs-master-631a4ee94`, SHA-256 `cd5e3b2766d8b90390f62dbd33ba0ed3677dbb191aeff3fb7f35f1b44957b536`) and branch code commit `5c96a8295` (`target/bench/light-cljs-branch-5c96a8295`, SHA-256 `317539a369c70ec6dd4c6a5faa506546a7cc55ee613ba1aef4c8ab8f1a886ccd`; the follow-up commit recording these numbers edits only `benchmarks/standard-namespaces.md`, so `src/` at `HEAD` is byte-identical to `5c96a8295`). Both release binaries are kept in `target/bench/` until the pellet is closed. Embedded-runtime probe (`(apply #'f 1 2 (bounded))` and `(apply (with-meta f {:k 1}) 1 2 (bounded))`, where `bounded` throws `"over-realized"` at element 5, across `none`, `prepare`, and `advanced`): `target/bench/light-cljs-master-631a4ee94` prints `["over-realized" "over-realized"]` at all three levels, while `target/bench/light-cljs-branch-5c96a8295` prints `[[1 2 0] [1 2 0]]` at all three levels. Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded before and after every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders.
+Measured on fresh release `light-cljs` V8 binaries built after `touch src/js_runtime.js build.rs`: baseline `master` `98b7e8585` (`src/`, `build.rs`, and `Cargo.toml` byte-identical to `631a4ee94`; `target/bench/light-cljs-master-631a4ee94`, SHA-256 `cd5e3b2766d8b90390f62dbd33ba0ed3677dbb191aeff3fb7f35f1b44957b536`) and branch code commit `ab097c5a9` (`target/bench/light-cljs-branch-ab097c5a9`, SHA-256 `ed24392a1842d7bb9527633f5f72651219cccaabe55fca557b7936d107a12c22`; the follow-up commit recording these numbers edits only `benchmarks/standard-namespaces.md`, so `src/` at `HEAD` is byte-identical to `ab097c5a9`). Both release binaries are kept in `target/bench/` until the pellet is closed. Embedded-runtime probe (`(apply v 1 2 (bounded))` and `(apply mf 1 2 (bounded))`, where `v` is a held `#'f`, `mf` is `(with-meta f {:k 1})`, and `bounded` throws `"over-realized"` at element 5, across `none`, `prepare`, and `advanced`): `target/bench/light-cljs-master-631a4ee94` prints `["over-realized" "over-realized"]` at all three levels, while `target/bench/light-cljs-branch-ab097c5a9` prints `[[1 2 0] [1 2 0]]` at all three levels. Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded before and after every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders.
 
 ### Changes, zero-deopt check, and output sizes
 
 - **Changes (`src/js_runtime.js` only; no post-construction field writes):**
-  - `varPrototype` and `MetaFnCell.prototype` share startup slot setup (`wrapSlots`), arity 0..21 dispatch (`wrapArity`), >20-arg apply delegation (`wrapApply`), and a non-enumerable prototype unwrap descriptor `u$LKEY = [defaultCall, deref]`. `wrapApply` delegates `>20`-arg calls on variadic roots directly to `t.cljs$lang$applyTo(new IndexedSeqCell(...))` (avoiding recursive `apply` calls with JS arrays so `apply` keeps its `tail` inline caches clean) and falls back to `ifnApply` when `call` has been overridden.
-  - `applySlow` unwraps `Var` and `MetaFn` targets via `unwrapFn` (with a 1,000-hop cycle guard, preserving custom `cljs$lang$applyTo` / `extend-type` / `specify!` overrides, unbound/nil Var errors, and host-function `this` receivers: `null` for `<= 20` args and `fn` for `> 20` args) before entering `boundedCount` / `cljs$lang$applyTo`, so lazy sequence tails stop realizing once `maxFixedArity + 1` elements are inspected.
-  - `apply` keeps its fast path (`tail == null` and `0..4`-arg `applyFixed`) free of any `u$LKEY` property load on plain functions, keywords, maps, records, and multimethods, and only unwraps on the `ConsCell`/`ListCell` `>3`-arg continuation branch (`kind === 14 || kind === 12`) so long list tails on held Vars route directly to `applyDirect` without polluting `applySlow`'s `boundedCount` with `ListCell` maps.
-  - Fixed-site zero-deopt check (`bb benchmarks/post-construction-writes.bb --check-deopts --light target/bench/light-cljs-branch-5c96a8295`): `PASS: 0 field-constness deoptimizations across 6 fixed-site probes`.
+  - `varPrototype` and `MetaFnCell.prototype` keep their `master` prototype shape and `ifnApply`-backed `apply` (no prototype unwrap field, no `wrapSlots`/`wrapApply`/`wrapArity`). Instead, lazy-apply unwrapping is gated through the runtime manifest via two `when: apply` kind-hook effect units: `VarCell.apply` (`effect: VarCell when: apply`, installing `kindHooks.unwrapVar` for kind 45, supporting both same-load and cross-load Vars while honoring `extend-type`/`specify!` `IFn` overrides) and `MetaFnCell.apply` (`effect: MetaFnCell when: apply`, installing `kindHooks.unwrapMeta` for kind 46 while honoring own `specify!` `call` overrides). Programs that keep `Var` without `apply` (e.g., `extend-type Var`) or keep `apply` without `Var`/`MetaFnCell` omit both hooks.
+  - `applySlow` unwraps `Var` and `MetaFn` targets via `unwrapFn` (with a 1,000-hop cycle guard, honoring custom `cljs$lang$applyTo` / `extend-type` / `specify!` overrides and host-function `this` receivers: `null` for `<= 20` args and `fn` for `> 20` args) before entering `boundedCount` / `cljs$lang$applyTo`, so lazy sequence tails stop realizing once `maxFixedArity + 1` elements are inspected. Unbound and nil-rooted Vars still realize the tail before failing with `TypeError` (tests for 20+ arg unbound/nil Var `apply` pin `js/TypeError` rather than exact message text).
+  - In `apply`, the fast path for `0..3`-element lists/conses (`tail == null` after the `while` loop, which covers `kw-list-2`, `map-list-2`, `rec-list-2`, and `mm-list-2`) and `<= 20`-arg vectors/arrays/indexed-seqs does not call `unwrapFn` or inspect `fn.cljs$lang$kind$$LKEY`. Unwrapping runs only on (a) non-empty `>= 4`-arg list/cons tails (`kind === 14 || kind === 12`) when `!applyToFn`, (b) `21..32`-element vectors when `!applyToFn`, and (c) `applySlow` (4+ leading args or non-fast-path tails such as lazy seqs); on those three paths, object callables with `!applyToFn` (including keywords, maps, records, and multimethods) read `fn.cljs$lang$kind$$LKEY` in `unwrapFn` and return immediately when kind is neither `45` nor `46`.
+  - Cold paths in `applyTo`, `applyDirect`, `applyFixed`, `applyFixedLiveArray`, `applySlow`, and `varPrototype.toString` are compacted without altering hot `0..4`-arg dispatch so the full runtime and every ratchet fixture shrink or stay flat.
+  - Fixed-site zero-deopt check (`bb benchmarks/post-construction-writes.bb --check-deopts --light target/bench/light-cljs-branch-ab097c5a9`): `PASS: 0 field-constness deoptimizations across 6 fixed-site probes`.
 - **Output sizes:**
-  - Full runtime `OUT_DIR/js_runtime.js`: `896,429 -> 896,609` raw (`+180 B`), `215,254 -> 215,574` `gzip -9 -n` (`+320 B`).
-  - Size ratchet (`size_ratchet::emitted_sizes_stay_under_their_ceilings`, all 63 fixtures compared directly against `master` `98b7e8585`): **all `63/63` fixtures pass with zero ceilings raised**. At `advanced`, `40/63` are unchanged (`0 B`), `14/63` shrink `-27 B` to `-30 B` (programs using `apply` without `Var`/`MetaFnCell`, including `seq-pipeline` `52,272 -> 52,244`, `constant-literals` `47,073 -> 47,046`, `std-all-five` `155,266 -> 155,238`, `clojure-data` `132,651 -> 132,623`, `features` `150,232 -> 150,205`, `filter-as-value` `75,950 -> 75,920`), and `9/63` grow `+218 B` to `+366 B` (programs that retain `Var` or `MetaFnCell` and therefore pull `wrapSlots`: `disj-with-meta-all-types` `188,860 -> 189,078` `+218 B`, `cljs-test-one` `160,393 -> 160,612` `+219 B`, `vary-meta-as-value` `68,503 -> 68,866` `+363 B`, `record-dissoc-with-into` `128,491 -> 128,857` `+366 B`). At `none` and `prepare`, all 63 fixtures grow `+168 B` raw.
+  - Full runtime `OUT_DIR/js_runtime.js`: `896,429 -> 896,326` raw (`-103 B`), `215,254 -> 215,563` `gzip -9 -n` (`+309 B`).
+  - Size ratchet (`size_ratchet::emitted_sizes_stay_under_their_ceilings`, all 63 fixtures compared directly against `master` `98b7e8585`): **all `63/63` fixtures pass with zero ceilings raised and `0/63` fixtures grow raw at `none`, `prepare`, or `advanced`**.
+    - At `none` and `prepare`: **`0/63` growing**, `63/63` shrink **`-131 B`** raw.
+    - At `advanced`: **`0/63` growing**, `40/63` unchanged (`0 B`, including `var-extend-only` `5,277 -> 5,277`), and `23/63` shrink **`-17 B` to `-207 B`** raw — covering programs with `apply` + `Var` + `MetaFnCell` (`cljs-test-one` `160,393 -> 160,376` `-17 B`, `disj-with-meta-all-types` `188,860 -> 188,843` `-17 B`), programs with `apply` + `MetaFnCell` (`record-dissoc-with-into` `128,491 -> 128,352` `-139 B`, `vary-meta-as-value` `68,503 -> 68,363` `-140 B`, `cljs-pprint-only` `197,451 -> 197,310` `-141 B`, `cljs-pprint-format` `254,791 -> 254,649` `-142 B`), and programs with `apply` without `Var`/`MetaFnCell` (`constant-literals` `47,073 -> 46,870` `-203 B`, `seq-pipeline` `52,272 -> 52,068` `-204 B`, `features` `150,232 -> 150,028` `-204 B`, `std-all-five` `155,266 -> 155,061` `-205 B`, `clojure-data` `132,651 -> 132,446` `-205 B`, `filter-as-value` `75,950 -> 75,743` `-207 B`).
 
 ### `apply-bench.bb` timings — 22 cases including non-function callables (unreserved, 11 alternated rounds)
 
-Run command: `bb target/bench/apply-bench.bb --base target/bench/light-cljs-master-631a4ee94 --branch target/bench/light-cljs-branch-5c96a8295 --rounds 11` (1-minute load average, unreserved: compile `9.03`, run `9.11 -> 10.84`, `22/22` identical checksums across base, branch, levels, modes, and rounds). Summary: **`0/132` rows non-overlapping slower**, `30/132` rows non-overlapping faster, and **`0/22` cases slower across all three orders at `>= 1.02x`**.
+Run command: `bb target/bench/apply-bench.bb --base target/bench/light-cljs-master-631a4ee94 --branch target/bench/light-cljs-branch-ab097c5a9 --rounds 11` (1-minute load average, unreserved: compile `3.34`, run `3.31 -> 3.40`, `22/22` identical checksums across base, branch, levels, modes, and rounds). Summary: **`0/132` rows non-overlapping slower**, **`27/132` rows non-overlapping faster**, and `1/22` cases slower across all three orders at `>= 1.02x` (`advanced` `plain-list-25`: `1.085x` `iso`, `1.038x` `mix-fwd`, `1.035x` `mix-rev`, all three overlapping).
 
 #### Level `none` (unreserved, 11 alternated rounds vs. `98b7e8585`)
 
 | Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) |
 |---|---:|---:|---:|---:|
-| `plain-vec-2` | 500000 | `120.1 (116.7-127.3) -> 118.0 (116.0-125.1)` (0.982x) | `121.1 (113.8-125.1) -> 122.2 (116.4-128.8)` (1.009x) | `171.4 (162.4-174.7) -> 168.3 (160.4-183.5)` (0.982x) |
-| `plain-vec-25` | 100000 | `277.1 (265.7-292.5) -> 271.6 (257.2-297.7)` (0.980x) | `270.9 (251.3-279.7) -> 268.9 (250.6-281.6)` (0.993x) | `349.5 (333.9-362.0) -> 333.3 (312.2-342.8)` (0.954x) |
-| `plain-list-2` | 500000 | `107.0 (104.9-117.0) -> 108.7 (103.4-128.3)` (1.015x) | `134.2 (129.3-141.7) -> 135.6 (131.4-141.7)` (1.010x) | `157.6 (153.2-163.9) -> 157.7 (148.4-168.4)` (1.001x) |
-| `plain-list-25` | 100000 | `146.1 (141.5-165.1) -> 151.0 (145.9-192.5)` (1.034x) | `158.7 (153.9-185.8) -> 161.6 (156.1-174.9)` (1.018x) | `189.9 (182.4-210.6) -> 172.8 (162.2-181.9)` (0.910x) |
-| `plain-lazy-2` | 100000 | `137.8 (129.7-144.3) -> 139.6 (133.4-143.9)` (1.013x) | `162.9 (157.8-173.2) -> 165.3 (151.9-190.2)` (1.015x) | `168.1 (161.7-183.6) -> 170.5 (161.6-175.1)` (1.015x) |
-| `plain-lazy-25` | 100000 | `224.1 (214.6-244.1) -> 225.2 (213.5-231.6)` (1.005x) | `295.8 (280.3-336.5) -> 296.6 (277.7-317.7)` (1.003x) | `279.5 (273.7-289.0) -> 268.0 (252.8-289.4)` (0.959x) |
-| `plain-var-lazy` | 100000 | `191.7 (175.3-205.5) -> 194.3 (184.3-202.4)` (1.014x) | `231.7 (223.4-251.5) -> 233.7 (216.7-237.6)` (1.008x) | `227.4 (219.6-240.7) -> 218.3 (209.3-228.3)` (0.960x) |
-| `var-vec-2` | 300000 | `143.5 (139.4-150.7) -> 127.8 (120.5-133.8)` (0.890x) | `183.5 (175.1-197.9) -> 171.2 (164.4-182.8)` (0.933x) | `194.4 (185.7-206.2) -> 180.4 (175.9-184.8)` (0.928x) |
-| `var-vec-25` | 80000 | `643.7 (617.4-650.5) -> 293.8 (273.0-306.2)` (0.456x) | `1055 (1036-1112) -> 300.7 (279.7-314.2)` (0.285x) | `1032 (981.8-1083) -> 366.8 (358.0-389.3)` (0.355x) |
-| `var-list-2` | 200000 | `131.6 (127.5-139.6) -> 122.5 (115.7-137.9)` (0.931x) | `171.9 (167.6-178.2) -> 158.3 (145.8-172.8)` (0.921x) | `180.6 (177.8-191.4) -> 171.0 (161.7-177.5)` (0.947x) |
-| `var-list-25` | 80000 | `560.8 (523.4-573.8) -> 169.2 (161.7-174.1)` (0.302x) | `895.1 (861.5-927.6) -> 174.7 (164.7-188.7)` (0.195x) | `879.6 (866.3-938.8) -> 204.2 (197.1-221.4)` (0.232x) |
-| `var-lazy-2` | 100000 | `169.9 (154.4-185.8) -> 150.2 (145.7-166.6)` (0.884x) | `185.3 (174.1-189.0) -> 169.3 (158.9-176.8)` (0.913x) | `197.4 (192.2-209.5) -> 188.4 (180.6-204.0)` (0.954x) |
-| `var-lazy-25` | 80000 | `835.7 (778.2-985.6) -> 248.7 (229.7-310.0)` (0.298x) | `1250 (1182-1288) -> 275.8 (258.3-283.0)` (0.221x) | `1203 (1181-1252) -> 290.4 (267.8-302.6)` (0.241x) |
-| `var-variadic-lazy` | 80000 | `941.6 (863.6-1083) -> 207.8 (192.0-255.5)` (0.221x) | `1303 (1251-1318) -> 220.9 (210.6-228.6)` (0.170x) | `1347 (1304-1420) -> 257.4 (248.1-265.4)` (0.191x) |
-| `kw-vec-2` | 300000 | `118.7 (116.5-125.0) -> 121.1 (118.3-128.9)` (1.020x) | `167.2 (161.5-184.5) -> 162.3 (148.2-170.9)` (0.970x) | `115.3 (112.1-122.7) -> 119.8 (114.2-126.5)` (1.039x) |
-| `kw-list-2` | 300000 | `107.2 (103.7-151.6) -> 113.4 (106.0-122.0)` (1.058x) | `153.4 (143.3-156.9) -> 144.5 (139.5-153.3)` (0.942x) | `111.5 (110.2-118.3) -> 114.9 (111.3-124.1)` (1.031x) |
-| `map-vec-2` | 300000 | `121.3 (115.7-124.8) -> 122.4 (113.1-129.0)` (1.009x) | `165.9 (159.0-169.2) -> 164.5 (160.5-172.1)` (0.991x) | `114.3 (113.1-120.0) -> 117.4 (112.9-136.1)` (1.027x) |
-| `map-list-2` | 300000 | `108.4 (103.1-121.8) -> 111.5 (108.5-117.9)` (1.029x) | `150.8 (144.0-158.5) -> 150.5 (141.7-157.2)` (0.998x) | `112.3 (106.0-118.7) -> 115.4 (111.8-136.9)` (1.028x) |
-| `rec-vec-2` | 300000 | `136.1 (128.2-155.8) -> 134.9 (131.2-152.3)` (0.991x) | `194.0 (189.0-201.8) -> 181.5 (170.6-200.0)` (0.936x) | `133.2 (130.9-135.8) -> 140.0 (130.5-152.7)` (1.051x) |
-| `rec-list-2` | 300000 | `122.9 (115.3-148.1) -> 122.6 (119.2-125.4)` (0.997x) | `180.0 (171.7-185.8) -> 167.9 (157.0-174.2)` (0.933x) | `126.3 (121.9-131.1) -> 131.8 (121.8-138.4)` (1.043x) |
-| `mm-vec-2` | 200000 | `215.1 (205.1-243.4) -> 210.8 (200.6-215.3)` (0.980x) | `282.3 (268.5-294.5) -> 288.9 (268.5-312.5)` (1.023x) | `198.4 (188.2-204.5) -> 204.2 (196.5-214.6)` (1.029x) |
-| `mm-list-2` | 200000 | `196.9 (190.1-203.0) -> 198.7 (193.9-203.8)` (1.009x) | `257.9 (249.5-265.0) -> 263.9 (248.3-276.6)` (1.023x) | `196.5 (187.5-200.3) -> 196.6 (188.0-204.5)` (1.001x) |
+| `plain-vec-2` | 500000 | `113.8 (110.7-123.3) -> 112.8 (111.2-121.9)` (0.992x) | `116.3 (109.1-148.1) -> 115.6 (110.5-119.4)` (0.994x) | `165.6 (160.7-181.3) -> 166.4 (162.3-183.6)` (1.005x) |
+| `plain-vec-25` | 100000 | `259.0 (244.4-276.3) -> 260.2 (249.7-286.2)` (1.005x) | `255.3 (247.7-292.6) -> 254.4 (245.7-280.6)` (0.996x) | `338.7 (329.2-372.4) -> 319.4 (308.8-351.4)` (0.943x) |
+| `plain-list-2` | 500000 | `105.0 (101.5-116.4) -> 105.8 (102.9-118.4)` (1.008x) | `130.6 (123.8-139.4) -> 132.7 (127.1-140.6)` (1.017x) | `152.5 (147.9-163.7) -> 155.3 (149.2-164.9)` (1.019x) |
+| `plain-list-25` | 100000 | `139.7 (135.4-149.7) -> 143.8 (138.3-166.9)` (1.029x) | `150.7 (145.1-172.4) -> 151.5 (149.9-183.4)` (1.005x) | `186.9 (177.4-209.6) -> 164.2 (159.3-179.5)` (0.878x) |
+| `plain-lazy-2` | 100000 | `133.3 (126.0-147.6) -> 134.4 (128.2-150.5)` (1.009x) | `156.6 (151.7-172.2) -> 157.5 (153.4-162.7)` (1.006x) | `178.6 (157.7-188.2) -> 165.0 (161.0-182.0)` (0.924x) |
+| `plain-lazy-25` | 100000 | `213.7 (207.7-241.4) -> 217.7 (208.6-245.6)` (1.019x) | `285.7 (277.6-328.2) -> 285.1 (278.4-328.7)` (0.998x) | `271.6 (262.4-289.6) -> 256.2 (252.0-280.7)` (0.943x) |
+| `plain-var-lazy` | 100000 | `175.7 (174.1-188.1) -> 183.9 (175.7-206.6)` (1.047x) | `220.0 (215.6-239.7) -> 225.7 (218.0-252.8)` (1.026x) | `219.0 (212.3-254.9) -> 214.8 (202.9-233.3)` (0.981x) |
+| `var-vec-2` | 300000 | `137.2 (131.6-151.2) -> 124.9 (119.0-135.0)` (0.911x) | `175.1 (169.3-202.9) -> 163.9 (158.4-188.9)` (0.936x) | `187.7 (182.4-200.9) -> 179.1 (172.9-190.8)` (0.954x) |
+| `var-vec-25` | 80000 | `613.0 (596.5-659.8) -> 272.1 (263.5-468.1)` (0.444x) | `1007 (986.4-1163) -> 287.4 (275.8-308.4)` (0.285x) | `988.3 (963.2-1200) -> 343.0 (333.8-385.9)` (0.347x) |
+| `var-list-2` | 200000 | `131.1 (125.2-158.3) -> 115.9 (112.9-142.1)` (0.884x) | `166.5 (158.8-186.3) -> 151.4 (147.9-166.8)` (0.909x) | `171.9 (169.8-193.7) -> 165.7 (160.5-178.3)` (0.964x) |
+| `var-list-25` | 80000 | `525.0 (511.7-553.7) -> 161.1 (154.5-173.7)` (0.307x) | `884.6 (836.0-941.2) -> 172.3 (165.2-211.9)` (0.195x) | `861.1 (833.4-902.4) -> 191.8 (186.0-218.4)` (0.223x) |
+| `var-lazy-2` | 100000 | `156.1 (151.8-162.2) -> 140.5 (134.7-152.9)` (0.900x) | `178.8 (171.8-206.6) -> 166.3 (158.9-178.6)` (0.930x) | `187.9 (183.1-220.5) -> 184.8 (179.7-205.7)` (0.983x) |
+| `var-lazy-25` | 80000 | `797.9 (770.5-896.8) -> 234.3 (228.6-263.6)` (0.294x) | `1185 (1143-1245) -> 266.6 (258.8-283.5)` (0.225x) | `1154 (1118-1186) -> 276.2 (270.5-290.9)` (0.239x) |
+| `var-variadic-lazy` | 80000 | `853.1 (804.6-933.8) -> 196.3 (190.8-229.3)` (0.230x) | `1261 (1214-1363) -> 216.3 (208.2-273.4)` (0.171x) | `1286 (1232-1387) -> 240.8 (235.6-268.7)` (0.187x) |
+| `kw-vec-2` | 300000 | `112.3 (110.0-120.3) -> 116.0 (111.3-130.9)` (1.033x) | `158.2 (155.7-174.1) -> 160.5 (154.5-176.7)` (1.015x) | `112.7 (110.2-128.3) -> 113.2 (112.6-127.4)` (1.004x) |
+| `kw-list-2` | 300000 | `103.2 (98.70-112.7) -> 106.1 (102.9-114.1)` (1.029x) | `145.8 (140.8-151.7) -> 143.6 (140.4-148.5)` (0.985x) | `107.1 (106.2-113.9) -> 109.8 (108.2-120.2)` (1.025x) |
+| `map-vec-2` | 300000 | `114.8 (112.8-131.0) -> 116.4 (112.1-123.2)` (1.013x) | `158.8 (155.1-165.6) -> 161.1 (152.5-173.8)` (1.015x) | `110.3 (106.4-119.6) -> 112.7 (109.2-123.0)` (1.022x) |
+| `map-list-2` | 300000 | `104.8 (102.9-111.1) -> 107.0 (104.0-116.0)` (1.021x) | `147.0 (141.6-152.7) -> 146.7 (139.4-157.9)` (0.998x) | `105.9 (104.3-110.1) -> 112.1 (107.8-126.9)` (1.059x) |
+| `rec-vec-2` | 300000 | `126.2 (123.4-139.9) -> 130.0 (125.5-151.2)` (1.030x) | `189.7 (182.8-206.1) -> 180.1 (175.4-195.0)` (0.950x) | `128.6 (123.8-143.5) -> 130.4 (124.9-140.0)` (1.014x) |
+| `rec-list-2` | 300000 | `116.1 (112.9-126.1) -> 119.0 (115.5-132.0)` (1.025x) | `174.3 (166.6-199.2) -> 165.8 (159.0-183.0)` (0.951x) | `123.5 (116.6-132.3) -> 122.7 (120.3-128.3)` (0.994x) |
+| `mm-vec-2` | 200000 | `197.9 (193.5-235.4) -> 199.2 (196.2-223.4)` (1.006x) | `275.1 (266.1-294.6) -> 283.5 (267.2-315.2)` (1.031x) | `194.4 (186.2-212.3) -> 194.5 (189.2-209.9)` (1.001x) |
+| `mm-list-2` | 200000 | `187.0 (181.8-204.9) -> 187.9 (182.9-205.3)` (1.005x) | `253.3 (243.6-282.2) -> 261.1 (251.7-276.2)` (1.031x) | `185.9 (180.6-203.7) -> 186.2 (183.4-201.5)` (1.002x) |
 
 #### Level `advanced` (unreserved, 11 alternated rounds vs. `98b7e8585`)
 
 | Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) |
 |---|---:|---:|---:|---:|
-| `plain-vec-2` | 500000 | `19.15 (18.57-23.99) -> 18.43 (17.74-18.90)` (0.962x) | `19.54 (18.94-20.74) -> 18.60 (17.41-19.68)` (0.952x) | `28.04 (27.44-29.76) -> 27.59 (26.08-31.56)` (0.984x) |
-| `plain-vec-25` | 100000 | `41.93 (36.47-47.01) -> 41.36 (38.04-98.26)` (0.986x) | `47.29 (39.75-62.63) -> 42.79 (37.90-48.55)` (0.905x) | `57.66 (53.72-61.82) -> 61.61 (56.17-66.55)` (1.068x) |
-| `plain-list-2` | 500000 | `14.44 (13.29-15.93) -> 14.67 (13.52-15.29)` (1.016x) | `18.27 (16.39-18.95) -> 18.63 (17.17-22.33)` (1.020x) | `26.37 (24.98-28.64) -> 26.40 (25.41-27.96)` (1.001x) |
-| `plain-list-25` | 100000 | `36.42 (31.55-49.44) -> 36.32 (33.64-41.12)` (0.997x) | `46.48 (40.49-55.74) -> 48.98 (43.88-51.96)` (1.054x) | `42.30 (39.21-43.65) -> 43.02 (41.16-46.23)` (1.017x) |
-| `plain-lazy-2` | 100000 | `98.01 (87.78-102.1) -> 97.64 (94.63-107.0)` (0.996x) | `101.2 (93.62-121.3) -> 104.8 (101.5-112.4)` (1.035x) | `108.2 (105.9-127.1) -> 107.5 (100.4-110.4)` (0.994x) |
-| `plain-lazy-25` | 100000 | `179.1 (160.3-185.5) -> 180.3 (164.9-200.6)` (1.007x) | `192.3 (179.3-218.3) -> 192.2 (185.8-207.0)` (1.000x) | `198.6 (187.5-238.7) -> 157.6 (147.9-162.6)` (0.794x) |
-| `plain-var-lazy` | 100000 | `140.6 (128.9-162.1) -> 142.4 (127.4-166.5)` (1.013x) | `149.5 (144.4-159.2) -> 151.7 (145.9-162.5)` (1.014x) | `140.4 (135.8-149.9) -> 134.7 (126.5-145.9)` (0.959x) |
-| `var-vec-2` | 300000 | `28.31 (25.90-38.14) -> 26.52 (24.92-34.65)` (0.937x) | `40.26 (38.34-47.61) -> 39.20 (38.27-40.16)` (0.974x) | `47.23 (45.99-55.18) -> 46.60 (43.13-49.97)` (0.987x) |
-| `var-vec-25` | 80000 | `422.6 (400.0-469.2) -> 184.7 (169.5-201.9)` (0.437x) | `397.6 (378.3-431.5) -> 174.1 (163.4-179.2)` (0.438x) | `380.5 (366.5-420.3) -> 198.7 (187.3-217.4)` (0.522x) |
-| `var-list-2` | 200000 | `27.61 (25.95-36.55) -> 27.53 (24.11-29.90)` (0.997x) | `39.13 (37.67-41.77) -> 38.57 (36.84-40.93)` (0.986x) | `46.75 (45.77-49.25) -> 48.05 (44.63-50.91)` (1.028x) |
-| `var-list-25` | 80000 | `536.8 (491.5-565.8) -> 55.57 (49.20-86.47)` (0.104x) | `812.6 (793.1-901.8) -> 65.95 (60.75-68.63)` (0.081x) | `619.8 (610.5-655.4) -> 61.43 (53.54-69.56)` (0.099x) |
-| `var-lazy-2` | 100000 | `119.7 (109.8-137.5) -> 105.8 (101.6-121.2)` (0.884x) | `137.4 (133.9-145.3) -> 125.0 (119.2-131.3)` (0.910x) | `124.7 (116.2-134.8) -> 123.6 (115.8-131.5)` (0.991x) |
-| `var-lazy-25` | 80000 | `763.3 (716.7-904.5) -> 205.9 (179.3-265.8)` (0.270x) | `1084 (1055-1145) -> 175.1 (165.5-195.5)` (0.162x) | `689.7 (640.3-794.6) -> 173.1 (154.4-191.3)` (0.251x) |
-| `var-variadic-lazy` | 80000 | `854.3 (784.8-938.5) -> 159.5 (146.5-358.3)` (0.187x) | `1174 (1113-1228) -> 143.2 (134.6-151.0)` (0.122x) | `764.4 (715.1-827.4) -> 160.9 (140.1-171.6)` (0.211x) |
-| `kw-vec-2` | 300000 | `26.54 (24.16-30.07) -> 26.33 (24.34-61.68)` (0.992x) | `29.19 (26.13-30.80) -> 28.30 (26.02-31.27)` (0.969x) | `23.37 (22.20-26.78) -> 21.88 (20.61-24.02)` (0.936x) |
-| `kw-list-2` | 300000 | `20.65 (18.42-22.06) -> 21.46 (20.28-36.74)` (1.039x) | `20.17 (18.69-21.67) -> 21.15 (19.15-22.01)` (1.048x) | `24.60 (22.23-32.73) -> 24.97 (22.53-34.74)` (1.015x) |
-| `map-vec-2` | 300000 | `27.30 (25.59-28.36) -> 26.70 (24.60-29.43)` (0.978x) | `34.23 (31.38-37.44) -> 32.20 (31.00-34.40)` (0.941x) | `27.22 (25.73-36.77) -> 25.40 (21.92-27.19)` (0.933x) |
-| `map-list-2` | 300000 | `22.30 (20.99-22.68) -> 22.54 (20.69-28.61)` (1.010x) | `27.37 (24.87-28.10) -> 27.86 (26.79-28.92)` (1.018x) | `26.50 (25.24-27.92) -> 27.59 (25.66-32.72)` (1.041x) |
-| `rec-vec-2` | 300000 | `22.22 (20.31-24.30) -> 21.29 (20.52-23.90)` (0.958x) | `42.76 (40.04-44.79) -> 40.33 (38.33-41.89)` (0.943x) | `34.63 (31.85-37.17) -> 32.59 (30.78-37.91)` (0.941x) |
-| `rec-list-2` | 300000 | `16.91 (15.09-17.64) -> 16.54 (15.06-23.49)` (0.978x) | `40.28 (36.65-42.32) -> 39.75 (37.40-45.36)` (0.987x) | `29.16 (27.48-31.90) -> 30.23 (27.85-32.27)` (1.037x) |
-| `mm-vec-2` | 200000 | `37.62 (34.10-86.88) -> 36.18 (33.69-37.11)` (0.962x) | `47.92 (42.63-50.81) -> 44.20 (41.13-45.38)` (0.922x) | `39.99 (37.08-43.56) -> 37.80 (35.45-40.79)` (0.945x) |
-| `mm-list-2` | 200000 | `31.74 (29.72-44.82) -> 31.47 (29.44-33.86)` (0.991x) | `41.47 (39.06-43.93) -> 42.20 (38.91-44.11)` (1.018x) | `31.41 (28.60-37.51) -> 32.65 (29.85-35.31)` (1.039x) |
+| `plain-vec-2` | 500000 | `18.05 (17.63-19.78) -> 17.40 (17.03-17.87)` (0.964x) | `18.23 (17.63-19.76) -> 17.47 (16.90-19.11)` (0.958x) | `27.11 (26.44-28.62) -> 26.71 (26.11-28.71)` (0.985x) |
+| `plain-vec-25` | 100000 | `37.57 (35.96-41.80) -> 35.95 (34.72-37.25)` (0.957x) | `40.04 (37.92-50.80) -> 38.38 (37.03-46.98)` (0.958x) | `53.51 (51.10-58.93) -> 40.38 (38.95-45.19)` (0.755x) |
+| `plain-list-2` | 500000 | `13.19 (12.78-15.10) -> 13.50 (12.83-15.16)` (1.023x) | `17.08 (16.42-19.31) -> 17.75 (17.15-19.27)` (1.039x) | `25.28 (24.81-27.07) -> 25.23 (24.43-29.14)` (0.998x) |
+| `plain-list-25` | 100000 | `31.58 (30.47-37.45) -> 34.25 (32.57-39.52)` (1.085x) | `41.13 (39.78-49.04) -> 42.70 (41.55-50.16)` (1.038x) | `38.62 (37.25-43.01) -> 39.97 (38.95-43.09)` (1.035x) |
+| `plain-lazy-2` | 100000 | `90.60 (87.49-104.3) -> 92.10 (89.84-104.2)` (1.017x) | `95.61 (91.27-111.5) -> 96.01 (92.88-110.5)` (1.004x) | `103.4 (99.67-110.2) -> 104.2 (101.5-119.6)` (1.008x) |
+| `plain-lazy-25` | 100000 | `165.0 (160.0-189.5) -> 165.7 (162.3-171.4)` (1.004x) | `179.2 (174.5-212.1) -> 181.3 (179.0-207.9)` (1.012x) | `187.1 (179.2-207.4) -> 148.4 (131.9-174.5)` (0.793x) |
+| `plain-var-lazy` | 100000 | `129.0 (122.2-159.1) -> 132.3 (126.8-147.3)` (1.026x) | `141.8 (139.4-176.4) -> 142.9 (138.4-155.5)` (1.008x) | `133.3 (126.9-140.3) -> 127.2 (114.2-135.9)` (0.954x) |
+| `var-vec-2` | 300000 | `26.43 (25.35-31.17) -> 24.73 (24.30-28.14)` (0.936x) | `37.86 (36.57-42.01) -> 36.62 (35.69-38.99)` (0.967x) | `45.13 (43.08-48.05) -> 43.95 (43.34-45.39)` (0.974x) |
+| `var-vec-25` | 80000 | `398.8 (382.9-424.1) -> 51.99 (50.15-57.28)` (0.130x) | `381.8 (365.0-425.1) -> 54.48 (53.09-68.60)` (0.143x) | `359.5 (347.7-384.2) -> 58.04 (56.22-67.88)` (0.161x) |
+| `var-list-2` | 200000 | `23.91 (23.40-25.43) -> 23.68 (23.14-27.43)` (0.990x) | `37.42 (35.30-42.10) -> 37.05 (34.63-40.53)` (0.990x) | `45.06 (43.00-51.04) -> 44.60 (44.13-52.98)` (0.990x) |
+| `var-list-25` | 80000 | `495.0 (480.6-546.1) -> 55.02 (51.87-63.06)` (0.111x) | `799.7 (763.2-838.8) -> 61.40 (58.48-71.75)` (0.077x) | `592.0 (578.0-651.9) -> 55.04 (52.43-65.79)` (0.093x) |
+| `var-lazy-2` | 100000 | `111.1 (107.3-128.5) -> 99.33 (95.53-102.2)` (0.894x) | `132.0 (126.5-157.1) -> 108.1 (105.4-129.6)` (0.819x) | `116.6 (113.0-135.6) -> 113.6 (110.5-139.9)` (0.975x) |
+| `var-lazy-25` | 80000 | `722.0 (704.0-802.4) -> 182.0 (178.2-209.7)` (0.252x) | `1022 (1007-1193) -> 163.1 (152.8-178.3)` (0.160x) | `652.8 (634.5-833.8) -> 154.9 (151.1-200.5)` (0.237x) |
+| `var-variadic-lazy` | 80000 | `800.8 (784.5-876.3) -> 148.5 (139.7-163.3)` (0.185x) | `1110 (1097-1187) -> 134.3 (125.9-138.2)` (0.121x) | `707.4 (693.4-799.6) -> 143.8 (141.3-160.2)` (0.203x) |
+| `kw-vec-2` | 300000 | `24.69 (23.66-30.89) -> 23.77 (22.57-26.68)` (0.963x) | `26.69 (25.85-31.27) -> 26.83 (26.35-30.95)` (1.005x) | `22.70 (21.52-25.56) -> 20.86 (19.92-23.82)` (0.919x) |
+| `kw-list-2` | 300000 | `19.24 (18.13-20.31) -> 19.45 (18.17-20.43)` (1.011x) | `19.62 (18.32-20.84) -> 19.59 (18.85-23.53)` (0.998x) | `22.46 (21.70-25.78) -> 22.94 (22.34-34.79)` (1.021x) |
+| `map-vec-2` | 300000 | `25.99 (25.33-29.75) -> 25.15 (24.11-29.68)` (0.968x) | `32.32 (30.83-36.86) -> 31.52 (31.07-36.45)` (0.975x) | `26.37 (24.93-29.33) -> 24.34 (22.69-27.04)` (0.923x) |
+| `map-list-2` | 300000 | `20.80 (20.13-23.74) -> 21.08 (20.31-24.84)` (1.013x) | `25.60 (25.23-27.89) -> 26.22 (25.01-30.78)` (1.025x) | `25.18 (24.40-30.05) -> 25.76 (25.30-57.51)` (1.023x) |
+| `rec-vec-2` | 300000 | `20.58 (19.81-26.18) -> 19.49 (18.92-22.79)` (0.947x) | `39.95 (38.26-45.01) -> 39.63 (38.31-42.35)` (0.992x) | `32.32 (31.65-37.25) -> 30.83 (30.12-34.77)` (0.954x) |
+| `rec-list-2` | 300000 | `15.12 (14.30-17.82) -> 14.74 (14.37-16.56)` (0.975x) | `38.70 (35.92-45.02) -> 37.60 (37.07-40.96)` (0.972x) | `27.47 (26.66-30.91) -> 28.09 (27.26-31.44)` (1.022x) |
+| `mm-vec-2` | 200000 | `34.36 (33.53-36.45) -> 33.66 (32.77-37.57)` (0.979x) | `44.31 (42.08-104.5) -> 42.39 (40.25-44.46)` (0.957x) | `36.87 (35.62-58.62) -> 36.27 (34.56-40.68)` (0.984x) |
+| `mm-list-2` | 200000 | `29.43 (28.20-33.65) -> 29.55 (27.92-32.02)` (1.004x) | `39.43 (38.51-45.85) -> 40.31 (39.11-45.78)` (1.022x) | `29.14 (28.28-34.72) -> 29.82 (28.34-34.86)` (1.023x) |
 
 #### Sign of all 3 orders for the 8 non-function callable rows (`kw`, `map`, `rec`, `mm`)
 
 | Level | Case | `iso` | `mix-fwd` | `mix-rev` |
 |---|---|---|---|---|
-| `none` | `kw-vec-2` | `1.020x` (slower) | `0.970x` (faster) | `1.039x` (slower) |
-| `none` | `kw-list-2` | `1.058x` (slower) | `0.942x` (faster) | `1.031x` (slower) |
-| `none` | `map-vec-2` | `1.009x` (slower) | `0.991x` (faster) | `1.027x` (slower) |
-| `none` | `map-list-2` | `1.029x` (slower) | `0.998x` (faster) | `1.028x` (slower) |
-| `none` | `rec-vec-2` | `0.991x` (faster) | `0.936x` (faster) | `1.051x` (slower) |
-| `none` | `rec-list-2` | `0.997x` (faster) | `0.933x` (faster) | `1.043x` (slower) |
-| `none` | `mm-vec-2` | `0.980x` (faster) | `1.023x` (slower) | `1.029x` (slower) |
-| `none` | `mm-list-2` | `1.009x` (slower) | `1.023x` (slower) | `1.001x` (slower) |
-| `advanced` | `kw-vec-2` | `0.992x` (faster) | `0.969x` (faster) | `0.936x` (faster) |
-| `advanced` | `kw-list-2` | `1.039x` (slower) | `1.048x` (slower) | `1.015x` (slower) |
-| `advanced` | `map-vec-2` | `0.978x` (faster) | `0.941x` (faster) | `0.933x` (faster) |
-| `advanced` | `map-list-2` | `1.010x` (slower) | `1.018x` (slower) | `1.041x` (slower) |
-| `advanced` | `rec-vec-2` | `0.958x` (faster) | `0.943x` (faster) | `0.941x` (faster) |
-| `advanced` | `rec-list-2` | `0.978x` (faster) | `0.987x` (faster) | `1.037x` (slower) |
-| `advanced` | `mm-vec-2` | `0.962x` (faster) | `0.922x` (faster) | `0.945x` (faster) |
-| `advanced` | `mm-list-2` | `0.991x` (faster) | `1.018x` (slower) | `1.039x` (slower) |
+| `none` | `kw-vec-2` | `1.033x` (slower) | `1.015x` (slower) | `1.004x` (slower) |
+| `none` | `kw-list-2` | `1.029x` (slower) | `0.985x` (faster) | `1.025x` (slower) |
+| `none` | `map-vec-2` | `1.013x` (slower) | `1.015x` (slower) | `1.022x` (slower) |
+| `none` | `map-list-2` | `1.021x` (slower) | `0.998x` (faster) | `1.059x` (slower) |
+| `none` | `rec-vec-2` | `1.030x` (slower) | `0.950x` (faster) | `1.014x` (slower) |
+| `none` | `rec-list-2` | `1.025x` (slower) | `0.951x` (faster) | `0.994x` (faster) |
+| `none` | `mm-vec-2` | `1.006x` (slower) | `1.031x` (slower) | `1.001x` (slower) |
+| `none` | `mm-list-2` | `1.005x` (slower) | `1.031x` (slower) | `1.002x` (slower) |
+| `advanced` | `kw-vec-2` | `0.963x` (faster) | `1.005x` (slower) | `0.919x` (faster) |
+| `advanced` | `kw-list-2` | `1.011x` (slower) | `0.998x` (faster) | `1.021x` (slower) |
+| `advanced` | `map-vec-2` | `0.968x` (faster) | `0.975x` (faster) | `0.923x` (faster) |
+| `advanced` | `map-list-2` | `1.013x` (slower) | `1.025x` (slower) | `1.023x` (slower) |
+| `advanced` | `rec-vec-2` | `0.947x` (faster) | `0.992x` (faster) | `0.954x` (faster) |
+| `advanced` | `rec-list-2` | `0.975x` (faster) | `0.972x` (faster) | `1.022x` (slower) |
+| `advanced` | `mm-vec-2` | `0.979x` (faster) | `0.957x` (faster) | `0.984x` (faster) |
+| `advanced` | `mm-list-2` | `1.004x` (slower) | `1.022x` (slower) | `1.023x` (slower) |
 
-#### Every `apply-bench` row at `1.02x` or higher (`23/132` rows — all overlapping)
+#### Every `apply-bench` row at `1.02x` or higher (`25/132` rows — all overlapping)
 
 | Level | Mode | Case | N | Base `ns/call` (min-max) | Branch `ns/call` (min-max) | Branch/Base | Sign | Overlap? |
 |---|---|---|---:|---:|---:|---:|---|---|
-| `none` | `iso` | `plain-list-25` | 100000 | 146.1 (141.5-165.1) | 151.0 (145.9-192.5) | 1.034x | slower | overlap |
-| `none` | `iso` | `kw-vec-2` | 300000 | 118.7 (116.5-125.0) | 121.1 (118.3-128.9) | 1.020x | slower | overlap |
-| `none` | `iso` | `kw-list-2` | 300000 | 107.2 (103.7-151.6) | 113.4 (106.0-122.0) | 1.058x | slower | overlap |
-| `none` | `iso` | `map-list-2` | 300000 | 108.4 (103.1-121.8) | 111.5 (108.5-117.9) | 1.029x | slower | overlap |
-| `none` | `mix-fwd` | `mm-vec-2` | 200000 | 282.3 (268.5-294.5) | 288.9 (268.5-312.5) | 1.023x | slower | overlap |
-| `none` | `mix-fwd` | `mm-list-2` | 200000 | 257.9 (249.5-265.0) | 263.9 (248.3-276.6) | 1.023x | slower | overlap |
-| `none` | `mix-rev` | `kw-vec-2` | 300000 | 115.3 (112.1-122.7) | 119.8 (114.2-126.5) | 1.039x | slower | overlap |
-| `none` | `mix-rev` | `kw-list-2` | 300000 | 111.5 (110.2-118.3) | 114.9 (111.3-124.1) | 1.031x | slower | overlap |
-| `none` | `mix-rev` | `map-vec-2` | 300000 | 114.3 (113.1-120.0) | 117.4 (112.9-136.1) | 1.027x | slower | overlap |
-| `none` | `mix-rev` | `map-list-2` | 300000 | 112.3 (106.0-118.7) | 115.4 (111.8-136.9) | 1.028x | slower | overlap |
-| `none` | `mix-rev` | `rec-vec-2` | 300000 | 133.2 (130.9-135.8) | 140.0 (130.5-152.7) | 1.051x | slower | overlap |
-| `none` | `mix-rev` | `rec-list-2` | 300000 | 126.3 (121.9-131.1) | 131.8 (121.8-138.4) | 1.043x | slower | overlap |
-| `none` | `mix-rev` | `mm-vec-2` | 200000 | 198.4 (188.2-204.5) | 204.2 (196.5-214.6) | 1.029x | slower | overlap |
-| `advanced` | `iso` | `kw-list-2` | 300000 | 20.65 (18.42-22.06) | 21.46 (20.28-36.74) | 1.039x | slower | overlap |
-| `advanced` | `mix-fwd` | `plain-list-2` | 500000 | 18.27 (16.39-18.95) | 18.63 (17.17-22.33) | 1.020x | slower | overlap |
-| `advanced` | `mix-fwd` | `plain-list-25` | 100000 | 46.48 (40.49-55.74) | 48.98 (43.88-51.96) | 1.054x | slower | overlap |
-| `advanced` | `mix-fwd` | `plain-lazy-2` | 100000 | 101.2 (93.62-121.3) | 104.8 (101.5-112.4) | 1.035x | slower | overlap |
-| `advanced` | `mix-fwd` | `kw-list-2` | 300000 | 20.17 (18.69-21.67) | 21.15 (19.15-22.01) | 1.048x | slower | overlap |
-| `advanced` | `mix-rev` | `plain-vec-25` | 100000 | 57.66 (53.72-61.82) | 61.61 (56.17-66.55) | 1.068x | slower | overlap |
-| `advanced` | `mix-rev` | `var-list-2` | 200000 | 46.75 (45.77-49.25) | 48.05 (44.63-50.91) | 1.028x | slower | overlap |
-| `advanced` | `mix-rev` | `map-list-2` | 300000 | 26.50 (25.24-27.92) | 27.59 (25.66-32.72) | 1.041x | slower | overlap |
-| `advanced` | `mix-rev` | `rec-list-2` | 300000 | 29.16 (27.48-31.90) | 30.23 (27.85-32.27) | 1.037x | slower | overlap |
-| `advanced` | `mix-rev` | `mm-list-2` | 200000 | 31.41 (28.60-37.51) | 32.65 (29.85-35.31) | 1.039x | slower | overlap |
+| `none` | `iso` | `plain-list-25` | 100000 | 139.7 (135.4-149.7) | 143.8 (138.3-166.9) | 1.029x | slower | overlap |
+| `none` | `iso` | `plain-var-lazy` | 100000 | 175.7 (174.1-188.1) | 183.9 (175.7-206.6) | 1.047x | slower | overlap |
+| `none` | `iso` | `kw-vec-2` | 300000 | 112.3 (110.0-120.3) | 116.0 (111.3-130.9) | 1.033x | slower | overlap |
+| `none` | `iso` | `kw-list-2` | 300000 | 103.2 (98.70-112.7) | 106.1 (102.9-114.1) | 1.029x | slower | overlap |
+| `none` | `iso` | `map-list-2` | 300000 | 104.8 (102.9-111.1) | 107.0 (104.0-116.0) | 1.021x | slower | overlap |
+| `none` | `iso` | `rec-vec-2` | 300000 | 126.2 (123.4-139.9) | 130.0 (125.5-151.2) | 1.030x | slower | overlap |
+| `none` | `iso` | `rec-list-2` | 300000 | 116.1 (112.9-126.1) | 119.0 (115.5-132.0) | 1.025x | slower | overlap |
+| `none` | `mix-fwd` | `plain-var-lazy` | 100000 | 220.0 (215.6-239.7) | 225.7 (218.0-252.8) | 1.026x | slower | overlap |
+| `none` | `mix-fwd` | `mm-vec-2` | 200000 | 275.1 (266.1-294.6) | 283.5 (267.2-315.2) | 1.031x | slower | overlap |
+| `none` | `mix-fwd` | `mm-list-2` | 200000 | 253.3 (243.6-282.2) | 261.1 (251.7-276.2) | 1.031x | slower | overlap |
+| `none` | `mix-rev` | `kw-list-2` | 300000 | 107.1 (106.2-113.9) | 109.8 (108.2-120.2) | 1.025x | slower | overlap |
+| `none` | `mix-rev` | `map-vec-2` | 300000 | 110.3 (106.4-119.6) | 112.7 (109.2-123.0) | 1.022x | slower | overlap |
+| `none` | `mix-rev` | `map-list-2` | 300000 | 105.9 (104.3-110.1) | 112.1 (107.8-126.9) | 1.059x | slower | overlap |
+| `advanced` | `iso` | `plain-list-2` | 500000 | 13.19 (12.78-15.10) | 13.50 (12.83-15.16) | 1.023x | slower | overlap |
+| `advanced` | `iso` | `plain-list-25` | 100000 | 31.58 (30.47-37.45) | 34.25 (32.57-39.52) | 1.085x | slower | overlap |
+| `advanced` | `iso` | `plain-var-lazy` | 100000 | 129.0 (122.2-159.1) | 132.3 (126.8-147.3) | 1.026x | slower | overlap |
+| `advanced` | `mix-fwd` | `plain-list-2` | 500000 | 17.08 (16.42-19.31) | 17.75 (17.15-19.27) | 1.039x | slower | overlap |
+| `advanced` | `mix-fwd` | `plain-list-25` | 100000 | 41.13 (39.78-49.04) | 42.70 (41.55-50.16) | 1.038x | slower | overlap |
+| `advanced` | `mix-fwd` | `map-list-2` | 300000 | 25.60 (25.23-27.89) | 26.22 (25.01-30.78) | 1.025x | slower | overlap |
+| `advanced` | `mix-fwd` | `mm-list-2` | 200000 | 39.43 (38.51-45.85) | 40.31 (39.11-45.78) | 1.022x | slower | overlap |
+| `advanced` | `mix-rev` | `plain-list-25` | 100000 | 38.62 (37.25-43.01) | 39.97 (38.95-43.09) | 1.035x | slower | overlap |
+| `advanced` | `mix-rev` | `kw-list-2` | 300000 | 22.46 (21.70-25.78) | 22.94 (22.34-34.79) | 1.021x | slower | overlap |
+| `advanced` | `mix-rev` | `map-list-2` | 300000 | 25.18 (24.40-30.05) | 25.76 (25.30-57.51) | 1.023x | slower | overlap |
+| `advanced` | `mix-rev` | `rec-list-2` | 300000 | 27.47 (26.66-30.91) | 28.09 (27.26-31.44) | 1.022x | slower | overlap |
+| `advanced` | `mix-rev` | `mm-list-2` | 200000 | 29.14 (28.28-34.72) | 29.82 (28.34-34.86) | 1.023x | slower | overlap |
 
 ### `var-call-cost.bb` timings (unreserved, 11 alternated rounds)
 
-Run command: `bb benchmarks/var-call-cost.bb --base target/bench/light-cljs-master-631a4ee94 --branch target/bench/light-cljs-branch-5c96a8295 --rounds 11` (1-minute load average, unreserved: compile `10.84`, run `10.13 -> 4.20`, `23/23` identical checksums across base, branch, levels, modes, and rounds). Summary: **`0/138` rows non-overlapping slower**, `8/138` rows non-overlapping faster, and **`0/23` cases slower across all three orders at `>= 1.02x`**.
+Run command: `bb benchmarks/var-call-cost.bb --base target/bench/light-cljs-master-631a4ee94 --branch target/bench/light-cljs-branch-ab097c5a9 --rounds 11` (1-minute load average, unreserved: compile `3.40`, run `3.40 -> 4.31`, `23/23` identical checksums across base, branch, levels, modes, and rounds). Summary: **`0/138` rows non-overlapping slower**, **`5/138` rows non-overlapping faster**, and `1/23` cases slower across all three orders at `>= 1.02x` (`none` `direct-1`: `1.029x` `iso`, `1.024x` `mix-fwd`, `1.029x` `mix-rev`, all overlapping; `direct-1` does not call `apply` or touch `Var`).
 
-#### Every `var-call-cost` row at `1.02x` or higher (`20/138` rows — all overlapping)
+#### Every `var-call-cost` row at `1.02x` or higher (`31/138` rows — all overlapping)
 
 | Level | Mode | Case | N | Base `ns/call` (min-max) | Branch `ns/call` (min-max) | Branch/Base | Overlap? |
 |---|---|---|---:|---:|---:|---:|---|
-| `none` | `iso` | `direct-1` | 2000000 | 39.33 (38.44-42.42) | 41.17 (38.67-41.65) | 1.047x | overlap |
-| `none` | `iso` | `var-lit-3` | 10000 | 325.5 (317.8-397.9) | 333.0 (319.0-383.5) | 1.023x | overlap |
-| `none` | `mix-fwd` | `direct-0` | 2000000 | 39.45 (38.44-42.65) | 40.24 (39.38-44.77) | 1.020x | overlap |
-| `none` | `mix-fwd` | `direct-1` | 2000000 | 40.14 (38.46-45.13) | 41.55 (38.51-44.46) | 1.035x | overlap |
-| `none` | `mix-fwd` | `var-held-1` | 200000 | 44.16 (42.28-51.44) | 45.81 (44.08-50.94) | 1.037x | overlap |
-| `none` | `mix-fwd` | `var-held-2` | 200000 | 43.92 (42.32-50.63) | 46.84 (43.41-50.83) | 1.066x | overlap |
-| `none` | `mix-fwd` | `var-held-3` | 200000 | 45.60 (43.51-52.76) | 47.24 (44.63-52.76) | 1.036x | overlap |
-| `none` | `mix-fwd` | `apply-direct-3` | 500000 | 164.6 (160.1-176.2) | 171.1 (164.5-184.7) | 1.040x | overlap |
-| `none` | `mix-rev` | `var-lit-3` | 10000 | 230.0 (219.5-255.6) | 243.2 (229.2-318.3) | 1.058x | overlap |
-| `none` | `mix-rev` | `var-lit-variadic` | 10000 | 297.2 (291.9-371.9) | 319.3 (309.2-426.0) | 1.075x | overlap |
-| `advanced` | `iso` | `direct-0` | 2000000 | 1.19 (1.13-1.29) | 1.21 (1.16-1.31) | 1.020x | overlap |
-| `advanced` | `iso` | `apply-var-lit-3` | 10000 | 68.45 (62.05-73.47) | 76.04 (67.56-91.70) | 1.111x | overlap |
-| `advanced` | `mix-fwd` | `direct-3` | 2000000 | 0.61 (0.59-0.73) | 0.63 (0.56-0.75) | 1.026x | overlap |
-| `advanced` | `mix-fwd` | `direct-variadic` | 500000 | 6.06 (5.78-6.42) | 6.20 (5.88-6.98) | 1.024x | overlap |
-| `advanced` | `mix-fwd` | `var-held-2` | 200000 | 10.21 (9.87-11.69) | 10.81 (10.16-11.57) | 1.059x | overlap |
-| `advanced` | `mix-fwd` | `var-lit-0` | 10000 | 9.80 (7.40-12.65) | 10.20 (9.20-13.38) | 1.040x | overlap |
-| `advanced` | `mix-fwd` | `var-lit-2` | 10000 | 9.64 (6.94-11.35) | 9.98 (8.13-13.17) | 1.035x | overlap |
-| `advanced` | `mix-fwd` | `var-lit-3` | 10000 | 9.22 (7.67-14.18) | 10.69 (8.63-12.51) | 1.160x | overlap |
-| `advanced` | `mix-fwd` | `var-lit-variadic` | 10000 | 35.57 (32.92-43.00) | 38.04 (32.72-41.29) | 1.070x | overlap |
-| `advanced` | `mix-rev` | `apply-var-lit-variadic` | 10000 | 90.11 (82.57-115.7) | 91.98 (86.06-105.7) | 1.021x | overlap |
+| `none` | `iso` | `direct-0` | 2000000 | 39.39 (38.29-47.31) | 41.33 (38.32-44.21) | 1.049x | overlap |
+| `none` | `iso` | `direct-1` | 2000000 | 40.15 (39.07-46.81) | 41.33 (38.52-42.95) | 1.029x | overlap |
+| `none` | `iso` | `var-held-1` | 200000 | 43.81 (42.50-45.88) | 44.87 (42.26-48.94) | 1.024x | overlap |
+| `none` | `iso` | `deref-held-1` | 500000 | 53.17 (52.33-57.47) | 54.41 (52.36-60.62) | 1.023x | overlap |
+| `none` | `iso` | `var-lit-0` | 10000 | 303.0 (287.6-376.1) | 326.6 (293.6-384.8) | 1.078x | overlap |
+| `none` | `iso` | `apply-direct-variadic` | 300000 | 134.7 (131.4-140.8) | 142.5 (137.8-155.7) | 1.058x | overlap |
+| `none` | `mix-fwd` | `direct-1` | 2000000 | 40.21 (39.03-43.96) | 41.18 (39.11-47.20) | 1.024x | overlap |
+| `none` | `mix-fwd` | `var-lit-3` | 10000 | 224.2 (220.6-253.6) | 230.4 (219.3-267.6) | 1.028x | overlap |
+| `none` | `mix-rev` | `direct-1` | 2000000 | 40.14 (39.21-44.63) | 41.29 (39.24-42.99) | 1.029x | overlap |
+| `none` | `mix-rev` | `deref-lit-1` | 10000 | 227.5 (221.4-269.1) | 238.5 (223.8-247.0) | 1.048x | overlap |
+| `none` | `mix-rev` | `var-lit-2` | 10000 | 222.4 (208.4-251.8) | 228.8 (218.3-261.2) | 1.029x | overlap |
+| `none` | `mix-rev` | `var-lit-3` | 10000 | 228.8 (215.9-270.2) | 240.1 (233.2-267.8) | 1.049x | overlap |
+| `none` | `mix-rev` | `var-lit-variadic` | 10000 | 303.8 (289.8-374.0) | 320.2 (301.7-357.3) | 1.054x | overlap |
+| `none` | `mix-rev` | `apply-direct-3` | 500000 | 167.4 (165.9-192.6) | 170.8 (166.0-186.3) | 1.020x | overlap |
+| `none` | `mix-rev` | `apply-var-lit-3` | 10000 | 399.6 (390.4-428.4) | 408.1 (391.6-475.8) | 1.021x | overlap |
+| `advanced` | `iso` | `direct-3` | 2000000 | 0.57 (0.54-0.64) | 0.58 (0.54-0.67) | 1.021x | overlap |
+| `advanced` | `iso` | `direct-variadic` | 500000 | 5.25 (5.00-6.34) | 5.43 (5.21-5.87) | 1.036x | overlap |
+| `advanced` | `iso` | `var-held-0` | 200000 | 9.81 (9.30-11.35) | 10.04 (8.07-10.76) | 1.023x | overlap |
+| `advanced` | `iso` | `var-held-1` | 200000 | 8.96 (8.28-10.70) | 9.20 (8.26-11.13) | 1.027x | overlap |
+| `advanced` | `iso` | `var-held-2` | 200000 | 9.39 (8.74-9.63) | 9.70 (8.79-10.75) | 1.033x | overlap |
+| `advanced` | `iso` | `deref-lit-1` | 10000 | 7.75 (6.81-10.22) | 8.24 (6.87-9.02) | 1.062x | overlap |
+| `advanced` | `iso` | `apply-var-lit-3` | 10000 | 70.98 (65.42-83.05) | 85.35 (76.66-112.5) | 1.203x | overlap |
+| `advanced` | `mix-fwd` | `direct-2` | 2000000 | 0.62 (0.58-0.76) | 0.63 (0.57-0.74) | 1.024x | overlap |
+| `advanced` | `mix-fwd` | `deref-lit-1` | 10000 | 10.95 (9.99-12.15) | 11.29 (10.16-21.32) | 1.031x | overlap |
+| `advanced` | `mix-fwd` | `var-lit-1` | 10000 | 10.56 (8.82-12.72) | 11.19 (9.59-16.50) | 1.060x | overlap |
+| `advanced` | `mix-fwd` | `var-lit-2` | 10000 | 9.82 (8.53-13.36) | 11.03 (8.17-12.85) | 1.124x | overlap |
+| `advanced` | `mix-fwd` | `var-lit-variadic` | 10000 | 35.51 (32.42-42.77) | 37.40 (32.06-47.01) | 1.053x | overlap |
+| `advanced` | `mix-fwd` | `apply-var-lit-3` | 10000 | 29.57 (26.12-46.50) | 30.79 (27.10-39.63) | 1.041x | overlap |
+| `advanced` | `mix-rev` | `direct-0` | 2000000 | 0.59 (0.58-0.70) | 0.62 (0.57-2.26) | 1.043x | overlap |
+| `advanced` | `mix-rev` | `direct-1` | 2000000 | 0.62 (0.58-0.74) | 0.64 (0.57-0.76) | 1.028x | overlap |
+| `advanced` | `mix-rev` | `var-lit-1` | 10000 | 13.75 (9.27-17.77) | 18.04 (9.75-21.17) | 1.312x | overlap |
 
-- **Verdict:** All `63/63` size-ratchet fixtures pass with zero ceilings raised, fixed-site probes report `0` field-constness deoptimizations, **`0/132` `apply-bench` rows** and **`0/138` `var-call-cost` rows** are non-overlapping slower (`0/270` total), and **zero cases** in either suite are slower across all three orders at `>= 1.02x`. All 8 non-function callable rows (`kw`, `map`, `rec`, `mm` with 2-element vectors and lists) are faster or overlapping (`none` `mm-list-2` `1.009x`/`1.023x`/`1.001x`, `advanced` `kw-list-2` `1.039x`/`1.048x`/`1.015x`, and `advanced` `map-list-2` `1.010x`/`1.018x`/`1.041x` are all-slower across the three orders, each overlapping and with at least one order below `1.02x`), and `apply` through held Vars on 25-argument vectors/lists and lazy seq tails speeds up by `1.9x`–`12.3x` at `advanced` (`0.081x`–`0.522x`) and `2.2x`–`5.9x` at `none` (`0.170x`–`0.456x`).
+#### First-round `mix-rev` follow-up and remaining `mix-rev` rows at `>= 1.03x`
+
+- **First-round reverse-mixed regressions (all three resolved):**
+  - `none` `plain-var-lazy` (`apply-bench.bb`): `iso` `1.047x`, `mix-fwd` `1.026x`, `mix-rev` `0.981x` (`219.0 (212.3-254.9) -> 214.8 (202.9-233.3)`).
+  - `advanced` `var-list-2` (`apply-bench.bb`): `iso` `0.990x`, `mix-fwd` `0.990x`, `mix-rev` `0.990x` (`45.06 (43.00-51.04) -> 44.60 (44.13-52.98)`).
+  - `advanced` `var-held-variadic` (`var-call-cost.bb`): `iso` `0.978x`, `mix-fwd` `1.014x`, `mix-rev` `0.968x` (`45.36 (42.42-52.91) -> 43.91 (42.38-51.94)`).
+- **Every `mix-rev` row at `1.03x` or higher across both suites (all overlapping):**
+  - `apply-bench.bb` (`2` rows): `none` `map-list-2` `105.9 (104.3-110.1) -> 112.1 (107.8-126.9)` (`1.059x`), `advanced` `plain-list-25` `38.62 (37.25-43.01) -> 39.97 (38.95-43.09)` (`1.035x`).
+  - `var-call-cost.bb` (`5` rows): `none` `deref-lit-1` `227.5 (221.4-269.1) -> 238.5 (223.8-247.0)` (`1.048x`), `none` `var-lit-3` `228.8 (215.9-270.2) -> 240.1 (233.2-267.8)` (`1.049x`), `none` `var-lit-variadic` `303.8 (289.8-374.0) -> 320.2 (301.7-357.3)` (`1.054x`), `advanced` `direct-0` `0.59 (0.58-0.70) -> 0.62 (0.57-2.26)` (`1.043x`), `advanced` `var-lit-1` `13.75 (9.27-17.77) -> 18.04 (9.75-21.17)` (`1.312x`).
+- **Verdict:** Zero raw size growth (`0/63` ratchet fixtures grow raw at `none`, `prepare`, or `advanced`; `63/63` shrink `-131 B` at `none`/`prepare`, `23/63` shrink `-17 B` to `-207 B` at `advanced`, `40/63` unchanged), zero field-constness deoptimizations across 6 fixed-site probes, **`0/132` `apply-bench` rows** and **`0/138` `var-call-cost` rows** non-overlapping slower (`0/270` total), and **`32/270` rows non-overlapping faster** (`27/132` in `apply-bench`, `5/138` in `var-call-cost`). Non-function callable rows with slower medians across all three orders are all overlapping with at least one order under `1.02x`: `none` `kw-vec-2` (`1.033x`/`1.015x`/`1.004x`), `none` `map-vec-2` (`1.013x`/`1.015x`/`1.022x`), `none` `mm-vec-2` (`1.006x`/`1.031x`/`1.001x`), `none` `mm-list-2` (`1.005x`/`1.031x`/`1.002x`), `advanced` `map-list-2` (`1.013x`/`1.025x`/`1.023x`), and `advanced` `mm-list-2` (`1.004x`/`1.022x`/`1.023x`); `advanced` `kw-list-2` is `1.011x`/`0.998x`/`1.021x`. `apply` through held Vars on 25-argument vectors/lists and lazy seq tails speeds up by `4.0x`–`13.0x` at `advanced` (`0.077x`–`0.252x`) and `2.3x`–`5.8x` at `none` (`0.171x`–`0.444x`).
