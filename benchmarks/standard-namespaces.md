@@ -2006,3 +2006,84 @@ Run command: `bb benchmarks/var-call-cost.bb --base /tmp/light-cljs-base-1228/ta
 
 
 
+## Multi-arity variadic under-prefix arity check (`light-cljs-1231`)
+
+In `src/emitter.rs` (`named_dispatcher`), a multi-arity variadic function whose fixed arities leave at least one argument count uncovered below the variadic arm's fixed prefix now throws `Error("Invalid arity: " + arguments.length)` (or `arguments.length - 2` for macro functions) instead of entering the variadic arm with `undefined` for the missing fixed parameters. When every count below the variadic prefix is already covered by a fixed `case`, or when the function is single-arity variadic, no check is emitted and the output is byte-identical. For up to four uncovered counts below the prefix, the dispatcher emits `case` labels in `switch (arguments.length)` (`case 0: case 1: throw ...`) so V8 keeps a single Smi dispatch with no extra bytecode in `default:`; wider gaps emit `if (arguments.length < prefix) throw ...` at the top of `default:`. `src/call_shapes.rs` (`dispatched_method`) returns `None` for multi-arity variadic calls below the variadic prefix. `src/js_runtime.js` is untouched.
+
+Measured on fresh release V8 binaries built from baseline `master` `4551ceed` (SHA-256 `98405c108efa5941`) and branch `a860bba9` (SHA-256 `446d92916a0e5a80`), Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded for every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders.
+
+### Output sizes (`a860bba9` vs. `master` `4551ceed`)
+
+- **Standard-namespaces `advanced` bundles (`std-bench.*`):** all `9/9` bundles (`prn` `28,694 B` raw / `8,614 B` `gzip -9`, `math` `28,427 B` / `8,687 B`, `core-protocols` `69,512 B` / `20,322 B`, `datafy` `84,634 B` / `24,112 B`, `zip` `104,198 B` / `27,903 B`, `data` `133,055 B` / `36,288 B`, `all-five` `155,875 B` / `43,556 B`, `baseline-log` `197 B` / `192 B`, `unused-datafy` `197 B` / `193 B`) are byte-identical to `master` `4551ceed` (`+0 B` raw, `+0 B` `gzip -9`).
+- **Size ratchet (`tests/support/ratchet_fixtures.rs`):** **`0/63` fixtures grow raw at any level** (`63/63` byte-identical to `master` `4551ceed` at `none`, `prepare`, and `advanced`) and `0` ceilings are raised.
+
+### `multi-arity-variadic-cost.bb` timings (unreserved, 11 alternated rounds)
+
+Run command: `bb benchmarks/multi-arity-variadic-cost.bb --base target/light-cljs-base-4551ceed --branch target/light-cljs-branch-a860bba9 --rounds 11 --levels none,advanced` (1-minute load average: compile `3.43`, run `3.43 -> 2.69`, unreserved; `19/19` identical checksums).
+
+- **All `114/114` rows overlap or are faster (`0/114` non-overlapping slower).**
+- **All rows across all `114` with a point estimate of `1.02x` or higher (`8` rows strictly `>= 1.02`, plus `1` row at `1.0196x` rounding to `1.020x` — all `9` slower, all `9` overlapping within spread):**
+
+| Level | Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Sign | Overlap? |
+|---|---|---|---:|---:|---:|---:|---|---|
+| `none` | `iso` | `gap-direct-var-3` | 500,000 | 60.89 (60.51-66.33) | 63.96 (60.59-67.57) | 1.051x | slower | overlap |
+| `none` | `iso` | `gap-direct-var-5` | 300,000 | 84.20 (83.13-88.67) | 85.85 (82.73-95.33) | 1.020x | slower | overlap |
+| `none` | `mix-fwd` | `gap-disp-var-3` | 500,000 | 61.38 (59.89-64.73) | 63.48 (59.92-66.02) | 1.034x | slower | overlap |
+| `advanced` | `iso` | `gap-direct-var-5` | 300,000 | 6.68 (6.42-7.62) | 6.85 (6.54-7.27) | 1.026x | slower | overlap |
+| `advanced` | `iso` | `conj-1` | 1,000,000 | 1.78 (1.73-1.86) | 1.83 (1.73-1.96) | 1.028x | slower | overlap |
+| `advanced` | `mix-fwd` | `gap-disp-fixed-2` | 1,000,000 | 9.19 (9.03-12.37) | 9.52 (8.97-12.53) | 1.035x | slower | overlap |
+| `advanced` | `mix-fwd` | `str-5` | 200,000 | 9.82 (9.41-11.91) | 10.13 (9.80-11.96) | 1.031x | slower | overlap |
+| `advanced` | `mix-fwd` | `conj-2` | 400,000 | 8.69 (8.12-10.88) | 9.11 (8.66-9.34) | 1.048x | slower | overlap |
+| `advanced` | `mix-fwd` | `conj-5` | 200,000 | 52.60 (49.45-61.65) | 56.87 (48.69-59.67) | 1.081x | slower | overlap |
+
+(Four rows were `<= 0.980x` faster, all overlapping: `none mix-rev str-2` `0.959x`, `advanced mix-fwd gap-direct-var-5` `0.968x`, `advanced mix-rev nogap-disp-var-5` `0.979x`, `advanced mix-rev apply-gap-fixed-2` `0.963x`.)
+
+### Level `none` (unreserved, 11 alternated rounds vs. `4551ceed`, load `3.43 -> 2.69`)
+
+| Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) |
+|---|---:|---:|---:|---:|
+| `gap-disp-fixed-2` | 1000000 | `47.27 (46.02-50.56) -> 47.31 (46.50-49.70)` (1.001x) | `47.89 (46.46-48.93) -> 47.53 (46.18-49.85)` (0.992x) | `103.8 (101.1-109.7) -> 104.6 (100.9-113.3)` (1.008x) |
+| `gap-disp-var-3` | 500000 | `62.90 (60.17-64.65) -> 62.78 (59.39-70.36)` (0.998x) | `61.38 (59.89-64.73) -> 63.48 (59.92-66.02)` (1.034x) | `60.67 (58.43-63.48) -> 61.27 (58.39-62.32)` (1.010x) |
+| `gap-disp-var-5` | 300000 | `83.67 (82.25-87.57) -> 84.72 (82.80-86.76)` (1.013x) | `86.37 (82.63-90.66) -> 87.24 (82.76-92.13)` (1.010x) | `83.58 (79.66-86.75) -> 82.69 (80.45-85.68)` (0.989x) |
+| `gap-direct-fixed-2` | 1500000 | `48.08 (46.18-50.69) -> 47.52 (46.52-49.99)` (0.988x) | `105.3 (103.3-110.3) -> 105.3 (104.3-111.7)` (0.999x) | `103.8 (101.6-108.3) -> 104.2 (100.2-109.9)` (1.004x) |
+| `gap-direct-var-3` | 500000 | `60.89 (60.51-66.33) -> 63.96 (60.59-67.57)` (1.051x) | `62.99 (60.33-68.02) -> 63.30 (60.44-71.78)` (1.005x) | `61.63 (59.26-64.13) -> 62.05 (58.29-64.08)` (1.007x) |
+| `gap-direct-var-5` | 300000 | `84.20 (83.13-88.67) -> 85.85 (82.73-95.33)` (1.020x) | `85.03 (82.05-87.71) -> 85.17 (82.69-123.6)` (1.002x) | `84.03 (82.16-88.12) -> 83.42 (81.16-85.31)` (0.993x) |
+| `nogap-disp-fixed-1` | 1000000 | `45.83 (44.50-49.37) -> 45.65 (44.41-47.82)` (0.996x) | `45.14 (44.72-48.31) -> 45.89 (44.39-50.60)` (1.017x) | `89.79 (87.32-97.18) -> 88.45 (86.71-91.26)` (0.985x) |
+| `nogap-disp-var-5` | 300000 | `83.86 (81.74-97.55) -> 83.23 (81.62-96.03)` (0.993x) | `83.95 (81.93-95.05) -> 83.75 (82.57-92.45)` (0.998x) | `82.04 (79.16-83.95) -> 81.82 (79.18-84.97)` (0.997x) |
+| `apply-gap-fixed-2` | 400000 | `119.9 (115.7-125.2) -> 118.3 (113.0-124.8)` (0.987x) | `181.5 (177.7-207.9) -> 184.8 (178.3-205.2)` (1.018x) | `170.3 (166.6-203.8) -> 172.3 (166.2-184.5)` (1.012x) |
+| `apply-gap-var-3` | 300000 | `140.2 (134.9-148.4) -> 137.5 (134.8-143.4)` (0.981x) | `137.9 (135.5-144.0) -> 137.7 (133.9-158.6)` (0.999x) | `133.3 (128.9-146.2) -> 131.7 (128.9-137.8)` (0.988x) |
+| `apply-gap-var-5` | 200000 | `147.3 (141.5-152.0) -> 147.2 (144.4-152.6)` (0.999x) | `149.2 (145.5-158.6) -> 149.8 (144.5-158.4)` (1.004x) | `139.0 (136.3-155.1) -> 138.6 (135.8-143.6)` (0.998x) |
+| `str-1` | 400000 | `48.42 (46.76-51.86) -> 48.09 (46.53-60.25)` (0.993x) | `48.28 (46.29-51.15) -> 49.10 (46.27-50.52)` (1.017x) | `48.00 (47.21-53.13) -> 47.81 (46.81-50.69)` (0.996x) |
+| `str-2` | 300000 | `56.59 (54.05-61.62) -> 56.84 (54.26-65.34)` (1.004x) | `55.74 (53.60-60.18) -> 56.12 (53.83-59.30)` (1.007x) | `56.01 (52.24-62.36) -> 53.72 (52.58-60.24)` (0.959x) |
+| `str-5` | 200000 | `76.55 (74.25-85.89) -> 75.61 (74.27-95.28)` (0.988x) | `73.68 (70.91-79.07) -> 73.68 (70.36-76.85)` (1.000x) | `76.33 (74.46-85.57) -> 75.36 (73.58-81.29)` (0.987x) |
+| `conj-1` | 1000000 | `69.15 (67.11-70.59) -> 68.86 (67.02-69.57)` (0.996x) | `68.90 (67.19-72.83) -> 68.88 (66.90-70.51)` (1.000x) | `69.12 (67.03-72.83) -> 68.72 (67.22-70.42)` (0.994x) |
+| `conj-2` | 400000 | `52.04 (49.98-59.05) -> 51.82 (50.30-62.08)` (0.996x) | `52.13 (50.78-53.34) -> 51.41 (50.08-54.45)` (0.986x) | `52.07 (50.59-55.10) -> 51.25 (50.79-55.77)` (0.984x) |
+| `conj-5` | 200000 | `119.5 (117.2-188.6) -> 120.7 (118.2-142.2)` (1.010x) | `111.8 (106.5-122.2) -> 110.8 (106.9-114.3)` (0.991x) | `119.3 (117.9-139.4) -> 118.5 (116.7-121.1)` (0.993x) |
+| `assoc-3` | 300000 | `77.11 (75.60-82.49) -> 77.58 (76.03-84.45)` (1.006x) | `75.49 (74.07-82.14) -> 76.03 (73.28-90.02)` (1.007x) | `72.98 (71.31-76.08) -> 72.63 (71.14-76.12)` (0.995x) |
+| `assoc-5` | 200000 | `139.5 (135.6-145.6) -> 141.2 (137.2-145.6)` (1.012x) | `127.7 (125.7-150.3) -> 128.3 (125.0-146.0)` (1.005x) | `138.4 (131.1-144.5) -> 139.2 (136.9-141.5)` (1.006x) |
+
+### Level `advanced` (unreserved, 11 alternated rounds vs. `4551ceed`, load `3.43 -> 2.69`)
+
+| Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) |
+|---|---:|---:|---:|---:|
+| `gap-disp-fixed-2` | 1000000 | `9.12 (9.02-21.99) -> 9.10 (9.00-9.67)` (0.998x) | `9.19 (9.03-12.37) -> 9.52 (8.97-12.53)` (1.035x) | `64.51 (62.26-69.98) -> 64.06 (62.33-67.08)` (0.993x) |
+| `gap-disp-var-3` | 500000 | `25.73 (25.01-27.39) -> 25.67 (25.14-28.93)` (0.998x) | `26.24 (25.62-29.97) -> 26.50 (24.94-27.79)` (1.010x) | `23.47 (22.21-25.05) -> 23.12 (22.21-24.69)` (0.985x) |
+| `gap-disp-var-5` | 300000 | `45.26 (44.93-46.98) -> 45.33 (44.65-46.91)` (1.002x) | `45.83 (45.30-47.32) -> 46.00 (44.52-47.78)` (1.004x) | `38.47 (38.01-39.92) -> 38.60 (38.05-39.76)` (1.004x) |
+| `gap-direct-fixed-2` | 1500000 | `1.35 (1.29-1.61) -> 1.37 (1.31-1.46)` (1.012x) | `0.76 (0.72-0.82) -> 0.76 (0.74-0.79)` (0.998x) | `0.70 (0.64-0.77) -> 0.69 (0.64-0.75)` (0.987x) |
+| `gap-direct-var-3` | 500000 | `0.99 (0.95-1.06) -> 0.99 (0.93-1.12)` (0.996x) | `1.30 (1.24-1.51) -> 1.28 (1.19-1.39)` (0.988x) | `1.26 (1.15-1.57) -> 1.27 (1.16-1.36)` (1.010x) |
+| `gap-direct-var-5` | 300000 | `6.68 (6.42-7.62) -> 6.85 (6.54-7.27)` (1.026x) | `7.46 (7.02-8.18) -> 7.22 (6.89-7.70)` (0.968x) | `8.55 (8.05-11.18) -> 8.52 (8.10-9.36)` (0.997x) |
+| `nogap-disp-fixed-1` | 1000000 | `8.53 (8.41-8.68) -> 8.56 (8.38-9.21)` (1.003x) | `8.66 (8.34-8.98) -> 8.67 (8.49-8.87)` (1.001x) | `51.46 (49.92-56.53) -> 50.92 (49.84-51.90)` (0.989x) |
+| `nogap-disp-var-5` | 300000 | `42.97 (41.73-47.34) -> 43.03 (41.99-45.85)` (1.001x) | `43.21 (42.06-46.10) -> 43.59 (42.11-44.53)` (1.009x) | `37.01 (36.00-39.61) -> 36.25 (35.60-41.92)` (0.979x) |
+| `apply-gap-fixed-2` | 400000 | `30.83 (30.20-31.67) -> 30.93 (30.40-32.82)` (1.003x) | `91.04 (86.36-98.44) -> 91.48 (87.53-97.28)` (1.005x) | `83.57 (78.34-87.43) -> 80.43 (78.90-95.70)` (0.963x) |
+| `apply-gap-var-3` | 300000 | `47.96 (46.42-51.59) -> 47.07 (46.44-49.57)` (0.982x) | `46.86 (45.60-48.04) -> 46.08 (45.34-49.18)` (0.983x) | `40.14 (39.44-44.92) -> 39.64 (38.94-45.14)` (0.988x) |
+| `apply-gap-var-5` | 200000 | `32.53 (32.26-35.94) -> 32.59 (30.76-35.30)` (1.002x) | `32.83 (31.19-40.88) -> 32.70 (32.35-34.52)` (0.996x) | `26.17 (25.77-27.76) -> 26.68 (26.13-32.04)` (1.019x) |
+| `str-1` | 400000 | `11.75 (11.29-13.12) -> 11.75 (11.16-12.88)` (1.000x) | `10.50 (9.87-12.46) -> 10.38 (10.05-10.86)` (0.988x) | `9.72 (9.22-10.49) -> 9.87 (9.22-11.52)` (1.016x) |
+| `str-2` | 300000 | `12.44 (11.95-14.13) -> 12.47 (12.00-13.46)` (1.002x) | `9.90 (9.74-12.12) -> 9.86 (9.78-10.34)` (0.996x) | `10.06 (9.26-12.33) -> 10.21 (9.72-12.15)` (1.015x) |
+| `str-5` | 200000 | `12.52 (12.30-15.41) -> 12.71 (12.17-13.63)` (1.015x) | `9.82 (9.41-11.91) -> 10.13 (9.80-11.96)` (1.031x) | `11.59 (10.95-12.30) -> 11.78 (11.16-14.30)` (1.017x) |
+| `conj-1` | 1000000 | `1.78 (1.73-1.86) -> 1.83 (1.73-1.96)` (1.028x) | `1.82 (1.73-2.12) -> 1.78 (1.73-1.84)` (0.983x) | `4.05 (3.92-4.32) -> 4.10 (3.96-4.50)` (1.012x) |
+| `conj-2` | 400000 | `11.98 (11.80-12.90) -> 12.08 (11.67-17.19)` (1.008x) | `8.69 (8.12-10.88) -> 9.11 (8.66-9.34)` (1.048x) | `12.90 (12.39-14.02) -> 13.09 (12.51-15.57)` (1.015x) |
+| `conj-5` | 200000 | `65.27 (63.47-67.68) -> 64.43 (63.94-72.66)` (0.987x) | `52.60 (49.45-61.65) -> 56.87 (48.69-59.67)` (1.081x) | `65.46 (64.18-67.61) -> 65.70 (63.87-70.71)` (1.004x) |
+| `assoc-3` | 300000 | `30.80 (30.29-34.25) -> 30.78 (30.47-36.61)` (0.999x) | `23.79 (23.16-24.44) -> 23.97 (23.50-24.93)` (1.007x) | `30.16 (29.84-32.40) -> 30.47 (29.61-31.84)` (1.010x) |
+| `assoc-5` | 200000 | `76.50 (75.49-94.20) -> 77.19 (75.67-81.32)` (1.009x) | `58.25 (57.17-61.80) -> 58.77 (57.23-60.16)` (1.009x) | `76.90 (74.19-81.18) -> 77.24 (75.97-80.83)` (1.004x) |
+
+- **Verdict:** Zero size growth (`0/63` ratchet fixtures and `0/9` standard-namespaces `advanced` bundles change at all) and zero non-overlapping timing regressions (`0/114` rows non-overlapping slower). Using switch `case` labels for up to four uncovered counts below the variadic prefix eliminates the `+7-10%` V8 fixed-arity dispatch slowdown observed with an inline `if (arguments.length < 3)` guard in `default:` (`advanced iso gap-disp-fixed-2`: `0.998x`, `apply-gap-fixed-2`: `1.003x`).
