@@ -3619,7 +3619,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(fixed2.call(null), [true, 0]);
   assert.deepEqual(fixed2.call(null, 3, 4), [true, 7]);
   assert.throws(() => fixed2.call(null, 1), /Invalid arity: 1/);
-  const varDelegate = function (self, a, more) { return ['var', this === self, self, a, c.prStr(more)]; };
+  const varDelegate = function (self, a, more) { return ['var', this, self, a, c.prStr(more)]; };
   const varMethod = function (self, a, ...rest) { return varDelegate.call(this, self, a, rest.length ? c.list(...rest) : null); };
   varMethod.cljs$core$IFn$_invoke$arity$variadic = varDelegate;
   varMethod.cljs$lang$maxFixedArity = 2;
@@ -3628,10 +3628,12 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     ['IFn/-invoke', 2, varMethod, varMethod, 1]
   ]);
   assert.deepEqual(rVariadic.call(null), ['fixed', true]);
-  assert.deepEqual(rVariadic.call(null, 1, 2), ['var', true, rVariadic, 1, '(2)']);
+  assert.deepEqual(rVariadic.call(null, 1, 2), ['var', rVariadic, rVariadic, 1, '(2)']);
   const rVariadicOnly = runtime.makeReify([['IFn/-invoke', 2, varMethod, varMethod, 1]]);
-  assert.deepEqual(rVariadicOnly.call(null, 1, 2), ['var', true, rVariadicOnly, 1, '(2)']);
-  assert.deepEqual(rVariadicOnly.call(null), ['var', true, rVariadicOnly, undefined, 'nil']);
+  // Variadic-only calls `variadic` directly (no wrapper): JS `this` is the receiver
+  // (compiled IFn methods rebind their explicit receiver parameter from `this`).
+  assert.deepEqual(rVariadicOnly.call(null, 1, 2), ['var', rVariadicOnly, null, 1, '(2)']);
+  assert.deepEqual(rVariadicOnly.call(null), ['var', rVariadicOnly, null, undefined, 'nil']);
   console.log('meta_fn_prototype_shared_arities');
 }
 
@@ -4255,13 +4257,18 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(spZv.call(null, 9), ['one', true, 'sp-zv', 9]);
   assert.deepEqual(spZv.call(null, 9, 10), ['zv', true, 'sp-zv', 2]);
 
-  // specify! variadic-only preserves receiver in both `this` and `self` param
+  // specify! variadic-only calls `variadic` directly with JS `this` as the receiver
+  // (compiled specify!/extend-type variadic IFn methods rebind `self = this`).
+  const vVarOnly = makeVarMethod(1, function (_self, x, xs) {
+    return ['var-only', this.tag, x, c.count(xs), c.last(xs)];
+  });
   const spVarOnly = runtime.extendInstance({tag: 'sp-vo'}, [
     ['IFn', 0, null],
-    ['IFn/-invoke', 4, vOver1, vOver1, 2]
+    ['IFn/-invoke', 4, vVarOnly, vVarOnly, 2]
   ], true);
-  assert.deepEqual(spVarOnly.call(null), ['over', true, 'sp-vo', undefined, 0, null]);
-  assert.deepEqual(spVarOnly.call(null, 1, 2), ['over', true, 'sp-vo', 1, 1, 2]);
-  assert.deepEqual(c.apply(spVarOnly, lazyRange(25)), ['over', true, 'sp-vo', 1, 24, 25]);
+  assert.equal(spVarOnly.call, vVarOnly);
+  assert.deepEqual(spVarOnly.call(null), ['var-only', 'sp-vo', undefined, 0, null]);
+  assert.deepEqual(spVarOnly.call(null, 1, 2), ['var-only', 'sp-vo', 1, 1, 2]);
+  assert.deepEqual(c.apply(spVarOnly, lazyRange(25)), ['var-only', 'sp-vo', 1, 24, 25]);
   console.log('overloaded_variadic_ifn_receiver_and_arity');
 }

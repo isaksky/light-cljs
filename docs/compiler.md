@@ -852,12 +852,16 @@ distinct.
 Vector, keyword, symbol, map and set calls support `.call`, `.apply` and language
 `apply`. `reify`, `deftype`, `defrecord`, `specify!`, and `extend-type` `IFn`
 implementations supply custom callable receivers for both fixed and variadic
-`-invoke` arities. **Dialect difference:** when an `IFn` implementation defines
-both fixed and variadic `-invoke` arities, calling the variadic arm preserves
-the instance receiver (`this` and instance fields) and calling with fewer
-arguments than any defined fixed arity or the variadic arm's fixed prefix throws
-`Invalid arity: N` (upstream ClojureScript can pass the variadic delegate as
-receiver and enter the variadic arm on under-arity calls). Declared
+`-invoke` arities. When an `IFn` implementation defines both fixed and variadic
+`-invoke` arities, calling the variadic arm preserves the instance receiver
+(`this` and instance fields), and calling with an argument count that matches no
+fixed arity and is below the variadic arm's fixed prefix throws
+`Invalid arity: N` (for example, `([_ a] ...)` and `([_ a b c & xs] ...)` called
+with 2 arguments throws `Invalid arity: 2`). By contrast, a plain multi-arity
+variadic function such as `(fn ([a b] ...) ([a b c & xs] ...))` called with
+fewer arguments than any matching fixed arity or variadic prefix—as well as a
+variadic-only `IFn` called below its fixed prefix—still enters the variadic arm
+with `nil` for the missing fixed parameters rather than throwing. Declared
 `defprotocol` methods and `reify` implementations dispatch fixed and overloaded
 methods with stable namespace-qualified keys. Marker and partial implementations
 retain protocol membership independently of method availability. Declarations

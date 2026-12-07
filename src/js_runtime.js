@@ -14188,7 +14188,7 @@
       if (variadic) {
         const max = variadic.cljs$lang$maxFixedArity;
         ifnVariadics.set(calls, [variadic, max - 1]);
-        call = function (_s, ...a) { return fixed ? ifnPrototype.call.call(this, _s, ...a) : variadic.call(this, this, ...a); };
+        call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
         call.cljs$lang$maxFixedArity = max;
         call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
         call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
