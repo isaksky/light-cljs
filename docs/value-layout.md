@@ -817,8 +817,13 @@ of its own (after light-cljs-1037's records).
   its `.call(null)` trampoline for non-nullish immutable roots while preserving
   strict `this === null` for custom `new Var(getter, ...)` getters and
   cross-runtime Vars); `derefProtocol` routes Vars through `kindHooks.varDeref`
-  (`VarCell.deref`, `effect: VarCell when: derefProtocol`), keeping `Var.prototype`
-  free of an inline `IDeref/-deref` slot so non-Var `deref` stays monomorphic. Since
+  (`VarCell.deref`, `effect: VarCell when: derefProtocol`, enforced by
+  `kind_hooks_are_installed_wherever_their_kind_can_be_built` in
+  `tests/compiler/runtime_manifest.rs`), keeping `Var.prototype`
+  free of an inline `IDeref/-deref` slot so non-Var `deref` stays monomorphic;
+  an `advanced` slice with `derefProtocol` and no `VarCell` unit cannot
+  construct a Var of its own and could only encounter a Var from another
+  runtime sharing the same `:runtime-key`. Since
   light-cljs-1219 and light-cljs-1225, `varPrototype` installs direct `call`
   (forwarding arbitrary literal argument counts to the dereferenced root),
   `ifnApply`-backed `apply`, and shared `cljs$core$IFn$_invoke$arity$0..21`

@@ -747,6 +747,7 @@
   //@unit varDeref requires: varRoot, varVal
   const varDeref = t => t[varRoot] ?? t[varVal].call(null);
   //@unit VarCell requires: varMeta, varRoot, varSym, varTest, varVal
+  // A var (kind 45): own symbol-keyed fields (varRoot for immutable defs), never written after construction.
   function VarCell(val, sym, meta, test, root) { this[varVal] = val; this[varSym] = sym; this[varMeta] = meta; this[varTest] = test; this[varRoot] = root; /*@brand*/ }
   //@unit isAtomCell
   // Whether a value is an atom of this runtime's class (`Atom`, kind 38,
@@ -2401,6 +2402,7 @@
   }
   //@unit derefProtocol requires: atoms, deferredValue, delays, isAtomCell, isReduced, kindHooks,
   //@ methodKeys, protocolHooks, reducedValues, vars, volatiles
+  // Fallback for values without an inline -deref slot, Loadables, slotFirst.on === false, or copied builtinSlot.
   function derefProtocol(value) {
     if (kindHooks.isLoadable?.(value)) return value.deref();
     const method = protocolHooks.builtin?.(value, methodKeys[12], 1);
@@ -13118,6 +13120,7 @@
     return Object.freeze(p);
   })();
   //@unit Var.prototype values effect: Var requires: builtinType, Var, varPrototype
+  // Extensible, like every builtin type's: extend-type Var installs methods above the frozen base.
   builtinType(Var, varPrototype);
   //@unit VarCell.type effect: VarCell requires: Var, VarCell, viewType
   viewType(Var, VarCell, 45);
