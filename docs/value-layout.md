@@ -795,11 +795,13 @@ of its own (after light-cljs-1037's records).
 - **Vars** are `VarCell`s (kind 45, `vars`) on `Var`'s prototype: callable
   values whose own enumerable, writable symbol-keyed fields (`varVal`, `varSym`,
   `varMeta`, and `varTest`, keyed via `Symbol.for` with `$LKEY` since
-  light-cljs-1222 to avoid per-instance `Object.defineProperties`) hold
+  light-cljs-1222 to avoid per-instance `Object.defineProperties`, plus the
+  private `Symbol()` `varRoot` slot since light-cljs-1223) hold
   upstream's `val` (the getter function giving the root), `sym` (kept as
   given), `meta` (final metadata for `makeVar`/`Var`, or raw source metadata
-  for `definitionVar`), and the snapshotted `:test` value (or `varSym` sentinel
-  for non-definition Vars). The runtime never writes any cell field after
+  for `definitionVar`/`constVar`), the snapshotted `:test` value (or `varSym` sentinel
+  for non-definition Vars), and the direct root value for immutable
+  `constVar` Vars (`undefined` for `makeVar`/`definitionVar`/`Var`). The runtime never writes any cell field after
   construction. Because these fields are enumerable, writable symbol properties
   rather than non-enumerable string properties, `Object.keys`, `for..in`,
   `JSON.stringify`, and `pr-str` still do not see them (unchanged), while
@@ -809,8 +811,14 @@ of its own (after light-cljs-1037's records).
   `console.log`/`util.inspect`, object spread `{...v}`, and `Object.assign({},
   v)` do see or copy the symbol-keyed fields, and the underlying `val` and
   `sym` symbol-keyed fields are writable rather than read-only. `definitionVar`
-  defers building the full metadata map until `(meta v)` is first read, caching
-  the built map in `deferredVarMetadata` without mutating the cell. Since
+  and `constVar` defer building the full metadata map until `(meta v)` is first read, caching
+  the built map in `deferredVarMetadata` without mutating the cell. `varDeref`
+  reads `t[varRoot] ?? t[varVal].call(null)` (eliminating the getter closure and
+  its `.call(null)` trampoline for non-nullish immutable roots while preserving
+  strict `this === null` for custom `new Var(getter, ...)` getters and
+  cross-runtime Vars); `derefProtocol` routes Vars through `kindHooks.varDeref`
+  (`VarCell.deref`, `effect: VarCell when: derefProtocol`), keeping `Var.prototype`
+  free of an inline `IDeref/-deref` slot so non-Var `deref` stays monomorphic. Since
   light-cljs-1219 and light-cljs-1225, `varPrototype` installs direct `call`
   (forwarding arbitrary literal argument counts to the dereferenced root),
   `ifnApply`-backed `apply`, and shared `cljs$core$IFn$_invoke$arity$0..21`

@@ -931,7 +931,7 @@ literals (Pellets 218-221) extend the same table.
   constant literals may be `identical?`". Below `Advanced` each evaluation
   builds a new symbol. A symbol with metadata keeps its per-site `with-meta`
   around the shared symbol. Escaping `#'f` / `(resolve ...)` sites
-  (`definitionVar` / `makeVar`) that appear inside a repeatable scope (`fn`,
+  (`definitionVar` / `constVar` / `makeVar`) that appear inside a repeatable scope (`fn`,
   method, `loop`, `js*`, or Var getter) or share their `(ns, name)` spelling
   with another Var or symbol literal reuse the same constant-table entry
   (`light-cljs-1232`), keeping `(identical? #'f #'f)` `false` while making
@@ -940,6 +940,12 @@ literals (Pellets 218-221) extend the same table.
   symbol stays inline to avoid constant-table size overhead. Calling
   `reset-meta!` or `specify!` on `(.-sym #'f)` mutates the same cell as the
   quoted `'ns/f` at `Advanced`, as already holds between two quoted symbols.
+  When an escaping definition Var targets an immutable, already-initialized
+  top-level binding (no `set!`, `binding`, `with-redefs`, `defonce`,
+  redefinition, `js*` hole, `^:dynamic`, dynamic/mutable core cell, or dynamic
+  `eval`/`Function`/`load-file`), `Advanced` emits `constVar(root, sym, meta)`
+  (`light-cljs-1223`) so held-Var calls, `deref`, and `apply` read `varRoot`
+  directly without invoking the getter closure.
 - **Measured.** The shared runtime grows by 590 bytes, and every `Advanced`
   slice that reaches `keyword` grows by 442; at the time that was every
   slice, through the namespace registration (since step 5, only slices that
