@@ -861,7 +861,10 @@ with 2 arguments throws `Invalid arity: 2`). By contrast, a plain multi-arity
 variadic function such as `(fn ([a b] ...) ([a b c & xs] ...))` called with
 fewer arguments than any matching fixed arity or variadic prefix—as well as a
 variadic-only `IFn` called below its fixed prefix—still enters the variadic arm
-with `nil` for the missing fixed parameters rather than throwing. Declared
+with `nil` for the missing fixed parameters rather than throwing. A variadic
+`IFn` method on `extend-type` or `specify!` takes its receiver from `this`, as
+`deftype` methods already do, so a JS-level detached call (`(let [f (.-call o)]
+(f o 1 2 3))`) no longer sees the instance fields. Declared
 `defprotocol` methods and `reify` implementations dispatch fixed and overloaded
 methods with stable namespace-qualified keys. Marker and partial implementations
 retain protocol membership independently of method availability. Declarations
