@@ -16658,7 +16658,7 @@
     let resolved = protocolHooks.methodKey?.(key);
     return dispatchCell(key).dispatcher = function (value, ...args) {
       let arity = arguments.length, method;
-      if (!arities) if (arity) arity = -arity; else return invalidArity(0);
+      if (!arities) { if (!arity) return invalidArity(0); arity = -arity; }
       else if (arities.length == 1) { arity = arities[0]; args = args.slice(0, arity - 1); }
       else if (!arities.includes(arity)) return invalidArity(arity);
       if ((method = protocolHooks.builtin?.(value, resolved ||= protocolHooks.methodKey(key), arity)) != null) return method.call(value, value, ...args);

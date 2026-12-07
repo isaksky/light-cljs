@@ -865,12 +865,12 @@ with `nil` for the missing fixed parameters rather than throwing. A variadic
 `IFn` method on `extend-type` or `specify!` takes its receiver from `this`, as
 `deftype` methods already do, so a JS-level detached call (`(let [f (.-call o)]
 (f o 1 2 3))`) no longer sees the instance fields. Calling protocol `-invoke`
-directly (`(-invoke x a1 ... an)`) dispatches callable `IFn` values through
-`.call(null, ...args)` across arbitrary argument counts (0..25+) without
-re-reading the callable-ABI `cljs$core$IFn$_invoke$arity$N` slots, supports
-fixed, variadic, and overloaded host-type `extend-type` `IFn` dispatchers, and
-throws `No protocol method IFn/-invoke defined for this value` for plain
-functions and non-callable values without an `IFn` extension. Declared
+directly (`(-invoke x a1 ... an)`) gives the same result as calling the value
+`(x a1 ... an)` for callable values across arbitrary argument counts (including
+21+ arguments), supports fixed, variadic, and overloaded host-type `extend-type`
+`IFn` implementations, and throws `No protocol method IFn/-invoke defined for
+this value` for plain functions and non-callable values without an `IFn`
+extension. Declared
 `defprotocol` methods and `reify` implementations dispatch fixed and overloaded
 methods with stable namespace-qualified keys. Marker and partial implementations
 retain protocol membership independently of method availability. Declarations
