@@ -2872,3 +2872,330 @@ Summary (deref-meta): 0/60 rows non-overlapping slower, 3/60 rows non-overlappin
 | `advanced` | `mix-rev` | `meta-var-ctor` | 500000 | 3.04 (2.90-3.76) | 3.11 (2.90-3.73) | 1.025x | overlap | 1.084x (slower) | 0.970x (faster) | 1.025x (slower) |
 
 - **Verdict:** Zero raw size growth (**0 of 63 grow raw** at `none`, `prepare`, or `advanced`; `63/63` shrink `-66 B` at `none`/`prepare` after restoring comments (`-390 B` at `c9d075ea`), `17/63` shrink `-1 B` to `-93 B` at `advanced`, `46/63` unchanged; zero ceilings raised), zero field-constness deoptimizations across 6 fixed-site probes plus a mixed `VarCell` probe, **`0/342` rows non-overlapping slower** across `var-call-cost.bb` (`0/150`), `apply-bench` (`0/132`), and `deref-meta` (`0/60`), and **`18/342` rows non-overlapping faster** (all `advanced` orders of `var-held-0..3` `1.63x`–`1.90x` faster, `deref-held-1` `1.70x`–`1.79x` faster, and `deref-var-const` `1.15x`–`1.67x` faster). Non-Var `deref` (`atom`, `delay`, `volatile`, `reduced`) has zero rows `>= 1.02x`.
+
+
+## Remaining post-construction cell field writes measurement & fixes (light-cljs-1227)
+
+Measured on `master` `cb6d41eae` (Node `v26.12.1`, Babashka `v1.13.230`) using `benchmarks/post-construction-writes.bb`, then applied targeted fixes only where V8 `--trace-deopt` or timing proved a real cost and zero size-ratchet fixtures grew raw.
+
+### Candidate audit on `master` `cb6d41eae`
+- **Dropped (already eliminated by `1222`/`1223`):** Var `makeVar.copy` -> `setMeta` (`a5-var-setmeta`: `0` field-constness deopts) and `definitionVar.meta` / `kindHooks.metaDeferred` (`d1-var-deferred-meta`: `0` field-constness deopts). `VarCell` fields are now symbol-keyed, initialized in the constructor, and use a constructor-only `varRoot` slot.
+- **Site `c` — `hashed(value, hash)` on constant literals:**
+  - **Constant vectors (`c1-hashed-vec-no-hash`):** Real cost shown — `7` field-constness deopts on `master` (`VectorCell`, `vectorConj`, `vectorAssoc`, `<anon>` x2) and `1.10x` / `1.16x` slowdowns on `c-vec-conj` / `c-vec-assoc` (`mix-fwd`) when a lazy constant vector initializes `hash$LKEY` via `rt$hashed` after hot vector readers warm up. **Fixed in `28c02ef30`** by passing the precomputed constant hash directly to `rt$vectorFromArray([...], h)` -> `makeVector(items, store, hash)` -> `vectorTrie(items, hash, slice)`.
+  - **Constant maps/lists/sets (`c3-hashed-map-list-set`):** `0` field-constness deopts from `hashed` in `[trigger]` (the `4` constness deopts reported are `KeywordCell` lazy hashing in `[init]`). **Measured, no change.**
+- **Site `e` — Public field setters and `UUIDCell` accessors:**
+  - **`UUIDCell` (`e1`/`e1b`):** Real cost shown — per-instance `Object.defineProperties(this, {uuid, __hash})` in `UUIDCell(uuid, hash)` made `uuid` creation ~`426`–`500 ns/op`, slowed `e-uuid-field` ~`20x` once `__hash` was mutated (`0.55` iso -> `10.72`/`11.73 ns/op` mixed), and slowed `e-uuid-eq` `1.21x` (`47.5 -> 57.3`/`57.5 ns/op`). **Fixed in `e9bfe3c47`** by moving `get uuid()`, `get __hash()`, and `set __hash(hash)` onto `uuidPrototype`.
+  - **Other public setters (`e2` Symbol/Keyword `.-meta`/`.-_hash`, `e3` Cons/List/EmptyList, `e4` LazySeq/ChunkedCons, `e5` Vector/Subvec `.-__hash`):** `e3` has `0` constness deopts (`0.98x`–`1.01x`), `e4` has `3` constness deopts on `ChunkedConsCell` (`0.99x`–`1.01x`), `e2` has `3` constness deopts (`meta`), `e5` has `5` constness deopts (`VectorCell`/`vectorConj`/`vectorAssoc`). All are explicit user JS-interop `set!` mutations on already-constructed cells (and `__hash`/`_hash` mutates the same slot as lazy hash caching). **Measured, no change.**
+- **Site `f` — `subvec` `v$LKEY` (`f1`) and `VectorCell` `callerTail$LKEY` (`f2`):** `0` field-constness deopts on both (`f1-subvec-v-field` and `f2-vec-callertail`). An ablation initializing `this.v$LKEY = v` in `SubvecCell` grew `OUT_DIR/js_runtime.js` by `+31 B` raw (`896,255 -> 896,286`) with no speedup (`f-subvec-create` `1.055x` iso/fwd, overlapping) and was reverted. **Measured, no change.**
+- **Site `z` — Lazy-cache controls (stay by design):** `z1-lazy-hash-vec-control` (`7` field-constness deopts; `z-vec-conj` `1.15x`, `z-vec-assoc` `1.18x`) and `z2-lazy-viewtrie-control` (`0` field-constness deopts). Measured only as controls; untouched by design.
+
+### Binaries and embedded-runtime proof
+- Both release binaries were built after `touch src/js_runtime.js build.rs`:
+  - Base (`master` `cb6d41eae`): `target/bench/light-cljs-master-cb6d41ea`, SHA-256 `aa55bc39a1189a104630e18060a1ee06da5fd275e3782808b748436d220f9e54` (`OUT_DIR/js_runtime.js` `896,268 B` raw).
+  - Branch (`e9bfe3c47`): `target/bench/light-cljs-branch-e9bfe3c4`, SHA-256 `36b52cbfd4586470d2efed8ca544512e437af994f2bc4b46c724950bd768a98c` (`OUT_DIR/js_runtime.js` `896,166 B` raw, **`-102 B`**, `215,543 B` `gzip -9 -n`).
+- Probe snippet `(ns t.p) (def v [1 2]) (def u (uuid "550e8400-e29b-41d4-a716-446655440000")) (js/console.log (pr-str [(hash v) (.-uuid u) (Object/hasOwn u "uuid")]))`:
+  - Base: `none` `908,022 B` (`Object.defineProperties(this, {uuid:` present), `advanced --pseudo-names` `112,543 B` (`rt$hashed(` present, `rt$vectorFromArray([1, 2], 1185709346)` absent), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" true]`.
+  - Branch: `none` `907,920 B` (`-102 B`, `Object.defineProperties(this, {uuid:` absent), `advanced --pseudo-names` `111,119 B` (`-1,424 B`, `rt$hashed(` absent, `rt$vectorFromArray([1, 2], 1185709346)` present), prints `[1185709346 "550e8400-e29b-41d4-a716-446655440000" false]`.
+
+### Part 1: V8 `--trace-deopt` probes (`master` `cb6d41eae` vs branch `e9bfe3c47`)
+`bb benchmarks/post-construction-writes.bb --check-deopts --light target/bench/light-cljs-branch-e9bfe3c4`: **`PASS: 0 field-constness deoptimizations across 7 fixed-site probes`** (`a1`–`a5`, `b2`, `c1`; both `advanced --pseudo-names` and `advanced`).
+
+| Probe | Site | Build | Base constness (other) | Branch constness (other) | Invalidated readers (constness) |
+|---|---|---|---:|---:|---|
+| `c1-hashed-vec-no-hash` | c | `advanced --pseudo-names` | **7** (0) | **0** (6) | Base: `<anon>` (TF) x2, `VectorCell` (M), `vectorAssoc` (M/TF), `vectorConj` (M/TF); Branch: **none** |
+| `c1-hashed-vec-no-hash` | c | `advanced` | **7** (0) | **0** (6) | Base: `<anon>` (TF) x2, `VectorCell` (M), `aC` (M/TF), `aj` (M/TF); Branch: **none** |
+| `c2-hashed-vec-with-hash` | c | `advanced --pseudo-names` | 0 (0) | 0 (0) | none |
+| `c3-hashed-map-list-set` | c | `advanced --pseudo-names` | 4 (51) | 4 (51) | `KeywordCell`, `freshKeyword`, `keyword`, `makeKeyword` (M; `[init]` lazy kw hash) |
+| `d1-var-deferred-meta` | d | `advanced --pseudo-names` | 0 (0) | 0 (0) | none |
+| `e1-uuid-hash-setter` | e | `advanced --pseudo-names` | 0 (0) | 0 (0) | none |
+| `e1b-uuid-hash-setter-hashed` | e | `advanced --pseudo-names` | 0 (0) | 0 (0) | none |
+| `e2-sym-kw-setters` | e | `advanced --pseudo-names` | 3 (0) | 3 (0) | `<anon>` (M), `meta` (M/TF) |
+| `e3-cons-list-emptylist-setters` | e | `advanced --pseudo-names` | 0 (24) | 0 (24) | none |
+| `e4-lazyseq-chunkedcons-setters` | e | `advanced --pseudo-names` | 3 (25) | 3 (25) | `<anon>` (TF), `ChunkedConsCell` (M/TF) |
+| `e5-vec-subvec-hash-setter` | e | `advanced --pseudo-names` | 5 (0) | 5 (0) | `VectorCell` (M), `vectorAssoc` (M/TF), `vectorConj` (M/TF) |
+| `f1-subvec-v-field` | f | `advanced --pseudo-names` | 0 (42) | 0 (42) | none |
+| `f2-vec-callertail` | f | `advanced --pseudo-names` | 0 (23) | 0 (23) | none |
+| `z1-lazy-hash-vec-control` | z | `advanced --pseudo-names` | 7 (0) | 7 (0) | `<anon>` (TF) x2, `VectorCell` (M), `vectorAssoc` (M/TF), `vectorConj` (M/TF) |
+| `z2-lazy-viewtrie-control` | z | `advanced --pseudo-names` | 0 (0) | 0 (0) | none |
+
+### Part 2a: Master-alone baseline timings (`cb6d41eae`, `advanced`, unreserved, 11 rounds)
+Run command: `bb benchmarks/post-construction-writes.bb --time-only --light target/bench/light-cljs-master-cb6d41ea --groups c-hashed,c-hashed-h,e-uuid,e-sym-kw,e-seq,f-subvec,f-callertail,z-ctrl --rounds 11` (1-min load `2.85 -> 3.21`, `36/36` checksums match).
+
+| Site | Case | Iso ns/op | Mix-fwd ctrl -> mix (ratio) | Mix-rev ctrl -> mix (ratio) |
+|---|---|---:|---:|---:|
+| c | `c-vec-meta` | 2.39 | 2.32 -> 2.33 (1.00x) | 2.34 -> 2.34 (1.00x) |
+| c | `c-vec-eq` | 32.11 | 31.19 -> 31.86 (1.02x) | 31.76 -> 31.80 (1.00x) |
+| c | `c-vec-conj` | 17.85 | 17.78 -> 19.59 (**1.10x**) | 15.96 -> 16.30 (1.02x) |
+| c | `c-vec-assoc` | 15.40 | 14.60 -> 16.91 (**1.16x**) | 14.89 -> 14.83 (1.00x) |
+| c | `c-vec-nth` | 2.64 | 2.63 -> 2.65 (1.01x) | 2.64 -> 2.69 (1.02x) |
+| c | `c-vec-hash` | 2.09 | 2.09 -> 1.99 (0.95x) | 2.07 -> 2.02 (0.97x) |
+| e | `e-uuid-eq` | 46.89 | 47.49 -> 57.28 (**1.21x**) | 47.46 -> 57.54 (**1.21x**) |
+| e | `e-uuid-field` | 0.55 | 10.72 -> 11.73 (**1.09x**) | 10.77 -> 11.51 (**1.07x**) |
+| e | `e-sym-eq` | 5.48 | 5.44 -> 5.53 (1.02x) | 6.00 -> 7.16 (1.19x) |
+| e | `e-sym-meta` | 2.45 | 2.33 -> 2.54 (1.09x) | 2.35 -> 2.32 (0.99x) |
+| e | `e-sym-name` | 4.34 | 4.47 -> 4.43 (0.99x) | 5.21 -> 5.19 (1.00x) |
+| e | `e-kw-eq` | 5.49 | 7.15 -> 7.13 (1.00x) | 5.51 -> 6.63 (1.20x) |
+| e | `e-kw-name` | 4.11 | 4.93 -> 4.97 (1.01x) | 4.25 -> 4.24 (1.00x) |
+| e | `e-cons-first` | 1.64 | 1.65 -> 1.66 (1.00x) | 2.65 -> 2.59 (0.98x) |
+| e | `e-cons-meta` | 1.95 | 1.91 -> 1.93 (1.01x) | 2.21 -> 2.21 (1.00x) |
+| e | `e-list-first` | 1.65 | 1.93 -> 1.94 (1.01x) | 2.36 -> 2.35 (1.00x) |
+| e | `e-lazy-first` | 2.23 | 2.77 -> 2.76 (1.00x) | 2.35 -> 2.36 (1.01x) |
+| e | `e-lazy-meta` | 1.96 | 2.20 -> 2.21 (1.01x) | 1.93 -> 1.94 (1.01x) |
+| e | `e-ccons-first` | 2.65 | 3.47 -> 3.43 (0.99x) | 2.61 -> 2.64 (1.01x) |
+| f | `f-subvec-create` | 12.24 | 10.45 -> 10.32 (0.99x) | 11.01 -> 11.77 (1.07x) |
+| f | `f-subvec-nested` | 12.43 | 13.61 -> 13.57 (1.00x) | 10.24 -> 10.90 (1.07x) |
+| f | `f-subvec-v` | 0.54 | 0.70 -> 0.69 (0.99x) | 0.55 -> 0.55 (1.00x) |
+| f | `f-subvec-nth` | 4.87 | 4.82 -> 4.80 (1.00x) | 4.79 -> 4.80 (1.00x) |
+| f | `f-subvec-meta` | 2.40 | 2.36 -> 2.36 (1.00x) | 2.32 -> 2.34 (1.01x) |
+| f | `f-subvec-eq` | 201.5 | 198.0 -> 197.7 (1.00x) | 206.5 -> 204.7 (0.99x) |
+| f | `f-ct-eq` | 32.43 | 31.39 -> 31.77 (1.01x) | 31.99 -> 32.15 (1.01x) |
+| f | `f-ct-hash` | 2.06 | 1.90 -> 1.91 (1.00x) | 1.98 -> 1.93 (0.97x) |
+| f | `f-ct-conj` | 16.90 | 17.70 -> 17.78 (1.00x) | 19.65 -> 21.01 (1.07x) |
+| f | `f-ct-assoc` | 15.33 | 14.56 -> 14.79 (1.02x) | 17.00 -> 17.15 (1.01x) |
+| f | `f-ct-nth` | 2.64 | 2.64 -> 2.62 (0.99x) | 2.66 -> 2.80 (1.05x) |
+| f | `f-ct-apply` | 52.40 | 52.16 -> 53.65 (1.03x) | 52.70 -> 52.64 (1.00x) |
+| f | `f-ct-vec` | 4.26 | 4.22 -> 4.27 (1.01x) | 4.27 -> 4.31 (1.01x) |
+| z | `z-vec-meta` | 2.40 | 2.34 -> 2.37 (1.01x) | 2.36 -> 2.35 (0.99x) |
+| z | `z-vec-eq` | 31.78 | 32.33 -> 31.65 (0.98x) | 31.69 -> 31.61 (1.00x) |
+| z | `z-vec-conj` | 16.90 | 17.93 -> 20.58 (**1.15x**) | 17.27 -> 17.70 (1.03x) |
+| z | `z-vec-assoc` | 15.27 | 14.63 -> 17.22 (**1.18x**) | 15.46 -> 15.24 (0.99x) |
+
+### Size ratchet: all 63 fixtures (`master` `cb6d41eae` -> branch `e9bfe3c47`)
+**0 of 63 grow raw** at `none`, `prepare`, or `advanced` (zero ceilings raised). All `63/63` shrink **`-102 B`** raw at `none` and `prepare`; at `advanced`, `30/63` shrink **`-14 B` to `-84 B`** raw and `33/63` are byte-identical (`0 B`).
+
+| Fixture | `none` bytes (delta) | `prepare` bytes (delta) | `advanced` bytes (delta) | Ceilings (`none`/`prep`/`adv`) |
+|---|---:|---:|---:|---:|
+| `console-log-sum` | 907,658 -> 907,556 (-102) | 907,658 -> 907,556 (-102) | 151 (0) | 912,000 / 912,000 / 200 |
+| `println-hi` | 907,545 -> 907,443 (-102) | 907,545 -> 907,443 (-102) | 6,100 (0) | 912,000 / 912,000 / 6,200 |
+| `vector-printed` | 907,570 -> 907,468 (-102) | 907,570 -> 907,468 (-102) | 14,794 -> 14,730 (-64) | 912,000 / 912,000 / 14,900 |
+| `map-printed` | 907,573 -> 907,471 (-102) | 907,573 -> 907,471 (-102) | 23,539 (0) | 912,000 / 912,000 / 23,700 |
+| `seq-pipeline` | 907,889 -> 907,787 (-102) | 907,889 -> 907,787 (-102) | 52,068 (0) | 912,000 / 912,000 / 52,300 |
+| `add` | 907,498 -> 907,396 (-102) | 907,498 -> 907,396 (-102) | 19 (0) | 912,000 / 912,000 / 100 |
+| `rest-fn` | 907,826 -> 907,724 (-102) | 907,826 -> 907,724 (-102) | 18,488 (0) | 912,000 / 912,000 / 18,600 |
+| `keyword-case` | 908,110 -> 908,008 (-102) | 908,110 -> 908,008 (-102) | 4,886 (0) | 912,000 / 912,000 / 5,000 |
+| `record-protocol` | 908,407 -> 908,305 (-102) | 908,407 -> 908,305 (-102) | 6,715 (0) | 912,000 / 912,000 / 7,100 |
+| `pure-defs` | 908,898 -> 908,796 (-102) | 908,820 -> 908,718 (-102) | 6,646 (0) | 913,000 / 913,000 / 7,000 |
+| `keyword-lookups` | 908,572 -> 908,470 (-102) | 908,572 -> 908,470 (-102) | 68,231 -> 68,208 (-23) | 913,000 / 913,000 / 68,600 |
+| `constant-literals` | 908,379 -> 908,277 (-102) | 908,379 -> 908,277 (-102) | 46,870 (0) | 912,000 / 912,000 / 47,200 |
+| `constant-lookups` | 908,742 -> 908,640 (-102) | 908,742 -> 908,640 (-102) | 5,337 (0) | 913,000 / 913,000 / 5,400 |
+| `three-records` | 910,416 -> 910,314 (-102) | 910,416 -> 910,314 (-102) | 6,708 (0) | 914,000 / 914,000 / 7,100 |
+| `eight-records` | 918,533 -> 918,431 (-102) | 918,533 -> 918,431 (-102) | 49,607 -> 49,593 (-14) | 923,000 / 923,000 / 50,000 |
+| `constant-keys` | 908,590 -> 908,488 (-102) | 908,590 -> 908,488 (-102) | 88,923 -> 88,906 (-17) | 913,000 / 913,000 / 89,300 |
+| `event-maps` | 908,112 -> 908,010 (-102) | 908,112 -> 908,010 (-102) | 66,165 (0) | 912,000 / 912,000 / 66,500 |
+| `vector-only` | 907,697 -> 907,595 (-102) | 907,697 -> 907,595 (-102) | 7,568 -> 7,506 (-62) | 912,000 / 912,000 / 7,600 |
+| `keyword-only` | 907,665 -> 907,563 (-102) | 907,665 -> 907,563 (-102) | 4,819 (0) | 912,000 / 912,000 / 4,900 |
+| `map-only` | 907,703 -> 907,601 (-102) | 907,703 -> 907,601 (-102) | 16,571 (0) | 912,000 / 912,000 / 16,700 |
+| `atom-str` | 907,713 -> 907,611 (-102) | 907,713 -> 907,611 (-102) | 5,697 (0) | 912,000 / 912,000 / 5,800 |
+| `set-only` | 907,734 -> 907,632 (-102) | 907,734 -> 907,632 (-102) | 9,638 (0) | 912,000 / 912,000 / 9,700 |
+| `mapv-count` | 907,725 -> 907,623 (-102) | 907,725 -> 907,623 (-102) | 68,170 -> 68,106 (-64) | 912,000 / 912,000 / 68,600 |
+| `raw-js` | 908,452 -> 908,350 (-102) | 908,452 -> 908,350 (-102) | 26 (0) | 912,000 / 912,000 / 100 |
+| `multi-arity` | 910,266 -> 910,164 (-102) | 910,266 -> 910,164 (-102) | 312 (0) | 914,000 / 914,000 / 400 |
+| `closed-params` | 909,952 -> 909,850 (-102) | 909,952 -> 909,850 (-102) | 18,886 -> 18,822 (-64) | 914,000 / 914,000 / 19,300 |
+| `debug-logging` | 908,711 -> 908,609 (-102) | 908,711 -> 908,609 (-102) | 31 (0) | 913,000 / 913,000 / 100 |
+| `local-arities` | 910,724 -> 910,622 (-102) | 910,724 -> 910,622 (-102) | 486 (0) | 915,000 / 915,000 / 500 |
+| `callbacks` | 909,398 -> 909,296 (-102) | 909,398 -> 909,296 (-102) | 70,777 -> 70,763 (-14) | 913,000 / 913,000 / 71,400 |
+| `protocol-params` | 910,675 -> 910,573 (-102) | 910,675 -> 910,573 (-102) | 80,169 -> 80,155 (-14) | 915,000 / 915,000 / 80,800 |
+| `defmulti` | 908,223 -> 908,121 (-102) | 908,223 -> 908,121 (-102) | 20,473 (0) | 912,000 / 912,000 / 20,600 |
+| `extended-classes` | 908,824 -> 908,722 (-102) | 908,824 -> 908,722 (-102) | 69,694 -> 69,677 (-17) | 913,000 / 913,000 / 71,000 |
+| `features` | 926,466 -> 926,364 (-102) | 926,466 -> 926,364 (-102) | 150,027 -> 150,010 (-17) | 930,000 / 930,000 / 151,000 |
+| `features-direct` | 925,657 -> 925,555 (-102) | 925,657 -> 925,555 (-102) | 149,637 -> 149,620 (-17) | 930,000 / 930,000 / 150,000 |
+| `loadable-site` | 908,768 -> 908,666 (-102) | 908,638 -> 908,536 (-102) | 923 (0) | 913,000 / 913,000 / 1,000 |
+| `direct-site` | 908,200 -> 908,098 (-102) | 908,200 -> 908,098 (-102) | 272 (0) | 912,000 / 912,000 / 300 |
+| `cljs-test-require` | 999,225 -> 999,123 (-102) | 941,002 -> 940,900 (-102) | 165 (0) | 1,003,000 / 945,000 / 200 |
+| `cljs-test-one` | 1,002,717 -> 1,002,615 (-102) | 959,753 -> 959,651 (-102) | 160,366 -> 160,310 (-56) | 1,007,000 / 964,000 / 160,900 |
+| `cljs-pprint-only` | 1,383,211 -> 1,383,109 (-102) | 1,383,211 -> 1,383,109 (-102) | 197,277 -> 197,263 (-14) | 1,394,000 / 1,394,000 / 197,900 |
+| `cljs-pprint-format` | 1,382,816 -> 1,382,714 (-102) | 1,382,816 -> 1,382,714 (-102) | 254,616 -> 254,532 (-84) | 1,394,000 / 1,394,000 / 255,300 |
+| `cljs-math-basic` | 952,564 -> 952,462 (-102) | 914,719 -> 914,617 (-102) | 28,411 (0) | 957,000 / 919,000 / 29,000 |
+| `cljs-math-require` | 952,420 -> 952,318 (-102) | 912,525 -> 912,423 (-102) | 156 (0) | 956,000 / 917,000 / 200 |
+| `clojure-core-protocols` | 909,869 -> 909,767 (-102) | 909,869 -> 909,767 (-102) | 69,183 -> 69,169 (-14) | 914,000 / 914,000 / 69,600 |
+| `clojure-datafy` | 912,039 -> 911,937 (-102) | 912,039 -> 911,937 (-102) | 84,530 -> 84,516 (-14) | 916,000 / 916,000 / 85,000 |
+| `clojure-datafy-require` | 911,757 -> 911,655 (-102) | 911,157 -> 911,055 (-102) | 159 (0) | 916,000 / 915,000 / 200 |
+| `clojure-zip` | 927,724 -> 927,622 (-102) | 914,781 -> 914,679 (-102) | 103,980 -> 103,913 (-67) | 932,000 / 919,000 / 104,500 |
+| `clojure-data` | 948,472 -> 948,370 (-102) | 930,407 -> 930,305 (-102) | 132,445 -> 132,422 (-23) | 952,000 / 934,000 / 133,000 |
+| `std-all-five` | 1,019,309 -> 1,019,207 (-102) | 949,730 -> 949,628 (-102) | 155,028 -> 154,955 (-73) | 1,023,000 / 954,000 / 155,700 |
+| `seq-to-map-destructuring` | 908,824 -> 908,722 (-102) | 908,824 -> 908,722 (-102) | 57,730 (0) | 913,000 / 913,000 / 58,000 |
+| `record-dissoc-with-into` | 910,209 -> 910,107 (-102) | 910,209 -> 910,107 (-102) | 128,320 -> 128,303 (-17) | 914,000 / 914,000 / 128,900 |
+| `var-extend-only` | 908,212 -> 908,110 (-102) | 908,212 -> 908,110 (-102) | 5,277 (0) | 912,000 / 912,000 / 5,400 |
+| `vary-meta-as-value` | 908,081 -> 907,979 (-102) | 908,081 -> 907,979 (-102) | 68,363 -> 68,296 (-67) | 912,000 / 912,000 / 68,900 |
+| `vary-meta-many-sites` | 909,887 -> 909,785 (-102) | 909,887 -> 909,785 (-102) | 74,328 -> 74,305 (-23) | 914,000 / 914,000 / 74,900 |
+| `vary-meta-dead-assoc-fn` | 909,306 -> 909,204 (-102) | 909,306 -> 909,204 (-102) | 78,634 -> 78,611 (-23) | 913,000 / 913,000 / 79,300 |
+| `implements-with-meta-both-branches` | 908,338 -> 908,236 (-102) | 908,338 -> 908,236 (-102) | 65,944 -> 65,927 (-17) | 912,000 / 912,000 / 66,500 |
+| `implements-with-meta-fn-param` | 908,650 -> 908,548 (-102) | 908,650 -> 908,548 (-102) | 78,742 -> 78,678 (-64) | 913,000 / 913,000 / 79,000 |
+| `remove-2arity-list` | 907,802 -> 907,700 (-102) | 907,802 -> 907,700 (-102) | 23,420 (0) | 912,000 / 912,000 / 23,600 |
+| `filter-2arity-list` | 907,802 -> 907,700 (-102) | 907,802 -> 907,700 (-102) | 23,295 (0) | 912,000 / 912,000 / 23,400 |
+| `filter-both-arities` | 907,990 -> 907,888 (-102) | 907,990 -> 907,888 (-102) | 68,208 -> 68,144 (-64) | 912,000 / 912,000 / 69,000 |
+| `filter-1arity-only` | 907,863 -> 907,761 (-102) | 907,863 -> 907,761 (-102) | 67,406 -> 67,342 (-64) | 912,000 / 912,000 / 68,000 |
+| `filter-as-value` | 907,954 -> 907,852 (-102) | 907,954 -> 907,852 (-102) | 75,743 -> 75,676 (-67) | 912,000 / 912,000 / 77,000 |
+| `disj-with-meta-all-types` | 910,807 -> 910,705 (-102) | 910,807 -> 910,705 (-102) | 188,750 -> 188,729 (-21) | 914,000 / 914,000 / 189,100 |
+| `literal-var-direct` | 908,432 -> 908,330 (-102) | 908,432 -> 908,330 (-102) | 196 (0) | 912,000 / 912,000 / 200 |
+
+### Part 2b: Head-to-head timing comparison (`cb6d41eae` vs `e9bfe3c47`, unreserved, 11 alternated rounds)
+Run command: `bb benchmarks/post-construction-writes.bb --time-only --base target/bench/light-cljs-master-cb6d41ea --branch target/bench/light-cljs-branch-e9bfe3c4 --groups c-hashed,c-hashed-h,e-uuid,e-uuid-h,b-sv --rounds 11` (1-min load average, unreserved: compile `3.39`, run `3.28 -> 3.34`; `19/19` checksums identical across base, branch, levels, modes, and rounds). Covers every value kind passing through the modified helpers (`makeVector`/`vectorTrie`/`vectorFromArray`: plain small & large vectors, constant vectors, `subvec`; `UUIDCell`: create, `=`, `.-uuid`, `hash`).
+
+Summary: **`0/114` rows non-overlapping slower**, **`16/114` rows non-overlapping faster** (all `e-uuid-create` `9.4x`–`40.0x` faster, all `e-uuid-eq` `1.52x`–`5.26x` faster, and all mixed `e-uuid-field` `1.36x`–`20.7x` faster).
+
+#### Level `none` — `iso` (unreserved, 11 alternated rounds)
+| Site | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? |
+|---|---|---:|---:|---:|---:|---|
+| b | `b-sv-meta` | 2000000 | 38.92 (37.06-40.51) | 38.76 (36.76-42.39) | 0.996x | overlap |
+| b | `b-sv-with-meta-nil` | 1000000 | 55.16 (53.00-58.22) | 54.92 (53.08-60.95) | 0.996x | overlap |
+| b | `b-sv-hash` | 1000000 | 37.82 (36.79-41.50) | 38.85 (36.69-46.42) | 1.027x | overlap |
+| b | `b-sv-eq` | 300000 | 241.6 (232.0-255.5) | 244.7 (232.6-261.6) | 1.013x | overlap |
+| b | `b-sv-nth` | 2000000 | 49.03 (47.34-51.39) | 50.27 (46.57-51.69) | 1.025x | overlap |
+| b | `b-sv-count` | 2000000 | 38.46 (36.15-42.57) | 37.52 (36.39-39.05) | 0.976x | overlap |
+| b | `b-sv-reduce` | 300000 | 55.70 (55.02-62.25) | 55.69 (54.51-63.33) | 1.000x | overlap |
+| c | `c-vec-meta` | 2000000 | 38.28 (36.72-42.17) | 38.42 (36.50-41.81) | 1.003x | overlap |
+| c | `c-vec-eq` | 500000 | 68.82 (66.41-79.81) | 68.15 (65.74-76.12) | 0.990x | overlap |
+| c | `c-vec-conj` | 500000 | 58.61 (55.93-65.32) | 59.08 (56.41-64.82) | 1.008x | overlap |
+| c | `c-vec-assoc` | 500000 | 57.64 (55.22-63.19) | 56.36 (55.07-59.17) | 0.978x | overlap |
+| c | `c-vec-nth` | 2000000 | 46.78 (44.76-49.23) | 46.71 (45.09-50.64) | 0.999x | overlap |
+| c | `c-vec-hash` | 1000000 | 37.69 (36.53-43.13) | 37.88 (37.16-40.59) | 1.005x | overlap |
+| c | `c-vec-build-small` | 500000 | 57.57 (55.03-63.56) | 58.02 (55.47-63.05) | 1.008x | overlap |
+| c | `c-vec-build-large` | 100000 | 701.9 (657.2-769.9) | 677.3 (648.2-753.7) | 0.965x | overlap |
+| e | `e-uuid-eq` | 1000000 | 109.6 (105.0-116.4) | 62.30 (61.39-66.21) | **0.569x** | faster (no overlap) |
+| e | `e-uuid-field` | 1000000 | 30.92 (29.30-32.63) | 30.44 (29.54-33.39) | 0.985x | overlap |
+| e | `e-uuid-create` | 200000 | 500.5 (457.3-543.7) | 49.82 (48.92-56.16) | **0.100x** | faster (no overlap) |
+| e | `e-uuid-hash` | 1000000 | 58.35 (57.08-61.19) | 58.21 (56.60-61.24) | 0.998x | overlap |
+
+#### Level `none` — `mix-fwd` (unreserved, 11 alternated rounds)
+| Site | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? |
+|---|---|---:|---:|---:|---:|---|
+| b | `b-sv-meta` | 2000000 | 38.98 (36.85-40.66) | 39.50 (37.09-41.82) | 1.013x | overlap |
+| b | `b-sv-with-meta-nil` | 1000000 | 56.39 (54.91-57.17) | 56.98 (55.45-60.56) | 1.010x | overlap |
+| b | `b-sv-hash` | 1000000 | 38.22 (36.44-41.60) | 39.00 (36.89-40.90) | 1.021x | overlap |
+| b | `b-sv-eq` | 300000 | 242.1 (235.3-282.1) | 252.2 (234.7-267.9) | 1.042x | overlap |
+| b | `b-sv-nth` | 2000000 | 49.96 (47.52-55.43) | 50.45 (47.29-52.69) | 1.010x | overlap |
+| b | `b-sv-count` | 2000000 | 38.81 (36.50-41.57) | 37.62 (36.50-41.44) | 0.969x | overlap |
+| b | `b-sv-reduce` | 300000 | 57.83 (55.18-65.16) | 56.90 (55.55-63.36) | 0.984x | overlap |
+| c | `c-vec-meta` | 2000000 | 39.02 (36.33-40.89) | 38.19 (36.96-41.06) | 0.979x | overlap |
+| c | `c-vec-eq` | 500000 | 66.87 (65.04-71.90) | 68.11 (65.01-74.83) | 1.019x | overlap |
+| c | `c-vec-conj` | 500000 | 58.27 (54.62-62.26) | 58.00 (55.72-66.52) | 0.995x | overlap |
+| c | `c-vec-assoc` | 500000 | 57.65 (53.59-64.64) | 59.06 (54.13-62.08) | 1.025x | overlap |
+| c | `c-vec-nth` | 2000000 | 48.37 (45.73-54.00) | 47.03 (45.66-50.90) | 0.972x | overlap |
+| c | `c-vec-hash` | 1000000 | 37.96 (36.63-42.08) | 38.66 (36.92-42.88) | 1.018x | overlap |
+| c | `c-vec-build-small` | 500000 | 55.74 (55.02-63.42) | 57.73 (55.38-61.86) | 1.036x | overlap |
+| c | `c-vec-build-large` | 100000 | 677.1 (656.1-787.9) | 692.1 (650.8-742.5) | 1.022x | overlap |
+| e | `e-uuid-eq` | 1000000 | 118.0 (113.3-125.4) | 77.53 (75.78-85.74) | **0.657x** | faster (no overlap) |
+| e | `e-uuid-field` | 1000000 | 43.05 (41.46-45.78) | 30.83 (29.22-34.46) | **0.716x** | faster (no overlap) |
+| e | `e-uuid-create` | 200000 | 489.2 (453.8-510.7) | 52.44 (50.66-58.91) | **0.107x** | faster (no overlap) |
+| e | `e-uuid-hash` | 1000000 | 57.67 (56.60-61.18) | 58.40 (55.92-63.84) | 1.013x | overlap |
+
+#### Level `none` — `mix-rev` (unreserved, 11 alternated rounds)
+| Site | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? |
+|---|---|---:|---:|---:|---:|---|
+| b | `b-sv-meta` | 2000000 | 37.77 (36.67-40.45) | 37.99 (36.44-40.13) | 1.006x | overlap |
+| b | `b-sv-with-meta-nil` | 1000000 | 55.95 (54.56-60.54) | 56.63 (54.56-60.26) | 1.012x | overlap |
+| b | `b-sv-hash` | 1000000 | 37.97 (36.44-43.30) | 39.02 (36.62-41.79) | 1.028x | overlap |
+| b | `b-sv-eq` | 300000 | 244.8 (233.6-264.4) | 248.3 (233.4-264.0) | 1.014x | overlap |
+| b | `b-sv-nth` | 2000000 | 48.79 (46.77-50.42) | 48.94 (47.38-51.99) | 1.003x | overlap |
+| b | `b-sv-count` | 2000000 | 38.35 (36.48-42.02) | 37.44 (36.67-41.04) | 0.976x | overlap |
+| b | `b-sv-reduce` | 300000 | 55.20 (53.27-62.84) | 56.10 (53.79-65.03) | 1.016x | overlap |
+| c | `c-vec-meta` | 2000000 | 37.86 (37.13-42.20) | 38.47 (37.13-39.10) | 1.016x | overlap |
+| c | `c-vec-eq` | 500000 | 68.19 (66.43-75.19) | 68.22 (65.10-76.09) | 1.000x | overlap |
+| c | `c-vec-conj` | 500000 | 56.71 (55.13-60.76) | 57.02 (55.56-64.87) | 1.005x | overlap |
+| c | `c-vec-assoc` | 500000 | 57.13 (54.74-59.12) | 57.12 (56.01-63.05) | 1.000x | overlap |
+| c | `c-vec-nth` | 2000000 | 48.75 (45.94-50.84) | 46.54 (45.42-48.15) | 0.955x | overlap |
+| c | `c-vec-hash` | 1000000 | 37.67 (36.39-40.55) | 38.26 (36.61-42.60) | 1.015x | overlap |
+| c | `c-vec-build-small` | 500000 | 56.56 (54.57-59.28) | 56.76 (54.61-58.36) | 1.004x | overlap |
+| c | `c-vec-build-large` | 100000 | 680.6 (652.5-746.6) | 673.2 (653.8-718.8) | 0.989x | overlap |
+| e | `e-uuid-eq` | 1000000 | 108.8 (105.8-115.4) | 64.10 (61.34-69.69) | **0.589x** | faster (no overlap) |
+| e | `e-uuid-field` | 1000000 | 42.53 (41.11-49.93) | 31.17 (29.53-35.47) | **0.733x** | faster (no overlap) |
+| e | `e-uuid-create` | 200000 | 481.5 (447.9-517.5) | 49.54 (46.93-54.10) | **0.103x** | faster (no overlap) |
+| e | `e-uuid-hash` | 1000000 | 58.19 (55.98-61.61) | 58.93 (56.34-63.46) | 1.013x | overlap |
+
+#### Level `advanced` — `iso` (unreserved, 11 alternated rounds)
+| Site | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? |
+|---|---|---:|---:|---:|---:|---|
+| b | `b-sv-meta` | 2000000 | 2.30 (2.13-2.54) | 2.28 (2.13-2.40) | 0.994x | overlap |
+| b | `b-sv-with-meta-nil` | 1000000 | 7.97 (7.63-9.20) | 7.88 (7.56-9.03) | 0.989x | overlap |
+| b | `b-sv-hash` | 1000000 | 2.04 (1.90-2.13) | 2.04 (1.89-2.27) | 1.000x | overlap |
+| b | `b-sv-eq` | 300000 | 203.1 (194.1-235.1) | 198.8 (192.2-216.1) | 0.979x | overlap |
+| b | `b-sv-nth` | 2000000 | 4.77 (4.68-4.92) | 4.76 (4.56-4.90) | 0.999x | overlap |
+| b | `b-sv-count` | 2000000 | 1.60 (1.51-1.87) | 1.57 (1.48-1.67) | 0.981x | overlap |
+| b | `b-sv-reduce` | 300000 | 15.22 (14.21-16.46) | 15.92 (14.68-18.58) | 1.046x | overlap |
+| c | `c-vec-meta` | 2000000 | 2.38 (2.20-2.62) | 2.36 (2.14-2.79) | 0.991x | overlap |
+| c | `c-vec-eq` | 500000 | 30.71 (29.99-32.75) | 31.52 (29.08-34.93) | 1.027x | overlap |
+| c | `c-vec-conj` | 500000 | 17.17 (15.96-21.27) | 17.32 (16.11-21.25) | 1.009x | overlap |
+| c | `c-vec-assoc` | 500000 | 14.87 (14.46-15.47) | 14.92 (14.21-15.37) | 1.003x | overlap |
+| c | `c-vec-nth` | 2000000 | 2.53 (2.36-2.93) | 2.53 (2.39-2.99) | 1.000x | overlap |
+| c | `c-vec-hash` | 1000000 | 2.02 (1.90-2.31) | 1.98 (1.89-2.21) | 0.982x | overlap |
+| c | `c-vec-build-small` | 500000 | 10.47 (9.93-12.35) | 10.56 (10.10-11.91) | 1.009x | overlap |
+| c | `c-vec-build-large` | 100000 | 473.7 (453.8-500.3) | 480.5 (455.0-523.0) | 1.014x | overlap |
+| e | `e-uuid-eq` | 1000000 | 45.49 (44.12-52.91) | 8.62 (8.35-12.32) | **0.190x** | faster (no overlap) |
+| e | `e-uuid-field` | 1000000 | 0.53 (0.50-0.65) | 0.55 (0.50-0.63) | 1.039x | overlap |
+| e | `e-uuid-create` | 200000 | 426.0 (418.5-469.4) | 12.16 (11.47-14.30) | **0.029x** | faster (no overlap) |
+| e | `e-uuid-hash` | 1000000 | 6.30 (5.98-6.98) | 6.29 (5.94-7.17) | 0.999x | overlap |
+
+#### Level `advanced` — `mix-fwd` (unreserved, 11 alternated rounds)
+| Site | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? |
+|---|---|---:|---:|---:|---:|---|
+| b | `b-sv-meta` | 2000000 | 2.19 (2.10-2.40) | 2.24 (2.10-2.61) | 1.024x | overlap |
+| b | `b-sv-with-meta-nil` | 1000000 | 7.94 (7.76-8.95) | 8.11 (7.80-9.09) | 1.022x | overlap |
+| b | `b-sv-hash` | 1000000 | 1.91 (1.85-2.39) | 1.91 (1.89-2.43) | 0.998x | overlap |
+| b | `b-sv-eq` | 300000 | 187.6 (183.3-210.6) | 194.6 (185.9-204.2) | 1.038x | overlap |
+| b | `b-sv-nth` | 2000000 | 4.68 (4.60-4.90) | 4.72 (4.63-5.22) | 1.007x | overlap |
+| b | `b-sv-count` | 2000000 | 1.62 (1.50-1.68) | 1.64 (1.59-1.80) | 1.013x | overlap |
+| b | `b-sv-reduce` | 300000 | 16.25 (15.54-18.83) | 16.37 (15.96-18.08) | 1.007x | overlap |
+| c | `c-vec-meta` | 2000000 | 2.28 (2.11-2.61) | 2.18 (2.10-2.39) | 0.953x | overlap |
+| c | `c-vec-eq` | 500000 | 31.39 (30.38-36.16) | 31.03 (29.22-32.72) | 0.989x | overlap |
+| c | `c-vec-conj` | 500000 | 20.47 (18.29-23.69) | 19.72 (18.31-24.25) | 0.964x | overlap |
+| c | `c-vec-assoc` | 500000 | 16.39 (15.98-19.65) | 16.27 (15.74-18.33) | 0.993x | overlap |
+| c | `c-vec-nth` | 2000000 | 2.56 (2.46-2.93) | 2.61 (2.55-2.91) | 1.017x | overlap |
+| c | `c-vec-hash` | 1000000 | 1.78 (1.76-2.05) | 1.90 (1.76-2.18) | 1.065x | overlap |
+| c | `c-vec-build-small` | 500000 | 9.51 (9.13-11.68) | 9.58 (9.03-11.28) | 1.007x | overlap |
+| c | `c-vec-build-large` | 100000 | 465.2 (452.5-558.4) | 478.0 (458.9-552.5) | 1.027x | overlap |
+| e | `e-uuid-eq` | 1000000 | 55.68 (52.98-58.96) | 16.43 (16.03-18.43) | **0.295x** | faster (no overlap) |
+| e | `e-uuid-field` | 1000000 | 11.05 (10.36-11.84) | 0.54 (0.49-0.66) | **0.049x** | faster (no overlap) |
+| e | `e-uuid-create` | 200000 | 425.2 (415.1-451.3) | 15.95 (14.12-20.49) | **0.038x** | faster (no overlap) |
+| e | `e-uuid-hash` | 1000000 | 6.21 (5.97-6.91) | 6.25 (6.01-6.71) | 1.008x | overlap |
+
+#### Level `advanced` — `mix-rev` (unreserved, 11 alternated rounds)
+| Site | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? |
+|---|---|---:|---:|---:|---:|---|
+| b | `b-sv-meta` | 2000000 | 2.29 (2.16-2.64) | 2.31 (2.26-2.42) | 1.007x | overlap |
+| b | `b-sv-with-meta-nil` | 1000000 | 7.82 (7.74-9.11) | 7.96 (7.75-8.21) | 1.018x | overlap |
+| b | `b-sv-hash` | 1000000 | 1.89 (1.74-2.23) | 1.87 (1.76-1.95) | 0.994x | overlap |
+| b | `b-sv-eq` | 300000 | 198.8 (188.9-216.8) | 195.8 (185.5-212.1) | 0.985x | overlap |
+| b | `b-sv-nth` | 2000000 | 4.76 (4.61-5.22) | 4.82 (4.61-5.15) | 1.013x | overlap |
+| b | `b-sv-count` | 2000000 | 1.57 (1.50-1.79) | 1.59 (1.49-1.67) | 1.012x | overlap |
+| b | `b-sv-reduce` | 300000 | 15.64 (14.33-17.52) | 15.25 (14.21-15.89) | 0.975x | overlap |
+| c | `c-vec-meta` | 2000000 | 2.30 (2.14-2.53) | 2.35 (2.26-2.54) | 1.023x | overlap |
+| c | `c-vec-eq` | 500000 | 31.54 (30.62-35.68) | 31.34 (30.34-34.17) | 0.994x | overlap |
+| c | `c-vec-conj` | 500000 | 15.97 (15.62-18.21) | 16.81 (15.38-19.46) | 1.053x | overlap |
+| c | `c-vec-assoc` | 500000 | 14.36 (14.09-16.35) | 14.45 (13.94-16.88) | 1.006x | overlap |
+| c | `c-vec-nth` | 2000000 | 2.62 (2.51-3.15) | 2.74 (2.59-3.04) | 1.047x | overlap |
+| c | `c-vec-hash` | 1000000 | 1.86 (1.74-2.20) | 1.86 (1.79-2.10) | 1.002x | overlap |
+| c | `c-vec-build-small` | 500000 | 9.49 (9.02-11.53) | 12.03 (9.17-13.87) | 1.267x | overlap |
+| c | `c-vec-build-large` | 100000 | 474.1 (450.9-545.6) | 480.1 (456.0-530.1) | 1.013x | overlap |
+| e | `e-uuid-eq` | 1000000 | 55.65 (53.40-60.50) | 17.36 (16.68-20.31) | **0.312x** | faster (no overlap) |
+| e | `e-uuid-field` | 1000000 | 10.78 (10.28-13.05) | 0.52 (0.49-0.66) | **0.048x** | faster (no overlap) |
+| e | `e-uuid-create` | 200000 | 439.1 (410.4-459.3) | 10.97 (10.50-12.74) | **0.025x** | faster (no overlap) |
+| e | `e-uuid-hash` | 1000000 | 6.21 (5.91-7.12) | 6.32 (6.09-7.45) | 1.018x | overlap |
+
+#### Rows `>= 1.02x` slower (`20/114`, all overlapping)
+Note on `c-vec-build-small` (`advanced` `mix-rev` `1.267x`, `9.49` vs `12.03 ns/op`, overlapping `9.02-11.53` vs `9.17-13.87`): V8 `--trace-turbo-inlining` confirmed `base` and `branch` inline `makeVector`, `vectorTrie`, and `VectorCell` identically (`10.03` vs `10.04 ns/op` under isolated trace); the `mix-rev` spread comes from minor-GC Scavenge phase variance in the allocation loop (`iso` `1.009x`, `mix-fwd` `1.007x`).
+
+| Level | Mode | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? | `iso` | `mix-fwd` | `mix-rev` |
+|---|---|---|---:|---:|---:|---:|---|---|---|---|
+| `none` | `iso` | `b-sv-hash` | 1000000 | 37.82 (36.79-41.50) | 38.85 (36.69-46.42) | 1.027x | overlap | 1.027x (slower) | 1.021x (slower) | 1.028x (slower) |
+| `none` | `iso` | `b-sv-nth` | 2000000 | 49.03 (47.34-51.39) | 50.27 (46.57-51.69) | 1.025x | overlap | 1.025x (slower) | 1.010x (slower) | 1.003x (slower) |
+| `none` | `mix-fwd` | `b-sv-hash` | 1000000 | 38.22 (36.44-41.60) | 39.00 (36.89-40.90) | 1.021x | overlap | 1.027x (slower) | 1.021x (slower) | 1.028x (slower) |
+| `none` | `mix-fwd` | `b-sv-eq` | 300000 | 242.1 (235.3-282.1) | 252.2 (234.7-267.9) | 1.042x | overlap | 1.013x (slower) | 1.042x (slower) | 1.014x (slower) |
+| `none` | `mix-fwd` | `c-vec-assoc` | 500000 | 57.65 (53.59-64.64) | 59.06 (54.13-62.08) | 1.025x | overlap | 0.978x (faster) | 1.025x (slower) | 1.000x (faster) |
+| `none` | `mix-fwd` | `c-vec-build-small` | 500000 | 55.74 (55.02-63.42) | 57.73 (55.38-61.86) | 1.036x | overlap | 1.008x (slower) | 1.036x (slower) | 1.004x (slower) |
+| `none` | `mix-fwd` | `c-vec-build-large` | 100000 | 677.1 (656.1-787.9) | 692.1 (650.8-742.5) | 1.022x | overlap | 0.965x (faster) | 1.022x (slower) | 0.989x (faster) |
+| `none` | `mix-rev` | `b-sv-hash` | 1000000 | 37.97 (36.44-43.30) | 39.02 (36.62-41.79) | 1.028x | overlap | 1.027x (slower) | 1.021x (slower) | 1.028x (slower) |
+| `advanced` | `iso` | `b-sv-reduce` | 300000 | 15.22 (14.21-16.46) | 15.92 (14.68-18.58) | 1.046x | overlap | 1.046x (slower) | 1.007x (slower) | 0.975x (faster) |
+| `advanced` | `iso` | `c-vec-eq` | 500000 | 30.71 (29.99-32.75) | 31.52 (29.08-34.93) | 1.027x | overlap | 1.027x (slower) | 0.989x (faster) | 0.994x (faster) |
+| `advanced` | `iso` | `e-uuid-field` | 1000000 | 0.53 (0.50-0.65) | 0.55 (0.50-0.63) | 1.039x | overlap | 1.039x (slower) | 0.049x (faster) | 0.048x (faster) |
+| `advanced` | `mix-fwd` | `b-sv-meta` | 2000000 | 2.19 (2.10-2.40) | 2.24 (2.10-2.61) | 1.024x | overlap | 0.994x (faster) | 1.024x (slower) | 1.007x (slower) |
+| `advanced` | `mix-fwd` | `b-sv-with-meta-nil` | 1000000 | 7.94 (7.76-8.95) | 8.11 (7.80-9.09) | 1.022x | overlap | 0.989x (faster) | 1.022x (slower) | 1.018x (slower) |
+| `advanced` | `mix-fwd` | `b-sv-eq` | 300000 | 187.6 (183.3-210.6) | 194.6 (185.9-204.2) | 1.038x | overlap | 0.979x (faster) | 1.038x (slower) | 0.985x (faster) |
+| `advanced` | `mix-fwd` | `c-vec-hash` | 1000000 | 1.78 (1.76-2.05) | 1.90 (1.76-2.18) | 1.065x | overlap | 0.982x (faster) | 1.065x (slower) | 1.002x (slower) |
+| `advanced` | `mix-fwd` | `c-vec-build-large` | 100000 | 465.2 (452.5-558.4) | 478.0 (458.9-552.5) | 1.027x | overlap | 1.014x (slower) | 1.027x (slower) | 1.013x (slower) |
+| `advanced` | `mix-rev` | `c-vec-meta` | 2000000 | 2.30 (2.14-2.53) | 2.35 (2.26-2.54) | 1.023x | overlap | 0.991x (faster) | 0.953x (faster) | 1.023x (slower) |
+| `advanced` | `mix-rev` | `c-vec-conj` | 500000 | 15.97 (15.62-18.21) | 16.81 (15.38-19.46) | 1.053x | overlap | 1.009x (slower) | 0.964x (faster) | 1.053x (slower) |
+| `advanced` | `mix-rev` | `c-vec-nth` | 2000000 | 2.62 (2.51-3.15) | 2.74 (2.59-3.04) | 1.047x | overlap | 1.000x (slower) | 1.017x (slower) | 1.047x (slower) |
+| `advanced` | `mix-rev` | `c-vec-build-small` | 500000 | 9.49 (9.02-11.53) | 12.03 (9.17-13.87) | 1.267x | overlap | 1.009x (slower) | 1.007x (slower) | 1.267x (slower) |
+
+- **Verdict:** Zero raw size growth (**0 of 63 grow raw** at `none`, `prepare`, or `advanced`; `63/63` shrink `-102 B` at `none`/`prepare`, `30/63` shrink `-14 B` to `-84 B` at `advanced`, `33/63` unchanged; zero ceilings raised), constant-vector `c1-hashed-vec-no-hash` field-constness deopts reduced **`7 -> 0`** (all `7` fixed-site probes pass with `0` field-constness deopts), **`0/114` rows non-overlapping slower**, and **`16/114` rows non-overlapping faster** (`e-uuid-create` `9.4x`–`40.0x` faster, `e-uuid-eq` `1.52x`–`5.26x` faster, mixed `e-uuid-field` `1.36x`–`20.7x` faster). All other surviving candidates (`e2`–`e5`, `f1`, `f2`, non-vector `hashed`) and lazy-cache controls (`z1`, `z2`) were measured and left unchanged.

@@ -402,10 +402,7 @@ fn large_constants_are_lazy_cells_built_on_first_read() {
         declarations[0],
         "0 = () => c0 ??= rt$vectorFromArray([7, 8, 9], 298402038);"
     );
-    assert!(
-        declarations[1]
-            .starts_with("1 = () => c1 ??= rt$vectorFromArray([k0(), 0, 1, 2, ")
-    );
+    assert!(declarations[1].starts_with("1 = () => c1 ??= rt$vectorFromArray([k0(), 0, 1, 2, "));
     assert_eq!(
         declarations[2],
         "2 = rt$vectorFromArray([1, 2], 1185709346);"

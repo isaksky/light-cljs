@@ -1644,7 +1644,36 @@
                                    (not overlap?) "faster (no overlap)"
                                    :else "overlap")))))
         (println))
-      (println (format "Summary: %d/%d rows non-overlapping slower." @slower-non-overlap @total-rows)))))
+      (println (format "Summary: %d/%d rows non-overlapping slower." @slower-non-overlap @total-rows))
+      (let [ge102 (for [lvl (:levels opts)
+                        mode [:iso :mix-fwd :mix-rev]
+                        c selected-cases
+                        :let [id (:id c)
+                              n (scaled-n (:n c) (:scale opts))
+                              b0 (stats (map :ns-per-call (get @samples [:base lvl mode id])))
+                              b1 (stats (map :ns-per-call (get @samples [:branch lvl mode id])))
+                              ratio (/ (:median b1) (:median b0))
+                              overlap? (and (<= (:min b0) (:max b1)) (<= (:min b1) (:max b0)))
+                              order-str (fn [m]
+                                          (let [s0 (stats (map :ns-per-call (get @samples [:base lvl m id])))
+                                                s1 (stats (map :ns-per-call (get @samples [:branch lvl m id])))
+                                                r (/ (:median s1) (:median s0))]
+                                            (format "%.3fx (%s)" r (if (>= r 1.0) "slower" "faster"))))]
+                        :when (>= ratio 1.02)]
+                    {:lvl lvl :mode (name mode) :id id :n n :b0 b0 :b1 b1 :ratio ratio
+                     :overlap (if overlap? "overlap" "no-overlap")
+                     :iso (order-str :iso) :fwd (order-str :mix-fwd) :rev (order-str :mix-rev)})]
+        (println)
+        (println (format "Rows >= 1.02x slower: %d/%d" (count ge102) @total-rows))
+        (when (seq ge102)
+          (println "| Level | Mode | Case | N | Base ns/op (min-max) | Branch ns/op (min-max) | Branch/Base | Overlap? | `iso` | `mix-fwd` | `mix-rev` |")
+          (println "|---|---|---|---:|---:|---:|---:|---|---|---|---|")
+          (doseq [{:keys [lvl mode id n b0 b1 ratio overlap iso fwd rev]} ge102]
+            (println (format "| `%s` | `%s` | `%s` | %d | %s (%s-%s) | %s (%s-%s) | %.3fx | %s | %s | %s | %s |"
+                             lvl mode id n
+                             (fmt-ns (:median b0)) (fmt-ns (:min b0)) (fmt-ns (:max b0))
+                             (fmt-ns (:median b1)) (fmt-ns (:min b1)) (fmt-ns (:max b1))
+                             ratio overlap iso fwd rev))))))))
 
 (let [opts (parse-args *command-line-args*)
       selected (cond-> timing-cases
