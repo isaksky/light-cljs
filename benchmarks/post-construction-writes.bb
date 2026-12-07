@@ -81,6 +81,8 @@
       (= a "--levels")       (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
       (= a "--scale")        (recur (rest more) (assoc opts :scale (parse-double (first more))))
       (= a "--only")         (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
+      (= a "--sites")        (recur (rest more) (assoc opts :sites (set (str/split (first more) #","))))
+      (= a "--groups")       (recur (rest more) (assoc opts :groups (set (map keyword (str/split (first more) #",")))))
       (= a "--deopt-only")   (recur more (assoc opts :deopt true :time false))
       (= a "--time-only")    (recur more (assoc opts :deopt false :time true))
       (= a "--check-deopts") (recur more (assoc opts :check-deopts true :deopt false :time false))
@@ -100,6 +102,18 @@
 ;; Part 1: --trace-deopt probes for Site (a) and Site (b)
 ;; ---------------------------------------------------------------------------
 
+(def lazy-const-vec-src
+  (str "[" (str/join " " (range 1024)) "]"))
+
+(def lazy-const-list-src
+  (str "'(" (str/join " " (range 1024)) ")"))
+
+(def lazy-const-map-src
+  (str "{" (str/join " " (for [i (range 512)] (str ":k" i " " i))) "}"))
+
+(def lazy-const-set-src
+  (str "#{" (str/join " " (range 1024)) "}"))
+
 (defn deopt-header [ns-name]
   (str
     "(ns " ns-name ")\n"
@@ -113,10 +127,22 @@
     "(defn dyn-hmap []\n"
     "  (loop [i 0 m (array-map)]\n"
     "    (if (< i 12) (recur (inc i) (assoc m (keyword (str \"k\" i)) (+ seed i))) m)))\n"
+    "(defn dyn-hset []\n"
+    "  (hash-set seed (+ seed 1) (+ seed 2) (+ seed 3)))\n"
     "(defn dyn-list []\n"
     "  (list seed (+ seed 1) (+ seed 2) (+ seed 3)))\n"
     "(defn dyn-cons []\n"
     "  (cons seed (list (+ seed 1) (+ seed 2) (+ seed 3))))\n"
+    "(defn dyn-lazy []\n"
+    "  (lazy-seq (cons seed (list (+ seed 1) (+ seed 2)))))\n"
+    "(defn dyn-ccons []\n"
+    "  (let [b (chunk-buffer 4)]\n"
+    "    (chunk-append b seed)\n"
+    "    (chunk-append b (+ seed 1))\n"
+    "    (chunk-append b (+ seed 2))\n"
+    "    (chunk-cons (chunk b) nil)))\n"
+    "(defn dyn-uuid [k]\n"
+    "  (uuid (str \"00000000-0000-0000-0000-00000000000\" (+ seed k))))\n"
     "(defn dyn-meta []\n"
     "  (array-map :tag seed))\n"
     "(defn phase [label] (js/console.log (str \"===PHASE:\" label \"===\")))\n"))
@@ -449,7 +475,392 @@
       "    (let [s (cljs.core/Subvec. nil v 1 9 nil)]\n"
       "      (phase \"post\")\n"
       "      (let [w2 (run-readers sv1 sv2 30000)]\n"
-      "        (js/console.log \"CHK\" w1 w2 (count s))))))\n")}])
+      "        (js/console.log \"CHK\" w1 w2 (count s))))))\n")}
+
+   ;; -------------------------------------------------------------------------
+   ;; light-cljs-1227 candidates (Sites c, d, e, f) and lazy-cache controls (z)
+   ;; -------------------------------------------------------------------------
+
+   ;; Site (c1): hashed(value, cached) on a lazy 1024-element constant vector (no prior hash)
+   {:id "c1-hashed-vec-no-hash"
+    :site "c"
+    :desc "hashed() on lazy 1024-element constant VectorCell (no prior hash): warm meta/with-meta(nil)/=/conj/assoc/nth/count on dynamic vectors, then force lazy constant vector"
+    :body
+    (str
+      "(defn get-const-vec [] " lazy-const-vec-src ")\n"
+      "(let [v1 (dyn-vec 8)\n"
+      "      v2 (dyn-vec 8)\n"
+      "      run-readers (fn [v a n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [m (meta v)\n"
+      "                              w (with-meta v nil)\n"
+      "                              eq (= v a)\n"
+      "                              c (conj v i)\n"
+      "                              u (assoc v 0 i)\n"
+      "                              x (nth v (bit-and i 7))]\n"
+      "                          (recur (inc i) (bit-and (+ acc (if m 1 0) (if eq 1 0) (count c) (count u) x (if (identical? w v) 1 0)) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers v1 v2 40000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [cv (get-const-vec)]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers v1 v2 40000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 (nth cv seed))))))\n")}
+
+   ;; Site (c2): hashed(value, cached) on a lazy 1024-element constant vector (with hash warmed)
+   {:id "c2-hashed-vec-with-hash"
+    :site "c"
+    :desc "hashed() on lazy 1024-element constant VectorCell (hash warmed): warm meta/=/conj/assoc/nth/hash on dynamic vectors, then force lazy constant vector"
+    :body
+    (str
+      "(defn get-const-vec [] " lazy-const-vec-src ")\n"
+      "(let [v1 (dyn-vec 8)\n"
+      "      v2 (dyn-vec 8)\n"
+      "      run-readers (fn [v a n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [m (meta v)\n"
+      "                              eq (= v a)\n"
+      "                              c (conj v i)\n"
+      "                              u (assoc v 0 i)\n"
+      "                              x (nth v (bit-and i 7))\n"
+      "                              h (hash v)]\n"
+      "                          (recur (inc i) (bit-and (+ acc (if m 1 0) (if eq 1 0) (count c) (count u) x h) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers v1 v2 40000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [cv (get-const-vec)]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers v1 v2 40000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 (nth cv seed) (hash cv))))))\n")}
+
+   ;; Site (c3): hashed(value, cached) on lazy constant map/list/set
+   {:id "c3-hashed-map-list-set"
+    :site "c"
+    :desc "hashed() on lazy constant HashMap/List/HashSet: warm meta/=/get/first/contains? on dynamic collections, then force lazy constants"
+    :body
+    (str
+      "(defn get-const-list [] " lazy-const-list-src ")\n"
+      "(defn get-const-map [] " lazy-const-map-src ")\n"
+      "(defn get-const-set [] " lazy-const-set-src ")\n"
+      "(let [hm1 (dyn-hmap) hm2 (dyn-hmap)\n"
+      "      ls1 (dyn-list) ls2 (dyn-list)\n"
+      "      hs1 (dyn-hset) hs2 (dyn-hset)\n"
+      "      run-readers (fn [n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [a (+ (if (meta hm1) 1 0) (if (meta ls1) 1 0) (if (meta hs1) 1 0))\n"
+      "                              b (+ (if (= hm1 hm2) 1 0) (if (= ls1 ls2) 1 0) (if (= hs1 hs2) 1 0))\n"
+      "                              c (+ (get hm1 :k0 0) (first ls1) (if (contains? hs1 seed) 1 0))]\n"
+      "                          (recur (inc i) (bit-and (+ acc a b c) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers 20000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [cl (get-const-list)\n"
+      "          cm (get-const-map)\n"
+      "          cs (get-const-set)]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers 20000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 (nth cl seed) (get cm (keyword (str \"k\" seed))) (if (contains? cs seed) 1 0))))))\n")}
+
+   ;; Site (d1): Var deferred metadata + with-meta verification (dropped after 1222/1223)
+   {:id "d1-var-deferred-meta"
+    :site "d"
+    :desc "VarCell verification (1222/1223): warm meta/deref/call on constVar and mutable definitionVar, then trigger deferred meta + with-meta on fresh Vars"
+    :body
+    (str
+      "(defn f-const [x] (+ x seed))\n"
+      "(def ^:dynamic f-mut (fn [x] (+ x seed)))\n"
+      "(when (= (.-length js/process.argv) 999) (set! f-mut (fn [x] x)))\n"
+      "(defn ^{:doc \"fresh\"} f-fresh [x] (+ x 2))\n"
+      "(let [v1 #'f-const\n"
+      "      v2 #'f-mut\n"
+      "      run-readers (fn [a b n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (recur (inc i) (bit-and (+ acc (if (meta a) 1 0) (if (meta b) 1 0) (@a i) (@b i) (a i) (b i)) 0x3fffffff))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers v1 v2 30000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [vf #'f-fresh\n"
+      "          mf (meta vf)\n"
+      "          mv1 (with-meta v1 (dyn-meta))\n"
+      "          mv2 (with-meta v2 (dyn-meta))]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers v1 v2 30000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 (if mf 1 0) (if (meta mv1) 1 0) (if (meta mv2) 1 0))))))\n")}
+
+   ;; Site (e1): Public field setter __hash on UUIDCell (no prior hash)
+   {:id "e1-uuid-hash-setter"
+    :site "e"
+    :desc "UUIDCell .-__hash setter (no prior hash): warm =/.-uuid on UUIDs, then trigger (set! (.-__hash u3) 12345)"
+    :body
+    (str
+      "(let [u1 (dyn-uuid 0)\n"
+      "      u2 (dyn-uuid 0)\n"
+      "      u3 (dyn-uuid 1)\n"
+      "      run-readers (fn [a b n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (recur (inc i) (bit-and (+ acc (if (= a b) 1 0) (.-length (.-uuid a))) 0x3fffffff))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers u1 u2 40000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (set! (.-__hash u3) 12345)\n"
+      "    (phase \"post\")\n"
+      "    (let [w2 (run-readers u1 u2 40000)]\n"
+      "      (js/console.log \"CHK\" w1 w2 (.-__hash u3)))))\n")}
+
+   ;; Site (e1b): Public field setter __hash on UUIDCell (with hash warmed)
+   {:id "e1b-uuid-hash-setter-hashed"
+    :site "e"
+    :desc "UUIDCell .-__hash setter (hash warmed): warm =/.-uuid/hash on UUIDs, then trigger (set! (.-__hash u3) 12345)"
+    :body
+    (str
+      "(let [u1 (dyn-uuid 0)\n"
+      "      u2 (dyn-uuid 0)\n"
+      "      u3 (dyn-uuid 1)\n"
+      "      run-readers (fn [a b n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (recur (inc i) (bit-and (+ acc (if (= a b) 1 0) (.-length (.-uuid a)) (hash a)) 0x3fffffff))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers u1 u2 40000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (set! (.-__hash u3) 12345)\n"
+      "    (phase \"post\")\n"
+      "    (let [w2 (run-readers u1 u2 40000)]\n"
+      "      (js/console.log \"CHK\" w1 w2 (.-__hash u3)))))\n")}
+
+   ;; Site (e2): Public field setters _hash / _meta on SymbolCell and KeywordCell (no prior hash)
+   {:id "e2-sym-kw-setters"
+    :site "e"
+    :desc "Symbol .-_hash/.-_meta and Keyword .-_hash setters (no prior hash): warm =/name/namespace/meta on Symbols & Keywords, then trigger setters"
+    :body
+    (str
+      "(let [s1 (symbol \"ns\" (str \"foo\" seed))\n"
+      "      s2 (symbol \"ns\" (str \"foo\" seed))\n"
+      "      s3 (symbol \"ns\" (str \"bar\" seed))\n"
+      "      k1 (keyword \"ns\" (str \"foo\" seed))\n"
+      "      k2 (keyword \"ns\" (str \"foo\" seed))\n"
+      "      k3 (keyword \"ns\" (str \"bar\" seed))\n"
+      "      run-readers (fn [n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [a (+ (if (= s1 s2) 1 0) (if (meta s1) 1 0) (.-length (name s1)))\n"
+      "                              b (+ (if (= k1 k2) 1 0) (.-length (name k1)))]\n"
+      "                          (recur (inc i) (bit-and (+ acc a b) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers 40000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (set! (.-_hash s3) 12345)\n"
+      "    (set! (.-_meta s3) (dyn-meta))\n"
+      "    (set! (.-_hash k3) 12345)\n"
+      "    (phase \"post\")\n"
+      "    (let [w2 (run-readers 40000)]\n"
+      "      (js/console.log \"CHK\" w1 w2 (.-_hash s3) (if (meta s3) 1 0) (.-_hash k3)))))\n")}
+
+   ;; Site (e3): Public field setters __hash / meta on Cons, List, EmptyList (no prior hash)
+   {:id "e3-cons-list-emptylist-setters"
+    :site "e"
+    :desc "Cons/List/EmptyList .-__hash and .-meta setters (no prior hash): warm first/rest/count/meta/= on plain instances, then trigger setters"
+    :body
+    (str
+      "(let [c1 (dyn-cons) c2 (dyn-cons) c3 (dyn-cons)\n"
+      "      l1 (dyn-list) l2 (dyn-list) l3 (dyn-list)\n"
+      "      e1 (list) e2 (list) e3 (cljs.core/EmptyList. nil)\n"
+      "      run-readers (fn [n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [a (+ (first c1) (if (meta c1) 1 0) (if (= c1 c2) 1 0))\n"
+      "                              b (+ (first l1) (count l1) (if (meta l1) 1 0) (if (= l1 l2) 1 0))\n"
+      "                              c (+ (count e1) (if (meta e1) 1 0) (if (= e1 e2) 1 0))]\n"
+      "                          (recur (inc i) (bit-and (+ acc a b c) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers 30000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (set! (.-__hash c3) 12345)\n"
+      "    (set! (.-meta c3) (dyn-meta))\n"
+      "    (set! (.-__hash l3) 12345)\n"
+      "    (set! (.-meta l3) (dyn-meta))\n"
+      "    (set! (.-meta e3) (dyn-meta))\n"
+      "    (phase \"post\")\n"
+      "    (let [w2 (run-readers 30000)]\n"
+      "      (js/console.log \"CHK\" w1 w2 (.-__hash c3) (if (meta c3) 1 0) (.-__hash l3) (if (.-meta l3) 1 0) (if (.-meta e3) 1 0)))))\n")}
+
+   ;; Site (e4): Public field setters __hash / meta on LazySeq and ChunkedCons (no prior hash)
+   {:id "e4-lazyseq-chunkedcons-setters"
+    :site "e"
+    :desc "LazySeq .-__hash/.-meta and ChunkedCons .-__hash setters (no prior hash): warm first/rest/meta/= on realized LazySeq & ChunkedCons, then trigger setters"
+    :body
+    (str
+      "(let [lz1 (dyn-lazy) lz2 (dyn-lazy) lz3 (dyn-lazy)\n"
+      "      cc1 (dyn-ccons) cc2 (dyn-ccons) cc3 (dyn-ccons)\n"
+      "      run-readers (fn [n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [a (+ (first lz1) (if (meta lz1) 1 0) (if (= lz1 lz2) 1 0))\n"
+      "                              b (+ (first cc1) (if (meta cc1) 1 0) (if (= cc1 cc2) 1 0))]\n"
+      "                          (recur (inc i) (bit-and (+ acc a b) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers 30000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (set! (.-__hash lz3) 12345)\n"
+      "    (set! (.-meta lz3) (dyn-meta))\n"
+      "    (set! (.-__hash cc3) 12345)\n"
+      "    (phase \"post\")\n"
+      "    (let [w2 (run-readers 30000)]\n"
+      "      (js/console.log \"CHK\" w1 w2 (.-__hash lz3) (if (meta lz3) 1 0) (.-__hash cc3)))))\n")}
+
+   ;; Site (e5): Public field setter __hash on VectorCell and SubvecCell (no prior hash)
+   {:id "e5-vec-subvec-hash-setter"
+    :site "e"
+    :desc "VectorCell/SubvecCell .-__hash setter (no prior hash): warm meta/=/nth/count/conj/assoc, then trigger (set! (.-__hash v3) 12345) and (set! (.-__hash sv3) 12345)"
+    :body
+    (str
+      "(let [v1 (dyn-vec 16) v2 (dyn-vec 16) v3 (dyn-vec 16)\n"
+      "      sv1 (subvec v1 1 9) sv2 (subvec v2 1 9) sv3 (subvec v3 1 9)\n"
+      "      run-readers (fn [n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [a (+ (if (meta v1) 1 0) (if (= v1 v2) 1 0) (nth v1 (bit-and i 7)) (count (conj v1 i)) (count (assoc v1 0 i)))\n"
+      "                              b (+ (if (meta sv1) 1 0) (if (= sv1 sv2) 1 0) (nth sv1 (bit-and i 7)) (count sv1))]\n"
+      "                          (recur (inc i) (bit-and (+ acc a b) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers 30000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (set! (.-__hash v3) 12345)\n"
+      "    (set! (.-__hash sv3) 12345)\n"
+      "    (phase \"post\")\n"
+      "    (let [w2 (run-readers 30000)]\n"
+      "      (js/console.log \"CHK\" w1 w2 (.-__hash v3) (.-__hash sv3)))))\n")}
+
+   ;; Site (f1): subvec adding v$LKEY after SubvecCell construction
+   {:id "f1-subvec-v-field"
+    :site "f"
+    :desc "subvec adding v$LKEY post-construction: warm subvec creation/.-v/meta/nth/count/=/reduce, then trigger Subvec. + with-meta on subvec"
+    :body
+    (str
+      "(let [v (dyn-vec 16)\n"
+      "      sv1 (subvec v 1 9)\n"
+      "      sv2 (subvec v 1 9)\n"
+      "      run-readers (fn [n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [s (subvec v 1 9)\n"
+      "                              sn (subvec sv1 1 5)\n"
+      "                              m (meta sv1)\n"
+      "                              x (nth sv1 (bit-and i 7))\n"
+      "                              eq (= sv1 sv2)\n"
+      "                              r (reduce + 0 sv1)\n"
+      "                              orig (.-v sv1)]\n"
+      "                          (recur (inc i) (bit-and (+ acc (count s) (count sn) (if m 1 0) x (if eq 1 0) r (count orig)) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers 30000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [sc (cljs.core/Subvec. (dyn-meta) v 1 9 nil)\n"
+      "          sw (with-meta sv1 (dyn-meta))]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers 30000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 (count sc) (count (.-v sc)) (if (meta sw) 1 0))))))\n")}
+
+   ;; Site (f2): VectorCell adding callerTail$LKEY via PersistentVector. and vectorAssoc
+   {:id "f2-vec-callertail"
+    :site "f"
+    :desc "VectorCell adding callerTail$LKEY: warm plain VectorCell meta/=/hash/nth/count/conj/assoc/apply/vec, then trigger PersistentVector. (40 items) + assoc at index 0 + with-meta"
+    :body
+    (str
+      "(let [v1 (dyn-vec 8)\n"
+      "      v2 (dyn-vec 8)\n"
+      "      v40 (dyn-vec 40)\n"
+      "      run-readers (fn [a b n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [m (meta a)\n"
+      "                              eq (= a b)\n"
+      "                              h (hash a)\n"
+      "                              x (nth a (bit-and i 7))\n"
+      "                              c (conj a i)\n"
+      "                              u (assoc a 0 i)\n"
+      "                              ap (apply + a)\n"
+      "                              vc (vec a)]\n"
+      "                          (recur (inc i) (bit-and (+ acc (if m 1 0) (if eq 1 0) h x (count c) (count u) ap (count vc)) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers v1 v2 30000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [pv (cljs.core/PersistentVector. nil 40 5 (.-root v40) #js [1 2 3 4 5 6 7 8] nil)\n"
+      "          pa (assoc pv 0 99)\n"
+      "          pm (with-meta pv (dyn-meta))]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers v1 v2 30000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 (count pv) (count pa) (if (meta pm) 1 0))))))\n")}
+
+   ;; Site (z1): Control — lazy vectorHash caching (stays by design)
+   {:id "z1-lazy-hash-vec-control"
+    :site "z"
+    :desc "Control (stays by design): warm VectorCell meta/with-meta(nil)/=/conj/assoc/nth/count without hash, then trigger lazy (hash v1)"
+    :body
+    (str
+      "(let [v1 (dyn-vec 8)\n"
+      "      v2 (dyn-vec 8)\n"
+      "      run-readers (fn [v a n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [m (meta v)\n"
+      "                              w (with-meta v nil)\n"
+      "                              eq (= v a)\n"
+      "                              c (conj v i)\n"
+      "                              u (assoc v 0 i)\n"
+      "                              x (nth v (bit-and i 7))]\n"
+      "                          (recur (inc i) (bit-and (+ acc (if m 1 0) (if eq 1 0) (count c) (count u) x (if (identical? w v) 1 0)) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers v1 v2 40000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [h (hash v1)]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers v1 v2 40000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 h)))))\n")}
+
+   ;; Site (z2): Control — lazy viewTrie built$LKEY caching (stays by design)
+   {:id "z2-lazy-viewtrie-control"
+    :site "z"
+    :desc "Control (stays by design): warm SubvecCell meta/nth/count/=/reduce, then trigger viewTrie via (conj sv1 99)"
+    :body
+    (str
+      "(let [v (dyn-vec 16)\n"
+      "      sv1 (subvec v 1 9)\n"
+      "      sv2 (subvec v 1 9)\n"
+      "      run-readers (fn [a b n]\n"
+      "                    (loop [i 0 acc 0]\n"
+      "                      (if (< i n)\n"
+      "                        (let [m (meta a)\n"
+      "                              eq (= a b)\n"
+      "                              x (nth a (bit-and i 7))\n"
+      "                              c (count a)\n"
+      "                              r (reduce + 0 a)]\n"
+      "                          (recur (inc i) (bit-and (+ acc (if m 1 0) (if eq 1 0) x c r) 0x3fffffff)))\n"
+      "                        acc)))]\n"
+      "  (phase \"warmup\")\n"
+      "  (let [w1 (run-readers sv1 sv2 30000)]\n"
+      "    (phase \"trigger\")\n"
+      "    (let [c1 (conj sv1 99)]\n"
+      "      (phase \"post\")\n"
+      "      (let [w2 (run-readers sv1 sv2 30000)]\n"
+      "        (js/console.log \"CHK\" w1 w2 (count c1))))))\n")}])
 
 (defn parse-deopt-trace [output]
   (let [lines (str/split-lines output)]
@@ -492,7 +903,8 @@
     "b1-subvec-meta"
     "b2-subvec-hash-no-prior"
     "b3-subvec-both-with-hash"
-    "b4-subvec-nil-writes"})
+    "b4-subvec-nil-writes"
+    "c1-hashed-vec-no-hash"})
 
 (defn check-fixed-site-deopts! [bin tmp-dir]
   (let [src-dir (fs/path tmp-dir "check-deopt-src")
@@ -526,9 +938,12 @@
         (System/exit 1))
       (println (format "PASS: 0 field-constness deoptimizations across %d fixed-site probes." (count probes))))))
 
-(defn run-deopt-probes! [bin tmp-dir label]
+(defn run-deopt-probes! [bin tmp-dir label & {:keys [sites]}]
   (let [src-dir (fs/path tmp-dir "deopt-src")
-        out-dir (fs/path tmp-dir (str "deopt-out-" label))]
+        out-dir (fs/path tmp-dir (str "deopt-out-" label))
+        probes (if sites
+                 (filterv #(contains? sites (:site %)) deopt-probes)
+                 deopt-probes)]
     (fs/create-dirs (fs/path src-dir "deopt_probe"))
     (fs/create-dirs out-dir)
     (println (format "## Part 1: V8 `--trace-deopt` probes (%s, SHA-256 `%s`)"
@@ -537,7 +952,7 @@
     (println "| Probe | Site | Build | Field-constness deopts | Other dependent deopts | Reader functions invalidated (constness) |")
     (println "|---|---|---|---:|---:|---|")
     (let [details (atom [])]
-      (doseq [{:keys [id site desc body]} deopt-probes]
+      (doseq [{:keys [id site desc body]} probes]
         (let [file-stem (str/replace id #"-" "_")
               ns-name (str "deopt-probe." id)
               cljs-file (fs/path src-dir "deopt_probe" (str file-stem ".cljs"))]
@@ -690,7 +1105,135 @@
     :body "(reduce + 0 sv)"}
    {:id "b-sv-with-meta"       :group :b-sv-wm :site :b :n 300000 :warmup 15000
     :let-bind "sv (subvec (dyn-vec 16) 1 9) m (dyn-meta)"
-    :body "(if (meta (with-meta sv m)) 1 0)"}])
+    :body "(if (meta (with-meta sv m)) 1 0)"}
+
+   ;; -------------------------------------------------------------------------
+   ;; light-cljs-1227 timing groups (Sites c, e, f, z)
+   ;; -------------------------------------------------------------------------
+
+   ;; Group :c-hashed (VectorCell readers WITHOUT hash + lazy 1024-elem constant vector trigger)
+   {:id "c-vec-meta"           :group :c-hashed :site :c :n 2000000 :warmup 50000
+    :let-bind "v (dyn-vec 8)"
+    :body "(if (meta v) 1 0)"}
+   {:id "c-vec-eq"             :group :c-hashed :site :c :n 500000  :warmup 20000
+    :let-bind "v1 (dyn-vec 8) v2 (dyn-vec 8)"
+    :body "(if (= v1 v2) 1 0)"}
+   {:id "c-vec-conj"           :group :c-hashed :site :c :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 8)"
+    :body "(count (conj v i))"}
+   {:id "c-vec-assoc"          :group :c-hashed :site :c :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 8)"
+    :body "(count (assoc v 0 i))"}
+   {:id "c-vec-nth"            :group :c-hashed :site :c :n 2000000 :warmup 50000
+    :let-bind "v (dyn-vec 8)"
+    :body "(nth v (bit-and i 7))"}
+
+   ;; Group :c-hashed-h (VectorCell hash reader + lazy 1024-elem constant vector trigger)
+   {:id "c-vec-hash"           :group :c-hashed-h :site :c :n 1000000 :warmup 30000
+    :let-bind "v (dyn-vec 8)"
+    :body "(hash v)"}
+
+   ;; Group :e-uuid (UUID readers + .-__hash setter trigger)
+   {:id "e-uuid-eq"            :group :e-uuid :site :e :n 1000000 :warmup 30000
+    :let-bind "u1 (dyn-uuid 0) u2 (dyn-uuid 0)"
+    :body "(if (= u1 u2) 1 0)"}
+   {:id "e-uuid-field"         :group :e-uuid :site :e :n 1000000 :warmup 30000
+    :let-bind "u1 (dyn-uuid 0)"
+    :body "(.-length (.-uuid u1))"}
+
+   ;; Group :e-sym-kw (Symbol & Keyword readers + .-_hash/.-_meta setters trigger)
+   {:id "e-sym-eq"             :group :e-sym-kw :site :e :n 1000000 :warmup 30000
+    :let-bind "s1 (symbol \"ns\" (str \"foo\" seed)) s2 (symbol \"ns\" (str \"foo\" seed))"
+    :body "(if (= s1 s2) 1 0)"}
+   {:id "e-sym-meta"           :group :e-sym-kw :site :e :n 2000000 :warmup 50000
+    :let-bind "s1 (symbol \"ns\" (str \"foo\" seed))"
+    :body "(if (meta s1) 1 0)"}
+   {:id "e-sym-name"           :group :e-sym-kw :site :e :n 2000000 :warmup 50000
+    :let-bind "s1 (symbol \"ns\" (str \"foo\" seed))"
+    :body "(.-length (name s1))"}
+   {:id "e-kw-eq"              :group :e-sym-kw :site :e :n 2000000 :warmup 50000
+    :let-bind "k1 (keyword \"ns\" (str \"foo\" seed)) k2 (keyword \"ns\" (str \"foo\" seed))"
+    :body "(if (= k1 k2) 1 0)"}
+   {:id "e-kw-name"            :group :e-sym-kw :site :e :n 2000000 :warmup 50000
+    :let-bind "k1 (keyword \"ns\" (str \"foo\" seed))"
+    :body "(.-length (name k1))"}
+
+   ;; Group :e-seq (Cons/List/LazySeq/ChunkedCons readers + .-__hash/.-meta setters trigger)
+   {:id "e-cons-first"         :group :e-seq :site :e :n 2000000 :warmup 50000
+    :let-bind "c1 (dyn-cons)"
+    :body "(first c1)"}
+   {:id "e-cons-meta"          :group :e-seq :site :e :n 2000000 :warmup 50000
+    :let-bind "c1 (dyn-cons)"
+    :body "(if (meta c1) 1 0)"}
+   {:id "e-list-first"         :group :e-seq :site :e :n 2000000 :warmup 50000
+    :let-bind "l1 (dyn-list)"
+    :body "(first l1)"}
+   {:id "e-lazy-first"         :group :e-seq :site :e :n 2000000 :warmup 50000
+    :let-bind "lz1 (dyn-lazy)"
+    :body "(first lz1)"}
+   {:id "e-lazy-meta"          :group :e-seq :site :e :n 2000000 :warmup 50000
+    :let-bind "lz1 (dyn-lazy)"
+    :body "(if (meta lz1) 1 0)"}
+   {:id "e-ccons-first"        :group :e-seq :site :e :n 2000000 :warmup 50000
+    :let-bind "cc1 (dyn-ccons)"
+    :body "(first cc1)"}
+
+   ;; Group :f-subvec (subvec creation + SubvecCell readers with v$LKEY)
+   {:id "f-subvec-create"      :group :f-subvec :site :f :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 16)"
+    :body "(count (subvec v 1 9))"}
+   {:id "f-subvec-nested"      :group :f-subvec :site :f :n 500000  :warmup 20000
+    :let-bind "sv (subvec (dyn-vec 16) 1 9)"
+    :body "(count (subvec sv 1 5))"}
+   {:id "f-subvec-v"           :group :f-subvec :site :f :n 2000000 :warmup 50000
+    :let-bind "sv (subvec (dyn-vec 16) 1 9)"
+    :body "(count (.-v sv))"}
+   {:id "f-subvec-nth"         :group :f-subvec :site :f :n 2000000 :warmup 50000
+    :let-bind "sv (subvec (dyn-vec 16) 1 9)"
+    :body "(nth sv (bit-and i 7))"}
+   {:id "f-subvec-meta"        :group :f-subvec :site :f :n 2000000 :warmup 50000
+    :let-bind "sv (subvec (dyn-vec 16) 1 9)"
+    :body "(if (meta sv) 1 0)"}
+   {:id "f-subvec-eq"          :group :f-subvec :site :f :n 300000  :warmup 15000
+    :let-bind "v (dyn-vec 16) sv1 (subvec v 1 9) sv2 (subvec v 1 9)"
+    :body "(if (= sv1 sv2) 1 0)"}
+
+   ;; Group :f-callertail (plain VectorCell readers + PersistentVector. callerTail$LKEY trigger)
+   {:id "f-ct-eq"              :group :f-callertail :site :f :n 500000  :warmup 20000
+    :let-bind "v1 (dyn-vec 8) v2 (dyn-vec 8)"
+    :body "(if (= v1 v2) 1 0)"}
+   {:id "f-ct-hash"            :group :f-callertail :site :f :n 1000000 :warmup 30000
+    :let-bind "v (dyn-vec 8)"
+    :body "(hash v)"}
+   {:id "f-ct-conj"            :group :f-callertail :site :f :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 8)"
+    :body "(count (conj v i))"}
+   {:id "f-ct-assoc"           :group :f-callertail :site :f :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 8)"
+    :body "(count (assoc v 0 i))"}
+   {:id "f-ct-nth"             :group :f-callertail :site :f :n 2000000 :warmup 50000
+    :let-bind "v (dyn-vec 8)"
+    :body "(nth v (bit-and i 7))"}
+   {:id "f-ct-apply"           :group :f-callertail :site :f :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 8)"
+    :body "(apply + v)"}
+   {:id "f-ct-vec"             :group :f-callertail :site :f :n 1000000 :warmup 30000
+    :let-bind "v (dyn-vec 8)"
+    :body "(count (vec v))"}
+
+   ;; Group :z-ctrl (lazy vectorHash control — stays by design)
+   {:id "z-vec-meta"           :group :z-ctrl :site :z :n 2000000 :warmup 50000
+    :let-bind "v (dyn-vec 8)"
+    :body "(if (meta v) 1 0)"}
+   {:id "z-vec-eq"             :group :z-ctrl :site :z :n 500000  :warmup 20000
+    :let-bind "v1 (dyn-vec 8) v2 (dyn-vec 8)"
+    :body "(if (= v1 v2) 1 0)"}
+   {:id "z-vec-conj"           :group :z-ctrl :site :z :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 8)"
+    :body "(count (conj v i))"}
+   {:id "z-vec-assoc"          :group :z-ctrl :site :z :n 500000  :warmup 20000
+    :let-bind "v (dyn-vec 8)"
+    :body "(count (assoc v 0 i))"}])
 
 (def group-triggers
   {:a-vec
@@ -739,7 +1282,58 @@
    "(defn trigger! []
       (let [v (dyn-vec 16)
             s1 (cljs.core/Subvec. (dyn-meta) v 1 9 12345)]
-        (+ (count s1) (hash s1))))\n"})
+        (+ (count s1) (hash s1))))\n"
+   :c-hashed
+   (str "(defn get-const-vec [] " lazy-const-vec-src ")\n"
+        "(defn trigger! [] (nth (get-const-vec) seed))\n")
+   :c-hashed-h
+   (str "(defn get-const-vec [] " lazy-const-vec-src ")\n"
+        "(defn trigger! [] (+ (nth (get-const-vec) seed) (hash (get-const-vec))))\n")
+   :e-uuid
+   "(defn trigger! []
+      (let [u3 (dyn-uuid 1)]
+        (set! (.-__hash u3) 12345)
+        (.-__hash u3)))\n"
+   :e-sym-kw
+   "(defn trigger! []
+      (let [s3 (symbol \"ns\" (str \"bar\" seed))
+            k3 (keyword \"ns\" (str \"bar\" seed))]
+        (set! (.-_hash s3) 12345)
+        (set! (.-_meta s3) (dyn-meta))
+        (set! (.-_hash k3) 12345)
+        (+ (.-_hash s3) (.-_hash k3))))\n"
+   :e-seq
+   "(defn trigger! []
+      (let [c3 (dyn-cons)
+            l3 (dyn-list)
+            e3 (cljs.core/EmptyList. nil)
+            lz3 (dyn-lazy)
+            cc3 (dyn-ccons)]
+        (set! (.-__hash c3) 12345)
+        (set! (.-meta c3) (dyn-meta))
+        (set! (.-__hash l3) 12345)
+        (set! (.-meta l3) (dyn-meta))
+        (set! (.-meta e3) (dyn-meta))
+        (set! (.-__hash lz3) 12345)
+        (set! (.-meta lz3) (dyn-meta))
+        (set! (.-__hash cc3) 12345)
+        (+ (.-__hash c3) (.-__hash l3) (.-__hash lz3) (.-__hash cc3))))\n"
+   :f-subvec
+   "(defn trigger! []
+      (let [v (dyn-vec 16)
+            sc (cljs.core/Subvec. (dyn-meta) v 1 9 nil)
+            sw (with-meta (subvec v 1 9) (dyn-meta))]
+        (+ (count sc) (count sw))))\n"
+   :f-callertail
+   "(defn trigger! []
+      (let [v40 (dyn-vec 40)
+            pv (cljs.core/PersistentVector. nil 40 5 (.-root v40) #js [1 2 3 4 5 6 7 8] nil)
+            pa (assoc pv 0 99)
+            pm (with-meta pv (dyn-meta))]
+        (+ (count pv) (count pa) (if (meta pm) 1 0))))\n"
+   :z-ctrl
+   "(defn trigger! []
+      (hash (dyn-vec 8)))\n"})
 
 (defn scaled-n [n scale]
   (max 100 (long (Math/round (* (double n) (double scale))))))
@@ -756,6 +1350,18 @@
     "  (array-map :a seed :b (+ seed 1) :c (+ seed 2) :d (+ seed 3)))\n"
     "(defn dyn-list []\n"
     "  (list seed (+ seed 1) (+ seed 2) (+ seed 3)))\n"
+    "(defn dyn-cons []\n"
+    "  (cons seed (list (+ seed 1) (+ seed 2) (+ seed 3))))\n"
+    "(defn dyn-lazy []\n"
+    "  (lazy-seq (cons seed (list (+ seed 1) (+ seed 2)))))\n"
+    "(defn dyn-ccons []\n"
+    "  (let [b (chunk-buffer 4)]\n"
+    "    (chunk-append b seed)\n"
+    "    (chunk-append b (+ seed 1))\n"
+    "    (chunk-append b (+ seed 2))\n"
+    "    (chunk-cons (chunk b) nil)))\n"
+    "(defn dyn-uuid [k]\n"
+    "  (uuid (str \"00000000-0000-0000-0000-00000000000\" (+ seed k))))\n"
     "(defn dyn-hset []\n"
     "  (hash-set seed (+ seed 1) (+ seed 2) (+ seed 3)))\n"
     "(defn dyn-sset []\n"
@@ -1022,9 +1628,10 @@
       (println (format "Summary: %d/%d rows non-overlapping slower." @slower-non-overlap @total-rows)))))
 
 (let [opts (parse-args *command-line-args*)
-      selected (if-let [only (:only opts)]
-                 (filterv #(contains? only (:id %)) timing-cases)
-                 timing-cases)
+      selected (cond-> timing-cases
+                 (:only opts)   (->> (filterv #(contains? (:only opts) (:id %))))
+                 (:sites opts)  (->> (filterv #(contains? (:sites opts) (name (:site %)))))
+                 (:groups opts) (->> (filterv #(contains? (:groups opts) (:group %)))))
       tmp-dir (fs/create-temp-dir {:prefix "light-cljs-pcw-"})
       node-ver (command-text "node" "--version")
       bb-ver (command-text "bb" "--version")]
@@ -1040,8 +1647,8 @@
         (println (format "Branch: %s (SHA-256 %s)" branch-bin (subs (sha256-file branch-bin) 0 16)))
         (println)
         (when (:deopt opts)
-          (run-deopt-probes! base-bin tmp-dir "base")
-          (run-deopt-probes! branch-bin tmp-dir "branch"))
+          (run-deopt-probes! base-bin tmp-dir "base" :sites (:sites opts))
+          (run-deopt-probes! branch-bin tmp-dir "branch" :sites (:sites opts)))
         (when (:time opts)
           (run-compare-timing! opts base-bin branch-bin tmp-dir selected)))
       (let [bin (or (:light opts) (str (fs/path repo "target/release/light-cljs")))]
@@ -1053,7 +1660,7 @@
           (check-fixed-site-deopts! bin tmp-dir)
           (do
             (when (:deopt opts)
-              (run-deopt-probes! bin tmp-dir "light"))
+              (run-deopt-probes! bin tmp-dir "light" :sites (:sites opts)))
             (when (:time opts)
               (run-single-timing! opts bin tmp-dir selected))))))
     (finally

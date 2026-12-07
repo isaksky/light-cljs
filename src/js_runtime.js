@@ -1681,7 +1681,7 @@
         Object.defineProperty(node, "callerArr$LKEY", {value: true});
         return node;
       };
-      value = subvecOfTrie(vectorTrie(getters(0, cnt), getters), metadata, cachedHash);
+      value = subvecOfTrie(vectorTrie(getters(0, cnt), null, getters), metadata, cachedHash);
       value.callerTail$LKEY = true;
     }
     value.v$LKEY = source;
@@ -5807,9 +5807,7 @@
   //@unit makeVector requires: vectorTrie
   // A vector of the new array `items`, or the vector an operation built,
   // which is its own store (`vectorConj`, `vectorAssoc`, `vectorPop`).
-  function makeVector(items, store) {
-    return store === undefined ? vectorTrie(items) : store;
-  }
+  function makeVector(items, store, hash) { return store ?? vectorTrie(items, hash); }
 
   //@unit vectorTailOffset
   // A vector's store, the vector itself (`vectorStore`), is upstream's
@@ -5827,10 +5825,10 @@
   //@unit vectorTrie requires: VectorCell, vectorTailOffset
   // A vector of the new array `items`, which it keeps as its tail where it
   // can; `slice` gives the items of each leaf and of a shorter tail.
-  function vectorTrie(items, slice) {
+  function vectorTrie(items, hash = null, slice) {
     const cnt = items.length;
-    if (cnt <= 32) return new VectorCell(null, cnt, 5, [], items, null);
-    if (slice === undefined) slice = (from, to) => items.slice(from, to);
+    if (cnt <= 32) return new VectorCell(null, cnt, 5, [], items, hash);
+    slice ??= (from, to) => items.slice(from, to);
     const end = vectorTailOffset(cnt);
     // The frozen leaves, then each level of their parents up to the root.
     let nodes = [], shift = 5;
@@ -5840,7 +5838,7 @@
       for (let i = 0; i < nodes.length; i += 32) parents.push(nodes.slice(i, i + 32));
       nodes = parents;
     }
-    return new VectorCell(null, cnt, shift, nodes, end ? slice(end, cnt) : items, null);
+    return new VectorCell(null, cnt, shift, nodes, end ? slice(end, cnt) : items, hash);
   }
   //@unit vectorLeaf requires: vectorSlice, vectorTailOffset
   // The leaf, or the tail, that holds index `i` of a store; of a view
@@ -6072,9 +6070,7 @@
   //@unit vectorFromArray requires: makeVector
   // Literal emission uses an array to avoid the host's argument-count limit.
   // Copy even when a test/host caller supplies its own array.
-  function vectorFromArray(items) {
-    return makeVector(Array.isArray(items) ? items.slice() : Array.from(items));
-  }
+  function vectorFromArray(items, h) { return makeVector(Array.isArray(items) ? items.slice() : Array.from(items), null, h); }
   //@unit vectorOfTail requires: makeVector, VectorCell
   // A vector of the new array `items`, at most 32 of them, as its tail:
   // `vectorTrie`'s vector, without its copy and its walk. `Advanced` output

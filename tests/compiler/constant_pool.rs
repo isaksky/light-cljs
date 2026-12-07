@@ -216,10 +216,10 @@ fn advanced_hash_conses_constants_on_their_emitted_structure() {
     assert_eq!(
         declarations(&advanced),
         [
-            "0 = rt$hashed(rt$vectorFromArray([1, 2]), 1185709346);",
+            "0 = rt$vectorFromArray([1, 2], 1185709346);",
             "1 = rt$keyword(null, \"k\");",
             "2 = rt$hashed(rt$arrayMapFromArray([k1, k0]), 1918603281);",
-            "3 = rt$hashed(rt$vectorFromArray([k0, k2]), 1067525070);",
+            "3 = rt$vectorFromArray([k0, k2], 1067525070);",
             "4 = rt$hashed(rt$listFromArray([1, 2]), 1185709346);",
         ]
     );
@@ -235,7 +235,7 @@ fn advanced_hash_conses_constants_on_their_emitted_structure() {
     );
     // The table precedes the program in bundler output too.
     let esm = prepare_application(&program, readable(OptimizationLevel::Advanced)).emit_esm();
-    assert!(esm.contains("  const k3 = rt$hashed(rt$vectorFromArray([k0, k2]), 1067525070);\n"));
+    assert!(esm.contains("  const k3 = rt$vectorFromArray([k0, k2], 1067525070);\n"));
     // Below `Advanced` each evaluation builds its literal, as before.
     for level in [OptimizationLevel::None, OptimizationLevel::Prepare] {
         let js = emit(&program, level);
@@ -400,15 +400,15 @@ fn large_constants_are_lazy_cells_built_on_first_read() {
     assert_eq!(declarations.len(), 3, "{declarations:?}");
     assert_eq!(
         declarations[0],
-        "0 = () => c0 ??= rt$hashed(rt$vectorFromArray([7, 8, 9]), 298402038);"
+        "0 = () => c0 ??= rt$vectorFromArray([7, 8, 9], 298402038);"
     );
     assert!(
         declarations[1]
-            .starts_with("1 = () => c1 ??= rt$hashed(rt$vectorFromArray([k0(), 0, 1, 2, ")
+            .starts_with("1 = () => c1 ??= rt$vectorFromArray([k0(), 0, 1, 2, ")
     );
     assert_eq!(
         declarations[2],
-        "2 = rt$hashed(rt$vectorFromArray([1, 2]), 1185709346);"
+        "2 = rt$vectorFromArray([1, 2], 1185709346);"
     );
     assert!(advanced.contains("  let c1; const k1 = () => c1 ??= "));
     assert!(advanced.contains("return k1();") && advanced.contains("return k0();"));
@@ -508,16 +508,16 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
             "5 = rt$keyword(null, \"b\");",
             "6 = rt$keyword(null, \"a\");",
             "7 = rt$hashed(rt$arraySetFromArray([k5, k6]), 551401264);",
-            "8 = rt$hashed(rt$vectorFromArray([1, 2]), 1185709346);",
+            "8 = rt$vectorFromArray([1, 2], 1185709346);",
             "9 = rt$keyword(null, \"kind\");",
             "10 = rt$keyword(null, \"row\");",
             "11 = rt$keyword(null, \"dims\");",
             "12 = rt$hashed(rt$arrayMapFromArray([k9, k10, k11, k8]), 1014014460);",
         ]
     );
-    // 593 bytes since light-cljs-1080 took out the row's key shape: 705, as
-    // before light-cljs-1011, and 826 while its keyword constants carried
-    // their hashes, which light-cljs-1050 took out.
+    // 582 bytes since light-cljs-1227 passed constant vector hashes directly to
+    // `vectorFromArray` (593 since light-cljs-1080 took out the row's key shape,
+    // 705 before light-cljs-1011, 826 while keyword constants carried hashes).
     let table = pool(&program, OptimizationLevel::Advanced);
     assert_eq!(
         table,
@@ -526,7 +526,7 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
             composites: 3,
             functions: 0,
             lazy: 0,
-            bytes: 593
+            bytes: 582
         }
     );
     assert_eq!(
@@ -538,7 +538,7 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
         .to_string()
         .lines()
         .nth(1),
-        Some("constant pool: 13 entries (3 composite, 0 lazy), 593 bytes")
+        Some("constant pool: 13 entries (3 composite, 0 lazy), 582 bytes")
     );
     assert_eq!(table.bytes, table_bytes(&advanced));
     for level in [OptimizationLevel::None, OptimizationLevel::Prepare] {

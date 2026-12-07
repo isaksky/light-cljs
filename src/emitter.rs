@@ -4144,18 +4144,22 @@ impl<'a, 's> Emitter<'a, 's> {
                         .hashes
                         .as_ref()
                         .and_then(|hashes| hashes.composite_hash(constructor, &parts));
-                    // `withMeta` copies its value's hash, and a `#uuid`
-                    // caches its own.
+                    // `withMeta` copies its value's hash, a `#uuid` caches its
+                    // own, and a vector takes its hash in `vectorFromArray` so
+                    // `VectorCell.hash` is initialized in the constructor
+                    // without a post-construction field write.
                     let seeded = hash
                         .filter(|_| !matches!(constructor, Composite::WithMeta | Composite::Uuid));
-                    if seeded.is_some() {
+                    let inline_hash = seeded.filter(|_| constructor == Composite::Vector);
+                    let wrapped_hash = seeded.filter(|_| constructor != Composite::Vector);
+                    if wrapped_hash.is_some() {
                         emitter.rt(RuntimeName::export("hashed"));
                         emitter.output.push('(');
                     }
-                    emitter.construct(constructor, parts.len(), |emitter, index| {
+                    emitter.construct(constructor, parts.len(), inline_hash, |emitter, index| {
                         emitter.part(parts[index]);
                     });
-                    if let Some(hash) = seeded {
+                    if let Some(hash) = wrapped_hash {
                         write!(emitter.output, ", {hash})").unwrap();
                     }
                 });
@@ -4406,6 +4410,7 @@ impl<'a, 's> Emitter<'a, 's> {
         &mut self,
         constructor: Composite,
         count: usize,
+        inline_hash: Option<i32>,
         mut item: impl FnMut(&mut Self, usize),
     ) {
         let mut items = |emitter: &mut Self, indexes: &mut dyn Iterator<Item = usize>| {
@@ -4460,7 +4465,11 @@ impl<'a, 's> Emitter<'a, 's> {
             _ => {
                 self.output.push_str("([");
                 items(self, &mut (0..count));
-                self.output.push_str("])");
+                self.output.push(']');
+                if let Some(hash) = inline_hash {
+                    write!(self.output, ", {hash}").unwrap();
+                }
+                self.output.push(')');
             }
         }
     }
@@ -9730,7 +9739,7 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.output.push_str("])");
                 } else {
                     let (constructor, items) = composite(program, kind).unwrap();
-                    self.construct(constructor, items.len(), |emitter, index| {
+                    self.construct(constructor, items.len(), None, |emitter, index| {
                         emitter.value(items[index]);
                     });
                 }

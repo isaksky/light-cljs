@@ -4816,3 +4816,29 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   console.log('var_fast_deref_and_late_extensions');
 }
+
+// light-cljs-1227: vectorFromArray seeds hash$LKEY in the VectorCell constructor
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+  const smallPlain = rt.vectorFromArray([1, 2]);
+  assert.equal(smallPlain.__hash, null);
+  const expectedSmall = c.hash(smallPlain);
+  const smallSeeded = rt.vectorFromArray([1, 2], expectedSmall);
+  assert.equal(smallSeeded.__hash, expectedSmall);
+  assert.equal(c.hash(smallSeeded), expectedSmall);
+  assert.equal(c.equal(smallPlain, smallSeeded), true);
+  assert.deepEqual(Object.keys(smallSeeded), Object.keys(smallPlain));
+
+  const bigItems = Array.from({length: 40}, (_, i) => i);
+  const bigPlain = rt.vectorFromArray(bigItems);
+  assert.equal(bigPlain.__hash, null);
+  const expectedBig = c.hash(bigPlain);
+  const bigSeeded = rt.vectorFromArray(bigItems, expectedBig);
+  assert.equal(bigSeeded.__hash, expectedBig);
+  assert.equal(c.hash(bigSeeded), expectedBig);
+  assert.equal(c.equal(bigPlain, bigSeeded), true);
+  assert.deepEqual(Object.keys(bigSeeded), Object.keys(bigPlain));
+
+  console.log('vector_from_array_upfront_hash');
+}
