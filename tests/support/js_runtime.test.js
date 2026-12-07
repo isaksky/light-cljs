@@ -4380,3 +4380,113 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(c.invokeProtocol(5, 1, 2), ['nv', 5, 1, 1, 2]);
   console.log('protocol_invoke_direct_dispatch');
 }
+
+// light-cljs-1234: single fixed IFn arity on host types (string targets and JS
+// classes) throws Invalid arity: N on any other count, while single variadic
+// IFn and non-IFn single-arity host protocols stay unchecked.
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+  const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
+  const makeVarMethod = (fixedUserArgs, delegate) => {
+    const fn = function (self, ...args) {
+      const fixed = args.slice(0, fixedUserArgs);
+      while (fixed.length < fixedUserArgs) fixed.push(undefined);
+      const rest = args.length > fixedUserArgs ? c.list(...args.slice(fixedUserArgs)) : null;
+      return delegate.call(this, self, ...fixed, rest);
+    };
+    fn.cljs$core$IFn$_invoke$arity$variadic = delegate;
+    fn.cljs$lang$maxFixedArity = fixedUserArgs + 1;
+    fn.cljs$lang$applyTo = rt.fnApplyTo(delegate, fixedUserArgs + 1);
+    return fn;
+  };
+
+  // String host targets: array (1-arg), string (0-arg), number (5-arg), object (1-arg), default (1-arg)
+  const arrTx = rt.declarationTransaction(() => rt.extendType('array', [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (a, x) => ['arr', a.length, x]]
+  ]), true);
+  assert.throws(() => c.invokeProtocol([1, 2]), /Invalid arity: 0$/);
+  assert.deepEqual(c.invokeProtocol([1, 2], 9), ['arr', 2, 9]);
+  assert.throws(() => c.invokeProtocol([1, 2], 1, 2), /Invalid arity: 2$/);
+  assert.throws(() => c.invokeProtocol([1, 2], ...seqRange(25)), /Invalid arity: 25$/);
+  rt.applyDeclarationPatches(arrTx.patches, false);
+  assert.throws(() => c.invokeProtocol([1, 2], 9), /No protocol method IFn\/-invoke defined for this value/);
+  rt.applyDeclarationPatches(arrTx.patches, true);
+  assert.deepEqual(c.invokeProtocol([1, 2], 9), ['arr', 2, 9]);
+
+  rt.extendType('string', [['IFn', 0, null], ['IFn/-invoke', 1, s => ['str0', s]]]);
+  assert.deepEqual(c.invokeProtocol('hi'), ['str0', 'hi']);
+  assert.throws(() => c.invokeProtocol('hi', 1), /Invalid arity: 1$/);
+  assert.throws(() => c.invokeProtocol('hi', 1, 2), /Invalid arity: 2$/);
+
+  rt.extendType('number', [['IFn', 0, null], ['IFn/-invoke', 6, (n, a, b, d, e, f) => ['num5', n, a + b + d + e + f]]]);
+  assert.throws(() => c.invokeProtocol(7), /Invalid arity: 0$/);
+  assert.throws(() => c.invokeProtocol(7, 1, 2, 3, 4), /Invalid arity: 4$/);
+  assert.deepEqual(c.invokeProtocol(7, 1, 2, 3, 4, 5), ['num5', 7, 15]);
+  assert.throws(() => c.invokeProtocol(7, 1, 2, 3, 4, 5, 6), /Invalid arity: 6$/);
+
+  rt.extendType('object', [['IFn', 0, null], ['IFn/-invoke', 2, (o, x) => ['obj', o.k, x]]]);
+  assert.throws(() => c.invokeProtocol({k: 1}), /Invalid arity: 0$/);
+  assert.deepEqual(c.invokeProtocol({k: 1}, 5), ['obj', 1, 5]);
+  assert.throws(() => c.invokeProtocol({k: 1}, 5, 6), /Invalid arity: 2$/);
+
+  rt.extendType('_', [['IFn', 0, null], ['IFn/-invoke', 2, (v, x) => ['def', v, x]]]);
+  assert.throws(() => c.invokeProtocol(true), /Invalid arity: 0$/);
+  assert.deepEqual(c.invokeProtocol(true, 5), ['def', true, 5]);
+  assert.throws(() => c.invokeProtocol(true, 5, 6), /Invalid arity: 2$/);
+
+  // JS class single fixed IFn arity: call, apply, invokeProtocol, and rollback
+  class HostBox { constructor(v) { this.v = v; } }
+  const boxTx = rt.declarationTransaction(() => rt.extendType(HostBox, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, x) { return ['box', this === self, self.v, x]; }]
+  ]), true);
+  const b = new HostBox(10);
+  assert.throws(() => b.call(null), /Invalid arity: 0$/);
+  assert.deepEqual(b.call(null, 4), ['box', true, 10, 4]);
+  assert.throws(() => b.call(null, 4, 5), /Invalid arity: 2$/);
+  assert.throws(() => b.apply(null, []), /Invalid arity: 0$/);
+  assert.deepEqual(b.apply(null, [4]), ['box', true, 10, 4]);
+  assert.throws(() => b.apply(null, seqRange(25)), /Invalid arity: 25$/);
+  assert.throws(() => c.invokeProtocol(b), /Invalid arity: 0$/);
+  assert.deepEqual(c.invokeProtocol(b, 4), ['box', true, 10, 4]);
+  assert.throws(() => c.invokeProtocol(b, 4, 5), /Invalid arity: 2$/);
+  assert.throws(() => c.apply(b, c.vector()), /Invalid arity: 0$/);
+  assert.deepEqual(c.apply(b, c.vector(4)), ['box', true, 10, 4]);
+  assert.throws(() => c.apply(b, c.vector(4, 5)), /Invalid arity: 2$/);
+  rt.applyDeclarationPatches(boxTx.patches, false);
+  assert.equal(b.call, undefined);
+  rt.applyDeclarationPatches(boxTx.patches, true);
+  assert.deepEqual(b.call(null, 4), ['box', true, 10, 4]);
+
+  // Single variadic IFn on host type and JS class stays unchecked below prefix
+  const varHost = makeVarMethod(2, (s, a, b2, xs) => ['vh', s, a, b2, c.count(xs)]);
+  rt.extendType('boolean', [['IFn', 0, null], ['IFn/-invoke', 4, varHost, varHost, 3]]);
+  assert.deepEqual(c.invokeProtocol(false), ['vh', false, undefined, undefined, 0]);
+  assert.deepEqual(c.invokeProtocol(false, 1), ['vh', false, 1, undefined, 0]);
+  assert.deepEqual(c.invokeProtocol(false, 1, 2, 3), ['vh', false, 1, 2, 1]);
+
+  class VarHostBox { constructor(v) { this.v = v; } }
+  const varCls = makeVarMethod(2, function (_s, a, b2, xs) { return ['vc', this.v, a, b2, c.count(xs)]; });
+  rt.extendType(VarHostBox, [['IFn', 0, null], ['IFn/-invoke', 4, varCls, varCls, 3]]);
+  const vb = new VarHostBox(8);
+  assert.deepEqual(vb.call(null), ['vc', 8, undefined, undefined, 0]);
+  assert.deepEqual(vb.call(null, 1, 2, 3), ['vc', 8, 1, 2, 1]);
+
+  // Non-IFn single-arity user protocol on host type stays unchecked
+  const pProto = rt.protocol('demo/P');
+  const pMethod = rt.protocolMethod('demo/P/-m', 'demo/-m', [2]);
+  rt.extendType('array', [['demo/P', 0, null], ['demo/P/-m', 2, (a, x) => [a.length, x]]]);
+  assert.deepEqual(pMethod([1, 2]), [2, undefined]);
+  assert.deepEqual(pMethod([1, 2], 9, 10), [2, 9]);
+  assert.equal(pProto.array, true);
+
+  // CLJS deftype extended with single fixed IFn stays unchecked
+  const CljsType = rt.makeType(['x'], [], false, null, 'demo/CljsType', null, function (x) { this.x = x; });
+  rt.extendType(CljsType, [['IFn', 0, null], ['IFn/-invoke', 2, (self, a) => [self.x, a]]]);
+  const ct = new CljsType(3);
+  assert.deepEqual(ct.call(null), [3, undefined]);
+  assert.deepEqual(ct.call(null, 5), [3, 5]);
+  console.log('host_single_fixed_ifn_arity');
+}

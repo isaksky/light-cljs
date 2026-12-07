@@ -13996,23 +13996,23 @@
       onEntry?.(key, desc);
       if (!arity && (value = protocolValues.get(key) ?? getProto?.(key))) { patch(value, target, desc(true)); result = true; }
       let impls = grouped.get(key);
-      if (!impls) grouped.set(key, impls = new Map());
+      impls || grouped.set(key, impls = new Map());
       impls.set(rest != null ? -1 : arity, rest != null ? [fn, rest] : fn);
     }
     for (const [key, impls] of grouped) {
       if (impls.has(0)) continue;
-      let dispatch = protocolGetters.get(key)?.() ?? getDispatch?.(key), v = impls.get(-1),
-        only = impls.size === 1 && (v ? v[0] : impls.values().next().value), implementation;
+      let dispatch = protocolGetters.get(key)?.() ?? getDispatch?.(key), v = impls.get(-1), ifn = key === "IFn/-invoke",
+        only = impls.size === 1 && (v ? v[0] : !ifn && impls.values().next().value), implementation;
       if (only) {
         implementation = function (a, b, c, d) {
           let n = arguments.length, ap = only.apply;
           return ap === fnApply && n && n < 5 ? (n === 1 ? fnCall.call(only, null, a) : n === 2 ? fnCall.call(only, null, a, b) : n === 3 ? fnCall.call(only, null, a, b, c) : fnCall.call(only, null, a, b, c, d)) : ap.call(only, null, arguments);
         };
       } else {
-        let m1 = impls.get(1), m2 = impls.get(2), m3 = impls.get(3), m4 = impls.get(4), shift = +(key === "IFn/-invoke");
+        let m1 = impls.get(1), m2 = impls.get(2), m3 = impls.get(3), m4 = impls.get(4);
         implementation = function (a, b, c, d) {
           let n = arguments.length, m = (n === 1 ? m1 : n === 2 ? m2 : n === 3 ? m3 : n === 4 ? m4 : impls.get(n)) || (v && n >= v[1] && v[0]), ap;
-          if (!m) return invalidArity(n - shift);
+          if (!m) return invalidArity(n - ifn);
           return (ap = m.apply) === fnApply && n < 5 ? (n === 1 ? fnCall.call(m, null, a) : n === 2 ? fnCall.call(m, null, a, b) : n === 3 ? fnCall.call(m, null, a, b, c) : fnCall.call(m, null, a, b, c, d)) : ap.call(m, null, arguments);
         };
       }
@@ -14058,29 +14058,28 @@
     let result = null;
     if (typeof target === "string") {
       result = extendUserHost(target, methods, patchDeclaration, (key, desc) => {
-        const slash = key.indexOf("/"), proto = slash >= 0 ? key.slice(0, slash) : key;
+        let s = key.indexOf("/"), proto = s < 0 ? key : key.slice(0, s), mask = protocolMasks.get(proto);
         if (proto === "Fn") patchDeclaration(hostExt, "fn", desc(true));
         if (proto === "ISeq" || proto === "ISeqable" || proto === "INext") patchDeclaration(hostExt, "seq", desc(true));
-        const mask = protocolMasks.get(proto);
         if (mask) {
-          const p = mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? "p0" : "p1";
+          let p = mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? "p0" : "p1";
           if ((hostExt[p] & mask[1]) === 0) patchDeclaration(hostExt, p, desc(hostExt[p] | mask[1]));
         }
-      }, key => coreProtocolsByName.get(key), key => coreDispatchers.get(key)?.dispatcher, (key, impls, desc) => {
+      }, k => coreProtocolsByName.get(k), k => coreDispatchers.get(k)?.dispatcher, (key, impls, desc) => {
         if (!protocolFunctions.has(key)) {
-          if (!nativeMethods.has(key)) {
-            const natives = new Map();
-            setDeclaration(nativeMethods, key, natives);
+          let natives = nativeMethods.get(key);
+          if (!natives) {
+            setDeclaration(nativeMethods, key, natives = new Map());
             patchDeclaration(dispatchCell(key), "natives", desc(natives));
           }
-          setDeclaration(nativeMethods.get(key), target, impls);
+          setDeclaration(natives, target, impls);
         }
       });
     } else {
       if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
-      const owned = markCoreTarget(target.prototype, methods, patchDeclaration);
-      installMethods(target.prototype, methods, slot => markSeqSlot(slot, owned));
-      result = methods.length ? (methods.at(-1)[1] === 0 ? protocolSentinel : methods.at(-1)[2]) : null;
+      let p = target.prototype, owned = markCoreTarget(p, methods, patchDeclaration), last = methods.at(-1);
+      installMethods(p, methods, s => markSeqSlot(s, owned), p.cljs$lang$kind$$LKEY == null);
+      result = last ? (last[1] ? last[2] : protocolSentinel) : null;
     }
     return result;
   }
@@ -14094,7 +14093,7 @@
   //@unit installMethods mutator requires: declarationJournal, ifnInvokeEntry, ifnPrototype,
   //@ ifnValues, ifnVariadics, invalidArity, mungeMember, patchDeclaration, protocolImplementations,
   //@ protocolKeys, protocolSentinel, protocolSlot
-  function installMethods(value, methods, onSlot) {
+  function installMethods(value, methods, onSlot, strict) {
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
     const transaction = declarationJournal, descriptor = {value: null, writable: true, configurable: true};
     // A protocol method's or marker's entry is its slot alone: at
@@ -14121,71 +14120,76 @@
     }
     if (rest === null && transaction === null) return value;
     methods = rest ?? [];
-    const oldImplementations = protocolImplementations.get(value), oldCalls = ifnValues.get(value);
+    let oldImplementations = protocolImplementations.get(value), oldCalls = ifnValues.get(value),
+      desc = v => ({value: v, writable: true, configurable: true});
     // Only the `Object/` methods' entries are read back, to merge a later
     // extension's, so only they are kept and copied: an `extend-type` of a
     // record copies no Map per protocol it already has (light-cljs-1017).
-    const implementations = new Map(), calls = {}, invokes = {}, objectVariadics = new Map();
-    let variadic, fixed;
-    if (oldImplementations) for (const [key, entries] of oldImplementations) if (key.startsWith("Object/")) implementations.set(key, new Map(entries));
+    let implementations = new Map(), calls = {}, invokes = {}, objectVariadics = new Map(), variadic, fixed;
+    if (oldImplementations) for (let [key, entries] of oldImplementations) if (key.startsWith("Object/")) implementations.set(key, new Map(entries));
+    let restore = (im, fn) => {
+      im ? protocolImplementations.set(value, im) : protocolImplementations.delete(value);
+      fn ? ifnValues.set(value, fn) : ifnValues.delete(value);
+    };
     if (transaction) transaction.push({
-      undo: () => { if (oldImplementations) protocolImplementations.set(value, oldImplementations); else protocolImplementations.delete(value); if (oldCalls) ifnValues.set(value, oldCalls); else ifnValues.delete(value); },
+      undo: () => restore(oldImplementations, oldCalls),
       redo: () => { protocolImplementations.set(value, implementations); if (fixed || variadic) ifnValues.set(value, calls); },
-      snapshot: () => { const methods = protocolImplementations.get(value), functions = ifnValues.get(value); return () => { if (methods) protocolImplementations.set(value, methods); else protocolImplementations.delete(value); if (functions) ifnValues.set(value, functions); else ifnValues.delete(value); }; }
+      snapshot: () => { let im = protocolImplementations.get(value), fn = ifnValues.get(value); return () => restore(im, fn); }
     });
-    for (let i = 0; i < methods.length; i++) {
-      const entry = methods[i], dispatch = entry[0], arity = entry[1], method = entry[2], fourth = entry[3], restArity = entry[4];
-      const key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch), invoke = fourth === undefined ? method : fourth;
+    for (let [dispatch, arity, method, fourth, restArity] of methods) {
+      let key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch), invoke = fourth === undefined ? method : fourth;
       if (key.startsWith("Object/")) {
         let entries = implementations.get(key);
         if (!entries) implementations.set(key, entries = new Map());
-        if (restArity != null) objectVariadics.set(key, [restArity, method]);
-        else entries.set(arity, method);
+        if (restArity != null) objectVariadics.set(key, [restArity, method]); else entries.set(arity, method);
       }
       if (key === "IFn/-invoke") {
-        if (restArity != null) variadic = method;
-        else calls[arity - 1] = method;
+        if (restArity != null) variadic = method; else calls[arity - 1] = method;
         invokes[arity - 1] = invoke;
       }
     }
-    for (const [key, entries] of implementations) if (key.startsWith("Object/")) {
-      const variadic = objectVariadics.get(key);
-      const single = !variadic && entries.size === 1 ? entries.values().next().value : null;
-      const fn = single ? function (a, b, c, d) {
-        switch (arguments.length) {
-          case 0: return single.call(this, this);
-          case 1: return single.call(this, this, a);
-          case 2: return single.call(this, this, a, b);
-          case 3: return single.call(this, this, a, b, c);
-          case 4: return single.call(this, this, a, b, c, d);
-          default: return single.call(this, this, ...arguments);
-        }
-      } : function (...args) {
-        const method = entries.get(args.length + 1) ?? variadic?.[1];
-        if (!method) return invalidArity(args.length);
-        // The pinned CLJS multi-arity Object dispatcher calls the variadic
-        // entry as a property of its delegate function, losing the instance.
-        const receiver = variadic && entries.size && !entries.has(args.length + 1) ? method : this;
-        return method.call(receiver, receiver, ...args);
-      };
-      patchDeclaration(value, mungeMember(key.slice(7)), {value: fn, writable: true, configurable: true});
+    for (let [key, entries] of implementations) {
+      let variadic = objectVariadics.get(key),
+        single = !variadic && entries.size === 1 ? entries.values().next().value : null,
+        fn = single ? function (a, b, c, d) {
+          switch (arguments.length) {
+            case 0: return single.call(this, this);
+            case 1: return single.call(this, this, a);
+            case 2: return single.call(this, this, a, b);
+            case 3: return single.call(this, this, a, b, c);
+            case 4: return single.call(this, this, a, b, c, d);
+            default: return single.call(this, this, ...arguments);
+          }
+        } : function (...args) {
+          let method = entries.get(args.length + 1) ?? variadic?.[1];
+          if (!method) return invalidArity(args.length);
+          // The pinned CLJS multi-arity Object dispatcher calls the variadic
+          // entry as a property of its delegate function, losing the instance.
+          let receiver = variadic && entries.size && !entries.has(args.length + 1) ? method : this;
+          return method.call(receiver, receiver, ...args);
+        };
+      patchDeclaration(value, mungeMember(key.slice(7)), desc(fn));
     }
-    fixed = Object.keys(calls).length;
+    let fixedKeys = Object.keys(calls);
+    fixed = fixedKeys.length;
     if (fixed || variadic) {
       ifnValues.set(value, calls);
       let call = ifnPrototype.call;
       if (variadic) {
-        const max = variadic.cljs$lang$maxFixedArity;
+        let max = variadic.cljs$lang$maxFixedArity;
         ifnVariadics.set(calls, [variadic, max - 1]);
         call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
         call.cljs$lang$maxFixedArity = max;
         call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
         call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
-        for (const [arity, method] of Object.entries(calls)) call["cljs$core$IFn$_invoke$arity$" + (+arity + 1)] = method;
+        for (let [arity, method] of Object.entries(calls)) call["cljs$core$IFn$_invoke$arity$" + (+arity + 1)] = method;
+      } else if (strict && fixed === 1) {
+        let k = +fixedKeys[0], fn = calls[k];
+        call = function (_s, ...a) { return a.length === k ? fn.call(this, this, ...a) : invalidArity(a.length); };
       }
-      patchDeclaration(value, "call", {value: call, writable: true, configurable: true});
-      patchDeclaration(value, "apply", {value: ifnPrototype.apply, writable: true, configurable: true});
-      for (const [arity, method] of Object.entries(invokes)) patchDeclaration(value, "cljs$core$IFn$_invoke$arity$" + arity, {value: ifnInvokeEntry(method), writable: true, configurable: true, enumerable: true});
+      patchDeclaration(value, "call", desc(call));
+      patchDeclaration(value, "apply", desc(ifnPrototype.apply));
+      for (let [arity, method] of Object.entries(invokes)) patchDeclaration(value, "cljs$core$IFn$_invoke$arity$" + arity, {value: ifnInvokeEntry(method), writable: true, configurable: true, enumerable: true});
     }
     protocolImplementations.set(value, implementations);
     return value;

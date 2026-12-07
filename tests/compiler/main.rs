@@ -123,6 +123,7 @@ mod hash_branch_effects;
 mod hash_map_from_arrays;
 mod hash_map_source;
 mod host_hooks;
+mod host_ifn_arity;
 mod hosted_import_source_context;
 mod hosted_namespace_source_context;
 mod ifn_public_context;
