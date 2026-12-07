@@ -14633,11 +14633,8 @@
     while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;
     ifnValues.set(p, p);
   }
-  //@unit MetaFnCell.apply effect: MetaFnCell when: apply requires: kindHooks, MetaFnCell
-  kindHooks.unwrapMeta = t => {
-    let c = t.call;
-    return c === MetaFnCell.prototype.call || (c && c === Object.getPrototypeOf(t)?.call) ? t.afn$LKEY : t;
-  };
+  //@unit MetaFnCell.apply effect: MetaFnCell when: apply requires: kindHooks
+  kindHooks.unwrapMeta = t => t.call && !Object.hasOwn(t, "call") ? t.afn$LKEY : t;
   //@unit ifnApply requires: ifnMethods, ifnValues, ifnVariadics
   // Route >20-arg non-variadic IFn/Var/MetaFn apply through arity$21 (20 values + tail array),
   // skipping inherited arity$21 when the value defines its own IFn methods (e.g. specify!).
@@ -14680,7 +14677,7 @@
       const need = fixed - p, more = tailSeq(need);
       if (fixed === 0) return delegate.call(null, more);
       if (fixed === 1) return delegate.call(null, p ? a : at(0), more);
-      if (fixed === 2) return p > 1 ? delegate.call(null, a, b, more) : delegate.call(null, p ? a : at(0), at(1 - p), more);
+      if (fixed === 2) return p === 0 ? delegate.call(null, at(0), at(1), more) : p === 1 ? delegate.call(null, a, at(0), more) : delegate.call(null, a, b, more);
       if (fixed === 3) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), more);
       const args = applyPrefix(p, a, b, c);
       for (let i = 0; i < need; i++) args.push(at(i));
@@ -14756,10 +14753,10 @@
           return applyToFn ? applyDirect(fn, p, a0, a1, a2, 0, null, null) : applyFixed(fn, p, a0, a1, a2, 0, null);
         }
         const kind = tail.cljs$lang$kind$$LKEY, fc = fieldComparisons.on, ix = "indexed";
-        let arr, sub, av, u;
-        if ((kind === 14 || (kind === 12 && tail.count$LKEY > 0)) && fc && (arr = tail.rest$LKEY) !== u) {
-          let tf = applyToFn ? fn : unwrapDirect(fn), rk;
-          if (tf && p >= tf.cljs$lang$maxFixedArity && (arr == null || (rk = arr.cljs$lang$kind$$LKEY) === 5 || rk === 12 || rk === 13 || rk === 14)) {
+        let arr, sub, av;
+        if ((kind === 14 || (kind === 12 && tail.count$LKEY > 0)) && fc && (arr = tail.rest$LKEY) !== void 0) {
+          let tf = fn, rk;
+          if ((applyToFn || (tf = unwrapDirect(tf))) && p >= tf.cljs$lang$maxFixedArity && (arr == null || (rk = arr.cljs$lang$kind$$LKEY) === 5 || rk === 12 || rk === 13 || rk === 14)) {
             return applyDirect(tf, p, a0, a1, a2, 1, null, () => tail);
           }
         }
@@ -14771,17 +14768,17 @@
               : applyFixedLiveArray(fn, p, a0, a1, a2, arr, start);
           }
         }
-        if (kind === 1 && fc && (arr = tail.tail$LKEY) !== u && tail.callerTail$LKEY === u) {
+        if (kind === 1 && fc && (arr = tail.tail$LKEY) !== void 0 && tail.callerTail$LKEY === void 0) {
           const cnt = tail.cnt$LKEY;
           if (cnt <= 32 && arr.length === cnt) {
-            const tf = applyToFn ? fn : p + cnt > 20 ? unwrapDirect(fn) : 0;
-            return tf
+            let tf = fn;
+            return (applyToFn || (p + cnt > 20 && (tf = unwrapDirect(tf))))
               ? applyDirect(tf, p, a0, a1, a2, cnt, i => arr[i], i => new IndexedSeqCell(arr, i, 2, ix))
               : applyFixed(fn, p, a0, a1, a2, cnt, i => arr[i]);
           }
           if (av = kindHooks.applyVector) return av(fn, p, a0, a1, a2, tail, !applyToFn);
         }
-        if (kind === 2 && fc && (sub = tail.sub$LKEY) !== u && sub.callerTail$LKEY === u && (av = kindHooks.applyVector)) {
+        if (kind === 2 && fc && (sub = tail.sub$LKEY) !== void 0 && sub.callerTail$LKEY === void 0 && (av = kindHooks.applyVector)) {
           return av(fn, p, a0, a1, a2, tail, !applyToFn);
         }
         if (Array.isArray(tail) && !(hostExt.p0 & 2) && !(tail.cljs$lang$protocol_mask$partition0$$LKEY & 8388802)
