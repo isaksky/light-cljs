@@ -181,6 +181,18 @@
 //! including `cljs-test-one` `160,410 -> 160,405`, `disj-with-meta-all-types`
 //! `188,960 -> 188,957`, and `clojure-core-protocols` `69,591 -> 69,529`,
 //! ceiling `69,700 -> 69,600`). Zero ceilings increase.
+//!
+//! Direct live-binding calls and reads for non-escaping literal Var
+//! invocations (2026-12-06, light-cljs-1228): at `Advanced`, when nothing in
+//! the whole program (including lazy chunks) extends or patches `Var`,
+//! `Object`, `object`, or `default` on `IFn` (`IDeref` for `deref`) and no
+//! dynamic code loading (`eval`/`load-file`/`Function`) is reachable, rewrites
+//! non-escaping `(#'f ...)`, `(@#'f ...)` / `(deref #'f)`, and `(apply #'f ...)`
+//! to direct live-binding reads and calls before inference and call-shape
+//! analysis. `none`, `prepare`, and all 62 existing `advanced` fixtures are
+//! byte-identical to `master` `c5558227` (`0/62` grow raw; `0` ceilings
+//! raised), and new fixture `literal-var-direct` pins the lowered size (`196 B`,
+//! ceiling `300`, vs. `100,608+ B` un-lowered).
 
 //! Shared macro inputs (2026-10-17): 1,610 readable runtime bytes keep one
 //! decoded call graph through environment import, then restore argument
@@ -2747,5 +2759,22 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
         ceilings: [914_000, 914_000, 189_100],
         removed: [0, 0, 0],
         printed: "({:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1})\n({:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:ns app.main, :name f, :n 1, :file \"app/main.cljs\", :column 1, :line 4, :arglists ([x]), :doc nil, :test nil} {:a 1, :n 1} {:n 1} {:n 1} {:n 1})\n[#{3} #{3} #{} {} {0 0, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7, 8 8, 9 9, 10 10, 11 11, 12 12, 13 13, 14 14, 15 15, 16 16, 17 17, 18 18, 19 19}]\n([1] {:a 1} #{1} #{1} #queue [1])\nnull\n",
+    },
+    // Non-escaping literal Var invocation and deref (light-cljs-1228): lowers
+    // `(#'f 41)` and `(@#'f 41)` to direct calls at `Advanced` and drops all
+    // Var runtime units (`~200 B` vs. `~100,600 B` un-lowered).
+    NamespaceFixture {
+        name: "literal-var-direct",
+        entry: "app.main",
+        files: &[(
+            "app/main.cljs",
+            "(ns app.main)\n\
+             (defn f [x] (+ x 1))\n\
+             (js/console.log (#'f 41) (@#'f 41))\n\
+             nil",
+        )],
+        ceilings: [912_000, 912_000, 300],
+        removed: [0, 0, 0],
+        printed: "42 42\nnull\n",
     },
 ];

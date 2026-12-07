@@ -960,6 +960,14 @@ pub struct ProgramFacts {
     implements_reduce: bool,
     /// Emitted code references `cljs.core/vary-meta`.
     has_vary_meta: bool,
+    /// Emitted code contains a literal Var expression (`ExprKind::Var`).
+    has_var: bool,
+    /// Emitted code extends (or may extend or patch) `Var`, `Object`, `object`,
+    /// or `default` on `IFn` / JS callability, or loads dynamic code.
+    var_ifn_extended: bool,
+    /// Emitted code extends (or may extend or patch) `Var`, `Object`, `object`,
+    /// or `default` on `IDeref`, or loads dynamic code.
+    var_deref_extended: bool,
     globals: Vec<Definition>,
     /// Type globals the program implements `ILookup` on (in the definition
     /// or with `extend-type`).
@@ -1012,6 +1020,13 @@ impl ProgramFacts {
             self.top.resize(expr_count, u32::MAX);
         }
         self.has_vary_meta = false;
+    }
+
+    /// Extend `top` after an in-place rewrite that runs before `lower_vary_meta`.
+    pub(crate) fn extend_exprs_keeping_vary_meta(&mut self, expr_count: usize) {
+        if self.top.len() < expr_count {
+            self.top.resize(expr_count, u32::MAX);
+        }
     }
 
     /// Whether any expression that contributed a pessimistic summary flag
@@ -1083,6 +1098,12 @@ impl ProgramFacts {
         let mut implements_reduce = !full;
         let mut has_chunk_op = false;
         let mut has_vary_meta = false;
+        let mut has_var = false;
+        let mut var_ifn_extended = !full;
+        let mut var_deref_extended = !full;
+        let mut var_class_exprs: Vec<ExprId> = Vec::new();
+        let mut var_class_safe: Vec<ExprId> = Vec::new();
+        let mut var_ext_targets: Vec<(ExprId, bool, bool)> = Vec::new();
         // Assigning a property of a core value (`PersistentHashMap.fromArrays`)
         // counts as replacing it. Returns whether a core operation was marked
         // and, in lightweight mode, records global assignments so compaction
@@ -1240,10 +1261,60 @@ impl ProgramFacts {
                 equiv_by_name = true;
                 pessimistic = true;
             }
+            let var_write_flags = |target: &ExprId| -> (bool, bool) {
+                match &program.exprs[target.0].kind {
+                    ExprKind::Property { property, .. } => {
+                        let ifn =
+                            matches!(property.as_str(), "call" | "apply" | "cljs$lang$applyTo")
+                                || property.starts_with("cljs$core$IFn$");
+                        let deref = property.starts_with("cljs$core$IDeref$");
+                        (ifn, deref)
+                    }
+                    ExprKind::JsGlobal(global) => {
+                        let path = &program.js_globals[global.0].path;
+                        let ifn = path.iter().any(|c| {
+                            matches!(c.as_str(), "call" | "apply" | "cljs$lang$applyTo")
+                                || c.starts_with("cljs$core$IFn$")
+                        });
+                        let deref = path.iter().any(|c| c.starts_with("cljs$core$IDeref$"));
+                        (ifn, deref)
+                    }
+                    ExprKind::JsIndex { receiver, indices } => {
+                        if matches!(
+                            &program.exprs[receiver.0].kind,
+                            ExprKind::Property { property, .. } if property == "prototype"
+                        ) {
+                            return (true, true);
+                        }
+                        let mut ifn = false;
+                        let mut deref = false;
+                        for idx in indices {
+                            if let ExprKind::String(sid) = program.exprs[idx.0].kind {
+                                let s = String::from_utf16_lossy(&program.strings[sid.0]);
+                                if matches!(s.as_str(), "call" | "apply" | "cljs$lang$applyTo")
+                                    || s.starts_with("cljs$core$IFn$")
+                                {
+                                    ifn = true;
+                                }
+                                if s.starts_with("cljs$core$IDeref$") {
+                                    deref = true;
+                                }
+                            }
+                        }
+                        (ifn, deref)
+                    }
+                    _ => (false, false),
+                }
+            };
             match &expr.kind {
                 ExprKind::SetGlobal { target, .. } => {
                     if full {
                         core_slots_by_name |= core_slot_target(target);
+                        if emitted[index] {
+                            let (w_ifn, w_deref) = var_write_flags(target);
+                            var_ifn_extended |= w_ifn;
+                            var_deref_extended |= w_deref;
+                        }
                     }
                     pessimistic |= assign(index, target);
                 }
@@ -1251,6 +1322,13 @@ impl ProgramFacts {
                     if full {
                         core_slots_by_name |=
                             bindings.iter().any(|(target, _)| core_slot_target(target));
+                        if emitted[index] {
+                            for (target, _) in bindings {
+                                let (w_ifn, w_deref) = var_write_flags(target);
+                                var_ifn_extended |= w_ifn;
+                                var_deref_extended |= w_deref;
+                            }
+                        }
                     }
                     for (target, _) in bindings {
                         pessimistic |= assign(index, target);
@@ -1261,16 +1339,65 @@ impl ProgramFacts {
                     if full {
                         core_slots_by_name |= args.iter().any(core_slot_target)
                             || segments.iter().any(|segment| spelled(segment, false));
+                        if emitted[index]
+                            && segments.iter().any(|segment| {
+                                segment.contains("eval")
+                                    || segment.contains("Function")
+                                    || segment.contains("import(")
+                                    || segment.contains("prototype")
+                                    || segment.contains("cljs$core$IFn")
+                                    || segment.contains("cljs$core$IDeref")
+                                    || segment.contains("cljs$lang$applyTo")
+                            })
+                        {
+                            var_ifn_extended = true;
+                            var_deref_extended = true;
+                        }
                     }
                     for arg in args {
                         pessimistic |= assign(index, arg);
                     }
                 }
                 ExprKind::ExtendType {
-                    target, methods, ..
+                    instance,
+                    target,
+                    methods,
+                    ..
                 } => {
                     if full {
                         protocol_impl_exprs.push(index as u32);
+                        if emitted[index] {
+                            if !*instance {
+                                var_class_safe.push(*target);
+                            }
+                            let ext_ifn = methods.iter().any(|m| {
+                                implements("IFn")(m)
+                                    || matches!(
+                                        &m.0,
+                                        MethodDispatch::Builtin(k)
+                                            if k == "Object/call"
+                                                || k == "Object/apply"
+                                                || k == "Object/cljs$lang$applyTo"
+                                                || k.starts_with("Object/cljs$core$IFn")
+                                    )
+                            });
+                            let ext_deref = methods.iter().any(|m| {
+                                implements("IDeref")(m)
+                                    || matches!(
+                                        &m.0,
+                                        MethodDispatch::Builtin(k)
+                                            if k.starts_with("Object/cljs$core$IDeref")
+                                    )
+                            });
+                            if ext_ifn || ext_deref {
+                                if *instance {
+                                    var_ifn_extended |= ext_ifn;
+                                    var_deref_extended |= ext_deref;
+                                } else {
+                                    var_ext_targets.push((*target, ext_ifn, ext_deref));
+                                }
+                            }
+                        }
                     }
                     if methods.iter().any(core_protocol) {
                         extended.push(*target);
@@ -1320,6 +1447,59 @@ impl ProgramFacts {
                 ExprKind::Global(_) => (),
                 kind => {
                     match kind {
+                        ExprKind::Var { .. } if full && emitted[index] => {
+                            has_var = true;
+                        }
+                        ExprKind::CoreFn(CoreFnId::VarClass) if full && emitted[index] => {
+                            var_class_exprs.push(ExprId(index));
+                        }
+                        ExprKind::CoreFn(CoreFnId::Eval | CoreFnId::LoadFile)
+                            if full && emitted[index] =>
+                        {
+                            var_ifn_extended = true;
+                            var_deref_extended = true;
+                        }
+                        ExprKind::InstanceOf { class, .. } if full && emitted[index] => {
+                            var_class_safe.push(*class);
+                        }
+                        ExprKind::Call { callee, args }
+                            if full
+                                && emitted[index]
+                                && args.len() == 2
+                                && matches!(
+                                    program.exprs[callee.0].kind,
+                                    ExprKind::CoreFn(CoreFnId::IsInstance)
+                                ) =>
+                        {
+                            var_class_safe.push(args[0]);
+                        }
+                        ExprKind::JsGlobal(global) if full && emitted[index] => {
+                            let path = &program.js_globals[global.0].path;
+                            if path
+                                .last()
+                                .is_some_and(|c| matches!(c.as_str(), "eval" | "Function"))
+                                || path.iter().any(|c| c == "__proto__")
+                                || path.windows(2).any(|w| {
+                                    matches!(
+                                        (w[0].as_str(), w[1].as_str()),
+                                        (
+                                            "Object",
+                                            "prototype"
+                                                | "getPrototypeOf"
+                                                | "defineProperty"
+                                                | "defineProperties"
+                                                | "setPrototypeOf"
+                                        ) | (
+                                            "Reflect",
+                                            "getPrototypeOf" | "defineProperty" | "setPrototypeOf"
+                                        )
+                                    )
+                                })
+                            {
+                                var_ifn_extended = true;
+                                var_deref_extended = true;
+                            }
+                        }
                         ExprKind::CoreFn(CoreFnId::VaryMeta) if full && emitted[index] => {
                             has_vary_meta = true;
                         }
@@ -1333,15 +1513,62 @@ impl ProgramFacts {
                         ) if full && emitted[index] => {
                             implements_reduce = true;
                         }
-                        ExprKind::MethodCall { method, .. }
-                            if full && emitted[index] && method == "chunk" =>
-                        {
-                            implements_reduce = true;
+                        ExprKind::MethodCall { method, .. } if full && emitted[index] => {
+                            if method == "chunk" {
+                                implements_reduce = true;
+                            }
+                            if matches!(
+                                method.as_str(),
+                                "eval"
+                                    | "getPrototypeOf"
+                                    | "defineProperty"
+                                    | "defineProperties"
+                                    | "setPrototypeOf"
+                            ) {
+                                var_ifn_extended = true;
+                                var_deref_extended = true;
+                            }
                         }
-                        ExprKind::Property { property, .. }
-                            if full && emitted[index] && property == "chunk" =>
-                        {
-                            implements_reduce = true;
+                        ExprKind::Property { receiver, property } if full && emitted[index] => {
+                            if property == "chunk" {
+                                implements_reduce = true;
+                            }
+                            if property == "__proto__"
+                                || (property == "prototype"
+                                    && matches!(
+                                        program.exprs[receiver.0].kind,
+                                        ExprKind::JsGlobal(jg)
+                                            if program.js_globals[jg.0]
+                                                .path
+                                                .last()
+                                                .is_some_and(|c| c == "Object")
+                                    ))
+                            {
+                                var_ifn_extended = true;
+                                var_deref_extended = true;
+                            }
+                        }
+                        ExprKind::JsIndex { receiver, indices } if full && emitted[index] => {
+                            let obj_recv = matches!(
+                                program.exprs[receiver.0].kind,
+                                ExprKind::JsGlobal(jg)
+                                    if program.js_globals[jg.0]
+                                        .path
+                                        .last()
+                                        .is_some_and(|c| c == "Object")
+                            );
+                            let touches_proto =
+                                indices.iter().any(|idx| match program.exprs[idx.0].kind {
+                                    ExprKind::String(sid) => {
+                                        let s = String::from_utf16_lossy(&program.strings[sid.0]);
+                                        s == "__proto__" || (obj_recv && s == "prototype")
+                                    }
+                                    _ => obj_recv,
+                                });
+                            if touches_proto {
+                                var_ifn_extended = true;
+                                var_deref_extended = true;
+                            }
                         }
                         ExprKind::CoreFn(CoreFnId::ChunkFirst | CoreFnId::Chunk)
                             if full && emitted[index] =>
@@ -1622,6 +1849,51 @@ impl ProgramFacts {
                 protocols.insert(key, implementors);
             }
         }
+        if full {
+            if core_slots_by_name
+                || replaced[CoreFnId::VarClass.table_row()]
+                || var_class_exprs
+                    .iter()
+                    .any(|id| !var_class_safe.contains(id))
+            {
+                var_ifn_extended = true;
+                var_deref_extended = true;
+            }
+            for (target, ext_ifn, ext_deref) in var_ext_targets {
+                let disjoint = match program.exprs[target.0].kind {
+                    ExprKind::String(sid) => {
+                        let s = String::from_utf16_lossy(&program.strings[sid.0]);
+                        matches!(
+                            s.as_str(),
+                            "null"
+                                | "string"
+                                | "symbol"
+                                | "bigint"
+                                | "number"
+                                | "boolean"
+                                | "array"
+                                | "function"
+                        )
+                    }
+                    ExprKind::Global(global) => matches!(
+                        globals[global.0],
+                        Definition::Type {
+                            role: TypeRole::Constructor,
+                            definition,
+                            ..
+                        } if top_positions[definition.0] != u32::MAX
+                    ),
+                    ExprKind::CoreFn(core) => {
+                        core != CoreFnId::VarClass && !replaced[core.table_row()]
+                    }
+                    _ => false,
+                };
+                if !disjoint {
+                    var_ifn_extended |= ext_ifn;
+                    var_deref_extended |= ext_deref;
+                }
+            }
+        }
         Self {
             replaced,
             core_protocols,
@@ -1638,6 +1910,9 @@ impl ProgramFacts {
             implements_with_meta,
             implements_reduce,
             has_vary_meta,
+            has_var,
+            var_ifn_extended,
+            var_deref_extended,
             globals,
             lookups,
             top: top_positions,
@@ -1773,6 +2048,23 @@ impl ProgramFacts {
     /// Whether any emitted expression references `cljs.core/vary-meta`.
     pub fn has_vary_meta(&self) -> bool {
         self.has_vary_meta
+    }
+
+    /// Whether any emitted expression is a literal Var (`ExprKind::Var`).
+    pub fn has_var(&self) -> bool {
+        self.has_var
+    }
+
+    /// Whether the program extends (or may extend or patch) `Var`, `Object`,
+    /// `object`, or `default` on `IFn` / JS callability, or loads dynamic code.
+    pub fn var_ifn_extended(&self) -> bool {
+        self.var_ifn_extended
+    }
+
+    /// Whether the program extends (or may extend or patch) `Var`, `Object`,
+    /// `object`, or `default` on `IDeref`, or loads dynamic code.
+    pub fn var_deref_extended(&self) -> bool {
+        self.var_deref_extended
     }
 
     /// Whether the table's description of calls of `core` holds: the program

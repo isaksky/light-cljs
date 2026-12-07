@@ -2449,9 +2449,10 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
                       (meta (vary-meta [2] assoc :b 1))])",
         ),
         (
-            "vary-meta referenced as var",
-            "(pr-str [(meta ((var vary-meta) [1] assoc :a 1))
-                      (meta (vary-meta [2] assoc :b 2))])",
+            "vary-meta referenced as escaping var",
+            "(let [v (var vary-meta)]
+               (pr-str [(meta (v [1] assoc :a 1))
+                        (meta (vary-meta [2] assoc :b 2))]))",
         ),
         (
             "vary-meta called at arity 1 alongside fixed-arity call",
@@ -2498,6 +2499,11 @@ fn advanced_lowers_fixed_arity_vary_meta_and_preserves_semantics() {
             "shadowed by fn parameter",
             "((fn [vary-meta] (pr-str (vary-meta [1] assoc :a 1)))
                (fn [x f & xs] [:param x (count xs)]))",
+        ),
+        (
+            "non-escaping literal var call of vary-meta (light-cljs-1228)",
+            "(pr-str [(meta ((var vary-meta) [1] assoc :a 1))
+                      (meta (vary-meta [2] assoc :b 2))])",
         ),
     ] {
         let (adv, _) = check_levels(label, source);
