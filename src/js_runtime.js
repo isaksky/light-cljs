@@ -14105,8 +14105,8 @@
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
     const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
     let rest = null;
-    for (let entry of methods) {
-      const dispatch = entry[0], arity = entry[1];
+    for (let i = 0; i < methods.length; i++) {
+      const entry = methods[i], dispatch = entry[0], arity = entry[1];
       let slot = entry[3], key = "";
       if (typeof slot !== "string") {
         key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch);
@@ -14160,12 +14160,12 @@
       ifnValues.set(value, calls);
       let call = ifnPrototype.call, pre = "cljs$core$IFn$_invoke$arity$";
       if (variadic) {
-        let max = variadic.cljs$lang$maxFixedArity, vk = pre + "variadic";
+        let max = variadic.cljs$lang$maxFixedArity;
         ifnVariadics.set(calls, [variadic, max - 1]);
         call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
         call.cljs$lang$maxFixedArity = max;
         call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
-        call.cljs$lang$applyLazy$LKEY = call[vk] = variadic[vk];
+        call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
         for (let a of fixedKeys) call[pre + (+a + 1)] = calls[a];
       } else if (strict && fixed === 1) {
         let k = +fixedKeys[0], fn = calls[k];
@@ -14640,14 +14640,14 @@
   //@unit boundedCount requires: count, isCounted, next, seq
   function boundedCount(n, value) {
     if (isCounted(value)) return count(value);
-    let total = 0;
-    for (let current = seq(value); n > 0 && current !== null; n--, current = next(current)) total++;
-    return total;
+    let t = 0, c = seq(value);
+    for (; n-- > 0 && c; c = next(c)) t++;
+    return t;
   }
   //@unit applyTo requires: first, rest, seq
   function applyTo(fn, n, args) {
     args = seq(args);
-    if ((n | 0) !== n || n < 0 || n > 20) throw new Error("Only up to 20 arguments supported on functions");
+    if ((n >>> 0) !== n || n > 20) throw new Error("Only up to 20 arguments supported on functions");
     const values = [];
     for (; n--; args = rest(args)) values.push(first(args));
     return fn.call(null, ...values);
@@ -14669,7 +14669,7 @@
       const need = fixed - p, more = tailSeq(need);
       if (fixed === 0) return delegate.call(null, more);
       if (fixed === 1) return delegate.call(null, p ? a : at(0), more);
-      if (fixed === 2) return p === 0 ? delegate.call(null, at(0), at(1), more) : p === 1 ? delegate.call(null, a, at(0), more) : delegate.call(null, a, b, more);
+      if (fixed === 2) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), more);
       if (fixed === 3) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), more);
       return delegate.call(null, ...applyPrefix(p, a, b, c, need, at), more);
     }
@@ -14750,7 +14750,7 @@
         let arr, sub, av;
         if ((kind === 14 || (kind === 12 && tail.count$LKEY > 0)) && fc && (arr = tail.rest$LKEY) !== void 0) {
           let tf = fn, rk;
-          if ((applyToFn || (tf = unwrapDirect(tf))) && p >= tf.cljs$lang$maxFixedArity && (arr == null || (rk = arr.cljs$lang$kind$$LKEY) === 5 || rk === 12 || rk === 13 || rk === 14)) {
+          if ((applyToFn || (tf = unwrapDirect(tf))) && p >= tf.cljs$lang$maxFixedArity && (!arr || (rk = arr.cljs$lang$kind$$LKEY) === 5 || (rk > 11 && rk < 15))) {
             return applyDirect(tf, p, a0, a1, a2, 1, null, () => tail);
           }
         }
@@ -14800,7 +14800,7 @@
   }
   function applyLazy(fn, args, tail, h) {
     let k;
-    return (!fieldComparisons.on || ((k = tail.cljs$lang$kind$$LKEY) !== 1 && k !== 12 && k !== 13))
+    return (!fieldComparisons.on || ((k = tail.cljs$lang$kind$$LKEY) !== 1 && (k | 1) !== 13))
       && (h === 1 ? kindHooks.applyMulti : kindHooks.applyIFn)?.(fn, args, tail, h);
   }
   function applySlow(fn, ...args) {
@@ -14812,7 +14812,7 @@
     let tail = args.pop(), a = fn.cljs$lang$applyTo, h;
     if (args.length > 3) tail = seq(tail);
     if (a) return applyVar(fn, args, tail, a);
-    if (typeof fn === "object" && tail && (h = fn.call?.cljs$lang$applyLazy$LKEY) && (h = applyLazy(fn, args, tail, h))) return h[0];
+    if (typeof fn === "object" && tail && (h = fn.call) && (h = h.cljs$core$IFn$_invoke$arity$variadic || h.cljs$lang$applyLazy$LKEY) && (h = applyLazy(fn, args, tail, h))) return h[0];
     const v = args.concat(toArray(tail)), n = v.length;
     return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
   }
