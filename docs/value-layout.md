@@ -822,8 +822,8 @@ of its own (after light-cljs-1037's records).
   `(extend-type Var IFn ...)` on `Var.prototype` is honored instead of being
   shadowed by per-instance own arity properties, `specify!` on a var continues
   to work identically, and `makeVar` no longer depends on `makeIFn` or
-  `ifnPrototype`; `varPrototype` also carries a non-enumerable keyed unwrap
-  hook (`u$LKEY: [call, deref]`) that `apply` and `applySlow` use when no
+  `ifnPrototype`; when `apply` is also retained (`VarCell.apply`, `effect: VarCell when: apply`),
+  `kindHooks.unwrapVar` registers a Var unwrapper that `apply` and `applySlow` use when no
   custom `cljs$lang$applyTo` or `IFn` override (`call` replacement) is present
   so `apply` on a var delegates directly to the root function without eagerly
   realizing lazy sequence tails (`light-cljs-1230`); because the var root is
@@ -841,11 +841,11 @@ of its own (after light-cljs-1037's records).
   counts directly to `afn` while keeping direct arity-21 slot calls on the
   rest-seq ABI—protocol `(-invoke mf a1 ... a20 tail)` routes through `.call`
   and passes all 21 arguments literally, matching a plain call `(f a1 ... a20
-  tail)`—with the same non-enumerable `u$LKEY` unwrap hook on
-  `MetaFnCell.prototype` so `apply` and `applySlow` delegate directly to `afn`
-  (keeping `null` receiver for `<= 20` args and `afn` for `> 20`, matching
-  `Var` and `ifnApply`) and preserve lazy sequence tails on metadata-wrapped
-  functions too, and `fnWithMeta.print` registers kind 46 with `printKind` so printing
+  tail)`—and when `apply` is also retained (`MetaFnCell.apply`, `effect: MetaFnCell when: apply`),
+  `kindHooks.unwrapMeta` registers the matching unwrap hook so `apply` and `applySlow`
+  delegate directly to `afn` (keeping `null` receiver for `<= 20` args and `afn`
+  for `> 20`, matching `Var` and `ifnApply`) and preserve lazy sequence tails on
+  metadata-wrapped functions too, and `fnWithMeta.print` registers kind 46 with `printKind` so printing
   delegates to the wrapped function's `#object[...]` form—with `^{...}` when
   `*print-meta*` is on—rather than a `#js` object with 22 own arity keys;
   because the arity slots live on the prototype, `Object.keys` is now `[]` and

@@ -1134,8 +1134,9 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // (light-cljs-1205); `PersistentHashSetValue.disjPath`,
     // `treeSetConstructor.disjPath`, `makeReify.meta`, `vectorCellCopy`,
     // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); `fnWithMeta.print`
-    // (light-cljs-1217); and `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222).
-    assert_eq!(checked, 653);
+    // (light-cljs-1217); `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222);
+    // and `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230).
+    assert_eq!(checked, 655);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1331,6 +1332,9 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         "varMeta/definitionVar.meta",
         Kind::Units(&["definitionVar"]),
     ),
+    // Lazy-tail `apply` unwrap hooks for Vars (kind 45) and MetaFns (kind 46) (light-cljs-1230).
+    ("unwrapVar", Kind::Units(&["VarCell"])),
+    ("unwrapMeta", Kind::Units(&["MetaFnCell"])),
     ("treeSetComparator", Kind::Units(&["TreeSetCell"])),
     ("treeSetCount", Kind::Units(&["TreeSetCell"])),
     ("treeSetLookup", Kind::Units(&["TreeSetCell"])),
