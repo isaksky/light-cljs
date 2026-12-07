@@ -22,10 +22,14 @@
   [;; Plain function apply (22 original cases from light-cljs-1230)
    {:id "plain-vec-2"       :n 500000 :warmup 20000 :uses :plain
     :let-bind "v [1 2]"     :body "(apply f2 v)"}
+   {:id "plain-vec-21"      :n 100000 :warmup 5000  :uses :plain
+    :let-bind "v vec21"     :body "(apply fv v)"}
    {:id "plain-vec-25"      :n 100000 :warmup 5000  :uses :plain
     :let-bind "v vec25"     :body "(apply fv v)"}
    {:id "plain-list-2"      :n 500000 :warmup 20000 :uses :plain
     :let-bind "l '(1 2)"    :body "(apply f2 l)"}
+   {:id "plain-list-21"     :n 100000 :warmup 5000  :uses :plain
+    :let-bind "l list21"    :body "(apply fv l)"}
    {:id "plain-list-25"     :n 100000 :warmup 5000  :uses :plain
     :let-bind "l list25"    :body "(apply fv l)"}
    {:id "plain-lazy-2"      :n 100000 :warmup 5000  :uses :plain
@@ -86,6 +90,14 @@
     :let-bind "v [1 2 3 4 5 6] r reify-var" :body "(apply r v)"}
    {:id "reify-var-list-6"   :n 200000 :warmup 10000 :uses :reify-var
     :let-bind "l '(1 2 3 4 5 6) r reify-var" :body "(apply r l)"}
+   {:id "reify-var-vec-21"   :n 100000 :warmup 5000  :uses :reify-var
+    :let-bind "v vec21 r reify-var" :body "(apply r v)"}
+   {:id "reify-var-list-21"  :n 100000 :warmup 5000  :uses :reify-var
+    :let-bind "l list21 r reify-var" :body "(apply r l)"}
+   {:id "reify-var-vec-25"   :n 100000 :warmup 5000  :uses :reify-var
+    :let-bind "v vec25 r reify-var" :body "(apply r v)"}
+   {:id "reify-var-list-25"  :n 100000 :warmup 5000  :uses :reify-var
+    :let-bind "l list25 r reify-var" :body "(apply r l)"}
    {:id "deftype-var-vec-2"  :n 200000 :warmup 10000 :uses :dt-var
     :let-bind "v [1 2] d dt-var" :body "(apply d v)"}
    {:id "deftype-var-list-2" :n 200000 :warmup 10000 :uses :dt-var
@@ -98,6 +110,14 @@
     :let-bind "v [1 2 3 4 5 6] d dt-var" :body "(apply d v)"}
    {:id "deftype-var-list-6" :n 200000 :warmup 10000 :uses :dt-var
     :let-bind "l '(1 2 3 4 5 6) d dt-var" :body "(apply d l)"}
+   {:id "deftype-var-vec-21" :n 100000 :warmup 5000  :uses :dt-var
+    :let-bind "v vec21 d dt-var" :body "(apply d v)"}
+   {:id "deftype-var-list-21" :n 100000 :warmup 5000 :uses :dt-var
+    :let-bind "l list21 d dt-var" :body "(apply d l)"}
+   {:id "deftype-var-vec-25" :n 100000 :warmup 5000  :uses :dt-var
+    :let-bind "v vec25 d dt-var" :body "(apply d v)"}
+   {:id "deftype-var-list-25" :n 100000 :warmup 5000 :uses :dt-var
+    :let-bind "l list25 d dt-var" :body "(apply d l)"}
    {:id "record-var-vec-2"   :n 200000 :warmup 10000 :uses :rec-var
     :let-bind "v [1 2] r rec-var" :body "(apply r v)"}
    {:id "record-var-list-2"  :n 200000 :warmup 10000 :uses :rec-var
@@ -222,12 +242,16 @@
 (defn section-defs [uses-set]
   (let [has? (fn [k] (or (contains? uses-set :all) (contains? uses-set k)))]
     (str
+      (when (or (has? :plain) (has? :var) (has? :reify-var) (has? :dt-var))
+        (str
+          "(def vec21 (vec (range 21)))\n"
+          "(def list21 (apply list (range 21)))\n"
+          "(def vec25 (vec (range 25)))\n"
+          "(def list25 (apply list (range 25)))\n"))
       (when (or (has? :plain) (has? :var))
         (str
           "(defn f2 [a b] (+ a b seed))\n"
           "(defn fv [a b & more] (+ a b (if more (first more) 0) seed))\n"
-          "(def vec25 (vec (range 25)))\n"
-          "(def list25 (apply list (range 25)))\n"
           "(def lazy25 (map identity (range 25)))\n"))
       (when (has? :var)
         "(def var-data {:f2 #'f2 :fv #'fv})\n")
@@ -364,18 +388,14 @@
         _ (fs/create-dirs (fs/path src-dir "probe"))
         probe-src
         (str "(ns probe.check)\n"
-             "(defn bounded []\n"
-             "  (let [n (atom 0)\n"
-             "        step (fn step [i]\n"
-             "               (lazy-seq\n"
-             "                 (let [c (swap! n inc)]\n"
-             "                   (when (> c 5) (throw (js/Error. \"over-realized\")))\n"
-             "                   (cons i (step (inc i))))))] (step 0)))\n"
-             "(def r (reify IFn (-invoke [_ a & xs] [a (first xs)])))\n"
-             "(defmulti m (fn [a & _] a))\n"
-             "(defmethod m :k [a & xs] [a (first xs)])\n"
-             "(defn safe [f] (try (f) (catch :default e (.-message e))))\n"
-             "(js/console.log (pr-str [(safe #(apply r 1 (bounded))) (safe #(apply m :k (bounded)))]))\n")
+             "(def r (reify IFn (-invoke [_ a b & xs] [a b (count xs)])))\n"
+             "(def seen (atom :unset))\n"
+             "(let [orig (.-call r)\n"
+             "      spy ((js/eval \"(function(orig, setSeen) { return function(s) { setSeen(s); return orig.apply(this, arguments); }; })\")\n"
+             "           orig (fn [s] (reset! seen s)))]\n"
+             "  (set! (.-call r) spy)\n"
+             "  (apply r 0 1 2 (vec (range 30)))\n"
+             "  (js/console.log (pr-str [(identical? @seen r) (nil? @seen)])))\n")
         _ (spit (str (fs/path src-dir "probe" "check.cljs")) probe-src)
         run-probe (fn [label bin lvl]
                     (let [out-js (fs/path tmp-dir (str "probe-" label "-" lvl ".js"))]
@@ -387,9 +407,9 @@
                   b1 (run-probe "branch" branch-bin lvl)]
               (log (format "Runtime embed probe (%s): base=%s | branch=%s" lvl b0 b1))
               (when-not allow-same-probe?
-                (when-not (= b0 "[\"over-realized\" \"over-realized\"]")
+                (when-not (= b0 "[false true]")
                   (throw (ex-info (str "Base binary unexpected probe output at " lvl ": " b0) {})))
-                (when-not (= b1 "[[1 0] [:k 0]]")
+                (when-not (= b1 "[true false]")
                   (throw (ex-info (str "Branch binary unexpected probe output at " lvl ": " b1) {}))))
               [lvl {:base b0 :branch b1}])))))
 

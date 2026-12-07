@@ -263,6 +263,7 @@ mod utility_macros;
 mod var_lazy_apply;
 mod var_metafn_21_args;
 mod var_test_metadata;
+mod variadic_ifn_apply_receiver;
 mod warnings;
 mod watch_keys;
 mod worker_isolates;

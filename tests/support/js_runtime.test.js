@@ -5173,3 +5173,164 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   console.log('lazy_variadic_ifn_and_multifn_apply');
 }
+
+// light-cljs-1240: apply with >20 arguments (and <=20 on specify! Var/MetaFn)
+// passes the IFn value as both `self` (first arg) and JS `this` for every
+// tail kind, leading count, and wrapper, without altering plain/fixed/host semantics.
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+
+  const makeMethodVariadic = (userFixed, delegate) => {
+    const fn = function (...args) {
+      return delegate.call(this, ...args.slice(0, userFixed + 1), args.length > userFixed + 1 ? c.list(...args.slice(userFixed + 1)) : null);
+    };
+    fn.cljs$core$IFn$_invoke$arity$variadic = delegate;
+    fn.cljs$lang$maxFixedArity = userFixed + 1;
+    fn.cljs$lang$applyTo = rt.fnApplyTo(delegate, userFixed + 1);
+    return fn;
+  };
+
+  const makeBoundedFiniteLazy = items => {
+    let count = 0;
+    const step = idx => new c.LazySeq(null, () => {
+      if (idx >= items.length) return null;
+      if (++count > items.length + 1) throw new Error('over-realized');
+      return c.cons(items[idx], step(idx + 1));
+    }, null, null);
+    return { seq: step(0), count: () => count };
+  };
+
+  const varMethod2 = makeMethodVariadic(2, function (self, a, b, xs) {
+    return [this === self, self ? self.tag : null, a, b, c.count(xs)];
+  });
+  const fixed1 = function (self, a) { return ['f1', this === self, self ? self.tag : null, a]; };
+  const fixed3 = function (self, a, b, d) { return ['f3', this === self, self ? self.tag : null, a, b, d]; };
+
+  const rVar = rt.makeReify([['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]]);
+  rVar.tag = 'reify';
+  const rVarMeta = c.withMeta(rVar, c.arrayMap(c.keyword(null, 'm'), 1));
+  rVarMeta.tag = 'reify-meta';
+  const rOver = rt.makeReify([
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, fixed1, fixed1],
+    ['IFn/-invoke', 4, fixed3, fixed3],
+    ['IFn/-invoke', 5, varMethod2, varMethod2, 3]
+  ]);
+  rOver.tag = 'reify-over';
+
+  const DtType = rt.makeType(['tag'], [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], false, null, 'demo/Dt1240', null, function (tag) { this.tag = tag; });
+  const dt = new DtType('dt');
+  const RecType = rt.makeType(['tag'], [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], true, null, 'demo/Rec1240', null, function (tag) { this.tag = tag; this.__meta = null; this.__extmap = null; this.__hash = null; });
+  const rec = new RecType('rec');
+  const recMeta = c.withMeta(rec, c.arrayMap(c.keyword(null, 'm'), 1));
+
+  class HostVar1240 { constructor(tag) { this.tag = tag; } }
+  rt.extendType(HostVar1240, [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]]);
+  const host = new HostVar1240('host');
+
+  class HostFixed1240 { constructor(tag) { this.tag = tag; } }
+  rt.extendType(HostFixed1240, [['IFn', 0, null], ['IFn/-invoke', 2, fixed1, fixed1]]);
+  const hostFixed = new HostFixed1240('host-fix');
+
+  const sp = rt.extendInstance({tag: 'sp'}, [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], true);
+  const spVar = rt.extendInstance(rt.makeVar(() => () => 0, c.symbol('demo', 'spv1240'), null), [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], true);
+  spVar.tag = 'sp-var';
+  const spMf = rt.extendInstance(c.withMeta(function () {}, c.arrayMap(c.keyword(null, 'm'), 1)), [['IFn', 0, null], ['IFn/-invoke', 5, varMethod2, varMethod2, 3]], true);
+  spMf.tag = 'sp-mf';
+
+  const vDt = rt.makeVar(() => dt, c.symbol('demo', 'dt1240'), null);
+  const mfDt = c.withMeta(vDt, c.arrayMap(c.keyword(null, 'm'), 1));
+
+  const arr30 = Array.from({length: 30}, (_, i) => i);
+  const v30 = c.vector(...arr30);
+  const v35 = c.vector(...Array.from({length: 35}, (_, i) => i));
+  const sv30 = c.subvec(v35, 2, 32);
+  const l30 = c.list(...arr30);
+  const ix30 = c.seq(arr30);
+  const leadCounts = [0, 1, 2, 3, 4, 5, 20, 21, 25];
+
+  const tails = [
+    ['vec3', () => c.vector(10, 11, 12), 3, 10, 11],
+    ['vec30', () => v30, 30, 0, 1],
+    ['vec35', () => v35, 35, 0, 1],
+    ['subvec30', () => sv30, 30, 2, 3],
+    ['list3', () => c.list(10, 11, 12), 3, 10, 11],
+    ['list30', () => l30, 30, 0, 1],
+    ['arr30', () => arr30.slice(), 30, 0, 1],
+    ['ix30', () => ix30, 30, 0, 1],
+    ['lazy30', () => makeBoundedFiniteLazy(arr30).seq, 30, 0, 1],
+    ['nil', () => null, 0, 0, 1],
+    ['empty', () => c.emptyList, 0, 0, 1],
+  ];
+
+  for (const [name, target, tag] of [
+    ['rVar', rVar, 'reify'],
+    ['rVarMeta', rVarMeta, 'reify-meta'],
+    ['rOver', rOver, 'reify-over'],
+    ['dt', dt, 'dt'],
+    ['rec', rec, 'rec'],
+    ['recMeta', recMeta, 'rec'],
+    ['host', host, 'host'],
+    ['sp', sp, 'sp'],
+    ['spVar', spVar, 'sp-var'],
+    ['spMf', spMf, 'sp-mf'],
+    ['vDt', vDt, 'dt'],
+    ['mfDt', mfDt, 'dt'],
+  ]) {
+    for (const [tailName, mkTail, tailLen, t0, t1] of tails) {
+      for (const lc of leadCounts) {
+        const total = lc + tailLen;
+        if (total < 2) continue;
+        if (name === 'rOver' && total === 3) {
+          const lead = Array.from({length: lc}, (_, i) => i);
+          const expected = lc === 0 ? ['f3', true, tag, t0, t1, 12] : ['f3', true, tag, 0, 1, 2];
+          assert.deepEqual(c.apply(target, ...lead, mkTail()), expected, `${name}/${tailName}/lc=${lc}`);
+          continue;
+        }
+        const lead = Array.from({length: lc}, (_, i) => i);
+        const ea = lc >= 1 ? 0 : t0;
+        const eb = lc >= 2 ? 1 : (lc === 1 ? t0 : t1);
+        assert.deepEqual(
+          c.apply(target, ...lead, mkTail()),
+          [true, tag, ea, eb, total - 2],
+          `${name}/${tailName}/lc=${lc}`
+        );
+      }
+    }
+  }
+
+  // Unchanged Invalid arity: N on overloaded IFn and single-fixed host class
+  assert.throws(() => c.apply(rOver, null), /Invalid arity: 0$/);
+  assert.throws(() => c.apply(hostFixed, v30), /Invalid arity: 30$/);
+  assert.throws(() => c.apply(hostFixed, 1, 2, null), /Invalid arity: 2$/);
+  assert.deepEqual(c.apply(hostFixed, c.vector(7)), ['f1', true, 'host-fix', 7]);
+
+  // Unchanged plain function, Var root, MetaFn root, bound fn, Math.max, and method taken from object
+  const strictPlain = (() => {
+    'use strict';
+    return function strictPlain(...args) {
+      return [this === null, this === strictPlain, args.length, args[0], args[args.length - 1]];
+    };
+  })();
+  const vPlain = rt.makeVar(() => strictPlain, c.symbol('demo', 'plain1240'), null);
+  const mfPlain = c.withMeta(strictPlain, c.arrayMap(c.keyword(null, 'm'), 1));
+  assert.deepEqual(c.apply(vPlain, c.vector(1, 2, 3)), [true, false, 3, 1, 3]);
+  assert.deepEqual(c.apply(mfPlain, c.vector(1, 2, 3)), [true, false, 3, 1, 3]);
+  assert.deepEqual(c.apply(strictPlain, v30), [false, true, 30, 0, 29]);
+  assert.deepEqual(c.apply(vPlain, v30), [false, true, 30, 0, 29]);
+  assert.deepEqual(c.apply(mfPlain, v30), [false, true, 30, 0, 29]);
+  const boundObj = { k: 99 };
+  const boundFn = (function (...args) { return [this.k, args.length]; }).bind(boundObj);
+  assert.deepEqual(c.apply(boundFn, v30), [99, 30]);
+  assert.equal(c.apply(Math.max, v30), 29);
+  const holder = (() => {
+    'use strict';
+    const obj = { m(...args) { return [this === obj, args.length]; } };
+    return obj;
+  })();
+  const detached = holder.m;
+  assert.deepEqual(c.apply(detached, v30), [false, 30]);
+
+  console.log('variadic_ifn_apply_over_20_receiver');
+}
