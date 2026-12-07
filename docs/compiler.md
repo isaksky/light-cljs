@@ -902,13 +902,20 @@ fixed arity and is below the variadic arm's fixed prefix throws
 `Invalid arity: N` (for example, `([_ a] ...)` and `([_ a b c & xs] ...)` called
 with 2 arguments throws `Invalid arity: 2`), matching plain multi-arity variadic
 functions such as `(fn ([a b] ...) ([a b c & xs] ...))` and `(fn ([a] ...) ([a & xs] ...))`
-(where a 0-argument call hits the gap at 0 and throws `Invalid arity: 0`). By
-contrast, a single-arity variadic function (`(fn [a b c & xs] ...)`) and a
-variadic-only `IFn` called below their fixed prefix still enter the variadic arm
+(where a 0-argument call hits the gap at 0 and throws `Invalid arity: 0`). By contrast, a single-arity variadic function (`(fn [a b c & xs] ...)`) and a
+variadic-only `IFn` (including a single variadic `IFn` arity on a host type or
+JavaScript class) called below their fixed prefix still enter the variadic arm
 without throwing: missing fixed parameters receive JavaScript `undefined` (both
 `(nil? x)` and `(undefined? x)` are `true`, `(identical? x js/undefined)` is
 `true`), and an absent rest receives `nil` (`null`, `(undefined? xs)` is
-`false`). A variadic
+`false`). A host type (`array`, `string`, `number`, `boolean`, `nil`, `object`,
+`default`, or a JavaScript class) extended via `extend-type` or
+`extend-protocol` with a single fixed `IFn` `-invoke` arity throws
+`Invalid arity: N` (counting caller arguments, excluding the receiver) when
+called with any other argument count, both as `(-invoke x ...)` and, when the
+host value is callable directly (such as a JavaScript class), as `(x ...)`,
+through `apply`, `partial`, and `map`. Single-arity implementations of other
+protocols on host types keep the unchecked fast path. A variadic
 `IFn` method on `extend-type` or `specify!` takes its receiver from `this`, as
 `deftype` methods already do, so a JS-level detached call (`(let [f (.-call o)]
 (f o 1 2 3))`) no longer sees the instance fields. Calling protocol `-invoke`
