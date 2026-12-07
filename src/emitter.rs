@@ -345,6 +345,8 @@ pub(crate) struct Application<'a> {
     /// At `Advanced`: `ExprKind::Var` symbol literals whose symbol is hoisted
     /// into the constant table (repeated scope or shared spelling).
     pub pooled_var_symbols: Option<&'a HashSet<NamedLiteralId>>,
+    /// At `Advanced`: `ExprKind::Var` expressions eligible for `constVar`.
+    pub const_vars: Option<&'a HashSet<ExprId>>,
     /// At `Advanced`: calls that name the method they run, and definitions
     /// that bind each method to an entry of its own (`crate::call_shapes`).
     pub shapes: Option<&'a CallShapes>,
@@ -2569,6 +2571,8 @@ struct Emitter<'a, 's> {
     keeps_full_remove: bool,
     /// At `Advanced`: `ExprKind::Var` symbol literals hoisted into the constant table.
     pooled_var_symbols: Option<&'a HashSet<NamedLiteralId>>,
+    /// At `Advanced`: `ExprKind::Var` expressions eligible for `constVar`.
+    const_vars: Option<&'a HashSet<ExprId>>,
     /// The output-level cells used so far: the core runtime name and the
     /// direct read that initializes `core$<name>`.
     core_cells: Vec<(&'static str, RuntimeName)>,
@@ -2928,6 +2932,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 || application.is_some_and(|application| application.keeps_full_remove),
             pooled_var_symbols: direct
                 .and_then(|_| application.and_then(|app| app.pooled_var_symbols)),
+            const_vars: direct.and_then(|_| application.and_then(|app| app.const_vars)),
             core_cells: Vec::new(),
             constants: direct.map(|_| {
                 let slice_id = setup.constant_slice;
@@ -9635,13 +9640,22 @@ impl<'a, 's> Emitter<'a, 's> {
                 symbol,
                 metadata,
             } => {
-                self.rt(RuntimeName::export(if *definition {
-                    "definitionVar"
+                if !self.demand_roots
+                    && *definition
+                    && self.const_vars.is_some_and(|vars| vars.contains(&id))
+                {
+                    self.rt(RuntimeName::direct("constVar", None));
+                    self.output.push('(');
+                    self.value(*value);
                 } else {
-                    "makeVar"
-                }));
-                self.output.push_str("(() => ");
-                self.without_operands(|emitter| emitter.value(*value));
+                    self.rt(RuntimeName::export(if *definition {
+                        "definitionVar"
+                    } else {
+                        "makeVar"
+                    }));
+                    self.output.push_str("(() => ");
+                    self.without_operands(|emitter| emitter.value(*value));
+                }
                 self.output.push_str(", ");
                 if self
                     .pooled_var_symbols

@@ -140,6 +140,7 @@ fn non_escaping_literal_var_invocations_lower_at_advanced_only() {
     let adv_js = emit_readable(source, OptimizationLevel::Advanced);
     assert!(
         !adv_js.contains("definitionVar")
+            && !adv_js.contains("constVar")
             && !adv_js.contains("makeVar")
             && !adv_js.contains("VarCell")
             && !adv_js.contains("varPrototype"),
@@ -195,7 +196,9 @@ fn live_binding_reads_redefinition_with_redefs_and_binding() {
     );
     let adv_js = emit_readable(source, OptimizationLevel::Advanced);
     assert!(
-        !adv_js.contains("definitionVar") && !adv_js.contains("VarCell"),
+        !adv_js.contains("definitionVar")
+            && !adv_js.contains("constVar")
+            && !adv_js.contains("VarCell"),
         "Mutable/rebound non-escaping literal Var sites should still lower without VarCell"
     );
 }
@@ -326,8 +329,9 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         (pr-str [(#'f 5) (apply #'f [5]) (@#'f 5)])
     "##;
     assert_eq!(run(s1), "\"[105 105 6]\"\n");
+    let s1_adv = emit_readable(s1, OptimizationLevel::Advanced);
     assert!(
-        emit_readable(s1, OptimizationLevel::Advanced).contains("definitionVar"),
+        s1_adv.contains("definitionVar") || s1_adv.contains("constVar"),
         "extend-type Var IFn must fall back"
     );
 
@@ -350,8 +354,9 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         (pr-str [@#'f (deref #'f) (#'f 5)])
     "##;
     assert_eq!(run(s3), "\"[:custom-deref :custom-deref 6]\"\n");
+    let s3_adv = emit_readable(s3, OptimizationLevel::Advanced);
     assert!(
-        emit_readable(s3, OptimizationLevel::Advanced).contains("definitionVar"),
+        s3_adv.contains("definitionVar") || s3_adv.contains("constVar"),
         "extend-type Var IDeref must fall back"
     );
 
@@ -384,8 +389,9 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         (pr-str [@#'x (deref #'x)])
     "##;
     assert_eq!(run(s6), "\"[:jsobj-deref :jsobj-deref]\"\n");
+    let s6_adv = emit_readable(s6, OptimizationLevel::Advanced);
     assert!(
-        emit_readable(s6, OptimizationLevel::Advanced).contains("definitionVar"),
+        s6_adv.contains("definitionVar") || s6_adv.contains("constVar"),
         "extend-type js/Object IDeref must fall back"
     );
 
@@ -401,8 +407,9 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
             "(defn f [x] (+ x 1)) (extend-type {target} {proto} {method}) (pr-str [(#'f 5) (@#'f 5) (apply #'f [5])])"
         );
         let _ = run(&src);
+        let adv = emit_readable(&src, OptimizationLevel::Advanced);
         assert!(
-            emit_readable(&src, OptimizationLevel::Advanced).contains("definitionVar"),
+            adv.contains("definitionVar") || adv.contains("constVar"),
             "extend-type {target} {proto} must prevent lowering"
         );
     }
@@ -436,8 +443,9 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         (pr-str (#'f 5))
     "##;
     assert_eq!(run(s10), "\"605\"\n");
+    let s10_adv = emit_readable(s10, OptimizationLevel::Advanced);
     assert!(
-        emit_readable(s10, OptimizationLevel::Advanced).contains("definitionVar"),
+        s10_adv.contains("definitionVar") || s10_adv.contains("constVar"),
         "Object.defineProperty on Var.prototype must prevent lowering"
     );
 
@@ -480,8 +488,9 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         (pr-str [(#'f 5) (@#'f 5)])
     "##;
     assert_eq!(run(s14), "\"[6 6]\"\n");
+    let s14_adv = emit_readable(s14, OptimizationLevel::Advanced);
     assert!(
-        emit_readable(s14, OptimizationLevel::Advanced).contains("definitionVar"),
+        s14_adv.contains("definitionVar") || s14_adv.contains("constVar"),
         "aget js/Object \"prototype\" must prevent lowering"
     );
 
@@ -491,8 +500,9 @@ fn fallbacks_when_var_object_or_default_extended_on_ifn_or_ideref() {
         (pr-str [(#'f 5) (@#'f 5)])
     "##;
     assert_eq!(run(s15), "\"[6 6]\"\n");
+    let s15_adv = emit_readable(s15, OptimizationLevel::Advanced);
     assert!(
-        emit_readable(s15, OptimizationLevel::Advanced).contains("definitionVar"),
+        s15_adv.contains("definitionVar") || s15_adv.contains("constVar"),
         ".-__proto__ must prevent lowering"
     );
 }
@@ -596,7 +606,9 @@ fn ordinary_js_interop_cljs_test_and_stdlibs_still_lower_literal_var_calls() {
     assert_eq!(run(s_array_proto), "\"[true 42 42 42]\"\n");
     let adv_array_proto = emit_readable(s_array_proto, OptimizationLevel::Advanced);
     assert!(
-        !adv_array_proto.contains("definitionVar") && !adv_array_proto.contains("makeVar"),
+        !adv_array_proto.contains("definitionVar")
+            && !adv_array_proto.contains("constVar")
+            && !adv_array_proto.contains("makeVar"),
         "(.-prototype js/Array) should still lower literal Var calls:\n{adv_array_proto}"
     );
 
@@ -616,7 +628,9 @@ fn ordinary_js_interop_cljs_test_and_stdlibs_still_lower_literal_var_calls() {
     assert_eq!(run(s_json_parse), "\"[[10 11 nil 7] 42 42 42]\"\n");
     let adv_json_parse = emit_readable(s_json_parse, OptimizationLevel::Advanced);
     assert!(
-        !adv_json_parse.contains("definitionVar") && !adv_json_parse.contains("makeVar"),
+        !adv_json_parse.contains("definitionVar")
+            && !adv_json_parse.contains("constVar")
+            && !adv_json_parse.contains("makeVar"),
         "Computed-key set/delete and Object.assign on JSON.parse object should still lower:\n{adv_json_parse}"
     );
 
@@ -651,7 +665,9 @@ fn ordinary_js_interop_cljs_test_and_stdlibs_still_lower_literal_var_calls() {
     opts.pseudo_names = true;
     let std_adv = prepare_application(&std_prog, opts).emit_js();
     assert!(
-        !std_adv.contains("definitionVar") && !std_adv.contains("makeVar"),
+        !std_adv.contains("definitionVar")
+            && !std_adv.contains("constVar")
+            && !std_adv.contains("makeVar"),
         "Standard libraries should still lower literal Var calls:\n{std_adv}"
     );
 }
@@ -681,7 +697,7 @@ fn forward_declared_defn_preserves_unbound_error_text_and_drops_var_units() {
     );
     let adv = emit_readable(source, OptimizationLevel::Advanced);
     assert!(
-        !adv.contains("definitionVar") && !adv.contains("VarCell"),
+        !adv.contains("definitionVar") && !adv.contains("constVar") && !adv.contains("VarCell"),
         "Forward-declared non-escaping Var calls should still drop Var units:\n{adv}"
     );
 }
@@ -705,7 +721,9 @@ fn disjoint_extensions_still_lower_literal_var_calls() {
     assert_eq!(run(source), "\"[6 6 6 13 10 false]\"\n");
     let adv = emit_readable(source, OptimizationLevel::Advanced);
     assert!(
-        !adv.contains("definitionVar") && adv.contains("g4(5), g4(5), rt$apply(g4,"),
+        !adv.contains("definitionVar")
+            && !adv.contains("constVar")
+            && adv.contains("g4(5), g4(5), rt$apply(g4,"),
         "Disjoint extensions (Box IFn/IDeref, Var Tag, instance? Var) should still lower literal Var calls:\n{adv}"
     );
 }
@@ -738,7 +756,7 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         ),
     ]);
     assert!(
-        adv_ifn[0].1.contains("definitionVar"),
+        adv_ifn[0].1.contains("definitionVar") || adv_ifn[0].1.contains("constVar"),
         "Lazy chunk extending Var on IFn must disable startup lowering"
     );
 
@@ -768,7 +786,7 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         ),
     ]);
     assert!(
-        adv_deref[0].1.contains("definitionVar"),
+        adv_deref[0].1.contains("definitionVar") || adv_deref[0].1.contains("constVar"),
         "Lazy chunk extending Var on IDeref must disable startup deref lowering"
     );
 
@@ -798,7 +816,7 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         ),
     ]);
     assert!(
-        adv_obj[0].1.contains("definitionVar"),
+        adv_obj[0].1.contains("definitionVar") || adv_obj[0].1.contains("constVar"),
         "Lazy chunk extending js/Object on IDeref must disable startup deref lowering"
     );
 
@@ -831,7 +849,9 @@ fn lazy_chunk_var_extensions_prevent_lowering_in_startup() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !adv_all.contains("definitionVar") && !adv_all.contains("makeVar"),
+        !adv_all.contains("definitionVar")
+            && !adv_all.contains("constVar")
+            && !adv_all.contains("makeVar"),
         "Clean lazy chunk should allow lowering literal Var calls across chunks"
     );
 }
@@ -967,9 +987,9 @@ fn single_top_level_var_symbol_stays_inline_and_loop_var_allocates_symbol_once()
         "single top-level Var symbol should stay inline:\n{single_js}"
     );
     assert!(
-        single_js.contains("rt$definitionVar(() =>")
+        single_js.contains("rt$constVar(")
             && single_js.contains(", rt$symbol(\"app.main\", \"f\")"),
-        "single top-level Var must keep rt$symbol inline inside definitionVar:\n{single_js}"
+        "single top-level Var must keep rt$symbol inline inside constVar:\n{single_js}"
     );
 
     // When the same symbol also appears as a quoted literal at top level, both
@@ -1027,13 +1047,13 @@ fn single_top_level_var_symbol_stays_inline_and_loop_var_allocates_symbol_once()
         !looped_js.contains("rt$symbol(\"app.main\", \"g\")"),
         "non-escaping (#'g 40) must still lower without constructing a Var or symbol:\n{looped_js}"
     );
-    let (value, counts) = super::constant_pool::calls(&looped_js, &["symbol", "definitionVar"]);
+    let (value, counts) = super::constant_pool::calls(&looped_js, &["symbol", "VarCell"]);
     assert_eq!(value, "[50 42]");
     // Exactly two constant-table `symbol` calls at load time (`app.main/f` and
     // `:arglists` parameter symbol `x`), zero per-iteration calls across 50
-    // `definitionVar` evaluations.
+    // `constVar` (`VarCell`) evaluations.
     assert_eq!(
-        counts, r#"{"symbol":2,"definitionVar":50}"#,
+        counts, r#"{"symbol":2,"VarCell":50}"#,
         "looped escaping #'f must allocate its SymbolCell once at load time, not 50 times"
     );
 }

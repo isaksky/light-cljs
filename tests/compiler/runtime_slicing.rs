@@ -3456,6 +3456,7 @@ fn var_extended_alone_omits_make_var_and_apply() {
         "VarCell.type",
         "makeVar",
         "definitionVar",
+        "constVar",
         "apply",
         "applyDirect",
         "applyFixed",
@@ -3540,6 +3541,7 @@ fn var_extended_alone_omits_make_var_and_apply() {
         "VarCell.type",
         "makeVar",
         "definitionVar",
+        "constVar",
         "apply",
         "applyDirect",
         "applyFixed",
@@ -3574,7 +3576,6 @@ fn var_construction_and_invocation_keep_make_var_and_apply_across_levels() {
         "varPrototype",
         "VarCell",
         "VarCell.type",
-        "makeVar",
         "apply",
         "applyDirect",
         "applyFixed",
@@ -3638,6 +3639,7 @@ fn var_construction_and_invocation_keep_make_var_and_apply_across_levels() {
         let adv = prepared(source, OptimizationLevel::Advanced);
         let units = embedded(&adv);
         for omitted in [
+            "constVar",
             "definitionVar",
             "makeVar",
             "VarCell",

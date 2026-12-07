@@ -968,6 +968,9 @@ pub struct ProgramFacts {
     /// Emitted code extends (or may extend or patch) `Var`, `Object`, `object`,
     /// or `default` on `IDeref`, or loads dynamic code.
     var_deref_extended: bool,
+    /// Emitted code may evaluate dynamic code (`eval`, `load-file`, `js/eval`,
+    /// `js/Function`, or `js*` with `eval`/`Function`/`import(`).
+    has_dynamic_eval: bool,
     globals: Vec<Definition>,
     /// Type globals the program implements `ILookup` on (in the definition
     /// or with `extend-type`).
@@ -1101,6 +1104,7 @@ impl ProgramFacts {
         let mut has_var = false;
         let mut var_ifn_extended = !full;
         let mut var_deref_extended = !full;
+        let mut has_dynamic_eval = !full;
         let mut var_class_exprs: Vec<ExprId> = Vec::new();
         let mut var_class_safe: Vec<ExprId> = Vec::new();
         let mut var_proto_receivers: Vec<ExprId> = Vec::new();
@@ -1345,6 +1349,15 @@ impl ProgramFacts {
                                 segment.contains("eval")
                                     || segment.contains("Function")
                                     || segment.contains("import(")
+                            })
+                        {
+                            has_dynamic_eval = true;
+                        }
+                        if emitted[index]
+                            && segments.iter().any(|segment| {
+                                segment.contains("eval")
+                                    || segment.contains("Function")
+                                    || segment.contains("import(")
                                     || segment.contains("prototype")
                                     || segment.contains("Reflect.set")
                                     || segment.contains("Reflect.deleteProperty")
@@ -1461,6 +1474,7 @@ impl ProgramFacts {
                         {
                             var_ifn_extended = true;
                             var_deref_extended = true;
+                            has_dynamic_eval = true;
                         }
                         ExprKind::InstanceOf { class, .. } if full && emitted[index] => {
                             var_class_safe.push(*class);
@@ -1478,6 +1492,12 @@ impl ProgramFacts {
                         }
                         ExprKind::JsGlobal(global) if full && emitted[index] => {
                             let path = &program.js_globals[global.0].path;
+                            if path
+                                .last()
+                                .is_some_and(|c| matches!(c.as_str(), "eval" | "Function"))
+                            {
+                                has_dynamic_eval = true;
+                            }
                             if path
                                 .last()
                                 .is_some_and(|c| matches!(c.as_str(), "eval" | "Function"))
@@ -1534,6 +1554,9 @@ impl ProgramFacts {
                                         .last()
                                         .is_some_and(|c| c == "Reflect")
                             );
+                            if method == "eval" {
+                                has_dynamic_eval = true;
+                            }
                             if matches!(
                                 method.as_str(),
                                 "eval"
@@ -2029,6 +2052,7 @@ impl ProgramFacts {
             has_var,
             var_ifn_extended,
             var_deref_extended,
+            has_dynamic_eval,
             globals,
             lookups,
             top: top_positions,
@@ -2181,6 +2205,12 @@ impl ProgramFacts {
     /// `object`, or `default` on `IDeref`, or loads dynamic code.
     pub fn var_deref_extended(&self) -> bool {
         self.var_deref_extended
+    }
+
+    /// Whether the program may evaluate dynamic code (`eval`, `load-file`,
+    /// `js/eval`, `js/Function`, or `js*` with `eval`/`Function`/`import(`).
+    pub fn has_dynamic_eval(&self) -> bool {
+        self.has_dynamic_eval
     }
 
     /// Whether the table's description of calls of `core` holds: the program
