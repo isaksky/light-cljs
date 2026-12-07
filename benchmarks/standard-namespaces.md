@@ -1903,5 +1903,104 @@ All `var-call-cost.bb` rows across `none` and `advanced` with a point estimate o
 | `advanced` | `mix-rev` | `var-lit-0` | 10,000 | 54.89 (48.19-68.33) | 56.22 (48.35-62.07) | 1.024x | slower | overlap |
 | `advanced` | `mix-rev` | `var-lit-1` | 10,000 | 56.75 (52.18-65.80) | 58.88 (52.04-68.34) | 1.038x | slower | overlap |
 
+## Direct live-binding calls for non-escaping literal Var invocations (`light-cljs-1228`)
+
+At `advanced` only (never dev builds, watch, REPL, `none`, or `prepare`), `ProgramFacts` scans the whole emitted program (including every code-split and `light.lazy` chunk) to verify that nothing extends or patches `Var`, `Object`, `object`, or `default` on `IFn` (`IDeref` for `deref`) and that no dynamic code loading or prototype reflection (`eval`, `load-file`, `js/eval`, `js/Function`, `.-__proto__`, `Object.prototype`, `Object`/`Reflect` prototype methods, or `js*` prototype/import text) is reachable. When no emitted form is a `Var`, the pass is skipped at zero cost. Otherwise, before inference, rapid type analysis, and call shapes, `lower_literal_var_invocations` rewrites non-escaping `(deref #'f)` / `@#'f`, `(#'f args...)`, and `(apply #'f a0 ... tail)` into direct live-binding reads and calls while preserving `set!`, `with-redefs`, `binding`, argument evaluation order, 0..25+ argument counts, callable non-function roots (keywords, maps, sets, `reify`, `deftype`, `defmulti`), and unbound/nullish error text (`Cannot read properties of undefined/null (reading 'call')`). `src/js_runtime.js` is untouched. Pooling the constant symbol for escaping `#'f` sites is tracked separately in `light-cljs-1232`.
+
+Measured on fresh release V8 binaries built from baseline `master` `9ae7a7d6` (SHA-256 `6965113ab5e067bf`) and branch `4ecd8abd` (SHA-256 `b18106371684b8d3`), Node.js `v26.12.1`, Babashka `v1.13.230`. Every timing row is unreserved (1-minute load average recorded for every phase), 11 alternated rounds across `none` and `advanced` in isolated (`iso`), forward-mixed (`mix-fwd`), and reverse-mixed (`mix-rev`) orders.
+
+### Output sizes (`4ecd8abd` vs. `master` `9ae7a7d6`)
+
+- **`none` and `prepare` output:** byte-identical to `master` `9ae7a7d6` even on programs with `(#'f 41)`, `(@#'f 41)`, and `(apply #'f [41])` (`909,659 B`, `+0 B` with fixed `--runtime-key`).
+- **Standard-namespaces `advanced` bundles (`std-bench.*`):** all `9/9` bundles (`prn` `28,713 B`, `math` `28,440 B`, `core-protocols` `69,517 B`, `datafy` `84,618 B`, `zip` `104,010 B`, `data` `132,710 B`, `all-five` `155,598 B`, `baseline-log` `181 B`, `unused-datafy` `181 B`) are byte-identical to `master` `9ae7a7d6` (`+0 B`).
+- **Size ratchet (`tests/support/ratchet_fixtures.rs`):** **`0/62` existing fixtures grow raw at any level** (`62/62` byte-identical to `master` `9ae7a7d6`) and `0` ceilings are raised. Added new fixture `literal-var-direct` (`(defn f [x] (+ x 1)) (pr-str [(#'f 41) (@#'f 41)])`): `909,122 B` at `none`/`prepare`, **`196 B`** at `advanced` (ceiling `300 B`, dropping all `Var` runtime units).
+- **Standalone Var-only probe (`(defn f [x] (+ x 1)) (js/console.log (#'f 41))`, `advanced`):** `100,589 -> 185 B` raw (**`-100,404 B`**, **544x smaller**), `26,433 -> 162 B` `gzip -9 -n` (**`-26,271 B`**, **163x smaller**).
+
+### `var-call-cost.bb` timings (unreserved, 11 alternated rounds)
+
+Run command: `bb benchmarks/var-call-cost.bb --base /tmp/light-cljs-base-1228/target/release/light-cljs --branch target/release/light-cljs --rounds 11 --levels none,advanced` (1-minute load average: compile `4.26`, run `4.24 -> 3.90`, unreserved; `23/23` identical checksums).
+
+- **All `24/24` `advanced` literal Var rows (`deref-lit-1`, `var-lit-0..3`, `var-lit-variadic`, `apply-var-lit-3`, `apply-var-lit-variadic` across `iso`, `mix-fwd`, and `mix-rev`) are non-overlapping faster**: **12.1x-14.1x** faster on isolated `var-lit-0..3` / `deref-lit-1` (`96.31-107.8 -> 7.61-7.98 ns/call` in the 10,000-call benchmark), **3.4x-8.7x** faster in mixed modes (`53.57-85.59 -> 9.48-16.89 ns/call`), **3.4x-3.8x** faster on `var-lit-variadic` (`131.8-146.4 -> 35.49-43.57 ns/call`), and **1.9x-3.4x** faster on `apply-var-lit-3` / `apply-var-lit-variadic` (`97.48-189.9 -> 28.48-96.11 ns/call`).
+- **Steady state (`N = 2,000,000`, `warmup = 50,000`, 11 alternated rounds, `advanced`):** Because `var-call-cost.bb` runs `var-lit-*` for only `10,000` calls (`~0.08 ms` total on the branch, too short for full V8 TurboFan tier-up), the 10k benchmark reports `7.6-16.9 ns/call`. At steady state (`N = 2,000,000`), `var-lit-0..3` and `deref-lit-1` match direct calls (**23.6x-26.0x** faster than `master` `9ae7a7d6`):
+  - `var-lit-0`: `16.25 (15.74-16.43) -> 0.69 (0.63-0.72) ns/call` (**`0.042x`**, vs. `direct-0` `0.62 ns/call`)
+  - `var-lit-1`: `16.59 (16.11-17.00) -> 0.66 (0.60-0.73) ns/call` (**`0.040x`**, vs. `direct-1` `0.68 ns/call`)
+  - `deref-lit-1`: `16.29 (16.02-16.75) -> 0.65 (0.59-0.70) ns/call` (**`0.040x`**, vs. `direct-1` `0.68 ns/call`)
+  - `var-lit-2`: `16.66 (16.19-16.91) -> 0.64 (0.60-0.77) ns/call` (**`0.038x`**, vs. `direct-2` `0.61 ns/call`)
+  - `var-lit-3`: `16.44 (16.10-16.91) -> 0.64 (0.59-0.68) ns/call` (**`0.039x`**, vs. `direct-3` `0.60 ns/call`)
+- **All rows across all `138` with a point estimate of `1.02x` or higher (`12` rows total — all `12` slower; `10` overlapping and `2` non-overlapping in `advanced mix-rev`):**
+
+| Level | Mode | Case | N | Base ns/call (min-max) | Branch ns/call (min-max) | Branch/Base | Sign | Overlap? |
+|---|---|---|---:|---:|---:|---:|---|---|
+| `none` | `iso` | `direct-2` | 2,000,000 | 40.40 (39.18-43.47) | 41.26 (39.80-42.23) | 1.021x | slower | overlap |
+| `none` | `iso` | `var-lit-3` | 10,000 | 334.9 (318.9-364.5) | 342.9 (330.7-369.4) | 1.024x | slower | overlap |
+| `none` | `mix-fwd` | `direct-1` | 2,000,000 | 39.95 (39.29-44.49) | 41.01 (39.62-43.08) | 1.026x | slower | overlap |
+| `none` | `mix-fwd` | `var-held-3` | 200,000 | 45.97 (44.23-50.15) | 46.94 (44.60-50.34) | 1.021x | slower | overlap |
+| `none` | `mix-rev` | `var-lit-1` | 10,000 | 206.6 (200.0-220.4) | 213.1 (198.9-222.1) | 1.032x | slower | overlap |
+| `none` | `mix-rev` | `var-lit-3` | 10,000 | 225.8 (215.6-284.1) | 231.8 (220.3-312.5) | 1.027x | slower | overlap |
+| `none` | `mix-rev` | `apply-var-lit-3` | 10,000 | 407.5 (396.0-428.8) | 416.9 (406.7-535.7) | 1.023x | slower | overlap |
+| `advanced` | `iso` | `var-held-2` | 200,000 | 9.55 (8.86-10.12) | 9.84 (9.11-10.22) | 1.030x | slower | overlap |
+| `advanced` | `iso` | `apply-direct-variadic` | 300,000 | 30.09 (28.31-31.48) | 31.03 (28.87-31.98) | 1.031x | slower | overlap |
+| `advanced` | `mix-fwd` | `direct-2` | 2,000,000 | 0.63 (0.59-0.70) | 0.65 (0.59-0.71) | 1.022x | slower | overlap |
+| `advanced` | `mix-rev` | `apply-var-held-3` | 200,000 | 28.33 (27.87-29.89) | 41.77 (41.23-44.93) | **1.474x** | slower | SLOWER (no overlap; see V8 inline-cache order note) |
+| `advanced` | `mix-rev` | `apply-var-held-variadic` | 100,000 | 75.23 (70.53-78.26) | 79.35 (78.29-98.13) | **1.055x** | slower | SLOWER (no overlap; see V8 inline-cache order note) |
+
+- **V8 inline-cache order note for `advanced mix-rev` `apply-var-held-3` (`1.474x`) and `apply-var-held-variadic` (`1.055x`):** Diffing the emitted `mixed.js` confirms that `apply`, `applyFixed`, `run-apply-var-held-3`, and `run-apply-var-held-variadic` are byte-identical between `master` `9ae7a7d6` and branch `4ecd8abd`; only the 8 literal Var call lines change. Both `apply-var-held-3` and `apply-var-held-variadic` stay at exact parity in `iso` (`0.999x` and `0.996x`, overlapping) and in `mix-fwd` (`0.995x` and `0.997x`, overlapping; `0.993x` and `0.982x` under `--min-semi-space-size=8`). In `mix-rev`, `apply-var-lit-variadic` runs directly before `apply-var-held-variadic` and `apply-var-lit-3` runs directly before `apply-var-held-3`, followed by `apply-direct-3`. On `master`, `apply-var-lit-*` passed `VarCell` to `apply` and `applyFixed` first, so V8 kept both helpers monomorphic on `VarCell` through `apply-var-held-*` (`28.33` and `75.23 ns/call`) and only deoptimized (`wrong map` in `applyFixed` at bytecode offset 294 under `node --trace-deopt`) when `apply-direct-3` passed plain function `f3` (`20.31 ns/call`). On this branch, lowering `(apply #'f3 i t2)` -> `(apply f3 i t2)` (`151.7 -> 64.15 ns/call`) and `(apply #'fv i t3)` -> `(apply fv i t3)` (`189.4 -> 96.11 ns/call`) means `apply` and `applyFixed` see plain functions first in `mix-rev` just as they already do in `mix-fwd`, moving the `wrong map` transition from `apply-direct-3` to `apply-var-held-*`. As a result, `apply-var-held-3` moves from the monomorphic time (`28.33 ns/call`) to the same polymorphic time as `mix-fwd` (`41.77` vs. `40.03`/`39.84 ns/call`), `apply-var-held-variadic` moves from `75.23` to `79.35 ns/call` (`0.03 ns` past base's max), and `apply-direct-3` speeds up (`20.31 -> 18.17 ns/call`, **`0.895x`**, non-overlapping faster).
+
+### Level `none` (unreserved, 11 alternated rounds vs. `9ae7a7d6`, load `4.24 -> 3.90`)
+
+| Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) | Iso branch vs ref |
+|---|---:|---:|---:|---:|---:|
+| `direct-0` | 2000000 | `40.08 (39.05-42.82) -> 39.81 (38.82-42.39)` (0.993x) | `40.03 (38.94-43.90) -> 40.67 (39.12-42.87)` (1.016x) | `41.52 (39.61-43.92) -> 41.25 (39.72-45.65)` (0.994x) | 1.00x |
+| `direct-1` | 2000000 | `40.40 (39.08-44.25) -> 40.12 (39.35-43.27)` (0.993x) | `39.95 (39.29-44.49) -> 41.01 (39.62-43.08)` (1.026x) | `41.90 (39.96-44.11) -> 40.97 (39.98-45.51)` (0.978x) | 1.00x |
+| `direct-2` | 2000000 | `40.40 (39.18-43.47) -> 41.26 (39.80-42.23)` (1.021x) | `40.14 (39.41-44.03) -> 40.52 (39.21-43.21)` (1.010x) | `41.51 (40.00-43.98) -> 40.92 (40.13-44.43)` (0.986x) | 1.00x |
+| `direct-3` | 2000000 | `42.21 (40.59-45.26) -> 41.99 (40.44-43.29)` (0.995x) | `41.68 (40.73-45.20) -> 42.19 (40.19-43.90)` (1.012x) | `43.09 (40.73-45.53) -> 42.18 (41.30-46.35)` (0.979x) | 1.00x |
+| `direct-variadic` | 500000 | `82.32 (79.76-85.99) -> 82.16 (78.81-87.08)` (0.998x) | `84.13 (80.64-89.41) -> 81.29 (78.91-85.20)` (0.966x) | `83.83 (81.81-94.04) -> 83.31 (81.40-87.34)` (0.994x) | 1.00x |
+| `var-held-0` | 200000 | `45.14 (43.18-54.65) -> 45.25 (43.53-48.43)` (1.002x) | `45.46 (41.56-47.63) -> 44.19 (43.49-50.70)` (0.972x) | `45.47 (43.54-48.73) -> 45.89 (43.74-49.14)` (1.009x) | 1.14x |
+| `var-held-1` | 200000 | `45.74 (43.48-49.77) -> 45.64 (43.39-47.14)` (0.998x) | `44.54 (43.12-48.08) -> 44.47 (43.95-47.49)` (0.998x) | `47.05 (43.44-55.63) -> 45.77 (43.82-49.26)` (0.973x) | 1.14x |
+| `var-held-2` | 200000 | `45.15 (42.04-51.58) -> 45.32 (42.75-46.43)` (1.004x) | `45.18 (43.97-47.36) -> 45.10 (43.80-51.32)` (0.998x) | `46.65 (44.30-55.28) -> 46.58 (44.10-48.36)` (0.998x) | 1.10x |
+| `var-held-3` | 200000 | `45.71 (43.72-47.10) -> 46.42 (44.50-49.65)` (1.015x) | `45.97 (44.23-50.15) -> 46.94 (44.60-50.34)` (1.021x) | `47.54 (45.43-50.48) -> 47.14 (45.92-50.27)` (0.992x) | 1.11x |
+| `var-held-variadic` | 100000 | `92.32 (89.69-95.42) -> 91.24 (88.77-95.34)` (0.988x) | `89.31 (85.45-94.29) -> 88.23 (86.21-94.89)` (0.988x) | `88.43 (87.11-96.69) -> 89.82 (88.12-92.91)` (1.016x) | 1.11x |
+| `deref-held-1` | 500000 | `53.94 (52.48-57.45) -> 54.40 (53.11-56.35)` (1.009x) | `65.18 (63.35-68.35) -> 65.33 (64.03-70.92)` (1.002x) | `66.68 (64.18-68.93) -> 65.93 (65.04-68.65)` (0.989x) | 1.36x |
+| `deref-lit-1` | 10000 | `323.1 (310.1-414.4) -> 322.5 (305.0-331.4)` (0.998x) | `283.8 (269.2-354.1) -> 278.9 (273.2-295.9)` (0.983x) | `228.3 (223.2-239.7) -> 231.0 (218.2-250.9)` (1.012x) | 8.04x |
+| `var-lit-0` | 10000 | `300.0 (288.7-315.5) -> 298.2 (289.8-327.9)` (0.994x) | `194.6 (188.0-218.3) -> 194.8 (190.2-208.5)` (1.001x) | `178.9 (168.8-193.7) -> 173.3 (168.9-194.3)` (0.969x) | 7.49x |
+| `var-lit-1` | 10000 | `314.0 (306.0-355.4) -> 313.1 (304.4-374.2)` (0.997x) | `214.3 (206.3-232.8) -> 211.2 (204.2-221.2)` (0.985x) | `206.6 (200.0-220.4) -> 213.1 (198.9-222.1)` (1.032x) | 7.81x |
+| `var-lit-2` | 10000 | `319.0 (309.7-427.9) -> 320.4 (311.2-342.8)` (1.004x) | `224.1 (217.9-250.0) -> 223.6 (220.1-248.9)` (0.998x) | `214.9 (210.8-259.7) -> 214.4 (196.4-231.3)` (0.998x) | 7.77x |
+| `var-lit-3` | 10000 | `334.9 (318.9-364.5) -> 342.9 (330.7-369.4)` (1.024x) | `222.7 (214.5-369.3) -> 224.6 (210.5-248.3)` (1.008x) | `225.8 (215.6-284.1) -> 231.8 (220.3-312.5)` (1.027x) | 8.16x |
+| `var-lit-variadic` | 10000 | `394.5 (388.2-405.9) -> 393.3 (382.6-429.5)` (0.997x) | `291.0 (283.0-488.4) -> 290.1 (281.5-318.0)` (0.997x) | `299.4 (290.9-321.8) -> 303.6 (289.3-324.4)` (1.014x) | 4.79x |
+| `apply-direct-3` | 500000 | `164.9 (161.6-167.7) -> 164.6 (162.7-172.0)` (0.998x) | `166.9 (162.4-177.2) -> 168.8 (166.1-175.8)` (1.012x) | `175.2 (168.4-182.8) -> 174.8 (167.8-182.4)` (0.998x) | 3.92x |
+| `apply-var-held-3` | 200000 | `189.0 (183.7-199.7) -> 191.2 (183.9-192.4)` (1.012x) | `192.4 (185.2-200.3) -> 191.1 (184.5-229.8)` (0.994x) | `197.4 (192.5-201.6) -> 198.2 (192.7-223.4)` (1.004x) | 1.16x |
+| `apply-var-lit-3` | 10000 | `526.2 (518.5-591.2) -> 535.2 (517.8-565.6)` (1.017x) | `392.2 (383.6-427.5) -> 392.7 (387.3-415.4)` (1.001x) | `407.5 (396.0-428.8) -> 416.9 (406.7-535.7)` (1.023x) | 3.25x |
+| `apply-direct-variadic` | 300000 | `134.7 (130.8-138.6) -> 133.5 (131.2-142.0)` (0.991x) | `146.1 (141.8-152.7) -> 145.0 (142.2-149.8)` (0.992x) | `146.0 (141.9-153.5) -> 146.5 (143.7-158.6)` (1.003x) | 1.62x |
+| `apply-var-held-variadic` | 100000 | `259.8 (255.4-266.2) -> 259.0 (253.7-276.5)` (0.997x) | `257.8 (252.5-264.8) -> 254.4 (252.0-264.1)` (0.987x) | `250.3 (240.9-256.5) -> 251.0 (244.9-261.3)` (1.003x) | 1.94x |
+| `apply-var-lit-variadic` | 10000 | `617.9 (598.8-630.5) -> 610.8 (594.3-663.5)` (0.988x) | `460.7 (441.2-486.9) -> 447.9 (442.1-460.7)` (0.972x) | `616.4 (604.7-643.1) -> 625.2 (607.2-690.7)` (1.014x) | 4.58x |
+
+### Level `advanced` (unreserved, 11 alternated rounds vs. `9ae7a7d6`, load `4.24 -> 3.90`)
+
+| Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) | Iso branch vs ref |
+|---|---:|---:|---:|---:|---:|
+| `direct-0` | 2000000 | `1.22 (1.18-1.29) -> 1.21 (1.15-1.25)` (0.989x) | `0.59 (0.51-0.62) -> 0.59 (0.55-0.61)` (0.997x) | `0.62 (0.58-0.71) -> 0.62 (0.60-0.68)` (0.994x) | 1.00x |
+| `direct-1` | 2000000 | `1.23 (1.16-1.27) -> 1.23 (1.18-1.35)` (1.007x) | `0.69 (0.64-0.74) -> 0.69 (0.64-0.75)` (1.007x) | `0.64 (0.60-0.74) -> 0.64 (0.62-0.68)` (1.003x) | 1.00x |
+| `direct-2` | 2000000 | `0.60 (0.54-0.63) -> 0.60 (0.56-0.62)` (1.005x) | `0.63 (0.59-0.70) -> 0.65 (0.59-0.71)` (1.022x) | `0.62 (0.59-0.69) -> 0.62 (0.59-0.69)` (0.998x) | 1.00x |
+| `direct-3` | 2000000 | `0.59 (0.57-0.72) -> 0.60 (0.55-0.65)` (1.004x) | `0.64 (0.58-0.69) -> 0.62 (0.56-0.71)` (0.970x) | `0.64 (0.60-0.67) -> 0.63 (0.61-0.68)` (0.990x) | 1.00x |
+| `direct-variadic` | 500000 | `5.49 (5.20-5.81) -> 5.40 (5.22-6.15)` (0.983x) | `6.10 (5.83-6.79) -> 6.13 (5.69-6.38)` (1.005x) | `6.13 (5.94-6.38) -> 6.07 (5.85-6.87)` (0.990x) | 1.00x |
+| `var-held-0` | 200000 | `10.20 (9.57-10.65) -> 10.19 (9.79-10.65)` (0.999x) | `10.08 (9.76-10.78) -> 10.24 (9.82-10.85)` (1.015x) | `9.33 (8.90-9.85) -> 9.41 (9.32-10.12)` (1.009x) | 8.41x |
+| `var-held-1` | 200000 | `9.34 (8.28-9.58) -> 9.42 (8.54-9.83)` (1.009x) | `9.97 (9.47-11.63) -> 9.77 (9.42-10.07)` (0.980x) | `9.78 (9.59-10.18) -> 9.89 (9.56-10.35)` (1.012x) | 7.63x |
+| `var-held-2` | 200000 | `9.55 (8.86-10.12) -> 9.84 (9.11-10.22)` (1.030x) | `10.36 (10.00-11.68) -> 10.39 (9.87-10.98)` (1.003x) | `10.14 (9.87-10.58) -> 10.18 (9.95-11.27)` (1.004x) | 16.42x |
+| `var-held-3` | 200000 | `9.46 (8.57-9.68) -> 9.33 (8.84-10.90)` (0.987x) | `10.05 (9.65-10.71) -> 10.09 (9.79-10.75)` (1.004x) | `10.27 (9.55-10.62) -> 10.27 (9.98-10.72)` (1.000x) | 15.62x |
+| `var-held-variadic` | 100000 | `49.06 (47.53-59.52) -> 49.30 (48.59-52.54)` (1.005x) | `48.26 (46.86-51.65) -> 48.72 (47.15-61.83)` (1.010x) | `46.21 (44.23-64.25) -> 45.43 (44.40-47.65)` (0.983x) | 9.13x |
+| `deref-held-1` | 500000 | `8.95 (8.52-9.61) -> 8.99 (8.89-9.15)` (1.005x) | `9.26 (9.08-9.74) -> 9.23 (9.09-9.73)` (0.996x) | `9.19 (8.81-9.69) -> 9.14 (8.87-10.13)` (0.995x) | 7.28x |
+| `deref-lit-1` | 10000 | `98.67 (93.77-127.9) -> 7.72 (7.25-9.14)` (**0.078x**) | `71.30 (67.29-79.82) -> 11.77 (10.41-19.00)` (**0.165x**) | `65.93 (53.54-83.83) -> 10.66 (8.77-12.72)` (**0.162x**) | 6.25x |
+| `var-lit-0` | 10000 | `96.31 (91.05-114.3) -> 7.98 (7.53-11.62)` (**0.083x**) | `72.82 (65.74-97.84) -> 9.48 (7.38-11.85)` (**0.130x**) | `56.62 (50.98-63.35) -> 9.70 (8.90-15.95)` (**0.171x**) | 6.59x |
+| `var-lit-1` | 10000 | `106.0 (100.5-141.4) -> 7.77 (7.38-8.53)` (**0.073x**) | `85.59 (72.28-98.05) -> 9.80 (6.66-13.40)` (**0.115x**) | `56.91 (52.13-63.73) -> 16.89 (9.00-21.85)` (**0.297x**) | 6.29x |
+| `var-lit-2` | 10000 | `104.0 (98.90-110.3) -> 7.61 (7.32-8.80)` (**0.073x**) | `53.57 (50.00-64.94) -> 10.51 (6.44-11.56)` (**0.196x**) | `57.72 (52.13-66.49) -> 10.07 (4.88-13.84)` (**0.174x**) | 12.70x |
+| `var-lit-3` | 10000 | `107.8 (103.1-120.1) -> 7.65 (7.01-7.91)` (**0.071x**) | `60.77 (53.60-65.84) -> 10.36 (7.54-12.90)` (**0.171x**) | `60.90 (53.50-67.70) -> 10.07 (9.27-11.80)` (**0.165x**) | 12.82x |
+| `var-lit-variadic` | 10000 | `146.4 (139.8-176.5) -> 43.57 (41.43-51.70)` (**0.298x**) | `131.8 (128.4-151.0) -> 35.49 (31.73-42.53)` (**0.269x**) | `140.3 (130.0-152.5) -> 36.98 (33.98-60.38)` (**0.263x**) | 8.07x |
+| `apply-direct-3` | 500000 | `18.69 (18.48-19.51) -> 18.72 (18.27-19.32)` (1.002x) | `18.44 (18.26-19.20) -> 18.45 (17.85-18.67)` (1.000x) | `20.31 (20.09-20.95) -> 18.17 (17.83-19.15)` (**0.895x**) | 31.36x |
+| `apply-var-held-3` | 200000 | `29.52 (28.78-31.81) -> 29.49 (29.18-30.43)` (0.999x) | `40.03 (39.04-41.32) -> 39.84 (39.10-40.59)` (0.995x) | `28.33 (27.87-29.89) -> 41.77 (41.23-44.93)` (**1.474x**) | 1.57x |
+| `apply-var-lit-3` | 10000 | `133.9 (129.5-165.2) -> 71.04 (67.37-91.20)` (**0.531x**) | `97.48 (89.52-121.4) -> 28.48 (26.63-53.22)` (**0.292x**) | `151.7 (140.1-202.8) -> 64.15 (60.25-77.69)` (**0.423x**) | 3.79x |
+| `apply-direct-variadic` | 300000 | `30.09 (28.31-31.48) -> 31.03 (28.87-31.98)` (1.031x) | `32.57 (31.95-33.61) -> 31.90 (31.03-32.53)` (0.979x) | `32.03 (30.25-32.90) -> 31.97 (29.90-39.35)` (0.998x) | 5.75x |
+| `apply-var-held-variadic` | 100000 | `79.63 (78.81-81.58) -> 79.30 (76.84-86.72)` (0.996x) | `74.61 (73.64-77.87) -> 74.35 (73.66-77.10)` (0.997x) | `75.23 (70.53-78.26) -> 79.35 (78.29-98.13)` (**1.055x**) | 2.56x |
+| `apply-var-lit-variadic` | 10000 | `189.9 (181.4-197.6) -> 92.80 (86.41-121.7)` (**0.489x**) | `113.5 (102.3-128.4) -> 42.78 (36.78-48.53)` (**0.377x**) | `189.4 (174.7-213.3) -> 96.11 (90.37-143.9)` (**0.508x**) | 2.99x |
+
 
 
