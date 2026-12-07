@@ -536,8 +536,11 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "protocolFallback",
     "multiTables",
     "addMethodDirect",
-    // Non-definition Var metadata reader, omitted when `definitionVar` is live
-    // (`unless: definitionVar`, light-cljs-1222).
+    // Direct-root Var constructor for immutable top-level definitions at
+    // `Advanced` (light-cljs-1223).
+    "constVar",
+    // Non-definition Var metadata reader, omitted when `definitionVar` or
+    // `constVar` is live (`unless: constVar, definitionVar`, light-cljs-1222/1223).
     "VarCell.meta",
     // Direct vector-building `vec` helper and its map/set kind hooks that only
     // `Advanced` output calls (light-cljs-1203).
@@ -1135,8 +1138,9 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `treeSetConstructor.disjPath`, `makeReify.meta`, `vectorCellCopy`,
     // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); `fnWithMeta.print`
     // (light-cljs-1217); `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222);
-    // and `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230).
-    assert_eq!(checked, 655);
+    // `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230); and
+    // `VarCell.deref` (light-cljs-1223).
+    assert_eq!(checked, 656);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1321,17 +1325,21 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     // map (light-cljs-1038).
     ("treeSetMembers", Kind::Units(&["TreeSetCell"])),
     ("treeSetSeq", Kind::Units(&["TreeSetCell"])),
-    // A var's copy for `with-meta`, which only `makeVar` builds (light-cljs-1038).
-    ("varCopy", Kind::Units(&["makeVar"])),
+    // A var's copy for `with-meta`, which any `VarCell` can reach (light-cljs-1038, light-cljs-1223).
+    ("varCopy", Kind::Units(&["VarCell"])),
     // Copying `specify! IFn` slots onto a `with-meta` Var copy (light-cljs-1222).
     ("varSpecify", Kind::Units(&["extendInstance"])),
     // A var's metadata read (`metaOf`), installed directly by `definitionVar.meta`
-    // or by `VarCell.meta` when `definitionVar` is absent (light-cljs-1222).
+    // or by `VarCell.meta` when `definitionVar` and `constVar` are absent
+    // (light-cljs-1222, light-cljs-1223).
     ("varMeta/VarCell.meta", Kind::Units(&["VarCell"])),
     (
         "varMeta/definitionVar.meta",
-        Kind::Units(&["definitionVar"]),
+        Kind::Units(&["constVar", "definitionVar"]),
     ),
+    // Var deref hook for `derefProtocol`, installed when `VarCell` is live
+    // (light-cljs-1223).
+    ("varDeref", Kind::Units(&["VarCell"])),
     // Lazy-tail `apply` unwrap hooks for Vars (kind 45) and MetaFns (kind 46) (light-cljs-1230).
     ("unwrapVar", Kind::Units(&["VarCell"])),
     ("unwrapMeta", Kind::Units(&["MetaFnCell"])),

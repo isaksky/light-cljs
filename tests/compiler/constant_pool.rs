@@ -89,7 +89,7 @@ fn counted(js: &str, names: &[&str]) -> String {
         let found = js.matches(&header).count();
         assert!(found <= 1, "{name} is declared {found} times");
         if let Some(start) = js.find(&header) {
-            let body = start + js[start..].find("{\n").unwrap() + 1;
+            let body = start + js[start..].find('{').unwrap() + 1;
             js.insert_str(body, &format!(" globalThis.lightCalls.{name}++;"));
         }
     }

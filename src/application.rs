@@ -253,6 +253,10 @@ pub struct PreparedApplication {
     /// `Advanced`: `ExprKind::Var` symbol literals whose symbol should be
     /// hoisted into the constant table (repeated scope or shared spelling).
     pooled_var_symbols: HashSet<NamedLiteralId>,
+    /// `Advanced`: `ExprKind::Var` expressions targeting an immutable,
+    /// already-initialized top-level global or unreplaced core operation,
+    /// emitted via `constVar` so invocation and `deref` skip the getter call.
+    const_vars: HashSet<ExprId>,
     /// `Advanced`: lookups of constant keys in map literals with constant keys
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
@@ -427,6 +431,7 @@ impl PreparedApplication {
             keeps_full_filter: !advanced || self.keeps_full_filter,
             keeps_full_remove: !advanced || self.keeps_full_remove,
             pooled_var_symbols: advanced.then_some(&self.pooled_var_symbols),
+            const_vars: advanced.then_some(&self.const_vars),
             shapes: self.shapes.as_ref().filter(|_| advanced),
             terse: self.terse,
         }
@@ -769,6 +774,7 @@ pub fn prepare_owned_application_with_slots(
         keeps_full_filter: false,
         keeps_full_remove: false,
         pooled_var_symbols: HashSet::new(),
+        const_vars: HashSet::new(),
         shapes: None,
         movable: Vec::new(),
         rejected_defines: Vec::new(),
@@ -1015,6 +1021,7 @@ pub fn prepare_owned_application_with_slots(
         if inference.facts().has_var() {
             prepared.pooled_var_symbols =
                 collect_pooled_var_symbols(&prepared.program, &prepared.entry_lookups);
+            prepared.const_vars = collect_const_vars(&prepared.program, inference.facts());
         }
         prepared.inference = Some(inference);
         prepared.movable = candidates
@@ -2521,6 +2528,164 @@ fn lower_literal_var_invocations(
     }
 
     lowered_any
+}
+
+/// Returns the `ExprId`s of `ExprKind::Var` (`definition: true`) sites at
+/// `Advanced` whose target is guaranteed immutable and already initialized
+/// before the Var expression can execute (no `set!`, `binding`, `with-redefs`,
+/// `js*` hole, `^:dynamic`, or dynamic `eval`/`Function`/`load-file`, and for
+/// program globals a sole top-level `def`/`deftype`/`defrecord`/`defprotocol`
+/// strictly before the Var's enclosing top-level form). Such Vars may be built
+/// with `constVar(target, sym, meta)` so invocation, `deref`, and `apply` read
+/// the root directly without invoking the getter closure.
+fn collect_const_vars(program: &Program, facts: &ProgramFacts) -> HashSet<ExprId> {
+    let mut const_vars = HashSet::new();
+    if facts.has_dynamic_eval() {
+        return const_vars;
+    }
+    // Whether evaluating `id` synchronously (without entering any nested `fn`
+    // body) cannot invoke any function or escape a newly constructed `fn`
+    // before the enclosing `def` assigns its global.
+    let init_cannot_call = |root: ExprId| -> bool {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            match &program.exprs[id.0].kind {
+                ExprKind::Fn { .. }
+                | ExprKind::Nil
+                | ExprKind::Bool(_)
+                | ExprKind::Number(_)
+                | ExprKind::String(_)
+                | ExprKind::Keyword(_)
+                | ExprKind::Symbol(_)
+                | ExprKind::Local(_)
+                | ExprKind::CoreFn(_) => (),
+                ExprKind::DefinitionTest { value, .. } | ExprKind::NamespaceView { value, .. } => {
+                    stack.push(*value);
+                }
+                ExprKind::Do(items) => stack.extend(items.iter().copied()),
+                ExprKind::Let { bindings, body } => {
+                    for &(_, init) in bindings {
+                        stack.push(init);
+                    }
+                    stack.push(*body);
+                }
+                ExprKind::SetGlobal { target, value }
+                    if matches!(
+                        &program.exprs[target.0].kind,
+                        ExprKind::Property { receiver, property }
+                            if matches!(program.exprs[receiver.0].kind, ExprKind::Local(_))
+                                && property == "cljs$lang$test"
+                    ) =>
+                {
+                    stack.push(*value);
+                }
+                _ => return false,
+            }
+        }
+        true
+    };
+    let mut top = Vec::new();
+    let mut pending = vec![program.root];
+    while let Some(id) = pending.pop() {
+        match &program.exprs[id.0].kind {
+            ExprKind::Do(items) => pending.extend(items.iter().rev().copied()),
+            _ => top.push(id),
+        }
+    }
+    let mut visited = vec![false; program.exprs.len()];
+    for (top_pos, root_id) in top.into_iter().enumerate() {
+        let mut stack = vec![(root_id, false)];
+        while let Some((id, inside_fn)) = stack.pop() {
+            if std::mem::replace(&mut visited[id.0], true) {
+                continue;
+            }
+            if let ExprKind::Var {
+                definition: true,
+                value,
+                ..
+            } = program.exprs[id.0].kind
+            {
+                let eligible = match program.exprs[value.0].kind {
+                    ExprKind::Global(g) => {
+                        !program.globals[g.0].name.contains('.')
+                            && !dynamic(program, g)
+                            && match facts.definition(g) {
+                                Definition::Def(def_id) => {
+                                    if let ExprKind::Def {
+                                        init: Some(init_id),
+                                        test,
+                                        once: false,
+                                        ..
+                                    } = program.exprs[def_id.0].kind
+                                    {
+                                        facts.top_position(def_id).is_some_and(|def_pos| {
+                                            def_pos < top_pos
+                                                || (def_pos == top_pos
+                                                    && inside_fn
+                                                    && init_cannot_call(init_id)
+                                                    && test.is_none_or(init_cannot_call))
+                                        })
+                                    } else {
+                                        false
+                                    }
+                                }
+                                Definition::Type { definition, .. }
+                                | Definition::Protocol(definition) => facts
+                                    .top_position(definition)
+                                    .is_some_and(|def_pos| def_pos < top_pos),
+                                Definition::Unknown => false,
+                            }
+                    }
+                    ExprKind::CoreFn(core) => !facts.replaced(core),
+                    _ => false,
+                };
+                if eligible {
+                    const_vars.insert(id);
+                }
+            }
+            let child_in_fn = inside_fn
+                || matches!(
+                    program.exprs[id.0].kind,
+                    ExprKind::Fn { .. } | ExprKind::DefType { .. }
+                );
+            match &program.exprs[id.0].kind {
+                ExprKind::ExtendType {
+                    target, methods, ..
+                } => {
+                    for (_, method) in methods {
+                        if !visited[method.body.0] {
+                            stack.push((method.body, true));
+                        }
+                    }
+                    if !visited[target.0] {
+                        stack.push((*target, inside_fn));
+                    }
+                }
+                ExprKind::Reify {
+                    metadata, methods, ..
+                } => {
+                    for (_, method) in methods {
+                        if !visited[method.body.0] {
+                            stack.push((method.body, true));
+                        }
+                    }
+                    if let Some(meta) = metadata
+                        && !visited[meta.0]
+                    {
+                        stack.push((*meta, inside_fn));
+                    }
+                }
+                kind => {
+                    visit_children(kind, |child| {
+                        if !visited[child.0] {
+                            stack.push((child, child_in_fn));
+                        }
+                    });
+                }
+            }
+        }
+    }
+    const_vars
 }
 
 /// Returns the `NamedLiteralId`s of `ExprKind::Var` sites whose symbol should
