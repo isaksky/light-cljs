@@ -214,13 +214,14 @@ fn escaping_functions_keep_their_dispatcher_over_the_same_entries() {
         (def returned (defn result ([] :result) ([x] x)))
         (pr-str [(apply multi 1 2 [3 4]) (multi 5) (multi 1 2 3) (mapv mapped [1 2]) (mapped 1 2)
                  (v) (held 3) (returned) (result 4)
-                 (try (holes 1) (catch :default e (.-message e))) (under 1 2) (under 1)
+                 (try (holes 1) (catch :default e (.-message e)))
+                 (try (under 1 2) (catch :default e (.-message e))) (under 1)
                  (.-cljs$lang$maxFixedArity multi)])"#;
     let program = program(source);
     let (text, stats) = every_level(
         &program,
         source,
-        "[[1 2 (3 4)] 5 [1 2 (3)] [2 3] 3 :held 3 :result 4 \"Invalid arity: 1\" [1 2 nil nil] [1] 2]",
+        "[[1 2 (3 4)] 5 [1 2 (3)] [2 3] 3 :held 3 :result 4 \"Invalid arity: 1\" \"Invalid arity: 2\" [1] 2]",
     );
     let [multi, mapped, held, holes, under] =
         ["multi", "mapped", "held", "holes", "under"].map(|name| global(&program, name));
@@ -711,13 +712,14 @@ fn local_functions_whose_value_escapes_keep_their_dispatcher() {
             (extend-type Box IFn (-invoke ([this n] (extended (+ n (.-v this))))))
             [(mapv mapped [1 2]) (mapped 1 2) (apply applied 1 [2 3]) (applied 4) ((first [returned]) 7)
              (alias) (alias 2) (fn? (self-read)) (self-read 3) (str r) (reified 5) ((Box. 5) 3) (extended)
-             (try (invalid 1) (catch :default e (.-message e))) (invalid) (under 1 2) (under 1)
+             (try (invalid 1) (catch :default e (.-message e))) (invalid)
+             (try (under 1 2) (catch :default e (.-message e))) (under 1)
              ((fn ([] 1) ([x] x)) 2)
              (loop [f (fn ([] 1) ([x] x)) i 0] (if (< i 2) (recur f (inc i)) [(f) (f i)]))]))
         (pr-str (escapes 10))"#;
     let (text, stats) = source_at_every_level(
         source,
-        "[[2 3] 3 6 4 7 1 2 true 3 \"1011\" 15 18 1 \"Invalid arity: 1\" 0 [1 2 nil nil] [1] 2 [1 2]]",
+        "[[2 3] 3 6 4 7 1 2 true 3 \"1011\" 15 18 1 \"Invalid arity: 1\" 0 \"Invalid arity: 2\" [1] 2 [1 2]]",
     );
     assert_eq!(
         text.matches("switch (arguments.length)").count(),
