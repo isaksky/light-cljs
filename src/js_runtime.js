@@ -994,25 +994,21 @@
   //@unit protocolSlot requires: mungeMember, protocolSlotCodes, protocolSlots, runtimeKey
   // `spelled`, the slot as the text names it, is the answer from then on.
   function protocolSlot(key, arity, spelled) {
-    let slots = protocolSlots.get(key);
-    if (!slots) { slots = new Map(); protocolSlots.set(key, slots); }
-    if (spelled) { slots.set(arity, spelled); return spelled; }
-    if (slots.has(arity)) return slots.get(arity);
-    const slash = key.indexOf("/");
-    const qualified = arity === 0 ? slash >= 0 : key.indexOf("/", slash + 1) >= 0;
-    const namespace = qualified ? key.slice(0, slash) : "cljs.core";
-    const remainder = qualified ? key.slice(slash + 1) : key;
-    const separator = remainder.startsWith("//") ? 1 : remainder.indexOf("/");
-    const name = arity === 0 ? remainder : remainder.slice(0, separator);
-    const method = remainder.slice(separator + 1);
-    const prefix = mungeMember(namespace).replaceAll(".", "$") + "$" + mungeMember(name) + "$";
-    const stem = arity === 0 ? prefix : prefix + (method === "/" ? "_SLASH_" : mungeMember(method)) + "$arity$" + arity;
-    // The functions' invoke convention is not keyed (docs/value-layout.md,
-    // section 1), as `installMethods` writes it and the analyzer reads it.
-    const code = protocolSlotCodes.indexOf(" " + stem + " ") + stem.length + 2;
-    const slot = arity !== 0 && stem.startsWith("cljs$core$IFn$_invoke$arity$") ? stem
-      : code > stem.length + 1 ? runtimeKey + protocolSlotCodes.slice(code, protocolSlotCodes.indexOf(" ", code)) : stem + "$LKEY";
-    slots.set(arity, slot); return slot;
+    let slots = protocolSlots.get(key) ?? protocolSlots.set(key, new Map()).get(key), hit;
+    if (spelled) return slots.set(arity, spelled), spelled;
+    if ((hit = slots.get(arity)) !== void 0) return hit;
+    const slash = key.indexOf("/"), qualified = !arity ? slash >= 0 : key.indexOf("/", slash + 1) >= 0,
+      ns = qualified ? key.slice(0, slash) : "cljs.core",
+      rem = qualified ? key.slice(slash + 1) : key,
+      sep = rem.startsWith("//") ? 1 : rem.indexOf("/"),
+      name = !arity ? rem : rem.slice(0, sep),
+      method = rem.slice(sep + 1),
+      prefix = mungeMember(ns).replaceAll(".", "$") + "$" + mungeMember(name) + "$",
+      stem = !arity ? prefix : prefix + (method === "/" ? "_SLASH_" : mungeMember(method)) + "$arity$" + arity,
+      code = protocolSlotCodes.indexOf(" " + stem + " ") + stem.length + 2,
+      slot = arity && stem.startsWith("cljs$core$IFn$_invoke$arity$") ? stem
+        : code > stem.length + 1 ? runtimeKey + protocolSlotCodes.slice(code, protocolSlotCodes.indexOf(" ", code)) : stem + "$LKEY";
+    return slots.set(arity, slot), slot;
   }
   //@unit methodKeys
   // The resolved keys (`methodKey`) the generic operations dispatch, by a
@@ -12436,6 +12432,12 @@
   // A multimethod is a class of the class layout, kind 41 (`multiFns`,
   // light-cljs-1013).
   MultiFn.prototype.cljs$lang$kind$$LKEY = 41;
+  //@unit MultiFn.apply effect: MultiFn when: apply requires: apply, kindHooks, MultiFn,
+  //@ multiTarget, seq
+  {
+    const c = MultiFn.prototype.call;
+    kindHooks.applyMulti = (mf, a, t) => mf.call === c && [apply(multiTarget(mf, apply(mf.dispatch_fn, ...a, t = seq(t))), ...a, t)];
+  }
   //@unit multiState requires: atoms, declarationJournal, reset
   function multiState(ref, value) {
     // Journal compiler declaration table/cache writes for failed bundles and
@@ -12565,16 +12567,15 @@
   function leanMethod(mf, found, dispatch) {
     const tables = found ?? {methods: [], cache: [], fns: new Map(), more: null};
     const fn = typeof dispatch === "function", plain = !fn && leanPlain(dispatch), cache = fn || plain || leanCached(dispatch);
-    let code;
-    const cached = cache && ((fn ? tables.fns.get(dispatch) : undefined) ?? leanGet(tables.cache, dispatch)
-      ?? (plain && tables.more ? tables.more.get(code = leanCode(dispatch)) : undefined));
+    let code, cached = cache && ((fn && tables.fns.get(dispatch)) || leanGet(tables.cache, dispatch)
+      || (plain && tables.more?.get(code = leanCode(dispatch))));
     if (truth(cached)) return cached;
-    const best = bestMethod(mf, dispatch, tables.methods, entry => entry.key, isaPlain, isaPlain);
-    const target = best === null ? leanGet(tables.methods, mf.default_dispatch_val) : best.value;
+    const best = bestMethod(mf, dispatch, tables.methods, e => e.key, isaPlain, isaPlain),
+      target = best ? best.value : leanGet(tables.methods, mf.default_dispatch_val);
     if (!truth(target)) return null;
     if (fn) tables.fns.set(dispatch, target);
     else if (!plain || tables.cache.length < 16) { if (cache) leanPut(tables.cache, dispatch, target); }
-    else if ((code ??= leanCode(dispatch)) !== undefined) (tables.more ??= new Map()).set(code, target);
+    else if ((code ??= leanCode(dispatch)) !== void 0) (tables.more ??= new Map()).set(code, target);
     return target;
   }
   //@unit leanCode requires: isaItems, keywordOf, symbolOf
@@ -12584,14 +12585,15 @@
   // without a string spelling, which `more` then does not cache.
   function leanCode(value, nested) {
     if (value == null) return "n";
-    if (typeof value === "string") return "s" + value;
-    if (typeof value === "number") return "d" + value;
-    if (typeof value === "boolean") return value ? "t" : "f";
-    const keyword = keywordOf(value), symbol = keyword === undefined ? symbolOf(value) : undefined;
-    const spelling = keyword !== undefined ? keyword.fqn$LKEY : symbol?.str$LKEY;
-    if (keyword !== undefined || symbol !== undefined) return typeof spelling === "string" ? (keyword !== undefined ? "k" : "y") + spelling : undefined;
+    const t = typeof value;
+    if (t === "string") return "s" + value;
+    if (t === "number") return "d" + value;
+    if (t === "boolean") return value ? "t" : "f";
+    const kw = keywordOf(value), sym = kw === void 0 ? symbolOf(value) : void 0,
+      sp = kw !== void 0 ? kw.fqn$LKEY : sym?.str$LKEY;
+    if (kw !== void 0 || sym !== void 0) return typeof sp === "string" ? (kw !== void 0 ? "k" : "y") + sp : void 0;
     const out = isaItems(value).map(item => leanCode(item, true));
-    return out.includes(undefined) ? undefined : nested ? out : "v" + JSON.stringify(out);
+    return out.includes(void 0) ? void 0 : nested ? out : "v" + JSON.stringify(out);
   }
   //@unit MultiFn.tables effect: multiHooks when: methods, MultiFnFactory, multiTables, prefers,
   //@ preferMethod, removeMethod, resetMulti requires: assoc, bestMethod, declarationJournal,
@@ -12610,15 +12612,16 @@
   multiHooks.getMethod = (mf, dispatch) => {
     demandMulti(mf);
     for (;;) {
-      const h = deref(mf.hierarchy);
-      if (!equalPair(deref(mf.cached_hierarchy), h)) resetMultiCache(mf);
-      const cached = get(deref(mf.method_cache), dispatch);
+      const dh = mf.hierarchy, dc = mf.cached_hierarchy, mc = mf.method_cache,
+        h = deref(dh), mt = deref(mf.method_table), isa = (x, y) => isaIn(h, x, y);
+      if (!equalPair(deref(dc), h)) resetMultiCache(mf);
+      const cached = get(deref(mc), dispatch);
       if (truth(cached)) return cached;
-      const best = bestMethod(mf, dispatch, toArray(deref(mf.method_table)), entry => nth(entry, 0), (x, y) => isaIn(h, x, y), (x, y) => multiPrefers(mf, x, y) || isaIn(h, x, y));
-      const target = best === null ? get(deref(mf.method_table), mf.default_dispatch_val) : nth(best, 1);
+      const best = bestMethod(mf, dispatch, toArray(mt), e => nth(e, 0), isa, (x, y) => multiPrefers(mf, x, y) || isa(x, y)),
+        target = best ? nth(best, 1) : get(mt, mf.default_dispatch_val);
       if (!truth(target)) return null;
-      if (!equalPair(deref(mf.cached_hierarchy), deref(mf.hierarchy))) { resetMultiCache(mf); continue; }
-      multiState(mf.method_cache, assoc(deref(mf.method_cache), dispatch, target)); return target;
+      if (!equalPair(deref(dc), deref(dh))) { resetMultiCache(mf); continue; }
+      multiState(mc, assoc(deref(mc), dispatch, target)); return target;
     }
   };
 
@@ -13542,27 +13545,23 @@
     return new IndexedSeqCell(start === 0 && Array.isArray(args) ? args : Array.prototype.slice.call(args, start), 0, true, "indexed");
   }
   //@unit fnApplyTo requires: first, next, rest, seq
-  function fnApplyTo(delegate, fixed, args) {
+  function fnApplyTo(delegate, fixed, args, self) {
     if (arguments.length === 2) {
-      const applyToFn = rest => fnApplyTo(delegate, fixed, rest);
-      applyToFn.delegate$LKEY = delegate;
-      applyToFn.fixed$LKEY = fixed;
-      return applyToFn;
+      const f = r => fnApplyTo(delegate, fixed, r);
+      f.delegate$LKEY = delegate;
+      f.fixed$LKEY = fixed;
+      return f;
     }
-    const prefix = [];
-    // The final rest preserves sequence identity and laziness. For a positive
-    // prefix, CLJS uses rest after the last fixed argument, not next.
-    for (let i = 0; i < fixed; i++) {
-      prefix.push(first(args));
-      args = i + 1 === fixed ? rest(args) : next(args);
-    }
-    return delegate.call(null, ...prefix, fixed === 0 ? seq(args) : args);
+    const p = [];
+    for (let i = fixed; i--; ) p.push(first(args)), args = i ? next(args) : rest(args);
+    return delegate.call(self ?? null, ...p, fixed ? args : seq(args));
   }
   //@unit typeHooks
   const typeHooks = {};
   //@unit fnRest.install effect: fnRest when: protocolMethod requires: fnRest, typeHooks
   typeHooks.rest = fnRest;
-  //@unit fnApplyTo.install effect: fnApplyTo when: ifnInvokeEntry requires: fnApplyTo, typeHooks
+  //@unit fnApplyTo.install effect: fnApplyTo when: ifnInvokeEntry, installMethods.apply
+  //@ requires: fnApplyTo, typeHooks
   typeHooks.applyTo = fnApplyTo;
   //@unit publicHashSet.install effect: publicHashSet when: PersistentHashSetValue requires: publicHashSet,
   //@ typeHooks
@@ -14102,42 +14101,28 @@
   //@ protocolKeys, protocolSentinel, protocolSlot
   function installMethods(value, methods, onSlot, strict) {
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
-    const transaction = declarationJournal, descriptor = {value: null, writable: true, configurable: true};
-    // A protocol method's or marker's entry is its slot alone: at
-    // `:advanced` a program protocol's entry names its slot in place of its
-    // key (a method's holds a slash) or as its fourth item. Only the
-    // `Object/` and `IFn/-invoke` methods (`rest`) and a journal need the
-    // records below, which are left as they are without them: a definition
-    // runs once, mostly before V8 optimizes this, where every step counts
-    // (light-cljs-1069). Indexed reads rather than a destructuring
-    // `for...of`, which costs an iterator per entry there (light-cljs-1017).
+    const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
     let rest = null;
     for (let i = 0; i < methods.length; i++) {
       const entry = methods[i], dispatch = entry[0], arity = entry[1];
       let slot = entry[3], key = "";
       if (typeof slot !== "string") {
         key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch);
-        if (key === "IFn/-invoke" || key.startsWith("Object/")) { (rest ??= []).push(entry); continue; }
-        slot = arity !== 0 && !key.includes("/") ? key : protocolSlot(key, arity);
+        if (key === "IFn/-invoke" || isObj(key)) { (rest ??= []).push(entry); continue; }
+        slot = arity && !key.includes("/") ? key : protocolSlot(key, arity);
       }
       if (onSlot && key) onSlot(key);
-      const method = arity === 0 ? protocolSentinel : entry[2];
-      if (transaction === null) { descriptor.value = method; Object.defineProperty(value, slot, descriptor); }
-      else patchDeclaration(value, slot, {value: method, writable: true, configurable: true});
+      const method = !arity ? protocolSentinel : entry[2];
+      if (!transaction) { descriptor.value = method; Object.defineProperty(value, slot, descriptor); }
+      else patchDeclaration(value, slot, desc(method));
     }
-    if (rest === null && transaction === null) return value;
+    if (!rest && !transaction) return value;
     methods = rest ?? [];
     let oldImpls = protocolImplementations.get(value), oldCalls = ifnValues.get(value),
-      desc = v => ({value: v, writable: true, configurable: true});
-    // Only the `Object/` methods' entries are read back, to merge a later
-    // extension's, so only they are kept and copied: an `extend-type` of a
-    // record copies no Map per protocol it already has (light-cljs-1017).
-    let impls = new Map(), calls = {}, invokes = {}, objVars = new Map(), variadic, fixed;
-    if (oldImpls) for (let [key, entries] of oldImpls) if (key.startsWith("Object/")) impls.set(key, new Map(entries));
-    let restore = (im, fn) => {
-      im ? protocolImplementations.set(value, im) : protocolImplementations.delete(value);
-      fn ? ifnValues.set(value, fn) : ifnValues.delete(value);
-    };
+      impls = new Map(), calls = {}, invokes = {}, objVars = new Map(), variadic, fixed,
+      setMap = (m, v) => v ? m.set(value, v) : m.delete(value),
+      restore = (im, fn) => { setMap(protocolImplementations, im); setMap(ifnValues, fn); };
+    if (oldImpls) for (let [key, entries] of oldImpls) if (isObj(key)) impls.set(key, new Map(entries));
     transaction && transaction.push({
       undo: () => restore(oldImpls, oldCalls),
       redo: () => { protocolImplementations.set(value, impls); (fixed || variadic) && ifnValues.set(value, calls); },
@@ -14145,15 +14130,15 @@
     });
     for (let [dispatch, arity, method, fourth, restArity] of methods) {
       let key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch);
-      if (key.startsWith("Object/")) {
-        let entries = impls.get(key);
-        entries || impls.set(key, entries = new Map());
+      if (isObj(key)) {
+        let entries = impls.get(key) ?? impls.set(key, new Map()).get(key);
         restArity != null ? objVars.set(key, [restArity, method]) : entries.set(arity, method);
       } else if (key === "IFn/-invoke") {
         restArity != null ? variadic = method : calls[arity - 1] = method;
-        invokes[arity - 1] = fourth === undefined ? method : fourth;
+        invokes[arity - 1] = fourth ?? method;
       }
     }
+    let patch = (k, v, e) => patchDeclaration(value, k, e ? {...desc(v), enumerable: true} : desc(v));
     for (let [key, entries] of impls) {
       let variadic = objVars.get(key),
         single = !variadic && entries.size === 1 ? entries.values().next().value : null,
@@ -14161,13 +14146,11 @@
           let n = arguments.length;
           return n < 1 ? single.call(this, this) : n < 2 ? single.call(this, this, a) : n < 3 ? single.call(this, this, a, b) : n < 4 ? single.call(this, this, a, b, c) : n < 5 ? single.call(this, this, a, b, c, d) : single.call(this, this, ...arguments);
         } : function (...args) {
-          let method = entries.get(args.length + 1) ?? variadic?.[1],
-            // The pinned CLJS multi-arity Object dispatcher calls the variadic
-            // entry as a property of its delegate function, losing the instance.
-            receiver = variadic && entries.size && !entries.has(args.length + 1) ? method : this;
+          let hit = entries.get(args.length + 1), method = hit ?? variadic?.[1],
+            receiver = !hit && variadic && entries.size ? method : this;
           return method ? method.call(receiver, receiver, ...args) : invalidArity(args.length);
         };
-      patchDeclaration(value, mungeMember(key.slice(7)), desc(fn));
+      patch(mungeMember(key.slice(7)), fn);
     }
     let fixedKeys = Object.keys(calls);
     fixed = fixedKeys.length;
@@ -14181,18 +14164,27 @@
         call.cljs$lang$maxFixedArity = max;
         call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
         call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
-        for (let [arity, method] of Object.entries(calls)) call[pre + (+arity + 1)] = method;
+        for (let a of fixedKeys) call[pre + (+a + 1)] = calls[a];
       } else if (strict && fixed === 1) {
         let k = +fixedKeys[0], fn = calls[k];
         call = function (_s, ...a) { return a.length === k ? fn.call(this, this, ...a) : invalidArity(a.length); };
       }
-      patchDeclaration(value, "call", desc(call));
-      patchDeclaration(value, "apply", desc(ifnPrototype.apply));
-      for (let [arity, method] of Object.entries(invokes)) patchDeclaration(value, pre + arity, {...desc(ifnInvokeEntry(method)), enumerable: true});
+      patch("call", call);
+      patch("apply", ifnPrototype.apply);
+      for (let a of Object.keys(invokes)) patch(pre + a, ifnInvokeEntry(invokes[a]), 1);
     }
     protocolImplementations.set(value, impls);
     return value;
   }
+  //@unit installMethods.apply effect: installMethods when: apply requires: boundedCount, cons,
+  //@ ifnMethods, ifnVariadics, kindHooks, seq, typeHooks
+  kindHooks.applyIFn = (fn, a, t, d) => {
+    let h = ifnMethods(fn), v = h && ifnVariadics.get(h), f, x, m = a.length, l = t, i = m;
+    if (v && m + boundedCount((x = Math.max(f = v[1], ...Object.keys(h))) + 1 - m, t) > x) {
+      while (i--) l = cons(a[i], l);
+      return [typeHooks.applyTo(d, f + 1, cons(fn, f ? l : seq(l)), fn)];
+    }
+  };
   //@unit ReifyCell effect
   // A `reify` value that `makeReify` builds, of kind 66 (`kinds`): its
   // methods are its own properties, its prototype holds only the kind (not
@@ -14654,19 +14646,17 @@
     for (; n--; args = rest(args)) values.push(first(args));
     return fn.call(null, ...values);
   }
-  //@unit applyDirect requires: ConsCell, ListCell
+  //@unit applyDirect requires: applyTo, ConsCell, ListCell
   function applyDirect(fn, p, a, b, c, len, at, tailSeq) {
     const fixed = fn.cljs$lang$maxFixedArity, total = p + len;
     if (total <= fixed) {
-      if (total > 20) throw new Error("Only up to 20 arguments supported on functions");
+      if (total > 20) applyTo(fn, total);
       if (total === 0) return fn.call(null);
       if (total === 1) return fn.call(null, p ? a : at(0));
       if (total === 2) return fn.call(null, p ? a : at(0), p > 1 ? b : at(1 - p));
       if (total === 3) return fn.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p));
       if (total === 4) return fn.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), at(3 - p));
-      const out = applyPrefix(p, a, b, c);
-      for (let i = 0; i < len; i++) out.push(at(i));
-      return fn.call(null, ...out);
+      return fn.call(null, ...applyPrefix(p, a, b, c, len, at));
     }
     const delegate = fn.cljs$core$IFn$_invoke$arity$variadic;
     if (p <= fixed) {
@@ -14675,10 +14665,7 @@
       if (fixed === 1) return delegate.call(null, p ? a : at(0), more);
       if (fixed === 2) return p === 0 ? delegate.call(null, at(0), at(1), more) : p === 1 ? delegate.call(null, a, at(0), more) : delegate.call(null, a, b, more);
       if (fixed === 3) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), more);
-      const args = applyPrefix(p, a, b, c);
-      for (let i = 0; i < need; i++) args.push(at(i));
-      args.push(more);
-      return delegate.call(null, ...args);
+      return delegate.call(null, ...applyPrefix(p, a, b, c, need, at), more);
     }
     let more = len ? tailSeq(0) : null, nl = !len && !tailSeq;
     if (p === 3 && fixed < 3) more = applyTailCell(c, more, nl);
@@ -14687,7 +14674,11 @@
       : delegate.call(null, applyTailCell(a, more, nl));
   }
   function applyTailCell(x, m, nl) { return nl && !m ? new ListCell(x, null, 1) : new ConsCell(x, m); }
-  function applyPrefix(p, a, b, c) { return p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : []; }
+  function applyPrefix(p, a, b, c, n, at) {
+    const o = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
+    for (let i = 0; i < n; i++) o.push(at(i));
+    return o;
+  }
   //@unit applyFixed
   function applyFixed(fn, p, a, b, c, len, at) {
     const total = p + len;
@@ -14699,14 +14690,17 @@
     if (total === 4) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), p = at(3 - p), (e = fn.cljs$core$IFn$_invoke$arity$4) ? e.call(fn, a, b, c, p) : fn.call(fn, a, b, c, p));
     const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
     for (let i = 0; i < len; i++) out.push(at(i));
-    return total > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + total] || fn).call(fn, ...out);
+    return applyCall(fn, fn, out);
   }
-  //@unit applyFixedLiveArray
+  function applyCall(fn, r, v) {
+    const n = v.length;
+    return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
+  }
+  //@unit applyFixedLiveArray requires: applyCall
   function applyFixedLiveArray(fn, p, a, b, c, arr, start) {
     const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
     for (; start < arr.length; ) out.push(arr[start++]);
-    const total = out.length;
-    return total > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + total] || fn).call(fn, ...out);
+    return applyCall(fn, fn, out);
   }
   //@unit makeVector.apply effect: makeVector, mapEntry when: apply requires: applyDirect,
   //@ applyFixed, ChunkedSeqCell, IndexedSeqCell, kindHooks, vectorChunk, vectorNth
@@ -14718,9 +14712,9 @@
           i => len <= 32 ? new IndexedSeqCell(vectorChunk(tail, 0), i, tail.callerTail$LKEY ? true : 2, "indexed")
             : new ChunkedSeqCell(vectorChunk(tail, i & -32), i & 31, tail, i & -32));
   };
-  //@unit apply requires: applyDirect, applyFixed, applyFixedLiveArray, applyTo, boundedCount, cons,
-  //@ fieldComparisons, fnCall, hostExt, IndexedSeqCell, kindHooks, ownSeqs, protocolSentinel, seq,
-  //@ slotFirst, toArray
+  //@unit apply requires: applyCall, applyDirect, applyFixed, applyFixedLiveArray, applyTo,
+  //@ boundedCount, cons, fieldComparisons, fnCall, hostExt, IndexedSeqCell, kindHooks, ownSeqs,
+  //@ protocolSentinel, seq, slotFirst, toArray
   function apply(fn, a, b, c, d) {
     const argc = arguments.length;
     if (argc >= 2 && argc <= 5 && fn != null && slotFirst.on && !ownSeqs.on && !hostExt.seq) {
@@ -14815,8 +14809,10 @@
       const fixed = fn.cljs$lang$maxFixedArity, n = m + boundedCount(fixed + 1 - m, tail);
       return n <= fixed ? applyTo(fn, n, l) : a.call(fn, l);
     }
-    const v = args.concat(toArray(tail)), n = v.length;
-    return n > 20 ? fn.apply(fn, v) : (fn["cljs$core$IFn$_invoke$arity$" + n] || fn).call(r, ...v);
+    let c, h;
+    if (fn.cljs$lang$kind$$LKEY === 41 && (h = kindHooks.applyMulti) && (c = h(fn, args, tail))) return c[0];
+    if ((h = kindHooks.applyIFn) && (c = fn.call) && (c = c.cljs$core$IFn$_invoke$arity$variadic) && (c = h(fn, args, tail, c))) return c[0];
+    return applyCall(fn, r, args.concat(toArray(tail)));
   }
   //@unit listStar requires: cons, seq
   function listStar(...args) {
