@@ -38,7 +38,9 @@ jobs:
           git -C research/clojurescript checkout --detach FETCH_HEAD
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo nextest run --locked --profile ci
+      - env:
+          LIGHT_CLJS_REQUIRE_RESEARCH: '1'
+        run: cargo nextest run --locked --profile ci
       - run: node tests/support/js_runtime.test.js
       - run: node tests/support/js_core_helpers.test.js
       - run: node tests/support/execution.test.js

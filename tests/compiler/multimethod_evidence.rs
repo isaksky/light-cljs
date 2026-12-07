@@ -129,9 +129,7 @@ fn multimethod_values_effects_and_errors_match_in_embedded_and_node() {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn multimethod_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Some(checkout) = crate::research::clojurescript_checkout() else {
-        return;
-    };
+    let checkout = crate::research::require_clojurescript_checkout();
     let cases = cases();
     for (kind, identity, dependency, checkout_arg) in [
         (
@@ -240,9 +238,7 @@ fn multimethod_fixture_provenance_retains_pinned_origins() {
 #[ignore = "requires Clojure CLI, Java, and the pinned SCI checkout"]
 fn portable_multimethod_fixtures_match_pinned_sci() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Some(checkout) = crate::research::dir("sci") else {
-        return;
-    };
+    let checkout = crate::research::require_dir("sci");
     let mut child = Command::new(std::env::var_os("CLOJURE").unwrap_or_else(|| "clojure".into()))
         .current_dir(&root)
         .args([

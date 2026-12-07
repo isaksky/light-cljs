@@ -169,9 +169,7 @@ fn built_in_backtracking_observes_cancellation() {
 #[ignore = "requires Java, Clojure CLI and both pinned CLJS references"]
 fn regex_contract_passes_both_pinned_references() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Some(checkout) = crate::research::clojurescript_checkout() else {
-        return;
-    };
+    let checkout = crate::research::require_clojurescript_checkout();
     for (kind, identity, dependency, checkout_arg) in [
         (
             "release",

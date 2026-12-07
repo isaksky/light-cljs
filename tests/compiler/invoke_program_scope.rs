@@ -49,9 +49,7 @@ fn node(source: &str) -> String {
 #[test]
 #[ignore = "exact unchanged optimizer source with genuine pin Closure dependency profile"]
 fn unchanged_invoke_fixture_preserves_its_original_declared_call_failure() {
-    let Some(original) = crate::research::read_to_string(ORIGINAL_PATH) else {
-        return;
-    };
+    let original = crate::research::require_read_to_string(ORIGINAL_PATH);
     let loader =
         std::fs::read_to_string(std::env::var("LIGHT_INVOKE_SCOPE_LOADER").unwrap()).unwrap();
     let root = std::path::PathBuf::from(std::env::var("LIGHT_INVOKE_SCOPE_ARTIFACTS").unwrap());

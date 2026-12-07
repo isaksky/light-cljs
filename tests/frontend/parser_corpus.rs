@@ -94,9 +94,7 @@ fn visit(path: &Path, files: &mut Vec<std::path::PathBuf>) {
 #[test]
 #[ignore = "requires the gitignored research/clojurescript checkout"]
 fn parse_clojurescript_checkout() {
-    let Some(root) = crate::research::clojurescript_checkout() else {
-        return;
-    };
+    let root = crate::research::require_clojurescript_checkout();
     let mut files = Vec::new();
     visit(&root, &mut files);
     files.sort();

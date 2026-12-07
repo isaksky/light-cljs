@@ -97,9 +97,7 @@ fn reference_node(script: &str) -> String {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn utilities_completion_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Some(checkout) = crate::research::clojurescript_checkout() else {
-        return;
-    };
+    let checkout = crate::research::require_clojurescript_checkout();
     let fixture_source = format!(
         "{FIXTURES}{}",
         include_str!("../fixtures/compiler-utilities-contracts.tsv")

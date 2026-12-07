@@ -39,9 +39,7 @@ fn scan_dir(root: &Path, files: &mut usize, bytes: &mut usize, tokens: &mut usiz
 #[test]
 #[ignore = "requires the gitignored research/clojurescript checkout"]
 fn clojurescript_checkout_has_no_lexical_errors() {
-    let Some(root) = crate::research::clojurescript_checkout() else {
-        return;
-    };
+    let root = crate::research::require_clojurescript_checkout();
     let (mut files, mut bytes, mut tokens) = (0, 0, 0);
     scan_dir(&root, &mut files, &mut bytes, &mut tokens);
     assert!(files > 100);

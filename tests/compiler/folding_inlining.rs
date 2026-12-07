@@ -1133,15 +1133,8 @@ fn generated_200k_simplifier_stats_match_across_jobs() {
         ),
     ];
 
-    let mut resolved = Vec::with_capacity(projects.len());
     for &(name, subdirs, mem_limit) in projects {
-        let Some(root) = crate::research::dir(format!("shadow-credibility/projects/{name}")) else {
-            return;
-        };
-        resolved.push((name, root, subdirs, mem_limit));
-    }
-
-    for (name, root, subdirs, mem_limit) in resolved {
+        let root = crate::research::require_dir(format!("shadow-credibility/projects/{name}"));
         let roots: Vec<PathBuf> = subdirs.iter().map(|s| root.join(s)).collect();
         let mut host = MacroHost::new();
         host.opaque_packages = true;
