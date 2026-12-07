@@ -4,7 +4,7 @@
 
 - **Rust 1.91+**, **babashka (`bb`)**, **Git**, and a **C/C++ toolchain** (for the V8 build).
 - **Node.js** on `PATH` (or via `$NODE`) for JS execution and runtime tests.
-- **Pinned upstream ClojureScript checkout** in the gitignored `research/clojurescript` directory, which some tests include (see [tests/reference/README.md](../tests/reference/README.md)).
+- **Optional upstream checkouts** in the gitignored `research/` directory (such as `research/clojurescript`; see [tests/reference/README.md](../tests/reference/README.md)). Tests resolve `research/` at run time rather than compile time, automatically reusing the main checkout's `research/` from linked git worktrees without a symlink; if absent everywhere, research-dependent tests print a `SKIPPED: ...` line and return early instead of failing to compile or run.
 - **[cargo-nextest](https://nexte.st)** (`cargo install cargo-nextest --locked` or `brew install cargo-nextest`) is strongly recommended: it runs each test in its own process across all binaries in parallel (~1.5 minutes on a 24-vCPU machine vs. ~4 minutes with plain `cargo test`).
 
 ## Common commands
@@ -51,6 +51,7 @@ To add a suite, add a module file in the appropriate directory and register `mod
 - **`phase_oracles`** ([tests/support/phase_oracle.rs](../tests/support/phase_oracle.rs)): tests that verify a complete program produces identical results as an application and as a macro computation, across fresh and reused macro hosts in both V8 and Node. Run all of them with `cargo nextest run phase_oracles::`.
 - **Nextest config** ([.config/nextest.toml](../.config/nextest.toml)): runs 16 tests concurrently by default, schedules slowest tests first, and configures slow-test timeouts. Use `--profile ci` to run across all CPUs and report every failure.
 - **Temporary directories** ([tests/support/temp_dir.rs](../tests/support/temp_dir.rs)): creates `light-*` directories in `$TMPDIR` and cleans them up on pass, fail, or panic (unless nextest kills the process on timeout). Set `LIGHT_CLJS_KEEP_TMP=1` to keep them and print their paths. Suites taking an explicit artifact directory (such as `LIGHT_PHASE_ORACLE_ARTIFACTS`) never delete it.
+- **Research checkouts** ([tests/support/research.rs](../tests/support/research.rs)): resolves optional files and directories under `research/` at run time. Lookup order: `LIGHT_CLJS_RESEARCH_DIR` (when set, with no fallback — setting it to an empty or missing path exercises the skip path), then `<checkout>/research`, then `<main-checkout>/research` discovered via git's common directory when running in a linked worktree. Reference comparison suites also honor `LIGHT_CLJS_REFERENCE_CHECKOUT` for `research/clojurescript`. The helper rejects `.clj` files; if a requested path is missing, it prints `SKIPPED: missing research/<path> ...` (surfaced in nextest's final summary for default tests) and the test returns early.
 
 ### Optimization and size ratchets
 
@@ -82,7 +83,7 @@ bb benchmarks/nextest_times.bb before.log after.log   # compare two runs
 
 ## Reference comparisons against ClojureScript
 
-Optional `#[ignore]`d suites compare against standard ClojureScript and require Java, the Clojure CLI, and (for corpus tests) `research/clojurescript` (see [tests/reference/README.md](../tests/reference/README.md)):
+Optional `#[ignore]`d suites compare against standard ClojureScript and require Java, the Clojure CLI, and (for corpus tests) `research/clojurescript`, resolved automatically from linked worktrees or via `LIGHT_CLJS_REFERENCE_CHECKOUT` / `LIGHT_CLJS_RESEARCH_DIR` (see [tests/reference/README.md](../tests/reference/README.md)):
 
 ```sh
 cargo test --test execution -- --ignored --nocapture          # vs. ClojureScript 1.12.134

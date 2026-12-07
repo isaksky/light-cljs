@@ -202,9 +202,9 @@ fn fixture_provenance_keeps_complete_upstream_bodies_and_native_case_identity() 
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn eager_transducer_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let checkout = std::env::var_os("LIGHT_CLJS_REFERENCE_CHECKOUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("research/clojurescript"));
+    let Some(checkout) = crate::research::clojurescript_checkout() else {
+        return;
+    };
     let cases = cases();
     for (kind, identity, dependency, checkout_arg) in [
         (

@@ -228,8 +228,11 @@ with `bb site/build.bb build` and `bb site/build.bb serve`.
 
 ## Testing
 
-The test suite requires Node.js and the pinned upstream checkout in
-`research/clojurescript` ([tests/reference/README.md](tests/reference/README.md)).
+The test suite requires Node.js. Optional upstream checkouts under `research/`
+(such as `research/clojurescript`; see
+[tests/reference/README.md](tests/reference/README.md)) are resolved at run time
+— including automatically from the main checkout in linked git worktrees — and
+their tests skip with a printed notice when absent.
 
 ```sh
 cargo nextest run                          # recommended (~1.5 min on 24 vCPUs)

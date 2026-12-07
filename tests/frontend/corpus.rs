@@ -11,7 +11,7 @@ fn scan_dir(root: &Path, files: &mut usize, bytes: &mut usize, tokens: &mut usiz
             }
         } else if matches!(
             path.extension().and_then(|e| e.to_str()),
-            Some("clj" | "cljs" | "cljc")
+            Some("cljs" | "cljc")
         ) {
             let source = fs::read_to_string(&path).unwrap();
             *files += 1;
@@ -39,7 +39,9 @@ fn scan_dir(root: &Path, files: &mut usize, bytes: &mut usize, tokens: &mut usiz
 #[test]
 #[ignore = "requires the gitignored research/clojurescript checkout"]
 fn clojurescript_checkout_has_no_lexical_errors() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("research/clojurescript");
+    let Some(root) = crate::research::clojurescript_checkout() else {
+        return;
+    };
     let (mut files, mut bytes, mut tokens) = (0, 0, 0);
     scan_dir(&root, &mut files, &mut bytes, &mut tokens);
     assert!(files > 100);

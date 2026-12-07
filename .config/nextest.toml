@@ -29,6 +29,16 @@ priority = 50
 filter = 'binary(compiler) & test(/^sci_library_context::/)'
 threads-required = 4
 
+# Research-dependent default tests print a `SKIPPED: ...` line when research/ is
+# absent and print nothing when they run; surface that line in the run summary.
+[[profile.default.overrides]]
+filter = '''
+binary(compiler) & (
+    test(=async_await::upstream_async_await_tests_pass_at_every_level)
+    | test(=regex::upstream_regex_full_body_provenance_is_retained))
+'''
+success-output = "final"
+
 [profile.ci]
 test-threads = "num-cpus"
 # Report every failure of a CI run, with output repeated at the end.

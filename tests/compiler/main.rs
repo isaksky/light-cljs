@@ -41,6 +41,11 @@ mod reload_fixtures;
 #[allow(dead_code)]
 mod temp_dir;
 
+// Runtime resolution of optional upstream checkouts under gitignored `research/`.
+#[path = "../support/research.rs"]
+#[allow(dead_code)]
+mod research;
+
 // Embedded execution of standalone JavaScript fixture scripts.
 #[cfg(light_v8)]
 mod embedded_js;
@@ -191,6 +196,7 @@ mod reduce_kv_entries;
 mod reflection_completion;
 mod regex;
 mod reify;
+mod research_paths;
 mod residual_bodies;
 mod residual_completion;
 mod residual_source_context;

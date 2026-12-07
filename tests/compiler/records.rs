@@ -244,15 +244,17 @@ mod original_record_tags {
     #[test]
     #[ignore = "explicit unchanged record-tag diagnostic; no completion credit"]
     fn unchanged_record_tag_namespace_records_current_read_failures() {
-        let source = include_str!(
-            "../../research/clojurescript/src/test/cljs/data_readers_test/records.cljc"
-        );
+        let Some(source) = crate::research::read_to_string(
+            "clojurescript/src/test/cljs/data_readers_test/records.cljc",
+        ) else {
+            return;
+        };
         let root = std::path::PathBuf::from(std::env::var("LIGHT_RECORD_TAGS_ARTIFACTS").unwrap());
         let fixture = root.join("source/data_readers_test/records.cljc");
         std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
-        std::fs::write(&fixture, source).unwrap();
+        std::fs::write(&fixture, &source).unwrap();
         let mut output = std::fs::File::create(root.join("observations.tsv")).unwrap();
-        let reader_error = compile(source).expect_err("Original record reader diagnostic changed");
+        let reader_error = compile(&source).expect_err("Original record reader diagnostic changed");
         writeln!(output, "direct-compiler\tfresh\t{reader_error}").unwrap();
         let first_assertion = source
             .lines()
@@ -283,7 +285,7 @@ mod original_record_tags {
                         .unwrap();
                     session.release(warmup.value).unwrap();
                 }
-                let error = match session.eval_source(&SourceInput::new("records.cljc", source)) {
+                let error = match session.eval_source(&SourceInput::new("records.cljc", &source)) {
                     Err(error) => error.to_string(),
                     Ok(result) => {
                         session.release(result.value).unwrap();

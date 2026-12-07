@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
-      # Some tests include upstream sources from the pinned checkout at build time.
+      # Some tests read upstream sources from the pinned checkout at run time.
       - name: Fetch exact compiler source
         run: |
           git init research/clojurescript
