@@ -13,7 +13,7 @@
 ;;                      deftypes plus `extend-type js/Array IFn` (expected
 ;;                      `:fast-path`; asserted at none and advanced).
 ;;   3. `on`          — 22 apply cases with a subclass extended with IFn before
-;;                      its base class (reverse-order shadow propagation; not
+;;                      its base class (reverse-order guarded-slot dispatch; not
 ;;                      `extend-type js/Object`, because master has bug
 ;;                      light-cljs-1238 there; asserted at none and advanced).
 ;;   4. `create`      — `specify!` IFn creation on fresh instances of (i) a
@@ -229,8 +229,8 @@
       "(def early-reify (let [v 5] (reify IFn (-invoke [_ x] (+ v x seed)))))\n"
       "(extend-type js/Array IFn (-invoke ([a x] (+ (alength a) x seed))))\n"
       "(when (== (+ (early-reify 1) (#js [1 2] 1)) -999) (js/console.log \"unreachable\"))\n")
-    ;; Subclass extended with IFn BEFORE its base class so extension-time
-    ;; reverse-order shadow propagation runs while keeping identical checksums.
+    ;; Subclass extended with IFn BEFORE its base class so reverse-order
+    ;; guarded-slot dispatch is exercised while keeping identical checksums.
     "on"
     (str
       "(def trig-pair (js/eval \"(function(){ class TrigBase { constructor(v) { this.v = v; } } class TrigSub extends TrigBase {} return {TrigBase, TrigSub}; })()\"))\n"
