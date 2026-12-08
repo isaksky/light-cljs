@@ -927,14 +927,15 @@ subclasses of `Array`, `Date`, `Map`, `Error`, and `Function`) inherit its
 overrides win regardless of extension order (including all six orders of a
 three-level chain, `specify!` before or after `extend-type`, re-extension on
 reload, and `Object.setPrototypeOf` after extension): `extend-type` installs a
-non-enumerable `ifn$LKEY` dispatch table, a unique per-prototype `call`
-closure, and `this.call === call`-guarded `cljs$core$IFn$_invoke$arity$N`
-entries on the target prototype (all journaled via `patchDeclaration` for exact
-transaction rollback), so any subclass override, `specify!` override, or reload
-defers inherited arity slots to `this.call` without writing shadow properties
-or retaining a descendant registry. `specify!`, `reify`, and `makeReify` keep
-their exact own keys and shared `ifnPrototype.call` with no per-instance
-tracking. `extend-type js/Object IFn` omits `cljs$core$IFn$_invoke$arity$N` on
+non-enumerable `ifn$LKEY` dispatch table, a per-prototype `call` function
+(`variadic` itself for variadic-only extensions, or a per-prototype closure for
+fixed and overloaded extensions), and `this.call === call`-guarded
+`cljs$core$IFn$_invoke$arity$N` entries on the target prototype (all journaled
+via `patchDeclaration` for exact transaction rollback), so any subclass
+override, `specify!` override, or reload defers inherited arity slots to
+`this.call` without writing shadow properties or retaining a descendant
+registry. `specify!`, `reify`, and `makeReify` keep their exact own keys and
+shared `ifnPrototype.call` with no per-instance tracking. `extend-type js/Object IFn` omits `cljs$core$IFn$_invoke$arity$N` on
 `Object.prototype` (installing only four non-enumerable keys: the `IFn` marker,
 `ifn$LKEY`, `call`, and `apply`), so `apply` and `-invoke` on plain functions,
 maps, sets, and vectors continue to dispatch to the value itself while values

@@ -13982,10 +13982,8 @@
   // Tracks whether `extend-type` or `specify!` installed an `ISeq`, `ISeqable`,
   // `INext`, or owned-runtime `IMeta` method or marker.
   function markSeqSlot(key, ownedRuntime) {
-    let p = key.split("/")[0];
-    if (p === "ISeq") { hostExt.seq = true; if (ownedRuntime) ownSeqs.on = true; }
-    else if (p === "ISeqable" || p === "INext") hostExt.seq = true;
-    else if (p === "IMeta" && ownedRuntime) hostExt.imeta.on = true;
+    let i = key.indexOf("/"), p = i < 0 ? key : key.slice(0, i);
+    p === "ISeq" ? (hostExt.seq = !0, ownedRuntime && (ownSeqs.on = !0)) : p === "ISeqable" || p === "INext" ? hostExt.seq = !0 : p === "IMeta" && ownedRuntime && (hostExt.imeta.on = !0);
   }
   //@unit isCoreExtension requires: protocolKeys
   // True iff `methods` installs a core protocol, `IFn/-invoke`, or `Object/`
@@ -14095,12 +14093,13 @@
     if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
     let p = target.prototype, owned = markCoreTarget(p, methods, pd), last = methods.at(-1), strict = p.cljs$lang$kind$$LKEY == null;
     installMethods(p, methods, s => markSeqSlot(s, owned), (calls, variadic, ks) => {
-      let one = !variadic && ks.length === 1, k = +ks[0], fn = variadic || calls[k], min = variadic && variadic.cljs$lang$maxFixedArity - 1,
-        call = !ks.length || one && !strict
-          ? function (_s, ...a) { return fn.call(this, this, ...a); }
-          : one
-            ? function (_s, ...a) { return a.length === k ? fn.call(this, this, ...a) : invalidArity(a.length); }
-            : function (_s, ...a) { let n = a.length, f = calls[n] || (variadic && n >= min && variadic); return f ? f.call(this, this, ...a) : invalidArity(n); };
+      let one = !variadic && ks.length === 1, k = +ks[0], fn = calls[k], min = variadic && variadic.cljs$lang$maxFixedArity - 1,
+        call = !ks.length ? variadic
+          : one && !strict
+            ? function (_s, ...a) { return fn.call(this, this, ...a); }
+            : one
+              ? function (_s, ...a) { return a.length === k ? fn.call(this, this, ...a) : invalidArity(a.length); }
+              : function (_s, ...a) { let n = a.length, f = calls[n] || (variadic && n >= min && variadic); return f ? f.call(this, this, ...a) : invalidArity(n); };
       return [call, m => function (...a) { return this.call === call ? m.call(this, this, ...a) : this.call(this, ...a); }];
     });
     return last ? (last[1] ? last[2] : protocolSentinel) : null;
@@ -14193,8 +14192,12 @@
         let max = variadic.cljs$lang$maxFixedArity;
         ifnVariadics.set(calls, [variadic, max - 1]);
         if (!make) call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
-        Object.assign(call, {cljs$lang$maxFixedArity: max, cljs$lang$applyTo: variadic.cljs$lang$applyTo, cljs$core$IFn$_invoke$arity$variadic: variadic.cljs$core$IFn$_invoke$arity$variadic});
-        for (let a of ks) call[pre + (+a + 1)] = calls[a];
+        if (call !== variadic) {
+          call.cljs$lang$maxFixedArity = max;
+          call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
+          call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
+          for (let a of ks) call[pre + (+a + 1)] = calls[a];
+        }
       }
       patch("call", call);
       patch("apply", ifnPrototype.apply);
