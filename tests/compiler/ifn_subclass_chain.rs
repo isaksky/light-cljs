@@ -1,0 +1,782 @@
+//! IFn dispatch across multi-level JavaScript class prototype chains at `none`,
+//! `prepare`, and `advanced` (light-cljs-1237): single fixed, single variadic,
+//! overloaded fixed, and overloaded fixed + variadic extensions across 1, 2,
+//! and 3 levels of subclassing, nearest-wins subclass overrides (in both
+//! extension orders), late subclasses created after extension, non-IFn protocol
+//! inheritance on JS subclasses, and unchanged deftype/defrecord/reify/specify!
+//! semantics.
+
+fn run(source: &str) -> String {
+    super::optimization::json_at_every_level(source)
+}
+
+#[test]
+fn js_subclass_single_fixed_ifn_across_three_levels_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn safe [f] (try (f) (catch :default e [:err (.-message e)])))
+
+        (def classes
+          (js/eval "(function () {
+            class Base { constructor(v) { this.v = v; } }
+            class Sub1 extends Base { constructor(v) { super(v); this.lvl = 1; } }
+            class Sub2 extends Sub1 { constructor(v) { super(v); this.lvl = 2; } }
+            class Sub3 extends Sub2 { constructor(v) { super(v); this.lvl = 3; } }
+            return {Base, Sub1, Sub2, Sub3};
+          })()"))
+        (def Base (.-Base classes))
+        (def Sub1 (.-Sub1 classes))
+        (def Sub2 (.-Sub2 classes))
+        (def Sub3 (.-Sub3 classes))
+
+        (extend-type Base
+          IFn
+          (-invoke ([this x y] [:fixed (.-v this) (.-lvl this) x y])))
+
+        (defn check [inst]
+          [(ifn? inst)
+           (satisfies? IFn inst)
+           (implements? IFn inst)
+           (safe #(inst))
+           (safe #(inst 1))
+           (inst 1 2)
+           (safe #(inst 1 2 3))
+           (safe #(inst 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25))
+           (safe #(-invoke inst))
+           (safe #(-invoke inst 1))
+           (-invoke inst 1 2)
+           (safe #(-invoke inst 1 2 3))
+           (safe #(apply inst [1]))
+           (apply inst [1 2])
+           (safe #(apply inst [1 2 3]))
+           (safe #(apply inst (range 1 26)))
+           (safe #(apply -invoke inst [1]))
+           (apply -invoke inst [1 2])
+           (safe #(apply -invoke inst [1 2 3]))
+           (safe #((partial inst 1)))
+           ((partial inst 1) 2)
+           (safe #((partial inst 1 2) 3))
+           ((partial -invoke inst 1) 2)
+           (safe #((partial -invoke inst 1 2) 3))
+           (vec (map inst [1 2] [3 4]))
+           (safe #(vec (map inst [1 2])))
+           (vec (map -invoke [inst inst] [1 2] [3 4]))
+           (safe #(vec (map -invoke [inst] [1])))])
+
+        (let [b (Base. 10)
+              s1 (Sub1. 11)
+              s2 (Sub2. 12)
+              s3 (Sub3. 13)]
+          (pr-str [(check b) (check s1) (check s2) (check s3)]))"##),
+        "\"[[true true true [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 10 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 10 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 10 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 10 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 10 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:fixed 10 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [[:fixed 10 nil 1 3] [:fixed 10 nil 2 4]] [:err \\\"Invalid arity: 1\\\"] [[:fixed 10 nil 1 3] [:fixed 10 nil 2 4]] [:err \\\"Invalid arity: 1\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 11 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 11 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 11 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 11 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 11 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:fixed 11 1 1 2] [:err \\\"Invalid arity: 3\\\"] [[:fixed 11 1 1 3] [:fixed 11 1 2 4]] [:err \\\"Invalid arity: 1\\\"] [[:fixed 11 1 1 3] [:fixed 11 1 2 4]] [:err \\\"Invalid arity: 1\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 12 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 12 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 12 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 12 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 12 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:fixed 12 2 1 2] [:err \\\"Invalid arity: 3\\\"] [[:fixed 12 2 1 3] [:fixed 12 2 2 4]] [:err \\\"Invalid arity: 1\\\"] [[:fixed 12 2 1 3] [:fixed 12 2 2 4]] [:err \\\"Invalid arity: 1\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 13 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 0\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 13 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 13 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 13 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 1\\\"] [:fixed 13 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:fixed 13 3 1 2] [:err \\\"Invalid arity: 3\\\"] [[:fixed 13 3 1 3] [:fixed 13 3 2 4]] [:err \\\"Invalid arity: 1\\\"] [[:fixed 13 3 1 3] [:fixed 13 3 2 4]] [:err \\\"Invalid arity: 1\\\"]]]\"\n"
+    );
+}
+
+#[test]
+fn js_subclass_single_variadic_and_overloaded_ifn_across_three_levels_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn safe [f] (try (f) (catch :default e [:err (.-message e)])))
+
+        (def classes
+          (js/eval "(function () {
+            class VarBase { constructor(v) { this.v = v; } }
+            class VarSub1 extends VarBase { constructor(v) { super(v); this.lvl = 1; } }
+            class VarSub2 extends VarSub1 { constructor(v) { super(v); this.lvl = 2; } }
+            class VarSub3 extends VarSub2 { constructor(v) { super(v); this.lvl = 3; } }
+
+            class OverBase { constructor(v) { this.v = v; } }
+            class OverSub1 extends OverBase { constructor(v) { super(v); this.lvl = 1; } }
+            class OverSub2 extends OverSub1 { constructor(v) { super(v); this.lvl = 2; } }
+            class OverSub3 extends OverSub2 { constructor(v) { super(v); this.lvl = 3; } }
+
+            class OvVarBase { constructor(v) { this.v = v; } }
+            class OvVarSub1 extends OvVarBase { constructor(v) { super(v); this.lvl = 1; } }
+            class OvVarSub2 extends OvVarSub1 { constructor(v) { super(v); this.lvl = 2; } }
+            class OvVarSub3 extends OvVarSub2 { constructor(v) { super(v); this.lvl = 3; } }
+
+            return {VarBase, VarSub1, VarSub2, VarSub3,
+                    OverBase, OverSub1, OverSub2, OverSub3,
+                    OvVarBase, OvVarSub1, OvVarSub2, OvVarSub3};
+          })()"))
+
+        (def VarBase (.-VarBase classes))
+        (def OverBase (.-OverBase classes))
+        (def OvVarBase (.-OvVarBase classes))
+
+        (extend-protocol IFn
+          VarBase
+          (-invoke ([this x y & xs]
+                    [:var (.-v this) (.-lvl this) (undefined? x) x (undefined? y) y (nil? xs) (undefined? xs) (count xs) (last xs)]))
+          OverBase
+          (-invoke ([this a] [:ov1 (.-v this) (.-lvl this) a])
+                   ([this a b] [:ov2 (.-v this) (.-lvl this) a b]))
+          OvVarBase
+          (-invoke ([this a] [:ovv1 (.-v this) (.-lvl this) a])
+                   ([this a b c & xs] [:ovv+ (.-v this) (.-lvl this) a b c (count xs) (last xs)])))
+
+        (defn check-var [inst]
+          [(ifn? inst) (satisfies? IFn inst) (implements? IFn inst)
+           (inst)
+           (inst 1)
+           (inst 1 2)
+           (inst 1 2 3 4)
+           (-invoke inst)
+           (-invoke inst 1)
+           (-invoke inst 1 2 3 4)
+           (apply inst [])
+           (apply inst [1])
+           (apply inst (range 1 26))
+           (apply -invoke inst (range 1 26))
+           ((partial inst 1))
+           ((partial inst 1) 2 3)
+           (vec (map inst [1 2]))])
+
+        (defn check-over [inst]
+          [(ifn? inst) (satisfies? IFn inst) (implements? IFn inst)
+           (safe #(inst))
+           (inst 1)
+           (inst 1 2)
+           (safe #(inst 1 2 3))
+           (safe #(-invoke inst))
+           (-invoke inst 1)
+           (-invoke inst 1 2)
+           (safe #(-invoke inst 1 2 3))
+           (safe #(apply inst []))
+           (apply inst [1])
+           (apply inst [1 2])
+           (safe #(apply inst [1 2 3]))
+           (safe #(apply inst (range 1 26)))
+           ((partial inst 1))
+           ((partial inst 1) 2)
+           (safe #((partial inst 1 2) 3))
+           (vec (map inst [1 2]))
+           (vec (map inst [1 2] [3 4]))
+           (safe #(vec (map inst [1] [2] [3])))])
+
+        (defn check-ovvar [inst]
+          [(ifn? inst) (satisfies? IFn inst) (implements? IFn inst)
+           (safe #(inst))
+           (inst 1)
+           (safe #(inst 1 2))
+           (inst 1 2 3)
+           (inst 1 2 3 4 5)
+           (safe #(-invoke inst))
+           (-invoke inst 1)
+           (safe #(-invoke inst 1 2))
+           (-invoke inst 1 2 3 4 5)
+           (safe #(apply inst []))
+           (apply inst [1])
+           (safe #(apply inst [1 2]))
+           (apply inst [1 2 3])
+           (apply inst (range 1 26))
+           (apply -invoke inst (range 1 26))
+           ((partial inst 1))
+           (safe #((partial inst 1) 2))
+           ((partial inst 1 2) 3 4)
+           (vec (map inst [1 2]))
+           (safe #(vec (map inst [1] [2])))])
+
+        (let [VarBase (.-VarBase classes) VarSub1 (.-VarSub1 classes) VarSub2 (.-VarSub2 classes) VarSub3 (.-VarSub3 classes)
+              OverBase (.-OverBase classes) OverSub1 (.-OverSub1 classes) OverSub2 (.-OverSub2 classes) OverSub3 (.-OverSub3 classes)
+              OvVarBase (.-OvVarBase classes) OvVarSub1 (.-OvVarSub1 classes) OvVarSub2 (.-OvVarSub2 classes) OvVarSub3 (.-OvVarSub3 classes)]
+          (pr-str
+            [(mapv check-var [(VarBase. 1) (VarSub1. 2) (VarSub2. 3) (VarSub3. 4)])
+             (mapv check-over [(OverBase. 1) (OverSub1. 2) (OverSub2. 3) (OverSub3. 4)])
+             (mapv check-ovvar [(OvVarBase. 1) (OvVarSub1. 2) (OvVarSub2. 3) (OvVarSub3. 4)])]))"##),
+        "\"[[[true true true [:var 1 nil true nil true nil true false 0 nil] [:var 1 nil false 1 true nil true false 0 nil] [:var 1 nil false 1 false 2 true false 0 nil] [:var 1 nil false 1 false 2 false false 2 4] [:var 1 nil true nil true nil true false 0 nil] [:var 1 nil false 1 true nil true false 0 nil] [:var 1 nil false 1 false 2 false false 2 4] [:var 1 nil true nil true nil true false 0 nil] [:var 1 nil false 1 true nil true false 0 nil] [:var 1 nil false 1 false 2 false false 23 25] [:var 1 nil false 1 false 2 false false 23 25] [:var 1 nil false 1 true nil true false 0 nil] [:var 1 nil false 1 false 2 false false 1 3] [[:var 1 nil false 1 true nil true false 0 nil] [:var 1 nil false 2 true nil true false 0 nil]]] [true true true [:var 2 1 true nil true nil true false 0 nil] [:var 2 1 false 1 true nil true false 0 nil] [:var 2 1 false 1 false 2 true false 0 nil] [:var 2 1 false 1 false 2 false false 2 4] [:var 2 1 true nil true nil true false 0 nil] [:var 2 1 false 1 true nil true false 0 nil] [:var 2 1 false 1 false 2 false false 2 4] [:var 2 1 true nil true nil true false 0 nil] [:var 2 1 false 1 true nil true false 0 nil] [:var 2 1 false 1 false 2 false false 23 25] [:var 2 1 false 1 false 2 false false 23 25] [:var 2 1 false 1 true nil true false 0 nil] [:var 2 1 false 1 false 2 false false 1 3] [[:var 2 1 false 1 true nil true false 0 nil] [:var 2 1 false 2 true nil true false 0 nil]]] [true true true [:var 3 2 true nil true nil true false 0 nil] [:var 3 2 false 1 true nil true false 0 nil] [:var 3 2 false 1 false 2 true false 0 nil] [:var 3 2 false 1 false 2 false false 2 4] [:var 3 2 true nil true nil true false 0 nil] [:var 3 2 false 1 true nil true false 0 nil] [:var 3 2 false 1 false 2 false false 2 4] [:var 3 2 true nil true nil true false 0 nil] [:var 3 2 false 1 true nil true false 0 nil] [:var 3 2 false 1 false 2 false false 23 25] [:var 3 2 false 1 false 2 false false 23 25] [:var 3 2 false 1 true nil true false 0 nil] [:var 3 2 false 1 false 2 false false 1 3] [[:var 3 2 false 1 true nil true false 0 nil] [:var 3 2 false 2 true nil true false 0 nil]]] [true true true [:var 4 3 true nil true nil true false 0 nil] [:var 4 3 false 1 true nil true false 0 nil] [:var 4 3 false 1 false 2 true false 0 nil] [:var 4 3 false 1 false 2 false false 2 4] [:var 4 3 true nil true nil true false 0 nil] [:var 4 3 false 1 true nil true false 0 nil] [:var 4 3 false 1 false 2 false false 2 4] [:var 4 3 true nil true nil true false 0 nil] [:var 4 3 false 1 true nil true false 0 nil] [:var 4 3 false 1 false 2 false false 23 25] [:var 4 3 false 1 false 2 false false 23 25] [:var 4 3 false 1 true nil true false 0 nil] [:var 4 3 false 1 false 2 false false 1 3] [[:var 4 3 false 1 true nil true false 0 nil] [:var 4 3 false 2 true nil true false 0 nil]]]] [[true true true [:err \\\"Invalid arity: 0\\\"] [:ov1 1 nil 1] [:ov2 1 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 1 nil 1] [:ov2 1 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 1 nil 1] [:ov2 1 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:ov1 1 nil 1] [:ov2 1 nil 1 2] [:err \\\"Invalid arity: 3\\\"] [[:ov1 1 nil 1] [:ov1 1 nil 2]] [[:ov2 1 nil 1 3] [:ov2 1 nil 2 4]] [:err \\\"Invalid arity: 3\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:ov1 2 1 1] [:ov2 2 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 2 1 1] [:ov2 2 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 2 1 1] [:ov2 2 1 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:ov1 2 1 1] [:ov2 2 1 1 2] [:err \\\"Invalid arity: 3\\\"] [[:ov1 2 1 1] [:ov1 2 1 2]] [[:ov2 2 1 1 3] [:ov2 2 1 2 4]] [:err \\\"Invalid arity: 3\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:ov1 3 2 1] [:ov2 3 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 3 2 1] [:ov2 3 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 3 2 1] [:ov2 3 2 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:ov1 3 2 1] [:ov2 3 2 1 2] [:err \\\"Invalid arity: 3\\\"] [[:ov1 3 2 1] [:ov1 3 2 2]] [[:ov2 3 2 1 3] [:ov2 3 2 2 4]] [:err \\\"Invalid arity: 3\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:ov1 4 3 1] [:ov2 4 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 4 3 1] [:ov2 4 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 0\\\"] [:ov1 4 3 1] [:ov2 4 3 1 2] [:err \\\"Invalid arity: 3\\\"] [:err \\\"Invalid arity: 25\\\"] [:ov1 4 3 1] [:ov2 4 3 1 2] [:err \\\"Invalid arity: 3\\\"] [[:ov1 4 3 1] [:ov1 4 3 2]] [[:ov2 4 3 1 3] [:ov2 4 3 2 4]] [:err \\\"Invalid arity: 3\\\"]]] [[true true true [:err \\\"Invalid arity: 0\\\"] [:ovv1 1 nil 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 1 nil 1 2 3 0 nil] [:ovv+ 1 nil 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 1 nil 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 1 nil 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 1 nil 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 1 nil 1 2 3 0 nil] [:ovv+ 1 nil 1 2 3 22 25] [:ovv+ 1 nil 1 2 3 22 25] [:ovv1 1 nil 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 1 nil 1 2 3 1 4] [[:ovv1 1 nil 1] [:ovv1 1 nil 2]] [:err \\\"Invalid arity: 2\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:ovv1 2 1 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 2 1 1 2 3 0 nil] [:ovv+ 2 1 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 2 1 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 2 1 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 2 1 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 2 1 1 2 3 0 nil] [:ovv+ 2 1 1 2 3 22 25] [:ovv+ 2 1 1 2 3 22 25] [:ovv1 2 1 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 2 1 1 2 3 1 4] [[:ovv1 2 1 1] [:ovv1 2 1 2]] [:err \\\"Invalid arity: 2\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:ovv1 3 2 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 3 2 1 2 3 0 nil] [:ovv+ 3 2 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 3 2 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 3 2 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 3 2 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 3 2 1 2 3 0 nil] [:ovv+ 3 2 1 2 3 22 25] [:ovv+ 3 2 1 2 3 22 25] [:ovv1 3 2 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 3 2 1 2 3 1 4] [[:ovv1 3 2 1] [:ovv1 3 2 2]] [:err \\\"Invalid arity: 2\\\"]] [true true true [:err \\\"Invalid arity: 0\\\"] [:ovv1 4 3 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 4 3 1 2 3 0 nil] [:ovv+ 4 3 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 4 3 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 4 3 1 2 3 2 5] [:err \\\"Invalid arity: 0\\\"] [:ovv1 4 3 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 4 3 1 2 3 0 nil] [:ovv+ 4 3 1 2 3 22 25] [:ovv+ 4 3 1 2 3 22 25] [:ovv1 4 3 1] [:err \\\"Invalid arity: 2\\\"] [:ovv+ 4 3 1 2 3 1 4] [[:ovv1 4 3 1] [:ovv1 4 3 2]] [:err \\\"Invalid arity: 2\\\"]]]]\"\n"
+    );
+}
+
+#[test]
+fn js_subclass_nearest_wins_late_subclass_and_default_fallback_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn safe [f] (try (f) (catch :default e [:err (.-message e)])))
+
+        ;; 1. Nearest wins: Base extended first (arities 1, 2), Sub1 extended with
+        ;;    a different IFn (arity 1 only), Sub2 extends Sub1 (inherits Sub1, not Base).
+        (def h1
+          (js/eval "(function () {
+            class Base { constructor(v) { this.v = v; } }
+            class Sub1 extends Base {}
+            class Sub2 extends Sub1 {}
+            return {Base, Sub1, Sub2};
+          })()"))
+        (def H1Base (.-Base h1))
+        (def H1Sub1 (.-Sub1 h1))
+        (extend-type H1Base
+          IFn
+          (-invoke ([this a] [:b1 (.-v this) a])
+                   ([this a b] [:b2 (.-v this) a b])))
+        (extend-type H1Sub1
+          IFn
+          (-invoke ([this a] [:s1 (.-v this) a])))
+
+        ;; 2. Subclass extended with variadic overriding Base's fixed arities,
+        ;;    and subclass extended BEFORE Base is extended.
+        (def h2
+          (js/eval "(function () {
+            class Base { constructor(v) { this.v = v; } }
+            class SubVar extends Base {}
+            class SubVarChild extends SubVar {}
+            class SubFirst extends Base {}
+            return {Base, SubVar, SubVarChild, SubFirst};
+          })()"))
+        (def H2SubFirst (.-SubFirst h2))
+        (def H2Base (.-Base h2))
+        (def H2SubVar (.-SubVar h2))
+        (extend-type H2SubFirst
+          IFn
+          (-invoke ([this a] [:sf1 (.-v this) a])))
+        (extend-type H2Base
+          IFn
+          (-invoke ([this a] [:b2-1 (.-v this) a])
+                   ([this a b] [:b2-2 (.-v this) a b])))
+        (extend-type H2SubVar
+          IFn
+          (-invoke ([this & xs] [:sv (.-v this) (vec xs)])))
+
+        ;; 3. Late subclasses created AFTER extend-type (1, 2, 3 levels), plus
+        ;;    interaction with extend-type default IFn.
+        (def LateBase (js/eval "(class LateBase { constructor(v) { this.v = v; } })"))
+        (extend-type default
+          IFn
+          (-invoke ([_ a] [:default a])))
+        (extend-type LateBase
+          IFn
+          (-invoke ([this a] [:lb1 (.-v this) a])
+                   ([this a b] [:lb2 (.-v this) a b])))
+        (def late-maker
+          (js/eval "(function (B) {
+            class L1 extends B {}
+            class L2 extends L1 {}
+            class L3 extends L2 {}
+            return {L1, L2, L3};
+          })"))
+        (def lates (late-maker LateBase))
+
+        (let [B1 (.-Base h1) S1 (.-Sub1 h1) S2 (.-Sub2 h1)
+              b1 (B1. 1) s1 (S1. 2) s2 (S2. 3)
+              SV (.-SubVar h2) SVC (.-SubVarChild h2) SF (.-SubFirst h2)
+              sv (SV. 4) svc (SVC. 5) sf (SF. 6)
+              L1 (.-L1 lates) L2 (.-L2 lates) L3 (.-L3 lates)
+              l1 (L1. 7) l2 (L2. 8) l3 (L3. 9)]
+          (pr-str
+            [;; h1: nearest wins and does not leak Base's arity 2 through apply/partial/map
+             [(b1 :x) (b1 :x :y) (-invoke b1 :x :y) (apply b1 [:x :y])
+              (s1 :x) (safe #(s1 :x :y)) (-invoke s1 :x) (safe #(-invoke s1 :x :y))
+              (apply s1 [:x]) (safe #(apply s1 [:x :y])) (safe #((partial s1 :x) :y))
+              (s2 :x) (safe #(s2 :x :y)) (-invoke s2 :x) (safe #(-invoke s2 :x :y))
+              (apply s2 [:x]) (safe #(apply s2 [:x :y])) (safe #((partial s2 :x) :y))
+              (vec (map s2 [:a :b]))]
+             ;; h2: variadic override and subclass-extended-before-Base
+             [(sv :a :b) (-invoke sv :a :b) (apply sv [:a :b])
+              (svc :a :b) (-invoke svc :a :b) (apply svc [:a :b])
+              (sf :a) (safe #(sf :a :b)) (-invoke sf :a) (safe #(-invoke sf :a :b))
+              (apply sf [:a]) (safe #(apply sf [:a :b]))]
+             ;; late subclasses created after extend-type; must win over default IFn
+             [(l1 :a) (l1 :a :b) (-invoke l1 :a) (-invoke l1 :a :b) (apply l1 [:a :b])
+              (l2 :a) (l2 :a :b) (-invoke l2 :a) (-invoke l2 :a :b) (apply l2 [:a :b])
+              (l3 :a) (l3 :a :b) (-invoke l3 :a) (-invoke l3 :a :b) (apply l3 [:a :b])
+              (safe #(l3 :a :b :c))
+              (-invoke 42 :fallback)]]))"##),
+        "\"[[[:b1 1 :x] [:b2 1 :x :y] [:b2 1 :x :y] [:b2 1 :x :y] [:s1 2 :x] [:err \\\"Invalid arity: 2\\\"] [:s1 2 :x] [:err \\\"Invalid arity: 2\\\"] [:s1 2 :x] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 2\\\"] [:s1 3 :x] [:err \\\"Invalid arity: 2\\\"] [:s1 3 :x] [:err \\\"Invalid arity: 2\\\"] [:s1 3 :x] [:err \\\"Invalid arity: 2\\\"] [:err \\\"Invalid arity: 2\\\"] [[:s1 3 :a] [:s1 3 :b]]] [[:sv 4 [:a :b]] [:sv 4 [:a :b]] [:sv 4 [:a :b]] [:sv 5 [:a :b]] [:sv 5 [:a :b]] [:sv 5 [:a :b]] [:sf1 6 :a] [:err \\\"Invalid arity: 2\\\"] [:sf1 6 :a] [:err \\\"Invalid arity: 2\\\"] [:sf1 6 :a] [:err \\\"Invalid arity: 2\\\"]] [[:lb1 7 :a] [:lb2 7 :a :b] [:lb1 7 :a] [:lb2 7 :a :b] [:lb2 7 :a :b] [:lb1 8 :a] [:lb2 8 :a :b] [:lb1 8 :a] [:lb2 8 :a :b] [:lb2 8 :a :b] [:lb1 9 :a] [:lb2 9 :a :b] [:lb1 9 :a] [:lb2 9 :a :b] [:lb2 9 :a :b] [:err \\\"Invalid arity: 3\\\"] [:default :fallback]]]\"\n"
+    );
+}
+
+#[test]
+fn non_ifn_protocols_on_js_subclasses_and_cljs_types_unchanged_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn safe [f] (try (f) (catch :default e [:err (.-message e)])))
+
+        ;; User protocol and core protocols on 1/2/3-level JS class subclasses,
+        ;; nearest-wins override, and late subclass.
+        (defprotocol IGreet
+          (greet [this who]))
+
+        (def pclasses
+          (js/eval "(function () {
+            class PBase { constructor(v) { this.v = v; } }
+            class PSub1 extends PBase {}
+            class PSub2 extends PSub1 {}
+            class PSub3 extends PSub2 {}
+            class POver extends PSub1 {}
+            class POverChild extends POver {}
+            return {PBase, PSub1, PSub2, PSub3, POver, POverChild};
+          })()"))
+
+        (def PBase (.-PBase pclasses))
+        (def POver (.-POver pclasses))
+        (extend-type PBase
+          IGreet
+          (greet [this who] [:greet (.-v this) who])
+          ICounted
+          (-count [this] (.-v this))
+          IDeref
+          (-deref [this] [:deref (.-v this)])
+          ILookup
+          (-lookup ([this k] [:get (.-v this) k])
+                   ([this k nf] [:get-nf (.-v this) k nf]))
+          ISeqable
+          (-seq [this] (list (.-v this)))
+          IEquiv
+          (-equiv [this other] (and (some? other) (= (.-v this) (.-v other))))
+          IHash
+          (-hash [this] (+ 700 (.-v this)))
+          Object
+          (toString [this] (str "P:" (.-v this))))
+
+        (extend-type POver
+          IGreet
+          (greet [this who] [:over-greet (.-v this) who])
+          ICounted
+          (-count [this] (+ 100 (.-v this))))
+
+        (def late-p
+          ((js/eval "(function (B) { class PLate extends B {} return PLate; })")
+           (.-PBase pclasses)))
+
+        ;; deftype / defrecord / reify / specify! behaviour unchanged
+        (deftype DT1 [v]
+          IFn
+          (-invoke [this a] [:dt1 v (undefined? a) a]))
+        (defrecord Rec1 [v]
+          IFn
+          (-invoke [this a] [:rec1 v (undefined? a) a]))
+        (let [PSub1 (.-PSub1 pclasses) PSub2 (.-PSub2 pclasses) PSub3 (.-PSub3 pclasses)
+              POver (.-POver pclasses) POverChild (.-POverChild pclasses)
+              s1 (PSub1. 1) s2 (PSub2. 2) s3 (PSub3. 3)
+              ov (POver. 4) ovc (POverChild. 5) lp (late-p. 6)
+              dt (DT1. 7)
+              rc (Rec1. 8)
+              rf (reify IFn (-invoke [_ a] [:rf (undefined? a) a]))
+              sp (specify! #js {:v 9} IFn (-invoke ([this a] [:sp (.-v this) (undefined? a) a])))]
+          (pr-str
+            [;; Non-IFn protocols across 1, 2, 3 levels, override, and late subclass
+             (mapv (fn [x]
+                     [(satisfies? IGreet x) (implements? IGreet x) (greet x :hi)
+                      (satisfies? ICounted x) (implements? ICounted x) (count x)
+                      (satisfies? IDeref x) @x
+                      (satisfies? ILookup x) (get x :k) (get x :k :nf)
+                      (satisfies? ISeqable x) (vec (seq x))
+                      (satisfies? IEquiv x) (= x (PSub3. (.-v x)))
+                      (satisfies? IHash x) (hash x)
+                      (.toString x)])
+                   [s1 s2 s3 ov ovc lp])
+             ;; deftype/defrecord/reify/specify! keep unchecked single-arity IFn
+             [(dt) (dt :a) (dt :a :b) (-invoke dt :a)
+              (rc) (rc :a) (rc :a :b) (-invoke rc :a)
+              (rf) (rf :a) (rf :a :b) (-invoke rf :a)
+              (sp) (sp :a) (sp :a :b) (-invoke sp :a)]]))"##),
+        "\"[[[true true [:greet 1 :hi] true true 1 true [:deref 1] true [:get 1 :k] [:get-nf 1 :k :nf] true [1] true true true 701 \\\"P:1\\\"] [true true [:greet 2 :hi] true true 2 true [:deref 2] true [:get 2 :k] [:get-nf 2 :k :nf] true [2] true true true 702 \\\"P:2\\\"] [true true [:greet 3 :hi] true true 3 true [:deref 3] true [:get 3 :k] [:get-nf 3 :k :nf] true [3] true true true 703 \\\"P:3\\\"] [true true [:over-greet 4 :hi] true true 104 true [:deref 4] true [:get 4 :k] [:get-nf 4 :k :nf] true [4] true true true 704 \\\"P:4\\\"] [true true [:over-greet 5 :hi] true true 105 true [:deref 5] true [:get 5 :k] [:get-nf 5 :k :nf] true [5] true true true 705 \\\"P:5\\\"] [true true [:greet 6 :hi] true true 6 true [:deref 6] true [:get 6 :k] [:get-nf 6 :k :nf] true [6] true true true 706 \\\"P:6\\\"]] [[:dt1 7 true nil] [:dt1 7 false :a] [:dt1 7 false :a] [:dt1 7 false :a] [:rec1 8 true nil] [:rec1 8 false :a] [:rec1 8 false :a] [:rec1 8 false :a] [:rf true nil] [:rf false :a] [:rf false :a] [:rf false :a] [:sp 9 true nil] [:sp 9 false :a] [:sp 9 false :a] [:sp 9 false :a]]]\"\n"
+    );
+}
+
+#[test]
+fn js_builtin_subclasses_21_arity_override_and_edge_cases_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn safe [f] (try (f) (catch :default e [:err (.-message e)])))
+
+        ;; Built-in JS class subclasses (Date -> SubDate -> SubDate2, Array -> SubArr)
+        (def builtins
+          (js/eval "(function () {
+            class SubDate extends Date {}
+            class SubDate2 extends SubDate {}
+            class SubArr extends Array {}
+            return {SubDate, SubDate2, SubArr};
+          })()"))
+        (extend-type js/Date
+          IFn
+          (-invoke ([d a] [:d1 (.getTime d) a])
+                   ([d a b] [:d2 (.getTime d) a b])))
+        (extend-type js/Array
+          IFn
+          (-invoke ([a x] [:a1 (alength a) x])))
+
+        ;; 21-arity fixed IFn on Base overridden by 1-arity fixed IFn on Sub1
+        (def h21
+          (js/eval "(function () {
+            class BigBase { constructor(v) { this.v = v; } }
+            class BigSub extends BigBase {}
+            return {BigBase, BigSub};
+          })()"))
+        (def BigBase (.-BigBase h21))
+        (def BigSub (.-BigSub h21))
+        (extend-type BigBase
+          IFn
+          (-invoke ([this a] [:big1 (.-v this) a])
+                   ([this a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 more]
+                    [:big21 (.-v this) a1 a20 (count more)])))
+        (extend-type BigSub
+          IFn
+          (-invoke ([this a] [:small1 (.-v this) a])))
+
+        ;; JS subclass of an overloaded deftype inherits IFn
+        (deftype OverDT [v]
+          IFn
+          (-invoke [_ a] [:dt1 v a])
+          (-invoke [_ a b] [:dt2 v a b]))
+        (def SubDT
+          ((js/eval "(function (B) { function SubDT(v) { this.v = v; } SubDT.prototype = Object.create(B.prototype); SubDT.prototype.constructor = SubDT; return SubDT; })")
+           OverDT))
+
+        ;; Non-callable object with a throwing `call` getter and wildcard Proxy must not
+        ;; throw or forge IFn via get traps on ifn?.
+        (def throwing-call
+          (js/eval "(function () { const o = {}; Object.defineProperty(o, 'call', { get() { throw new Error('getter-fired'); } }); return o; })()"))
+        (def wildcard-proxy
+          (js/eval "new Proxy({}, { get(_t, k) { return typeof k === 'symbol' ? () => 1 : undefined; } })"))
+
+        (let [SubDate2 (.-SubDate2 builtins)
+              SubArr (.-SubArr builtins)
+              sd2 (SubDate2. 1234)
+              sa (SubArr. 10 20 30)
+              bb (BigBase. 1)
+              bs (BigSub. 2)
+              sdt (SubDT. 5)]
+          (pr-str
+            [[(ifn? sd2) (sd2 :x) (sd2 :x :y) (-invoke sd2 :x :y) (safe #(sd2))
+              (ifn? sa) (sa :k) (-invoke sa :k) (safe #(sa :k :extra))]
+             [(apply bb (range 1 26))
+              (bs :z)
+              (safe #(apply bs (range 1 26)))]
+             [(ifn? sdt) (sdt :a) (sdt :a :b) (-invoke sdt :a :b) (safe #(sdt))]
+             [(ifn? throwing-call) (satisfies? IFn throwing-call) (implements? IFn throwing-call)
+              (ifn? wildcard-proxy)]]))"##),
+        "\"[[true [:d1 1234 :x] [:d2 1234 :x :y] [:d2 1234 :x :y] [:err \\\"Invalid arity: 0\\\"] true [:a1 3 :k] [:a1 3 :k] [:err \\\"Invalid arity: 2\\\"]] [[:big21 1 1 20 5] [:small1 2 :z] [:err \\\"Invalid arity: 25\\\"]] [true [:dt1 5 :a] [:dt2 5 :a :b] [:dt2 5 :a :b] [:err \\\"Invalid arity: 0\\\"]] [false false false false]]\"\n"
+    );
+}
+
+#[test]
+fn own_key_counts_specify_apply_object_ifn_and_value_proxies_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn safe [f] (try (f) (catch :default e [:err (.-name e) (.-message e)])))
+        (defn own-count [o] (alength (js/Object.getOwnPropertyNames o)))
+        (def app (identity apply))
+
+        ;; Extended JS class with arities 1 and 2
+        (def Box (js/eval "(class Box { constructor(v) { this.v = v; } })"))
+        (def box-proto-0 (own-count (.-prototype Box)))
+        (extend-type Box
+          IFn
+          (-invoke ([this x] [:b1 (.-v this) x])
+                   ([this x y] [:b2 (.-v this) x y])))
+        (def box-proto-added (- (own-count (.-prototype Box)) box-proto-0))
+
+        ;; specify! on Box instance (single arity & multi-arity): only defined slots written,
+        ;; and apply reaches specify! (never inheriting Box's arity 2).
+        (def b-sp1 (Box. 7))
+        (def b-sp1-0 (own-count b-sp1))
+        (specify! b-sp1 IFn (-invoke ([this x] [:sp1 (.-v this) x])))
+        (def b-sp1-added (- (own-count b-sp1) b-sp1-0))
+
+        (def b-sp2 (Box. 8))
+        (def b-sp2-0 (own-count b-sp2))
+        (specify! b-sp2 IFn
+          (-invoke ([this x] [:sp2-1 (.-v this) x])
+                   ([this x y z] [:sp2-3 (.-v this) x y z])))
+        (def b-sp2-added (- (own-count b-sp2) b-sp2-0))
+
+        ;; specify! on a vector writes only the 4 defined IFn slots (no ifn$LKEY on cell)
+        (def v-raw [10 20])
+        (def v-0 (own-count v-raw))
+        (specify! v-raw IFn (-invoke ([_ x] [:spvec x])))
+        (def v-added (- (own-count v-raw) v-0))
+
+        ;; Three value-Proxy cases (over extended instance, over plain object, revoked)
+        (def proxies
+          (js/eval "(function (Box) {
+            const pExt = new Proxy(new Box(9), { get(t, k, r) { return Reflect.get(t, k, r); } });
+            const pPlain = new Proxy({}, { get(t, k, r) { return Reflect.get(t, k, r); } });
+            const rev = Proxy.revocable({}, {});
+            rev.revoke();
+            return {pExt, pPlain, pRev: rev.proxy};
+          })"))
+        (def ps (proxies Box))
+        (def p-ext (.-pExt ps))
+        (def p-plain (.-pPlain ps))
+        (def p-rev (.-pRev ps))
+        (def proxy-results
+          [(ifn? p-ext) (p-ext :a) (-invoke p-ext :a :b) (apply p-ext [:a])
+           (ifn? p-plain)
+           (first (safe #(ifn? p-rev)))
+           (second (safe #(ifn? p-rev)))])
+
+        ;; Null-prototype class extended with IFn after another IFn class (no isPrototypeOf crash),
+        ;; plus a subclass of it and clean TypeError messages on non-IFn apply.
+        (def np-classes
+          (js/eval "(function () {
+            function NP(v) { this.v = v; }
+            NP.prototype = Object.create(null);
+            function NPSub(v) { this.v = v; }
+            NPSub.prototype = Object.create(NP.prototype);
+            return {NP, NPSub};
+          })()"))
+        (def NP (.-NP np-classes))
+        (def NPSub (.-NPSub np-classes))
+        (extend-type NP
+          Object
+          (toString [this] (str "NP:" (.-v this)))
+          IFn
+          (-invoke ([this x] [:np1 (.-v this) x])
+                   ([this x y] [:np2 (.-v this) x y])))
+        (def np-inst (NP. 7))
+        (def nps-inst (NPSub. 8))
+        (def np-pre [(.toString np-inst) (np-inst :a) (app np-inst [:a :b]) (nps-inst :a) (app nps-inst [:a :b])])
+        (extend-type NPSub IFn (-invoke ([this x] [:nps1 (.-v this) x])))
+        (def np-post [(app nps-inst [:a]) (safe #(app nps-inst [:a :b]))])
+
+        (defn clean-te [f]
+          (try (f) :ok
+               (catch :default e
+                 [(instance? js/TypeError e)
+                  (not (.includes (.-message e) "intermediate value"))])))
+        (def non-ifn-te
+          [(clean-te #(app (js-obj) [1]))
+           (clean-te #(app (js/Object.create nil) [1]))
+           (clean-te #(app (js-obj) [1 2 3 4 5]))])
+
+        ;; Extend js/Array and js/Object: no 22 shadow slots, specify! stays 4 keys on plain objects,
+        ;; and -invoke on deftype/Error/plain-fn reaches Object's IFn or fn.call,
+        ;; while 21+ arg Var apply still works.
+        (deftype PlainDT [v])
+        (defn many [& xs] [(count xs) (first xs) (last xs)])
+        (def arr-proto-0 (own-count (.-prototype js/Array)))
+        (extend-type js/Array IFn (-invoke ([a x] [:arr (alength a) x])))
+        (def arr-proto-added (- (own-count (.-prototype js/Array)) arr-proto-0))
+        (def arr-has-arity5 (js* "'cljs$core$IFn$_invoke$arity$5' in []"))
+
+        (def obj-proto-0 (own-count (.-prototype js/Object)))
+        (extend-type js/Object IFn (-invoke ([o x] [:obj x])))
+        (def obj-proto-added (- (own-count (.-prototype js/Object)) obj-proto-0))
+        (def obj-has-arity5 (js* "'cljs$core$IFn$_invoke$arity$5' in {}"))
+
+        (def plain-o (js-obj))
+        (specify! plain-o IFn (-invoke ([_ x] [:po x])))
+        (def plain-o-added (own-count plain-o))
+
+        ;; Reverse-order override (Sub extended before Base) and specify!-then-extend-type
+        (def RevClasses (js/eval "(function () { class RB { constructor(v) { this.v = v; } } class RS extends RB {} return {RB, RS}; })()"))
+        (def RevBase (.-RB RevClasses))
+        (def RevSub (.-RS RevClasses))
+        (extend-type RevSub IFn (-invoke ([s x] [:rs1 (.-v s) x])))
+        (extend-type RevBase IFn (-invoke ([s x] [:rb1 (.-v s) x]) ([s x y] [:rb2 (.-v s) x y])))
+
+        (def SpFirst (js/eval "(class SpFirst { constructor(v) { this.v = v; } })"))
+        (def sf-inst (SpFirst. 4))
+        (specify! sf-inst IFn (-invoke ([s x] [:sf1 (.-v s) x])))
+        (extend-type SpFirst IFn (-invoke ([s x] [:spb1 (.-v s) x]) ([s x y] [:spb2 (.-v s) x y])))
+
+        ;; Cross-realm and replaced-.call JS functions still use cljs$core$IFn$_invoke$arity$1
+        (def custom-fns
+          (js/eval "(function () {
+            const vm = require('node:vm');
+            const xf = vm.runInNewContext('(function(x){ return x + 1; })');
+            xf.cljs$core$IFn$_invoke$arity$1 = function(x) { return x + 200; };
+            const rf = function(x) { return x + 1; };
+            rf.call = function(_s, x) { return x + 50; };
+            rf.cljs$core$IFn$_invoke$arity$1 = function(x) { return x + 300; };
+            return {xf, rf};
+          })()"))
+        (def xfn (.-xf custom-fns))
+        (def rfn (.-rf custom-fns))
+        (def v-clean [30 40])
+
+        (pr-str
+          [box-proto-added
+           b-sp1-added (b-sp1 1 2) (apply b-sp1 [1 2])
+           b-sp2-added (b-sp2 1) (safe #(apply b-sp2 [1 2])) (apply b-sp2 [1 2 3])
+           v-added (v-raw 1) (apply v-raw [1])
+           proxy-results
+           arr-proto-added arr-has-arity5
+           obj-proto-added obj-has-arity5 plain-o-added
+           (-invoke (PlainDT. 1) :k)
+           (app (PlainDT. 1) [:k])
+           (-invoke (js/Error. "e") :k)
+           (-invoke (fn [x] [:fn x]) :k)
+           (app v-clean [0])
+           (app v-clean '(0))
+           (app {:a 1} [:a])
+           (app #{:a} [:a])
+           (app (fn [x] (+ x 10)) [0])
+           (-invoke v-clean 0)
+           (-invoke {:a 1} :a)
+           (-invoke #{:a} :a)
+           (app (RevSub. 3) [9])
+           (safe #(app (RevSub. 3) [9 10]))
+           (app sf-inst [9 10])
+           np-pre
+           np-post
+           non-ifn-te
+           [(app xfn [5]) (app #'xfn [5]) (app (with-meta xfn {:a 1}) [5])
+            (app rfn [5]) (app #'rfn [5]) (app (with-meta rfn {:a 1}) [5])]
+           (apply #'many (range 1 26))])"##),
+        "\"[6 5 [:sp1 7 1] [:sp1 7 1] 6 [:sp2-1 8 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sp2-3 8 1 2 3] 4 [:spvec 1] [:spvec 1] [true [:b1 9 :a] [:b2 9 :a :b] [:b1 9 :a] false :err \\\"TypeError\\\"] 5 false 4 false 4 [:obj :k] [:obj :k] [:obj :k] [:fn :k] 30 30 1 :a 10 30 1 :a [:rs1 3 9] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sf1 4 9] [\\\"NP:7\\\" [:np1 7 :a] [:np2 7 :a :b] [:np1 8 :a] [:np2 8 :a :b]] [[:nps1 8 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [[true true] [true true] [true true]] [205 205 205 305 305 305] [25 1 25]]\"\n"
+    );
+}
+
+#[test]
+fn null_shadow_agreement_visibility_and_reextension_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn err-info [f]
+          (try (f)
+               (catch :default e
+                 [:err (.-name e) (instance? js/TypeError e) (.-message e)])))
+        (def for-in-has
+          (js/eval "(function (obj, k) { for (const p in obj) { if (p === k) return true; } return false; })"))
+        (def app (identity apply))
+
+        (def cs
+          (js/eval "(function () {
+            class Base { constructor(v) { this.v = v; } }
+            class Sub extends Base {}
+            class Grand extends Sub {}
+            return {Base, Sub, Grand};
+          })()"))
+        (def Base (.-Base cs))
+        (def Sub (.-Sub cs))
+        (def Grand (.-Grand cs))
+
+        (extend-type Base
+          IFn
+          (-invoke ([b a] [:b1 (.-v b) a])
+                   ([b a c] [:b2 (.-v b) a c])
+                   ([b a1 a2 a3 a4 a5] [:b5 (.-v b) a1 a5])))
+        (extend-type Sub
+          IFn
+          (-invoke ([s a] [:s1 (.-v s) a])))
+
+        (def s (Sub. 7))
+        (def g (Grand. 8))
+        (def k2 "cljs$core$IFn$_invoke$arity$2")
+        (def k5 "cljs$core$IFn$_invoke$arity$5")
+
+        ;; Null shadows make direct call, -invoke, apply (vec/list/lazy/5-arg), ifn?, and fn?
+        ;; agree and throw Error ("Invalid arity: N", never TypeError on null), while staying
+        ;; hidden from Object.keys, for..in, JSON.stringify, and pr-str.
+        (def shadowed-check
+          (mapv (fn [inst]
+                  [(ifn? inst) (fn? inst)
+                   (inst :x) (-invoke inst :x) (app inst [:x])
+                   (err-info #(inst :x :y))
+                   (err-info #(-invoke inst :x :y))
+                   (err-info #(app inst [:x :y]))
+                   (err-info #(app inst '(:x :y)))
+                   (err-info #(app inst (lazy-seq [:x :y])))
+                   (err-info #(inst 1 2 3 4 5))
+                   (err-info #(-invoke inst 1 2 3 4 5))
+                   (err-info #(app inst [1 2 3 4 5]))
+                   (not (.includes (js/Object.keys inst) k2))
+                   (not (.includes (js/Object.keys (.-prototype Sub)) k2))
+                   (not (for-in-has inst k2))
+                   (not (for-in-has inst k5))
+                   (not (.includes (js/JSON.stringify inst) k2))
+                   (not (.includes (pr-str inst) k2))])
+                [s g]))
+
+        ;; specify! on a Base instance also hides null shadows from Object.keys, for..in, JSON, and printing.
+        (def bsp (Base. 9))
+        (specify! bsp
+          IFn
+          (-invoke ([this a] [:sp1 (.-v this) a])
+                   ([this a c d] [:sp3 (.-v this) a c d])))
+        (def sp-check
+          [(ifn? bsp) (fn? bsp)
+           (bsp :x) (err-info #(bsp :x :y)) (err-info #(-invoke bsp :x :y)) (err-info #(app bsp [:x :y]))
+           (err-info #(app bsp [1 2 3 4 5]))
+           (not (.includes (js/Object.keys bsp) k2))
+           (not (for-in-has bsp k2))
+           (not (.includes (js/JSON.stringify bsp) k2))
+           (not (.includes (pr-str bsp) k2))])
+
+        ;; Later extension of Sub adding back arities 2 and 5 replaces the null shadows.
+        (extend-type Sub
+          IFn
+          (-invoke ([this a] [:s1-new (.-v this) a])
+                   ([this a c] [:s2-new (.-v this) a c])
+                   ([this a1 a2 a3 a4 a5] [:s5-new (.-v this) a1 a5])))
+        (def reext-check
+          (mapv (fn [inst]
+                  [(inst :x) (inst :x :y) (-invoke inst :x :y)
+                   (app inst [:x :y]) (app inst '(:x :y))
+                   (inst 1 2 3 4 5) (-invoke inst 1 2 3 4 5) (app inst [1 2 3 4 5])
+                   (err-info #(app inst [:x :y :z]))])
+                [s g]))
+
+        (pr-str [shadowed-check sp-check reext-check])"##),
+        "\"[[[true false [:s1 7 :x] [:s1 7 :x] [:s1 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true] [true false [:s1 8 :x] [:s1 8 :x] [:s1 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true]] [true false [:sp1 9 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true] [[[:s1-new 7 :x] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s5-new 7 1 5] [:s5-new 7 1 5] [:s5-new 7 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]] [[:s1-new 8 :x] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s5-new 8 1 5] [:s5-new 8 1 5] [:s5-new 8 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]]]]\"\n"
+    );
+}
+
+#[test]
+fn specify_before_ancestor_and_set_prototype_of_limit_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn err-msg [f]
+          (try (f)
+               (catch :default e
+                 [:err (.-name e) (.-message e)])))
+        (def app (if (= (.-length js/process.argv) 999) list apply))
+
+        ;; Multi-arity & single-arity specify! on a subclass instance BEFORE its
+        ;; ancestor class is extended with IFn agree across call, -invoke, and apply.
+        (def sp-classes
+          (js/eval "(function () {
+            class SpBase { constructor(v) { this.v = v; } }
+            class SpSub extends SpBase {}
+            return {SpBase, SpSub};
+          })()"))
+        (def SpBase (.-SpBase sp-classes))
+        (def SpSub (.-SpSub sp-classes))
+        (def s1 (SpSub. 11))
+        (def s2 (SpSub. 12))
+        (specify! s1
+          IFn
+          (-invoke ([this x] [:s1-1 (.-v this) x])
+                   ([this x y z] [:s1-3 (.-v this) x y z])))
+        (specify! s2
+          IFn
+          (-invoke ([this x] [:s2-1 (.-v this) x])))
+        (extend-type SpBase
+          IFn
+          (-invoke ([this x] [:b1 (.-v this) x])
+                   ([this x y] [:b2 (.-v this) x y])))
+        (def sp-before
+          [(s1 :a)
+           (err-msg #(s1 :a :b))
+           (err-msg #(-invoke s1 :a :b))
+           (err-msg #(app s1 [:a :b]))
+           (err-msg #(app s1 '(:a :b)))
+           (s2 :a :b)
+           (-invoke s2 :a :b)
+           (app s2 [:a :b])
+           (app (SpSub. 13) [:a :b])])
+
+        ;; Documented limit: Object.setPrototypeOf after IFn extension is not tracked.
+        (def rep-classes
+          (js/eval "(function () { class Z {} class S {} return {Z, S}; })()"))
+        (def Z (.-Z rep-classes))
+        (def S (.-S rep-classes))
+        (extend-type Z
+          IFn
+          (-invoke ([_ _] "z1")
+                   ([_ _ _] "z2")))
+        (extend-type S
+          IFn
+          (-invoke ([_ _] "s1")))
+        (js/Object.setPrototypeOf (.-prototype S) (.-prototype Z))
+        (def rs (S.))
+        (def rep-pin
+          [(err-msg #(rs 1 2))
+           (err-msg #(-invoke rs 1 2))
+           (app rs [1 2])])
+
+        (pr-str [sp-before rep-pin])"##),
+        "\"[[[:s1-1 11 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:s2-1 12 :a] [:s2-1 12 :a] [:s2-1 12 :a] [:b2 13 :a :b]] [[:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] \\\"z2\\\"]]\"\n"
+    );
+}

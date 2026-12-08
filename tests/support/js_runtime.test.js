@@ -5334,3 +5334,574 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   console.log('variadic_ifn_apply_over_20_receiver');
 }
+
+// light-cljs-1237: IFn methods resolve across multi-level JS class prototype
+// chains for single fixed, single variadic, overloaded fixed, overloaded
+// variadic, nearest-wins overrides (both orders), late subclasses, and
+// declarationTransaction rollback/redo.
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core;
+  const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
+  const makeVarMethod = (fixedUserArgs, delegate) => {
+    const fn = function (self, ...args) {
+      const fixed = args.slice(0, fixedUserArgs);
+      while (fixed.length < fixedUserArgs) fixed.push(undefined);
+      const rest = args.length > fixedUserArgs ? c.list(...args.slice(fixedUserArgs)) : null;
+      return delegate.call(this, self, ...fixed, rest);
+    };
+    fn.cljs$core$IFn$_invoke$arity$variadic = delegate;
+    fn.cljs$lang$maxFixedArity = fixedUserArgs + 1;
+    fn.cljs$lang$applyTo = rt.fnApplyTo(delegate, fixedUserArgs + 1);
+    return fn;
+  };
+
+  class Base { constructor(v) { this.v = v; } }
+  class Sub1 extends Base {}
+  class Sub2 extends Sub1 {}
+  class Sub3 extends Sub2 {}
+  const baseTx = rt.declarationTransaction(() => rt.extendType(Base, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, x) { return ['b1', this === self, self.v, x]; }],
+    ['IFn/-invoke', 3, function (self, x, y) { return ['b2', this === self, self.v, x, y]; }]
+  ]), true);
+
+  for (const inst of [new Base(1), new Sub1(2), new Sub2(3), new Sub3(4)]) {
+    assert.equal(c.isIFn(inst), true);
+    assert.equal(c.satisfies(c.IFn, inst), true);
+    assert.equal(c.implements(c.IFn, inst), true);
+    assert.deepEqual(inst.call(null, 9), ['b1', true, inst.v, 9]);
+    assert.deepEqual(inst.call(null, 9, 10), ['b2', true, inst.v, 9, 10]);
+    assert.throws(() => inst.call(null), /Invalid arity: 0$/);
+    assert.throws(() => inst.call(null, 1, 2, 3), /Invalid arity: 3$/);
+    assert.deepEqual(c.invokeProtocol(inst, 9), ['b1', true, inst.v, 9]);
+    assert.deepEqual(c.invokeProtocol(inst, 9, 10), ['b2', true, inst.v, 9, 10]);
+    assert.throws(() => c.invokeProtocol(inst), /Invalid arity: 0$/);
+    assert.deepEqual(c.apply(inst, c.vector(9)), ['b1', true, inst.v, 9]);
+    assert.deepEqual(c.apply(inst, c.vector(9, 10)), ['b2', true, inst.v, 9, 10]);
+    assert.throws(() => c.apply(inst, c.vector(1, 2, 3)), /Invalid arity: 3$/);
+  }
+
+  // Late subclass created after extend-type.
+  class LateSub extends Sub2 {}
+  const ls = new LateSub(5);
+  assert.deepEqual(ls.call(null, 7), ['b1', true, 5, 7]);
+  assert.deepEqual(c.invokeProtocol(ls, 7, 8), ['b2', true, 5, 7, 8]);
+
+  // Nearest wins on Sub1 (single fixed arity 1), inherited by Sub2/Sub3,
+  // shadowing Base's arity 2 with non-enumerable null across call, invokeProtocol,
+  // and apply; rollback removes the shadow and restores Base's IFn cleanly.
+  const subTx = rt.declarationTransaction(() => rt.extendType(Sub1, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, x) { return ['s1', this === self, self.v, x]; }]
+  ]), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(Sub1.prototype, 'cljs$core$IFn$_invoke$arity$2'), true);
+  assert.equal(Sub1.prototype.cljs$core$IFn$_invoke$arity$2, null);
+  assert.equal(Object.getOwnPropertyDescriptor(Sub1.prototype, 'cljs$core$IFn$_invoke$arity$2').enumerable, false);
+  const forInKeys = obj => { const ks = []; for (const k in obj) ks.push(k); return ks; };
+  const isArityErr = n => err => !(err instanceof TypeError) && err.message === `Invalid arity: ${n}`;
+  for (const inst of [new Sub1(10), new Sub2(20), new Sub3(30)]) {
+    assert.equal(c.isIFn(inst), true);
+    assert.equal(c.isFn(inst), false);
+    assert.deepEqual(inst.call(null, 9), ['s1', true, inst.v, 9]);
+    assert.throws(() => inst.call(null, 9, 10), isArityErr(2));
+    assert.deepEqual(c.invokeProtocol(inst, 9), ['s1', true, inst.v, 9]);
+    assert.throws(() => c.invokeProtocol(inst, 9, 10), isArityErr(2));
+    assert.deepEqual(c.apply(inst, c.vector(9)), ['s1', true, inst.v, 9]);
+    assert.throws(() => c.apply(inst, c.vector(9, 10)), isArityErr(2));
+    assert.throws(() => c.apply(inst, c.list(9, 10)), isArityErr(2));
+    assert.throws(() => c.apply(inst, new c.LazySeq(null, () => c.list(9, 10), null, null)), isArityErr(2));
+    assert.equal(Object.keys(inst).includes('cljs$core$IFn$_invoke$arity$2'), false);
+    assert.equal(forInKeys(inst).includes('cljs$core$IFn$_invoke$arity$2'), false);
+    assert.equal(JSON.stringify(inst).includes('cljs$core$IFn$_invoke$arity$2'), false);
+    assert.equal(c.prStr(inst).includes('cljs$core$IFn$_invoke$arity$2'), false);
+  }
+  assert.equal(Object.keys(Sub1.prototype).includes('cljs$core$IFn$_invoke$arity$2'), false);
+  // A later extension of Sub1 that adds the missing arity 2 replaces the null shadow,
+  // and rolling it back restores the shadow cleanly.
+  const subAdd2Tx = rt.declarationTransaction(() => rt.extendType(Sub1, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, x) { return ['s1b', this === self, self.v, x]; }],
+    ['IFn/-invoke', 3, function (self, x, y) { return ['s2b', this === self, self.v, x, y]; }]
+  ]), true);
+  for (const inst of [new Sub1(10), new Sub2(20), new Sub3(30)]) {
+    assert.deepEqual(inst.call(null, 9, 10), ['s2b', true, inst.v, 9, 10]);
+    assert.deepEqual(c.invokeProtocol(inst, 9, 10), ['s2b', true, inst.v, 9, 10]);
+    assert.deepEqual(c.apply(inst, c.vector(9, 10)), ['s2b', true, inst.v, 9, 10]);
+    assert.deepEqual(c.apply(inst, c.list(9, 10)), ['s2b', true, inst.v, 9, 10]);
+  }
+  rt.applyDeclarationPatches(subAdd2Tx.patches, false);
+  assert.equal(Sub1.prototype.cljs$core$IFn$_invoke$arity$2, null);
+  assert.throws(() => c.apply(new Sub3(30), c.vector(9, 10)), isArityErr(2));
+  rt.applyDeclarationPatches(subTx.patches, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(Sub1.prototype, 'cljs$core$IFn$_invoke$arity$2'), false);
+  assert.deepEqual(new Sub3(30).call(null, 9, 10), ['b2', true, 30, 9, 10]);
+  assert.deepEqual(c.apply(new Sub3(30), c.vector(9, 10)), ['b2', true, 30, 9, 10]);
+  rt.applyDeclarationPatches(subTx.patches, true);
+  assert.throws(() => c.apply(new Sub3(30), c.vector(9, 10)), isArityErr(2));
+
+  // Full rollback of Base restores non-callable behaviour on Base and LateSub.
+  rt.applyDeclarationPatches(subTx.patches, false);
+  rt.applyDeclarationPatches(baseTx.patches, false);
+  assert.equal(c.isIFn(new Sub3(4)), false);
+  assert.throws(() => c.invokeProtocol(new Sub3(4), 1), /No protocol method IFn\/-invoke defined for this value/);
+  rt.applyDeclarationPatches(baseTx.patches, true);
+  assert.deepEqual(c.invokeProtocol(new Sub3(4), 9), ['b1', true, 4, 9]);
+
+  // Single variadic and overloaded variadic across 3 subclass levels.
+  class VBase { constructor(v) { this.v = v; } }
+  class VSub1 extends VBase {}
+  class VSub2 extends VSub1 {}
+  class VSub3 extends VSub2 {}
+  const vFn = makeVarMethod(1, function (_s, a, xs) { return ['v', this.v, a, c.count(xs), c.last(xs)]; });
+  rt.extendType(VBase, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, function (self, a) { return ['v1', this === self, self.v, a]; }],
+    ['IFn/-invoke', 4, vFn, vFn, 2]
+  ]);
+  const vs3 = new VSub3(99);
+  assert.throws(() => vs3.call(null), /Invalid arity: 0$/);
+  assert.deepEqual(vs3.call(null, 1), ['v1', true, 99, 1]);
+  assert.deepEqual(vs3.call(null, 1, 2, 3), ['v', 99, 1, 2, 3]);
+  assert.deepEqual(c.invokeProtocol(vs3, 1, 2, 3), ['v', 99, 1, 2, 3]);
+  assert.deepEqual(c.apply(vs3, c.range(1, 26)), ['v', 99, 1, 24, 25]);
+
+  // Null-prototype, non-callable values, and the three value-Proxy cases
+  // (over an extended instance, over a plain object, and revoked) match master
+  // without invoking a value-Proxy get trap with the internal IFn table key.
+  assert.equal(c.isIFn(Object.create(null)), false);
+  assert.equal(c.isIFn({}), false);
+  assert.equal(c.isIFn(42), false);
+  assert.equal(c.isIFn(null), false);
+  let symbolGets = 0;
+  const wildcardProxy = new Proxy({}, { get(_t, k) { if (typeof k === 'symbol') { symbolGets++; return () => 1; } return undefined; } });
+  assert.equal(c.isIFn(wildcardProxy), false);
+  assert.equal(symbolGets, 0);
+
+  const extProxyGets = [];
+  const extProxy = new Proxy(new Base(7), {
+    get(t, k, r) { extProxyGets.push(String(k)); return Reflect.get(t, k, r); }
+  });
+  assert.equal(c.isIFn(extProxy), true);
+  assert.equal(extProxyGets.some(k => k.includes('ifn')), false);
+  assert.deepEqual(extProxy.call(null, 9), ['b1', true, 7, 9]);
+  assert.deepEqual(c.invokeProtocol(extProxy, 9, 10), ['b2', true, 7, 9, 10]);
+  assert.deepEqual(c.apply(extProxy, c.vector(9)), ['b1', true, 7, 9]);
+
+  const plainProxyGets = [];
+  const plainProxy = new Proxy({}, {
+    get(t, k, r) { plainProxyGets.push(String(k)); return Reflect.get(t, k, r); }
+  });
+  assert.equal(c.isIFn(plainProxy), false);
+  assert.equal(plainProxyGets.some(k => k.includes('ifn')), false);
+
+  const revocable = Proxy.revocable({}, {});
+  revocable.revoke();
+  assert.throws(() => c.isIFn(revocable.proxy), TypeError);
+
+  // specify! on an extended class instance writes only the 4 defined IFn slots
+  // plus non-enumerable null shadows for Base's existing missing arities (1 here,
+  // never 22 and never ifn$LKEY) and apply reaches the specify! arity, not Base's.
+  const spBase = new Base(12);
+  const spBaseKeys0 = Object.getOwnPropertyNames(spBase).length;
+  rt.extendInstance(spBase, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (_s, x) => ['sp-base', x]]
+  ], true);
+  const spBaseAdded = Object.getOwnPropertyNames(spBase).length - spBaseKeys0;
+  assert.equal(spBaseAdded, 5);
+  assert.equal(Object.keys(spBase).includes('cljs$core$IFn$_invoke$arity$2'), false);
+  assert.equal(forInKeys(spBase).includes('cljs$core$IFn$_invoke$arity$2'), false);
+  assert.equal(JSON.stringify(spBase).includes('cljs$core$IFn$_invoke$arity$2'), false);
+  assert.equal(c.prStr(spBase).includes('cljs$core$IFn$_invoke$arity$2'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(spBase, 'ifn$LKEY'), false);
+  assert.deepEqual(spBase.call(null, 1, 2), ['sp-base', 1]);
+  assert.deepEqual(c.apply(spBase, c.vector(1, 2)), ['sp-base', 1]);
+
+  // specify! on a vector writes only the 4 defined IFn slots (never ifn$LKEY on
+  // the existing vector cell), and withMeta preserves IFn dispatch.
+  const spVar = rt.extendInstance(rt.makeVar(() => (x => x), rt.symbol('demo', 'sv'), null), [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (_s, x) => ['spv', x]]
+  ], true);
+  const spVarMeta = c.withMeta(spVar, c.arrayMap(c.keyword(null, 'm'), 1));
+  assert.deepEqual(spVarMeta.call(null, 5), ['spv', 5]);
+  assert.deepEqual(c.invokeProtocol(spVarMeta, 5), ['spv', 5]);
+
+  const rawVec = c.vector(1, 2);
+  const vecKeys0 = Object.getOwnPropertyNames(rawVec);
+  const spVec = rt.extendInstance(rawVec, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (_s, x) => ['spvec', x]]
+  ], true);
+  const vecAdded = Object.getOwnPropertyNames(spVec).filter(k => !vecKeys0.includes(k));
+  assert.equal(vecAdded.length, 4);
+  assert.equal(vecAdded.some(k => k.includes('ifn')), false);
+  const spVecMeta = c.withMeta(spVec, c.arrayMap(c.keyword(null, 'm'), 2));
+  assert.deepEqual(spVecMeta.call(null, 6), ['spvec', 6]);
+  assert.deepEqual(c.invokeProtocol(spVecMeta, 6), ['spvec', 6]);
+
+  // Extending Object adds only 4 own keys (no cljs$core$IFn$_invoke$arity$N
+  // slots on Object.prototype) and Array adds only 5 own keys (no 22 shadow
+  // slots), specify! on plain objects/arrays still adds only 4 own keys, apply
+  // on plain fns/maps/sets/vectors still dispatches to themselves, and rollback
+  // restores Object.prototype and Array.prototype cleanly.
+  const objKeys0 = Object.getOwnPropertyNames(Object.prototype);
+  const objTx = rt.declarationTransaction(() => rt.extendType(Object, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (_s, x) => ['obj', x]]
+  ]), true);
+  const objAdded = Object.getOwnPropertyNames(Object.prototype).filter(k => !objKeys0.includes(k));
+  assert.equal(objAdded.length, 4);
+  assert.equal('cljs$core$IFn$_invoke$arity$1' in {}, false);
+  assert.equal('cljs$core$IFn$_invoke$arity$5' in {}, false);
+  assert.deepEqual(c.invokeProtocol(new Error('e'), 9), ['obj', 9]);
+  assert.deepEqual(c.apply(new Error('e'), c.vector(9)), ['obj', 9]);
+  assert.equal(c.invokeProtocol(x => x + 1, 9), 10);
+  const kwA = c.keyword(null, 'a');
+  assert.equal(c.apply(c.vector(10, 20), c.vector(0)), 10);
+  assert.equal(c.apply(c.vector(10, 20), c.list(0)), 10);
+  assert.equal(c.invokeProtocol(c.vector(10, 20), 0), 10);
+  assert.equal(c.apply(c.arrayMap(kwA, 1), c.vector(kwA)), 1);
+  assert.equal(c.invokeProtocol(c.arrayMap(kwA, 1), kwA), 1);
+  assert.equal(c.apply(c.set([kwA]), c.vector(kwA)), kwA);
+  assert.equal(c.invokeProtocol(c.set([kwA]), kwA), kwA);
+  assert.equal(c.apply(x => x + 10, c.vector(0)), 10);
+  assert.equal(c.apply(x => x + 10, c.list(0)), 10);
+  const plainSp = {};
+  rt.extendInstance(plainSp, [['IFn', 0, null], ['IFn/-invoke', 2, (_s, x) => ['po', x]]], true);
+  assert.equal(Object.getOwnPropertyNames(plainSp).length, 4);
+  rt.applyDeclarationPatches(objTx.patches, false);
+  assert.equal(Object.getOwnPropertyNames(Object.prototype).length, objKeys0.length);
+
+  // Reverse-order override (Sub extended before Base) and specify!-then-extendType
+  // propagate non-enumerable null shadows to existing extended descendants, and
+  // rolling back the ancestor extension removes those propagated shadows cleanly.
+  class RevBase { constructor(v) { this.v = v; } }
+  class RevSub extends RevBase {}
+  rt.extendType(RevSub, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['rs1', s.v, x]]]);
+  const revBaseTx = rt.declarationTransaction(() => rt.extendType(RevBase, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (s, x) => ['rb1', s.v, x]],
+    ['IFn/-invoke', 3, (s, x, y) => ['rb2', s.v, x, y]]
+  ]), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(RevSub.prototype, 'cljs$core$IFn$_invoke$arity$2'), true);
+  assert.equal(RevSub.prototype.cljs$core$IFn$_invoke$arity$2, null);
+  assert.equal(Object.keys(RevSub.prototype).includes('cljs$core$IFn$_invoke$arity$2'), false);
+  assert.deepEqual(c.apply(new RevSub(3), c.vector(9)), ['rs1', 3, 9]);
+  assert.throws(() => c.apply(new RevSub(3), c.vector(9, 10)), isArityErr(2));
+  assert.deepEqual(c.apply(new RevBase(3), c.vector(9, 10)), ['rb2', 3, 9, 10]);
+  rt.applyDeclarationPatches(revBaseTx.patches, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(RevSub.prototype, 'cljs$core$IFn$_invoke$arity$2'), false);
+  rt.applyDeclarationPatches(revBaseTx.patches, true);
+  assert.throws(() => c.apply(new RevSub(3), c.vector(9, 10)), isArityErr(2));
+
+  class SpFirst { constructor(v) { this.v = v; } }
+  const sf = new SpFirst(4);
+  rt.extendInstance(sf, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['sf1', s.v, x]]], true);
+  rt.extendType(SpFirst, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (s, x) => ['spb1', s.v, x]],
+    ['IFn/-invoke', 3, (s, x, y) => ['spb2', s.v, x, y]]
+  ]);
+  assert.deepEqual(c.apply(sf, c.vector(9, 10)), ['sf1', 4, 9]);
+  assert.deepEqual(c.apply(new SpFirst(4), c.vector(9, 10)), ['spb2', 4, 9, 10]);
+
+  // Cross-realm JS functions and JS functions with replaced own `.call` keep
+  // using their `cljs$core$IFn$_invoke$arity$N` slots under apply
+  // (directly, via Var, and via with-meta), both in a fresh runtime and after
+  // reverse-order and js/Object IFn extensions.
+  const vm = require('node:vm');
+  const checkCustomCallFns = (targetRt) => {
+    const tc = targetRt.core;
+    const xFn = vm.runInNewContext('(function(x) { return x + 1; })');
+    xFn.cljs$core$IFn$_invoke$arity$1 = x => x + 200;
+    const xVar = targetRt.makeVar(() => xFn, targetRt.symbol('demo', 'xfn'), null);
+    const xMeta = tc.withMeta(xFn, tc.arrayMap(tc.keyword(null, 'k'), 1));
+    const rFn = x => x + 1;
+    rFn.call = function (_s, x) { return x + 50; };
+    rFn.cljs$core$IFn$_invoke$arity$1 = x => x + 300;
+    const rVar = targetRt.makeVar(() => rFn, targetRt.symbol('demo', 'rfn'), null);
+    const rMeta = tc.withMeta(rFn, tc.arrayMap(tc.keyword(null, 'k'), 2));
+    for (const [f, expected] of [[xFn, 205], [xVar, 205], [xMeta, 205], [rFn, 305], [rVar, 305], [rMeta, 305]]) {
+      assert.equal(tc.apply(f, tc.vector(5)), expected);
+      assert.equal(tc.apply(f, tc.list(5)), expected);
+    }
+  };
+  checkCustomCallFns(rt);
+  {
+    const freshSrc = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8')
+      .replace(/\$LKEY(?![\p{ID_Continue}$])/gu, '$xrlm1237')
+      .replace(/"\$LHASH"/g, '"cccccccccccccccc"');
+    const freshRt = vm.runInNewContext(freshSrc, {});
+    checkCustomCallFns(freshRt);
+  }
+
+  // Null-prototype class extended with IFn (after another IFn class) must not
+  // throw on prototype inspection, and subclasses of it work in both orders.
+  {
+    class PrevCls {}
+    rt.extendType(PrevCls, [['IFn', 0, null], ['IFn/-invoke', 2, (_s, x) => ['prev', x]]]);
+    function NullProtoFn(v) { this.v = v; }
+    NullProtoFn.prototype = Object.create(null);
+    rt.extendType(NullProtoFn, [
+      ['Object/toString', 1, s => 'NP:' + s.v],
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => ['np1', s.v, x]],
+      ['IFn/-invoke', 3, (s, x, y) => ['np2', s.v, x, y]]
+    ]);
+    function NullSub(v) { this.v = v; }
+    NullSub.prototype = Object.create(NullProtoFn.prototype);
+    const nf = new NullProtoFn(7), ns = new NullSub(8);
+    assert.equal(nf.toString(), 'NP:7');
+    assert.deepEqual(nf.call(null, 1), ['np1', 7, 1]);
+    assert.deepEqual(c.apply(nf, c.vector(1, 2)), ['np2', 7, 1, 2]);
+    assert.deepEqual(ns.call(null, 1), ['np1', 8, 1]);
+    assert.deepEqual(c.apply(ns, c.vector(1, 2)), ['np2', 8, 1, 2]);
+    rt.extendType(NullSub, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['ns1', s.v, x]]]);
+    assert.deepEqual(c.apply(ns, c.vector(1)), ['ns1', 8, 1]);
+    assert.throws(() => c.apply(ns, c.vector(1, 2)), /Invalid arity: 2$/);
+  }
+
+  // Re-extending an IFn class dropping an arity shadows the dropped slot with
+  // non-enumerable null, and transaction rollback restores the previous arities.
+  {
+    class ReloadCls { constructor(v) { this.v = v; } }
+    rt.extendType(ReloadCls, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => ['r1', s.v, x]],
+      ['IFn/-invoke', 3, (s, x, y) => ['r2', s.v, x, y]]
+    ]);
+    const rc = new ReloadCls(5);
+    assert.deepEqual(c.apply(rc, c.vector(1, 2)), ['r2', 5, 1, 2]);
+    const reTx = rt.declarationTransaction(() => rt.extendType(ReloadCls, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => ['r1b', s.v, x]]
+    ]), true);
+    assert.deepEqual(c.apply(rc, c.vector(1)), ['r1b', 5, 1]);
+    assert.throws(() => c.apply(rc, c.vector(1, 2)), /Invalid arity: 2$/);
+    assert.equal(Object.keys(ReloadCls.prototype).includes('cljs$core$IFn$_invoke$arity$2'), false);
+    rt.applyDeclarationPatches(reTx.patches, false);
+    assert.deepEqual(c.apply(rc, c.vector(1)), ['r1', 5, 1]);
+    assert.deepEqual(c.apply(rc, c.vector(1, 2)), ['r2', 5, 1, 2]);
+  }
+
+  // Applying non-IFn objects throws a clean TypeError (not "(intermediate value)...").
+  for (const [target, args] of [
+    [{}, c.vector(1)],
+    [Object.create(null), c.vector(1)],
+    [{}, c.vector(1, 2, 3, 4, 5)],
+    [{}, new c.LazySeq(null, () => c.list(1), null, null)]
+  ]) {
+    assert.throws(
+      () => c.apply(target, args),
+      err => err instanceof TypeError && !err.message.includes('intermediate value')
+    );
+  }
+
+  const arrKeys0 = Object.getOwnPropertyNames(Array.prototype);
+  const arrTx = rt.declarationTransaction(() => rt.extendType(Array, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (_s, x) => ['arr', x]]
+  ]), true);
+  const arrAdded = Object.getOwnPropertyNames(Array.prototype).filter(k => !arrKeys0.includes(k));
+  assert.equal(arrAdded.length, 5);
+  assert.equal('cljs$core$IFn$_invoke$arity$5' in [], false);
+  const arrSp = [];
+  const arrSpKeys0 = Object.getOwnPropertyNames(arrSp).length;
+  rt.extendInstance(arrSp, [['IFn', 0, null], ['IFn/-invoke', 2, (_s, x) => ['pa', x]]], true);
+  assert.equal(Object.getOwnPropertyNames(arrSp).length - arrSpKeys0, 4);
+  rt.applyDeclarationPatches(arrTx.patches, false);
+  assert.equal(Object.getOwnPropertyNames(Array.prototype).length, arrKeys0.length);
+
+  const made = rt.makeIFn({1: (_s, x) => ['made', x]});
+  const madeChild = Object.create(made);
+  assert.deepEqual(made.call(null, 3), ['made', 3]);
+  assert.deepEqual(madeChild.call(null, 4), ['made', 4]);
+  assert.deepEqual(c.invokeProtocol(madeChild, 4), ['made', 4]);
+
+  // Multi-arity specify! on subclass instance before ancestor extend-type (plus
+  // arity$21 and rollback/redo) agrees across call, invokeProtocol, and apply.
+  {
+    class SpAnc { constructor(v) { this.v = v; } }
+    class SpChild extends SpAnc {}
+    const sc1 = new SpChild(11), sc2 = new SpChild(12);
+    rt.extendInstance(sc1, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => ['sc1', s.v, x]],
+      ['IFn/-invoke', 4, (s, x, y, z) => ['sc3', s.v, x, y, z]]
+    ], true);
+    rt.extendInstance(sc2, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => ['sc2-1', s.v, x]]
+    ], true);
+    const ancTx = rt.declarationTransaction(() => rt.extendType(SpAnc, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => ['anc1', s.v, x]],
+      ['IFn/-invoke', 3, (s, x, y) => ['anc2', s.v, x, y]],
+      ['IFn/-invoke', 22, (s, ...args) => ['anc21', s.v, args.length]]
+    ]), true);
+    assert.deepEqual(sc1.call(null, 9), ['sc1', 11, 9]);
+    assert.throws(() => sc1.call(null, 9, 10), isArityErr(2));
+    assert.throws(() => c.invokeProtocol(sc1, 9, 10), isArityErr(2));
+    assert.throws(() => c.apply(sc1, c.vector(9, 10)), isArityErr(2));
+    assert.throws(() => c.apply(sc1, c.list(9, 10)), isArityErr(2));
+    assert.throws(() => c.apply(sc1, c.range(1, 26)), isArityErr(25));
+    assert.deepEqual(sc2.call(null, 9, 10), ['sc2-1', 12, 9]);
+    assert.deepEqual(c.invokeProtocol(sc2, 9, 10), ['sc2-1', 12, 9]);
+    assert.deepEqual(c.apply(sc2, c.vector(9, 10)), ['sc2-1', 12, 9]);
+    assert.deepEqual(c.apply(sc2, c.range(1, 26)), ['sc2-1', 12, 1]);
+    assert.deepEqual(c.apply(new SpChild(13), c.vector(9, 10)), ['anc2', 13, 9, 10]);
+    assert.deepEqual(c.apply(new SpChild(13), c.range(1, 26)), ['anc21', 13, 21]);
+    // Re-extending SpAnc with a new arity 4 still keeps sc1/sc2 on their specify! call.
+    const ancReTx = rt.declarationTransaction(() => rt.extendType(SpAnc, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => ['anc1b', s.v, x]],
+      ['IFn/-invoke', 5, (s, a, b, d, e) => ['anc4', s.v, a, b, d, e]]
+    ]), true);
+    assert.throws(() => c.apply(sc1, c.vector(1, 2, 3, 4)), isArityErr(4));
+    assert.deepEqual(c.apply(sc2, c.vector(1, 2, 3, 4)), ['sc2-1', 12, 1]);
+    assert.deepEqual(c.apply(new SpChild(13), c.vector(1, 2, 3, 4)), ['anc4', 13, 1, 2, 3, 4]);
+    rt.applyDeclarationPatches(ancReTx.patches, false);
+    assert.deepEqual(c.apply(new SpChild(13), c.vector(9, 10)), ['anc2', 13, 9, 10]);
+    assert.throws(() => c.apply(sc1, c.vector(9, 10)), isArityErr(2));
+    rt.applyDeclarationPatches(ancTx.patches, false);
+    assert.equal(c.isIFn(new SpChild(13)), false);
+    assert.deepEqual(c.apply(sc2, c.vector(9, 10)), ['sc2-1', 12, 9]);
+    rt.applyDeclarationPatches(ancTx.patches, true);
+    assert.throws(() => c.apply(sc1, c.vector(9, 10)), isArityErr(2));
+  }
+
+  // Documented limit: Object.setPrototypeOf after IFn extension is not tracked.
+  // An already-extended S re-parented onto an already-extended Z throws
+  // Invalid arity: 2 from call and invokeProtocol, while apply reads Z's slot.
+  {
+    class Z {}
+    class S {}
+    rt.extendType(Z, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, () => 'z1'],
+      ['IFn/-invoke', 3, () => 'z2']
+    ]);
+    rt.extendType(S, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, () => 's1']
+    ]);
+    Object.setPrototypeOf(S.prototype, Z.prototype);
+    const s = new S();
+    assert.throws(() => s.call(null, 1, 2), isArityErr(2));
+    assert.throws(() => c.invokeProtocol(s, 1, 2), isArityErr(2));
+    assert.equal(c.apply(s, c.vector(1, 2)), 'z2');
+  }
+
+  // Regression: specify! (20,000 instances) and makeReify (20,000 values) must
+  // not register entries in extendType.ifnSubs, and 2,000 subclass prototypes
+  // extending IFn under one extended ancestor must scan linearly (not O(N^2)).
+  {
+    const baseSrc = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+    const probedSrc = baseSrc
+      .replace(
+        'let subs = new WeakMap();',
+        'let subs = new WeakMap(); globalThis.__ifnProbe = {subs};'
+      )
+      .replace(
+        'let sp = new WeakSet();',
+        'let sp = new WeakSet(); globalThis.__ifnProbe.sp = sp;'
+      );
+    assert.notEqual(probedSrc, baseSrc, 'expected extendType.ifnSubs declaration in js_runtime.js');
+    let weakRefCreated = 0, setIterSteps = 0;
+    const realm = vm.createContext({});
+    const NativeWeakRef = vm.runInContext('WeakRef', realm);
+    const NativeSet = vm.runInContext('Set', realm);
+    const origSetIter = NativeSet.prototype[Symbol.iterator];
+    NativeSet.prototype[Symbol.iterator] = function () {
+      const it = origSetIter.call(this);
+      return {
+        next() {
+          const r = it.next();
+          if (!r.done) setIterSteps++;
+          return r;
+        },
+        [Symbol.iterator]() { return this; }
+      };
+    };
+    realm.WeakRef = function TrackedWeakRef(target) {
+      weakRefCreated++;
+      return new NativeWeakRef(target);
+    };
+    const prt = vm.runInContext(probedSrc, realm);
+    const {subs, sp} = realm.__ifnProbe;
+
+    // 1. 20,000 specify! IFn calls on fresh class instances: 0 WeakRefs, 0 subs entries.
+    const SpecBox = vm.runInContext('(class SpecBox { constructor(v) { this.v = v; } })', realm);
+    weakRefCreated = 0;
+    setIterSteps = 0;
+    for (let i = 0; i < 20000; i++) {
+      prt.extendInstance(new SpecBox(i), [
+        ['IFn', 0, null],
+        ['IFn/-invoke', 2, (s, x) => s.v + x]
+      ], true);
+    }
+    assert.equal(weakRefCreated, 0);
+    assert.equal(setIterSteps, 0);
+    assert.equal(subs.get(SpecBox.prototype), undefined);
+    assert.equal(sp.has(SpecBox.prototype), true);
+
+    // 2. 20,000 runtime makeReify IFn calls: 0 WeakRefs, 0 subs entries.
+    weakRefCreated = 0;
+    setIterSteps = 0;
+    let lastReify = null;
+    for (let i = 0; i < 20000; i++) {
+      lastReify = prt.makeReify([
+        ['IFn', 0, null],
+        ['IFn/-invoke', 2, (_s, x) => x + i]
+      ]);
+    }
+    assert.equal(weakRefCreated, 0);
+    assert.equal(setIterSteps, 0);
+    assert.equal(subs.get(Object.getPrototypeOf(lastReify)), undefined);
+    assert.equal(lastReify.call(null, 5), 20004);
+
+    // 3. Top-level deftypes/classes (proto's proto === Object.prototype): 0 WeakRefs.
+    weakRefCreated = 0;
+    setIterSteps = 0;
+    for (let i = 0; i < 200; i++) {
+      const Top = vm.runInContext('(class Top {})', realm);
+      prt.extendType(Top, [['IFn', 0, null], ['IFn/-invoke', 2, (_s, x) => x]]);
+    }
+    assert.equal(weakRefCreated, 0);
+    assert.equal(setIterSteps, 0);
+
+    // 4. 2,000 subclasses extending IFn under one extended ancestor: linear scans,
+    // exact set size, and no duplicate WeakRefs on re-extension/rollback.
+    const Anc = vm.runInContext('(class Anc { constructor(v) { this.v = v; } })', realm);
+    prt.extendType(Anc, [
+      ['IFn', 0, null],
+      ['IFn/-invoke', 2, (s, x) => s.v + x],
+      ['IFn/-invoke', 3, (s, x, y) => s.v + x + y]
+    ]);
+    const makeSub = vm.runInContext('(A => class extends A {})', realm);
+    weakRefCreated = 0;
+    setIterSteps = 0;
+    const liveSubs = [];
+    for (let i = 0; i < 2000; i++) {
+      const Sub = makeSub(Anc);
+      liveSubs.push(Sub);
+      prt.extendType(Sub, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x]]);
+    }
+    const ancEntry = subs.get(Anc.prototype);
+    assert.ok(ancEntry);
+    assert.equal(ancEntry.size, 2000);
+    assert.equal(weakRefCreated, 2000);
+    assert.ok(setIterSteps < 4 * 2000, `expected linear scans across 2,000 subclasses, got ${setIterSteps}`);
+    // Re-extending an existing subclass after rollback does not duplicate its WeakRef.
+    const dupSub = liveSubs[0];
+    const reTx = prt.declarationTransaction(() => prt.extendType(dupSub, [
+      ['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x + 1]
+    ]), true);
+    prt.applyDeclarationPatches(reTx.patches, false);
+    prt.extendType(dupSub, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x + 2]]);
+    assert.equal(ancEntry.size, 2000);
+  }
+  console.log('ifn_subclass_prototype_chain');
+}
