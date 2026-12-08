@@ -14145,9 +14145,9 @@
       impls = new Map(), calls = {}, invokes = {}, objVars = new Map(), variadic, fixed,
       setMap = (m, v) => v ? m.set(value, v) : m.delete(value),
       restore = (im, fn) => { setMap(protocolImplementations, im); setMap(ifnValues, fn); };
-    // Only the `Object/` methods' entries are read back, to merge a later
-    // extension's, so only they are kept and copied: an `extend-type` of a
-    // record copies no Map per protocol it already has (light-cljs-1017).
+    // `protocolImplementations` holds only `Object/` keys (the loop below),
+    // so copying `oldImpls` directly matches an `isObj` filter and copies
+    // no Map per non-`Object/` protocol (light-cljs-1017).
     if (oldImpls) for (let [key, entries] of oldImpls) impls.set(key, new Map(entries));
     transaction && transaction.push({
       undo: restore.bind(0, oldImpls, oldCalls),
