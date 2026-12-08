@@ -585,6 +585,8 @@ fn own_key_counts_specify_apply_object_ifn_and_value_proxies_at_every_level() {
         (def xfn (.-xf custom-fns))
         (def rfn (.-rf custom-fns))
         (def v-clean [30 40])
+        (def num-v (identity 42))
+        (def str-v (identity "hi"))
 
         (pr-str
           [box-proto-added
@@ -598,11 +600,16 @@ fn own_key_counts_specify_apply_object_ifn_and_value_proxies_at_every_level() {
            (app (PlainDT. 1) [:k])
            (-invoke (js/Error. "e") :k)
            (-invoke (fn [x] [:fn x]) :k)
+           [(ifn? num-v) (num-v :k) (-invoke num-v :k) (app num-v [:k])
+            (ifn? str-v) (str-v :k) (-invoke str-v :k) (app str-v [:k])]
            (app v-clean [0])
            (app v-clean '(0))
            (app {:a 1} [:a])
+           (app {:a 1} '(:a))
            (app #{:a} [:a])
+           (app #{:a} '(:a))
            (app (fn [x] (+ x 10)) [0])
+           (app (fn [x] (+ x 10)) '(0))
            (-invoke v-clean 0)
            (-invoke {:a 1} :a)
            (-invoke #{:a} :a)
@@ -615,12 +622,12 @@ fn own_key_counts_specify_apply_object_ifn_and_value_proxies_at_every_level() {
            [(app xfn [5]) (app #'xfn [5]) (app (with-meta xfn {:a 1}) [5])
             (app rfn [5]) (app #'rfn [5]) (app (with-meta rfn {:a 1}) [5])]
            (apply #'many (range 1 26))])"##),
-        "\"[6 4 [:sp1 7 1] [:sp1 7 1] 5 [:sp2-1 8 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sp2-3 8 1 2 3] 4 [:spvec 1] [:spvec 1] [true [:b1 9 :a] [:b2 9 :a :b] [:b1 9 :a] false :err \\\"TypeError\\\"] 5 false 4 false 4 [:obj :k] [:obj :k] [:obj :k] [:fn :k] 30 30 1 :a 10 30 1 :a [:rs1 3 9] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sf1 4 9] [\\\"NP:7\\\" [:np1 7 :a] [:np2 7 :a :b] [:np1 8 :a] [:np2 8 :a :b]] [[:nps1 8 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [[true true] [true true] [true true]] [205 205 205 305 305 305] [25 1 25]]\"\n"
+        "\"[6 4 [:sp1 7 1] [:sp1 7 1] 5 [:sp2-1 8 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sp2-3 8 1 2 3] 4 [:spvec 1] [:spvec 1] [true [:b1 9 :a] [:b2 9 :a :b] [:b1 9 :a] false :err \\\"TypeError\\\"] 5 false 4 false 4 [:obj :k] [:obj :k] [:obj :k] [:fn :k] [true [:obj :k] [:obj :k] [:obj :k] true [:obj :k] [:obj :k] [:obj :k]] 30 30 1 1 :a :a 10 10 30 1 :a [:rs1 3 9] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sf1 4 9] [\\\"NP:7\\\" [:np1 7 :a] [:np2 7 :a :b] [:np1 8 :a] [:np2 8 :a :b]] [[:nps1 8 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [[true true] [true true] [true true]] [205 205 205 305 305 305] [25 1 25]]\"\n"
     );
 }
 
 #[test]
-fn null_shadow_agreement_visibility_and_reextension_at_every_level() {
+fn guarded_slot_agreement_visibility_and_reextension_at_every_level() {
     assert_eq!(
         run(r##"
         (defn err-info [f]

@@ -926,7 +926,12 @@ subclasses of `Array`, `Date`, `Map`, `Error`, and `Function`) inherit its
 `Fn` is extended or the value is a JavaScript function). Nearest-prototype
 overrides win regardless of extension order (including all six orders of a
 three-level chain, `specify!` before or after `extend-type`, re-extension on
-reload, and `Object.setPrototypeOf` after extension): `extend-type` installs a
+reload, and `Object.setPrototypeOf` after extension). A subclass with its own
+`extend-type ... IFn` replaces its parent's `IFn` arities rather than merging
+them: for example, with `A` defining arities 1 and 2 and `B` (`extends A`)
+defining only arity 1, `(b 1 2)`, `(-invoke b 1 2)`, and `(apply b [1 2])` all
+throw `Invalid arity: 2` (previously `apply` returned `A`'s arity-2 result
+while a direct call threw). To enforce this, `extend-type` installs a
 non-enumerable `ifn$LKEY` dispatch table, a per-prototype `call` function
 (`variadic` itself for variadic-only extensions, or a per-prototype closure for
 fixed and overloaded extensions), and `this.call === call`-guarded
@@ -939,8 +944,9 @@ shared `ifnPrototype.call` with no per-instance tracking. `extend-type js/Object
 `Object.prototype` (installing only four non-enumerable keys: the `IFn` marker,
 `ifn$LKEY`, `call`, and `apply`), so `apply` and `-invoke` on plain functions,
 maps, sets, and vectors continue to dispatch to the value itself while values
-without their own `IFn` (such as plain `deftype`s or `js/Error`) reach
-`Object`'s `IFn`. Limits: (1) inline `deftype` and `defrecord` `IFn`
+without their own `IFn` — including plain `deftype`s, `js/Error`, numbers, and
+strings (where numbers and strings previously crashed) — dispatch to `Object`'s
+`IFn`. Limits: (1) inline `deftype` and `defrecord` `IFn`
 definitions keep unguarded `arity$N` slots and shared `ifnPrototype.call`, so
 `specify!` dropping an arity on an instance of a multi-arity inline `deftype`
 still dispatches that dropped arity to the `deftype`'s slot under `apply`
