@@ -193,6 +193,7 @@
                :scale 1.0
                :only nil
                :probes-only false
+               :guard-probes false
                :no-probes false}]
     (cond
       (nil? a) opts
@@ -205,6 +206,7 @@
       (= a "--scale")        (recur (rest more) (assoc opts :scale (parse-double (first more))))
       (= a "--only")         (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
       (= a "--probes-only")  (recur more (assoc opts :probes-only true))
+      (= a "--guard-probes") (recur more (assoc opts :guard-probes true))
       (= a "--no-probes")    (recur more (assoc opts :no-probes true))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
@@ -930,6 +932,146 @@ console.log(JSON.stringify({ timeSamples, heapResults }));
                            (:bKeys e) (:cKeys e) (:bShared e) (:cShared e)))))
       (println))))
 
+(defn run-guard-probes! [base-bin branch-bin levels rounds]
+  (let [tmp (fs/create-temp-dir {:prefix "light-cljs-ifnsub-gp-"})
+        run-js (fn [js & args]
+                 (let [r (apply process/sh "node" (str js) args)]
+                   (when-not (zero? (:exit r)) (throw (ex-info (str "node failed: " (:err r)) {})))
+                   (into {} (for [l (str/split-lines (str/trim (:out r))) :when (not (str/blank? l))]
+                              (let [[id n ms chk _] (str/split l #"\t")]
+                                [id {:ns (/ (* (parse-double ms) 1e6) (double (parse-long n)))
+                                     :n (parse-long n)
+                                     :chk (parse-long chk)}])))))
+        bench-probe
+        (fn [title header-base header-branch case-specs]
+          (let [sb (fs/path tmp "sb") sc (fs/path tmp "sc")
+                _ (do (fs/delete-tree sb) (fs/delete-tree sc)
+                      (fs/create-dirs (fs/path sb "p")) (fs/create-dirs (fs/path sc "p")))
+                mk-mixed (fn [hdr]
+                           (str hdr
+                                (apply str
+                                  (for [{:keys [id n w letb body]} case-specs]
+                                    (str "(defn run-" id " [] (report \"" id "\" " n " " w " (fn [n] (let [" letb "] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (bit-and (+ acc " body ") 0x3fffffff)) acc))))))\n")))
+                                "(if (= (aget js/process.argv 2) \"rev\") (do "
+                                (str/join " " (for [{:keys [id]} (reverse case-specs)] (str "(run-" id ")")))
+                                ") (do "
+                                (str/join " " (for [{:keys [id]} case-specs] (str "(run-" id ")")))
+                                "))\n"))
+                mk-iso (fn [hdr {:keys [id n w letb body]}]
+                         (str hdr
+                              "(report \"" id "\" " n " " w " (fn [n] (let [" letb "] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (bit-and (+ acc " body ") 0x3fffffff)) acc)))))\n"))
+                load-c (load-average)
+                _ (spit (str (fs/path sb "p" "mix.cljs")) (mk-mixed header-base))
+                _ (spit (str (fs/path sc "p" "mix.cljs")) (mk-mixed header-branch))
+                mix-bins (into {}
+                               (for [lvl levels [who bin sd] [[:base base-bin sb] [:branch branch-bin sc]]]
+                                 (let [out (fs/path tmp (str "mix-" (name who) "-" lvl ".js"))]
+                                   (compile-ns! bin sd "p.mix" lvl out)
+                                   [[who lvl] out])))
+                iso-bins (into {}
+                               (for [{:keys [id] :as c} case-specs
+                                     :let [ns-s (str "p.iso-" id)
+                                           file-s (str "iso_" (str/replace id "-" "_") ".cljs")
+                                           hb (str/replace-first header-base "(ns p.mix)" (str "(ns " ns-s ")"))
+                                           hc (str/replace-first header-branch "(ns p.mix)" (str "(ns " ns-s ")"))
+                                           _ (spit (str (fs/path sb "p" file-s)) (mk-iso hb c))
+                                           _ (spit (str (fs/path sc "p" file-s)) (mk-iso hc c))]
+                                     lvl levels [who bin sd] [[:base base-bin sb] [:branch branch-bin sc]]]
+                                 (let [out (fs/path tmp (str "iso-" id "-" (name who) "-" lvl ".js"))]
+                                   (compile-ns! bin sd ns-s lvl out)
+                                   [[who lvl id] out])))
+                samples (atom {})
+                chks (atom {})
+                load0 (load-average)]
+            (doseq [r (range rounds)]
+              (let [whos (if (even? r) [:base :branch] [:branch :base])
+                    ords (if (even? r) ["fwd" "rev"] ["rev" "fwd"])]
+                (doseq [lvl levels]
+                  (doseq [{:keys [id]} case-specs who whos]
+                    (let [s (get (run-js (get iso-bins [who lvl id])) id)]
+                      (swap! samples update [who lvl :iso id] (fnil conj []) (:ns s))
+                      (swap! chks update id (fnil conj #{}) (:chk s))))
+                  (doseq [ord ords who whos]
+                    (let [m (if (= ord "fwd") :mix-fwd :mix-rev)]
+                      (doseq [[id s] (run-js (get mix-bins [who lvl]) ord)]
+                        (swap! samples update [who lvl m id] (fnil conj []) (:ns s))
+                        (swap! chks update id (fnil conj #{}) (:chk s))))))))
+            (let [load1 (load-average)
+                  ok-chks (count (filter #(= 1 (count (val %))) @chks))]
+              (assert (= ok-chks (count case-specs)) (str "Checksum mismatch in " title ": " @chks))
+              (println (format "### %s (%d rounds, unreserved load compile %.2f, run %.2f -> %.2f; checksums %d/%d)"
+                               title rounds (first load-c) (first load0) (first load1) ok-chks (count case-specs)))
+              (println)
+              (doseq [lvl levels]
+                (println (format "#### Level `%s`" lvl))
+                (println "| Case | N | Isolated base -> branch `ns/call` (min-max, ratio) | Mixed fwd base -> branch `ns/call` (min-max, ratio) | Mixed rev base -> branch `ns/call` (min-max, ratio) |")
+                (println "|---|---:|---:|---:|---:|")
+                (doseq [{:keys [id n]} case-specs]
+                  (let [cell (fn [m]
+                               (let [b0 (stats (get @samples [:base lvl m id]))
+                                     b1 (stats (get @samples [:branch lvl m id]))
+                                     rat (/ (:median b1) (:median b0))
+                                     ov (and (<= (:min b0) (:max b1)) (<= (:min b1) (:max b0)))
+                                     tag (cond (and (not ov) (> (:min b1) (:max b0))) " SLOWER!"
+                                               (and (not ov) (< (:max b1) (:min b0))) " faster"
+                                               :else "")]
+                                 (format "`%s (%s-%s) -> %s (%s-%s)` (%.3fx%s)"
+                                         (fmt-ns (:median b0)) (fmt-ns (:min b0)) (fmt-ns (:max b0))
+                                         (fmt-ns (:median b1)) (fmt-ns (:min b1)) (fmt-ns (:max b1)) rat tag)))]
+                    (println (format "| `%s` | %d | %s | %s | %s |"
+                                     id n (cell :iso) (cell :mix-fwd) (cell :mix-rev)))))
+                (println)))))]
+    (try
+      (verify-embedded-runtime! tmp base-bin branch-bin)
+      (let [p1-specs [{:id "call-0" :n 400000 :w 20000 :letb "b obox" :body "(b)"}
+                      {:id "call-1" :n 400000 :w 20000 :letb "b obox" :body "(b i)"}
+                      {:id "call-2" :n 400000 :w 20000 :letb "b obox" :body "(b i 2)"}
+                      {:id "call-3" :n 400000 :w 20000 :letb "b obox" :body "(b i 2 3)"}
+                      {:id "call-4" :n 400000 :w 20000 :letb "b obox" :body "(b i 2 3 4)"}
+                      {:id "apply-vec-0" :n 300000 :w 15000 :letb "b obox t v0" :body "(apply b t)"}
+                      {:id "apply-vec-1" :n 300000 :w 15000 :letb "b obox t v1" :body "(apply b t)"}
+                      {:id "apply-vec-2" :n 300000 :w 15000 :letb "b obox t v2" :body "(apply b t)"}
+                      {:id "apply-vec-3" :n 300000 :w 15000 :letb "b obox t v3" :body "(apply b t)"}
+                      {:id "apply-vec-4" :n 300000 :w 15000 :letb "b obox t v4" :body "(apply b t)"}
+                      {:id "apply-list-0" :n 300000 :w 15000 :letb "b obox t l0" :body "(apply b t)"}
+                      {:id "apply-list-1" :n 300000 :w 15000 :letb "b obox t l1" :body "(apply b t)"}
+                      {:id "apply-list-2" :n 300000 :w 15000 :letb "b obox t l2" :body "(apply b t)"}
+                      {:id "apply-list-3" :n 300000 :w 15000 :letb "b obox t l3" :body "(apply b t)"}
+                      {:id "apply-list-4" :n 300000 :w 15000 :letb "b obox t l4" :body "(apply b t)"}]
+            mk-p1-hdr (fn [use-sub?]
+                        (str "(ns p.mix)\n"
+                             "(def seed 1) (def v0 []) (def v1 [1]) (def v2 [1 2]) (def v3 [1 2 3]) (def v4 [1 2 3 4])\n"
+                             "(def l0 '()) (def l1 '(1)) (def l2 '(1 2)) (def l3 '(1 2 3)) (def l4 '(1 2 3 4))\n"
+                             "(when (= (.-length js/process.argv) 999) (set! seed 2) (set! v0 [0]) (set! v1 [9]) (set! v2 [9 8]) (set! v3 [9 8 7]) (set! v4 [9 8 7 6]) (set! l0 '(0)) (set! l1 '(9)) (set! l2 '(9 8)) (set! l3 '(9 8 7)) (set! l4 '(9 8 7 6)))\n"
+                             "(def cs (js/eval \"(function(){ class OverBox{constructor(v){this.v=v;}} class Sub extends OverBox{} return {OverBox,Sub}; })()\"))\n"
+                             "(def OverBox (.-OverBox cs)) (def Sub (.-Sub cs))\n"
+                             "(extend-type OverBox IFn (-invoke ([b] (+ (.-v b) seed)) ([b a] (+ (.-v b) a seed)) ([b a c] (+ (.-v b) a c seed)) ([b a c d] (+ (.-v b) a c d seed)) ([b a c d e] (+ (.-v b) a c d e seed))))\n"
+                             "(def obox " (if use-sub? "(Sub. 31)" "(OverBox. 31)") ")\n"
+                             report-fn-src))
+            p3-hdr (str "(ns p.mix)\n"
+                        "(def seed 1) (def v1 [1])\n"
+                        "(when (= (.-length js/process.argv) 999) (set! seed 2) (set! v1 [9]))\n"
+                        "(def cs (js/eval \"(function(){ class C1{constructor(v){this.v=v;}} class C2{constructor(v){this.v=v;}} class C3{constructor(v){this.v=v;}} class C4{constructor(v){this.v=v;}} class C5{constructor(v){this.v=v;}} class C6{constructor(v){this.v=v;}} return {C1,C2,C3,C4,C5,C6}; })()\"))\n"
+                        "(def C1 (.-C1 cs)) (def C2 (.-C2 cs)) (def C3 (.-C3 cs)) (def C4 (.-C4 cs)) (def C5 (.-C5 cs)) (def C6 (.-C6 cs))\n"
+                        "(extend-type C1 IFn (-invoke ([b x] (+ (.-v b) x seed))))\n"
+                        "(extend-type C2 IFn (-invoke ([b x] (+ (.-v b) x seed))))\n"
+                        "(extend-type C3 IFn (-invoke ([b x] (+ (.-v b) x seed))))\n"
+                        "(extend-type C4 IFn (-invoke ([b x] (+ (.-v b) x seed))))\n"
+                        "(extend-type C5 IFn (-invoke ([b x] (+ (.-v b) x seed))))\n"
+                        "(extend-type C6 IFn (-invoke ([b x] (+ (.-v b) x seed))))\n"
+                        "(def i1 (C1. 1)) (def i2 (C2. 2)) (def i3 (C3. 3)) (def i4 (C4. 4)) (def i5 (C5. 5)) (def i6 (C6. 6))\n"
+                        report-fn-src)
+            p3-specs [{:id "c1-apply" :n 300000 :w 15000 :letb "b i1 t v1" :body "(apply b t)"}
+                      {:id "c2-apply" :n 300000 :w 15000 :letb "b i2 t v1" :body "(apply b t)"}
+                      {:id "c3-apply" :n 300000 :w 15000 :letb "b i3 t v1" :body "(apply b t)"}
+                      {:id "c4-apply" :n 300000 :w 15000 :letb "b i4 t v1" :body "(apply b t)"}
+                      {:id "c5-apply" :n 300000 :w 15000 :letb "b i5 t v1" :body "(apply b t)"}
+                      {:id "c6-apply" :n 300000 :w 15000 :letb "b i6 t v1" :body "(apply b t)"}]]
+        (bench-probe "Probe 1A: Single OverBox host instance (base OverBox vs branch OverBox)" (mk-p1-hdr false) (mk-p1-hdr false) p1-specs)
+        (bench-probe "Probe 1B: Subclass instance vs master host instance (base OverBox vs branch Sub)" (mk-p1-hdr false) (mk-p1-hdr true) p1-specs)
+        (bench-probe "Probe 3: Six extended host classes calling (apply b [1]) (all work on master)" p3-hdr p3-hdr p3-specs))
+      (finally (fs/delete-tree tmp)))))
+
 (let [opts (parse-args *command-line-args*)
       group-cases (vec
                     (for [gid (:groups opts)
@@ -940,12 +1082,16 @@ console.log(JSON.stringify({ timeSamples, heapResults }));
                                      (:cases g))]
                           :when (seq cs)]
                       [gid cs]))]
-  (if (:probes-only opts)
+  (cond
+    (:guard-probes opts)
+    (run-guard-probes! (:base opts) (:branch opts) (:levels opts) (:rounds opts))
+    (:probes-only opts)
     (let [tmp-dir (fs/create-temp-dir {:prefix "light-cljs-ifnsub-probes-"})]
       (try
         (verify-embedded-runtime! tmp-dir (:base opts) (:branch opts))
         (run-creation-probes! tmp-dir (:base opts) (:branch opts) (:probe-rounds opts))
         (finally (fs/delete-tree tmp-dir))))
+    :else
     (do
       (run-compare! opts group-cases)
       (when (and (not (:no-probes opts)) (some #(= "create" (first %)) group-cases))
