@@ -615,7 +615,7 @@ fn own_key_counts_specify_apply_object_ifn_and_value_proxies_at_every_level() {
            [(app xfn [5]) (app #'xfn [5]) (app (with-meta xfn {:a 1}) [5])
             (app rfn [5]) (app #'rfn [5]) (app (with-meta rfn {:a 1}) [5])]
            (apply #'many (range 1 26))])"##),
-        "\"[6 5 [:sp1 7 1] [:sp1 7 1] 6 [:sp2-1 8 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sp2-3 8 1 2 3] 4 [:spvec 1] [:spvec 1] [true [:b1 9 :a] [:b2 9 :a :b] [:b1 9 :a] false :err \\\"TypeError\\\"] 5 false 4 false 4 [:obj :k] [:obj :k] [:obj :k] [:fn :k] 30 30 1 :a 10 30 1 :a [:rs1 3 9] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sf1 4 9] [\\\"NP:7\\\" [:np1 7 :a] [:np2 7 :a :b] [:np1 8 :a] [:np2 8 :a :b]] [[:nps1 8 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [[true true] [true true] [true true]] [205 205 205 305 305 305] [25 1 25]]\"\n"
+        "\"[6 4 [:sp1 7 1] [:sp1 7 1] 5 [:sp2-1 8 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sp2-3 8 1 2 3] 4 [:spvec 1] [:spvec 1] [true [:b1 9 :a] [:b2 9 :a :b] [:b1 9 :a] false :err \\\"TypeError\\\"] 5 false 4 false 4 [:obj :k] [:obj :k] [:obj :k] [:fn :k] 30 30 1 :a 10 30 1 :a [:rs1 3 9] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:sf1 4 9] [\\\"NP:7\\\" [:np1 7 :a] [:np2 7 :a :b] [:np1 8 :a] [:np2 8 :a :b]] [[:nps1 8 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [[true true] [true true] [true true]] [205 205 205 305 305 305] [25 1 25]]\"\n"
     );
 }
 
@@ -656,9 +656,14 @@ fn null_shadow_agreement_visibility_and_reextension_at_every_level() {
         (def k2 "cljs$core$IFn$_invoke$arity$2")
         (def k5 "cljs$core$IFn$_invoke$arity$5")
 
-        ;; Null shadows make direct call, -invoke, apply (vec/list/lazy/5-arg), ifn?, and fn?
-        ;; agree and throw Error ("Invalid arity: N", never TypeError on null), while staying
-        ;; hidden from Object.keys, for..in, JSON.stringify, and pr-str.
+        ;; Guarded prototype slots make direct call, -invoke, apply (vec/list/lazy/5-arg),
+        ;; ifn?, and fn? agree and throw Error ("Invalid arity: N", never TypeError),
+        ;; without writing shadow keys onto Sub.prototype or specify! instances and with
+        ;; nothing new visible through js-keys, Object.keys, for..in, JSON.stringify, or pr-str.
+        (def for-in-has-internal
+          (js/eval "(function (obj) { for (const p in obj) { if (p === 'call' || p === 'apply' || p.startsWith('ifn$') || p.startsWith('cljs$core$IFn$$') || p.startsWith('$')) return true; } return false; })"))
+        (def has-internal-key
+          (js/eval "(function (arr) { return arr.some(p => p === 'call' || p === 'apply' || p.startsWith('ifn$') || p.startsWith('cljs$core$IFn$$') || p.startsWith('$')); })"))
         (def shadowed-check
           (mapv (fn [inst]
                   [(ifn? inst) (fn? inst)
@@ -671,15 +676,17 @@ fn null_shadow_agreement_visibility_and_reextension_at_every_level() {
                    (err-info #(inst 1 2 3 4 5))
                    (err-info #(-invoke inst 1 2 3 4 5))
                    (err-info #(app inst [1 2 3 4 5]))
+                   (not (has-internal-key (js-keys inst)))
                    (not (.includes (js/Object.keys inst) k2))
                    (not (.includes (js/Object.keys (.-prototype Sub)) k2))
-                   (not (for-in-has inst k2))
-                   (not (for-in-has inst k5))
+                   (not (js/Object.prototype.hasOwnProperty.call (.-prototype Sub) k2))
+                   (not (for-in-has-internal inst))
                    (not (.includes (js/JSON.stringify inst) k2))
                    (not (.includes (pr-str inst) k2))])
                 [s g]))
 
-        ;; specify! on a Base instance also hides null shadows from Object.keys, for..in, JSON, and printing.
+        ;; specify! on a Base instance adds zero shadows (no k2/k5 own key) and stays hidden from
+        ;; js-keys, Object.keys, for..in (internal keys), JSON, and printing.
         (def bsp (Base. 9))
         (specify! bsp
           IFn
@@ -689,12 +696,15 @@ fn null_shadow_agreement_visibility_and_reextension_at_every_level() {
           [(ifn? bsp) (fn? bsp)
            (bsp :x) (err-info #(bsp :x :y)) (err-info #(-invoke bsp :x :y)) (err-info #(app bsp [:x :y]))
            (err-info #(app bsp [1 2 3 4 5]))
+           (not (has-internal-key (js-keys bsp)))
            (not (.includes (js/Object.keys bsp) k2))
-           (not (for-in-has bsp k2))
+           (not (js/Object.prototype.hasOwnProperty.call bsp k2))
+           (not (for-in-has-internal bsp))
            (not (.includes (js/JSON.stringify bsp) k2))
            (not (.includes (pr-str bsp) k2))])
 
-        ;; Later extension of Sub adding back arities 2 and 5 replaces the null shadows.
+        ;; Later extension of Sub adding back arities 2 and 5 works; re-extending dropping
+        ;; arity 5 makes arity 5 throw Invalid arity: 5 again across call, -invoke, and apply.
         (extend-type Sub
           IFn
           (-invoke ([this a] [:s1-new (.-v this) a])
@@ -707,9 +717,15 @@ fn null_shadow_agreement_visibility_and_reextension_at_every_level() {
                    (inst 1 2 3 4 5) (-invoke inst 1 2 3 4 5) (app inst [1 2 3 4 5])
                    (err-info #(app inst [:x :y :z]))])
                 [s g]))
+        (extend-type Sub
+          IFn
+          (-invoke ([this a] [:s1-drop (.-v this) a])))
+        (def drop-check
+          [(s :x) (err-info #(s 1 2 3 4 5)) (err-info #(-invoke s 1 2 3 4 5)) (err-info #(app s [1 2 3 4 5]))
+           (g :x) (err-info #(app g [1 2 3 4 5]))])
 
-        (pr-str [shadowed-check sp-check reext-check])"##),
-        "\"[[[true false [:s1 7 :x] [:s1 7 :x] [:s1 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true] [true false [:s1 8 :x] [:s1 8 :x] [:s1 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true]] [true false [:sp1 9 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true] [[[:s1-new 7 :x] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s5-new 7 1 5] [:s5-new 7 1 5] [:s5-new 7 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]] [[:s1-new 8 :x] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s5-new 8 1 5] [:s5-new 8 1 5] [:s5-new 8 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]]]]\"\n"
+        (pr-str [shadowed-check sp-check reext-check drop-check])"##),
+        "\"[[[true false [:s1 7 :x] [:s1 7 :x] [:s1 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true true] [true false [:s1 8 :x] [:s1 8 :x] [:s1 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true true]] [true false [:sp1 9 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true] [[[:s1-new 7 :x] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s5-new 7 1 5] [:s5-new 7 1 5] [:s5-new 7 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]] [[:s1-new 8 :x] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s5-new 8 1 5] [:s5-new 8 1 5] [:s5-new 8 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]]] [[:s1-drop 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:s1-drop 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"]]]\"\n"
     );
 }
 
@@ -757,7 +773,8 @@ fn specify_before_ancestor_and_set_prototype_of_limit_at_every_level() {
            (app s2 [:a :b])
            (app (SpSub. 13) [:a :b])])
 
-        ;; Documented limit: Object.setPrototypeOf after IFn extension is not tracked.
+        ;; Object.setPrototypeOf after IFn extension also agrees across call, -invoke,
+        ;; and apply because Z.prototype's arity$2 checks this.call === callZ.
         (def rep-classes
           (js/eval "(function () { class Z {} class S {} return {Z, S}; })()"))
         (def Z (.-Z rep-classes))
@@ -774,9 +791,208 @@ fn specify_before_ancestor_and_set_prototype_of_limit_at_every_level() {
         (def rep-pin
           [(err-msg #(rs 1 2))
            (err-msg #(-invoke rs 1 2))
-           (app rs [1 2])])
+           (err-msg #(app rs [1 2]))
+           (app rs [1])])
 
-        (pr-str [sp-before rep-pin])"##),
-        "\"[[[:s1-1 11 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:s2-1 12 :a] [:s2-1 12 :a] [:s2-1 12 :a] [:b2 13 :a :b]] [[:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] \\\"z2\\\"]]\"\n"
+        ;; Documented limit: inline multi-arity deftype keeps master's unguarded arity$N
+        ;; slots, so specify! dropping an arity on an instance of it still hits deftype's
+        ;; arity$2 under apply (same as master).
+        (deftype MultiDT [v]
+          IFn
+          (-invoke [_ a] [:mdt1 v a])
+          (-invoke [_ a b] [:mdt2 v a b]))
+        (def mdt (MultiDT. 5))
+        (specify! mdt IFn (-invoke ([_ a] [:msp1 a])))
+        (def mdt-pin
+          [(mdt 1 2)
+           (-invoke mdt 1 2)
+           (app mdt [1 2])])
+
+        (pr-str [sp-before rep-pin mdt-pin])"##),
+        "\"[[[:s1-1 11 :a] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:s2-1 12 :a] [:s2-1 12 :a] [:s2-1 12 :a] [:b2 13 :a :b]] [[:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] \\\"s1\\\"] [[:msp1 1] [:msp1 1] [:mdt2 5 1 2]]]\"\n"
+    );
+}
+
+#[test]
+fn six_orders_builtin_subclasses_object_create_proxy_protos_and_lazy_counts_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn err-msg [f]
+          (try (f) (catch :default e [:err (.-name e) (.-message e)])))
+        (def app (if (= (.-length js/process.argv) 999) list apply))
+        (def own-added
+          (js/eval "(function (obj, before) {
+            const set = new Set(before);
+            return Object.getOwnPropertyNames(obj)
+              .filter(k => !set.has(k))
+              .map(k => (k === 'apply' || k === 'call' || k.startsWith('cljs$core$IFn$_invoke$arity$')) ? k : '<keyed>')
+              .sort();
+          })"))
+
+        ;; 1. All 6 extension orders of a 3-level chain A -> B -> C (plus D extends C)
+        ;;    with instances created BEFORE any extension.
+        (def orders [[0 1 2] [0 2 1] [1 0 2] [1 2 0] [2 0 1] [2 1 0]])
+        (def six-order-ok
+          (every?
+            (fn [ord]
+              (let [cs (js/eval "(function () {
+                          class A { constructor(v) { this.v = v; } }
+                          class B extends A {}
+                          class C extends B {}
+                          class D extends C {}
+                          return {A, B, C, D};
+                        })()")
+                    A (.-A cs) B (.-B cs) C (.-C cs) D (.-D cs)
+                    preA (A. 1) preB (B. 2) preC (C. 3) preD (D. 4)
+                    exts [(fn [] (extend-type A IFn
+                                   (-invoke ([s x] [:a1 (.-v s) x])
+                                            ([s x y] [:a2 (.-v s) x y])
+                                            ([s x y z] [:a3 (.-v s) x y z]))))
+                          (fn [] (extend-type B IFn
+                                   (-invoke ([s x] [:b1 (.-v s) x])
+                                            ([s x y] [:b2 (.-v s) x y]))))
+                          (fn [] (extend-type C IFn
+                                   (-invoke ([s x] [:c1 (.-v s) x]))))]]
+                (doseq [idx ord] ((nth exts idx)))
+                (and
+                  (= [:a3 1 7 8 9] (app preA [7 8 9]))
+                  (= [:b2 2 7 8] (app preB [7 8]))
+                  (= [:err "Error" "Invalid arity: 3"] (err-msg #(app preB [7 8 9])))
+                  (every?
+                    (fn [inst]
+                      (and (ifn? inst) (not (fn? inst))
+                           (= [:c1 (.-v inst) 7] (inst 7))
+                           (= [:c1 (.-v inst) 7] (-invoke inst 7))
+                           (= [:c1 (.-v inst) 7] (app inst [7]))
+                           (= [:err "Error" "Invalid arity: 2"] (err-msg #(inst 7 8)))
+                           (= [:err "Error" "Invalid arity: 2"] (err-msg #(-invoke inst 7 8)))
+                           (= [:err "Error" "Invalid arity: 2"] (err-msg #(app inst [7 8])))
+                           (= [:err "Error" "Invalid arity: 2"] (err-msg #(app inst '(7 8))))
+                           (= [:err "Error" "Invalid arity: 3"] (err-msg #(app inst [7 8 9])))))
+                    [preC preD (C. 5) (D. 6)]))))
+            orders))
+
+        ;; 2. Two unrelated hierarchies stay independent.
+        (def h-pair
+          (js/eval "(function () {
+            class H1 { constructor(v) { this.v = v; } }
+            class H1S extends H1 {}
+            class H2 { constructor(v) { this.v = v; } }
+            class H2S extends H2 {}
+            return {H1, H1S, H2, H2S};
+          })()"))
+        (def H1 (.-H1 h-pair)) (def H1S (.-H1S h-pair))
+        (def H2 (.-H2 h-pair)) (def H2S (.-H2S h-pair))
+        (extend-type H1 IFn (-invoke ([s x] [:h1 (.-v s) x])))
+        (extend-type H2 IFn (-invoke ([s x y] [:h2 (.-v s) x y])))
+        (def two-hierarchies
+          [(app (H1S. 1) [9]) (err-msg #(app (H1S. 1) [9 10]))
+           (app (H2S. 2) [9 10]) (err-msg #(app (H2S. 2) [9]))])
+
+        ;; 3. Subclasses of Map, Error, and Function (with multi-level + override).
+        (def builtin-subs
+          (js/eval "(function () {
+            class SubMap extends Map {}
+            class SubMap2 extends SubMap {}
+            class SubErr extends Error {}
+            class SubErr2 extends SubErr {}
+            class SubFn extends Function {}
+            class SubFn2 extends SubFn {}
+            return {SubMap, SubMap2, SubErr, SubErr2, SubFn, SubFn2};
+          })()"))
+        (def SubMap2 (.-SubMap2 builtin-subs))
+        (def SubErr2 (.-SubErr2 builtin-subs))
+        (def SubFn (.-SubFn builtin-subs))
+        (def SubFn2 (.-SubFn2 builtin-subs))
+        (extend-type js/Map IFn
+          (-invoke ([m k] (.get m k))
+                   ([m k nf] (if (.has m k) (.get m k) nf))))
+        (extend-type js/Error IFn
+          (-invoke ([e tag] [tag (.-message e)])))
+        (extend-type SubFn IFn
+          (-invoke ([f x] [:sf1 (.-tag f) x])
+                   ([f x y] [:sf2 (.-tag f) x y])))
+        (def sm (SubMap2. #js [#js ["k" 42]]))
+        (def se (SubErr2. "boom"))
+        (def sf (SubFn2. "return 0"))
+        (set! (.-tag sf) "fn2")
+        (def builtin-sub-res
+          [[(ifn? sm) (fn? sm) (sm "k") (-invoke sm "miss" 99) (app sm ["k"]) (err-msg #(app sm []))]
+           [(ifn? se) (fn? se) (se :e) (-invoke se :e) (app se [:e]) (err-msg #(app se [:e :x]))]
+           [(ifn? sf) (fn? sf) (sf 1) (-invoke sf 1 2) (app sf [1 2])]])
+        (extend-type SubFn2 IFn (-invoke ([f x] [:sf2-only (.-tag f) x])))
+        (def subfn-over-res [(app sf [1]) (err-msg #(app sf [1 2]))])
+
+        ;; 4. Object.create(proto) multi-level chains and Proxy prototypes (no crash, no hang).
+        (def proto-checks
+          (let [o1 (js/Object.create (.-prototype H1))
+                _ (set! (.-v o1) 77)
+                o2 (js/Object.create o1)
+                o3 (js/Object.create o2)
+                tp (js/Object.create (js/Proxy. (.-prototype H1) #js {}))
+                _ (set! (.-v tp) 88)
+                plain-p (js/Object.create (js/Proxy. #js {} #js {}))
+                wild-p (js/Object.create (js/Proxy. #js {} #js {:get (fn [] 1)}))
+                null-gp (js/Proxy. #js {} #js {:getPrototypeOf (fn [] nil)})
+                inf-gp (js/Proxy. #js {} #js {:getPrototypeOf (fn [] (js/Proxy. #js {} #js {:get (fn [] js/undefined)}))})
+                ProxyCls (js/eval "(function () { function PC() {} PC.prototype = new Proxy({}, {}); return PC; })()")]
+            (extend-type ProxyCls IFn (-invoke ([_ x] [:pp x])))
+            [(ifn? o3) (o3 5) (-invoke o3 5) (app o3 [5])
+             (ifn? tp) (tp 6) (app tp [6])
+             (ifn? plain-p)
+             (boolean? (ifn? wild-p))
+             (ifn? null-gp)
+             (ifn? inf-gp)
+             (app (ProxyCls.) [9])]))
+
+        ;; 5. Lazy-tail realization count on variadic subclass + receiver identity above 20 args.
+        (def lv-classes
+          (js/eval "(function () {
+            class LVBase { constructor(v) { this.v = v; } }
+            class LVSub extends LVBase {}
+            return {LVBase, LVSub};
+          })()"))
+        (def LVBase (.-LVBase lv-classes))
+        (def LVSub (.-LVSub lv-classes))
+        (extend-type LVBase IFn
+          (-invoke ([this a & xs] [(.-v this) a (first xs)])))
+        (def realized (atom 0))
+        (defn tracked-lazy [k lim]
+          (lazy-seq
+            (when (< k lim)
+              (swap! realized inc)
+              (cons k (tracked-lazy (inc k) lim)))))
+        (def lv-inst (LVSub. 5))
+        (def lv-res (app lv-inst (tracked-lazy 10 1000)))
+        (def lv-count @realized)
+        (def lv-25-res (app lv-inst (range 1 26)))
+
+        ;; 6. Exact own-key lists of prototypes and shared call identity on specify!/reify.
+        (def KeyBase (js/eval "(class KeyBase {})"))
+        (def KeySub (js/eval "(function (B) { class KeySub extends B {} return KeySub; })"))
+        (def KeySubC (KeySub KeyBase))
+        (def kb0 (js/Object.getOwnPropertyNames (.-prototype KeyBase)))
+        (def ks0 (js/Object.getOwnPropertyNames (.-prototype KeySubC)))
+        (extend-type KeyBase IFn (-invoke ([_ x] x) ([_ x y] y)))
+        (extend-type KeySubC IFn (-invoke ([_ x] x)))
+        (def kb-keys (vec (own-added (.-prototype KeyBase) kb0)))
+        (def ks-keys (vec (own-added (.-prototype KeySubC) ks0)))
+        (def sp-a (specify! (KeyBase.) IFn (-invoke ([_ x] x))))
+        (def sp-b (specify! #js {} IFn (-invoke ([_ x] x))))
+        (def rf-a (reify IFn (-invoke [_ x] x)))
+        (def shared-call-ok
+          [(identical? (.-call sp-a) (.-call sp-b))
+           (identical? (.-call sp-a) (.-call rf-a))
+           (not (identical? (.-call sp-a) (.-call (.-prototype KeyBase))))])
+
+        (pr-str
+          [six-order-ok
+           two-hierarchies
+           builtin-sub-res
+           subfn-over-res
+           proto-checks
+           [lv-res (<= lv-count 3) lv-25-res]
+           [kb-keys ks-keys shared-call-ok]])"##),
+        "\"[true [[:h1 1 9] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:h2 2 9 10] [:err \\\"Error\\\" \\\"Invalid arity: 1\\\"]] [[true false 42 99 42 [:err \\\"Error\\\" \\\"Invalid arity: 0\\\"]] [true false [:e \\\"boom\\\"] [:e \\\"boom\\\"] [:e \\\"boom\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [true true [:sf1 \\\"fn2\\\" 1] [:sf2 \\\"fn2\\\" 1 2] [:sf2 \\\"fn2\\\" 1 2]]] [[:sf2-only \\\"fn2\\\" 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [true [:h1 77 5] [:h1 77 5] [:h1 77 5] true [:h1 88 6] [:h1 88 6] false true false false [:pp 9]] [[5 10 11] true [5 1 2]] [[\\\"<keyed>\\\" \\\"<keyed>\\\" \\\"apply\\\" \\\"call\\\" \\\"cljs$core$IFn$_invoke$arity$1\\\" \\\"cljs$core$IFn$_invoke$arity$2\\\"] [\\\"<keyed>\\\" \\\"<keyed>\\\" \\\"apply\\\" \\\"call\\\" \\\"cljs$core$IFn$_invoke$arity$1\\\"] [true true true]]]\"\n"
     );
 }

@@ -10333,7 +10333,7 @@
   //@ ISeqable, ISequential, ISet, ISorted, IStack, ISwap, ITransientAssociative,
   //@ ITransientCollection, ITransientMap, ITransientSet, ITransientVector, IUUID, IVector,
   //@ IVolatile, IWatchable, IWithMeta, IWriter
-  const coreProtocolNames = new Map([[Inst, "Inst"], [IUUID, "IUUID"], [ASeq, "ASeq"], [IDerefWithTimeout, "IDerefWithTimeout"], [INamed, "INamed"], [IMultiFn, "IMultiFn"], [IEditableCollection, "IEditableCollection"], [ITransientCollection, "ITransientCollection"], [ITransientAssociative, "ITransientAssociative"], [ITransientMap, "ITransientMap"], [ITransientVector, "ITransientVector"], [ITransientSet, "ITransientSet"], [IEncodeJS, "IEncodeJS"], [IEncodeClojure, "IEncodeClojure"], [IChunk, "IChunk"], [IChunkedNext, "IChunkedNext"], [IDrop, "IDrop"], [IPending, "IPending"], [Fn, "Fn"], [IList, "IList"], [IMapEntry, "IMapEntry"], [IFind, "IFind"], [ISorted, "ISorted"], [IChunkedSeq, "IChunkedSeq"], [IRecord, "IRecord"], [ICloneable, "ICloneable"], [IPrintWithWriter, "IPrintWithWriter"], [IWriter, "IWriter"], [IReduce, "IReduce"], [IKVReduce, "IKVReduce"], [IVector, "IVector"], [IMap, "IMap"], [ICollection, "ICollection"], [IEmptyableCollection, "IEmptyableCollection"], [ISet, "ISet"], [IStack, "IStack"], [IReversible, "IReversible"], [IComparable, "IComparable"], [IIterable, "IIterable"], [IHash, "IHash"], [IEquiv, "IEquiv"], [IFn, "IFn"], [ISeqable, "ISeqable"], [ISeq, "ISeq"], [INext, "INext"], [ICounted, "ICounted"], [IIndexed, "IIndexed"], [ILookup, "ILookup"], [ISequential, "ISequential"], [IAssociative, "IAssociative"], [IMeta, "IMeta"], [IWithMeta, "IWithMeta"], [IDeref, "IDeref"], [IAtom, "IAtom"], [IReset, "IReset"], [ISwap, "ISwap"], [IVolatile, "IVolatile"], [IWatchable, "IWatchable"]]);
+  const coreProtocolNames = ((p, s) => new Map(s.split(" ").map((n, i) => [p[i], n])))([Inst, IUUID, ASeq, IDerefWithTimeout, INamed, IMultiFn, IEditableCollection, ITransientCollection, ITransientAssociative, ITransientMap, ITransientVector, ITransientSet, IEncodeJS, IEncodeClojure, IChunk, IChunkedNext, IDrop, IPending, Fn, IList, IMapEntry, IFind, ISorted, IChunkedSeq, IRecord, ICloneable, IPrintWithWriter, IWriter, IReduce, IKVReduce, IVector, IMap, ICollection, IEmptyableCollection, ISet, IStack, IReversible, IComparable, IIterable, IHash, IEquiv, IFn, ISeqable, ISeq, INext, ICounted, IIndexed, ILookup, ISequential, IAssociative, IMeta, IWithMeta, IDeref, IAtom, IReset, ISwap, IVolatile, IWatchable], "Inst IUUID ASeq IDerefWithTimeout INamed IMultiFn IEditableCollection ITransientCollection ITransientAssociative ITransientMap ITransientVector ITransientSet IEncodeJS IEncodeClojure IChunk IChunkedNext IDrop IPending Fn IList IMapEntry IFind ISorted IChunkedSeq IRecord ICloneable IPrintWithWriter IWriter IReduce IKVReduce IVector IMap ICollection IEmptyableCollection ISet IStack IReversible IComparable IIterable IHash IEquiv IFn ISeqable ISeq INext ICounted IIndexed ILookup ISequential IAssociative IMeta IWithMeta IDeref IAtom IReset ISwap IVolatile IWatchable");
   //@unit coreProtocolsByName requires: coreProtocolNames
   const coreProtocolsByName = new Map([...coreProtocolNames].map(([protocol, name]) => [name, protocol]));
   //@unit IMeta.defaults effect: IMeta requires: IMeta
@@ -11883,23 +11883,22 @@
   //@unit declarationTransaction compile-time requires: declarationJournal, patchDeclaration,
   //@ setDeclaration
   function declarationTransaction(run, capture = false) {
-    const undo = [], saved = [declarationJournal, patchDeclaration, setDeclaration];
+    let undo = [], saved = [declarationJournal, patchDeclaration, setDeclaration],
+      put = (v, k, d) => d ? Object.defineProperty(v, k, d) : Reflect.deleteProperty(v, k);
     declarationJournal = undo;
-    patchDeclaration = (value, key, descriptor) => {
-      const old = Object.getOwnPropertyDescriptor(value, key);
-      undo.push({undo: () => old ? Object.defineProperty(value, key, old) : Reflect.deleteProperty(value, key), redo: () => Object.defineProperty(value, key, descriptor), snapshot: () => { const saved = Object.getOwnPropertyDescriptor(value, key); return () => saved ? Object.defineProperty(value, key, saved) : Reflect.deleteProperty(value, key); }});
-      Object.defineProperty(value, key, descriptor);
+    patchDeclaration = (v, k, d) => {
+      let old = Object.getOwnPropertyDescriptor(v, k);
+      undo.push({undo: () => put(v, k, old), redo: () => Object.defineProperty(v, k, d), snapshot: () => { let s = Object.getOwnPropertyDescriptor(v, k); return () => put(v, k, s); }});
+      Object.defineProperty(v, k, d);
     };
-    setDeclaration = (store, key, value) => {
-      const present = store.has(key), previous = store.get(key);
-      undo.push({undo: () => present ? store.set(key, previous) : store.delete(key), redo: () => store.set(key, value), snapshot: () => { const saved = store.get(key), has = store.has(key); return () => has ? store.set(key, saved) : store.delete(key); }});
-      store.set(key, value);
+    setDeclaration = (m, k, v) => {
+      let had = m.has(k), prev = m.get(k), set = (h, x) => h ? m.set(k, x) : m.delete(k);
+      undo.push({undo: () => set(had, prev), redo: () => m.set(k, v), snapshot: () => { let s = m.get(k), h = m.has(k); return () => set(h, s); }});
+      m.set(k, v);
     };
-    try { const value = run(); return capture ? {value, patches: undo} : value; }
-    catch (error) {
-      for (let i = undo.length - 1; i >= 0; i--) undo[i].undo();
-      throw error;
-    } finally { [declarationJournal, patchDeclaration, setDeclaration] = saved; }
+    try { let value = run(); return capture ? {value, patches: undo} : value; }
+    catch (error) { for (let i = undo.length - 1; i >= 0; i--) undo[i].undo(); throw error; }
+    finally { [declarationJournal, patchDeclaration, setDeclaration] = saved; }
   }
   //@unit applyDeclarationPatches compile-time
   function applyDeclarationPatches(patches, forward) {
@@ -12147,7 +12146,7 @@
   //@ transientSetValue, transientValue, transientVectorValue, uuidImplementation, vectorValue,
   //@ volatileValue, watchableValue, withMetaValue, writerValue
   function builtinCoreImplementation(protocol, value) { return !!nativeImplementations.get(protocol)?.(value); }
-  const nativeImplementations = new Map([[Inst, instValue], [IUUID, uuidImplementation], [ASeq, aseqValue], [INamed, namedValue], [IMultiFn, multiFnValue], [IFn, ifnValue], [IEditableCollection, editableValue], [ITransientCollection, transientValue], [ITransientAssociative, transientAssociativeValue], [ITransientVector, transientVectorValue], [ITransientMap, transientMapValue], [ITransientSet, transientSetValue], [Fn, fnValue], [IList, listValue], [IChunk, chunkValue], [IChunkedNext, chunkedSeqValue], [IDrop, dropValue], [IReduce, reduceValue], [IKVReduce, kvReduceValue], [IPrintWithWriter, printableValue], [IHash, hashableValue], [IEquiv, hashableValue], [IMapEntry, mapEntryValue], [IFind, findValue], [ISorted, sortedValue], [IChunkedSeq, chunkedSeqValue], [ICloneable, cloneablePayload], [IVector, vectorValue], [IMap, mapValue], [ISet, setValue], [ICollection, collectionValue], [IEmptyableCollection, emptyableValue], [IStack, stackValue], [IReversible, reversibleValue], [IIterable, iterableValue], [IComparable, comparableValue], [ISeqable, seqableValue], [ISeq, seqValue], [INext, nextValue], [ISequential, sequential], [ICounted, countedValue], [IIndexed, indexedValue], [ILookup, lookupValue], [IAssociative, associativeValue], [IMeta, metaValue], [IWithMeta, withMetaValue], [IAtom, atomValue], [IPending, pendingValue], [IDeref, derefValue], [IVolatile, volatileValue], [IWatchable, watchableValue], [IWriter, writerValue]]);
+  const nativeImplementations = (a => { let m = new Map(); for (let i = 0; i < a.length; i += 2) m.set(a[i], a[i + 1]); return m; })([Inst, instValue, IUUID, uuidImplementation, ASeq, aseqValue, INamed, namedValue, IMultiFn, multiFnValue, IFn, ifnValue, IEditableCollection, editableValue, ITransientCollection, transientValue, ITransientAssociative, transientAssociativeValue, ITransientVector, transientVectorValue, ITransientMap, transientMapValue, ITransientSet, transientSetValue, Fn, fnValue, IList, listValue, IChunk, chunkValue, IChunkedNext, chunkedSeqValue, IDrop, dropValue, IReduce, reduceValue, IKVReduce, kvReduceValue, IPrintWithWriter, printableValue, IHash, hashableValue, IEquiv, hashableValue, IMapEntry, mapEntryValue, IFind, findValue, ISorted, sortedValue, IChunkedSeq, chunkedSeqValue, ICloneable, cloneablePayload, IVector, vectorValue, IMap, mapValue, ISet, setValue, ICollection, collectionValue, IEmptyableCollection, emptyableValue, IStack, stackValue, IReversible, reversibleValue, IIterable, iterableValue, IComparable, comparableValue, ISeqable, seqableValue, ISeq, seqValue, INext, nextValue, ISequential, sequential, ICounted, countedValue, IIndexed, indexedValue, ILookup, lookupValue, IAssociative, associativeValue, IMeta, metaValue, IWithMeta, withMetaValue, IAtom, atomValue, IPending, pendingValue, IDeref, derefValue, IVolatile, volatileValue, IWatchable, watchableValue, IWriter, writerValue]);
   //@unit metaProtocol requires: meta, metaSupported, noMethod
   function metaProtocol(value) {
     if (!metaSupported(value)) noMethod("IMeta.-meta");
@@ -13592,8 +13591,8 @@
   //@unit ifnInvokeEntry requires: typeHooks
   // This is the callable object ABI used by IFn and metadata wrappers.
   // The last method receives twenty values followed by a sequence tail.
-  function ifnInvokeEntry(method) {
-    let entry = function (...args) { return method.call(this, this, ...args); },
+  function ifnInvokeEntry(method, make) {
+    let entry = make ? make(method) : function (...args) { return method.call(this, this, ...args); },
       delegate = method.cljs$core$IFn$_invoke$arity$variadic, v, m;
     if (delegate) {
       v = entry.cljs$core$IFn$_invoke$arity$variadic = function (...args) { return delegate.call(this, this, ...args); };
@@ -13606,9 +13605,8 @@
   // A callable `ifnPrototype` value (kind 66, `kinds`).
   function makeIFn(methods, invokeMethods = methods, value = Object.create(ifnPrototype)) {
     ifnValues.set(value, methods);
-    for (const [arity, method] of Object.entries(invokeMethods)) {
-      value["cljs$core$IFn$_invoke$arity$" + arity] = ifnInvokeEntry(method);
-    }
+    Object.defineProperty(value, "ifn$LKEY", {value: methods, writable: true, configurable: true});
+    for (let [a, m] of Object.entries(invokeMethods)) value["cljs$core$IFn$_invoke$arity$" + a] = ifnInvokeEntry(m);
     return value;
   }
   //@unit protocolKeys
@@ -13988,23 +13986,20 @@
   // Tracks whether `extend-type` or `specify!` installed an `ISeq`, `ISeqable`,
   // `INext`, or owned-runtime `IMeta` method or marker.
   function markSeqSlot(key, ownedRuntime) {
-    const slash = key.indexOf("/"), proto = slash >= 0 ? key.slice(0, slash) : key;
-    if (proto === "ISeq") { hostExt.seq = true; if (ownedRuntime) ownSeqs.on = true; }
-    else if (proto === "ISeqable" || proto === "INext") hostExt.seq = true;
-    else if (proto === "IMeta" && ownedRuntime) hostExt.imeta.on = true;
+    let p = key.split("/")[0];
+    if (p === "ISeq") { hostExt.seq = true; if (ownedRuntime) ownSeqs.on = true; }
+    else if (p === "ISeqable" || p === "INext") hostExt.seq = true;
+    else if (p === "IMeta" && ownedRuntime) hostExt.imeta.on = true;
   }
   //@unit isCoreExtension requires: protocolKeys
   // True iff `methods` installs a core protocol, `IFn/-invoke`, or `Object/`
   // method (user protocols carry a namespace slash or pre-baked slot and never
   // alter core collection/seq fields).
   function isCoreExtension(methods) {
-    for (let i = 0; i < methods.length; i++) {
-      const entry = methods[i];
-      if (typeof entry[3] === "string") continue;
-      const dispatch = entry[0], key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch);
-      if (typeof key !== "string" || key.startsWith("cljs.core/")) return true;
-      const slash = key.indexOf("/");
-      if (entry[1] === 0 ? slash < 0 : slash >= 0 && key.indexOf("/", slash + 1) < 0) return true;
+    for (let e of methods) {
+      if (typeof e[3] === "string") continue;
+      let k = typeof e[0] === "string" ? e[0] : protocolKeys.get(e[0]), s;
+      if (typeof k !== "string" || k.startsWith("cljs.core/") || (e[1] ? (s = k.indexOf("/")) >= 0 && k.indexOf("/", s + 1) < 0 : !k.includes("/"))) return true;
     }
     return false;
   }
@@ -14061,15 +14056,15 @@
     return installUserMethods(target.prototype, methods);
   }
   //@unit markCoreTarget requires: fieldComparisons, hostExt, isCoreExtension, tabledKind
-  function markCoreTarget(target, methods, patch) {
-    const kind = target?.cljs$lang$kind$$LKEY, isObj = target === Object.prototype;
-    if ((isObj || (kind !== undefined && (tabledKind(kind) || (!hostExt.seq && (kind === 31 || kind === 32))))) && isCoreExtension(methods)) fieldComparisons.on = false;
-    if (isObj || target === String.prototype || target === Number.prototype || target === Boolean.prototype || target === Symbol.prototype || target === BigInt.prototype) {
-      const set = (o, k, v) => patch ? patch(o, k, {value: v, writable: true, configurable: true, enumerable: true}) : (o[k] = v);
-      set(hostExt, "p0", -1); set(hostExt, "p1", -1); set(hostExt, "fn", true); set(hostExt, "seq", true);
-      if (isObj && (!patch || !hostExt.imeta.on)) set(hostExt.imeta, "on", true);
+  function markCoreTarget(t, methods, patch) {
+    let k = t?.cljs$lang$kind$$LKEY, o = t === Object.prototype;
+    if ((o || k !== undefined && (tabledKind(k) || !hostExt.seq && (k === 31 || k === 32))) && isCoreExtension(methods)) fieldComparisons.on = false;
+    if (o || [String, Number, Boolean, Symbol, BigInt].some(C => t === C.prototype)) {
+      let set = (x, p, v) => patch ? patch(x, p, {value: v, writable: true, configurable: true, enumerable: true}) : (x[p] = v);
+      for (let [p, v] of [["p0", -1], ["p1", -1], ["fn", true], ["seq", true]]) set(hostExt, p, v);
+      if (o && (!patch || !hostExt.imeta.on)) set(hostExt.imeta, "on", true);
     }
-    return isObj || (target != null && kind < 64);
+    return o || t != null && k < 64;
   }
   //@unit extendType mutator requires: coreDispatchers, coreProtocolsByName, dispatchCell,
   //@ extendUserHost, fnApply, fnCall, hostExt, installMethods, invalidArity, markCoreTarget,
@@ -14077,19 +14072,17 @@
   //@ protocolSentinel, setDeclaration
   function extendType(target, methods) {
     let result = null;
+    let pd = patchDeclaration;
     if (typeof target === "string") {
-      result = extendUserHost(target, methods, patchDeclaration, (key, desc) => {
-        let s = key.indexOf("/"), proto = s < 0 ? key : key.slice(0, s), mask = protocolMasks.get(proto);
-        proto === "Fn" && patchDeclaration(hostExt, "fn", desc(true));
-        (proto === "ISeq" || proto === "ISeqable" || proto === "INext") && patchDeclaration(hostExt, "seq", desc(true));
-        if (mask) {
-          let p = mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? "p0" : "p1";
-          (hostExt[p] & mask[1]) === 0 && patchDeclaration(hostExt, p, desc(hostExt[p] | mask[1]));
-        }
+      return extendUserHost(target, methods, pd, (key, desc) => {
+        let proto = key.split("/")[0], mask = protocolMasks.get(proto), p;
+        proto === "Fn" && pd(hostExt, "fn", desc(true));
+        /^I(Seq(able)?|Next)$/.test(proto) && pd(hostExt, "seq", desc(true));
+        mask && (hostExt[p = mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? "p0" : "p1"] & mask[1]) === 0 && pd(hostExt, p, desc(hostExt[p] | mask[1]));
       }, k => coreProtocolsByName.get(k), k => coreDispatchers.get(k)?.dispatcher, (key, impls, desc) => {
         if (!protocolFunctions.has(key)) {
           let natives = nativeMethods.get(key);
-          natives || (setDeclaration(nativeMethods, key, natives = new Map()), patchDeclaration(dispatchCell(key), "natives", desc(natives)));
+          natives || (setDeclaration(nativeMethods, key, natives = new Map()), pd(dispatchCell(key), "natives", desc(natives)));
           setDeclaration(natives, target, impls);
         }
       }, (key, impls, fn) => {
@@ -14101,13 +14094,19 @@
           };
         }
       });
-    } else {
-      if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
-      let p = target.prototype, owned = markCoreTarget(p, methods, patchDeclaration), last = methods.at(-1);
-      installMethods(p, methods, s => markSeqSlot(s, owned), p.cljs$lang$kind$$LKEY == null);
-      result = last ? (last[1] ? last[2] : protocolSentinel) : null;
     }
-    return result;
+    if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
+    let p = target.prototype, owned = markCoreTarget(p, methods, pd), last = methods.at(-1), strict = p.cljs$lang$kind$$LKEY == null;
+    installMethods(p, methods, s => markSeqSlot(s, owned), (calls, variadic, ks, min) => {
+      let one = !variadic && ks.length === 1, k = +ks[0], fn = variadic || calls[k],
+        call = !ks.length || one && !strict
+          ? function (_s, ...a) { return fn.call(this, this, ...a); }
+          : one
+            ? function (_s, ...a) { return a.length === k ? fn.call(this, this, ...a) : invalidArity(a.length); }
+            : function (_s, ...a) { let n = a.length, f = calls[n] || (variadic && n >= min && variadic); return f ? f.call(this, this, ...a) : invalidArity(n); };
+      return [call, m => function (...a) { return this.call === call ? m.call(this, this, ...a) : this.call(this, ...a); }];
+    });
+    return last ? (last[1] ? last[2] : protocolSentinel) : null;
   }
   //@unit extendInstance mutator requires: installMethods, markCoreTarget, markSeqSlot,
   //@ protocolSentinel
@@ -14119,9 +14118,9 @@
   //@unit installMethods mutator requires: declarationJournal, ifnInvokeEntry, ifnPrototype,
   //@ ifnValues, ifnVariadics, invalidArity, mungeMember, patchDeclaration, protocolImplementations,
   //@ protocolKeys, protocolSentinel, protocolSlot
-  function installMethods(value, methods, onSlot, strict) {
+  function installMethods(value, methods, onSlot, ext) {
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
-    const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
+    const transaction = declarationJournal, desc = (v, e) => ({value: v, writable: true, configurable: true, enumerable: !!e}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
     // A protocol method's or marker's entry is its slot alone: at
     // `:advanced` a program protocol's entry names its slot in place of its
     // key (a method's holds a slash) or as its fourth item. Only the
@@ -14164,12 +14163,12 @@
       if (isObj(key)) {
         let entries = impls.get(key) ?? impls.set(key, new Map()).get(key);
         restArity != null ? objVars.set(key, [restArity, method]) : entries.set(arity, method);
-      } else if (key === "IFn/-invoke") {
+      } else {
         restArity != null ? variadic = method : calls[arity - 1] = method;
         invokes[arity - 1] = fourth ?? method;
       }
     }
-    let patch = (k, v, e) => patchDeclaration(value, k, e ? {...desc(v), enumerable: true} : desc(v));
+    let patch = (k, v, e) => patchDeclaration(value, k, desc(v, e));
     for (let [key, entries] of impls) {
       let variadic = objVars.get(key),
         single = !variadic && entries.size === 1 ? entries.values().next().value : null,
@@ -14185,26 +14184,21 @@
         };
       patch(mungeMember(key.slice(7)), fn);
     }
-    let fixedKeys = Object.keys(calls);
-    fixed = fixedKeys.length;
-    if (fixed || variadic) {
+    let ks = Object.keys(calls);
+    if ((fixed = ks.length) || variadic) {
       ifnValues.set(value, calls);
-      let call = ifnPrototype.call, pre = "cljs$core$IFn$_invoke$arity$";
+      ext && patch("ifn$LKEY", calls);
+      let pre = "cljs$core$IFn$_invoke$arity$", max = variadic?.cljs$lang$maxFixedArity, min = max - 1, call = ifnPrototype.call, make;
+      if (typeof ext === "function") [call, make] = ext(calls, variadic, ks, min);
       if (variadic) {
-        let max = variadic.cljs$lang$maxFixedArity;
-        ifnVariadics.set(calls, [variadic, max - 1]);
-        call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
-        call.cljs$lang$maxFixedArity = max;
-        call.cljs$lang$applyTo = variadic.cljs$lang$applyTo;
-        call.cljs$core$IFn$_invoke$arity$variadic = variadic.cljs$core$IFn$_invoke$arity$variadic;
-        for (let a of fixedKeys) call[pre + (+a + 1)] = calls[a];
-      } else if (strict && fixed === 1) {
-        let k = +fixedKeys[0], fn = calls[k];
-        call = function (_s, ...a) { return a.length === k ? fn.call(this, this, ...a) : invalidArity(a.length); };
+        ifnVariadics.set(calls, [variadic, min]);
+        if (!make) call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
+        Object.assign(call, {cljs$lang$maxFixedArity: max, cljs$lang$applyTo: variadic.cljs$lang$applyTo, cljs$core$IFn$_invoke$arity$variadic: variadic.cljs$core$IFn$_invoke$arity$variadic});
+        for (let a of ks) call[pre + (+a + 1)] = calls[a];
       }
       patch("call", call);
       patch("apply", ifnPrototype.apply);
-      for (let a of Object.keys(invokes)) patch(pre + a, ifnInvokeEntry(invokes[a]), 1);
+      if (value !== Object.prototype) for (let a of Object.keys(invokes)) patch(pre + a, ifnInvokeEntry(invokes[a], make), 1);
     }
     protocolImplementations.set(value, impls);
     return value;
@@ -14534,7 +14528,7 @@
       const entry = implementations[i], mask = !entry[1] ? protocolMasks.get(entry[0]) : void 0;
       if (mask) masks[mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? 0 : 1] |= mask[1];
     }
-    installMethods(p, implementations);
+    installMethods(p, implementations, null, 1);
     Type.prototype.cljs$lang$kind$$LKEY = record ? 65 : 64;
     if (record) p.cljs$lang$record$$LKEY = Type;
     return masks;
@@ -14630,9 +14624,7 @@
     return new Type(...keys.map(key => get(map, key)), null, seq(extmap) === null ? null : extmap, null);
   }
   //@unit ifnMethods requires: ifnValues
-  function ifnMethods(value) {
-    if (value != null) return ifnValues.get(value) ?? ifnValues.get(Object.getPrototypeOf(value));
-  }
+  const ifnMethods = v => v != null && (ifnValues.get(v) ?? Object.getPrototypeOf(v)?.ifn$LKEY);
   //@unit ifnPrototype requires: ifnApply, ifnMethods, ifnVariadics, invalidArity
   // The prototype of the values `makeIFn` builds, whose kind is a `reify`'s
   // (66, `kinds`, not enumerable): they implement `IMeta` natively.
@@ -14644,27 +14636,27 @@
     },
     apply(_self, args) { return ifnApply(this, args); }
   }, "cljs$lang$kind$$LKEY", {value: 66}));
-  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, ifnValues, MetaFnCell
+  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, MetaFnCell
   // MetaFnCell prototype (kind 46) on `ifnPrototype` with direct call and shared arity 0..21 dispatchers.
   {
     let d = t => t.afn$LKEY,
       f = function (...a) { return a.length < 21 ? this.call(this, ...a) : apply(d(this), ...a); },
       p = MetaFnCell.prototype = Object.create(ifnPrototype, {
         cljs$lang$kind$$LKEY: {value: 46},
+        ifn$LKEY: {value: {21: 1}},
         call: {value(_s, ...a) { return d(this).call(null, ...a); }}
       }),
       n = 22;
     while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;
-    ifnValues.set(p, p);
   }
   //@unit MetaFnCell.apply effect: MetaFnCell when: apply requires: kindHooks
   kindHooks.unwrapMeta = t => t.call && !Object.hasOwn(t, "call") ? t.afn$LKEY : t;
-  //@unit ifnApply requires: ifnMethods, ifnValues, ifnVariadics
+  //@unit ifnApply requires: ifnMethods, ifnVariadics
   // Route >20-arg non-variadic IFn/Var/MetaFn apply through arity$21 (20 values + tail array),
-  // skipping inherited arity$21 when the value defines its own IFn methods (e.g. specify!).
+  // skipping inherited arity$21 when the nearest IFn table defines no 21-arg arity.
   function ifnApply(t, args) {
-    let v = Array.from(args), m = ifnValues.get(t),
-      f = v.length > 20 && !ifnVariadics.has(m ?? ifnMethods(t)) && (!m || m[21]) && t.cljs$core$IFn$_invoke$arity$21;
+    let v = Array.from(args), m = ifnMethods(t),
+      f = v.length > 20 && !ifnVariadics.has(m) && (!m || m[21]) && t.cljs$core$IFn$_invoke$arity$21;
     return f ? (v.push(v.splice(20)), f.apply(t, v)) : t.call(t, ...v);
   }
   //@unit boundedCount requires: count, isCounted, next, seq
