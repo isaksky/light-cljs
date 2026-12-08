@@ -14148,11 +14148,11 @@
     // Only the `Object/` methods' entries are read back, to merge a later
     // extension's, so only they are kept and copied: an `extend-type` of a
     // record copies no Map per protocol it already has (light-cljs-1017).
-    if (oldImpls) for (let [key, entries] of oldImpls) if (isObj(key)) impls.set(key, new Map(entries));
+    if (oldImpls) for (let [key, entries] of oldImpls) impls.set(key, new Map(entries));
     transaction && transaction.push({
-      undo: () => restore(oldImpls, oldCalls),
-      redo: () => { protocolImplementations.set(value, impls); (fixed || variadic) && ifnValues.set(value, calls); },
-      snapshot: () => { let im = protocolImplementations.get(value), fn = ifnValues.get(value); return () => restore(im, fn); }
+      undo: restore.bind(0, oldImpls, oldCalls),
+      redo: () => restore(impls, fixed || variadic ? calls : oldCalls),
+      snapshot: () => restore.bind(0, protocolImplementations.get(value), ifnValues.get(value))
     });
     for (let [dispatch, arity, method, fourth, restArity] of methods) {
       let key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch);
@@ -14184,7 +14184,7 @@
     if ((fixed = ks.length) || variadic) {
       ifnValues.set(value, calls);
       let pre = "cljs$core$IFn$_invoke$arity$", call = ifnPrototype.call, make;
-      if (ext) {
+      if (ext || oldCalls && Object.hasOwn(value, "ifn$LKEY")) {
         patch("ifn$LKEY", calls);
         if (typeof ext === "function") [call, make] = ext(calls, variadic, ks);
       }
@@ -14627,7 +14627,7 @@
     return new Type(...keys.map(key => get(map, key)), null, seq(extmap) === null ? null : extmap, null);
   }
   //@unit ifnMethods requires: ifnValues
-  const ifnMethods = v => v != null && (ifnValues.get(v) ?? Object.getPrototypeOf(v)?.ifn$LKEY);
+  const ifnMethods = v => v != null && (ifnValues.get(v) ?? ifnValues.get(v = Object.getPrototypeOf(v)) ?? v?.ifn$LKEY);
   //@unit ifnPrototype requires: ifnApply, ifnMethods, ifnVariadics, invalidArity
   // The prototype of the values `makeIFn` builds, whose kind is a `reify`'s
   // (66, `kinds`, not enumerable): they implement `IMeta` natively.
@@ -14639,18 +14639,17 @@
     },
     apply(_self, args) { return ifnApply(this, args); }
   }, "cljs$lang$kind$$LKEY", {value: 66}));
-  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, MetaFnCell
+  //@unit MetaFnCell.type effect: MetaFnCell requires: apply, ifnPrototype, ifnValues, MetaFnCell
   // MetaFnCell prototype (kind 46) on `ifnPrototype` with direct call and shared arity 0..21 dispatchers.
   {
-    let d = t => t.afn$LKEY,
-      f = function (...a) { return a.length < 21 ? this.call(this, ...a) : apply(d(this), ...a); },
+    let f = function (...a) { return a.length < 21 ? this.call(this, ...a) : apply(this.afn$LKEY, ...a); },
       p = MetaFnCell.prototype = Object.create(ifnPrototype, {
         cljs$lang$kind$$LKEY: {value: 46},
-        ifn$LKEY: {value: {21: 1}},
-        call: {value(_s, ...a) { return d(this).call(null, ...a); }}
+        call: {value(_s, ...a) { return this.afn$LKEY.call(null, ...a); }}
       }),
       n = 22;
     while (n--) p["cljs$core$IFn$_invoke$arity$" + n] = f;
+    ifnValues.set(p, {21: 1});
   }
   //@unit MetaFnCell.apply effect: MetaFnCell when: apply requires: kindHooks
   kindHooks.unwrapMeta = t => t.call && !Object.hasOwn(t, "call") ? t.afn$LKEY : t;

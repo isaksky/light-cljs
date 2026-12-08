@@ -945,7 +945,9 @@ definitions keep unguarded `arity$N` slots and shared `ifnPrototype.call`, so
 `specify!` dropping an arity on an instance of a multi-arity inline `deftype`
 still dispatches that dropped arity to the `deftype`'s slot under `apply`
 (classes and types extended via `extend-type` guard their slots and agree);
-(2) `ifnMethods` reads `Object.getPrototypeOf(v)?.ifn$LKEY`, so a value
+(2) `ifnMethods` checks `ifnValues.get(v)` and then reads `ifnValues.get(p) ?? p?.ifn$LKEY`
+on `p = Object.getPrototypeOf(v)`, so `specify!` on a prototype (such as `Var.prototype`
+or `Object.create(specified)`) continues to dispatch on direct instances, a value
 `Proxy`'s `get` trap is never invoked with `ifn$LKEY`, whereas an object whose
 *prototype* is a `Proxy` invokes that `Proxy`'s `get` trap (without crashing; a
 wildcard `Proxy` prototype returning truthy values for arbitrary keys can
