@@ -16,11 +16,19 @@
 ;;                      its base class (reverse-order shadow propagation; not
 ;;                      `extend-type js/Object`, because master has bug
 ;;                      light-cljs-1238 there; asserted at none and advanced).
-;;   4. `create`      — `specify!` IFn creation on fresh class instances
-;;                      (20,000 instances) and runtime `reify` IFn creation
-;;                      (50,000 values) with `extend-type` live so both
-;;                      `extendType.ifnSubs` and `extendInstance.ifnSp` stay
-;;                      active at none and advanced.
+;;   4. `create`      — `specify!` IFn creation on fresh instances of (i) a
+;;                      class with no IFn, (ii) an IFn-extended class, (iii) a
+;;                      subclass under it, (iv) a deftype, (v) plain `{}` (20,000
+;;                      instances), plus compiled `reify` IFn creation (50,000
+;;                      values) with `extend-type` live at none and advanced;
+;;                      plus full-runtime Node probes (`--probes-only` or when
+;;                      `create` is selected) at 20k/200k `specify!` (all 5
+;;                      target kinds including deftype & defrecord), 50k/200k
+;;                      runtime `makeReify`, heap per kept `makeReify` &
+;;                      `specify!` value (plus own-key count and shared `call`
+;;                      identity checks), and extending 2,000 & 20,000
+;;                      subclasses under one extended class + extending the
+;;                      parent afterwards.
 ;;
 ;; Usage:
 ;;   bb benchmarks/ifn-subclass-cost.bb --base BIN_A --branch BIN_B
@@ -32,6 +40,7 @@
 (ns ifn-subclass-cost
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
+            [cheshire.core]
             [clojure.string :as str]))
 
 (def mac? (str/includes? (System/getProperty "os.name") "Mac"))
@@ -111,10 +120,22 @@
     :let-bind "b sub-obox t l1" :body "(apply b i t)"}])
 
 (def create-cases
-  [{:id "specify-ifn-create"   :n 20000  :warmup 1000
+  [{:id "specify-no-ifn-class" :n 20000 :warmup 1000
     :let-bind nil
     :body "(let [b (specify! (PlainBox. i) IFn (-invoke ([o x] (+ (.-v o) x seed))))] (b 1))"}
-   {:id "reify-ifn-create"     :n 50000  :warmup 2000
+   {:id "specify-ext-class"    :n 20000 :warmup 1000
+    :let-bind nil
+    :body "(let [b (specify! (OverBox. i) IFn (-invoke ([o x] (+ (.-v o) x seed))))] (b 1))"}
+   {:id "specify-ext-sub"      :n 20000 :warmup 1000
+    :let-bind nil
+    :body "(let [b (specify! (SubOverBox. i) IFn (-invoke ([o x] (+ (.-v o) x seed))))] (b 1))"}
+   {:id "specify-deftype"      :n 20000 :warmup 1000
+    :let-bind nil
+    :body "(let [b (specify! (DtIfn. i) IFn (-invoke ([o x] (+ (.-v o) x seed))))] (b 1))"}
+   {:id "specify-plain-obj"    :n 20000 :warmup 1000
+    :let-bind nil
+    :body "(let [b (specify! #js {:v i} IFn (-invoke ([o x] (+ (.-v o) x seed))))] (b 1))"}
+   {:id "reify-ifn-create"     :n 50000 :warmup 2000
     :let-bind nil
     :body "(let [r (reify IFn (-invoke [_ x] (+ i x seed)))] (r 1))"}])
 
@@ -166,19 +187,25 @@
 (defn parse-args [args]
   (loop [[a & more] args
          opts {:rounds 11
+               :probe-rounds 5
                :levels ["none" "advanced"]
                :groups all-group-order
                :scale 1.0
-               :only nil}]
+               :only nil
+               :probes-only false
+               :no-probes false}]
     (cond
       (nil? a) opts
-      (= a "--base")   (recur (rest more) (assoc opts :base (str (fs/absolutize (first more)))))
-      (= a "--branch") (recur (rest more) (assoc opts :branch (str (fs/absolutize (first more)))))
-      (= a "--rounds") (recur (rest more) (assoc opts :rounds (parse-long (first more))))
-      (= a "--levels") (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
-      (= a "--groups") (recur (rest more) (assoc opts :groups (str/split (first more) #",")))
-      (= a "--scale")  (recur (rest more) (assoc opts :scale (parse-double (first more))))
-      (= a "--only")   (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
+      (= a "--base")         (recur (rest more) (assoc opts :base (str (fs/absolutize (first more)))))
+      (= a "--branch")       (recur (rest more) (assoc opts :branch (str (fs/absolutize (first more)))))
+      (= a "--rounds")       (recur (rest more) (assoc opts :rounds (parse-long (first more))))
+      (= a "--probe-rounds") (recur (rest more) (assoc opts :probe-rounds (parse-long (first more))))
+      (= a "--levels")       (recur (rest more) (assoc opts :levels (str/split (first more) #",")))
+      (= a "--groups")       (recur (rest more) (assoc opts :groups (str/split (first more) #",")))
+      (= a "--scale")        (recur (rest more) (assoc opts :scale (parse-double (first more))))
+      (= a "--only")         (recur (rest more) (assoc opts :only (set (str/split (first more) #","))))
+      (= a "--probes-only")  (recur more (assoc opts :probes-only true))
+      (= a "--no-probes")    (recur more (assoc opts :no-probes true))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
 (defn scaled-n [n scale]
@@ -212,8 +239,8 @@
       "(extend-type TrigSub IFn (-invoke ([s x] (+ (.-v s) x seed))))\n"
       "(extend-type TrigBase IFn (-invoke ([b x] (+ (.-v b) x seed)) ([b x y] (+ (.-v b) x y seed))))\n"
       "(when (== (+ ((TrigSub. 1) 2) ((TrigBase. 1) 2 3)) -999) (js/console.log \"unreachable\"))\n")
-    ;; Keep extend-type live in :advanced so extendType.ifnSubs and extendInstance.ifnSp
-    ;; stay active while measuring specify! IFn and runtime reify IFn creation.
+    ;; Keep extend-type live in :advanced while measuring specify! IFn and
+    ;; compiled reify IFn creation across target shapes.
     "create"
     (str
       "(def CreateExt (js/eval \"(class CreateExt { constructor(v) { this.v = v; } })\"))\n"
@@ -308,10 +335,25 @@
       (str head
            "(def PlainBox (js/eval \"(class PlainBox { constructor(v) { this.v = v; } })\"))\n"
            "(def plain-inst (PlainBox. 37))\n" report-fn-src)
-      "specify-ifn-create"
+      "specify-no-ifn-class"
       (str head
            "(def PlainBox (js/eval \"(class PlainBox { constructor(v) { this.v = v; } })\"))\n"
            report-fn-src)
+      "specify-ext-class"
+      (str head
+           "(def OverBox (js/eval \"(class OverBox { constructor(v) { this.v = v; } })\"))\n"
+           "(extend-type OverBox IFn (-invoke ([b x] (+ (.-v b) x seed)) ([b x y] (+ (.-v b) x y seed))))\n"
+           report-fn-src)
+      "specify-ext-sub"
+      (str head
+           "(def box-pair (js/eval \"(function(){ class OverBox { constructor(v) { this.v = v; } } class SubOverBox extends OverBox {} return {OverBox, SubOverBox}; })()\"))\n"
+           "(def OverBox (.-OverBox box-pair))\n(def SubOverBox (.-SubOverBox box-pair))\n"
+           "(extend-type OverBox IFn (-invoke ([b x] (+ (.-v b) x seed)) ([b x y] (+ (.-v b) x y seed))))\n"
+           report-fn-src)
+      "specify-deftype"
+      (str head "(deftype DtIfn [v] IFn (-invoke [_ x] (+ v x seed)))\n" report-fn-src)
+      "specify-plain-obj"
+      (str head report-fn-src)
       "reify-ifn-create"
       (str head report-fn-src)
       ("apply-fn-vec" "apply-fn-list")
@@ -427,18 +469,16 @@
           (throw (ex-info (str "Base binary unexpectedly matched branch probe (" lvl "): " base) {})))))
     results))
 
-;; Black-box probe for `applyFixed` fast path and reverse-order shadowing:
-;; extends a fresh ProbeBase, creates a child with a replaced `.call` without
-;; going through `installMethods`, and calls `(apply fake [1])` (expecting
-;; `:fast-path`, proving no global owner-check flag slowed `applyFixed`). In
-;; group `on`, also verifies that reverse-order `TrigSub`-before-`TrigBase`
-;; propagated a non-enumerable `null` shadow so `(apply (TrigSub. 1) [2 3])`
-;; throws `Invalid arity: 2` while `(apply (TrigBase. 1) [2 3])` returns 7.
+;; Black-box probe for `applyFixed` fast path and reverse-order subclass dispatch:
+;; creates a child of an inline deftype `ProbeDT` with a replaced `.call` and calls
+;; `(apply probe-fake [1])` (expecting `:fast-path`, proving `applyFixed` has no
+;; global owner-check flag). In group `on`, also verifies reverse-order
+;; `TrigSub`-before-`TrigBase` throws `Invalid arity: 2` on `(apply (TrigSub. 1) [2 3])`
+;; while `(apply (TrigBase. 1) [2 3])` returns 7.
 (defn flag-probe-tail [gid]
   (str
-    "(def ProbeBase (js/eval \"(class ProbeBase { constructor(v) { this.v = v; } })\"))\n"
-    "(extend-type ProbeBase IFn (-invoke ([_ x] :fast-path)))\n"
-    "(def probe-fake (js/Object.create (.-prototype ProbeBase)))\n"
+    "(deftype ProbeDT [v] IFn (-invoke [_ x] :fast-path))\n"
+    "(def probe-fake (js/Object.create (.-prototype ProbeDT)))\n"
     "(set! (.-call probe-fake) (fn [_ x] :flag-on))\n"
     (if (= gid "on")
       "(let [r (apply probe-fake [1]) rev (try (apply (TrigSub. 1) [2 3]) :leaked (catch :default e (if (and (= (.-message e) \"Invalid arity: 2\") (= (apply (TrigBase. 1) [2 3]) 7)) :reverse-shadow-ok (.-message e))))] (js/console.log (pr-str [r rev])))\n"
@@ -685,6 +725,211 @@
       (finally
         (fs/delete-tree tmp-dir)))))
 
+(def creation-probe-js
+  "const fs = require('fs'), vm = require('vm');
+const [,, baseFile, branchFile, roundsArg] = process.argv;
+const rounds = Number(roundsArg) || 5;
+const baseSrc = fs.readFileSync(baseFile, 'utf8');
+const branchSrc = fs.readFileSync(branchFile, 'utf8');
+
+function loadRuntime(src) {
+  const ctx = vm.createContext({});
+  const patched = src.replace('return rt.extendInstance', 'globalThis.__rt = rt; return rt.extendInstance');
+  if (patched === src) throw new Error('failed to expose embedded runtime');
+  vm.runInContext(patched, ctx);
+  return { rt: ctx.__rt, ctx };
+}
+
+function makeTargets({rt, ctx}) {
+  const cls = vm.runInContext(`(function(){
+    class NoIfn { constructor(v){ this.v = v; } }
+    class Ext { constructor(v){ this.v = v; } }
+    class Sub extends Ext {}
+    return {NoIfn, Ext, Sub};
+  })()`, ctx);
+  rt.extendType(cls.Ext, [
+    ['IFn', 0, null],
+    ['IFn/-invoke', 2, (s, x) => s.v + x],
+    ['IFn/-invoke', 3, (s, x, y) => s.v + x + y]
+  ]);
+  const DT = rt.makeType(['v'], [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x]], false, null, 'P/DT', null, function (v) { this.v = v; });
+  const Rec = rt.makeType(['v'], [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x]], true, null, 'P/Rec', null, function (v, m, e, h) { this.v = v; this.__meta = m; this.__extmap = e; this.__hash = h; });
+  return { ...cls, DT, Rec, rt, ctx };
+}
+
+function runTimed(fn) {
+  global.gc();
+  const t0 = performance.now();
+  const chk = fn();
+  const ms = performance.now() - t0;
+  return { ms, chk };
+}
+
+const timeSpecs = [
+  ['specify-no-ifn-20k',   20000,  (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.NoIfn(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-no-ifn-200k',  200000, (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.NoIfn(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-ext-20k',      20000,  (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.Ext(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-ext-200k',     200000, (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.Ext(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-sub-20k',      20000,  (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.Sub(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-sub-200k',     200000, (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.Sub(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-deftype-20k',  20000,  (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.DT(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-deftype-200k', 200000, (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.DT(i),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-record-20k',   20000,  (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.Rec(i,null,null,null),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-record-200k',  200000, (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance(new s.Rec(i,null,null,null),[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-plain-20k',    20000,  (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance({v:i},[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['specify-plain-200k',   200000, (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.extendInstance({v:i},[['IFn',0,null],['IFn/-invoke',2,(x,y)=>x.v+y]],true); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['makeReify-50k',        50000,  (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.makeReify([['IFn',0,null],['IFn/-invoke',2,(_x,y)=>i+y]]); a=(a+o.call(null,1))&0x3fffffff; } return a; }],
+  ['makeReify-200k',       200000, (s, n) => { let a=0; for (let i=0;i<n;i++){ const o=s.rt.makeReify([['IFn',0,null],['IFn/-invoke',2,(_x,y)=>i+y]]); a=(a+o.call(null,1))&0x3fffffff; } return a; }]
+];
+
+// Warmup once per runtime
+{
+  const wb = makeTargets(loadRuntime(baseSrc)), wc = makeTargets(loadRuntime(branchSrc));
+  for (const [, , fn] of timeSpecs) { fn(wb, 500); fn(wc, 500); }
+}
+
+const timeSamples = {};
+for (const [id] of timeSpecs) timeSamples[id] = { base: [], branch: [] };
+for (const id of ['extend-subs-2k', 'extend-parent-after-2k', 'extend-subs-20k', 'extend-parent-after-20k']) {
+  timeSamples[id] = { base: [], branch: [] };
+}
+
+for (let r = 0; r < rounds; r++) {
+  const order = r % 2 === 0 ? [['base', baseSrc], ['branch', branchSrc]] : [['branch', branchSrc], ['base', baseSrc]];
+  for (const [id, n, fn] of timeSpecs) {
+    for (const [who, src] of order) {
+      const s = makeTargets(loadRuntime(src));
+      const { ms } = runTimed(() => fn(s, n));
+      timeSamples[id][who].push(ms);
+    }
+  }
+  for (const [label, n] of [['2k', 2000], ['20k', 20000]]) {
+    for (const [who, src] of order) {
+      const { rt, ctx } = loadRuntime(src);
+      const { Anc, mkSub } = vm.runInContext(`(function(){ class Anc { constructor(v){ this.v=v; } } return { Anc, mkSub: () => class extends Anc {} }; })()`, ctx);
+      rt.extendType(Anc, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x], ['IFn/-invoke', 3, (s, x, y) => s.v + x + y]]);
+      const subs = Array.from({length: n}, () => mkSub());
+      const subR = runTimed(() => {
+        for (let i = 0; i < n; i++) rt.extendType(subs[i], [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x]]);
+        return subs.length;
+      });
+      const parR = runTimed(() => {
+        rt.extendType(Anc, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => s.v + x + 1], ['IFn/-invoke', 4, (s, x, y, z) => s.v + x + y + z]]);
+        return 1;
+      });
+      timeSamples['extend-subs-' + label][who].push(subR.ms);
+      timeSamples['extend-parent-after-' + label][who].push(parR.ms);
+    }
+  }
+}
+
+function measureHeap(src, kind, count) {
+  const s = makeTargets(loadRuntime(src));
+  global.gc(); global.gc();
+  const h0 = process.memoryUsage().heapUsed;
+  const keep = new Array(count);
+  if (kind === 'makeReify') {
+    for (let i = 0; i < count; i++) keep[i] = s.rt.makeReify([['IFn', 0, null], ['IFn/-invoke', 2, (_x, y) => y]]);
+  } else if (kind === 'specify-ext') {
+    for (let i = 0; i < count; i++) keep[i] = s.rt.extendInstance(new s.Ext(i), [['IFn', 0, null], ['IFn/-invoke', 2, (x, y) => x.v + y]], true);
+  } else if (kind === 'specify-plain') {
+    for (let i = 0; i < count; i++) keep[i] = s.rt.extendInstance({v: i}, [['IFn', 0, null], ['IFn/-invoke', 2, (x, y) => x.v + y]], true);
+  }
+  global.gc(); global.gc();
+  const h1 = process.memoryUsage().heapUsed;
+  const keys = Object.getOwnPropertyNames(keep[0]).length;
+  const sharedCall = keep[0].call === keep[1].call;
+  const sampleVal = keep[count - 1].call(null, 1);
+  return { bytesPerVal: (h1 - h0) / count, mb: (h1 - h0) / 1e6, keys, sharedCall, sampleVal };
+}
+
+const heapResults = {};
+for (const kind of ['makeReify', 'specify-ext', 'specify-plain']) {
+  const bs = [], cs = [];
+  let bMeta, cMeta;
+  for (let r = 0; r < 3; r++) {
+    const ord = r % 2 === 0 ? ['base', 'branch'] : ['branch', 'base'];
+    for (const who of ord) {
+      const res = measureHeap(who === 'base' ? baseSrc : branchSrc, kind, 100000);
+      if (who === 'base') { bs.push(res.bytesPerVal); bMeta = res; }
+      else { cs.push(res.bytesPerVal); cMeta = res; }
+    }
+  }
+  heapResults[kind] = { base: bs, branch: cs, bKeys: bMeta.keys, cKeys: cMeta.keys, bShared: bMeta.sharedCall, cShared: cMeta.sharedCall };
+}
+
+console.log(JSON.stringify({ timeSamples, heapResults }));
+")
+
+(defn run-creation-probes! [tmp-dir base-bin branch-bin probe-rounds]
+  (let [src-dir (fs/path tmp-dir "cprobe-src")
+        _ (fs/create-dirs (fs/path src-dir "cprobe"))
+        _ (spit (str (fs/path src-dir "cprobe" "rt.cljs"))
+                "(ns cprobe.rt)\n(specify! #js {} IFn (-invoke ([_ x] x)))\n")
+        base-rt (fs/path tmp-dir "cprobe-base-rt.js")
+        branch-rt (fs/path tmp-dir "cprobe-branch-rt.js")
+        runner-js (fs/path tmp-dir "cprobe-runner.js")
+        _ (compile-ns! base-bin src-dir "cprobe.rt" "none" base-rt)
+        _ (compile-ns! branch-bin src-dir "cprobe.rt" "none" branch-rt)
+        _ (spit (str runner-js) creation-probe-js)
+        load0 (load-average)
+        _ (log (format "Running full-runtime Node creation/heap/subclass probes (%d alternated rounds, load %.2f)..."
+                       probe-rounds (first load0)))
+        res (process/sh "node" "--expose-gc" (str runner-js) (str base-rt) (str branch-rt) (str probe-rounds))
+        load1 (load-average)]
+    (when-not (zero? (:exit res))
+      (throw (ex-info (str "Creation probes failed:\n" (:err res) "\n" (:out res)) {})))
+    (let [data (cheshire.core/parse-string (str/trim (:out res)) true)
+          ts (:timeSamples data)
+          hr (:heapResults data)
+          order [:specify-no-ifn-20k :specify-no-ifn-200k
+                 :specify-ext-20k :specify-ext-200k
+                 :specify-sub-20k :specify-sub-200k
+                 :specify-deftype-20k :specify-deftype-200k
+                 :specify-record-20k :specify-record-200k
+                 :specify-plain-20k :specify-plain-200k
+                 :makeReify-50k :makeReify-200k
+                 :extend-subs-2k :extend-subs-20k
+                 :extend-parent-after-2k :extend-parent-after-20k]]
+      (println (format "## Full-runtime Node creation, heap, and subclass probes (%d alternated rounds, unreserved load %.2f -> %.2f)"
+                       probe-rounds (first load0) (first load1)))
+      (println)
+      (println "| Probe | Base ms (min-max) | Branch ms (min-max) | Branch/Base |")
+      (println "|---|---:|---:|---:|")
+      (doseq [k order]
+        (let [b0 (stats (get-in ts [k :base]))
+              b1 (stats (get-in ts [k :branch]))
+              ratio (/ (:median b1) (:median b0))]
+          (println (format "| `%s` | `%.2f (%.2f-%.2f)` | `%.2f (%.2f-%.2f)` | %.3fx |"
+                           (name k) (:median b0) (:min b0) (:max b0)
+                           (:median b1) (:min b1) (:max b1) ratio))))
+      (println)
+      (println "| Linearity check | Base scale | Branch scale | Expected |")
+      (println "|---|---:|---:|---:|")
+      (doseq [[lbl lo hi exp] [["specify-no-ifn 200k/20k" :specify-no-ifn-20k :specify-no-ifn-200k "10x"]
+                               ["specify-ext 200k/20k"    :specify-ext-20k    :specify-ext-200k    "10x"]
+                               ["specify-sub 200k/20k"    :specify-sub-20k    :specify-sub-200k    "10x"]
+                               ["specify-deftype 200k/20k" :specify-deftype-20k :specify-deftype-200k "10x"]
+                               ["specify-record 200k/20k" :specify-record-20k :specify-record-200k "10x"]
+                               ["specify-plain 200k/20k"  :specify-plain-20k  :specify-plain-200k  "10x"]
+                               ["makeReify 200k/50k"      :makeReify-50k      :makeReify-200k      "4x"]
+                               ["extend-subs 20k/2k"      :extend-subs-2k     :extend-subs-20k     "10x"]]]
+        (let [bs (/ (:median (stats (get-in ts [hi :base]))) (:median (stats (get-in ts [lo :base]))))
+              cs (/ (:median (stats (get-in ts [hi :branch]))) (:median (stats (get-in ts [lo :branch]))))]
+          (println (format "| %s | %.2fx | %.2fx | %s |" lbl bs cs exp))))
+      (println)
+      (println "| Kept-value heap (100,000 values) | Base B/val (min-max) | Branch B/val (min-max) | Ratio | Own keys (base vs branch) | Shared `call` (base vs branch) |")
+      (println "|---|---:|---:|---:|---|---|")
+      (doseq [k [:makeReify :specify-ext :specify-plain]]
+        (let [e (get hr k)
+              b0 (stats (:base e))
+              b1 (stats (:branch e))]
+          (println (format "| `%s` | `%.1f (%.1f-%.1f)` | `%.1f (%.1f-%.1f)` | %.3fx | %d vs %d | %s vs %s |"
+                           (name k) (:median b0) (:min b0) (:max b0)
+                           (:median b1) (:min b1) (:max b1) (/ (:median b1) (:median b0))
+                           (:bKeys e) (:cKeys e) (:bShared e) (:cShared e)))))
+      (println))))
+
 (let [opts (parse-args *command-line-args*)
       group-cases (vec
                     (for [gid (:groups opts)
@@ -695,4 +940,16 @@
                                      (:cases g))]
                           :when (seq cs)]
                       [gid cs]))]
-  (run-compare! opts group-cases))
+  (if (:probes-only opts)
+    (let [tmp-dir (fs/create-temp-dir {:prefix "light-cljs-ifnsub-probes-"})]
+      (try
+        (verify-embedded-runtime! tmp-dir (:base opts) (:branch opts))
+        (run-creation-probes! tmp-dir (:base opts) (:branch opts) (:probe-rounds opts))
+        (finally (fs/delete-tree tmp-dir))))
+    (do
+      (run-compare! opts group-cases)
+      (when (and (not (:no-probes opts)) (some #(= "create" (first %)) group-cases))
+        (let [tmp-dir (fs/create-temp-dir {:prefix "light-cljs-ifnsub-probes-"})]
+          (try
+            (run-creation-probes! tmp-dir (:base opts) (:branch opts) (:probe-rounds opts))
+            (finally (fs/delete-tree tmp-dir))))))))

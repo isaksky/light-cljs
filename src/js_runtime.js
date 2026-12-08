@@ -12124,11 +12124,8 @@
   //@unit coreProtocolImplementation requires: builtinCoreImplementation, coreProtocolNames,
   //@ directMethod, protocolMasks
   function coreProtocolImplementation(protocol, value) {
-    const name = coreProtocolNames.get(protocol);
-    const mask = protocolMasks.get(name);
-    if (mask && (value?.[mask[0]] & mask[1])) return true;
-    if (name && directMethod(value, name, 0)) return true;
-    return builtinCoreImplementation(protocol, value);
+    let name = coreProtocolNames.get(protocol), mask = protocolMasks.get(name);
+    return !!(mask && value?.[mask[0]] & mask[1] || name && directMethod(value, name, 0) || builtinCoreImplementation(protocol, value));
   }
   //@unit builtinCoreImplementation requires: ASeq, aseqValue, associativeValue, atomValue,
   //@ chunkedSeqValue, chunkValue, cloneablePayload, collectionValue, comparableValue, countedValue,
@@ -13747,8 +13744,7 @@
   };
   //@unit storeNativeProtocols
   // The core protocols of `protocolMethodInfo`'s `kinds`.
-  const storeNativeProtocols = new Set(["ISeqable", "ISeq", "INext", "IMeta", "ILookup", "ISequential", "IVector", "IMap", "ISet",
-    "Fn", "ICollection", "IList", "IChunkedSeq"]);
+  const storeNativeProtocols = new Set("ISeqable ISeq INext IMeta ILookup ISequential IVector IMap ISet Fn ICollection IList IChunkedSeq".split(" "));
   //@unit protocolMethodInfo requires: coreProtocolNames, coreProtocolsByName,
   //@ nativeImplementations, protocolMasks, protocolSlot, storeNativeProtocols
   // The protocol of a key's text, which a resolved key (`methodKey`) keeps as its
@@ -13766,7 +13762,7 @@
     // seq's `cell` or `view`, which every value of its class holds alike
     // (light-cljs-1070). Not `countedValue`, `indexedValue` and the others
     // that read an indexed seq's `view`, which differs within its class.
-    const kinds = storeNativeProtocols.has(name) ? Array(128).fill(undefined) : null;
+    const kinds = storeNativeProtocols.has(name) ? Array(128).fill() : null;
     return {protocol, name, mask: protocolMasks.get(name), marker: name && protocolSlot(name, 0), native: nativeImplementations.get(protocol), kinds};
   }
   //@unit extendedMethod requires: demandMethod, extendedDeclared, hostSatisfies, keyMethod,
@@ -13834,7 +13830,7 @@
     if (!direct && !(fn ? !(mask && value[mask[0]]) && hostSatisfies(info, value) : satisfies(protocol, value))) return undefined;
     return extendedDeclared(value, key, arity, keyMethod(value, key, arity));
   }
-  //@unit extendedDeclared requires: IMeta, protocolHooks, protocolMethodInfo
+  //@unit extendedDeclared requires: IMeta, noMethod, protocolHooks, protocolMethodInfo
   // The rest of `extendedMethod` once the value is in the key's protocol, given
   // the `method` its slot held: that, else one `extend-type` gave, else
   // nothing where the protocol is native to the value, else an error. A
@@ -13844,7 +13840,7 @@
     if (method) return method;
     const info = key.info || (key.info = protocolMethodInfo(key.key));
     if (info.protocol === IMeta && typeof value === "function") return undefined;
-    if (!info.native?.(value)) throw new Error("No protocol method " + key.key + " defined for this value");
+    if (!info.native?.(value)) noMethod(key.key);
     return undefined;
   }
   //@unit ownProtocol requires: keyMarker
@@ -13996,7 +13992,8 @@
   // method (user protocols carry a namespace slash or pre-baked slot and never
   // alter core collection/seq fields).
   function isCoreExtension(methods) {
-    for (let e of methods) {
+    for (let i = 0; i < methods.length; i++) {
+      let e = methods[i];
       if (typeof e[3] === "string") continue;
       let k = typeof e[0] === "string" ? e[0] : protocolKeys.get(e[0]), s;
       if (typeof k !== "string" || k.startsWith("cljs.core/") || (e[1] ? (s = k.indexOf("/")) >= 0 && k.indexOf("/", s + 1) < 0 : !k.includes("/"))) return true;
@@ -14059,7 +14056,7 @@
   function markCoreTarget(t, methods, patch) {
     let k = t?.cljs$lang$kind$$LKEY, o = t === Object.prototype;
     if ((o || k !== undefined && (tabledKind(k) || !hostExt.seq && (k === 31 || k === 32))) && isCoreExtension(methods)) fieldComparisons.on = false;
-    if (o || [String, Number, Boolean, Symbol, BigInt].some(C => t === C.prototype)) {
+    if (o || t === String.prototype || t === Number.prototype || t === Boolean.prototype || t === Symbol.prototype || t === BigInt.prototype) {
       let set = (x, p, v) => patch ? patch(x, p, {value: v, writable: true, configurable: true, enumerable: true}) : (x[p] = v);
       for (let [p, v] of [["p0", -1], ["p1", -1], ["fn", true], ["seq", true]]) set(hostExt, p, v);
       if (o && (!patch || !hostExt.imeta.on)) set(hostExt.imeta, "on", true);
@@ -14097,8 +14094,8 @@
     }
     if (typeof target !== "function" || target.prototype == null) throw new TypeError("extend-type requires a type constructor");
     let p = target.prototype, owned = markCoreTarget(p, methods, pd), last = methods.at(-1), strict = p.cljs$lang$kind$$LKEY == null;
-    installMethods(p, methods, s => markSeqSlot(s, owned), (calls, variadic, ks, min) => {
-      let one = !variadic && ks.length === 1, k = +ks[0], fn = variadic || calls[k],
+    installMethods(p, methods, s => markSeqSlot(s, owned), (calls, variadic, ks) => {
+      let one = !variadic && ks.length === 1, k = +ks[0], fn = variadic || calls[k], min = variadic && variadic.cljs$lang$maxFixedArity - 1,
         call = !ks.length || one && !strict
           ? function (_s, ...a) { return fn.call(this, this, ...a); }
           : one
@@ -14120,7 +14117,7 @@
   //@ protocolKeys, protocolSentinel, protocolSlot
   function installMethods(value, methods, onSlot, ext) {
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
-    const transaction = declarationJournal, desc = (v, e) => ({value: v, writable: true, configurable: true, enumerable: !!e}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
+    const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
     // A protocol method's or marker's entry is its slot alone: at
     // `:advanced` a program protocol's entry names its slot in place of its
     // key (a method's holds a slash) or as its fourth item. Only the
@@ -14168,7 +14165,7 @@
         invokes[arity - 1] = fourth ?? method;
       }
     }
-    let patch = (k, v, e) => patchDeclaration(value, k, desc(v, e));
+    let patch = (k, v, e) => patchDeclaration(value, k, e ? {...desc(v), enumerable: true} : desc(v));
     for (let [key, entries] of impls) {
       let variadic = objVars.get(key),
         single = !variadic && entries.size === 1 ? entries.values().next().value : null,
@@ -14187,18 +14184,21 @@
     let ks = Object.keys(calls);
     if ((fixed = ks.length) || variadic) {
       ifnValues.set(value, calls);
-      ext && patch("ifn$LKEY", calls);
-      let pre = "cljs$core$IFn$_invoke$arity$", max = variadic?.cljs$lang$maxFixedArity, min = max - 1, call = ifnPrototype.call, make;
-      if (typeof ext === "function") [call, make] = ext(calls, variadic, ks, min);
+      let pre = "cljs$core$IFn$_invoke$arity$", call = ifnPrototype.call, make;
+      if (ext) {
+        patch("ifn$LKEY", calls);
+        if (typeof ext === "function") [call, make] = ext(calls, variadic, ks);
+      }
       if (variadic) {
-        ifnVariadics.set(calls, [variadic, min]);
+        let max = variadic.cljs$lang$maxFixedArity;
+        ifnVariadics.set(calls, [variadic, max - 1]);
         if (!make) call = fixed ? function (_s, ...a) { return ifnPrototype.call.call(this, _s, ...a); } : variadic;
         Object.assign(call, {cljs$lang$maxFixedArity: max, cljs$lang$applyTo: variadic.cljs$lang$applyTo, cljs$core$IFn$_invoke$arity$variadic: variadic.cljs$core$IFn$_invoke$arity$variadic});
         for (let a of ks) call[pre + (+a + 1)] = calls[a];
       }
       patch("call", call);
       patch("apply", ifnPrototype.apply);
-      if (value !== Object.prototype) for (let a of Object.keys(invokes)) patch(pre + a, ifnInvokeEntry(invokes[a], make), 1);
+      if (!ext || value !== Object.prototype) for (let a of Object.keys(invokes)) patch(pre + a, ifnInvokeEntry(invokes[a], make), 1);
     }
     protocolImplementations.set(value, impls);
     return value;
