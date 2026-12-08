@@ -952,11 +952,13 @@ appear callable to `ifn?`), and null-prototype objects (`Object.create(null)`)
 inherit no prototype `IFn` (including `Object.prototype`); (3) because
 `Object.prototype` omits `arity$N` (including `arity$21`), a 21-arity fixed
 `extend-type js/Object IFn` does not pack arguments 21..N into a 21st array
-argument under `apply` (variadic `extend-type js/Object IFn` handles 21+
-arguments normally), and a `Var` holding a non-variadic 21-arity `deftype`
-after `extend-type js/Object IFn` dispatches `>20`-arg `apply` through
-`varPrototype.call` rather than `arity$21`; (4) re-extending a class with fewer
-`IFn` arities leaves the old guarded `arity$N` slot on the prototype, where it
+argument under `apply` (throwing `Invalid arity: N`; variadic
+`extend-type js/Object IFn` handles 21+ arguments normally), and direct JS
+`.apply` on a `Var` holding a non-variadic 21-arity `deftype` after a non-21-arity
+`extend-type js/Object IFn` dispatches through `varPrototype.call` rather than
+`arity$21` (ClojureScript `apply` unwraps the `Var` in `applySlow` and still packs);
+(4) re-extending a class with fewer
+`IFn` arities leaves the old guarded `arity$N` own property on the prototype, where it
 defers to the new `call` and throws `Invalid arity: N`. By contrast, `deftype`, `defrecord`,
 `reify`, `specify!`, and `extend-type` on a `deftype` keep the unchecked
 single-arity rule; a JavaScript class that subclasses a `deftype` therefore
