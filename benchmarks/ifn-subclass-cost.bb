@@ -32,8 +32,8 @@
 ;;
 ;; Usage:
 ;;   bb benchmarks/ifn-subclass-cost.bb --base BIN_A --branch BIN_B
-;;      [--rounds 11] [--levels none,advanced] [--groups off,reify-array,on]
-;;      [--scale 1.0] [--only id1,id2]
+;;      [--rounds 11] [--levels none,advanced] [--groups off,reify-array,on,create]
+;;      [--scale 1.0] [--only id1,id2] [--probes-only | --no-probes | --guard-probes]
 ;;
 ;; Never waits for a quiet machine: records the 1-minute load average before and
 ;; after every phase so all figures are labelled unreserved.
@@ -1022,7 +1022,15 @@ console.log(JSON.stringify({ timeSamples, heapResults }));
                                      id n (cell :iso) (cell :mix-fwd) (cell :mix-rev)))))
                 (println)))))]
     (try
-      (verify-embedded-runtime! tmp base-bin branch-bin)
+      (let [probe (verify-embedded-runtime! tmp base-bin branch-bin)
+            base-sha (sha256-file base-bin)
+            branch-sha (sha256-file branch-bin)]
+        (println (format "Base: %s (SHA-256 %s)" base-bin base-sha))
+        (println (format "Branch: %s (SHA-256 %s)" branch-bin branch-sha))
+        (doseq [lvl ["none" "advanced"]]
+          (println (format "Embedded-runtime probe (%s): base=%s | branch=%s"
+                           lvl (get-in probe [lvl :base]) (get-in probe [lvl :branch]))))
+        (println))
       (let [p1-specs [{:id "call-0" :n 400000 :w 20000 :letb "b obox" :body "(b)"}
                       {:id "call-1" :n 400000 :w 20000 :letb "b obox" :body "(b i)"}
                       {:id "call-2" :n 400000 :w 20000 :letb "b obox" :body "(b i 2)"}
