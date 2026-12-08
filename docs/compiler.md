@@ -917,7 +917,47 @@ without throwing: missing fixed parameters receive JavaScript `undefined` (both
 throws `Invalid arity: N` (counting caller arguments, excluding the receiver)
 when called with any other argument count, both as `(-invoke x ...)` and, when
 the host value is callable directly (such as a JavaScript class), as `(x ...)`,
-through `apply`, `partial`, and `map`. By contrast, `deftype`, `defrecord`,
+through `apply`, `partial`, and `map`. Subclasses of an extended JavaScript
+class (across multi-level prototype chains, including `Object.create(proto)`
+chains, null-prototype classes, instances created before extension, and
+subclasses of `Array`, `Date`, `Map`, `Error`, and `Function`) inherit its
+`IFn` dispatch across direct call, `-invoke`, `apply`, `partial`, `map`,
+`ifn?`, `satisfies?`, and `implements?` (with `fn?` remaining `false` unless
+`Fn` is extended or the value is a JavaScript function). Nearest-prototype
+overrides win regardless of extension order (including all six orders of a
+three-level chain, `specify!` before or after `extend-type`, re-extension on
+reload, and `Object.setPrototypeOf` after extension): `extend-type` installs a
+non-enumerable `ifn$LKEY` dispatch table, a unique per-prototype `call`
+closure, and `this.call === call`-guarded `cljs$core$IFn$_invoke$arity$N`
+entries on the target prototype (all journaled via `patchDeclaration` for exact
+transaction rollback), so any subclass override, `specify!` override, or reload
+defers inherited arity slots to `this.call` without writing shadow properties
+or retaining a descendant registry. `specify!`, `reify`, and `makeReify` keep
+their exact own keys and shared `ifnPrototype.call` with no per-instance
+tracking. `extend-type js/Object IFn` omits `cljs$core$IFn$_invoke$arity$N` on
+`Object.prototype` (installing only four non-enumerable keys: the `IFn` marker,
+`ifn$LKEY`, `call`, and `apply`), so `apply` and `-invoke` on plain functions,
+maps, sets, and vectors continue to dispatch to the value itself while values
+without their own `IFn` (such as plain `deftype`s or `js/Error`) reach
+`Object`'s `IFn`. Limits: (1) inline `deftype` and `defrecord` `IFn`
+definitions keep unguarded `arity$N` slots and shared `ifnPrototype.call`, so
+`specify!` dropping an arity on an instance of a multi-arity inline `deftype`
+still dispatches that dropped arity to the `deftype`'s slot under `apply`
+(classes and types extended via `extend-type` guard their slots and agree);
+(2) `ifnMethods` reads `Object.getPrototypeOf(v)?.ifn$LKEY`, so a value
+`Proxy`'s `get` trap is never invoked with `ifn$LKEY`, whereas an object whose
+*prototype* is a `Proxy` invokes that `Proxy`'s `get` trap (without crashing; a
+wildcard `Proxy` prototype returning truthy values for arbitrary keys can
+appear callable to `ifn?`), and null-prototype objects (`Object.create(null)`)
+inherit no prototype `IFn` (including `Object.prototype`); (3) because
+`Object.prototype` omits `arity$N` (including `arity$21`), a 21-arity fixed
+`extend-type js/Object IFn` does not pack arguments 21..N into a 21st array
+argument under `apply` (variadic `extend-type js/Object IFn` handles 21+
+arguments normally), and a `Var` holding a non-variadic 21-arity `deftype`
+after `extend-type js/Object IFn` dispatches `>20`-arg `apply` through
+`varPrototype.call` rather than `arity$21`; (4) re-extending a class with fewer
+`IFn` arities leaves the old guarded `arity$N` slot on the prototype, where it
+defers to the new `call` and throws `Invalid arity: N`. By contrast, `deftype`, `defrecord`,
 `reify`, `specify!`, and `extend-type` on a `deftype` keep the unchecked
 single-arity rule; a JavaScript class that subclasses a `deftype` therefore
 stays unchecked too, because the check tests for an inherited `cljs$lang$kind`.
