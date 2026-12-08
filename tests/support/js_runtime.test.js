@@ -5960,6 +5960,37 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.ok(realized <= 3, `expected lazy tail to realize <= 3 items, got ${realized}`);
   }
 
+  // specify! on prototypes (including after extendType and Object.create(specified))
+  // plus transaction rollback of extendType over a specify!-ed prototype.
+  {
+    class PB { constructor(v) { this.v = v; } }
+    class PS extends PB {}
+    class PS2 extends PS {}
+    rt.extendType(PB, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['pb-ext', s.v, x]]]);
+    rt.extendInstance(PS.prototype, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['ps-spec', s.v, x]]], true);
+    assert.deepEqual(new PS(1).call(null, 9), ['ps-spec', 1, 9]);
+    rt.extendInstance(PB.prototype, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['pb-spec', s.v, x]]], true);
+    assert.deepEqual(new PB(2).call(null, 8), ['pb-spec', 2, 8]);
+    // Subclass PS2 inherits PB.prototype's updated ifn$LKEY when PS doesn't shadow it:
+    class PBOnlySub extends PB {}
+    assert.deepEqual(new PBOnlySub(3).call(null, 7), ['pb-spec', 3, 7]);
+    // Transaction rollback of extendType over a specify!-ed prototype restores specify! dispatch.
+    class PR { constructor(v) { this.v = v; } }
+    rt.extendInstance(PR.prototype, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['pr-spec', s.v, x]]], true);
+    const tx = rt.declarationTransaction(() => rt.extendType(PR, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['pr-ext', s.v, x]]]), true);
+    assert.deepEqual(new PR(4).call(null, 6), ['pr-ext', 4, 6]);
+    rt.applyDeclarationPatches(tx.patches, false);
+    assert.deepEqual(new PR(4).call(null, 6), ['pr-spec', 4, 6]);
+    rt.applyDeclarationPatches(tx.patches, true);
+    assert.deepEqual(new PR(4).call(null, 6), ['pr-ext', 4, 6]);
+    // Object.create of a specify!-ed plain object works for direct call and ifn?.
+    const spProto = rt.extendInstance({v: 5}, [['IFn', 0, null], ['IFn/-invoke', 2, (s, x) => ['sp-p', s.v, x]]], true);
+    const spChild = Object.create(spProto);
+    assert.equal(c.isIFn(spChild), true);
+    assert.deepEqual(spChild.call(null, 10), ['sp-p', 5, 10]);
+    assert.deepEqual(c.apply(spChild, c.vector(10)), ['sp-p', 5, 10]);
+  }
+
   // Regression: zero WeakRefs created for specify!, makeReify, or subclass extendType,
   // and linear O(N) extension for 2,000 subclasses under one extended ancestor.
   {

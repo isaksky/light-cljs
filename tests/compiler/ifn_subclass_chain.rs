@@ -1056,7 +1056,22 @@ fn object_ifn_21_arity_var_apply_and_instance_set_prototype_limits_at_every_leve
           (-invoke ([_ a & more] [:obj-var a (count more) (last more)])))
         (def obj-var-pin (app #js {} (range 1 26)))
 
-        (pr-str [pre-reproto mid-reproto post-reproto wild-ifn var-before obj21-pin var-after-1arity obj-var-pin])"##),
-        "\"[[[:a1 5 1] [:a2 5 1 2]] [true [:b1 5 1] [:b1 5 1] [:b1 5 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [false] true [[9 true 5] [9 true 5]] [[:err \\\"Error\\\" \\\"Invalid arity: 25\\\"] false] [[9 true 5] [9 false 21]] [:obj-var 1 24 25]]\"\n"
+        ;; specify! directly on a prototype (including Var.prototype, Base.prototype /
+        ;; Sub.prototype after extend-type, and Object.create of a specified object).
+        (def sp-proto-cs
+          (js/eval "(function () { class PB { constructor(v) { this.v = v; } } class PS extends PB {} return {PB, PS}; })()"))
+        (def PB (.-PB sp-proto-cs))
+        (def PS (.-PS sp-proto-cs))
+        (extend-type PB IFn (-invoke ([s x] [:pb-ext (.-v s) x])))
+        (specify! (.-prototype PS) IFn (-invoke ([s x] [:ps-spec (.-v s) x])))
+        (def ps-spec-res [(ifn? (PS. 3)) ((PS. 3) 9) (app (PS. 3) [9])])
+        (specify! (.-prototype PB) IFn (-invoke ([s x] [:pb-spec (.-v s) x])))
+        (def pb-spec-res [(ifn? (PB. 4)) ((PB. 4) 8) (app (PB. 4) [8])])
+        (def sp-obj (specify! #js {:v 6} IFn (-invoke ([s x] [:sp-obj (.-v s) x]))))
+        (def sp-child (js/Object.create sp-obj))
+        (def sp-child-res [(ifn? sp-child) (sp-child 7) (app sp-child [7])])
+
+        (pr-str [pre-reproto mid-reproto post-reproto wild-ifn var-before obj21-pin var-after-1arity obj-var-pin ps-spec-res pb-spec-res sp-child-res])"##),
+        "\"[[[:a1 5 1] [:a2 5 1 2]] [true [:b1 5 1] [:b1 5 1] [:b1 5 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [false] true [[9 true 5] [9 true 5]] [[:err \\\"Error\\\" \\\"Invalid arity: 25\\\"] false] [[9 true 5] [9 false 21]] [:obj-var 1 24 25] [true [:ps-spec 3 9] [:ps-spec 3 9]] [true [:pb-spec 4 8] [:pb-spec 4 8]] [true [:sp-obj 6 7] [:sp-obj 6 7]]]\"\n"
     );
 }
