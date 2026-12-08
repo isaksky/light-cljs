@@ -722,10 +722,11 @@ fn null_shadow_agreement_visibility_and_reextension_at_every_level() {
           (-invoke ([this a] [:s1-drop (.-v this) a])))
         (def drop-check
           [(s :x) (err-info #(s 1 2 3 4 5)) (err-info #(-invoke s 1 2 3 4 5)) (err-info #(app s [1 2 3 4 5]))
-           (g :x) (err-info #(app g [1 2 3 4 5]))])
+           (g :x) (err-info #(app g [1 2 3 4 5]))
+           (js/Object.prototype.hasOwnProperty.call (.-prototype Sub) k5)])
 
         (pr-str [shadowed-check sp-check reext-check drop-check])"##),
-        "\"[[[true false [:s1 7 :x] [:s1 7 :x] [:s1 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true true] [true false [:s1 8 :x] [:s1 8 :x] [:s1 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true true]] [true false [:sp1 9 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true] [[[:s1-new 7 :x] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s5-new 7 1 5] [:s5-new 7 1 5] [:s5-new 7 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]] [[:s1-new 8 :x] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s5-new 8 1 5] [:s5-new 8 1 5] [:s5-new 8 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]]] [[:s1-drop 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:s1-drop 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"]]]\"\n"
+        "\"[[[true false [:s1 7 :x] [:s1 7 :x] [:s1 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true true] [true false [:s1 8 :x] [:s1 8 :x] [:s1 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true true]] [true false [:sp1 9 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 2\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true true true true true true] [[[:s1-new 7 :x] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s2-new 7 :x :y] [:s5-new 7 1 5] [:s5-new 7 1 5] [:s5-new 7 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]] [[:s1-new 8 :x] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s2-new 8 :x :y] [:s5-new 8 1 5] [:s5-new 8 1 5] [:s5-new 8 1 5] [:err \\\"Error\\\" false \\\"Invalid arity: 3\\\"]]] [[:s1-drop 7 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] [:s1-drop 8 :x] [:err \\\"Error\\\" false \\\"Invalid arity: 5\\\"] true]]\"\n"
     );
 }
 
@@ -994,5 +995,68 @@ fn six_orders_builtin_subclasses_object_create_proxy_protos_and_lazy_counts_at_e
            [lv-res (<= lv-count 3) lv-25-res]
            [kb-keys ks-keys shared-call-ok]])"##),
         "\"[true [[:h1 1 9] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"] [:h2 2 9 10] [:err \\\"Error\\\" \\\"Invalid arity: 1\\\"]] [[true false 42 99 42 [:err \\\"Error\\\" \\\"Invalid arity: 0\\\"]] [true false [:e \\\"boom\\\"] [:e \\\"boom\\\"] [:e \\\"boom\\\"] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [true true [:sf1 \\\"fn2\\\" 1] [:sf2 \\\"fn2\\\" 1 2] [:sf2 \\\"fn2\\\" 1 2]]] [[:sf2-only \\\"fn2\\\" 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [true [:h1 77 5] [:h1 77 5] [:h1 77 5] true [:h1 88 6] [:h1 88 6] false true false false [:pp 9]] [[5 10 11] true [5 1 2]] [[\\\"<keyed>\\\" \\\"<keyed>\\\" \\\"apply\\\" \\\"call\\\" \\\"cljs$core$IFn$_invoke$arity$1\\\" \\\"cljs$core$IFn$_invoke$arity$2\\\"] [\\\"<keyed>\\\" \\\"<keyed>\\\" \\\"apply\\\" \\\"call\\\" \\\"cljs$core$IFn$_invoke$arity$1\\\"] [true true true]]]\"\n"
+    );
+}
+
+#[test]
+fn object_ifn_21_arity_var_apply_and_instance_set_prototype_limits_at_every_level() {
+    assert_eq!(
+        run(r##"
+        (defn err-msg [f]
+          (try (f) (catch :default e [:err (.-name e) (.-message e)])))
+        (def app (if (= (.-length js/process.argv) 999) list apply))
+
+        ;; Instance-level Object.setPrototypeOf after extension agrees across call/-invoke/apply/ifn?.
+        (def cs (js/eval "(function () { class A { constructor(v) { this.v = v; } } class B { constructor(v) { this.v = v; } } return {A, B}; })()"))
+        (def A (.-A cs))
+        (def B (.-B cs))
+        (extend-type A IFn (-invoke ([s x] [:a1 (.-v s) x]) ([s x y] [:a2 (.-v s) x y])))
+        (extend-type B IFn (-invoke ([s x] [:b1 (.-v s) x])))
+        (def inst (A. 5))
+        (def pre-reproto [(inst 1) (app inst [1 2])])
+        (js/Object.setPrototypeOf inst (.-prototype B))
+        (def mid-reproto [(ifn? inst) (inst 1) (-invoke inst 1) (app inst [1]) (err-msg #(app inst [1 2]))])
+        (js/Object.setPrototypeOf inst (.-prototype js/Object))
+        (def post-reproto [(ifn? inst)])
+
+        ;; Wildcard Proxy prototype appears truthy to ifn? (documented limit 2).
+        (def wild-proto-inst (js/Object.create (js/Proxy. #js {} #js {:get (fn [] 1)})))
+        (def wild-ifn (ifn? wild-proto-inst))
+
+        ;; Documented limit 3: Object.prototype omits arity$21 so 21-arity fixed Object IFn
+        ;; throws Invalid arity: 25 instead of packing, whereas variadic Object IFn handles 21+ args;
+        ;; null-prototype object never inherits Object.prototype IFn; Var holding a 21-arity deftype
+        ;; still packs under cljs.core/apply after 1-arity Object IFn while direct JS .apply falls through varPrototype.call.
+        (deftype DT21 [v]
+          IFn
+          (-invoke [_ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 more]
+            [v (js/Array.isArray more) (if (js/Array.isArray more) (alength more) more)]))
+        (def dt21 (DT21. 9))
+        (def arr25 (js/Array.from #js {:length 25} (fn [_ i] (inc i))))
+        (def var-before [(app #'dt21 (range 1 26)) (.apply #'dt21 #'dt21 arr25)])
+
+        (extend-type js/Object
+          IFn
+          (-invoke ([_ x] [:obj1 x])
+                   ([_ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 more]
+                    [:obj21 (alength more)])))
+        (def obj21-pin
+          [(err-msg #(app #js {} (range 1 26)))
+           (ifn? (js/Object.create nil))])
+
+        (extend-type js/Object
+          IFn
+          (-invoke ([_ x] [:obj1-only x])))
+        (def var-after-1arity
+          [(app #'dt21 (range 1 26))
+           (.apply #'dt21 #'dt21 arr25)])
+
+        (extend-type js/Object
+          IFn
+          (-invoke ([_ a & more] [:obj-var a (count more) (last more)])))
+        (def obj-var-pin (app #js {} (range 1 26)))
+
+        (pr-str [pre-reproto mid-reproto post-reproto wild-ifn var-before obj21-pin var-after-1arity obj-var-pin])"##),
+        "\"[[[:a1 5 1] [:a2 5 1 2]] [true [:b1 5 1] [:b1 5 1] [:b1 5 1] [:err \\\"Error\\\" \\\"Invalid arity: 2\\\"]] [false] true [[9 true 5] [9 true 5]] [[:err \\\"Error\\\" \\\"Invalid arity: 25\\\"] false] [[9 true 5] [9 false 21]] [:obj-var 1 24 25]]\"\n"
     );
 }
