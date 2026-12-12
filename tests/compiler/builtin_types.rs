@@ -187,7 +187,7 @@ fn internal_core_types_that_no_value_has_accept_inert_extensions() {
     // iterators and helpers of upstream's own collections, which light-cljs
     // builds differently. Each name resolves to a type of its own, so the
     // extension compiles and never dispatches (light-cljs-983).
-    let names = "ArrayList ArrayNode ArrayNodeIterator BitmapIndexedNode Box HashCollisionNode \
+    let names = "ArrayNode ArrayNodeIterator BitmapIndexedNode Box HashCollisionNode \
                  HashMapIter HashMapLite HashSetIter NeverEquiv ObjMap ObjMapIterator SetLite \
                  VectorLite VectorLiteIterator VectorNode";
     let qualified: Vec<String> = names
@@ -216,15 +216,15 @@ fn internal_core_types_that_no_value_has_accept_inert_extensions() {
     let body = format!(
         r#"(let [types [{types}]
                  values [#{{1}} (hash-set 1 2) (set (range 20)) [] {{}} (zipmap (range 20) (range 20))
-                         (sorted-map :a 1) (iter {{:a 1}}) (iter #{{1}}) (transient #{{}})]]
+                         (sorted-map :a 1) (iter {{:a 1}}) (iter #{{1}}) (transient #{{}}) (array-list)]]
              [(specize* #{{1}}) (specize* #{{1}} :form) (map kind values)
               (some (fn [v] (satisfies? Lite v)) values)
               (some (fn [t] (some (fn [v] (instance? t v)) values)) types)
               (count types) (count (distinct types)) (every? fn? types)
               (= cljs.core/SetLite cljs.core/PersistentHashSet)])"#
     );
-    let expected = "[:default :default (:other :other :other :other :other :other :other :other :other :other) \
-                    nil nil 16 16 true false]";
+    let expected = "[:default :default (:other :other :other :other :other :other :other :other :other :other :other) \
+                    nil nil 15 15 true false]";
     every_level(&format!("{definitions} (pr-str {body})"), expected);
     every_level(
         &format!(

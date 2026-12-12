@@ -588,10 +588,12 @@ sets and records, and the values of the WeakMap stores that section 2 gives
   the emitter, with the 1028 handoff below; and sorted sets, vars
   (`vars`), functions with metadata (`metaFunctions`) and string writers
   (`stringBufferWriters`). The "lite" types (`VectorLite`, `HashMapLite`,
-  `ObjMap`, `SetLite`, `ArrayList`) are upstream names with no light-cljs
-  value (empty constructors a protocol can be extended to), so they hold
-  nothing to convert; `Loadable`, `TaggedLiteral` and `Namespace` hold their
-  own fields already.
+  `ObjMap`, `SetLite`) are upstream names with no light-cljs value (empty
+  constructors a protocol can be extended to), so they hold nothing to
+  convert; `ArrayList` is a plain runtime class (`arr` field; `add`,
+  `size`, `clear`, `isEmpty`, `toArray`, wired in light-cljs-1243);
+  `Loadable`, `TaggedLiteral` and `Namespace` hold their own fields
+  already.
 - **`swap!`.** An atom's `swap!` and `swap-vals!` call its function with
   the arguments as they came, or, past two, with the first two and an
   indexed seq of the others (upstream's `apply`), and build no seq of them
@@ -3153,8 +3155,9 @@ slots and plain field names: only the runtime's own methods reach them, and
 | iterators | `StringIter`, `ArrayIter`, `SeqIter`, `RangedIterator`, `HashMapIter` and the rest | upstream's | (helpers, no kind) | with their collection |
 
 The "lite" types the runtime also defines (`VectorLite`, `HashMapLite`,
-`ObjMap`, `SetLite`, `ArrayList`) convert in their kinds' pellets, with
-upstream's fields.
+`ObjMap`, `SetLite`) convert in their kinds' pellets, with upstream's
+fields; `ArrayList` is a plain runtime class (`arr` field; `add`, `size`,
+`clear`, `isEmpty`, `toArray`, wired in light-cljs-1243).
 
 **Records become keyed-kind classes in light-cljs-1013, not 1012.** They are
 already constructor functions with prototype methods, so what changes is
