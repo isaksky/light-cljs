@@ -1299,3 +1299,112 @@ fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
         assert_eq!(line.matches("(bytes ").count(), 1, "{line}");
     }
 }
+
+#[test]
+fn conditional_skips_trailing_features_and_reports_reached_reserved_feature() {
+    use std::fs;
+
+    // Issue #5: trailing feature keys after a selected branch (including `:else`,
+    // `:none`, and non-keywords) are skipped for both `#?` and `#?@`.
+    let dir = TempDir::new("conditional-trailing-features");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::write(
+        dir.join("a/core.cljc"),
+        "(ns a.core)\n\
+         (def x #?(:clj 1 :cljs 2 :jank (cpp/== 1 2) :else false))\n\
+         (def with-none #?(:clj 1 :cljs 3 :none false))\n\
+         (def lcljs-first #?(:lcljs 4 :cljs 5 :else false))\n\
+         (def default-first #?(:default 6 :none false))\n\
+         (def spliced-else [1 #?@(:clj [9] :cljs [2 3] :jank [(cpp/== 1 2)] :else [false])])\n\
+         (def spliced-none [1 #?@(:clj [9] :cljs [4 5] :none [false])])\n\
+         (def non-kw-after #?(:cljs 7 x 8))\n\
+         (def nested-unselected #?(:clj #?(:jank 1 :else 2) :cljs 9))\n\
+         (def discard-after-match #?(:cljs 10 (#_ #unknown/tag 1 :k) 11 #_ #unknown/tag 12))\n\
+         (pr-str [x with-none lcljs-first default-first spliced-else spliced-none non-kw-after nested-unselected discard-after-match])\n",
+    )
+    .unwrap();
+    let js = light_cljs::compile_namespace("a.core", std::slice::from_ref(dir.path())).unwrap();
+    assert_eq!(run(&js), "[2 3 4 6 [1 2 3] [1 4 5] 7 9 10]\n");
+
+    // Issue #5 exact repro through `-e` CLI.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "-e",
+            "(ns a.core)\n(def x #?(:clj 1 :cljs 2 :jank (cpp/== 1 2) :else false))\nx",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "2\n");
+
+    // Reached reserved features error in `.cljc` compilation with exact column,
+    // naming the reserved feature and suggesting `:default`.
+    for (body, feature, col) in [
+        ("(def x #?(:clj 1 :else 2))", ":else", 18),
+        ("(def x #?(:clj 1 :none 2))", ":none", 18),
+        ("(def x [#?@(:clj [1] :else [2])])", ":else", 22),
+        ("(def x [#?@(:clj [1] :none [2])])", ":none", 22),
+        ("(def x #?(:cljs #?(:clj 1 :else 2)))", ":else", 27),
+    ] {
+        fs::write(dir.join("a/bad.cljc"), format!("(ns a.bad)\n{body}\n")).unwrap();
+        let err =
+            light_cljs::compile_namespace("a.bad", std::slice::from_ref(dir.path())).unwrap_err();
+        assert_eq!(err.line_column, Some((2, col)), "{body}: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains(feature)
+                && text.contains(":default")
+                && !text.contains("InvalidConditional"),
+            "{body}: {text}"
+        );
+    }
+
+    // Reached `:else` through `-e` CLI reports the reserved feature and suggests `:default`.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["-e", "#?(:clj 1 :else 2)"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("1:11:")
+            && stderr.contains(":else")
+            && stderr.contains(":default")
+            && !stderr.contains("InvalidConditional"),
+        "{stderr}"
+    );
+
+    // `:lcljs` unreachable-branch warning still triggers even when a reserved
+    // feature appears between the selected branch and the unreachable `:lcljs`.
+    fs::write(
+        dir.join("a/warn.cljc"),
+        "(ns a.warn)\n(def v #?(:cljs 1 :else 2 :lcljs 3))\n(defn -main [] (println v))\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "--warnings",
+            "--source-paths",
+            dir.path().to_str().unwrap(),
+            "-m",
+            "a.warn",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "1\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("[unreachable-reader-branch]")
+            && stderr.contains(":lcljs reader conditional branch after :cljs is never read"),
+        "{stderr}"
+    );
+}
