@@ -7267,6 +7267,7 @@ impl Analyzer<'_> {
                     NodeKind::Tagged { .. } => "tagged literals",
                     NodeKind::Conditional { .. } => "reader conditionals",
                     NodeKind::NamespacedMap { .. } => "namespaced maps",
+                    NodeKind::ReadEval { .. } => "reader evaluation",
                     NodeKind::Argument { .. } => "anonymous reader function arguments",
                     _ => unreachable!(),
                 };
@@ -13341,6 +13342,7 @@ impl Analyzer<'_> {
                 | NodeKind::Tagged { .. }
                 | NodeKind::Metadata { .. }
                 | NodeKind::NamespacedMap { .. }
+                | NodeKind::ReadEval { .. }
                 | NodeKind::Collection {
                     kind: CollectionKind::AnonymousFn,
                     ..
@@ -13386,7 +13388,7 @@ impl Analyzer<'_> {
         }
         self.compiler_read_form(id).map_err(|e| AnalysisError {
             span: e.span.bytes(),
-            kind: AnalysisErrorKind::MacroExpansion(format!("reader: {e}")),
+            kind: AnalysisErrorKind::MacroExpansion(format!("reader: {}", e.message)),
         })?;
         while let Some(&discard) = self.discards.get(self.next_discard) {
             if self.syntax.nodes[discard.0].span.start >= self.syntax.nodes[id.0].span.end {
@@ -13567,7 +13569,7 @@ impl Analyzer<'_> {
         self.check_compiler_sets(id)?;
         let form = self.compiler_read_form(id).map_err(|e| AnalysisError {
             span: e.span.bytes(),
-            kind: AnalysisErrorKind::MacroExpansion(format!("reader: {e}")),
+            kind: AnalysisErrorKind::MacroExpansion(format!("reader: {}", e.message)),
         })?;
         while self.discards.get(self.next_discard).is_some_and(|discard| {
             self.syntax.nodes[discard.0].span.start < self.syntax.nodes[id.0].span.end

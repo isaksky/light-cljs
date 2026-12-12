@@ -244,9 +244,6 @@ pub(crate) fn select_cljs_with_warnings(
                     map: self.one(map, &mut Default::default(), collection)?,
                 },
                 NodeKind::ReadEval { form } => {
-                    if self.discard_depth == 0 {
-                        return Err(self.error(id, crate::parser::READ_EVAL_ERROR));
-                    }
                     let form = self.one(form, input, collection)?;
                     self.tree.nodes[id.0].span.end = self.tree.nodes[form.0].span.end;
                     NodeKind::ReadEval { form }
@@ -388,6 +385,11 @@ impl Lowerer<'_> {
         // Source spelling carries reader numeric categories; Datum equality is
         // the canonical JS data model and may already equate distinct categories.
         let number = |id: FormId| {
+            if self.nodes[id.0].origin == Origin::ReadEval
+                && let DatumView::Integer(n) = self.values[id.0].inspect()
+            {
+                return Some((0, n.to_string()));
+            }
             self.syntax.nodes().iter().find_map(|node| {
                 if node.span == self.spans[id.0].bytes()
                     && let NodeKind::Number(kind) = node.kind
@@ -808,14 +810,9 @@ impl Lowerer<'_> {
                     input.pending.push_front(InputForm::Syntax(*form));
                     self.required(input, depth + 1, span)
                 } else {
-                    Err(ReadError {
-                        message: crate::parser::READ_EVAL_ERROR.to_owned(),
-                        span: self
-                            .source
-                            .span(span)
-                            .unwrap_or_else(|| self.source.span(0..0).unwrap()),
-                        related: None,
-                    })
+                    let value = self.fold_read_eval(id, depth)?;
+                    self.discard_before(span.end, depth + 1)?;
+                    Ok(self.scalar(self.builder.integer(value), span, Origin::ReadEval))
                 }
             }
             NodeKind::Tagged { tag, form } => self.tagged(*tag, *form, span, depth, input),
@@ -828,6 +825,222 @@ impl Lowerer<'_> {
                 Err(self.error(LowerErrorKind::Unsupported(feature), span))
             }
         }
+    }
+    fn read_eval_error(&self, span: Range<usize>, reason: impl std::fmt::Display) -> ReadError {
+        ReadError {
+            message: format!("unsupported reader evaluation (#=): {reason}; {READ_EVAL_SUPPORTED}"),
+            span: self
+                .source
+                .span(span)
+                .unwrap_or_else(|| self.source.span(0..0).unwrap()),
+            related: None,
+        }
+    }
+    fn fold_read_eval(&self, id: NodeId, depth: usize) -> Result<i64, ReadError> {
+        let Some(node) = self.syntax.nodes().get(id.0) else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, 0..0));
+        };
+        let span = node.span.clone();
+        if depth >= 128 || self.source.text().get(span.clone()).is_none() {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        }
+        let NodeKind::ReadEval { form } = node.kind else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        };
+        let Some(form_node) = self.syntax.nodes().get(form.0) else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        };
+        let NodeKind::Collection {
+            kind: CollectionKind::List,
+            children,
+        } = &form_node.kind
+        else {
+            let text = self
+                .source
+                .text()
+                .get(form_node.span.clone())
+                .unwrap_or("form");
+            return Err(self.read_eval_error(span, format!("expected a list call, got `{text}`")));
+        };
+        let Some((&head, args)) = children.split_first() else {
+            return Err(self.read_eval_error(span, "empty list has no operator"));
+        };
+        let Some(head_node) = self.syntax.nodes().get(head.0) else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        };
+        if head_node.kind != NodeKind::Symbol {
+            return Err(self.read_eval_error(span, "call head must be a symbol"));
+        }
+        let head_text = self
+            .source
+            .text()
+            .get(head_node.span.clone())
+            .ok_or_else(|| self.error(LowerErrorKind::InvalidSyntax, span.clone()))?;
+        let op = match head_text {
+            "+" | "cljs.core/+" => ReadEvalOp::Add,
+            "-" | "cljs.core/-" => ReadEvalOp::Sub,
+            "*" | "cljs.core/*" => ReadEvalOp::Mul,
+            "inc" | "cljs.core/inc" => ReadEvalOp::Inc,
+            "dec" | "cljs.core/dec" => ReadEvalOp::Dec,
+            _ => {
+                return Err(
+                    self.read_eval_error(span, format!("operator `{head_text}` is not supported"))
+                );
+            }
+        };
+        match op {
+            ReadEvalOp::Add | ReadEvalOp::Mul => {}
+            ReadEvalOp::Sub if args.is_empty() => {
+                return Err(self.read_eval_error(
+                    span,
+                    format!("operator `{head_text}` requires at least 1 argument, got 0"),
+                ));
+            }
+            ReadEvalOp::Sub => {}
+            ReadEvalOp::Inc | ReadEvalOp::Dec if args.len() != 1 => {
+                return Err(self.read_eval_error(
+                    span,
+                    format!(
+                        "operator `{head_text}` requires exactly 1 argument, got {}",
+                        args.len()
+                    ),
+                ));
+            }
+            ReadEvalOp::Inc | ReadEvalOp::Dec => {}
+        }
+        let mut operands = Vec::with_capacity(args.len());
+        for &arg in args {
+            let Some(arg_node) = self.syntax.nodes().get(arg.0) else {
+                return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+            };
+            let arg_text = self
+                .source
+                .text()
+                .get(arg_node.span.clone())
+                .ok_or_else(|| self.error(LowerErrorKind::InvalidSyntax, span.clone()))?;
+            let value = match arg_node.kind {
+                NodeKind::Number(NumberKind::Integer) => integer(arg_text)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .and_then(check_safe_integer)
+                    .ok_or_else(|| {
+                        self.read_eval_error(
+                            span.clone(),
+                            format!(
+                                "integer literal `{arg_text}` is outside the safe integer range [{READ_EVAL_MIN_SAFE_INTEGER}, {READ_EVAL_MAX_SAFE_INTEGER}]"
+                            ),
+                        )
+                    })?,
+                NodeKind::ReadEval { .. } => self.fold_read_eval(arg, depth + 2)?,
+                NodeKind::Number(NumberKind::Float) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!(
+                            "floating-point literal `{arg_text}` is not a safe integer literal"
+                        ),
+                    ));
+                }
+                NodeKind::Number(NumberKind::Decimal) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("decimal literal `{arg_text}` is not a safe integer literal"),
+                    ));
+                }
+                NodeKind::Number(NumberKind::BigInteger) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("big-integer literal `{arg_text}` is not a safe integer literal"),
+                    ));
+                }
+                NodeKind::Number(NumberKind::Ratio) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("ratio literal `{arg_text}` is not a safe integer literal"),
+                    ));
+                }
+                NodeKind::Collection {
+                    kind: CollectionKind::List,
+                    ..
+                } => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!(
+                            "nested call `{arg_text}` is not a safe integer literal or #= form"
+                        ),
+                    ));
+                }
+                NodeKind::Tagged { .. } => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!(
+                            "tagged literal `{arg_text}` is not a safe integer literal or #= form"
+                        ),
+                    ));
+                }
+                _ => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("argument `{arg_text}` is not a safe integer literal or #= form"),
+                    ));
+                }
+            };
+            operands.push(value);
+        }
+        let overflow = || {
+            self.read_eval_error(
+                span.clone(),
+                format!(
+                    "arithmetic overflow in `{head_text}` outside the safe integer range [{READ_EVAL_MIN_SAFE_INTEGER}, {READ_EVAL_MAX_SAFE_INTEGER}]"
+                ),
+            )
+        };
+        let result = match op {
+            ReadEvalOp::Add => {
+                let mut acc = 0i64;
+                for operand in operands {
+                    acc = acc
+                        .checked_add(operand)
+                        .and_then(check_safe_integer)
+                        .ok_or_else(overflow)?;
+                }
+                acc
+            }
+            ReadEvalOp::Mul => {
+                let mut acc = 1i64;
+                for operand in operands {
+                    acc = acc
+                        .checked_mul(operand)
+                        .and_then(check_safe_integer)
+                        .ok_or_else(overflow)?;
+                }
+                acc
+            }
+            ReadEvalOp::Sub => {
+                if operands.len() == 1 {
+                    operands[0]
+                        .checked_neg()
+                        .and_then(check_safe_integer)
+                        .ok_or_else(overflow)?
+                } else {
+                    let mut acc = operands[0];
+                    for &operand in &operands[1..] {
+                        acc = acc
+                            .checked_sub(operand)
+                            .and_then(check_safe_integer)
+                            .ok_or_else(overflow)?;
+                    }
+                    acc
+                }
+            }
+            ReadEvalOp::Inc => operands[0]
+                .checked_add(1)
+                .and_then(check_safe_integer)
+                .ok_or_else(overflow)?,
+            ReadEvalOp::Dec => operands[0]
+                .checked_sub(1)
+                .and_then(check_safe_integer)
+                .ok_or_else(overflow)?,
+        };
+        check_safe_integer(result).ok_or_else(overflow)
     }
     fn namespaced_map(
         &mut self,
@@ -1573,6 +1786,25 @@ impl Lowerer<'_> {
         Ok(self.scalar(value, span, Origin::AnonymousArgument))
     }
 }
+const READ_EVAL_MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
+const READ_EVAL_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const READ_EVAL_SUPPORTED: &str = "only +, -, *, inc and dec (unqualified or cljs.core-qualified) over safe integer literals and nested #= integer forms in [-9007199254740991, 9007199254740991] are supported; write the value as a literal or compute it in a macro or def";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadEvalOp {
+    Add,
+    Sub,
+    Mul,
+    Inc,
+    Dec,
+}
+
+fn check_safe_integer(value: i64) -> Option<i64> {
+    (READ_EVAL_MIN_SAFE_INTEGER..=READ_EVAL_MAX_SAFE_INTEGER)
+        .contains(&value)
+        .then_some(value)
+}
+
 fn name(text: &str) -> Name {
     if text == "/" {
         return Name::new(None, text);

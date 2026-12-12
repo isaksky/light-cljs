@@ -4900,7 +4900,7 @@ fn extract_ns_header_meta(
         .collect();
     let lower = |node: NodeId| {
         crate::compiler_reader::lower_form(&source, syntax, node, &view, &[])
-            .map_err(|e| error(syntax.nodes[node.0].span.clone(), e.to_string()))
+            .map_err(|e| error(e.span.bytes(), e.message))
     };
     let name = lower(declared)?;
     let mut metadata = name.metadata().map(|f| f.data()).unwrap_or(

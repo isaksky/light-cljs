@@ -91,10 +91,15 @@ namespace map keys; invoke tags/constructors; compile regex patterns; detect
 duplicate map keys/set members; or materialize/reduce numeric values. Numeric
 overflow and target-specific restrictions belong to value construction. `if`,
 `let`, and `defn` are ordinary symbols. Tagged literals and patterns can therefore
-be structurally valid but semantically invalid. `#=` returns `ReadEvalDisabled`
-outside suppressed regions; inside `#_` discards and `#?` / `#?@` reader
-conditionals it is preserved structurally so suppressed or unselected `#=` forms
-are skipped while selected `#=` forms still fail. It is never evaluated.
+be structurally valid but semantically invalid. `#=` is preserved structurally
+as `NodeKind::ReadEval` everywhere so suppressed or unselected `#=` forms
+(under `#_` or in unselected `#?` / `#?@` branches) are skipped, while the
+compiler reader folds a fixed subset of selected `#=` integer arithmetic forms
+— `+`, `-`, `*`, `inc` and `dec` (unqualified or `cljs.core`-qualified, matched
+by spelling without resolving aliases or bindings) over ordinary integer
+literals and nested `#=` forms whose operands, intermediates and result all lie
+in the safe integer range `[-9007199254740991, 9007199254740991]` — and rejects
+all other selected `#=` forms. General reader evaluation is never performed.
 
 Preserving syntax is deliberately distinct from tools.reader's behavior: for
 example, metadata is a node rather than merged properties, and this parser

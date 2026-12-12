@@ -281,33 +281,40 @@ fn prefixes_metadata_tags_namespaces_and_specials() {
     error("#:a/b {}", E::InvalidNamespace);
     error("#::a []", E::InvalidNamespace);
     error("##Other", E::InvalidSymbolicValue);
-    error("#=(+ 1 2)", E::ReadEvalDisabled);
+    assert!(matches!(root_kind("#=(+ 1 2)"), N::ReadEval { .. }));
 }
 
 #[test]
-fn read_eval_is_skipped_in_suppressed_regions_and_rejected_elsewhere() {
-    let err = parse("#=(+ 1 2)").unwrap_err();
-    assert_eq!(err.kind, E::ReadEvalDisabled);
-    assert_eq!(err.span, 0..2);
-    let message = err.to_string();
-    assert!(
-        message.contains("#=")
-            && message.contains("not supported")
-            && message.contains("literal")
-            && message.contains("macro")
-            && message.contains("def"),
-        "{message}"
-    );
-
+fn read_eval_parses_structurally_everywhere_and_keeps_syntax_and_nesting_checks() {
     for source in [
+        "#=(+ 1 2)",
+        "#=(* 1000 60 60 24 365)",
+        "#=(* 2 #=(+ 3 4))",
+        "#=foo",
         "(def x #=(+ 1 2))",
         "[#=(+ 1 2)]",
+        "'#=(+ 1 2)",
         "`[#=(+ 1 2)]",
         "#_ 1 #=(+ 1 2)",
         "#?(:clj #=(+ 1 2) :cljs 3) #=(+ 4 5)",
+        "#?(:clj #=(+ 1 2) :cljs 3)",
+        "#?(:clj (do (foo #=(+ 1 2))) :cljs 3)",
+        "[#?@(:clj [#=(+ 1 2)] :cljs [3])]",
+        "#?(:clj 1 :cljs #=(+ 1 2))",
+        "#?(:clj #_ #=(+ 1 2) 1 :cljs 3)",
+        "#?(:clj ^:meta #=(+ 1 2) :cljs 3)",
     ] {
-        error(source, E::ReadEvalDisabled);
+        let tree = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        check_tree(source, &tree);
     }
+
+    let tree = parse("#=(+ 1 2)").unwrap();
+    assert_eq!(tree.roots.len(), 1);
+    assert_eq!(tree.nodes[tree.roots[0].0].span, 0..9);
+    assert!(matches!(
+        tree.nodes[tree.roots[0].0].kind,
+        N::ReadEval { .. }
+    ));
 
     for source in [
         "#_ #=(+ 1 2) :kept",
@@ -324,23 +331,15 @@ fn read_eval_is_skipped_in_suppressed_regions_and_rejected_elsewhere() {
         }
     }
 
-    for source in [
-        "#?(:clj #=(+ 1 2) :cljs 3)",
-        "#?(:clj (do (foo #=(+ 1 2))) :cljs 3)",
-        "[#?@(:clj [#=(+ 1 2)] :cljs [3])]",
-        "#?(:clj 1 :cljs #=(+ 1 2))",
-        "#?(:clj #_ #=(+ 1 2) 1 :cljs 3)",
-        "#?(:clj ^:meta #=(+ 1 2) :cljs 3)",
-    ] {
-        let tree = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
-        check_tree(source, &tree);
-    }
-
+    error("#=", E::UnexpectedEof("a form"));
+    error("[#=]", E::UnexpectedDelimiter(']'));
+    error("#=(+ 1", E::UnexpectedEof("a closing delimiter"));
     error("#_ #=", E::UnexpectedEof("a form"));
     error("[#_ #=]", E::UnexpectedDelimiter(']'));
     error("#_ #=(+ 1", E::UnexpectedEof("a closing delimiter"));
     error("#? #=(+ 1 2)", E::InvalidConditional);
     error("#?(#=(+ 1 2) 1)", E::InvalidConditional);
+    error(&format!("{}x", "#=".repeat(1000)), E::NestingLimit);
     error(&format!("#_ {}x", "#=".repeat(1000)), E::NestingLimit);
 }
 

@@ -1174,33 +1174,37 @@ fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_litera
 fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
     use std::fs;
 
-    // Issue #4: #= in unselected #? / #?@ branches and under #_ is skipped.
+    // Issue #4: unsupported #= in unselected #? / #?@ branches and under #_ is skipped.
     let dir = TempDir::new("read-eval-suppressed");
     fs::create_dir_all(dir.join("a")).unwrap();
     fs::write(
         dir.join("a/core.cljc"),
         "(ns a.core)\n\
-         (def x #?(:clj #=(+ 1 2) :cljs 3))\n\
-         (def nested #?(:clj (let [y (do #=(+ 1 2))] y) :cljs 4))\n\
-         (def spliced [1 #?@(:clj [#=(+ 1 2)] :cljs [2 3])])\n\
-         (def unmatched [1 #?@(:clj [#=(+ 1 2)]) 2])\n\
-         (def discarded #_ #=(+ 1 2) 5)\n\
-         (def discarded-in-selected #?(:cljs #_ #=(+ 1 2) 6))\n\
-         (def discarded-conditional #_ #?(:cljs #=(+ 1 2)) 7)\n\
-         (def discarded-splice [#_ #?@(:cljs [#=(+ 1 2) 8])])\n\
-         (pr-str [x nested spliced unmatched discarded discarded-in-selected discarded-conditional discarded-splice])\n",
+         (def x #?(:clj #=(js/console.log 1) :cljs 3))\n\
+         (def nested #?(:clj (let [y (do #=(js/console.log 1))] y) :cljs 4))\n\
+         (def spliced [1 #?@(:clj [#=(js/console.log 1)] :cljs [2 3])])\n\
+         (def unmatched [1 #?@(:clj [#=(js/console.log 1)]) 2])\n\
+         (def discarded #_ #=(js/console.log 1) 5)\n\
+         (def discarded-in-selected #?(:cljs #_ #=(js/console.log 1) 6))\n\
+         (def discarded-conditional #_ #?(:cljs #=(js/console.log 1)) 7)\n\
+         (def discarded-splice [#_ #?@(:cljs [#=(js/console.log 1) 8])])\n\
+         (def discarded-overflow #_ #=(+ 9007199254740991 1) 9)\n\
+         (pr-str [x nested spliced unmatched discarded discarded-in-selected discarded-conditional discarded-splice discarded-overflow])\n",
     )
     .unwrap();
     let js = light_cljs::compile_namespace("a.core", std::slice::from_ref(dir.path())).unwrap();
-    assert_eq!(run(&js), "[3 4 [1 2 3] [1 2] 5 6 7 [8]]\n");
+    assert_eq!(run(&js), "[3 4 [1 2 3] [1 2] 5 6 7 [8] 9]\n");
 
-    // #_ #=(+ 1 2) also compiles in standalone .cljs expressions.
-    check("#_ #=(+ 1 2) 3", "3");
-    check("(pr-str [1 #_ #=(+ 1 2) 2])", "[1 2]");
+    // #_ #=(...) also compiles in standalone .cljs expressions.
+    check("#_ #=(js/console.log 1) 3", "3");
+    check("(pr-str [1 #_ #=(js/console.log 1) 2])", "[1 2]");
 
     // Issue #4 exact repro through `-e` CLI.
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["-e", "(ns a.core)\n(def x #?(:clj #=(+ 1 2) :cljs 3))\nx"])
+        .args([
+            "-e",
+            "(ns a.core)\n(def x #?(:clj #=(js/console.log 1) :cljs 3))\nx",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -1210,16 +1214,16 @@ fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "3\n");
 
-    // Selected #= still errors in .cljc namespace compilation with the new message
-    // and exact position.
+    // Selected unsupported #= errors in .cljc namespace compilation with exact
+    // position, single location, and single `(bytes a..b)` suffix.
     for (body, line, col) in [
-        ("#=(+ 1 2)", 2, 1),
-        ("(def x #?(:clj 1 :cljs #=(+ 1 2)))", 2, 24),
-        ("(def x #?(:cljs (do #=(+ 1 2))))", 2, 21),
-        ("(def x #?(:lcljs #=(+ 1 2) :cljs 3))", 2, 18),
-        ("(def x #?(:default #=(+ 1 2)))", 2, 20),
-        ("(def x [#?@(:cljs [#=(+ 1 2)])])", 2, 20),
-        ("(def x [#_ #?@(:cljs [1 #=(+ 1 2)])])", 2, 25),
+        ("#=(js/console.log 1)", 2, 1),
+        ("(def x #?(:clj 1 :cljs #=(js/console.log 1)))", 2, 24),
+        ("(def x #?(:cljs (do #=(js/console.log 1))))", 2, 21),
+        ("(def x #?(:lcljs #=(js/console.log 1) :cljs 3))", 2, 18),
+        ("(def x #?(:default #=(js/console.log 1)))", 2, 20),
+        ("(def x [#?@(:cljs [#=(js/console.log 1)])])", 2, 20),
+        ("(def x [#_ #?@(:cljs [1 #=(js/console.log 1)])])", 2, 25),
     ] {
         fs::write(dir.join("a/bad.cljc"), format!("(ns a.bad)\n{body}\n")).unwrap();
         let err =
@@ -1228,11 +1232,17 @@ fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
         let text = err.to_string();
         assert!(
             text.contains("#=")
-                && text.contains("not supported")
+                && text.contains("js/console.log")
                 && text.contains("literal")
                 && text.contains("macro")
                 && text.contains("def"),
             "{body}: {text}"
+        );
+        let loc = format!(":{line}:{col}:");
+        assert_eq!(
+            text.matches(&loc).count(),
+            1,
+            "duplicated location in {body}: {text}"
         );
         assert_eq!(
             text.matches("(bytes ").count(),
@@ -1241,13 +1251,13 @@ fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
         );
     }
 
-    // Selected #= via `-e` CLI has the new message, exact position, and no
-    // duplicated `(bytes a..b)` suffix.
+    // Selected unsupported #= via `-e` CLI has exact position, single location,
+    // and no duplicated `(bytes a..b)` suffix.
     for (source, col) in [
-        ("#=(+ 1 2)", 1),
-        ("(def x #=(+ 1 2))", 8),
-        ("(def x #?(:clj 1 :cljs #=(+ 1 2)))", 24),
-        ("[#?@(:cljs [#=(+ 1 2)])]", 13),
+        ("#=(js/console.log 1)", 1),
+        ("(def x #=(js/console.log 1))", 8),
+        ("(def x #?(:clj 1 :cljs #=(js/console.log 1)))", 24),
+        ("[#?@(:cljs [#=(js/console.log 1)])]", 13),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args(["-e", source])
@@ -1255,14 +1265,20 @@ fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
             .unwrap();
         assert!(!output.status.success(), "-e accepted {source}");
         let stderr = String::from_utf8(output.stderr).unwrap();
+        let loc = format!("1:{col}:");
         assert!(
-            stderr.contains(&format!("1:{col}:"))
+            stderr.contains(&loc)
                 && stderr.contains("#=")
-                && stderr.contains("not supported")
+                && stderr.contains("js/console.log")
                 && stderr.contains("literal")
                 && stderr.contains("macro")
                 && stderr.contains("def"),
             "-e {source}: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches(&loc).count(),
+            1,
+            "duplicated location in -e {source}: {stderr}"
         );
         assert_eq!(
             stderr.matches("(bytes ").count(),
@@ -1271,7 +1287,8 @@ fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
         );
     }
 
-    // REPL skips suppressed #= and rejects selected #= without duplicated bytes.
+    // REPL skips suppressed #=, folds supported #=, and rejects unsupported #=
+    // without duplicated location or bytes.
     let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .arg("repl")
         .stdin(Stdio::piped())
@@ -1283,21 +1300,266 @@ fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"#?(:clj #=(+ 1 2) :cljs 3)\n#=(+ 1 2)\n#?(:cljs #=(+ 1 2))\n#_ #=(+ 1 2) 4\n")
+        .write_all(
+            b"#?(:clj #=(js/console.log 1) :cljs 3)\n\
+              #=(* 1000 60 60 24 365)\n\
+              #=(* 2 #=(+ 3 4))\n\
+              #=(js/console.log 1)\n\
+              #?(:cljs #=(js/console.log 1))\n\
+              #_ #=(js/console.log 1) 4\n",
+        )
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "3\n4\n");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "3\n31536000000\n14\n4\n"
+    );
     let stderr = String::from_utf8(output.stderr).unwrap();
     let error_lines: Vec<_> = stderr.lines().collect();
     assert_eq!(error_lines.len(), 2, "{stderr}");
     for line in error_lines {
         assert!(
-            line.contains("#=") && line.contains("not supported"),
+            line.contains("#=")
+                && line.contains("js/console.log")
+                && line.contains("literal")
+                && line.contains("macro")
+                && line.contains("def"),
             "{line}"
         );
         assert_eq!(line.matches("(bytes ").count(), 1, "{line}");
     }
+}
+
+#[test]
+fn read_eval_folds_selected_integer_arithmetic_and_rejects_unsupported_forms() {
+    use light_cljs::compiler_data::Name;
+    use std::fs;
+
+    // Issue #4 motivating example compiles to the folded integer literal 31536000000.
+    let dir = TempDir::new("read-eval-fold");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::write(
+        dir.join("a/core.cljc"),
+        "(ns a.core\n\
+           (:refer-clojure :exclude [+])\n\
+           (:require [cljs.core :as core]))\n\
+         (def millis-per-year #=(* 1000 60 60 24 365))\n\
+         (def nested #=(* 2 #=(+ 3 4)))\n\
+         (def quoted '#=(* 2 #=(+ 3 4)))\n\
+         (def quoted-vec '[a #=(* 2 #=(+ 3 4))])\n\
+         (def syntax-quoted `[#=(* 2 #=(+ 3 4))])\n\
+         (def in-cond #?(:clj #=(js/console.log 1) :cljs #=(* 2 #=(+ 3 4))))\n\
+         (def in-splice [#?@(:cljs [#=(* 2 #=(+ 3 4)) #=(inc 14)])])\n\
+         (def cond-arg #=(+ 1 #?(:cljs 2 :clj (nope))))\n\
+         (def splice-arg #=(+ #?@(:cljs [1 2 3] :clj [x])))\n\
+         (def discard-inside #=(+ 1 #_ #=(js/console.log 1) 2))\n\
+         (def discard-splice-keep [#_ #?@(:cljs [1 #=(+ 1 2)])])\n\
+         (def ignores-local (let [+ (fn [& _] :wrong)] #=(+ 1 2)))\n\
+         (def in-case (case 14 #=(* 2 #=(+ 3 4)) :matched :miss))\n\
+         (def in-map {#=(+ 1 2) :ok})\n\
+         (pr-str [millis-per-year nested quoted quoted-vec syntax-quoted in-cond in-splice cond-arg splice-arg discard-inside discard-splice-keep ignores-local in-case (get in-map 3)])\n",
+    )
+    .unwrap();
+    let js = light_cljs::compile_namespace("a.core", std::slice::from_ref(dir.path())).unwrap();
+    assert!(
+        js.contains("31536000000"),
+        "expected folded literal 31536000000 in emitted JS"
+    );
+    assert_eq!(
+        run(&js),
+        "[31536000000 14 14 [a 14] [14] 14 [14 15] 3 6 3 [3] 3 :matched :ok]\n"
+    );
+
+    // Every allowed head, both qualifications, arity boundaries, signed and radix
+    // operands, and both safe-integer endpoints.
+    for (expr, expected) in [
+        ("#=(+)", "0"),
+        ("#=(cljs.core/+)", "0"),
+        ("#=(+ 7)", "7"),
+        ("#=(cljs.core/+ 1 2 3)", "6"),
+        ("#=(*)", "1"),
+        ("#=(cljs.core/*)", "1"),
+        ("#=(* 7)", "7"),
+        ("#=(cljs.core/* 2 3 4)", "24"),
+        ("#=(- 7)", "-7"),
+        ("#=(cljs.core/- 7)", "-7"),
+        ("#=(- -7)", "7"),
+        ("#=(- +7)", "-7"),
+        ("#=(- 0)", "0"),
+        ("#=(- 10 3 2)", "5"),
+        ("#=(cljs.core/- 10 3 2)", "5"),
+        ("#=(inc 5)", "6"),
+        ("#=(cljs.core/inc -1)", "0"),
+        ("#=(dec 5)", "4"),
+        ("#=(cljs.core/dec 0)", "-1"),
+        ("#=(+ +10 -3 -0 +0)", "7"),
+        ("#=(+ 0x10 010 2r101 36rz)", "64"),
+        ("#=(+ -0x10 -010 -2R101 +16Rff)", "226"),
+        ("#=(* 2 #=(+ 3 4))", "14"),
+        ("'#=(* 2 #=(+ 3 4))", "14"),
+        ("#=(+ 9007199254740991)", "9007199254740991"),
+        ("#=(+ -9007199254740991)", "-9007199254740991"),
+        ("#=(+ 9007199254740990 1)", "9007199254740991"),
+        ("#=(- -9007199254740990 1)", "-9007199254740991"),
+        ("#=(- 9007199254740991)", "-9007199254740991"),
+        ("#=(- -9007199254740991)", "9007199254740991"),
+        ("#=(inc 9007199254740990)", "9007199254740991"),
+        ("#=(dec -9007199254740990)", "-9007199254740991"),
+        ("#=(* 9007199254740991 -1)", "-9007199254740991"),
+        ("#=(+ 0x1fffffffffffff)", "9007199254740991"),
+        ("#=(+ -0x1fffffffffffff)", "-9007199254740991"),
+    ] {
+        check(expr, expected);
+    }
+
+    // Positive `-e` CLI checks.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "-e",
+            "(def millis-per-year #=(* 1000 60 60 24 365)) [millis-per-year '#=(* 2 #=(+ 3 4))]",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "[31536000000 14]\n"
+    );
+
+    // Rejected forms: unsupported heads, aliases, non-lists, arities, argument
+    // shapes, unsafe literals, and intermediate/result overflows.
+    for (source, expected_col, reason_hint) in [
+        ("#=(+ 1 (* 2 3))", 1, "(* 2 3)"),
+        ("#=(js/console.log 1)", 1, "js/console.log"),
+        ("#=foo", 1, "foo"),
+        ("#=1", 1, "1"),
+        ("#=[+ 1 2]", 1, "[+ 1 2]"),
+        ("#=()", 1, "empty"),
+        ("#=(1 2)", 1, "symbol"),
+        ("#=(/ 4 2)", 1, "/"),
+        ("#=(quot 4 2)", 1, "quot"),
+        ("#=(rem 4 2)", 1, "rem"),
+        ("#=(str 1)", 1, "str"),
+        ("#=(clojure.core/+ 1 2)", 1, "clojure.core/+"),
+        ("#=(c/+ 1 2)", 1, "c/+"),
+        ("#=(-)", 1, "argument"),
+        ("#=(cljs.core/-)", 1, "argument"),
+        ("#=(inc)", 1, "argument"),
+        ("#=(cljs.core/inc)", 1, "argument"),
+        ("#=(inc 1 2)", 1, "argument"),
+        ("#=(cljs.core/inc 1 2)", 1, "argument"),
+        ("#=(dec)", 1, "argument"),
+        ("#=(cljs.core/dec)", 1, "argument"),
+        ("#=(dec 1 2)", 1, "argument"),
+        ("#=(cljs.core/dec 1 2)", 1, "argument"),
+        ("#=(+ 1.5 1)", 1, "1.5"),
+        ("#=(+ 1.0 1)", 1, "1.0"),
+        ("#=(+ 1e2 1)", 1, "1e2"),
+        ("#=(+ 1/2 1)", 1, "1/2"),
+        ("#=(+ 4/2 1)", 1, "4/2"),
+        ("#=(+ 1N 1)", 1, "1N"),
+        ("#=(+ 1M 1)", 1, "1M"),
+        ("#=(+ 1 x)", 1, "x"),
+        ("#=(+ 1 '2)", 1, "'2"),
+        ("#=(+ 1 [2])", 1, "[2]"),
+        ("#=(+ 1 \"2\")", 1, "\"2\""),
+        ("#=(+ 1 ##Inf)", 1, "##Inf"),
+        ("#=(+ 1 #inst \"2020-01-01\")", 1, "#inst"),
+        ("#=(+ 9007199254740992)", 1, "9007199254740992"),
+        ("#=(+ -9007199254740992)", 1, "-9007199254740992"),
+        ("#=(+ 0x20000000000000)", 1, "0x20000000000000"),
+        (
+            "#=(+ 9999999999999999999999999999999999999999)",
+            1,
+            "9999999999999999999999999999999999999999",
+        ),
+        ("#=(* 0 9007199254740992)", 1, "9007199254740992"),
+        ("#=(+ 9007199254740991 1)", 1, "overflow"),
+        ("#=(- -9007199254740991 1)", 1, "overflow"),
+        ("#=(inc 9007199254740991)", 1, "overflow"),
+        ("#=(dec -9007199254740991)", 1, "overflow"),
+        ("#=(- 9007199254740991 -1 1)", 1, "overflow"),
+        ("#=(+ 9007199254740991 1 -1)", 1, "overflow"),
+        ("#=(* 9007199254740991 2 0)", 1, "overflow"),
+        ("#=(* 9007199254740991 9007199254740991)", 1, "overflow"),
+        ("#=(* 2 #=(/ 4 2))", 8, "/"),
+        ("#=(+ 1 #=(inc 9007199254740991))", 8, "overflow"),
+    ] {
+        fs::write(
+            dir.join("a/reject.cljc"),
+            format!("(ns a.reject (:require [cljs.core :as c]))\n{source}\n"),
+        )
+        .unwrap();
+        let err = light_cljs::compile_namespace("a.reject", std::slice::from_ref(dir.path()))
+            .unwrap_err();
+        assert_eq!(err.line_column, Some((2, expected_col)), "{source}: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("#=")
+                && text.contains(reason_hint)
+                && text.contains("inc")
+                && text.contains("dec")
+                && text.contains("9007199254740991")
+                && text.contains("literal")
+                && text.contains("macro")
+                && text.contains("def"),
+            "{source}: {text}"
+        );
+        let loc = format!(":2:{expected_col}:");
+        assert_eq!(
+            text.matches(&loc).count(),
+            1,
+            "duplicated location in {source}: {text}"
+        );
+    }
+
+    // A rejected #= argument must not invoke a registered data reader.
+    let mut host = MacroHost::new();
+    host.register_compiler_data_reader(
+        Name::new(Some("test"), "boom"),
+        "(fn [_] (throw (js/Error. \"BOOM_DATA_READER_CALLED\")))",
+    )
+    .unwrap();
+    host.register_compiler_data_reader(
+        Name::new(Some("test"), "count"),
+        "(let [n (atom 0)] (fn [x] [(swap! n inc) x]))",
+    )
+    .unwrap();
+    for bad in [
+        "#=(+ 1 #test/boom 2)",
+        "#=(+ 1 #=(+ #test/boom 2))",
+        "#=(js/console.log #test/boom 1)",
+        "#=(inc #test/boom 1 2)",
+        "#=(+ 1 #_ #test/boom 2 (* 3 4))",
+    ] {
+        let err = compile_with_macros(bad, &mut host).unwrap_err().to_string();
+        assert!(
+            !err.contains("BOOM_DATA_READER_CALLED") && err.contains("#="),
+            "{bad}: {err}"
+        );
+    }
+    let err = compile_with_macros("#=(+ 1 #test/count 2)", &mut host)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("#="), "{err}");
+    // Verify the reader counter was never incremented by the rejected #= form.
+    assert_eq!(
+        run(&compile_with_macros("(pr-str #test/count :after)", &mut host).unwrap()),
+        "[1 :after]\n"
+    );
+
+    // Folded #= integers share reader map-key identity with ordinary integer literals.
+    let dup = compile("{3 :a #=(+ 1 2) :b}").unwrap_err().to_string();
+    assert!(dup.contains("DuplicateMapKey"), "{dup}");
+    check(
+        "(pr-str (= (count {3.0 :a 3 :b}) (count {3.0 :a #=(+ 1 2) :b})))",
+        "true",
+    );
 }
 
 #[test]

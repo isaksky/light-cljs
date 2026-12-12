@@ -1057,7 +1057,10 @@ impl Reader<'_> {
                 ));
             }
             NodeKind::ReadEval { .. } => {
-                return Err(at(&span, crate::parser::READ_EVAL_ERROR.to_owned()));
+                return Err(at(
+                    &span,
+                    "#=: the configuration file is EDN, which has no reader evaluation".into(),
+                ));
             }
             NodeKind::Discard { .. } | NodeKind::Argument { .. } => {
                 ValueKind::Other(spelled.to_owned())
