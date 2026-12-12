@@ -242,11 +242,7 @@ fn cljc_selection_metadata_and_inactive_forms_have_distinct_phase_evidence() {
             .unwrap_err();
         assert_eq!(error.location.unwrap().text(), offending);
     }
-    for text in [
-        r#"#?(:cljs 1 :clj "\q")"#,
-        "#?(:cljs 1 :clj {:a})",
-        "#?(:cljs 1 :clj #=(+ 1 2))",
-    ] {
+    for text in [r#"#?(:cljs 1 :clj "\q")"#, "#?(:cljs 1 :clj {:a})"] {
         let error = light_cljs::parse(text).unwrap_err();
         assert!(text.get(error.span).is_some());
         assert!(
@@ -1171,5 +1167,135 @@ fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_litera
                 && !stderr.contains("NumericOverflow"),
             "compile {source}: {stderr}"
         );
+    }
+}
+
+#[test]
+fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
+    use std::fs;
+
+    // Issue #4: #= in unselected #? / #?@ branches and under #_ is skipped.
+    let dir = TempDir::new("read-eval-suppressed");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::write(
+        dir.join("a/core.cljc"),
+        "(ns a.core)\n\
+         (def x #?(:clj #=(+ 1 2) :cljs 3))\n\
+         (def nested #?(:clj (let [y (do #=(+ 1 2))] y) :cljs 4))\n\
+         (def spliced [1 #?@(:clj [#=(+ 1 2)] :cljs [2 3])])\n\
+         (def unmatched [1 #?@(:clj [#=(+ 1 2)]) 2])\n\
+         (def discarded #_ #=(+ 1 2) 5)\n\
+         (def discarded-in-selected #?(:cljs #_ #=(+ 1 2) 6))\n\
+         (def discarded-conditional #_ #?(:cljs #=(+ 1 2)) 7)\n\
+         (def discarded-splice [#_ #?@(:cljs [#=(+ 1 2) 8])])\n\
+         (pr-str [x nested spliced unmatched discarded discarded-in-selected discarded-conditional discarded-splice])\n",
+    )
+    .unwrap();
+    let js = light_cljs::compile_namespace("a.core", std::slice::from_ref(dir.path())).unwrap();
+    assert_eq!(run(&js), "[3 4 [1 2 3] [1 2] 5 6 7 [8]]\n");
+
+    // #_ #=(+ 1 2) also compiles in standalone .cljs expressions.
+    check("#_ #=(+ 1 2) 3", "3");
+    check("(pr-str [1 #_ #=(+ 1 2) 2])", "[1 2]");
+
+    // Issue #4 exact repro through `-e` CLI.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["-e", "(ns a.core)\n(def x #?(:clj #=(+ 1 2) :cljs 3))\nx"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "3\n");
+
+    // Selected #= still errors in .cljc namespace compilation with the new message
+    // and exact position.
+    for (body, line, col) in [
+        ("#=(+ 1 2)", 2, 1),
+        ("(def x #?(:clj 1 :cljs #=(+ 1 2)))", 2, 24),
+        ("(def x #?(:cljs (do #=(+ 1 2))))", 2, 21),
+        ("(def x #?(:lcljs #=(+ 1 2) :cljs 3))", 2, 18),
+        ("(def x #?(:default #=(+ 1 2)))", 2, 20),
+        ("(def x [#?@(:cljs [#=(+ 1 2)])])", 2, 20),
+        ("(def x [#_ #?@(:cljs [1 #=(+ 1 2)])])", 2, 25),
+    ] {
+        fs::write(dir.join("a/bad.cljc"), format!("(ns a.bad)\n{body}\n")).unwrap();
+        let err =
+            light_cljs::compile_namespace("a.bad", std::slice::from_ref(dir.path())).unwrap_err();
+        assert_eq!(err.line_column, Some((line, col)), "{body}: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("#=")
+                && text.contains("not supported")
+                && text.contains("literal")
+                && text.contains("macro")
+                && text.contains("def"),
+            "{body}: {text}"
+        );
+        assert_eq!(
+            text.matches("(bytes ").count(),
+            1,
+            "duplicated bytes suffix in {body}: {text}"
+        );
+    }
+
+    // Selected #= via `-e` CLI has the new message, exact position, and no
+    // duplicated `(bytes a..b)` suffix.
+    for (source, col) in [
+        ("#=(+ 1 2)", 1),
+        ("(def x #=(+ 1 2))", 8),
+        ("(def x #?(:clj 1 :cljs #=(+ 1 2)))", 24),
+        ("[#?@(:cljs [#=(+ 1 2)])]", 13),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(["-e", source])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "-e accepted {source}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("1:{col}:"))
+                && stderr.contains("#=")
+                && stderr.contains("not supported")
+                && stderr.contains("literal")
+                && stderr.contains("macro")
+                && stderr.contains("def"),
+            "-e {source}: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("(bytes ").count(),
+            1,
+            "duplicated bytes suffix in -e {source}: {stderr}"
+        );
+    }
+
+    // REPL skips suppressed #= and rejects selected #= without duplicated bytes.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"#?(:clj #=(+ 1 2) :cljs 3)\n#=(+ 1 2)\n#?(:cljs #=(+ 1 2))\n#_ #=(+ 1 2) 4\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "3\n4\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let error_lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(error_lines.len(), 2, "{stderr}");
+    for line in error_lines {
+        assert!(
+            line.contains("#=") && line.contains("not supported"),
+            "{line}"
+        );
+        assert_eq!(line.matches("(bytes ").count(), 1, "{line}");
     }
 }

@@ -230,6 +230,14 @@ pub(crate) fn select_cljs_with_warnings(
                     namespace,
                     map: self.one(map, &mut Default::default(), collection)?,
                 },
+                NodeKind::ReadEval { form } => {
+                    if self.discard_depth == 0 {
+                        return Err(self.error(id, crate::parser::READ_EVAL_ERROR));
+                    }
+                    let form = self.one(form, input, collection)?;
+                    self.tree.nodes[id.0].span.end = self.tree.nodes[form.0].span.end;
+                    NodeKind::ReadEval { form }
+                }
                 kind => kind,
             };
             self.tree.nodes[id.0].kind = kind;
@@ -781,6 +789,21 @@ impl Lowerer<'_> {
                 let result = self.required(input, depth + 1, span);
                 self.discard_depth -= 1;
                 result
+            }
+            NodeKind::ReadEval { form } => {
+                if self.discard_depth > 0 {
+                    input.pending.push_front(InputForm::Syntax(*form));
+                    self.required(input, depth + 1, span)
+                } else {
+                    Err(ReadError {
+                        message: crate::parser::READ_EVAL_ERROR.to_owned(),
+                        span: self
+                            .source
+                            .span(span)
+                            .unwrap_or_else(|| self.source.span(0..0).unwrap()),
+                        related: None,
+                    })
+                }
             }
             NodeKind::Tagged { tag, form } => self.tagged(*tag, *form, span, depth, input),
             NodeKind::Argument { rest, index } => self.argument(*rest, *index, span),

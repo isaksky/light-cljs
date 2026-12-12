@@ -93,6 +93,12 @@ pub enum NodeKind {
     Discard {
         form: NodeId,
     },
+    /// Only produced inside suppressed or conditional regions (`#_`, `#?`, `#?@`)
+    /// so conditional selection and discard lowering can skip unselected `#=`
+    /// forms and reject selected ones.
+    ReadEval {
+        form: NodeId,
+    },
     Tagged {
         tag: NodeId,
         form: NodeId,
@@ -160,6 +166,8 @@ pub struct ParseError {
     pub related: Option<Range<usize>>,
 }
 
+pub(crate) const READ_EVAL_ERROR: &str = "reader evaluation (#=) is not supported; write the value as a literal or compute it in a macro or def";
+
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
@@ -175,7 +183,7 @@ impl fmt::Display for ParseError {
             }
             ErrorKind::NestingLimit => f.write_str("nesting limit exceeded"),
             ErrorKind::OddMap => f.write_str("map requires an even number of forms"),
-            ErrorKind::ReadEvalDisabled => f.write_str("reader evaluation (#=) is disabled"),
+            ErrorKind::ReadEvalDisabled => f.write_str(READ_EVAL_ERROR),
             ErrorKind::NestedAnonymousFunction => f.write_str("nested #() forms are not allowed"),
             other => write!(f, "invalid reader form: {other:?}"),
         }
@@ -231,6 +239,7 @@ pub struct Parser<'src> {
     nodes: Vec<Node>,
     nesting_limit: usize,
     in_anonymous_fn: bool,
+    suppressed_read_eval: usize,
     finished: bool,
     retain_discards: bool,
     discarded: Vec<NodeId>,
@@ -251,6 +260,7 @@ impl<'src> Parser<'src> {
             nodes: Vec::new(),
             nesting_limit: limit.min(128),
             in_anonymous_fn: false,
+            suppressed_read_eval: 0,
             finished: false,
             retain_discards: false,
             discarded: Vec::new(),
@@ -348,7 +358,10 @@ impl<'src> Parser<'src> {
                 return Err(self.error(ErrorKind::NestingLimit, prefix.span));
             }
             let mark = self.nodes.len();
-            let form = self.required(depth + 1, in_collection, &prefix.span)?;
+            self.suppressed_read_eval += 1;
+            let form = self.required(depth + 1, in_collection, &prefix.span);
+            self.suppressed_read_eval -= 1;
+            let form = form?;
             // Discard the entire syntax subtree, keeping capacity for later nodes.
             if self.retain_discards {
                 let end = self.nodes[form.0].span.end;
@@ -469,7 +482,10 @@ impl<'src> Parser<'src> {
                 if splicing && !in_collection {
                     return Err(self.error(ErrorKind::InvalidConditional, token.span));
                 }
-                let branches = self.required(child_depth, in_collection, &token.span)?;
+                self.suppressed_read_eval += 1;
+                let branches = self.required(child_depth, in_collection, &token.span);
+                self.suppressed_read_eval -= 1;
+                let branches = branches?;
                 let NodeKind::Collection {
                     kind: CollectionKind::List,
                     children,
@@ -548,7 +564,14 @@ impl<'src> Parser<'src> {
                 }
                 NodeKind::SymbolicValue(value)
             }
-            T::ReadEval => return Err(self.error(ErrorKind::ReadEvalDisabled, token.span)),
+            T::ReadEval => {
+                if self.suppressed_read_eval == 0 {
+                    return Err(self.error(ErrorKind::ReadEvalDisabled, token.span));
+                }
+                let form = self.required(child_depth, in_collection, &token.span)?;
+                end = self.nodes[form.0].span.end;
+                NodeKind::ReadEval { form }
+            }
             T::Discard | T::Comment => unreachable!("trivia consumed before dispatch"),
         };
         Ok(self.add(kind, start..end))

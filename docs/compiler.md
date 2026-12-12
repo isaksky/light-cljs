@@ -1183,7 +1183,9 @@ once in source order, including discarded forms and unselected runtime branches.
 Evaluation sessions can instead register source data readers (see
 [evaluation](evaluation.md)). Compiler-only opaque values keep regex/Date/UUID/
 JavaScript literals intact through macro expansion; they are never printed and
-reparsed. Reader evaluation (`#=`) is always disabled.
+reparsed. Reader evaluation (`#=`) is not supported in selected code; `#=` forms
+inside suppressed regions (unselected `#?` / `#?@` branches or under `#_`) are
+skipped without evaluating.
 
 `.lcljs` and `.cljc` namespace files select `:lcljs`, `:cljs` or `:default`
 reader branches, including collection splicing, before dependency discovery.
