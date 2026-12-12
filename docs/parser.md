@@ -87,8 +87,10 @@ namespace map keys; invoke tags/constructors; compile regex patterns; detect
 duplicate map keys/set members; or materialize/reduce numeric values. Numeric
 overflow and target-specific restrictions belong to value construction. `if`,
 `let`, and `defn` are ordinary symbols. Tagged literals and patterns can therefore
-be structurally valid but semantically invalid. `#=` returns `ReadEvalDisabled`;
-it is never evaluated, even in discarded or preserved conditional branches.
+be structurally valid but semantically invalid. `#=` returns `ReadEvalDisabled`
+outside suppressed regions; inside `#_` discards and `#?` / `#?@` reader
+conditionals it is preserved structurally so suppressed or unselected `#=` forms
+are skipped while selected `#=` forms still fail. It is never evaluated.
 
 Preserving syntax is deliberately distinct from tools.reader's behavior: for
 example, metadata is a node rather than merged properties, and this parser

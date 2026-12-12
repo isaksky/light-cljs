@@ -545,7 +545,7 @@ fn nrepl_operations_round_trip_through_a_node_runtime() {
     assert_eq!(
         client.eval(&session, "(+ 1", ""),
         [
-            "err: <nrepl>:1:5: unexpected end of input; expected a closing delimiter (bytes 4..4); opened at <nrepl>:1:1",
+            "err: <nrepl>:1:5: unexpected end of input; expected a closing delimiter; opened at <nrepl>:1:1",
             "ex: light-cljs/compile-error",
             "status: done"
         ]

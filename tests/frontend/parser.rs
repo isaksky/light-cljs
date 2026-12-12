@@ -34,6 +34,7 @@ fn check_tree(source: &str, tree: &SyntaxTree) {
             N::Prefix { form, .. } => vec![*form],
             N::Metadata { metadata, target } => vec![*metadata, *target],
             N::Tagged { tag, form } => vec![*tag, *form],
+            N::ReadEval { form } => vec![*form],
             N::Conditional { branches, .. } => vec![*branches],
             N::NamespacedMap { map, .. } => vec![*map],
             N::Argument {
@@ -284,6 +285,66 @@ fn prefixes_metadata_tags_namespaces_and_specials() {
 }
 
 #[test]
+fn read_eval_is_skipped_in_suppressed_regions_and_rejected_elsewhere() {
+    let err = parse("#=(+ 1 2)").unwrap_err();
+    assert_eq!(err.kind, E::ReadEvalDisabled);
+    assert_eq!(err.span, 0..2);
+    let message = err.to_string();
+    assert!(
+        message.contains("#=")
+            && message.contains("not supported")
+            && message.contains("literal")
+            && message.contains("macro")
+            && message.contains("def"),
+        "{message}"
+    );
+
+    for source in [
+        "(def x #=(+ 1 2))",
+        "[#=(+ 1 2)]",
+        "`[#=(+ 1 2)]",
+        "#_ 1 #=(+ 1 2)",
+        "#?(:clj #=(+ 1 2) :cljs 3) #=(+ 4 5)",
+    ] {
+        error(source, E::ReadEvalDisabled);
+    }
+
+    for source in [
+        "#_ #=(+ 1 2) :kept",
+        "#_ (foo #=(+ 1 2)) :kept",
+        "#_ #_ #=(+ 1 2) x :kept",
+        "#_ #=(+ 1 #=(+ 2 3)) :kept",
+        "#_ #= #_ 1 2 :kept",
+        "## #_ #=(+ 1 2) Inf",
+    ] {
+        let tree = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(tree.nodes.len(), 1, "{source}");
+        if source.ends_with(":kept") {
+            assert_eq!(&source[tree.nodes[0].span.clone()], ":kept");
+        }
+    }
+
+    for source in [
+        "#?(:clj #=(+ 1 2) :cljs 3)",
+        "#?(:clj (do (foo #=(+ 1 2))) :cljs 3)",
+        "[#?@(:clj [#=(+ 1 2)] :cljs [3])]",
+        "#?(:clj 1 :cljs #=(+ 1 2))",
+        "#?(:clj #_ #=(+ 1 2) 1 :cljs 3)",
+        "#?(:clj ^:meta #=(+ 1 2) :cljs 3)",
+    ] {
+        let tree = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        check_tree(source, &tree);
+    }
+
+    error("#_ #=", E::UnexpectedEof("a form"));
+    error("[#_ #=]", E::UnexpectedDelimiter(']'));
+    error("#_ #=(+ 1", E::UnexpectedEof("a closing delimiter"));
+    error("#? #=(+ 1 2)", E::InvalidConditional);
+    error("#?(#=(+ 1 2) 1)", E::InvalidConditional);
+    error(&format!("#_ {}x", "#=".repeat(1000)), E::NestingLimit);
+}
+
+#[test]
 fn discards_consume_whole_forms_without_retaining_nodes() {
     for source in [
         "#_1 :kept",
@@ -493,6 +554,8 @@ fn every_reader_family_truncation_preserves_incremental_progress_and_fused_failu
         "[#_ #unknown/tag 1 2]",
         "[#?@(:cljs [λ] :default [2])]",
         "#?(:cljs 1 :clj [2])",
+        "#?(:clj #=(+ 1 2) :cljs 3)",
+        "[#_ #=(+ 1 2) 3]",
         "{1 2 1N 3}",
         "#{1 1.0}",
     ];

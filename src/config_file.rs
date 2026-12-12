@@ -1056,6 +1056,9 @@ impl Reader<'_> {
                     format!("the configuration file is EDN, which has no {name} form"),
                 ));
             }
+            NodeKind::ReadEval { .. } => {
+                return Err(at(&span, crate::parser::READ_EVAL_ERROR.to_owned()));
+            }
             NodeKind::Discard { .. } | NodeKind::Argument { .. } => {
                 ValueKind::Other(spelled.to_owned())
             }

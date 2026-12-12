@@ -440,7 +440,7 @@ impl InteractiveCompiler {
         loop {
             let mut parser = crate::Parser::at_offset(&input.source, *cursor).retaining_discards();
             let root = parser.read_form().map_err(|e| {
-                let mut message = format!("{} (bytes {}..{})", e, e.span.start, e.span.end);
+                let mut message = e.to_string();
                 if let Some(open) = &e.related {
                     let (line, column) = source.line_column(open.start).unwrap();
                     message.push_str(&format!("; opened at {}:{line}:{column}", source.name()));
