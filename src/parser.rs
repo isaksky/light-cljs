@@ -150,6 +150,7 @@ pub enum ErrorKind {
     InvalidMetadata,
     InvalidTag,
     InvalidConditional,
+    ReservedConditionalFeature(&'static str),
     InvalidNamespace,
     InvalidSymbolicValue,
     InvalidArgument,
@@ -183,6 +184,10 @@ impl fmt::Display for ParseError {
             }
             ErrorKind::NestingLimit => f.write_str("nesting limit exceeded"),
             ErrorKind::OddMap => f.write_str("map requires an even number of forms"),
+            ErrorKind::ReservedConditionalFeature(feature) => write!(
+                f,
+                "reader conditional feature {feature} is reserved; use :default for a fallback branch"
+            ),
             ErrorKind::ReadEvalDisabled => f.write_str(READ_EVAL_ERROR),
             ErrorKind::NestedAnonymousFunction => f.write_str("nested #() forms are not allowed"),
             other => write!(f, "invalid reader form: {other:?}"),
@@ -240,6 +245,7 @@ pub struct Parser<'src> {
     nesting_limit: usize,
     in_anonymous_fn: bool,
     suppressed_read_eval: usize,
+    suppressed_conditionals: usize,
     finished: bool,
     retain_discards: bool,
     discarded: Vec<NodeId>,
@@ -261,6 +267,7 @@ impl<'src> Parser<'src> {
             nesting_limit: limit.min(128),
             in_anonymous_fn: false,
             suppressed_read_eval: 0,
+            suppressed_conditionals: 0,
             finished: false,
             retain_discards: false,
             discarded: Vec::new(),
@@ -478,44 +485,7 @@ impl<'src> Parser<'src> {
                 NodeKind::Tagged { tag, form }
             }
             T::ReaderConditional | T::ReaderConditionalSplicing => {
-                let splicing = token.kind == T::ReaderConditionalSplicing;
-                if splicing && !in_collection {
-                    return Err(self.error(ErrorKind::InvalidConditional, token.span));
-                }
-                self.suppressed_read_eval += 1;
-                let branches = self.required(child_depth, in_collection, &token.span);
-                self.suppressed_read_eval -= 1;
-                let branches = branches?;
-                let NodeKind::Collection {
-                    kind: CollectionKind::List,
-                    children,
-                } = &self.nodes[branches.0].kind
-                else {
-                    return Err(self.error(
-                        ErrorKind::InvalidConditional,
-                        self.nodes[branches.0].span.clone(),
-                    ));
-                };
-                if children.len() % 2 != 0
-                    || children.iter().step_by(2).any(|id| {
-                        !matches!(
-                            self.nodes[id.0].kind,
-                            NodeKind::Keyword {
-                                auto_resolve: false
-                            }
-                        ) || matches!(
-                            &self.source[self.nodes[id.0].span.clone()],
-                            ":else" | ":none"
-                        )
-                    })
-                {
-                    return Err(self.error(
-                        ErrorKind::InvalidConditional,
-                        self.nodes[branches.0].span.clone(),
-                    ));
-                }
-                end = self.nodes[branches.0].span.end;
-                NodeKind::Conditional { splicing, branches }
+                return self.read_conditional(token, depth, in_collection);
             }
             T::NamespacedMap | T::AutoNamespacedMap => {
                 let auto_resolve = token.kind == T::AutoNamespacedMap;
@@ -659,6 +629,192 @@ impl<'src> Parser<'src> {
             (false, Some(index), self.nodes[index.0].span.end)
         };
         Ok(self.add(NodeKind::Argument { rest, index }, start..end))
+    }
+
+    fn with_suppressed_conditionals<T>(
+        &mut self,
+        suppressed: bool,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if suppressed {
+            self.suppressed_conditionals += 1;
+        }
+        let result = f(self);
+        if suppressed {
+            self.suppressed_conditionals -= 1;
+        }
+        result
+    }
+
+    fn read_conditional(
+        &mut self,
+        token: Token,
+        depth: usize,
+        in_collection: bool,
+    ) -> Result<NodeId, ParseError> {
+        let splicing = token.kind == TokenKind::ReaderConditionalSplicing;
+        if splicing && !in_collection {
+            return Err(self.error(ErrorKind::InvalidConditional, token.span));
+        }
+        let child_depth = depth + 1;
+        self.suppressed_read_eval += 1;
+        let branches = self.read_conditional_branches(&token.span, child_depth, in_collection);
+        self.suppressed_read_eval -= 1;
+        let branches = branches.map_err(|mut error| {
+            if error.related.is_none()
+                && !matches!(
+                    error.kind,
+                    ErrorKind::InvalidConditional | ErrorKind::ReservedConditionalFeature(_)
+                )
+            {
+                error.related = Some(token.span.clone());
+            }
+            error
+        })?;
+        let end = self.nodes[branches.0].span.end;
+        Ok(self.add(
+            NodeKind::Conditional { splicing, branches },
+            token.span.start..end,
+        ))
+    }
+
+    fn read_conditional_branches(
+        &mut self,
+        prefix: &Range<usize>,
+        depth: usize,
+        in_collection: bool,
+    ) -> Result<NodeId, ParseError> {
+        self.skip_discarded(depth, in_collection)?;
+        let Some(next) = self.peek() else {
+            let mut error = self.error(
+                ErrorKind::UnexpectedEof("a form"),
+                self.source.len()..self.source.len(),
+            );
+            error.related = Some(prefix.clone());
+            return Err(error);
+        };
+        if next.kind != TokenKind::OpenParen {
+            let bad = self.required(depth, in_collection, prefix)?;
+            return Err(self.error(
+                ErrorKind::InvalidConditional,
+                self.nodes[bad.0].span.clone(),
+            ));
+        }
+        let open = self.take().unwrap();
+        if depth >= self.nesting_limit {
+            return Err(self.error(ErrorKind::NestingLimit, open.span));
+        }
+        let elem_depth = depth + 1;
+        let mut children = Vec::new();
+        let mut matched = false;
+        loop {
+            let suppress_feature = matched || self.suppressed_conditionals > 0;
+            self.with_suppressed_conditionals(suppress_feature, |p| {
+                p.skip_discarded(elem_depth, true)
+            })?;
+            let Some(next) = self.peek() else {
+                let mut error = self.error(
+                    ErrorKind::UnexpectedEof("a closing delimiter"),
+                    self.source.len()..self.source.len(),
+                );
+                error.related = Some(open.span);
+                return Err(error);
+            };
+            if let Some(found) = close_char(next.kind) {
+                let close = self.take().unwrap();
+                if found != ')' {
+                    return Err(ParseError {
+                        kind: ErrorKind::MismatchedDelimiter {
+                            expected: ')',
+                            found,
+                        },
+                        span: close.span,
+                        related: Some(open.span),
+                    });
+                }
+                let span = open.span.start..close.span.end;
+                return Ok(self.add(
+                    NodeKind::Collection {
+                        kind: CollectionKind::List,
+                        children,
+                    },
+                    span,
+                ));
+            }
+
+            let feature = self
+                .with_suppressed_conditionals(suppress_feature, |p| p.read_one(elem_depth, true))?;
+            let mut selected_branch = false;
+            if !suppress_feature {
+                if !matches!(
+                    self.nodes[feature.0].kind,
+                    NodeKind::Keyword {
+                        auto_resolve: false
+                    }
+                ) {
+                    return Err(self.error(
+                        ErrorKind::InvalidConditional,
+                        self.nodes[feature.0].span.clone(),
+                    ));
+                }
+                let feature_text = &self.source[self.nodes[feature.0].span.clone()];
+                if let Some(reserved) = reserved_conditional_feature(feature_text) {
+                    return Err(self.error(
+                        ErrorKind::ReservedConditionalFeature(reserved),
+                        self.nodes[feature.0].span.clone(),
+                    ));
+                }
+                if crate::compiler_reader::selects(feature_text) {
+                    selected_branch = true;
+                }
+            }
+            children.push(feature);
+
+            let suppress_value = !selected_branch;
+            self.with_suppressed_conditionals(suppress_value, |p| {
+                p.skip_discarded(elem_depth, true)
+            })?;
+            let Some(next) = self.peek() else {
+                let mut error = self.error(
+                    ErrorKind::UnexpectedEof("a closing delimiter"),
+                    self.source.len()..self.source.len(),
+                );
+                error.related = Some(open.span);
+                return Err(error);
+            };
+            if let Some(found) = close_char(next.kind) {
+                let close = self.take().unwrap();
+                if found != ')' {
+                    return Err(ParseError {
+                        kind: ErrorKind::MismatchedDelimiter {
+                            expected: ')',
+                            found,
+                        },
+                        span: close.span,
+                        related: Some(open.span),
+                    });
+                }
+                return Err(self.error(
+                    ErrorKind::InvalidConditional,
+                    open.span.start..close.span.end,
+                ));
+            }
+
+            let value = self
+                .with_suppressed_conditionals(suppress_value, |p| p.read_one(elem_depth, true))?;
+            children.push(value);
+            if selected_branch {
+                matched = true;
+            }
+        }
+    }
+}
+
+fn reserved_conditional_feature(feature: &str) -> Option<&'static str> {
+    match feature {
+        ":else" => Some(":else"),
+        ":none" => Some(":none"),
+        _ => None,
     }
 }
 

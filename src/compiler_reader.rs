@@ -144,11 +144,18 @@ pub(crate) fn select_cljs_with_warnings(
                     };
                     let mut selected: Option<(&str, NodeId)> = None;
                     for pair in children.as_chunks::<2>().0.iter() {
+                        let is_keyword = matches!(
+                            self.tree.nodes[pair[0].0].kind,
+                            NodeKind::Keyword {
+                                auto_resolve: false
+                            }
+                        );
                         let feature = &self.source[self.tree.nodes[pair[0].0].span.clone()];
-                        if selected.is_none() && selects(feature) {
+                        if selected.is_none() && is_keyword && selects(feature) {
                             selected = Some((feature, pair[1]));
                         } else {
                             if let Some((earlier, _)) = selected
+                                && is_keyword
                                 && feature == ":lcljs"
                                 && self.discard_depth == 0
                                 && let Some(warnings) = self.warnings.as_deref_mut()
@@ -167,10 +174,11 @@ pub(crate) fn select_cljs_with_warnings(
                                     span: self.tree.nodes[pair[0].0].span.clone(),
                                 });
                             }
-                            // A branch's leading discards are read under the
+                            // A branch's leading discards (and any discards inside
+                            // a skipped post-match feature form) are read under the
                             // same suppression as its retained value.
                             self.suppressed.push(
-                                self.tree.nodes[pair[0].0].span.end
+                                self.tree.nodes[pair[0].0].span.start
                                     ..self.tree.nodes[pair[1].0].span.end,
                             );
                         }
@@ -178,6 +186,11 @@ pub(crate) fn select_cljs_with_warnings(
                     let Some((_, selected)) = selected else {
                         return Ok(vec![]);
                     };
+                    // Everything after the selected branch value (including discards
+                    // between remaining pairs or before `)`) is read suppressed.
+                    self.suppressed.push(
+                        self.tree.nodes[selected.0].span.end..self.tree.nodes[branches.0].span.end,
+                    );
                     let selected = self.one(selected, &mut Default::default(), collection)?;
                     if !splicing {
                         return Ok(vec![selected]);

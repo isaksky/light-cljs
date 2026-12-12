@@ -44,8 +44,12 @@ implement per-form arena recycling.
   nodes; metadata as a metadata/target pair; tagged literals as tag/form pairs.
 - Namespaced maps with the namespace/alias span and a map child. Auto-resolved
   namespaces remain marked for later resolution.
-- Reader conditionals retain all feature/form pairs. Features must be ordinary
-  keywords, with `:else` and `:none` rejected as reserved. `#?@` requires collection
+- Reader conditionals retain all feature/form pairs. Features reached before
+  the first selected branch (`:lcljs`, `:cljs`, or `:default`) must be ordinary
+  keywords, with `:else` and `:none` rejected as reserved (suggesting
+  `:default`). Remaining pairs after the selected branch — and conditionals
+  nested inside unselected branches — are still read as even feature/form pairs
+  without validating their feature keys. `#?@` requires collection
   context. Ordinary maps must have even arity; maps containing direct conditional
   children defer arity validation until selection and splicing determine members.
 - Anonymous-function argument nodes, including splitting `%&rest` and `%1:kw`
