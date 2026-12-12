@@ -1183,7 +1183,19 @@ once in source order, including discarded forms and unselected runtime branches.
 Evaluation sessions can instead register source data readers (see
 [evaluation](evaluation.md)). Compiler-only opaque values keep regex/Date/UUID/
 JavaScript literals intact through macro expansion; they are never printed and
-reparsed. Reader evaluation (`#=`) is not supported in selected code; `#=` forms
+reparsed. Selected reader evaluation (`#=`) forms are folded purely in the Rust
+reader for a fixed allowlist of integer arithmetic calls — `+` (0+ args,
+identity `0`), `*` (0+ args, identity `1`), `-` (1+ args, unary negation or
+left-to-right subtraction), `inc` (1 arg) and `dec` (1 arg) — where the head is
+unqualified or explicitly `cljs.core`-qualified (matched by spelling without
+resolving aliases, bindings or Vars) and every argument is an ordinary integer
+literal (including supported radix spellings, without `N`/`M` suffixes or
+ratios/floats) or a recursively supported `#=` form. All arithmetic uses checked
+integer operations; every operand, intermediate and result must lie in the safe
+integer range `[-9007199254740991, 9007199254740991]`, rejecting overflow even
+when a later operation would return to range. All other selected `#=` forms fail
+during lowering before general argument lowering can invoke data readers, and
+configuration EDN (`light-cljs.edn`) rejects every selected `#=`. `#=` forms
 inside suppressed regions (unselected `#?` / `#?@` branches or under `#_`) are
 skipped without evaluating.
 

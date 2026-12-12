@@ -93,9 +93,8 @@ pub enum NodeKind {
     Discard {
         form: NodeId,
     },
-    /// Only produced inside suppressed or conditional regions (`#_`, `#?`, `#?@`)
-    /// so conditional selection and discard lowering can skip unselected `#=`
-    /// forms and reject selected ones.
+    /// Preserved structurally so suppressed or unselected `#=` forms can be
+    /// skipped and selected `#=` forms can be folded or rejected during lowering.
     ReadEval {
         form: NodeId,
     },
@@ -155,7 +154,6 @@ pub enum ErrorKind {
     InvalidSymbolicValue,
     InvalidArgument,
     NestedAnonymousFunction,
-    ReadEvalDisabled,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -166,8 +164,6 @@ pub struct ParseError {
     /// Opening delimiter or prefix responsible for a missing/mismatched form.
     pub related: Option<Range<usize>>,
 }
-
-pub(crate) const READ_EVAL_ERROR: &str = "reader evaluation (#=) is not supported; write the value as a literal or compute it in a macro or def";
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -188,7 +184,6 @@ impl fmt::Display for ParseError {
                 f,
                 "reader conditional feature {feature} is reserved; use :default for a fallback branch"
             ),
-            ErrorKind::ReadEvalDisabled => f.write_str(READ_EVAL_ERROR),
             ErrorKind::NestedAnonymousFunction => f.write_str("nested #() forms are not allowed"),
             other => write!(f, "invalid reader form: {other:?}"),
         }
@@ -244,7 +239,6 @@ pub struct Parser<'src> {
     nodes: Vec<Node>,
     nesting_limit: usize,
     in_anonymous_fn: bool,
-    suppressed_read_eval: usize,
     suppressed_conditionals: usize,
     finished: bool,
     retain_discards: bool,
@@ -266,7 +260,6 @@ impl<'src> Parser<'src> {
             nodes: Vec::new(),
             nesting_limit: limit.min(128),
             in_anonymous_fn: false,
-            suppressed_read_eval: 0,
             suppressed_conditionals: 0,
             finished: false,
             retain_discards: false,
@@ -365,10 +358,7 @@ impl<'src> Parser<'src> {
                 return Err(self.error(ErrorKind::NestingLimit, prefix.span));
             }
             let mark = self.nodes.len();
-            self.suppressed_read_eval += 1;
-            let form = self.required(depth + 1, in_collection, &prefix.span);
-            self.suppressed_read_eval -= 1;
-            let form = form?;
+            let form = self.required(depth + 1, in_collection, &prefix.span)?;
             // Discard the entire syntax subtree, keeping capacity for later nodes.
             if self.retain_discards {
                 let end = self.nodes[form.0].span.end;
@@ -535,9 +525,6 @@ impl<'src> Parser<'src> {
                 NodeKind::SymbolicValue(value)
             }
             T::ReadEval => {
-                if self.suppressed_read_eval == 0 {
-                    return Err(self.error(ErrorKind::ReadEvalDisabled, token.span));
-                }
                 let form = self.required(child_depth, in_collection, &token.span)?;
                 end = self.nodes[form.0].span.end;
                 NodeKind::ReadEval { form }
@@ -657,9 +644,7 @@ impl<'src> Parser<'src> {
             return Err(self.error(ErrorKind::InvalidConditional, token.span));
         }
         let child_depth = depth + 1;
-        self.suppressed_read_eval += 1;
         let branches = self.read_conditional_branches(&token.span, child_depth, in_collection);
-        self.suppressed_read_eval -= 1;
         let branches = branches.map_err(|mut error| {
             if error.related.is_none()
                 && !matches!(

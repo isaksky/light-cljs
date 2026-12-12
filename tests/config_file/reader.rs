@@ -443,6 +443,14 @@ fn error_rows() -> Vec<(String, String)> {
         top(":http #?(:clj {:port 1})"),
         "light-cljs.edn:2:8: #?: the configuration file is EDN, which has no reader conditionals",
     );
+    row(
+        port("#=(+ 8000 80)"),
+        "light-cljs.edn:2:15: #=: the configuration file is EDN, which has no reader evaluation",
+    );
+    row(
+        port("#=(js/console.log 1)"),
+        "light-cljs.edn:2:15: #=: the configuration file is EDN, which has no reader evaluation",
+    );
 
     // Each malformed #light-cljs/env.
     for form in [
