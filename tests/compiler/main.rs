@@ -59,6 +59,7 @@ mod canonical_json;
 #[allow(dead_code)]
 mod json;
 
+mod array_list;
 mod array_settings;
 mod artifact_codec;
 mod async_await;

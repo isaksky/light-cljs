@@ -416,6 +416,7 @@ DissocBang	dissoc!	fn	[object & any]	object	any	effect	dispatch	dissocBang
 DisjBang	disj!	fn	[object & any]	object	any	effect	dispatch	disjBang
 PopBang	pop!	fn	[object]	object	any	effect	-	popBang
 Array	array	fn	[& any]	host	host	allocates	-	array
+ArrayList	array-list	fn	[]	object	object	allocates	-	arrayList
 MakeArray	make-array	fn	[number] [any number]	host	any	throws	-	makeArray
 ToArray	to-array	fn	[seqable]	host	any	allocates	dispatch	toArray
 IntoArray	into-array	fn	[seqable] [any seqable]	host	any	allocates	dispatch	intoArray

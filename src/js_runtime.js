@@ -1442,10 +1442,19 @@
   //@unit RSeqType effect requires: builtinType, RSeqCell, sequencePrototype, viewType
   const RSeqType = viewType(builtinType(function () {}, sequencePrototype), RSeqCell, 10);
   //@unit ArrayList
+  class ArrayList {
+    constructor(arr) { this.arr = arr; }
+    add(x) { return this.arr.push(x); }
+    size() { return this.arr.length; }
+    clear() { return (this.arr = []); }
+    isEmpty() { return this.arr.length === 0; }
+    toArray() { return this.arr; }
+  }
+  //@unit arrayList requires: ArrayList
+  function arrayList() { return new ArrayList([]); }
+  //@unit ArrayNode
   // Upstream types no light-cljs value has (lite mode's, and its collections'
   // internals): a protocol extended to one never dispatches.
-  function ArrayList() {}
-  //@unit ArrayNode
   function ArrayNode() {}
   //@unit ArrayNodeIterator
   function ArrayNodeIterator() {}
@@ -18456,7 +18465,7 @@
   const loadFile = function () { if (arguments.length !== 1) return invalidArity(arguments.length); throw new Error("load-file requires a compiler session and an explicit file provider"); };
   //@unit core requires: abs, aclone, add, addMethodProtocol, addTap, addWatch, addWatchProtocol,
   //@ aget, alength, allNs, alterMeta, ancestors, apply, applyTo, array, arrayChunk, ArrayList,
-  //@ arrayMap, ArrayNode, ArrayNodeIterator, ArrayNodeSeqType, arraySeq, ASeq, aset, assoc,
+  //@ arrayList, arrayMap, ArrayNode, ArrayNodeIterator, ArrayNodeSeqType, arraySeq, ASeq, aset, assoc,
   //@ assocBang, assocBangProtocol, assocIn, assocNBangProtocol, assocNProtocol, assocProtocol,
   //@ asTransientProtocol, Atom, atom, atomFactory, bases, bitAnd, bitAndNot, bitClear, bitCount,
   //@ bitFlip, BitmapIndexedNode, bitNot, bitOr, bitSet, bitShiftLeft, bitShiftRight,
@@ -18559,7 +18568,7 @@
     IntegerRange: IntegerRangeValue, NodeSeq: NodeSeqType,
     PersistentArrayMapSeq: PersistentArrayMapSeqType, ArrayNodeSeq: ArrayNodeSeqType,
     RSeq: RSeqType, BlackNode: MapEntryType, RedNode: MapEntryType,
-    ArrayList, ArrayNode, ArrayNodeIterator, BitmapIndexedNode, Box, HashCollisionNode,
+    ArrayList, arrayList, ArrayNode, ArrayNodeIterator, BitmapIndexedNode, Box, HashCollisionNode,
     HashMapIter, HashMapLite, HashSetIter, NeverEquiv, ObjMap, ObjMapIterator, SetLite,
     VectorLite, VectorLiteIterator, VectorNode,
     PersistentTreeMapSeq: treeMapSeqConstructor, Keyword: KeywordValue,
