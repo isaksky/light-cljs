@@ -301,6 +301,19 @@ pub trait MetadataProvider {
         library: &LibraryName,
         coordinate: &ResolvedCoordinate,
     ) -> Result<CoordinateMetadata, Self::Error>;
+
+    /// Load transitive dependency metadata for a selected coordinate together
+    /// with the active dependency chain (`via`) that selected it.
+    ///
+    /// Defaults to [`Self::load`].
+    fn load_selected(
+        &mut self,
+        library: &LibraryName,
+        coordinate: &ResolvedCoordinate,
+        _via: &[DependencyStep],
+    ) -> Result<CoordinateMetadata, Self::Error> {
+        self.load(library, coordinate)
+    }
 }
 
 /// One hop in a dependency chain from the root project.
@@ -773,7 +786,7 @@ pub fn resolve_graph<P: MetadataProvider>(
             cached.clone()
         } else {
             let loaded = provider
-                .load(&item.library, &parent_coord)
+                .load_selected(&item.library, &parent_coord, &item.via)
                 .map_err(|source| {
                     GraphResolveError::from(GraphResolveErrorKind::Metadata {
                         library: item.library.clone(),

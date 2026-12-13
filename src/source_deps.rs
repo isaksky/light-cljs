@@ -17,8 +17,9 @@ use std::{
 use crate::{
     canonical_path,
     dependency_graph::{
-        self, CoordinateMetadata, GraphResolveError, MetadataProvider, ResolvedCoordinate,
-        ResolvedGraph, RootSpec, edges_from_manifest,
+        self, CoordinateMetadata, DependencyStep, GraphResolveError, GraphResolveErrorKind,
+        MetadataProvider, ResolvedCoordinate, ResolvedGraph, RootSpec, SelectionReason,
+        edges_from_manifest,
     },
     git_resolver::{
         GitResolveError, GitResolveErrorKind, GitResolver, check_confined_relative_candidate,
@@ -376,34 +377,112 @@ fn resolve_local_candidate(declaring_dir: &Path, declared_root: &str) -> PathBuf
     canonical_path::canonicalize(&candidate).unwrap_or_else(|_| lexical_normalize(&candidate))
 }
 
+type DeferredConfinementKey = (LibraryName, ResolvedCoordinate, LibraryName, PathBuf);
+
+struct CachedLocalMetadata {
+    roots: Vec<PathBuf>,
+    edges: Vec<dependency_graph::DependencyEdge>,
+    deferred_errors: Vec<(LibraryName, PathBuf, GitResolveError)>,
+}
+
 struct SourceMetadataProvider {
     git_resolver: GitResolver,
+    /// Libraries pinned directly by the root application manifest.
+    root_pinned_libraries: BTreeSet<LibraryName>,
     /// Cached canonical source roots for each loaded `(library, coordinate)`.
     selected_roots: BTreeMap<(LibraryName, ResolvedCoordinate), Vec<PathBuf>>,
-    /// Cached canonical source roots for each loaded canonical local directory
-    /// (keyed together with optional confining checkout directory).
-    local_roots: BTreeMap<(PathBuf, Option<PathBuf>), Vec<PathBuf>>,
-    /// Cached outgoing dependency edges for each loaded canonical local directory.
-    local_edges: BTreeMap<(PathBuf, Option<PathBuf>), Vec<dependency_graph::DependencyEdge>>,
+    /// Cached roots, outgoing edges, and deferred confinement errors for each
+    /// loaded canonical local directory (keyed together with optional confining
+    /// checkout directory).
+    local_cache: BTreeMap<(PathBuf, Option<PathBuf>), CachedLocalMetadata>,
     /// Maps a `:local/root` directory reached from inside a Git checkout to the
     /// canonical checkout tree root that confines its paths.
     confined_local_dirs: BTreeMap<PathBuf, PathBuf>,
+    /// Confinement errors on `:local/root` edges declared inside a Git checkout,
+    /// deferred until graph selection confirms the edge is neither excluded nor
+    /// replaced by an explicit application pin.
+    deferred_confinement_errors: BTreeMap<DeferredConfinementKey, GitResolveError>,
 }
 
 impl SourceMetadataProvider {
-    fn new(options: &ResolveOptions) -> Self {
+    fn new(options: &ResolveOptions, root_pinned_libraries: BTreeSet<LibraryName>) -> Self {
         Self {
             git_resolver: options.git_resolver(),
+            root_pinned_libraries,
             selected_roots: BTreeMap::new(),
-            local_roots: BTreeMap::new(),
-            local_edges: BTreeMap::new(),
+            local_cache: BTreeMap::new(),
             confined_local_dirs: BTreeMap::new(),
+            deferred_confinement_errors: BTreeMap::new(),
+        }
+    }
+
+    fn deferred_error_for_chain(&self, via: &[DependencyStep]) -> Option<GitResolveError> {
+        if via.len() < 2 {
+            return None;
+        }
+        let parent = &via[via.len() - 2];
+        let child = via.last()?;
+        let ResolvedCoordinate::Local(dir) = &child.selected_coordinate else {
+            return None;
+        };
+        if !child
+            .declared_coordinate
+            .same_pin(&child.selected_coordinate)
+            || self.root_pinned_libraries.contains(&child.library)
+        {
+            return None;
+        }
+        self.deferred_confinement_errors
+            .get(&(
+                parent.library.clone(),
+                parent.selected_coordinate.clone(),
+                child.library.clone(),
+                dir.clone(),
+            ))
+            .cloned()
+    }
+
+    fn resolve_confined_local_edge(
+        &mut self,
+        parent_library: &LibraryName,
+        parent_coordinate: &ResolvedCoordinate,
+        checkout_dir: &Path,
+        base_dir: &Path,
+        dep_library: &LibraryName,
+        local_root: &str,
+    ) -> (PathBuf, Option<GitResolveError>) {
+        match check_confined_relative_candidate(":local/root", checkout_dir, base_dir, local_root) {
+            Ok(target) => {
+                self.confined_local_dirs
+                    .insert(target.clone(), checkout_dir.to_path_buf());
+                (target, None)
+            }
+            Err(error) => {
+                let candidate_path = match error.kind() {
+                    GitResolveErrorKind::PathEscapesCheckout { resolved_path, .. } => {
+                        resolved_path.clone()
+                    }
+                    GitResolveErrorKind::Io { path, .. } => path.clone(),
+                    _ => resolve_local_candidate(base_dir, local_root),
+                };
+                self.deferred_confinement_errors.insert(
+                    (
+                        parent_library.clone(),
+                        parent_coordinate.clone(),
+                        dep_library.clone(),
+                        candidate_path.clone(),
+                    ),
+                    error.clone(),
+                );
+                (candidate_path, Some(error))
+            }
         }
     }
 
     fn load_local(
         &mut self,
         library: &LibraryName,
+        coordinate: &ResolvedCoordinate,
         dir: &Path,
     ) -> Result<(Vec<PathBuf>, Vec<dependency_graph::DependencyEdge>), MetadataLoadError> {
         let confinement = self.confined_local_dirs.get(dir).cloned();
@@ -447,15 +526,26 @@ impl SourceMetadataProvider {
         }
 
         let cache_key = (canonical_dir.clone(), confinement.clone());
-        if let (Some(roots), Some(edges)) = (
-            self.local_roots.get(&cache_key),
-            self.local_edges.get(&cache_key),
-        ) {
-            return Ok((roots.clone(), edges.clone()));
+        if let Some(cached) = self.local_cache.get(&cache_key) {
+            let roots = cached.roots.clone();
+            let edges = cached.edges.clone();
+            let deferred = cached.deferred_errors.clone();
+            for (dep_library, candidate_path, error) in deferred {
+                self.deferred_confinement_errors.insert(
+                    (
+                        library.clone(),
+                        coordinate.clone(),
+                        dep_library,
+                        candidate_path,
+                    ),
+                    error,
+                );
+            }
+            return Ok((roots, edges));
         }
 
         let manifest_path = canonical_dir.join(FILE_NAME);
-        let (roots, edges) = match std::fs::symlink_metadata(&manifest_path) {
+        let (roots, edges, deferred_errors) = match std::fs::symlink_metadata(&manifest_path) {
             Ok(_) => {
                 let manifest_to_read = if let Some(checkout_dir) = &confinement {
                     let canonical_manifest =
@@ -498,25 +588,26 @@ impl SourceMetadataProvider {
                     )?;
                     declared.into_iter().map(|(path, _)| path).collect()
                 };
-                let mut child_confinements = Vec::new();
-                let edges = edges_from_manifest(&manifest, |_, local_root| {
+                let mut deferred_errors = Vec::new();
+                let edges = edges_from_manifest(&manifest, |dep, local_root| {
                     if let Some(checkout_dir) = &confinement {
-                        let target = check_confined_relative_candidate(
-                            ":local/root",
+                        let (target, deferred) = self.resolve_confined_local_edge(
+                            library,
+                            coordinate,
                             checkout_dir,
                             &canonical_dir,
+                            &dep.library,
                             local_root,
-                        )?;
-                        child_confinements.push((target.clone(), checkout_dir.clone()));
+                        );
+                        if let Some(error) = deferred {
+                            deferred_errors.push((dep.library.clone(), target.clone(), error));
+                        }
                         Ok::<PathBuf, MetadataLoadError>(target)
                     } else {
                         Ok(resolve_local_candidate(&canonical_dir, local_root))
                     }
                 })?;
-                for (target, checkout_dir) in child_confinements {
-                    self.confined_local_dirs.insert(target, checkout_dir);
-                }
-                (roots, edges)
+                (roots, edges, deferred_errors)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let src_path = canonical_dir.join(DEFAULT_SOURCE_PATH);
@@ -542,7 +633,7 @@ impl SourceMetadataProvider {
                             )
                             .into());
                         }
-                        (vec![canonical_src], Vec::new())
+                        (vec![canonical_src], Vec::new(), Vec::new())
                     }
                     Ok(_) => {
                         return Err(LocalResolveError::from(
@@ -581,8 +672,14 @@ impl SourceMetadataProvider {
             }
         };
 
-        self.local_roots.insert(cache_key.clone(), roots.clone());
-        self.local_edges.insert(cache_key, edges.clone());
+        self.local_cache.insert(
+            cache_key,
+            CachedLocalMetadata {
+                roots: roots.clone(),
+                edges: edges.clone(),
+                deferred_errors,
+            },
+        );
         Ok((roots, edges))
     }
 }
@@ -595,28 +692,37 @@ impl MetadataProvider for SourceMetadataProvider {
         library: &LibraryName,
         coordinate: &ResolvedCoordinate,
     ) -> Result<CoordinateMetadata, Self::Error> {
+        self.load_selected(library, coordinate, &[])
+    }
+
+    fn load_selected(
+        &mut self,
+        library: &LibraryName,
+        coordinate: &ResolvedCoordinate,
+        via: &[DependencyStep],
+    ) -> Result<CoordinateMetadata, Self::Error> {
+        if let Some(error) = self.deferred_error_for_chain(via) {
+            return Err(MetadataLoadError::Git(error));
+        }
+
         let (roots, edges) = match coordinate {
-            ResolvedCoordinate::Local(dir) => self.load_local(library, dir)?,
+            ResolvedCoordinate::Local(dir) => self.load_local(library, coordinate, dir)?,
             ResolvedCoordinate::Git(git) => {
                 let resolved = self.git_resolver.resolve_library(library, git)?;
-                let mut child_confinements = Vec::new();
                 let edges = match &resolved.manifest {
-                    Some(manifest) => edges_from_manifest(manifest, |_, local_root| {
-                        let target = check_confined_relative_candidate(
-                            ":local/root",
+                    Some(manifest) => edges_from_manifest(manifest, |dep, local_root| {
+                        let (target, _) = self.resolve_confined_local_edge(
+                            library,
+                            coordinate,
                             &resolved.checkout.checkout_dir,
                             &resolved.checkout.library_dir,
+                            &dep.library,
                             local_root,
-                        )?;
-                        child_confinements
-                            .push((target.clone(), resolved.checkout.checkout_dir.clone()));
+                        );
                         Ok::<PathBuf, MetadataLoadError>(target)
                     })?,
                     None => Vec::new(),
                 };
-                for (target, checkout_dir) in child_confinements {
-                    self.confined_local_dirs.insert(target, checkout_dir);
-                }
                 (resolved.source_roots, edges)
             }
             other @ ResolvedCoordinate::Maven(_) => {
@@ -654,9 +760,47 @@ pub fn resolve_manifest_with_options(
     let root_edges = edges_from_manifest(&root_manifest, |_, local_root| {
         Ok::<PathBuf, ResolveError>(resolve_local_candidate(&root_dir, local_root))
     })?;
+    let root_pinned_libraries: BTreeSet<LibraryName> =
+        root_edges.iter().map(|edge| edge.library.clone()).collect();
     let root_spec = RootSpec::new(root_edges).with_project_dir(root_dir.clone());
-    let mut provider = SourceMetadataProvider::new(options);
-    let graph = dependency_graph::resolve_graph(&root_spec, &mut provider)?;
+    let mut provider = SourceMetadataProvider::new(options, root_pinned_libraries);
+    let graph = match dependency_graph::resolve_graph(&root_spec, &mut provider) {
+        Ok(graph) => graph,
+        Err(graph_err) => {
+            if let GraphResolveErrorKind::Cycle { via, .. } = graph_err.kind()
+                && let Some(confinement_err) = provider.deferred_error_for_chain(via)
+                && let Some(child) = via.last()
+            {
+                return Err(GraphResolveError::from(GraphResolveErrorKind::Metadata {
+                    library: child.library.clone(),
+                    coordinate: child.selected_coordinate.clone(),
+                    via: via.clone(),
+                    source: MetadataLoadError::Git(confinement_err),
+                })
+                .into());
+            }
+            return Err(graph_err.into());
+        }
+    };
+
+    // Catch escaping :local/root edges on duplicate transitive paths whose
+    // target directory was already loaded earlier via another unpinned branch.
+    for selected in graph.libraries() {
+        if selected.selection != SelectionReason::Transitive {
+            continue;
+        }
+        for chain in selected.all_via() {
+            if let Some(confinement_err) = provider.deferred_error_for_chain(chain) {
+                return Err(GraphResolveError::from(GraphResolveErrorKind::Metadata {
+                    library: selected.library.clone(),
+                    coordinate: selected.coordinate.clone(),
+                    via: chain.to_vec(),
+                    source: MetadataLoadError::Git(confinement_err),
+                })
+                .into());
+            }
+        }
+    }
 
     let mut source_roots = Vec::new();
     let mut seen = BTreeSet::new();

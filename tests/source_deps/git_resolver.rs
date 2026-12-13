@@ -1620,3 +1620,541 @@ fn supports_sha256_git_repositories() {
         .expect("offline SHA-256 hit");
     assert_eq!(hit.checkout.cache_status, CacheStatus::Hit);
 }
+
+// ---------------------------------------------------------------------------
+// 10. Regressions: Unicode URLs, symlink+.. confinement, deferred confinement
+//     under exclusions/pins, and interrupted-fetch stale Git lock recovery
+
+#[test]
+fn handles_unicode_git_urls_without_utf8_slicing_panic() {
+    let tmp = TempDir::new("git-unicode-url");
+    let cache = tmp.join("cache");
+
+    // Byte index 5 splits the 2-byte UTF-8 character 'é' in "/tmpé/repo".
+    // URL validation must inspect the prefix safely without panicking.
+    let no_git = GitResolver::new(&cache).with_git_program("/nonexistent/git");
+    let err = no_git
+        .resolve_checkout(&GitCoordinate {
+            url: "/tmpé/repo".into(),
+            sha: "0123456".into(),
+            tag: None,
+            deps_root: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), GitResolveErrorKind::GitNotFound { .. }),
+        "expected /tmpé/repo to pass URL validation and reach GitNotFound, got {err:?}"
+    );
+
+    // Case-insensitive ext:: rejection still holds.
+    let ext_err = no_git
+        .resolve_checkout(&GitCoordinate {
+            url: "EXT::sh -c id".into(),
+            sha: "0123456".into(),
+            tag: None,
+            deps_root: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(ext_err.kind(), GitResolveErrorKind::InvalidUrl { .. }),
+        "expected EXT:: to be rejected as InvalidUrl, got {ext_err:?}"
+    );
+
+    // Resolving an actual local Git repository at a Unicode path works cold and offline.
+    let unicode_repo = tmp.join("café/repo");
+    init_repo(&unicode_repo);
+    write_file(
+        &unicode_repo.join("src/uni/core.cljs"),
+        "(ns uni.core)\n(def ok true)\n",
+    );
+    let sha = commit_all(&unicode_repo, "unicode path");
+
+    let resolver = GitResolver::new(&cache);
+    let coord = GitCoordinate {
+        url: unicode_repo.to_string_lossy().into_owned(),
+        sha: sha.clone(),
+        tag: None,
+        deps_root: None,
+    };
+    let fetched = resolver
+        .resolve_library(&lib("acme/uni"), &coord)
+        .expect("resolve Git repo under Unicode path");
+    assert_eq!(fetched.checkout.cache_status, CacheStatus::Fetched);
+    assert_eq!(fetched.checkout.full_sha, sha);
+
+    fs::remove_dir_all(&unicode_repo).expect("remove unicode repo");
+    let hit = no_git
+        .resolve_library(&lib("acme/uni"), &coord)
+        .expect("offline hit for Unicode repo URL");
+    assert_eq!(hit.checkout.cache_status, CacheStatus::Hit);
+}
+
+#[cfg(unix)]
+#[test]
+fn preserves_symlink_semantics_before_parent_dir_normalization() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("git-symlink-parent");
+    let repo = tmp.join("repo");
+    let cache = tmp.join("cache");
+    init_repo(&repo);
+
+    // Root-level `src` and `sibling` that lexical normalization of `alias/..`
+    // would wrongly select.
+    write_file(&repo.join("src/wrong/core.cljs"), "(ns wrong.core)\n");
+    write_file(&repo.join("sibling/deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(
+        &repo.join("sibling/src/wrong_sib/core.cljs"),
+        "(ns wrong-sib.core)\n",
+    );
+
+    // Real target directories under `components/` (include a tracked file so
+    // Git commits the directory tree).
+    write_file(&repo.join("components/a/b/.keep"), "\n");
+    write_file(
+        &repo.join("components/src/right/core.cljs"),
+        "(ns right.core)\n",
+    );
+    write_file(
+        &repo.join("components/sibling/deps.edn"),
+        "{:paths [\"src\"]}\n",
+    );
+    write_file(
+        &repo.join("components/sibling/src/right_sib/core.cljs"),
+        "(ns right-sib.core)\n",
+    );
+
+    symlink("components/a", repo.join("alias")).expect("symlink alias -> components/a");
+    symlink("components/a/b", repo.join("deep-alias")).expect("symlink deep-alias");
+
+    // Library using `alias/../src` and `:local/root "alias/../sibling"`.
+    write_file(
+        &repo.join("deps.edn"),
+        "{:paths [\"alias/../src\"] :deps {mono/sibling {:local/root \"alias/../sibling\"}}}\n",
+    );
+
+    // Deeper symlink: `deep-alias/../../src` resolves to `components/src` (does NOT escape).
+    write_file(
+        &repo.join("libs/deep/deps.edn"),
+        "{:paths [\"../../deep-alias/../../src\"]}\n",
+    );
+
+    // Escaping through symlink + `..`: `alias/../../../outside` must be rejected.
+    write_file(
+        &repo.join("libs/sym-escape/deps.edn"),
+        "{:paths [\"../../alias/../../../outside\"]}\n",
+    );
+
+    // Missing intermediate directory before `..` must NOT collapse to root `src`.
+    write_file(
+        &repo.join("libs/missing-mid/deps.edn"),
+        "{:paths [\"../../does-not-exist/../src\"]}\n",
+    );
+
+    let sha = commit_all(&repo, "symlink parent normalization");
+    let url = file_url(&repo);
+    let resolver = GitResolver::new(&cache);
+
+    // 1. Direct source path resolution selects `components/src`, not root `src`.
+    let resolved = resolver
+        .resolve_library(
+            &lib("mono/root"),
+            &GitCoordinate {
+                url: url.clone(),
+                sha: sha.clone(),
+                tag: None,
+                deps_root: None,
+            },
+        )
+        .expect("resolve library with symlink+.. source path");
+    assert_eq!(
+        resolved.source_roots,
+        vec![resolved.checkout.checkout_dir.join("components/src")]
+    );
+
+    // 2. Full source_deps resolution selects both `components/src` and `components/sibling/src`.
+    let app = tmp.join("app/deps.edn");
+    write_file(
+        &app,
+        &format!("{{:paths [] :deps {{mono/root {{:git/url \"{url}\" :git/sha \"{sha}\"}}}}}}\n"),
+    );
+    let opts = ResolveOptions::new().with_git_cache_dir(&cache);
+    let graph_resolved = resolve_manifest_with_options(&app, &opts)
+        .expect("resolve source and local dependency paths through symlink");
+    assert_eq!(
+        graph_resolved.source_roots,
+        vec![
+            resolved.checkout.checkout_dir.join("components/src"),
+            resolved
+                .checkout
+                .checkout_dir
+                .join("components/sibling/src"),
+        ]
+    );
+
+    // 3. Deeper symlink (`deep-alias/../../src`) resolves inside the checkout.
+    let deep = resolver
+        .resolve_library(
+            &lib("mono/deep"),
+            &GitCoordinate {
+                url: url.clone(),
+                sha: sha.clone(),
+                tag: None,
+                deps_root: Some("libs/deep".into()),
+            },
+        )
+        .expect("resolve deeper symlink+.. inside checkout");
+    assert_eq!(
+        deep.source_roots,
+        vec![deep.checkout.checkout_dir.join("components/src")]
+    );
+
+    // 4. Escaping past checkout root through symlink + `..` is rejected.
+    let sym_escape = resolver
+        .resolve_library(
+            &lib("mono/sym-escape"),
+            &GitCoordinate {
+                url: url.clone(),
+                sha: sha.clone(),
+                tag: None,
+                deps_root: Some("libs/sym-escape".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            sym_escape.kind(),
+            GitResolveErrorKind::PathEscapesCheckout { .. }
+        ),
+        "expected PathEscapesCheckout, got {sym_escape:?}"
+    );
+
+    // 5. Nonexistent segment before `..` reports MissingSourceRoot rather than root `src`.
+    let missing_mid = resolver
+        .resolve_library(
+            &lib("mono/missing-mid"),
+            &GitCoordinate {
+                url,
+                sha,
+                tag: None,
+                deps_root: Some("libs/missing-mid".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            missing_mid.kind(),
+            GitResolveErrorKind::LocalSource(local)
+                if matches!(local.kind(), LocalResolveErrorKind::MissingSourceRoot { .. })
+        ),
+        "expected MissingSourceRoot for missing-mid/../src, got {missing_mid:?}"
+    );
+}
+
+#[test]
+fn applies_exclusions_and_pins_before_local_confinement_errors() {
+    let tmp = TempDir::new("git-confinement-order");
+    let repo = tmp.join("repo");
+    let cache = tmp.join("cache");
+    init_repo(&repo);
+
+    // Local replacement directories outside the Git checkout.
+    let replacement_dir = tmp.join("replacement-dep");
+    write_file(&replacement_dir.join("deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(
+        &replacement_dir.join("src/rep/core.cljs"),
+        "(ns rep.core)\n(def source :pinned)\n",
+    );
+    let replacement_canonical = replacement_dir
+        .canonicalize()
+        .expect("canonicalize replacement");
+    let replacement_escaped = replacement_canonical
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+
+    let shared_dir = tmp.join("shared-dep");
+    write_file(&shared_dir.join("deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(&shared_dir.join("src/sh/core.cljs"), "(ns sh.core)\n");
+    let shared_canonical = shared_dir.canonicalize().expect("canonicalize shared");
+    let shared_escaped = shared_canonical
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+
+    // Git library declaring escaping local dependencies (relative and absolute).
+    write_file(
+        &repo.join("libs/direct/deps.edn"),
+        &format!(
+            "{{:paths [\"src\"]\n :deps {{evil/rel {{:local/root \"../../../outside\"}}\n\
+              zzz/same-path {{:local/root \"{replacement_escaped}\"}}}}}}\n"
+        ),
+    );
+    write_file(&repo.join("libs/direct/src/d/core.cljs"), "(ns d.core)\n");
+
+    // Transitive in-checkout sibling library declaring an escaping local dependency.
+    write_file(
+        &repo.join("libs/mid/deps.edn"),
+        "{:paths [\"src\"] :deps {evil/rel {:local/root \"../../../outside\"}}}\n",
+    );
+    write_file(&repo.join("libs/mid/src/m/core.cljs"), "(ns m.core)\n");
+    write_file(
+        &repo.join("libs/chain/deps.edn"),
+        "{:paths [\"src\"] :deps {mono/mid {:local/root \"../mid\"}}}\n",
+    );
+    write_file(&repo.join("libs/chain/src/c/core.cljs"), "(ns c.core)\n");
+
+    // Git library declaring an escaping dep pointing to `shared_dir`.
+    write_file(
+        &repo.join("libs/with-shared/deps.edn"),
+        &format!("{{:paths [\"src\"] :deps {{shared/x {{:local/root \"{shared_escaped}\"}}}}}}\n"),
+    );
+    write_file(
+        &repo.join("libs/with-shared/src/ws/core.cljs"),
+        "(ns ws.core)\n",
+    );
+
+    let sha = commit_all(&repo, "escaping local deps");
+    let url = file_url(&repo);
+    let opts = ResolveOptions::new().with_git_cache_dir(&cache);
+
+    // 1. Excluding escaping dependencies allows direct and transitive resolution to succeed.
+    let app_exclude = tmp.join("app-exclude/deps.edn");
+    write_file(
+        &app_exclude,
+        &format!(
+            "{{:paths []\n :deps {{mono/direct {{:git/url \"{url}\" :git/sha \"{sha}\" \
+             :deps/root \"libs/direct\" :exclusions [evil/rel zzz/same-path]}}\n\
+             mono/chain {{:git/url \"{url}\" :git/sha \"{sha}\" \
+             :deps/root \"libs/chain\" :exclusions [evil/rel]}}}}}}\n"
+        ),
+    );
+    let excluded_res = resolve_manifest_with_options(&app_exclude, &opts)
+        .expect("excluding escaping local deps should succeed");
+    assert!(!excluded_res.graph.contains(&lib("evil/rel")));
+    assert!(!excluded_res.graph.contains(&lib("zzz/same-path")));
+    assert_eq!(excluded_res.source_roots.len(), 3);
+
+    // 2. Pinning/replacing escaping dependencies (including when the root pin
+    //    resolves to the exact same directory and sorts after the Git dep!) succeeds.
+    let app_pin = tmp.join("app-pin/deps.edn");
+    write_file(
+        &app_pin,
+        &format!(
+            "{{:paths []\n :deps {{aaa/direct {{:git/url \"{url}\" :git/sha \"{sha}\" \
+             :deps/root \"libs/direct\"}}\n\
+             evil/rel {{:local/root \"../replacement-dep\"}}\n\
+             zzz/same-path {{:local/root \"../replacement-dep\"}}}}}}\n"
+        ),
+    );
+    let pinned_res = resolve_manifest_with_options(&app_pin, &opts)
+        .expect("pinning/replacing escaping local deps should succeed");
+    assert!(pinned_res.graph.contains(&lib("evil/rel")));
+    assert!(pinned_res.graph.contains(&lib("zzz/same-path")));
+    assert!(
+        pinned_res
+            .source_roots
+            .contains(&replacement_canonical.join("src")),
+        "expected pinned replacement source root in {:?}",
+        pinned_res.source_roots
+    );
+
+    // 3. Excluding an escaping edge on `aaa/git` does NOT poison a valid sibling
+    //    local branch `bbb/local` that resolves `shared/x` to the same directory.
+    let local_b = tmp.join("local-b");
+    write_file(
+        &local_b.join("deps.edn"),
+        "{:paths [\"src\"] :deps {shared/x {:local/root \"../shared-dep\"}}}\n",
+    );
+    write_file(&local_b.join("src/lb/core.cljs"), "(ns lb.core)\n");
+    let app_mixed = tmp.join("app-mixed/deps.edn");
+    write_file(
+        &app_mixed,
+        &format!(
+            "{{:paths []\n :deps {{aaa/git {{:git/url \"{url}\" :git/sha \"{sha}\" \
+             :deps/root \"libs/with-shared\" :exclusions [shared/x]}}\n\
+             bbb/local {{:local/root \"../local-b\"}}}}}}\n"
+        ),
+    );
+    let mixed_res = resolve_manifest_with_options(&app_mixed, &opts)
+        .expect("excluded escaping edge must not poison another branch");
+    assert!(
+        mixed_res
+            .source_roots
+            .contains(&shared_canonical.join("src"))
+    );
+
+    // 4. Without exclusion or pin, selecting the escaping dependency still fails
+    //    with PathEscapesCheckout.
+    let app_unprotected = tmp.join("app-unprotected/deps.edn");
+    write_file(
+        &app_unprotected,
+        &format!(
+            "{{:paths [] :deps {{mono/direct {{:git/url \"{url}\" :git/sha \"{sha}\" \
+             :deps/root \"libs/direct\" :exclusions [zzz/same-path]}}}}}}\n"
+        ),
+    );
+    let err = resolve_manifest_with_options(&app_unprotected, &opts).unwrap_err();
+    match err {
+        ResolveError::Graph(graph_err) => match graph_err.kind() {
+            GraphResolveErrorKind::Metadata {
+                library,
+                source: MetadataLoadError::Git(git_err),
+                ..
+            } => {
+                assert_eq!(library, &lib("evil/rel"));
+                assert!(
+                    matches!(
+                        git_err.kind(),
+                        GitResolveErrorKind::PathEscapesCheckout { .. }
+                    ),
+                    "expected PathEscapesCheckout, got {git_err:?}"
+                );
+            }
+            other => panic!("expected Git metadata error, got {other:?}"),
+        },
+        other => panic!("expected Graph error, got {other:?}"),
+    }
+}
+
+#[test]
+fn recovers_from_interrupted_git_fetch_leaving_stale_locks() {
+    let tmp = TempDir::new("git-stale-locks");
+    let repo = tmp.join("repo");
+    let cache = tmp.join("cache");
+    init_repo(&repo);
+
+    write_file(&repo.join("src/l/core.cljs"), "(ns l.core)\n(def v 1)\n");
+    let sha1 = commit_all(&repo, "v1");
+    run_git(&repo, &["tag", "v1"]);
+
+    write_file(&repo.join("src/l/core.cljs"), "(ns l.core)\n(def v 2)\n");
+    let sha2 = commit_all(&repo, "v2");
+    run_git(&repo, &["tag", "-a", "v2", "-m", "release v2"]);
+
+    write_file(&repo.join("src/l/core.cljs"), "(ns l.core)\n(def v 3)\n");
+    let sha3 = commit_all(&repo, "v3");
+    run_git(&repo, &["tag", "v3"]);
+
+    let url = file_url(&repo);
+    let resolver = GitResolver::new(&cache);
+
+    // 1. Seed the cached bare repository with a shallow fetch of sha1.
+    let first = resolver
+        .resolve_checkout(&GitCoordinate {
+            url: url.clone(),
+            sha: sha1,
+            tag: Some("v1".into()),
+            deps_root: None,
+        })
+        .expect("initial shallow fetch");
+    assert_eq!(first.cache_status, CacheStatus::Fetched);
+
+    let repos_dir = cache.join("v1/repos");
+    let bare_repo = fs::read_dir(&repos_dir)
+        .expect("read repos dir")
+        .map(|e| e.expect("repo entry").path())
+        .find(|p| p.is_dir())
+        .expect("cached bare repo directory");
+
+    // 2. Simulate a killed shallow fetch leaving `shallow.lock`, `packed-refs.lock`,
+    //    and a ref lock file behind in the cached bare repository.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let killed_git = tmp.join("killed-fetch-git.sh");
+        write_file(
+            &killed_git,
+            "#!/bin/sh\n\
+             git_dir=\"\"\n\
+             prev=\"\"\n\
+             is_fetch=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"--git-dir\" ]; then\n\
+                 git_dir=\"$arg\"\n\
+               fi\n\
+               if [ \"$arg\" = \"fetch\" ]; then\n\
+                 is_fetch=1\n\
+               fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             if [ \"$is_fetch\" = \"1\" ] && [ -n \"$git_dir\" ]; then\n\
+               printf 'partial-lock' > \"$git_dir/shallow.lock\"\n\
+               printf 'partial-lock' > \"$git_dir/packed-refs.lock\"\n\
+               mkdir -p \"$git_dir/refs/tags\"\n\
+               printf 'partial-lock' > \"$git_dir/refs/tags/v2.lock\"\n\
+               echo \"simulated killed fetch\" >&2\n\
+               exit 137\n\
+             fi\n\
+             exec git \"$@\"\n",
+        );
+        fs::set_permissions(&killed_git, fs::Permissions::from_mode(0o755))
+            .expect("chmod killed-fetch-git.sh");
+
+        let failing = GitResolver::new(&cache).with_git_program(&killed_git);
+        let err = failing
+            .resolve_checkout(&GitCoordinate {
+                url: url.clone(),
+                sha: sha2.clone(),
+                tag: Some("v2".into()),
+                deps_root: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                GitResolveErrorKind::GitCommandFailed {
+                    status: Some(137),
+                    ..
+                }
+            ),
+            "expected simulated killed fetch exit 137, got {err:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        write_file(&bare_repo.join("shallow.lock"), "partial-lock");
+        write_file(&bare_repo.join("packed-refs.lock"), "partial-lock");
+        write_file(&bare_repo.join("refs/tags/v2.lock"), "partial-lock");
+    }
+
+    assert!(
+        bare_repo.join("shallow.lock").is_file(),
+        "stale shallow.lock must be present before recovery"
+    );
+
+    // 3. Subsequent resolution with real git clears the stale locks and succeeds.
+    let recovered = resolver
+        .resolve_checkout(&GitCoordinate {
+            url: url.clone(),
+            sha: sha2.clone(),
+            tag: Some("v2".into()),
+            deps_root: None,
+        })
+        .expect("recover from stale Git lock files");
+    assert_eq!(recovered.full_sha, sha2);
+    assert!(!bare_repo.join("shallow.lock").exists());
+    assert!(!bare_repo.join("packed-refs.lock").exists());
+    assert!(!bare_repo.join("refs/tags/v2.lock").exists());
+    assert_eq!(
+        fs::read_to_string(recovered.checkout_dir.join("src/l/core.cljs")).unwrap(),
+        "(ns l.core)\n(def v 2)\n"
+    );
+
+    // 4. Also recover if a crash corrupted the `shallow` boundary file itself.
+    write_file(&bare_repo.join("shallow"), "not-a-valid-sha\n");
+    let recovered_corrupt = resolver
+        .resolve_checkout(&GitCoordinate {
+            url,
+            sha: sha3.clone(),
+            tag: Some("v3".into()),
+            deps_root: None,
+        })
+        .expect("reinitialize bare repo after corrupted shallow file");
+    assert_eq!(recovered_corrupt.full_sha, sha3);
+    assert_eq!(
+        fs::read_to_string(recovered_corrupt.checkout_dir.join("src/l/core.cljs")).unwrap(),
+        "(ns l.core)\n(def v 3)\n"
+    );
+}
