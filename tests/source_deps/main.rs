@@ -12,4 +12,5 @@ mod git_resolver;
 mod jar_extractor;
 mod local_resolver;
 mod manifest;
+mod maven_pom;
 mod maven_resolver;

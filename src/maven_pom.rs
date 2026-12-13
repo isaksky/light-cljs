@@ -119,8 +119,7 @@ pub struct SkippedInfrastructureDependency {
 /// Return `true` when `library` is JVM Clojure or upstream ClojureScript
 /// compiler infrastructure skipped during transitive POM resolution.
 pub fn is_skipped_infrastructure(library: &LibraryName) -> bool {
-    library.group() == "org.clojure"
-        && matches!(library.artifact(), "clojure" | "clojurescript")
+    library.group() == "org.clojure" && matches!(library.artifact(), "clojure" | "clojurescript")
 }
 
 /// Parsed raw `<parent>` reference from a single POM XML document.
@@ -337,7 +336,11 @@ impl fmt::Display for PomErrorKind {
                 message,
             } => {
                 if let Some(coord) = coordinate {
-                    write!(f, "cannot read Maven POM for {coord} ({}): {message}", path.display())
+                    write!(
+                        f,
+                        "cannot read Maven POM for {coord} ({}): {message}",
+                        path.display()
+                    )
                 } else {
                     write!(f, "{}: {message}", path.display())
                 }
@@ -358,7 +361,10 @@ impl fmt::Display for PomErrorKind {
                 "Maven POM inheritance/import depth exceeded limit ({max_depth}) while resolving {coordinate}"
             ),
             Self::PropertyCycle { coordinate, cycle } => {
-                write!(f, "cyclic Maven property interpolation in POM {coordinate}: ")?;
+                write!(
+                    f,
+                    "cyclic Maven property interpolation in POM {coordinate}: "
+                )?;
                 for (idx, name) in cycle.iter().enumerate() {
                     if idx > 0 {
                         f.write_str(" -> ")?;
@@ -404,7 +410,10 @@ impl fmt::Display for PomErrorKind {
                 }
             }
             Self::UnsupportedMetadata { coordinate, detail } => {
-                write!(f, "unsupported Maven POM metadata in {coordinate}: {detail}")
+                write!(
+                    f,
+                    "unsupported Maven POM metadata in {coordinate}: {detail}"
+                )
             }
         }
     }
@@ -584,8 +593,7 @@ impl PomResolver {
                 .into());
             }
 
-            let (raw, path) =
-                self.load_raw(fetcher, &current_coord, current_prefetched.take())?;
+            let (raw, path) = self.load_raw(fetcher, &current_coord, current_prefetched.take())?;
             validate_raw_pom_basics(&current_coord, &raw)?;
 
             let next_parent = raw
@@ -646,10 +654,7 @@ impl PomResolver {
         }
 
         // Resolve `<packaging>` (NOT inherited from parent; defaults to "jar").
-        let raw_packaging = target_raw
-            .packaging
-            .as_deref()
-            .unwrap_or("jar");
+        let raw_packaging = target_raw.packaging.as_deref().unwrap_or("jar");
         let temp_ctx = PropertyContext {
             coordinate: target_coord,
             effective_group_id: &effective_group_id,
@@ -723,13 +728,8 @@ impl PomResolver {
                         }
                         .into());
                     }
-                    let bom_effective = self.resolve_inner(
-                        fetcher,
-                        &bom_coord,
-                        None,
-                        active_boms,
-                        bom_depth + 1,
-                    )?;
+                    let bom_effective =
+                        self.resolve_inner(fetcher, &bom_coord, None, active_boms, bom_depth + 1)?;
                     for (key, resolved_entry) in bom_effective.managed_entries {
                         merge_managed_entry(
                             &mut managed_table,
@@ -747,15 +747,15 @@ impl PomResolver {
         // 5. Merge `<dependencies>` from root ancestor down to target child
         //    (child overrides parent for the same (groupId, artifactId, type, classifier)).
         let mut merged_deps_order: Vec<DependencyKey> = Vec::new();
-        let mut merged_deps: BTreeMap<DependencyKey, (RawDependency, DependencyKey)> =
+        let mut merged_deps: BTreeMap<DependencyKey, (RawDependency, Option<PomError>)> =
             BTreeMap::new();
         for (raw, _) in chain_poms.iter().rev() {
             for dep in &raw.dependencies {
-                let key = resolve_dependency_key(target_coord, &prop_ctx, dep)?;
+                let (key, deferred_key_err) = resolve_dependency_key(target_coord, &prop_ctx, dep)?;
                 if !merged_deps.contains_key(&key) {
                     merged_deps_order.push(key.clone());
                 }
-                merged_deps.insert(key.clone(), (dep.clone(), key));
+                merged_deps.insert(key, (dep.clone(), deferred_key_err));
             }
         }
 
@@ -764,7 +764,7 @@ impl PomResolver {
         let mut skipped_infrastructure: Vec<SkippedInfrastructureDependency> = Vec::new();
 
         for key in merged_deps_order {
-            let (raw_dep, _) = merged_deps
+            let (raw_dep, deferred_key_err) = merged_deps
                 .remove(&key)
                 .expect("ordered key exists in merged_deps");
             let managed = managed_table.get(&key);
@@ -773,7 +773,9 @@ impl PomResolver {
             let optional_str = match &raw_dep.optional {
                 Some(raw_opt) => Some(prop_ctx.interpolate("<dependency><optional>", raw_opt)?),
                 None => match managed.and_then(|m| m.optional.as_ref()) {
-                    Some(text) => Some(text.resolve(&prop_ctx, "<dependencyManagement><optional>")?),
+                    Some(text) => {
+                        Some(text.resolve(&prop_ctx, "<dependencyManagement><optional>")?)
+                    }
                     None => None,
                 },
             };
@@ -809,9 +811,9 @@ impl PomResolver {
                     .as_deref()
                     .and_then(|v| prop_ctx.interpolate("<dependency><version>", v).ok())
                     .or_else(|| {
-                        managed
-                            .and_then(|m| m.version.as_ref())
-                            .and_then(|t| t.resolve(&prop_ctx, "<dependencyManagement><version>").ok())
+                        managed.and_then(|m| m.version.as_ref()).and_then(|t| {
+                            t.resolve(&prop_ctx, "<dependencyManagement><version>").ok()
+                        })
                     });
                 skipped_infrastructure.push(SkippedInfrastructureDependency {
                     library: dep_lib,
@@ -819,6 +821,12 @@ impl PomResolver {
                     scope,
                 });
                 continue;
+            }
+
+            // Surface any deferred `<type>` or `<classifier>` interpolation error now
+            // that we know this edge is active and non-infrastructure.
+            if let Some(err) = deferred_key_err {
+                return Err(err);
             }
 
             // Validate `<classifier>` and `<type>` on active edges.
@@ -832,17 +840,14 @@ impl PomResolver {
                 }
                 .into());
             }
-            let artifact_type = parse_active_artifact_type(target_coord, &dep_lib, &key.artifact_type)?;
+            let artifact_type =
+                parse_active_artifact_type(target_coord, &dep_lib, &key.artifact_type)?;
 
             // Resolve `<version>` (direct > managed > UnresolvedVersion).
             let version = match &raw_dep.version {
                 Some(raw_ver) => {
                     let v = prop_ctx.interpolate("<dependency><version>", raw_ver)?;
-                    if v.is_empty() {
-                        None
-                    } else {
-                        Some(v)
-                    }
+                    if v.is_empty() { None } else { Some(v) }
                 }
                 None => match managed.and_then(|m| m.version.as_ref()) {
                     Some(text) => {
@@ -990,11 +995,7 @@ impl ManagedEntry {
         }
     }
 
-    fn finalize(
-        self,
-        ctx: &PropertyContext<'_>,
-        coord: &PomCoordinate,
-    ) -> ResolvedManagedEntry {
+    fn finalize(self, ctx: &PropertyContext<'_>, coord: &PomCoordinate) -> ResolvedManagedEntry {
         ResolvedManagedEntry {
             version: self
                 .version
@@ -1202,27 +1203,31 @@ fn parse_parent_coordinate(
     child_coord: &PomCoordinate,
     parent: &RawParent,
 ) -> Result<PomCoordinate, PomError> {
-    let group_id = parent.group_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+    let group_id = parent
+        .group_id
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(child_coord.clone()),
             field: "<parent><groupId>".to_owned(),
             reason: "missing <groupId> in <parent>".to_owned(),
-        }
-    })?;
-    let artifact_id = parent.artifact_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
-            coordinate: Some(child_coord.clone()),
-            field: "<parent><artifactId>".to_owned(),
-            reason: "missing <artifactId> in <parent>".to_owned(),
-        }
-    })?;
-    let version = parent.version.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+        })?;
+    let artifact_id =
+        parent
+            .artifact_id
+            .as_deref()
+            .ok_or_else(|| PomErrorKind::InvalidCoordinate {
+                coordinate: Some(child_coord.clone()),
+                field: "<parent><artifactId>".to_owned(),
+                reason: "missing <artifactId> in <parent>".to_owned(),
+            })?;
+    let version = parent
+        .version
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(child_coord.clone()),
             field: "<parent><version>".to_owned(),
             reason: "missing <version> in <parent>".to_owned(),
-        }
-    })?;
+        })?;
 
     for (field, value) in [
         ("<parent><groupId>", group_id),
@@ -1401,18 +1406,18 @@ fn resolve_managed_key(
         return Ok(None);
     }
     let artifact_type = match &entry.artifact_type {
-        Some(t) => {
-            let resolved = ctx.interpolate("<dependencyManagement><type>", t)?;
-            if resolved.is_empty() {
-                "jar".to_owned()
-            } else {
-                resolved.to_ascii_lowercase()
-            }
-        }
+        Some(t) => match ctx.interpolate("<dependencyManagement><type>", t) {
+            Ok(resolved) if !resolved.is_empty() => resolved.to_ascii_lowercase(),
+            Ok(_) => "jar".to_owned(),
+            Err(_) => return Ok(None),
+        },
         None => "jar".to_owned(),
     };
     let classifier = match &entry.classifier {
-        Some(c) => ctx.interpolate("<dependencyManagement><classifier>", c)?,
+        Some(c) => match ctx.interpolate("<dependencyManagement><classifier>", c) {
+            Ok(resolved) => resolved,
+            Err(_) => return Ok(None),
+        },
         None => String::new(),
     };
     Ok(Some(DependencyKey {
@@ -1427,44 +1432,58 @@ fn resolve_dependency_key(
     coord: &PomCoordinate,
     ctx: &PropertyContext<'_>,
     dep: &RawDependency,
-) -> Result<DependencyKey, PomError> {
-    let raw_g = dep.group_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+) -> Result<(DependencyKey, Option<PomError>), PomError> {
+    let raw_g = dep
+        .group_id
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(coord.clone()),
             field: "<dependency><groupId>".to_owned(),
             reason: "dependency is missing <groupId>".to_owned(),
-        }
-    })?;
-    let raw_a = dep.artifact_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+        })?;
+    let raw_a = dep
+        .artifact_id
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(coord.clone()),
             field: "<dependency><artifactId>".to_owned(),
             reason: "dependency is missing <artifactId>".to_owned(),
-        }
-    })?;
+        })?;
     let group_id = ctx.interpolate("<dependency><groupId>", raw_g)?;
     let artifact_id = ctx.interpolate("<dependency><artifactId>", raw_a)?;
+    let mut deferred_err = None;
     let artifact_type = match &dep.artifact_type {
-        Some(t) => {
-            let resolved = ctx.interpolate("<dependency><type>", t)?;
-            if resolved.is_empty() {
-                "jar".to_owned()
-            } else {
-                resolved.to_ascii_lowercase()
+        Some(t) => match ctx.interpolate("<dependency><type>", t) {
+            Ok(resolved) if !resolved.is_empty() => resolved.to_ascii_lowercase(),
+            Ok(_) => "jar".to_owned(),
+            Err(err) => {
+                deferred_err = Some(err);
+                t.to_ascii_lowercase()
             }
-        }
+        },
         None => "jar".to_owned(),
     };
     let classifier = match &dep.classifier {
-        Some(c) => ctx.interpolate("<dependency><classifier>", c)?,
+        Some(c) => match ctx.interpolate("<dependency><classifier>", c) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if deferred_err.is_none() {
+                    deferred_err = Some(err);
+                }
+                c.clone()
+            }
+        },
         None => String::new(),
     };
-    Ok(DependencyKey {
-        group_id,
-        artifact_id,
-        artifact_type,
-        classifier,
-    })
+    Ok((
+        DependencyKey {
+            group_id,
+            artifact_id,
+            artifact_type,
+            classifier,
+        },
+        deferred_err,
+    ))
 }
 
 fn resolve_bom_import_coordinate(
@@ -1499,20 +1518,22 @@ fn resolve_bom_import_coordinate(
         }
     }
 
-    let raw_g = entry.group_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+    let raw_g = entry
+        .group_id
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(coord.clone()),
             field: "<dependencyManagement><groupId>".to_owned(),
             reason: "BOM import is missing <groupId>".to_owned(),
-        }
-    })?;
-    let raw_a = entry.artifact_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+        })?;
+    let raw_a = entry
+        .artifact_id
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(coord.clone()),
             field: "<dependencyManagement><artifactId>".to_owned(),
             reason: "BOM import is missing <artifactId>".to_owned(),
-        }
-    })?;
+        })?;
     let group_id = ctx.interpolate("<dependencyManagement><groupId>", raw_g)?;
     let artifact_id = ctx.interpolate("<dependencyManagement><artifactId>", raw_a)?;
     let library = build_library_name(
@@ -1522,12 +1543,13 @@ fn resolve_bom_import_coordinate(
         &artifact_id,
     )?;
 
-    let raw_v = entry.version.as_deref().ok_or_else(|| {
-        PomErrorKind::UnresolvedVersion {
+    let raw_v = entry
+        .version
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::UnresolvedVersion {
             coordinate: coord.clone(),
             dependency: library.clone(),
-        }
-    })?;
+        })?;
     let version = ctx.interpolate("<dependencyManagement><version>", raw_v)?;
     if version.is_empty() {
         return Err(PomErrorKind::UnresolvedVersion {
@@ -1601,9 +1623,7 @@ fn parse_active_artifact_type(
     } else {
         Err(PomErrorKind::UnsupportedMetadata {
             coordinate: coord.clone(),
-            detail: format!(
-                "dependency {library} uses unsupported Maven <type> {artifact_type:?}"
-            ),
+            detail: format!("dependency {library} uses unsupported Maven <type> {artifact_type:?}"),
         }
         .into())
     }
@@ -1627,9 +1647,7 @@ fn build_library_name(
         return Err(PomErrorKind::InvalidCoordinate {
             coordinate: coord.cloned(),
             field: field.to_owned(),
-            reason: format!(
-                "wildcards are not allowed in coordinate {group_id}/{artifact_id}"
-            ),
+            reason: format!("wildcards are not allowed in coordinate {group_id}/{artifact_id}"),
         }
         .into());
     }
@@ -1692,24 +1710,29 @@ fn resolve_raw_exclusion(
     ctx: &PropertyContext<'_>,
     raw: &RawExclusion,
 ) -> Result<LibraryName, PomError> {
-    let raw_g = raw.group_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+    let raw_g = raw
+        .group_id
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(coord.clone()),
             field: "<exclusion><groupId>".to_owned(),
             reason: "exclusion is missing <groupId>".to_owned(),
-        }
-    })?;
-    let raw_a = raw.artifact_id.as_deref().ok_or_else(|| {
-        PomErrorKind::InvalidCoordinate {
+        })?;
+    let raw_a = raw
+        .artifact_id
+        .as_deref()
+        .ok_or_else(|| PomErrorKind::InvalidCoordinate {
             coordinate: Some(coord.clone()),
             field: "<exclusion><artifactId>".to_owned(),
             reason: "exclusion is missing <artifactId>".to_owned(),
-        }
-    })?;
+        })?;
     let group_id = ctx.interpolate("<exclusion><groupId>", raw_g)?;
     let artifact_id = ctx.interpolate("<exclusion><artifactId>", raw_a)?;
 
-    for (label, seg) in [("groupId", group_id.as_str()), ("artifactId", artifact_id.as_str())] {
+    for (label, seg) in [
+        ("groupId", group_id.as_str()),
+        ("artifactId", artifact_id.as_str()),
+    ] {
         if seg.is_empty() {
             return Err(PomErrorKind::InvalidCoordinate {
                 coordinate: Some(coord.clone()),
@@ -1828,7 +1851,7 @@ fn parse_pom_str_with_context(
 
     let root = parse_xml_document(text).map_err(map_err)?;
     let root_prefix = match root.name.split_once(':') {
-        Some((prefix, "project")) => Some(prefix),
+        Some((prefix, "project")) if !prefix.is_empty() => Some(prefix),
         None if root.name == "project" => None,
         _ => {
             return Err(map_err(format!(
@@ -1849,14 +1872,15 @@ struct XmlElement {
 }
 
 impl XmlElement {
-    fn tag_matches<'a>(&'a self, expected: &str, prefix: Option<&str>) -> bool {
+    fn tag_matches(&self, expected: &str, prefix: Option<&str>) -> bool {
         match prefix {
-            Some(p) => self
-                .name
-                .strip_prefix(p)
-                .and_then(|rest| rest.strip_prefix(':'))
-                .is_some_and(|local| local == expected)
-                || self.name == expected,
+            Some(p) => {
+                self.name
+                    .strip_prefix(p)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .is_some_and(|local| local == expected)
+                    || self.name == expected
+            }
             None => self.name == expected,
         }
     }
@@ -1928,7 +1952,8 @@ fn decode_raw_pom(root: &XmlElement, prefix: Option<&str>) -> Result<RawPom, Str
                         .unwrap_or(&prop.name),
                     None => &prop.name,
                 };
-                raw.properties.insert(key.to_owned(), prop.property_value()?);
+                raw.properties
+                    .insert(key.to_owned(), prop.property_value()?);
             }
         } else if child.tag_matches("dependencyManagement", prefix) {
             for section in &child.children {
