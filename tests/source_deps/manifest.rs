@@ -753,3 +753,53 @@ fn coordinate_equality_ignores_source_locations_and_empty_deps_decodes() {
     assert!(empty_deps.paths_defaulted());
     assert_eq!(empty_deps.path_strings().collect::<Vec<_>>(), vec!["src"]);
 }
+
+#[test]
+fn rejects_reader_conditionals_and_unpaired_children_in_maps() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "{:deps {vendor/a {:local/root \"a\"} #?@(:cljs [vendor/b {:mvn/version \"LATEST\"}])}}",
+            "deps.edn:1:36: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "{:deps {#?@(:cljs [vendor/b {:mvn/version \"LATEST\"}])}}",
+            "deps.edn:1:9: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "{:paths [\"src\"] #?(:cljs :deps)}",
+            "deps.edn:1:17: #?: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "{:deps {vendor/a {:local/root \"a\" #?@(:cljs [:mvn/version \"1.0.0\"])}}}",
+            "deps.edn:1:35: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "{:deps {vendor/a #:local{:root \"a\" #?@(:cljs [:exclusions []])}}}",
+            "deps.edn:1:36: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "#:foo{:bar 1 #?@(:cljs [:baz 2])}",
+            "deps.edn:1:14: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "{:aliases {:dev {:jvm-opts [] #?@(:clj [:extra-deps {}])}}}",
+            "deps.edn:1:31: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "{:deps {#?@(:cljs [vendor/b {:mvn/version \"LATEST\"}]) vendor/a {:local/root \"a\"}}}",
+            "deps.edn:1:9: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+        (
+            "{:deps {#?@(:cljs [vendor/a {:local/root \"a\"}]) #?@(:clj [vendor/b {:mvn/version \"LATEST\"}])}}",
+            "deps.edn:1:9: #?@: deps.edn is EDN, which has no reader conditionals",
+        ),
+    ];
+
+    for (source, expected) in cases {
+        assert_eq!(
+            error_message(source),
+            *expected,
+            "unexpected diagnostic for:\n{source}"
+        );
+    }
+}
