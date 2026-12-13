@@ -687,16 +687,33 @@ impl Reader<'_> {
         is_top_level: bool,
         inactive: bool,
     ) -> Result<Value, Located> {
-        let mut entries = Vec::with_capacity(children.len() / 2);
-        let mut keys = Vec::with_capacity(children.len() / 2);
-        for pair in children.as_chunks::<2>().0 {
-            let mut key = self.value(pair[0], inactive)?;
+        // The parser defers odd-map validation whenever a map contains a reader
+        // conditional. Reject conditionals and any unpaired trailing child
+        // before decoding map pairs so no child can be silently dropped.
+        for &child in children {
+            let child_node = &self.nodes[child.0];
+            if let NodeKind::Conditional { splicing, .. } = &child_node.kind {
+                let prefix = if *splicing { "#?@" } else { "#?" };
+                return Err(at(
+                    &child_node.span,
+                    format!("{prefix}: deps.edn is EDN, which has no reader conditionals"),
+                ));
+            }
+        }
+        let (pairs, remainder) = children.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(at(&span, "map requires an even number of forms".into()));
+        }
+        let mut entries = Vec::with_capacity(pairs.len());
+        let mut keys = Vec::with_capacity(pairs.len());
+        for &[key_id, value_id] in pairs {
+            let mut key = self.value(key_id, inactive)?;
             if let Some(ns) = namespace {
                 qualify_map_key(&mut key, ns);
             }
             let value_inactive =
                 inactive || (is_top_level && !matches!(key.as_keyword(), Some("paths" | "deps")));
-            let value = self.value(pair[1], value_inactive)?;
+            let value = self.value(value_id, value_inactive)?;
             keys.push(key.clone());
             entries.push((key, value));
         }
@@ -1381,4 +1398,49 @@ fn decode_exclusions(
         });
     }
     Ok(exclusions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_map_rejects_unpaired_trailing_child() {
+        let source = "{:a 1 :b}";
+        let lines = LineIndex::new(source);
+        let nodes = vec![
+            Node {
+                kind: NodeKind::Keyword {
+                    auto_resolve: false,
+                },
+                span: 1..3,
+            },
+            Node {
+                kind: NodeKind::Number(NumberKind::Integer),
+                span: 4..5,
+            },
+            Node {
+                kind: NodeKind::Keyword {
+                    auto_resolve: false,
+                },
+                span: 6..8,
+            },
+        ];
+        let reader = Reader {
+            source,
+            lines: &lines,
+            nodes: &nodes,
+        };
+        let err = reader
+            .read_map(
+                0..source.len(),
+                &[NodeId(0), NodeId(1), NodeId(2)],
+                None,
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.span, 0..source.len());
+        assert_eq!(err.message, "map requires an even number of forms");
+    }
 }
