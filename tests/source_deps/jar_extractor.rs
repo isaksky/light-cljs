@@ -490,6 +490,56 @@ fn materializes_supported_sources_and_resources_and_excludes_jvm_code() {
     );
 }
 
+#[test]
+fn accepts_empty_deflated_root_and_subdirectory_entries() {
+    let dir = TempDir::new("jar-extract-deflated-root-dir");
+    let cache_dir = dir.join("cache");
+    let extractor = JarExtractor::new(&cache_dir);
+
+    assert_eq!(
+        miniz_oxide::deflate::compress_to_vec(b"", 6).len(),
+        2,
+        "empty DEFLATE stream should be 2 bytes"
+    );
+
+    let jar_path = dir.join("deflated-root-1.0.0.jar");
+    let jar_bytes = build_jar(&[
+        ZipSpec {
+            method: 8,
+            ..ZipSpec::dir("./")
+        },
+        ZipSpec {
+            method: 8,
+            ..ZipSpec::dir("vendor/")
+        },
+        ZipSpec::deflated("./vendor/core.cljs", b"(ns vendor.core) (def ok true)\n"),
+    ]);
+    write_bytes(&jar_path, &jar_bytes);
+
+    let extracted = extractor.extract_jar(&jar_path).unwrap();
+    assert_eq!(extracted.cache_status, ExtractCacheStatus::Extracted);
+    assert_eq!(extracted.file_count, 1);
+    let root = extracted.root.as_ref().expect("extracted source root");
+    assert_eq!(collect_relative_files(root), vec!["vendor/core.cljs"]);
+    assert_eq!(
+        fs::read_to_string(root.join("vendor/core.cljs")).unwrap(),
+        "(ns vendor.core) (def ok true)\n"
+    );
+
+    // Source-free JAR containing only an empty deflated `./` directory also succeeds.
+    let root_only_jar = dir.join("deflated-root-only-1.0.0.jar");
+    write_bytes(
+        &root_only_jar,
+        &build_jar(&[ZipSpec {
+            method: 8,
+            ..ZipSpec::dir("./")
+        }]),
+    );
+    let root_only = extractor.extract_jar(&root_only_jar).unwrap();
+    assert_eq!(root_only.root, None);
+    assert_eq!(root_only.file_count, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Source-free artifacts produce no empty root (direct & via source_deps)
 
@@ -699,6 +749,13 @@ fn rejects_path_traversal_entries_without_writing_outside_or_publishing() {
         ("/abs/evil.cljs", false),
         ("C:/evil.cljs", false),
         ("c:evil.cljs", false),
+        ("./C:escape.cljs", false),
+        ("././C:escape.cljs", false),
+        ("./C:/escape.cljs", false),
+        ("a/C:escape.cljs", false),
+        ("a/foo:bar.cljs", false),
+        ("./C:/", true),
+        ("./C:excluded.class", false),
         ("..\\evil.cljs", false),
         ("a\\b.cljs", false),
         ("a/\0b.cljs", false),
@@ -1088,19 +1145,21 @@ fn rejects_corrupt_truncated_bad_crc_encrypted_and_unsupported_method_archives()
         JarExtractErrorKind::CorruptArchive { .. }
     ));
 
-    // (h) Directory entry with non-zero payload
-    let dir_payload = dir.join("dir-payload.jar");
-    write_bytes(
-        &dir_payload,
-        &build_jar(&[ZipSpec {
-            payload: b"unexpected".to_vec(),
-            ..ZipSpec::dir("vendor/")
-        }]),
-    );
-    assert!(matches!(
-        extractor.extract_jar(&dir_payload).unwrap_err().kind(),
-        JarExtractErrorKind::CorruptArchive { .. }
-    ));
+    // (h) Directory entries (subdirectory and root `./`) with non-zero payload
+    for (idx, dir_name) in ["vendor/", "./"].into_iter().enumerate() {
+        let dir_payload = dir.join(format!("dir-payload-{idx}.jar"));
+        write_bytes(
+            &dir_payload,
+            &build_jar(&[ZipSpec {
+                payload: b"unexpected".to_vec(),
+                ..ZipSpec::dir(dir_name)
+            }]),
+        );
+        assert!(matches!(
+            extractor.extract_jar(&dir_payload).unwrap_err().kind(),
+            JarExtractErrorKind::CorruptArchive { .. }
+        ));
+    }
 
     // (i) Encrypted entry
     let encrypted = dir.join("encrypted.jar");
