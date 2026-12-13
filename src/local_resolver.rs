@@ -550,7 +550,7 @@ pub fn resolve_project_dir(
     resolve_manifest(&project_dir.join(FILE_NAME))
 }
 
-fn canonicalize_manifest_path(
+pub(crate) fn canonicalize_manifest_path(
     manifest_path: &Path,
 ) -> Result<(PathBuf, PathBuf), LocalResolveError> {
     match std::fs::metadata(manifest_path) {
@@ -970,7 +970,7 @@ fn propagate_duplicate_visit(
     }
 }
 
-fn resolve_manifest_source_roots(
+pub(crate) fn resolve_manifest_source_roots(
     owner: &LibraryOwner,
     library_dir: &Path,
     manifest: &LibraryManifest,

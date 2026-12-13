@@ -38,6 +38,10 @@ use light_cljs::config_file::{
     BuildId, BuildMode, BuildSettings, ConfigFile, ConfigMerge, FILE_NAME, Setting, Value,
     ValueKind,
 };
+use light_cljs::source_deps::{
+    Activation, DepsFlag, ResolvedDependencies, merge_source_roots, resolve_and_merge_roots,
+    resolve_manifest, select_activation,
+};
 
 use light_cljs::test_runner::{self, TestBuild, TestTarget};
 
@@ -151,11 +155,12 @@ const OUTPUT_FLAGS: [&str; 4] = [
 ];
 
 /// The refused flags that take a value, which the message quotes with it.
-const VALUED: [&str; 12] = [
+const VALUED: [&str; 13] = [
     "--init-fn",
     "--export",
     "--entry",
     "--out-dir",
+    "--deps-file",
     "--source-map",
     "--optimize",
     "--runtime-key",
@@ -304,20 +309,33 @@ pub(crate) fn run(
         .collect::<Result<Vec<_>, _>>()?;
     file.check_outputs(&settings, &merges)
         .map_err(|error| failure(words, error))?;
-    let translated = settings
-        .iter()
-        .map(|settings| {
+    let activation = select_activation(
+        file.deps_enabled(),
+        &flags.namespace.deps,
+        file.project_dir(),
+    );
+    if !activation.is_active()
+        && flags.namespace.roots.is_empty()
+        && file.setting(Setting::SourcePaths).is_none()
+    {
+        return Err(failure(
+            words,
+            "no source paths: --no-deps disabled :deps and neither :source-paths nor \
+             --source-paths was given",
+        ));
+    }
+
+    // `--print-config`: validate settings and flags, and print without
+    // compiling, resolving dependencies, writing, or opening the cache.
+    if flags.print {
+        for settings in &settings {
             if replaced {
                 check_directories(&file, settings, &merges, &flags)
                     .map_err(|error| failure(words, error))?;
             }
-            translate(&file, settings, command, &flags).map_err(|error| failure(words, error))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // `--print-config`: every check above has passed, and nothing compiles,
-    // writes or opens the cache.
-    if flags.print {
+            translate(&file, settings, command, &flags, &[], true)
+                .map_err(|error| failure(words, error))?;
+        }
         let mut out = String::new();
         for (index, settings) in settings.into_iter().enumerate() {
             let mut settings = settings;
@@ -331,6 +349,33 @@ pub(crate) fn run(
         print!("{out}");
         return Ok(());
     }
+
+    let resolved_deps = match &activation {
+        Activation::Off => None,
+        Activation::Manifest(manifest_path) => {
+            Some(resolve_manifest(manifest_path).map_err(|error| failure(words, error))?)
+        }
+    };
+    let resolved_roots: &[PathBuf] = resolved_deps
+        .as_ref()
+        .map_or(&[], ResolvedDependencies::source_roots);
+
+    let translated = settings
+        .iter()
+        .map(|settings| {
+            if replaced {
+                check_directories(&file, settings, &merges, &flags)
+                    .map_err(|error| failure(words, error))?;
+            }
+            let built = translate(&file, settings, command, &flags, resolved_roots, false)
+                .map_err(|error| failure(words, error))?;
+            if let Some(deps) = &resolved_deps {
+                check_resolved_output_collision(settings, &built.0, deps)
+                    .map_err(|error| failure(words, error))?;
+            }
+            Ok(built)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
 
     eprintln!("light-cljs - config: {}", path.display());
     if command == Command::Watch {
@@ -508,6 +553,14 @@ fn run_flag_build(command: Command, args: Vec<OsString>) -> Result<(), Box<dyn E
         if compile.load_tests.is_none() {
             compile.load_tests = Some(false);
         }
+    }
+
+    if namespace.deps.is_enabled_explicitly() {
+        let cwd = std::env::current_dir().map_err(|error| failure(words, error))?;
+        let activation = select_activation(false, &namespace.deps, &cwd);
+        let (merged, _) = resolve_and_merge_roots(namespace.roots, &activation)
+            .map_err(|error| failure(words, error))?;
+        namespace.roots = merged;
     }
 
     build_namespace(namespace, options, compile).map_err(|error| failure(words, error))
@@ -1154,6 +1207,36 @@ fn check_directories(
     Ok(())
 }
 
+/// Ensure a build's output directory does not collide with any canonical
+/// source root resolved from `deps.edn`.
+fn check_resolved_output_collision(
+    settings: &BuildSettings,
+    namespace: &NamespaceFlags,
+    resolved: &ResolvedDependencies,
+) -> Result<(), String> {
+    let Some(out_dir) = &namespace.out_dir else {
+        return Ok(());
+    };
+    let Ok(canonical_out) = light_cljs::canonical_path::canonicalize(out_dir) else {
+        return Ok(());
+    };
+    if resolved
+        .source_roots()
+        .iter()
+        .any(|root| root == &canonical_out)
+    {
+        return Err(format!(
+            "build :{} writes {} in {} mode, a resolved source path from {}; give it a \
+             directory of its own",
+            settings.name(),
+            out_dir.display(),
+            settings.mode().name(),
+            resolved.root_manifest.display()
+        ));
+    }
+    Ok(())
+}
+
 /// A define's value as `--define NS/NAME=TEXT` takes it: a string's
 /// characters, a boolean's or number's text.
 fn define_text(value: &Value) -> String {
@@ -1201,6 +1284,27 @@ fn apply_flags(
             .map(|root| string(root.display().to_string()))
             .collect();
         settings.set_by_flag(Setting::SourcePaths, ValueKind::Vector(paths), &typed);
+    }
+    match &flags.namespace.deps {
+        DepsFlag::Unset => {}
+        DepsFlag::Enabled => {
+            settings.set_by_flag(Setting::Deps, ValueKind::Boolean(true), "--deps");
+        }
+        DepsFlag::Disabled => {
+            settings.set_by_flag(Setting::Deps, ValueKind::Boolean(false), "--no-deps");
+        }
+        DepsFlag::File(path) => {
+            let flag = format!("--deps-file {}", path.display());
+            let default_manifest = file.resolve(Path::new(light_cljs::library_manifest::FILE_NAME));
+            if printing && file.resolve(path) != default_manifest {
+                return Err(format!(
+                    "{flag}: a light-cljs.edn reads {} in the project directory, so \
+                     --print-config cannot print another manifest path",
+                    light_cljs::library_manifest::FILE_NAME
+                ));
+            }
+            settings.set_by_flag(Setting::Deps, ValueKind::Boolean(true), &flag);
+        }
     }
     if flags.namespace.module != Default::default() {
         let plan = module_options(settings, flags);
@@ -1698,14 +1802,48 @@ fn config_watch(
         if let Err(error) = file.check_outputs(&settings, &merges) {
             return located(error);
         }
+        let activation = select_activation(
+            file.deps_enabled(),
+            &flags.namespace.deps,
+            file.project_dir(),
+        );
+        if !activation.is_active()
+            && flags.namespace.roots.is_empty()
+            && file.setting(Setting::SourcePaths).is_none()
+        {
+            return plain(
+                "no source paths: --no-deps disabled :deps and neither :source-paths nor \
+                 --source-paths was given"
+                    .to_owned(),
+            );
+        }
+        let resolved_deps = match &activation {
+            Activation::Off => None,
+            Activation::Manifest(manifest_path) => match resolve_manifest(manifest_path) {
+                Ok(deps) => Some(deps),
+                Err(error) => return plain(error.to_string()),
+            },
+        };
+        let resolved_roots: &[PathBuf] = resolved_deps
+            .as_ref()
+            .map_or(&[], ResolvedDependencies::source_roots);
         let mut options = Vec::with_capacity(settings.len());
         for settings in &settings {
             let translated = (|| {
                 if flags.replaces_directories() {
                     check_directories(&file, settings, &merges, &flags)?;
                 }
-                let (namespace, _, compile, test) =
-                    translate(&file, settings, Command::Watch, &flags)?;
+                let (namespace, _, compile, test) = translate(
+                    &file,
+                    settings,
+                    Command::Watch,
+                    &flags,
+                    resolved_roots,
+                    false,
+                )?;
+                if let Some(deps) = &resolved_deps {
+                    check_resolved_output_collision(settings, &namespace, deps)?;
+                }
                 watch_options(&file, settings, namespace, compile, test, &flags)
             })();
             match translated {
@@ -1827,6 +1965,8 @@ fn translate(
     settings: &BuildSettings,
     command: Command,
     flags: &CommandFlags,
+    resolved_roots: &[PathBuf],
+    for_print: bool,
 ) -> Result<
     (
         NamespaceFlags,
@@ -1840,22 +1980,38 @@ fn translate(
     let user = &flags.compile;
     let resolve = |path: &Path| file.resolve(path);
 
+    let project_roots: Vec<PathBuf> = if flags.namespace.roots.is_empty() {
+        elements(settings, Setting::SourcePaths)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|path| resolve(Path::new(path)))
+            .collect()
+    } else {
+        flags
+            .namespace
+            .roots
+            .iter()
+            .map(|path| resolve(path))
+            .collect()
+    };
+    let roots = if resolved_roots.is_empty() {
+        project_roots
+    } else {
+        merge_source_roots(project_roots, resolved_roots.iter().cloned())
+    };
+    if !for_print && roots.is_empty() {
+        return Err(format!(
+            "build :{} has no source paths; add :source-paths, pass --source-paths, or declare \
+             :paths or :deps in {}",
+            settings.name(),
+            light_cljs::library_manifest::FILE_NAME
+        ));
+    }
+
     let mut namespace = NamespaceFlags {
         module: module_options(settings, flags),
-        roots: if flags.namespace.roots.is_empty() {
-            elements(settings, Setting::SourcePaths)
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|path| resolve(Path::new(path)))
-                .collect()
-        } else {
-            flags
-                .namespace
-                .roots
-                .iter()
-                .map(|path| resolve(path))
-                .collect()
-        },
+        roots,
+        deps: DepsFlag::Unset,
         esm: false,
         packages: if boolean(settings, Setting::Esbuild)
             || matches!(

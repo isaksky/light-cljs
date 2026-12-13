@@ -154,9 +154,9 @@ impl ConfigFile {
     /// build, merged, as one map, each value with its origin.
     ///
     /// A setting with a default prints at its default, but for the compiler
-    /// options and `:cache-retention`, which print when a layer or a flag
-    /// gives them (so a file without `:cache-retention` prints as before), and
-    /// `:optimizations`, which always prints in release mode. In release
+    /// options, `:deps` and `:cache-retention`, which print when a layer or a
+    /// flag gives them (so a file without `:deps` or `:cache-retention` prints
+    /// as before), and `:optimizations`, which always prints in release mode. In release
     /// mode `:closure-defines` and `:checked-arrays` print under `:release`,
     /// since either reaching dev mode is an error and the printed EDN reads
     /// back as a valid file. The settings a
@@ -192,15 +192,20 @@ impl ConfigFile {
         };
         let release = settings.mode() == BuildMode::Release;
 
-        let mut top: Vec<Item> = [
-            Setting::SourcePaths,
-            Setting::CacheRoot,
-            Setting::CacheBlockers,
-            Setting::CompileThreads,
-        ]
-        .into_iter()
-        .filter_map(leaf)
-        .collect();
+        let mut top: Vec<Item> = [Setting::SourcePaths]
+            .into_iter()
+            .filter_map(leaf)
+            .collect();
+        top.extend(given(Setting::Deps));
+        top.extend(
+            [
+                Setting::CacheRoot,
+                Setting::CacheBlockers,
+                Setting::CompileThreads,
+            ]
+            .into_iter()
+            .filter_map(leaf),
+        );
         top.extend(given(Setting::CacheRetention));
         if watch {
             top.extend(map(
