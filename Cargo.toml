@@ -16,6 +16,12 @@ resolver = "3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc = "=0.1.52"
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
 
 # V8 is the stock prebuilt engine of the `v8` crate. Its release ships
 # pointer-compressed engines only for macOS and x86_64 Linux, so those use

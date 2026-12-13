@@ -78,6 +78,7 @@ pub mod host_evaluator;
 mod literals;
 pub mod macro_host;
 pub mod manifest_prefix;
+pub mod maven_resolver;
 pub mod module;
 pub mod namespace_artifact;
 pub mod parser;

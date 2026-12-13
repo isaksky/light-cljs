@@ -11,3 +11,4 @@ mod dependency_graph;
 mod git_resolver;
 mod local_resolver;
 mod manifest;
+mod maven_resolver;
