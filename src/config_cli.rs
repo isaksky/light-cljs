@@ -39,8 +39,9 @@ use light_cljs::config_file::{
     ValueKind,
 };
 use light_cljs::source_deps::{
-    Activation, DepsConfig, DepsFlag, DepsSourceFlag, ResolveOptions, ResolvedDependencies,
-    merge_source_roots, resolve_and_merge_roots, resolve_manifest_with_options, select_activation,
+    Activation, DepsConfig, DepsFlag, DepsSourceFlag, FailedWatchInputs, ResolveError,
+    ResolveOptions, ResolvedDependencies, merge_source_roots, resolve_and_merge_roots,
+    resolve_manifest_cached_with_watch_inputs, resolve_manifest_with_options, select_activation,
 };
 
 use light_cljs::test_runner::{self, TestBuild, TestTarget};
@@ -1244,7 +1245,7 @@ fn resolve_build_activations(
 /// `(manifest, aliases)` pairs within one command invocation.
 fn resolve_activations(
     activations: &[Activation],
-) -> Result<Vec<Option<ResolvedDependencies>>, light_cljs::source_deps::ResolveError> {
+) -> Result<Vec<Option<ResolvedDependencies>>, ResolveError> {
     let mut cache: std::collections::BTreeMap<(PathBuf, Vec<String>), ResolvedDependencies> =
         std::collections::BTreeMap::new();
     let mut resolved = Vec::with_capacity(activations.len());
@@ -1260,6 +1261,56 @@ fn resolve_activations(
                         let deps = resolve_manifest_with_options(manifest, &options)?;
                         cache.insert(key, deps.clone());
                         deps
+                    }
+                };
+                resolved.push(Some(entry));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Like [`resolve_activations`], also returning all filesystem inputs observed
+/// across succeeded and failed builds so a running watch can detect fixes and
+/// retry resolution automatically.
+fn resolve_activations_with_watch_inputs(
+    activations: &[Activation],
+) -> Result<Vec<Option<ResolvedDependencies>>, (ResolveError, FailedWatchInputs)> {
+    let mut cache: std::collections::BTreeMap<(PathBuf, Vec<String>), ResolvedDependencies> =
+        std::collections::BTreeMap::new();
+    let mut resolved = Vec::with_capacity(activations.len());
+    for (idx, activation) in activations.iter().enumerate() {
+        match activation {
+            Activation::Off => resolved.push(None),
+            Activation::Manifest { manifest, aliases } => {
+                let key = (manifest.clone(), aliases.clone());
+                let entry = match cache.get(&key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let options = ResolveOptions::new().with_aliases(aliases.iter().cloned());
+                        match resolve_manifest_cached_with_watch_inputs(manifest, &options) {
+                            Ok(outcome) => {
+                                cache.insert(key, outcome.resolved.clone());
+                                outcome.resolved
+                            }
+                            Err((error, mut failed)) => {
+                                for prev in resolved.iter().flatten() {
+                                    failed.merge_resolved(prev);
+                                }
+                                for remaining in &activations[idx + 1..] {
+                                    if let Activation::Manifest { manifest, .. } = remaining {
+                                        failed.manifests.entry(manifest.clone()).or_insert_with(
+                                            || {
+                                                std::fs::read(manifest)
+                                                    .ok()
+                                                    .map(|b| light_cljs::sha256::digest(&b))
+                                            },
+                                        );
+                                    }
+                                }
+                                return Err((error, failed));
+                            }
+                        }
                     }
                 };
                 resolved.push(Some(entry));
@@ -1953,9 +2004,10 @@ fn config_watch(
             Ok(activations) => activations,
             Err(message) => return Some(plain(message, None)),
         };
-        let resolved_deps = match resolve_activations(&activations) {
+        let resolved_deps = match resolve_activations_with_watch_inputs(&activations) {
             Ok(deps) => deps,
-            Err(error) => {
+            Err((error, failed_inputs)) => {
+                deps_state.merge_failed_inputs(&failed_inputs);
                 last_deps_error = true;
                 let message = if let Some(missing) = deps_change.missing_roots.first() {
                     format!(
@@ -1966,7 +2018,11 @@ fn config_watch(
                 } else {
                     error.to_string()
                 };
-                return Some(plain(message, deps_change.changed_manifest.clone()));
+                let file = deps_change
+                    .changed_manifest
+                    .clone()
+                    .or_else(|| deps_change.retargeted_paths.first().cloned());
+                return Some(plain(message, file));
             }
         };
         let resolved_refs: Vec<Option<&ResolvedDependencies>> =
@@ -2001,7 +2057,10 @@ fn config_watch(
                     next_roots.push(canonicalize_roots_lossy(&translated.roots));
                     options.push(translated);
                 }
-                Err(message) => return Some(plain(message, None)),
+                Err(message) => {
+                    last_deps_error = true;
+                    return Some(plain(message, None));
+                }
             }
         }
         let next = settings
@@ -2038,14 +2097,22 @@ fn config_watch(
         {
             let settings_changed = !changed.iter().all(held);
             let roots_changed = running_roots[index] != previous_roots[index];
-            let build_root_recovered = deps.as_ref().is_some_and(|resolved| {
+            let restored_missing = deps.as_ref().and_then(|resolved| {
                 let watch_roots = resolved.watch_inputs().dependency_roots;
                 deps_change
                     .missing_roots
                     .iter()
-                    .chain(&deps_change.restored_roots)
-                    .any(|root| watch_roots.contains(root))
-            }) || (recovered_from_error && deps.is_some());
+                    .find(|root| watch_roots.contains(root))
+            });
+            let build_root_recovered = restored_missing.is_some()
+                || deps.as_ref().is_some_and(|resolved| {
+                    let watch_roots = resolved.watch_inputs().dependency_roots;
+                    deps_change
+                        .restored_roots
+                        .iter()
+                        .any(|root| watch_roots.contains(root))
+                })
+                || (recovered_from_error && deps.is_some());
             if !settings_changed && !roots_changed && !build_root_recovered {
                 continue;
             }
@@ -2054,11 +2121,17 @@ fn config_watch(
                     "light-cljs: {FILE_NAME} changed the settings of :{}; restarting the build",
                     names[index]
                 );
-            } else if build_root_recovered && !deps_change.missing_roots.is_empty() {
+            } else if let Some(restored) = restored_missing {
                 eprintln!(
                     "light-cljs: dependency root {} was restored by re-resolution for :{}; \
                      restarting the build",
-                    deps_change.missing_roots[0].display(),
+                    restored.display(),
+                    names[index]
+                );
+            } else if let Some(retargeted) = deps_change.retargeted_paths.first() {
+                eprintln!(
+                    "light-cljs: dependency path {} changed target for :{}; restarting the build",
+                    retargeted.display(),
                     names[index]
                 );
             } else if let Some(manifest) = &deps_change.changed_manifest {

@@ -269,12 +269,15 @@ pub(crate) enum Reread {
     },
 }
 
-/// What changed when polling watched dependency manifests and roots.
+/// What changed when polling watched dependency manifests, roots, absent
+/// default directories, and declared symlink targets.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DepsWatchChange {
     pub(crate) changed_manifest: Option<PathBuf>,
     pub(crate) missing_roots: Vec<PathBuf>,
     pub(crate) restored_roots: Vec<PathBuf>,
+    pub(crate) changed_paths: Vec<PathBuf>,
+    pub(crate) retargeted_paths: Vec<PathBuf>,
 }
 
 impl DepsWatchChange {
@@ -282,15 +285,19 @@ impl DepsWatchChange {
         self.changed_manifest.is_some()
             || !self.missing_roots.is_empty()
             || !self.restored_roots.is_empty()
+            || !self.changed_paths.is_empty()
+            || !self.retargeted_paths.is_empty()
     }
 }
 
-/// Tracks active `deps.edn` manifests (by content SHA-256) and resolved
-/// dependency root directories (by directory existence) for a running watch.
+/// Tracks active `deps.edn` manifests (by content SHA-256), resolved
+/// dependency root directories and absent default directories (by path state),
+/// and declared paths (by canonical target) for a running watch.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DepsWatchState {
     manifests: BTreeMap<PathBuf, Option<[u8; 32]>>,
-    roots: BTreeMap<PathBuf, bool>,
+    roots: BTreeMap<PathBuf, light_cljs::source_deps::WatchedPathState>,
+    declared_targets: BTreeMap<PathBuf, Option<PathBuf>>,
 }
 
 impl DepsWatchState {
@@ -306,8 +313,10 @@ impl DepsWatchState {
         &mut self,
         resolved: &[Option<&light_cljs::source_deps::ResolvedDependencies>],
     ) {
+        use light_cljs::source_deps::WatchedPathState;
         let mut manifests = BTreeMap::new();
         let mut roots = BTreeMap::new();
+        let mut declared_targets = BTreeMap::new();
         for deps in resolved.iter().flatten() {
             let inputs = deps.watch_inputs();
             for manifest in inputs.manifests {
@@ -316,16 +325,40 @@ impl DepsWatchState {
                     .or_insert_with(|| manifest_digest(&manifest));
             }
             for root in inputs.dependency_roots {
-                roots
-                    .entry(root.clone())
-                    .or_insert_with(|| fs::metadata(&root).is_ok_and(|meta| meta.is_dir()));
+                roots.entry(root).or_insert(WatchedPathState::Dir);
+            }
+            for absent_dir in inputs.absent_default_dirs {
+                roots.entry(absent_dir).or_insert(WatchedPathState::Missing);
+            }
+            for (raw, canonical) in inputs.declared_path_targets {
+                declared_targets.entry(raw).or_insert(Some(canonical));
             }
         }
         self.manifests = manifests;
         self.roots = roots;
+        self.declared_targets = declared_targets;
+    }
+
+    /// Merge filesystem inputs observed before a failed resolution into the
+    /// currently watched sets so editing, creating, or retargeting any broken
+    /// input triggers automatic recovery while still watching running builds.
+    pub(crate) fn merge_failed_inputs(
+        &mut self,
+        failed: &light_cljs::source_deps::FailedWatchInputs,
+    ) {
+        for (manifest, digest) in &failed.manifests {
+            self.manifests.insert(manifest.clone(), *digest);
+        }
+        for (path, state) in &failed.paths {
+            self.roots.insert(path.clone(), *state);
+        }
+        for (raw, target) in &failed.declared_path_targets {
+            self.declared_targets.insert(raw.clone(), target.clone());
+        }
     }
 
     pub(crate) fn poll(&mut self) -> DepsWatchChange {
+        use light_cljs::source_deps::WatchedPathState;
         let mut change = DepsWatchChange::default();
         for (path, previous) in &mut self.manifests {
             let now = manifest_digest(path);
@@ -336,14 +369,25 @@ impl DepsWatchState {
                 }
             }
         }
-        for (root, was_present) in &mut self.roots {
-            let now_present = fs::metadata(root).is_ok_and(|meta| meta.is_dir());
-            if *was_present && !now_present {
-                change.missing_roots.push(root.clone());
-            } else if !*was_present && now_present {
-                change.restored_roots.push(root.clone());
+        for (root, previous) in &mut self.roots {
+            let now = WatchedPathState::inspect(root);
+            if now != *previous {
+                if *previous == WatchedPathState::Dir && now != WatchedPathState::Dir {
+                    change.missing_roots.push(root.clone());
+                } else if *previous != WatchedPathState::Dir && now == WatchedPathState::Dir {
+                    change.restored_roots.push(root.clone());
+                } else {
+                    change.changed_paths.push(root.clone());
+                }
+                *previous = now;
             }
-            *was_present = now_present;
+        }
+        for (raw_path, previous_target) in &mut self.declared_targets {
+            let now_target = light_cljs::canonical_path::canonicalize(raw_path).ok();
+            if now_target != *previous_target {
+                *previous_target = now_target;
+                change.retargeted_paths.push(raw_path.clone());
+            }
         }
         change
     }
@@ -565,11 +609,12 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Opt
                 if !change.any() {
                     return None;
                 }
-                match light_cljs::source_deps::resolve_and_merge_roots(
+                match light_cljs::source_deps::resolve_and_merge_roots_with_watch_inputs(
                     base_roots.clone(),
                     &activation,
                 ) {
                     Ok((merged, Some(resolved))) => {
+                        let watch_roots = resolved.watch_inputs().dependency_roots;
                         deps_state.update_from_resolved(&[Some(&resolved)]);
                         if merged.is_empty() {
                             last_error = true;
@@ -581,6 +626,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Opt
                                 file: change
                                     .changed_manifest
                                     .as_ref()
+                                    .or_else(|| change.retargeted_paths.first())
                                     .map(|p| p.display().to_string()),
                                 line: None,
                                 column: None,
@@ -588,7 +634,11 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Opt
                             return Some(Reread::Invalid(message, diagnostic));
                         }
                         let next_roots = canonicalize_roots_lossy(&merged);
-                        let recovered = !change.missing_roots.is_empty()
+                        let restored_missing = change
+                            .missing_roots
+                            .iter()
+                            .find(|root| watch_roots.contains(root));
+                        let recovered = restored_missing.is_some()
                             || !change.restored_roots.is_empty()
                             || last_error;
                         last_error = false;
@@ -596,11 +646,17 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Opt
                             running_roots = next_roots;
                             let mut next = template.clone();
                             next.roots = merged;
-                            if !change.missing_roots.is_empty() {
+                            if let Some(restored) = restored_missing {
                                 eprintln!(
                                     "light-cljs: dependency root {} was restored by \
                                      re-resolution; restarting the build",
-                                    change.missing_roots[0].display()
+                                    restored.display()
+                                );
+                            } else if let Some(retargeted) = change.retargeted_paths.first() {
+                                eprintln!(
+                                    "light-cljs: dependency path {} changed target; restarting \
+                                     the build",
+                                    retargeted.display()
                                 );
                             } else if let Some(manifest) = &change.changed_manifest {
                                 eprintln!(
@@ -621,7 +677,8 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Opt
                         }
                     }
                     Ok((_, None)) => Some(Reread::Unchanged),
-                    Err(error) => {
+                    Err((error, failed_inputs)) => {
+                        deps_state.merge_failed_inputs(&failed_inputs);
                         last_error = true;
                         let message = if let Some(missing) = change.missing_roots.first() {
                             format!(
@@ -637,6 +694,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Opt
                             file: change
                                 .changed_manifest
                                 .as_ref()
+                                .or_else(|| change.retargeted_paths.first())
                                 .map(|p| p.display().to_string()),
                             line: None,
                             column: None,

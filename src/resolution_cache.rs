@@ -10,6 +10,7 @@
 //! - exact SHA-256 digests of the root `deps.edn` and every transitive local
 //!   library `deps.edn`;
 //! - absent `<local-lib>/deps.edn` paths for source-only local libraries;
+//! - absent default `src` directories for manifests that omitted `:paths`;
 //! - declared-to-canonical directory pairs for local roots and `:paths` so
 //!   retargeted symlinks invalidate;
 //! - required directories (resolved source roots, local library roots, Git
@@ -49,7 +50,7 @@ use crate::{
 
 const CACHE_VERSION_DIR: &str = "v1";
 const MAGIC: &[u8; 16] = b"LCLJS_RES_CACHE\0";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VEC_LEN: usize = 100_000;
 const MAX_TREE_DEPTH: usize = 256;
@@ -146,6 +147,7 @@ pub(crate) struct ValidationInputs {
     pub root_manifest_sha256: [u8; 32],
     pub local_manifests: Vec<(PathBuf, [u8; 32])>,
     pub absent_local_manifests: Vec<PathBuf>,
+    pub absent_default_dirs: Vec<PathBuf>,
     pub declared_path_targets: Vec<(PathBuf, PathBuf)>,
     pub required_dirs: Vec<PathBuf>,
     pub required_files: Vec<FileStampCheck>,
@@ -166,6 +168,12 @@ impl ValidationInputs {
         }
         for absent_manifest in &self.absent_local_manifests {
             match fs::symlink_metadata(absent_manifest) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return false,
+            }
+        }
+        for absent_dir in &self.absent_default_dirs {
+            match fs::metadata(absent_dir) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => return false,
             }
@@ -330,10 +338,12 @@ fn decode_entry(bytes: &[u8]) -> Option<(ValidationInputs, ResolvedDependencies)
         return None;
     }
     let validation = decode_validation(&mut dec)?;
-    let resolved = decode_resolved_dependencies(&mut dec)?;
+    let mut resolved = decode_resolved_dependencies(&mut dec)?;
     if !dec.is_empty() {
         return None;
     }
+    resolved.absent_default_dirs = validation.absent_default_dirs.clone();
+    resolved.declared_path_targets = validation.declared_path_targets.clone();
     Some((validation, resolved))
 }
 
@@ -591,6 +601,11 @@ fn encode_validation(out: &mut Vec<u8>, validation: &ValidationInputs) {
 
     encode_u32(out, validation.absent_local_manifests.len() as u32);
     for path in &validation.absent_local_manifests {
+        encode_path(out, path);
+    }
+
+    encode_u32(out, validation.absent_default_dirs.len() as u32);
+    for path in &validation.absent_default_dirs {
         encode_path(out, path);
     }
 
@@ -985,6 +1000,12 @@ fn decode_validation(dec: &mut Decoder<'_>) -> Option<ValidationInputs> {
     }
 
     let count = dec.count()?;
+    let mut absent_default_dirs = Vec::with_capacity(count);
+    for _ in 0..count {
+        absent_default_dirs.push(dec.path()?);
+    }
+
+    let count = dec.count()?;
     let mut declared_path_targets = Vec::with_capacity(count);
     for _ in 0..count {
         declared_path_targets.push((dec.path()?, dec.path()?));
@@ -1011,6 +1032,7 @@ fn decode_validation(dec: &mut Decoder<'_>) -> Option<ValidationInputs> {
         root_manifest_sha256,
         local_manifests,
         absent_local_manifests,
+        absent_default_dirs,
         declared_path_targets,
         required_dirs,
         required_files,
@@ -1171,5 +1193,7 @@ fn decode_resolved_dependencies(dec: &mut Decoder<'_>) -> Option<ResolvedDepende
         source_roots,
         source_root_entries,
         library_notes,
+        absent_default_dirs: Vec::new(),
+        declared_path_targets: Vec::new(),
     })
 }

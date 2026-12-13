@@ -1440,3 +1440,415 @@ fn warm_hit_performs_zero_git_and_zero_network_work_and_tracks_symlinks() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+// ---------------------------------------------------------------------------
+// 7. Absent default `src` directories invalidate cache and refresh watch
+
+#[test]
+fn absent_default_source_dirs_invalidate_cache_and_refresh_watch() {
+    let dir = TempDir::new("absent-default-src");
+    let root = canonical_path::canonicalize(&*dir).unwrap();
+    let res_cache = root.join("res-cache");
+    let deps_cache = root.join("deps-cache");
+    let app = root.join("app");
+    let lib = root.join("lib");
+
+    // Part A: persistent resolution cache with omitted `:paths` while both
+    // root `app/src` and local library `lib/src` are initially absent.
+    write_file(&lib.join("deps.edn"), "{}\n");
+    write_file(
+        &app.join("deps.edn"),
+        "{:deps {acme/lib {:local/root \"../lib\"}}}\n",
+    );
+    let manifest_path = app.join("deps.edn");
+    let opts = ResolveOptions::new().with_resolution_cache_dir(&res_cache);
+
+    let cold = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(cold.cache_status, ResolutionCacheStatus::Resolved);
+    assert!(cold.resolved.source_roots().is_empty());
+
+    let warm = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(warm.cache_status, ResolutionCacheStatus::Hit);
+    assert_eq!(warm.resolved, cold.resolved);
+
+    // Creating the local library's default `src` must invalidate the cache.
+    fs::create_dir_all(lib.join("src")).unwrap();
+    let lib_src = canonical_path::canonicalize(lib.join("src")).unwrap();
+    let after_lib_src = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(after_lib_src.cache_status, ResolutionCacheStatus::Resolved);
+    assert_eq!(
+        after_lib_src.resolved.source_roots(),
+        std::slice::from_ref(&lib_src)
+    );
+
+    let after_lib_warm = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(after_lib_warm.cache_status, ResolutionCacheStatus::Hit);
+    assert_eq!(after_lib_warm.resolved, after_lib_src.resolved);
+
+    // Creating the root project's default `src` must also invalidate the cache.
+    fs::create_dir_all(app.join("src")).unwrap();
+    let app_src = canonical_path::canonicalize(app.join("src")).unwrap();
+    let after_app_src = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(after_app_src.cache_status, ResolutionCacheStatus::Resolved);
+    assert_eq!(
+        after_app_src.resolved.source_roots(),
+        &[app_src.clone(), lib_src.clone()]
+    );
+
+    let after_app_warm = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(after_app_warm.cache_status, ResolutionCacheStatus::Hit);
+    assert_eq!(after_app_warm.resolved, after_app_src.resolved);
+
+    // Removing `app/src` invalidates back to `[lib_src]`, and recreating it picks it up again.
+    fs::remove_dir_all(app.join("src")).unwrap();
+    let after_remove = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(after_remove.cache_status, ResolutionCacheStatus::Resolved);
+    assert_eq!(
+        after_remove.resolved.source_roots(),
+        std::slice::from_ref(&lib_src)
+    );
+
+    fs::create_dir_all(app.join("src")).unwrap();
+    let after_recreate = resolve_manifest_cached(&manifest_path, &opts).unwrap();
+    assert_eq!(after_recreate.cache_status, ResolutionCacheStatus::Resolved);
+    assert_eq!(after_recreate.resolved.source_roots(), &[app_src, lib_src]);
+
+    // Part B: watch refresh when absent default `src` directories appear in a
+    // local library and in the root project (starting from a warm cache hit).
+    let w_app = root.join("watch-app");
+    let w_base = root.join("watch-base");
+    let w_lib = root.join("watch-lib");
+    write_file(&w_base.join("deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(
+        &w_base.join("src/acme/api.cljs"),
+        "(ns acme.api)\n(defn label [] \"from-base\")\n",
+    );
+    write_file(
+        &w_base.join("src/app/main.cljs"),
+        "(ns app.main (:require [acme.api :as api]))\n(js/console.log (api/label))\n",
+    );
+    write_file(&w_lib.join("deps.edn"), "{}\n");
+    write_file(
+        &w_app.join("deps.edn"),
+        "{:deps {acme/base {:local/root \"../watch-base\"}\n \
+                 acme/lib {:local/root \"../watch-lib\"}}}\n",
+    );
+    write_file(
+        &w_app.join("light-cljs.edn"),
+        "{:deps true\n \
+          :http {:port 0}\n \
+          :fs-watch {:loop-wait 40}\n \
+          :builds {:app {:target :esm :output-dir \"out/watch\" :modules {:main {:entries [app.main]}}}}}\n",
+    );
+
+    let deps_cache_str = deps_cache.to_string_lossy().into_owned();
+    let env = [("LIGHT_CLJS_DEPS_CACHE", deps_cache_str.as_str())];
+
+    // Warm the persistent resolution cache before starting watch so watch
+    // loads absent default dirs from the cached resolution entry.
+    run_ok(&w_app, &["compile", "app"], &env);
+    assert_eq!(
+        run_node_module(&w_app.join("out/watch/index.js")),
+        "from-base"
+    );
+
+    let mut watch = WatchProcess::spawn(&w_app, &["watch", "app", "--no-nrepl"], &env);
+    watch.wait_for("[:app] built app.main");
+    assert_eq!(
+        run_node_module(&w_app.join("out/watch/index.js")),
+        "from-base"
+    );
+
+    // 1. Create the local library's previously absent default `src` directory.
+    write_file(
+        &w_lib.join("src/acme/api.lcljs"),
+        "(ns acme.api)\n(defn label [] \"from-lib-default-src\")\n",
+    );
+    watch.wait_for("restarting the build");
+    watch.wait_for("[:app] built app.main");
+    assert_eq!(
+        run_node_module(&w_app.join("out/watch/index.js")),
+        "from-lib-default-src"
+    );
+
+    // 2. Remove the local library's default `src` directory; build falls back to base.
+    fs::remove_dir_all(w_lib.join("src")).unwrap();
+    watch.wait_for("restarting the build");
+    watch.wait_for("[:app] built app.main");
+    assert_eq!(
+        run_node_module(&w_app.join("out/watch/index.js")),
+        "from-base"
+    );
+
+    // 3. Create the root project's previously absent default `src` directory.
+    write_file(
+        &w_app.join("src/acme/api.lcljs"),
+        "(ns acme.api)\n(defn label [] \"from-app-default-src\")\n",
+    );
+    watch.wait_for("restarting the build");
+    watch.wait_for("[:app] built app.main");
+    assert_eq!(
+        run_node_module(&w_app.join("out/watch/index.js")),
+        "from-app-default-src"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Watch detects `:local/root` symlink retargeting in both watch modes
+
+#[cfg(unix)]
+#[test]
+fn watch_detects_dependency_symlink_retargeting_in_both_modes() {
+    let dir = TempDir::new("watch-symlink-retarget");
+    let root = canonical_path::canonicalize(&*dir).unwrap();
+    let deps_cache = root.join("deps-cache");
+    let app = root.join("app");
+    let target_a = root.join("target-a");
+    let target_b = root.join("target-b");
+    let local_link = root.join("local-link");
+
+    write_file(&target_a.join("deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(
+        &target_a.join("src/acme/sym.cljs"),
+        "(ns acme.sym)\n(defn label [] \"from-target-a\")\n",
+    );
+    write_file(&target_b.join("deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(
+        &target_b.join("src/acme/sym.cljs"),
+        "(ns acme.sym)\n(defn label [] \"from-target-b\")\n",
+    );
+    std::os::unix::fs::symlink(&target_a, &local_link).unwrap();
+
+    write_file(
+        &app.join("deps.edn"),
+        "{:paths [\"src\"]\n :deps {acme/sym {:local/root \"../local-link\"}}}\n",
+    );
+    write_file(
+        &app.join("light-cljs.edn"),
+        "{:deps true\n \
+          :http {:port 0}\n \
+          :fs-watch {:loop-wait 40}\n \
+          :builds {:app {:target :esm :output-dir \"out/watch\" :modules {:main {:entries [app.main]}}}}}\n",
+    );
+    write_file(
+        &app.join("src/app/main.cljs"),
+        "(ns app.main (:require [acme.sym :as sym]))\n(js/console.log (sym/label))\n",
+    );
+
+    let deps_cache_str = deps_cache.to_string_lossy().into_owned();
+    let env = [("LIGHT_CLJS_DEPS_CACHE", deps_cache_str.as_str())];
+
+    // Warm resolution cache so both watch startups exercise cached declared targets.
+    run_ok(&app, &["compile", "app"], &env);
+    assert_eq!(
+        run_node_module(&app.join("out/watch/index.js")),
+        "from-target-a"
+    );
+
+    // Part A: config-file watch (`light-cljs watch app`)
+    {
+        let mut watch = WatchProcess::spawn(&app, &["watch", "app", "--no-nrepl"], &env);
+        watch.wait_for("[:app] built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/watch/index.js")),
+            "from-target-a"
+        );
+
+        // Retarget `local-link` from A to B while A remains on disk.
+        fs::remove_file(&local_link).unwrap();
+        std::os::unix::fs::symlink(&target_b, &local_link).unwrap();
+        assert!(target_a.is_dir());
+        watch.wait_for("changed target");
+        watch.wait_for("[:app] built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/watch/index.js")),
+            "from-target-b"
+        );
+
+        // Retarget back from B to A while B remains on disk.
+        fs::remove_file(&local_link).unwrap();
+        std::os::unix::fs::symlink(&target_a, &local_link).unwrap();
+        assert!(target_b.is_dir());
+        watch.wait_for("changed target");
+        watch.wait_for("[:app] built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/watch/index.js")),
+            "from-target-a"
+        );
+    }
+
+    // Part B: flag-mode watch (`light-cljs watch --entry app.main --deps ...`)
+    {
+        let mut watch = WatchProcess::spawn(
+            &app,
+            &[
+                "watch",
+                "--entry",
+                "app.main",
+                "--deps",
+                "--out-dir",
+                "out/flag",
+                "--poll-ms",
+                "40",
+            ],
+            &env,
+        );
+        watch.wait_for("built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/flag/index.js")),
+            "from-target-a"
+        );
+
+        // Retarget `local-link` from A to B while A remains on disk.
+        fs::remove_file(&local_link).unwrap();
+        std::os::unix::fs::symlink(&target_b, &local_link).unwrap();
+        assert!(target_a.is_dir());
+        watch.wait_for("changed target");
+        watch.wait_for("built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/flag/index.js")),
+            "from-target-b"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Watch recovers when inputs encountered during failed resolution are fixed
+
+#[test]
+fn watch_recovers_from_failed_resolution_inputs_in_both_modes() {
+    let dir = TempDir::new("watch-failed-resolution-recovery");
+    let root = canonical_path::canonicalize(&*dir).unwrap();
+    let deps_cache = root.join("deps-cache");
+    let app = root.join("app");
+    let lib_a = root.join("lib-a");
+    let lib_bad = root.join("lib-bad");
+    let lib_new = root.join("lib-new");
+
+    write_file(&lib_a.join("deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(
+        &lib_a.join("src/acme/api.cljs"),
+        "(ns acme.api)\n(defn label [] \"from-lib-a\")\n",
+    );
+    write_file(&lib_bad.join("deps.edn"), "{:paths [\"src\"\n");
+    write_file(
+        &lib_bad.join("src/acme/api.lcljs"),
+        "(ns acme.api)\n(defn label [] \"from-fixed-lib-bad\")\n",
+    );
+
+    write_file(
+        &app.join("deps.edn"),
+        "{:paths [\"src\"]\n :deps {acme/api {:local/root \"../lib-a\"}}}\n",
+    );
+    write_file(
+        &app.join("light-cljs.edn"),
+        "{:deps true\n \
+          :http {:port 0}\n \
+          :fs-watch {:loop-wait 40}\n \
+          :builds {:app {:target :esm :output-dir \"out/watch\" :modules {:main {:entries [app.main]}}}}}\n",
+    );
+    write_file(
+        &app.join("src/app/main.cljs"),
+        "(ns app.main (:require [acme.api :as api]))\n(js/console.log (api/label))\n",
+    );
+
+    let deps_cache_str = deps_cache.to_string_lossy().into_owned();
+    let env = [("LIGHT_CLJS_DEPS_CACHE", deps_cache_str.as_str())];
+
+    // Part A: config-file watch (`light-cljs watch app`)
+    {
+        let mut watch = WatchProcess::spawn(&app, &["watch", "app", "--no-nrepl"], &env);
+        watch.wait_for("[:app] built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/watch/index.js")),
+            "from-lib-a"
+        );
+
+        // 1. Add a local dependency whose `deps.edn` is invalid.
+        write_file(
+            &app.join("deps.edn"),
+            "{:paths [\"src\"]\n \
+              :deps {acme/api {:local/root \"../lib-a\"}\n \
+                     acme/bad {:local/root \"../lib-bad\"}}}\n",
+        );
+        let err_line = watch.wait_for("lib-bad");
+        assert!(err_line.contains("deps.edn"), "{err_line}");
+
+        // 2. Fix ONLY `lib-bad/deps.edn` (do NOT touch `app/deps.edn` or `light-cljs.edn`).
+        write_file(&lib_bad.join("deps.edn"), "{:paths [\"src\"]}\n");
+        watch.wait_for("restarting the build");
+        watch.wait_for("[:app] built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/watch/index.js")),
+            "from-fixed-lib-bad"
+        );
+
+        // 3. Add a missing `:local/root` directory, then create it without touching `app/deps.edn`.
+        write_file(
+            &app.join("deps.edn"),
+            "{:paths [\"src\"]\n \
+              :deps {acme/api {:local/root \"../lib-a\"}\n \
+                     acme/new {:local/root \"../lib-new\"}}}\n",
+        );
+        watch.wait_for("lib-new");
+
+        write_file(
+            &lib_new.join("src/acme/api.lcljs"),
+            "(ns acme.api)\n(defn label [] \"from-created-lib-new\")\n",
+        );
+        watch.wait_for("restarting the build");
+        watch.wait_for("[:app] built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/watch/index.js")),
+            "from-created-lib-new"
+        );
+    }
+
+    // Part B: flag-mode watch (`light-cljs watch --entry app.main --deps ...`)
+    {
+        write_file(
+            &app.join("deps.edn"),
+            "{:paths [\"src\"]\n :deps {acme/api {:local/root \"../lib-a\"}}}\n",
+        );
+        write_file(&lib_bad.join("deps.edn"), "{:paths [\"src\"\n");
+
+        let mut watch = WatchProcess::spawn(
+            &app,
+            &[
+                "watch",
+                "--entry",
+                "app.main",
+                "--deps",
+                "--out-dir",
+                "out/flag",
+                "--poll-ms",
+                "40",
+            ],
+            &env,
+        );
+        watch.wait_for("built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/flag/index.js")),
+            "from-lib-a"
+        );
+
+        // Add `lib-bad` with broken `deps.edn`.
+        write_file(
+            &app.join("deps.edn"),
+            "{:paths [\"src\"]\n \
+              :deps {acme/api {:local/root \"../lib-a\"}\n \
+                     acme/bad {:local/root \"../lib-bad\"}}}\n",
+        );
+        let err_line = watch.wait_for("lib-bad");
+        assert!(err_line.contains("deps.edn"), "{err_line}");
+
+        // Fix ONLY `lib-bad/deps.edn` (do NOT touch `app/deps.edn`).
+        write_file(&lib_bad.join("deps.edn"), "{:paths [\"src\"]}\n");
+        watch.wait_for("restarting the build");
+        watch.wait_for("built app.main");
+        assert_eq!(
+            run_node_module(&app.join("out/flag/index.js")),
+            "from-fixed-lib-bad"
+        );
+    }
+}
