@@ -2776,8 +2776,8 @@ fn an_invalid_reread_is_reported_and_the_build_keeps_its_settings() {
     let (lines, error) = watch.until("light-cljs: ");
     assert!(lines.is_empty(), "{lines:#?}");
     let message = "unknown key :bogus in build :app; the keys here are :autorun, \
-                   :build-options, :closure-defines, :compiler-options, :config, :deps, :dev, \
-                   :devtools, :esbuild, :modules, :ns-regexp, :output-dir, :release, :target";
+                   :build-options, :bundler, :closure-defines, :compiler-options, :config, :deps, :dev, \
+                   :devtools, :modules, :ns-regexp, :output-dir, :release, :target";
     assert_eq!(
         error,
         format!("light-cljs: {}:12:9: {message}", config.display())
@@ -5846,7 +5846,7 @@ fn esbuild_watch_keeps_the_previous_package_bundle_after_an_error() {
         eprintln!("skipping optional esbuild watch integration");
         return;
     }
-    let mut watch = Watch::start_with_args("dev-watch-vendor", &["--esbuild"], |src| {
+    let mut watch = Watch::start_with_args("dev-watch-vendor", &["--bundler", "esbuild"], |src| {
         let pkg = src.parent().unwrap().join("node_modules/demo");
         fs::create_dir_all(&pkg).unwrap();
         fs::write(pkg.join("index.js"), "exports.value = 'first';").unwrap();

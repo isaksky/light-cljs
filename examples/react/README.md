@@ -28,7 +28,7 @@ light-cljs cljs-repl app
 (render)
 ```
 
-The [build configuration](light-cljs.edn) enables `:esbuild true` for the
+The [build configuration](light-cljs.edn) enables `:bundler :esbuild` for the
 browser. The compiler generates `out/dev/packages.mjs` from string requires,
 esbuild bundles it, and the dev loader waits for it before running the app.
 Restart watch after installing a different version of an existing dependency.

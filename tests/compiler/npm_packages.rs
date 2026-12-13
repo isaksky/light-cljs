@@ -759,13 +759,13 @@ fn package_bundling_in_dev_and_cached_releases() {
     );
     dir.write("node_modules/react/test.css", ".test { color: red }");
     dir.write("light-cljs.edn", r#"{:source-paths ["."] :builds
-      {:app {:target :esm :esbuild true :modules {:main {:exports {default demo.main/element}}} :output-dir "out"}}}"#);
+      {:app {:target :esm :bundler :esbuild :modules {:main {:exports {default demo.main/element}}} :output-dir "out"}}}"#);
     let printed = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(dir.0.path())
         .args(["compile", "app", "--print-config"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&printed.stdout).contains(":esbuild true"));
+    assert!(String::from_utf8_lossy(&printed.stdout).contains(":bundler :esbuild"));
     for mode in ["compile", "release", "release"] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .current_dir(dir.0.path())

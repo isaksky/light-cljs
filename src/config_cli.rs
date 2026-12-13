@@ -1708,11 +1708,8 @@ fn apply_flags(
             &format!("--poll-ms {millis}"),
         );
     }
-    if matches!(
-        flags.namespace.packages,
-        crate::packages::Packages::Esbuild(_)
-    ) {
-        settings.set_by_flag(Setting::Esbuild, ValueKind::Boolean(true), "--esbuild");
+    if let Some(name) = flags.namespace.packages.bundler_name() {
+        settings.set_by_flag(Setting::Bundler, named(name), &format!("--bundler {name}"));
     }
     if flags.reload_dependents {
         settings.set_by_flag(
@@ -2277,14 +2274,14 @@ fn translate(
         roots,
         deps: DepsFlag::unset(),
         esm: false,
-        packages: if boolean(settings, Setting::Esbuild)
-            || matches!(
-                flags.namespace.packages,
-                crate::packages::Packages::Esbuild(_)
-            ) {
-            crate::packages::Packages::esbuild(file.project_dir())
-        } else {
-            crate::packages::Packages::Host
+        packages: match flags
+            .namespace
+            .packages
+            .bundler_name()
+            .or_else(|| keyword(settings, Setting::Bundler))
+        {
+            Some(name) => crate::packages::Packages::browser(name, file.project_dir())?,
+            None => crate::packages::Packages::Host,
         },
         reloadable: !release,
         build: Some(settings.name().to_owned()),
@@ -2299,8 +2296,8 @@ fn translate(
     let test = test_build(file, settings, &namespace.roots, flags)?;
     if let Some(test) = &test {
         if test.target == TestTarget::Node {
-            if matches!(namespace.packages, crate::packages::Packages::Esbuild(_)) {
-                return Err(":node-test loads packages through Node; omit :esbuild".into());
+            if matches!(namespace.packages, crate::packages::Packages::Browser(_)) {
+                return Err(":node-test loads packages through Node; omit :bundler".into());
             }
             namespace.packages = crate::packages::Packages::Node;
         }

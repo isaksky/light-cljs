@@ -925,7 +925,7 @@ light-cljs deps app
   packages.
 - Library authors should document required npm peer packages in their README.
 - Consuming applications install those packages separately (`npm install ...`)
-  and provide them through `:esbuild true` in `light-cljs.edn`, an external
+  and provide them through `:bundler :esbuild` in `light-cljs.edn`, an external
   bundler (`--esm`), Node's module loader (`:node-test`), or
   `globalThis.lightCljsPackages` (see
   [docs/cli.md](cli.md#javascript-packages-and---esm) and

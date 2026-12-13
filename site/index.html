@@ -59,7 +59,7 @@
         <li><strong>JavaScript packages come from the host.</strong> A libspec such as
           <code>["react" :as r]</code> reads the <code>globalThis.lightCljsPackages</code>
           registry, or, with <code>--esm</code>, becomes a static import for a bundler such
-          as Vite or esbuild. Set <code>:esbuild true</code> to bundle browser dependencies automatically. The compiler does no package resolution and never reads
+          as Vite or esbuild. Set <code>:bundler :esbuild</code> to bundle browser dependencies automatically. The compiler does no package resolution and never reads
           <code>node_modules</code>.</li>
         <li><strong>Output</strong> is one JavaScript expression, or one ES module with
           <code>--esm</code>; there are no per-namespace modules. Source maps (v3) are

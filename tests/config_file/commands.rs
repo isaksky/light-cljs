@@ -1204,3 +1204,64 @@ fn watch_errors_have_exact_messages() {
     }
     assert!(!project.join("out").exists() && !project.join(".light-cljs").exists());
 }
+
+#[test]
+fn bundler_flag_selects_a_browser_bundler_for_directory_builds() {
+    let (_dir, project) = copy(
+        "config-bundler",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/examples/testing"),
+    );
+    for command in ["compile", "release", "watch"] {
+        let output = light(
+            &project,
+            &[
+                command,
+                "browser-test",
+                "--bundler",
+                "esbuild",
+                "--print-config",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            printed.contains(":bundler :esbuild") && printed.contains("--bundler esbuild"),
+            "{printed}"
+        );
+        assert!(
+            fails(
+                &project,
+                &[
+                    command,
+                    "node-test",
+                    "--bundler",
+                    "esbuild",
+                    "--print-config"
+                ]
+            )
+            .contains("omit :bundler")
+        );
+        assert!(
+            fails(
+                &project,
+                &[command, "--entry", "app.main", "--bundler", "unknown"]
+            )
+            .contains("unknown bundler")
+        );
+    }
+    assert!(
+        fails(
+            &project,
+            &["release", "--entry", "app.main", "--bundler", "esbuild"]
+        )
+        .contains("--bundler requires --out-dir")
+    );
+    assert!(
+        fails(&project, &["compile", "browser-test", "--bundler"])
+            .contains("--bundler requires a value")
+    );
+}

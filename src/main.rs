@@ -75,7 +75,7 @@ With --pseudo-names after debug compile, compile --entry (without --out-dir), or
 With --runtime-key KEY after debug compile, compile --entry (without --out-dir), or release, a nonempty string, derive the output's runtime key from KEY as well as from its text and level, so that two builds of one program keep their values apart on one page and two different outputs whose keys collide can be loaded side by side (docs/value-layout.md, section 1); a dev build refuses it.
 Repeat --entry NS to load namespaces. Use --init-fn NS/FN to call a function once on startup.
 Repeat --export NAME=NS/VAR to publish ES module bindings, including default. Both --init-fn and --export include their namespaces automatically.
-With --esbuild (or :esbuild true in a browser build), bundle packages for dev or write a minified release under bundle/. Install esbuild locally or set ESBUILD.
+With --bundler esbuild (or :bundler :esbuild in a browser build), bundle packages for dev or write a minified release under bundle/. Install esbuild locally or set ESBUILD.
 JavaScript package requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"], supplied by the host.
 With --esm, emit one ES module for a bundler instead: packages become static imports and only explicit exports are published.
 With release --entry ... --out-dir DIR, write a chunked build into DIR (created when missing): ES modules as with --esm, the startup chunk NAMESPACE.js, and one chunk per group of namespaces only light.lazy/loadable targets reach, which light.lazy/load imports; and chunks.json, which describes them. Other files in DIR are left alone. It works at every --optimize level; at advanced each chunk embeds the runtime units only its roots need, and --size-report lists per chunk its bytes, definitions, constants and runtime units with what first demanded each; the source map flags are refused; a program without loadables is one file, its --esm output.
@@ -700,7 +700,10 @@ impl NamespaceFlags {
     ) -> Result<bool, Box<dyn Error>> {
         match flag {
             "--esm" => self.esm = true,
-            "--esbuild" => self.packages = packages::Packages::esbuild(Path::new(".")),
+            "--bundler" => {
+                self.packages =
+                    packages::Packages::from_flag(args.next().ok_or("--bundler requires a value")?)?
+            }
             "--out-dir" => {
                 self.out_dir = Some(PathBuf::from(
                     args.next().ok_or("--out-dir requires a directory")?,
@@ -733,8 +736,8 @@ fn build_namespace(
     options: AnalysisOptions,
     flags: CompileFlags,
 ) -> Result<(), Box<dyn Error>> {
-    if matches!(namespace.packages, packages::Packages::Esbuild(_)) && namespace.out_dir.is_none() {
-        return Err("--esbuild requires --out-dir DIR".into());
+    if matches!(namespace.packages, packages::Packages::Browser(_)) && namespace.out_dir.is_none() {
+        return Err("--bundler requires --out-dir DIR".into());
     }
     build_namespace_into(namespace, options, flags, None)
 }
@@ -1354,7 +1357,7 @@ fn is_namespace_flag(flag: &str) -> bool {
             | "--no-deps"
             | "--esm"
             | "--out-dir"
-            | "--esbuild"
+            | "--bundler"
     )
 }
 

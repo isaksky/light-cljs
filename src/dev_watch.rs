@@ -117,7 +117,7 @@ With --macro-memory-limit N, set the macro heap in bytes as compile does
 (default 67108864), for the startup build and for the watch's session.
 Nothing else limits macros: a step has no deadline and runs until it ends.
 As with compile, macros see stub JavaScript packages, which only the
-application has.
+application has. Use --bundler esbuild to bundle browser packages.
 
 With --config KEY=EDN, repeatable, give light.build/config the value EDN for
 the keyword KEY in the build and in every step, as compile does.
@@ -484,7 +484,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Opt
                         .map_err(|_| "--serve-host must be valid UTF-8")?,
                 );
             }
-            "--esbuild" => packages = crate::packages::Packages::esbuild(Path::new(".")),
+            "--bundler" => packages = crate::packages::Packages::from_flag(value()?)?,
             "--reload-dependents" => reload_dependents = true,
             "--nrepl" => nrepl = Some(port_value(flag, &value()?)?),
             "--no-nrepl" => no_nrepl = true,
@@ -2784,7 +2784,7 @@ impl Watch {
         self.package_entry = entry;
         Ok(matches!(
             self.packages,
-            crate::packages::Packages::Esbuild(_)
+            crate::packages::Packages::Browser(_)
         ))
     }
 
