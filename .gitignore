@@ -13,3 +13,5 @@
 /examples/testing/out/
 /examples/react/node_modules/
 /examples/react/out/
+/.clj-kondo/.cache
+/.lsp/.cache
