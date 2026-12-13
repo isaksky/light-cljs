@@ -2391,3 +2391,239 @@ fn rejects_active_by_default_profile_declaring_properties() {
     assert_eq!(effective.dependencies.len(), 1);
     assert_eq!(effective.dependencies[0].version, "1.0.0");
 }
+
+#[test]
+fn rejects_exponential_acyclic_property_expansion_with_bounded_error() {
+    let dir = TempDir::new("pom-bounded-interpolation");
+    let m2_dir = dir.join("m2");
+    let cache_dir = dir.join("cache");
+    let maven_resolver = MavenResolver::new(&cache_dir)
+        .with_m2_repo(&m2_dir)
+        .with_repositories(vec![]);
+    let mut fetcher = MavenPomFetcher::new(&maven_resolver);
+
+    let build_doubling_properties = |base: &str, levels: usize| -> String {
+        let mut out = format!("    <p0>{base}</p0>\n");
+        for n in 1..=levels {
+            out.push_str(&format!(
+                "    <p{n}>${{p{prev}}}${{p{prev}}}</p{n}>\n",
+                prev = n - 1
+            ));
+        }
+        out
+    };
+
+    // 1. Exponential acyclic properties (p0=x, pN=${pN-1}${pN-1} through p31) in an
+    //    active dependency version must fail promptly with a bounded deterministic error.
+    let exp_props = build_doubling_properties("x", 31);
+    install_m2_pom(
+        &m2_dir,
+        "acme/exp-active",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>exp-active</artifactId><version>1.0.0</version>
+  <properties>
+{exp_props}  </properties>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>leaf</artifactId><version>${{p31}}</version></dependency>
+  </dependencies>
+</project>"#
+        ),
+    );
+    let mut pom_resolver = PomResolver::new();
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/exp-active"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, .. }
+                if field == "<dependency><version>"
+        ),
+        "expected PropertyExpansionLimitExceeded for active dependency version, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("acme/exp-active:1.0.0") && msg.contains("<dependency><version>"),
+        "expected actionable coordinate and field in error: {msg}"
+    );
+    assert!(
+        msg.len() < 512,
+        "error message must remain bounded, got {} bytes: {msg}",
+        msg.len()
+    );
+
+    // 2. Exponential empty-string properties (0 expanded bytes, 2^31 expansions) must
+    //    also fail promptly via the shared work budget.
+    let empty_props = build_doubling_properties("", 31);
+    install_m2_pom(
+        &m2_dir,
+        "acme/exp-empty",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>exp-empty</artifactId><version>1.0.0</version>
+  <properties>
+{empty_props}  </properties>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>leaf</artifactId><version>${{p31}}1.0.0</version></dependency>
+  </dependencies>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/exp-empty"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, reason, .. }
+                if field == "<dependency><version>" && reason.contains("expansion count")
+        ),
+        "expected work-budget PropertyExpansionLimitExceeded for empty doubling, got {err:?}"
+    );
+
+    // 3. Byte-limit blowup well below the expansion-count and depth limits must fail
+    //    before materializing an over-limit child.
+    let chunk_256 = "a".repeat(256);
+    let byte_props = build_doubling_properties(&chunk_256, 5);
+    install_m2_pom(
+        &m2_dir,
+        "acme/exp-bytes",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>exp-bytes</artifactId><version>1.0.0</version>
+  <properties>
+{byte_props}  </properties>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>leaf</artifactId><version>${{p5}}</version></dependency>
+  </dependencies>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/exp-bytes"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, reason, .. }
+                if field == "<dependency><version>" && reason.contains("bytes")
+        ),
+        "expected byte-budget PropertyExpansionLimitExceeded, got {err:?}"
+    );
+
+    // 4. The same exponential expansion reached while finalizing an unused
+    //    <dependencyManagement> entry must also fail promptly instead of hanging or OOMing.
+    install_m2_pom(
+        &m2_dir,
+        "acme/exp-unused-managed",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>exp-unused-managed</artifactId><version>1.0.0</version>
+  <properties>
+{exp_props}  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>acme</groupId><artifactId>unused</artifactId><version>${{p31}}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/exp-unused-managed"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, .. }
+                if field == "<dependencyManagement><version>"
+        ),
+        "expected PropertyExpansionLimitExceeded for unused managed version, got {err:?}"
+    );
+
+    // 5. Exponential expansion in an unused managed entry's <classifier> must not be
+    //    silently swallowed.
+    install_m2_pom(
+        &m2_dir,
+        "acme/exp-unused-managed-classifier",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>exp-unused-managed-classifier</artifactId><version>1.0.0</version>
+  <properties>
+{exp_props}  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>acme</groupId><artifactId>unused</artifactId><version>1.0.0</version>
+        <classifier>${{p31}}</classifier>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(
+            &mut fetcher,
+            &lib("acme/exp-unused-managed-classifier"),
+            "1.0.0",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, .. }
+                if field == "<dependencyManagement><classifier>"
+        ),
+        "expected PropertyExpansionLimitExceeded for unused managed classifier, got {err:?}"
+    );
+
+    // 6. Normal chained and reused acyclic interpolation within budget continues to work.
+    install_m2_pom(
+        &m2_dir,
+        "acme/normal-chain",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>normal-chain</artifactId><version>1.0.0</version>
+  <properties>
+    <major>2</major>
+    <minor>4</minor>
+    <patch>6</patch>
+    <xy>${major}.${minor}</xy>
+    <full>${xy}.${patch}</full>
+    <alias1>${full}</alias1>
+    <alias2>${alias1}</alias2>
+    <alias3>${alias2}</alias3>
+    <alias4>${alias3}</alias4>
+  </properties>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>leaf</artifactId><version>${alias4}</version></dependency>
+  </dependencies>
+</project>"#,
+    );
+    let effective = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/normal-chain"), "1.0.0")
+        .expect("normal chained interpolation should succeed");
+    assert_eq!(effective.dependencies.len(), 1);
+    assert_eq!(effective.dependencies[0].version, "2.4.6");
+}

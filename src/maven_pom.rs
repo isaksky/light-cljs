@@ -38,6 +38,9 @@ const MAX_XML_ELEMENTS: usize = 100_000;
 const MAX_PARENT_DEPTH: usize = 32;
 const MAX_BOM_DEPTH: usize = 32;
 const MAX_INTERPOLATION_DEPTH: usize = 32;
+const MAX_INTERPOLATION_BYTES: usize = 4 * 1024;
+const MAX_INTERPOLATION_EXPANSIONS: usize = 256;
+const MAX_ERROR_PROPERTY_NAME_BYTES: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Public model types
@@ -227,6 +230,13 @@ impl PomError {
     pub fn into_kind(self) -> PomErrorKind {
         *self.0
     }
+
+    fn is_property_expansion_limit_exceeded(&self) -> bool {
+        matches!(
+            self.0.as_ref(),
+            PomErrorKind::PropertyExpansionLimitExceeded { .. }
+        )
+    }
 }
 
 impl From<PomErrorKind> for PomError {
@@ -276,6 +286,15 @@ pub enum PomErrorKind {
     PropertyCycle {
         coordinate: PomCoordinate,
         cycle: Vec<String>,
+    },
+    /// Property interpolation exceeded the expanded byte or expansion-count budget.
+    PropertyExpansionLimitExceeded {
+        coordinate: PomCoordinate,
+        field: String,
+        property: Option<String>,
+        max_bytes: usize,
+        max_expansions: usize,
+        reason: String,
     },
     /// A referenced `${property}` could not be resolved.
     UnresolvedProperty {
@@ -371,6 +390,22 @@ impl fmt::Display for PomErrorKind {
                     write!(f, "${{{name}}}")?;
                 }
                 Ok(())
+            }
+            Self::PropertyExpansionLimitExceeded {
+                coordinate,
+                field,
+                property,
+                reason,
+                ..
+            } => {
+                write!(
+                    f,
+                    "Maven property interpolation in {field} of POM {coordinate} exceeded limit"
+                )?;
+                if let Some(prop) = property {
+                    write!(f, " while expanding ${{{prop}}}")?;
+                }
+                write!(f, ": {reason}")
             }
             Self::UnresolvedProperty {
                 coordinate,
@@ -816,15 +851,23 @@ impl PomResolver {
 
             // Skip org.clojure/clojure and org.clojure/clojurescript infrastructure.
             if is_skipped_infrastructure(&dep_lib) {
-                let best_effort_version = raw_dep
-                    .version
-                    .as_deref()
-                    .and_then(|v| prop_ctx.interpolate("<dependency><version>", v).ok())
-                    .or_else(|| {
-                        managed.and_then(|m| m.version.as_ref()).and_then(|t| {
-                            t.resolve(&prop_ctx, "<dependencyManagement><version>").ok()
-                        })
-                    });
+                let mut best_effort_version = None;
+                if let Some(raw_ver) = raw_dep.version.as_deref() {
+                    match prop_ctx.interpolate("<dependency><version>", raw_ver) {
+                        Ok(v) => best_effort_version = Some(v),
+                        Err(err) if err.is_property_expansion_limit_exceeded() => return Err(err),
+                        Err(_) => {}
+                    }
+                }
+                if best_effort_version.is_none()
+                    && let Some(text) = managed.and_then(|m| m.version.as_ref())
+                {
+                    match text.resolve(&prop_ctx, "<dependencyManagement><version>") {
+                        Ok(v) => best_effort_version = Some(v),
+                        Err(err) if err.is_property_expansion_limit_exceeded() => return Err(err),
+                        Err(_) => {}
+                    }
+                }
                 skipped_infrastructure.push(SkippedInfrastructureDependency {
                     library: dep_lib,
                     version: best_effort_version,
@@ -901,7 +944,7 @@ impl PomResolver {
         // 7. Snapshot resolved managed entries for potential BOM import consumers.
         let mut resolved_managed: BTreeMap<DependencyKey, ResolvedManagedEntry> = BTreeMap::new();
         for (key, entry) in managed_table {
-            resolved_managed.insert(key, entry.finalize(&prop_ctx, target_coord));
+            resolved_managed.insert(key, entry.finalize(&prop_ctx, target_coord)?);
         }
 
         let effective = EffectivePom {
@@ -1005,23 +1048,39 @@ impl ManagedEntry {
         }
     }
 
-    fn finalize(self, ctx: &PropertyContext<'_>, coord: &PomCoordinate) -> ResolvedManagedEntry {
-        ResolvedManagedEntry {
-            version: self
-                .version
-                .map(|t| t.finalize(ctx, "<dependencyManagement><version>")),
-            scope: self
-                .scope
-                .map(|t| t.finalize(ctx, "<dependencyManagement><scope>")),
-            optional: self
-                .optional
-                .map(|t| t.finalize(ctx, "<dependencyManagement><optional>")),
-            exclusions: self
-                .exclusions
-                .into_iter()
-                .map(|e| e.resolve(coord, ctx))
-                .collect(),
+    fn finalize(
+        self,
+        ctx: &PropertyContext<'_>,
+        coord: &PomCoordinate,
+    ) -> Result<ResolvedManagedEntry, PomError> {
+        let finalize_text = |opt: Option<ManagedText>,
+                             field: &str|
+         -> Result<Option<Result<String, PomError>>, PomError> {
+            match opt {
+                None => Ok(None),
+                Some(text) => match text.finalize(ctx, field) {
+                    Err(err) if err.is_property_expansion_limit_exceeded() => Err(err),
+                    other => Ok(Some(other)),
+                },
+            }
+        };
+
+        let version = finalize_text(self.version, "<dependencyManagement><version>")?;
+        let scope = finalize_text(self.scope, "<dependencyManagement><scope>")?;
+        let optional = finalize_text(self.optional, "<dependencyManagement><optional>")?;
+        let mut exclusions = Vec::with_capacity(self.exclusions.len());
+        for excl in self.exclusions {
+            match excl.resolve(coord, ctx) {
+                Err(err) if err.is_property_expansion_limit_exceeded() => return Err(err),
+                other => exclusions.push(other),
+            }
         }
+        Ok(ResolvedManagedEntry {
+            version,
+            scope,
+            optional,
+            exclusions,
+        })
     }
 }
 
@@ -1078,29 +1137,47 @@ impl PropertyContext<'_> {
     }
 
     fn interpolate(&self, field: &str, input: &str) -> Result<String, PomError> {
-        let mut stack = Vec::new();
-        self.interpolate_inner(field, input, &mut stack)
-    }
-
-    fn interpolate_inner(
-        &self,
-        field: &str,
-        input: &str,
-        stack: &mut Vec<String>,
-    ) -> Result<String, PomError> {
+        let mut budget = InterpolationBudget::default();
         if !input.contains("${") {
+            if input.len() > budget.max_bytes {
+                return Err(budget.byte_limit_error(self.coordinate, field, None));
+            }
             return Ok(input.to_owned());
         }
-        let mut out = String::with_capacity(input.len());
+        let mut out = String::with_capacity(input.len().min(budget.max_bytes));
+        let mut stack = Vec::new();
+        self.interpolate_into(field, input, &mut stack, &mut budget, &mut out)?;
+        Ok(out)
+    }
+
+    fn interpolate_into<'s>(
+        &'s self,
+        field: &str,
+        input: &'s str,
+        stack: &mut Vec<&'s str>,
+        budget: &mut InterpolationBudget,
+        out: &mut String,
+    ) -> Result<(), PomError> {
+        if !input.contains("${") {
+            return budget.push_bounded(self.coordinate, field, input, stack.last().copied(), out);
+        }
         let mut rest = input;
         while let Some(start) = rest.find("${") {
-            out.push_str(&rest[..start]);
+            if start > 0 {
+                budget.push_bounded(
+                    self.coordinate,
+                    field,
+                    &rest[..start],
+                    stack.last().copied(),
+                    out,
+                )?;
+            }
             let after_open = &rest[start + 2..];
             let Some(end) = after_open.find('}') else {
                 return Err(PomErrorKind::UnresolvedProperty {
                     coordinate: self.coordinate.clone(),
                     field: field.to_owned(),
-                    property: after_open.to_owned(),
+                    property: truncate_for_error(after_open, MAX_ERROR_PROPERTY_NAME_BYTES),
                 }
                 .into());
             };
@@ -1113,9 +1190,12 @@ impl PropertyContext<'_> {
                 }
                 .into());
             }
-            if let Some(pos) = stack.iter().position(|existing| existing == prop_name) {
-                let mut cycle = stack[pos..].to_vec();
-                cycle.push(prop_name.to_owned());
+            if let Some(pos) = stack.iter().position(|&existing| existing == prop_name) {
+                let mut cycle: Vec<String> = stack[pos..]
+                    .iter()
+                    .map(|&name| truncate_for_error(name, MAX_ERROR_PROPERTY_NAME_BYTES))
+                    .collect();
+                cycle.push(truncate_for_error(prop_name, MAX_ERROR_PROPERTY_NAME_BYTES));
                 return Err(PomErrorKind::PropertyCycle {
                     coordinate: self.coordinate.clone(),
                     cycle,
@@ -1123,8 +1203,11 @@ impl PropertyContext<'_> {
                 .into());
             }
             if stack.len() >= MAX_INTERPOLATION_DEPTH {
-                let mut cycle = stack.clone();
-                cycle.push(prop_name.to_owned());
+                let mut cycle: Vec<String> = stack
+                    .iter()
+                    .map(|&name| truncate_for_error(name, MAX_ERROR_PROPERTY_NAME_BYTES))
+                    .collect();
+                cycle.push(truncate_for_error(prop_name, MAX_ERROR_PROPERTY_NAME_BYTES));
                 return Err(PomErrorKind::PropertyCycle {
                     coordinate: self.coordinate.clone(),
                     cycle,
@@ -1136,19 +1219,107 @@ impl PropertyContext<'_> {
                 return Err(PomErrorKind::UnresolvedProperty {
                     coordinate: self.coordinate.clone(),
                     field: field.to_owned(),
-                    property: prop_name.to_owned(),
+                    property: truncate_for_error(prop_name, MAX_ERROR_PROPERTY_NAME_BYTES),
                 }
                 .into());
             };
-            stack.push(prop_name.to_owned());
-            let expanded = self.interpolate_inner(field, raw_value, stack)?;
+            budget.record_expansion(self.coordinate, field, prop_name)?;
+            stack.push(prop_name);
+            self.interpolate_into(field, raw_value, stack, budget, out)?;
             stack.pop();
-            out.push_str(&expanded);
             rest = &after_open[end + 1..];
         }
-        out.push_str(rest);
-        Ok(out)
+        if !rest.is_empty() {
+            budget.push_bounded(self.coordinate, field, rest, stack.last().copied(), out)?;
+        }
+        Ok(())
     }
+}
+
+struct InterpolationBudget {
+    max_bytes: usize,
+    max_expansions: usize,
+    expansions: usize,
+}
+
+impl Default for InterpolationBudget {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_INTERPOLATION_BYTES,
+            max_expansions: MAX_INTERPOLATION_EXPANSIONS,
+            expansions: 0,
+        }
+    }
+}
+
+impl InterpolationBudget {
+    fn record_expansion(
+        &mut self,
+        coordinate: &PomCoordinate,
+        field: &str,
+        property: &str,
+    ) -> Result<(), PomError> {
+        self.expansions += 1;
+        if self.expansions > self.max_expansions {
+            return Err(PomErrorKind::PropertyExpansionLimitExceeded {
+                coordinate: coordinate.clone(),
+                field: field.to_owned(),
+                property: Some(truncate_for_error(property, MAX_ERROR_PROPERTY_NAME_BYTES)),
+                max_bytes: self.max_bytes,
+                max_expansions: self.max_expansions,
+                reason: format!("property expansion count exceeds {}", self.max_expansions),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn push_bounded(
+        &self,
+        coordinate: &PomCoordinate,
+        field: &str,
+        chunk: &str,
+        property: Option<&str>,
+        out: &mut String,
+    ) -> Result<(), PomError> {
+        if out
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|new_len| new_len > self.max_bytes)
+        {
+            return Err(self.byte_limit_error(coordinate, field, property));
+        }
+        out.push_str(chunk);
+        Ok(())
+    }
+
+    fn byte_limit_error(
+        &self,
+        coordinate: &PomCoordinate,
+        field: &str,
+        property: Option<&str>,
+    ) -> PomError {
+        PomErrorKind::PropertyExpansionLimitExceeded {
+            coordinate: coordinate.clone(),
+            field: field.to_owned(),
+            property: property.map(|name| truncate_for_error(name, MAX_ERROR_PROPERTY_NAME_BYTES)),
+            max_bytes: self.max_bytes,
+            max_expansions: self.max_expansions,
+            reason: format!("expanded value exceeds {} bytes", self.max_bytes),
+        }
+        .into()
+    }
+}
+
+fn truncate_for_error(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &value[..end])
 }
 
 fn validate_raw_pom_basics(coord: &PomCoordinate, raw: &RawPom) -> Result<(), PomError> {
@@ -1315,19 +1486,25 @@ fn substitute_parent_refs(
     input: &str,
     parent: Option<&PomCoordinate>,
 ) -> Result<String, PomError> {
+    let mut budget = InterpolationBudget::default();
     if !input.contains("${") {
+        if input.len() > budget.max_bytes {
+            return Err(budget.byte_limit_error(coord, field, None));
+        }
         return Ok(input.to_owned());
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(budget.max_bytes));
     let mut rest = input;
     while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
+        if start > 0 {
+            budget.push_bounded(coord, field, &rest[..start], None, &mut out)?;
+        }
         let after = &rest[start + 2..];
         let Some(end) = after.find('}') else {
             return Err(PomErrorKind::UnresolvedProperty {
                 coordinate: coord.clone(),
                 field: field.to_owned(),
-                property: after.to_owned(),
+                property: truncate_for_error(after, MAX_ERROR_PROPERTY_NAME_BYTES),
             }
             .into());
         };
@@ -1348,14 +1525,17 @@ fn substitute_parent_refs(
             return Err(PomErrorKind::UnresolvedProperty {
                 coordinate: coord.clone(),
                 field: field.to_owned(),
-                property: key.to_owned(),
+                property: truncate_for_error(key, MAX_ERROR_PROPERTY_NAME_BYTES),
             }
             .into());
         };
-        out.push_str(val);
+        budget.record_expansion(coord, field, key)?;
+        budget.push_bounded(coord, field, val, Some(key), &mut out)?;
         rest = &after[end + 1..];
     }
-    out.push_str(rest);
+    if !rest.is_empty() {
+        budget.push_bounded(coord, field, rest, None, &mut out)?;
+    }
     Ok(out)
 }
 
@@ -1393,6 +1573,7 @@ fn resolve_managed_key(
         Some(t) => match ctx.interpolate("<dependencyManagement><type>", t) {
             Ok(resolved) if !resolved.is_empty() => resolved.to_ascii_lowercase(),
             Ok(_) => "jar".to_owned(),
+            Err(err) if err.is_property_expansion_limit_exceeded() => return Err(err),
             Err(_) => return Ok(None),
         },
         None => "jar".to_owned(),
@@ -1400,6 +1581,7 @@ fn resolve_managed_key(
     let classifier = match &entry.classifier {
         Some(c) => match ctx.interpolate("<dependencyManagement><classifier>", c) {
             Ok(resolved) => resolved,
+            Err(err) if err.is_property_expansion_limit_exceeded() => return Err(err),
             Err(_) => return Ok(None),
         },
         None => String::new(),
@@ -1440,6 +1622,7 @@ fn resolve_dependency_key(
         Some(t) => match ctx.interpolate("<dependency><type>", t) {
             Ok(resolved) if !resolved.is_empty() => resolved.to_ascii_lowercase(),
             Ok(_) => "jar".to_owned(),
+            Err(err) if err.is_property_expansion_limit_exceeded() => return Err(err),
             Err(err) => {
                 deferred_err = Some(err);
                 t.to_ascii_lowercase()
@@ -1450,6 +1633,7 @@ fn resolve_dependency_key(
     let classifier = match &dep.classifier {
         Some(c) => match ctx.interpolate("<dependency><classifier>", c) {
             Ok(resolved) => resolved,
+            Err(err) if err.is_property_expansion_limit_exceeded() => return Err(err),
             Err(err) => {
                 if deferred_err.is_none() {
                     deferred_err = Some(err);
@@ -2825,5 +3009,117 @@ mod tests {
                 exclusions: Vec::new(),
             }]
         );
+    }
+
+    fn test_property_context<'a>(
+        coord: &'a PomCoordinate,
+        properties: &'a BTreeMap<String, String>,
+    ) -> PropertyContext<'a> {
+        PropertyContext {
+            coordinate: coord,
+            effective_group_id: coord.library.group(),
+            effective_artifact_id: coord.library.artifact(),
+            effective_version: &coord.version,
+            effective_packaging: "jar",
+            parent: None,
+            properties,
+        }
+    }
+
+    #[test]
+    fn interpolation_enforces_exact_byte_and_expansion_boundaries() {
+        let coord = PomCoordinate::new(lib("acme/bounds"), "1.0.0");
+
+        // Exact byte budget succeeds; one extra byte fails without materializing over-limit output.
+        let mut props = BTreeMap::new();
+        props.insert("half".to_owned(), "a".repeat(MAX_INTERPOLATION_BYTES / 2));
+        props.insert("exact".to_owned(), "${half}${half}".to_owned());
+        props.insert("over".to_owned(), "${exact}x".to_owned());
+        let ctx = test_property_context(&coord, &props);
+
+        let exact = ctx
+            .interpolate("<dependency><version>", "${exact}")
+            .expect("exact byte limit should succeed");
+        assert_eq!(exact.len(), MAX_INTERPOLATION_BYTES);
+
+        let over_err = ctx
+            .interpolate("<dependency><version>", "${over}")
+            .unwrap_err();
+        assert!(
+            matches!(
+                over_err.kind(),
+                PomErrorKind::PropertyExpansionLimitExceeded {
+                    field,
+                    max_bytes,
+                    max_expansions,
+                    reason,
+                    ..
+                } if field == "<dependency><version>"
+                    && *max_bytes == MAX_INTERPOLATION_BYTES
+                    && *max_expansions == MAX_INTERPOLATION_EXPANSIONS
+                    && reason.contains("bytes")
+            ),
+            "expected byte limit error, got {over_err:?}"
+        );
+
+        // Exact expansion count budget succeeds; one extra expansion fails even with zero output bytes.
+        let mut work_props = BTreeMap::new();
+        work_props.insert("empty".to_owned(), String::new());
+        let work_ctx = test_property_context(&coord, &work_props);
+
+        let exact_refs = "${empty}".repeat(MAX_INTERPOLATION_EXPANSIONS);
+        assert_eq!(
+            work_ctx
+                .interpolate("<dependency><version>", &exact_refs)
+                .expect("exact expansion limit should succeed"),
+            ""
+        );
+
+        let over_refs = "${empty}".repeat(MAX_INTERPOLATION_EXPANSIONS + 1);
+        let work_err = work_ctx
+            .interpolate("<dependency><version>", &over_refs)
+            .unwrap_err();
+        assert!(
+            matches!(
+                work_err.kind(),
+                PomErrorKind::PropertyExpansionLimitExceeded {
+                    field,
+                    property: Some(prop),
+                    reason,
+                    ..
+                } if field == "<dependency><version>"
+                    && prop == "empty"
+                    && reason.contains("expansion count")
+            ),
+            "expected work limit error, got {work_err:?}"
+        );
+    }
+
+    #[test]
+    fn interpolation_truncates_oversized_property_names_in_errors() {
+        let coord = PomCoordinate::new(lib("acme/long-prop"), "1.0.0");
+        let long_name = "p".repeat(MAX_ERROR_PROPERTY_NAME_BYTES * 4);
+        let mut props = BTreeMap::new();
+        props.insert(long_name.clone(), "x".repeat(MAX_INTERPOLATION_BYTES + 1));
+        let ctx = test_property_context(&coord, &props);
+
+        let err = ctx
+            .interpolate("<dependency><version>", &format!("${{{long_name}}}"))
+            .unwrap_err();
+        match err.kind() {
+            PomErrorKind::PropertyExpansionLimitExceeded {
+                property: Some(prop),
+                ..
+            } => {
+                assert!(
+                    prop.len() <= MAX_ERROR_PROPERTY_NAME_BYTES + 3,
+                    "error property name must stay bounded: len={}",
+                    prop.len()
+                );
+                assert!(prop.ends_with("..."));
+            }
+            other => panic!("expected PropertyExpansionLimitExceeded, got {other:?}"),
+        }
+        assert!(err.to_string().len() < 512);
     }
 }
