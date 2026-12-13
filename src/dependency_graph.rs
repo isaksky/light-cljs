@@ -209,8 +209,12 @@ pub fn edges_from_manifest<E>(
     Ok(edges)
 }
 
-/// An explicit application pin that overrides transitive coordinates for a
-/// library without adding it as a direct dependency unless reached.
+/// An explicit application pin that overrides transitive (or direct) coordinates
+/// for a library without adding it as a direct dependency unless reached.
+///
+/// Any `exclusions` attached to an `OverridePin` apply wherever this override
+/// replaces a dependency edge's coordinate. By contrast, `:exclusions` on a
+/// direct root [`DependencyEdge`] stay strictly on that direct root path.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct OverridePin {
     pub coordinate: ResolvedCoordinate,
@@ -586,10 +590,9 @@ pub fn format_via(via: &[DependencyStep]) -> String {
 // ---------------------------------------------------------------------------
 // Graph walk and selection algorithm
 
-struct EffectivePin {
+struct CoordinatePin {
     coordinate: ResolvedCoordinate,
     selection: SelectionReason,
-    exclusions: BTreeSet<LibraryName>,
 }
 
 struct RootEdgePlan {
@@ -627,40 +630,49 @@ pub fn resolve_graph<P: MetadataProvider>(
     let mut sorted_root_deps: Vec<&DependencyEdge> = root.dependencies.iter().collect();
     sorted_root_deps.sort_by(|left, right| left.library.cmp(&right.library));
 
-    // 2. Register explicit application pins: overrides take precedence over
-    //    direct root dependencies, and direct root dependencies take precedence
-    //    over transitive coordinates.
-    let mut pins: BTreeMap<LibraryName, EffectivePin> = BTreeMap::new();
+    // 2. Register explicit application coordinate pins: overrides take precedence
+    //    over direct root dependencies, and direct root dependencies take
+    //    precedence over transitive coordinates. Direct root edge `:exclusions`
+    //    stay strictly on their declaring root edge; only explicit `OverridePin`
+    //    exclusions follow overridden edges.
+    let mut pins: BTreeMap<LibraryName, CoordinatePin> = BTreeMap::new();
     for dep in &sorted_root_deps {
         if let Some(override_pin) = root.overrides.get(&dep.library) {
-            let mut exclusions: BTreeSet<LibraryName> = dep.exclusions.iter().cloned().collect();
-            exclusions.extend(override_pin.exclusions.iter().cloned());
             pins.insert(
                 dep.library.clone(),
-                EffectivePin {
+                CoordinatePin {
                     coordinate: override_pin.coordinate.clone(),
                     selection: SelectionReason::OverridePin,
-                    exclusions,
                 },
             );
         } else {
             pins.insert(
                 dep.library.clone(),
-                EffectivePin {
+                CoordinatePin {
                     coordinate: dep.coordinate.clone(),
                     selection: SelectionReason::RootPin,
-                    exclusions: dep.exclusions.iter().cloned().collect(),
                 },
             );
         }
     }
     for (library, override_pin) in &root.overrides {
-        pins.entry(library.clone()).or_insert_with(|| EffectivePin {
-            coordinate: override_pin.coordinate.clone(),
-            selection: SelectionReason::OverridePin,
-            exclusions: override_pin.exclusions.iter().cloned().collect(),
-        });
+        pins.entry(library.clone())
+            .or_insert_with(|| CoordinatePin {
+                coordinate: override_pin.coordinate.clone(),
+                selection: SelectionReason::OverridePin,
+            });
     }
+    let override_exclusions: BTreeMap<LibraryName, BTreeSet<LibraryName>> = root
+        .overrides
+        .iter()
+        .filter(|(_, override_pin)| !override_pin.exclusions.is_empty())
+        .map(|(library, override_pin)| {
+            (
+                library.clone(),
+                override_pin.exclusions.iter().cloned().collect(),
+            )
+        })
+        .collect();
 
     let mut libraries: Vec<SelectedLibrary> = Vec::new();
     let mut library_indices: BTreeMap<LibraryName, usize> = BTreeMap::new();
@@ -709,7 +721,9 @@ pub fn resolve_graph<P: MetadataProvider>(
         }
 
         let mut exclusions: BTreeSet<LibraryName> = dep.exclusions.iter().cloned().collect();
-        exclusions.extend(pin.exclusions.iter().cloned());
+        if let Some(extra) = override_exclusions.get(&dep.library) {
+            exclusions.extend(extra.iter().cloned());
+        }
 
         let mut displaced = Vec::new();
         if !dep.coordinate.same_pin(&effective_coord) {
@@ -890,12 +904,12 @@ pub fn resolve_graph<P: MetadataProvider>(
                 active_deps.push(BTreeSet::new());
             }
 
-            // Propagate per-path exclusions (and any exclusions attached to an
-            // explicit application pin for the target library).
+            // Propagate per-path exclusions (plus any exclusions attached to an
+            // explicit `OverridePin`, never direct-root edge exclusions).
             let mut next_exclusions = item.exclusions.clone();
             next_exclusions.extend(edge.exclusions);
-            if let Some(pin) = pin {
-                next_exclusions.extend(pin.exclusions.iter().cloned());
+            if let Some(extra) = override_exclusions.get(&edge.library) {
+                next_exclusions.extend(extra.iter().cloned());
             }
 
             // Enqueue only if no previously explored exclusion set for this
@@ -921,7 +935,7 @@ pub fn resolve_graph<P: MetadataProvider>(
         &root_edge_plans,
         &libraries,
         &library_indices,
-        &pins,
+        &override_exclusions,
         &metadata_cache,
     )?;
 
@@ -1023,7 +1037,7 @@ struct SafeState {
 struct CycleChecker<'a> {
     libraries: &'a [SelectedLibrary],
     library_indices: &'a BTreeMap<LibraryName, usize>,
-    pins: &'a BTreeMap<LibraryName, EffectivePin>,
+    override_exclusions: &'a BTreeMap<LibraryName, BTreeSet<LibraryName>>,
     metadata_cache: &'a BTreeMap<(LibraryName, CoordinateKey), Vec<DependencyEdge>>,
     stack: Vec<CycleStackEntry>,
     safe_states: BTreeMap<LibraryName, Vec<SafeState>>,
@@ -1034,13 +1048,13 @@ fn check_graph_cycles<E>(
     root_edges: &[RootEdgePlan],
     libraries: &[SelectedLibrary],
     library_indices: &BTreeMap<LibraryName, usize>,
-    pins: &BTreeMap<LibraryName, EffectivePin>,
+    override_exclusions: &BTreeMap<LibraryName, BTreeSet<LibraryName>>,
     metadata_cache: &BTreeMap<(LibraryName, CoordinateKey), Vec<DependencyEdge>>,
 ) -> Result<(), GraphResolveError<E>> {
     let mut checker = CycleChecker {
         libraries,
         library_indices,
-        pins,
+        override_exclusions,
         metadata_cache,
         stack: vec![CycleStackEntry {
             owner: LibraryOwner::Project,
@@ -1150,8 +1164,8 @@ impl CycleChecker<'_> {
 
             let mut next_exclusions = exclusions.clone();
             next_exclusions.extend(edge.exclusions.iter().cloned());
-            if let Some(pin) = self.pins.get(&edge.library) {
-                next_exclusions.extend(pin.exclusions.iter().cloned());
+            if let Some(extra) = self.override_exclusions.get(&edge.library) {
+                next_exclusions.extend(extra.iter().cloned());
             }
 
             let child_reachable = self.visit(&edge.library, via, &next_exclusions)?;
