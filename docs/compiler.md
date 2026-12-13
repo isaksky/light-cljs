@@ -1723,17 +1723,16 @@ nil; `rest {}` is the empty list. Hash-map and array-map traversal order is
 unspecified. Sorted maps traverse in comparator order; see
 [sorted collections](#sorted-collections).
 
-Literal duplicate reader data is rejected at the repeated key's source span.
-Reader identity distinguishes integer from floating tokens and equates list/vector
-contents. Lowering then uses JavaScript Number equality: `{1 :int 1.0 :float}`
-has one runtime entry whose value is `:float`. All literal key/value expressions
-run once in their original order, including dynamically duplicate keys.
+The reader rejects duplicate keys at the repeated key's source span. It
+distinguishes integer and floating-point tokens. The small map literal
+`{1 :int 1.0 :float}` keeps both entries, even though `(= 1 1.0)` returns
+`true` at runtime. Looking up either key returns the first value, `:int`.
+The call `(hash-map 1 :int 1.0 :float)` has one entry with the value
+`:float`. The [numeric literal tests](../tests/compiler/literal_numeric.rs)
+cover both forms.
 
-**Dialect differences:** two upstream compiler optimizations are deliberately not
-reproduced: direct `hash-map` calls can evaluate all keys before values, and
-unchecked literal construction can retain duplicate JavaScript Number keys that
-were reader-distinct (`1` versus `1.0`). light-cljs consistently uses ordinary
-call order and checked map construction.
+In a direct `hash-map` call, the compiler can evaluate all keys before the
+values. A small map literal evaluates each key followed by its value.
 
 `PersistentHashMap.fromArrays` constructs a hash map from separate JavaScript key
 and value arrays in both application and macro phases. A missing value throws
@@ -1779,15 +1778,16 @@ a hash set walks its trie as a hash map does (nil first, then by hash bits).
 A set the public `PersistentHashSet` constructor builds from a map copies the
 map's keys, O(n), at that and each later update.
 
-Duplicate readable set member forms report the repeated member's source span,
-including executable forms such as `#{(observe 1) (observe 1)}`. Dynamic distinct
-forms evaluate once in source order; structurally equal results then throw Error,
-matching the pinned ClojureScript checkout (the Maven 1.12.134 release instead
-deduplicates them). `hash-set` and `set` deduplicate structural members. No-op
-`conj`/`disj` preserve the original set, metadata, and stored equal member.
-**Dialect differences:** upstream set literal storage can reorder operand effects,
-and direct `hash-set` inlining can retain reader-distinct but Number-equal members
-(`1` and `1.0`); light-cljs preserves source operand order and deduplicates.
+The reader rejects repeated set members, including identical forms such as
+`#{(observe 1) (observe 1)}`. Reader traversal can change the order of
+effects in a set literal. If distinct expressions produce equal members,
+the literal throws an error. For example, `(let [a 1 b 1.0] #{a b})`
+reports a duplicate key.
+
+The literal `#{1 1.0}` and the direct call `(hash-set 1 1.0)` each retain
+both numeric spellings. The runtime call `(set [1 1.0])` returns a set with
+one member. When `conj` or `disj` leaves the set unchanged, it preserves the
+original set, its metadata, and the stored member.
 
 ### Delays and lazy sequence values
 
