@@ -53,6 +53,7 @@ pub mod inlining;
 mod js_syntax;
 mod layered;
 pub mod library_manifest;
+pub mod local_resolver;
 mod name_index;
 mod program_fragment;
 mod rta;

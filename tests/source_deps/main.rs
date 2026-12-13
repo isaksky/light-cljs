@@ -6,4 +6,5 @@
 #[allow(dead_code)]
 mod temp_dir;
 
+mod local_resolver;
 mod manifest;
