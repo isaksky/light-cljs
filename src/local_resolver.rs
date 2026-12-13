@@ -592,11 +592,19 @@ fn canonicalize_manifest_path(
     Ok((canonical_dir.join(file_name), canonical_dir))
 }
 
+struct CachedDependencyEdge {
+    step: DependencyStep,
+    target_dir: PathBuf,
+}
+
 struct ResolvedDirEntry {
     library_index: usize,
     /// Distinct `(root_index, first_declaration)` pairs directly contributed by
     /// this library, in declaration order.
     direct_roots: Vec<(usize, PathDeclaration)>,
+    /// Resolved outgoing `:local/root` dependency edges from this library, in
+    /// deterministic sorted `LibraryName` order.
+    edges: Vec<CachedDependencyEdge>,
 }
 
 struct Resolver {
@@ -646,8 +654,12 @@ impl Resolver {
             let mut deps: Vec<&Dependency> = manifest.deps().iter().collect();
             deps.sort_by(|left, right| left.library.cmp(&right.library));
 
+            let mut edges = Vec::with_capacity(deps.len());
             for dep in deps {
-                self.visit_dependency(&library_dir, manifest.path(), dep, &via)?;
+                edges.push(self.visit_dependency(&library_dir, manifest.path(), dep, &via)?);
+            }
+            if let Some(entry) = self.resolved_dirs.get_mut(&library_dir) {
+                entry.edges = edges;
             }
             Ok(())
         })();
@@ -662,7 +674,7 @@ impl Resolver {
         declaring_manifest: &Path,
         dep: &Dependency,
         parent_via: &[DependencyStep],
-    ) -> Result<(), LocalResolveError> {
+    ) -> Result<CachedDependencyEdge, LocalResolveError> {
         let local = match &dep.coordinate {
             Coordinate::Local(local) => local,
             other => {
@@ -685,7 +697,7 @@ impl Resolver {
         };
         let mut next_via = Vec::with_capacity(parent_via.len() + 1);
         next_via.extend_from_slice(parent_via);
-        next_via.push(step);
+        next_via.push(step.clone());
 
         let candidate = declaring_dir.join(&local.root);
         match std::fs::metadata(&candidate) {
@@ -767,25 +779,22 @@ impl Resolver {
             );
         }
 
-        // Canonical duplicate / diamond edge: record provenance without
-        // re-traversing or duplicating source roots.
-        if let Some(existing) = self.resolved_dirs.get(&canonical_dir) {
-            let lib_index = existing.library_index;
-            let direct_roots = existing.direct_roots.clone();
-            self.libraries[lib_index]
-                .duplicate_via
-                .push(next_via.clone());
-            for (root_index, declaration) in direct_roots {
-                self.roots[root_index]
-                    .duplicate_provenance
-                    .push(RootProvenance {
-                        owner: LibraryOwner::Library(dep.library.clone()),
-                        library_dir: canonical_dir.clone(),
-                        via: next_via.clone(),
-                        declaration,
-                    });
-            }
-            return Ok(());
+        // Canonical duplicate / diamond edge: record provenance for this
+        // library and propagate the additional chain through its cached
+        // dependency edges without re-reading manifests or duplicating roots.
+        if self.resolved_dirs.contains_key(&canonical_dir) {
+            propagate_duplicate_visit(
+                &self.resolved_dirs,
+                &mut self.libraries,
+                &mut self.roots,
+                &canonical_dir,
+                &dep.library,
+                next_via,
+            );
+            return Ok(CachedDependencyEdge {
+                step,
+                target_dir: canonical_dir,
+            });
         }
 
         let manifest_path = canonical_dir.join(FILE_NAME);
@@ -794,10 +803,14 @@ impl Resolver {
                 let manifest = LibraryManifest::read(&manifest_path)?;
                 self.visit_manifest(
                     LibraryOwner::Library(dep.library.clone()),
-                    canonical_dir,
+                    canonical_dir.clone(),
                     manifest,
                     next_via,
-                )
+                )?;
+                Ok(CachedDependencyEdge {
+                    step,
+                    target_dir: canonical_dir,
+                })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Source-only local library directory (no deps.edn): requires `src`.
@@ -813,12 +826,15 @@ impl Resolver {
                             })?;
                         self.record_library(
                             LibraryOwner::Library(dep.library.clone()),
-                            canonical_dir,
+                            canonical_dir.clone(),
                             LibrarySource::SourceOnly,
                             vec![(canonical_src, PathDeclaration::SourceOnlyDefault)],
                             next_via,
                         );
-                        Ok(())
+                        Ok(CachedDependencyEdge {
+                            step,
+                            target_dir: canonical_dir,
+                        })
                     }
                     Ok(_) => Err(LocalResolveErrorKind::SourceRootNotDirectory {
                         owner: LibraryOwner::Library(dep.library.clone()),
@@ -909,7 +925,47 @@ impl Resolver {
             ResolvedDirEntry {
                 library_index,
                 direct_roots,
+                edges: Vec::new(),
             },
+        );
+    }
+}
+
+fn propagate_duplicate_visit(
+    resolved_dirs: &BTreeMap<PathBuf, ResolvedDirEntry>,
+    libraries: &mut [ResolvedLocalLibrary],
+    roots: &mut [ResolvedSourceRoot],
+    library_dir: &Path,
+    owner_library: &LibraryName,
+    via: Vec<DependencyStep>,
+) {
+    let existing = resolved_dirs
+        .get(library_dir)
+        .expect("duplicate visit target must already be resolved");
+    libraries[existing.library_index]
+        .duplicate_via
+        .push(via.clone());
+    for (root_index, declaration) in &existing.direct_roots {
+        roots[*root_index]
+            .duplicate_provenance
+            .push(RootProvenance {
+                owner: LibraryOwner::Library(owner_library.clone()),
+                library_dir: library_dir.to_path_buf(),
+                via: via.clone(),
+                declaration: declaration.clone(),
+            });
+    }
+    for edge in &existing.edges {
+        let mut child_via = Vec::with_capacity(via.len() + 1);
+        child_via.extend_from_slice(&via);
+        child_via.push(edge.step.clone());
+        propagate_duplicate_visit(
+            resolved_dirs,
+            libraries,
+            roots,
+            &edge.target_dir,
+            &edge.step.library,
+            child_via,
         );
     }
 }

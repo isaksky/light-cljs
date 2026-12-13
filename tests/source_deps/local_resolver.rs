@@ -527,6 +527,163 @@ fn deduplicates_canonical_duplicates_across_paths_diamonds_and_symlinks() {
 }
 
 #[test]
+fn propagates_descendant_provenance_across_nested_diamonds() {
+    let ws = TempDir::new("local-nested-diamond");
+    let app_dir = ws.join("app");
+    let a_dir = ws.join("lib-a");
+    let b_dir = ws.join("lib-b");
+    let shared_dir = ws.join("shared");
+    let x_dir = ws.join("lib-x");
+    let y_dir = ws.join("lib-y");
+    let leaf_dir = ws.join("leaf");
+
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::create_dir_all(a_dir.join("src")).unwrap();
+    fs::create_dir_all(b_dir.join("src")).unwrap();
+    fs::create_dir_all(shared_dir.join("src")).unwrap();
+    fs::create_dir_all(x_dir.join("src")).unwrap();
+    fs::create_dir_all(y_dir.join("src")).unwrap();
+    // Make `leaf` source-only (no deps.edn, only `src/`) to also cover
+    // source-only descendant provenance propagation.
+    fs::create_dir_all(leaf_dir.join("src")).unwrap();
+
+    write_file(
+        &app_dir.join(FILE_NAME),
+        "{:paths [\"src\"]\n \
+          :deps {vendor/a {:local/root \"../lib-a\"}\n \
+                 vendor/b {:local/root \"../lib-b\"}}}\n",
+    );
+    write_file(
+        &a_dir.join(FILE_NAME),
+        "{:paths [\"src\"]\n :deps {vendor/shared {:local/root \"../shared\"}}}\n",
+    );
+    write_file(
+        &b_dir.join(FILE_NAME),
+        "{:paths [\"src\"]\n :deps {vendor/shared {:local/root \"../shared\"}}}\n",
+    );
+    write_file(
+        &shared_dir.join(FILE_NAME),
+        "{:paths [\"src\"]\n \
+          :deps {vendor/x {:local/root \"../lib-x\"}\n \
+                 vendor/y {:local/root \"../lib-y\"}}}\n",
+    );
+    write_file(
+        &x_dir.join(FILE_NAME),
+        "{:paths [\"src\"]\n :deps {vendor/leaf {:local/root \"../leaf\"}}}\n",
+    );
+    write_file(
+        &y_dir.join(FILE_NAME),
+        "{:paths [\"src\"]\n :deps {vendor/leaf {:local/root \"../leaf\"}}}\n",
+    );
+
+    let resolved = resolve_project_dir(&app_dir).expect("nested diamond resolves cleanly");
+
+    // Roots remain deduplicated and in deterministic first-seen DFS order.
+    assert_eq!(
+        resolved.root_paths(),
+        vec![
+            canonical(&app_dir.join("src")),
+            canonical(&a_dir.join("src")),
+            canonical(&shared_dir.join("src")),
+            canonical(&x_dir.join("src")),
+            canonical(&leaf_dir.join("src")),
+            canonical(&y_dir.join("src")),
+            canonical(&b_dir.join("src")),
+        ]
+    );
+
+    let chain_names = |steps: &[light_cljs::local_resolver::DependencyStep]| -> Vec<String> {
+        steps.iter().map(|step| step.library.to_string()).collect()
+    };
+    let root_chains = |dir: &Path| -> Vec<Vec<String>> {
+        let target = canonical(&dir.join("src"));
+        let root = resolved
+            .roots
+            .iter()
+            .find(|root| root.path == target)
+            .expect("source root recorded");
+        root.all_provenance()
+            .map(|prov| chain_names(&prov.via))
+            .collect()
+    };
+    let lib_chains = |dir: &Path| -> Vec<Vec<String>> {
+        let target = canonical(dir);
+        let lib = resolved
+            .libraries
+            .iter()
+            .find(|lib| lib.dir == target)
+            .expect("library recorded");
+        std::iter::once(&lib.via)
+            .chain(lib.duplicate_via.iter())
+            .map(|via| chain_names(via))
+            .collect()
+    };
+
+    let expected_shared = vec![
+        vec!["vendor/a", "vendor/shared"],
+        vec!["vendor/b", "vendor/shared"],
+    ];
+    let expected_x = vec![
+        vec!["vendor/a", "vendor/shared", "vendor/x"],
+        vec!["vendor/b", "vendor/shared", "vendor/x"],
+    ];
+    let expected_y = vec![
+        vec!["vendor/a", "vendor/shared", "vendor/y"],
+        vec!["vendor/b", "vendor/shared", "vendor/y"],
+    ];
+    let expected_leaf = vec![
+        vec!["vendor/a", "vendor/shared", "vendor/x", "vendor/leaf"],
+        vec!["vendor/a", "vendor/shared", "vendor/y", "vendor/leaf"],
+        vec!["vendor/b", "vendor/shared", "vendor/x", "vendor/leaf"],
+        vec!["vendor/b", "vendor/shared", "vendor/y", "vendor/leaf"],
+    ];
+
+    assert_eq!(root_chains(&shared_dir), expected_shared);
+    assert_eq!(lib_chains(&shared_dir), expected_shared);
+
+    assert_eq!(root_chains(&x_dir), expected_x);
+    assert_eq!(lib_chains(&x_dir), expected_x);
+
+    assert_eq!(root_chains(&y_dir), expected_y);
+    assert_eq!(lib_chains(&y_dir), expected_y);
+
+    assert_eq!(root_chains(&leaf_dir), expected_leaf);
+    assert_eq!(lib_chains(&leaf_dir), expected_leaf);
+
+    // Verify propagated provenance metadata on `leaf/src` (including owner,
+    // declaration, and declaring manifests along `b -> shared -> y -> leaf`).
+    let leaf_root = resolved
+        .roots
+        .iter()
+        .find(|root| root.path == canonical(&leaf_dir.join("src")))
+        .expect("leaf root recorded");
+    assert_eq!(leaf_root.duplicate_provenance.len(), 3);
+    let last_prov = leaf_root.duplicate_provenance.last().unwrap();
+    assert_eq!(
+        last_prov.owner,
+        LibraryOwner::Library(LibraryName::parse("vendor/leaf").unwrap())
+    );
+    assert_eq!(last_prov.library_dir, canonical(&leaf_dir));
+    assert_eq!(last_prov.declaration, PathDeclaration::SourceOnlyDefault);
+    assert_eq!(
+        last_prov.via[0].declared_in,
+        canonical(&app_dir.join(FILE_NAME))
+    );
+    assert_eq!(
+        last_prov.via[1].declared_in,
+        canonical(&b_dir.join(FILE_NAME))
+    );
+    assert_eq!(
+        last_prov.via[2].declared_in,
+        canonical(&shared_dir.join(FILE_NAME))
+    );
+    assert_eq!(
+        last_prov.via[3].declared_in,
+        canonical(&y_dir.join(FILE_NAME))
+    );
+}
+
+#[test]
 fn produces_deterministic_order_independent_of_deps_map_key_order() {
     let ws = TempDir::new("local-determinism");
     let lib_a = ws.join("lib-a");
