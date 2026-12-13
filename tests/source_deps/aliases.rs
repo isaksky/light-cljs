@@ -1,12 +1,16 @@
 //! Tests for explicit root alias selection (`:extra-paths`, `:extra-deps`,
 //! `:override-deps`) across `deps.edn` resolution, `light-cljs.edn` config
 //! layers, CLI flags, release vs test builds, local checkout overrides of
-//! transitive Maven releases, and non-activation of library aliases.
+//! transitive Maven releases, non-activation of library aliases, and
+//! multi-build `watch` configuration rereads.
 
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    time::{Duration, Instant},
 };
 
 use light_cljs::{
@@ -867,4 +871,330 @@ fn config_alias_merging_print_config_and_missing_extra_paths() {
         &[("LIGHT_CLJS", "{:deps {:aliases [:v2]}}")],
     );
     assert_eq!(light_out.trim(), "\"v2\"");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Multi-build watch rereads resolve each build's own dependency aliases
+
+const WATCH_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn save_file(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let temporary = path.with_file_name(".saving");
+    fs::write(&temporary, text).unwrap();
+    fs::rename(&temporary, path).unwrap();
+}
+
+struct WatchProcess {
+    child: Child,
+    lines: Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl WatchProcess {
+    fn spawn(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        cmd.args(args)
+            .current_dir(dir)
+            .env_remove("LIGHT_CLJS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn light-cljs watch");
+        let stderr = child.stderr.take().expect("stderr pipe");
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            seen: Vec::new(),
+        }
+    }
+
+    fn wait_for(&mut self, needle: &str) -> String {
+        self.wait_for_all(&[needle]).pop().unwrap()
+    }
+
+    fn wait_for_all(&mut self, needles: &[&str]) -> Vec<String> {
+        let deadline = Instant::now() + WATCH_WAIT_TIMEOUT;
+        let mut matched: Vec<Option<String>> = vec![None; needles.len()];
+        while matched.iter().any(Option::is_none) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.stop();
+                panic!(
+                    "timed out after {WATCH_WAIT_TIMEOUT:?} waiting for {needles:?}; saw:\n{}",
+                    self.seen.join("\n")
+                );
+            }
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) => {
+                    let trimmed = line.trim_end().to_owned();
+                    self.seen.push(trimmed.clone());
+                    for (slot, needle) in matched.iter_mut().zip(needles) {
+                        if slot.is_none() && trimmed.contains(needle) {
+                            *slot = Some(trimmed.clone());
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.stop();
+                    panic!(
+                        "timed out after {WATCH_WAIT_TIMEOUT:?} waiting for {needles:?}; saw:\n{}",
+                        self.seen.join("\n")
+                    );
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.stop();
+                    panic!(
+                        "watch exited before {needles:?}; saw:\n{}",
+                        self.seen.join("\n")
+                    );
+                }
+            }
+        }
+        matched.into_iter().map(Option::unwrap).collect()
+    }
+
+    fn seen_since(&self, mark: usize) -> &[String] {
+        &self.seen[mark..]
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for WatchProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn mentions_build_restart(line: &str, build: &str) -> bool {
+    (line.contains("restarting the build")
+        && (line.contains(&format!(":{build};")) || line.contains(&format!(":{build} "))))
+        || line.contains(&format!("[:{build}] built"))
+}
+
+#[test]
+fn watch_reread_resolves_per_build_dependency_aliases_independently() {
+    let dir = TempDir::new("alias-watch-reread");
+    let root = canonical_path::canonicalize(&*dir).unwrap();
+    let m2_dir = root.join("m2");
+    let deps_cache = root.join("deps-cache");
+
+    // Offline fixture Maven release dependency.
+    install_m2_artifact(
+        &m2_dir,
+        "vendor/widgets",
+        "1.0.0",
+        &simple_pom("vendor", "widgets", "1.0.0", ""),
+        &[(
+            "widgets/core.cljs",
+            b"(ns widgets.core)\n(defn label [] \"maven-release-1.0.0\")\n",
+        )],
+    );
+
+    // Local checkout substituting for vendor/widgets under :local-override-a.
+    let local_widgets = root.join("local-widgets");
+    write_file(&local_widgets.join("deps.edn"), "{:paths [\"src\"]}\n");
+    write_file(
+        &local_widgets.join("src/widgets/core.cljs"),
+        "(ns widgets.core)\n(defn label [] \"local-override-v1\")\n",
+    );
+
+    // Application with two watched builds selecting distinct :deps alias maps.
+    // Both builds require `variant.info` which exists only in alias :extra-paths,
+    // so dropping aliases on reread fails or loads the wrong extra root.
+    let app = root.join("app");
+    write_file(
+        &app.join("src/app/a.cljs"),
+        "(ns app.a (:require [widgets.core :as w] [variant.info :as v]))\n\
+         (defn init [] (js/console.log (str \"a:\" (w/label) \":\" (v/tag))))\n",
+    );
+    write_file(
+        &app.join("src/app/b.cljs"),
+        "(ns app.b (:require [widgets.core :as w] [variant.info :as v]))\n\
+         (defn init [] (js/console.log (str \"b:\" (w/label) \":\" (v/tag))))\n",
+    );
+    write_file(
+        &app.join("extra-a/variant/info.cljs"),
+        "(ns variant.info)\n(defn tag [] \"extra-a\")\n",
+    );
+    write_file(
+        &app.join("extra-b/variant/info.cljs"),
+        "(ns variant.info)\n(defn tag [] \"extra-b\")\n",
+    );
+    write_file(
+        &app.join("extra-b-alt/variant/info.cljs"),
+        "(ns variant.info)\n(defn tag [] \"extra-b-alt\")\n",
+    );
+
+    let deps_edn = |alt_b_path: &str| {
+        format!(
+            "{{:paths [\"src\"]\n \
+               :deps {{vendor/widgets {{:mvn/version \"1.0.0\"}}}}\n \
+               :aliases\n \
+               {{:release-a {{:extra-paths [\"extra-a\"]}}\n \
+                 :local-override-a {{:extra-paths [\"extra-a\"]\n \
+                                    :override-deps {{vendor/widgets {{:local/root \"../local-widgets\"}}}}}}\n \
+                 :release-b {{:extra-paths [\"extra-b\"]}}\n \
+                 :alt-b {{:extra-paths [{alt_b_path:?}]}}}}}}\n"
+        )
+    };
+    write_file(&app.join("deps.edn"), &deps_edn("extra-b-alt"));
+
+    let light_config = |a_alias: &str, b_alias: &str| {
+        format!(
+            "{{:http {{:port 0}}\n \
+               :fs-watch {{:loop-wait 40}}\n \
+               :builds\n \
+               {{:a {{:target :esm\n \
+                     :output-dir \"out/a\"\n \
+                     :modules {{:main {{:init-fn app.a/init}}}}\n \
+                     :deps {{:aliases [:{a_alias}]}}}}\n \
+                 :b {{:target :esm\n \
+                     :output-dir \"out/b\"\n \
+                     :modules {{:main {{:init-fn app.b/init}}}}\n \
+                     :deps {{:aliases [:{b_alias}]}}}}}}}}\n"
+        )
+    };
+    write_file(
+        &app.join("light-cljs.edn"),
+        &light_config("release-a", "release-b"),
+    );
+
+    let env_cache = deps_cache.to_string_lossy().into_owned();
+    let env_m2 = m2_dir.to_string_lossy().into_owned();
+    let env = [
+        ("LIGHT_CLJS_DEPS_CACHE", env_cache.as_str()),
+        ("LIGHT_CLJS_M2_REPO", env_m2.as_str()),
+    ];
+
+    let mut watch = WatchProcess::spawn(&app, &["watch", "a", "b", "--no-nrepl"], &env);
+
+    // 1) Initial startup resolves each build with its own alias map.
+    watch.wait_for_all(&["[:a] built app.a", "[:b] built app.b"]);
+    assert_eq!(
+        run_node_module(&app.join("out/a/index.js")),
+        "a:maven-release-1.0.0:extra-a"
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/b/index.js")),
+        "b:maven-release-1.0.0:extra-b"
+    );
+
+    // 2) Switch :a in light-cljs.edn from the Maven release alias to the local override alias;
+    //    only :a restarts and switches behavior while :b keeps its Maven release and extra-b root.
+    let mark = watch.seen.len();
+    save_file(
+        &app.join("light-cljs.edn"),
+        &light_config("local-override-a", "release-b"),
+    );
+    watch.wait_for("light-cljs.edn changed the settings of :a; restarting the build");
+    watch.wait_for("[:a] built app.a");
+    let step_lines = watch.seen_since(mark);
+    assert!(
+        !step_lines
+            .iter()
+            .any(|line| mentions_build_restart(line, "b")),
+        "editing :a alias must not restart :b; saw:\n{}",
+        step_lines.join("\n")
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/a/index.js")),
+        "a:local-override-v1:extra-a"
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/b/index.js")),
+        "b:maven-release-1.0.0:extra-b"
+    );
+
+    // 3) Live-editing the local override checkout recompiles :a (confirming root replacement)
+    //    without affecting :b.
+    let mark = watch.seen.len();
+    save_file(
+        &local_widgets.join("src/widgets/core.cljs"),
+        "(ns widgets.core)\n(defn label [] \"local-override-v2-live\")\n",
+    );
+    watch.wait_for("[:a] recompiled widgets.core");
+    let step_lines = watch.seen_since(mark);
+    assert!(
+        !step_lines
+            .iter()
+            .any(|line| line.contains("[:b] recompiled") || mentions_build_restart(line, "b")),
+        "editing :a's local override must not recompile or restart :b; saw:\n{}",
+        step_lines.join("\n")
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/a/index.js")),
+        "a:local-override-v2-live:extra-a"
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/b/index.js")),
+        "b:maven-release-1.0.0:extra-b"
+    );
+
+    // 4) Switch :b in light-cljs.edn to :alt-b (different :extra-paths); only :b restarts while
+    //    :a retains its local override checkout and extra-a root.
+    let mark = watch.seen.len();
+    save_file(
+        &app.join("light-cljs.edn"),
+        &light_config("local-override-a", "alt-b"),
+    );
+    watch.wait_for("light-cljs.edn changed the settings of :b; restarting the build");
+    watch.wait_for("[:b] built app.b");
+    let step_lines = watch.seen_since(mark);
+    assert!(
+        !step_lines
+            .iter()
+            .any(|line| mentions_build_restart(line, "a")),
+        "editing :b alias must not restart :a; saw:\n{}",
+        step_lines.join("\n")
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/b/index.js")),
+        "b:maven-release-1.0.0:extra-b-alt"
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/a/index.js")),
+        "a:local-override-v2-live:extra-a"
+    );
+
+    // 5) Edit deps.edn directly (leaving light-cljs.edn unchanged) to repoint :alt-b's
+    //    :extra-paths back to extra-b; config_watch rereads per-build aliases and restarts only :b.
+    let mark = watch.seen.len();
+    save_file(&app.join("deps.edn"), &deps_edn("extra-b"));
+    watch.wait_for("changed the dependencies of :b; restarting the build");
+    watch.wait_for("[:b] built app.b");
+    let step_lines = watch.seen_since(mark);
+    assert!(
+        !step_lines
+            .iter()
+            .any(|line| mentions_build_restart(line, "a")),
+        "editing :alt-b in deps.edn must not restart :a; saw:\n{}",
+        step_lines.join("\n")
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/b/index.js")),
+        "b:maven-release-1.0.0:extra-b"
+    );
+    assert_eq!(
+        run_node_module(&app.join("out/a/index.js")),
+        "a:local-override-v2-live:extra-a"
+    );
 }
