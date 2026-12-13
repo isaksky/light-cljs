@@ -91,6 +91,14 @@ pub struct LocalCoordinate {
     pub root: String,
 }
 
+impl fmt::Display for LocalCoordinate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut root = String::new();
+        print_string(&self.root, &mut root);
+        write!(f, "{{:local/root {root}}}")
+    }
+}
+
 /// A pinned Git dependency (`{:git/url "..." :git/sha "..." ...}`).
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct GitCoordinate {
@@ -101,10 +109,39 @@ pub struct GitCoordinate {
     pub deps_root: Option<String>,
 }
 
+impl fmt::Display for GitCoordinate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut url = String::new();
+        print_string(&self.url, &mut url);
+        let mut sha = String::new();
+        print_string(&self.sha, &mut sha);
+        write!(f, "{{:git/url {url} :git/sha {sha}")?;
+        if let Some(tag) = &self.tag {
+            let mut printed = String::new();
+            print_string(tag, &mut printed);
+            write!(f, " :git/tag {printed}")?;
+        }
+        if let Some(deps_root) = &self.deps_root {
+            let mut printed = String::new();
+            print_string(deps_root, &mut printed);
+            write!(f, " :deps/root {printed}")?;
+        }
+        f.write_str("}")
+    }
+}
+
 /// An exact Maven dependency (`{:mvn/version "..."}`).
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MavenCoordinate {
     pub version: String,
+}
+
+impl fmt::Display for MavenCoordinate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut version = String::new();
+        print_string(&self.version, &mut version);
+        write!(f, "{{:mvn/version {version}}}")
+    }
 }
 
 /// The typed coordinate of an active dependency in `:deps`.
@@ -113,6 +150,16 @@ pub enum Coordinate {
     Local(LocalCoordinate),
     Git(GitCoordinate),
     Maven(MavenCoordinate),
+}
+
+impl fmt::Display for Coordinate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(local) => local.fmt(f),
+            Self::Git(git) => git.fmt(f),
+            Self::Maven(maven) => maven.fmt(f),
+        }
+    }
 }
 
 /// A transitive library excluded from a dependency via `:exclusions`.
