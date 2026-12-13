@@ -311,15 +311,37 @@ impl RootSpec {
     }
 }
 
+/// A platform/infrastructure dependency (such as `org.clojure/clojure` or
+/// `org.clojure/clojurescript`) skipped automatically during coordinate
+/// metadata extraction.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SkippedPlatformEdge {
+    pub library: LibraryName,
+    pub version: Option<String>,
+    pub scope: Option<String>,
+}
+
 /// Transitive dependency metadata returned for a selected coordinate.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CoordinateMetadata {
     pub dependencies: Vec<DependencyEdge>,
+    pub skipped_platform: Vec<SkippedPlatformEdge>,
 }
 
 impl CoordinateMetadata {
     pub fn new(dependencies: Vec<DependencyEdge>) -> Self {
-        Self { dependencies }
+        Self {
+            dependencies,
+            skipped_platform: Vec::new(),
+        }
+    }
+
+    pub fn with_skipped_platform(
+        mut self,
+        skipped_platform: impl IntoIterator<Item = SkippedPlatformEdge>,
+    ) -> Self {
+        self.skipped_platform = skipped_platform.into_iter().collect();
+        self
     }
 }
 
@@ -419,6 +441,71 @@ pub struct ExcludedEdge {
     pub declared_at: Option<DeclarationSite>,
 }
 
+/// Where an exclusion rule matching a suppressed dependency edge was declared.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum ExclusionOrigin {
+    /// Declared in `:exclusions` on a direct root `:deps` entry.
+    RootDependency(LibraryName),
+    /// Declared in `:exclusions` on a root `:override-deps` entry.
+    OverridePin(LibraryName),
+    /// Declared on a transitive edge (a library's `deps.edn` or Maven POM).
+    TransitiveEdge {
+        parent: LibraryName,
+        target: LibraryName,
+    },
+}
+
+impl fmt::Display for ExclusionOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootDependency(library) => write!(f, "root {library}"),
+            Self::OverridePin(library) => write!(f, ":override-deps {library}"),
+            Self::TransitiveEdge { parent, target } => write!(f, "{parent} -> {target}"),
+        }
+    }
+}
+
+/// One node in the deterministic resolved dependency tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DependencyTreeNode {
+    /// A selected dependency edge (either its primary expansion or a repeated
+    /// occurrence of an already-expanded library).
+    Selected {
+        library: LibraryName,
+        /// Coordinate declared on this edge before any explicit application pin.
+        declared_coordinate: ResolvedCoordinate,
+        /// Effective coordinate selected for this library.
+        selected_coordinate: ResolvedCoordinate,
+        /// How this library's coordinate was selected.
+        selection: SelectionReason,
+        /// Whether this occurrence is a repeated visit to a library whose
+        /// primary expansion appears elsewhere in the tree.
+        repeated: bool,
+        /// Whether this edge's declared coordinate was replaced by a different
+        /// selected coordinate (via `:override-deps` or a direct root pin).
+        overridden: bool,
+        /// Child nodes (selected edges, excluded edges, and skipped platform
+        /// coordinates) in deterministic order.
+        children: Vec<DependencyTreeNode>,
+    },
+    /// A dependency edge suppressed by a per-path `:exclusions` rule.
+    Excluded {
+        library: LibraryName,
+        coordinate: ResolvedCoordinate,
+        /// The exclusion pattern that matched (exact or wildcard).
+        pattern: LibraryName,
+        /// Where the matching exclusion pattern was introduced along this path.
+        excluded_by: ExclusionOrigin,
+    },
+    /// A platform/infrastructure coordinate skipped automatically during
+    /// resolution (such as `org.clojure/clojure` or `org.clojure/clojurescript`).
+    SkippedPlatform {
+        library: LibraryName,
+        version: Option<String>,
+        scope: Option<String>,
+    },
+}
+
 /// Deterministic output of dependency selection over coordinate metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedGraph {
@@ -428,6 +515,13 @@ pub struct ResolvedGraph {
     pub libraries: Vec<SelectedLibrary>,
     /// Transitive dependency edges suppressed by per-path `:exclusions`.
     pub excluded_edges: Vec<ExcludedEdge>,
+    /// Deterministic tree view rooted at the project's direct dependencies,
+    /// including overrides, per-path exclusions, skipped platform coordinates,
+    /// and repeated nodes.
+    pub tree: Vec<DependencyTreeNode>,
+    /// Explicit root `:override-deps` pins that were not reached by any
+    /// unexcluded dependency edge, in sorted library-name order.
+    pub unused_overrides: Vec<(LibraryName, ResolvedCoordinate)>,
 }
 
 impl ResolvedGraph {
@@ -441,6 +535,14 @@ impl ResolvedGraph {
 
     pub fn excluded_edges(&self) -> &[ExcludedEdge] {
         &self.excluded_edges
+    }
+
+    pub fn tree(&self) -> &[DependencyTreeNode] {
+        &self.tree
+    }
+
+    pub fn unused_overrides(&self) -> &[(LibraryName, ResolvedCoordinate)] {
+        &self.unused_overrides
     }
 
     pub fn get(&self, library: &LibraryName) -> Option<&SelectedLibrary> {
@@ -608,11 +710,17 @@ impl<E: fmt::Display> fmt::Display for GraphResolveErrorKind<E> {
                 coordinate,
                 via,
                 source,
-            } => write!(
-                f,
-                "failed to load metadata for {library} ({coordinate}) via {}: {source}",
-                format_via(via)
-            ),
+            } => {
+                write!(
+                    f,
+                    "failed to load metadata for {library} ({coordinate}) via {}",
+                    format_via(via)
+                )?;
+                if let Some(site) = via.last().and_then(|step| step.declared_at.as_ref()) {
+                    write!(f, " (declared at {site})")?;
+                }
+                write!(f, ": {source}")
+            }
         }
     }
 }
@@ -645,6 +753,7 @@ struct CoordinatePin {
 struct RootEdgePlan {
     library: LibraryName,
     step: DependencyStep,
+    direct_exclusions: BTreeSet<LibraryName>,
     exclusions: BTreeSet<LibraryName>,
 }
 
@@ -726,8 +835,13 @@ pub fn resolve_graph<P: MetadataProvider>(
     let mut active_deps: Vec<BTreeSet<LibraryName>> = Vec::new();
     let mut explored_exclusions: BTreeMap<LibraryName, Vec<BTreeSet<LibraryName>>> =
         BTreeMap::new();
+    let mut primary_exclusions: BTreeMap<LibraryName, BTreeSet<LibraryName>> = BTreeMap::new();
     let mut metadata_cache: BTreeMap<(LibraryName, CoordinateKey), Vec<DependencyEdge>> =
         BTreeMap::new();
+    let mut skipped_platform_cache: BTreeMap<
+        (LibraryName, CoordinateKey),
+        Vec<SkippedPlatformEdge>,
+    > = BTreeMap::new();
     let mut excluded_edges: Vec<ExcludedEdge> = Vec::new();
     let mut root_dependencies: Vec<LibraryName> = Vec::with_capacity(sorted_root_deps.len());
     let mut root_edge_plans: Vec<RootEdgePlan> = Vec::with_capacity(sorted_root_deps.len());
@@ -767,7 +881,8 @@ pub fn resolve_graph<P: MetadataProvider>(
             .into());
         }
 
-        let mut exclusions: BTreeSet<LibraryName> = dep.exclusions.iter().cloned().collect();
+        let direct_exclusions: BTreeSet<LibraryName> = dep.exclusions.iter().cloned().collect();
+        let mut exclusions = direct_exclusions.clone();
         if let Some(extra) = override_exclusions.get(&dep.library) {
             exclusions.extend(extra.iter().cloned());
         }
@@ -783,6 +898,7 @@ pub fn resolve_graph<P: MetadataProvider>(
 
         let index = libraries.len();
         library_indices.insert(dep.library.clone(), index);
+        primary_exclusions.insert(dep.library.clone(), exclusions.clone());
         libraries.push(SelectedLibrary {
             library: dep.library.clone(),
             coordinate: effective_coord,
@@ -797,6 +913,7 @@ pub fn resolve_graph<P: MetadataProvider>(
         root_edge_plans.push(RootEdgePlan {
             library: dep.library.clone(),
             step,
+            direct_exclusions,
             exclusions: exclusions.clone(),
         });
 
@@ -835,6 +952,10 @@ pub fn resolve_graph<P: MetadataProvider>(
                     .cmp(&right.library)
                     .then_with(|| left.coordinate.cmp(&right.coordinate))
             });
+            let mut skipped = loaded.skipped_platform;
+            skipped.sort();
+            skipped.dedup();
+            skipped_platform_cache.insert(cache_key.clone(), skipped);
             metadata_cache.insert(cache_key, edges.clone());
             edges
         };
@@ -959,6 +1080,10 @@ pub fn resolve_graph<P: MetadataProvider>(
                 next_exclusions.extend(extra.iter().cloned());
             }
 
+            primary_exclusions
+                .entry(edge.library.clone())
+                .or_insert_with(|| next_exclusions.clone());
+
             // Enqueue only if no previously explored exclusion set for this
             // library is at least as permissive (`matches(prev) <= matches(next)`).
             let entry = explored_exclusions.entry(edge.library.clone()).or_default();
@@ -993,11 +1118,266 @@ pub fn resolve_graph<P: MetadataProvider>(
         library.dependencies = deps.into_iter().collect();
     }
 
+    let tree = build_dependency_tree(
+        &root_edge_plans,
+        &libraries,
+        &library_indices,
+        &override_exclusions,
+        &primary_exclusions,
+        &metadata_cache,
+        &skipped_platform_cache,
+    );
+
+    let unused_overrides = root
+        .overrides
+        .iter()
+        .filter(|(library, _)| !library_indices.contains_key(*library))
+        .map(|(library, pin)| (library.clone(), pin.coordinate.clone()))
+        .collect();
+
     Ok(ResolvedGraph {
         root_dependencies,
         libraries,
         excluded_edges,
+        tree,
+        unused_overrides,
     })
+}
+
+struct TreeBuilder<'a> {
+    libraries: &'a [SelectedLibrary],
+    library_indices: &'a BTreeMap<LibraryName, usize>,
+    override_exclusions: &'a BTreeMap<LibraryName, BTreeSet<LibraryName>>,
+    primary_exclusions: &'a BTreeMap<LibraryName, BTreeSet<LibraryName>>,
+    metadata_cache: &'a BTreeMap<(LibraryName, CoordinateKey), Vec<DependencyEdge>>,
+    skipped_platform_cache: &'a BTreeMap<(LibraryName, CoordinateKey), Vec<SkippedPlatformEdge>>,
+    covered_exclusions: BTreeMap<LibraryName, Vec<BTreeSet<LibraryName>>>,
+}
+
+fn build_dependency_tree(
+    root_edges: &[RootEdgePlan],
+    libraries: &[SelectedLibrary],
+    library_indices: &BTreeMap<LibraryName, usize>,
+    override_exclusions: &BTreeMap<LibraryName, BTreeSet<LibraryName>>,
+    primary_exclusions: &BTreeMap<LibraryName, BTreeSet<LibraryName>>,
+    metadata_cache: &BTreeMap<(LibraryName, CoordinateKey), Vec<DependencyEdge>>,
+    skipped_platform_cache: &BTreeMap<(LibraryName, CoordinateKey), Vec<SkippedPlatformEdge>>,
+) -> Vec<DependencyTreeNode> {
+    let mut covered_exclusions = BTreeMap::new();
+    for (library, exclusions) in primary_exclusions {
+        covered_exclusions.insert(library.clone(), vec![exclusions.clone()]);
+    }
+    let mut builder = TreeBuilder {
+        libraries,
+        library_indices,
+        override_exclusions,
+        primary_exclusions,
+        metadata_cache,
+        skipped_platform_cache,
+        covered_exclusions,
+    };
+
+    let mut nodes = Vec::with_capacity(root_edges.len());
+    for root_edge in root_edges {
+        let mut rules: Vec<(LibraryName, ExclusionOrigin)> = Vec::new();
+        append_exclusion_rules(
+            &mut rules,
+            root_edge.direct_exclusions.iter(),
+            ExclusionOrigin::RootDependency(root_edge.library.clone()),
+        );
+        if let Some(extra) = override_exclusions.get(&root_edge.library) {
+            append_exclusion_rules(
+                &mut rules,
+                extra.iter(),
+                ExclusionOrigin::OverridePin(root_edge.library.clone()),
+            );
+        }
+        let mut via = vec![root_edge.step.clone()];
+        let node = builder.build_selected(&root_edge.step, &mut via, &root_edge.exclusions, &rules);
+        nodes.push(node);
+    }
+    nodes
+}
+
+fn append_exclusion_rules<'a>(
+    rules: &mut Vec<(LibraryName, ExclusionOrigin)>,
+    patterns: impl IntoIterator<Item = &'a LibraryName>,
+    origin: ExclusionOrigin,
+) {
+    let mut sorted: Vec<&LibraryName> = patterns.into_iter().collect();
+    sorted.sort();
+    for pattern in sorted {
+        if !rules.iter().any(|(existing, _)| existing == pattern) {
+            rules.push((pattern.clone(), origin.clone()));
+        }
+    }
+}
+
+fn find_matching_exclusion(
+    rules: &[(LibraryName, ExclusionOrigin)],
+    target: &LibraryName,
+) -> Option<(LibraryName, ExclusionOrigin)> {
+    rules
+        .iter()
+        .find(|(pattern, _)| exclusion_pattern_matches(pattern, target))
+        .cloned()
+}
+
+fn tree_node_sort_key(node: &DependencyTreeNode) -> (&LibraryName, u8) {
+    match node {
+        DependencyTreeNode::Selected { library, .. } => (library, 0),
+        DependencyTreeNode::Excluded { library, .. } => (library, 1),
+        DependencyTreeNode::SkippedPlatform { library, .. } => (library, 2),
+    }
+}
+
+impl TreeBuilder<'_> {
+    fn build_selected(
+        &mut self,
+        step: &DependencyStep,
+        via: &mut Vec<DependencyStep>,
+        exclusions: &BTreeSet<LibraryName>,
+        rules: &[(LibraryName, ExclusionOrigin)],
+    ) -> DependencyTreeNode {
+        let index = *self
+            .library_indices
+            .get(&step.library)
+            .expect("selected library must have an index");
+        let selected = &self.libraries[index];
+        let is_primary = selected.via.as_slice() == via.as_slice();
+        let overridden = !step.declared_coordinate.same_pin(&step.selected_coordinate);
+
+        let cache_key = (step.library.clone(), selected.coordinate.key());
+        let outgoing = self
+            .metadata_cache
+            .get(&cache_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut children = Vec::new();
+        if is_primary {
+            for edge in outgoing {
+                if let Some((pattern, excluded_by)) = find_matching_exclusion(rules, &edge.library)
+                {
+                    children.push(DependencyTreeNode::Excluded {
+                        library: edge.library.clone(),
+                        coordinate: edge.coordinate.clone(),
+                        pattern,
+                        excluded_by,
+                    });
+                    continue;
+                }
+                children.push(self.descend_edge(&step.library, edge, via, exclusions, rules));
+            }
+            if let Some(skipped) = self.skipped_platform_cache.get(&cache_key) {
+                for item in skipped {
+                    children.push(DependencyTreeNode::SkippedPlatform {
+                        library: item.library.clone(),
+                        version: item.version.clone(),
+                        scope: item.scope.clone(),
+                    });
+                }
+            }
+        } else {
+            // Repeated occurrence: show any edges newly excluded on this branch
+            // compared to the primary visit, and expand any edges newly unlocked
+            // because this branch has a more permissive exclusion set than all
+            // previously covered visits.
+            let primary_exclusions = self.primary_exclusions.get(&step.library);
+            let mut unlocked_any = false;
+            for edge in outgoing {
+                if let Some((pattern, excluded_by)) = find_matching_exclusion(rules, &edge.library)
+                {
+                    let excluded_at_primary = primary_exclusions
+                        .is_some_and(|primary| exclusions_match(primary, &edge.library));
+                    if !excluded_at_primary {
+                        children.push(DependencyTreeNode::Excluded {
+                            library: edge.library.clone(),
+                            coordinate: edge.coordinate.clone(),
+                            pattern,
+                            excluded_by,
+                        });
+                    }
+                    continue;
+                }
+                let already_covered =
+                    self.covered_exclusions
+                        .get(&step.library)
+                        .is_some_and(|sets| {
+                            sets.iter().any(|set| !exclusions_match(set, &edge.library))
+                        });
+                if !already_covered {
+                    unlocked_any = true;
+                    children.push(self.descend_edge(&step.library, edge, via, exclusions, rules));
+                }
+            }
+            if unlocked_any {
+                self.covered_exclusions
+                    .entry(step.library.clone())
+                    .or_default()
+                    .push(exclusions.clone());
+            }
+        }
+
+        children.sort_by(|left, right| tree_node_sort_key(left).cmp(&tree_node_sort_key(right)));
+
+        DependencyTreeNode::Selected {
+            library: step.library.clone(),
+            declared_coordinate: step.declared_coordinate.clone(),
+            selected_coordinate: step.selected_coordinate.clone(),
+            selection: selected.selection,
+            repeated: !is_primary,
+            overridden,
+            children,
+        }
+    }
+
+    fn descend_edge(
+        &mut self,
+        parent: &LibraryName,
+        edge: &DependencyEdge,
+        via: &mut Vec<DependencyStep>,
+        exclusions: &BTreeSet<LibraryName>,
+        rules: &[(LibraryName, ExclusionOrigin)],
+    ) -> DependencyTreeNode {
+        let child_index = *self
+            .library_indices
+            .get(&edge.library)
+            .expect("unexcluded edge must point to a selected library");
+        let child_coord = self.libraries[child_index].coordinate.clone();
+        let child_step = DependencyStep {
+            library: edge.library.clone(),
+            declared_coordinate: edge.coordinate.clone(),
+            selected_coordinate: child_coord,
+            declared_at: edge.declared_at.clone(),
+        };
+        let mut next_exclusions = exclusions.clone();
+        next_exclusions.extend(edge.exclusions.iter().cloned());
+        if let Some(extra) = self.override_exclusions.get(&edge.library) {
+            next_exclusions.extend(extra.iter().cloned());
+        }
+        let mut next_rules = rules.to_vec();
+        append_exclusion_rules(
+            &mut next_rules,
+            edge.exclusions.iter(),
+            ExclusionOrigin::TransitiveEdge {
+                parent: parent.clone(),
+                target: edge.library.clone(),
+            },
+        );
+        if let Some(extra) = self.override_exclusions.get(&edge.library) {
+            append_exclusion_rules(
+                &mut next_rules,
+                extra.iter(),
+                ExclusionOrigin::OverridePin(edge.library.clone()),
+            );
+        }
+
+        via.push(child_step.clone());
+        let child_node = self.build_selected(&child_step, via, &next_exclusions, &next_rules);
+        via.pop();
+        child_node
+    }
 }
 
 fn detect_path_cycle(

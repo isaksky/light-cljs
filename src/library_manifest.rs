@@ -141,6 +141,8 @@ pub struct PathEntry {
     pub path: String,
     /// `None` when synthesized from the missing-`:paths` default.
     pub span: Option<ManifestSpan>,
+    /// Root alias name (without leading `:`) when contributed by `:extra-paths`.
+    pub alias: Option<String>,
 }
 
 /// A local filesystem dependency (`{:local/root "..."}`).
@@ -1045,7 +1047,7 @@ fn decode_manifest(
         };
         match name {
             "paths" => {
-                let decoded = decode_paths(lines, value, ":paths")?;
+                let decoded = decode_paths(lines, value, ":paths", None)?;
                 explicit_paths = Some((decoded, manifest_span(lines, &value.span)));
             }
             "deps" => {
@@ -1128,6 +1130,7 @@ fn decode_manifest(
             vec![PathEntry {
                 path: DEFAULT_SOURCE_PATH.to_owned(),
                 span: None,
+                alias: None,
             }],
             true,
             None,
@@ -1240,7 +1243,7 @@ fn decode_alias(
         match key_name {
             "extra-paths" => {
                 let context = format!(":extra-paths in alias :{alias_name}");
-                extra_paths = decode_paths(lines, field_value, &context)?;
+                extra_paths = decode_paths(lines, field_value, &context, Some(alias_name))?;
             }
             "extra-deps" => {
                 let context = format!(":extra-deps in alias :{alias_name}");
@@ -1273,6 +1276,7 @@ fn decode_paths(
     lines: &LineIndex,
     value: &Value,
     context: &str,
+    alias: Option<&str>,
 ) -> Result<Vec<PathEntry>, Located> {
     let ValueKind::Vector(items) = &value.kind else {
         return Err(at(
@@ -1306,6 +1310,7 @@ fn decode_paths(
         paths.push(PathEntry {
             path: text.to_owned(),
             span: Some(manifest_span(lines, &item.span)),
+            alias: alias.map(str::to_owned),
         });
     }
     Ok(paths)

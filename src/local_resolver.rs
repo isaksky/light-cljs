@@ -976,6 +976,19 @@ pub(crate) fn resolve_manifest_source_roots(
     manifest: &LibraryManifest,
     via: &[DependencyStep],
 ) -> Result<Vec<(PathBuf, PathDeclaration)>, LocalResolveError> {
+    let entries = resolve_manifest_source_roots_with_aliases(owner, library_dir, manifest, via)?;
+    Ok(entries
+        .into_iter()
+        .map(|(path, declaration, _)| (path, declaration))
+        .collect())
+}
+
+pub(crate) fn resolve_manifest_source_roots_with_aliases(
+    owner: &LibraryOwner,
+    library_dir: &Path,
+    manifest: &LibraryManifest,
+    via: &[DependencyStep],
+) -> Result<Vec<(PathBuf, PathDeclaration, Option<String>)>, LocalResolveError> {
     let mut roots = Vec::with_capacity(manifest.paths().len());
     for entry in manifest.paths() {
         let candidate = library_dir.join(&entry.path);
@@ -993,6 +1006,7 @@ pub(crate) fn resolve_manifest_source_roots(
                         PathDeclaration::ManifestDefault {
                             manifest: manifest.path().to_owned(),
                         },
+                        entry.alias.clone(),
                     ));
                 }
                 Ok(_) => {
@@ -1030,6 +1044,7 @@ pub(crate) fn resolve_manifest_source_roots(
                             manifest: manifest.path().to_owned(),
                             span: span.clone(),
                         },
+                        entry.alias.clone(),
                     ));
                 }
                 Ok(_) => {

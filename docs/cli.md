@@ -7,6 +7,7 @@ light-cljs watch ID [ID ...] [FLAGS] [--print-config]
 light-cljs release ID [ID ...] [FLAGS] [--print-config]
 light-cljs cljs-repl ID [--print-length N] [--print-level N]
 light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]
+light-cljs deps [ID] [--mode dev|release] [--source-paths DIR ...] [DEPS_FLAGS]
 
 # Builds defined by flags (reads no light-cljs.edn)
 light-cljs compile --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]
@@ -43,7 +44,7 @@ light-cljs compile features   # dev build in out/dev, once
 light-cljs watch features     # dev build in out/dev, watched and served
 ```
 
-Build IDs can be written with or without a leading colon (`features` or `:features`). Flag-defined builds (`compile|watch|release --entry`), `cljs-repl --connect`, and `debug` never read `light-cljs.edn`. To run a script literally named `compile`, `watch`, `release`, `cljs-repl`, `test`, `repl`, or `debug`, pass `./compile`. `light-cljs test` and running code (`-e`, `-m`, `FILE`, `-`, `repl`) also find `light-cljs.edn` this way when given no `--source-paths`.
+Build IDs can be written with or without a leading colon (`features` or `:features`). Flag-defined builds (`compile|watch|release --entry`), `cljs-repl --connect`, and `debug` never read `light-cljs.edn`. To run a script literally named `compile`, `watch`, `release`, `cljs-repl`, `test`, `deps`, `repl`, or `debug`, pass `./compile`. `light-cljs test` and running code (`-e`, `-m`, `FILE`, `-`, `repl`) also find `light-cljs.edn` this way when given no `--source-paths`.
 
 ### `compile` and `release`
 
@@ -195,6 +196,23 @@ light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
 - **Run and exit status:** `cljs.test`'s report goes to stdout as the tests run. `console.error` and `console.warn` go to stderr. The command exits 0 only when `(cljs.test/successful? summary)` holds. Any of the following makes it exit nonzero: a failed assertion, an error in a test, an exception while a namespace loads, a promise rejection with no handler, or a compile error.
 - **What runs:** synchronous tests, and promise-based tests (`^:async deftest` with `await`, or `async` with a `done` that a promise chain calls). The isolate's promise jobs are drained after the program runs. The isolate is ECMAScript only, with a `console` but no timers (`js/setTimeout`), DOM, or Node APIs. A test that calls one fails with that name's `ReferenceError`. If the run ends while a test still waits on something other than a promise, the command reports that the run did not finish. A promise rejection with no handler is reported in place of `tests failed`, with the same nonzero status. Tests that need timers, the DOM, Node, or npm packages belong in a Node or browser test build.
 - **Flags:** `--cache-dir DIR` or `--no-cache`, `--cache-blocker NS`, `--cache-retention N`, `--macro-memory-limit N`, `--config KEY=EDN`, `--elide-asserts`, `--jobs N` and `--stats` work as they do for `compile --entry`. `--memory-limit N` (67108864 bytes by default) bounds the run's heap. The run has no deadline: a suite runs until it ends. Output flags such as `--optimize` are refused.
+
+---
+
+## Inspecting source dependencies (`light-cljs deps`)
+
+`light-cljs deps` resolves the dependency graph and prints the deterministic dependency tree, selected coordinates, overrides, exclusions, skipped platform coordinates, repeated nodes, and effective source root origins without compiling:
+
+```sh
+light-cljs deps                                 # inspect deps.edn (or light-cljs.edn when present)
+light-cljs deps app --mode release              # inspect build :app in release mode
+light-cljs deps --deps-alias dev                # apply a root alias from deps.edn
+light-cljs deps --deps-file alt/deps.edn        # inspect an explicit manifest file
+```
+
+- When `light-cljs.edn` is present and `:deps` is not enabled (nor activated with `--deps`, `--deps-file`, or `--deps-alias`), `deps.edn` is not read; the output prints project `:source-paths` and notes that dependency resolution is inactive.
+- When no `light-cljs.edn` is found, `deps.edn` in the current directory (or `--deps-file PATH`) is inspected unless `--no-deps` is passed.
+- With a build `ID`, `--mode dev|release` and `--config-merge DATA` inspect that build's merged `:deps` and `:source-paths`. `--source-paths DIR` replaces project roots (and skips `light-cljs.edn` when no `ID` is given).
 
 ---
 

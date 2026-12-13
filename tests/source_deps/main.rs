@@ -9,6 +9,7 @@ mod temp_dir;
 mod aliases;
 mod cli_activation;
 mod dependency_graph;
+mod deps_tree;
 mod git_resolver;
 mod jar_extractor;
 mod local_resolver;
