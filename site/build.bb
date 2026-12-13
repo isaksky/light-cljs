@@ -27,7 +27,7 @@
 (def repo-dir (fs/parent site-dir))
 (def dist-dir (fs/path site-dir "dist"))
 (def playground-dist (fs/path repo-dir "playground" "dist"))
-(def static-files ["theme.css" "theme.js" "style.css" "docs.js" "example.js" "logo.svg" "compiler.svg"])
+(def static-files ["theme.css" "theme.js" "style.css" "docs.js" "example.js" "logo.svg"])
 ;; The path GitHub Pages serves the project site under.
 (def base-path "/light-cljs/")
 

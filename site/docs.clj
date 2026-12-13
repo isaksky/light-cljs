@@ -146,15 +146,13 @@
     [:a {:href (str github "/edit/master/site/" source)} (icon "pencil") "Edit this page"]
     [:a {:href (str github "/issues")} (icon "message") "Report an issue"]]])
 
-(defn intro [base description]
+(defn intro [description]
   [:div.intro
-   [:div
-    [:h1 "light-cljs"]
-    [:p description]
-    [:div.actions
-     [:a.primary {:href "getting-started/"} "Get started" (icon "arrow")]
-     [:a.secondary {:href "playground/"} (icon "play") "Playground"]]]
-   [:img {:src (str base "compiler.svg") :alt ""}]])
+   [:h1 "light-cljs"]
+   [:p description]
+   [:div.actions
+    [:a.primary {:href "getting-started/"} "Get started" (icon "arrow")]
+    [:a.secondary {:href "playground/"} (icon "play") "Playground"]]])
 
 (defn pager [base previous next]
   [:nav.pager {:aria-label "Reading order"}
@@ -194,7 +192,7 @@
                (sidebar base slug)
                [:main#main
                 (if home?
-                  (intro base description)
+                  (intro description)
                   (list [:h1 title] (render-node base lead)
                         [:details.contents [:summary "On this page"] (section-links sections)]))
                 (map #(render-node base %) content)
