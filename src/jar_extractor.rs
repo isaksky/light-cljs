@@ -465,6 +465,11 @@ impl JarExtractor {
         self.extracted_dir().join(extract_key(jar_sha256, jar_size))
     }
 
+    pub(crate) fn marker_path_for(&self, jar_sha256: &str, jar_size: u64) -> PathBuf {
+        self.extraction_dir_for(jar_sha256, jar_size)
+            .join(MARKER_FILE)
+    }
+
     /// Extract supported sources and resources from a validated Maven
     /// [`CachedArtifact`], reusing its recorded SHA-256 and size without
     /// re-hashing or opening the JAR on warm cache hits.

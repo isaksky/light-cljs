@@ -184,6 +184,7 @@ pub(crate) enum PortRule {
 
 /// The options of `watch`, and of `light-cljs watch ID`, which
 /// translates a build of `light-cljs.edn` into them (`crate::config_cli`).
+#[derive(Clone)]
 pub(crate) struct Options {
     pub(crate) entry: String,
     pub(crate) module: light_cljs::module::Module,
@@ -237,31 +238,128 @@ pub(crate) struct Options {
     pub(crate) test: Option<light_cljs::test_runner::TestBuild>,
 }
 
-/// The configuration file of `light-cljs watch ID ...` in the watch's poll
+/// Configuration and dependency-manifest watcher polled on every watch tick
 /// (docs/build-configuration.md, "Watching the configuration file").
 pub(crate) struct ConfigWatch {
-    /// `light-cljs.edn`, whose stamp the poll compares.
-    pub(crate) path: PathBuf,
-    /// Take the file's text, read by the poll once it found the stamp
-    /// changed and the same stamp after the read, and compare each build's
-    /// settings with those it runs with (`crate::config_cli`), reporting on
-    /// stderr what a restart does not apply.
-    pub(crate) reread: Box<dyn FnMut(std::io::Result<String>) -> Reread>,
+    /// Poll watched configuration files, active `deps.edn` manifests, and
+    /// resolved dependency roots. Returns `None` when nothing changed on disk,
+    /// or `Some(Reread)` once a change has been evaluated.
+    pub(crate) poll: Box<dyn FnMut() -> Option<Reread>>,
 }
 
-/// What reading the configuration file again found.
+/// What polling configuration or dependency manifests found.
 pub(crate) enum Reread {
-    /// Its text, or the builds' settings in it, did not change: a comment,
-    /// a section of a build the watch does not run, or only a setting the
-    /// running server holds.
+    /// A watched file was touched/saved, but no build's settings or resolved
+    /// roots changed: a comment, a section of a build the watch does not run,
+    /// an inactive alias, or only a setting the running server holds.
     Unchanged,
-    /// It is invalid: the error as printed, and located for the overlays.
-    /// Every build keeps running with its settings.
+    /// Configuration or dependency resolution is invalid, or a cached
+    /// dependency root went missing and could not be re-resolved: the error as
+    /// printed and located for overlays. Every build keeps running.
     Invalid(String, Diagnostic),
-    /// The settings of these builds, by their index in the watch's builds,
-    /// changed: each starts again with its options, of which those of the
-    /// server and the poll are not used.
-    Restart(Vec<(usize, Box<Options>)>),
+    /// The settings or resolved roots of these builds, by their index in the
+    /// watch's builds, changed: each starts again with its options, of which
+    /// those of the server and the poll are not used.
+    Restart {
+        restarts: Vec<(usize, Box<Options>)>,
+        /// Force re-initializing the file scanner even if the canonical root
+        /// paths are identical (for example after a missing cached root was
+        /// re-extracted in place).
+        force_rescan: bool,
+    },
+}
+
+/// What changed when polling watched dependency manifests and roots.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DepsWatchChange {
+    pub(crate) changed_manifest: Option<PathBuf>,
+    pub(crate) missing_roots: Vec<PathBuf>,
+    pub(crate) restored_roots: Vec<PathBuf>,
+}
+
+impl DepsWatchChange {
+    pub(crate) fn any(&self) -> bool {
+        self.changed_manifest.is_some()
+            || !self.missing_roots.is_empty()
+            || !self.restored_roots.is_empty()
+    }
+}
+
+/// Tracks active `deps.edn` manifests (by content SHA-256) and resolved
+/// dependency root directories (by directory existence) for a running watch.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DepsWatchState {
+    manifests: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    roots: BTreeMap<PathBuf, bool>,
+}
+
+impl DepsWatchState {
+    pub(crate) fn from_resolved(
+        resolved: &[Option<&light_cljs::source_deps::ResolvedDependencies>],
+    ) -> Self {
+        let mut state = Self::default();
+        state.update_from_resolved(resolved);
+        state
+    }
+
+    pub(crate) fn update_from_resolved(
+        &mut self,
+        resolved: &[Option<&light_cljs::source_deps::ResolvedDependencies>],
+    ) {
+        let mut manifests = BTreeMap::new();
+        let mut roots = BTreeMap::new();
+        for deps in resolved.iter().flatten() {
+            let inputs = deps.watch_inputs();
+            for manifest in inputs.manifests {
+                manifests
+                    .entry(manifest.clone())
+                    .or_insert_with(|| manifest_digest(&manifest));
+            }
+            for root in inputs.dependency_roots {
+                roots
+                    .entry(root.clone())
+                    .or_insert_with(|| fs::metadata(&root).is_ok_and(|meta| meta.is_dir()));
+            }
+        }
+        self.manifests = manifests;
+        self.roots = roots;
+    }
+
+    pub(crate) fn poll(&mut self) -> DepsWatchChange {
+        let mut change = DepsWatchChange::default();
+        for (path, previous) in &mut self.manifests {
+            let now = manifest_digest(path);
+            if now != *previous {
+                *previous = now;
+                if change.changed_manifest.is_none() {
+                    change.changed_manifest = Some(path.clone());
+                }
+            }
+        }
+        for (root, was_present) in &mut self.roots {
+            let now_present = fs::metadata(root).is_ok_and(|meta| meta.is_dir());
+            if *was_present && !now_present {
+                change.missing_roots.push(root.clone());
+            } else if !*was_present && now_present {
+                change.restored_roots.push(root.clone());
+            }
+            *was_present = now_present;
+        }
+        change
+    }
+}
+
+fn manifest_digest(path: &Path) -> Option<[u8; 32]> {
+    fs::read(path)
+        .ok()
+        .map(|bytes| light_cljs::sha256::digest(&bytes))
+}
+
+pub(crate) fn canonicalize_roots_lossy(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .map(|root| light_cljs::canonical_path::canonicalize(root).unwrap_or_else(|_| root.clone()))
+        .collect()
 }
 
 /// An error that ends the watch, with the index of the build whose it is;
@@ -285,7 +383,7 @@ pub(crate) fn poll_value(text: &std::ffi::OsStr) -> Result<u64> {
         .ok_or_else(|| "--poll-ms requires a positive integer".into())
 }
 
-fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
+fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Option<ConfigWatch>)> {
     let (mut roots, mut out_dir) = (Vec::new(), None);
     let mut deps = light_cljs::source_deps::DepsFlag::default();
     let mut module = light_cljs::module::Module::default();
@@ -378,6 +476,11 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
     }
     let entry = module.entry()?.to_owned();
+    let base_roots = roots.clone();
+    let mut active_deps: Option<(
+        light_cljs::source_deps::Activation,
+        light_cljs::source_deps::ResolvedDependencies,
+    )> = None;
     if deps.is_enabled_explicitly() {
         let cwd = std::env::current_dir()?;
         let activation = light_cljs::source_deps::select_activation(
@@ -385,7 +488,8 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
             &deps,
             &cwd,
         );
-        let (merged, _) = light_cljs::source_deps::resolve_and_merge_roots(roots, &activation)?;
+        let (merged, resolved) =
+            light_cljs::source_deps::resolve_and_merge_roots(roots, &activation)?;
         roots = merged;
         if roots.is_empty() {
             return Err(
@@ -393,6 +497,9 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
                  :deps"
                     .into(),
             );
+        }
+        if let Some(resolved) = resolved {
+            active_deps = Some((activation, resolved));
         }
     } else if roots.is_empty() {
         return Err("requires --source-paths DIR".into());
@@ -422,7 +529,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     if let Some(load) = load_tests {
         crate::apply_load_tests(&mut configuration, load);
     }
-    Ok(Options {
+    let options = Options {
         module,
         entry,
         roots,
@@ -446,7 +553,101 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
         cache_retention,
         macro_limits,
         test: None,
-    })
+    };
+    let deps_watch = active_deps.map(|(activation, resolved)| {
+        let template = options.clone();
+        let mut running_roots = canonicalize_roots_lossy(&options.roots);
+        let mut deps_state = DepsWatchState::from_resolved(&[Some(&resolved)]);
+        let mut last_error = false;
+        ConfigWatch {
+            poll: Box::new(move || {
+                let change = deps_state.poll();
+                if !change.any() {
+                    return None;
+                }
+                match light_cljs::source_deps::resolve_and_merge_roots(
+                    base_roots.clone(),
+                    &activation,
+                ) {
+                    Ok((merged, Some(resolved))) => {
+                        deps_state.update_from_resolved(&[Some(&resolved)]);
+                        if merged.is_empty() {
+                            last_error = true;
+                            let message = "no source paths resolved from deps.edn; pass \
+                                           --source-paths DIR or add :paths / :deps"
+                                .to_owned();
+                            let diagnostic = Diagnostic {
+                                message: message.clone(),
+                                file: change
+                                    .changed_manifest
+                                    .as_ref()
+                                    .map(|p| p.display().to_string()),
+                                line: None,
+                                column: None,
+                            };
+                            return Some(Reread::Invalid(message, diagnostic));
+                        }
+                        let next_roots = canonicalize_roots_lossy(&merged);
+                        let recovered = !change.missing_roots.is_empty()
+                            || !change.restored_roots.is_empty()
+                            || last_error;
+                        last_error = false;
+                        if next_roots != running_roots || recovered {
+                            running_roots = next_roots;
+                            let mut next = template.clone();
+                            next.roots = merged;
+                            if !change.missing_roots.is_empty() {
+                                eprintln!(
+                                    "light-cljs: dependency root {} was restored by \
+                                     re-resolution; restarting the build",
+                                    change.missing_roots[0].display()
+                                );
+                            } else if let Some(manifest) = &change.changed_manifest {
+                                eprintln!(
+                                    "light-cljs: {} changed; restarting the build",
+                                    manifest.display()
+                                );
+                            } else {
+                                eprintln!(
+                                    "light-cljs: dependency roots changed; restarting the build"
+                                );
+                            }
+                            Some(Reread::Restart {
+                                restarts: vec![(0, Box::new(next))],
+                                force_rescan: recovered,
+                            })
+                        } else {
+                            Some(Reread::Unchanged)
+                        }
+                    }
+                    Ok((_, None)) => Some(Reread::Unchanged),
+                    Err(error) => {
+                        last_error = true;
+                        let message = if let Some(missing) = change.missing_roots.first() {
+                            format!(
+                                "cached dependency root {} is missing ({error}); restore the \
+                                 dependency cache or restart the watch",
+                                missing.display()
+                            )
+                        } else {
+                            error.to_string()
+                        };
+                        let diagnostic = Diagnostic {
+                            message: message.clone(),
+                            file: change
+                                .changed_manifest
+                                .as_ref()
+                                .map(|p| p.display().to_string()),
+                            line: None,
+                            column: None,
+                        };
+                        Some(Reread::Invalid(message, diagnostic))
+                    }
+                }
+            }),
+        }
+    });
+    Ok((options, deps_watch))
 }
 
 /// A file's modification time and size, which saving it changes.
@@ -738,8 +939,8 @@ enum Failure {
 
 /// Run `light-cljs watch --entry ...` without reading `light-cljs.edn`.
 pub(crate) fn run_flag_watch(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let options = options_for(args)?;
-    run_builds(vec![options], None).map_err(|(_, error)| error)
+    let (options, config) = options_for(args)?;
+    run_builds(vec![options], config).map_err(|(_, error)| error)
 }
 
 /// `[:ID] ` for a build of `light-cljs.edn`, which begins its lines on stderr
@@ -1292,61 +1493,56 @@ pub(crate) fn run_builds(
     for index in 0..workers.len() {
         send(&mut workers, index, Work::Started)?;
     }
-    // The configuration file's stamp at the last poll; none before the first
-    // poll, which reads the file in case it was saved since it was read.
-    let mut config_stamp = None;
     loop {
         std::thread::sleep(poll);
         ended(&mut workers)?;
-        if let Some(config) = &mut config {
-            let now = stamp(&config.path);
-            let read = (config_stamp != Some(now))
-                .then(|| stamped_text(&config.path, now))
-                .flatten();
-            if let Some(read) = read {
-                config_stamp = Some(now);
-                // The builds this save restarts, which need no touch: a
-                // touch that came after a restart failed would start it
-                // again for the same save.
-                let mut restarted = vec![false; workers.len()];
-                match (config.reread)(read) {
-                    Reread::Unchanged => {}
-                    Reread::Invalid(printed, diagnostic) => {
-                        eprintln!("light-cljs: {printed}");
-                        for mount in server.iter().flat_map(|server| server.mounts()) {
-                            mount.publish(Step {
-                                error: Some(diagnostic.clone()),
-                                ..Step::default()
-                            });
-                        }
-                    }
-                    Reread::Restart(restarts) => {
-                        // A restart that moves the source roots, which every
-                        // build shares, moves the poll, stamped before the
-                        // build reads them.
-                        for (index, options) in &restarts {
-                            if let Ok(next) = canonical_roots(options) {
-                                build_roots[*index] = next;
-                            }
-                        }
-                        let next = union(&build_roots);
-                        if next != roots {
-                            roots = next;
-                            scan = Scan::new(roots.clone());
-                        }
-                        for &(index, _) in &restarts {
-                            starts.enqueue(index);
-                            restarted[index] = true;
-                        }
-                        for (index, options) in restarts {
-                            send(&mut workers, index, Work::Restart(options))?;
-                        }
+        if let Some(config) = &mut config
+            && let Some(reread) = (config.poll)()
+        {
+            // The builds this change restarts, which need no touch: a
+            // touch that came after a restart failed would start it
+            // again for the same save.
+            let mut restarted = vec![false; workers.len()];
+            match reread {
+                Reread::Unchanged => {}
+                Reread::Invalid(printed, diagnostic) => {
+                    eprintln!("light-cljs: {printed}");
+                    for mount in server.iter().flat_map(|server| server.mounts()) {
+                        mount.publish(Step {
+                            error: Some(diagnostic.clone()),
+                            ..Step::default()
+                        });
                     }
                 }
-                for (index, restarted) in restarted.into_iter().enumerate() {
-                    if !restarted {
-                        send(&mut workers, index, Work::Touched)?;
+                Reread::Restart {
+                    restarts,
+                    force_rescan,
+                } => {
+                    // A restart that moves the source roots, which every
+                    // build shares, moves the poll, stamped before the
+                    // build reads them.
+                    for (index, options) in &restarts {
+                        if let Ok(next) = canonical_roots(options) {
+                            build_roots[*index] = next;
+                        }
                     }
+                    let next = union(&build_roots);
+                    if next != roots || force_rescan {
+                        roots = next;
+                        scan = Scan::new(roots.clone());
+                    }
+                    for &(index, _) in &restarts {
+                        starts.enqueue(index);
+                        restarted[index] = true;
+                    }
+                    for (index, options) in restarts {
+                        send(&mut workers, index, Work::Restart(options))?;
+                    }
+                }
+            }
+            for (index, restarted) in restarted.into_iter().enumerate() {
+                if !restarted {
+                    send(&mut workers, index, Work::Touched)?;
                 }
             }
         }
@@ -1758,13 +1954,13 @@ fn built(options: &Options, watch: &Watch, begun: Instant, poll: Duration) -> St
 /// before it is one the next poll, finding the stamp changed, would take
 /// for another save: a touch that starts once more a build the save's
 /// restart failed.
-fn stamped_text(path: &Path, now: Option<Stamp>) -> Option<std::io::Result<String>> {
+pub(crate) fn stamped_text(path: &Path, now: Option<Stamp>) -> Option<std::io::Result<String>> {
     let read = fs::read_to_string(path);
     (stamp(path) == now).then_some(read)
 }
 
 /// The stamp of the file at `path`, `None` when there is no file there.
-fn stamp(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     fs::metadata(path)
         .ok()
         .filter(fs::Metadata::is_file)
@@ -2702,7 +2898,11 @@ mod tests {
             .chain(flags)
             .map(OsString::from)
             .collect::<Vec<_>>();
-            options_for(args.into_iter()).unwrap().configuration.text()
+            options_for(args.into_iter())
+                .unwrap()
+                .0
+                .configuration
+                .text()
         };
         assert_eq!(configuration(&[]), "{}");
         assert_eq!(configuration(&["--load-tests"]), "{}");

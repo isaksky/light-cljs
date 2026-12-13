@@ -429,6 +429,16 @@ impl GitResolver {
         self.checkouts_dir().join(key)
     }
 
+    pub(crate) fn checkout_marker_path(&self, url: &str, full_sha: &str) -> PathBuf {
+        self.checkout_dir_for(url, full_sha)
+            .join(CHECKOUT_MARKER_FILE)
+    }
+
+    pub(crate) fn tag_marker_path(&self, url: &str, full_sha: &str, tag: &str) -> PathBuf {
+        self.tags_dir()
+            .join(tag_key(url, &full_sha.to_ascii_lowercase(), tag))
+    }
+
     /// Resolve a pinned [`GitCoordinate`] into an immutable cached checkout and
     /// validate its optional `:git/tag` and `:deps/root`.
     pub fn resolve_checkout(

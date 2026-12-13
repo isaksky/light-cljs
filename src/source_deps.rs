@@ -38,6 +38,8 @@ use crate::{
     },
     maven_pom::{PomError, PomPackaging, PomResolver},
     maven_resolver::{MavenResolveError, MavenResolver},
+    resolution_cache::{self, CacheSlotKey, FileStampCheck, ValidationInputs},
+    sha256,
 };
 
 /// Dependency activation and root alias configuration from `light-cljs.edn`.
@@ -611,6 +613,88 @@ impl ResolvedDependencies {
     pub fn active_aliases(&self) -> &[String] {
         &self.active_aliases
     }
+
+    /// Filesystem manifests and dependency root directories whose edits or
+    /// disappearance invalidate a running watch built from this resolution.
+    pub fn watch_inputs(&self) -> DependencyWatchInputs {
+        let mut manifests = Vec::new();
+        let mut seen_manifests = BTreeSet::new();
+        if seen_manifests.insert(self.root_manifest.clone()) {
+            manifests.push(self.root_manifest.clone());
+        }
+
+        let mut dependency_roots = Vec::new();
+        let mut seen_roots = BTreeSet::new();
+        for root in &self.source_roots {
+            if seen_roots.insert(root.clone()) {
+                dependency_roots.push(root.clone());
+            }
+        }
+
+        for selected in self.graph.libraries() {
+            if let ResolvedCoordinate::Local(dir) = &selected.coordinate {
+                let manifest = dir.join(FILE_NAME);
+                if seen_manifests.insert(manifest.clone()) {
+                    manifests.push(manifest);
+                }
+                if seen_roots.insert(dir.clone()) {
+                    dependency_roots.push(dir.clone());
+                }
+            }
+        }
+
+        DependencyWatchInputs {
+            manifests,
+            dependency_roots,
+        }
+    }
+}
+
+/// Manifest files and resolved root directories that a watch polls to detect
+/// dependency changes or missing cached roots.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DependencyWatchInputs {
+    /// Root `deps.edn` and each selected local library's `deps.edn` path
+    /// (including absent paths for source-only local libraries).
+    pub manifests: Vec<PathBuf>,
+    /// Resolved source roots and local library directories whose disappearance
+    /// triggers re-resolution or a watch diagnostic.
+    pub dependency_roots: Vec<PathBuf>,
+}
+
+/// Whether dependency resolution hit the persistent resolution cache or ran
+/// full graph resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolutionCacheStatus {
+    /// Served directly from the validated on-disk resolution cache without
+    /// invoking Git, network I/O, or re-parsing manifests/POMs.
+    Hit,
+    /// Resolved fresh from manifests and coordinate caches (and persisted to
+    /// the resolution cache when enabled).
+    Resolved,
+}
+
+/// Outcome of resolving a `deps.edn` manifest together with its resolution
+/// cache status.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedManifestOutcome {
+    pub resolved: ResolvedDependencies,
+    pub cache_status: ResolutionCacheStatus,
+}
+
+/// Where persistent dependency resolution cache entries are stored.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ResolutionCacheMode {
+    /// Use `LIGHT_CLJS_DEPS_CACHE/resolution` (or the platform user cache
+    /// directory) when both `git_cache_dir` and `maven_resolver` use default
+    /// discovery; stay disabled when a caller supplies custom isolated Git or
+    /// Maven resolvers without specifying a resolution cache directory.
+    #[default]
+    Auto,
+    /// Store resolution cache entries under the given directory (`<dir>/v1/`).
+    Dir(PathBuf),
+    /// Disable reading and writing the persistent resolution cache.
+    Disabled,
 }
 
 /// Options controlling external source dependency resolution (such as an
@@ -630,6 +714,8 @@ pub struct ResolveOptions {
     /// Explicitly selected root aliases from the root `deps.edn` manifest,
     /// applied in deterministic order. Never applied to library manifests.
     pub aliases: Vec<String>,
+    /// Persistent resolution cache location or disable toggle.
+    pub resolution_cache: ResolutionCacheMode,
 }
 
 impl ResolveOptions {
@@ -659,6 +745,30 @@ impl ResolveOptions {
     {
         self.aliases = aliases.into_iter().map(Into::into).collect();
         self
+    }
+
+    pub fn with_resolution_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.resolution_cache = ResolutionCacheMode::Dir(dir.into());
+        self
+    }
+
+    pub fn without_resolution_cache(mut self) -> Self {
+        self.resolution_cache = ResolutionCacheMode::Disabled;
+        self
+    }
+
+    fn effective_resolution_cache_dir(&self) -> Option<PathBuf> {
+        match &self.resolution_cache {
+            ResolutionCacheMode::Dir(dir) => Some(dir.clone()),
+            ResolutionCacheMode::Disabled => None,
+            ResolutionCacheMode::Auto => {
+                if self.git_cache_dir.is_none() && self.maven_resolver.is_none() {
+                    Some(resolution_cache::default_cache_dir())
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     fn git_resolver(&self) -> GitResolver {
@@ -808,6 +918,18 @@ fn resolve_local_candidate(declaring_dir: &Path, declared_root: &str) -> PathBuf
     canonical_path::canonicalize(&candidate).unwrap_or_else(|_| lexical_normalize(&candidate))
 }
 
+fn normalize_cache_path(path: &Path) -> PathBuf {
+    canonical_path::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+}
+
+fn record_file_stamp(target: &mut BTreeMap<PathBuf, FileStampCheck>, path: PathBuf) {
+    if !target.contains_key(&path)
+        && let Some(check) = FileStampCheck::capture(path.clone())
+    {
+        target.insert(path, check);
+    }
+}
+
 type DeferredConfinementKey = (LibraryName, ResolvedCoordinate, LibraryName, PathBuf);
 type LoadedLibraryRoots = Vec<(PathBuf, LibraryRootOrigin)>;
 
@@ -838,13 +960,24 @@ struct SourceMetadataProvider {
     /// deferred until graph selection confirms the edge is neither excluded nor
     /// replaced by an explicit application pin.
     deferred_confinement_errors: BTreeMap<DeferredConfinementKey, GitResolveError>,
+    /// Validation snapshots collected during resolution for the resolution cache.
+    local_manifests: BTreeMap<PathBuf, [u8; 32]>,
+    absent_local_manifests: BTreeSet<PathBuf>,
+    declared_path_targets: BTreeSet<(PathBuf, PathBuf)>,
+    local_edge_raw_paths: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    required_dirs: BTreeSet<PathBuf>,
+    required_files: BTreeMap<PathBuf, FileStampCheck>,
 }
 
 impl SourceMetadataProvider {
-    fn new(options: &ResolveOptions, root_pinned_libraries: BTreeSet<LibraryName>) -> Self {
+    fn new(
+        git_resolver: GitResolver,
+        maven_resolver: MavenResolver,
+        root_pinned_libraries: BTreeSet<LibraryName>,
+    ) -> Self {
         Self {
-            git_resolver: options.git_resolver(),
-            maven_resolver: options.maven_resolver(),
+            git_resolver,
+            maven_resolver,
             pom_resolver: PomResolver::new(),
             root_pinned_libraries,
             selected_roots: BTreeMap::new(),
@@ -852,7 +985,21 @@ impl SourceMetadataProvider {
             local_cache: BTreeMap::new(),
             confined_local_dirs: BTreeMap::new(),
             deferred_confinement_errors: BTreeMap::new(),
+            local_manifests: BTreeMap::new(),
+            absent_local_manifests: BTreeSet::new(),
+            declared_path_targets: BTreeSet::new(),
+            local_edge_raw_paths: BTreeMap::new(),
+            required_dirs: BTreeSet::new(),
+            required_files: BTreeMap::new(),
         }
+    }
+
+    fn record_local_edge_raw(&mut self, declaring_dir: &Path, declared_root: &str, target: &Path) {
+        let raw = lexical_normalize(&declaring_dir.join(declared_root));
+        self.local_edge_raw_paths
+            .entry(target.to_path_buf())
+            .or_default()
+            .insert(raw);
     }
 
     fn deferred_error_for_chain(&self, via: &[DependencyStep]) -> Option<GitResolveError> {
@@ -1012,6 +1159,10 @@ impl SourceMetadataProvider {
                 };
                 let manifest =
                     LibraryManifest::read(&manifest_to_read).map_err(LocalResolveError::from)?;
+                if let Ok(raw_bytes) = std::fs::read(&manifest_to_read) {
+                    self.local_manifests
+                        .insert(manifest_to_read.clone(), sha256::digest(&raw_bytes));
+                }
                 let roots: Vec<(PathBuf, LibraryRootOrigin)> =
                     if let Some(checkout_dir) = &confinement {
                         let confined_roots = resolve_confined_manifest_source_roots(
@@ -1052,6 +1203,20 @@ impl SourceMetadataProvider {
                             })
                             .collect()
                     };
+                self.required_dirs.insert(canonical_dir.clone());
+                for (root, origin) in &roots {
+                    self.required_dirs.insert(root.clone());
+                    let declared_path = match origin {
+                        LibraryRootOrigin::LocalManifest { declared_path, .. } => {
+                            declared_path.as_str()
+                        }
+                        _ => DEFAULT_SOURCE_PATH,
+                    };
+                    self.declared_path_targets.insert((
+                        lexical_normalize(&canonical_dir.join(declared_path)),
+                        root.clone(),
+                    ));
+                }
                 let mut deferred_errors = Vec::new();
                 let edges = edges_from_manifest(&manifest, |dep, local_root| {
                     if let Some(checkout_dir) = &confinement {
@@ -1068,7 +1233,9 @@ impl SourceMetadataProvider {
                         }
                         Ok::<PathBuf, MetadataLoadError>(target)
                     } else {
-                        Ok(resolve_local_candidate(&canonical_dir, local_root))
+                        let target = resolve_local_candidate(&canonical_dir, local_root);
+                        self.record_local_edge_raw(&canonical_dir, local_root, &target);
+                        Ok(target)
                     }
                 })?;
                 (roots, edges, deferred_errors)
@@ -1080,7 +1247,7 @@ impl SourceMetadataProvider {
                         let canonical_src =
                             canonical_path::canonicalize(&src_path).map_err(|error| {
                                 LocalResolveError::from(LocalResolveErrorKind::Io {
-                                    path: src_path,
+                                    path: src_path.clone(),
                                     message: format!("cannot canonicalize source root: {error}"),
                                 })
                             })?;
@@ -1097,6 +1264,11 @@ impl SourceMetadataProvider {
                             )
                             .into());
                         }
+                        self.absent_local_manifests.insert(manifest_path);
+                        self.required_dirs.insert(canonical_dir.clone());
+                        self.required_dirs.insert(canonical_src.clone());
+                        self.declared_path_targets
+                            .insert((lexical_normalize(&src_path), canonical_src.clone()));
                         (
                             vec![(canonical_src, LibraryRootOrigin::LocalSourceOnly)],
                             Vec::new(),
@@ -1180,6 +1352,25 @@ impl MetadataProvider for SourceMetadataProvider {
             }
             ResolvedCoordinate::Git(git) => {
                 let resolved = self.git_resolver.resolve_library(library, git)?;
+                self.required_dirs
+                    .insert(resolved.checkout.checkout_dir.clone());
+                self.required_dirs
+                    .insert(resolved.checkout.library_dir.clone());
+                for root in &resolved.source_roots {
+                    self.required_dirs.insert(root.clone());
+                }
+                let checkout_marker = self
+                    .git_resolver
+                    .checkout_marker_path(&git.url, &resolved.checkout.full_sha);
+                record_file_stamp(&mut self.required_files, checkout_marker);
+                if let Some(tag) = git.tag.as_deref() {
+                    let tag_marker = self.git_resolver.tag_marker_path(
+                        &git.url,
+                        &resolved.checkout.full_sha,
+                        tag,
+                    );
+                    record_file_stamp(&mut self.required_files, tag_marker);
+                }
                 let (roots, edges) = match &resolved.manifest {
                     Some(manifest) => {
                         let roots =
@@ -1210,20 +1401,36 @@ impl MetadataProvider for SourceMetadataProvider {
             }
             ResolvedCoordinate::Maven(maven) => {
                 let pom = self.maven_resolver.fetch_pom(library, &maven.version)?;
+                record_file_stamp(&mut self.required_files, pom.path.clone());
+                if let Some(prov) = &pom.provenance_path {
+                    record_file_stamp(&mut self.required_files, prov.clone());
+                }
                 let effective = self
                     .pom_resolver
                     .resolve_from_cached(&self.maven_resolver, &pom)?;
                 let roots = match effective.packaging {
                     PomPackaging::Jar => {
                         let jar = self.maven_resolver.fetch_jar_for_pom(&pom)?;
+                        record_file_stamp(&mut self.required_files, jar.path.clone());
+                        if let Some(prov) = &jar.provenance_path {
+                            record_file_stamp(&mut self.required_files, prov.clone());
+                        }
                         let extracted = self.maven_resolver.extract_jar_sources(&jar)?;
+                        let extract_marker = self
+                            .maven_resolver
+                            .jar_extractor()
+                            .marker_path_for(&extracted.jar_sha256, extracted.jar_size);
+                        record_file_stamp(&mut self.required_files, extract_marker);
                         match extracted.root {
-                            Some(root) => vec![(
-                                root,
-                                LibraryRootOrigin::MavenJar {
-                                    version: maven.version.clone(),
-                                },
-                            )],
+                            Some(root) => {
+                                self.required_dirs.insert(root.clone());
+                                vec![(
+                                    root,
+                                    LibraryRootOrigin::MavenJar {
+                                        version: maven.version.clone(),
+                                    },
+                                )]
+                            }
                             None => {
                                 self.library_notes.insert(
                                     (library.clone(), coordinate.clone()),
@@ -1273,7 +1480,47 @@ pub fn resolve_manifest_with_options(
     manifest_path: &Path,
     options: &ResolveOptions,
 ) -> Result<ResolvedDependencies, ResolveError> {
+    resolve_manifest_cached(manifest_path, options).map(|outcome| outcome.resolved)
+}
+
+/// Like [`resolve_manifest_with_options`], returning both the resolved
+/// dependencies and whether the persistent resolution cache hit or missed.
+pub fn resolve_manifest_cached(
+    manifest_path: &Path,
+    options: &ResolveOptions,
+) -> Result<ResolvedManifestOutcome, ResolveError> {
     let (canonical_manifest, root_dir) = canonicalize_manifest_path(manifest_path)?;
+    let git_resolver = options.git_resolver();
+    let maven_resolver = options.maven_resolver();
+    let resolution_cache_dir = options.effective_resolution_cache_dir();
+
+    let (slot_key, root_manifest_sha256) = if let Some(cache_dir) = &resolution_cache_dir {
+        let raw_bytes = std::fs::read(&canonical_manifest).map_err(|error| {
+            LocalResolveError::from(LocalResolveErrorKind::Io {
+                path: canonical_manifest.clone(),
+                message: format!("cannot read manifest: {error}"),
+            })
+        })?;
+        let root_sha = sha256::digest(&raw_bytes);
+        let slot = CacheSlotKey {
+            canonical_manifest: canonical_manifest.clone(),
+            aliases: options.aliases.clone(),
+            git_cache_dir: normalize_cache_path(git_resolver.cache_dir()),
+            maven_cache_dir: normalize_cache_path(maven_resolver.cache_dir()),
+            m2_repo_dir: maven_resolver.m2_repo_dir().map(normalize_cache_path),
+            extract_limits: maven_resolver.extract_limits(),
+        };
+        if let Some(cached) = resolution_cache::load_valid(cache_dir, &slot, &root_sha) {
+            return Ok(ResolvedManifestOutcome {
+                resolved: cached,
+                cache_status: ResolutionCacheStatus::Hit,
+            });
+        }
+        (Some(slot), Some(root_sha))
+    } else {
+        (None, None)
+    };
+
     let root_manifest = LibraryManifest::read_with_aliases(&canonical_manifest, &options.aliases)
         .map_err(LocalResolveError::from)?;
     let root_declared = resolve_manifest_source_roots_with_aliases(
@@ -1283,11 +1530,22 @@ pub fn resolve_manifest_with_options(
         &[],
     )?;
 
+    let mut root_local_raw_paths: Vec<(PathBuf, PathBuf)> = Vec::new();
     let root_edges = edges_from_manifest(&root_manifest, |_, local_root| {
-        Ok::<PathBuf, ResolveError>(resolve_local_candidate(&root_dir, local_root))
+        let target = resolve_local_candidate(&root_dir, local_root);
+        root_local_raw_paths.push((
+            lexical_normalize(&root_dir.join(local_root)),
+            target.clone(),
+        ));
+        Ok::<PathBuf, ResolveError>(target)
     })?;
     let root_overrides = overrides_from_manifest(&root_manifest, |_, local_root| {
-        Ok::<PathBuf, ResolveError>(resolve_local_candidate(&root_dir, local_root))
+        let target = resolve_local_candidate(&root_dir, local_root);
+        root_local_raw_paths.push((
+            lexical_normalize(&root_dir.join(local_root)),
+            target.clone(),
+        ));
+        Ok::<PathBuf, ResolveError>(target)
     })?;
     let mut root_pinned_libraries: BTreeSet<LibraryName> =
         root_edges.iter().map(|edge| edge.library.clone()).collect();
@@ -1296,7 +1554,15 @@ pub fn resolve_manifest_with_options(
     for (library, pin) in root_overrides {
         root_spec = root_spec.with_override(library, pin);
     }
-    let mut provider = SourceMetadataProvider::new(options, root_pinned_libraries);
+    let mut provider =
+        SourceMetadataProvider::new(git_resolver, maven_resolver, root_pinned_libraries);
+    for (raw, target) in root_local_raw_paths {
+        provider
+            .local_edge_raw_paths
+            .entry(target)
+            .or_default()
+            .insert(raw);
+    }
     let graph = match dependency_graph::resolve_graph(&root_spec, &mut provider) {
         Ok(graph) => graph,
         Err(graph_err) => {
@@ -1345,6 +1611,11 @@ pub fn resolve_manifest_with_options(
                 (DEFAULT_SOURCE_PATH.to_owned(), true)
             }
         };
+        provider.required_dirs.insert(root.clone());
+        provider.declared_path_targets.insert((
+            lexical_normalize(&root_dir.join(&declared_path)),
+            root.clone(),
+        ));
         let origin = SourceRootOrigin::ProjectManifest {
             manifest: canonical_manifest.clone(),
             declared_path,
@@ -1362,6 +1633,15 @@ pub fn resolve_manifest_with_options(
     }
     let mut library_notes: BTreeMap<LibraryName, LibrarySourceNote> = BTreeMap::new();
     for selected in graph.libraries() {
+        if let ResolvedCoordinate::Local(dir) = &selected.coordinate
+            && let Some(raw_paths) = provider.local_edge_raw_paths.get(dir)
+        {
+            for raw in raw_paths {
+                provider
+                    .declared_path_targets
+                    .insert((raw.clone(), dir.clone()));
+            }
+        }
         let key = (selected.library.clone(), selected.coordinate.clone());
         if let Some(&note) = provider.library_notes.get(&key) {
             library_notes.insert(selected.library.clone(), note);
@@ -1385,7 +1665,7 @@ pub fn resolve_manifest_with_options(
         }
     }
 
-    Ok(ResolvedDependencies {
+    let resolved = ResolvedDependencies {
         root_manifest: canonical_manifest,
         root_dir,
         active_aliases: root_manifest.active_aliases().to_vec(),
@@ -1393,6 +1673,32 @@ pub fn resolve_manifest_with_options(
         source_roots,
         source_root_entries,
         library_notes,
+    };
+
+    if let (Some(cache_dir), Some(slot), Some(root_sha)) =
+        (resolution_cache_dir, slot_key, root_manifest_sha256)
+    {
+        for pom_path in provider.pom_resolver.loaded_pom_paths() {
+            record_file_stamp(&mut provider.required_files, pom_path.clone());
+            let prov = MavenResolver::provenance_path_for(&pom_path);
+            if prov.is_file() {
+                record_file_stamp(&mut provider.required_files, prov);
+            }
+        }
+        let validation = ValidationInputs {
+            root_manifest_sha256: root_sha,
+            local_manifests: provider.local_manifests.into_iter().collect(),
+            absent_local_manifests: provider.absent_local_manifests.into_iter().collect(),
+            declared_path_targets: provider.declared_path_targets.into_iter().collect(),
+            required_dirs: provider.required_dirs.into_iter().collect(),
+            required_files: provider.required_files.into_values().collect(),
+        };
+        resolution_cache::store_best_effort(&cache_dir, &slot, &validation, &resolved);
+    }
+
+    Ok(ResolvedManifestOutcome {
+        resolved,
+        cache_status: ResolutionCacheStatus::Resolved,
     })
 }
 

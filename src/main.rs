@@ -167,7 +167,7 @@ fn optimization_level(
 /// `--macro-memory-limit`, which keeps its default when not given. It is the
 /// only one: a build has no deadline and nothing counts its macro
 /// expansions against a limit.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MacroLimitFlags {
     /// `--macro-memory-limit N`: the macro session heap in bytes.
     memory_limit: Option<usize>,
