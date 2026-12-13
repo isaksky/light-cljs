@@ -37,6 +37,7 @@ pub mod compiler_reader;
 pub mod config_file;
 pub mod core_operations;
 pub mod defines;
+pub mod dependency_graph;
 pub mod dependency_manifest;
 pub mod dev_build;
 pub mod dev_nrepl;
