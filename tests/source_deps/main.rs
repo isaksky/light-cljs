@@ -1,0 +1,9 @@
+//! Tests of source library manifests (`deps.edn`) and source dependency
+//! resolution: one module per concern, linked into a single test binary
+//! (`--test source_deps`).
+
+#[path = "../support/temp_dir.rs"]
+#[allow(dead_code)]
+mod temp_dir;
+
+mod manifest;
