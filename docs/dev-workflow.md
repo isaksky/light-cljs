@@ -605,7 +605,7 @@ Bindings import the package namespace so a connected REPL can use any
 export. A bare require imports a module for its side effects. In both
 cases the CLI leaves package resolution to the host or an external tool.
 
-With [`:esbuild true`](cli.md#javascript-packages-and---esm), the browser
+With [`:bundler :esbuild`](cli.md#javascript-packages-and---esm), the browser
 loader waits for the vendor module before running the first namespace.
 Watch compares the generated imports after a successful compile. A changed
 entry triggers a new bundle and a page reload so all namespaces share the

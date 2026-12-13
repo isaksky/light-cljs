@@ -226,7 +226,7 @@ In `light-cljs.edn`, opt in permanently with `:deps true` or `:deps {:aliases [:
   - **`:exclusions`** — optional vector of qualified library symbols (`:exclusions [vendor/unwanted]`) on any coordinate, scoped to that dependency path rather than global.
 - **Root `:aliases`** — only explicitly selected root aliases are decoded, supporting `:extra-paths`, `:extra-deps`, and `:override-deps`. Inactive JVM aliases (including metadata like `^:replace` or tagged literals) and unrelated top-level keys (such as `:mvn/repos` or tool keys) are ignored. `:deps/prep-lib` is rejected because light-cljs runs no dependency build hooks.
 - **Version selection & conflicts:** explicit root pins in `:deps` (and `:override-deps` in selected root aliases) win over transitive requests and omit transitive dependencies unique to displaced versions. Conflicting transitive coordinates fail with both dependency chains. In Maven POMs, `compile` and `runtime` scopes are followed (`test`, `provided`, and `<optional>true</optional>` are omitted), `org.clojure/clojure` and `org.clojure/clojurescript` are skipped automatically as platform infrastructure, and POM `<build>`/`<plugins>`/`<repositories>` are never executed or contacted.
-- **JavaScript packages:** `deps.edn` never reads `package.json` or installs npm packages. If a source library requires a string package such as `["react" :as react]`, the consuming application supplies it via `:esbuild true`, another bundler (`--esm`), Node, or `globalThis.lightCljsPackages`.
+- **JavaScript packages:** `deps.edn` never reads `package.json` or installs npm packages. If a source library requires a string package such as `["react" :as react]`, the consuming application supplies it via `:bundler :esbuild`, another bundler (`--esm`), Node, or `globalThis.lightCljsPackages`.
 
 ### Caches and offline use
 
@@ -320,8 +320,8 @@ namespace runs when loaded by the Node test runner or the esbuild integration.
 To manage the registry yourself, bundle this entry with your own tools and
 load it before `index.js`. The embedded evaluator still requires a host registry.
 
-For browser builds, run `npm install -D esbuild` and set `:esbuild true` on
-the build or pass `--esbuild` with an output directory. The CLI uses
+For browser builds, run `npm install -D esbuild` and set `:bundler :esbuild` on
+the build or pass `--bundler esbuild` with an output directory. The CLI uses
 `ESBUILD` if set, then the project's `node_modules/.bin/esbuild`, then
 `esbuild` on PATH. It never installs tools. Keep the output directory
 under the project so the module resolver can find its dependencies.
@@ -337,7 +337,7 @@ under the project so the module resolver can find its dependencies.
   The compiler manifest describes the original modules. The bundler runs
   even on a compiler cache hit.
 - `:node-test` uses Node's native module loader in both modes. Omit
-  `:esbuild` for this target.
+  `:bundler` for this target.
 
 See the [React example](../examples/react/README.md) for a complete project.
 

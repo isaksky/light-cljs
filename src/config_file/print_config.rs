@@ -229,7 +229,7 @@ impl ConfigFile {
             Setting::Target,
             Setting::OutputDir,
             Setting::Modules,
-            Setting::Esbuild,
+            Setting::Bundler,
             Setting::NsRegexp,
             Setting::Autorun,
         ]

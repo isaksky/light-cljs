@@ -419,7 +419,7 @@ only in the file, the commands and messages.
 | `:modules` | one module, conventionally `:main`, with at least one root | yes for `:esm`; an error for a test target |
 | `:ns-regexp` | a JavaScript regular expression string selecting the test namespaces | no; test targets only, `"-test$"` by default |
 | `:autorun` | boolean: run the build in Node once it is written | no; `:node-test` only, `false` by default |
-| `:esbuild` | boolean, run [external esbuild](cli.md#javascript-packages-and---esm) for dev packages and browser releases | no, defaults to `false` for `:esm` and `:browser-test`. Omit for `:node-test` |
+| `:bundler` | keyword, currently `:esbuild`, selects the [browser bundler](cli.md#javascript-packages-and---esm) for dev packages and releases | optional for `:esm` and `:browser-test`. Omit for `:node-test`. By default no bundler runs |
 | `:deps` | `true`, `false`, or `{:aliases [:kw ...]}`: per-build or per-mode override of top-level `:deps` | no |
 | `:config` | map of keyword to EDN value | no |
 | `:compiler-options` | map, below | no |

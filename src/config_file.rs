@@ -164,8 +164,8 @@ pub enum Setting {
     /// A `:node-test` build's `:autorun`: run the tests in Node after each
     /// build.
     Autorun,
-    /// Use an external esbuild for browser packages.
-    Esbuild,
+    /// Select the external browser bundler.
+    Bundler,
 }
 
 impl Setting {
@@ -204,7 +204,7 @@ impl Setting {
         Self::ReloadStrategy,
         Self::NsRegexp,
         Self::Autorun,
-        Self::Esbuild,
+        Self::Bundler,
     ];
 
     /// The slot index.
@@ -244,7 +244,7 @@ impl Setting {
             Self::ReloadStrategy => "reload-strategy",
             Self::NsRegexp => "ns-regexp",
             Self::Autorun => "autorun",
-            Self::Esbuild => "esbuild",
+            Self::Bundler => "bundler",
         }
     }
 }
@@ -1424,13 +1424,13 @@ const NREPL: Table = &[("port", Key::Field)];
 const BUILD: Table = &[
     ("autorun", Key::Setting(Setting::Autorun)),
     ("build-options", Key::Map(MapKind::BuildOptions)),
+    ("bundler", Key::Setting(Setting::Bundler)),
     ("closure-defines", Key::Setting(Setting::ClosureDefines)),
     ("compiler-options", Key::Map(MapKind::CompilerOptions)),
     ("config", Key::Setting(Setting::Config)),
     ("deps", Key::Setting(Setting::Deps)),
     ("dev", Key::Mode(BuildMode::Dev)),
     ("devtools", Key::Map(MapKind::Devtools)),
-    ("esbuild", Key::Setting(Setting::Esbuild)),
     ("modules", Key::Setting(Setting::Modules)),
     ("ns-regexp", Key::Setting(Setting::NsRegexp)),
     ("output-dir", Key::Setting(Setting::OutputDir)),
@@ -2200,12 +2200,12 @@ impl Validator {
                 nonempty_string(value),
                 "a JavaScript regular expression string, such as \"-test$\"",
             ),
+            Setting::Bundler => expect(keyword_in(&["esbuild"]), ":esbuild"),
             Setting::Deps => self.deps(value, place),
             Setting::HttpStrict
             | Setting::PseudoNames
             | Setting::ElideAsserts
             | Setting::LoadTests
-            | Setting::Esbuild
             | Setting::Autorun
             | Setting::CljsWarnings => {
                 expect(matches!(value.kind, ValueKind::Boolean(_)), "true or false")

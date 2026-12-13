@@ -109,7 +109,7 @@ fn error_rows() -> Vec<(String, String)> {
     row(
         app(":zzz 1"),
         "light-cljs.edn:7:4: unknown key :zzz in build :app; the keys here are :autorun, \
-         :build-options, :closure-defines, :compiler-options, :config, :deps, :dev, :devtools, :esbuild, :modules, \
+         :build-options, :bundler, :closure-defines, :compiler-options, :config, :deps, :dev, :devtools, :modules, \
          :ns-regexp, :output-dir, :release, :target",
     );
     row(
@@ -118,8 +118,8 @@ fn error_rows() -> Vec<(String, String)> {
          string, such as \"-test$\", got 1",
     );
     row(
-        app(":esbuild :yes"),
-        "light-cljs.edn:7:13: :esbuild of build :app must be true or false, got :yes",
+        app(":bundler :yes"),
+        "light-cljs.edn:7:13: :bundler of build :app must be :esbuild, got :yes",
     );
     row(
         app(":autorun :yes"),
