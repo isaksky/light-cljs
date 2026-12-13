@@ -52,6 +52,7 @@ pub mod generated_names;
 pub mod git_resolver;
 pub mod inference;
 pub mod inlining;
+pub mod jar_extractor;
 mod js_syntax;
 mod layered;
 pub mod library_manifest;

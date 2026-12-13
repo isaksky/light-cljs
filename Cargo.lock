@@ -522,7 +522,9 @@ name = "light-cljs"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "crc32fast",
  "mimalloc",
+ "miniz_oxide",
  "rcgen",
  "rustls",
  "rustls-pki-types",

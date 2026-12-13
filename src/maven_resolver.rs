@@ -30,7 +30,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fmt, fs,
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -44,6 +44,9 @@ use std::{
 use crate::{
     canonical_path,
     git_resolver::DEPS_CACHE_ENV,
+    jar_extractor::{
+        ExtractLimits, ExtractedJar, JarExtractError, JarExtractor, validate_jar_file_structure,
+    },
     library_manifest::{LibraryName, MavenCoordinate},
     sha256::{Fingerprint, Sha256, hex as sha256_hex},
 };
@@ -716,7 +719,7 @@ fn validate_repository_base_url(repo: &MavenRepository) -> Result<&str, MavenRes
 ///
 /// Constructing a `MavenResolver` performs no filesystem I/O and opens no
 /// network connections.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MavenResolver {
     cache_dir: PathBuf,
     m2_repo_dir: Option<PathBuf>,
@@ -725,6 +728,7 @@ pub struct MavenResolver {
     max_artifact_bytes: u64,
     connect_timeout: Duration,
     request_timeout: Duration,
+    extract_limits: ExtractLimits,
 }
 
 impl MavenResolver {
@@ -741,6 +745,7 @@ impl MavenResolver {
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            extract_limits: ExtractLimits::default(),
         }
     }
 
@@ -828,6 +833,27 @@ impl MavenResolver {
         self.connect_timeout = connect;
         self.request_timeout = request;
         self
+    }
+
+    /// Configure JAR source extraction safety limits.
+    pub fn with_extract_limits(mut self, limits: ExtractLimits) -> Self {
+        self.extract_limits = limits;
+        self
+    }
+
+    /// Build a [`JarExtractor`] backed by this resolver's cache directory and
+    /// configured extraction limits.
+    pub fn jar_extractor(&self) -> JarExtractor {
+        JarExtractor::new(self.cache_dir.clone()).with_limits(self.extract_limits)
+    }
+
+    /// Materialize supported sources and resources from a validated JAR
+    /// [`CachedArtifact`] into this resolver's immutable extraction cache.
+    pub fn extract_jar_sources(
+        &self,
+        jar: &CachedArtifact,
+    ) -> Result<ExtractedJar, JarExtractError> {
+        self.jar_extractor().extract_cached_artifact(jar)
     }
 
     pub fn cache_dir(&self) -> &Path {
@@ -2333,614 +2359,7 @@ fn is_xml_name_char(ch: char) -> bool {
 }
 
 fn validate_jar_file(path: &Path) -> Result<(), String> {
-    const LOCAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
-    const CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
-    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
-    const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
-    const MIN_EOCD_LEN: u64 = 22;
-    const MAX_EOCD_SEARCH: u64 = MIN_EOCD_LEN + 65_535;
-    const ZIP64_LOCATOR_LEN: u64 = 20;
-    const MIN_ZIP64_EOCD_LEN: u64 = 56;
-    const CENTRAL_HEADER_FIXED_LEN: u64 = 46;
-    const LOCAL_HEADER_FIXED_LEN: u64 = 30;
-    const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
-    const METHOD_STORE: u16 = 0;
-    const ENTRY_BATCH_SIZE: usize = 512;
-
-    let mut file =
-        fs::File::open(path).map_err(|error| format!("cannot open JAR file: {error}"))?;
-    let file_len = file
-        .metadata()
-        .map_err(|error| format!("cannot stat JAR file: {error}"))?
-        .len();
-    if file_len < MIN_EOCD_LEN {
-        return Err(format!(
-            "JAR archive is too small ({file_len} bytes; minimum ZIP size is {MIN_EOCD_LEN} bytes)"
-        ));
-    }
-
-    let mut lead = [0u8; 4];
-    file.read_exact(&mut lead)
-        .map_err(|error| format!("cannot read JAR header: {error}"))?;
-    if lead != LOCAL_HEADER_SIG && lead != EOCD_SIG && lead != ZIP64_EOCD_SIG {
-        return Err("JAR file does not start with a valid ZIP signature".to_owned());
-    }
-
-    let tail_len = file_len.min(MAX_EOCD_SEARCH) as usize;
-    let tail_start = file_len - tail_len as u64;
-    file.seek(SeekFrom::Start(tail_start))
-        .map_err(|error| format!("cannot seek JAR trailer: {error}"))?;
-    let mut tail = vec![0u8; tail_len];
-    file.read_exact(&mut tail)
-        .map_err(|error| format!("cannot read JAR trailer: {error}"))?;
-
-    // Locate the End of Central Directory (EOCD) record from the back whose
-    // comment length reaches the exact end of the file.
-    let mut found_eocd = None;
-    let mut pos = tail_len - MIN_EOCD_LEN as usize;
-    loop {
-        if tail[pos..pos + 4] == EOCD_SIG {
-            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
-            if pos + MIN_EOCD_LEN as usize + comment_len == tail_len {
-                found_eocd = Some(pos);
-                break;
-            }
-        }
-        if pos == 0 {
-            break;
-        }
-        pos -= 1;
-    }
-
-    let Some(eocd_rel) = found_eocd else {
-        return Err(
-            "JAR archive is missing a valid ZIP End of Central Directory record".to_owned(),
-        );
-    };
-
-    let eocd = &tail[eocd_rel..eocd_rel + MIN_EOCD_LEN as usize];
-    let eocd_offset = tail_start + eocd_rel as u64;
-    let disk_num = u16::from_le_bytes([eocd[4], eocd[5]]);
-    let cd_disk = u16::from_le_bytes([eocd[6], eocd[7]]);
-    let entries_on_disk = u16::from_le_bytes([eocd[8], eocd[9]]);
-    let total_entries_16 = u16::from_le_bytes([eocd[10], eocd[11]]);
-    let cd_size_32 = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
-    let cd_offset_32 = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
-
-    let needs_zip64 = disk_num == u16::MAX
-        || cd_disk == u16::MAX
-        || entries_on_disk == u16::MAX
-        || total_entries_16 == u16::MAX
-        || cd_size_32 == u32::MAX
-        || cd_offset_32 == u32::MAX;
-
-    let mut has_zip64_locator = false;
-    let mut locator_buf = [0u8; ZIP64_LOCATOR_LEN as usize];
-    if needs_zip64 {
-        if eocd_offset < ZIP64_LOCATOR_LEN {
-            return Err("ZIP64 JAR archive is missing its ZIP64 EOCD locator".to_owned());
-        }
-        file.seek(SeekFrom::Start(eocd_offset - ZIP64_LOCATOR_LEN))
-            .map_err(|error| format!("cannot seek ZIP64 locator: {error}"))?;
-        file.read_exact(&mut locator_buf)
-            .map_err(|error| format!("cannot read ZIP64 locator: {error}"))?;
-        if locator_buf[0..4] != ZIP64_LOCATOR_SIG {
-            return Err("ZIP64 JAR archive has an invalid ZIP64 EOCD locator".to_owned());
-        }
-        has_zip64_locator = true;
-    } else if eocd_offset >= ZIP64_LOCATOR_LEN {
-        let std_cd_end = (cd_offset_32 as u64).checked_add(cd_size_32 as u64);
-        if std_cd_end.is_some_and(|end| end < eocd_offset) {
-            file.seek(SeekFrom::Start(eocd_offset - ZIP64_LOCATOR_LEN))
-                .map_err(|error| format!("cannot seek ZIP64 locator: {error}"))?;
-            file.read_exact(&mut locator_buf)
-                .map_err(|error| format!("cannot read ZIP64 locator: {error}"))?;
-            if locator_buf[0..4] == ZIP64_LOCATOR_SIG {
-                has_zip64_locator = true;
-            }
-        }
-    }
-
-    let (total_entries, cd_size, cd_offset, cd_limit) = if has_zip64_locator {
-        let locator_offset = eocd_offset - ZIP64_LOCATOR_LEN;
-        let locator_disk = u32::from_le_bytes(locator_buf[4..8].try_into().unwrap());
-        let zip64_eocd_offset = u64::from_le_bytes(locator_buf[8..16].try_into().unwrap());
-        let total_disks = u32::from_le_bytes(locator_buf[16..20].try_into().unwrap());
-        if locator_disk != 0 || total_disks != 1 {
-            return Err("multi-disk ZIP64 archives are not valid Maven JARs".to_owned());
-        }
-        let Some(min_z64_end) = zip64_eocd_offset.checked_add(MIN_ZIP64_EOCD_LEN) else {
-            return Err("ZIP64 EOCD offset overflows".to_owned());
-        };
-        if min_z64_end > locator_offset {
-            return Err("ZIP64 EOCD record extends past its ZIP64 EOCD locator".to_owned());
-        }
-        file.seek(SeekFrom::Start(zip64_eocd_offset))
-            .map_err(|error| format!("cannot seek ZIP64 EOCD record: {error}"))?;
-        let mut z64 = [0u8; MIN_ZIP64_EOCD_LEN as usize];
-        file.read_exact(&mut z64)
-            .map_err(|error| format!("cannot read ZIP64 EOCD record: {error}"))?;
-        if z64[0..4] != ZIP64_EOCD_SIG {
-            return Err("ZIP64 JAR archive has an invalid ZIP64 EOCD signature".to_owned());
-        }
-        let record_size = u64::from_le_bytes(z64[4..12].try_into().unwrap());
-        if record_size < MIN_ZIP64_EOCD_LEN - 12 {
-            return Err("ZIP64 EOCD record size is smaller than the fixed header".to_owned());
-        }
-        let Some(z64_end) = zip64_eocd_offset
-            .checked_add(12)
-            .and_then(|v| v.checked_add(record_size))
-        else {
-            return Err("ZIP64 EOCD record size overflows".to_owned());
-        };
-        if z64_end > locator_offset {
-            return Err("ZIP64 EOCD record extends past its ZIP64 EOCD locator".to_owned());
-        }
-        let z64_disk = u32::from_le_bytes(z64[16..20].try_into().unwrap());
-        let z64_cd_disk = u32::from_le_bytes(z64[20..24].try_into().unwrap());
-        let z64_entries_on_disk = u64::from_le_bytes(z64[24..32].try_into().unwrap());
-        let z64_total_entries = u64::from_le_bytes(z64[32..40].try_into().unwrap());
-        let z64_cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
-        let z64_cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
-
-        if z64_disk != 0 || z64_cd_disk != 0 {
-            return Err("multi-disk ZIP64 archives are not valid Maven JARs".to_owned());
-        }
-        if z64_entries_on_disk != z64_total_entries {
-            return Err("ZIP64 EOCD entry counts do not match".to_owned());
-        }
-        if (disk_num != u16::MAX && disk_num != 0) || (cd_disk != u16::MAX && cd_disk != 0) {
-            return Err("multi-disk ZIP64 archives are not valid Maven JARs".to_owned());
-        }
-        if (entries_on_disk != u16::MAX && z64_entries_on_disk != entries_on_disk as u64)
-            || (total_entries_16 != u16::MAX && z64_total_entries != total_entries_16 as u64)
-            || (cd_size_32 != u32::MAX && z64_cd_size != cd_size_32 as u64)
-            || (cd_offset_32 != u32::MAX && z64_cd_offset != cd_offset_32 as u64)
-        {
-            return Err("ZIP64 EOCD disagrees with standard ZIP EOCD fields".to_owned());
-        }
-
-        (
-            z64_total_entries,
-            z64_cd_size,
-            z64_cd_offset,
-            zip64_eocd_offset,
-        )
-    } else {
-        if disk_num != 0 || cd_disk != 0 {
-            return Err("multi-disk ZIP archives are not valid Maven JARs".to_owned());
-        }
-        if entries_on_disk != total_entries_16 {
-            return Err("ZIP EOCD entry counts do not match".to_owned());
-        }
-        (
-            total_entries_16 as u64,
-            cd_size_32 as u64,
-            cd_offset_32 as u64,
-            eocd_offset,
-        )
-    };
-
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .ok_or_else(|| "JAR central directory range overflows".to_owned())?;
-    if cd_end > cd_limit {
-        return Err("JAR central directory extends past End of Central Directory".to_owned());
-    }
-    if total_entries == 0 {
-        if cd_size != 0 || cd_offset != 0 || cd_limit != 0 {
-            return Err(
-                "JAR declares zero entries with unexpected directory or prefix data".to_owned(),
-            );
-        }
-        return Ok(());
-    }
-    let Some(min_cd_bytes) = total_entries.checked_mul(CENTRAL_HEADER_FIXED_LEN) else {
-        return Err("JAR central directory entry count overflows".to_owned());
-    };
-    if cd_size < min_cd_bytes {
-        return Err("JAR central directory is smaller than its declared entry count".to_owned());
-    }
-
-    struct CentralDirEntry {
-        local_header_offset: u64,
-        comp_size: u64,
-        uncomp_size: u64,
-        crc32: u32,
-        method: u16,
-        name: Vec<u8>,
-    }
-
-    let mut cd_cursor = cd_offset;
-    let mut entries_read = 0u64;
-    let mut batch: Vec<CentralDirEntry> =
-        Vec::with_capacity(total_entries.min(ENTRY_BATCH_SIZE as u64) as usize);
-    let mut extra_buf: Vec<u8> = Vec::new();
-    let mut comment_buf: Vec<u8> = Vec::new();
-    let mut local_name_buf: Vec<u8> = Vec::new();
-    let mut local_extra_buf: Vec<u8> = Vec::new();
-
-    while entries_read < total_entries {
-        batch.clear();
-        let to_read = (total_entries - entries_read).min(ENTRY_BATCH_SIZE as u64) as usize;
-
-        file.seek(SeekFrom::Start(cd_cursor))
-            .map_err(|error| format!("cannot seek JAR central directory: {error}"))?;
-        {
-            let mut reader = BufReader::new(&mut file);
-            for _ in 0..to_read {
-                let Some(header_end) = cd_cursor.checked_add(CENTRAL_HEADER_FIXED_LEN) else {
-                    return Err("JAR central directory offset overflows".to_owned());
-                };
-                if header_end > cd_end {
-                    return Err(
-                        "JAR central directory is truncated before all declared entries".to_owned(),
-                    );
-                }
-
-                let mut hdr = [0u8; CENTRAL_HEADER_FIXED_LEN as usize];
-                reader.read_exact(&mut hdr).map_err(|error| {
-                    format!("cannot read JAR central directory header: {error}")
-                })?;
-                if hdr[0..4] != CENTRAL_HEADER_SIG {
-                    return Err(
-                        "JAR central directory entry does not start with a valid ZIP header"
-                            .to_owned(),
-                    );
-                }
-
-                let method = u16::from_le_bytes([hdr[10], hdr[11]]);
-                let crc32 = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-                let comp_size_32 = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
-                let uncomp_size_32 = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-                let name_len = u16::from_le_bytes([hdr[28], hdr[29]]);
-                let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]);
-                let comment_len = u16::from_le_bytes([hdr[32], hdr[33]]);
-                let disk_start_16 = u16::from_le_bytes([hdr[34], hdr[35]]);
-                let local_offset_32 = u32::from_le_bytes([hdr[42], hdr[43], hdr[44], hdr[45]]);
-
-                let record_len = CENTRAL_HEADER_FIXED_LEN
-                    + name_len as u64
-                    + extra_len as u64
-                    + comment_len as u64;
-                let Some(record_end) = cd_cursor.checked_add(record_len) else {
-                    return Err("JAR central directory entry size overflows".to_owned());
-                };
-                if record_end > cd_end {
-                    return Err(
-                        "JAR central directory entry extends past central directory bounds"
-                            .to_owned(),
-                    );
-                }
-
-                let mut name = vec![0u8; name_len as usize];
-                reader
-                    .read_exact(&mut name)
-                    .map_err(|error| format!("cannot read JAR entry filename: {error}"))?;
-
-                extra_buf.resize(extra_len as usize, 0);
-                reader
-                    .read_exact(&mut extra_buf)
-                    .map_err(|error| format!("cannot read JAR entry extra field: {error}"))?;
-
-                if comment_len > 0 {
-                    comment_buf.resize(comment_len as usize, 0);
-                    reader
-                        .read_exact(&mut comment_buf)
-                        .map_err(|error| format!("cannot read JAR entry comment: {error}"))?;
-                }
-
-                let (uncomp_size, comp_size, local_header_offset, disk_start) =
-                    resolve_central_zip64_fields(
-                        &extra_buf,
-                        uncomp_size_32,
-                        comp_size_32,
-                        local_offset_32,
-                        disk_start_16,
-                    )?;
-                if disk_start != 0 {
-                    return Err("multi-disk ZIP entry is not valid in a Maven JAR".to_owned());
-                }
-                if method == METHOD_STORE && comp_size != uncomp_size {
-                    return Err(
-                        "JAR stored entry has mismatched compressed and uncompressed sizes"
-                            .to_owned(),
-                    );
-                }
-
-                cd_cursor = record_end;
-                entries_read += 1;
-                batch.push(CentralDirEntry {
-                    local_header_offset,
-                    comp_size,
-                    uncomp_size,
-                    crc32,
-                    method,
-                    name,
-                });
-            }
-        }
-
-        // Validate every referenced local file header and compressed data range.
-        for entry in &batch {
-            let Some(local_fixed_end) = entry
-                .local_header_offset
-                .checked_add(LOCAL_HEADER_FIXED_LEN)
-            else {
-                return Err("JAR entry local header offset overflows".to_owned());
-            };
-            if local_fixed_end > cd_offset {
-                return Err(
-                    "JAR central directory entry points past local file data range".to_owned(),
-                );
-            }
-
-            file.seek(SeekFrom::Start(entry.local_header_offset))
-                .map_err(|error| format!("cannot seek JAR local file header: {error}"))?;
-            let mut lhdr = [0u8; LOCAL_HEADER_FIXED_LEN as usize];
-            file.read_exact(&mut lhdr)
-                .map_err(|error| format!("cannot read JAR local file header: {error}"))?;
-            if lhdr[0..4] != LOCAL_HEADER_SIG {
-                return Err("JAR entry does not point to a valid ZIP local file header".to_owned());
-            }
-
-            let local_flags = u16::from_le_bytes([lhdr[6], lhdr[7]]);
-            let local_method = u16::from_le_bytes([lhdr[8], lhdr[9]]);
-            let local_crc32 = u32::from_le_bytes([lhdr[14], lhdr[15], lhdr[16], lhdr[17]]);
-            let local_comp_32 = u32::from_le_bytes([lhdr[18], lhdr[19], lhdr[20], lhdr[21]]);
-            let local_uncomp_32 = u32::from_le_bytes([lhdr[22], lhdr[23], lhdr[24], lhdr[25]]);
-            let local_name_len = u16::from_le_bytes([lhdr[26], lhdr[27]]);
-            let local_extra_len = u16::from_le_bytes([lhdr[28], lhdr[29]]);
-
-            if local_method != entry.method {
-                return Err(
-                    "JAR local file header compression method disagrees with central directory"
-                        .to_owned(),
-                );
-            }
-            if local_name_len as usize != entry.name.len() {
-                return Err(
-                    "JAR local file header filename length disagrees with central directory"
-                        .to_owned(),
-                );
-            }
-
-            let Some(local_header_end) = local_fixed_end
-                .checked_add(local_name_len as u64)
-                .and_then(|v| v.checked_add(local_extra_len as u64))
-            else {
-                return Err("JAR local file header range overflows".to_owned());
-            };
-            if local_header_end > cd_offset {
-                return Err("JAR local file header extends past local file data range".to_owned());
-            }
-
-            let Some(data_end) = local_header_end.checked_add(entry.comp_size) else {
-                return Err("JAR entry compressed data range overflows".to_owned());
-            };
-            if data_end > cd_offset {
-                return Err(
-                    "JAR entry compressed data extends past local file data range".to_owned(),
-                );
-            }
-
-            local_name_buf.resize(local_name_len as usize, 0);
-            file.read_exact(&mut local_name_buf)
-                .map_err(|error| format!("cannot read JAR local header filename: {error}"))?;
-            if local_name_buf != entry.name {
-                return Err(
-                    "JAR local file header filename disagrees with central directory".to_owned(),
-                );
-            }
-
-            local_extra_buf.resize(local_extra_len as usize, 0);
-            if local_extra_len > 0 {
-                file.read_exact(&mut local_extra_buf).map_err(|error| {
-                    format!("cannot read JAR local header extra field: {error}")
-                })?;
-            }
-
-            if local_flags & FLAG_DATA_DESCRIPTOR != 0 {
-                validate_zip_extra_framing(&local_extra_buf)?;
-                let min_dd_len =
-                    if entry.comp_size >= u32::MAX as u64 || entry.uncomp_size >= u32::MAX as u64 {
-                        20u64
-                    } else {
-                        12u64
-                    };
-                let Some(dd_end) = data_end.checked_add(min_dd_len) else {
-                    return Err("JAR entry data descriptor range overflows".to_owned());
-                };
-                if dd_end > cd_offset {
-                    return Err(
-                        "JAR entry data descriptor extends past local file data range".to_owned(),
-                    );
-                }
-            } else {
-                if local_crc32 != entry.crc32 {
-                    return Err(
-                        "JAR local file header CRC-32 disagrees with central directory".to_owned(),
-                    );
-                }
-                let (local_uncomp, local_comp) =
-                    resolve_local_zip64_sizes(&local_extra_buf, local_uncomp_32, local_comp_32)?;
-                if local_comp != entry.comp_size || local_uncomp != entry.uncomp_size {
-                    return Err(
-                        "JAR local file header size disagrees with central directory".to_owned(),
-                    );
-                }
-            }
-        }
-    }
-
-    if cd_cursor != cd_end {
-        return Err(
-            "JAR central directory has trailing unparsed bytes after declared entries".to_owned(),
-        );
-    }
-
-    Ok(())
-}
-
-fn find_zip64_extra(extra: &[u8]) -> Result<Option<&[u8]>, String> {
-    const ZIP64_EXTRA_ID: u16 = 0x0001;
-
-    let mut pos = 0usize;
-    let mut zip64_data = None;
-    while pos < extra.len() {
-        if pos + 4 > extra.len() {
-            return Err("JAR ZIP extra field header is truncated".to_owned());
-        }
-        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
-        let field_len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
-        let data_start = pos + 4;
-        let Some(data_end) = data_start.checked_add(field_len) else {
-            return Err("JAR ZIP extra field length overflows".to_owned());
-        };
-        if data_end > extra.len() {
-            return Err("JAR ZIP extra field data is truncated".to_owned());
-        }
-        if header_id == ZIP64_EXTRA_ID && zip64_data.is_none() {
-            zip64_data = Some(&extra[data_start..data_end]);
-        }
-        pos = data_end;
-    }
-    Ok(zip64_data)
-}
-
-fn validate_zip_extra_framing(extra: &[u8]) -> Result<(), String> {
-    let _ = find_zip64_extra(extra)?;
-    Ok(())
-}
-
-fn resolve_central_zip64_fields(
-    extra: &[u8],
-    uncomp_size_32: u32,
-    comp_size_32: u32,
-    local_offset_32: u32,
-    disk_start_16: u16,
-) -> Result<(u64, u64, u64, u32), String> {
-    let zip64_data = find_zip64_extra(extra)?;
-
-    let need_uncomp = uncomp_size_32 == u32::MAX;
-    let need_comp = comp_size_32 == u32::MAX;
-    let need_offset = local_offset_32 == u32::MAX;
-    let need_disk = disk_start_16 == u16::MAX;
-
-    if !(need_uncomp || need_comp || need_offset || need_disk) {
-        return Ok((
-            uncomp_size_32 as u64,
-            comp_size_32 as u64,
-            local_offset_32 as u64,
-            disk_start_16 as u32,
-        ));
-    }
-
-    let Some(z64) = zip64_data else {
-        return Err(
-            "JAR central directory entry uses ZIP64 sentinel without a ZIP64 extra field"
-                .to_owned(),
-        );
-    };
-
-    let mut cursor = 0usize;
-    let uncomp_size = if need_uncomp {
-        if cursor + 8 > z64.len() {
-            return Err("JAR ZIP64 extra field is missing uncompressed size".to_owned());
-        }
-        let val = u64::from_le_bytes(z64[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        val
-    } else {
-        uncomp_size_32 as u64
-    };
-    let comp_size = if need_comp {
-        if cursor + 8 > z64.len() {
-            return Err("JAR ZIP64 extra field is missing compressed size".to_owned());
-        }
-        let val = u64::from_le_bytes(z64[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        val
-    } else {
-        comp_size_32 as u64
-    };
-    let local_offset = if need_offset {
-        if cursor + 8 > z64.len() {
-            return Err("JAR ZIP64 extra field is missing local header offset".to_owned());
-        }
-        let val = u64::from_le_bytes(z64[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        val
-    } else {
-        local_offset_32 as u64
-    };
-    let disk_start = if need_disk {
-        if cursor + 4 > z64.len() {
-            return Err("JAR ZIP64 extra field is missing disk start number".to_owned());
-        }
-        u32::from_le_bytes(z64[cursor..cursor + 4].try_into().unwrap())
-    } else {
-        disk_start_16 as u32
-    };
-
-    Ok((uncomp_size, comp_size, local_offset, disk_start))
-}
-
-fn resolve_local_zip64_sizes(
-    extra: &[u8],
-    uncomp_size_32: u32,
-    comp_size_32: u32,
-) -> Result<(u64, u64), String> {
-    let zip64_data = find_zip64_extra(extra)?;
-
-    let need_uncomp = uncomp_size_32 == u32::MAX;
-    let need_comp = comp_size_32 == u32::MAX;
-    if !(need_uncomp || need_comp) {
-        return Ok((uncomp_size_32 as u64, comp_size_32 as u64));
-    }
-
-    let Some(z64) = zip64_data else {
-        return Err(
-            "JAR local file header uses ZIP64 sentinel without a ZIP64 extra field".to_owned(),
-        );
-    };
-
-    // Per APPNOTE 4.5.3, local header ZIP64 extra fields include both
-    // uncompressed and compressed sizes (16 bytes) whenever either uses the
-    // 0xFFFFFFFF sentinel. Accept a single 8-byte value if only one sentinel
-    // was set by a non-strict encoder.
-    if need_uncomp && need_comp {
-        if z64.len() < 16 {
-            return Err("JAR local ZIP64 extra field is truncated".to_owned());
-        }
-        let uncomp = u64::from_le_bytes(z64[0..8].try_into().unwrap());
-        let comp = u64::from_le_bytes(z64[8..16].try_into().unwrap());
-        Ok((uncomp, comp))
-    } else if z64.len() >= 16 {
-        let uncomp = u64::from_le_bytes(z64[0..8].try_into().unwrap());
-        let comp = u64::from_le_bytes(z64[8..16].try_into().unwrap());
-        Ok((
-            if need_uncomp {
-                uncomp
-            } else {
-                uncomp_size_32 as u64
-            },
-            if need_comp { comp } else { comp_size_32 as u64 },
-        ))
-    } else if z64.len() >= 8 {
-        let val = u64::from_le_bytes(z64[0..8].try_into().unwrap());
-        Ok((
-            if need_uncomp {
-                val
-            } else {
-                uncomp_size_32 as u64
-            },
-            if need_comp { val } else { comp_size_32 as u64 },
-        ))
-    } else {
-        Err("JAR local ZIP64 extra field is truncated".to_owned())
-    }
+    validate_jar_file_structure(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -3397,6 +2816,7 @@ fn cleanup_stale_temps(dir: &Path, filename: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jar_extractor::{resolve_central_zip64_fields, resolve_local_zip64_sizes};
 
     fn lib(name: &str) -> LibraryName {
         LibraryName::parse(name).expect("valid library name")

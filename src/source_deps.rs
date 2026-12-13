@@ -1,5 +1,6 @@
-//! Opt-in source dependency activation, graph-backed local and pinned Git
-//! resolution, and deterministic source-root merging shared across CLI commands.
+//! Opt-in source dependency activation, graph-backed local, pinned Git, and
+//! Maven JAR resolution, and deterministic source-root merging shared across
+//! CLI commands.
 //!
 //! Dependency resolution never activates implicitly just because a `deps.edn`
 //! file is present. Callers combine project configuration (`:deps true` in
@@ -25,11 +26,13 @@ use crate::{
         GitResolveError, GitResolveErrorKind, GitResolver, check_confined_relative_candidate,
         resolve_confined_manifest_source_roots,
     },
+    jar_extractor::JarExtractError,
     library_manifest::{DEFAULT_SOURCE_PATH, FILE_NAME, LibraryManifest, LibraryName},
     local_resolver::{
         LibraryOwner, LocalResolveError, LocalResolveErrorKind, canonicalize_manifest_path,
         resolve_manifest_source_roots,
     },
+    maven_resolver::{MavenResolveError, MavenResolver},
 };
 
 /// CLI dependency-resolution flags shared across commands (`--deps`,
@@ -236,7 +239,7 @@ impl ResolvedDependencies {
 }
 
 /// Options controlling external source dependency resolution (such as an
-/// isolated cache directory or custom Git executable).
+/// isolated cache directory, custom Git executable, or Maven resolver).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResolveOptions {
     /// Override the Git dependency cache directory (`<dir>/v1/...`). When
@@ -244,6 +247,10 @@ pub struct ResolveOptions {
     pub git_cache_dir: Option<PathBuf>,
     /// Override the `git` executable invoked on Git cache misses.
     pub git_program: Option<OsString>,
+    /// Override the Maven artifact resolver (isolated cache directory, `~/.m2`
+    /// repository, remote repositories, TLS roots, and JAR extraction limits).
+    /// When `None`, uses [`MavenResolver::from_env`].
+    pub maven_resolver: Option<MavenResolver>,
 }
 
 impl ResolveOptions {
@@ -261,6 +268,11 @@ impl ResolveOptions {
         self
     }
 
+    pub fn with_maven_resolver(mut self, resolver: MavenResolver) -> Self {
+        self.maven_resolver = Some(resolver);
+        self
+    }
+
     fn git_resolver(&self) -> GitResolver {
         let resolver = match &self.git_cache_dir {
             Some(dir) => GitResolver::new(dir),
@@ -271,6 +283,13 @@ impl ResolveOptions {
             None => resolver,
         }
     }
+
+    fn maven_resolver(&self) -> MavenResolver {
+        match &self.maven_resolver {
+            Some(resolver) => resolver.clone(),
+            None => MavenResolver::from_env(),
+        }
+    }
 }
 
 /// Error returned while loading metadata for a selected coordinate during
@@ -279,6 +298,8 @@ impl ResolveOptions {
 pub enum MetadataLoadError {
     Local(LocalResolveError),
     Git(GitResolveError),
+    Maven(MavenResolveError),
+    JarExtract(JarExtractError),
     MissingLocalRoot(PathBuf),
     LocalRootNotDirectory(PathBuf),
     MissingSourceOnlySrc {
@@ -295,6 +316,8 @@ impl fmt::Display for MetadataLoadError {
         match self {
             Self::Local(error) => error.fmt(f),
             Self::Git(error) => error.fmt(f),
+            Self::Maven(error) => error.fmt(f),
+            Self::JarExtract(error) => error.fmt(f),
             Self::MissingLocalRoot(path) => {
                 write!(
                     f,
@@ -339,6 +362,18 @@ impl From<LocalResolveError> for MetadataLoadError {
 impl From<GitResolveError> for MetadataLoadError {
     fn from(error: GitResolveError) -> Self {
         Self::Git(error)
+    }
+}
+
+impl From<MavenResolveError> for MetadataLoadError {
+    fn from(error: MavenResolveError) -> Self {
+        Self::Maven(error)
+    }
+}
+
+impl From<JarExtractError> for MetadataLoadError {
+    fn from(error: JarExtractError) -> Self {
+        Self::JarExtract(error)
     }
 }
 
@@ -387,6 +422,7 @@ struct CachedLocalMetadata {
 
 struct SourceMetadataProvider {
     git_resolver: GitResolver,
+    maven_resolver: MavenResolver,
     /// Libraries pinned directly by the root application manifest.
     root_pinned_libraries: BTreeSet<LibraryName>,
     /// Cached canonical source roots for each loaded `(library, coordinate)`.
@@ -408,6 +444,7 @@ impl SourceMetadataProvider {
     fn new(options: &ResolveOptions, root_pinned_libraries: BTreeSet<LibraryName>) -> Self {
         Self {
             git_resolver: options.git_resolver(),
+            maven_resolver: options.maven_resolver(),
             root_pinned_libraries,
             selected_roots: BTreeMap::new(),
             local_cache: BTreeMap::new(),
@@ -725,10 +762,11 @@ impl MetadataProvider for SourceMetadataProvider {
                 };
                 (resolved.source_roots, edges)
             }
-            other @ ResolvedCoordinate::Maven(_) => {
-                return Err(MetadataLoadError::UnsupportedCoordinate {
-                    coordinate: other.clone(),
-                });
+            ResolvedCoordinate::Maven(maven) => {
+                let release = self.maven_resolver.resolve_release(library, maven)?;
+                let extracted = self.maven_resolver.extract_jar_sources(&release.jar)?;
+                let roots = extracted.root.into_iter().collect();
+                (roots, Vec::new())
             }
         };
 

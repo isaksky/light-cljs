@@ -13,9 +13,10 @@ use std::{
 use light_cljs::{
     canonical_path,
     config_file::{ConfigFile, Setting},
+    maven_resolver::MavenResolver,
     source_deps::{
-        Activation, DepsFlag, merge_source_roots, resolve_and_merge_roots, resolve_manifest,
-        select_activation,
+        Activation, DepsFlag, ResolveOptions, merge_source_roots, resolve_and_merge_roots,
+        resolve_manifest, resolve_manifest_with_options, select_activation,
     },
 };
 
@@ -349,14 +350,22 @@ fn resolve_manifest_applies_graph_pins_exclusions_conflicts_and_cycles() {
         "{conflict_err}"
     );
 
-    // 3) Unexcluded Maven coordinate reports clear unsupported error.
+    // 3) Unexcluded missing Maven coordinate reports a clear offline not-found error.
     let maven_manifest = root.join("app-maven/deps.edn");
     write_file(
         &maven_manifest,
         "{:paths [] :deps {vendor/widgets {:mvn/version \"1.2.3\"}}}\n",
     );
-    let maven_err = resolve_manifest(&maven_manifest).unwrap_err().to_string();
-    assert!(maven_err.contains("Maven coordinate"), "{maven_err}");
+    let offline_maven = ResolveOptions::new().with_maven_resolver(
+        MavenResolver::new(root.join("maven-cache")).with_repositories(vec![]),
+    );
+    let maven_err = resolve_manifest_with_options(&maven_manifest, &offline_maven)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        maven_err.contains("Maven pom artifact for vendor/widgets 1.2.3 was not found"),
+        "{maven_err}"
+    );
 
     // 4) Cycle back to project directory is rejected.
     let cycle_manifest = root.join("app-cycle/deps.edn");
