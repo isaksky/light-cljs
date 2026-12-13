@@ -919,6 +919,24 @@ impl MavenResolver {
         self.fetch_artifact_with_preferred_repo(library, version, kind, None)
     }
 
+    /// Fetch or reuse the JAR file corresponding to an already-resolved POM,
+    /// preferring the repository that served the POM.
+    pub fn fetch_jar_for_pom(
+        &self,
+        pom: &CachedArtifact,
+    ) -> Result<CachedArtifact, MavenResolveError> {
+        let preferred_repo = match &pom.provenance.origin {
+            ArtifactOrigin::Remote { repository, .. } => Some(repository.as_str()),
+            ArtifactOrigin::LocalM2 { .. } => None,
+        };
+        self.fetch_artifact_with_preferred_repo(
+            &pom.provenance.library,
+            &pom.provenance.version,
+            MavenArtifactKind::Jar,
+            preferred_repo,
+        )
+    }
+
     /// Resolve both the POM and JAR for an exact [`MavenCoordinate`].
     pub fn resolve_release(
         &self,
@@ -926,16 +944,7 @@ impl MavenResolver {
         coordinate: &MavenCoordinate,
     ) -> Result<ResolvedMavenRelease, MavenResolveError> {
         let pom = self.fetch_pom(library, &coordinate.version)?;
-        let preferred_repo = match &pom.provenance.origin {
-            ArtifactOrigin::Remote { repository, .. } => Some(repository.as_str()),
-            ArtifactOrigin::LocalM2 { .. } => None,
-        };
-        let jar = self.fetch_artifact_with_preferred_repo(
-            library,
-            &coordinate.version,
-            MavenArtifactKind::Jar,
-            preferred_repo,
-        )?;
+        let jar = self.fetch_jar_for_pom(&pom)?;
         Ok(ResolvedMavenRelease {
             library: library.clone(),
             version: coordinate.version.clone(),

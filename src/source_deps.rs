@@ -32,6 +32,7 @@ use crate::{
         LibraryOwner, LocalResolveError, LocalResolveErrorKind, canonicalize_manifest_path,
         resolve_manifest_source_roots,
     },
+    maven_pom::{PomError, PomPackaging, PomResolver},
     maven_resolver::{MavenResolveError, MavenResolver},
 };
 
@@ -299,6 +300,7 @@ pub enum MetadataLoadError {
     Local(LocalResolveError),
     Git(GitResolveError),
     Maven(MavenResolveError),
+    Pom(PomError),
     JarExtract(JarExtractError),
     MissingLocalRoot(PathBuf),
     LocalRootNotDirectory(PathBuf),
@@ -317,6 +319,7 @@ impl fmt::Display for MetadataLoadError {
             Self::Local(error) => error.fmt(f),
             Self::Git(error) => error.fmt(f),
             Self::Maven(error) => error.fmt(f),
+            Self::Pom(error) => error.fmt(f),
             Self::JarExtract(error) => error.fmt(f),
             Self::MissingLocalRoot(path) => {
                 write!(
@@ -368,6 +371,12 @@ impl From<GitResolveError> for MetadataLoadError {
 impl From<MavenResolveError> for MetadataLoadError {
     fn from(error: MavenResolveError) -> Self {
         Self::Maven(error)
+    }
+}
+
+impl From<PomError> for MetadataLoadError {
+    fn from(error: PomError) -> Self {
+        Self::Pom(error)
     }
 }
 
@@ -423,6 +432,7 @@ struct CachedLocalMetadata {
 struct SourceMetadataProvider {
     git_resolver: GitResolver,
     maven_resolver: MavenResolver,
+    pom_resolver: PomResolver,
     /// Libraries pinned directly by the root application manifest.
     root_pinned_libraries: BTreeSet<LibraryName>,
     /// Cached canonical source roots for each loaded `(library, coordinate)`.
@@ -445,6 +455,7 @@ impl SourceMetadataProvider {
         Self {
             git_resolver: options.git_resolver(),
             maven_resolver: options.maven_resolver(),
+            pom_resolver: PomResolver::new(),
             root_pinned_libraries,
             selected_roots: BTreeMap::new(),
             local_cache: BTreeMap::new(),
@@ -763,10 +774,19 @@ impl MetadataProvider for SourceMetadataProvider {
                 (resolved.source_roots, edges)
             }
             ResolvedCoordinate::Maven(maven) => {
-                let release = self.maven_resolver.resolve_release(library, maven)?;
-                let extracted = self.maven_resolver.extract_jar_sources(&release.jar)?;
-                let roots = extracted.root.into_iter().collect();
-                (roots, Vec::new())
+                let pom = self.maven_resolver.fetch_pom(library, &maven.version)?;
+                let effective = self
+                    .pom_resolver
+                    .resolve_from_cached(&self.maven_resolver, &pom)?;
+                let roots = match effective.packaging {
+                    PomPackaging::Jar => {
+                        let jar = self.maven_resolver.fetch_jar_for_pom(&pom)?;
+                        let extracted = self.maven_resolver.extract_jar_sources(&jar)?;
+                        extracted.root.into_iter().collect()
+                    }
+                    PomPackaging::Pom => Vec::new(),
+                };
+                (roots, effective.dependency_edges())
             }
         };
 

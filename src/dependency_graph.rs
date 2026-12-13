@@ -807,7 +807,7 @@ pub fn resolve_graph<P: MetadataProvider>(
 
         for edge in outgoing {
             // Apply per-path exclusions before pin lookup, loading, or conflict checks.
-            if item.exclusions.contains(&edge.library) {
+            if exclusions_match(&item.exclusions, &edge.library) {
                 let excluded = ExcludedEdge {
                     library: edge.library,
                     coordinate: edge.coordinate,
@@ -926,10 +926,13 @@ pub fn resolve_graph<P: MetadataProvider>(
             }
 
             // Enqueue only if no previously explored exclusion set for this
-            // library is at least as permissive (`prev <= next_exclusions`).
+            // library is at least as permissive (`matches(prev) <= matches(next)`).
             let entry = explored_exclusions.entry(edge.library.clone()).or_default();
-            if !entry.iter().any(|prev| prev.is_subset(&next_exclusions)) {
-                entry.retain(|prev| !next_exclusions.is_subset(prev));
+            if !entry
+                .iter()
+                .any(|prev| exclusions_at_least_as_permissive(prev, &next_exclusions))
+            {
+                entry.retain(|prev| !exclusions_at_least_as_permissive(&next_exclusions, prev));
                 entry.push(next_exclusions.clone());
                 queue.push_back(QueueItem {
                     library: edge.library,
@@ -1094,7 +1097,7 @@ impl CycleChecker<'_> {
     ) -> Result<ReachableNodes, GraphResolveError<E>> {
         if let Some(states) = self.safe_states.get(library)
             && let Some(cached) = states.iter().find(|state| {
-                state.exclusions.is_subset(exclusions)
+                exclusions_at_least_as_permissive(&state.exclusions, exclusions)
                     && !state.reachable.intersects_stack(&self.stack)
             })
         {
@@ -1128,7 +1131,7 @@ impl CycleChecker<'_> {
             .unwrap_or(&[]);
 
         for edge in outgoing {
-            if exclusions.contains(&edge.library) {
+            if exclusions_match(exclusions, &edge.library) {
                 continue;
             }
             let child_index = *self
@@ -1198,4 +1201,29 @@ impl CycleChecker<'_> {
 
         Ok(reachable)
     }
+}
+
+/// Match an exclusion entry (exact `group/artifact`, `group/*`, `*/artifact`, or `*/*`)
+/// against a concrete library coordinate.
+fn exclusion_pattern_matches(pattern: &LibraryName, target: &LibraryName) -> bool {
+    (pattern.group() == "*" || pattern.group() == target.group())
+        && (pattern.artifact() == "*" || pattern.artifact() == target.artifact())
+}
+
+fn exclusions_match(exclusions: &BTreeSet<LibraryName>, target: &LibraryName) -> bool {
+    exclusions
+        .iter()
+        .any(|pattern| exclusion_pattern_matches(pattern, target))
+}
+
+/// Return `true` when every library matched by `prev` is also matched by `next`
+/// (so exploring a node under `prev` already covers every edge allowed under `next`).
+fn exclusions_at_least_as_permissive(
+    prev: &BTreeSet<LibraryName>,
+    next: &BTreeSet<LibraryName>,
+) -> bool {
+    prev.iter().all(|prev_pat| {
+        next.iter()
+            .any(|next_pat| exclusion_pattern_matches(next_pat, prev_pat))
+    })
 }
