@@ -679,7 +679,58 @@ fn applies_exclusions_per_path_across_diamonds_and_deep_diamonds() {
 }
 
 #[test]
-fn root_pin_exclusions_apply_to_overridden_transitive_edges_but_not_unrelated_paths() {
+fn direct_root_exclusions_stay_on_declaring_path_and_overrides_apply_per_edge() {
+    // 1. Root declares `vendor/a` (and in reverse order `vendor/z`) plus `vendor/c`
+    //    pinned to 2.0.0 with `:exclusions [vendor/unwanted]`.
+    //    `vendor/a` (or `vendor/z`) depends on `vendor/c` without exclusions, and
+    //    `vendor/c` 2.0.0 depends on `vendor/unwanted`.
+    //    `vendor/unwanted` is excluded along `project -> vendor/c`, NOT along the
+    //    unexcluded `project -> vendor/a -> vendor/c -> vendor/unwanted` path.
+    for other in ["vendor/a", "vendor/z"] {
+        let mut meta = FakeMetadata::default();
+        meta.register(other, mvn("1.0.0"), vec![edge("vendor/c", mvn("1.0.0"))]);
+        meta.register(
+            "vendor/c",
+            mvn("2.0.0"),
+            vec![edge("vendor/unwanted", mvn("1.0.0"))],
+        );
+        meta.register_failure(
+            "vendor/c",
+            mvn("1.0.0"),
+            "displaced transitive coordinate for vendor/c must not be loaded",
+        );
+        meta.register("vendor/unwanted", mvn("1.0.0"), vec![]);
+
+        let root = RootSpec::new(vec![
+            edge(other, mvn("1.0.0")),
+            edge("vendor/c", mvn("2.0.0")).with_exclusions([lib("vendor/unwanted")]),
+        ]);
+        let graph = resolve_graph(&root, &mut meta).unwrap();
+
+        let c = graph.get(&lib("vendor/c")).unwrap();
+        assert_eq!(c.coordinate, mvn("2.0.0"));
+        assert_eq!(c.selection, SelectionReason::RootPin);
+        assert_eq!(c.dependencies, vec![lib("vendor/unwanted")]);
+
+        let unwanted = graph.get(&lib("vendor/unwanted")).unwrap();
+        assert_eq!(
+            via_names(&unwanted.via),
+            format!("project -> {other} -> vendor/c -> vendor/unwanted")
+        );
+        assert!(unwanted.duplicate_via.is_empty());
+
+        assert_eq!(graph.excluded_edges().len(), 1);
+        assert_eq!(graph.excluded_edges()[0].library, lib("vendor/unwanted"));
+        assert_eq!(
+            via_names(&graph.excluded_edges()[0].parent_via),
+            "project -> vendor/c"
+        );
+    }
+
+    // 2. When `vendor/b` also directly depends on `vendor/unwanted`, both unexcluded
+    //    paths are preserved: `project -> vendor/b -> vendor/unwanted` is primary
+    //    (shorter) and `project -> vendor/a -> vendor/c -> vendor/unwanted` is recorded
+    //    as duplicate provenance.
     let mut meta = FakeMetadata::default();
     meta.register(
         "vendor/a",
@@ -687,26 +738,17 @@ fn root_pin_exclusions_apply_to_overridden_transitive_edges_but_not_unrelated_pa
         vec![edge("vendor/c", mvn("1.0.0"))],
     );
     meta.register(
-        "vendor/c",
-        mvn("2.0.0"),
-        vec![edge("vendor/unwanted", mvn("1.0.0"))],
-    );
-    meta.register(
         "vendor/b",
         mvn("1.0.0"),
         vec![edge("vendor/unwanted", mvn("1.0.0"))],
     );
+    meta.register(
+        "vendor/c",
+        mvn("2.0.0"),
+        vec![edge("vendor/unwanted", mvn("1.0.0"))],
+    );
     meta.register("vendor/unwanted", mvn("1.0.0"), vec![]);
 
-    // Without `vendor/b`, `vendor/unwanted` is excluded through `vendor/c` even via `vendor/a -> vendor/c`.
-    let root_excluded = RootSpec::new(vec![
-        edge("vendor/a", mvn("1.0.0")),
-        edge("vendor/c", mvn("2.0.0")).with_exclusions([lib("vendor/unwanted")]),
-    ]);
-    let graph_excluded = resolve_graph(&root_excluded, &mut meta).unwrap();
-    assert!(!graph_excluded.contains(&lib("vendor/unwanted")));
-
-    // With `vendor/b -> vendor/unwanted`, `vendor/unwanted` is still included on `vendor/b`'s path.
     let root_with_b = RootSpec::new(vec![
         edge("vendor/a", mvn("1.0.0")),
         edge("vendor/b", mvn("1.0.0")),
@@ -718,6 +760,87 @@ fn root_pin_exclusions_apply_to_overridden_transitive_edges_but_not_unrelated_pa
         via_names(&unwanted.via),
         "project -> vendor/b -> vendor/unwanted"
     );
+    assert_eq!(unwanted.duplicate_via.len(), 1);
+    assert_eq!(
+        via_names(&unwanted.duplicate_via[0]),
+        "project -> vendor/a -> vendor/c -> vendor/unwanted"
+    );
+
+    // 3. Direct root edge exclusions still stay on the direct root path even when
+    //    an OverridePin replaces that direct root dependency's coordinate.
+    let mut overridden_root_meta = FakeMetadata::default();
+    overridden_root_meta.register(
+        "vendor/a",
+        mvn("1.0.0"),
+        vec![edge("vendor/c", mvn("1.0.0"))],
+    );
+    overridden_root_meta.register(
+        "vendor/c",
+        local("/workspace/c-override"),
+        vec![edge("vendor/unwanted", mvn("1.0.0"))],
+    );
+    overridden_root_meta.register("vendor/unwanted", mvn("1.0.0"), vec![]);
+
+    let overridden_root = RootSpec::new(vec![
+        edge("vendor/a", mvn("1.0.0")),
+        edge("vendor/c", mvn("2.0.0")).with_exclusions([lib("vendor/unwanted")]),
+    ])
+    .with_override(
+        lib("vendor/c"),
+        OverridePin::new(local("/workspace/c-override")),
+    );
+    let overridden_root_graph = resolve_graph(&overridden_root, &mut overridden_root_meta).unwrap();
+    let unwanted = overridden_root_graph.get(&lib("vendor/unwanted")).unwrap();
+    assert_eq!(
+        via_names(&unwanted.via),
+        "project -> vendor/a -> vendor/c -> vendor/unwanted"
+    );
+
+    // 4. An explicit OverridePin with its own `:exclusions` applies those exclusions
+    //    to overridden edges targeting `vendor/c`, while unrelated paths keep `vendor/unwanted`.
+    let mut override_excl_meta = FakeMetadata::default();
+    override_excl_meta.register(
+        "vendor/a",
+        mvn("1.0.0"),
+        vec![edge("vendor/c", mvn("1.0.0"))],
+    );
+    override_excl_meta.register(
+        "vendor/b",
+        mvn("1.0.0"),
+        vec![edge("vendor/unwanted", mvn("1.0.0"))],
+    );
+    override_excl_meta.register(
+        "vendor/c",
+        mvn("2.0.0"),
+        vec![edge("vendor/unwanted", mvn("1.0.0"))],
+    );
+    override_excl_meta.register("vendor/unwanted", mvn("1.0.0"), vec![]);
+
+    let override_excl_only = RootSpec::new(vec![edge("vendor/a", mvn("1.0.0"))]).with_override(
+        lib("vendor/c"),
+        OverridePin::new(mvn("2.0.0")).with_exclusions([lib("vendor/unwanted")]),
+    );
+    let override_excl_graph = resolve_graph(&override_excl_only, &mut override_excl_meta).unwrap();
+    assert!(!override_excl_graph.contains(&lib("vendor/unwanted")));
+
+    let override_excl_with_b = RootSpec::new(vec![
+        edge("vendor/a", mvn("1.0.0")),
+        edge("vendor/b", mvn("1.0.0")),
+    ])
+    .with_override(
+        lib("vendor/c"),
+        OverridePin::new(mvn("2.0.0")).with_exclusions([lib("vendor/unwanted")]),
+    );
+    let override_excl_with_b_graph =
+        resolve_graph(&override_excl_with_b, &mut override_excl_meta).unwrap();
+    let unwanted = override_excl_with_b_graph
+        .get(&lib("vendor/unwanted"))
+        .unwrap();
+    assert_eq!(
+        via_names(&unwanted.via),
+        "project -> vendor/b -> vendor/unwanted"
+    );
+    assert!(unwanted.duplicate_via.is_empty());
 }
 
 #[test]
@@ -917,6 +1040,44 @@ fn detects_direct_indirect_cross_root_local_dir_and_exclusion_sensitive_cycles()
             .contains("project ({:local/root \"/workspace/app\"})"),
         "expected project dir in cycle message: {err}"
     );
+
+    // 8. Direct-root exclusion on `project -> vendor/c` must NOT suppress an
+    //    unexcluded cycle reached through another root path (`vendor/a0 -> vendor/c -> vendor/b -> vendor/c`).
+    //    Because `vendor/a0` visits `vendor/c` first with empty exclusions, BFS skips
+    //    re-enqueuing `vendor/c` from `vendor/b`, so the cycle checker walk itself must
+    //    also keep direct-root exclusions scoped to `project -> vendor/c`.
+    let mut root_excl_cycle_meta = FakeMetadata::default();
+    root_excl_cycle_meta.register(
+        "vendor/a0",
+        mvn("1.0.0"),
+        vec![edge("vendor/c", mvn("1.0.0"))],
+    );
+    root_excl_cycle_meta.register(
+        "vendor/b",
+        mvn("1.0.0"),
+        vec![edge("vendor/c", mvn("1.0.0"))],
+    );
+    root_excl_cycle_meta.register(
+        "vendor/c",
+        mvn("1.0.0"),
+        vec![edge("vendor/b", mvn("1.0.0"))],
+    );
+    let err = resolve_graph(
+        &RootSpec::new(vec![
+            edge("vendor/a0", mvn("1.0.0")),
+            edge("vendor/b", mvn("1.0.0")),
+            edge("vendor/c", mvn("1.0.0")).with_exclusions([lib("vendor/b")]),
+        ]),
+        &mut root_excl_cycle_meta,
+    )
+    .unwrap_err();
+    match err.kind() {
+        GraphResolveErrorKind::Cycle { cycle, .. } => {
+            let owners: Vec<String> = cycle.iter().map(|n| n.owner.to_string()).collect();
+            assert_eq!(owners, vec!["vendor/c", "vendor/b", "vendor/c"]);
+        }
+        other => panic!("expected Cycle, got {other:?}"),
+    }
 }
 
 #[test]
