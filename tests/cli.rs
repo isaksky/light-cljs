@@ -3931,6 +3931,7 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
         "    light-cljs release ID [ID ...] [FLAGS] [--print-config]",
         "    light-cljs cljs-repl ID [--print-length N] [--print-level N]",
         "    light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]",
+        "    light-cljs deps [ID] [--mode dev|release] [--source-paths DIR ...] [DEPS_FLAGS]",
         "    light-cljs compile --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]",
         "    light-cljs release --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]",
         "    light-cljs watch --entry NAMESPACE --source-paths DIR [...] --out-dir DIR [WATCH_FLAGS]",
@@ -3952,7 +3953,7 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
 
     // Build and test subcommands accept --help/-h with or without an id, even with no light-cljs.edn.
     let empty_dir = TempDir::new("cli-subcommand-help");
-    for sub in ["compile", "release", "watch", "cljs-repl", "test"] {
+    for sub in ["compile", "release", "watch", "cljs-repl", "test", "deps"] {
         for args in [
             vec![sub, "--help"],
             vec![sub, "-h"],

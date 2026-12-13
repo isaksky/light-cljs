@@ -39,6 +39,7 @@ pub mod core_operations;
 pub mod defines;
 pub mod dependency_graph;
 pub mod dependency_manifest;
+pub mod deps_tree;
 pub mod dev_build;
 pub mod dev_nrepl;
 pub mod dev_repl;

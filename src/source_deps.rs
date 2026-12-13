@@ -21,7 +21,7 @@ use crate::{
     dependency_graph::{
         self, CoordinateMetadata, DependencyStep, GraphResolveError, GraphResolveErrorKind,
         MetadataProvider, ResolvedCoordinate, ResolvedGraph, RootSpec, SelectionReason,
-        edges_from_manifest, overrides_from_manifest,
+        SkippedPlatformEdge, edges_from_manifest, overrides_from_manifest,
     },
     git_resolver::{
         GitResolveError, GitResolveErrorKind, GitResolver, check_confined_relative_candidate,
@@ -32,8 +32,9 @@ use crate::{
         DEFAULT_SOURCE_PATH, FILE_NAME, LibraryManifest, LibraryName, parse_alias_name,
     },
     local_resolver::{
-        LibraryOwner, LocalResolveError, LocalResolveErrorKind, canonicalize_manifest_path,
-        resolve_manifest_source_roots,
+        LibraryOwner, LocalResolveError, LocalResolveErrorKind, PathDeclaration,
+        canonicalize_manifest_path, resolve_manifest_source_roots,
+        resolve_manifest_source_roots_with_aliases,
     },
     maven_pom::{PomError, PomPackaging, PomResolver},
     maven_resolver::{MavenResolveError, MavenResolver},
@@ -369,6 +370,208 @@ pub fn merge_source_roots(
     merged
 }
 
+/// How a selected library dependency contributed one source root directory.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum LibraryRootOrigin {
+    /// From a local library's `deps.edn` (`:paths` entry or omitted-`:paths` default).
+    LocalManifest {
+        declared_path: String,
+        defaulted: bool,
+    },
+    /// From a source-only local library's default `"src"` directory (no `deps.edn`).
+    LocalSourceOnly,
+    /// From a pinned Git library's `deps.edn` (`:paths` entry or omitted-`:paths` default).
+    GitManifest {
+        declared_path: String,
+        defaulted: bool,
+    },
+    /// From a source-only pinned Git library's default `"src"` directory (no `deps.edn`).
+    GitSourceOnly,
+    /// Extracted ClojureScript sources/resources from a cached Maven JAR.
+    MavenJar { version: String },
+}
+
+/// Where a source root in the effective compiler root list came from.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SourceRootOrigin {
+    /// Supplied directly on the CLI via `--source-paths DIR`.
+    CliFlag,
+    /// Configured in `light-cljs.edn` `:source-paths`.
+    ConfigFile {
+        path: PathBuf,
+        build: Option<String>,
+    },
+    /// Declared in the root `deps.edn` (`:paths`, default `"src"`, or alias `:extra-paths`).
+    ProjectManifest {
+        manifest: PathBuf,
+        declared_path: String,
+        defaulted: bool,
+        alias: Option<String>,
+    },
+    /// Contributed by a selected library dependency.
+    Library {
+        library: LibraryName,
+        coordinate: ResolvedCoordinate,
+        detail: LibraryRootOrigin,
+    },
+}
+
+impl fmt::Display for SourceRootOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CliFlag => f.write_str("--source-paths"),
+            Self::ConfigFile {
+                build: Some(id), ..
+            } => {
+                write!(f, "light-cljs.edn :source-paths (build :{id})")
+            }
+            Self::ConfigFile { build: None, .. } => f.write_str("light-cljs.edn :source-paths"),
+            Self::ProjectManifest {
+                declared_path,
+                defaulted,
+                alias,
+                ..
+            } => {
+                if let Some(alias) = alias {
+                    write!(
+                        f,
+                        "deps.edn :aliases :{alias} :extra-paths {declared_path:?}"
+                    )
+                } else if *defaulted {
+                    write!(f, "deps.edn default {declared_path:?}")
+                } else {
+                    write!(f, "deps.edn :paths {declared_path:?}")
+                }
+            }
+            Self::Library {
+                library, detail, ..
+            } => match detail {
+                LibraryRootOrigin::LocalManifest {
+                    declared_path,
+                    defaulted: true,
+                } => write!(f, "{library} (local default {declared_path:?})"),
+                LibraryRootOrigin::LocalManifest {
+                    declared_path,
+                    defaulted: false,
+                } => write!(f, "{library} (local :paths {declared_path:?})"),
+                LibraryRootOrigin::LocalSourceOnly => {
+                    write!(f, "{library} (local source-only {DEFAULT_SOURCE_PATH:?})")
+                }
+                LibraryRootOrigin::GitManifest {
+                    declared_path,
+                    defaulted: true,
+                } => write!(f, "{library} (git default {declared_path:?})"),
+                LibraryRootOrigin::GitManifest {
+                    declared_path,
+                    defaulted: false,
+                } => write!(f, "{library} (git :paths {declared_path:?})"),
+                LibraryRootOrigin::GitSourceOnly => {
+                    write!(f, "{library} (git source-only {DEFAULT_SOURCE_PATH:?})")
+                }
+                LibraryRootOrigin::MavenJar { version } => {
+                    write!(f, "{library} (maven jar {version})")
+                }
+            },
+        }
+    }
+}
+
+/// One effective source root directory together with its primary origin and any
+/// additional deduplicated origins that resolved to the same canonical path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceRootEntry {
+    pub path: PathBuf,
+    pub origin: SourceRootOrigin,
+    pub also_from: Vec<SourceRootOrigin>,
+}
+
+impl SourceRootEntry {
+    pub fn new(path: PathBuf, origin: SourceRootOrigin) -> Self {
+        Self {
+            path,
+            origin,
+            also_from: Vec::new(),
+        }
+    }
+
+    fn record_additional(&mut self, origin: SourceRootOrigin) {
+        if self.origin != origin && !self.also_from.contains(&origin) {
+            self.also_from.push(origin);
+        }
+    }
+}
+
+/// Optional artifact/source note for a selected library in the resolved graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum LibrarySourceNote {
+    /// Maven POM-only artifact (`<packaging>pom</packaging>`, contributes no JAR roots).
+    MavenPomOnly,
+    /// Maven JAR contained no extractable ClojureScript sources or resources.
+    MavenJarNoCljsSources,
+}
+
+impl fmt::Display for LibrarySourceNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MavenPomOnly => f.write_str("packaging: pom"),
+            Self::MavenJarNoCljsSources => f.write_str("no ClojureScript sources"),
+        }
+    }
+}
+
+/// Merge project source roots with resolved dependency source roots in the same
+/// deterministic order as [`merge_source_roots`], preserving primary and
+/// deduplicated source origins.
+pub fn merge_source_roots_with_origins(
+    project_roots: impl IntoIterator<Item = (PathBuf, SourceRootOrigin)>,
+    resolved_roots: impl IntoIterator<Item = SourceRootEntry>,
+) -> Vec<SourceRootEntry> {
+    let mut merged: Vec<SourceRootEntry> = Vec::new();
+    let mut by_canonical: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut by_raw: BTreeMap<PathBuf, usize> = BTreeMap::new();
+
+    for (root, origin) in project_roots {
+        if let Ok(canonical) = canonical_path::canonicalize(&root) {
+            if let Some(&idx) = by_canonical.get(&canonical) {
+                merged[idx].record_additional(origin);
+            } else {
+                let idx = merged.len();
+                by_canonical.insert(canonical, idx);
+                by_raw.entry(root.clone()).or_insert(idx);
+                merged.push(SourceRootEntry::new(root, origin));
+            }
+        } else if let Some(&idx) = by_raw.get(&root) {
+            merged[idx].record_additional(origin);
+        } else {
+            let idx = merged.len();
+            by_raw.insert(root.clone(), idx);
+            merged.push(SourceRootEntry::new(root, origin));
+        }
+    }
+
+    for entry in resolved_roots {
+        let canonical =
+            canonical_path::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+        let existing_idx = by_canonical
+            .get(&canonical)
+            .copied()
+            .or_else(|| by_raw.get(&entry.path).copied());
+        if let Some(idx) = existing_idx {
+            merged[idx].record_additional(entry.origin);
+            for extra in entry.also_from {
+                merged[idx].record_additional(extra);
+            }
+        } else {
+            let idx = merged.len();
+            by_canonical.insert(canonical, idx);
+            by_raw.insert(entry.path.clone(), idx);
+            merged.push(entry);
+        }
+    }
+
+    merged
+}
+
 /// Result of resolving an active `deps.edn` manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedDependencies {
@@ -384,11 +587,25 @@ pub struct ResolvedDependencies {
     /// (plus selected alias `:extra-paths`) followed by each selected
     /// library's source roots, in deterministic order.
     pub source_roots: Vec<PathBuf>,
+    /// Deduplicated canonical source roots paired with their primary and
+    /// deduplicated origins, in the exact order of `source_roots`.
+    pub source_root_entries: Vec<SourceRootEntry>,
+    /// Optional artifact/source notes for selected libraries (such as POM-only
+    /// artifacts or Maven JARs with no ClojureScript sources).
+    pub library_notes: BTreeMap<LibraryName, LibrarySourceNote>,
 }
 
 impl ResolvedDependencies {
     pub fn source_roots(&self) -> &[PathBuf] {
         &self.source_roots
+    }
+
+    pub fn source_root_entries(&self) -> &[SourceRootEntry] {
+        &self.source_root_entries
+    }
+
+    pub fn library_notes(&self) -> &BTreeMap<LibraryName, LibrarySourceNote> {
+        &self.library_notes
     }
 
     pub fn active_aliases(&self) -> &[String] {
@@ -592,9 +809,10 @@ fn resolve_local_candidate(declaring_dir: &Path, declared_root: &str) -> PathBuf
 }
 
 type DeferredConfinementKey = (LibraryName, ResolvedCoordinate, LibraryName, PathBuf);
+type LoadedLibraryRoots = Vec<(PathBuf, LibraryRootOrigin)>;
 
 struct CachedLocalMetadata {
-    roots: Vec<PathBuf>,
+    roots: LoadedLibraryRoots,
     edges: Vec<dependency_graph::DependencyEdge>,
     deferred_errors: Vec<(LibraryName, PathBuf, GitResolveError)>,
 }
@@ -605,8 +823,10 @@ struct SourceMetadataProvider {
     pom_resolver: PomResolver,
     /// Libraries pinned directly by the root application manifest.
     root_pinned_libraries: BTreeSet<LibraryName>,
-    /// Cached canonical source roots for each loaded `(library, coordinate)`.
-    selected_roots: BTreeMap<(LibraryName, ResolvedCoordinate), Vec<PathBuf>>,
+    /// Cached canonical source roots and origins for each loaded `(library, coordinate)`.
+    selected_roots: BTreeMap<(LibraryName, ResolvedCoordinate), Vec<(PathBuf, LibraryRootOrigin)>>,
+    /// Optional artifact/source notes recorded per loaded `(library, coordinate)`.
+    library_notes: BTreeMap<(LibraryName, ResolvedCoordinate), LibrarySourceNote>,
     /// Cached roots, outgoing edges, and deferred confinement errors for each
     /// loaded canonical local directory (keyed together with optional confining
     /// checkout directory).
@@ -628,6 +848,7 @@ impl SourceMetadataProvider {
             pom_resolver: PomResolver::new(),
             root_pinned_libraries,
             selected_roots: BTreeMap::new(),
+            library_notes: BTreeMap::new(),
             local_cache: BTreeMap::new(),
             confined_local_dirs: BTreeMap::new(),
             deferred_confinement_errors: BTreeMap::new(),
@@ -702,7 +923,8 @@ impl SourceMetadataProvider {
         library: &LibraryName,
         coordinate: &ResolvedCoordinate,
         dir: &Path,
-    ) -> Result<(Vec<PathBuf>, Vec<dependency_graph::DependencyEdge>), MetadataLoadError> {
+    ) -> Result<(LoadedLibraryRoots, Vec<dependency_graph::DependencyEdge>), MetadataLoadError>
+    {
         let confinement = self.confined_local_dirs.get(dir).cloned();
 
         match std::fs::metadata(dir) {
@@ -790,22 +1012,46 @@ impl SourceMetadataProvider {
                 };
                 let manifest =
                     LibraryManifest::read(&manifest_to_read).map_err(LocalResolveError::from)?;
-                let roots = if let Some(checkout_dir) = &confinement {
-                    resolve_confined_manifest_source_roots(
-                        &LibraryOwner::Library(library.clone()),
-                        checkout_dir,
-                        &canonical_dir,
-                        &manifest,
-                    )?
-                } else {
-                    let declared = resolve_manifest_source_roots(
-                        &LibraryOwner::Library(library.clone()),
-                        &canonical_dir,
-                        &manifest,
-                        &[],
-                    )?;
-                    declared.into_iter().map(|(path, _)| path).collect()
-                };
+                let roots: Vec<(PathBuf, LibraryRootOrigin)> =
+                    if let Some(checkout_dir) = &confinement {
+                        let confined_roots = resolve_confined_manifest_source_roots(
+                            &LibraryOwner::Library(library.clone()),
+                            checkout_dir,
+                            &canonical_dir,
+                            &manifest,
+                        )?;
+                        manifest_roots_with_origins(confined_roots, &manifest, false)
+                    } else {
+                        let declared = resolve_manifest_source_roots(
+                            &LibraryOwner::Library(library.clone()),
+                            &canonical_dir,
+                            &manifest,
+                            &[],
+                        )?;
+                        declared
+                            .into_iter()
+                            .map(|(path, declaration)| {
+                                let origin = match declaration {
+                                    PathDeclaration::Explicit { declared_path, .. } => {
+                                        LibraryRootOrigin::LocalManifest {
+                                            declared_path,
+                                            defaulted: false,
+                                        }
+                                    }
+                                    PathDeclaration::ManifestDefault { .. } => {
+                                        LibraryRootOrigin::LocalManifest {
+                                            declared_path: DEFAULT_SOURCE_PATH.to_owned(),
+                                            defaulted: true,
+                                        }
+                                    }
+                                    PathDeclaration::SourceOnlyDefault => {
+                                        LibraryRootOrigin::LocalSourceOnly
+                                    }
+                                };
+                                (path, origin)
+                            })
+                            .collect()
+                    };
                 let mut deferred_errors = Vec::new();
                 let edges = edges_from_manifest(&manifest, |dep, local_root| {
                     if let Some(checkout_dir) = &confinement {
@@ -851,7 +1097,11 @@ impl SourceMetadataProvider {
                             )
                             .into());
                         }
-                        (vec![canonical_src], Vec::new(), Vec::new())
+                        (
+                            vec![(canonical_src, LibraryRootOrigin::LocalSourceOnly)],
+                            Vec::new(),
+                            Vec::new(),
+                        )
                     }
                     Ok(_) => {
                         return Err(LocalResolveError::from(
@@ -923,25 +1173,40 @@ impl MetadataProvider for SourceMetadataProvider {
             return Err(MetadataLoadError::Git(error));
         }
 
-        let (roots, edges) = match coordinate {
-            ResolvedCoordinate::Local(dir) => self.load_local(library, coordinate, dir)?,
+        let (roots, edges, skipped_platform) = match coordinate {
+            ResolvedCoordinate::Local(dir) => {
+                let (roots, edges) = self.load_local(library, coordinate, dir)?;
+                (roots, edges, Vec::new())
+            }
             ResolvedCoordinate::Git(git) => {
                 let resolved = self.git_resolver.resolve_library(library, git)?;
-                let edges = match &resolved.manifest {
-                    Some(manifest) => edges_from_manifest(manifest, |dep, local_root| {
-                        let (target, _) = self.resolve_confined_local_edge(
-                            library,
-                            coordinate,
-                            &resolved.checkout.checkout_dir,
-                            &resolved.checkout.library_dir,
-                            &dep.library,
-                            local_root,
-                        );
-                        Ok::<PathBuf, MetadataLoadError>(target)
-                    })?,
-                    None => Vec::new(),
+                let (roots, edges) = match &resolved.manifest {
+                    Some(manifest) => {
+                        let roots =
+                            manifest_roots_with_origins(resolved.source_roots, manifest, true);
+                        let edges = edges_from_manifest(manifest, |dep, local_root| {
+                            let (target, _) = self.resolve_confined_local_edge(
+                                library,
+                                coordinate,
+                                &resolved.checkout.checkout_dir,
+                                &resolved.checkout.library_dir,
+                                &dep.library,
+                                local_root,
+                            );
+                            Ok::<PathBuf, MetadataLoadError>(target)
+                        })?;
+                        (roots, edges)
+                    }
+                    None => (
+                        resolved
+                            .source_roots
+                            .into_iter()
+                            .map(|path| (path, LibraryRootOrigin::GitSourceOnly))
+                            .collect(),
+                        Vec::new(),
+                    ),
                 };
-                (resolved.source_roots, edges)
+                (roots, edges, Vec::new())
             }
             ResolvedCoordinate::Maven(maven) => {
                 let pom = self.maven_resolver.fetch_pom(library, &maven.version)?;
@@ -952,17 +1217,46 @@ impl MetadataProvider for SourceMetadataProvider {
                     PomPackaging::Jar => {
                         let jar = self.maven_resolver.fetch_jar_for_pom(&pom)?;
                         let extracted = self.maven_resolver.extract_jar_sources(&jar)?;
-                        extracted.root.into_iter().collect()
+                        match extracted.root {
+                            Some(root) => vec![(
+                                root,
+                                LibraryRootOrigin::MavenJar {
+                                    version: maven.version.clone(),
+                                },
+                            )],
+                            None => {
+                                self.library_notes.insert(
+                                    (library.clone(), coordinate.clone()),
+                                    LibrarySourceNote::MavenJarNoCljsSources,
+                                );
+                                Vec::new()
+                            }
+                        }
                     }
-                    PomPackaging::Pom => Vec::new(),
+                    PomPackaging::Pom => {
+                        self.library_notes.insert(
+                            (library.clone(), coordinate.clone()),
+                            LibrarySourceNote::MavenPomOnly,
+                        );
+                        Vec::new()
+                    }
                 };
-                (roots, effective.dependency_edges())
+                let skipped_platform = effective
+                    .skipped_infrastructure
+                    .iter()
+                    .map(|item| SkippedPlatformEdge {
+                        library: item.library.clone(),
+                        version: item.version.clone(),
+                        scope: Some(item.scope.to_string()),
+                    })
+                    .collect();
+                (roots, effective.dependency_edges(), skipped_platform)
             }
         };
 
         self.selected_roots
             .insert((library.clone(), coordinate.clone()), roots);
-        Ok(CoordinateMetadata::new(edges))
+        Ok(CoordinateMetadata::new(edges).with_skipped_platform(skipped_platform))
     }
 }
 
@@ -982,8 +1276,12 @@ pub fn resolve_manifest_with_options(
     let (canonical_manifest, root_dir) = canonicalize_manifest_path(manifest_path)?;
     let root_manifest = LibraryManifest::read_with_aliases(&canonical_manifest, &options.aliases)
         .map_err(LocalResolveError::from)?;
-    let root_declared =
-        resolve_manifest_source_roots(&LibraryOwner::Project, &root_dir, &root_manifest, &[])?;
+    let root_declared = resolve_manifest_source_roots_with_aliases(
+        &LibraryOwner::Project,
+        &root_dir,
+        &root_manifest,
+        &[],
+    )?;
 
     let root_edges = edges_from_manifest(&root_manifest, |_, local_root| {
         Ok::<PathBuf, ResolveError>(resolve_local_candidate(&root_dir, local_root))
@@ -1038,20 +1336,50 @@ pub fn resolve_manifest_with_options(
     }
 
     let mut source_roots = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (root, _) in root_declared {
-        if seen.insert(root.clone()) {
-            source_roots.push(root);
+    let mut source_root_entries: Vec<SourceRootEntry> = Vec::new();
+    let mut entry_indices: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for (root, declaration, alias) in root_declared {
+        let (declared_path, defaulted) = match declaration {
+            PathDeclaration::Explicit { declared_path, .. } => (declared_path, false),
+            PathDeclaration::ManifestDefault { .. } | PathDeclaration::SourceOnlyDefault => {
+                (DEFAULT_SOURCE_PATH.to_owned(), true)
+            }
+        };
+        let origin = SourceRootOrigin::ProjectManifest {
+            manifest: canonical_manifest.clone(),
+            declared_path,
+            defaulted,
+            alias,
+        };
+        if let Some(&idx) = entry_indices.get(&root) {
+            source_root_entries[idx].record_additional(origin);
+        } else {
+            let idx = source_root_entries.len();
+            entry_indices.insert(root.clone(), idx);
+            source_roots.push(root.clone());
+            source_root_entries.push(SourceRootEntry::new(root, origin));
         }
     }
+    let mut library_notes: BTreeMap<LibraryName, LibrarySourceNote> = BTreeMap::new();
     for selected in graph.libraries() {
-        if let Some(lib_roots) = provider
-            .selected_roots
-            .get(&(selected.library.clone(), selected.coordinate.clone()))
-        {
-            for root in lib_roots {
-                if seen.insert(root.clone()) {
+        let key = (selected.library.clone(), selected.coordinate.clone());
+        if let Some(&note) = provider.library_notes.get(&key) {
+            library_notes.insert(selected.library.clone(), note);
+        }
+        if let Some(lib_roots) = provider.selected_roots.get(&key) {
+            for (root, detail) in lib_roots {
+                let origin = SourceRootOrigin::Library {
+                    library: selected.library.clone(),
+                    coordinate: selected.coordinate.clone(),
+                    detail: detail.clone(),
+                };
+                if let Some(&idx) = entry_indices.get(root) {
+                    source_root_entries[idx].record_additional(origin);
+                } else {
+                    let idx = source_root_entries.len();
+                    entry_indices.insert(root.clone(), idx);
                     source_roots.push(root.clone());
+                    source_root_entries.push(SourceRootEntry::new(root.clone(), origin));
                 }
             }
         }
@@ -1063,7 +1391,41 @@ pub fn resolve_manifest_with_options(
         active_aliases: root_manifest.active_aliases().to_vec(),
         graph,
         source_roots,
+        source_root_entries,
+        library_notes,
     })
+}
+
+fn manifest_roots_with_origins(
+    roots: Vec<PathBuf>,
+    manifest: &LibraryManifest,
+    is_git: bool,
+) -> Vec<(PathBuf, LibraryRootOrigin)> {
+    let make_origin = |declared_path: String, defaulted: bool| {
+        if is_git {
+            LibraryRootOrigin::GitManifest {
+                declared_path,
+                defaulted,
+            }
+        } else {
+            LibraryRootOrigin::LocalManifest {
+                declared_path,
+                defaulted,
+            }
+        }
+    };
+    if manifest.paths_defaulted() {
+        roots
+            .into_iter()
+            .map(|path| (path, make_origin(DEFAULT_SOURCE_PATH.to_owned(), true)))
+            .collect()
+    } else {
+        roots
+            .into_iter()
+            .zip(manifest.paths())
+            .map(|(path, entry)| (path, make_origin(entry.path.clone(), false)))
+            .collect()
+    }
 }
 
 /// Resolve an activated manifest (if any) and merge its source roots with
