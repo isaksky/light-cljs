@@ -2776,7 +2776,7 @@ fn an_invalid_reread_is_reported_and_the_build_keeps_its_settings() {
     let (lines, error) = watch.until("light-cljs: ");
     assert!(lines.is_empty(), "{lines:#?}");
     let message = "unknown key :bogus in build :app; the keys here are :autorun, \
-                   :build-options, :closure-defines, :compiler-options, :config, :dev, \
+                   :build-options, :closure-defines, :compiler-options, :config, :deps, :dev, \
                    :devtools, :esbuild, :modules, :ns-regexp, :output-dir, :release, :target";
     assert_eq!(
         error,

@@ -803,3 +803,234 @@ fn rejects_reader_conditionals_and_unpaired_children_in_maps() {
         );
     }
 }
+
+fn read_with_aliases(source: &str, aliases: &[&str]) -> Result<LibraryManifest, ManifestError> {
+    let owned: Vec<String> = aliases.iter().map(|s| (*s).to_owned()).collect();
+    LibraryManifest::from_source_with_aliases(Path::new(FILE_NAME), source, &owned)
+}
+
+#[test]
+fn decodes_selected_root_aliases_in_deterministic_order_and_ignores_inactive_aliases() {
+    let source = r#"{:paths ["src"]
+ :deps {vendor/app {:mvn/version "1.0.0"}
+        vendor/shared {:mvn/version "1.0.0"}}
+ :aliases
+ {:test {:extra-paths ["test"]
+         :extra-deps {vendor/test-helper {:local/root "../test-helper"}}}
+  :dev {:extra-paths ["dev"]
+        :extra-deps {vendor/shared {:local/root "../shared-dev"}}
+        :override-deps {vendor/transitive {:local/root "../transitive-dev"
+                                           :exclusions [vendor/unwanted]}}}
+  :local/hotfix {:extra-paths ["hotfix"]
+                 :extra-deps {vendor/shared {:local/root "../shared-hotfix"}}
+                 :override-deps {vendor/transitive {:local/root "../transitive-hotfix"}}}
+  :empty {}
+  :jvm-only {:jvm-opts ^:replace ["-Xmx2g"]
+             :replace-deps ^:replace {com.github.liquidz/antq {:mvn/version "RELEASE"}}
+             :exec-args {:built-at #inst "2026-01-01T00:00:00Z"}}}}
+"#;
+
+    // 1. Selecting [:test :dev] ignores :jvm-only and applies aliases in exact order.
+    let manifest = read_with_aliases(source, &[":test", "dev", ":test", "empty"]).unwrap();
+    assert_eq!(manifest.active_aliases(), &["test", "dev", "empty"]);
+    assert!(!manifest.paths_defaulted());
+    assert_eq!(
+        manifest.path_strings().collect::<Vec<_>>(),
+        vec!["src", "test", "dev"]
+    );
+    assert_eq!(manifest.deps().len(), 3);
+    assert_eq!(
+        manifest
+            .dependency(&LibraryName::parse("vendor/shared").unwrap())
+            .unwrap()
+            .coordinate,
+        Coordinate::Local(LocalCoordinate {
+            root: "../shared-dev".into(),
+        })
+    );
+    assert_eq!(
+        manifest
+            .dependency(&LibraryName::parse("vendor/test-helper").unwrap())
+            .unwrap()
+            .coordinate,
+        Coordinate::Local(LocalCoordinate {
+            root: "../test-helper".into(),
+        })
+    );
+    assert_eq!(manifest.override_deps().len(), 1);
+    let overridden = manifest
+        .override_dependency(&LibraryName::parse("vendor/transitive").unwrap())
+        .unwrap();
+    assert_eq!(
+        overridden.coordinate,
+        Coordinate::Local(LocalCoordinate {
+            root: "../transitive-dev".into(),
+        })
+    );
+    assert_eq!(overridden.exclusions.len(), 1);
+    assert_eq!(
+        overridden.exclusions[0].library.to_string(),
+        "vendor/unwanted"
+    );
+
+    // 2. Order matters deterministically: [:dev :local/hotfix] vs [:local/hotfix :dev].
+    let dev_then_hotfix = read_with_aliases(source, &["dev", ":local/hotfix"]).unwrap();
+    assert_eq!(
+        dev_then_hotfix.path_strings().collect::<Vec<_>>(),
+        vec!["src", "dev", "hotfix"]
+    );
+    assert_eq!(
+        dev_then_hotfix
+            .dependency(&LibraryName::parse("vendor/shared").unwrap())
+            .unwrap()
+            .coordinate,
+        Coordinate::Local(LocalCoordinate {
+            root: "../shared-hotfix".into(),
+        })
+    );
+    assert_eq!(
+        dev_then_hotfix
+            .override_dependency(&LibraryName::parse("vendor/transitive").unwrap())
+            .unwrap()
+            .coordinate,
+        Coordinate::Local(LocalCoordinate {
+            root: "../transitive-hotfix".into(),
+        })
+    );
+
+    let hotfix_then_dev = read_with_aliases(source, &[":local/hotfix", "dev"]).unwrap();
+    assert_eq!(
+        hotfix_then_dev.path_strings().collect::<Vec<_>>(),
+        vec!["src", "hotfix", "dev"]
+    );
+    assert_eq!(
+        hotfix_then_dev
+            .dependency(&LibraryName::parse("vendor/shared").unwrap())
+            .unwrap()
+            .coordinate,
+        Coordinate::Local(LocalCoordinate {
+            root: "../shared-dev".into(),
+        })
+    );
+    assert_eq!(
+        hotfix_then_dev
+            .override_dependency(&LibraryName::parse("vendor/transitive").unwrap())
+            .unwrap()
+            .coordinate,
+        Coordinate::Local(LocalCoordinate {
+            root: "../transitive-dev".into(),
+        })
+    );
+
+    // 3. Omitted :paths keeps synthesized default "src" (span None) before explicit :extra-paths.
+    let omitted_paths =
+        read_with_aliases("{:aliases {:test {:extra-paths [\"test\"]}}}", &["test"]).unwrap();
+    assert!(omitted_paths.paths_defaulted());
+    assert_eq!(
+        omitted_paths.path_strings().collect::<Vec<_>>(),
+        vec!["src", "test"]
+    );
+    assert_eq!(omitted_paths.paths()[0].span, None);
+    assert!(omitted_paths.paths()[1].span.is_some());
+
+    // 4. Explicit :paths [] with :extra-paths yields only the extra paths.
+    let empty_paths = read_with_aliases(
+        "{:paths [] :aliases {:test {:extra-paths [\"test\"]}}}",
+        &["test"],
+    )
+    .unwrap();
+    assert!(!empty_paths.paths_defaulted());
+    assert_eq!(empty_paths.path_strings().collect::<Vec<_>>(), vec!["test"]);
+
+    // 5. Namespaced :aliases map works for qualified alias selection.
+    let namespaced = read_with_aliases(
+        "{:paths [] :aliases #:dev{:local {:extra-paths [\"local-src\"]}}}",
+        &[":dev/local"],
+    )
+    .unwrap();
+    assert_eq!(
+        namespaced.path_strings().collect::<Vec<_>>(),
+        vec!["local-src"]
+    );
+}
+
+#[test]
+fn reports_located_errors_for_invalid_or_missing_selected_aliases() {
+    let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "{:paths [\"src\"]}",
+            &["dev"],
+            "deps.edn:1:1: selected alias :dev is not defined in deps.edn (no :aliases map)",
+        ),
+        (
+            "{:paths [\"src\"]\n :aliases {:test {:extra-paths [\"test\"]} :dev {}}}",
+            &["typo"],
+            "deps.edn:2:11: selected alias :typo is not defined in :aliases (defined aliases: :dev, :test)",
+        ),
+        (
+            "{:aliases {}}",
+            &["dev"],
+            "deps.edn:1:11: selected alias :dev is not defined in :aliases (defined aliases: none)",
+        ),
+        (
+            "{:aliases {:dev [\"not-a-map\"]}}",
+            &["dev"],
+            "deps.edn:1:17: selected alias :dev must be a map, got [\"not-a-map\"]",
+        ),
+        (
+            "{:aliases\n {:dev {:extra-paths [\"dev\"]\n        :replace-deps {vendor/a {:mvn/version \"1.0.0\"}}}}}",
+            &["dev"],
+            "deps.edn:3:9: unsupported key :replace-deps in selected alias :dev; supported alias keys are :extra-paths, :extra-deps, and :override-deps",
+        ),
+        (
+            "{:aliases\n {:dev {:jvm-opts [\"-Xmx2g\"]}}}",
+            &["dev"],
+            "deps.edn:2:9: unsupported key :jvm-opts in selected alias :dev; supported alias keys are :extra-paths, :extra-deps, and :override-deps",
+        ),
+        (
+            "{:aliases\n {:dev {:paths [\"dev\"]}}}",
+            &["dev"],
+            "deps.edn:2:9: unsupported key :paths in selected alias :dev; supported alias keys are :extra-paths, :extra-deps, and :override-deps",
+        ),
+        (
+            "{:aliases\n {:dev {:extra-paths ^:replace [\"test\"]}}}",
+            &["dev"],
+            "deps.edn:2:22: ^: metadata is not supported in active deps.edn sections",
+        ),
+        (
+            "{:aliases\n {:dev {:extra-deps {vendor/a {:mvn/version \"RELEASE\"}}}}}",
+            &["dev"],
+            "deps.edn:2:45: :mvn/version for vendor/a must be an exact version; dynamic version \"RELEASE\" is not supported",
+        ),
+        (
+            "{:aliases\n {:dev {:override-deps {vendor/a {:git/sha \"0123456\"}}}}}",
+            &["dev"],
+            "deps.edn:2:34: Git dependency vendor/a is missing required :git/url (implicit Git host URLs are not supported)",
+        ),
+        (
+            "{:aliases\n {:dev {:extra-paths \"test\"}}}",
+            &["dev"],
+            "deps.edn:2:22: :extra-paths in alias :dev must be a vector of path strings, got \"test\"",
+        ),
+        (
+            "{:aliases\n {:dev {:override-deps [vendor/a]}}}",
+            &["dev"],
+            "deps.edn:2:24: :override-deps in alias :dev must be a map of library symbols to coordinates, got [vendor/a]",
+        ),
+        (
+            "{:aliases {}}",
+            &["::dev"],
+            "deps.edn: ::dev: auto-resolved keywords are not valid alias names; write the namespace in full",
+        ),
+    ];
+
+    for (source, aliases, expected) in cases {
+        let err = read_with_aliases(source, aliases)
+            .expect_err("expected manifest error")
+            .to_string();
+        assert_eq!(
+            err, *expected,
+            "unexpected diagnostic for aliases {aliases:?} on:\n{source}"
+        );
+    }
+}

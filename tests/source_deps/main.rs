@@ -6,6 +6,7 @@
 #[allow(dead_code)]
 mod temp_dir;
 
+mod aliases;
 mod cli_activation;
 mod dependency_graph;
 mod git_resolver;

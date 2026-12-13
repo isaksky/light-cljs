@@ -976,94 +976,92 @@ pub(crate) fn resolve_manifest_source_roots(
     manifest: &LibraryManifest,
     via: &[DependencyStep],
 ) -> Result<Vec<(PathBuf, PathDeclaration)>, LocalResolveError> {
-    if manifest.paths_defaulted() {
-        let candidate = library_dir.join(DEFAULT_SOURCE_PATH);
-        return match std::fs::metadata(&candidate) {
-            Ok(meta) if meta.is_dir() => {
-                let canonical = canonical_path::canonicalize(&candidate).map_err(|error| {
-                    LocalResolveError::from(LocalResolveErrorKind::Io {
-                        path: candidate,
-                        message: format!("cannot canonicalize source root: {error}"),
-                    })
-                })?;
-                Ok(vec![(
-                    canonical,
-                    PathDeclaration::ManifestDefault {
-                        manifest: manifest.path().to_owned(),
-                    },
-                )])
-            }
-            Ok(_) => Err(LocalResolveErrorKind::SourceRootNotDirectory {
-                owner: owner.clone(),
-                declared_path: DEFAULT_SOURCE_PATH.to_owned(),
-                resolved_path: candidate,
-                manifest: Some(manifest.path().to_owned()),
-                span: None,
-                via: via.to_vec(),
-            }
-            .into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(LocalResolveErrorKind::Io {
-                path: candidate,
-                message: format!("cannot inspect source directory: {error}"),
-            }
-            .into()),
-        };
-    }
-
     let mut roots = Vec::with_capacity(manifest.paths().len());
     for entry in manifest.paths() {
-        let span = entry
-            .span
-            .clone()
-            .expect("explicit :paths entry always carries a manifest span");
         let candidate = library_dir.join(&entry.path);
-        match std::fs::metadata(&candidate) {
-            Ok(meta) if meta.is_dir() => {
-                let canonical = canonical_path::canonicalize(&candidate).map_err(|error| {
-                    LocalResolveError::from(LocalResolveErrorKind::Io {
-                        path: candidate,
-                        message: format!("cannot canonicalize source root: {error}"),
-                    })
-                })?;
-                roots.push((
-                    canonical,
-                    PathDeclaration::Explicit {
+        match &entry.span {
+            None => match std::fs::metadata(&candidate) {
+                Ok(meta) if meta.is_dir() => {
+                    let canonical = canonical_path::canonicalize(&candidate).map_err(|error| {
+                        LocalResolveError::from(LocalResolveErrorKind::Io {
+                            path: candidate,
+                            message: format!("cannot canonicalize source root: {error}"),
+                        })
+                    })?;
+                    roots.push((
+                        canonical,
+                        PathDeclaration::ManifestDefault {
+                            manifest: manifest.path().to_owned(),
+                        },
+                    ));
+                }
+                Ok(_) => {
+                    return Err(LocalResolveErrorKind::SourceRootNotDirectory {
+                        owner: owner.clone(),
                         declared_path: entry.path.clone(),
+                        resolved_path: candidate,
+                        manifest: Some(manifest.path().to_owned()),
+                        span: None,
+                        via: via.to_vec(),
+                    }
+                    .into());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(LocalResolveErrorKind::Io {
+                        path: candidate,
+                        message: format!("cannot inspect source directory: {error}"),
+                    }
+                    .into());
+                }
+            },
+            Some(span) => match std::fs::metadata(&candidate) {
+                Ok(meta) if meta.is_dir() => {
+                    let canonical = canonical_path::canonicalize(&candidate).map_err(|error| {
+                        LocalResolveError::from(LocalResolveErrorKind::Io {
+                            path: candidate,
+                            message: format!("cannot canonicalize source root: {error}"),
+                        })
+                    })?;
+                    roots.push((
+                        canonical,
+                        PathDeclaration::Explicit {
+                            declared_path: entry.path.clone(),
+                            manifest: manifest.path().to_owned(),
+                            span: span.clone(),
+                        },
+                    ));
+                }
+                Ok(_) => {
+                    return Err(LocalResolveErrorKind::SourceRootNotDirectory {
+                        owner: owner.clone(),
+                        declared_path: entry.path.clone(),
+                        resolved_path: candidate,
+                        manifest: Some(manifest.path().to_owned()),
+                        span: Some(span.clone()),
+                        via: via.to_vec(),
+                    }
+                    .into());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(LocalResolveErrorKind::MissingSourceRoot {
+                        owner: owner.clone(),
+                        declared_path: entry.path.clone(),
+                        resolved_path: candidate,
                         manifest: manifest.path().to_owned(),
-                        span,
-                    },
-                ));
-            }
-            Ok(_) => {
-                return Err(LocalResolveErrorKind::SourceRootNotDirectory {
-                    owner: owner.clone(),
-                    declared_path: entry.path.clone(),
-                    resolved_path: candidate,
-                    manifest: Some(manifest.path().to_owned()),
-                    span: Some(span),
-                    via: via.to_vec(),
+                        span: span.clone(),
+                        via: via.to_vec(),
+                    }
+                    .into());
                 }
-                .into());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(LocalResolveErrorKind::MissingSourceRoot {
-                    owner: owner.clone(),
-                    declared_path: entry.path.clone(),
-                    resolved_path: candidate,
-                    manifest: manifest.path().to_owned(),
-                    span,
-                    via: via.to_vec(),
+                Err(error) => {
+                    return Err(LocalResolveErrorKind::Io {
+                        path: candidate,
+                        message: format!("cannot inspect source directory: {error}"),
+                    }
+                    .into());
                 }
-                .into());
-            }
-            Err(error) => {
-                return Err(LocalResolveErrorKind::Io {
-                    path: candidate,
-                    message: format!("cannot inspect source directory: {error}"),
-                }
-                .into());
-            }
+            },
         }
     }
     Ok(roots)

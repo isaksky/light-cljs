@@ -79,7 +79,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const SYNOPSIS: &str = "Watch:
-  light-cljs watch --entry NAMESPACE [--source-paths DIR ...] [--deps | --deps-file PATH] --out-dir DIR
+  light-cljs watch --entry NAMESPACE [--source-paths DIR ...] [--deps | --deps-file PATH | --deps-alias ALIAS ...] --out-dir DIR
              [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
              [--warnings] [--stats] [--config KEY=EDN ...]
              [--macro-memory-limit N]
@@ -380,7 +380,11 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     let entry = module.entry()?.to_owned();
     if deps.is_enabled_explicitly() {
         let cwd = std::env::current_dir()?;
-        let activation = light_cljs::source_deps::select_activation(false, &deps, &cwd);
+        let activation = light_cljs::source_deps::select_activation(
+            &light_cljs::source_deps::DepsConfig::disabled(),
+            &deps,
+            &cwd,
+        );
         let (merged, _) = light_cljs::source_deps::resolve_and_merge_roots(roots, &activation)?;
         roots = merged;
         if roots.is_empty() {

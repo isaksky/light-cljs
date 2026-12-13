@@ -35,6 +35,7 @@ use crate::parser::{
     CollectionKind, LineIndex, Node, NodeId, NodeKind, NumberKind, Parser, PrefixKind,
     SymbolicValue,
 };
+use crate::source_deps::DepsConfig;
 
 /// The configuration file's name, after the tool, as `shadow-cljs.edn` is.
 pub const FILE_NAME: &str = "light-cljs.edn";
@@ -98,7 +99,8 @@ impl BuildMode {
 pub enum Setting {
     /// `:source-paths`, top level.
     SourcePaths,
-    /// `:deps`, top level: opt in to `deps.edn` source dependency resolution.
+    /// `:deps`, top level or per-build: opt in to `deps.edn` source dependency
+    /// resolution (`true`, `false`, or `{:aliases [:dev ...]}`).
     Deps,
     /// `:cache-root`, top level.
     CacheRoot,
@@ -752,12 +754,16 @@ impl ConfigFile {
         })
     }
 
-    /// Whether top-level `:deps` is enabled (`:deps true`) in the configuration.
+    /// Top-level `:deps` configuration (`enabled` and explicitly selected
+    /// `:aliases`, in deterministic order).
+    pub fn deps_config(&self) -> DepsConfig {
+        deps_config_from_value(self.setting(Setting::Deps))
+    }
+
+    /// Whether top-level `:deps` is enabled (`:deps true` or `:deps {...}`)
+    /// in the configuration.
     pub fn deps_enabled(&self) -> bool {
-        matches!(
-            self.setting(Setting::Deps).map(|value| &value.kind),
-            Some(ValueKind::Boolean(true))
-        )
+        self.deps_config().enabled
     }
 
     /// `LIGHT_CLJS`'s text, when it was merged over the file.
@@ -1366,6 +1372,7 @@ fn single_node(text: &str) -> Option<NodeKind> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MapKind {
     Top,
+    Deps,
     Http,
     FsWatch,
     Nrepl,
@@ -1403,6 +1410,7 @@ const TOP: Table = &[
     ("nrepl", Key::Setting(Setting::Nrepl)),
     ("source-paths", Key::Setting(Setting::SourcePaths)),
 ];
+const DEPS: Table = &[("aliases", Key::Field)];
 const HTTP: Table = &[
     ("host", Key::Setting(Setting::HttpHost)),
     ("port", Key::Setting(Setting::HttpPort)),
@@ -1419,6 +1427,7 @@ const BUILD: Table = &[
     ("closure-defines", Key::Setting(Setting::ClosureDefines)),
     ("compiler-options", Key::Map(MapKind::CompilerOptions)),
     ("config", Key::Setting(Setting::Config)),
+    ("deps", Key::Setting(Setting::Deps)),
     ("dev", Key::Mode(BuildMode::Dev)),
     ("devtools", Key::Map(MapKind::Devtools)),
     ("esbuild", Key::Setting(Setting::Esbuild)),
@@ -1460,6 +1469,7 @@ impl MapKind {
     fn table(self) -> Table {
         match self {
             Self::Top => TOP,
+            Self::Deps => DEPS,
             Self::Http => HTTP,
             Self::FsWatch => FS_WATCH,
             Self::Nrepl => NREPL,
@@ -1483,6 +1493,7 @@ impl MapKind {
     fn key(self) -> &'static str {
         match self {
             Self::Top | Self::Build => "",
+            Self::Deps => "deps",
             Self::Http => "http",
             Self::FsWatch => "fs-watch",
             Self::Nrepl => "nrepl",
@@ -1636,6 +1647,13 @@ impl Place {
     fn in_phrase(&self) -> String {
         match self.map {
             MapKind::Top => "at the top level".into(),
+            MapKind::Deps => {
+                if self.build.is_some() || self.merge {
+                    format!("in :deps of {}", self.build_phrase())
+                } else {
+                    "in :deps".into()
+                }
+            }
             MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
                 format!("in :{}", self.map.key())
             }
@@ -1653,6 +1671,13 @@ impl Place {
     fn owner_phrase(&self) -> String {
         match self.map {
             MapKind::Top => String::new(),
+            MapKind::Deps => {
+                if self.build.is_some() || self.merge {
+                    format!(" of :deps of {}", self.build_phrase())
+                } else {
+                    " of :deps".into()
+                }
+            }
             MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
                 format!(" of :{}", self.map.key())
             }
@@ -1701,6 +1726,7 @@ fn unknown_key(name: &str, place: &Place) -> String {
     let order: &[MapKind] = if in_build {
         &[
             MapKind::Build,
+            MapKind::Deps,
             MapKind::CompilerOptions,
             MapKind::BuildOptions,
             MapKind::Devtools,
@@ -1712,6 +1738,7 @@ fn unknown_key(name: &str, place: &Place) -> String {
     } else {
         &[
             MapKind::Top,
+            MapKind::Deps,
             MapKind::Http,
             MapKind::FsWatch,
             MapKind::Build,
@@ -1728,7 +1755,7 @@ fn unknown_key(name: &str, place: &Place) -> String {
         let belongs = match home {
             MapKind::Top => "is a top-level key".to_owned(),
             MapKind::Build => "is a build key".to_owned(),
-            MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
+            MapKind::Deps | MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
                 format!("belongs under :{}", home.key())
             }
             MapKind::Module => "belongs in a module under :modules".to_owned(),
@@ -2173,8 +2200,8 @@ impl Validator {
                 nonempty_string(value),
                 "a JavaScript regular expression string, such as \"-test$\"",
             ),
-            Setting::Deps
-            | Setting::HttpStrict
+            Setting::Deps => self.deps(value, place),
+            Setting::HttpStrict
             | Setting::PseudoNames
             | Setting::ElideAsserts
             | Setting::LoadTests
@@ -2255,6 +2282,53 @@ impl Validator {
                 ),
             )
         })
+    }
+
+    fn deps(&self, value: &Value, place: &Place) -> Result<(), Located> {
+        match &value.kind {
+            ValueKind::Boolean(_) => Ok(()),
+            ValueKind::Map(_) => {
+                let inner = place.within(MapKind::Deps);
+                for (_, name, _, field_value) in self.entries(value, &inner)? {
+                    if field_value.is_unset_environment() {
+                        continue;
+                    }
+                    match name {
+                        "aliases" => match &field_value.kind {
+                            ValueKind::Vector(items) => {
+                                for item in items {
+                                    if !item.is_unset_environment() && item.as_keyword().is_none() {
+                                        return Err(inner.error(
+                                            &item.span,
+                                            format!(
+                                                "each of :aliases{} must be an alias keyword, \
+                                                 such as :dev, got {}",
+                                                inner.owner_phrase(),
+                                                item.to_edn()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(inner.bad_value(
+                                    name,
+                                    field_value,
+                                    "a vector of alias keywords, such as [:dev]",
+                                ));
+                            }
+                        },
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(place.bad_value(
+                "deps",
+                value,
+                "true, false or a map such as {:aliases [:dev]}",
+            )),
+        }
     }
 
     fn nrepl(&self, value: &Value, place: &Place) -> Result<(), Located> {
@@ -2474,18 +2548,63 @@ fn no_builds(span: &Range<usize>) -> Located {
     )
 }
 
+fn deps_config_from_value(value: Option<&Value>) -> DepsConfig {
+    let Some(value) = value else {
+        return DepsConfig::disabled();
+    };
+    match &value.kind {
+        ValueKind::Boolean(true) => DepsConfig::enabled(),
+        ValueKind::Map(_) => {
+            let mut aliases = Vec::new();
+            if let Some(Value {
+                kind: ValueKind::Vector(items),
+                ..
+            }) = value.get("aliases")
+            {
+                for item in items {
+                    if let Some(name) = item.as_keyword()
+                        && !aliases.iter().any(|existing| existing == name)
+                    {
+                        aliases.push(name.to_owned());
+                    }
+                }
+            }
+            DepsConfig::with_aliases(aliases)
+        }
+        _ => DepsConfig::disabled(),
+    }
+}
+
+fn value_enables_deps(value: &Value) -> bool {
+    matches!(value.kind, ValueKind::Boolean(true) | ValueKind::Map(_))
+}
+
+fn build_enables_deps_in_mode(build: &BuildDefinition, mode: BuildMode) -> bool {
+    match build.setting(Some(mode), Setting::Deps) {
+        Some(value) if !matches!(value.kind, ValueKind::Nil) => value_enables_deps(value),
+        _ => build
+            .setting(None, Setting::Deps)
+            .is_some_and(value_enables_deps),
+    }
+}
+
 /// What a whole configuration must hold, which an overlay may leave to the
 /// text under or over it: `:source-paths` and a build. `span` is the file's
 /// map.
 fn complete(document: &Document, span: &Range<usize>) -> Result<(), Located> {
-    let deps_enabled = matches!(
-        document
-            .top
-            .get(Setting::Deps)
-            .map(|entry| &entry.value.kind),
-        Some(ValueKind::Boolean(true))
-    );
-    if document.top.get(Setting::SourcePaths).is_none() && !deps_enabled {
+    let top_deps_enabled = document
+        .top
+        .get(Setting::Deps)
+        .is_some_and(|entry| value_enables_deps(&entry.value));
+    let all_builds_enable_deps = !document.builds.is_empty()
+        && document.builds.iter().all(|build| {
+            build_enables_deps_in_mode(build, BuildMode::Dev)
+                && build_enables_deps_in_mode(build, BuildMode::Release)
+        });
+    if document.top.get(Setting::SourcePaths).is_none()
+        && !top_deps_enabled
+        && !all_builds_enable_deps
+    {
         return Err(at(
             span,
             "the configuration file has no :source-paths, the directories its builds \
@@ -2858,6 +2977,12 @@ impl BuildSettings {
 
     pub fn origin(&self, setting: Setting) -> Option<&SettingOrigin> {
         self.slot(setting).map(|slot| &slot.origin)
+    }
+
+    /// Merged `:deps` configuration for this build and mode (`enabled` and
+    /// explicitly selected `:aliases`, in deterministic order).
+    pub fn deps_config(&self) -> DepsConfig {
+        deps_config_from_value(self.get(Setting::Deps))
     }
 
     /// The settings whose values differ from `other`'s, slot by slot in
@@ -3524,6 +3649,18 @@ fn check_unset(slots: &mut Slots, build: &str, mode: BuildMode) -> Result<(), Lo
                 for (key, define) in defines {
                     if define.is_unset_environment() {
                         return Err(unset(define, format!(":closure-defines {}", key.to_edn())));
+                    }
+                }
+            }
+            (Setting::Deps, ValueKind::Map(_)) => {
+                if let Some(aliases) = value.get("aliases") {
+                    if aliases.is_unset_environment() {
+                        return Err(unset(aliases, ":deps :aliases".into()));
+                    }
+                    if let ValueKind::Vector(items) = &aliases.kind
+                        && let Some(item) = first_unset(items)
+                    {
+                        return Err(unset(item, "a :deps alias".into()));
                     }
                 }
             }

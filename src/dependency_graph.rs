@@ -209,6 +209,40 @@ pub fn edges_from_manifest<E>(
     Ok(edges)
 }
 
+/// Convert a parsed root [`LibraryManifest`]'s merged `:override-deps` into
+/// normalized [`OverridePin`]s, using `resolve_local` to normalize each
+/// `:local/root` path relative to the declaring root manifest.
+pub fn overrides_from_manifest<E>(
+    manifest: &LibraryManifest,
+    mut resolve_local: impl FnMut(&Dependency, &str) -> Result<PathBuf, E>,
+) -> Result<BTreeMap<LibraryName, OverridePin>, E> {
+    let mut overrides = BTreeMap::new();
+    for dep in manifest.override_deps() {
+        let coordinate = match &dep.coordinate {
+            Coordinate::Local(local) => ResolvedCoordinate::Local(resolve_local(dep, &local.root)?),
+            Coordinate::Git(git) => ResolvedCoordinate::Git(git.clone()),
+            Coordinate::Maven(maven) => ResolvedCoordinate::Maven(maven.clone()),
+        };
+        let exclusions = dep
+            .exclusions
+            .iter()
+            .map(|exclusion| exclusion.library.clone())
+            .collect();
+        overrides.insert(
+            dep.library.clone(),
+            OverridePin {
+                coordinate,
+                exclusions,
+                declared_at: Some(DeclarationSite {
+                    file: manifest.path().to_owned(),
+                    span: Some(dep.coordinate_span.clone()),
+                }),
+            },
+        );
+    }
+    Ok(overrides)
+}
+
 /// An explicit application pin that overrides transitive (or direct) coordinates
 /// for a library without adding it as a direct dependency unless reached.
 ///

@@ -22,13 +22,13 @@ use std::{
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::config_file::{ConfigFile, FILE_NAME, Setting, Value, ValueKind};
 use light_cljs::evaluator::EvaluatorOptions;
-use light_cljs::source_deps::{DepsFlag, resolve_and_merge_roots, select_activation};
+use light_cljs::source_deps::{DepsConfig, DepsFlag, resolve_and_merge_roots, select_activation};
 use light_cljs::test_runner::{self, RunOutcome};
 
 use crate::{CompileFlags, NamespaceFlags, build_namespace_into, count_flag};
 
 pub(crate) const USAGE: &str =
-    "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [--deps | --deps-file PATH | --no-deps] [FLAGS]
+    "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [--deps | --deps-file PATH | --deps-alias ALIAS ... | --no-deps] [FLAGS]
 
 Discover the cljs.test namespaces of the source roots, compile a runner of them
 with the persistent compiler cache, and run it in an embedded V8 heap. Test
@@ -39,12 +39,15 @@ output goes to stdout; the exit status is 0 only when every test passed.
                       regular expression, finds a match in; -test$ when
                       neither this nor a NAMESPACE is given
   --source-paths DIR  Source root, repeatable; without one, the :source-paths
-                      (and :deps true) of light-cljs.edn, whose :cache-root,
+                      (and :deps) of light-cljs.edn, whose :cache-root,
                       :cache-retention and :cache-blockers apply too
   --deps              Resolve source roots from deps.edn (next to light-cljs.edn
                       when configured, or in the current directory otherwise)
   --deps-file PATH    Resolve source roots from PATH instead of deps.edn
-  --no-deps           Disable :deps true from light-cljs.edn
+  --deps-alias ALIAS  Apply root alias ALIAS (:extra-paths, :extra-deps,
+                      :override-deps) from deps.edn (repeatable, in order;
+                      implies --deps and replaces :deps :aliases)
+  --no-deps           Disable :deps from light-cljs.edn
   --cache-dir DIR | --no-cache, --cache-blocker NS, --cache-retention N,
   --macro-memory-limit N, --config KEY=EDN, --elide-asserts, --jobs N,
   --stats             As for compile --entry
@@ -150,11 +153,12 @@ fn configured_from(path: &Path, flags: &mut TestFlags) -> Result<PathBuf, Box<dy
         .filter_map(Value::as_str)
         .map(|root| file.resolve(Path::new(root)))
         .collect();
-    let activation = select_activation(file.deps_enabled(), &flags.deps, file.project_dir());
+    let deps_config = file.deps_config();
+    let activation = select_activation(&deps_config, &flags.deps, file.project_dir());
     let (merged_roots, _) = resolve_and_merge_roots(project_roots, &activation)?;
     flags.roots = merged_roots;
     if flags.roots.is_empty() {
-        if flags.deps.is_disabled() && file.deps_enabled() {
+        if flags.deps.is_disabled() && deps_config.enabled {
             return Err(format!(
                 "no source paths: --no-deps disabled :deps and {} gives no :source-paths",
                 path.display()
@@ -223,7 +227,7 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Er
     let cache_root = if !flags.roots.is_empty() {
         if flags.deps.is_enabled_explicitly() {
             let cwd = std::env::current_dir()?;
-            let activation = select_activation(false, &flags.deps, &cwd);
+            let activation = select_activation(&DepsConfig::disabled(), &flags.deps, &cwd);
             let (merged, _) =
                 resolve_and_merge_roots(std::mem::take(&mut flags.roots), &activation)?;
             flags.roots = merged;
@@ -234,7 +238,7 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Er
         if let Some(path) = ConfigFile::discover(&start) {
             configured_from(&path, &mut flags)?
         } else if flags.deps.is_enabled_explicitly() {
-            let activation = select_activation(false, &flags.deps, &start);
+            let activation = select_activation(&DepsConfig::disabled(), &flags.deps, &start);
             let (merged, _) = resolve_and_merge_roots(Vec::new(), &activation)?;
             flags.roots = merged;
             if flags.roots.is_empty() {
