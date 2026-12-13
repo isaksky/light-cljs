@@ -15,7 +15,8 @@
 <section id="production">
   <h2>Can I use it in production?</h2>
   <p>light-cljs is pre-1.0. The project checks <a href="https://github.com/isaksky/light-cljs/blob/master/tests/reference/README.md">selected programs against ClojureScript</a>. Those comparisons cannot tell you whether your dependencies work or how a release performs on your users' devices.</p>
-  <p>For an existing app, the main risks are JVM macros, <code>goog.*</code> imports, and assumptions about the optimizer. A working development build is only part of the check. A release drops assertions and unused definitions by default.</p>
+  <p>light-cljs does not support <code>goog.*</code> imports or JVM-only macros. If your app or its dependencies use either, <a href="porting/">port that code</a> before switching.</p>
+  <p>Test the release build on the devices you support. By default, the release compiler removes assertions and unused definitions.</p>
 </section>
 
 <section id="nothing-happens">
@@ -40,10 +41,4 @@
   <h2>Can I delete the cache?</h2>
   <p>Yes. The compiler can regenerate <code>.light-cljs/cache</code>. A running watch keeps its own state in memory, so clearing the disk cache has no effect on that session.</p>
   <p>The <a href="dependencies/#offline">downloaded library cache</a> is separate. Deleting that cache can require network access on the next build.</p>
-</section>
-
-<section id="embedding">
-  <h2>Can I use light-cljs from Rust?</h2>
-  <p>Yes. <a href="https://github.com/isaksky/light-cljs/blob/master/docs/evaluation.md"><code>EvalSession</code></a> keeps definitions between calls. A Rust host can register functions, evaluate source, and call a function that the source returns.</p>
-  <p>The <a href="https://github.com/isaksky/light-cljs/blob/master/examples/embedding.rs">embedding example</a> calls Rust code from ClojureScript and recovers from an error. The <a href="https://github.com/isaksky/light-cljs/blob/master/examples/evaluator.rs">evaluator example</a> shows how to parse, analyze, and evaluate a single expression.</p>
 </section>

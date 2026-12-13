@@ -10,9 +10,10 @@ No Node, JVM, or installed `cljs.core` is required to run code.
 
 Try the [browser playground](https://isaksky.github.io/light-cljs/playground/)
 or [build your first app](https://isaksky.github.io/light-cljs/getting-started/).
-The [documentation](https://isaksky.github.io/light-cljs/) explains
-[how light-cljs differs from ClojureScript](https://isaksky.github.io/light-cljs/differences/)
-and [why builds are fast](https://isaksky.github.io/light-cljs/performance/).
+Read [why light-cljs exists](docs/rationale.md). The
+[documentation](https://isaksky.github.io/light-cljs/) explains
+[how it differs from ClojureScript](https://isaksky.github.io/light-cljs/differences/)
+and [what makes builds fast](https://isaksky.github.io/light-cljs/performance/).
 
 **Status:** Pre-1.0, under active development. Core language features—special
 forms, macros, namespaces, persistent and sorted collections, lazy sequences,
@@ -22,10 +23,9 @@ By design, light-cljs is not a drop-in replacement for shadow-cljs: it omits the
 JVM, the Google Closure Library, and a built-in npm resolver in favor of a single JS
 runtime, lower memory, and faster builds. Opt-in `deps.edn` source libraries
 (local paths, pinned Git commits, and exact Clojars/Maven Central releases)
-resolve in Rust at the CLI boundary without a JVM. Still in progress: closing remaining
-small-app bundle size and runtime speed gaps against shadow-cljs, bundling
-additional pure-Clojure libraries, and
-prebuilt releases. See [Known boundaries](#known-boundaries).
+resolve in Rust at the CLI boundary without a JVM. Work continues on runtime
+performance, additional pure-Clojure libraries, and prebuilt releases.
+See [Known boundaries](#known-boundaries).
 
 ## Quick start
 
@@ -204,13 +204,15 @@ was 0.35 GB vs. 2.36 GB at 50k lines, and 0.91 GB vs. 3.02 GB at 200k lines.)*
 In the 80-operation micro-benchmark, 76 operations are at or faster than
 shadow-cljs (slowest: 1.10).
 
-**Gzipped output size:** `0.96×`, `0.89×`, and `0.86×` of shadow-cljs on the
-generated 50k-, 200k-, and 800k-line programs. Small apps are currently larger
-(React included): re-frame simple is +22%, TodoMVC is +13%, flow is −3%.
+We [optimize release size for projects with 50,000 or more lines](docs/rationale.md#which-projects-do-we-optimize-for-size).
+After gzip, the generated 50k-, 200k-, and 800k-line programs measured
+`0.96×`, `0.89×`, and `0.86×` the size of shadow-cljs output. On smaller
+re-frame apps with React included, simple was 22% larger, TodoMVC was 13%
+larger, and flow was 3% smaller.
 
 **Where light-cljs still loses:** steady state on the re-frame-shaped benchmark,
 TodoMVC page load to interactive, dev-build toggle-all in TodoMVC, and bundle
-size on small apps.
+size on some small apps.
 
 ## Architecture
 
