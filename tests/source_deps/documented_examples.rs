@@ -5,6 +5,7 @@
 
 use std::{
     fs,
+    io::Write,
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -238,6 +239,29 @@ fn run_node_file(file: &Path) -> String {
     stdout.trim().to_owned()
 }
 
+fn run_node_stdin(js: &str) -> String {
+    let mut child = Command::new("node")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    child
+        .stdin
+        .take()
+        .expect("node stdin")
+        .write_all(js.as_bytes())
+        .expect("write js to node stdin");
+    let out = child.wait_with_output().expect("wait for node");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "node stdin failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    stdout.trim().to_owned()
+}
+
 fn run_node_script(js: &str) -> String {
     let out = Command::new("node")
         .arg("-e")
@@ -297,7 +321,7 @@ fn local_development_example_runs_compile_eval_and_respects_opt_in() {
         &["compile", "--init-fn", "app.main/start", "--deps"],
         &env,
     );
-    assert_eq!(run_node_script(&js), "Hello, light-cljs!");
+    assert_eq!(run_node_stdin(&js), "Hello, light-cljs!");
 
     let err = run_err(
         &app_dir,

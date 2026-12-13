@@ -689,7 +689,7 @@ commands:
 cd app
 light-cljs compile app && node out/dev/index.js
 light-cljs -m app.main/start
-light-cljs compile --entry app.main --deps | node
+light-cljs compile --init-fn app.main/start --deps | node
 ```
 
 In `light-cljs watch app`, edits to `app/deps.edn`, `../greeter/deps.edn`, or
