@@ -26,11 +26,15 @@ mod config_cli;
 mod deps_cli;
 mod dev_watch;
 mod eval_cli;
+mod init_cli;
 mod packages;
 mod repl_connect;
 mod test_cli;
 
 const USAGE: &str = "Usage:
+  Create a project in the current directory:
+    light-cljs init
+
   Builds (light-cljs.edn):
     light-cljs compile ID [ID ...] [FLAGS] [--print-config]
     light-cljs watch ID [ID ...] [FLAGS] [--print-config]
@@ -1622,7 +1626,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
     let Some(first) = args.first() else {
         return Err(
-            "expected a command: compile, watch, release, cljs-repl, test, deps, repl, debug, or -e/-m/FILE/- (see --help)"
+            "expected a command: init, compile, watch, release, cljs-repl, test, deps, repl, debug, or -e/-m/FILE/- (see --help)"
                 .into(),
         );
     };
@@ -1633,6 +1637,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     if let Some(sub) = first.to_str() {
         let rest = args.iter().skip(1).cloned();
         match sub {
+            "init" => return init_cli::run(&args[1..]),
             // `compile`, `watch` and `release` run builds of light-cljs.edn, and
             // `cljs-repl` connects to a running watch of one.
             "cljs-repl" => return config_cli::cljs_repl(rest),
@@ -1666,6 +1671,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 matches!(
                     *arg,
                     "debug"
+                        | "init"
                         | "compile"
                         | "watch"
                         | "release"

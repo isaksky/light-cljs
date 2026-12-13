@@ -1,0 +1,39 @@
+<p>Run <code>cljs.test</code> suites in the embedded engine. For tests that use timers or npm packages, choose Node.js or a browser. For DOM tests, choose a browser.</p>
+
+<section id="embedded">
+  <h2>Test a function</h2>
+  <p>In the <a href="getting-started/">hello project</a>, create the test directory.</p>
+  <pre class="sh">mkdir -p test/hello</pre>
+  <p>Save the test under a namespace that ends in <code>-test</code>. Use an underscore in the filename.</p>
+  <pre class="cljs" data-file="test/hello/core_test.cljs">(ns hello.core-test
+	(:require [cljs.test :refer [deftest is]]
+	          [hello.core :as hello]))
+
+(deftest greeting
+	(is (= "Hello, Ada!" (hello/greet "Ada"))))</pre>
+  <p>Pass both source directories to the test runner.</p>
+  <pre class="sh">light-cljs test --source-paths src --source-paths test</pre>
+  <p>Check for one assertion and no failures or errors. A failed test or an empty selection gives a nonzero exit status.</p>
+  <p>To run one namespace by name, set <code>:source-paths ["src" "test"]</code> in <code>light-cljs.edn</code>. Run <code>light-cljs test hello.core-test</code>.</p>
+</section>
+
+<section id="node">
+  <h2>Run tests in Node.js</h2>
+  <p>Add a test build to the <code>:builds</code> map. Omit <code>:modules</code> so the compiler can generate the test runner.</p>
+  <pre class="cljs">:node-test {:target :node-test
+            :output-dir "out/node-test"
+            :autorun true}</pre>
+  <p>Run the tests once or keep them running after each edit.</p>
+  <pre class="sh">light-cljs compile node-test
+light-cljs watch node-test</pre>
+  <p>For an optimized build, run <code>light-cljs release node-test</code>. Test targets keep the test definitions in a release.</p>
+</section>
+
+<section id="browser">
+  <h2>Run tests in a browser</h2>
+  <p>Add a browser test build alongside the Node.js build.</p>
+  <pre class="cljs">:browser-test {:target :browser-test
+               :output-dir "out/browser-test"}</pre>
+  <p>Run <code>light-cljs watch browser-test</code>. Open the URL in the terminal. Check the page title for <strong>PASS</strong> or <strong>FAIL</strong>. Save a change to rerun the tests.</p>
+  <p>For a working example with a timer, see the <a href="https://github.com/isaksky/light-cljs/tree/master/examples/testing">shopping cart tests</a>.</p>
+</section>

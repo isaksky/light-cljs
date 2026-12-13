@@ -3370,6 +3370,72 @@ fn write_source(root: &Path, path: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+fn project_cli(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn init_creates_a_runnable_project_and_preserves_edits() {
+    let dir = TempDir::new("init");
+    let init = project_cli(&dir, &["init"]);
+    assert!(init.status.success(), "{init:?}");
+    assert!(String::from_utf8_lossy(&init.stdout).contains("light-cljs watch app"));
+    let run = project_cli(&dir, &["-m", "hello.core/init"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"Hello, world!\n");
+    let compile = project_cli(&dir, &["compile", "app"]);
+    assert!(compile.status.success(), "{compile:?}");
+    assert!(dir.join("out/dev/hello.core.js").is_file());
+
+    write_source(&dir, "light-cljs.edn", "; custom config");
+    std::fs::remove_file(dir.join("src/hello/core.cljs")).unwrap();
+    assert!(project_cli(&dir, &["init"]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("light-cljs.edn")).unwrap(),
+        "; custom config"
+    );
+    assert!(!dir.join("src/hello/core.cljs").exists());
+}
+
+#[test]
+fn init_keeps_an_existing_source_and_adds_only_the_config() {
+    let dir = TempDir::new("init-source");
+    let source = "src/hello/core.cljs";
+    let program = "(ns hello.core) (defn init [] (js/console.log \"existing\"))";
+    write_source(&dir, source, program);
+    assert!(project_cli(&dir, &["init"]).status.success());
+    assert_eq!(std::fs::read_to_string(dir.join(source)).unwrap(), program);
+    let run = project_cli(&dir, &["-m", "hello.core/init"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"existing\n");
+}
+
+#[test]
+fn init_help_invalid_arguments_and_blocked_source_do_not_create_a_project() {
+    let dir = TempDir::new("init-args");
+    for flag in ["-h", "--help"] {
+        let help = project_cli(&dir, &["init", flag]);
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("light-cljs.edn"));
+    }
+    assert!(!project_cli(&dir, &["init", "--force"]).status.success());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    write_source(&dir, "src", "unrelated file");
+    let blocked = project_cli(&dir, &["init"]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("src/hello/core.cljs"));
+    assert!(!dir.join("light-cljs.edn").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src")).unwrap(),
+        "unrelated file"
+    );
+}
+
 /// A passing suite: synchronous, `async` and `^:async` tests in two test
 /// namespaces, one `.cljc`, a helper namespace the tests require, and an
 /// application namespace that is no test namespace and must not load.
@@ -3895,8 +3961,9 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
     assert!(out.stderr.is_empty());
     let help = String::from_utf8(out.stdout).unwrap();
 
-    // Opens with the target shape in order: builds, flag-defined builds, running code, internal debug.
+    // Project setup precedes builds, flag-defined builds, running code and internal debug.
     let headings = [
+        "Create a project in the current directory:",
         "Builds (light-cljs.edn):",
         "Builds defined by flags (reads no light-cljs.edn):",
         "Running code (embedded V8 engine):",
@@ -3926,6 +3993,7 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
     // Each subcommand appears once in the top usage block.
     let synopsis = help.split("\n\nWith debug lex").next().unwrap();
     for line in [
+        "    light-cljs init",
         "    light-cljs compile ID [ID ...] [FLAGS] [--print-config]",
         "    light-cljs watch ID [ID ...] [FLAGS] [--print-config]",
         "    light-cljs release ID [ID ...] [FLAGS] [--print-config]",

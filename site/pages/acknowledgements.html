@@ -1,0 +1,26 @@
+<p>Thank you to the people who designed Clojure, built its tools, and published the tests that help us check light-cljs.</p>
+
+<section id="language">
+  <h2>Clojure and ClojureScript</h2>
+  <p><a href="https://github.com/richhickey">Rich Hickey</a> created <a href="https://clojure.org/">Clojure</a> and <a href="https://github.com/clojure/clojurescript">ClojureScript</a>. Their core libraries and test suites give us concrete examples of how a program should behave.</p>
+  <p><a href="https://github.com/swannodette">David Nolen</a> led the development of ClojureScript. Its analyzer and compiler shaped how light-cljs resolves names and emits JavaScript.</p>
+  <p><a href="https://github.com/borkdude">Michiel Borkent</a> added <a href="https://clojurescript.org/news/2026-05-07-release">async/await support</a> to ClojureScript. Both compilers let you use <code>await</code> in functions and tests marked with <code>^:async</code>.</p>
+  <p>Several <a href="libraries/">bundled namespaces</a> come directly from the Clojure community. Stuart Halloway wrote <code>clojure.data</code>, Paula Gearon wrote <code>cljs.math</code>, and Stuart Sierra wrote <code>clojure.template</code> and <code>cljs.test</code>. Chas Emerick, Allen Rohner, Stuart Halloway, David Nolen, and Leon Grapenthin also contributed to <code>cljs.test</code>.</p>
+</section>
+
+<section id="tools">
+  <h2>Build tools and testing</h2>
+  <p>Thank you to <a href="https://github.com/thheller">Thomas Heller</a> for <a href="https://github.com/thheller/shadow-cljs">shadow-cljs</a>. We modeled our build commands and <a href="configuration/#startup">module configuration</a> on his work. His design also shaped our <a href="libraries/#lazy">lazy loading API</a>, npm support, hot reload hooks, and much more.</p>
+  <p><a href="https://github.com/borkdude">Michiel Borkent</a> created <a href="https://github.com/babashka/sci">SCI</a> and <a href="https://babashka.org/">Babashka</a>. We use examples from SCI's test suite to check the evaluator. Babashka runs the project scripts and builds this site.</p>
+  <p>The V8 team and the Deno authors made it possible to run JavaScript inside the compiler. The command-line tool embeds V8 through the <a href="https://github.com/denoland/rusty_v8">Rust bindings for V8</a>.</p>
+</section>
+
+<section id="documentation">
+  <h2>Documentation</h2>
+  <p>Thanks to the contributors to <a href="https://clojure.org/guides/learn/clojure">Learn Clojure</a> and <a href="https://clojuredocs.org/">ClojureDocs</a> for the language guides and examples we link to throughout this site.</p>
+</section>
+
+<section id="credits">
+  <h2>Source credits and licenses</h2>
+  <p>The <a href="https://github.com/isaksky/light-cljs/blob/master/THIRD_PARTY_NOTICES.md">third-party notices</a> list the source projects, revisions, and licenses for adapted code and tests. The <a href="https://github.com/isaksky/light-cljs/blob/master/tests/reference/sci/NOTICE.md">SCI test credits</a> trace individual examples back to the original test cases.</p>
+</section>

@@ -108,6 +108,8 @@
         (let [bg (str (fs/path pkg (str wasm-name "_bg.wasm")))]
           (run! {:command [(str wasm-opt) "-O2" "--enable-bulk-memory" "--enable-nontrapping-float-to-int" "-o" bg bg]
                  :env {} :dir playground-dir})))
+      (doseq [file ["theme.css" "theme.js" "logo.svg" "icons.svg"]]
+        (fs/copy (fs/path (fs/parent playground-dir) "site" file) (fs/path dist-dir file) {:replace-existing true}))
       (doseq [file static-files]
         (fs/copy (fs/path playground-dir file) (fs/path dist-dir file) {:replace-existing true}))
       (let [bg (fs/path pkg (str wasm-name "_bg.wasm"))]
@@ -117,6 +119,7 @@
   {"html" "text/html; charset=utf-8"
    "js" "text/javascript; charset=utf-8"
    "css" "text/css; charset=utf-8"
+   "svg" "image/svg+xml"
    "wasm" "application/wasm"
    "json" "application/json"
    "map" "application/json"})

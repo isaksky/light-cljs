@@ -2,6 +2,7 @@
 
 ```sh
 # Builds (light-cljs.edn)
+light-cljs init
 light-cljs compile ID [ID ...] [FLAGS] [--print-config]
 light-cljs watch ID [ID ...] [FLAGS] [--print-config]
 light-cljs release ID [ID ...] [FLAGS] [--print-config]
@@ -32,6 +33,11 @@ Run `light-cljs --help` (or `cargo run -- --help`) for the built-in option summa
 If you have not installed the binary (`cargo install --path .`), replace `light-cljs` in the commands below with `cargo run --quiet --` or `target/release/light-cljs`.
 
 ## Project builds (`light-cljs.edn`)
+
+Run `light-cljs init` in the current directory to create `light-cljs.edn` and
+`src/hello/core.cljs`. If the configuration already exists there, the command
+leaves the project unchanged. It also preserves an existing source file.
+Run `light-cljs watch app` to start the generated build.
 
 `light-cljs.edn` defines a project's builds, modeled on `shadow-cljs.edn`: top-level `:source-paths`, optional `:deps` (`true`, `false`, or `{:aliases [...]}`), cache settings, dev server/nREPL config, and `:builds` (each with `:target :esm`, `:output-dir`, one module with `:entries`, `:init-fn` or `:exports`, and `:dev` / `:release` overrides, or a `:node-test` / `:browser-test` test target). See [docs/build-configuration.md](build-configuration.md) for the full schema.
 
