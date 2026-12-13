@@ -1660,3 +1660,457 @@ fn handles_concurrent_fetches_atomically_without_duplicate_downloads() {
     let artifact_dir = results[0].jar.path.parent().unwrap();
     assert!(list_temp_files(artifact_dir).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// 10. Structural validation regressions: malformed POM XML & corrupt JAR/ZIP64
+
+/// Build a valid JAR using general purpose bit 3 (data descriptors), matching
+/// Java's `JarOutputStream` output.
+fn build_jar_with_data_descriptor(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        let local_offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let flags: u16 = 0x0008; // data descriptor follows compressed payload
+
+        // Local file header with zeroed CRC and sizes
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc in descriptor
+        out.extend_from_slice(&0u32.to_le_bytes()); // comp size in descriptor
+        out.extend_from_slice(&0u32.to_le_bytes()); // uncomp size in descriptor
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        // Optional 16-byte data descriptor with PK\x07\x08 signature
+        out.extend_from_slice(&[0x50, 0x4b, 0x07, 0x08]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+
+        // Central directory header carries the real CRC and sizes
+        central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Build a valid ZIP64 JAR archive with ZIP64 entry extra fields, ZIP64 EOCD,
+/// ZIP64 locator, and sentinel EOCD. `override_cd_local_offset` lets tests
+/// corrupt the 64-bit local header offset in the central directory.
+fn build_zip64_jar(entries: &[(&str, &[u8])], override_cd_local_offset: Option<u64>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        let local_offset = out.len() as u64;
+        let name_bytes = name.as_bytes();
+        let crc = crc32(data);
+        let size = data.len() as u64;
+
+        // Local ZIP64 extra field (header 0x0001, len 16: uncomp u64, comp u64)
+        let mut local_extra = Vec::new();
+        local_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        local_extra.extend_from_slice(&16u16.to_le_bytes());
+        local_extra.extend_from_slice(&size.to_le_bytes());
+        local_extra.extend_from_slice(&size.to_le_bytes());
+
+        // Local file header (30 bytes + name + extra + data)
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&45u16.to_le_bytes()); // version 4.5 (ZIP64)
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&local_extra);
+        out.extend_from_slice(data);
+
+        // Central ZIP64 extra field (header 0x0001, len 24: uncomp, comp, offset)
+        let cd_local_offset = override_cd_local_offset.unwrap_or(local_offset);
+        let mut cd_extra = Vec::new();
+        cd_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        cd_extra.extend_from_slice(&24u16.to_le_bytes());
+        cd_extra.extend_from_slice(&size.to_le_bytes());
+        cd_extra.extend_from_slice(&size.to_le_bytes());
+        cd_extra.extend_from_slice(&cd_local_offset.to_le_bytes());
+
+        // Central directory header (46 bytes + name + extra)
+        central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+        central.extend_from_slice(&cd_extra);
+    }
+
+    let cd_offset = out.len() as u64;
+    let cd_size = central.len() as u64;
+    let count = entries.len() as u64;
+    out.extend_from_slice(&central);
+
+    // ZIP64 End of Central Directory record (56 bytes)
+    let zip64_eocd_offset = out.len() as u64;
+    out.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+    out.extend_from_slice(&44u64.to_le_bytes()); // remaining size
+    out.extend_from_slice(&45u16.to_le_bytes()); // version made by
+    out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u32.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u32.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&count.to_le_bytes()); // entries on disk
+    out.extend_from_slice(&count.to_le_bytes()); // total entries
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+
+    // ZIP64 End of Central Directory locator (20 bytes)
+    out.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+    out.extend_from_slice(&0u32.to_le_bytes()); // disk with zip64 eocd
+    out.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // total disks
+
+    // Standard EOCD record with ZIP64 sentinels (22 bytes)
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn rejects_malformed_pom_xml_for_remote_fetch_and_m2_reuse() {
+    let tmp = TempDir::new("maven-malformed-pom");
+    let cache = tmp.join("cache");
+    let m2_repo = tmp.join("m2-repository");
+
+    let malformed_cases: &[(&str, &[u8])] = &[
+        ("unclosed-child", b"<project><dependencies></project>"),
+        (
+            "mismatched-nested",
+            b"<project><dependencies><dependency></dependencies></project>",
+        ),
+        (
+            "trailing-element",
+            b"<project><artifactId>ok</artifactId></project><extra/>",
+        ),
+        (
+            "unterminated-attr",
+            b"<project><artifactId name=\"broken></artifactId></project>",
+        ),
+        (
+            "unterminated-comment",
+            b"<project><!-- unclosed comment</project>",
+        ),
+        (
+            "unterminated-cdata",
+            b"<project><description><![CDATA[unclosed</project>",
+        ),
+        (
+            "unescaped-amp",
+            b"<project><description>a & b</description></project>",
+        ),
+    ];
+
+    let valid_complex_pom = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <!-- leading comment -->\n\
+        <project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n\
+          <modelVersion>4.0.0</modelVersion>\n\
+          <description><![CDATA[raw <tags> & text]]></description>\n\
+          <name>A &amp; B &#169;</name>\n\
+          <dependencies/>\n\
+        </project>\n\
+        <!-- trailing comment -->\n";
+
+    let mut routes = HashMap::new();
+    for (name, bytes) in malformed_cases {
+        let library = lib(&format!("vendor/{name}"));
+        let rel = maven_pom_relative_path(&library, "1.0.0").unwrap();
+        // Serve checksum-free so structural validation is the guard.
+        routes.insert(
+            format!("/{rel}"),
+            FixtureResponse::Ok {
+                body: bytes.to_vec(),
+                delay: None,
+            },
+        );
+        // Also seed checksum-free ~/.m2/repository to verify M2 reuse rejects it.
+        write_file(&m2_repo.join(&rel), bytes);
+    }
+
+    let valid_lib = lib("vendor/complex-valid-pom");
+    let valid_rel = maven_pom_relative_path(&valid_lib, "1.0.0").unwrap();
+    routes.insert(
+        format!("/{valid_rel}"),
+        FixtureResponse::Ok {
+            body: valid_complex_pom.to_vec(),
+            delay: None,
+        },
+    );
+
+    let server = HttpsFixtureRepo::start("central", routes);
+    let remote_resolver = MavenResolver::new(&cache)
+        .with_repositories(vec![server.repository()])
+        .with_root_cert_der(server.cert_der());
+    let offline_m2 = MavenResolver::new(tmp.join("m2-cache"))
+        .with_m2_repo(&m2_repo)
+        .with_repositories(vec![]);
+
+    for (name, _) in malformed_cases {
+        let library = lib(&format!("vendor/{name}"));
+
+        let remote_err = remote_resolver
+            .fetch_pom(&library, "1.0.0")
+            .expect_err(&format!("malformed POM {name} must fail remote fetch"));
+        assert!(
+            matches!(
+                remote_err.kind(),
+                MavenResolveErrorKind::CorruptArtifact { .. }
+            ),
+            "expected CorruptArtifact for remote malformed POM {name}, got {remote_err:?}"
+        );
+        let target = remote_resolver
+            .cached_artifact_path(&library, "1.0.0", MavenArtifactKind::Pom)
+            .unwrap();
+        assert!(
+            !target.exists(),
+            "malformed POM {name} must never be published"
+        );
+        assert!(list_temp_files(target.parent().unwrap()).is_empty());
+
+        let m2_err = offline_m2
+            .fetch_pom(&library, "1.0.0")
+            .expect_err(&format!("malformed POM {name} must fail ~/.m2 reuse"));
+        assert!(
+            matches!(m2_err.kind(), MavenResolveErrorKind::CorruptArtifact { .. }),
+            "expected CorruptArtifact for ~/.m2 malformed POM {name}, got {m2_err:?}"
+        );
+    }
+
+    // Valid complex POM without checksums succeeds cleanly.
+    let valid = remote_resolver
+        .fetch_pom(&valid_lib, "1.0.0")
+        .expect("valid complex POM must succeed");
+    assert_eq!(valid.cache_status, CacheStatus::Fetched);
+}
+
+#[test]
+fn validates_jar_central_directory_local_headers_data_ranges_and_zip64() {
+    let tmp = TempDir::new("maven-jar-directory-validation");
+    let cache = tmp.join("cache");
+    let m2_repo = tmp.join("m2-repository");
+
+    let base_jar = build_jar(&[("demo/core.cljs", b"(ns demo.core)\n(def x 1)\n")]);
+    let cd_pos = base_jar
+        .windows(4)
+        .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+        .expect("central directory header in base jar");
+
+    // 1. Standard ZIP whose central directory entry points past EOF.
+    let mut jar_offset_past_eof = base_jar.clone();
+    let past_eof_offset = (jar_offset_past_eof.len() as u32) + 4096;
+    jar_offset_past_eof[cd_pos + 42..cd_pos + 46].copy_from_slice(&past_eof_offset.to_le_bytes());
+
+    // 2. Standard ZIP whose central directory entry compressed size extends past CD/EOF.
+    let mut jar_data_past_eof = base_jar.clone();
+    let huge_comp_size = (jar_data_past_eof.len() as u32) + 1024;
+    jar_data_past_eof[cd_pos + 20..cd_pos + 24].copy_from_slice(&huge_comp_size.to_le_bytes());
+    jar_data_past_eof[cd_pos + 24..cd_pos + 28].copy_from_slice(&huge_comp_size.to_le_bytes());
+
+    // 3. Standard ZIP whose central directory entry points into the middle of data (not PK\x03\x04).
+    let mut jar_bad_local_sig = base_jar.clone();
+    jar_bad_local_sig[cd_pos + 42..cd_pos + 46].copy_from_slice(&4u32.to_le_bytes());
+
+    // 4. Standard ZIP whose local filename differs from the central directory filename.
+    let mut jar_name_mismatch = base_jar.clone();
+    // Flip a byte in the central directory filename (at cd_pos + 46).
+    jar_name_mismatch[cd_pos + 46] = b'X';
+
+    // 5. ZIP64 archive with valid locator signature PK\x06\x07 but corrupt ZIP64 EOCD record.
+    let mut jar_zip64_bad_eocd = build_zip64_jar(&[("demo/z64.cljs", b"(ns demo.z64)\n")], None);
+    let z64_eocd_pos = jar_zip64_bad_eocd
+        .windows(4)
+        .position(|w| w == [0x50, 0x4b, 0x06, 0x06])
+        .expect("zip64 eocd signature");
+    jar_zip64_bad_eocd[z64_eocd_pos..z64_eocd_pos + 4].copy_from_slice(b"NOPE");
+
+    // 6. ZIP64 archive with valid ZIP64 EOCD, but entry's 64-bit local header offset points past EOF.
+    let jar_zip64_offset_past_eof =
+        build_zip64_jar(&[("demo/z64.cljs", b"(ns demo.z64)\n")], Some(1u64 << 40));
+
+    // 7. Standard ZIP whose central directory declares extra trailing bytes not belonging to entries.
+    let mut jar_cd_trailing_bytes = base_jar.clone();
+    let eocd_pos = jar_cd_trailing_bytes.len() - 22;
+    let old_cd_size = u32::from_le_bytes(
+        jar_cd_trailing_bytes[eocd_pos + 12..eocd_pos + 16]
+            .try_into()
+            .unwrap(),
+    );
+    jar_cd_trailing_bytes.splice(eocd_pos..eocd_pos, [0u8, 0, 0, 0]);
+    let new_eocd_pos = jar_cd_trailing_bytes.len() - 22;
+    jar_cd_trailing_bytes[new_eocd_pos + 12..new_eocd_pos + 16]
+        .copy_from_slice(&(old_cd_size + 4).to_le_bytes());
+
+    // 8. ZIP64 archive whose entry uses 0xFFFFFFFF local offset sentinel without a ZIP64 extra field.
+    let mut jar_zip64_missing_extra = base_jar.clone();
+    jar_zip64_missing_extra[cd_pos + 42..cd_pos + 46].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let corrupt_jars: &[(&str, Vec<u8>)] = &[
+        ("cd-offset-past-eof", jar_offset_past_eof),
+        ("cd-data-past-eof", jar_data_past_eof),
+        ("cd-bad-local-sig", jar_bad_local_sig),
+        ("cd-name-mismatch", jar_name_mismatch),
+        ("zip64-bad-eocd", jar_zip64_bad_eocd),
+        ("zip64-offset-past-eof", jar_zip64_offset_past_eof),
+        ("cd-trailing-bytes", jar_cd_trailing_bytes),
+        ("zip64-missing-extra", jar_zip64_missing_extra),
+    ];
+
+    let valid_zip64 = build_zip64_jar(
+        &[("demo/z64.cljs", b"(ns demo.z64)\n(def ok true)\n")],
+        None,
+    );
+    let valid_empty_zip64 = build_zip64_jar(&[], None);
+    let valid_dd_jar =
+        build_jar_with_data_descriptor(&[("demo/dd.cljs", b"(ns demo.dd)\n(def ok true)\n")]);
+    let valid_empty_jar = build_jar(&[]);
+
+    let mut routes = HashMap::new();
+    for (name, bytes) in corrupt_jars {
+        let library = lib(&format!("vendor/{name}"));
+        let rel = maven_jar_relative_path(&library, "1.0.0").unwrap();
+        routes.insert(
+            format!("/{rel}"),
+            FixtureResponse::Ok {
+                body: bytes.clone(),
+                delay: None,
+            },
+        );
+        write_file(&m2_repo.join(&rel), bytes);
+    }
+
+    let valid_jars: &[(&str, Vec<u8>)] = &[
+        ("valid-zip64", valid_zip64),
+        ("valid-empty-zip64", valid_empty_zip64),
+        ("valid-data-descriptor", valid_dd_jar),
+        ("valid-empty-jar", valid_empty_jar),
+    ];
+    for (name, bytes) in valid_jars {
+        let library = lib(&format!("vendor/{name}"));
+        let rel = maven_jar_relative_path(&library, "1.0.0").unwrap();
+        routes.insert(
+            format!("/{rel}"),
+            FixtureResponse::Ok {
+                body: bytes.clone(),
+                delay: None,
+            },
+        );
+    }
+
+    let server = HttpsFixtureRepo::start("central", routes);
+    let remote_resolver = MavenResolver::new(&cache)
+        .with_repositories(vec![server.repository()])
+        .with_root_cert_der(server.cert_der());
+    let offline_m2 = MavenResolver::new(tmp.join("m2-cache"))
+        .with_m2_repo(&m2_repo)
+        .with_repositories(vec![]);
+
+    for (name, _) in corrupt_jars {
+        let library = lib(&format!("vendor/{name}"));
+
+        let remote_err = remote_resolver
+            .fetch_jar(&library, "1.0.0")
+            .expect_err(&format!("corrupt JAR {name} must fail remote fetch"));
+        assert!(
+            matches!(
+                remote_err.kind(),
+                MavenResolveErrorKind::CorruptArtifact { .. }
+            ),
+            "expected CorruptArtifact for remote corrupt JAR {name}, got {remote_err:?}"
+        );
+        let target = remote_resolver
+            .cached_artifact_path(&library, "1.0.0", MavenArtifactKind::Jar)
+            .unwrap();
+        assert!(
+            !target.exists(),
+            "corrupt JAR {name} must never be published"
+        );
+        assert!(list_temp_files(target.parent().unwrap()).is_empty());
+
+        let m2_err = offline_m2
+            .fetch_jar(&library, "1.0.0")
+            .expect_err(&format!("corrupt JAR {name} must fail ~/.m2 reuse"));
+        assert!(
+            matches!(m2_err.kind(), MavenResolveErrorKind::CorruptArtifact { .. }),
+            "expected CorruptArtifact for ~/.m2 corrupt JAR {name}, got {m2_err:?}"
+        );
+    }
+
+    for (name, expected_bytes) in valid_jars {
+        let library = lib(&format!("vendor/{name}"));
+        let fetched = remote_resolver
+            .fetch_jar(&library, "1.0.0")
+            .unwrap_or_else(|err| panic!("valid JAR {name} must succeed: {err:?}"));
+        assert_eq!(fetched.cache_status, CacheStatus::Fetched);
+        assert_eq!(fs::read(&fetched.path).unwrap(), *expected_bytes);
+    }
+}

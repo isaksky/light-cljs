@@ -30,7 +30,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fmt, fs,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -1787,65 +1787,566 @@ fn validate_pom_bytes(bytes: &[u8]) -> Result<(), String> {
         return Err("POM file contains NUL bytes".to_owned());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "POM file is not valid UTF-8".to_owned())?;
-    let trimmed = strip_leading_xml_prolog(text.strip_prefix('\u{FEFF}').unwrap_or(text))?;
-    if !trimmed.starts_with("<project") {
-        return Err("POM XML root element must be <project>".to_owned());
-    }
-    let after_tag = trimmed["<project".len()..].chars().next();
-    if !matches!(after_tag, Some(ch) if ch.is_ascii_whitespace() || ch == '>' || ch == '/') {
-        return Err("POM XML root element must be <project>".to_owned());
-    }
-    let tail = strip_trailing_xml_comments(trimmed)?;
-    if tail.ends_with("</project>") {
-        return Ok(());
-    }
-    // Allow a self-closing root `<project .../>`.
-    if tail.ends_with("/>") && !tail[1..].contains('<') {
-        return Ok(());
-    }
-    Err("POM XML is truncated or missing closing </project> element".to_owned())
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    validate_pom_xml(text)
 }
 
-fn strip_leading_xml_prolog(mut s: &str) -> Result<&str, String> {
-    loop {
-        s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("<?") {
-            let Some(end) = rest.find("?>") else {
-                return Err("unterminated XML processing instruction in POM".to_owned());
-            };
-            s = &rest[end + 2..];
-        } else if let Some(rest) = s.strip_prefix("<!--") {
-            let Some(end) = rest.find("-->") else {
-                return Err("unterminated XML comment in POM".to_owned());
-            };
-            s = &rest[end + 3..];
-        } else {
-            return Ok(s);
+fn validate_pom_xml(text: &str) -> Result<(), String> {
+    const MAX_XML_DEPTH: usize = 512;
+
+    if let Some(ch) = text.chars().find(|&ch| !is_xml_char(ch)) {
+        return Err(format!(
+            "POM XML contains invalid character U+{:04X}",
+            ch as u32
+        ));
+    }
+
+    let mut scanner = XmlScanner::new(text);
+    let has_doctype = scanner.parse_prolog()?;
+
+    if scanner.is_eof() {
+        return Err("POM XML has no root <project> element".to_owned());
+    }
+    if !scanner.starts_with("<")
+        || scanner.starts_with("</")
+        || scanner.starts_with("<!")
+        || scanner.starts_with("<?")
+    {
+        return Err("unexpected content before POM XML root element".to_owned());
+    }
+
+    let (root_name, root_self_closing) = scanner.parse_start_tag(has_doctype)?;
+    if root_name != "project" {
+        return Err(format!(
+            "POM XML root element must be <project>, found <{root_name}>"
+        ));
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    if !root_self_closing {
+        stack.push(root_name);
+    }
+
+    while !stack.is_empty() {
+        if scanner.is_eof() {
+            let unclosed = stack.last().copied().unwrap_or("project");
+            return Err(format!(
+                "POM XML is truncated: unclosed <{unclosed}> element"
+            ));
         }
+        if scanner.starts_with("</") {
+            let close_name = scanner.parse_end_tag()?;
+            let expected = stack.pop().expect("stack is non-empty");
+            if close_name != expected {
+                return Err(format!(
+                    "malformed POM XML: mismatched closing tag </{close_name}> for open <{expected}>"
+                ));
+            }
+        } else if scanner.starts_with("<!--") {
+            scanner.parse_comment()?;
+        } else if scanner.starts_with("<![CDATA[") {
+            scanner.parse_cdata()?;
+        } else if scanner.starts_with("<?") {
+            scanner.parse_processing_instruction(false)?;
+        } else if scanner.starts_with("<!") {
+            return Err("unexpected XML declaration inside POM element".to_owned());
+        } else if scanner.starts_with("<") {
+            let (tag_name, self_closing) = scanner.parse_start_tag(has_doctype)?;
+            if !self_closing {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err("POM XML nesting depth exceeds limit".to_owned());
+                }
+                stack.push(tag_name);
+            }
+        } else {
+            scanner.parse_char_data(has_doctype)?;
+        }
+    }
+
+    scanner.parse_epilog()
+}
+
+struct XmlScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> XmlScanner<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.text[self.pos..]
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.bytes[self.pos..].starts_with(prefix.as_bytes())
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) -> bool {
+        let start = self.pos;
+        while let Some(b) = self.peek_byte() {
+            if is_xml_space(b) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.pos > start
+    }
+
+    fn parse_prolog(&mut self) -> Result<bool, String> {
+        if self.starts_with("<?xml")
+            && self
+                .bytes
+                .get(self.pos + 5)
+                .is_some_and(|&b| is_xml_space(b) || b == b'?')
+        {
+            self.parse_xml_decl()?;
+        }
+
+        let mut seen_doctype = false;
+        loop {
+            self.skip_ws();
+            if self.starts_with("<!--") {
+                self.parse_comment()?;
+            } else if self.starts_with("<?") {
+                self.parse_processing_instruction(false)?;
+            } else if self.starts_with("<!DOCTYPE") {
+                if seen_doctype {
+                    return Err("duplicate <!DOCTYPE> declaration in POM XML".to_owned());
+                }
+                self.parse_doctype()?;
+                seen_doctype = true;
+            } else {
+                return Ok(seen_doctype);
+            }
+        }
+    }
+
+    fn parse_epilog(&mut self) -> Result<(), String> {
+        loop {
+            self.skip_ws();
+            if self.is_eof() {
+                return Ok(());
+            }
+            if self.starts_with("<!--") {
+                self.parse_comment()?;
+            } else if self.starts_with("<?") {
+                self.parse_processing_instruction(false)?;
+            } else {
+                return Err(
+                    "unexpected trailing content after closing </project> element".to_owned(),
+                );
+            }
+        }
+    }
+
+    fn parse_xml_decl(&mut self) -> Result<(), String> {
+        self.pos += 5; // skip `<?xml`
+        let mut saw_version = false;
+        let mut seen_attrs: Vec<&str> = Vec::new();
+        loop {
+            let had_ws = self.skip_ws();
+            if self.starts_with("?>") {
+                self.pos += 2;
+                if !saw_version {
+                    return Err("XML declaration in POM is missing version attribute".to_owned());
+                }
+                return Ok(());
+            }
+            if self.is_eof() {
+                return Err("unterminated XML declaration in POM".to_owned());
+            }
+            if !had_ws {
+                return Err("malformed XML declaration in POM".to_owned());
+            }
+            let attr = self.parse_name()?;
+            if seen_attrs.contains(&attr) {
+                return Err(format!(
+                    "duplicate attribute {attr:?} in POM XML declaration"
+                ));
+            }
+            seen_attrs.push(attr);
+            if attr == "version" {
+                saw_version = true;
+            }
+            self.skip_ws();
+            if self.peek_byte() != Some(b'=') {
+                return Err(format!(
+                    "malformed XML declaration in POM: expected '=' after {attr:?}"
+                ));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let quote = match self.peek_byte() {
+                Some(q @ (b'"' | b'\'')) => {
+                    self.pos += 1;
+                    q
+                }
+                _ => {
+                    return Err(format!(
+                        "malformed XML declaration in POM: expected quoted value for {attr:?}"
+                    ));
+                }
+            };
+            let val_start = self.pos;
+            while let Some(b) = self.peek_byte() {
+                if b == quote {
+                    break;
+                }
+                if b == b'<' || b == b'>' {
+                    return Err("malformed XML declaration value in POM".to_owned());
+                }
+                self.pos += 1;
+            }
+            if self.peek_byte() != Some(quote) {
+                return Err("unterminated quoted value in POM XML declaration".to_owned());
+            }
+            if self.pos == val_start {
+                return Err(format!("empty value for {attr:?} in POM XML declaration"));
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn parse_comment(&mut self) -> Result<(), String> {
+        self.pos += 4; // skip `<!--`
+        let Some(end) = self.rest().find("-->") else {
+            return Err("unterminated XML comment in POM".to_owned());
+        };
+        let body = &self.rest()[..end];
+        if body.contains("--") || body.ends_with('-') {
+            return Err("malformed XML comment containing '--' in POM".to_owned());
+        }
+        self.pos += end + 3;
+        Ok(())
+    }
+
+    fn parse_processing_instruction(&mut self, allow_xml_target: bool) -> Result<(), String> {
+        self.pos += 2; // skip `<?`
+        let target = self
+            .parse_name()
+            .map_err(|_| "malformed XML processing instruction target in POM".to_owned())?;
+        if !allow_xml_target && target.eq_ignore_ascii_case("xml") {
+            return Err("misplaced XML declaration in POM".to_owned());
+        }
+        if self.starts_with("?>") {
+            self.pos += 2;
+            return Ok(());
+        }
+        if !self.skip_ws() {
+            return Err("malformed XML processing instruction in POM".to_owned());
+        }
+        let Some(end) = self.rest().find("?>") else {
+            return Err("unterminated XML processing instruction in POM".to_owned());
+        };
+        self.pos += end + 2;
+        Ok(())
+    }
+
+    fn parse_doctype(&mut self) -> Result<(), String> {
+        self.pos += "<!DOCTYPE".len();
+        if !self.skip_ws() {
+            return Err("malformed <!DOCTYPE> declaration in POM XML".to_owned());
+        }
+        let _root = self
+            .parse_name()
+            .map_err(|_| "malformed <!DOCTYPE> root name in POM XML".to_owned())?;
+        let mut in_subset = false;
+        let mut quote: Option<u8> = None;
+        while !self.is_eof() {
+            if let Some(q) = quote {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                if b == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if self.starts_with("<!--") {
+                self.parse_comment()?;
+                continue;
+            }
+            match self.bytes[self.pos] {
+                b'"' | b'\'' => {
+                    quote = Some(self.bytes[self.pos]);
+                    self.pos += 1;
+                }
+                b'[' if !in_subset => {
+                    in_subset = true;
+                    self.pos += 1;
+                }
+                b']' if in_subset => {
+                    in_subset = false;
+                    self.pos += 1;
+                }
+                b'>' if !in_subset => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Err("unterminated <!DOCTYPE> declaration in POM XML".to_owned())
+    }
+
+    fn parse_cdata(&mut self) -> Result<(), String> {
+        self.pos += "<![CDATA[".len();
+        let Some(end) = self.rest().find("]]>") else {
+            return Err("unterminated CDATA section in POM XML".to_owned());
+        };
+        self.pos += end + 3;
+        Ok(())
+    }
+
+    fn parse_start_tag(&mut self, has_doctype: bool) -> Result<(&'a str, bool), String> {
+        self.pos += 1; // skip `<`
+        let tag_name = self.parse_name()?;
+        let mut seen_attrs: Vec<&str> = Vec::new();
+        loop {
+            let had_ws = self.skip_ws();
+            if self.starts_with("/>") {
+                self.pos += 2;
+                return Ok((tag_name, true));
+            }
+            if self.peek_byte() == Some(b'>') {
+                self.pos += 1;
+                return Ok((tag_name, false));
+            }
+            if self.is_eof() {
+                return Err(format!(
+                    "POM XML is truncated inside <{tag_name}> start tag"
+                ));
+            }
+            if !had_ws {
+                return Err(format!(
+                    "malformed POM XML: expected whitespace before attribute in <{tag_name}>"
+                ));
+            }
+            let attr_name = self.parse_name()?;
+            if seen_attrs.contains(&attr_name) {
+                return Err(format!(
+                    "malformed POM XML: duplicate attribute {attr_name:?} on <{tag_name}>"
+                ));
+            }
+            seen_attrs.push(attr_name);
+            self.skip_ws();
+            if self.peek_byte() != Some(b'=') {
+                return Err(format!(
+                    "malformed POM XML: expected '=' after attribute {attr_name:?} on <{tag_name}>"
+                ));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let quote = match self.peek_byte() {
+                Some(q @ (b'"' | b'\'')) => {
+                    self.pos += 1;
+                    q
+                }
+                _ => {
+                    return Err(format!(
+                        "malformed POM XML: expected quoted value for attribute {attr_name:?} on <{tag_name}>"
+                    ));
+                }
+            };
+            self.parse_attr_value(quote, has_doctype)?;
+        }
+    }
+
+    fn parse_attr_value(&mut self, quote: u8, has_doctype: bool) -> Result<(), String> {
+        while let Some(b) = self.peek_byte() {
+            if b == quote {
+                self.pos += 1;
+                return Ok(());
+            }
+            if b == b'<' {
+                return Err(
+                    "malformed POM XML: '<' is not allowed inside attribute value".to_owned(),
+                );
+            }
+            if b == b'&' {
+                self.parse_reference(has_doctype)?;
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err("POM XML is truncated: unterminated attribute value".to_owned())
+    }
+
+    fn parse_end_tag(&mut self) -> Result<&'a str, String> {
+        self.pos += 2; // skip `</`
+        let tag_name = self.parse_name()?;
+        self.skip_ws();
+        if self.peek_byte() != Some(b'>') {
+            return Err(format!(
+                "malformed POM XML: expected '>' to close </{tag_name}>"
+            ));
+        }
+        self.pos += 1;
+        Ok(tag_name)
+    }
+
+    fn parse_char_data(&mut self, has_doctype: bool) -> Result<(), String> {
+        while let Some(b) = self.peek_byte() {
+            if b == b'<' {
+                return Ok(());
+            }
+            if b == b'&' {
+                self.parse_reference(has_doctype)?;
+            } else if b == b']' && self.starts_with("]]>") {
+                return Err("malformed POM XML: ']]>' is not allowed in character data".to_owned());
+            } else {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_reference(&mut self, has_doctype: bool) -> Result<(), String> {
+        self.pos += 1; // skip `&`
+        if self.peek_byte() == Some(b'#') {
+            self.pos += 1;
+            let (radix, start) = if self.peek_byte() == Some(b'x') {
+                self.pos += 1;
+                (16u32, self.pos)
+            } else {
+                (10u32, self.pos)
+            };
+            while let Some(b) = self.peek_byte() {
+                if b == b';' {
+                    break;
+                }
+                let valid_digit = if radix == 16 {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                };
+                if !valid_digit {
+                    return Err("malformed numeric character reference in POM XML".to_owned());
+                }
+                self.pos += 1;
+            }
+            if self.pos == start || self.peek_byte() != Some(b';') {
+                return Err("malformed numeric character reference in POM XML".to_owned());
+            }
+            let digits = &self.text[start..self.pos];
+            self.pos += 1; // skip `;`
+            let code = u32::from_str_radix(digits, radix)
+                .map_err(|_| "out-of-range character reference in POM XML".to_owned())?;
+            let Some(ch) = char::from_u32(code) else {
+                return Err("invalid Unicode character reference in POM XML".to_owned());
+            };
+            if !is_xml_char(ch) {
+                return Err("forbidden XML character reference in POM XML".to_owned());
+            }
+            Ok(())
+        } else {
+            let name = self
+                .parse_name()
+                .map_err(|_| "malformed entity reference in POM XML".to_owned())?;
+            if self.peek_byte() != Some(b';') {
+                return Err(format!("unterminated entity reference &{name} in POM XML"));
+            }
+            self.pos += 1;
+            if !has_doctype && !matches!(name, "amp" | "lt" | "gt" | "quot" | "apos") {
+                return Err(format!(
+                    "undeclared XML entity reference &{name}; in POM XML"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn parse_name(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        let mut chars = self.rest().chars();
+        let Some(first) = chars.next() else {
+            return Err("POM XML is truncated where an XML name was expected".to_owned());
+        };
+        if !is_xml_name_start_char(first) {
+            return Err(format!("invalid XML name starting with {first:?} in POM"));
+        }
+        self.pos += first.len_utf8();
+        for ch in chars {
+            if is_xml_name_char(ch) {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        Ok(&self.text[start..self.pos])
     }
 }
 
-fn strip_trailing_xml_comments(mut s: &str) -> Result<&str, String> {
-    loop {
-        s = s.trim_end();
-        if let Some(before) = s.strip_suffix("-->") {
-            let Some(start) = before.rfind("<!--") else {
-                return Err("unmatched XML comment terminator in POM".to_owned());
-            };
-            s = &before[..start];
-        } else {
-            return Ok(s);
-        }
-    }
+fn is_xml_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn is_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn is_xml_name_start_char(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || matches!(
+            ch,
+            '_' | ':'
+                | '\u{C0}'..='\u{D6}'
+                | '\u{D8}'..='\u{F6}'
+                | '\u{F8}'..='\u{2FF}'
+                | '\u{370}'..='\u{37D}'
+                | '\u{37F}'..='\u{1FFF}'
+                | '\u{200C}'..='\u{200D}'
+                | '\u{2070}'..='\u{218F}'
+                | '\u{2C00}'..='\u{2FEF}'
+                | '\u{3001}'..='\u{D7FF}'
+                | '\u{F900}'..='\u{FDCF}'
+                | '\u{FDF0}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{EFFFF}'
+        )
+}
+
+fn is_xml_name_char(ch: char) -> bool {
+    is_xml_name_start_char(ch)
+        || ch.is_ascii_digit()
+        || matches!(
+            ch,
+            '-' | '.' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
 }
 
 fn validate_jar_file(path: &Path) -> Result<(), String> {
     const LOCAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
     const CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
     const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
     const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
     const MIN_EOCD_LEN: u64 = 22;
     const MAX_EOCD_SEARCH: u64 = MIN_EOCD_LEN + 65_535;
+    const ZIP64_LOCATOR_LEN: u64 = 20;
+    const MIN_ZIP64_EOCD_LEN: u64 = 56;
+    const CENTRAL_HEADER_FIXED_LEN: u64 = 46;
+    const LOCAL_HEADER_FIXED_LEN: u64 = 30;
+    const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+    const METHOD_STORE: u16 = 0;
+    const ENTRY_BATCH_SIZE: usize = 512;
 
     let mut file =
         fs::File::open(path).map_err(|error| format!("cannot open JAR file: {error}"))?;
@@ -1862,7 +2363,7 @@ fn validate_jar_file(path: &Path) -> Result<(), String> {
     let mut lead = [0u8; 4];
     file.read_exact(&mut lead)
         .map_err(|error| format!("cannot read JAR header: {error}"))?;
-    if lead != LOCAL_HEADER_SIG && lead != EOCD_SIG {
+    if lead != LOCAL_HEADER_SIG && lead != EOCD_SIG && lead != ZIP64_EOCD_SIG {
         return Err("JAR file does not start with a valid ZIP signature".to_owned());
     }
 
@@ -1902,53 +2403,544 @@ fn validate_jar_file(path: &Path) -> Result<(), String> {
     let eocd_offset = tail_start + eocd_rel as u64;
     let disk_num = u16::from_le_bytes([eocd[4], eocd[5]]);
     let cd_disk = u16::from_le_bytes([eocd[6], eocd[7]]);
-    let total_entries = u16::from_le_bytes([eocd[10], eocd[11]]);
-    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
-    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
+    let entries_on_disk = u16::from_le_bytes([eocd[8], eocd[9]]);
+    let total_entries_16 = u16::from_le_bytes([eocd[10], eocd[11]]);
+    let cd_size_32 = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
+    let cd_offset_32 = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
 
-    let is_zip64 = total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX;
-    if is_zip64 {
-        if eocd_offset < 20 {
+    let needs_zip64 = disk_num == u16::MAX
+        || cd_disk == u16::MAX
+        || entries_on_disk == u16::MAX
+        || total_entries_16 == u16::MAX
+        || cd_size_32 == u32::MAX
+        || cd_offset_32 == u32::MAX;
+
+    let mut has_zip64_locator = false;
+    let mut locator_buf = [0u8; ZIP64_LOCATOR_LEN as usize];
+    if needs_zip64 {
+        if eocd_offset < ZIP64_LOCATOR_LEN {
             return Err("ZIP64 JAR archive is missing its ZIP64 EOCD locator".to_owned());
         }
-        file.seek(SeekFrom::Start(eocd_offset - 20))
+        file.seek(SeekFrom::Start(eocd_offset - ZIP64_LOCATOR_LEN))
             .map_err(|error| format!("cannot seek ZIP64 locator: {error}"))?;
-        let mut locator = [0u8; 4];
-        file.read_exact(&mut locator)
+        file.read_exact(&mut locator_buf)
             .map_err(|error| format!("cannot read ZIP64 locator: {error}"))?;
-        if locator != ZIP64_LOCATOR_SIG {
+        if locator_buf[0..4] != ZIP64_LOCATOR_SIG {
             return Err("ZIP64 JAR archive has an invalid ZIP64 EOCD locator".to_owned());
+        }
+        has_zip64_locator = true;
+    } else if eocd_offset >= ZIP64_LOCATOR_LEN {
+        let std_cd_end = (cd_offset_32 as u64).checked_add(cd_size_32 as u64);
+        if std_cd_end.is_some_and(|end| end < eocd_offset) {
+            file.seek(SeekFrom::Start(eocd_offset - ZIP64_LOCATOR_LEN))
+                .map_err(|error| format!("cannot seek ZIP64 locator: {error}"))?;
+            file.read_exact(&mut locator_buf)
+                .map_err(|error| format!("cannot read ZIP64 locator: {error}"))?;
+            if locator_buf[0..4] == ZIP64_LOCATOR_SIG {
+                has_zip64_locator = true;
+            }
+        }
+    }
+
+    let (total_entries, cd_size, cd_offset, cd_limit) = if has_zip64_locator {
+        let locator_offset = eocd_offset - ZIP64_LOCATOR_LEN;
+        let locator_disk = u32::from_le_bytes(locator_buf[4..8].try_into().unwrap());
+        let zip64_eocd_offset = u64::from_le_bytes(locator_buf[8..16].try_into().unwrap());
+        let total_disks = u32::from_le_bytes(locator_buf[16..20].try_into().unwrap());
+        if locator_disk != 0 || total_disks != 1 {
+            return Err("multi-disk ZIP64 archives are not valid Maven JARs".to_owned());
+        }
+        let Some(min_z64_end) = zip64_eocd_offset.checked_add(MIN_ZIP64_EOCD_LEN) else {
+            return Err("ZIP64 EOCD offset overflows".to_owned());
+        };
+        if min_z64_end > locator_offset {
+            return Err("ZIP64 EOCD record extends past its ZIP64 EOCD locator".to_owned());
+        }
+        file.seek(SeekFrom::Start(zip64_eocd_offset))
+            .map_err(|error| format!("cannot seek ZIP64 EOCD record: {error}"))?;
+        let mut z64 = [0u8; MIN_ZIP64_EOCD_LEN as usize];
+        file.read_exact(&mut z64)
+            .map_err(|error| format!("cannot read ZIP64 EOCD record: {error}"))?;
+        if z64[0..4] != ZIP64_EOCD_SIG {
+            return Err("ZIP64 JAR archive has an invalid ZIP64 EOCD signature".to_owned());
+        }
+        let record_size = u64::from_le_bytes(z64[4..12].try_into().unwrap());
+        if record_size < MIN_ZIP64_EOCD_LEN - 12 {
+            return Err("ZIP64 EOCD record size is smaller than the fixed header".to_owned());
+        }
+        let Some(z64_end) = zip64_eocd_offset
+            .checked_add(12)
+            .and_then(|v| v.checked_add(record_size))
+        else {
+            return Err("ZIP64 EOCD record size overflows".to_owned());
+        };
+        if z64_end > locator_offset {
+            return Err("ZIP64 EOCD record extends past its ZIP64 EOCD locator".to_owned());
+        }
+        let z64_disk = u32::from_le_bytes(z64[16..20].try_into().unwrap());
+        let z64_cd_disk = u32::from_le_bytes(z64[20..24].try_into().unwrap());
+        let z64_entries_on_disk = u64::from_le_bytes(z64[24..32].try_into().unwrap());
+        let z64_total_entries = u64::from_le_bytes(z64[32..40].try_into().unwrap());
+        let z64_cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
+        let z64_cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
+
+        if z64_disk != 0 || z64_cd_disk != 0 {
+            return Err("multi-disk ZIP64 archives are not valid Maven JARs".to_owned());
+        }
+        if z64_entries_on_disk != z64_total_entries {
+            return Err("ZIP64 EOCD entry counts do not match".to_owned());
+        }
+        if (disk_num != u16::MAX && disk_num != 0) || (cd_disk != u16::MAX && cd_disk != 0) {
+            return Err("multi-disk ZIP64 archives are not valid Maven JARs".to_owned());
+        }
+        if (entries_on_disk != u16::MAX && z64_entries_on_disk != entries_on_disk as u64)
+            || (total_entries_16 != u16::MAX && z64_total_entries != total_entries_16 as u64)
+            || (cd_size_32 != u32::MAX && z64_cd_size != cd_size_32 as u64)
+            || (cd_offset_32 != u32::MAX && z64_cd_offset != cd_offset_32 as u64)
+        {
+            return Err("ZIP64 EOCD disagrees with standard ZIP EOCD fields".to_owned());
+        }
+
+        (
+            z64_total_entries,
+            z64_cd_size,
+            z64_cd_offset,
+            zip64_eocd_offset,
+        )
+    } else {
+        if disk_num != 0 || cd_disk != 0 {
+            return Err("multi-disk ZIP archives are not valid Maven JARs".to_owned());
+        }
+        if entries_on_disk != total_entries_16 {
+            return Err("ZIP EOCD entry counts do not match".to_owned());
+        }
+        (
+            total_entries_16 as u64,
+            cd_size_32 as u64,
+            cd_offset_32 as u64,
+            eocd_offset,
+        )
+    };
+
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| "JAR central directory range overflows".to_owned())?;
+    if cd_end > cd_limit {
+        return Err("JAR central directory extends past End of Central Directory".to_owned());
+    }
+    if total_entries == 0 {
+        if cd_size != 0 || cd_offset != 0 || cd_limit != 0 {
+            return Err(
+                "JAR declares zero entries with unexpected directory or prefix data".to_owned(),
+            );
         }
         return Ok(());
     }
-
-    if disk_num != 0 || cd_disk != 0 {
-        return Err("multi-disk ZIP archives are not valid Maven JARs".to_owned());
-    }
-    let cd_end = (cd_offset as u64)
-        .checked_add(cd_size as u64)
-        .ok_or_else(|| "JAR central directory range overflows".to_owned())?;
-    if cd_end > eocd_offset {
-        return Err("JAR central directory extends past End of Central Directory".to_owned());
-    }
-    if total_entries > 0 && (cd_size as u64) < (total_entries as u64) * 46 {
+    let Some(min_cd_bytes) = total_entries.checked_mul(CENTRAL_HEADER_FIXED_LEN) else {
+        return Err("JAR central directory entry count overflows".to_owned());
+    };
+    if cd_size < min_cd_bytes {
         return Err("JAR central directory is smaller than its declared entry count".to_owned());
     }
-    if total_entries == 0 && cd_size != 0 {
-        return Err("JAR declares zero entries with a non-empty central directory".to_owned());
+
+    struct CentralDirEntry {
+        local_header_offset: u64,
+        comp_size: u64,
+        uncomp_size: u64,
+        crc32: u32,
+        method: u16,
+        name: Vec<u8>,
     }
-    if cd_size > 0 {
-        file.seek(SeekFrom::Start(cd_offset as u64))
+
+    let mut cd_cursor = cd_offset;
+    let mut entries_read = 0u64;
+    let mut batch: Vec<CentralDirEntry> =
+        Vec::with_capacity(total_entries.min(ENTRY_BATCH_SIZE as u64) as usize);
+    let mut extra_buf: Vec<u8> = Vec::new();
+    let mut comment_buf: Vec<u8> = Vec::new();
+    let mut local_name_buf: Vec<u8> = Vec::new();
+    let mut local_extra_buf: Vec<u8> = Vec::new();
+
+    while entries_read < total_entries {
+        batch.clear();
+        let to_read = (total_entries - entries_read).min(ENTRY_BATCH_SIZE as u64) as usize;
+
+        file.seek(SeekFrom::Start(cd_cursor))
             .map_err(|error| format!("cannot seek JAR central directory: {error}"))?;
-        let mut cd_sig = [0u8; 4];
-        file.read_exact(&mut cd_sig)
-            .map_err(|error| format!("cannot read JAR central directory header: {error}"))?;
-        if cd_sig != CENTRAL_HEADER_SIG {
-            return Err("JAR central directory does not start with a valid ZIP header".to_owned());
+        {
+            let mut reader = BufReader::new(&mut file);
+            for _ in 0..to_read {
+                let Some(header_end) = cd_cursor.checked_add(CENTRAL_HEADER_FIXED_LEN) else {
+                    return Err("JAR central directory offset overflows".to_owned());
+                };
+                if header_end > cd_end {
+                    return Err(
+                        "JAR central directory is truncated before all declared entries".to_owned(),
+                    );
+                }
+
+                let mut hdr = [0u8; CENTRAL_HEADER_FIXED_LEN as usize];
+                reader.read_exact(&mut hdr).map_err(|error| {
+                    format!("cannot read JAR central directory header: {error}")
+                })?;
+                if hdr[0..4] != CENTRAL_HEADER_SIG {
+                    return Err(
+                        "JAR central directory entry does not start with a valid ZIP header"
+                            .to_owned(),
+                    );
+                }
+
+                let method = u16::from_le_bytes([hdr[10], hdr[11]]);
+                let crc32 = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+                let comp_size_32 = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+                let uncomp_size_32 = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+                let name_len = u16::from_le_bytes([hdr[28], hdr[29]]);
+                let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]);
+                let comment_len = u16::from_le_bytes([hdr[32], hdr[33]]);
+                let disk_start_16 = u16::from_le_bytes([hdr[34], hdr[35]]);
+                let local_offset_32 = u32::from_le_bytes([hdr[42], hdr[43], hdr[44], hdr[45]]);
+
+                let record_len = CENTRAL_HEADER_FIXED_LEN
+                    + name_len as u64
+                    + extra_len as u64
+                    + comment_len as u64;
+                let Some(record_end) = cd_cursor.checked_add(record_len) else {
+                    return Err("JAR central directory entry size overflows".to_owned());
+                };
+                if record_end > cd_end {
+                    return Err(
+                        "JAR central directory entry extends past central directory bounds"
+                            .to_owned(),
+                    );
+                }
+
+                let mut name = vec![0u8; name_len as usize];
+                reader
+                    .read_exact(&mut name)
+                    .map_err(|error| format!("cannot read JAR entry filename: {error}"))?;
+
+                extra_buf.resize(extra_len as usize, 0);
+                reader
+                    .read_exact(&mut extra_buf)
+                    .map_err(|error| format!("cannot read JAR entry extra field: {error}"))?;
+
+                if comment_len > 0 {
+                    comment_buf.resize(comment_len as usize, 0);
+                    reader
+                        .read_exact(&mut comment_buf)
+                        .map_err(|error| format!("cannot read JAR entry comment: {error}"))?;
+                }
+
+                let (uncomp_size, comp_size, local_header_offset, disk_start) =
+                    resolve_central_zip64_fields(
+                        &extra_buf,
+                        uncomp_size_32,
+                        comp_size_32,
+                        local_offset_32,
+                        disk_start_16,
+                    )?;
+                if disk_start != 0 {
+                    return Err("multi-disk ZIP entry is not valid in a Maven JAR".to_owned());
+                }
+                if method == METHOD_STORE && comp_size != uncomp_size {
+                    return Err(
+                        "JAR stored entry has mismatched compressed and uncompressed sizes"
+                            .to_owned(),
+                    );
+                }
+
+                cd_cursor = record_end;
+                entries_read += 1;
+                batch.push(CentralDirEntry {
+                    local_header_offset,
+                    comp_size,
+                    uncomp_size,
+                    crc32,
+                    method,
+                    name,
+                });
+            }
+        }
+
+        // Validate every referenced local file header and compressed data range.
+        for entry in &batch {
+            let Some(local_fixed_end) = entry
+                .local_header_offset
+                .checked_add(LOCAL_HEADER_FIXED_LEN)
+            else {
+                return Err("JAR entry local header offset overflows".to_owned());
+            };
+            if local_fixed_end > cd_offset {
+                return Err(
+                    "JAR central directory entry points past local file data range".to_owned(),
+                );
+            }
+
+            file.seek(SeekFrom::Start(entry.local_header_offset))
+                .map_err(|error| format!("cannot seek JAR local file header: {error}"))?;
+            let mut lhdr = [0u8; LOCAL_HEADER_FIXED_LEN as usize];
+            file.read_exact(&mut lhdr)
+                .map_err(|error| format!("cannot read JAR local file header: {error}"))?;
+            if lhdr[0..4] != LOCAL_HEADER_SIG {
+                return Err("JAR entry does not point to a valid ZIP local file header".to_owned());
+            }
+
+            let local_flags = u16::from_le_bytes([lhdr[6], lhdr[7]]);
+            let local_method = u16::from_le_bytes([lhdr[8], lhdr[9]]);
+            let local_crc32 = u32::from_le_bytes([lhdr[14], lhdr[15], lhdr[16], lhdr[17]]);
+            let local_comp_32 = u32::from_le_bytes([lhdr[18], lhdr[19], lhdr[20], lhdr[21]]);
+            let local_uncomp_32 = u32::from_le_bytes([lhdr[22], lhdr[23], lhdr[24], lhdr[25]]);
+            let local_name_len = u16::from_le_bytes([lhdr[26], lhdr[27]]);
+            let local_extra_len = u16::from_le_bytes([lhdr[28], lhdr[29]]);
+
+            if local_method != entry.method {
+                return Err(
+                    "JAR local file header compression method disagrees with central directory"
+                        .to_owned(),
+                );
+            }
+            if local_name_len as usize != entry.name.len() {
+                return Err(
+                    "JAR local file header filename length disagrees with central directory"
+                        .to_owned(),
+                );
+            }
+
+            let Some(local_header_end) = local_fixed_end
+                .checked_add(local_name_len as u64)
+                .and_then(|v| v.checked_add(local_extra_len as u64))
+            else {
+                return Err("JAR local file header range overflows".to_owned());
+            };
+            if local_header_end > cd_offset {
+                return Err("JAR local file header extends past local file data range".to_owned());
+            }
+
+            let Some(data_end) = local_header_end.checked_add(entry.comp_size) else {
+                return Err("JAR entry compressed data range overflows".to_owned());
+            };
+            if data_end > cd_offset {
+                return Err(
+                    "JAR entry compressed data extends past local file data range".to_owned(),
+                );
+            }
+
+            local_name_buf.resize(local_name_len as usize, 0);
+            file.read_exact(&mut local_name_buf)
+                .map_err(|error| format!("cannot read JAR local header filename: {error}"))?;
+            if local_name_buf != entry.name {
+                return Err(
+                    "JAR local file header filename disagrees with central directory".to_owned(),
+                );
+            }
+
+            local_extra_buf.resize(local_extra_len as usize, 0);
+            if local_extra_len > 0 {
+                file.read_exact(&mut local_extra_buf).map_err(|error| {
+                    format!("cannot read JAR local header extra field: {error}")
+                })?;
+            }
+
+            if local_flags & FLAG_DATA_DESCRIPTOR != 0 {
+                validate_zip_extra_framing(&local_extra_buf)?;
+                let min_dd_len =
+                    if entry.comp_size >= u32::MAX as u64 || entry.uncomp_size >= u32::MAX as u64 {
+                        20u64
+                    } else {
+                        12u64
+                    };
+                let Some(dd_end) = data_end.checked_add(min_dd_len) else {
+                    return Err("JAR entry data descriptor range overflows".to_owned());
+                };
+                if dd_end > cd_offset {
+                    return Err(
+                        "JAR entry data descriptor extends past local file data range".to_owned(),
+                    );
+                }
+            } else {
+                if local_crc32 != entry.crc32 {
+                    return Err(
+                        "JAR local file header CRC-32 disagrees with central directory".to_owned(),
+                    );
+                }
+                let (local_uncomp, local_comp) =
+                    resolve_local_zip64_sizes(&local_extra_buf, local_uncomp_32, local_comp_32)?;
+                if local_comp != entry.comp_size || local_uncomp != entry.uncomp_size {
+                    return Err(
+                        "JAR local file header size disagrees with central directory".to_owned(),
+                    );
+                }
+            }
         }
     }
 
+    if cd_cursor != cd_end {
+        return Err(
+            "JAR central directory has trailing unparsed bytes after declared entries".to_owned(),
+        );
+    }
+
     Ok(())
+}
+
+fn find_zip64_extra(extra: &[u8]) -> Result<Option<&[u8]>, String> {
+    const ZIP64_EXTRA_ID: u16 = 0x0001;
+
+    let mut pos = 0usize;
+    let mut zip64_data = None;
+    while pos < extra.len() {
+        if pos + 4 > extra.len() {
+            return Err("JAR ZIP extra field header is truncated".to_owned());
+        }
+        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let field_len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        let data_start = pos + 4;
+        let Some(data_end) = data_start.checked_add(field_len) else {
+            return Err("JAR ZIP extra field length overflows".to_owned());
+        };
+        if data_end > extra.len() {
+            return Err("JAR ZIP extra field data is truncated".to_owned());
+        }
+        if header_id == ZIP64_EXTRA_ID && zip64_data.is_none() {
+            zip64_data = Some(&extra[data_start..data_end]);
+        }
+        pos = data_end;
+    }
+    Ok(zip64_data)
+}
+
+fn validate_zip_extra_framing(extra: &[u8]) -> Result<(), String> {
+    let _ = find_zip64_extra(extra)?;
+    Ok(())
+}
+
+fn resolve_central_zip64_fields(
+    extra: &[u8],
+    uncomp_size_32: u32,
+    comp_size_32: u32,
+    local_offset_32: u32,
+    disk_start_16: u16,
+) -> Result<(u64, u64, u64, u32), String> {
+    let zip64_data = find_zip64_extra(extra)?;
+
+    let need_uncomp = uncomp_size_32 == u32::MAX;
+    let need_comp = comp_size_32 == u32::MAX;
+    let need_offset = local_offset_32 == u32::MAX;
+    let need_disk = disk_start_16 == u16::MAX;
+
+    if !(need_uncomp || need_comp || need_offset || need_disk) {
+        return Ok((
+            uncomp_size_32 as u64,
+            comp_size_32 as u64,
+            local_offset_32 as u64,
+            disk_start_16 as u32,
+        ));
+    }
+
+    let Some(z64) = zip64_data else {
+        return Err(
+            "JAR central directory entry uses ZIP64 sentinel without a ZIP64 extra field"
+                .to_owned(),
+        );
+    };
+
+    let mut cursor = 0usize;
+    let uncomp_size = if need_uncomp {
+        if cursor + 8 > z64.len() {
+            return Err("JAR ZIP64 extra field is missing uncompressed size".to_owned());
+        }
+        let val = u64::from_le_bytes(z64[cursor..cursor + 8].try_into().unwrap());
+        cursor += 8;
+        val
+    } else {
+        uncomp_size_32 as u64
+    };
+    let comp_size = if need_comp {
+        if cursor + 8 > z64.len() {
+            return Err("JAR ZIP64 extra field is missing compressed size".to_owned());
+        }
+        let val = u64::from_le_bytes(z64[cursor..cursor + 8].try_into().unwrap());
+        cursor += 8;
+        val
+    } else {
+        comp_size_32 as u64
+    };
+    let local_offset = if need_offset {
+        if cursor + 8 > z64.len() {
+            return Err("JAR ZIP64 extra field is missing local header offset".to_owned());
+        }
+        let val = u64::from_le_bytes(z64[cursor..cursor + 8].try_into().unwrap());
+        cursor += 8;
+        val
+    } else {
+        local_offset_32 as u64
+    };
+    let disk_start = if need_disk {
+        if cursor + 4 > z64.len() {
+            return Err("JAR ZIP64 extra field is missing disk start number".to_owned());
+        }
+        u32::from_le_bytes(z64[cursor..cursor + 4].try_into().unwrap())
+    } else {
+        disk_start_16 as u32
+    };
+
+    Ok((uncomp_size, comp_size, local_offset, disk_start))
+}
+
+fn resolve_local_zip64_sizes(
+    extra: &[u8],
+    uncomp_size_32: u32,
+    comp_size_32: u32,
+) -> Result<(u64, u64), String> {
+    let zip64_data = find_zip64_extra(extra)?;
+
+    let need_uncomp = uncomp_size_32 == u32::MAX;
+    let need_comp = comp_size_32 == u32::MAX;
+    if !(need_uncomp || need_comp) {
+        return Ok((uncomp_size_32 as u64, comp_size_32 as u64));
+    }
+
+    let Some(z64) = zip64_data else {
+        return Err(
+            "JAR local file header uses ZIP64 sentinel without a ZIP64 extra field".to_owned(),
+        );
+    };
+
+    // Per APPNOTE 4.5.3, local header ZIP64 extra fields include both
+    // uncompressed and compressed sizes (16 bytes) whenever either uses the
+    // 0xFFFFFFFF sentinel. Accept a single 8-byte value if only one sentinel
+    // was set by a non-strict encoder.
+    if need_uncomp && need_comp {
+        if z64.len() < 16 {
+            return Err("JAR local ZIP64 extra field is truncated".to_owned());
+        }
+        let uncomp = u64::from_le_bytes(z64[0..8].try_into().unwrap());
+        let comp = u64::from_le_bytes(z64[8..16].try_into().unwrap());
+        Ok((uncomp, comp))
+    } else if z64.len() >= 16 {
+        let uncomp = u64::from_le_bytes(z64[0..8].try_into().unwrap());
+        let comp = u64::from_le_bytes(z64[8..16].try_into().unwrap());
+        Ok((
+            if need_uncomp {
+                uncomp
+            } else {
+                uncomp_size_32 as u64
+            },
+            if need_comp { comp } else { comp_size_32 as u64 },
+        ))
+    } else if z64.len() >= 8 {
+        let val = u64::from_le_bytes(z64[0..8].try_into().unwrap());
+        Ok((
+            if need_uncomp {
+                val
+            } else {
+                uncomp_size_32 as u64
+            },
+            if need_comp { val } else { comp_size_32 as u64 },
+        ))
+    } else {
+        Err("JAR local ZIP64 extra field is truncated".to_owned())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2484,10 +3476,59 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(validate_pom_bytes(b"\xEF\xBB\xBF<project/>").is_ok());
+        assert!(
+            validate_pom_bytes(
+                b"<?xml version='1.0'?><!DOCTYPE project><project><name>A &amp; B &#x2603;</name><desc><![CDATA[<a>&]]></desc></project><!-- end -->"
+            )
+            .is_ok()
+        );
         assert!(validate_pom_bytes(b"").is_err());
         assert!(validate_pom_bytes(b"<html><body>404</body></html>").is_err());
         assert!(validate_pom_bytes(b"<project><artifactId>truncated").is_err());
         assert!(validate_pom_bytes(b"<project>\0</project>").is_err());
+        assert!(validate_pom_bytes(b"<project><dependencies></project>").is_err());
+        assert!(validate_pom_bytes(b"<project></project><extra/>").is_err());
+        assert!(validate_pom_bytes(b"<project a=\"1\" a=\"2\"/>").is_err());
+        assert!(validate_pom_bytes(b"<project a=\"1\"b=\"2\"/>").is_err());
+        assert!(validate_pom_bytes(b"<project><!-- bad -- comment --></project>").is_err());
+        assert!(validate_pom_bytes(b"<project>bad ]]></project>").is_err());
+        assert!(validate_pom_bytes(b"<project>&bogus;</project>").is_err());
+        assert!(validate_pom_bytes(b"<project>&#0;</project>").is_err());
+    }
+
+    #[test]
+    fn zip64_extra_field_helpers_validate_sentinels_and_truncation() {
+        let mut z64_extra = Vec::new();
+        z64_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        z64_extra.extend_from_slice(&24u16.to_le_bytes());
+        z64_extra.extend_from_slice(&123u64.to_le_bytes());
+        z64_extra.extend_from_slice(&45u64.to_le_bytes());
+        z64_extra.extend_from_slice(&6789u64.to_le_bytes());
+
+        assert_eq!(
+            resolve_central_zip64_fields(&z64_extra, u32::MAX, u32::MAX, u32::MAX, 0).unwrap(),
+            (123, 45, 6789, 0)
+        );
+        // Missing ZIP64 extra field when sentinel is present must fail.
+        assert!(resolve_central_zip64_fields(&[], u32::MAX, 10, 0, 0).is_err());
+        // Truncated ZIP64 extra field must fail.
+        assert!(
+            resolve_central_zip64_fields(&z64_extra[..20], u32::MAX, u32::MAX, u32::MAX, 0)
+                .is_err()
+        );
+        // Local ZIP64 size resolution accepts 16-byte pair and rejects missing/truncated extra.
+        let mut local_extra = Vec::new();
+        local_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        local_extra.extend_from_slice(&16u16.to_le_bytes());
+        local_extra.extend_from_slice(&123u64.to_le_bytes());
+        local_extra.extend_from_slice(&45u64.to_le_bytes());
+        assert_eq!(
+            resolve_local_zip64_sizes(&local_extra, u32::MAX, u32::MAX).unwrap(),
+            (123, 45)
+        );
+        assert!(resolve_local_zip64_sizes(&[], u32::MAX, u32::MAX).is_err());
+        assert!(resolve_local_zip64_sizes(&local_extra[..12], u32::MAX, u32::MAX).is_err());
     }
 
     #[test]
