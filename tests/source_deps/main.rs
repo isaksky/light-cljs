@@ -8,5 +8,6 @@ mod temp_dir;
 
 mod cli_activation;
 mod dependency_graph;
+mod git_resolver;
 mod local_resolver;
 mod manifest;

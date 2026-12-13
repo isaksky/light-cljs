@@ -1327,7 +1327,7 @@ fn decode_deps_root(library: &LibraryName, value: &Value) -> Result<String, Loca
     Ok(text.to_owned())
 }
 
-fn is_safe_relative_subpath(text: &str) -> bool {
+pub(crate) fn is_safe_relative_subpath(text: &str) -> bool {
     if text.starts_with('/') || text.starts_with('\\') {
         return false;
     }
