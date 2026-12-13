@@ -824,7 +824,7 @@ fn plan_jar_extraction(
 
             match normalized {
                 NormalizedEntryPath::RootDir => {
-                    if record.uncomp_size != 0 || record.comp_size != 0 {
+                    if record.uncomp_size != 0 {
                         return Err(JarExtractErrorKind::CorruptArchive {
                             jar_path: jar_path.to_path_buf(),
                             reason: format!("directory entry {raw_name:?} has non-zero payload"),
@@ -1397,7 +1397,7 @@ fn normalize_entry_path(
     };
 
     let mut segments = Vec::new();
-    for (idx, seg) in trimmed.split('/').enumerate() {
+    for seg in trimmed.split('/') {
         if seg == ".." {
             return Err(JarExtractErrorKind::PathTraversal {
                 jar_path: jar_path.to_path_buf(),
@@ -1414,11 +1414,11 @@ fn normalize_entry_path(
             }
             .into());
         }
-        if idx == 0 && seg.contains(':') {
+        if seg.contains(':') {
             return Err(JarExtractErrorKind::PathTraversal {
                 jar_path: jar_path.to_path_buf(),
                 entry: raw_name.to_owned(),
-                reason: "entry path contains a drive or scheme prefix".to_owned(),
+                reason: "entry path contains a drive prefix or colon".to_owned(),
             }
             .into());
         }
@@ -2590,6 +2590,12 @@ mod tests {
             "/evil.cljs",
             "C:/evil.cljs",
             "c:evil.cljs",
+            "./C:escape.cljs",
+            "././C:escape.cljs",
+            "./C:/escape.cljs",
+            "a/C:escape.cljs",
+            "a/foo:bar.cljs",
+            "./C:/",
             "a\\b.cljs",
             "..\\evil.cljs",
             "a//b.cljs",
