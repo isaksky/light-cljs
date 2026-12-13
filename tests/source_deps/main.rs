@@ -12,6 +12,7 @@ mod cli_activation;
 mod compatibility_patch;
 mod dependency_graph;
 mod deps_tree;
+mod documented_examples;
 mod git_resolver;
 mod jar_extractor;
 mod local_resolver;

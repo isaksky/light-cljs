@@ -2098,9 +2098,16 @@ node /tmp/light-demo.js
 
 Use `compile_namespace(entry: &str, source_roots: &[PathBuf])` for expression
 evaluation and `compiler::analyze_module` for a build with explicit roots.
-The CLI requires at least one `--source-paths DIR` and accepts the flag
-multiple times. Every root must exist as a directory. Namespace dots become
-directories and hyphens become underscores.
+The compiler core itself performs no dependency resolution or network I/O: it
+reads only explicit source root directories. At the CLI boundary, pass
+`--source-paths DIR` (repeatable) and/or opt into `deps.edn` source dependency
+resolution (`:deps true` / `:deps {:aliases [...]}` in `light-cljs.edn`, or
+`--deps`, `--deps-file PATH`, `--deps-alias ALIAS`), which resolves
+`:local/root`, pinned Git checkouts, and extracted Maven JARs into ordinary
+source root directories before invoking the compiler
+([cli.md](cli.md#source-dependencies-depsedn-and-light-cljs-deps)). Every root
+must exist as a directory. Namespace dots become directories and hyphens become
+underscores.
 
 ### Source resolution and two-file namespaces
 
@@ -2136,7 +2143,17 @@ flowchart TD
 Because each extension is searched across every source root before the next, an
 override file `overrides/foo.lcljs` in one root beats `vendor/foo.cljs` in
 another with no ambiguity error, and `vendor/foo.cljc` (if present) still pairs
-as its compile-time half. Canonical duplicate roots or files are deduplicated.
+as its compile-time half. The same rule governs roots produced by opt-in
+`deps.edn` resolution (local directories, pinned Git checkouts, and extracted
+Maven JARs): a compatibility library's `foo.lcljs` replaces an upstream Maven
+JAR's `foo.cljs` regardless of root order while still pairing with the upstream
+JAR's `foo.cljc` loaded first. Extracted Maven JAR roots materialize only
+`.lcljs`, `.cljs`, `.cljc` sources and supported UTF-8 text resources (for
+`light.build/resource` and `light.build/resource?`); `.clj`, `.class`, `.java`,
+native libraries, nested archives, `META-INF/**`, and `WEB-INF/**` are excluded
+and never loaded. Source availability in a JAR does not guarantee compatibility
+(JVM-only features, `.clj` macros, `:require-macros`, and `goog.*` remain
+unsupported). Canonical duplicate roots or files are deduplicated.
 **Dialect difference:** two distinct files at the winning extension for either
 half are an ambiguity error (`ambiguous namespace foo: <path1>, <path2>`); root
 order never silently selects one (upstream ClojureScript uses classpath
@@ -2210,10 +2227,11 @@ patterns using `.lcljs`, `:lcljs`, and two-file namespaces, see
 [porting.md](porting.md) and [examples/portable](../examples/portable).
 
 `compiler::analyze_namespace_entry_with_dependencies` also returns the
-compilation's dependency manifest. It records each namespace's dependencies by
-kind and every candidate file each lookup tried, present or absent
-([compiler cache design](compiler-cache.md), "Conservative keys and
-invalidation").
+compilation's dependency manifest (`src/dependency_manifest.rs`, which records
+compiler cache inputs rather than `deps.edn` library declarations). It records
+each namespace's dependencies by kind and every candidate file each lookup
+tried, present or absent ([compiler cache design](compiler-cache.md),
+"Conservative keys and invalidation").
 
 Each file must begin with `(ns NAME ...)` and declare exactly its requested
 namespace. Names and aliases contain dot-separated ASCII components matching
@@ -2358,9 +2376,12 @@ Standalone file/stdin/text modes accept `def` and interop, but a standalone
 
 ### JavaScript packages
 
-String libspecs name JavaScript (npm) packages. The compiler never reads
-`node_modules` or `package.json`; package resolution, CommonJS conversion and
-tree-shaking belong to the bundler or to the embedding host.
+String libspecs name JavaScript (npm) packages. Neither the compiler nor
+`deps.edn` source dependency resolution ever reads `node_modules` or
+`package.json` or installs npm packages; package installation, resolution,
+CommonJS conversion, and tree-shaking belong to the bundler or to the embedding
+host. If a ClojureScript source library requires a string package, the
+consuming application supplies that npm package separately.
 
 ```clojure
 (ns app.main

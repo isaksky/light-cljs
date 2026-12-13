@@ -33,7 +33,7 @@ If you have not installed the binary (`cargo install --path .`), replace `light-
 
 ## Project builds (`light-cljs.edn`)
 
-`light-cljs.edn` defines a project's builds, modeled on `shadow-cljs.edn`: top-level `:source-paths`, cache settings, dev server/nREPL config, and `:builds` (each with `:target :esm`, `:output-dir`, one module with `:entries`, `:init-fn` or `:exports`, and `:dev` / `:release` overrides, or a `:node-test` / `:browser-test` test target). See [docs/build-configuration.md](build-configuration.md) for the full schema.
+`light-cljs.edn` defines a project's builds, modeled on `shadow-cljs.edn`: top-level `:source-paths`, optional `:deps` (`true`, `false`, or `{:aliases [...]}`), cache settings, dev server/nREPL config, and `:builds` (each with `:target :esm`, `:output-dir`, one module with `:entries`, `:init-fn` or `:exports`, and `:dev` / `:release` overrides, or a `:node-test` / `:browser-test` test target). See [docs/build-configuration.md](build-configuration.md) for the full schema.
 
 The subcommands `compile`, `release`, `watch`, and `cljs-repl` walk up from the current directory to locate `light-cljs.edn`. Every relative path in the file and in CLI flags resolves against the file's directory, so running from a subdirectory produces the same output in the same location.
 
@@ -76,7 +76,7 @@ light-cljs watch browser-test   # the served page runs the tests again after eac
 - **nREPL:** served on the HTTP port unless `:nrepl false`. Setting `:nrepl {:port N}` starts a dedicated nREPL listener and writes `.nrepl-port` in the project directory.
 - **Polling & reload strategy:** `:fs-watch {:loop-wait N}` maps to `--poll-ms N`, and `:devtools {:reload-strategy :full}` maps to `--reload-dependents`.
 - **Logging & overlay:** stderr lines and browser overlay messages are prefixed with the build ID (e.g. `[:features] recompiled app.shared in 41.2 ms`). Compile errors in one build do not stop other watched builds.
-- **Live config reload:** saving `light-cljs.edn` reloads it automatically. Invalid EDN is reported to stderr and the browser overlay without stopping the running watch. Changes to a build's settings (such as `:config`) restart that build from cache and reconnect its pages; top-level changes (such as `:source-paths`) restart all builds. Comments or edits to unwatched builds are ignored. Changes to `:http`, `:nrepl`, or `:fs-watch` print a notice that a watch restart is required.
+- **Live config & manifest reload:** saving `light-cljs.edn` reloads it automatically. Invalid EDN is reported to stderr and the browser overlay without stopping the running watch. Changes to a build's settings (such as `:config`) restart that build from cache and reconnect its pages; top-level changes (such as `:source-paths` or `:deps`) restart all builds. Comments or edits to unwatched builds are ignored. Changes to `:http`, `:nrepl`, or `:fs-watch` print a notice that a watch restart is required. When `:deps` (or `--deps*`) is active, `watch` also polls the root `deps.edn`, transitive `:local/root` manifests, absent default roots, and declared symlink targets, refreshing resolved source roots automatically and recovering once a transient manifest error is fixed.
 
 ### `cljs-repl`
 
@@ -114,7 +114,7 @@ An nREPL session connected to a `watch` starts bound to the first watched build 
 Flags placed *after* the build IDs override `light-cljs.edn` for every named build:
 
 - `compile` accepts dev-build flags; `watch` accepts watch flags (`--serve PORT` binds that exact port or fails; `--no-nrepl` acts like `:nrepl false`); `release` accepts release-build flags (plus `--warnings`, `--checked-arrays-warn`, `--checked-arrays-error`). All three also accept `--no-elide-asserts` and `--warnings`.
-- `--source-paths DIR` replaces `:source-paths`; `--config KEY=EDN` overrides one `:config` key; `--cache-dir DIR` enables and sets the cache store; `--no-cache` disables caching; `--cache-blocker NS` appends to blockers; `--cache-retention N` overrides top-level `:cache-retention`.
+- `--source-paths DIR` replaces `:source-paths`; `--deps`, `--deps-file PATH`, `--deps-alias ALIAS` (repeatable), and `--no-deps` override `:deps` activation (see [Source dependencies](#source-dependencies-depsedn-and-light-cljs-deps)); `--config KEY=EDN` overrides one `:config` key; `--cache-dir DIR` enables and sets the cache store; `--no-cache` disables caching; `--cache-blocker NS` appends to blockers; `--cache-retention N` overrides top-level `:cache-retention`.
 - `--config-merge DATA` (repeatable) deep-merges an EDN map (inline text starting with `{`, or a file path) over each build after its `:dev` / `:release` overrides.
 - `--entry`, `--init-fn`, `--export` and `--out-dir` require a single build ID; `--esm` and source-map flags are rejected on `light-cljs.edn` builds; watch-only flags are accepted only by `watch`.
 - **`--print-config`** prints the fully merged configuration EDN for each build—with `;` comments showing each value's origin—without compiling or writing files:
@@ -146,7 +146,7 @@ light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 808
 - **Defaults:**
   - `compile --entry ...` keeps dev defaults (`--optimize prepare` for stdout builds, asserts kept, `deftest` loaded). Adding `--out-dir DIR` writes a reloadable dev build into `DIR` (at `none` semantics with source maps and warning mode, refusing `--esm`, `--optimize`, `--size-report`, `--pseudo-names`, `--runtime-key`, `--define`, and `--source-map*`).
   - `release --entry ...` uses release defaults (`--optimize advanced`, `--elide-asserts`, `--no-load-tests`). Every default can be undone with `--optimize none|prepare`, `--no-elide-asserts`, or `--load-tests`. With `--out-dir DIR` it writes chunked ES modules + `chunks.json` (refusing source-map flags); without `--out-dir` it writes a single-file program (or ES module with `--esm`) to stdout.
-  - `watch --entry ...` requires `--source-paths DIR` and `--out-dir DIR`, accepts all watch flags plus `--no-elide-asserts` and `--warnings`, and starts the HTTP server only when `--serve PORT` is passed.
+  - `watch --entry ...` requires `--out-dir DIR` and at least one source root (`--source-paths DIR` and/or `--deps` / `--deps-file` / `--deps-alias`), accepts all watch flags plus `--no-elide-asserts` and `--warnings`, and starts the HTTP server only when `--serve PORT` is passed. Flag-defined `compile --entry` and `release --entry` likewise accept `--deps`, `--deps-file`, and `--deps-alias` alongside or instead of `--source-paths`.
 - **Refused flags:** `--config-merge` and `--print-config` are rejected on flag-defined builds. Supply a build ID or at least one namespace, initializer or export.
 
 ---
@@ -169,7 +169,7 @@ printf '(+ 20\n 22)\n(* *1 2)\n' | light-cljs repl
 - **Console:** `js/console.log` and `console.info` write a line to stdout, `console.error` and `console.warn` to stderr, in scripts and `repl`.
 - **Script arguments:** all `light-cljs` options must come before the input (`-e`, `-m`, `FILE`, `-`). Once the input has been seen, every remaining argument becomes a string of `*command-line-args*` (dropping only the first `--`): `light-cljs run.cljs --verbose` passes `["--verbose"]`, `light-cljs -e '(vec *command-line-args*)' --print-length 3` passes `["--print-length" "3"]` without setting `--print-length`, and `light-cljs -e '(vec *command-line-args*)' a -- --b` passes `["a" "--b"]`.
 - **`repl`** preserves definitions, namespaces, and `*1`/`*2`/`*3`/`*e`, supports multiline input, recovers from reader and language errors, and prints prompts to stderr.
-- **Namespaces:** when `light-cljs.edn` is found walking up from the current directory and `--source-paths` is not given, its `:source-paths` are used (resolved against the file's directory); an invalid `light-cljs.edn` fails with an error naming the file. Passing `--source-paths DIR` replaces `:source-paths` and skips reading `light-cljs.edn` (runtime half `.lcljs` preferred over `.cljs`, paired with `.cljc` loaded first as the compile-time half when present, or `.cljc` alone as the whole namespace; `.clj` files are rejected; `.lcljs` and `.cljc` files select the first matching `:lcljs`, `:cljs`, or `:default` reader-conditional branch in source order). The script's own directory is not added implicitly.
+- **Namespaces:** when `light-cljs.edn` is found walking up from the current directory and `--source-paths` is not given, its `:source-paths` (and `:deps`, if enabled) are used (resolved against the file's directory); an invalid `light-cljs.edn` fails with an error naming the file. Passing `--source-paths DIR` replaces `:source-paths` and skips reading `light-cljs.edn`. Passing `--deps`, `--deps-file PATH`, `--deps-alias ALIAS`, or `--no-deps` before the input controls `deps.edn` resolution (resolved against `light-cljs.edn`'s directory when configured, or the current directory otherwise). Lookup follows the standard source resolution rules (runtime half `.lcljs` preferred over `.cljs`, paired with `.cljc` loaded first as the compile-time half when present, or `.cljc` alone as the whole namespace; `.clj` files are rejected; `.lcljs` and `.cljc` files select the first matching `:lcljs`, `:cljs`, or `:default` reader-conditional branch in source order). The script's own directory is not added implicitly.
 - **Resource & print limits:** `--memory-limit`, `--stack-limit`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. The V8 heap requires at least 16 MiB (`16777216` bytes) at startup. Neither a script nor a `repl` form has a deadline, and nothing counts its macro expansions: it runs to its end, to its heap limit, or until you interrupt it. Scripts (`-e`, `-m`, `FILE`, `-`) have no output limit by default and a 4 GiB heap limit. `repl` keeps a 64 MiB heap and a 1 MiB output limit per form. The removed flags `--timeout-ms`, `--poll-budget`, `--macro-expansions` and `--macro-nodes` are errors that say the limit was removed.
 - **`--warnings`** prints undeclared Vars and arity conflicts to stderr instead of rejecting the form, allowing `(require 'app.view :reload)` when a file references a Var defined later.
 - **`--elide-asserts`** strips `assert` and `fn` `:pre`/`:post` checks in scripts and `repl` too.
@@ -191,7 +191,7 @@ light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
 ```
 
 - **Selection:** a `NAMESPACE` argument runs that namespace and must name a `.lcljs`/`.cljs`/`.cljc` file under a root. `--ns-regexp REGEX`, named after shadow-cljs's `:ns-regexp`, also runs every namespace whose name REGEX finds a match in. REGEX is a JavaScript regular expression, the dialect of `#"..."`. With neither, the pattern is `-test$`. A namespace's name comes from its path, as `require` resolves it: `app/math_test.cljs` is `app.math-test`. Hidden entries, entries whose name has a hyphen (which no `require` resolves), and directories reached through a symbolic link are skipped. If nothing matches, the command reports the pattern and the roots, and exits nonzero.
-- **Source roots:** `--source-paths DIR` (repeatable, relative to the current directory). Without it, the command finds `light-cljs.edn` the way `compile` does and uses its top-level `:source-paths`, `:cache-root`, `:cache-retention` and `:cache-blockers`. It never reads a build.
+- **Source roots:** `--source-paths DIR` (repeatable, relative to the current directory) and/or `--deps`, `--deps-file PATH`, `--deps-alias ALIAS`, `--no-deps`. Without `--source-paths`, the command finds `light-cljs.edn` the way `compile` does and uses its top-level `:source-paths`, `:deps`, `:cache-root`, `:cache-retention` and `:cache-blockers`. It never reads a build.
 - **Runner:** the command writes two namespaces under `.light-cljs/test-runner` in the current directory, or `<:cache-root>/test-runner` when the roots come from `light-cljs.edn`. It does so even with `--cache-dir` or `--no-cache`, and two runs in one project at once share these files. `light-cljs.test-console` turns on console printing before any test namespace loads. `light-cljs.test-runner` requires the selected namespaces, records the result through a `(defmethod cljs.test/report [:cljs.test/default :end-run-tests] ...)`, and calls `(cljs.test/run-tests ...)` on them. The entry is compiled like `compile --entry` at the default `prepare` level, with the persistent compiler cache (`.light-cljs/cache`, or `<:cache-root>/cache` from the file). On a warm rerun, unchanged namespaces are installed from the cache.
 - **Run and exit status:** `cljs.test`'s report goes to stdout as the tests run. `console.error` and `console.warn` go to stderr. The command exits 0 only when `(cljs.test/successful? summary)` holds. Any of the following makes it exit nonzero: a failed assertion, an error in a test, an exception while a namespace loads, a promise rejection with no handler, or a compile error.
 - **What runs:** synchronous tests, and promise-based tests (`^:async deftest` with `await`, or `async` with a `done` that a promise chain calls). The isolate's promise jobs are drained after the program runs. The isolate is ECMAScript only, with a `console` but no timers (`js/setTimeout`), DOM, or Node APIs. A test that calls one fails with that name's `ReferenceError`. If the run ends while a test still waits on something other than a promise, the command reports that the run did not finish. A promise rejection with no handler is reported in place of `tests failed`, with the same nonzero status. Tests that need timers, the DOM, Node, or npm packages belong in a Node or browser test build.
@@ -199,7 +199,46 @@ light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
 
 ---
 
-## Inspecting source dependencies (`light-cljs deps`)
+## Source dependencies (`deps.edn` and `light-cljs deps`)
+
+light-cljs resolves `deps.edn` source libraries in Rust at the CLI boundary into ordinary compiler source roots—with no JVM, external Clojure resolver, Maven executable, dependency build hooks, or npm installation. Existing projects never opt into dependency resolution implicitly just because a `deps.edn` sits nearby.
+
+### Activation flags
+
+Available on `compile`, `release`, `watch`, `test`, `deps`, and script/REPL commands (`-e`, `-m`, `FILE`, `-`, `repl`):
+
+| Flag | Behavior |
+| --- | --- |
+| `--deps` | Resolve `deps.edn` (next to `light-cljs.edn` when configured, or in the current directory otherwise) and merge its roots after project `:source-paths` / `--source-paths`. |
+| `--deps-file PATH` | Resolve `PATH` instead of `deps.edn` (mutually exclusive with `--deps` and `--no-deps`). |
+| `--deps-alias ALIAS` | Repeatable, applied in order (accepts `dev` or `:dev`). Implies `--deps`, replaces configured `:deps {:aliases [...]}`, and applies `:extra-paths`, `:extra-deps`, and `:override-deps` from that root alias. |
+| `--no-deps` | Disable `:deps` from `light-cljs.edn` (mutually exclusive with `--deps`, `--deps-file`, and `--deps-alias`). |
+
+In `light-cljs.edn`, opt in permanently with `:deps true` or `:deps {:aliases [:dev]}` at the top level or per build (including `:dev`/`:release`, `LIGHT_CLJS`, and `--config-merge`).
+
+### Supported `deps.edn` manifest subset
+
+- **`:paths`** — vector of relative source directories; defaults to `["src"]` when omitted.
+- **`:deps`** — map of qualified library symbols (`group/artifact`) to one coordinate map:
+  - **Local:** `{:local/root "../my-lib"}` (resolved relative to the declaring `deps.edn` directory; source-only directories with `src/` need no `deps.edn`).
+  - **Pinned Git:** `{:git/url "https://..." :git/sha "<7-40 or 64 hex chars>"}` with optional `:git/tag "v1.0.0"` (verified to resolve to the pinned commit) and optional `:deps/root "subdir"` (confined within the repository; no `..`). `git` is invoked only on Git cache misses or unverified tags, so non-Git users never need `git` installed.
+  - **Exact Maven release:** `{:mvn/version "1.2.3"}` fetched over HTTPS from Maven Central (`https://repo1.maven.org/maven2`) and Clojars (`https://repo.clojars.org`). Dynamic versions (`RELEASE`, `LATEST`, `SNAPSHOT`, `*-SNAPSHOT`, version ranges) are rejected. Only `.lcljs`, `.cljs`, `.cljc` sources and supported UTF-8 text resources (for `light.build/resource`) are extracted from JARs; `.clj`, `.class`, `.java`, native libraries, `META-INF/**`, and `WEB-INF/**` are excluded.
+  - **`:exclusions`** — optional vector of qualified library symbols (`:exclusions [vendor/unwanted]`) on any coordinate, scoped to that dependency path rather than global.
+- **Root `:aliases`** — only explicitly selected root aliases are decoded, supporting `:extra-paths`, `:extra-deps`, and `:override-deps`. Inactive JVM aliases (including metadata like `^:replace` or tagged literals) and unrelated top-level keys (such as `:mvn/repos` or tool keys) are ignored. `:deps/prep-lib` is rejected because light-cljs runs no dependency build hooks.
+- **Version selection & conflicts:** explicit root pins in `:deps` (and `:override-deps` in selected root aliases) win over transitive requests and omit transitive dependencies unique to displaced versions. Conflicting transitive coordinates fail with both dependency chains. In Maven POMs, `compile` and `runtime` scopes are followed (`test`, `provided`, and `<optional>true</optional>` are omitted), `org.clojure/clojure` and `org.clojure/clojurescript` are skipped automatically as platform infrastructure, and POM `<build>`/`<plugins>`/`<repositories>` are never executed or contacted.
+- **JavaScript packages:** `deps.edn` never reads `package.json` or installs npm packages. If a source library requires a string package such as `["react" :as react]`, the consuming application supplies it via `:esbuild true`, another bundler (`--esm`), Node, or `globalThis.lightCljsPackages`.
+
+### Caches and offline use
+
+External dependency caches live under `$LIGHT_CLJS_DEPS_CACHE` when set, or the platform user cache directory (`$XDG_CACHE_HOME/light-cljs/deps/` or `~/.cache/light-cljs/deps/` on Unix; `%LOCALAPPDATA%\light-cljs\deps\` on Windows):
+
+- `git/v1/` — bare object cache, immutable checkouts, abbreviated-SHA pin mappings, and verified tags.
+- `maven/v1/` — verified POMs and JARs (`repository/`) plus extracted compiler source/resource roots (`extracted/`).
+- `resolution/v1/` — cached dependency graphs validated against root and local `deps.edn` digests.
+
+For Maven artifacts, light-cljs checks its isolated cache first, then performs read-only reuse of structurally valid entries from `~/.m2/repository` without copying them into the isolated cache (override with `LIGHT_CLJS_M2_REPO=/path/to/repo`, or set `LIGHT_CLJS_M2_REPO=""` to disable `~/.m2` lookup and populate a self-contained cache), and only contacts HTTPS repositories on a cache miss. Warm builds are completely offline—no Git subprocesses and no network requests run once pins are cached.
+
+### Inspecting dependencies (`light-cljs deps`)
 
 `light-cljs deps` resolves the dependency graph and prints the deterministic dependency tree, selected coordinates, overrides, exclusions, skipped platform coordinates, repeated nodes, and effective source root origins without compiling:
 
@@ -210,9 +249,39 @@ light-cljs deps --deps-alias dev                # apply a root alias from deps.e
 light-cljs deps --deps-file alt/deps.edn        # inspect an explicit manifest file
 ```
 
-- When `light-cljs.edn` is present and `:deps` is not enabled (nor activated with `--deps`, `--deps-file`, or `--deps-alias`), `deps.edn` is not read; the output prints project `:source-paths` and notes that dependency resolution is inactive.
+- When `light-cljs.edn` is present and `:deps` is not enabled (nor activated with `--deps`, `--deps-file`, or `--deps-alias`), `deps.edn` is not read; the output prints project `:source-paths` and notes `Deps: inactive`.
 - When no `light-cljs.edn` is found, `deps.edn` in the current directory (or `--deps-file PATH`) is inspected unless `--no-deps` is passed.
 - With a build `ID`, `--mode dev|release` and `--config-merge DATA` inspect that build's merged `:deps` and `:source-paths`. `--source-paths DIR` replaces project roots (and skips `light-cljs.edn` when no `ID` is given).
+
+Example output for an application using a compatibility library (`acme/widgets-compat`) over a Maven release (`vendor/widgets 1.2.3`) with an exclusion (`vendor/unwanted`) and a `:dev` alias override (`vendor/util 0.5.0`):
+
+```sh
+light-cljs deps app
+# Config: /.../app/light-cljs.edn (build :app, dev mode)
+# Manifest: /.../app/deps.edn
+# Aliases: :dev
+#
+# Dependency tree:
+# project
+# └── acme/widgets-compat {:local/root "/.../widgets-compat"} [root]
+#     └── vendor/widgets {:mvn/version "1.2.3"}
+#         ├── org.clojure/clojure {:mvn/version "1.12.0"} [skipped platform (compile)]
+#         ├── org.clojure/clojurescript {:mvn/version "1.12.134"} [skipped platform (compile)]
+#         ├── vendor/unwanted {:mvn/version "1.0.0"} [excluded by acme/widgets-compat -> vendor/widgets]
+#         └── vendor/util {:mvn/version "0.5.0"} [override; replaced {:mvn/version "0.4.0"}]
+#
+# Selected coordinates (3):
+#   acme/widgets-compat {:local/root "/.../widgets-compat"} [root]
+#   vendor/util {:mvn/version "0.5.0"} [override; replaced {:mvn/version "0.4.0"}]
+#   vendor/widgets {:mvn/version "1.2.3"} [transitive]
+#
+# Source roots (5):
+#   1. /.../app/src <- deps.edn :paths "src"
+#   2. /.../app/dev <- deps.edn :aliases :dev :extra-paths "dev"
+#   3. /.../widgets-compat/src <- acme/widgets-compat (local :paths "src")
+#   4. /.../cache/maven/v1/extracted/<sha>/root <- vendor/widgets (maven jar 1.2.3)
+#   5. /.../cache/maven/v1/extracted/<sha>/root <- vendor/util (maven jar 0.5.0)
+```
 
 ---
 
