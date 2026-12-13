@@ -9,6 +9,7 @@ mod temp_dir;
 mod aliases;
 mod cache_and_watch;
 mod cli_activation;
+mod compatibility_patch;
 mod dependency_graph;
 mod deps_tree;
 mod git_resolver;
