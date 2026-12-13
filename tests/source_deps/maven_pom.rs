@@ -14,7 +14,7 @@
 //!   contacting arbitrary `<repositories>` / `<pluginRepositories>` URLs.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
@@ -1969,4 +1969,425 @@ fn handles_managed_scopes_bom_precedence_local_displacement_and_cli_execution() 
         String::from_utf8_lossy(&output.stdout).trim(),
         "\"local-shared:d3:o2.5\""
     );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Regression tests for Maven dependencyManagement, non-import type=pom,
+//    and activeByDefault profile properties
+
+#[test]
+fn preserves_whole_managed_entries_against_imported_bom_and_parent_fields() {
+    let dir = TempDir::new("pom-whole-managed-entry");
+    let m2_dir = dir.join("m2");
+    let cache_dir = dir.join("cache");
+
+    // Imported BOMs set test scope, optional=true, and exclusions on x and y.
+    install_m2_pom(
+        &m2_dir,
+        "acme/bom-one",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>bom-one</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency>
+      <groupId>acme</groupId><artifactId>x</artifactId><version>1.0.0</version>
+      <scope>test</scope>
+      <optional>true</optional>
+      <exclusions><exclusion><groupId>drop</groupId><artifactId>from-bom</artifactId></exclusion></exclusions>
+    </dependency>
+    <dependency>
+      <groupId>acme</groupId><artifactId>y</artifactId><version>1.0.0</version>
+    </dependency>
+  </dependencies></dependencyManagement>
+</project>"#,
+    );
+    install_m2_pom(
+        &m2_dir,
+        "acme/bom-two",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>bom-two</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency>
+      <groupId>acme</groupId><artifactId>y</artifactId><version>2.0.0</version>
+      <scope>test</scope>
+      <optional>true</optional>
+    </dependency>
+  </dependencies></dependencyManagement>
+</project>"#,
+    );
+
+    // Parent directly manages z=1.0.0 with test scope.
+    install_m2_pom(
+        &m2_dir,
+        "acme/parent",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>parent</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency>
+      <groupId>acme</groupId><artifactId>z</artifactId><version>1.0.0</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies></dependencyManagement>
+</project>"#,
+    );
+
+    // Child directly manages x=2.0.0 and z=2.0.0 (no scope/optional/exclusions)
+    // and imports bom-one then bom-two.
+    install_m2_pom(
+        &m2_dir,
+        "acme/child",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>acme</groupId><artifactId>parent</artifactId><version>1.0.0</version></parent>
+  <artifactId>child</artifactId>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>acme</groupId><artifactId>x</artifactId><version>2.0.0</version></dependency>
+    <dependency><groupId>acme</groupId><artifactId>z</artifactId><version>2.0.0</version></dependency>
+    <dependency><groupId>acme</groupId><artifactId>bom-one</artifactId><version>1.0.0</version><type>pom</type><scope>import</scope></dependency>
+    <dependency><groupId>acme</groupId><artifactId>bom-two</artifactId><version>1.0.0</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>x</artifactId></dependency>
+    <dependency><groupId>acme</groupId><artifactId>y</artifactId></dependency>
+    <dependency><groupId>acme</groupId><artifactId>z</artifactId></dependency>
+  </dependencies>
+</project>"#,
+    );
+
+    let maven_resolver = MavenResolver::new(&cache_dir)
+        .with_m2_repo(&m2_dir)
+        .with_repositories(vec![]);
+    let mut fetcher = MavenPomFetcher::new(&maven_resolver);
+    let mut pom_resolver = PomResolver::new();
+    let effective = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/child"), "1.0.0")
+        .expect("resolve child POM");
+
+    let by_lib: BTreeMap<_, _> = effective
+        .dependencies
+        .iter()
+        .map(|dep| (dep.library.clone(), dep))
+        .collect();
+
+    // Direct x=2.0.0 must NOT inherit test scope, optional, or exclusions from bom-one.
+    let dep_x = by_lib
+        .get(&lib("acme/x"))
+        .expect("acme/x must remain an active compile dependency");
+    assert_eq!(dep_x.version, "2.0.0");
+    assert_eq!(dep_x.scope, PomDependencyScope::Compile);
+    assert!(dep_x.exclusions.is_empty());
+
+    // bom-one's y=1.0.0 must NOT inherit test scope or optional from bom-two.
+    let dep_y = by_lib
+        .get(&lib("acme/y"))
+        .expect("acme/y must remain an active compile dependency");
+    assert_eq!(dep_y.version, "1.0.0");
+    assert_eq!(dep_y.scope, PomDependencyScope::Compile);
+
+    // Child's direct z=2.0.0 must NOT inherit test scope from parent's z=1.0.0.
+    let dep_z = by_lib
+        .get(&lib("acme/z"))
+        .expect("acme/z must remain an active compile dependency");
+    assert_eq!(dep_z.version, "2.0.0");
+    assert_eq!(dep_z.scope, PomDependencyScope::Compile);
+}
+
+#[test]
+fn merges_inherited_direct_management_before_child_bom_imports() {
+    let dir = TempDir::new("pom-inherited-mgmt-before-bom");
+    let m2_dir = dir.join("m2");
+    let cache_dir = dir.join("cache");
+
+    install_m2_pom(
+        &m2_dir,
+        "acme/grandparent",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>grandparent</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>acme</groupId><artifactId>gp-x</artifactId><version>1.5.0</version></dependency>
+  </dependencies></dependencyManagement>
+</project>"#,
+    );
+
+    // Parent directly manages x=1.0.0 and imports shared-bom:1.0.0 (which child will override to 2.0.0).
+    install_m2_pom(
+        &m2_dir,
+        "acme/parent",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>acme</groupId><artifactId>grandparent</artifactId><version>1.0.0</version></parent>
+  <artifactId>parent</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>acme</groupId><artifactId>x</artifactId><version>1.0.0</version></dependency>
+    <dependency><groupId>acme</groupId><artifactId>shared-bom</artifactId><version>1.0.0</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+</project>"#,
+    );
+
+    // Child's imported BOM manages x=2.0.0, gp-x=9.9.9, and bom-only=2.0.0.
+    // Note: acme/shared-bom:1.0.0 is intentionally NOT installed because child overrides
+    // the shared-bom import to 2.0.0 during inheritance assembly.
+    install_m2_pom(
+        &m2_dir,
+        "acme/shared-bom",
+        "2.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>shared-bom</artifactId><version>2.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>acme</groupId><artifactId>x</artifactId><version>2.0.0</version><scope>test</scope></dependency>
+    <dependency><groupId>acme</groupId><artifactId>gp-x</artifactId><version>9.9.9</version></dependency>
+    <dependency><groupId>acme</groupId><artifactId>bom-only</artifactId><version>2.0.0</version></dependency>
+  </dependencies></dependencyManagement>
+</project>"#,
+    );
+
+    install_m2_pom(
+        &m2_dir,
+        "acme/child",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>acme</groupId><artifactId>parent</artifactId><version>1.0.0</version></parent>
+  <artifactId>child</artifactId>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>acme</groupId><artifactId>shared-bom</artifactId><version>2.0.0</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>x</artifactId></dependency>
+    <dependency><groupId>acme</groupId><artifactId>gp-x</artifactId></dependency>
+    <dependency><groupId>acme</groupId><artifactId>bom-only</artifactId></dependency>
+  </dependencies>
+</project>"#,
+    );
+
+    let maven_resolver = MavenResolver::new(&cache_dir)
+        .with_m2_repo(&m2_dir)
+        .with_repositories(vec![]);
+    let mut fetcher = MavenPomFetcher::new(&maven_resolver);
+    let mut pom_resolver = PomResolver::new();
+    let effective = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/child"), "1.0.0")
+        .expect("resolve child POM with inherited direct management before BOM import");
+
+    let versions: BTreeMap<_, _> = effective
+        .dependencies
+        .iter()
+        .map(|dep| (dep.library.clone(), dep.version.as_str()))
+        .collect();
+    assert_eq!(versions.get(&lib("acme/x")), Some(&"1.0.0"));
+    assert_eq!(versions.get(&lib("acme/gp-x")), Some(&"1.5.0"));
+    assert_eq!(versions.get(&lib("acme/bom-only")), Some(&"2.0.0"));
+}
+
+#[test]
+fn rejects_non_import_pom_type_dependency_without_fetching_target_jar() {
+    let dir = TempDir::new("pom-type-pom-edge");
+    let cache_dir = dir.join("cache");
+
+    // Target is a jar-packaged release; consumer depends on it with <type>pom</type>.
+    let mut files = HashMap::new();
+    files.insert(
+        maven_pom_relative_path(&lib("acme/target"), "1.0.0").unwrap(),
+        simple_pom("acme", "target", "1.0.0", "").into_bytes(),
+    );
+    files.insert(
+        maven_jar_relative_path(&lib("acme/target"), "1.0.0").unwrap(),
+        build_jar(&[("acme/target.cljs", b"(ns acme.target) (def v 1)\n")]),
+    );
+    files.insert(
+        maven_pom_relative_path(&lib("acme/consumer"), "1.0.0").unwrap(),
+        simple_pom(
+            "acme",
+            "consumer",
+            "1.0.0",
+            r#"<dependency>
+                 <groupId>acme</groupId><artifactId>target</artifactId><version>1.0.0</version>
+                 <type>pom</type>
+               </dependency>"#,
+        )
+        .into_bytes(),
+    );
+    files.insert(
+        maven_jar_relative_path(&lib("acme/consumer"), "1.0.0").unwrap(),
+        build_jar(&[("acme/consumer.cljs", b"(ns acme.consumer)\n")]),
+    );
+
+    // An omitted test-scoped <type>pom</type> dependency must still be ignored.
+    files.insert(
+        maven_pom_relative_path(&lib("acme/test-only-pom-dep"), "1.0.0").unwrap(),
+        simple_pom(
+            "acme",
+            "test-only-pom-dep",
+            "1.0.0",
+            r#"<dependency>
+                 <groupId>acme</groupId><artifactId>target</artifactId><version>1.0.0</version>
+                 <type>pom</type><scope>test</scope>
+               </dependency>"#,
+        )
+        .into_bytes(),
+    );
+
+    let repo = HttpsFixtureRepo::start("type-pom", files);
+    let maven_resolver = MavenResolver::new(&cache_dir)
+        .without_m2_repo()
+        .with_repositories(vec![repo.repository()])
+        .with_root_cert_der(repo.cert_der.clone());
+
+    let app_dir = dir.join("app");
+    write_bytes(
+        &app_dir.join("deps.edn"),
+        b"{:paths [\"src\"] :deps {acme/consumer {:mvn/version \"1.0.0\"}}}\n",
+    );
+    write_bytes(&app_dir.join("src/app/main.cljs"), b"(ns app.main)\n");
+
+    let options = ResolveOptions::new().with_maven_resolver(maven_resolver.clone());
+    let err = resolve_manifest_with_options(&app_dir.join("deps.edn"), &options).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("<type>") && msg.contains("pom"),
+        "expected UnsupportedMetadata for non-import <type>pom</type>, got: {msg}"
+    );
+    let target_jar_path = maven_jar_relative_path(&lib("acme/target"), "1.0.0").unwrap();
+    assert!(
+        !repo.requests().iter().any(|r| r.contains(&target_jar_path)),
+        "target JAR must never be fetched for rejected <type>pom</type> edge: {:?}",
+        repo.requests()
+    );
+
+    // Verify test-scoped <type>pom</type> is still omitted cleanly.
+    let mut fetcher = MavenPomFetcher::new(&maven_resolver);
+    let mut pom_resolver = PomResolver::new();
+    let effective = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/test-only-pom-dep"), "1.0.0")
+        .expect("test-scoped type=pom dependency should be omitted");
+    assert!(effective.dependencies.is_empty());
+}
+
+#[test]
+fn rejects_active_by_default_profile_declaring_properties() {
+    let dir = TempDir::new("pom-active-profile-props");
+    let m2_dir = dir.join("m2");
+    let cache_dir = dir.join("cache");
+    let maven_resolver = MavenResolver::new(&cache_dir)
+        .with_m2_repo(&m2_dir)
+        .with_repositories(vec![]);
+    let mut fetcher = MavenPomFetcher::new(&maven_resolver);
+
+    // Active-by-default profile overriding lib.version from 1.0.0 to 2.0.0 must be rejected,
+    // never silently selecting 1.0.0.
+    install_m2_pom(
+        &m2_dir,
+        "acme/direct-profile-props",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>direct-profile-props</artifactId><version>1.0.0</version>
+  <properties><lib.version>1.0.0</lib.version></properties>
+  <profiles>
+    <profile>
+      <id>override-ver</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties><lib.version>2.0.0</lib.version></properties>
+    </profile>
+  </profiles>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>lib</artifactId><version>${lib.version}</version></dependency>
+  </dependencies>
+</project>"#,
+    );
+    let mut pom_resolver = PomResolver::new();
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/direct-profile-props"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), PomErrorKind::UnsupportedMetadata { detail, .. } if detail.contains("profile") && detail.contains("override-ver")),
+        "expected UnsupportedMetadata for activeByDefault profile properties, got {err:?}"
+    );
+
+    // Same when declared in a parent POM.
+    install_m2_pom(
+        &m2_dir,
+        "acme/parent-profile-props",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>parent-profile-props</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <properties><lib.version>1.0.0</lib.version></properties>
+  <profiles>
+    <profile>
+      <id>parent-override</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties><lib.version>2.0.0</lib.version></properties>
+    </profile>
+  </profiles>
+</project>"#,
+    );
+    install_m2_pom(
+        &m2_dir,
+        "acme/child-of-profile-parent",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>acme</groupId><artifactId>parent-profile-props</artifactId><version>1.0.0</version></parent>
+  <artifactId>child-of-profile-parent</artifactId>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>lib</artifactId><version>${lib.version}</version></dependency>
+  </dependencies>
+</project>"#,
+    );
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/child-of-profile-parent"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), PomErrorKind::UnsupportedMetadata { detail, .. } if detail.contains("profile") && detail.contains("parent-override")),
+        "expected UnsupportedMetadata for parent activeByDefault profile properties, got {err:?}"
+    );
+
+    // Inactive profile declaring properties must still be ignored cleanly.
+    install_m2_pom(
+        &m2_dir,
+        "acme/inactive-profile-props",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>inactive-profile-props</artifactId><version>1.0.0</version>
+  <properties><lib.version>1.0.0</lib.version></properties>
+  <profiles>
+    <profile>
+      <id>opt-in-only</id>
+      <properties><lib.version>2.0.0</lib.version></properties>
+    </profile>
+  </profiles>
+  <dependencies>
+    <dependency><groupId>acme</groupId><artifactId>lib</artifactId><version>${lib.version}</version></dependency>
+  </dependencies>
+</project>"#,
+    );
+    let effective = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/inactive-profile-props"), "1.0.0")
+        .expect("inactive profile properties should be ignored");
+    assert_eq!(effective.dependencies.len(), 1);
+    assert_eq!(effective.dependencies[0].version, "1.0.0");
 }

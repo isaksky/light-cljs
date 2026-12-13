@@ -94,7 +94,6 @@ impl fmt::Display for PomDependencyScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum PomArtifactType {
     Jar,
-    Pom,
 }
 
 /// One active transitive dependency resolved from a Maven POM.
@@ -677,66 +676,77 @@ impl PomResolver {
             properties: &merged_properties,
         };
 
-        // 4. Build effective `<dependencyManagement>` from child up to root
-        //    ancestor: at each level, direct declarations take precedence over
-        //    BOM imports, and child levels take precedence over parent levels.
+        // 4. Build effective `<dependencyManagement>` in Maven's `DefaultModelBuilder`
+        //    order:
+        //    (a) Assemble inherited `<dependencyManagement>` across the parent chain
+        //        from child up to root ancestor. Direct entries and `<scope>import</scope>`
+        //        entries share the same management key `(groupId, artifactId, type, classifier)`
+        //        and child entries replace parent entries as whole entries (never merging
+        //        fields from lower-precedence entries).
+        //    (b) Import BOMs in assembled order (child imports before parent imports),
+        //        inserting each imported entry only if its key is not already present
+        //        (`DefaultDependencyManagementImporter` semantics: imports never overwrite
+        //        or fill missing fields of existing entries).
         let mut managed_table: BTreeMap<DependencyKey, ManagedEntry> = BTreeMap::new();
+        let mut inherited_keys: BTreeSet<DependencyKey> = BTreeSet::new();
+        let mut bom_imports: Vec<(LibraryName, &RawDependency)> = Vec::new();
+        for (raw, _) in &chain_poms {
+            for entry in &raw.dependency_management {
+                let is_import = entry
+                    .scope
+                    .as_deref()
+                    .map(|s| prop_ctx.interpolate("<dependencyManagement><scope>", s))
+                    .transpose()?
+                    .is_some_and(|s| s.eq_ignore_ascii_case("import"));
+                if is_import {
+                    let (key, library) = resolve_bom_import_key(target_coord, &prop_ctx, entry)?;
+                    if inherited_keys.insert(key) {
+                        bom_imports.push((library, entry));
+                    }
+                    continue;
+                }
+                // Try to resolve the management key; if an unused entry
+                // contains an unresolvable groupId/artifactId, only fail if
+                // we cannot interpolate it. In practice groupId/artifactId
+                // only reference project.* or known constants.
+                let Some(key) = resolve_managed_key(&prop_ctx, entry)? else {
+                    continue;
+                };
+                if inherited_keys.insert(key.clone()) {
+                    managed_table.insert(key, ManagedEntry::deferred(entry));
+                }
+            }
+        }
+
         active_boms.push(target_coord.clone());
         let mgmt_result = (|| -> Result<(), PomError> {
-            for (raw, _) in &chain_poms {
-                let mut level_imports: Vec<&RawDependency> = Vec::new();
-                for entry in &raw.dependency_management {
-                    let is_import = entry
-                        .scope
-                        .as_deref()
-                        .map(|s| prop_ctx.interpolate("<dependencyManagement><scope>", s))
-                        .transpose()?
-                        .is_some_and(|s| s.eq_ignore_ascii_case("import"));
-                    if is_import {
-                        level_imports.push(entry);
-                        continue;
-                    }
-                    // Try to resolve the management key; if an unused entry
-                    // contains an unresolvable groupId/artifactId, only fail if
-                    // we cannot interpolate it. In practice groupId/artifactId
-                    // only reference project.* or known constants.
-                    let Some(key) = resolve_managed_key(&prop_ctx, entry)? else {
-                        continue;
-                    };
-                    let incoming = ManagedEntry::deferred(entry);
-                    merge_managed_entry(&mut managed_table, key, incoming);
+            for (library, import_entry) in bom_imports {
+                let bom_coord =
+                    resolve_bom_import_coordinate(target_coord, &prop_ctx, library, import_entry)?;
+                if let Some(pos) = active_boms.iter().position(|c| c == &bom_coord) {
+                    let mut cycle = active_boms[pos..].to_vec();
+                    cycle.push(bom_coord);
+                    return Err(PomErrorKind::BomCycle { cycle }.into());
                 }
-
-                for import_entry in level_imports {
-                    let bom_coord =
-                        resolve_bom_import_coordinate(target_coord, &prop_ctx, import_entry)?;
-                    if let Some(pos) = active_boms.iter().position(|c| c == &bom_coord) {
-                        let mut cycle = active_boms[pos..].to_vec();
-                        cycle.push(bom_coord);
-                        return Err(PomErrorKind::BomCycle { cycle }.into());
+                if let Some(pos) = chain_coords.iter().position(|c| c == &bom_coord) {
+                    let mut cycle = chain_coords[..=pos].to_vec();
+                    cycle.reverse();
+                    cycle.push(bom_coord);
+                    return Err(PomErrorKind::BomCycle { cycle }.into());
+                }
+                if bom_depth >= MAX_BOM_DEPTH {
+                    return Err(PomErrorKind::InheritanceDepthExceeded {
+                        coordinate: bom_coord,
+                        max_depth: MAX_BOM_DEPTH,
                     }
-                    if let Some(pos) = chain_coords.iter().position(|c| c == &bom_coord) {
-                        let mut cycle = chain_coords[..=pos].to_vec();
-                        cycle.reverse();
-                        cycle.push(bom_coord);
-                        return Err(PomErrorKind::BomCycle { cycle }.into());
-                    }
-                    if bom_depth >= MAX_BOM_DEPTH {
-                        return Err(PomErrorKind::InheritanceDepthExceeded {
-                            coordinate: bom_coord,
-                            max_depth: MAX_BOM_DEPTH,
-                        }
-                        .into());
-                    }
-                    let bom_effective =
-                        self.resolve_inner(fetcher, &bom_coord, None, active_boms, bom_depth + 1)?;
-                    for (key, resolved_entry) in bom_effective.managed_entries {
-                        merge_managed_entry(
-                            &mut managed_table,
-                            key,
-                            ManagedEntry::from_pre_resolved(resolved_entry),
-                        );
-                    }
+                    .into());
+                }
+                let bom_effective =
+                    self.resolve_inner(fetcher, &bom_coord, None, active_boms, bom_depth + 1)?;
+                for (key, resolved_entry) in bom_effective.managed_entries {
+                    managed_table
+                        .entry(key)
+                        .or_insert_with(|| ManagedEntry::from_pre_resolved(resolved_entry));
                 }
             }
             Ok(())
@@ -1023,32 +1033,6 @@ struct ResolvedManagedEntry {
     exclusions: Vec<Result<LibraryName, PomError>>,
 }
 
-fn merge_managed_entry(
-    table: &mut BTreeMap<DependencyKey, ManagedEntry>,
-    key: DependencyKey,
-    lower_precedence: ManagedEntry,
-) {
-    match table.get_mut(&key) {
-        Some(existing) => {
-            if existing.version.is_none() {
-                existing.version = lower_precedence.version;
-            }
-            if existing.scope.is_none() {
-                existing.scope = lower_precedence.scope;
-            }
-            if existing.optional.is_none() {
-                existing.optional = lower_precedence.optional;
-            }
-            if existing.exclusions.is_empty() {
-                existing.exclusions = lower_precedence.exclusions;
-            }
-        }
-        None => {
-            table.insert(key, lower_precedence);
-        }
-    }
-}
-
 struct PropertyContext<'a> {
     coordinate: &'a PomCoordinate,
     effective_group_id: &'a str,
@@ -1190,8 +1174,8 @@ fn validate_raw_pom_basics(coord: &PomCoordinate, raw: &RawPom) -> Result<(), Po
         return Err(PomErrorKind::UnsupportedMetadata {
             coordinate: coord.clone(),
             detail: format!(
-                "active-by-default Maven profile {profile_id:?} declaring dependencies or \
-                 dependencyManagement is not supported"
+                "active-by-default Maven profile {profile_id:?} declaring dependencies, \
+                 dependencyManagement, or properties is not supported"
             ),
         }
         .into());
@@ -1486,11 +1470,11 @@ fn resolve_dependency_key(
     ))
 }
 
-fn resolve_bom_import_coordinate(
+fn resolve_bom_import_key(
     coord: &PomCoordinate,
     ctx: &PropertyContext<'_>,
     entry: &RawDependency,
-) -> Result<PomCoordinate, PomError> {
+) -> Result<(DependencyKey, LibraryName), PomError> {
     let artifact_type = match &entry.artifact_type {
         Some(t) => ctx.interpolate("<dependencyManagement><type>", t)?,
         None => "jar".to_owned(),
@@ -1543,6 +1527,23 @@ fn resolve_bom_import_coordinate(
         &artifact_id,
     )?;
 
+    Ok((
+        DependencyKey {
+            group_id,
+            artifact_id,
+            artifact_type: "pom".to_owned(),
+            classifier: String::new(),
+        },
+        library,
+    ))
+}
+
+fn resolve_bom_import_coordinate(
+    coord: &PomCoordinate,
+    ctx: &PropertyContext<'_>,
+    library: LibraryName,
+    entry: &RawDependency,
+) -> Result<PomCoordinate, PomError> {
     let raw_v = entry
         .version
         .as_deref()
@@ -1619,7 +1620,14 @@ fn parse_active_artifact_type(
     if artifact_type.is_empty() || artifact_type.eq_ignore_ascii_case("jar") {
         Ok(PomArtifactType::Jar)
     } else if artifact_type.eq_ignore_ascii_case("pom") {
-        Ok(PomArtifactType::Pom)
+        Err(PomErrorKind::UnsupportedMetadata {
+            coordinate: coord.clone(),
+            detail: format!(
+                "dependency {library} uses unsupported non-import Maven <type> \"pom\" \
+                 (only JAR dependencies and <dependencyManagement> <scope>import</scope> BOMs are supported)"
+            ),
+        }
+        .into())
     } else {
         Err(PomErrorKind::UnsupportedMetadata {
             coordinate: coord.clone(),
@@ -2107,6 +2115,8 @@ fn check_unsupported_active_profile(
             if has_managed {
                 affects_deps = true;
             }
+        } else if child.tag_matches("properties", prefix) && !child.children.is_empty() {
+            affects_deps = true;
         }
     }
 
