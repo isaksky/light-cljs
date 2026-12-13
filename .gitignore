@@ -11,3 +11,5 @@
 /examples/features/out/
 /examples/portable/out/
 /examples/testing/out/
+/examples/react/node_modules/
+/examples/react/out/

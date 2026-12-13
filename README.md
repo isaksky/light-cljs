@@ -87,6 +87,19 @@ light-cljs compile features    # one-shot reloadable dev build
 light-cljs release features    # optimized code-split release build (:advanced)
 ```
 
+### Use npm packages in a browser
+
+Install your dependencies and esbuild locally. Put `:esbuild true` in your
+browser build, then require packages by string, e.g. `["react" :as react]`.
+The [React example](examples/react/README.md) includes a counter with hot reload,
+a Node test, and a minified browser release.
+
+```sh
+cd examples/react
+npm ci
+light-cljs watch app
+```
+
 ### Application startup and exports
 
 A namespace loads for its top-level effects. Choose an initializer with
@@ -229,6 +242,7 @@ with `bb site/build.bb build` and `bb site/build.bb serve`.
 | [examples/portable](examples/portable) | Two-file namespace, `:lcljs` branch, and `.lcljs` override (running the output of `light-cljs compile portable` or `release portable` prints `[light-cljs] meeting: 09:05`) |
 | [examples/collections](examples/collections) | Multi-namespace collection processing |
 | [examples/features](examples/features) | `light-cljs.edn` project with code splitting (`light.lazy/loadable`) |
+| [examples/react](examples/react/README.md) | npm packages, browser hot reload, Node tests, and an esbuild release |
 | [examples/dev](examples/dev) | Dev workflow: `defonce`, macros, records, and reload hooks |
 | [examples/dev-two-file](examples/dev-two-file) | Dev workflow with a two-file `.cljc` + `.lcljs` namespace |
 | [examples/native](examples/native) | Standalone scripts for `light-cljs FILE` |
