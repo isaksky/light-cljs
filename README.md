@@ -8,8 +8,11 @@ same compiler powers a project build tool (`light-cljs.edn` with `compile`,
 (`light-cljs test`), and a REPL backed by an embedded V8 isolate.
 No Node, JVM, or installed `cljs.core` is required to run code.
 
-Try it in the [browser playground](https://isaksky.github.io/light-cljs/playground/)
-or visit the [project site](https://isaksky.github.io/light-cljs/).
+Try the [browser playground](https://isaksky.github.io/light-cljs/playground/)
+or [build your first app](https://isaksky.github.io/light-cljs/getting-started/).
+The [documentation](https://isaksky.github.io/light-cljs/) explains
+[how light-cljs differs from ClojureScript](https://isaksky.github.io/light-cljs/differences/)
+and [why builds are fast](https://isaksky.github.io/light-cljs/performance/).
 
 **Status:** Pre-1.0, under active development. Core language features—special
 forms, macros, namespaces, persistent and sorted collections, lazy sequences,
@@ -78,11 +81,19 @@ in the dev page, and reruns it on every change in `light-cljs watch`
 
 ### Build and watch a project (`light-cljs.edn`)
 
+Create a project in a new directory and open the URL printed by the watcher.
+
+```sh
+mkdir hello && cd hello
+light-cljs init
+light-cljs watch app
+```
+
 `light-cljs.edn` defines builds modeled on `shadow-cljs.edn` (`:source-paths`,
 `:builds`, `:dev`/`:release` overrides, dev HTTP server, hot reload, and nREPL):
 
 ```sh
-cd examples/features
+cd examples/features           # from the compiler checkout
 light-cljs watch features      # dev build + file watcher + dev server + nREPL
 light-cljs cljs-repl features  # attach a REPL to the running watch (another terminal)
 light-cljs compile features    # one-shot reloadable dev build
@@ -244,7 +255,7 @@ flowchart LR
 ## Known boundaries
 
 - **Numbers** are JavaScript Numbers everywhere, including during macro expansion. `N`/`M` literals and integral ratios (`4/2`) become Numbers (large integers round); non-integral ratios (`1/3`) are rejected.
-- **Bundled libraries:** only `cljs.core` (supported subset), `clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`, `clojure.template`, `clojure.edn`, `cljs.reader`, `cljs.test` (also required as `clojure.test`), `cljs.pprint` (also required as `clojure.pprint`), `clojure.core.protocols`, `clojure.datafy`, `cljs.math` (also required as `clojure.math`), and `light.lazy` are bundled. There is no Google Closure Library (`goog.*`), `core.async`, or `test.check`. A custom `cljs.test/assert-expr` method runs while `is` expands, so it must be a top-level `defmethod` analyzed before the `is` calls that use it, in a required namespace or earlier in the same one (see [docs/compiler.md](docs/compiler.md#compiler-owned-standard-libraries-and-stream-reading)). Other namespaces are supplied as source via `--source-paths` / `:source-paths` or opt-in `deps.edn` source dependencies (`:local/root`, pinned `:git/url` + `:git/sha`, and exact `:mvn/version` releases from Maven Central and Clojars; `.clj` files and JVM bytecode are never loaded).
+- **Bundled libraries:** only `cljs.core` (supported subset), `clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`, `clojure.template`, `clojure.edn`, `cljs.reader`, `cljs.test` (also required as `clojure.test`), `cljs.pprint` (also required as `clojure.pprint`), `clojure.core.protocols`, `clojure.datafy`, `cljs.math` (also required as `clojure.math`), `light.build`, and `light.lazy` are bundled. There is no Google Closure Library (`goog.*`), `core.async`, or `test.check`. A custom `cljs.test/assert-expr` method runs while `is` expands, so it must be a top-level `defmethod` analyzed before the `is` calls that use it, in a required namespace or earlier in the same one (see [docs/compiler.md](docs/compiler.md#compiler-owned-standard-libraries-and-stream-reading)). Other namespaces are supplied as source via `--source-paths` / `:source-paths` or opt-in `deps.edn` source dependencies (`:local/root`, pinned `:git/url` + `:git/sha`, and exact `:mvn/version` releases from Maven Central and Clojars; `.clj` files and JVM bytecode are never loaded).
 - **JavaScript packages** are resolved by Node, your host, or an external bundler. Dev builds generate `packages.mjs` for the registry. Browser builds can run esbuild with `:bundler :esbuild`. Single-module `--esm` and chunked release builds emit static imports. See [package loading](docs/cli.md#javascript-packages-and---esm).
 - **Macros** must be in `.lcljs`/`.cljs`/`.cljc` files (`.clj` files are never read, in any role) and run in JavaScript. For a namespace, the runtime half is `.lcljs` (else `.cljs`); when a `.cljc` file also resolves, it loads first as the compile-time half of the same namespace, while a `.cljc` alone is the whole namespace. In `.lcljs`/`.cljc` files `#?(:lcljs ...)` branches are selected alongside `:cljs` and `:default` (first matching branch in source order) for light-cljs-specific code or macros. See [docs/porting.md](docs/porting.md).
 - **Release optimizer (`--optimize advanced`)** is still being built ([docs/advanced-optimization.md](docs/advanced-optimization.md)). Typical sizes today: `(js/console.log (+ 1 2))` is ~150 B, a small record/protocol program ~6 KB, printing pulls in the printer (~21 KB), and generic sequence operations ~30–50 KB.
@@ -260,6 +271,10 @@ runs both macros and compiled output in the browser's JS engine inside a worker
 ([live demo](https://isaksky.github.io/light-cljs/playground/),
 [playground/README.md](playground/README.md)). Build and serve the site locally
 with `bb site/build.bb build` and `bb site/build.bb serve`.
+After a change to the [documentation pages](site/pages), run
+`bb site/build.bb build --reuse-playground` to rebuild the site and check
+internal links. Run `bb site/check.bb target/release/light-cljs` to test
+the examples with the release binary and Node.js.
 
 ## Examples
 

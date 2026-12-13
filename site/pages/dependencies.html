@@ -1,0 +1,46 @@
+<p>Share a namespace between projects with <code>deps.edn</code>. For a package that you install with npm, use the <a href="packages/">JavaScript package guide</a>.</p>
+
+<section id="local">
+  <h2>Add a local library</h2>
+  <p>In the <a href="getting-started/">hello project</a>, create a library next to the project.</p>
+  <pre class="sh">mkdir -p ../words/src/words</pre>
+  <p>Save a function in the library's default source directory.</p>
+  <pre class="cljs" data-file="../words/src/words/core.cljs">(ns words.core)
+
+(defn welcome [name]
+	(str "Welcome, " name "!"))</pre>
+  <p>Create <code>deps.edn</code> beside <code>light-cljs.edn</code> in the app.</p>
+  <pre class="cljs" data-file="deps.edn">{:paths ["src"]
+ :deps {demo/words {:local/root "../words"}}}</pre>
+  <p>Pass <code>--deps</code> before the expression to enable the manifest for one command.</p>
+  <pre class="sh">light-cljs --deps -e "(require '[words.core :as w]) (w/welcome \"Ada\")"</pre>
+  <p>Check for <code>"Welcome, Ada!"</code>. To enable the library for every build, add <code>:deps true</code> at the top level of <code>light-cljs.edn</code>.</p>
+</section>
+
+<section id="coordinates">
+  <h2>Pin an external library</h2>
+  <p>Replace the local coordinate in <code>deps.edn</code> with the coordinate for your library.</p>
+  <ul>
+    <li>For Git, set <code>:git/url</code> and <code>:git/sha</code> to the repository URL and the commit. Add <code>:deps/root</code> for a library in a subdirectory.</li>
+    <li>For Maven Central or Clojars, set <code>:mvn/version</code> to an exact release string. Version ranges and snapshots fail resolution.</li>
+  </ul>
+  <p>Check the archive for <code>.cljs</code>, <code>.lcljs</code>, or <code>.cljc</code> source. The compiler cannot load JVM classes or run a dependency's build hooks. See <a href="porting/">how to patch one namespace</a> if the library calls Java or uses <code>goog.*</code>.</p>
+</section>
+
+<section id="inspect">
+  <h2>Check which version won</h2>
+  <p>After you enable <code>:deps</code>, inspect the selected versions and the source paths for each mode.</p>
+  <pre class="sh">light-cljs deps app
+light-cljs deps app --mode release</pre>
+  <p>For conflicting transitive versions, pin the version in the root <code>:deps</code> map. To apply a development alias, set <code>:deps {:aliases [:dev]}</code> in the development build. Check the result with <code>light-cljs deps app --deps-alias dev</code>.</p>
+</section>
+
+<section id="offline">
+  <h2>Prepare for offline builds</h2>
+  <p>While online, set a download directory and disable reuse of the local Maven repository. Run the build for each mode that you need offline.</p>
+  <pre class="sh">export LIGHT_CLJS_DEPS_CACHE="$PWD/.deps-cache"
+export LIGHT_CLJS_M2_REPO=""
+light-cljs compile app
+light-cljs release app</pre>
+  <p>Keep the same environment and directory when you go offline. After you change a version or Git commit, repeat the builds online. See the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/cli.md#caches-and-offline-use">download cache reference</a> for the default paths.</p>
+</section>

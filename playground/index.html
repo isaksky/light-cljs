@@ -4,36 +4,49 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>light-cljs playground</title>
+  <link rel="icon" href="logo.svg">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/codemirror.min.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header>
-    <h1><a href="../" title="light-cljs home page">light-cljs</a> <span class="muted">playground</span></h1>
+    <div class="bar">
+      <a class="brand" href="../"><img src="logo.svg" alt="">light-cljs</a>
+      <h1>Playground</h1>
+      <a class="playground" href="../" aria-label="Documentation"><svg class="icon"><use href="icons.svg#i-book"/></svg><span>Docs</span></a>
+      <a class="github" href="https://github.com/isaksky/light-cljs" aria-label="GitHub"><svg class="icon"><use href="icons.svg#i-github"/></svg><span>GitHub</span></a>
+      <button id="theme" aria-label="Toggle color theme" title="Toggle color theme">
+        <svg class="icon"><use href="icons.svg#i-moon"/></svg><svg class="icon"><use href="icons.svg#i-sun"/></svg>
+      </button>
+    </div>
+  </header>
+  <div class="controls">
     <div class="toolbar">
-      <label>example
+      <label>Example
         <select id="examples" title="Replace all files with an example"></select>
       </label>
       <button id="reset" title="Reload the chosen example's files">Reset</button>
-      <span class="separator"></span>
-      <label>entry <input id="entry" type="text" spellcheck="false" size="14"></label>
-      <label>optimize
+
+      <label>Entry <input id="entry" type="text" spellcheck="false" size="14"></label>
+      <label>Optimize
         <select id="optimize">
           <option value="none">none</option>
           <option value="prepare" selected>prepare</option>
           <option value="advanced">advanced</option>
         </select>
       </label>
-      <label><input id="warnings" type="checkbox"> warnings</label>
-      <label><input id="pseudo" type="checkbox"> pseudo names</label>
-      <label><input id="sizes" type="checkbox"> size report</label>
-      <button id="run" class="primary" title="Cmd/Ctrl+Enter">Compile &amp; run</button>
+    </div>
+    <div class="toolbar">
+      <label><input id="warnings" type="checkbox"> Warnings</label>
+      <label><input id="pseudo" type="checkbox"> Pseudo names</label>
+      <label><input id="sizes" type="checkbox"> Size report</label>
+      <button id="run" class="primary" title="Cmd/Ctrl+Enter"><svg class="icon"><use href="icons.svg#i-play"/></svg>Compile &amp; run</button>
       <button id="compile" title="Shift+Cmd/Ctrl+Enter">Compile</button>
       <button id="stop" title="Stop the compile or the running program" disabled>Stop</button>
     </div>
-    <div id="status" class="muted">loading wasm…</div>
-  </header>
-
+  </div>
   <main>
     <section class="pane" id="sources">
       <div class="tabs" id="file-tabs"></div>
@@ -52,6 +65,7 @@
   </main>
 
   <footer class="muted">
+    <div id="status" role="status">Loading WebAssembly…</div>
     Compiled in WebAssembly by light-cljs in a worker that Stop cancels (macros
     expand in this browser's engine, and a macro still running after 10 s ends
     the compile);

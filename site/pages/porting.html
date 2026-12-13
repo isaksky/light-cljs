@@ -1,0 +1,43 @@
+<p>Keep the original namespace names when you adapt a library. Use a reader conditional for one expression or a <code>.lcljs</code> file for a whole namespace.</p>
+
+<section id="replace">
+  <h2>Replace a Closure Library call</h2>
+  <p>In a shared <code>.cljc</code> file, put <code>:lcljs</code> before <code>:cljs</code>. Guard the Closure imports as well as the call.</p>
+  <pre class="cljs" data-file="src/demo/clock.cljc">(ns demo.clock
+	#?(:lcljs (:require)
+	   :cljs (:require [goog.string :as gstring]
+	                   [goog.string.format])))
+
+(defn pad [n]
+	#?(:lcljs (.padStart (str n) 2 "0")
+	   :cljs (gstring/format "%02d" n)))</pre>
+  <p>Check the result from the project directory.</p>
+  <pre class="sh">light-cljs --source-paths src -e "(require '[demo.clock :as c]) (c/pad 9)"</pre>
+  <p>The result should be <code>"09"</code>. Keep code that both compilers can run in a single <code>:cljs</code> branch.</p>
+</section>
+
+<section id="macros">
+  <h2>Move a macro out of a .clj file</h2>
+  <p>Move the macro to <code>.cljc</code>. Keep the JVM definition under <code>:clj</code>. Put the JavaScript-compatible definition under <code>:lcljs</code>.</p>
+  <pre class="cljs" data-file="src/demo/labels.cljc">(ns demo.labels)
+
+#?(:clj   (defmacro label [k] (format "[%s]" (name k)))
+   :lcljs (defmacro label [k] (str "[" (name k) "]")))</pre>
+  <p>Import the macro with <code>:require</code> in the light-cljs caller.</p>
+  <pre class="cljs" data-file="src/demo/main.lcljs">(ns demo.main
+	(:require [demo.labels :refer [label]]))
+
+(js/console.log (label :ready))</pre>
+  <p>Run <code>light-cljs --source-paths src src/demo/main.lcljs</code>. Look for <code>[ready]</code>. Keep the original <code>main.cljs</code> with its <code>:require-macros</code> clause for the JVM compiler.</p>
+</section>
+
+<section id="override">
+  <h2>Override a library file</h2>
+  <p>To replace <code>vendor/clock.cljs</code>, create <code>overrides/vendor/clock.lcljs</code> and add <code>"overrides"</code> to <code>:source-paths</code>. Keep the namespace <code>vendor.clock</code> and its public functions.</p>
+  <p>If the library also supplies <code>vendor/clock.cljc</code>, leave its definitions out of the replacement. The compiler loads that file first. Two definitions of the same name fail the build.</p>
+  <p>Run the <a href="https://github.com/isaksky/light-cljs/tree/master/examples/portable">portable clock example</a> from the compiler checkout to check the pattern.</p>
+  <pre class="sh">cd examples/portable
+light-cljs release portable
+node out/release/app.main.js</pre>
+  <p>Check for <code>[light-cljs] meeting: 09:05</code>. For more cases, see the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/porting.md">tested porting examples</a>.</p>
+</section>

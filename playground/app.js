@@ -1,4 +1,4 @@
-import { createCompiler, namespaceFromPath } from "./compiler.js";
+import { loadCompiler, namespaceFromPath } from "./compiler.js";
 import { EXAMPLES } from "./examples.js";
 
 const STORAGE_KEY = "light-cljs-playground";
@@ -31,6 +31,7 @@ let lastJs = "";
 
 const editor = CodeMirror(el("editor"), {
   mode: "clojure",
+  lineWrapping: true,
   lineNumbers: true,
   matchBrackets: true,
   autoCloseBrackets: true,
@@ -358,21 +359,6 @@ document.addEventListener("keydown", (event) => {
     compileAndRun(!event.shiftKey);
   }
 });
-
-// Compiles the wasm module once, here, so a worker that replaces a stopped one
-// only instantiates it.
-async function loadCompiler() {
-  const url = new URL("./pkg/light_cljs_playground_bg.wasm", import.meta.url);
-  let module;
-  try {
-    module = await WebAssembly.compileStreaming(fetch(url));
-  } catch (error) {
-    // A server that does not send application/wasm.
-    module = await WebAssembly.compile(await (await fetch(url)).arrayBuffer());
-  }
-  const script = new URL("./compiler-worker.js", import.meta.url);
-  return createCompiler({ spawn: () => new Worker(script, { type: "module" }), module });
-}
 
 applyState();
 ui.run.disabled = ui.compile.disabled = true;

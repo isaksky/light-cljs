@@ -1,6 +1,6 @@
 name: Pages
 
-# Builds the landing page in site/ and the browser playground, and publishes
+# Builds the documentation in site/ and the browser playground, and publishes
 # them to https://isaksky.github.io/light-cljs/ (`bb site/build.bb serve`
 # reproduces the result locally).
 on:
