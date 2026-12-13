@@ -816,15 +816,13 @@ impl GitResolver {
     }
 
     fn ensure_bare_repo(&self, bare_dir: &Path, is_sha256: bool) -> Result<(), GitResolveError> {
-        if bare_dir.join("HEAD").is_file() && bare_dir.join("objects").is_dir() {
+        if is_valid_bare_repo(bare_dir, is_sha256) {
+            cleanup_stale_git_locks(bare_dir)?;
             return Ok(());
         }
-        // Clean up any partial directory left by an interrupted `git init`.
-        if bare_dir.exists() {
-            fs::remove_dir_all(bare_dir).map_err(|error| GitResolveErrorKind::Io {
-                path: bare_dir.to_path_buf(),
-                message: format!("cannot remove incomplete bare repository: {error}"),
-            })?;
+        // Clean up any partial or damaged directory left by an interrupted write.
+        if bare_dir.exists() || fs::symlink_metadata(bare_dir).is_ok() {
+            remove_path_any(bare_dir)?;
         }
         let mut args = vec![OsString::from("init"), OsString::from("--bare")];
         if is_sha256 {
@@ -976,6 +974,9 @@ impl GitResolver {
                 && full_sha.starts_with(requested_sha)
             {
                 return Ok(full_sha);
+            }
+            if !output.success {
+                cleanup_stale_git_locks(bare_dir)?;
             }
         }
 
@@ -1367,8 +1368,8 @@ pub(crate) fn resolve_confined_manifest_source_roots(
 }
 
 /// Validate that a relative path (`:paths` entry or `:local/root` declared
-/// inside a Git checkout) is not absolute and stays inside `checkout_dir` both
-/// lexically and (if it exists on disk) after canonicalization.
+/// inside a Git checkout) is not absolute and stays inside `checkout_dir`
+/// while preserving OS symlink semantics before collapsing `..`.
 pub(crate) fn check_confined_relative_candidate(
     kind: &str,
     checkout_dir: &Path,
@@ -1384,39 +1385,104 @@ pub(crate) fn check_confined_relative_candidate(
         }
         .into());
     }
-    let joined = join_relative_segments(base_dir, declared_path);
-    let lexical = lexical_normalize(&joined);
-    if !lexical.starts_with(checkout_dir) {
-        return Err(GitResolveErrorKind::PathEscapesCheckout {
-            kind: kind.to_owned(),
-            declared_path: declared_path.to_owned(),
-            checkout_dir: checkout_dir.to_path_buf(),
-            resolved_path: lexical,
-        }
-        .into());
-    }
-    if let Ok(canonical) = canonical_path::canonicalize(&lexical) {
-        if !canonical.starts_with(checkout_dir) {
-            return Err(GitResolveErrorKind::PathEscapesCheckout {
-                kind: kind.to_owned(),
-                declared_path: declared_path.to_owned(),
-                checkout_dir: checkout_dir.to_path_buf(),
-                resolved_path: canonical,
+
+    // Walk segments relative to canonical `base_dir`, canonicalizing each
+    // existing segment before applying `..` so symlinks like
+    // `alias -> components/a` followed by `../src` resolve to `components/src`
+    // rather than collapsing `alias/..` lexically.
+    let mut current = base_dir.to_path_buf();
+    let mut all_exist = true;
+    let mut segments = declared_path
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+
+    while let Some(segment) = segments.next() {
+        if segment == ".." {
+            if all_exist {
+                if !current.is_dir() {
+                    all_exist = false;
+                    current.push("..");
+                    continue;
+                }
+                current.pop();
+                if !current.starts_with(checkout_dir) {
+                    let resolved = escape_diagnostic_path(current, segments, checkout_dir);
+                    return Err(GitResolveErrorKind::PathEscapesCheckout {
+                        kind: kind.to_owned(),
+                        declared_path: declared_path.to_owned(),
+                        checkout_dir: checkout_dir.to_path_buf(),
+                        resolved_path: resolved,
+                    }
+                    .into());
+                }
+            } else {
+                current.push("..");
+                let lexical = lexical_normalize(&current);
+                if !lexical.starts_with(checkout_dir) {
+                    let resolved = escape_diagnostic_path(lexical, segments, checkout_dir);
+                    return Err(GitResolveErrorKind::PathEscapesCheckout {
+                        kind: kind.to_owned(),
+                        declared_path: declared_path.to_owned(),
+                        checkout_dir: checkout_dir.to_path_buf(),
+                        resolved_path: resolved,
+                    }
+                    .into());
+                }
             }
-            .into());
+            continue;
         }
-        return Ok(canonical);
-    }
-    if let Some(escaped) = escaping_symlink_target(&lexical, checkout_dir) {
-        return Err(GitResolveErrorKind::PathEscapesCheckout {
-            kind: kind.to_owned(),
-            declared_path: declared_path.to_owned(),
-            checkout_dir: checkout_dir.to_path_buf(),
-            resolved_path: escaped,
+
+        current.push(segment);
+        if all_exist {
+            match canonical_path::canonicalize(&current) {
+                Ok(canonical) => {
+                    if !canonical.starts_with(checkout_dir) {
+                        let resolved = escape_diagnostic_path(canonical, segments, checkout_dir);
+                        return Err(GitResolveErrorKind::PathEscapesCheckout {
+                            kind: kind.to_owned(),
+                            declared_path: declared_path.to_owned(),
+                            checkout_dir: checkout_dir.to_path_buf(),
+                            resolved_path: resolved,
+                        }
+                        .into());
+                    }
+                    current = canonical;
+                }
+                Err(_) => {
+                    if let Some(escaped) = escaping_symlink_target(&current, checkout_dir) {
+                        let resolved = escape_diagnostic_path(escaped, segments, checkout_dir);
+                        return Err(GitResolveErrorKind::PathEscapesCheckout {
+                            kind: kind.to_owned(),
+                            declared_path: declared_path.to_owned(),
+                            checkout_dir: checkout_dir.to_path_buf(),
+                            resolved_path: resolved,
+                        }
+                        .into());
+                    }
+                    all_exist = false;
+                }
+            }
         }
-        .into());
     }
-    Ok(lexical)
+
+    Ok(current)
+}
+
+fn escape_diagnostic_path<'a>(
+    base: PathBuf,
+    rest: impl Iterator<Item = &'a str>,
+    checkout_dir: &Path,
+) -> PathBuf {
+    let mut full = base.clone();
+    for segment in rest {
+        full.push(segment);
+    }
+    let normalized = lexical_normalize(&full);
+    if !normalized.starts_with(checkout_dir) {
+        normalized
+    } else {
+        base
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,7 +1503,11 @@ fn validate_git_url(url: &str) -> Result<(), GitResolveError> {
         }
         .into());
     }
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("ext::") {
+    if url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ext::"))
+    {
         return Err(GitResolveErrorKind::InvalidUrl {
             url: url.to_owned(),
             reason: "the Git ext:: protocol is not allowed".to_owned(),
@@ -1546,18 +1616,25 @@ fn join_relative_segments(base: &Path, raw: &str) -> PathBuf {
 }
 
 fn escaping_symlink_target(candidate: &Path, checkout_dir: &Path) -> Option<PathBuf> {
-    let meta = fs::symlink_metadata(candidate).ok()?;
-    if !meta.file_type().is_symlink() {
-        return None;
+    let mut current = candidate.to_path_buf();
+    for _ in 0..40 {
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if !meta.file_type().is_symlink() {
+            return None;
+        }
+        let target = fs::read_link(&current).ok()?;
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            current.parent().unwrap_or(checkout_dir).join(&target)
+        };
+        let normalized = lexical_normalize(&resolved);
+        if !normalized.starts_with(checkout_dir) {
+            return Some(normalized);
+        }
+        current = normalized;
     }
-    let target = fs::read_link(candidate).ok()?;
-    let resolved = if target.is_absolute() {
-        target
-    } else {
-        candidate.parent().unwrap_or(checkout_dir).join(&target)
-    };
-    let normalized = lexical_normalize(&resolved);
-    (!normalized.starts_with(checkout_dir)).then_some(normalized)
+    None
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -1904,6 +1981,123 @@ fn remove_path_any(path: &Path) -> Result<(), GitResolveError> {
         }
         .into()
     })
+}
+
+fn is_valid_bare_repo(bare_dir: &Path, is_sha256: bool) -> bool {
+    let head = bare_dir.join("HEAD");
+    let config = bare_dir.join("config");
+    if !head.is_file()
+        || !config.is_file()
+        || !bare_dir.join("objects").is_dir()
+        || !bare_dir.join("refs").is_dir()
+    {
+        return false;
+    }
+    let Ok(head_text) = fs::read_to_string(&head) else {
+        return false;
+    };
+    let Ok(config_text) = fs::read_to_string(&config) else {
+        return false;
+    };
+    if head_text.trim().is_empty() || config_text.trim().is_empty() {
+        return false;
+    }
+    let shallow = bare_dir.join("shallow");
+    match fs::symlink_metadata(&shallow) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return false;
+            }
+            let Ok(text) = fs::read_to_string(&shallow) else {
+                return false;
+            };
+            let expected_len = if is_sha256 { 64 } else { 40 };
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.len() != expected_len
+                    || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return false;
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    true
+}
+
+/// Remove stale `.lock` files left inside a cached bare Git repository by an
+/// interrupted or killed Git process.
+///
+/// Safe because callers hold the exclusive per-repository `RepoLockGuard`,
+/// ensuring no active Git process is using `bare_dir`.
+fn cleanup_stale_git_locks(bare_dir: &Path) -> Result<(), GitResolveError> {
+    let mut stack = vec![bare_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(GitResolveErrorKind::Io {
+                    path: dir,
+                    message: format!("cannot scan cached bare Git repository: {error}"),
+                }
+                .into());
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| GitResolveErrorKind::Io {
+                path: dir.clone(),
+                message: format!("cannot read cached bare Git repository entry: {error}"),
+            })?;
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(GitResolveErrorKind::Io {
+                        path,
+                        message: format!(
+                            "cannot inspect cached bare Git repository entry: {error}"
+                        ),
+                    }
+                    .into());
+                }
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                // Skip `objects/??` loose object fanout directories where Git
+                // never creates lock files.
+                let is_loose_object_fanout = dir.file_name().is_some_and(|n| n == "objects")
+                    && entry.file_name().to_str().is_some_and(|name| {
+                        name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    });
+                if !is_loose_object_fanout {
+                    stack.push(path);
+                }
+            } else if file_type.is_file() && entry.file_name().to_string_lossy().ends_with(".lock")
+            {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(GitResolveErrorKind::Io {
+                            path,
+                            message: format!("cannot remove stale Git lock file: {error}"),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cleanup_stale_checkout_temps(checkouts_dir: &Path, key: &str, keep: Option<&Path>) {
