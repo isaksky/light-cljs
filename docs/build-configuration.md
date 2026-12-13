@@ -83,7 +83,8 @@ key, value and behavior.
 | Release mode defaults `:load-tests false` for every build | `true` for a test build | A test build's release output without tests would run nothing |
 | `:modules`, an explicit chunk graph | One module with optional `:entries`, `:init-fn` and `:exports`. The startup file uses the first root namespace in place of the module id; no `:init-fn`, `:depends-on`, `:exports` | Chunks are inferred from `light.lazy/loadable` sites (code-splitting.md) and named by the compiler; the entry's value is the startup chunk's default export. More modules arrive with code-splitting's Phase 4 shaping |
 | `:optimizations` `:advanced`, `:simple`, `:whitespace` | `:none`, `:prepare`, `:advanced` | light-cljs's optimizer levels (`--optimize`) are not Closure's |
-| `:dependencies`, `:deps`, `:js-options`, `classpath:` | none | The compiler resolves no dependencies and has no classpath: library sources are source paths, and JavaScript packages are host- or bundler-supplied (compiler.md, "JavaScript packages") |
+| `:deps` (`true`, `false`, `{:aliases [...]}`) | `:deps` (`true`, `false`, `{:aliases [...]}`) at top level or per build (plus `--deps`, `--deps-file`, `--deps-alias`, `--no-deps`) | Opt-in Rust resolution of `deps.edn` source libraries (`:local/root`, pinned Git, exact Maven Central/Clojars releases) into ordinary source roots at the CLI boundary — no JVM `tools.deps`, no `:deps/prep-lib` build hooks, and no implicit activation when a `deps.edn` happens to sit nearby ("Source dependencies") |
+| `:dependencies`, `:js-options`, `classpath:` | none | light-cljs uses `deps.edn` with `:deps true` instead of Leiningen `:dependencies`, has no JVM classpath, and leaves JavaScript packages to the host or a bundler (compiler.md, "JavaScript packages") |
 | `:dev-http`, `:asset-path` | none: the `:http` dev server serves each build's `:output-dir` | One server serves builds, events and REPL on one port (dev-workflow.md, "The server and the client"); chunks import one another by relative URL |
 | `:build-hooks`, `:devtools` `:before-load`/`:after-load` symbols | none; `^:dev/before-load` and `^:dev/after-load` metadata, which shadow-cljs also reads | No user code runs outside macros, whose inputs the cache contract governs |
 | `:closure-defines` and `:checked-arrays` apply in dev | an error when they reach dev mode, permanently | The dev build takes no `--define` (`compile --out-dir` refuses it) and the watch no checked-arrays flag; an error, not a dev build that silently differs. The user decided on 2026-10-20 that dev builds do not gain either, so this is a lasting deviation, not a gap to close ("Settled questions") |
@@ -116,9 +117,10 @@ key, value and behavior.
 - The file is strict: an unknown key, a misplaced key or a bad value is an
   error at its line and column, with a suggestion where one exists.
 
-Non-goals: dependency resolution, build hooks, a per-user configuration
-file, and settings that no flag has today (each new setting is a flag
-first, then a key; see "Design principles").
+Non-goals: JVM/Leiningen dependency resolution (`:dependencies`), implicit `deps.edn`
+downloads without opt-in, dependency build hooks (`:deps/prep-lib`), npm installation,
+build hooks, a per-user configuration file, and settings that no flag has today (each new
+setting is a flag first, then a key; see "Design principles").
 
 ## What shadow-cljs does
 
@@ -313,6 +315,7 @@ conditional, and no discard that hides a duplicate key.
 | Flag | Key | Where | Modes |
 |---|---|---|---|
 | `--source-paths DIR` | `:source-paths ["DIR" ...]` | top level | both |
+| `--deps`, `--deps-alias ALIAS`, `--no-deps` | `:deps true\|false\|{:aliases [:kw ...]}` | top level, build | both (`--deps-file PATH` is CLI-only) |
 | `--init-fn NS/FN` | `:modules {:main {:init-fn NS/FN}}` | build | both |
 | `--export NAME=NS/VAR` | `:modules {:main {:exports {NAME NS/VAR}}}` | build | both |
 | `--entry NS` | `:modules {:main {:entries [NS]}}` | build | both |
@@ -347,7 +350,8 @@ They are listed under "Names for review".
 
 | Key | Value | Default |
 |---|---|---|
-| `:source-paths` | vector of directory strings | required |
+| `:source-paths` | vector of directory strings | required unless `:deps` is enabled (at top level, or on every build in both modes) |
+| `:deps` | `true`, `false`, or `{:aliases [:kw ...]}` | `false` (inactive; `deps.edn` is never read implicitly) |
 | `:builds` | map of build id to build configuration, at least one | required |
 | `:cache-root` | directory string | `".light-cljs"`; the store is `.light-cljs/cache`, today's default |
 | `:cache-blockers` | set of namespace symbols | `#{}` |
@@ -365,6 +369,11 @@ They are listed under "Names for review".
   present, or loading `.cljc` alone as the whole namespace (`.clj` files are
   never read; see
   [compiler.md](compiler.md#source-resolution-and-two-file-namespaces)).
+- `:deps` opts the project into `deps.edn` source dependency resolution at the
+  CLI boundary (`true`, `false`, or `{:aliases [:dev ...]}`). A nearby
+  `deps.edn` is never read unless `:deps` is enabled here, on the build, or via
+  `--deps` / `--deps-file` / `--deps-alias`. Resolved roots are merged after
+  `:source-paths` (deduplicating canonical paths). See "Source dependencies".
 - `:cache-root` is light-cljs's state directory, as `.shadow-cljs` is
   shadow-cljs's. The store under it is content-addressed by its keys
   ([compiler-cache.md](compiler-cache.md)), so every build and mode share
@@ -411,6 +420,7 @@ only in the file, the commands and messages.
 | `:ns-regexp` | a JavaScript regular expression string selecting the test namespaces | no; test targets only, `"-test$"` by default |
 | `:autorun` | boolean: run the build in Node once it is written | no; `:node-test` only, `false` by default |
 | `:esbuild` | boolean, run [external esbuild](cli.md#javascript-packages-and---esm) for dev packages and browser releases | no, defaults to `false` for `:esm` and `:browser-test`. Omit for `:node-test` |
+| `:deps` | `true`, `false`, or `{:aliases [:kw ...]}`: per-build or per-mode override of top-level `:deps` | no |
 | `:config` | map of keyword to EDN value | no |
 | `:compiler-options` | map, below | no |
 | `:closure-defines` | map of qualified symbol to boolean, number or string | no; release only |
@@ -446,7 +456,10 @@ only in the file, the commands and messages.
   the goog-define's own type decides, and a define naming no `goog-define`
   fails the build with the flag's message.
 - **`:build-options`**: `:cache-level :off` is `--no-cache`; shadow-cljs's
-  `:jars` is an error, since there are no jars.
+  `:jars` is an error because the compiler sees ordinary source roots (Maven
+  JARs are extracted into cached source roots at the CLI boundary before
+  analysis, so `:cache-level :all` caches their namespaces alongside project
+  sources).
 
 ### Compiler options
 
@@ -621,6 +634,7 @@ replaced. The result is validated before applying individual flags.
 | Repeated `--entry` or `--export` | Replace the corresponding list or map |
 | Scalar flags (`--init-fn`, `--out-dir`, `--optimize`, `--jobs`, `--cache-retention`, `--poll-ms`, `--serve`, the macro limits, ...) | Replace the value |
 | `--source-paths` (repeated) | The list replaces `:source-paths` |
+| `--deps`, `--deps-file PATH`, `--deps-alias ALIAS`, `--no-deps` | Override `:deps` activation (`--no-deps` disables `:deps`; `--deps-file` selects an explicit manifest; `--deps-alias` implies `--deps` and replaces configured `:aliases`) |
 | `--config K=V`, `--define NS/NAME=V` | Set that key; the flag naming one key twice is still an error |
 | `--cache-dir DIR` | Names the store, and turns the cache on over `:cache-level :off`; `--no-cache` turns it off |
 | `--cache-blocker NS` | Unioned with the file's blockers |
@@ -651,6 +665,7 @@ for any flag-only build:
 | `:elide-asserts`, `:cljs-warnings`, `:checked-arrays`, dev mode's warning mode | `AnalysisOptions`, `MacroHost::set_assertions` | Options |
 | `:macro-memory-limit` | `EvaluatorOptions` | Options (the memory limit) |
 | `:source-paths` | `FileSourceProvider` roots | Resolution: every candidate path and the file found |
+| `:deps` (`deps.edn`) | Resolved at the CLI boundary into ordinary `FileSourceProvider` roots | Resolution: only the resulting source roots enter compiler namespace keys; `deps.edn` itself never enters the compiler cache key (resolution graphs are cached separately under `LIGHT_CLJS_DEPS_CACHE`) |
 | `:optimizations`, `:closure-defines`, `:pseudo-names`, `:runtime-key`, `:output-dir`, `:modules` | `ApplicationOptions`, `OutputLayout`, the entry | Emission key only (recorded as zeros today; compiler-cache "As built (light-cljs-324)"); the entry is the build's root, not a key |
 | `:cache-root`, `:cache-blockers`, `:cache-level` | `CacheOptions`, the policy evaluator | Policy: what may read or write, never a key |
 | `:cache-retention` | `CacheOptions::retention`, `Store::trim` | None: what the store keeps after a build, never a key |
@@ -737,7 +752,7 @@ that run.
 | Case | Message |
 |---|---|
 | Unknown key, close to a valid one | `light-cljs.edn:8:4: unknown key :output-path in build :app; did you mean :output-dir?` |
-| A shadow-cljs key with no equivalent | `light-cljs.edn:1:2: :dependencies: light-cljs resolves no dependencies; put library sources in :source-paths, and let the host or a bundler supply JavaScript packages` |
+| A shadow-cljs key with no equivalent | `light-cljs.edn:1:2: :dependencies: light-cljs uses deps.edn with :deps true instead of Leiningen :dependencies; put library sources in deps.edn or :source-paths, and let the host or a bundler supply JavaScript packages` |
 | `:dev-http`, `:asset-path`, `:js-options`, `:build-hooks` | the reason from "Deviations", and what to use instead |
 | `:target :browser` | `light-cljs.edn:7:12: :target of build :app must be :esm, :node-test or :browser-test: light-cljs writes ES modules, which run in browsers, Node and bundlers` |
 | `:modules` in a test build, `:autorun` in a `:browser-test` build, `:ns-regexp` or `:autorun` in an `:esm` build | `light-cljs compile test: build :test is a :node-test build, whose entry is the cljs.test runner light-cljs generates; delete its :modules`, and the like, when the command runs the build |
@@ -838,11 +853,18 @@ merged settings with the new ones:
 - **Changed** for a build: that build restarts in the same process, ending
   its session and starting from the cache as at startup; connected pages
   reconnect to the new session.
-- **Top-level `:source-paths`, `:cache-root`, `:cache-blockers` or
+- **Top-level `:source-paths`, `:deps`, `:cache-root`, `:cache-blockers` or
   `:compile-threads` changed**: every build restarts. **`:http`, `:nrepl`
   or `:fs-watch` changed**: reported once, `light-cljs: :http changed in
   light-cljs.edn; restart the watch to apply it`, since the running server
   holds connections, as shadow-cljs's server does.
+- **Active `deps.edn` manifests changed**: when `:deps` (or `--deps*`) is
+  active, `watch` also polls the root `deps.edn`, transitive `:local/root`
+  manifests, absent default roots, and declared symlink targets. Edits
+  refresh resolved source roots and restart affected builds from cache; if a
+  transient edit breaks resolution, the error is reported to stderr and the
+  overlay and the watch automatically recovers once the manifest or missing
+  root is fixed.
 
 ## Migration
 
@@ -944,6 +966,64 @@ light-cljs watch browser-test   # open http://127.0.0.1:9630/
 examples/testing is this file with a suite whose asynchronous test waits
 on `js/setTimeout`; `tests/config_file/test_builds.rs` and
 `tests/dev_watch.rs` run it.
+
+## Source dependencies (`:deps` and `deps.edn`)
+
+`light-cljs.edn` owns build definitions and project `:source-paths`, while
+`deps.edn` owns shared library `:paths` and `:deps` (`:local/root`, pinned
+`:git/url` + `:git/sha` with optional `:git/tag` and `:deps/root`, and exact
+`:mvn/version` releases from Maven Central and Clojars). Existing projects
+never opt into dependency resolution implicitly just because a JVM `deps.edn`
+sits next to `light-cljs.edn`.
+
+Enable `:deps` at the top level or per build (including inside `:dev`,
+`:release`, `LIGHT_CLJS`, or `--config-merge`):
+
+```clojure
+{:deps true
+ :builds
+ {:app
+  {:target :esm
+   :output-dir "out/release"
+   :modules {:main {:init-fn app.main/start}}
+   :dev {:output-dir "out/dev"
+         :deps {:aliases [:dev]}}}}}
+```
+
+- When `:deps` is enabled at the top level (or on every build in both modes),
+  `:source-paths` may be omitted and `deps.edn`'s `:paths` (defaulting to
+  `["src"]`) supply the project roots.
+- `:deps {:aliases [:dev]}` activates `deps.edn` and applies the listed root
+  aliases in order (`:extra-paths`, `:extra-deps`, and `:override-deps` only).
+  Inactive JVM aliases and unrelated top-level keys in `deps.edn` are ignored.
+- Resolved dependency roots are merged after `:source-paths` (deduplicating
+  canonical paths). Across all roots, `.lcljs` still supersedes `.cljs`
+  regardless of root order, paired `.cljc` loads first, and duplicate winning
+  files remain errors ([compiler.md](compiler.md#source-resolution-and-two-file-namespaces)).
+- CLI flags override the file per run: `--no-deps` disables `:deps`,
+  `--deps-file PATH` points to another manifest, and repeatable
+  `--deps-alias ALIAS` implies `--deps` and replaces configured `:aliases`.
+- `light-cljs release app --print-config` prints the merged `:deps` setting
+  with its origin, and `light-cljs deps [ID] [--mode dev|release]` inspects
+  the resolved dependency tree, overrides, exclusions, skipped platform
+  coordinates, and effective source roots without compiling:
+
+```sh
+light-cljs compile app --print-config
+# ;; build :app, dev mode, from /.../app/light-cljs.edn
+# {:deps {:aliases [:dev]}                             ; light-cljs.edn:6:29 (:dev)
+#  :cache-root ".light-cljs"                           ; default
+#  ...
+
+light-cljs deps app --mode release
+light-cljs deps app --deps-alias dev
+```
+
+See [cli.md](cli.md#source-dependencies-depsedn-and-light-cljs-deps) for
+manifest rules, caches, and offline use, and
+[porting.md](porting.md#8-publishing-consuming-and-patching-source-libraries)
+for publishing libraries and building Clojars-backed `.lcljs` compatibility
+libraries.
 
 ## Example: examples/features
 

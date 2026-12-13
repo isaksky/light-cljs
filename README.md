@@ -17,7 +17,9 @@ transducers, protocols, types, records, multimethods, atoms, exceptions, and
 JavaScript interop—work and are regularly tested against standard ClojureScript.
 By design, light-cljs is not a drop-in replacement for shadow-cljs: it omits the
 JVM, the Google Closure Library, and a built-in npm resolver in favor of a single JS
-runtime, lower memory, and faster builds. Still in progress: closing remaining
+runtime, lower memory, and faster builds. Opt-in `deps.edn` source libraries
+(local paths, pinned Git commits, and exact Clojars/Maven Central releases)
+resolve in Rust at the CLI boundary without a JVM. Still in progress: closing remaining
 small-app bundle size and runtime speed gaps against shadow-cljs, bundling
 additional pure-Clojure libraries, and
 prebuilt releases. See [Known boundaries](#known-boundaries).
@@ -86,6 +88,33 @@ light-cljs cljs-repl features  # attach a REPL to the running watch (another ter
 light-cljs compile features    # one-shot reloadable dev build
 light-cljs release features    # optimized code-split release build (:advanced)
 ```
+
+### Source libraries (`deps.edn`)
+
+Library authors need only a `deps.edn` (no `light-cljs.edn` and no JVM):
+
+```clojure
+;; Compatibility or source library deps.edn
+{:paths ["src"]
+ :deps {vendor/widgets {:mvn/version "1.2.3"}}}
+```
+
+Applications opt in explicitly so an unrelated JVM `deps.edn` never triggers
+downloads: set `:deps true` (or `:deps {:aliases [:dev]}`) in `light-cljs.edn`,
+or pass `--deps` / `--deps-file` / `--deps-alias` on the CLI. Inspect the
+resolved graph, overrides, exclusions, and source root origins with:
+
+```sh
+light-cljs deps                  # dependency tree and source root origins
+light-cljs deps app --mode release
+```
+
+A small compatibility library can depend on an exact Clojars or Maven Central
+release and supply only the `.lcljs` namespaces needed to patch it—callers keep
+requiring the original namespace names without copying the upstream tree. See
+[docs/porting.md](docs/porting.md#8-publishing-consuming-and-patching-source-libraries),
+[docs/build-configuration.md](docs/build-configuration.md#source-dependencies-deps-and-depsedn),
+and [docs/cli.md](docs/cli.md#source-dependencies-depsedn-and-light-cljs-deps).
 
 ### Use npm packages in a browser
 
@@ -215,7 +244,7 @@ flowchart LR
 ## Known boundaries
 
 - **Numbers** are JavaScript Numbers everywhere, including during macro expansion. `N`/`M` literals and integral ratios (`4/2`) become Numbers (large integers round); non-integral ratios (`1/3`) are rejected.
-- **Bundled libraries:** only `cljs.core` (supported subset), `clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`, `clojure.template`, `clojure.edn`, `cljs.reader`, `cljs.test` (also required as `clojure.test`), `cljs.pprint` (also required as `clojure.pprint`), `clojure.core.protocols`, `clojure.datafy`, `cljs.math` (also required as `clojure.math`), and `light.lazy` are bundled. There is no Google Closure Library (`goog.*`), `core.async`, or `test.check`. A custom `cljs.test/assert-expr` method runs while `is` expands, so it must be a top-level `defmethod` analyzed before the `is` calls that use it, in a required namespace or earlier in the same one (see [docs/compiler.md](docs/compiler.md#compiler-owned-standard-libraries-and-stream-reading)). Other namespaces are supplied as source via `--source-paths` / `:source-paths`.
+- **Bundled libraries:** only `cljs.core` (supported subset), `clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`, `clojure.template`, `clojure.edn`, `cljs.reader`, `cljs.test` (also required as `clojure.test`), `cljs.pprint` (also required as `clojure.pprint`), `clojure.core.protocols`, `clojure.datafy`, `cljs.math` (also required as `clojure.math`), and `light.lazy` are bundled. There is no Google Closure Library (`goog.*`), `core.async`, or `test.check`. A custom `cljs.test/assert-expr` method runs while `is` expands, so it must be a top-level `defmethod` analyzed before the `is` calls that use it, in a required namespace or earlier in the same one (see [docs/compiler.md](docs/compiler.md#compiler-owned-standard-libraries-and-stream-reading)). Other namespaces are supplied as source via `--source-paths` / `:source-paths` or opt-in `deps.edn` source dependencies (`:local/root`, pinned `:git/url` + `:git/sha`, and exact `:mvn/version` releases from Maven Central and Clojars; `.clj` files and JVM bytecode are never loaded).
 - **JavaScript packages** are resolved by Node, your host, or an external bundler. Dev builds generate `packages.mjs` for the registry. Browser builds can run esbuild with `:esbuild true`. Single-module `--esm` and chunked release builds emit static imports. See [package loading](docs/cli.md#javascript-packages-and---esm).
 - **Macros** must be in `.lcljs`/`.cljs`/`.cljc` files (`.clj` files are never read, in any role) and run in JavaScript. For a namespace, the runtime half is `.lcljs` (else `.cljs`); when a `.cljc` file also resolves, it loads first as the compile-time half of the same namespace, while a `.cljc` alone is the whole namespace. In `.lcljs`/`.cljc` files `#?(:lcljs ...)` branches are selected alongside `:cljs` and `:default` (first matching branch in source order) for light-cljs-specific code or macros. See [docs/porting.md](docs/porting.md).
 - **Release optimizer (`--optimize advanced`)** is still being built ([docs/advanced-optimization.md](docs/advanced-optimization.md)). Typical sizes today: `(js/console.log (+ 1 2))` is ~150 B, a small record/protocol program ~6 KB, printing pulls in the printer (~21 KB), and generic sequence operations ~30–50 KB.
@@ -269,10 +298,10 @@ oracles, reference ClojureScript comparisons, and benchmarks.
 ## Documentation
 
 - **Using light-cljs**
-  - [docs/cli.md](docs/cli.md) — full CLI reference, flags, caching, `--stats`, and `--jobs`
-  - [docs/build-configuration.md](docs/build-configuration.md) — `light-cljs.edn` schema and `compile`/`watch`/`release`/`cljs-repl`
+  - [docs/cli.md](docs/cli.md) — full CLI reference, `deps.edn` / `light-cljs deps`, flags, caching, `--stats`, and `--jobs`
+  - [docs/build-configuration.md](docs/build-configuration.md) — `light-cljs.edn` schema, `:deps` activation, and `compile`/`watch`/`release`/`cljs-repl`
   - [docs/dev-workflow.md](docs/dev-workflow.md) — reloadable builds, watch server, overlays, and nREPL
-  - [docs/porting.md](docs/porting.md) — porting ClojureScript libraries with `.lcljs`, `:lcljs`, and two-file namespaces
+  - [docs/porting.md](docs/porting.md) — porting, publishing, consuming, and patching ClojureScript libraries with `.lcljs`, `:lcljs`, two-file namespaces, and `deps.edn`
   - [docs/code-splitting.md](docs/code-splitting.md) — `light.lazy/loadable` and chunked ES module builds
   - [docs/evaluation.md](docs/evaluation.md) — `EvalSession` Rust embedding API, scripts (`-e`/`-m`/`FILE`), and `repl`
 - **Compiler internals**
