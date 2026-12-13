@@ -15,8 +15,9 @@ use light_cljs::{
     config_file::{ConfigFile, Setting},
     maven_resolver::MavenResolver,
     source_deps::{
-        Activation, DepsFlag, ResolveOptions, merge_source_roots, resolve_and_merge_roots,
-        resolve_manifest, resolve_manifest_with_options, select_activation,
+        Activation, DepsConfig, DepsFlag, ResolveOptions, merge_source_roots,
+        resolve_and_merge_roots, resolve_manifest, resolve_manifest_with_options,
+        select_activation,
     },
 };
 
@@ -156,41 +157,84 @@ fn activation_precedence_and_flag_validation() {
 
     // Default off.
     assert_eq!(
-        select_activation(false, &DepsFlag::Unset, base),
+        select_activation(&DepsConfig::disabled(), &DepsFlag::unset(), base),
         Activation::Off
     );
-    // Config :deps true activates base/deps.edn.
+    // Config :deps true activates base/deps.edn with no aliases.
     assert_eq!(
-        select_activation(true, &DepsFlag::Unset, base),
-        Activation::Manifest(base.join("deps.edn"))
+        select_activation(&DepsConfig::enabled(), &DepsFlag::unset(), base),
+        Activation::manifest(base.join("deps.edn"), vec![])
+    );
+    // Config :deps {:aliases [:dev :test]} preserves deterministic alias order.
+    assert_eq!(
+        select_activation(
+            &DepsConfig::with_aliases(["dev", "test"]),
+            &DepsFlag::unset(),
+            base
+        ),
+        Activation::manifest(base.join("deps.edn"), vec!["dev".into(), "test".into()])
     );
     // CLI --deps activates over config false.
     assert_eq!(
-        select_activation(false, &DepsFlag::Enabled, base),
-        Activation::Manifest(base.join("deps.edn"))
+        select_activation(&DepsConfig::disabled(), &DepsFlag::enabled(), base),
+        Activation::manifest(base.join("deps.edn"), vec![])
     );
-    // CLI --no-deps disables over config true.
+    // CLI --deps alone preserves configured aliases when config already enables them.
     assert_eq!(
-        select_activation(true, &DepsFlag::Disabled, base),
+        select_activation(
+            &DepsConfig::with_aliases(["dev"]),
+            &DepsFlag::enabled(),
+            base
+        ),
+        Activation::manifest(base.join("deps.edn"), vec!["dev".into()])
+    );
+    // CLI --deps-alias activates over config false and replaces configured aliases.
+    assert_eq!(
+        select_activation(
+            &DepsConfig::disabled(),
+            &DepsFlag::unset().with_alias("test"),
+            base
+        ),
+        Activation::manifest(base.join("deps.edn"), vec!["test".into()])
+    );
+    assert_eq!(
+        select_activation(
+            &DepsConfig::with_aliases(["dev"]),
+            &DepsFlag::unset().with_alias("test").with_alias("local"),
+            base
+        ),
+        Activation::manifest(base.join("deps.edn"), vec!["test".into(), "local".into()])
+    );
+    // CLI --no-deps disables over config true or :deps {:aliases [...]}.
+    assert_eq!(
+        select_activation(&DepsConfig::enabled(), &DepsFlag::disabled(), base),
+        Activation::Off
+    );
+    assert_eq!(
+        select_activation(
+            &DepsConfig::with_aliases(["dev"]),
+            &DepsFlag::disabled(),
+            base
+        ),
         Activation::Off
     );
     // CLI --deps-file resolves relative paths against base_dir.
     assert_eq!(
         select_activation(
-            true,
-            &DepsFlag::File(PathBuf::from("../alt/deps.edn")),
+            &DepsConfig::enabled(),
+            &DepsFlag::file("../alt/deps.edn"),
             base
         ),
-        Activation::Manifest(PathBuf::from("/proj/alt/deps.edn"))
+        Activation::manifest(PathBuf::from("/proj/alt/deps.edn"), vec![])
     );
-    // Absolute --deps-file stays absolute.
+    // Absolute --deps-file stays absolute and carries CLI aliases.
     assert_eq!(
         select_activation(
-            false,
-            &DepsFlag::File(PathBuf::from("/etc/custom.edn")),
+            &DepsConfig::disabled(),
+            &DepsFlag::file("/etc/custom.edn").with_alias("dev"),
             base
         ),
-        Activation::Manifest(PathBuf::from("/etc/custom.edn"))
+        Activation::manifest(PathBuf::from("/etc/custom.edn"), vec!["dev".into()])
     );
 
     // Flag parsing and mutual exclusions.
@@ -203,12 +247,36 @@ fn activation_precedence_and_flag_validation() {
         }
         Ok(flag)
     };
-    assert_eq!(parse(&["--deps"]), Ok(DepsFlag::Enabled));
-    assert_eq!(parse(&["--deps", "--deps"]), Ok(DepsFlag::Enabled));
-    assert_eq!(parse(&["--no-deps"]), Ok(DepsFlag::Disabled));
+    assert_eq!(parse(&["--deps"]), Ok(DepsFlag::enabled()));
+    assert_eq!(parse(&["--deps", "--deps"]), Ok(DepsFlag::enabled()));
+    assert_eq!(parse(&["--no-deps"]), Ok(DepsFlag::disabled()));
     assert_eq!(
         parse(&["--deps-file", "other.edn"]),
-        Ok(DepsFlag::File(PathBuf::from("other.edn")))
+        Ok(DepsFlag::file("other.edn"))
+    );
+    assert_eq!(
+        parse(&[
+            "--deps-alias",
+            ":dev",
+            "--deps-alias",
+            "test",
+            "--deps-alias",
+            ":dev",
+            "--deps-alias",
+            ":local/override",
+        ]),
+        Ok(DepsFlag::unset()
+            .with_alias("dev")
+            .with_alias("test")
+            .with_alias("local/override"))
+    );
+    assert_eq!(
+        parse(&["--deps", "--deps-alias", ":test"]),
+        Ok(DepsFlag::enabled().with_alias("test"))
+    );
+    assert_eq!(
+        parse(&["--deps-file", "other.edn", "--deps-alias", "dev"]),
+        Ok(DepsFlag::file("other.edn").with_alias("dev"))
     );
     assert!(
         parse(&["--deps", "--no-deps"])
@@ -231,6 +299,16 @@ fn activation_precedence_and_flag_validation() {
             .contains("exclude each other")
     );
     assert!(
+        parse(&["--deps-alias", ":dev", "--no-deps"])
+            .unwrap_err()
+            .contains("exclude each other")
+    );
+    assert!(
+        parse(&["--no-deps", "--deps-alias", ":dev"])
+            .unwrap_err()
+            .contains("exclude each other")
+    );
+    assert!(
         parse(&["--deps-file", "a.edn", "--deps-file", "b.edn"])
             .unwrap_err()
             .contains("only be given once")
@@ -239,6 +317,26 @@ fn activation_precedence_and_flag_validation() {
         parse(&["--deps-file"])
             .unwrap_err()
             .contains("requires a path")
+    );
+    assert!(
+        parse(&["--deps-alias"])
+            .unwrap_err()
+            .contains("requires an alias name")
+    );
+    assert!(
+        parse(&["--deps-alias", ""])
+            .unwrap_err()
+            .contains("non-empty keyword")
+    );
+    assert!(
+        parse(&["--deps-alias", "::dev"])
+            .unwrap_err()
+            .contains("auto-resolved")
+    );
+    assert!(
+        parse(&["--deps-alias", "bad alias"])
+            .unwrap_err()
+            .contains("not a valid alias keyword")
     );
 }
 

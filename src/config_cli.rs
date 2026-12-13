@@ -39,8 +39,8 @@ use light_cljs::config_file::{
     ValueKind,
 };
 use light_cljs::source_deps::{
-    Activation, DepsFlag, ResolvedDependencies, merge_source_roots, resolve_and_merge_roots,
-    resolve_manifest, select_activation,
+    Activation, DepsConfig, DepsFlag, DepsSourceFlag, ResolveOptions, ResolvedDependencies,
+    merge_source_roots, resolve_and_merge_roots, resolve_manifest_with_options, select_activation,
 };
 
 use light_cljs::test_runner::{self, TestBuild, TestTarget};
@@ -155,12 +155,13 @@ const OUTPUT_FLAGS: [&str; 4] = [
 ];
 
 /// The refused flags that take a value, which the message quotes with it.
-const VALUED: [&str; 13] = [
+const VALUED: [&str; 14] = [
     "--init-fn",
     "--export",
     "--entry",
     "--out-dir",
     "--deps-file",
+    "--deps-alias",
     "--source-map",
     "--optimize",
     "--runtime-key",
@@ -309,21 +310,8 @@ pub(crate) fn run(
         .collect::<Result<Vec<_>, _>>()?;
     file.check_outputs(&settings, &merges)
         .map_err(|error| failure(words, error))?;
-    let activation = select_activation(
-        file.deps_enabled(),
-        &flags.namespace.deps,
-        file.project_dir(),
-    );
-    if !activation.is_active()
-        && flags.namespace.roots.is_empty()
-        && file.setting(Setting::SourcePaths).is_none()
-    {
-        return Err(failure(
-            words,
-            "no source paths: --no-deps disabled :deps and neither :source-paths nor \
-             --source-paths was given",
-        ));
-    }
+    let activations = resolve_build_activations(&file, &settings, &flags)
+        .map_err(|error| failure(words, error))?;
 
     // `--print-config`: validate settings and flags, and print without
     // compiling, resolving dependencies, writing, or opening the cache.
@@ -350,26 +338,22 @@ pub(crate) fn run(
         return Ok(());
     }
 
-    let resolved_deps = match &activation {
-        Activation::Off => None,
-        Activation::Manifest(manifest_path) => {
-            Some(resolve_manifest(manifest_path).map_err(|error| failure(words, error))?)
-        }
-    };
-    let resolved_roots: &[PathBuf] = resolved_deps
-        .as_ref()
-        .map_or(&[], ResolvedDependencies::source_roots);
+    let resolved_deps = resolve_activations(&activations).map_err(|error| failure(words, error))?;
 
     let translated = settings
         .iter()
-        .map(|settings| {
+        .zip(&resolved_deps)
+        .map(|(settings, deps)| {
             if replaced {
                 check_directories(&file, settings, &merges, &flags)
                     .map_err(|error| failure(words, error))?;
             }
+            let resolved_roots: &[PathBuf] = deps
+                .as_ref()
+                .map_or(&[], ResolvedDependencies::source_roots);
             let built = translate(&file, settings, command, &flags, resolved_roots, false)
                 .map_err(|error| failure(words, error))?;
-            if let Some(deps) = &resolved_deps {
+            if let Some(deps) = deps {
                 check_resolved_output_collision(settings, &built.0, deps)
                     .map_err(|error| failure(words, error))?;
             }
@@ -557,7 +541,7 @@ fn run_flag_build(command: Command, args: Vec<OsString>) -> Result<(), Box<dyn E
 
     if namespace.deps.is_enabled_explicitly() {
         let cwd = std::env::current_dir().map_err(|error| failure(words, error))?;
-        let activation = select_activation(false, &namespace.deps, &cwd);
+        let activation = select_activation(&DepsConfig::disabled(), &namespace.deps, &cwd);
         let (merged, _) = resolve_and_merge_roots(namespace.roots, &activation)
             .map_err(|error| failure(words, error))?;
         namespace.roots = merged;
@@ -1207,6 +1191,71 @@ fn check_directories(
     Ok(())
 }
 
+/// Compute each build's dependency activation and verify that every build
+/// still has a source-path provider.
+fn resolve_build_activations(
+    file: &ConfigFile,
+    settings: &[BuildSettings],
+    flags: &CommandFlags,
+) -> Result<Vec<Activation>, String> {
+    let mut activations = Vec::with_capacity(settings.len());
+    for build_settings in settings {
+        let activation = select_activation(
+            &build_settings.deps_config(),
+            &flags.namespace.deps,
+            file.project_dir(),
+        );
+        if !activation.is_active()
+            && flags.namespace.roots.is_empty()
+            && file.setting(Setting::SourcePaths).is_none()
+        {
+            if flags.namespace.deps.is_disabled() {
+                return Err(
+                    "no source paths: --no-deps disabled :deps and neither :source-paths nor \
+                     --source-paths was given"
+                        .to_owned(),
+                );
+            }
+            return Err(format!(
+                "no source paths: build :{} has :deps disabled and neither :source-paths nor \
+                 --source-paths was given",
+                build_settings.name()
+            ));
+        }
+        activations.push(activation);
+    }
+    Ok(activations)
+}
+
+/// Resolve each active build's `deps.edn` manifest, deduplicating identical
+/// `(manifest, aliases)` pairs within one command invocation.
+fn resolve_activations(
+    activations: &[Activation],
+) -> Result<Vec<Option<ResolvedDependencies>>, light_cljs::source_deps::ResolveError> {
+    let mut cache: std::collections::BTreeMap<(PathBuf, Vec<String>), ResolvedDependencies> =
+        std::collections::BTreeMap::new();
+    let mut resolved = Vec::with_capacity(activations.len());
+    for activation in activations {
+        match activation {
+            Activation::Off => resolved.push(None),
+            Activation::Manifest { manifest, aliases } => {
+                let key = (manifest.clone(), aliases.clone());
+                let entry = match cache.get(&key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let options = ResolveOptions::new().with_aliases(aliases.iter().cloned());
+                        let deps = resolve_manifest_with_options(manifest, &options)?;
+                        cache.insert(key, deps.clone());
+                        deps
+                    }
+                };
+                resolved.push(Some(entry));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// Ensure a build's output directory does not collide with any canonical
 /// source root resolved from `deps.edn`.
 fn check_resolved_output_collision(
@@ -1285,16 +1334,31 @@ fn apply_flags(
             .collect();
         settings.set_by_flag(Setting::SourcePaths, ValueKind::Vector(paths), &typed);
     }
-    match &flags.namespace.deps {
-        DepsFlag::Unset => {}
-        DepsFlag::Enabled => {
-            settings.set_by_flag(Setting::Deps, ValueKind::Boolean(true), "--deps");
-        }
-        DepsFlag::Disabled => {
+    let deps_flag = &flags.namespace.deps;
+    let alias_value = |aliases: &[String]| {
+        ValueKind::Map(vec![(
+            Value::from(named("aliases")),
+            Value::from(ValueKind::Vector(
+                aliases
+                    .iter()
+                    .map(|alias| Value::from(named(alias)))
+                    .collect(),
+            )),
+        )])
+    };
+    let alias_flags_text = |aliases: &[String]| {
+        aliases
+            .iter()
+            .map(|alias| format!("--deps-alias :{alias}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match &deps_flag.source {
+        DepsSourceFlag::Disabled => {
             settings.set_by_flag(Setting::Deps, ValueKind::Boolean(false), "--no-deps");
         }
-        DepsFlag::File(path) => {
-            let flag = format!("--deps-file {}", path.display());
+        DepsSourceFlag::File(path) => {
+            let mut flag = format!("--deps-file {}", path.display());
             let default_manifest = file.resolve(Path::new(light_cljs::library_manifest::FILE_NAME));
             if printing && file.resolve(path) != default_manifest {
                 return Err(format!(
@@ -1303,7 +1367,39 @@ fn apply_flags(
                     light_cljs::library_manifest::FILE_NAME
                 ));
             }
-            settings.set_by_flag(Setting::Deps, ValueKind::Boolean(true), &flag);
+            if !deps_flag.aliases.is_empty() {
+                flag.push(' ');
+                flag.push_str(&alias_flags_text(&deps_flag.aliases));
+                settings.set_by_flag(Setting::Deps, alias_value(&deps_flag.aliases), &flag);
+            } else {
+                let existing = settings.deps_config();
+                let kind = if existing.aliases.is_empty() {
+                    ValueKind::Boolean(true)
+                } else {
+                    alias_value(&existing.aliases)
+                };
+                settings.set_by_flag(Setting::Deps, kind, &flag);
+            }
+        }
+        DepsSourceFlag::Enabled => {
+            if !deps_flag.aliases.is_empty() {
+                let flag = format!("--deps {}", alias_flags_text(&deps_flag.aliases));
+                settings.set_by_flag(Setting::Deps, alias_value(&deps_flag.aliases), &flag);
+            } else {
+                let existing = settings.deps_config();
+                let kind = if existing.aliases.is_empty() {
+                    ValueKind::Boolean(true)
+                } else {
+                    alias_value(&existing.aliases)
+                };
+                settings.set_by_flag(Setting::Deps, kind, "--deps");
+            }
+        }
+        DepsSourceFlag::Unset => {
+            if !deps_flag.aliases.is_empty() {
+                let flag = alias_flags_text(&deps_flag.aliases);
+                settings.set_by_flag(Setting::Deps, alias_value(&deps_flag.aliases), &flag);
+            }
         }
     }
     if flags.namespace.module != Default::default() {
@@ -1802,33 +1898,19 @@ fn config_watch(
         if let Err(error) = file.check_outputs(&settings, &merges) {
             return located(error);
         }
-        let activation = select_activation(
-            file.deps_enabled(),
-            &flags.namespace.deps,
-            file.project_dir(),
-        );
-        if !activation.is_active()
-            && flags.namespace.roots.is_empty()
-            && file.setting(Setting::SourcePaths).is_none()
-        {
-            return plain(
-                "no source paths: --no-deps disabled :deps and neither :source-paths nor \
-                 --source-paths was given"
-                    .to_owned(),
-            );
-        }
-        let resolved_deps = match &activation {
-            Activation::Off => None,
-            Activation::Manifest(manifest_path) => match resolve_manifest(manifest_path) {
-                Ok(deps) => Some(deps),
-                Err(error) => return plain(error.to_string()),
-            },
+        let activations = match resolve_build_activations(&file, &settings, &flags) {
+            Ok(activations) => activations,
+            Err(message) => return plain(message),
         };
-        let resolved_roots: &[PathBuf] = resolved_deps
-            .as_ref()
-            .map_or(&[], ResolvedDependencies::source_roots);
+        let resolved_deps = match resolve_activations(&activations) {
+            Ok(deps) => deps,
+            Err(error) => return plain(error.to_string()),
+        };
         let mut options = Vec::with_capacity(settings.len());
-        for settings in &settings {
+        for (settings, deps) in settings.iter().zip(&resolved_deps) {
+            let resolved_roots: &[PathBuf] = deps
+                .as_ref()
+                .map_or(&[], ResolvedDependencies::source_roots);
             let translated = (|| {
                 if flags.replaces_directories() {
                     check_directories(&file, settings, &merges, &flags)?;
@@ -1841,7 +1923,7 @@ fn config_watch(
                     resolved_roots,
                     false,
                 )?;
-                if let Some(deps) = &resolved_deps {
+                if let Some(deps) = deps {
                     check_resolved_output_collision(settings, &namespace, deps)?;
                 }
                 watch_options(&file, settings, namespace, compile, test, &flags)
@@ -2011,7 +2093,7 @@ fn translate(
     let mut namespace = NamespaceFlags {
         module: module_options(settings, flags),
         roots,
-        deps: DepsFlag::Unset,
+        deps: DepsFlag::unset(),
         esm: false,
         packages: if boolean(settings, Setting::Esbuild)
             || matches!(

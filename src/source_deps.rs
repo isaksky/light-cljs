@@ -3,10 +3,11 @@
 //! CLI commands.
 //!
 //! Dependency resolution never activates implicitly just because a `deps.edn`
-//! file is present. Callers combine project configuration (`:deps true` in
-//! `light-cljs.edn`, including `LIGHT_CLJS` overlays) with CLI flags
-//! (`--deps`, `--deps-file PATH`, `--no-deps`) through [`select_activation`]
-//! and merge project and resolved roots through [`resolve_and_merge_roots`].
+//! file is present. Callers combine project configuration (`:deps true` or
+//! `:deps {:aliases [...]}` in `light-cljs.edn`, including `LIGHT_CLJS` and
+//! `--config-merge` overlays) with CLI flags (`--deps`, `--deps-file PATH`,
+//! `--deps-alias ALIAS`, `--no-deps`) through [`select_activation`] and merge
+//! project and resolved roots through [`resolve_and_merge_roots`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,14 +21,16 @@ use crate::{
     dependency_graph::{
         self, CoordinateMetadata, DependencyStep, GraphResolveError, GraphResolveErrorKind,
         MetadataProvider, ResolvedCoordinate, ResolvedGraph, RootSpec, SelectionReason,
-        edges_from_manifest,
+        edges_from_manifest, overrides_from_manifest,
     },
     git_resolver::{
         GitResolveError, GitResolveErrorKind, GitResolver, check_confined_relative_candidate,
         resolve_confined_manifest_source_roots,
     },
     jar_extractor::JarExtractError,
-    library_manifest::{DEFAULT_SOURCE_PATH, FILE_NAME, LibraryManifest, LibraryName},
+    library_manifest::{
+        DEFAULT_SOURCE_PATH, FILE_NAME, LibraryManifest, LibraryName, parse_alias_name,
+    },
     local_resolver::{
         LibraryOwner, LocalResolveError, LocalResolveErrorKind, canonicalize_manifest_path,
         resolve_manifest_source_roots,
@@ -36,74 +39,186 @@ use crate::{
     maven_resolver::{MavenResolveError, MavenResolver},
 };
 
-/// CLI dependency-resolution flags shared across commands (`--deps`,
-/// `--deps-file PATH`, `--no-deps`).
+/// Dependency activation and root alias configuration from `light-cljs.edn`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub enum DepsFlag {
-    /// No CLI flag was given; defer to project config (or off when none).
+pub struct DepsConfig {
+    pub enabled: bool,
+    pub aliases: Vec<String>,
+}
+
+impl DepsConfig {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            aliases: Vec::new(),
+        }
+    }
+
+    pub fn with_aliases<I, S>(aliases: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            enabled: true,
+            aliases: aliases.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// CLI manifest source selection (`--deps`, `--deps-file PATH`, `--no-deps`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum DepsSourceFlag {
+    /// No manifest source flag was given; defer to project config (or off when none).
     #[default]
     Unset,
     /// `--deps`: resolve `deps.edn` relative to the active base directory.
     Enabled,
     /// `--deps-file PATH`: resolve `PATH` relative to the active base directory.
     File(PathBuf),
-    /// `--no-deps`: explicitly disable dependency resolution, overriding `:deps true`.
+    /// `--no-deps`: explicitly disable dependency resolution, overriding config `:deps`.
     Disabled,
 }
 
+/// CLI dependency-resolution flags shared across commands (`--deps`,
+/// `--deps-file PATH`, `--deps-alias ALIAS`, `--no-deps`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DepsFlag {
+    pub source: DepsSourceFlag,
+    pub aliases: Vec<String>,
+}
+
 impl DepsFlag {
-    /// Consume `flag` (and its value when `--deps-file`) if it belongs to the
-    /// dependency activation flag family.
+    pub fn unset() -> Self {
+        Self::default()
+    }
+
+    pub fn enabled() -> Self {
+        Self {
+            source: DepsSourceFlag::Enabled,
+            aliases: Vec::new(),
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            source: DepsSourceFlag::Disabled,
+            aliases: Vec::new(),
+        }
+    }
+
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            source: DepsSourceFlag::File(path.into()),
+            aliases: Vec::new(),
+        }
+    }
+
+    pub fn with_alias(mut self, alias: impl Into<String>) -> Self {
+        let alias = alias.into();
+        if !self.aliases.contains(&alias) {
+            self.aliases.push(alias);
+        }
+        self
+    }
+
+    /// Consume `flag` (and its value when `--deps-file` or `--deps-alias`) if
+    /// it belongs to the dependency activation flag family.
     pub fn accept(
         &mut self,
         flag: &str,
         args: &mut impl Iterator<Item = OsString>,
     ) -> Result<bool, String> {
         match flag {
-            "--deps" => match self {
-                Self::Disabled => return Err("--deps and --no-deps exclude each other".into()),
-                Self::File(_) => return Err("--deps and --deps-file exclude each other".into()),
-                Self::Unset | Self::Enabled => *self = Self::Enabled,
+            "--deps" => match self.source {
+                DepsSourceFlag::Disabled => {
+                    return Err("--deps and --no-deps exclude each other".into());
+                }
+                DepsSourceFlag::File(_) => {
+                    return Err("--deps and --deps-file exclude each other".into());
+                }
+                DepsSourceFlag::Unset | DepsSourceFlag::Enabled => {
+                    self.source = DepsSourceFlag::Enabled;
+                }
             },
-            "--no-deps" => match self {
-                Self::Enabled => return Err("--deps and --no-deps exclude each other".into()),
-                Self::File(_) => return Err("--deps-file and --no-deps exclude each other".into()),
-                Self::Unset | Self::Disabled => *self = Self::Disabled,
-            },
-            "--deps-file" => match self {
-                Self::Disabled => {
+            "--no-deps" => match self.source {
+                DepsSourceFlag::Enabled => {
+                    return Err("--deps and --no-deps exclude each other".into());
+                }
+                DepsSourceFlag::File(_) => {
                     return Err("--deps-file and --no-deps exclude each other".into());
                 }
-                Self::Enabled => return Err("--deps and --deps-file exclude each other".into()),
-                Self::File(_) => return Err("--deps-file may only be given once".into()),
-                Self::Unset => {
+                DepsSourceFlag::Unset | DepsSourceFlag::Disabled => {
+                    if !self.aliases.is_empty() {
+                        return Err("--deps-alias and --no-deps exclude each other".into());
+                    }
+                    self.source = DepsSourceFlag::Disabled;
+                }
+            },
+            "--deps-file" => match self.source {
+                DepsSourceFlag::Disabled => {
+                    return Err("--deps-file and --no-deps exclude each other".into());
+                }
+                DepsSourceFlag::Enabled => {
+                    return Err("--deps and --deps-file exclude each other".into());
+                }
+                DepsSourceFlag::File(_) => return Err("--deps-file may only be given once".into()),
+                DepsSourceFlag::Unset => {
                     let value = args
                         .next()
                         .ok_or_else(|| "--deps-file requires a path".to_owned())?;
                     if value.is_empty() {
                         return Err("--deps-file requires a nonempty path".into());
                     }
-                    *self = Self::File(PathBuf::from(value));
+                    self.source = DepsSourceFlag::File(PathBuf::from(value));
                 }
             },
+            "--deps-alias" => {
+                if matches!(self.source, DepsSourceFlag::Disabled) {
+                    return Err("--deps-alias and --no-deps exclude each other".into());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--deps-alias requires an alias name".to_owned())?;
+                let raw = value
+                    .into_string()
+                    .map_err(|_| "--deps-alias must be valid UTF-8".to_owned())?;
+                let alias = parse_alias_name(&raw).map_err(|err| format!("--deps-alias: {err}"))?;
+                if !self.aliases.contains(&alias) {
+                    self.aliases.push(alias);
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    /// Whether the user explicitly requested dependency resolution on the CLI.
+    /// Whether the user explicitly requested dependency resolution on the CLI
+    /// (`--deps`, `--deps-file`, or `--deps-alias`).
     pub fn is_enabled_explicitly(&self) -> bool {
-        matches!(self, Self::Enabled | Self::File(_))
+        matches!(
+            self.source,
+            DepsSourceFlag::Enabled | DepsSourceFlag::File(_)
+        ) || !self.aliases.is_empty()
     }
 
     /// Whether the user explicitly disabled dependency resolution on the CLI.
     pub fn is_disabled(&self) -> bool {
-        matches!(self, Self::Disabled)
+        matches!(self.source, DepsSourceFlag::Disabled)
     }
 
     /// Whether any CLI dependency flag was supplied.
     pub fn is_set(&self) -> bool {
-        !matches!(self, Self::Unset)
+        !matches!(self.source, DepsSourceFlag::Unset) || !self.aliases.is_empty()
+    }
+
+    /// Explicitly selected CLI root aliases in deterministic order (without leading `:`).
+    pub fn aliases(&self) -> &[String] {
+        &self.aliases
     }
 }
 
@@ -112,19 +227,37 @@ impl DepsFlag {
 pub enum Activation {
     /// Dependency resolution is inactive; no `deps.edn` will be read.
     Off,
-    /// Dependency resolution is active and reads the manifest at this path.
-    Manifest(PathBuf),
+    /// Dependency resolution is active and reads `manifest` with the
+    /// explicitly selected root `aliases` in deterministic order.
+    Manifest {
+        manifest: PathBuf,
+        aliases: Vec<String>,
+    },
 }
 
 impl Activation {
+    pub fn manifest(path: impl Into<PathBuf>, aliases: Vec<String>) -> Self {
+        Self::Manifest {
+            manifest: path.into(),
+            aliases,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Manifest(_))
+        matches!(self, Self::Manifest { .. })
     }
 
     pub fn manifest_path(&self) -> Option<&Path> {
         match self {
             Self::Off => None,
-            Self::Manifest(path) => Some(path.as_path()),
+            Self::Manifest { manifest, .. } => Some(manifest.as_path()),
+        }
+    }
+
+    pub fn aliases(&self) -> &[String] {
+        match self {
+            Self::Off => &[],
+            Self::Manifest { aliases, .. } => aliases.as_slice(),
         }
     }
 }
@@ -161,24 +294,41 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
-/// Determine whether dependency resolution is active and which manifest path
-/// it reads.
+/// Determine whether dependency resolution is active, which manifest path it
+/// reads, and which root aliases apply.
 ///
 /// Precedence (highest to lowest):
 /// 1. CLI `--no-deps` -> [`Activation::Off`]
 /// 2. CLI `--deps-file PATH` -> [`Activation::Manifest`] resolved under `base_dir`
-/// 3. CLI `--deps` -> [`Activation::Manifest`] for `deps.edn` under `base_dir`
-/// 4. Project config `:deps true` (including `LIGHT_CLJS` overlay) ->
+/// 3. CLI `--deps` or `--deps-alias ALIAS` -> [`Activation::Manifest`] for `deps.edn` under `base_dir`
+/// 4. Project config `:deps true` or `:deps {:aliases [...]}` ->
 ///    [`Activation::Manifest`] for `deps.edn` under `base_dir`
 /// 5. Default -> [`Activation::Off`]
-pub fn select_activation(config_deps_enabled: bool, cli: &DepsFlag, base_dir: &Path) -> Activation {
-    match cli {
-        DepsFlag::Disabled => Activation::Off,
-        DepsFlag::File(path) => Activation::Manifest(resolve_under(base_dir, path)),
-        DepsFlag::Enabled => Activation::Manifest(resolve_under(base_dir, Path::new(FILE_NAME))),
-        DepsFlag::Unset => {
-            if config_deps_enabled {
-                Activation::Manifest(resolve_under(base_dir, Path::new(FILE_NAME)))
+///
+/// When active, CLI `--deps-alias` entries replace any configured `:aliases`;
+/// otherwise configured `:aliases` are preserved in deterministic order.
+pub fn select_activation(config: &DepsConfig, cli: &DepsFlag, base_dir: &Path) -> Activation {
+    let aliases = if !cli.aliases.is_empty() {
+        cli.aliases.clone()
+    } else {
+        config.aliases.clone()
+    };
+    match &cli.source {
+        DepsSourceFlag::Disabled => Activation::Off,
+        DepsSourceFlag::File(path) => Activation::Manifest {
+            manifest: resolve_under(base_dir, path),
+            aliases,
+        },
+        DepsSourceFlag::Enabled => Activation::Manifest {
+            manifest: resolve_under(base_dir, Path::new(FILE_NAME)),
+            aliases,
+        },
+        DepsSourceFlag::Unset => {
+            if !cli.aliases.is_empty() || config.enabled {
+                Activation::Manifest {
+                    manifest: resolve_under(base_dir, Path::new(FILE_NAME)),
+                    aliases,
+                }
             } else {
                 Activation::Off
             }
@@ -226,10 +376,13 @@ pub struct ResolvedDependencies {
     pub root_manifest: PathBuf,
     /// Canonical directory containing the root `deps.edn` manifest.
     pub root_dir: PathBuf,
+    /// Explicitly selected root aliases applied to the root manifest, in order.
+    pub active_aliases: Vec<String>,
     /// Selected dependency graph (pins, exclusions, cycle and conflict checks).
     pub graph: ResolvedGraph,
     /// Deduplicated canonical source roots from the root manifest's `:paths`
-    /// followed by each selected library's source roots, in deterministic order.
+    /// (plus selected alias `:extra-paths`) followed by each selected
+    /// library's source roots, in deterministic order.
     pub source_roots: Vec<PathBuf>,
 }
 
@@ -237,10 +390,15 @@ impl ResolvedDependencies {
     pub fn source_roots(&self) -> &[PathBuf] {
         &self.source_roots
     }
+
+    pub fn active_aliases(&self) -> &[String] {
+        &self.active_aliases
+    }
 }
 
 /// Options controlling external source dependency resolution (such as an
-/// isolated cache directory, custom Git executable, or Maven resolver).
+/// isolated cache directory, custom Git executable, Maven resolver, or
+/// explicitly selected root aliases).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResolveOptions {
     /// Override the Git dependency cache directory (`<dir>/v1/...`). When
@@ -252,6 +410,9 @@ pub struct ResolveOptions {
     /// repository, remote repositories, TLS roots, and JAR extraction limits).
     /// When `None`, uses [`MavenResolver::from_env`].
     pub maven_resolver: Option<MavenResolver>,
+    /// Explicitly selected root aliases from the root `deps.edn` manifest,
+    /// applied in deterministic order. Never applied to library manifests.
+    pub aliases: Vec<String>,
 }
 
 impl ResolveOptions {
@@ -271,6 +432,15 @@ impl ResolveOptions {
 
     pub fn with_maven_resolver(mut self, resolver: MavenResolver) -> Self {
         self.maven_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_aliases<I, S>(mut self, aliases: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.aliases = aliases.into_iter().map(Into::into).collect();
         self
     }
 
@@ -804,23 +974,30 @@ pub fn resolve_manifest(manifest_path: &Path) -> Result<ResolvedDependencies, Re
 }
 
 /// Like [`resolve_manifest`], with explicit [`ResolveOptions`] (such as an
-/// isolated Git cache directory).
+/// isolated Git cache directory or explicitly selected root aliases).
 pub fn resolve_manifest_with_options(
     manifest_path: &Path,
     options: &ResolveOptions,
 ) -> Result<ResolvedDependencies, ResolveError> {
     let (canonical_manifest, root_dir) = canonicalize_manifest_path(manifest_path)?;
-    let root_manifest =
-        LibraryManifest::read(&canonical_manifest).map_err(LocalResolveError::from)?;
+    let root_manifest = LibraryManifest::read_with_aliases(&canonical_manifest, &options.aliases)
+        .map_err(LocalResolveError::from)?;
     let root_declared =
         resolve_manifest_source_roots(&LibraryOwner::Project, &root_dir, &root_manifest, &[])?;
 
     let root_edges = edges_from_manifest(&root_manifest, |_, local_root| {
         Ok::<PathBuf, ResolveError>(resolve_local_candidate(&root_dir, local_root))
     })?;
-    let root_pinned_libraries: BTreeSet<LibraryName> =
+    let root_overrides = overrides_from_manifest(&root_manifest, |_, local_root| {
+        Ok::<PathBuf, ResolveError>(resolve_local_candidate(&root_dir, local_root))
+    })?;
+    let mut root_pinned_libraries: BTreeSet<LibraryName> =
         root_edges.iter().map(|edge| edge.library.clone()).collect();
-    let root_spec = RootSpec::new(root_edges).with_project_dir(root_dir.clone());
+    root_pinned_libraries.extend(root_overrides.keys().cloned());
+    let mut root_spec = RootSpec::new(root_edges).with_project_dir(root_dir.clone());
+    for (library, pin) in root_overrides {
+        root_spec = root_spec.with_override(library, pin);
+    }
     let mut provider = SourceMetadataProvider::new(options, root_pinned_libraries);
     let graph = match dependency_graph::resolve_graph(&root_spec, &mut provider) {
         Ok(graph) => graph,
@@ -883,6 +1060,7 @@ pub fn resolve_manifest_with_options(
     Ok(ResolvedDependencies {
         root_manifest: canonical_manifest,
         root_dir,
+        active_aliases: root_manifest.active_aliases().to_vec(),
         graph,
         source_roots,
     })
@@ -906,10 +1084,14 @@ pub fn resolve_and_merge_roots_with_options(
     activation: &Activation,
     options: &ResolveOptions,
 ) -> Result<(Vec<PathBuf>, Option<ResolvedDependencies>), ResolveError> {
-    let Activation::Manifest(manifest_path) = activation else {
+    let Activation::Manifest { manifest, aliases } = activation else {
         return Ok((project_roots, None));
     };
-    let resolved = resolve_manifest_with_options(manifest_path, options)?;
+    let mut effective_options = options.clone();
+    if !aliases.is_empty() {
+        effective_options.aliases = aliases.clone();
+    }
+    let resolved = resolve_manifest_with_options(manifest, &effective_options)?;
     let merged = merge_source_roots(project_roots, resolved.source_roots.iter().cloned());
     Ok((merged, Some(resolved)))
 }

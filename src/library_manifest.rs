@@ -6,6 +6,7 @@
 //! unsupported active dependencies.
 
 use std::{
+    collections::BTreeSet,
     fmt,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -74,6 +75,63 @@ impl fmt::Display for LibraryName {
 
 fn valid_library_segment(segment: &str) -> bool {
     !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(['/', '\\', '\0'])
+}
+
+/// Normalize and validate an alias keyword name (accepting either `"dev"` or
+/// `":dev"`, including qualified keywords like `":dev/local"`).
+///
+/// Returns the keyword name without its leading `:`.
+pub fn parse_alias_name(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw == ":" {
+        return Err("alias name must be a non-empty keyword such as :dev or :test".into());
+    }
+    if raw.starts_with("::") {
+        return Err(format!(
+            "{raw}: auto-resolved keywords are not valid alias names; write the namespace in full"
+        ));
+    }
+    let name = raw.strip_prefix(':').unwrap_or(raw);
+    let formatted = format!(":{name}");
+    let mut parser = Parser::new(&formatted);
+    let Ok(Some(first)) = parser.read_form() else {
+        return Err(format!(
+            "{raw:?} is not a valid alias keyword such as :dev or :test"
+        ));
+    };
+    if !matches!(parser.read_form(), Ok(None)) {
+        return Err(format!(
+            "{raw:?} is not a valid alias keyword such as :dev or :test"
+        ));
+    }
+    let node = &parser.nodes()[first.0];
+    if matches!(
+        node.kind,
+        NodeKind::Keyword {
+            auto_resolve: false
+        }
+    ) && node.span == (0..formatted.len())
+    {
+        Ok(name.to_owned())
+    } else {
+        Err(format!(
+            "{raw:?} is not a valid alias keyword such as :dev or :test"
+        ))
+    }
+}
+
+/// Normalize and deduplicate alias names while preserving first-seen order.
+pub fn normalize_alias_names<'a>(
+    aliases: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in aliases {
+        let name = parse_alias_name(raw)?;
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    }
+    Ok(out)
 }
 
 /// A source path declared in `:paths`, or synthesized from the missing-`:paths`
@@ -188,22 +246,54 @@ pub struct LibraryManifest {
     paths_span: Option<ManifestSpan>,
     deps: Vec<Dependency>,
     deps_span: Option<ManifestSpan>,
+    active_aliases: Vec<String>,
+    override_deps: Vec<Dependency>,
 }
 
 impl LibraryManifest {
-    /// Read and decode the manifest file at `path`.
+    /// Read and decode the manifest file at `path` with no active aliases.
     pub fn read(path: &Path) -> Result<Self, ManifestError> {
+        Self::read_with_aliases(path, &[])
+    }
+
+    /// Read and decode the root manifest file at `path`, applying the
+    /// explicitly selected `aliases` in deterministic order.
+    ///
+    /// Only root application manifests should pass non-empty `aliases`;
+    /// dependency library manifests must use [`Self::read`] so library aliases
+    /// never activate implicitly.
+    pub fn read_with_aliases(path: &Path, aliases: &[String]) -> Result<Self, ManifestError> {
         let source = std::fs::read_to_string(path).map_err(|error| ManifestError {
             path: path.to_owned(),
             location: None,
             message: format!("cannot read manifest file: {error}"),
         })?;
-        Self::from_source(path, &source)
+        Self::from_source_with_aliases(path, &source, aliases)
     }
 
     /// Decode `source` as a `deps.edn` manifest located at `path` (which names
-    /// the file in diagnostics).
+    /// the file in diagnostics), with no active aliases.
     pub fn from_source(path: &Path, source: &str) -> Result<Self, ManifestError> {
+        Self::from_source_with_aliases(path, source, &[])
+    }
+
+    /// Decode `source` as a root `deps.edn` manifest located at `path`,
+    /// applying the explicitly selected `aliases` (`:extra-paths`,
+    /// `:extra-deps`, and `:override-deps`) in deterministic order.
+    pub fn from_source_with_aliases(
+        path: &Path,
+        source: &str,
+        aliases: &[String],
+    ) -> Result<Self, ManifestError> {
+        let active_aliases =
+            normalize_alias_names(aliases.iter().map(String::as_str)).map_err(|message| {
+                ManifestError {
+                    path: path.to_owned(),
+                    location: None,
+                    message,
+                }
+            })?;
+        let active_set: BTreeSet<&str> = active_aliases.iter().map(String::as_str).collect();
         let lines = LineIndex::new(source);
         let locate = |error: Located| {
             let location = lines.line_column(error.span.start).unwrap_or((1, 1));
@@ -213,7 +303,7 @@ impl LibraryManifest {
                 message: error.message,
             }
         };
-        let document = read_document(source, &lines)
+        let document = read_document(source, &lines, &active_set)
             .map_err(locate)?
             .ok_or_else(|| {
                 locate(at(
@@ -223,7 +313,7 @@ impl LibraryManifest {
                         .into(),
                 ))
             })?;
-        decode_manifest(path, &lines, &document).map_err(locate)
+        decode_manifest(path, &lines, &document, active_aliases).map_err(locate)
     }
 
     /// The path the manifest was read from.
@@ -232,7 +322,8 @@ impl LibraryManifest {
     }
 
     /// Effective source paths: explicit `:paths` (which may be empty) or the
-    /// default `["src"]` when `:paths` was omitted.
+    /// default `["src"]` when `:paths` was omitted, followed by any
+    /// `:extra-paths` from selected root aliases in selection order.
     pub fn paths(&self) -> &[PathEntry] {
         &self.paths
     }
@@ -242,7 +333,7 @@ impl LibraryManifest {
         self.paths.iter().map(|entry| entry.path.as_str())
     }
 
-    /// Whether `:paths` was omitted and defaulted to `["src"]`.
+    /// Whether base `:paths` was omitted and defaulted to `["src"]`.
     /// Explicit `:paths []` returns `false`.
     pub fn paths_defaulted(&self) -> bool {
         self.paths_defaulted
@@ -253,12 +344,13 @@ impl LibraryManifest {
         self.paths_span.as_ref()
     }
 
-    /// Active dependencies from `:deps`, in declaration order.
+    /// Active direct dependencies from `:deps` merged with any `:extra-deps`
+    /// from selected root aliases, in deterministic order.
     pub fn deps(&self) -> &[Dependency] {
         &self.deps
     }
 
-    /// Look up an active dependency by its qualified library name.
+    /// Look up an active direct dependency by its qualified library name.
     pub fn dependency(&self, library: &LibraryName) -> Option<&Dependency> {
         self.deps.iter().find(|dep| &dep.library == library)
     }
@@ -266,6 +358,25 @@ impl LibraryManifest {
     /// Span of the explicit `:deps` map, if written.
     pub fn deps_span(&self) -> Option<&ManifestSpan> {
         self.deps_span.as_ref()
+    }
+
+    /// Explicitly selected root alias names (without leading `:`), in
+    /// deterministic selection order.
+    pub fn active_aliases(&self) -> &[String] {
+        &self.active_aliases
+    }
+
+    /// Active dependency overrides from selected root aliases' `:override-deps`,
+    /// merged in deterministic selection order.
+    pub fn override_deps(&self) -> &[Dependency] {
+        &self.override_deps
+    }
+
+    /// Look up an active override dependency by its qualified library name.
+    pub fn override_dependency(&self, library: &LibraryName) -> Option<&Dependency> {
+        self.override_deps
+            .iter()
+            .find(|dep| &dep.library == library)
     }
 
     /// Build a located error pointing to `span` in this manifest.
@@ -505,7 +616,11 @@ fn identity(value: &Value) -> String {
     }
 }
 
-fn read_document(source: &str, lines: &LineIndex) -> Result<Option<Value>, Located> {
+fn read_document(
+    source: &str,
+    lines: &LineIndex,
+    active_aliases: &BTreeSet<&str>,
+) -> Result<Option<Value>, Located> {
     let mut parser = Parser::new(source);
     let mut roots = Vec::new();
     loop {
@@ -519,6 +634,7 @@ fn read_document(source: &str, lines: &LineIndex) -> Result<Option<Value>, Locat
         source,
         lines,
         nodes: parser.nodes(),
+        active_aliases,
     };
     match roots[..] {
         [] => Ok(None),
@@ -534,6 +650,7 @@ struct Reader<'a> {
     source: &'a str,
     lines: &'a LineIndex,
     nodes: &'a [Node],
+    active_aliases: &'a BTreeSet<&'a str>,
 }
 
 impl Reader<'_> {
@@ -758,9 +875,87 @@ impl Reader<'_> {
             if let Some(ns) = namespace {
                 qualify_map_key(&mut key, ns);
             }
-            let value_inactive =
-                inactive || (is_top_level && !matches!(key.as_keyword(), Some("paths" | "deps")));
-            let value = self.value(value_id, value_inactive)?;
+            let value = if !inactive && is_top_level && key.as_keyword() == Some("aliases") {
+                self.read_aliases_value(value_id)?
+            } else {
+                let value_inactive = inactive
+                    || (is_top_level && !matches!(key.as_keyword(), Some("paths" | "deps")));
+                self.value(value_id, value_inactive)?
+            };
+            keys.push(key.clone());
+            entries.push((key, value));
+        }
+        self.distinct(&keys, "key")?;
+        Ok(Value {
+            kind: ValueKind::Map(entries),
+            span,
+        })
+    }
+
+    fn read_aliases_value(&self, id: NodeId) -> Result<Value, Located> {
+        if self.active_aliases.is_empty() {
+            return self.value(id, true);
+        }
+        let node = &self.nodes[id.0];
+        let span = node.span.clone();
+        match &node.kind {
+            NodeKind::Collection {
+                kind: CollectionKind::Map,
+                children,
+            } => self.read_aliases_map(span, children, None),
+            NodeKind::NamespacedMap {
+                auto_resolve: false,
+                namespace,
+                map,
+            } => {
+                let ns = &self.source[namespace.clone()];
+                let NodeKind::Collection {
+                    kind: CollectionKind::Map,
+                    children,
+                } = &self.nodes[map.0].kind
+                else {
+                    return Err(at(
+                        &span,
+                        "expected a map after namespaced map prefix".into(),
+                    ));
+                };
+                self.read_aliases_map(span, children, Some(ns))
+            }
+            _ => self.value(id, false),
+        }
+    }
+
+    fn read_aliases_map(
+        &self,
+        span: Range<usize>,
+        children: &[NodeId],
+        namespace: Option<&str>,
+    ) -> Result<Value, Located> {
+        for &child in children {
+            let child_node = &self.nodes[child.0];
+            if let NodeKind::Conditional { splicing, .. } = &child_node.kind {
+                let prefix = if *splicing { "#?@" } else { "#?" };
+                return Err(at(
+                    &child_node.span,
+                    format!("{prefix}: deps.edn is EDN, which has no reader conditionals"),
+                ));
+            }
+        }
+        let (pairs, remainder) = children.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(at(&span, "map requires an even number of forms".into()));
+        }
+        let mut entries = Vec::with_capacity(pairs.len());
+        let mut keys = Vec::with_capacity(pairs.len());
+        for &[key_id, value_id] in pairs {
+            let mut key = self.value(key_id, true)?;
+            if let Some(ns) = namespace {
+                qualify_map_key(&mut key, ns);
+            }
+            let is_active = key
+                .as_keyword()
+                .is_some_and(|name| self.active_aliases.contains(name));
+            let value = self.value(value_id, !is_active)?;
             keys.push(key.clone());
             entries.push((key, value));
         }
@@ -824,6 +1019,7 @@ fn decode_manifest(
     path: &Path,
     lines: &LineIndex,
     document: &Value,
+    active_aliases: Vec<String>,
 ) -> Result<LibraryManifest, Located> {
     let ValueKind::Map(entries) = &document.kind else {
         return Err(at(
@@ -835,6 +1031,7 @@ fn decode_manifest(
     let mut explicit_paths: Option<(Vec<PathEntry>, ManifestSpan)> = None;
     let mut deps: Vec<Dependency> = Vec::new();
     let mut deps_span: Option<ManifestSpan> = None;
+    let mut aliases_value: Option<&Value> = None;
 
     for (key, value) in entries {
         let Some(name) = key.as_keyword() else {
@@ -848,11 +1045,11 @@ fn decode_manifest(
         };
         match name {
             "paths" => {
-                let decoded = decode_paths(lines, value)?;
+                let decoded = decode_paths(lines, value, ":paths")?;
                 explicit_paths = Some((decoded, manifest_span(lines, &value.span)));
             }
             "deps" => {
-                deps = decode_deps(lines, value)?;
+                deps = decode_deps(lines, value, ":deps")?;
                 deps_span = Some(manifest_span(lines, &value.span));
             }
             "aliases" => {
@@ -865,7 +1062,7 @@ fn decode_manifest(
                         ),
                     ));
                 }
-                // Inactive aliases are intentionally ignored.
+                aliases_value = Some(value);
             }
             "deps/prep-lib" => {
                 return Err(at(
@@ -925,7 +1122,7 @@ fn decode_manifest(
         }
     }
 
-    let (paths, paths_defaulted, paths_span) = match explicit_paths {
+    let (mut paths, paths_defaulted, paths_span) = match explicit_paths {
         Some((paths, span)) => (paths, false, Some(span)),
         None => (
             vec![PathEntry {
@@ -937,6 +1134,49 @@ fn decode_manifest(
         ),
     };
 
+    let mut override_deps: Vec<Dependency> = Vec::new();
+    if !active_aliases.is_empty() {
+        let Some(aliases_val) = aliases_value else {
+            return Err(at(
+                &document.span,
+                format!(
+                    "selected alias :{} is not defined in deps.edn (no :aliases map)",
+                    active_aliases[0]
+                ),
+            ));
+        };
+        let ValueKind::Map(alias_entries) = &aliases_val.kind else {
+            unreachable!("aliases_value was validated as a map");
+        };
+        for alias_name in &active_aliases {
+            let Some((_, alias_body)) = alias_entries
+                .iter()
+                .find(|(key, _)| key.as_keyword() == Some(alias_name.as_str()))
+            else {
+                let mut defined: Vec<String> = alias_entries
+                    .iter()
+                    .filter_map(|(key, _)| key.as_keyword().map(|name| format!(":{name}")))
+                    .collect();
+                defined.sort();
+                let summary = if defined.is_empty() {
+                    "none".to_owned()
+                } else {
+                    defined.join(", ")
+                };
+                return Err(at(
+                    &aliases_val.span,
+                    format!(
+                        "selected alias :{alias_name} is not defined in :aliases (defined aliases: {summary})"
+                    ),
+                ));
+            };
+            let decoded = decode_alias(lines, alias_name, alias_body)?;
+            paths.extend(decoded.extra_paths);
+            merge_dependencies(&mut deps, decoded.extra_deps);
+            merge_dependencies(&mut override_deps, decoded.override_deps);
+        }
+    }
+
     Ok(LibraryManifest {
         path: path.to_owned(),
         paths,
@@ -944,15 +1184,101 @@ fn decode_manifest(
         paths_span,
         deps,
         deps_span,
+        active_aliases,
+        override_deps,
     })
 }
 
-fn decode_paths(lines: &LineIndex, value: &Value) -> Result<Vec<PathEntry>, Located> {
+struct DecodedAlias {
+    extra_paths: Vec<PathEntry>,
+    extra_deps: Vec<Dependency>,
+    override_deps: Vec<Dependency>,
+}
+
+fn merge_dependencies(target: &mut Vec<Dependency>, additions: Vec<Dependency>) {
+    for dep in additions {
+        if let Some(existing) = target
+            .iter_mut()
+            .find(|existing| existing.library == dep.library)
+        {
+            *existing = dep;
+        } else {
+            target.push(dep);
+        }
+    }
+}
+
+fn decode_alias(
+    lines: &LineIndex,
+    alias_name: &str,
+    value: &Value,
+) -> Result<DecodedAlias, Located> {
+    let ValueKind::Map(entries) = &value.kind else {
+        return Err(at(
+            &value.span,
+            format!(
+                "selected alias :{alias_name} must be a map, got {}",
+                value.to_edn()
+            ),
+        ));
+    };
+
+    let mut extra_paths = Vec::new();
+    let mut extra_deps = Vec::new();
+    let mut override_deps = Vec::new();
+
+    for (key, field_value) in entries {
+        let Some(key_name) = key.as_keyword() else {
+            return Err(at(
+                &key.span,
+                format!(
+                    "keys in selected alias :{alias_name} must be keywords, got {}",
+                    key.to_edn()
+                ),
+            ));
+        };
+        match key_name {
+            "extra-paths" => {
+                let context = format!(":extra-paths in alias :{alias_name}");
+                extra_paths = decode_paths(lines, field_value, &context)?;
+            }
+            "extra-deps" => {
+                let context = format!(":extra-deps in alias :{alias_name}");
+                extra_deps = decode_deps(lines, field_value, &context)?;
+            }
+            "override-deps" => {
+                let context = format!(":override-deps in alias :{alias_name}");
+                override_deps = decode_deps(lines, field_value, &context)?;
+            }
+            other => {
+                return Err(at(
+                    &key.span,
+                    format!(
+                        "unsupported key :{other} in selected alias :{alias_name}; \
+                         supported alias keys are :extra-paths, :extra-deps, and :override-deps"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(DecodedAlias {
+        extra_paths,
+        extra_deps,
+        override_deps,
+    })
+}
+
+fn decode_paths(
+    lines: &LineIndex,
+    value: &Value,
+    context: &str,
+) -> Result<Vec<PathEntry>, Located> {
     let ValueKind::Vector(items) = &value.kind else {
         return Err(at(
             &value.span,
             format!(
-                ":paths must be a vector of path strings, got {}",
+                "{context} must be a vector of path strings, got {}",
                 value.to_edn()
             ),
         ));
@@ -963,7 +1289,7 @@ fn decode_paths(lines: &LineIndex, value: &Value) -> Result<Vec<PathEntry>, Loca
             return Err(at(
                 &item.span,
                 format!(
-                    "each entry in :paths must be a non-empty path string, got {}",
+                    "each entry in {context} must be a non-empty path string, got {}",
                     item.to_edn()
                 ),
             ));
@@ -972,7 +1298,7 @@ fn decode_paths(lines: &LineIndex, value: &Value) -> Result<Vec<PathEntry>, Loca
             return Err(at(
                 &item.span,
                 format!(
-                    "each entry in :paths must be a non-empty path string, got {}",
+                    "each entry in {context} must be a non-empty path string, got {}",
                     item.to_edn()
                 ),
             ));
@@ -985,19 +1311,23 @@ fn decode_paths(lines: &LineIndex, value: &Value) -> Result<Vec<PathEntry>, Loca
     Ok(paths)
 }
 
-fn decode_deps(lines: &LineIndex, value: &Value) -> Result<Vec<Dependency>, Located> {
+fn decode_deps(
+    lines: &LineIndex,
+    value: &Value,
+    context: &str,
+) -> Result<Vec<Dependency>, Located> {
     let ValueKind::Map(entries) = &value.kind else {
         return Err(at(
             &value.span,
             format!(
-                ":deps must be a map of library symbols to coordinates, got {}",
+                "{context} must be a map of library symbols to coordinates, got {}",
                 value.to_edn()
             ),
         ));
     };
     let mut deps = Vec::with_capacity(entries.len());
     for (lib_value, coord_value) in entries {
-        let library = decode_library_name(lib_value, ":deps")?;
+        let library = decode_library_name(lib_value, context)?;
         let (coordinate, exclusions) = decode_coordinate(lines, &library, coord_value)?;
         deps.push(Dependency {
             library,
@@ -1473,10 +1803,12 @@ mod tests {
                 span: 6..8,
             },
         ];
+        let active = BTreeSet::new();
         let reader = Reader {
             source,
             lines: &lines,
             nodes: &nodes,
+            active_aliases: &active,
         };
         let err = reader
             .read_map(

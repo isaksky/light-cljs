@@ -3,7 +3,7 @@ use light_cljs::compiler_data::{Datum, DatumKind, Name};
 use light_cljs::config_file::{ConfigFile, Setting, Value, ValueKind};
 use light_cljs::eval_session::PrintOptions;
 use light_cljs::evaluator::{EvalError, ValueId};
-use light_cljs::source_deps::{DepsFlag, resolve_and_merge_roots, select_activation};
+use light_cljs::source_deps::{DepsConfig, DepsFlag, resolve_and_merge_roots, select_activation};
 use light_cljs::source_provider::{FileSourceProvider, SourceInput};
 use light_cljs::{EvalDiagnostic, EvalEngine, EvalOptions, EvalSession, UnhandledRejections};
 use std::{
@@ -36,7 +36,10 @@ pub const OPTIONS_HELP: &str =
   --deps             Resolve source roots from deps.edn (next to light-cljs.edn
                      when configured, or in the current directory otherwise)
   --deps-file PATH   Resolve source roots from PATH instead of deps.edn
-  --no-deps          Disable :deps true from light-cljs.edn
+  --deps-alias ALIAS Apply root alias ALIAS (:extra-paths, :extra-deps,
+                     :override-deps) from deps.edn (repeatable, in order;
+                     implies --deps and replaces :deps :aliases)
+  --no-deps          Disable :deps from light-cljs.edn
   --engine NAME      JavaScript engine for the session (v8)
   --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)
   --stack-limit N    JavaScript stack bytes (1048576)
@@ -373,7 +376,7 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
     if !options.roots.is_empty() {
         if options.deps.is_enabled_explicitly() {
             let start = std::env::current_dir()?;
-            let activation = select_activation(false, &options.deps, &start);
+            let activation = select_activation(&DepsConfig::disabled(), &options.deps, &start);
             let (merged, _) =
                 resolve_and_merge_roots(std::mem::take(&mut options.roots), &activation)?;
             options.roots = merged;
@@ -393,11 +396,11 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
                     _ => Vec::new(),
                 };
             let activation =
-                select_activation(file.deps_enabled(), &options.deps, file.project_dir());
+                select_activation(&file.deps_config(), &options.deps, file.project_dir());
             let (merged, _) = resolve_and_merge_roots(project_roots, &activation)?;
             options.roots = merged;
         } else if options.deps.is_enabled_explicitly() {
-            let activation = select_activation(false, &options.deps, &start);
+            let activation = select_activation(&DepsConfig::disabled(), &options.deps, &start);
             let (merged, _) = resolve_and_merge_roots(Vec::new(), &activation)?;
             options.roots = merged;
         }

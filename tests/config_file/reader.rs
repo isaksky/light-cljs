@@ -109,7 +109,7 @@ fn error_rows() -> Vec<(String, String)> {
     row(
         app(":zzz 1"),
         "light-cljs.edn:7:4: unknown key :zzz in build :app; the keys here are :autorun, \
-         :build-options, :closure-defines, :compiler-options, :config, :dev, :devtools, :esbuild, :modules, \
+         :build-options, :closure-defines, :compiler-options, :config, :deps, :dev, :devtools, :esbuild, :modules, \
          :ns-regexp, :output-dir, :release, :target",
     );
     row(
@@ -158,11 +158,19 @@ fn error_rows() -> Vec<(String, String)> {
     );
     row(
         top(":deps :yes"),
-        "light-cljs.edn:2:8: :deps must be true or false, got :yes",
+        "light-cljs.edn:2:8: :deps must be true, false or a map such as {:aliases [:dev]}, got :yes",
     );
     row(
-        top(":deps {:aliases [:dev]}"),
-        "light-cljs.edn:2:8: :deps must be true or false, got {:aliases [:dev]}",
+        top(":deps {:unknown 1}"),
+        "light-cljs.edn:2:9: unknown key :unknown in :deps; the keys here are :aliases",
+    );
+    row(
+        top(":deps {:aliases :dev}"),
+        "light-cljs.edn:2:18: :aliases of :deps must be a vector of alias keywords, such as [:dev], got :dev",
+    );
+    row(
+        top(":deps {:aliases [\"dev\"]}"),
+        "light-cljs.edn:2:19: each of :aliases of :deps must be an alias keyword, such as :dev, got \"dev\"",
     );
     row(
         top(":dev-http {8080 \"public\"}"),
@@ -308,8 +316,8 @@ fn error_rows() -> Vec<(String, String)> {
          shadow-cljs",
     );
     row(
-        app(":deps true"),
-        "light-cljs.edn:7:4: :deps in build :app is a top-level key, as in shadow-cljs",
+        app(":deps {:aliases [\"test\"]}"),
+        "light-cljs.edn:7:21: each of :aliases of :deps of build :app must be an alias keyword, such as :dev, got \"test\"",
     );
     row(
         app(":optimizations :advanced"),
