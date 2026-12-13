@@ -2,11 +2,14 @@
 //! precedence, and consistent source-root merging across CLI commands.
 
 use std::{
+    any::Any,
     ffi::OsString,
     fs,
     io::{BufRead, BufReader, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::mpsc::{Receiver, RecvTimeoutError, channel},
     time::{Duration, Instant},
 };
 
@@ -998,14 +1001,35 @@ fn buildless_cli_activation_works_without_light_cljs_edn() {
 // ---------------------------------------------------------------------------
 // 7. Watch + connected cljs-repl + config reload
 
+const WATCH_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct WatchProcess {
     child: Child,
-    stderr: BufReader<std::process::ChildStderr>,
+    lines: Receiver<String>,
+    seen: Vec<String>,
 }
 
 impl WatchProcess {
+    fn from_child(mut child: Child) -> Self {
+        let stderr = child.stderr.take().expect("stderr pipe");
+        let (send, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            seen: Vec::new(),
+        }
+    }
+
     fn spawn(dir: &Path, args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        let child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args(args)
             .current_dir(dir)
             .env_remove("LIGHT_CLJS")
@@ -1014,40 +1038,232 @@ impl WatchProcess {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn watch");
-        let stderr = BufReader::new(child.stderr.take().expect("stderr pipe"));
-        Self { child, stderr }
+        Self::from_child(child)
     }
 
     fn wait_for(&mut self, needle: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut seen = Vec::new();
+        self.wait_for_within(needle, WATCH_WAIT_TIMEOUT)
+    }
+
+    fn wait_for_within(&mut self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
         loop {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {needle:?}; saw:\n{}",
-                seen.join("\n")
-            );
-            let mut line = String::new();
-            let n = self.stderr.read_line(&mut line).expect("read stderr");
-            assert!(
-                n > 0,
-                "watch exited before {needle:?}; saw:\n{}",
-                seen.join("\n")
-            );
-            let trimmed = line.trim_end().to_owned();
-            let matched = trimmed.contains(needle);
-            seen.push(trimmed.clone());
-            if matched {
-                return trimmed;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.stop();
+                panic!(
+                    "timed out after {timeout:?} waiting for {needle:?}; saw:\n{}",
+                    self.seen.join("\n")
+                );
+            }
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) => {
+                    let trimmed = line.trim_end().to_owned();
+                    let matched = trimmed.contains(needle);
+                    self.seen.push(trimmed.clone());
+                    if matched {
+                        return trimmed;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.stop();
+                    panic!(
+                        "timed out after {timeout:?} waiting for {needle:?}; saw:\n{}",
+                        self.seen.join("\n")
+                    );
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.stop();
+                    panic!(
+                        "watch exited before {needle:?}; saw:\n{}",
+                        self.seen.join("\n")
+                    );
+                }
             }
         }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 impl Drop for WatchProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
+    }
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "<non-string panic>".to_owned()
+    }
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run kill -0")
+        .success()
+}
+
+fn spawn_node_stderr_script(script: &str) -> WatchProcess {
+    let child = Command::new("node")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node child");
+    WatchProcess::from_child(child)
+}
+
+#[test]
+fn watch_process_wait_for_bounds_silent_and_missing_event_children_and_reaps_them() {
+    let deadline = Duration::from_millis(250);
+    let upper_bound = Duration::from_secs(5);
+
+    // 1) A live, completely silent child must fail within the helper deadline and get killed/reaped.
+    {
+        let mut watch = spawn_node_stderr_script("setTimeout(() => {}, 60000);");
+        let pid = watch.child.id();
+        let started = Instant::now();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            watch.wait_for_within("never-emitted", deadline);
+        }))
+        .expect_err("silent live child must time out");
+        let elapsed = started.elapsed();
+        let msg = panic_message(err);
+        assert!(
+            elapsed < upper_bound,
+            "silent child waited {elapsed:?}, exceeding bound {upper_bound:?}"
+        );
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains("never-emitted"), "{msg}");
+        assert!(
+            watch.child.try_wait().expect("try_wait").is_some(),
+            "silent child must be killed and reaped on timeout"
+        );
+        drop(watch);
+        #[cfg(unix)]
+        assert!(
+            !process_exists(pid),
+            "silent child pid {pid} still exists after timeout cleanup"
+        );
+    }
+
+    // 2) A live child emitting unrelated lines faster than the deadline must still fail at the
+    //    remaining deadline, report lines already seen, and get killed/reaped.
+    {
+        let mut watch = spawn_node_stderr_script(
+            "console.error('line-1\\nline-2'); setInterval(() => console.error('tick'), 40);",
+        );
+        let pid = watch.child.id();
+        assert_eq!(watch.wait_for("line-1"), "line-1");
+        let started = Instant::now();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            watch.wait_for_within("expected-event", deadline);
+        }))
+        .expect_err("chatty child omitting expected event must time out");
+        let elapsed = started.elapsed();
+        let msg = panic_message(err);
+        assert!(
+            elapsed < upper_bound,
+            "chatty child waited {elapsed:?}, exceeding bound {upper_bound:?}"
+        );
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains("expected-event"), "{msg}");
+        assert!(msg.contains("line-1"), "{msg}");
+        assert!(msg.contains("line-2"), "{msg}");
+        assert!(
+            watch.child.try_wait().expect("try_wait").is_some(),
+            "chatty child must be killed and reaped on timeout"
+        );
+        drop(watch);
+        #[cfg(unix)]
+        assert!(
+            !process_exists(pid),
+            "chatty child pid {pid} still exists after timeout cleanup"
+        );
+    }
+
+    // 3) A live `light-cljs watch` that omits the expected event must fail within the helper
+    //    deadline, report the lines already seen (including initial build output), and get reaped.
+    {
+        let (_dir, app) = setup_workspace("watch-timeout");
+        let mut watch = WatchProcess::spawn(
+            &app,
+            &[
+                "watch",
+                "--init-fn",
+                "app.main/init",
+                "--deps",
+                "--out-dir",
+                "out/flag-watch",
+                "--poll-ms",
+                "50",
+            ],
+        );
+        let pid = watch.child.id();
+        let built = watch.wait_for("built app.main");
+        let started = Instant::now();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            watch.wait_for_within("recompiled leaf.core", deadline);
+        }))
+        .expect_err("watch omitting expected event must time out");
+        let elapsed = started.elapsed();
+        let msg = panic_message(err);
+        assert!(
+            elapsed < upper_bound,
+            "watch waited {elapsed:?}, exceeding bound {upper_bound:?}"
+        );
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains("recompiled leaf.core"), "{msg}");
+        assert!(msg.contains(&built), "{msg}");
+        assert!(
+            watch.child.try_wait().expect("try_wait").is_some(),
+            "watch child must be killed and reaped on timeout"
+        );
+        drop(watch);
+        #[cfg(unix)]
+        assert!(
+            !process_exists(pid),
+            "watch child pid {pid} still exists after timeout cleanup"
+        );
+    }
+
+    // 4) A child that exits before emitting the expected line reports seen lines and gets reaped.
+    {
+        let mut watch =
+            spawn_node_stderr_script("console.error('about-to-exit'); process.exit(1);");
+        let pid = watch.child.id();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            watch.wait_for_within("never-emitted", upper_bound);
+        }))
+        .expect_err("exiting child must fail wait_for");
+        let msg = panic_message(err);
+        assert!(msg.contains("watch exited before"), "{msg}");
+        assert!(msg.contains("never-emitted"), "{msg}");
+        assert!(msg.contains("about-to-exit"), "{msg}");
+        assert!(
+            watch.child.try_wait().expect("try_wait").is_some(),
+            "exited child must be reaped on disconnect"
+        );
+        drop(watch);
+        #[cfg(unix)]
+        assert!(
+            !process_exists(pid),
+            "exited child pid {pid} still exists after cleanup"
+        );
     }
 }
 
