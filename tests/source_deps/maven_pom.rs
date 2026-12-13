@@ -2627,3 +2627,236 @@ fn rejects_exponential_acyclic_property_expansion_with_bounded_error() {
     assert_eq!(effective.dependencies.len(), 1);
     assert_eq!(effective.dependencies[0].version, "2.4.6");
 }
+
+#[test]
+fn rejects_interpolation_limits_on_skipped_dependency_paths() {
+    let dir = TempDir::new("pom-bounded-interpolation-skipped");
+    let m2_dir = dir.join("m2");
+    let cache_dir = dir.join("cache");
+    let maven_resolver = MavenResolver::new(&cache_dir)
+        .with_m2_repo(&m2_dir)
+        .with_repositories(vec![]);
+    let mut fetcher = MavenPomFetcher::new(&maven_resolver);
+    let mut pom_resolver = PomResolver::new();
+
+    // 257 references to an empty property exceed MAX_INTERPOLATION_EXPANSIONS (256)
+    // while keeping the input small and bounded (2056 bytes).
+    let over_limit = "${empty}".repeat(257);
+
+    // 1. Skipped infrastructure dependency (`org.clojure/clojure`) direct `<version>`
+    //    must still surface PropertyExpansionLimitExceeded instead of swallowing it.
+    install_m2_pom(
+        &m2_dir,
+        "acme/skip-infra-direct-version",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>skip-infra-direct-version</artifactId><version>1.0.0</version>
+  <properties><empty></empty></properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.clojure</groupId><artifactId>clojure</artifactId>
+      <version>{over_limit}1.12.0</version>
+    </dependency>
+  </dependencies>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(
+            &mut fetcher,
+            &lib("acme/skip-infra-direct-version"),
+            "1.0.0",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, reason, .. }
+                if field == "<dependency><version>" && reason.contains("expansion count")
+        ),
+        "expected PropertyExpansionLimitExceeded for skipped infrastructure direct version, got {err:?}"
+    );
+
+    // 2. Skipped infrastructure dependency (`org.clojure/clojure`) managed `<version>`
+    //    must surface PropertyExpansionLimitExceeded immediately during dependency
+    //    evaluation rather than being swallowed until a later dependency fails.
+    install_m2_pom(
+        &m2_dir,
+        "acme/skip-infra-managed-version",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>skip-infra-managed-version</artifactId><version>1.0.0</version>
+  <properties><empty></empty></properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.clojure</groupId><artifactId>clojure</artifactId>
+        <version>{over_limit}1.12.0</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.clojure</groupId><artifactId>clojure</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>acme</groupId><artifactId>later-unresolved</artifactId>
+    </dependency>
+  </dependencies>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(
+            &mut fetcher,
+            &lib("acme/skip-infra-managed-version"),
+            "1.0.0",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, reason, .. }
+                if field == "<dependencyManagement><version>" && reason.contains("expansion count")
+        ),
+        "expected PropertyExpansionLimitExceeded for skipped infrastructure managed version, got {err:?}"
+    );
+
+    // 3. Omitted optional dependency `<type>` must surface PropertyExpansionLimitExceeded
+    //    instead of deferring it until active-edge evaluation (which never runs).
+    install_m2_pom(
+        &m2_dir,
+        "acme/omitted-optional-type",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>omitted-optional-type</artifactId><version>1.0.0</version>
+  <properties><empty></empty></properties>
+  <dependencies>
+    <dependency>
+      <groupId>acme</groupId><artifactId>opt-dep</artifactId><version>1.0.0</version>
+      <type>{over_limit}jar</type>
+      <optional>true</optional>
+    </dependency>
+  </dependencies>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/omitted-optional-type"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, reason, .. }
+                if field == "<dependency><type>" && reason.contains("expansion count")
+        ),
+        "expected PropertyExpansionLimitExceeded for omitted optional dependency <type>, got {err:?}"
+    );
+
+    // 4. Omitted test-scope dependency `<classifier>` must surface
+    //    PropertyExpansionLimitExceeded instead of deferring it.
+    install_m2_pom(
+        &m2_dir,
+        "acme/omitted-test-classifier",
+        "1.0.0",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>omitted-test-classifier</artifactId><version>1.0.0</version>
+  <properties><empty></empty></properties>
+  <dependencies>
+    <dependency>
+      <groupId>acme</groupId><artifactId>test-dep</artifactId><version>1.0.0</version>
+      <classifier>{over_limit}sources</classifier>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>"#
+        ),
+    );
+    let err = pom_resolver
+        .resolve(&mut fetcher, &lib("acme/omitted-test-classifier"), "1.0.0")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            PomErrorKind::PropertyExpansionLimitExceeded { field, reason, .. }
+                if field == "<dependency><classifier>" && reason.contains("expansion count")
+        ),
+        "expected PropertyExpansionLimitExceeded for omitted test-scope dependency <classifier>, got {err:?}"
+    );
+
+    // 5. Ordinary unresolved properties on those same skipped/omitted paths must still
+    //    be swallowed or deferred so normal POM resolution succeeds.
+    install_m2_pom(
+        &m2_dir,
+        "acme/skipped-unresolved-control",
+        "1.0.0",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>acme</groupId><artifactId>skipped-unresolved-control</artifactId><version>1.0.0</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.clojure</groupId><artifactId>clojurescript</artifactId>
+        <version>${missing.cljs.managed.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.clojure</groupId><artifactId>clojure</artifactId>
+      <version>${missing.clojure.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.clojure</groupId><artifactId>clojurescript</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>acme</groupId><artifactId>opt-dep</artifactId><version>1.0.0</version>
+      <type>${missing.opt.type}</type>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>acme</groupId><artifactId>test-dep</artifactId><version>1.0.0</version>
+      <classifier>${missing.test.classifier}</classifier>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>acme</groupId><artifactId>active-leaf</artifactId><version>1.0.0</version>
+    </dependency>
+  </dependencies>
+</project>"#,
+    );
+    let effective = pom_resolver
+        .resolve(
+            &mut fetcher,
+            &lib("acme/skipped-unresolved-control"),
+            "1.0.0",
+        )
+        .expect("ordinary unresolved metadata on skipped/omitted dependencies should be accepted");
+    assert_eq!(effective.dependencies.len(), 1);
+    assert_eq!(effective.dependencies[0].library, lib("acme/active-leaf"));
+    assert_eq!(effective.dependencies[0].version, "1.0.0");
+    assert_eq!(effective.skipped_infrastructure.len(), 2);
+    assert_eq!(
+        effective.skipped_infrastructure[0].library,
+        lib("org.clojure/clojure")
+    );
+    assert_eq!(effective.skipped_infrastructure[0].version, None);
+    assert_eq!(
+        effective.skipped_infrastructure[1].library,
+        lib("org.clojure/clojurescript")
+    );
+    assert_eq!(effective.skipped_infrastructure[1].version, None);
+}
