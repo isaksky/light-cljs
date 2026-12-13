@@ -369,16 +369,29 @@ pub(crate) fn run(
         let mut builds = Vec::with_capacity(settings.len());
         let mut names = Vec::with_capacity(settings.len());
         let mut running = Vec::with_capacity(settings.len());
+        let mut running_roots = Vec::with_capacity(settings.len());
         for (settings, (namespace, _, compile, test)) in settings.iter().zip(translated) {
-            builds.push(
-                watch_options(&file, settings, namespace, compile, test, &flags)
-                    .map_err(|error| failure(words, error))?,
-            );
+            let options = watch_options(&file, settings, namespace, compile, test, &flags)
+                .map_err(|error| failure(words, error))?;
+            running_roots.push(crate::dev_watch::canonicalize_roots_lossy(&options.roots));
+            builds.push(options);
             names.push(settings.name().to_owned());
             running.push(effective(&file, settings, &merges, &flags));
         }
+        let resolved_refs: Vec<Option<&ResolvedDependencies>> =
+            resolved_deps.iter().map(Option::as_ref).collect();
+        let deps_state = crate::dev_watch::DepsWatchState::from_resolved(&resolved_refs);
         let text = file.source().to_owned();
-        let config = config_watch(path, names.clone(), running, text, merges, flags);
+        let config = config_watch(
+            path,
+            names.clone(),
+            running,
+            running_roots,
+            deps_state,
+            text,
+            merges,
+            flags,
+        );
         // An error names its build, or every build for the server's.
         return crate::dev_watch::run_builds(builds, Some(config)).map_err(|(build, error)| {
             let named = match build {
@@ -1828,20 +1841,29 @@ fn effective(
 ///   settings, under the same flags: a top-level setting, every build;
 /// - otherwise (a comment, the section of a build not watched) nothing
 ///   happens.
+#[allow(clippy::too_many_arguments)]
 fn config_watch(
     path: PathBuf,
     names: Vec<String>,
     mut running: Vec<BuildSettings>,
+    mut running_roots: Vec<Vec<PathBuf>>,
+    mut deps_state: crate::dev_watch::DepsWatchState,
     text: String,
     merges: Vec<ConfigMerge>,
     flags: CommandFlags,
 ) -> crate::dev_watch::ConfigWatch {
-    use crate::dev_watch::Reread;
+    use crate::dev_watch::{Reread, canonicalize_roots_lossy, stamp, stamped_text};
     use light_cljs::dev_server::Diagnostic;
-    let watched = path.clone();
+    // The configuration file's stamp at the last poll; none before the first
+    // poll, which reads the file in case it was saved since it was read.
+    let mut config_stamp = None;
     // The text last read, valid or not, so that a save that leaves it as it
     // was reads nothing again.
     let mut last = Some(text);
+    // Whether the previous dependency reread failed, so a subsequent fix that
+    // restores the previous root list still restarts affected builds to clear
+    // any error overlay.
+    let mut last_deps_error = false;
     let located = |error: light_cljs::config_file::ConfigFileError| {
         let diagnostic = Diagnostic {
             message: error.message.clone(),
@@ -1851,38 +1873,67 @@ fn config_watch(
         };
         Reread::Invalid(error.to_string(), diagnostic)
     };
-    let plain = |message: String| {
+    let plain = |message: String, file: Option<PathBuf>| {
         let diagnostic = Diagnostic {
             message: message.clone(),
-            file: None,
+            file: file.map(|p| p.display().to_string()),
             line: None,
             column: None,
         };
         Reread::Invalid(message, diagnostic)
     };
-    let reread = move |read: std::io::Result<String>| {
-        let environment = |name: &str| std::env::var(name).ok();
-        let text = read.as_ref().ok();
-        if text == last.as_ref() {
-            return Reread::Unchanged;
+    let poll = move || {
+        let now = stamp(&path);
+        let config_read = (config_stamp != Some(now))
+            .then(|| stamped_text(&path, now))
+            .flatten();
+        if config_read.is_some() {
+            config_stamp = Some(now);
         }
-        last = text.cloned();
-        let file = match read {
-            Ok(text) => ConfigFile::from_source(&path, text, &environment),
-            Err(_) => ConfigFile::read(&path, &environment),
+        let deps_change = deps_state.poll();
+        if config_read.is_none() && !deps_change.any() {
+            return None;
+        }
+        let config_text_changed = match &config_read {
+            Some(read) => {
+                let text = read.as_ref().ok();
+                if text == last.as_ref() {
+                    false
+                } else {
+                    last = text.cloned();
+                    true
+                }
+            }
+            None => false,
+        };
+        if !config_text_changed && !deps_change.any() {
+            return Some(Reread::Unchanged);
+        }
+
+        let environment = |name: &str| std::env::var(name).ok();
+        let file = match config_read {
+            Some(Ok(text)) => ConfigFile::from_source(&path, text, &environment),
+            Some(Err(_)) => ConfigFile::read(&path, &environment),
+            None => match &last {
+                Some(text) => ConfigFile::from_source(&path, text.clone(), &environment),
+                None => ConfigFile::read(&path, &environment),
+            },
         };
         let file = match file {
             Ok(file) => file,
-            Err(error) => return located(error),
+            Err(error) => return Some(located(error)),
         };
         let mut settings = Vec::with_capacity(names.len());
         for name in &names {
             let Some(build) = file.find_build(name) else {
-                return plain(format!(
-                    "{} defines no build :{name}; the build keeps its settings until it does, \
-                     and its builds are {}",
-                    path.display(),
-                    defined(&file)
+                return Some(plain(
+                    format!(
+                        "{} defines no build :{name}; the build keeps its settings until it does, \
+                         and its builds are {}",
+                        path.display(),
+                        defined(&file)
+                    ),
+                    None,
                 ));
             };
             let merged = if flags.replaces_directories() {
@@ -1892,21 +1943,38 @@ fn config_watch(
             };
             match merged {
                 Ok(merged) => settings.push(merged),
-                Err(error) => return located(error),
+                Err(error) => return Some(located(error)),
             }
         }
         if let Err(error) = file.check_outputs(&settings, &merges) {
-            return located(error);
+            return Some(located(error));
         }
         let activations = match resolve_build_activations(&file, &settings, &flags) {
             Ok(activations) => activations,
-            Err(message) => return plain(message),
+            Err(message) => return Some(plain(message, None)),
         };
         let resolved_deps = match resolve_activations(&activations) {
             Ok(deps) => deps,
-            Err(error) => return plain(error.to_string()),
+            Err(error) => {
+                last_deps_error = true;
+                let message = if let Some(missing) = deps_change.missing_roots.first() {
+                    format!(
+                        "cached dependency root {} is missing ({error}); restore the dependency \
+                         cache or restart the watch",
+                        missing.display()
+                    )
+                } else {
+                    error.to_string()
+                };
+                return Some(plain(message, deps_change.changed_manifest.clone()));
+            }
         };
+        let resolved_refs: Vec<Option<&ResolvedDependencies>> =
+            resolved_deps.iter().map(Option::as_ref).collect();
+        deps_state.update_from_resolved(&resolved_refs);
+
         let mut options = Vec::with_capacity(settings.len());
+        let mut next_roots = Vec::with_capacity(settings.len());
         for (settings, deps) in settings.iter().zip(&resolved_deps) {
             let resolved_roots: &[PathBuf] = deps
                 .as_ref()
@@ -1929,8 +1997,11 @@ fn config_watch(
                 watch_options(&file, settings, namespace, compile, test, &flags)
             })();
             match translated {
-                Ok(translated) => options.push(translated),
-                Err(message) => return plain(message),
+                Ok(translated) => {
+                    next_roots.push(canonicalize_roots_lossy(&translated.roots));
+                    options.push(translated);
+                }
+                Err(message) => return Some(plain(message, None)),
             }
         }
         let next = settings
@@ -1942,7 +2013,11 @@ fn config_watch(
             .zip(&next)
             .map(|(running, next)| running.changed(next))
             .collect::<Vec<_>>();
+        let previous_roots = std::mem::replace(&mut running_roots, next_roots);
         running = next;
+        let recovered_from_error = std::mem::take(&mut last_deps_error);
+        let root_event =
+            !deps_change.missing_roots.is_empty() || !deps_change.restored_roots.is_empty();
         let held = |setting: &Setting| HELD.iter().any(|(_, slots)| slots.contains(setting));
         // The held settings are the top level's, the same for every build:
         // each is reported once.
@@ -1958,25 +2033,59 @@ fn config_watch(
             }
         }
         let mut restarts = Vec::new();
-        for (index, (changed, options)) in changed.iter().zip(options).enumerate() {
-            if changed.iter().all(held) {
+        for (index, ((changed, options), deps)) in
+            changed.iter().zip(options).zip(&resolved_deps).enumerate()
+        {
+            let settings_changed = !changed.iter().all(held);
+            let roots_changed = running_roots[index] != previous_roots[index];
+            let build_root_recovered = deps.as_ref().is_some_and(|resolved| {
+                let watch_roots = resolved.watch_inputs().dependency_roots;
+                deps_change
+                    .missing_roots
+                    .iter()
+                    .chain(&deps_change.restored_roots)
+                    .any(|root| watch_roots.contains(root))
+            }) || (recovered_from_error && deps.is_some());
+            if !settings_changed && !roots_changed && !build_root_recovered {
                 continue;
             }
-            eprintln!(
-                "light-cljs: {FILE_NAME} changed the settings of :{}; restarting the build",
-                names[index]
-            );
+            if settings_changed {
+                eprintln!(
+                    "light-cljs: {FILE_NAME} changed the settings of :{}; restarting the build",
+                    names[index]
+                );
+            } else if build_root_recovered && !deps_change.missing_roots.is_empty() {
+                eprintln!(
+                    "light-cljs: dependency root {} was restored by re-resolution for :{}; \
+                     restarting the build",
+                    deps_change.missing_roots[0].display(),
+                    names[index]
+                );
+            } else if let Some(manifest) = &deps_change.changed_manifest {
+                eprintln!(
+                    "light-cljs: {} changed the dependencies of :{}; restarting the build",
+                    manifest.display(),
+                    names[index]
+                );
+            } else {
+                eprintln!(
+                    "light-cljs: dependencies of :{} changed; restarting the build",
+                    names[index]
+                );
+            }
             restarts.push((index, Box::new(options)));
         }
         if restarts.is_empty() {
-            Reread::Unchanged
+            Some(Reread::Unchanged)
         } else {
-            Reread::Restart(restarts)
+            Some(Reread::Restart {
+                restarts,
+                force_rescan: root_event || recovered_from_error,
+            })
         }
     };
     crate::dev_watch::ConfigWatch {
-        path: watched,
-        reread: Box::new(reread),
+        poll: Box::new(poll),
     }
 }
 

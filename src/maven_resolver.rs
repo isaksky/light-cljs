@@ -872,6 +872,10 @@ impl MavenResolver {
         &self.repositories
     }
 
+    pub fn extract_limits(&self) -> ExtractLimits {
+        self.extract_limits
+    }
+
     /// Compute the deterministic path in the isolated cache for `(library, version, kind)`.
     pub fn cached_artifact_path(
         &self,

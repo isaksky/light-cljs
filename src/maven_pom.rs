@@ -576,6 +576,17 @@ impl PomResolver {
         self.resolve_inner(&mut fetcher, &coord, Some(fetched), &mut active_boms, 0)
     }
 
+    pub(crate) fn loaded_pom_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .raw_cache
+            .values()
+            .filter_map(|(_, path)| path.clone())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     fn load_raw<F: PomFetcher>(
         &mut self,
         fetcher: &mut F,
