@@ -52,6 +52,7 @@ pub mod inference;
 pub mod inlining;
 mod js_syntax;
 mod layered;
+pub mod library_manifest;
 mod name_index;
 mod program_fragment;
 mod rta;
