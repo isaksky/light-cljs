@@ -1851,7 +1851,12 @@ fn validate_pom_xml(text: &str) -> Result<(), String> {
     }
 
     let (root_name, root_self_closing) = scanner.parse_start_tag(has_doctype)?;
-    if root_name != "project" {
+    let root_local_name = match root_name.split_once(':') {
+        Some((prefix, local)) if !prefix.is_empty() && !local.contains(':') => local,
+        None => root_name,
+        _ => "",
+    };
+    if root_local_name != "project" {
         return Err(format!(
             "POM XML root element must be <project>, found <{root_name}>"
         ));
