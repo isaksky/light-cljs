@@ -17,7 +17,7 @@ use light_cljs::{
     },
     deps_tree::DepsInspectionReport,
     git_resolver::DEPS_CACHE_ENV,
-    library_manifest::LibraryName,
+    library_manifest::{GitCoordinate, LibraryName},
     maven_resolver::{
         M2_REPO_ENV, MavenResolver, maven_jar_relative_path, maven_pom_relative_path,
     },
@@ -602,8 +602,11 @@ impl MetadataProvider for FakeProvider {
         coordinate: &ResolvedCoordinate,
     ) -> Result<CoordinateMetadata, Self::Error> {
         self.entries
-            .get(&(library.clone(), coordinate.clone()))
-            .cloned()
+            .iter()
+            .find(|((entry_lib, entry_coord), _)| {
+                entry_lib == library && entry_coord.same_pin(coordinate)
+            })
+            .map(|(_, metadata)| metadata.clone())
             .ok_or_else(|| format!("missing fake metadata for {library} ({coordinate})"))
     }
 }
@@ -819,6 +822,561 @@ fn tree_tracks_per_path_and_wildcard_exclusions_across_repeated_diamonds() {
             if library == &lib("vendor/c")
                 && excluded_by == &ExclusionOrigin::RootDependency(lib("acme/b"))
     ));
+}
+
+fn collect_primary_counts(
+    nodes: &[DependencyTreeNode],
+    counts: &mut std::collections::BTreeMap<LibraryName, usize>,
+) {
+    for node in nodes {
+        if let DependencyTreeNode::Selected {
+            library,
+            repeated,
+            children,
+            ..
+        } = node
+        {
+            if !*repeated {
+                *counts.entry(library.clone()).or_insert(0) += 1;
+            }
+            collect_primary_counts(children, counts);
+        }
+    }
+}
+
+fn assert_primary_invariant(graph: &light_cljs::dependency_graph::ResolvedGraph) {
+    let mut counts = std::collections::BTreeMap::new();
+    collect_primary_counts(&graph.tree, &mut counts);
+    let expected: std::collections::BTreeMap<LibraryName, usize> = graph
+        .libraries
+        .iter()
+        .map(|entry| (entry.library.clone(), 1))
+        .collect();
+    assert_eq!(
+        counts, expected,
+        "every selected library must appear as a non-repeated primary node exactly once"
+    );
+}
+
+#[test]
+fn tree_preserves_deeper_exclusion_differences_across_repeated_branches() {
+    // Regression (Blocker 1): a excludes leaf, b excludes nothing, both reach
+    // shared -> mid -> leaf (and unrelated shared -> other). Under b/shared
+    // [repeated], mid [repeated] must be traversed so selected leaf appears as
+    // a primary node, while unrelated other is not duplicated.
+    let mut provider = FakeProvider::default();
+    provider.insert(
+        "acme/a",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/shared"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/b",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/shared"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/shared",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![
+            DependencyEdge::new(lib("acme/mid"), ResolvedCoordinate::maven("1.0.0")),
+            DependencyEdge::new(lib("acme/other"), ResolvedCoordinate::maven("1.0.0")),
+        ]),
+    );
+    provider.insert(
+        "acme/mid",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/leaf"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/leaf",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![]),
+    );
+    provider.insert(
+        "acme/other",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![]),
+    );
+
+    let root = RootSpec::new(vec![
+        DependencyEdge::new(lib("acme/a"), ResolvedCoordinate::maven("1.0.0"))
+            .with_exclusions([lib("acme/leaf")]),
+        DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0")),
+    ]);
+
+    let graph = resolve_graph(&root, &mut provider).expect("resolve deeper-exclusion graph");
+    assert!(graph.contains(&lib("acme/leaf")));
+    assert_primary_invariant(&graph);
+
+    // Under acme/a: shared (primary) -> mid (primary) -> leaf [excluded by root acme/a]
+    let DependencyTreeNode::Selected {
+        children: a_children,
+        ..
+    } = &graph.tree[0]
+    else {
+        panic!("expected acme/a");
+    };
+    let DependencyTreeNode::Selected {
+        repeated: shared_a_repeated,
+        children: shared_a_children,
+        ..
+    } = &a_children[0]
+    else {
+        panic!("expected acme/shared under acme/a");
+    };
+    assert!(!shared_a_repeated);
+    let DependencyTreeNode::Selected {
+        library: mid_a_lib,
+        repeated: mid_a_repeated,
+        children: mid_a_children,
+        ..
+    } = &shared_a_children[0]
+    else {
+        panic!("expected acme/mid under acme/a -> acme/shared");
+    };
+    assert_eq!(mid_a_lib, &lib("acme/mid"));
+    assert!(!mid_a_repeated);
+    assert!(matches!(
+        mid_a_children.as_slice(),
+        [DependencyTreeNode::Excluded { library, excluded_by, .. }]
+            if library == &lib("acme/leaf")
+                && excluded_by == &ExclusionOrigin::RootDependency(lib("acme/a"))
+    ));
+
+    // Under acme/b: shared [repeated] -> mid [repeated] -> leaf (primary), and no acme/other.
+    let DependencyTreeNode::Selected {
+        children: b_children,
+        ..
+    } = &graph.tree[1]
+    else {
+        panic!("expected acme/b");
+    };
+    let DependencyTreeNode::Selected {
+        repeated: shared_b_repeated,
+        children: shared_b_children,
+        ..
+    } = &b_children[0]
+    else {
+        panic!("expected acme/shared under acme/b");
+    };
+    assert!(*shared_b_repeated);
+    assert_eq!(
+        shared_b_children.len(),
+        1,
+        "only acme/mid should appear under b/shared, not unrelated acme/other: {shared_b_children:#?}"
+    );
+    let DependencyTreeNode::Selected {
+        library: mid_b_lib,
+        repeated: mid_b_repeated,
+        children: mid_b_children,
+        ..
+    } = &shared_b_children[0]
+    else {
+        panic!("expected acme/mid under acme/b -> acme/shared");
+    };
+    assert_eq!(mid_b_lib, &lib("acme/mid"));
+    assert!(*mid_b_repeated);
+    assert!(matches!(
+        mid_b_children.as_slice(),
+        [DependencyTreeNode::Selected { library, repeated: false, children, .. }]
+            if library == &lib("acme/leaf") && children.is_empty()
+    ));
+
+    // Reverse direction: a excludes nothing, b excludes deeper leaf.
+    let root_rev = RootSpec::new(vec![
+        DependencyEdge::new(lib("acme/a"), ResolvedCoordinate::maven("1.0.0")),
+        DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0"))
+            .with_exclusions([lib("acme/leaf")]),
+    ]);
+    let graph_rev = resolve_graph(&root_rev, &mut provider).expect("resolve reversed deeper graph");
+    assert_primary_invariant(&graph_rev);
+    let DependencyTreeNode::Selected {
+        children: b_rev_children,
+        ..
+    } = &graph_rev.tree[1]
+    else {
+        panic!("expected acme/b in reversed graph");
+    };
+    let DependencyTreeNode::Selected {
+        repeated: true,
+        children: shared_b_rev_children,
+        ..
+    } = &b_rev_children[0]
+    else {
+        panic!("expected repeated acme/shared under acme/b");
+    };
+    assert_eq!(shared_b_rev_children.len(), 1);
+    let DependencyTreeNode::Selected {
+        library: mid_rev_lib,
+        repeated: true,
+        children: mid_rev_children,
+        ..
+    } = &shared_b_rev_children[0]
+    else {
+        panic!("expected repeated acme/mid under reversed b/shared");
+    };
+    assert_eq!(mid_rev_lib, &lib("acme/mid"));
+    assert!(matches!(
+        mid_rev_children.as_slice(),
+        [DependencyTreeNode::Excluded { library, excluded_by, .. }]
+            if library == &lib("acme/leaf")
+                && excluded_by == &ExclusionOrigin::RootDependency(lib("acme/b"))
+    ));
+
+    // Depth-asymmetric 3-branch diamond:
+    //   a -> p1 -> p2 -> shared (depth 4, no exclusions)
+    //   b (excludes leaf) -> shared (depth 2, primary for shared & mid)
+    //   c -> q1 -> shared (depth 3, no exclusions, primary for leaf)
+    provider.insert(
+        "acme/a2",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/p1"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/p1",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/p2"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/p2",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/shared"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/c",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/q1"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/q1",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/shared"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    let root_asym = RootSpec::new(vec![
+        DependencyEdge::new(lib("acme/a2"), ResolvedCoordinate::maven("1.0.0")),
+        DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0"))
+            .with_exclusions([lib("acme/leaf")]),
+        DependencyEdge::new(lib("acme/c"), ResolvedCoordinate::maven("1.0.0")),
+    ]);
+    let graph_asym = resolve_graph(&root_asym, &mut provider).expect("resolve asymmetric diamond");
+    assert_primary_invariant(&graph_asym);
+
+    // Deeper unlock when leaf's primary path is via a separate root c -> leaf:
+    // b -> shared [repeated] -> mid [repeated] -> leaf [repeated] still shows
+    // the unlocked edge, while a third identical branch d -> shared [repeated]
+    // does not duplicate it again.
+    provider.insert(
+        "acme/c_leaf",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/leaf"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    provider.insert(
+        "acme/d",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/shared"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    let root_ext_primary = RootSpec::new(vec![
+        DependencyEdge::new(lib("acme/a"), ResolvedCoordinate::maven("1.0.0"))
+            .with_exclusions([lib("acme/leaf")]),
+        DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0")),
+        DependencyEdge::new(lib("acme/c_leaf"), ResolvedCoordinate::maven("1.0.0")),
+        DependencyEdge::new(lib("acme/d"), ResolvedCoordinate::maven("1.0.0")),
+    ]);
+    let graph_ext =
+        resolve_graph(&root_ext_primary, &mut provider).expect("resolve external-primary unlock");
+    assert_primary_invariant(&graph_ext);
+    let DependencyTreeNode::Selected {
+        children: b_ext_children,
+        ..
+    } = &graph_ext.tree[1]
+    else {
+        panic!("expected acme/b");
+    };
+    let DependencyTreeNode::Selected {
+        repeated: true,
+        children: shared_b_ext_children,
+        ..
+    } = &b_ext_children[0]
+    else {
+        panic!("expected repeated acme/shared under acme/b");
+    };
+    assert_eq!(shared_b_ext_children.len(), 1);
+    let DependencyTreeNode::Selected {
+        library: mid_ext_lib,
+        repeated: true,
+        children: mid_ext_children,
+        ..
+    } = &shared_b_ext_children[0]
+    else {
+        panic!("expected repeated acme/mid under acme/b -> acme/shared");
+    };
+    assert_eq!(mid_ext_lib, &lib("acme/mid"));
+    assert!(matches!(
+        mid_ext_children.as_slice(),
+        [DependencyTreeNode::Selected { library, repeated: true, children, .. }]
+            if library == &lib("acme/leaf") && children.is_empty()
+    ));
+    let DependencyTreeNode::Selected {
+        children: d_ext_children,
+        ..
+    } = &graph_ext.tree[3]
+    else {
+        panic!("expected acme/d");
+    };
+    assert!(matches!(
+        d_ext_children.as_slice(),
+        [DependencyTreeNode::Selected { library, repeated: true, children, .. }]
+            if library == &lib("acme/shared") && children.is_empty()
+    ));
+
+    // Deep diamond ladder with deeper exclusion does not blow up exponentially.
+    let mut ladder_provider = FakeProvider::default();
+    let levels = 20usize;
+    for i in 0..levels {
+        let next_deps = if i + 1 == levels {
+            vec![DependencyEdge::new(
+                lib("acme/leaf"),
+                ResolvedCoordinate::maven("1.0.0"),
+            )]
+        } else {
+            vec![
+                DependencyEdge::new(
+                    lib(&format!("acme/l{}", i + 1)),
+                    ResolvedCoordinate::maven("1.0.0"),
+                ),
+                DependencyEdge::new(
+                    lib(&format!("acme/r{}", i + 1)),
+                    ResolvedCoordinate::maven("1.0.0"),
+                ),
+            ]
+        };
+        ladder_provider.insert(
+            &format!("acme/l{i}"),
+            ResolvedCoordinate::maven("1.0.0"),
+            CoordinateMetadata::new(next_deps.clone()),
+        );
+        ladder_provider.insert(
+            &format!("acme/r{i}"),
+            ResolvedCoordinate::maven("1.0.0"),
+            CoordinateMetadata::new(next_deps),
+        );
+    }
+    ladder_provider.insert(
+        "acme/shared",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![
+            DependencyEdge::new(lib("acme/l0"), ResolvedCoordinate::maven("1.0.0")),
+            DependencyEdge::new(lib("acme/r0"), ResolvedCoordinate::maven("1.0.0")),
+        ]),
+    );
+    ladder_provider.insert(
+        "acme/leaf",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![]),
+    );
+    ladder_provider.insert(
+        "acme/a",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/shared"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    ladder_provider.insert(
+        "acme/b",
+        ResolvedCoordinate::maven("1.0.0"),
+        CoordinateMetadata::new(vec![DependencyEdge::new(
+            lib("acme/shared"),
+            ResolvedCoordinate::maven("1.0.0"),
+        )]),
+    );
+    let ladder_root = RootSpec::new(vec![
+        DependencyEdge::new(lib("acme/a"), ResolvedCoordinate::maven("1.0.0"))
+            .with_exclusions([lib("acme/leaf")]),
+        DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0")),
+    ]);
+    let ladder_graph =
+        resolve_graph(&ladder_root, &mut ladder_provider).expect("resolve 20-level ladder");
+    assert_primary_invariant(&ladder_graph);
+
+    let ladder_root_rev = RootSpec::new(vec![
+        DependencyEdge::new(lib("acme/a"), ResolvedCoordinate::maven("1.0.0")),
+        DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0"))
+            .with_exclusions([lib("acme/leaf")]),
+    ]);
+    let ladder_graph_rev = resolve_graph(&ladder_root_rev, &mut ladder_provider)
+        .expect("resolve reversed 20-level ladder");
+    assert_primary_invariant(&ladder_graph_rev);
+}
+
+#[test]
+fn tree_matches_primary_paths_using_semantic_coordinate_identity() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let git_coord = |tag: Option<&str>, deps_root: Option<&str>| {
+        ResolvedCoordinate::git(GitCoordinate {
+            url: "https://example.com/shared.git".to_owned(),
+            sha: sha.to_owned(),
+            tag: tag.map(str::to_owned),
+            deps_root: deps_root.map(str::to_owned),
+        })
+    };
+
+    // Case 1: differing :git/tag annotations on the same pinned commit.
+    // Case 2: equivalent :deps/root spellings ("packages/shared" vs "./packages//shared/").
+    // Case 3: equivalent root-level :deps/root spellings (None vs Some("./")).
+    let cases = [
+        (
+            "differing git tags",
+            git_coord(Some("v1.0.0"), None),
+            git_coord(Some("v1.0.0-alias"), None),
+        ),
+        (
+            "equivalent subdir :deps/root spellings",
+            git_coord(None, Some("packages/shared")),
+            git_coord(None, Some("./packages//shared/")),
+        ),
+        (
+            "equivalent repo-root :deps/root spellings",
+            git_coord(Some("v1"), None),
+            git_coord(Some("v2"), Some("./")),
+        ),
+    ];
+
+    for (label, coord_a, coord_b) in cases {
+        let mut provider = FakeProvider::default();
+        provider.insert(
+            "acme/a",
+            ResolvedCoordinate::maven("1.0.0"),
+            CoordinateMetadata::new(vec![DependencyEdge::new(
+                lib("acme/shared"),
+                coord_a.clone(),
+            )]),
+        );
+        provider.insert(
+            "acme/b",
+            ResolvedCoordinate::maven("1.0.0"),
+            CoordinateMetadata::new(vec![DependencyEdge::new(
+                lib("acme/shared"),
+                coord_b.clone(),
+            )]),
+        );
+        provider.insert(
+            "acme/shared",
+            coord_a.clone(),
+            CoordinateMetadata::new(vec![DependencyEdge::new(
+                lib("acme/mid"),
+                ResolvedCoordinate::maven("1.0.0"),
+            )]),
+        );
+        provider.insert(
+            "acme/mid",
+            ResolvedCoordinate::maven("1.0.0"),
+            CoordinateMetadata::new(vec![DependencyEdge::new(
+                lib("acme/leaf"),
+                ResolvedCoordinate::maven("1.0.0"),
+            )]),
+        );
+        provider.insert(
+            "acme/leaf",
+            ResolvedCoordinate::maven("1.0.0"),
+            CoordinateMetadata::new(vec![]),
+        );
+
+        // Subcase A: a excludes mid, b allows shared -> mid -> leaf.
+        let root_excl_mid = RootSpec::new(vec![
+            DependencyEdge::new(lib("acme/a"), ResolvedCoordinate::maven("1.0.0"))
+                .with_exclusions([lib("acme/mid")]),
+            DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0")),
+        ]);
+        let graph = resolve_graph(&root_excl_mid, &mut provider)
+            .unwrap_or_else(|err| panic!("{label} (exclude mid): {err}"));
+        assert_primary_invariant(&graph);
+
+        let DependencyTreeNode::Selected {
+            children: b_children,
+            ..
+        } = &graph.tree[1]
+        else {
+            panic!("{label}: expected acme/b");
+        };
+        let DependencyTreeNode::Selected {
+            repeated: true,
+            overridden: false,
+            children: shared_b_children,
+            ..
+        } = &b_children[0]
+        else {
+            panic!("{label}: expected repeated non-overridden acme/shared under acme/b");
+        };
+        assert_eq!(
+            shared_b_children.len(),
+            1,
+            "{label}: {shared_b_children:#?}"
+        );
+        let DependencyTreeNode::Selected {
+            library: mid_lib,
+            repeated: mid_repeated,
+            children: mid_children,
+            ..
+        } = &shared_b_children[0]
+        else {
+            panic!("{label}: expected acme/mid under acme/b -> acme/shared");
+        };
+        assert_eq!(mid_lib, &lib("acme/mid"), "{label}");
+        assert!(
+            !mid_repeated,
+            "{label}: acme/mid must be primary under b/shared, not repeated"
+        );
+        assert!(
+            matches!(
+                mid_children.as_slice(),
+                [DependencyTreeNode::Selected { library, repeated: false, children, .. }]
+                    if library == &lib("acme/leaf") && children.is_empty()
+            ),
+            "{label}: expected primary acme/leaf under acme/mid, got {mid_children:#?}"
+        );
+
+        // Subcase B (combined with Blocker 1): a excludes leaf, b allows shared -> mid -> leaf.
+        let root_excl_leaf = RootSpec::new(vec![
+            DependencyEdge::new(lib("acme/a"), ResolvedCoordinate::maven("1.0.0"))
+                .with_exclusions([lib("acme/leaf")]),
+            DependencyEdge::new(lib("acme/b"), ResolvedCoordinate::maven("1.0.0")),
+        ]);
+        let graph_leaf = resolve_graph(&root_excl_leaf, &mut provider)
+            .unwrap_or_else(|err| panic!("{label} (exclude leaf): {err}"));
+        assert_primary_invariant(&graph_leaf);
+    }
 }
 
 // ---------------------------------------------------------------------------

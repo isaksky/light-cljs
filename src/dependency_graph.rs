@@ -11,7 +11,7 @@
 //!   and cycles created by canonical local directories.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
 };
@@ -1035,6 +1035,10 @@ pub fn resolve_graph<P: MetadataProvider>(
                     .into());
                 }
 
+                if let Some(last) = next_via.last_mut() {
+                    last.selected_coordinate = existing.coordinate.clone();
+                }
+
                 if existing.via != next_via && !existing.duplicate_via.contains(&next_via) {
                     existing.duplicate_via.push(next_via.clone());
                 }
@@ -1144,6 +1148,23 @@ pub fn resolve_graph<P: MetadataProvider>(
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct StepKey {
+    library: LibraryName,
+    declared: CoordinateKey,
+    selected: CoordinateKey,
+    declared_at: Option<DeclarationSite>,
+}
+
+fn step_key(step: &DependencyStep) -> StepKey {
+    StepKey {
+        library: step.library.clone(),
+        declared: step.declared_coordinate.key(),
+        selected: step.selected_coordinate.key(),
+        declared_at: step.declared_at.clone(),
+    }
+}
+
 struct TreeBuilder<'a> {
     libraries: &'a [SelectedLibrary],
     library_indices: &'a BTreeMap<LibraryName, usize>,
@@ -1151,7 +1172,80 @@ struct TreeBuilder<'a> {
     primary_exclusions: &'a BTreeMap<LibraryName, BTreeSet<LibraryName>>,
     metadata_cache: &'a BTreeMap<(LibraryName, CoordinateKey), Vec<DependencyEdge>>,
     skipped_platform_cache: &'a BTreeMap<(LibraryName, CoordinateKey), Vec<SkippedPlatformEdge>>,
+    primary_via_keys: Vec<Vec<StepKey>>,
+    primary_prefixes: HashSet<Vec<StepKey>>,
+    reachable_edges: BTreeMap<LibraryName, BTreeSet<LibraryName>>,
     covered_exclusions: BTreeMap<LibraryName, Vec<BTreeSet<LibraryName>>>,
+    via_keys: Vec<StepKey>,
+    primary_emitted: BTreeSet<LibraryName>,
+    branch_exclusion_visited: BTreeSet<(LibraryName, BTreeSet<LibraryName>)>,
+}
+
+fn record_covered_exclusions(
+    covered_exclusions: &mut BTreeMap<LibraryName, Vec<BTreeSet<LibraryName>>>,
+    library: &LibraryName,
+    exclusions: &BTreeSet<LibraryName>,
+) {
+    let entry = covered_exclusions.entry(library.clone()).or_default();
+    if entry
+        .iter()
+        .any(|prev| exclusions_at_least_as_permissive(prev, exclusions))
+    {
+        return;
+    }
+    entry.retain(|prev| !exclusions_at_least_as_permissive(exclusions, prev));
+    entry.push(exclusions.clone());
+}
+
+fn is_subgraph_covered(
+    covered_exclusions: &BTreeMap<LibraryName, Vec<BTreeSet<LibraryName>>>,
+    reachable_edges: &BTreeMap<LibraryName, BTreeSet<LibraryName>>,
+    library: &LibraryName,
+    exclusions: &BTreeSet<LibraryName>,
+) -> bool {
+    let Some(sets) = covered_exclusions.get(library) else {
+        return false;
+    };
+    let empty = BTreeSet::new();
+    let reachable = reachable_edges.get(library).unwrap_or(&empty);
+    sets.iter().any(|prev| {
+        exclusions_at_least_as_permissive(prev, exclusions)
+            || reachable.iter().all(|target| {
+                !exclusions_match(prev, target) || exclusions_match(exclusions, target)
+            })
+    })
+}
+
+fn compute_reachable_edges(
+    libraries: &[SelectedLibrary],
+    library_indices: &BTreeMap<LibraryName, usize>,
+    metadata_cache: &BTreeMap<(LibraryName, CoordinateKey), Vec<DependencyEdge>>,
+) -> BTreeMap<LibraryName, BTreeSet<LibraryName>> {
+    let mut result = BTreeMap::new();
+    for selected in libraries {
+        let mut reachable = BTreeSet::new();
+        let mut seen_nodes = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        seen_nodes.insert(selected.library.clone());
+        queue.push_back(selected.library.clone());
+        while let Some(current) = queue.pop_front() {
+            let Some(&index) = library_indices.get(&current) else {
+                continue;
+            };
+            let cache_key = (current, libraries[index].coordinate.key());
+            let Some(edges) = metadata_cache.get(&cache_key) else {
+                continue;
+            };
+            for edge in edges {
+                reachable.insert(edge.library.clone());
+                if seen_nodes.insert(edge.library.clone()) {
+                    queue.push_back(edge.library.clone());
+                }
+            }
+        }
+        result.insert(selected.library.clone(), reachable);
+    }
+    result
 }
 
 fn build_dependency_tree(
@@ -1165,8 +1259,70 @@ fn build_dependency_tree(
 ) -> Vec<DependencyTreeNode> {
     let mut covered_exclusions = BTreeMap::new();
     for (library, exclusions) in primary_exclusions {
-        covered_exclusions.insert(library.clone(), vec![exclusions.clone()]);
+        record_covered_exclusions(&mut covered_exclusions, library, exclusions);
     }
+
+    let mut primary_via_keys = Vec::with_capacity(libraries.len());
+    let mut primary_prefixes = HashSet::new();
+    for selected in libraries {
+        let keys: Vec<StepKey> = selected.via.iter().map(step_key).collect();
+        for len in 1..=keys.len() {
+            primary_prefixes.insert(keys[..len].to_vec());
+        }
+        primary_via_keys.push(keys);
+
+        // Seed `covered_exclusions` with the exclusion set reached at every
+        // step of every selected library's primary path so DFS visits that
+        // happen to encounter a deeper repeated branch earlier in lexical order
+        // do not duplicate work already covered by a library's primary path.
+        if let Some(first) = selected.via.first()
+            && let Some(root_edge) = root_edges.iter().find(|edge| edge.library == first.library)
+        {
+            let mut path_exclusions = root_edge.exclusions.clone();
+            record_covered_exclusions(&mut covered_exclusions, &first.library, &path_exclusions);
+            for window in selected.via.windows(2) {
+                let parent = &window[0];
+                let child = &window[1];
+                let Some(&parent_index) = library_indices.get(&parent.library) else {
+                    break;
+                };
+                let cache_key = (
+                    parent.library.clone(),
+                    libraries[parent_index].coordinate.key(),
+                );
+                let matched_edge = metadata_cache.get(&cache_key).and_then(|edges| {
+                    edges
+                        .iter()
+                        .find(|edge| {
+                            edge.library == child.library
+                                && edge.coordinate == child.declared_coordinate
+                                && edge.declared_at == child.declared_at
+                        })
+                        .or_else(|| {
+                            edges.iter().find(|edge| {
+                                edge.library == child.library
+                                    && edge.coordinate.same_pin(&child.declared_coordinate)
+                                    && edge.declared_at == child.declared_at
+                            })
+                        })
+                });
+                if let Some(edge) = matched_edge {
+                    path_exclusions.extend(edge.exclusions.iter().cloned());
+                }
+                if let Some(extra) = override_exclusions.get(&child.library) {
+                    path_exclusions.extend(extra.iter().cloned());
+                }
+                record_covered_exclusions(
+                    &mut covered_exclusions,
+                    &child.library,
+                    &path_exclusions,
+                );
+            }
+        }
+    }
+
+    let reachable_edges = compute_reachable_edges(libraries, library_indices, metadata_cache);
+
     let mut builder = TreeBuilder {
         libraries,
         library_indices,
@@ -1174,11 +1330,18 @@ fn build_dependency_tree(
         primary_exclusions,
         metadata_cache,
         skipped_platform_cache,
+        primary_via_keys,
+        primary_prefixes,
+        reachable_edges,
         covered_exclusions,
+        via_keys: Vec::new(),
+        primary_emitted: BTreeSet::new(),
+        branch_exclusion_visited: BTreeSet::new(),
     };
 
     let mut nodes = Vec::with_capacity(root_edges.len());
     for root_edge in root_edges {
+        builder.branch_exclusion_visited.clear();
         let mut rules: Vec<(LibraryName, ExclusionOrigin)> = Vec::new();
         append_exclusion_rules(
             &mut rules,
@@ -1192,8 +1355,10 @@ fn build_dependency_tree(
                 ExclusionOrigin::OverridePin(root_edge.library.clone()),
             );
         }
-        let mut via = vec![root_edge.step.clone()];
-        let node = builder.build_selected(&root_edge.step, &mut via, &root_edge.exclusions, &rules);
+        builder.via_keys.clear();
+        builder.via_keys.push(step_key(&root_edge.step));
+        let node = builder.build_selected(&root_edge.step, &root_edge.exclusions, &rules);
+        builder.via_keys.pop();
         nodes.push(node);
     }
     nodes
@@ -1232,10 +1397,43 @@ fn tree_node_sort_key(node: &DependencyTreeNode) -> (&LibraryName, u8) {
 }
 
 impl TreeBuilder<'_> {
+    fn child_exclusions(
+        &self,
+        exclusions: &BTreeSet<LibraryName>,
+        edge: &DependencyEdge,
+    ) -> BTreeSet<LibraryName> {
+        let mut next_exclusions = exclusions.clone();
+        next_exclusions.extend(edge.exclusions.iter().cloned());
+        if let Some(extra) = self.override_exclusions.get(&edge.library) {
+            next_exclusions.extend(extra.iter().cloned());
+        }
+        next_exclusions
+    }
+
+    fn may_newly_exclude_descendant(
+        &self,
+        parent: &LibraryName,
+        child: &LibraryName,
+        next_exclusions: &BTreeSet<LibraryName>,
+    ) -> bool {
+        if next_exclusions.is_empty() {
+            return false;
+        }
+        let Some(reachable) = self.reachable_edges.get(child) else {
+            return false;
+        };
+        let parent_primary = self.primary_exclusions.get(parent);
+        let child_primary = self.primary_exclusions.get(child);
+        reachable.iter().any(|target| {
+            exclusions_match(next_exclusions, target)
+                && !parent_primary.is_some_and(|primary| exclusions_match(primary, target))
+                && !child_primary.is_some_and(|primary| exclusions_match(primary, target))
+        })
+    }
+
     fn build_selected(
         &mut self,
         step: &DependencyStep,
-        via: &mut Vec<DependencyStep>,
         exclusions: &BTreeSet<LibraryName>,
         rules: &[(LibraryName, ExclusionOrigin)],
     ) -> DependencyTreeNode {
@@ -1244,7 +1442,8 @@ impl TreeBuilder<'_> {
             .get(&step.library)
             .expect("selected library must have an index");
         let selected = &self.libraries[index];
-        let is_primary = selected.via.as_slice() == via.as_slice();
+        let is_primary = self.primary_via_keys[index].as_slice() == self.via_keys.as_slice()
+            && !self.primary_emitted.contains(&step.library);
         let overridden = !step.declared_coordinate.same_pin(&step.selected_coordinate);
 
         let cache_key = (step.library.clone(), selected.coordinate.key());
@@ -1256,6 +1455,7 @@ impl TreeBuilder<'_> {
 
         let mut children = Vec::new();
         if is_primary {
+            self.primary_emitted.insert(step.library.clone());
             for edge in outgoing {
                 if let Some((pattern, excluded_by)) = find_matching_exclusion(rules, &edge.library)
                 {
@@ -1267,7 +1467,7 @@ impl TreeBuilder<'_> {
                     });
                     continue;
                 }
-                children.push(self.descend_edge(&step.library, edge, via, exclusions, rules));
+                children.push(self.descend_edge(&step.library, edge, exclusions, rules));
             }
             if let Some(skipped) = self.skipped_platform_cache.get(&cache_key) {
                 for item in skipped {
@@ -1280,11 +1480,12 @@ impl TreeBuilder<'_> {
             }
         } else {
             // Repeated occurrence: show any edges newly excluded on this branch
-            // compared to the primary visit, and expand any edges newly unlocked
-            // because this branch has a more permissive exclusion set than all
-            // previously covered visits.
+            // compared to the primary visit, and traverse outgoing edges when
+            // this branch lies on a descendant's primary path or when inherited
+            // exclusions change descendant reachability (either unlocking or
+            // newly excluding deeper descendants).
             let primary_exclusions = self.primary_exclusions.get(&step.library);
-            let mut unlocked_any = false;
+            let mut explored_new_permissiveness = false;
             for edge in outgoing {
                 if let Some((pattern, excluded_by)) = find_matching_exclusion(rules, &edge.library)
                 {
@@ -1300,22 +1501,92 @@ impl TreeBuilder<'_> {
                     }
                     continue;
                 }
-                let already_covered =
-                    self.covered_exclusions
+
+                let child_index = *self
+                    .library_indices
+                    .get(&edge.library)
+                    .expect("unexcluded edge must point to a selected library");
+                let child_coord = self.libraries[child_index].coordinate.clone();
+                let child_step = DependencyStep {
+                    library: edge.library.clone(),
+                    declared_coordinate: edge.coordinate.clone(),
+                    selected_coordinate: child_coord,
+                    declared_at: edge.declared_at.clone(),
+                };
+                let child_key = step_key(&child_step);
+                self.via_keys.push(child_key.clone());
+                let on_primary_prefix = self.primary_prefixes.contains(&self.via_keys);
+                self.via_keys.pop();
+
+                let directly_unlocked =
+                    !self
+                        .covered_exclusions
                         .get(&step.library)
                         .is_some_and(|sets| {
                             sets.iter().any(|set| !exclusions_match(set, &edge.library))
                         });
-                if !already_covered {
-                    unlocked_any = true;
-                    children.push(self.descend_edge(&step.library, edge, via, exclusions, rules));
+
+                let next_exclusions = self.child_exclusions(exclusions, edge);
+                let may_unlock_deeper = !is_subgraph_covered(
+                    &self.covered_exclusions,
+                    &self.reachable_edges,
+                    &edge.library,
+                    &next_exclusions,
+                );
+                let may_newly_exclude_deeper = self.may_newly_exclude_descendant(
+                    &step.library,
+                    &edge.library,
+                    &next_exclusions,
+                ) && !self
+                    .branch_exclusion_visited
+                    .contains(&(edge.library.clone(), next_exclusions.clone()));
+
+                if !on_primary_prefix
+                    && !directly_unlocked
+                    && !may_unlock_deeper
+                    && !may_newly_exclude_deeper
+                {
+                    continue;
+                }
+
+                if directly_unlocked || may_unlock_deeper {
+                    explored_new_permissiveness = true;
+                }
+                if may_newly_exclude_deeper {
+                    self.branch_exclusion_visited
+                        .insert((edge.library.clone(), next_exclusions.clone()));
+                }
+
+                let child_node = self.descend_edge_prepared(
+                    &step.library,
+                    edge,
+                    child_step,
+                    child_key,
+                    next_exclusions,
+                    rules,
+                );
+                let keep = match &child_node {
+                    DependencyTreeNode::Selected {
+                        repeated,
+                        children: child_children,
+                        ..
+                    } => !*repeated || !child_children.is_empty() || directly_unlocked,
+                    DependencyTreeNode::Excluded { .. }
+                    | DependencyTreeNode::SkippedPlatform { .. } => true,
+                };
+                if keep {
+                    children.push(child_node);
                 }
             }
-            if unlocked_any {
-                self.covered_exclusions
-                    .entry(step.library.clone())
-                    .or_default()
-                    .push(exclusions.clone());
+            if explored_new_permissiveness
+                || !is_subgraph_covered(
+                    &self.covered_exclusions,
+                    &self.reachable_edges,
+                    &step.library,
+                    exclusions,
+                )
+            {
+                record_covered_exclusions(&mut self.covered_exclusions, &step.library, exclusions);
             }
         }
 
@@ -1336,7 +1607,6 @@ impl TreeBuilder<'_> {
         &mut self,
         parent: &LibraryName,
         edge: &DependencyEdge,
-        via: &mut Vec<DependencyStep>,
         exclusions: &BTreeSet<LibraryName>,
         rules: &[(LibraryName, ExclusionOrigin)],
     ) -> DependencyTreeNode {
@@ -1351,11 +1621,20 @@ impl TreeBuilder<'_> {
             selected_coordinate: child_coord,
             declared_at: edge.declared_at.clone(),
         };
-        let mut next_exclusions = exclusions.clone();
-        next_exclusions.extend(edge.exclusions.iter().cloned());
-        if let Some(extra) = self.override_exclusions.get(&edge.library) {
-            next_exclusions.extend(extra.iter().cloned());
-        }
+        let child_key = step_key(&child_step);
+        let next_exclusions = self.child_exclusions(exclusions, edge);
+        self.descend_edge_prepared(parent, edge, child_step, child_key, next_exclusions, rules)
+    }
+
+    fn descend_edge_prepared(
+        &mut self,
+        parent: &LibraryName,
+        edge: &DependencyEdge,
+        child_step: DependencyStep,
+        child_key: StepKey,
+        next_exclusions: BTreeSet<LibraryName>,
+        rules: &[(LibraryName, ExclusionOrigin)],
+    ) -> DependencyTreeNode {
         let mut next_rules = rules.to_vec();
         append_exclusion_rules(
             &mut next_rules,
@@ -1373,9 +1652,9 @@ impl TreeBuilder<'_> {
             );
         }
 
-        via.push(child_step.clone());
-        let child_node = self.build_selected(&child_step, via, &next_exclusions, &next_rules);
-        via.pop();
+        self.via_keys.push(child_key);
+        let child_node = self.build_selected(&child_step, &next_exclusions, &next_rules);
+        self.via_keys.pop();
         child_node
     }
 }
