@@ -22,12 +22,13 @@ use std::{
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::config_file::{ConfigFile, FILE_NAME, Setting, Value, ValueKind};
 use light_cljs::evaluator::EvaluatorOptions;
+use light_cljs::source_deps::{DepsFlag, resolve_and_merge_roots, select_activation};
 use light_cljs::test_runner::{self, RunOutcome};
 
 use crate::{CompileFlags, NamespaceFlags, build_namespace_into, count_flag};
 
 pub(crate) const USAGE: &str =
-    "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]
+    "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [--deps | --deps-file PATH | --no-deps] [FLAGS]
 
 Discover the cljs.test namespaces of the source roots, compile a runner of them
 with the persistent compiler cache, and run it in an embedded V8 heap. Test
@@ -38,8 +39,12 @@ output goes to stdout; the exit status is 0 only when every test passed.
                       regular expression, finds a match in; -test$ when
                       neither this nor a NAMESPACE is given
   --source-paths DIR  Source root, repeatable; without one, the :source-paths
-                      of light-cljs.edn, whose :cache-root, :cache-retention
-                      and :cache-blockers apply too
+                      (and :deps true) of light-cljs.edn, whose :cache-root,
+                      :cache-retention and :cache-blockers apply too
+  --deps              Resolve source roots from deps.edn (next to light-cljs.edn
+                      when configured, or in the current directory otherwise)
+  --deps-file PATH    Resolve source roots from PATH instead of deps.edn
+  --no-deps           Disable :deps true from light-cljs.edn
   --cache-dir DIR | --no-cache, --cache-blocker NS, --cache-retention N,
   --macro-memory-limit N, --config KEY=EDN, --elide-asserts, --jobs N,
   --stats             As for compile --entry
@@ -55,6 +60,7 @@ struct TestFlags {
     names: Vec<String>,
     ns_regexp: Option<String>,
     roots: Vec<PathBuf>,
+    deps: DepsFlag,
     compile: CompileFlags,
     limits: EvaluatorOptions,
 }
@@ -78,6 +84,7 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
         names: Vec::new(),
         ns_regexp: None,
         roots: Vec::new(),
+        deps: DepsFlag::default(),
         compile: CompileFlags::default(),
         // The run has no deadline: a suite runs until it ends.
         limits: EvaluatorOptions::default(),
@@ -105,6 +112,7 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
             "--source-paths" => flags.roots.push(PathBuf::from(
                 args.next().ok_or("--source-paths requires a directory")?,
             )),
+            flag if flags.deps.accept(flag, &mut args)? => {}
             "--memory-limit" => {
                 flags.limits.memory_limit = usize::try_from(count_flag(&text, &mut args)?)
                     .map_err(|_| "--memory-limit value is too large")?;
@@ -128,27 +136,39 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Option<TestFlags>, 
 }
 
 /// The top-level settings of `light-cljs.edn` the run takes, when no
-/// `--source-paths` is given: the roots, and the directory of the cache root.
-fn configured(flags: &mut TestFlags) -> Result<PathBuf, Box<dyn Error>> {
-    let start = std::env::current_dir()?;
-    let path = ConfigFile::discover(&start).ok_or_else(|| {
-        format!(
-            "test requires --source-paths DIR or a {FILE_NAME} with :source-paths in {} or a parent directory",
-            start.display()
-        )
-    })?;
+/// `--source-paths` is given: the roots (merged with `deps.edn` when active),
+/// and the directory of the cache root.
+fn configured_from(path: &Path, flags: &mut TestFlags) -> Result<PathBuf, Box<dyn Error>> {
     let environment = |name: &str| std::env::var(name).ok();
-    let file = ConfigFile::read(&path, &environment).map_err(|error| error.to_string())?;
+    let file = ConfigFile::read(path, &environment).map_err(|error| error.to_string())?;
     let elements = |setting| match file.setting(setting).map(|value: &Value| &value.kind) {
         Some(ValueKind::Vector(values) | ValueKind::Set(values)) => values.as_slice(),
         _ => &[],
     };
-    flags.roots = elements(Setting::SourcePaths)
+    let project_roots: Vec<PathBuf> = elements(Setting::SourcePaths)
         .iter()
         .filter_map(Value::as_str)
         .map(|root| file.resolve(Path::new(root)))
         .collect();
+    let activation = select_activation(file.deps_enabled(), &flags.deps, file.project_dir());
+    let (merged_roots, _) = resolve_and_merge_roots(project_roots, &activation)?;
+    flags.roots = merged_roots;
     if flags.roots.is_empty() {
+        if flags.deps.is_disabled() && file.deps_enabled() {
+            return Err(format!(
+                "no source paths: --no-deps disabled :deps and {} gives no :source-paths",
+                path.display()
+            )
+            .into());
+        }
+        if let Some(manifest) = activation.manifest_path() {
+            return Err(format!(
+                "{} gives no :source-paths and {} resolved no source paths",
+                path.display(),
+                manifest.display()
+            )
+            .into());
+        }
         return Err(format!("{} gives no :source-paths", path.display()).into());
     }
     // The file's blockers are namespace symbols.
@@ -200,10 +220,38 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Er
     let Some(mut flags) = flags(args)? else {
         return Ok(());
     };
-    let cache_root = if flags.roots.is_empty() {
-        configured(&mut flags)?
-    } else {
+    let cache_root = if !flags.roots.is_empty() {
+        if flags.deps.is_enabled_explicitly() {
+            let cwd = std::env::current_dir()?;
+            let activation = select_activation(false, &flags.deps, &cwd);
+            let (merged, _) =
+                resolve_and_merge_roots(std::mem::take(&mut flags.roots), &activation)?;
+            flags.roots = merged;
+        }
         PathBuf::from(".light-cljs")
+    } else {
+        let start = std::env::current_dir()?;
+        if let Some(path) = ConfigFile::discover(&start) {
+            configured_from(&path, &mut flags)?
+        } else if flags.deps.is_enabled_explicitly() {
+            let activation = select_activation(false, &flags.deps, &start);
+            let (merged, _) = resolve_and_merge_roots(Vec::new(), &activation)?;
+            flags.roots = merged;
+            if flags.roots.is_empty() {
+                return Err(
+                    "no source paths resolved from deps.edn; pass --source-paths DIR or add :paths / :deps"
+                        .into(),
+                );
+            }
+            PathBuf::from(".light-cljs")
+        } else {
+            return Err(format!(
+                "test requires --source-paths DIR or a {FILE_NAME} with :source-paths in {} or a \
+                 parent directory (or --deps with deps.edn)",
+                start.display()
+            )
+            .into());
+        }
     };
     let namespaces =
         test_runner::test_namespaces(&flags.roots, &flags.names, flags.ns_regexp.as_deref())

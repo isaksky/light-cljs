@@ -3,6 +3,7 @@ use light_cljs::compiler_data::{Datum, DatumKind, Name};
 use light_cljs::config_file::{ConfigFile, Setting, Value, ValueKind};
 use light_cljs::eval_session::PrintOptions;
 use light_cljs::evaluator::{EvalError, ValueId};
+use light_cljs::source_deps::{DepsFlag, resolve_and_merge_roots, select_activation};
 use light_cljs::source_provider::{FileSourceProvider, SourceInput};
 use light_cljs::{EvalDiagnostic, EvalEngine, EvalOptions, EvalSession, UnhandledRejections};
 use std::{
@@ -32,6 +33,10 @@ pub const OPTIONS_HELP: &str =
                      then .cljs, then .cljc; repeatable, one DIR each;
                      replaces light-cljs.edn :source-paths and skips reading
                      light-cljs.edn)
+  --deps             Resolve source roots from deps.edn (next to light-cljs.edn
+                     when configured, or in the current directory otherwise)
+  --deps-file PATH   Resolve source roots from PATH instead of deps.edn
+  --no-deps          Disable :deps true from light-cljs.edn
   --engine NAME      JavaScript engine for the session (v8)
   --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)
   --stack-limit N    JavaScript stack bytes (1048576)
@@ -75,6 +80,7 @@ enum Input {
 struct Options {
     input: Option<Input>,
     roots: Vec<PathBuf>,
+    deps: DepsFlag,
     eval: EvalOptions,
 }
 /// The heap of a script without `--memory-limit`.
@@ -96,6 +102,7 @@ impl Options {
         Self {
             input: None,
             roots: Vec::new(),
+            deps: DepsFlag::default(),
             eval,
         }
     }
@@ -202,6 +209,9 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                 }
                 "--source-paths" => {
                     options.roots.push(argument(&mut args, flag)?.into());
+                    continue;
+                }
+                _ if options.deps.accept(flag, &mut args)? => {
                     continue;
                 }
                 "--memory-limit" => {
@@ -360,20 +370,36 @@ pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
             .and_then(|_| err.flush())
             .map_err(|e| EvalError(e.to_string()))
     }));
-    if options.roots.is_empty() {
+    if !options.roots.is_empty() {
+        if options.deps.is_enabled_explicitly() {
+            let start = std::env::current_dir()?;
+            let activation = select_activation(false, &options.deps, &start);
+            let (merged, _) =
+                resolve_and_merge_roots(std::mem::take(&mut options.roots), &activation)?;
+            options.roots = merged;
+        }
+    } else {
         let start = std::env::current_dir()?;
         if let Some(path) = ConfigFile::discover(&start) {
             let environment = |name: &str| std::env::var(name).ok();
             let file = ConfigFile::read(&path, &environment).map_err(|error| error.to_string())?;
-            if let Some(ValueKind::Vector(values) | ValueKind::Set(values)) =
-                file.setting(Setting::SourcePaths).map(|value| &value.kind)
-            {
-                options.roots = values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|root| file.resolve(Path::new(root)))
-                    .collect();
-            }
+            let project_roots: Vec<PathBuf> =
+                match file.setting(Setting::SourcePaths).map(|value| &value.kind) {
+                    Some(ValueKind::Vector(values) | ValueKind::Set(values)) => values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|root| file.resolve(Path::new(root)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+            let activation =
+                select_activation(file.deps_enabled(), &options.deps, file.project_dir());
+            let (merged, _) = resolve_and_merge_roots(project_roots, &activation)?;
+            options.roots = merged;
+        } else if options.deps.is_enabled_explicitly() {
+            let activation = select_activation(false, &options.deps, &start);
+            let (merged, _) = resolve_and_merge_roots(Vec::new(), &activation)?;
+            options.roots = merged;
         }
     }
     if !options.roots.is_empty() {

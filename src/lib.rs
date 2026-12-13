@@ -85,6 +85,7 @@ mod reader_registration;
 pub mod runtime_key;
 pub mod runtime_manifest;
 pub mod runtime_slice;
+pub mod source_deps;
 pub mod source_map;
 pub mod source_provider;
 mod terse;

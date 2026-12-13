@@ -79,7 +79,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const SYNOPSIS: &str = "Watch:
-  light-cljs watch --entry NAMESPACE --source-paths DIR [--source-paths DIR ...] --out-dir DIR
+  light-cljs watch --entry NAMESPACE [--source-paths DIR ...] [--deps | --deps-file PATH] --out-dir DIR
              [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
              [--warnings] [--stats] [--config KEY=EDN ...]
              [--macro-memory-limit N]
@@ -287,6 +287,7 @@ pub(crate) fn poll_value(text: &std::ffi::OsStr) -> Result<u64> {
 
 fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     let (mut roots, mut out_dir) = (Vec::new(), None);
+    let mut deps = light_cljs::source_deps::DepsFlag::default();
     let mut module = light_cljs::module::Module::default();
     let mut poll = Duration::from_millis(100);
     let mut assertions = true;
@@ -364,6 +365,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
             "--no-cache" => no_cache = true,
             "--cache-retention" => cache_retention = Some(crate::cache_retention(&mut args)?),
             _ if macro_limits.accept(flag, &mut args)? => {}
+            _ if deps.accept(flag, &mut args)? => {}
             _ => {
                 if let Some(hint) = crate::removed_flag_replacement(flag) {
                     return Err(format!("unexpected watch option: {flag} ({hint})").into());
@@ -376,7 +378,19 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
     }
     let entry = module.entry()?.to_owned();
-    if roots.is_empty() {
+    if deps.is_enabled_explicitly() {
+        let cwd = std::env::current_dir()?;
+        let activation = light_cljs::source_deps::select_activation(false, &deps, &cwd);
+        let (merged, _) = light_cljs::source_deps::resolve_and_merge_roots(roots, &activation)?;
+        roots = merged;
+        if roots.is_empty() {
+            return Err(
+                "no source paths resolved from deps.edn; pass --source-paths DIR or add :paths / \
+                 :deps"
+                    .into(),
+            );
+        }
+    } else if roots.is_empty() {
         return Err("requires --source-paths DIR".into());
     }
     let out_dir = out_dir.ok_or("requires --out-dir DIR")?;

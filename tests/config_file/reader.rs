@@ -152,14 +152,17 @@ fn error_rows() -> Vec<(String, String)> {
     // Shadow-cljs keys with no equivalent: the reason, and what to use.
     row(
         top(":dependencies [[reagent \"1.2.0\"]]"),
-        "light-cljs.edn:2:2: :dependencies: light-cljs resolves no dependencies; put library \
-         sources in :source-paths, and let the host or a bundler supply JavaScript packages",
+        "light-cljs.edn:2:2: :dependencies: light-cljs uses deps.edn with :deps true instead of \
+         Leiningen :dependencies; put library sources in deps.edn or :source-paths, and let the \
+         host or a bundler supply JavaScript packages",
     );
     row(
-        top(":deps true"),
-        "light-cljs.edn:2:2: :deps: light-cljs reads no deps.edn and resolves no dependencies; \
-         put library sources in :source-paths, and let the host or a bundler supply JavaScript \
-         packages",
+        top(":deps :yes"),
+        "light-cljs.edn:2:8: :deps must be true or false, got :yes",
+    );
+    row(
+        top(":deps {:aliases [:dev]}"),
+        "light-cljs.edn:2:8: :deps must be true or false, got {:aliases [:dev]}",
     );
     row(
         top(":dev-http {8080 \"public\"}"),
@@ -303,6 +306,10 @@ fn error_rows() -> Vec<(String, String)> {
         app(":cache-retention 4"),
         "light-cljs.edn:7:4: :cache-retention in build :app is a top-level key, as in \
          shadow-cljs",
+    );
+    row(
+        app(":deps true"),
+        "light-cljs.edn:7:4: :deps in build :app is a top-level key, as in shadow-cljs",
     );
     row(
         app(":optimizations :advanced"),

@@ -98,6 +98,8 @@ impl BuildMode {
 pub enum Setting {
     /// `:source-paths`, top level.
     SourcePaths,
+    /// `:deps`, top level: opt in to `deps.edn` source dependency resolution.
+    Deps,
     /// `:cache-root`, top level.
     CacheRoot,
     /// `:cache-blockers`, top level.
@@ -168,8 +170,9 @@ impl Setting {
     pub const COUNT: usize = Self::ALL.len();
 
     /// Every setting, in discriminant order.
-    pub const ALL: [Setting; 31] = [
+    pub const ALL: [Setting; 32] = [
         Self::SourcePaths,
+        Self::Deps,
         Self::CacheRoot,
         Self::CacheBlockers,
         Self::CompileThreads,
@@ -211,6 +214,7 @@ impl Setting {
     pub fn key(self) -> &'static str {
         match self {
             Self::SourcePaths => "source-paths",
+            Self::Deps => "deps",
             Self::CacheRoot => "cache-root",
             Self::CacheBlockers | Self::BuildCacheBlockers => "cache-blockers",
             Self::CompileThreads => "compile-threads",
@@ -746,6 +750,14 @@ impl ConfigFile {
             top: merged.top,
             builds: merged.builds,
         })
+    }
+
+    /// Whether top-level `:deps` is enabled (`:deps true`) in the configuration.
+    pub fn deps_enabled(&self) -> bool {
+        matches!(
+            self.setting(Setting::Deps).map(|value| &value.kind),
+            Some(ValueKind::Boolean(true))
+        )
     }
 
     /// `LIGHT_CLJS`'s text, when it was merged over the file.
@@ -1385,6 +1397,7 @@ const TOP: Table = &[
     ("cache-retention", Key::Setting(Setting::CacheRetention)),
     ("cache-root", Key::Setting(Setting::CacheRoot)),
     ("compile-threads", Key::Setting(Setting::CompileThreads)),
+    ("deps", Key::Setting(Setting::Deps)),
     ("fs-watch", Key::Map(MapKind::FsWatch)),
     ("http", Key::Map(MapKind::Http)),
     ("nrepl", Key::Setting(Setting::Nrepl)),
@@ -1510,18 +1523,14 @@ const NO_EQUIVALENT: &[(&str, &str)] = &[
     ),
     (
         "dependencies",
-        "light-cljs resolves no dependencies; put library sources in :source-paths, and let \
-         the host or a bundler supply JavaScript packages",
+        "light-cljs uses deps.edn with :deps true instead of Leiningen :dependencies; put \
+         library sources in deps.edn or :source-paths, and let the host or a bundler supply \
+         JavaScript packages",
     ),
     (
         "depends-on",
         "a build has one module; chunks are inferred from light.lazy/loadable sites \
          (docs/code-splitting.md), and named chunks arrive with its Phase 4",
-    ),
-    (
-        "deps",
-        "light-cljs reads no deps.edn and resolves no dependencies; put library sources in \
-         :source-paths, and let the host or a bundler supply JavaScript packages",
     ),
     (
         "dev-http",
@@ -2164,7 +2173,8 @@ impl Validator {
                 nonempty_string(value),
                 "a JavaScript regular expression string, such as \"-test$\"",
             ),
-            Setting::HttpStrict
+            Setting::Deps
+            | Setting::HttpStrict
             | Setting::PseudoNames
             | Setting::ElideAsserts
             | Setting::LoadTests
@@ -2468,7 +2478,14 @@ fn no_builds(span: &Range<usize>) -> Located {
 /// text under or over it: `:source-paths` and a build. `span` is the file's
 /// map.
 fn complete(document: &Document, span: &Range<usize>) -> Result<(), Located> {
-    if document.top.get(Setting::SourcePaths).is_none() {
+    let deps_enabled = matches!(
+        document
+            .top
+            .get(Setting::Deps)
+            .map(|entry| &entry.value.kind),
+        Some(ValueKind::Boolean(true))
+    );
+    if document.top.get(Setting::SourcePaths).is_none() && !deps_enabled {
         return Err(at(
             span,
             "the configuration file has no :source-paths, the directories its builds \
@@ -3098,6 +3115,7 @@ fn defaults(mode: BuildMode) -> Slots {
     let keyword = |name: &str| ValueKind::Keyword(name.to_owned());
     let release = mode == BuildMode::Release;
     let values = [
+        (Setting::Deps, ValueKind::Boolean(false)),
         (Setting::CacheRoot, ValueKind::String(cache_root.to_owned())),
         (Setting::CacheBlockers, ValueKind::Set(Vec::new())),
         (Setting::CompileThreads, integer(1)),
