@@ -252,6 +252,8 @@ under the project so the module resolver can find its dependencies.
 - `:node-test` uses Node's native module loader in both modes. Omit
   `:esbuild` for this target.
 
+See the [React example](../examples/react/README.md) for a complete project.
+
 ### Code splitting (`release --entry ... --out-dir DIR`)
 
 Adding `--out-dir DIR` to `release --entry` splits a program at its `light.lazy/loadable` sites (`--out-dir` implies `--esm`):
