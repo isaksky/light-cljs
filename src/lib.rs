@@ -49,6 +49,7 @@ pub mod eval_session;
 pub mod evaluator;
 pub mod folding;
 pub mod generated_names;
+pub mod git_resolver;
 pub mod inference;
 pub mod inlining;
 mod js_syntax;
