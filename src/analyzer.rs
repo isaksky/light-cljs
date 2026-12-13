@@ -2728,6 +2728,7 @@ pub struct RuntimeReaderNamespace {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    pub(crate) module: Option<Box<crate::module::LinkedModule>>,
     /// Source namespaces present in this unit, including namespaces without Vars.
     pub namespaces: crate::arena::Arena<String>,
     /// Explicit source reader contexts; runtime reads never consult a loader.
@@ -2757,6 +2758,8 @@ pub struct Program {
     /// The distinct namespaces lazy targets name, in first-site order; a
     /// [`LazyTarget::namespace`] indexes this table.
     pub lazy_namespaces: crate::shared::Shared<Vec<String>>,
+    /// Package declarations in dependency and libspec order, keyed by source index.
+    pub(crate) packages: crate::shared::Shared<Vec<(usize, PackageRequire)>>,
     /// For a program of several namespace sources, by source index (the
     /// position in `namespaces`): the source indices of the namespaces that
     /// source requires, in its `ns` form's order. Lazy references are not
@@ -2774,6 +2777,11 @@ pub struct Program {
 }
 
 impl Program {
+    /// Whether the dev build needs a package entry.
+    pub fn has_packages(&self) -> bool {
+        !self.packages.is_empty()
+    }
+
     /// Whether the source namespace `namespace` declares macros: expanded
     /// code is part of every namespace that uses them, so a change to it
     /// reaches its requirers only by recompiling them.
@@ -3055,6 +3063,14 @@ pub struct AnalysisWarning {
     pub(crate) compile_half: bool,
 }
 
+impl AnalysisWarning {
+    /// Module builds load bare package requires for their effects. The
+    /// compile-time half and plain registry hosts still have no loader.
+    pub fn applies_to_module(&self) -> bool {
+        self.compile_half || self.kind != "package-require-no-effect"
+    }
+}
+
 /// Runtime validation for direct source aget/aset calls. Saved functions retain
 /// their ordinary runtime behavior, as in upstream macro expansion.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3225,8 +3241,15 @@ pub(crate) enum JsRefer {
     Package(String, Option<String>),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PackageRequire {
+    pub name: String,
+    pub side_effect: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct NamespaceResolution {
+    pub packages: Vec<PackageRequire>,
     pub refers: Vec<(String, String, String)>,
     /// For a two-file namespace, parallel `(half, span)` origin for each entry
     /// in `refers` so invalid `:refer` errors report the half that wrote it.
@@ -4044,7 +4067,9 @@ pub(crate) fn empty_program() -> Program {
         named_literals: Default::default(),
         lazy_targets: Default::default(),
         lazy_namespaces: Default::default(),
+        packages: Default::default(),
         namespace_requires: Default::default(),
+        module: None,
         namespace_lazy_only: Default::default(),
         compile_half_sources: Vec::new(),
         root: ExprId(0),
@@ -4648,7 +4673,7 @@ pub(crate) fn analyze_namespaces_prepared_with_warnings(
     }
     drained(analysis.merge_all(macro_host, warnings))?;
     analysis
-        .finish(inputs.len().saturating_sub(1), macro_host)
+        .finish(inputs.len().saturating_sub(1), true, macro_host)
         .map_err(|(source_index, _, error)| (source_index, error))
 }
 
@@ -6393,7 +6418,7 @@ impl NamespaceAnalysis {
     }
 
     /// Check the lazy targets and close the program. Its root runs every
-    /// source in order. Its value is the value of source `entry`: when
+    /// source in order. Only expression evaluation needs a result. When
     /// sources reached only through lazy references follow the entry, the
     /// entry's last form stores its value in the [`ENTRY_VALUE`] global and
     /// the root returns that global after those sources have run, so they run
@@ -6401,6 +6426,7 @@ impl NamespaceAnalysis {
     pub(crate) fn finish(
         self,
         entry: usize,
+        evaluate: bool,
         macro_host: &MacroHost,
     ) -> Result<Program, (usize, SourceHalf, AnalysisError)> {
         let Self {
@@ -6447,7 +6473,7 @@ impl NamespaceAnalysis {
             })
             .collect();
         program.namespace_lazy_only = (0..roots.len()).map(|source| source > entry).collect();
-        if entry + 1 < roots.len() {
+        if evaluate && entry + 1 < roots.len() {
             let value = entry_value(&mut program, roots[entry], entry);
             roots.push(value);
         }

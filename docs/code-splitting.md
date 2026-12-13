@@ -1,5 +1,10 @@
 # Code splitting design
 
+For the current public API see [module startup](module-startup.md).
+The historical measurements below used the former implicit default export.
+Today `examples/features` exports `start` explicitly. The startup chunk runs
+a configured initializer once, and lazy chunks execute only on demand.
+
 Add chunk splitting and lazy loading to light-cljs: a program names the
 features it wants to load on demand, and the compiler emits a startup file plus
 one file per feature (and per group of features sharing code), each holding
@@ -61,7 +66,7 @@ the `advanced` output as `--size-report` counts it. A variant without a
 feature is generated into a temporary directory: the feature's file is left
 out, its libspec is dropped, and each form naming it (a `lazy/loadable` site,
 or before light-cljs-271 a direct call) becomes `nil`. A feature as its own
-entry is `--entry app.editor`, whose value is its last form, `start`. Measured
+entry now uses `--export start=app.editor/start`. Measured
 on October 15, 2026 at `6804bfb`, with `app.main` still calling both features
 directly:
 
@@ -494,14 +499,14 @@ most and thousands of items.
 - A chunk imports the chunks holding the items it reads, by name:
   `import { a, b, c } from "./app.main.js";`. Names are the same in the
   exporting and importing module (one terse renaming over the whole build),
-  so no `as` clauses are needed. A chunk exports exactly the names dependents
-  import.
+  with `as` clauses when a private name collides with a public export.
+  Each chunk exports the internal names its dependents import.
 - A `loadable` site in chunk `S` whose target has signature `T` emits
   `import("./<T>.js")`. When the target lies in `S` itself or in a chunk `S`
   already imports, the loadable is *resident*: no import, `loaded?` is true
   from the start, and `load` resolves on the next microtask.
-- The entry namespace's final value stays the default export of the startup
-  chunk, as `--esm` emits today.
+- The startup chunk publishes the explicitly configured exports and calls
+  the initializer once. Exported Vars and the initializer are eager roots.
 - A chunk that would write no code is not a file (light-cljs-299): at
   `advanced`, one that is no root's chunk, owns no global another chunk
   reads, and holds only forms that emit nothing there. Its importers
@@ -713,10 +718,9 @@ output.
     app.editor/start is not defined".
   - Sources reached only through lazy edges follow the entry
     (`Program::namespace_lazy_only`), so they run after it, as their chunks
-    would. The program's value stays the entry's: its last top-level form
-    stores its value in a global no symbol names (`<entry value>`) and the
-    program returns that global after the lazy sources run. Programs without
-    such sources are unchanged.
+    would. Only expression evaluation saves the entry's final result across
+    those sources in a private global (`<entry value>`). Module builds use
+    statement context for every namespace.
   - `analyze_namespaces` over a fixed slice of sources reports a lazy target
     whose namespace is not among them as "lazy target namespace app.nope not
     found".
@@ -1879,7 +1883,7 @@ without changing `site/build.bb`:
 test ! -e site/dist   # with a built site/dist, stage under it and remove only the staged files
 mkdir -p site/dist && cp site/index.html site/dist/
 for level in none prepare advanced; do
-  cargo run --quiet -- release --optimize $level --entry app.main \
+  cargo run --quiet -- release --optimize $level --export start=app.main/start \
     --source-paths examples/features --out-dir site/dist/features/$level
   cp examples/features/index.html site/dist/features/$level/
 done
@@ -1906,7 +1910,7 @@ throwaway server on 127.0.0.1 that sends `.js` as `text/javascript`, as
 ```sh
 dir=$(mktemp -d)
 for level in none prepare advanced; do
-  cargo run --quiet -- release --optimize $level --entry app.main \
+  cargo run --quiet -- release --optimize $level --export start=app.main/start \
     --source-paths examples/features --out-dir "$dir/$level"
   cp examples/features/index.html "$dir/$level/"
 done

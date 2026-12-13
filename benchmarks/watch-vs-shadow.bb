@@ -144,8 +144,7 @@
 
 (def light-loader
   (str "<script src=\"packages.js\"></script>\n"
-       "<script src=\"index.js\"></script>\n"
-       "<script>globalThis.__lightDevLoaded.then((start) => start());</script>\n"))
+       "<script type=\"module\">import start from './index.mjs'; start();</script>\n"))
 
 (defn prepare [app]
   (case app
@@ -232,7 +231,8 @@
   (let [{:keys [dir cmd build out]} (get-in apps [app tool])
         cmd (case tool
               :shadow cmd
-              :light [binary "watch" build "--out-dir" (str out) "--serve" "0" "--no-nrepl"])
+              :light (cond-> [binary "watch" build "--out-dir" (str out) "--serve" "0" "--no-nrepl"]
+                       (= app "todomvc") (conj "--export" "default=todomvc.core/main")))
         _ (case tool
             :shadow (fs/delete-tree (fs/path dir ".shadow-cljs/builds" build))
             :light (fs/delete-tree (fs/path dir ".light-cljs")))

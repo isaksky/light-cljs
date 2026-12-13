@@ -194,7 +194,7 @@ simple and flow, by the user's decision; Penpot is no longer evidence (see
   cause][fedits]: compiler gaps (all now fixed on master, each with a
   regression test), JVM-only macros whose expansion the porter takes from the
   JVM, Closure Library shims (a non-goal), and shadow-cljs build options with
-  no light-cljs counterpart (`:init-fn`, `:target :browser`, preloads).
+  no light-cljs counterpart at measurement time (`:init-fn`, `:target :browser`, preloads). The compiler now supports `:init-fn`.
 - **The ports are the same program where it matters.** The porter's stub of
   cljs.spec.alpha flattered light-cljs (it made `s/valid?` always true) and
   was replaced with the real library ([light-cljs-980][fspec]); the
@@ -492,7 +492,7 @@ the reason, it does not ignore it.
 | Named modules | yes | no: named chunk groups are designed (docs/code-splitting.md, Phase 4) but not built | no `--chunk` flag in `main.rs` |
 | Web workers | `:web-worker true` module | no worker module or worker chunks (docs/code-splitting.md, Phase 5); loading an ES module build as a module worker is untested | no worker option in `config_file.rs` |
 | `:prepend` / `:prepend-js` | yes | refused: "put other scripts in the page" | `config_file.rs` `NO_EQUIVALENT` |
-| `:exports` | named exports | refused: the startup chunk's default export is the entry namespace's value; no `:init-fn` either | `config_file.rs` `NO_EQUIVALENT` |
+| `:exports` | named exports | explicit named and default exports, independent of `:init-fn` | `src/module.rs` and `tests/module_startup.rs` |
 | Build hooks | `:build-hooks` (Clojure functions) | refused: no user code runs outside macros | `config_file.rs` `NO_EQUIVALENT` |
 | Externs | needed for interop under `:advanced`, inferred | none needed and none accepted: host-facing property names are never renamed | `config_file.rs` `externs`/`infer-externs` refused; docs/advanced-optimization.md principle 2 |
 | Property renaming | Closure renames eligible unquoted properties, keeping externed and quoted names | host-facing names never; the compiler's own arity and protocol property names are kept in output today | [breakdown][f979] |

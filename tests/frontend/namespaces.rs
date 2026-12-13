@@ -368,7 +368,7 @@ fn namespace_cli_rejects_bad_flags_without_partial_javascript() {
         ),
         (
             vec!["compile", "--entry", "demo", "--entry", "other"],
-            "only be specified once",
+            "explicit source root",
         ),
         (
             vec!["compile", "--entry", "demo", "--source-paths"],
@@ -575,8 +575,11 @@ fn shared_primitive_selection_preserves_reader_context_and_matches_cli() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        shared.trim()
+        execute(&format!(
+            "console.log({});",
+            String::from_utf8(output.stdout).unwrap()
+        )),
+        "null\n"
     );
     fs::remove_file(s.0.path().join("main.cljc")).unwrap();
     s.write("main.cljs", "(ns main) 3");

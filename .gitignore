@@ -6,6 +6,8 @@
 /playground/crate/target
 /site/dist
 .light-cljs/
+/examples/dev/out/
+/examples/dev-two-file/out/
 /examples/features/out/
 /examples/portable/out/
 /examples/testing/out/

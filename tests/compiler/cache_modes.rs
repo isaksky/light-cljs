@@ -79,8 +79,7 @@ const FIXTURE: &[(&str, &str)] = &[
          (def editor (lazy/loadable app.editor/start))\n\
          (defn start []\n\
          \x20 (js/console.log (labelled \"m\") (twice 21) (shapes/area (shapes/->Square 3)) (config/describe))\n\
-         \x20 (-> (lazy/load editor) (.then (fn [f] (js/console.log (f 2)) nil))))\n\
-         start\n",
+         \x20 (-> (lazy/load editor) (.then (fn [f] (js/console.log (f 2)) nil))))\n",
     ),
 ];
 
@@ -207,7 +206,7 @@ impl Build {
             Layout::Script => {
                 let file = dir.join("app.js");
                 fs::write(&file, &self.js).unwrap();
-                run_dev(&file, true, &[])
+                run_dev(&file, false, &[])
             }
             Layout::Module | Layout::Chunks => {
                 let startup = match layout {
@@ -236,7 +235,7 @@ impl Build {
                 for (name, text) in &self.files {
                     fs::write(out.join(name), text).unwrap();
                 }
-                run_dev(&out, true, &[])
+                crate::dev_execution::run_application(&out, &[])
             }
         };
         record.unwrap_or_else(|error| panic!("{error}"))
@@ -320,7 +319,13 @@ impl Project {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command
             .current_dir(&self.dir)
-            .args([subcommand, "--entry", "app.main", "--source-paths", "src"])
+            .args([
+                subcommand,
+                "--init-fn",
+                "app.main/start",
+                "--source-paths",
+                "src",
+            ])
             .arg("--stats")
             .args(flags);
         if cached {
@@ -644,8 +649,8 @@ fn analysis_modes_are_byte_identical_from_their_own_cache() {
         if let Layout::Dev = layout {
             let script = project.build(NONE, false);
             assert_eq!(
-                record,
-                script.run(&project, Layout::Script),
+                printed(&record),
+                printed(&script.run(&project, Layout::Script)),
                 "the dev build runs as its oracle"
             );
         }

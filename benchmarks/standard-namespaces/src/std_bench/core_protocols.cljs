@@ -10,5 +10,3 @@
 (defn main []
   (prn (p/datafy (->Point 3 4))
        (p/nav {:x 3 :y 4} :x 3)))
-
-main

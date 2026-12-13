@@ -231,7 +231,10 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Er
     let mut roots = flags.roots.clone();
     roots.push(runner_root);
     let namespace = NamespaceFlags {
-        entry: Some(test_runner::RUNNER_NAMESPACE.to_owned()),
+        module: light_cljs::module::Module {
+            entries: vec![test_runner::RUNNER_NAMESPACE.to_owned()],
+            ..Default::default()
+        },
         roots,
         ..NamespaceFlags::default()
     };

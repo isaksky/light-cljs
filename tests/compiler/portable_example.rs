@@ -12,7 +12,7 @@ use std::process::Command;
 
 const PORTABLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/portable");
 const EXPECTED_LINE: &str = "[light-cljs] meeting: 09:05";
-const EXPECTED_RECORD: &str = r#"{"id":"app.main.js","outcome":{"status":"returned","value":"[light-cljs] meeting: 09:05"},"trace":[],"stdout":"[light-cljs] meeting: 09:05\n"}"#;
+const EXPECTED_RECORD: &str = r#"{"id":"app.main.js","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":"[light-cljs] meeting: 09:05\n"}"#;
 
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -74,10 +74,7 @@ fn portable_example_builds_with_config_compile_and_release() {
     // Also run the exact `node -e` command documented in `docs/porting.md`.
     let release_node = Command::new("node")
         .current_dir(&project)
-        .args([
-            "-e",
-            "import(\"./out/release/app.main.js\").then(m => console.log(\"default:\", m.default))",
-        ])
+        .args(["-e", "import(\"./out/release/app.main.js\")"])
         .output()
         .unwrap();
     assert!(
@@ -87,7 +84,7 @@ fn portable_example_builds_with_config_compile_and_release() {
     );
     assert_eq!(
         String::from_utf8_lossy(&release_node.stdout),
-        format!("{EXPECTED_LINE}\ndefault: {EXPECTED_LINE}\n")
+        format!("{EXPECTED_LINE}\n")
     );
 }
 
@@ -106,7 +103,7 @@ fn portable_example_compiles_at_every_level_with_no_warnings_and_accurate_source
                 "--optimize",
                 level.name(),
             ])
-            .args(["--entry", "app.main"])
+            .args(["--init-fn", "app.main/start"])
             .arg("--source-paths")
             .arg(&src)
             .arg("--source-paths")
@@ -132,7 +129,7 @@ fn portable_example_compiles_at_every_level_with_no_warnings_and_accurate_source
                 "--optimize",
                 level.name(),
             ])
-            .args(["--entry", "app.main"])
+            .args(["--init-fn", "app.main/start"])
             .arg("--source-paths")
             .arg(&src)
             .arg("--source-paths")
@@ -160,7 +157,7 @@ fn portable_example_compiles_at_every_level_with_no_warnings_and_accurate_source
     let map_path = map_dir.join("out.js.map");
     let mapped = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args(["compile", "--no-cache", "--optimize", "none"])
-        .args(["--entry", "app.main"])
+        .args(["--init-fn", "app.main/start"])
         .arg("--source-paths")
         .arg(&src)
         .arg("--source-paths")

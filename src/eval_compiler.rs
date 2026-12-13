@@ -226,6 +226,15 @@ impl InteractiveCompiler {
                 .unwrap_or_default()
         }
     }
+    pub(crate) fn namespace_packages(&self, namespace: &str) -> &[crate::analyzer::PackageRequire] {
+        if namespace == self.namespace {
+            &self.resolution.packages
+        } else {
+            self.contexts
+                .get(namespace)
+                .map_or(&[], |(_, _, r)| r.packages.as_slice())
+        }
+    }
     pub(crate) fn set_alias(&mut self, alias: &str, namespace: &str) {
         self.aliases.retain(|(a, _)| a != alias);
         self.resolution.js_refers.retain(|(local, target)| {
@@ -1761,6 +1770,15 @@ impl InteractiveCompiler {
                 .map_or_else(|| original.clone(), |(_, to)| to.clone());
             let member = crate::analyzer::munge_js_member(&original);
             bindings.push((local, JsRefer::Package(package.clone(), Some(member))));
+        }
+        // A top-level require in a watched file also contributes to its
+        // package entry, just like the corresponding ns clause.
+        let declaration = crate::analyzer::PackageRequire {
+            name: package.clone(),
+            side_effect: bindings.is_empty(),
+        };
+        if !self.resolution.packages.contains(&declaration) {
+            self.resolution.packages.push(declaration);
         }
         if bindings.is_empty() {
             self.warnings.push(AnalysisWarning {

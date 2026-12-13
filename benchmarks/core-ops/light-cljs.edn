@@ -5,11 +5,11 @@
  {:bench
   {:target :esm
    :output-dir "out/light"
-   :modules {:main {:entries [core-ops.main]}}
+   :modules {:main {:exports {default core-ops.main/main}}}
    :build-options {:cache-level :off}}
   :profile
   {:target :esm
    :output-dir "out/light-profile"
-   :modules {:main {:entries [core-ops.main]}}
+   :modules {:main {:exports {default core-ops.main/main}}}
    :compiler-options {:pseudo-names true}
    :build-options {:cache-level :off}}}}

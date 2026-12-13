@@ -130,8 +130,12 @@ fn issue_example_compiles_and_prints_diff_vector() {
         "[1 2 nil]\n"
     );
 
-    // Compiling the exact entry at every optimization level produces zero
-    // warnings and evaluates to `[1 2 nil]`.
+    // A namespace build needs an explicit consumer for the vector.
+    write_file(
+        &root,
+        "a/core.cljs",
+        "(ns a.core (:require [clojure.data :as d])) (js/console.log (pr-str (d/diff 1 2)))",
+    );
     for level in ["none", "prepare", "advanced"] {
         let js = stdout_no_stderr(
             light_cljs(
@@ -151,21 +155,7 @@ fn issue_example_compiles_and_prints_diff_vector() {
             ),
             &format!("compile issue example at {level}"),
         );
-        // Wrap in Node to inspect the program's return value (at `none`/`prepare`,
-        // `String(val)` formats as `[1 2 nil]`; at `advanced` without a printer,
-        // inspect the returned vector's elements via `Array.from`).
-        let expr = js.trim_end().trim_end_matches(';');
-        let probe = if level == "advanced" {
-            format!("const v = ({expr});\nconsole.log(JSON.stringify(Array.from(v)));")
-        } else {
-            format!("const v = ({expr});\nconsole.log(String(v));")
-        };
-        let expected = if level == "advanced" {
-            "[1,2,null]\n"
-        } else {
-            "[1 2 nil]\n"
-        };
-        assert_eq!(run_node(&probe), expected, "issue example at {level}");
+        assert_eq!(run_node(&js), "[1 2 nil]\n", "issue example at {level}");
     }
 
     // With explicit printing, all three optimization levels print `[1 2 nil]`.
@@ -672,8 +662,8 @@ fn chunked_release_places_lazy_only_bundled_namespaces_in_target_chunks() {
                 &[
                     "release",
                     "--warnings",
-                    "--entry",
-                    "app.main",
+                    "--export",
+                    "default=app.main/start",
                     "--source-paths",
                     multi_root_text,
                     "--out-dir",
@@ -741,8 +731,8 @@ fn chunked_release_places_lazy_only_bundled_namespaces_in_target_chunks() {
                 "--optimize",
                 "advanced",
                 "--esm",
-                "--entry",
-                "app.main",
+                "--export",
+                "default=app.main/start",
                 "--source-paths",
                 multi_root_text,
                 "--no-cache",
@@ -782,8 +772,8 @@ fn chunked_release_places_lazy_only_bundled_namespaces_in_target_chunks() {
                 &[
                     "release",
                     "--warnings",
-                    "--entry",
-                    "app.main",
+                    "--export",
+                    "default=app.main/start",
                     "--source-paths",
                     proto_root_text,
                     "--out-dir",

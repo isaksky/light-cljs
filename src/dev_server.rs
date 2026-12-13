@@ -6,8 +6,8 @@
 //!   source roots, which the units' source maps name, with a content type
 //!   and an ETag; a source root's files are served at the path its source
 //!   map URLs resolve to from the directory. `GET /` serves the directory's
-//!   `index.html`, or a built-in page that loads `index.js`, calls the
-//!   program's value when it is a function, and shows console output.
+//!   `index.html`, or a built-in page that loads `index.js` and shows
+//!   console output.
 //! - `GET /events` is a server-sent-events stream of messages, JSON objects
 //!   with an `op` field, to one runtime: `hello` with the runtime ID the
 //!   server gave the connection, then the build as it is now (a `load` with
@@ -647,6 +647,11 @@ impl DevMount {
     /// counts the mount's steps.
     pub fn publish(&self, step: Step) -> u64 {
         self.shared.publish(step)
+    }
+
+    /// Reload connected pages after replacing the vendor bundle.
+    pub fn reload_page(&self) {
+        self.shared.state().broadcast(r#"{"op":"reload-page"}"#);
     }
 
     /// Send `unit`, a REPL form's unit, to the runtime `runtime` of the
@@ -2690,8 +2695,7 @@ fn content_type(path: &Path) -> &'static str {
 }
 
 /// The page `GET /` serves when the build directory has no `index.html`:
-/// it shows console output, loads `index.js`, and calls the program's value
-/// when it is a function, as a host calls an application's start function.
+/// it shows console output and loads `index.js`, which owns startup.
 /// The dev client draws its overlay over it.
 const INDEX_PAGE: &str = r#"<!doctype html>
 <html lang="en">
@@ -2732,9 +2736,7 @@ const INDEX_PAGE: &str = r#"<!doctype html>
 </script>
 <script src="index.js"></script>
 <script>
-  globalThis.__lightDevLoaded.then(
-    value => { if (typeof value === "function") value(); },
-    error => console.error(error));
+  globalThis.__lightDevLoaded.catch(error => console.error(error));
 </script>
 </body>
 </html>

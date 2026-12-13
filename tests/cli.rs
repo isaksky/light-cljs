@@ -1,4 +1,4 @@
-use light_cljs::compiler::analyze_namespace_entry;
+use light_cljs::compiler::analyze_module;
 use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, analyze, parse, prepare_application,
 };
@@ -260,8 +260,11 @@ fn optimize_selects_the_application_level_for_text_and_namespace_compiles() {
     let source = r#"(def unused "OPTIMIZE_CLI_SENTINEL") 42"#;
     let program = analyze(source, &parse(source).unwrap()).unwrap();
     let root = "examples/namespaces";
-    let namespace = analyze_namespace_entry(
-        "demo.main",
+    let namespace = analyze_module(
+        &light_cljs::module::Module {
+            entries: vec!["demo.main".into()],
+            ..Default::default()
+        },
         &[Path::new(env!("CARGO_MANIFEST_DIR")).join(root)],
         &mut MacroHost::new(),
         Default::default(),
@@ -328,7 +331,7 @@ fn define_replaces_goog_define_defaults_at_every_level() {
     std::fs::create_dir_all(root.join("app")).unwrap();
     std::fs::write(
         root.join("app/main.cljs"),
-        format!("(ns app.main) {source}"),
+        format!("(ns app.main) (js/console.log (do {source}))"),
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
@@ -366,7 +369,7 @@ fn define_replaces_goog_define_defaults_at_every_level() {
             "--optimize",
             name,
         ]);
-        assert_eq!(node(&js), "app!\n", "{level}");
+        assert_eq!(node::eval(&js).unwrap().stdout, b"app!\n", "{level}");
     }
     for (args, message) in [
         (
@@ -480,7 +483,7 @@ fn config_gives_macros_build_configuration_values() {
     std::fs::write(
         root.join("app/main.cljs"),
         "(ns app.main (:require [app.macros :refer [setting]]))\n\
-         (str (setting :app/flavor) \" \" (setting :app/ports) \" \" (setting :app/unset))",
+         (js/console.log (str (setting :app/flavor) \" \" (setting :app/ports) \" \" (setting :app/unset)))",
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
@@ -497,7 +500,7 @@ fn config_gives_macros_build_configuration_values() {
         compiled(&[&namespace[..1], &flags[..], &namespace[1..]].concat()),
         js
     );
-    let output = node::print(&js).unwrap();
+    let output = node::eval(&js).unwrap();
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         ":dev [80 443] nil\n"
@@ -593,8 +596,11 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
     let source = "(js/console.log (+ 1 (max 2 (.-length \"abc\"))))";
     let program = analyze(source, &parse(source).unwrap()).unwrap();
     let root = "examples/namespaces";
-    let namespace = analyze_namespace_entry(
-        "demo.main",
+    let namespace = analyze_module(
+        &light_cljs::module::Module {
+            entries: vec!["demo.main".into()],
+            ..Default::default()
+        },
         &[Path::new(env!("CARGO_MANIFEST_DIR")).join(root)],
         &mut MacroHost::new(),
         Default::default(),
@@ -702,7 +708,11 @@ fn elide_asserts_omits_assertions_at_every_level() {
     let pre = "(defn twice [x] {:pre [(pos? x)]} (* 2 x)) (twice -1)";
     let root = TempDir::new("cljs-cli-elide");
     std::fs::create_dir_all(root.join("app")).unwrap();
-    std::fs::write(root.join("app/main.cljs"), format!("(ns app.main) {pre}")).unwrap();
+    std::fs::write(
+        root.join("app/main.cljs"),
+        format!("(ns app.main) (js/console.log (do {pre}))"),
+    )
+    .unwrap();
     let root_arg = root.to_str().unwrap();
     let node = |js: &str| node::print(js).unwrap();
     for level in OptimizationLevel::ALL {
@@ -775,7 +785,7 @@ fn elide_asserts_omits_assertions_at_every_level() {
                 args.push("--elide-asserts");
             }
             args.extend(["--entry", "app.main", "--source-paths", root_arg]);
-            node(&compiled(&args))
+            node::eval(&compiled(&args)).unwrap()
         };
         assert!(!entry(false).status.success(), "{level}");
         assert_eq!(entry(true).stdout, b"-2\n", "{level}");
@@ -841,7 +851,7 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
     .unwrap();
     std::fs::write(
         root.join("app/main.cljs"),
-        "(ns app.main (:require [app.macros :refer [m]])) (pr-str (m))",
+        "(ns app.main (:require [app.macros :refer [m]])) (js/console.log (pr-str (m)))",
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
@@ -866,7 +876,13 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
             ),
         ] {
             let args = [prefix, flag, input].concat();
-            assert_eq!(node(&compiled(&args)), expected, "{args:?}");
+            let js = compiled(&args);
+            let printed = if input.contains(&"--entry") {
+                String::from_utf8(node::eval(&js).unwrap().stdout).unwrap()
+            } else {
+                node(&js)
+            };
+            assert_eq!(printed, expected, "{args:?}");
         }
         #[cfg(light_v8)]
         {

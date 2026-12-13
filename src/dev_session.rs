@@ -272,6 +272,7 @@ pub struct DevSession {
 
 /// The build [`DevSession::compile_entry`] starts a session from.
 pub struct EntryStart<'a> {
+    pub module: &'a crate::module::Module,
     /// The entry namespace.
     pub entry: &'a str,
     /// The source roots, as `--source-paths` names them.
@@ -371,6 +372,7 @@ impl DevSession {
         let session = Self::new(options).map_err(failed)?;
         session.begin().map_err(failed)?;
         let EntryStart {
+            module,
             entry,
             roots,
             cache,
@@ -381,9 +383,8 @@ impl DevSession {
         let built = {
             let mut compiler = session.compiler.borrow_mut();
             let host = &mut compiler.host;
-            let mut store = cache.map(|cache| {
-                crate::compile_cache::CompileCache::open(cache, host, analysis, entry)
-            });
+            let mut store = cache
+                .map(|cache| crate::compile_cache::CompileCache::open(cache, host, analysis, ""));
             let built = crate::compiler::analyze_namespace_entry_recorded(
                 entry,
                 roots,
@@ -391,6 +392,7 @@ impl DevSession {
                 analysis,
                 warnings,
                 crate::compiler::EntryRecorders {
+                    module: Some(module),
                     stats: stats.as_deref_mut(),
                     manifest,
                     control: Some(&session.control),
@@ -647,6 +649,12 @@ impl DevSession {
         requires.retain(|required| required != namespace && seen.insert(required.clone()));
         requires
     }
+    /// Recompute the package entry from the current file headers in load order.
+    pub fn packages_module<'a>(&self, namespaces: impl Iterator<Item = &'a str>) -> String {
+        let compiler = self.compiler.borrow();
+        crate::dev_build::package_entry(namespaces.flat_map(|ns| compiler.namespace_packages(ns)))
+    }
+
     /// Whether `namespace` declares macros, so that a change to it must
     /// reach the namespaces that require it, whose units expanded them.
     pub fn declares_macros(&self, namespace: &str) -> bool {
@@ -1749,8 +1757,12 @@ impl DevSession {
     /// the source of `form`.
     pub fn take_warnings(&self, form: &Form) -> Vec<EvalDiagnostic> {
         let warnings = std::mem::take(&mut self.compiler.borrow_mut().warnings);
+        // load_namespace_file emits units for a dev build with a package
+        // entry. Interactive forms and plain file loads use the host.
+        let standalone = self.registering.get();
         warnings
             .into_iter()
+            .filter(|warning| standalone || warning.applies_to_module())
             .map(|warning| EvalDiagnostic {
                 message: format!("{} [{}]", warning.message, warning.kind),
                 location: form.span().source().span(warning.span),

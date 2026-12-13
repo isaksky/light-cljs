@@ -1004,7 +1004,9 @@ fn emit_application_parallel<'a>(
     drop(merged_declared_in_place);
 
     let package_imports_text = if module {
-        package_imports(&merged_imports)
+        let mut prefix = package_imports(program, &merged_imports, None);
+        crate::module::export_prefix(program, &mut prefix);
+        prefix
     } else {
         String::new()
     };
@@ -1076,7 +1078,6 @@ fn emit_application_parallel<'a>(
         let mut open_prefix = String::new();
         if module {
             open_prefix.push_str(&package_imports_text);
-            open_prefix.push_str("export default ");
         }
         open_prefix.push_str(PRELUDE_OPEN);
         let close_suffix = if module { "})();\n" } else { "})()\n" };

@@ -15,5 +15,3 @@
                (js/console.log (pr-str v) (area {:shape :square :side 3})
                                (pr-str (area {:shape :circle})))
                nil))))
-
-start

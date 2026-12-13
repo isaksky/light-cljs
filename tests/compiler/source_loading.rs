@@ -239,10 +239,23 @@ fn a_static_cycle_reports_its_path_from_the_walk_whatever_finished_first() {
     let failure = error(&made);
     assert_eq!(
         failure.message,
-        "namespace app.missing not found: expected app/missing.lcljs, .cljs or .cljc in explicit source roots"
+        "namespace app.missing not found: expected app/missing.lcljs, .cljs or .cljc in explicit source roots; if app.missing is a JavaScript package, require it as a string: [\"app.missing\" :as ...]"
     );
     assert!(failure.path.as_ref().unwrap().ends_with("app/main.cljs"));
     assert_eq!(failure.line_column, Some((1, 34)));
+    // A package required as a symbol is told to use the string form.
+    roots.write(
+        0,
+        "app/main.cljs",
+        "(ns app.main (:require [react :as react]))\n(react/createElement \"a\")\n",
+    );
+    let made = loaded(&roots, "app.main");
+    let failure = error(&made);
+    assert_eq!(
+        failure.message,
+        "namespace react not found: expected react.lcljs, .cljs or .cljc in explicit source roots; if react is a JavaScript package, require it as a string: [\"react\" :as ...]"
+    );
+    assert_eq!(failure.line_column, Some((1, 25)));
 }
 
 #[test]
@@ -1458,17 +1471,14 @@ fn two_file_multi_namespace_jobs_1_and_4_and_release_cli() {
             0,
             "app/main.cljs",
             "(ns app.main (:require [app.log :as log] [app.m1 :as m1] [app.m2 :as m2] [app.m3 :as m3]))\n\
-             (pr-str [@log/events (m1/f1b 3) (m2/f2 3) (m3/f3 3)])\n",
+             (js/console.log (pr-str [@log/events (m1/f1b 3) (m2/f2 3) (m3/f3 3)]))\n",
         );
 
     let expected = "[[:m1-cljc :m1-cljs :m2-cljc :m2-lcljs :m3-cljc :m3-cljs] 11 14 125]\n";
     let made = loaded(&roots, "app.main");
     let (js, _, _, warnings) = made.as_ref().expect("compiles");
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(
-        crate::canonical_json::node_stdout(&format!("console.log(({js}));")),
-        expected
-    );
+    assert_eq!(crate::canonical_json::node_stdout(js), expected);
 
     for subcmd in ["compile", "release"] {
         let mut outputs = Vec::new();
@@ -1493,7 +1503,7 @@ fn two_file_multi_namespace_jobs_1_and_4_and_release_cli() {
             );
             let out_js = String::from_utf8(cli.stdout).unwrap();
             assert_eq!(
-                crate::canonical_json::node_stdout(&format!("console.log(({out_js}));")),
+                crate::canonical_json::node_stdout(&out_js),
                 expected,
                 "{subcmd} --jobs {jobs}"
             );

@@ -6,5 +6,3 @@
 (defn main []
   (with-pprint-dispatch pp/code-dispatch
     (pprint '(defn square [x] (let [y (* x x)] (if (pos? y) y 0))))))
-
-main

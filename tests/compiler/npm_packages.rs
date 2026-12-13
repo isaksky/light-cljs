@@ -8,7 +8,7 @@ use light_cljs::EvalOptions;
 use light_cljs::EvalSession;
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::compiler::{
-    analyze_namespace_entry, compile_namespace_esm, compile_namespace_with_warnings,
+    analyze_module, compile_namespace_esm, compile_namespace_with_warnings,
 };
 use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, PACKAGE_REGISTRY, compile_namespace,
@@ -136,7 +136,9 @@ fn unbundled_output_reads_the_registry_at_each_use() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), js);
+    let script = String::from_utf8(output.stdout).unwrap();
+    assert!(script.contains(&format!("globalThis.{PACKAGE_REGISTRY};")));
+    assert!(!script.contains("export default"));
 }
 
 fn write_stub_packages(dir: &Project) {
@@ -207,7 +209,19 @@ fn imported_packages(module: &str) -> Vec<&str> {
 #[test]
 fn bundler_module_imports_only_surviving_package_references() {
     let root = manifest(ROOT);
-    let module = compile_namespace_esm("npm.bundle", std::slice::from_ref(&root)).unwrap();
+    let plan = light_cljs::module::Module {
+        exports: vec![("default".into(), "npm.bundle/line".into())],
+        ..Default::default()
+    };
+    let program = analyze_module(
+        &plan,
+        std::slice::from_ref(&root),
+        &mut MacroHost::new(),
+        Default::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let module = prepare_application(&program, ApplicationOptions::default()).emit_esm();
     let (imports, program) = module.split_once("export default ").unwrap();
     assert_eq!(
         imports,
@@ -233,8 +247,8 @@ fn bundler_module_imports_only_surviving_package_references() {
             "compile",
             "--no-cache",
             "--esm",
-            "--entry",
-            "npm.bundle",
+            "--export",
+            "default=npm.bundle/line",
             "--source-paths",
         ])
         .arg(&root)
@@ -288,7 +302,7 @@ fn bundler_modules_run_at_every_optimization_level() {
     for level in OptimizationLevel::ALL {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args(["compile", "--no-cache", "--esm", "--optimize", level.name()])
-            .args(["--entry", "npm.bundle", "--source-paths"])
+            .args(["--export", "default=npm.bundle/line", "--source-paths"])
             .arg(&root)
             .output()
             .unwrap();
@@ -298,8 +312,11 @@ fn bundler_modules_run_at_every_optimization_level() {
             String::from_utf8_lossy(&output.stderr)
         );
         let module = String::from_utf8(output.stdout).unwrap();
-        let program = analyze_namespace_entry(
-            "npm.bundle",
+        let program = analyze_module(
+            &light_cljs::module::Module {
+                exports: vec![("default".into(), "npm.bundle/line".into())],
+                ..Default::default()
+            },
             std::slice::from_ref(&root),
             &mut MacroHost::new(),
             AnalysisOptions::default(),
@@ -349,7 +366,17 @@ fn bundler_chunks_import_packages_only_in_the_feature_chunk() {
             command.arg("compile");
         }
         let output = command
-            .args(["--no-cache", "--optimize", level.name(), "--entry", entry])
+            .args([
+                "--no-cache",
+                "--optimize",
+                level.name(),
+                "--export",
+                if entry == "npm.split" {
+                    "default=npm.split/start"
+                } else {
+                    "default=npm.bundle/line"
+                },
+            ])
             .arg("--source-paths")
             .arg(&root)
             .args(output)
@@ -459,9 +486,9 @@ fn string_libspecs_without_bindings_warn_instead_of_failing() {
             ("package-require-no-effect", 31..51)
         ]
     );
-    // Neither package is imported by bundler output either.
+    // The ESM host loads both packages for their effects.
     let module = compile_namespace_esm("main", std::slice::from_ref(dir.0.path())).unwrap();
-    assert!(module.starts_with("export default "));
+    assert!(module.starts_with("import \"left-pad\";\nimport \"@scope/side-effect\";\n"));
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
             "compile",
@@ -501,7 +528,7 @@ fn package_as_alias_is_reader_only() {
     assert!(!js.contains("pkg("));
     assert_eq!(run_node(node().args(["-p", &js])), ":@scope/pkg/x\n");
     let module = compile_namespace_esm("main", std::slice::from_ref(dir.0.path())).unwrap();
-    assert!(module.starts_with("export default "));
+    assert!(!module.contains("export default "));
 }
 
 #[test]
@@ -640,4 +667,129 @@ fn name_policy_checks_package_lookups_as_the_registry_global() {
     }
     // Other host globals keep their full-path policy names.
     assert_eq!(printed(&mut s, "(js/Math.abs -2)"), "2");
+}
+
+#[test]
+fn side_effects_follow_libspec_order_and_stay_in_lazy_chunks() {
+    let dir = Project::new();
+    dir.write("package.json", r#"{"type":"module"}"#);
+    for name in ["first", "middle", "last"] {
+        dir.write(
+            &format!("node_modules/{name}/package.json"),
+            r#"{"type":"module","main":"index.js"}"#,
+        );
+        dir.write(
+            &format!("node_modules/{name}/index.js"),
+            &format!("console.log('{name}'); export const x = 42;"),
+        );
+    }
+    dir.write(
+        "demo/feature.cljs",
+        r#"(ns demo.feature
+      (:require "first" ["middle" :refer [x]] ["last"] ["first"] ["unused" :as unused]))
+      (def value x) value"#,
+    );
+    dir.write(
+        "demo/main.cljs",
+        r#"(ns demo.main (:require [light.lazy :as lazy]))
+      (def feature (lazy/loadable demo.feature/value))
+      (defn load-feature [] (lazy/load feature))"#,
+    );
+    for level in OptimizationLevel::ALL {
+        for (entry, args) in [
+            ("demo.feature", ["--esm", "--warnings"]),
+            ("demo.main", ["--out-dir", "out"]),
+        ] {
+            let result = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+                .current_dir(dir.0.path())
+                .args([
+                    "release",
+                    "--export",
+                    if entry == "demo.main" {
+                        "default=demo.main/load-feature"
+                    } else {
+                        "default=demo.feature/value"
+                    },
+                    "--source-paths",
+                    ".",
+                    "--jobs",
+                    "2",
+                    "--optimize",
+                    level.name(),
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success() && result.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            if entry == "demo.feature" {
+                dir.write("entry.mjs", &String::from_utf8(result.stdout).unwrap());
+                assert_eq!(
+                    run_node(node().arg(dir.0.join("entry.mjs"))),
+                    "first\nmiddle\nlast\n"
+                );
+            } else {
+                dir.write("run.mjs", "import load from './out/demo.main.js'; console.log('start'); console.log(await load());");
+                assert_eq!(
+                    run_node(node().arg(dir.0.join("run.mjs"))),
+                    "start\nfirst\nmiddle\nlast\n42\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn package_bundling_in_dev_and_cached_releases() {
+    let esbuild = std::env::var_os("ESBUILD").unwrap_or_else(|| "esbuild".into());
+    if Command::new(&esbuild).arg("--version").output().is_err() {
+        eprintln!("skipping optional esbuild integration");
+        return;
+    }
+    let dir = Project::new();
+    write_stub_packages(&dir);
+    dir.write("package.json", r#"{"type":"module"}"#);
+    dir.write(
+        "demo/main.cljs",
+        r#"(ns demo.main (:require ["react" :as r] "react/test.css"))
+        (def element (r/createElement "div"))"#,
+    );
+    dir.write("node_modules/react/test.css", ".test { color: red }");
+    dir.write("light-cljs.edn", r#"{:source-paths ["."] :builds
+      {:app {:target :esm :esbuild true :modules {:main {:exports {default demo.main/element}}} :output-dir "out"}}}"#);
+    let printed = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(dir.0.path())
+        .args(["compile", "app", "--print-config"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&printed.stdout).contains(":esbuild true"));
+    for mode in ["compile", "release", "release"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .current_dir(dir.0.path())
+            .env("ESBUILD", &esbuild)
+            .args([mode, "app"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if mode == "compile" {
+            let index = fs::read_to_string(dir.0.join("out/index.js")).unwrap();
+            assert!(index.contains("light-packages.mjs") && index.contains("light-packages.css"));
+            assert!(dir.0.join("out/light-packages.css").is_file());
+            dir.write("run.mjs", "import './out/light-packages.mjs'; console.log(lightCljsPackages.react.createElement('div'));");
+        } else {
+            assert!(dir.0.join("out/bundle/demo.main.css").is_file());
+            dir.write(
+                "run.mjs",
+                "import value from './out/bundle/demo.main.js'; console.log(value);",
+            );
+        }
+        assert_eq!(run_node(node().arg(dir.0.join("run.mjs"))), "el:div\n");
+    }
 }

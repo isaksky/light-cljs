@@ -298,7 +298,22 @@ fn the_entry_value_survives_lazy_namespaces_analyzed_after_it() {
 /// Node driver of Phase 0 at every level, and return its record, which must
 /// be the same at every level.
 fn run_module_at_every_level(files: &'static [(&'static str, &'static str)]) -> String {
-    let program = analyze(files).unwrap_or_else(|error| panic!("{error}"));
+    let module = light_cljs::module::Module {
+        exports: vec![("default".into(), "app.main/start".into())],
+        ..Default::default()
+    };
+    let (program, _) = light_cljs::compiler::analyze_namespace_entry_recorded_with_provider(
+        "app.main",
+        &provider(files),
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+        light_cljs::compiler::EntryRecorders {
+            module: Some(&module),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let records = OptimizationLevel::ALL.map(|level| {
         let module = prepare_application(&program, ApplicationOptions::new(level)).emit_esm();
         assert!(
@@ -337,8 +352,7 @@ static LOADING: &[(&str, &str)] = &[
                           (lazy/load reports)))\n\
                  (.then (fn [value]\n\
                           (js/console.log \"namespace:\" (pr-str value) (pr-str @shared/log))\n\
-                          nil)))))\n\
-         start\n",
+                          nil)))))\n",
     ),
     ("app/shared.cljs", "(ns app.shared)\n(def log (atom []))\n"),
     (
@@ -394,8 +408,7 @@ fn loadables_read_the_current_value_of_a_reassigned_target_at_every_level() {
                               ((deref change) 3)\n\
                               (js/console.log \"after set!:\" @value)\n\
                               (lazy/load value)))\n\
-                     (.then (fn [v] (js/console.log \"load again:\" v) nil)))))\n\
-             start\n",
+                     (.then (fn [v] (js/console.log \"load again:\" v) nil)))))\n",
         ),
         (
             "app/editor.cljs",
@@ -435,8 +448,7 @@ fn a_var_only_a_loadable_reads_keeps_its_arities_and_what_it_reaches() {
              (def l (lazy/loadable app.lib/f))\n\
              (defn start []\n\
                (-> (lazy/load l)\n\
-                   (.then (fn [f] (js/console.log (f) (f 2) (f \"x\")) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f) (f 2) (f \"x\")) nil))))\n",
         ),
         (
             "app/lib.cljs",
@@ -471,8 +483,7 @@ fn a_namespace_target_keeps_its_effects_and_drops_its_unread_definitions() {
              (def reports (lazy/loadable app.reports))\n\
              (defn start []\n\
                (-> (lazy/load reports)\n\
-                   (.then (fn [value] (js/console.log \"loaded\" (pr-str value)) nil))))\n\
-             start\n",
+                   (.then (fn [value] (js/console.log \"loaded\" (pr-str value)) nil))))\n",
         ),
         (
             "app/reports.cljs",
@@ -598,8 +609,7 @@ fn loadable_ideref_overrides_are_honored_at_every_level() {
                (js/console.log @plain @specified)\n\
                (-> (lazy/load plain)\n\
                    (.then (fn [v] (js/console.log \"load\" v) (lazy/load specified)))\n\
-                   (.then (fn [v] (js/console.log \"load\" v) nil))))\n\
-             start\n",
+                   (.then (fn [v] (js/console.log \"load\" v) nil))))\n",
         ),
         ("app/lib.cljs", "(ns app.lib)\n(def f \"target\")\n"),
     ];
@@ -625,8 +635,7 @@ fn loadable_getters_keep_cljs_invocation_semantics_at_every_level() {
                (js/console.log \"this is the loadable\"\n\
                                @(lazy/Loadable. nil (fn [] (this-as t (instance? lazy/Loadable t)))))\n\
                (.then (lazy/load (lazy/Loadable. nil (reify IFn (-invoke [_] 43))))\n\
-                      (fn [v] (js/console.log \"load\" v) nil)))\n\
-             start\n",
+                      (fn [v] (js/console.log \"load\" v) nil)))\n",
     )];
     assert_eq!(
         run_module_at_every_level(GETTERS),

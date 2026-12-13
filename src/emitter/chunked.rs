@@ -1615,6 +1615,36 @@ pub(crate) fn emit_chunked_with_slots(
         }
     };
     let space = if terse { "" } else { " " };
+    // Short names chosen for inter-chunk bindings can also be public
+    // export names. Alias only the conflicting links on both sides.
+    let mut aliases = std::collections::HashMap::new();
+    if let Some(module) = &program.module
+        && !module.plan.exports.is_empty()
+    {
+        let public = module
+            .plan
+            .exports
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let internal = exports[STARTUP.0]
+            .iter()
+            .map(|word| name(word))
+            .collect::<std::collections::HashSet<_>>();
+        let mut next = 0;
+        for (local, _) in &module.plan.exports {
+            if internal.contains(local) {
+                loop {
+                    let alias = format!("$link{next}");
+                    next += 1;
+                    if !public.contains(alias.as_str()) && !internal.contains(&alias) {
+                        aliases.insert(local.clone(), alias);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let mut renamed = renamed.into_iter();
     let files = written
         .into_iter()
@@ -1622,7 +1652,11 @@ pub(crate) fn emit_chunked_with_slots(
         .enumerate()
         .map(|(chunk, (text, mut runtime))| {
             let (head, run) = (renamed.next().unwrap(), renamed.next().unwrap());
-            let mut source = package_imports(&text.packages);
+            let mut source = package_imports(
+                program,
+                &text.packages,
+                Some(&plan.chunks[chunk].namespaces),
+            );
             // The chunks it imports, in the order their namespaces load in
             // the single file; a chunk of moved definitions alone, which
             // have no effect, by the namespace of its first; and last a
@@ -1644,7 +1678,15 @@ pub(crate) fn emit_chunked_with_slots(
                 } else {
                     let names = names
                         .iter()
-                        .map(|word| name(word))
+                        .map(|word| {
+                            let local = name(word);
+                            if **import == STARTUP
+                                && let Some(alias) = aliases.get(&local)
+                            {
+                                return format!("{alias} as {local}");
+                            }
+                            local
+                        })
                         .collect::<Vec<_>>()
                         .join(&format!(",{space}"));
                     writeln!(
@@ -1671,9 +1713,12 @@ pub(crate) fn emit_chunked_with_slots(
             // them, ordered by number.
             let mut declared = globals[chunk].iter().collect::<Vec<_>>();
             declared.sort_by_key(|word| global_order(word));
-            let (exported, local): (Vec<_>, Vec<_>) = declared
-                .into_iter()
-                .partition(|word| exports[chunk].contains(*word));
+            let (exported, local): (Vec<_>, Vec<_>) = declared.into_iter().partition(|word| {
+                exports[chunk].contains(*word)
+                    && (chunk != STARTUP.0
+                        || aliases.is_empty()
+                        || !aliases.contains_key(&name(word)))
+            });
             for (keyword, words) in [("export let", exported), ("let", local)] {
                 if !words.is_empty() {
                     let words = words
@@ -1688,8 +1733,15 @@ pub(crate) fn emit_chunked_with_slots(
             // cells and constants.
             let listed = exports[chunk]
                 .iter()
-                .filter(|word| !globals[chunk].contains(*word))
-                .map(|word| name(word))
+                .filter_map(|word| {
+                    let local = name(word);
+                    if chunk == STARTUP.0
+                        && let Some(alias) = aliases.get(&local)
+                    {
+                        return Some(format!("{local} as {alias}"));
+                    }
+                    (!globals[chunk].contains(word)).then_some(local)
+                })
                 .collect::<Vec<_>>();
             if !listed.is_empty() {
                 writeln!(
@@ -1700,7 +1752,7 @@ pub(crate) fn emit_chunked_with_slots(
                 .unwrap();
             }
             if chunk == STARTUP.0 {
-                source.push_str("export default ");
+                crate::module::export_prefix(program, &mut source);
             }
             if !run.is_empty() {
                 source.push_str(run.trim_end());

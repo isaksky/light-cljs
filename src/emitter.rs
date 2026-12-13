@@ -360,7 +360,7 @@ pub(crate) struct Application<'a> {
 /// module-local binding of a static import: `r/createElement` is
 /// `import { createElement as $react$createElement } from "react"`, and an alias
 /// used as a value imports the namespace object. Only references that survive
-/// application preparation are imported. The program value is the default export.
+/// application preparation are imported. Only explicit module exports are public.
 pub fn emit_esm(program: &Program) -> String {
     crate::application::prepare_application(program, Default::default()).emit_esm()
 }
@@ -1151,7 +1151,7 @@ fn emit_js_mode(
     };
     let output = match emitter.imports {
         Some(imports) => {
-            let module = module_source(&imports, &output);
+            let module = module_source(program, &imports, &output);
             if let Some(marks) = &mut emitter.marks {
                 // `import ...; export default <output>;`
                 marks.shift(0, (module.len() - output.trim_end().len() - 2) as isize);
@@ -2028,43 +2028,73 @@ fn named_import_binding(package: &str, export: &str) -> String {
     )
 }
 
-fn module_source(imports: &[PackageImport], expression: &str) -> String {
-    let mut source = package_imports(imports);
-    source.push_str("export default ");
+fn module_source(program: &Program, imports: &[PackageImport], expression: &str) -> String {
+    let mut source = package_imports(program, imports, None);
+    crate::module::export_prefix(program, &mut source);
     source.push_str(expression.trim_end());
     source.push_str(";\n");
     source
 }
 
 /// The static import statements of a module's package references.
-fn package_imports(imports: &[PackageImport]) -> String {
+fn package_imports(
+    program: &Program,
+    imports: &[PackageImport],
+    sources: Option<&[usize]>,
+) -> String {
     let mut source = String::new();
-    for import in imports {
-        let specifier = quoted(&import.package);
-        if import.namespace {
-            writeln!(
-                source,
-                "import * as {} from {specifier};",
-                namespace_import_binding(&import.package)
-            )
-            .unwrap();
+    let mut written = std::collections::HashSet::new();
+    // When initialization order matters, interleave explicit effects with
+    // the surviving ordinary imports in namespace / libspec order.
+    if program.packages.iter().any(|(_, p)| p.side_effect) {
+        for (index, package) in program.packages.iter() {
+            if sources.is_some_and(|s| s.binary_search(index).is_err())
+                || written.contains(package.name.as_str())
+            {
+                continue;
+            }
+            if let Some(import) = imports.iter().find(|i| i.package == package.name) {
+                write_package_import(&mut source, import);
+            } else if package.side_effect {
+                writeln!(source, "import {};", quoted(&package.name)).unwrap();
+            } else {
+                continue;
+            }
+            written.insert(package.name.as_str());
         }
-        if !import.exports.is_empty() {
-            let names = import
-                .exports
-                .iter()
-                .map(|export| {
-                    format!(
-                        "{export} as {}",
-                        named_import_binding(&import.package, export)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(source, "import {{ {names} }} from {specifier};").unwrap();
+    }
+    for import in imports {
+        if !written.contains(import.package.as_str()) {
+            write_package_import(&mut source, import);
         }
     }
     source
+}
+
+fn write_package_import(source: &mut String, import: &PackageImport) {
+    let specifier = quoted(&import.package);
+    if import.namespace {
+        writeln!(
+            source,
+            "import * as {} from {specifier};",
+            namespace_import_binding(&import.package)
+        )
+        .unwrap();
+    }
+    if !import.exports.is_empty() {
+        let names = import
+            .exports
+            .iter()
+            .map(|export| {
+                format!(
+                    "{export} as {}",
+                    named_import_binding(&import.package, export)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(source, "import {{ {names} }} from {specifier};").unwrap();
+    }
 }
 
 /// A constant of the `Advanced` constant table, compared by emitted

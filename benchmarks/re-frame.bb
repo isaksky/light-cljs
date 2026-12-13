@@ -63,7 +63,6 @@
          '[babashka.process :as process]
          '[cheshire.core :as json]
          '[clojure.edn :as edn]
-         '[edamame.core :as edamame]
          '[clojure.string :as str])
 
 (def repo (fs/parent (fs/parent (fs/absolutize *file*))))
@@ -157,12 +156,17 @@
                    "--config-merge" (pr-str {:output-dir "out/shadow-release"}))
            :file (fs/path dir "out/shadow-release/client.js"))))
 
+(defn init-fn [app]
+  (let [report (edn/read-string (slurp (fs/file (port-dir app) "port-report.edn")))]
+    (or (some #(when (= [:builds :client :modules :client :init-fn] (:key %)) (:value %)) (:config report))
+        (throw (ex-info "No client initializer in port report" {:app app})))))
+
 (defn light-release
   "A clean light-cljs release of the port into the example's out/light-release."
   [app binary]
   (let [out (fs/path (example app) "out/light-release")]
     (fs/delete-tree out)
-    (let [t (time-l (port-dir app) binary "release" "client" "--no-cache" "--out-dir" out)
+    (let [t (time-l (port-dir app) binary "release" "client" "--init-fn" (str (init-fn app)) "--no-cache" "--out-dir" out)
           chunks (json/parse-string (slurp (fs/file out "chunks.json")) true)
           files (fs/glob out "*.js")]
       (when (not= 1 (count files))
@@ -365,7 +369,7 @@
   (fs/create-dirs (fs/parent light-js))
   (let [entry (-> (edn/read-string (slurp (fs/file (port-dir app) "port-report.edn"))) :builds :client first)
         r (apply process/sh {:dir (str port) :err :string :out :string}
-                 binary "compile" "--optimize" "advanced" "--entry" (str entry)
+                 binary "compile" "--optimize" "advanced" "--entry" (str entry) "--init-fn" (str (init-fn app))
                  "--source-paths" "src" "--source-paths" "vendor" "--source-paths" "compat" "--esm" "--no-cache"
                  "--source-map" (str light-js ".map")
                  (concat flags macro-limits))]
@@ -732,30 +736,11 @@
   [app compiler]
   (fs/path (example app) "out" (str "browser-" (name compiler))))
 
-(defn init-fn
-  "The port's :init-fn (shadow's module entry function), checked to be the
-  entry namespace's final form: light-cljs's startup chunk exports that form's
-  value, so the bootstrap can call it as shadow calls :init-fn."
-  [app]
-  (let [dir (port-dir app)
-        report (edn/read-string (slurp (fs/file dir "port-report.edn")))
-        f (:value (first (filter #(= [:builds :client :modules :client :init-fn] (:key %)) (:config report))))
-        file (some #(let [p (fs/path dir "src" (str (str/replace (munge (namespace f)) "." "/") %))]
-                      (when (fs/exists? p) p))
-                   [".cljs" ".cljc"])
-        last-form (last (edamame/parse-string-all (slurp (fs/file file))
-                                                       {:all true :read-cond :allow :features #{:cljs}
-                                                        :auto-resolve name}))]
-    (when-not (and (seq? last-form) (= 'defn (first last-form)) (= (name f) (name (second last-form))))
-      (throw (ex-info (str app ": " f " is not the final form of " file "; the bootstrap cannot reach it") {})))
-    f))
-
 (defn bundle-browser
   "COMPILER's clean release build of APP, ready to serve from browser-dir: the
   example's resources/public with js/client.js replaced. shadow-cljs's output
   is used as written. light-cljs's ES module goes through esbuild with its npm
-  packages into one IIFE script, entered by a two-line module that calls the
-  default export, which is the :init-fn (see init-fn). Returns the build's
+  packages into one IIFE script with the configured initializer. Returns the build's
   timings and the served file."
   [app compiler binary]
   (let [dir (browser-dir app compiler)
@@ -768,14 +753,8 @@
       :shadow (let [t (shadow-release app)]
                 (fs/copy (:file t) client)
                 (assoc t :served client))
-      :light (let [t (light-release app binary)
-                   f (init-fn app)
-                   entry (fs/path (example app) "out/browser-entry.mjs")]
-               (spit (fs/file entry)
-                     (str "import init from " (pr-str (str "./light-release/" (fs/file-name (:file t)))) ";\n"
-                          "if (typeof init !== \"function\") throw new Error(" (pr-str (str f " is not the startup chunk's default export")) ");\n"
-                          "init();\n"))
-               (assoc t :served client :esbuild (bundle app entry client "--format=iife"))))))
+      :light (let [t (light-release app binary)]
+               (assoc t :served client :esbuild (bundle app (:file t) client "--format=iife"))))))
 
 (defn browser-checks
   "Run benchmarks/re-frame-browser.mjs's checks for APP RUNS times against

@@ -12,8 +12,8 @@
 //!   ([`runtime_file`]), which each unit written for the page has too;
 //! - `client.js`, the dev client ([`CLIENT`], [`client_file`]), which
 //!   defines `globalThis.__lightDev$KEY.define`, which records each
-//!   namespace's unit and runs it against the runtime at once, keeping its
-//!   value, and in a page served by `--serve` reads the server's event
+//!   namespace's unit and runs it against the runtime at once,
+//!   and in a page served by `--serve` reads the server's event
 //!   stream; it is also `globalThis.__lightDev`, the client of the dev build
 //!   that loaded last;
 //! - one `<namespace>.js` per namespace ([`unit_file`]), in dependency
@@ -26,9 +26,9 @@
 //!   `-async` variants, which take a continuation), in definition order;
 //! - `index.js`, which loads the files in that order (script elements in a
 //!   page, `require` in Node) and sets `globalThis.__lightDevLoaded$KEY`,
-//!   and `globalThis.__lightDevLoaded`, to a promise of the entry
-//!   namespace's value, the program's value, which a file that throws while
-//!   it runs rejects instead.
+//!   and `globalThis.__lightDevLoaded`, to a readiness promise. A failed
+//!   unit or initializer rejects the promise. `index.mjs` publishes explicit
+//!   exports after startup.
 //!
 //! Units are emitted at `none` semantics with namespace registration on,
 //! from the one whole-program [`Program`] by namespace entry, and never go
@@ -57,6 +57,58 @@ use crate::source_map::{SourceFile, json_string};
 pub struct DevFile {
     pub name: String,
     pub text: String,
+}
+
+/// The optional package bootstrap to run before any dev units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackageLoader {
+    #[default]
+    Host,
+    Node,
+    Browser {
+        css: bool,
+    },
+}
+
+/// The dev module deliberately imports whole namespaces, including aliases
+/// used only at the REPL. A later binding upgrades a bare import in place.
+pub(crate) fn package_entry<'a>(
+    packages: impl Iterator<Item = &'a crate::analyzer::PackageRequire>,
+) -> String {
+    let mut order = Vec::new();
+    let mut bindings = HashMap::new();
+    for package in packages {
+        let bound = bindings.entry(package.name.as_str()).or_insert_with(|| {
+            order.push(package.name.as_str());
+            false
+        });
+        *bound |= !package.side_effect;
+    }
+    let mut module = String::new();
+    let mut entries = String::new();
+    for (index, name) in order.into_iter().enumerate() {
+        let mut specifier = String::new();
+        json_string(&mut specifier, name);
+        if bindings[name] {
+            writeln!(module, "import * as p{index} from {specifier};").unwrap();
+            writeln!(entries, "  [{specifier}]: p{index},").unwrap();
+        } else {
+            writeln!(module, "import {specifier};").unwrap();
+        }
+    }
+    if !entries.is_empty() {
+        writeln!(
+            module,
+            "globalThis.lightCljsPackages = {{ ...globalThis.lightCljsPackages,\n{entries}}};"
+        )
+        .unwrap();
+    }
+    module
+}
+
+/// An empty string means the build has no JavaScript packages.
+pub fn packages_module(program: &Program) -> String {
+    package_entry(program.packages.iter().map(|(_, package)| package))
 }
 
 /// Wall-time shares of emitting and writing a dev build, for `--stats`.
@@ -198,10 +250,23 @@ pub fn emit_dev_build_on(
             }
         }
     }
+    let packages = packages_module(program);
+    if !packages.is_empty() {
+        files.push(DevFile {
+            name: "packages.mjs".into(),
+            text: packages,
+        });
+    }
     files.push(DevFile {
         name: "manifest.json".into(),
         text: ctx.manifest.to_json(),
     });
+    if let Some(text) = ctx.manifest.facade(&ctx.page) {
+        files.push(DevFile {
+            name: "index.mjs".into(),
+            text,
+        });
+    }
     files.push(DevFile {
         name: "index.js".into(),
         text: ctx.manifest.index(&ctx.page),
@@ -241,6 +306,19 @@ pub fn write_dev_build_on(
         path: out_dir.to_path_buf(),
         source,
     })?;
+    let packages = packages_module(program);
+    if !packages.is_empty() {
+        write_dev_file(out_dir, "packages.mjs", &packages)?;
+    }
+    if let Some(text) = ctx.manifest.facade(&ctx.page) {
+        write_dev_file(out_dir, "index.mjs", &text)?;
+    } else {
+        // Removing all exports from a build must also retire its old facade.
+        let path = out_dir.join("index.mjs");
+        if path.is_file() && fs::read_to_string(&path).is_ok_and(|s| s.starts_with(FACADE_HEADER)) {
+            fs::remove_file(&path).map_err(|source| DevBuildError::Write { path, source })?;
+        }
+    }
     for (name, text) in fixed {
         write_dev_file(out_dir, name, &text)?;
     }
@@ -553,7 +631,9 @@ pub fn client_file(key: &RuntimeKey) -> String {
 /// (`watch`) changes it as namespaces change and are added.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevManifest {
-    /// The namespace whose value is the program's value.
+    /// One-time startup and public bindings, independent of reloadable units.
+    pub module: crate::module::Module,
+    /// Initial REPL namespace.
     pub entry: String,
     /// The namespaces in load order: each after those it requires.
     pub namespaces: Vec<DevNamespace>,
@@ -609,6 +689,11 @@ impl DevManifest {
             .collect();
         let [before_load, after_load] = program_hooks(program, &program.namespaces);
         Self {
+            module: program
+                .module
+                .as_ref()
+                .map(|m| m.plan.clone())
+                .unwrap_or_default(),
             entry: entry_namespace(program).to_owned(),
             namespaces,
             before_load,
@@ -793,9 +878,11 @@ pub(crate) fn namespace_flag(symbol: &crate::compiler_data::Datum, name: &str) -
     crate::cache_policy::metadata_flag(symbol, "dev", name)
 }
 
-/// The entry namespace: the last one the program loads statically, which
-/// namespaces reached only through lazy references follow.
+/// The module's primary root, or the last eager source for expression evaluation.
 fn entry_namespace(program: &Program) -> &str {
+    if let Some(module) = &program.module {
+        return &program.namespaces[module.source_index];
+    }
     let entry = program
         .namespace_lazy_only
         .iter()
@@ -975,8 +1062,14 @@ pub fn unit_file(namespace: &str) -> String {
 impl DevManifest {
     /// `index.js` of the build whose key is `key` ([`dev_key`]): loads the
     /// files of the build in order and sets `globalThis.__lightDevLoaded$KEY`
-    /// and `globalThis.__lightDevLoaded` to a promise of the entry's value.
+    /// and `globalThis.__lightDevLoaded` to a promise of successful startup.
     pub fn index(&self, key: &RuntimeKey) -> String {
+        self.index_with_packages(key, PackageLoader::Host)
+    }
+
+    /// Optional package loading runs separately from the server's combined
+    /// script, so its URL and file count stay independent of the vendor bundle.
+    pub fn index_with_packages(&self, key: &RuntimeKey, loader: PackageLoader) -> String {
         let files = ["runtime.js", "client.js"]
             .into_iter()
             .chain(
@@ -987,11 +1080,51 @@ impl DevManifest {
             .collect::<Vec<_>>();
         let mut list = String::new();
         json_list(&mut list, &files);
-        let mut entry = String::new();
-        json_string(&mut entry, &self.entry);
-        key.units().apply(&index_text(&list, &entry))
+        let mut startup = String::new();
+        if let Some(init) = &self.module.init_fn {
+            startup.push_str("  const init = globalThis.__lightApplicationRoots$LKEY[");
+            json_string(&mut startup, init);
+            startup.push_str("];\n  init();\n");
+        }
+        key.units().apply(&index_text(&list, &startup, loader))
+    }
+
+    /// A module consumer and a classic script on the same page share the loader.
+    fn facade(&self, key: &RuntimeKey) -> Option<String> {
+        if self.module.exports.is_empty() {
+            return None;
+        }
+        let mut js = String::from(FACADE_HEADER);
+        js.push_str(
+            r#"if (!globalThis.__lightDevLoaded$LKEY) {
+  if (typeof document === "undefined") await import("./index.js");
+  else await new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = new URL("./index.js", import.meta.url).href;
+    script.onload = resolve;
+    script.onerror = reject;
+    document.head.append(script);
+  });
+}
+await globalThis.__lightDevLoaded$LKEY;
+const dev = globalThis.__lightDev$LKEY;
+"#,
+        );
+        for (i, (name, _)) in self.module.exports.iter().enumerate() {
+            writeln!(js, "let v{i}; export {{v{i} as {name}}};").unwrap();
+        }
+        js.push_str("dev.refreshExports = () => {\n");
+        for (i, (_, var)) in self.module.exports.iter().enumerate() {
+            write!(js, "  v{i} = dev.roots[").unwrap();
+            json_string(&mut js, var);
+            js.push_str("];\n");
+        }
+        js.push_str("};\ndev.refreshExports();\n");
+        Some(key.units().apply(&js))
     }
 }
+
+const FACADE_HEADER: &str = "// Generated by light-cljs for explicit ES module exports.\n";
 
 /// The text of `index.js` for the JSON array `list` of its files and the
 /// JSON string `entry`, with the key placeholder for the build's key.
@@ -1011,11 +1144,30 @@ impl DevManifest {
 /// (the Sol review of light-cljs-1045). The promise rejects once every file
 /// has settled and the flag is gone, so a reload the client applies
 /// afterwards defines its units.
-fn index_text(list: &str, entry: &str) -> String {
+fn index_text(list: &str, startup: &str, loader: PackageLoader) -> String {
+    let browser = match loader {
+        PackageLoader::Browser { css: true } => {
+            r#"
+    document.head.append(Object.assign(document.createElement("link"), {
+      rel: "stylesheet", href: new URL("light-packages.css", base).href
+    }));
+    await import(new URL("light-packages.mjs", base).href);"#
+        }
+        PackageLoader::Browser { css: false } => {
+            r#"
+    await import(new URL("light-packages.mjs", base).href);"#
+        }
+        _ => "",
+    };
+    let node = if loader == PackageLoader::Node {
+        "\n    await import(\"./packages.mjs\");"
+    } else {
+        ""
+    };
     format!(
         r#"// Loads a light-cljs dev build: the runtime, the dev client and one unit per
 // namespace, in dependency order. globalThis.__lightDevLoaded$LKEY is a
-// promise of the entry namespace's value, the program's value, and so is
+// promise of successful loading and initialization, and so is
 // globalThis.__lightDevLoaded, until another dev build loads. In a page each
 // file is a script element after this one, all requested at once and run in
 // order (`async = false`). The first error thrown while they run, or a file
@@ -1028,7 +1180,7 @@ fn index_text(list: &str, entry: &str) -> String {
 globalThis.__lightDevLoaded = globalThis.__lightDevLoaded$LKEY = (async () => {{
   const files = {list};
   if (typeof document === "object" && document !== null) {{
-    const base = document.currentScript?.src ?? document.baseURI;
+    const base = document.currentScript?.src ?? document.baseURI;{browser}
     let failure = null;
     const fail = error => {{
       if (failure !== null) return;
@@ -1069,11 +1221,13 @@ globalThis.__lightDevLoaded = globalThis.__lightDevLoaded$LKEY = (async () => {{
       delete globalThis.__lightDevHalted$LKEY;
     }}
     if (failure !== null) throw failure;
-  }} else {{
-    for (const file of files) require("./" + file);
+  }} else {{{node}
+    for (const file of files) {{
+      if (typeof require === "function") require("./" + file);
+      else await import("./" + file);
+    }}
   }}
-  return globalThis.__lightDev$LKEY.values[{entry}];
-}})();
+{startup}}})();
 "#
     )
 }

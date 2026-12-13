@@ -63,18 +63,16 @@ fn template_program(root: &Path) {
          (def log (atom []))
          (do-template [x y] (swap! log conj [y x]) 1 2 3 4)
          (logged-sums 10 20 30 40)
-         (pr-str [@log (swapped 1 2 3 4)
+         (js/console.log (pr-str [@log (swapped 1 2 3 4)
                   (t/apply-template '[k v] '{k [v v]} [:a 1])
-                  (macroexpand '(clojure.template/do-template [x y] (+ y x) 2 4 3 5))])",
+                  (macroexpand '(clojure.template/do-template [x y] (+ y x) 2 4 3 5))]))",
     );
 }
 
 const TEMPLATE_RESULT: &str = "[[[2 1] [4 3] 30 70] [[2 1] [4 3]] {:a [1 1]} (do (+ 4 2) (+ 5 3))]";
 
 fn run_js(js: &str) -> String {
-    crate::canonical_json::node_stdout(&format!("console.log({js});"))
-        .trim_end()
-        .to_owned()
+    crate::canonical_json::node_stdout(js).trim_end().to_owned()
 }
 
 fn stats_value(stderr: &str, key: &str) -> String {
@@ -135,7 +133,7 @@ fn compile_runs_templates_directly_and_in_user_macros_uncached_and_cached() {
     write(
         Path::new(root),
         "app/main.cljs",
-        "(ns app.main (:require [app.macros :refer [swapped]])) (pr-str (swapped :x :y))",
+        "(ns app.main (:require [app.macros :refer [swapped]])) (js/console.log (pr-str (swapped :x :y)))",
     );
     assert_eq!(run_js(&cached().0), "[[:y :x]]");
 }
@@ -177,7 +175,7 @@ fn eval_and_repl_require_the_bundled_template() {
             ],
             "",
         )),
-        "[[2 1] [4 3] 30 70]\n"
+        format!("{TEMPLATE_RESULT}\n[[2 1] [4 3] 30 70]\n")
     );
     assert_eq!(
         stdout(light_cljs(
@@ -205,7 +203,9 @@ fn an_explicit_source_root_overrides_the_bundled_template() {
     write(
         &root,
         "app/main.cljs",
-        &format!("(ns app.main (:require [clojure.template :as t])) (pr-str {program})"),
+        &format!(
+            "(ns app.main (:require [clojure.template :as t])) (js/console.log (pr-str {program}))"
+        ),
     );
     let root = root.to_str().unwrap();
     let expected = "[[:user [x] x [1]] [:user-macro 3]]";

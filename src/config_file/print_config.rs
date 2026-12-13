@@ -224,6 +224,7 @@ impl ConfigFile {
             Setting::Target,
             Setting::OutputDir,
             Setting::Modules,
+            Setting::Esbuild,
             Setting::NsRegexp,
             Setting::Autorun,
         ]

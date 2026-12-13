@@ -160,13 +160,15 @@ pub enum Setting {
     /// A `:node-test` build's `:autorun`: run the tests in Node after each
     /// build.
     Autorun,
+    /// Use an external esbuild for browser packages.
+    Esbuild,
 }
 
 impl Setting {
     pub const COUNT: usize = Self::ALL.len();
 
     /// Every setting, in discriminant order.
-    pub const ALL: [Setting; 30] = [
+    pub const ALL: [Setting; 31] = [
         Self::SourcePaths,
         Self::CacheRoot,
         Self::CacheBlockers,
@@ -197,6 +199,7 @@ impl Setting {
         Self::ReloadStrategy,
         Self::NsRegexp,
         Self::Autorun,
+        Self::Esbuild,
     ];
 
     /// The slot index.
@@ -235,6 +238,7 @@ impl Setting {
             Self::ReloadStrategy => "reload-strategy",
             Self::NsRegexp => "ns-regexp",
             Self::Autorun => "autorun",
+            Self::Esbuild => "esbuild",
         }
     }
 }
@@ -580,13 +584,28 @@ impl BuildDefinition {
             return None;
         };
         let (id, module) = modules.first()?;
-        let ValueKind::Vector(entries) = &module.get("entries")?.kind else {
-            return None;
+        let ns = if let Some(Value {
+            kind: ValueKind::Vector(entries),
+            ..
+        }) = module.get("entries")
+        {
+            let ValueKind::Symbol(ns) = &entries.first()?.kind else {
+                return None;
+            };
+            ns.as_str()
+        } else {
+            let var = module.get("init-fn").or_else(|| {
+                let ValueKind::Map(exports) = &module.get("exports")?.kind else {
+                    return None;
+                };
+                Some(&exports.first()?.1)
+            })?;
+            let ValueKind::Symbol(sym) = &var.kind else {
+                return None;
+            };
+            sym.split_once('/')?.0
         };
-        match (&id.kind, &entries.first()?.kind) {
-            (ValueKind::Keyword(id), ValueKind::Symbol(namespace)) => Some((id, namespace)),
-            _ => None,
-        }
+        Some((id.as_keyword()?, ns))
     }
 }
 
@@ -1389,6 +1408,7 @@ const BUILD: Table = &[
     ("config", Key::Setting(Setting::Config)),
     ("dev", Key::Mode(BuildMode::Dev)),
     ("devtools", Key::Map(MapKind::Devtools)),
+    ("esbuild", Key::Setting(Setting::Esbuild)),
     ("modules", Key::Setting(Setting::Modules)),
     ("ns-regexp", Key::Setting(Setting::NsRegexp)),
     ("output-dir", Key::Setting(Setting::OutputDir)),
@@ -1417,7 +1437,11 @@ const BUILD_OPTIONS: Table = &[
     ("cache-level", Key::Setting(Setting::CacheLevel)),
 ];
 const DEVTOOLS: Table = &[("reload-strategy", Key::Setting(Setting::ReloadStrategy))];
-const MODULE: Table = &[("entries", Key::Field)];
+const MODULE: Table = &[
+    ("entries", Key::Field),
+    ("exports", Key::Field),
+    ("init-fn", Key::Field),
+];
 
 impl MapKind {
     fn table(self) -> Table {
@@ -1504,10 +1528,6 @@ const NO_EQUIVALENT: &[(&str, &str)] = &[
         "the :http dev server serves each build's :output-dir; use :http {:port N}",
     ),
     (
-        "exports",
-        "the startup chunk's default export is the entry's value; there are no named exports",
-    ),
-    (
         "externs",
         "light-cljs runs no Closure Compiler, so there are no externs",
     ),
@@ -1518,11 +1538,6 @@ const NO_EQUIVALENT: &[(&str, &str)] = &[
     (
         "infer-externs",
         "light-cljs runs no Closure Compiler, so there are no externs to infer",
-    ),
-    (
-        "init-fn",
-        "the entry's value is the startup chunk's default export, and the entry namespace \
-         runs when it loads; call the function from there",
     ),
     (
         "js-options",
@@ -2153,6 +2168,7 @@ impl Validator {
             | Setting::PseudoNames
             | Setting::ElideAsserts
             | Setting::LoadTests
+            | Setting::Esbuild
             | Setting::Autorun
             | Setting::CljsWarnings => {
                 expect(matches!(value.kind, ValueKind::Boolean(_)), "true or false")
@@ -2293,41 +2309,71 @@ impl Validator {
                 ),
             ));
         }
-        let mut entries_value = None;
-        for (_, _, _, value) in self.entries(module, &inner)? {
-            entries_value = Some(value);
-        }
-        let Some(entries) = entries_value else {
+        let fields = self.entries(module, &inner)?;
+        if fields.is_empty() {
             return Err(place.error(
                 &module.span,
-                format!(
-                    "module :{id_name} of {build} has no :entries; give its namespace, such as \
-                     {{:entries [app.main]}}"
-                ),
+                format!("module :{id_name} of {build} has no :entries, :init-fn or :exports"),
             ));
-        };
-        let expected = "a vector of one namespace symbol, such as [app.main]";
-        if entries.is_unset_environment() {
-            return Ok(());
         }
-        let ValueKind::Vector(namespaces) = &entries.kind else {
-            return Err(inner.bad_value("entries", entries, expected));
-        };
-        match &namespaces[..] {
-            [] => Err(inner.bad_value("entries", entries, expected)),
-            [namespace] if namespace.is_unset_environment() || namespace_symbol(namespace) => {
-                Ok(())
+        let qualified = |v: &Value| matches!(&v.kind, ValueKind::Symbol(name) if crate::module::qualified(name));
+        for (_, key, _, value) in fields {
+            if value.is_unset_environment() {
+                continue;
             }
-            [namespace] => Err(inner.bad_value("entries", namespace, "a namespace symbol")),
-            [_, second, ..] => Err(place.error(
-                &second.span,
-                format!(
-                    "module :{id_name} of {build} has {} entries; give one namespace: \
-                     {CODE_SPLITTING}",
-                    count_word(namespaces.len())
-                ),
-            )),
+            match (key, &value.kind) {
+                ("entries", ValueKind::Vector(names)) if !names.is_empty() => {
+                    for name in names {
+                        if !namespace_symbol(name) && !name.is_unset_environment() {
+                            return Err(inner.bad_value(key, name, "a namespace symbol"));
+                        }
+                    }
+                }
+                ("entries", _) => {
+                    return Err(inner.bad_value(
+                        key,
+                        value,
+                        "a nonempty vector of namespace symbols, such as [app.main]",
+                    ));
+                }
+                ("init-fn", _) if qualified(value) => (),
+                ("init-fn", _) => {
+                    return Err(inner.bad_value(
+                        key,
+                        value,
+                        "a qualified symbol, such as app.main/init",
+                    ));
+                }
+                ("exports", ValueKind::Map(exports)) if !exports.is_empty() => {
+                    let mut seen = HashSet::new();
+                    for (name, var) in exports {
+                        match &name.kind {
+                            ValueKind::Symbol(n) | ValueKind::Keyword(n)
+                                if crate::module::export_name(n) && seen.insert(n) => {}
+                            _ => {
+                                return Err(inner.bad_value(
+                                    key,
+                                    name,
+                                    "a distinct JavaScript export name",
+                                ));
+                            }
+                        }
+                        if !qualified(var) && !var.is_unset_environment() {
+                            return Err(inner.bad_value(key, var, "a qualified symbol"));
+                        }
+                    }
+                }
+                ("exports", _) => {
+                    return Err(inner.bad_value(
+                        key,
+                        value,
+                        "a nonempty map such as {default app.main/start}",
+                    ));
+                }
+                _ => unreachable!(),
+            }
         }
+        Ok(())
     }
 
     /// `:config` follows `--config`: each value's EDN text is handed to
@@ -3344,7 +3390,7 @@ fn ordered<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-/// Merged `:modules` with a second module or a second `:entries` namespace.
+/// Reject multiple modules after merging. A module can have multiple roots.
 fn check_modules(modules: Option<&Value>, build: &str, mode: BuildMode) -> Result<(), Located> {
     let Some(Value {
         kind: ValueKind::Map(modules),
@@ -3361,31 +3407,6 @@ fn check_modules(modules: Option<&Value>, build: &str, mode: BuildMode) -> Resul
                 format!(
                     "{phrase} has {} modules; {CODE_SPLITTING}",
                     count_word(modules.len())
-                ),
-            ),
-            build,
-            mode,
-        ));
-    }
-    let Some((id, module)) = modules.first() else {
-        return Ok(());
-    };
-    // An unset variable's nil is no namespace: check_unset reports it.
-    let entries: Vec<&Value> = match module.get("entries").map(|entries| &entries.kind) {
-        Some(ValueKind::Vector(entries)) => entries
-            .iter()
-            .filter(|entry| !entry.is_unset_environment())
-            .collect(),
-        _ => Vec::new(),
-    };
-    if let [_, second, ..] = &entries[..] {
-        return Err(scoped(
-            at_value(
-                second,
-                format!(
-                    "module {} of {phrase} has {} entries; give one namespace: {CODE_SPLITTING}",
-                    id.to_edn(),
-                    count_word(entries.len())
                 ),
             ),
             build,
@@ -3453,6 +3474,20 @@ fn check_unset(slots: &mut Slots, build: &str, mode: BuildMode) -> Result<(), Lo
                     let id = id.to_edn();
                     if module.is_unset_environment() {
                         return Err(unset(module, format!("module {id}")));
+                    }
+                    for key in ["init-fn", "exports"] {
+                        if let Some(field) = module.get(key) {
+                            if field.is_unset_environment() {
+                                return Err(unset(field, format!(":{key} of module {id}")));
+                            }
+                            if let ValueKind::Map(exports) = &field.kind {
+                                for (_, v) in exports {
+                                    if v.is_unset_environment() {
+                                        return Err(unset(v, format!("an export of module {id}")));
+                                    }
+                                }
+                            }
+                        }
                     }
                     let Some(entries) = module.get("entries") else {
                         continue;

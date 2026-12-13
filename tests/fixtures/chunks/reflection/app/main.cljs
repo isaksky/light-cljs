@@ -12,5 +12,3 @@
 (defn start []
   (-> (lazy/load editor)
       (.then (fn [f] (js/console.log (pr-str (f))) nil))))
-
-start

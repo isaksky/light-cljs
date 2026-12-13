@@ -7,5 +7,3 @@
 
 (defn start []
   (-> (lazy/load editor) (.then (fn [f] (js/console.log (f 2)) nil))))
-
-start

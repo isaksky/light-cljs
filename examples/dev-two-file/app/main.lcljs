@@ -19,5 +19,3 @@
   (js/console.log "start")
   (state/click!)
   (render))
-
-start

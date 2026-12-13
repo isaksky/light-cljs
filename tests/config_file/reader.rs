@@ -109,13 +109,17 @@ fn error_rows() -> Vec<(String, String)> {
     row(
         app(":zzz 1"),
         "light-cljs.edn:7:4: unknown key :zzz in build :app; the keys here are :autorun, \
-         :build-options, :closure-defines, :compiler-options, :config, :dev, :devtools, :modules, \
+         :build-options, :closure-defines, :compiler-options, :config, :dev, :devtools, :esbuild, :modules, \
          :ns-regexp, :output-dir, :release, :target",
     );
     row(
         app(":ns-regexp 1"),
         "light-cljs.edn:7:15: :ns-regexp of build :app must be a JavaScript regular expression \
          string, such as \"-test$\", got 1",
+    );
+    row(
+        app(":esbuild :yes"),
+        "light-cljs.edn:7:13: :esbuild of build :app must be true or false, got :yes",
     );
     row(
         app(":autorun :yes"),
@@ -184,9 +188,7 @@ fn error_rows() -> Vec<(String, String)> {
     );
     row(
         app(":init-fn app.main/init"),
-        "light-cljs.edn:7:4: :init-fn in build :app: the entry's value is the startup chunk's \
-         default export, and the entry namespace runs when it loads; call the function from \
-         there",
+        "light-cljs.edn:7:4: :init-fn in build :app belongs in a module under :modules, as in shadow-cljs",
     );
     // The macro limits that were removed say so (December 2026).
     for key in [
@@ -272,29 +274,11 @@ fn error_rows() -> Vec<(String, String)> {
         &format!("light-cljs.edn:6:42: build :app has two modules; {CODE_SPLITTING}"),
     );
     row(
-        app_modules("{:main {:entries [app.main app.extra]}}"),
-        &format!(
-            "light-cljs.edn:6:40: module :main of build :app has two entries; give one \
-             namespace: {CODE_SPLITTING}"
-        ),
-    );
-    row(
-        app_modules("{:main {:entries [app.main] :init-fn app.main/init}}"),
-        "light-cljs.edn:6:41: :init-fn in module :main of build :app: the entry's value is the \
-         startup chunk's default export, and the entry namespace runs when it loads; call the \
-         function from there",
-    );
-    row(
         app_modules("{:main {:entries [app.main] :depends-on #{:shared}}}"),
         &format!(
             "light-cljs.edn:6:41: :depends-on in module :main of build :app: a build has one \
              module; {CODE_SPLITTING}"
         ),
-    );
-    row(
-        app_modules("{:main {:entries [app.main] :exports {default app.main/x}}}"),
-        "light-cljs.edn:6:41: :exports in module :main of build :app: the startup chunk's \
-         default export is the entry's value; there are no named exports",
     );
     row(
         app_modules("{:main {:entries [app.main] :prepend \"x\"}}"),
@@ -303,13 +287,11 @@ fn error_rows() -> Vec<(String, String)> {
     );
     row(
         app_modules("{:main {}}"),
-        "light-cljs.edn:6:20: module :main of build :app has no :entries; give its namespace, \
-         such as {:entries [app.main]}",
+        "light-cljs.edn:6:20: module :main of build :app has no :entries, :init-fn or :exports",
     );
     row(
         app_modules("{:main {:entries app.main}}"),
-        "light-cljs.edn:6:30: :entries of module :main of build :app must be a vector of one \
-         namespace symbol, such as [app.main], got app.main",
+        "light-cljs.edn:6:30: :entries of module :main of build :app must be a nonempty vector of namespace symbols, such as [app.main], got app.main",
     );
 
     // A key in the wrong map says where it belongs.

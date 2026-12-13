@@ -1328,8 +1328,6 @@ object number string run main tag" #"\s+"))))
                                  (js/Number.isSafeInteger iterations) (<= 1 iterations 1000000))
                     (throw (js/Error. "INPUT must be 0..1000002; ITERATIONS must be 1..1000000")))
                   (js/console.log (run input iterations)))))
-    (swap! (:forms b) conj "main")
-    (swap! (:lines b) inc)
     (file-entry-of b :entry)))
 
 (defn project [{:keys [seed lines namespace-lines]}]
@@ -1838,7 +1836,7 @@ object number string run main tag" #"\s+"))))
       (write-file! root "light-cljs.edn"
                    (edn-text {:source-paths (cond-> ["src" "macros"] re-frame? (into rf-light-roots))
                               :builds {:bench {:target :esm :output-dir "out/light"
-                                               :modules {:main {:entries ['workload.main]}}
+                                               :modules {:main {:exports {'default 'workload.main/main}}}
                                                :compiler-options (if re-frame?
                                                                    ;; The TodoMVC port needs more macro memory: reagent's
                                                                    ;; macros expand far more than the workers'.

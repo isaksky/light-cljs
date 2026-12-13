@@ -1976,7 +1976,6 @@ pub(crate) fn terse_program_slices<'a>(
     let mut prefix = String::new();
     if is_module {
         prefix.push_str(package_imports);
-        prefix.push_str("export default ");
     }
     let wrapper_start = prefix.len();
     let mut prefix_marks = mapped.then(crate::source_map::Marks::default);
@@ -2418,7 +2417,6 @@ fn hygienic_slices<'a>(
     let mut prefix = String::new();
     if is_module {
         prefix.push_str(package_imports);
-        prefix.push_str("export default ");
     }
     prefix.push_str("(() => {\n");
     let mut prefix_marks = mapped.then(crate::source_map::Marks::default);
@@ -5202,7 +5200,7 @@ console.log(g1({}), g2({x: 2}, 3, 4), g3(5));
                     bindings: &["keyword", "Atom"],
                     can_nest,
                 }),
-                "",
+                "export default ",
                 true,
                 mapped,
                 true,
@@ -5288,7 +5286,7 @@ console.log(g1({}), g2({x: 2}, 3, 4), g3(5));
                     bindings: &["keyword", "Atom"],
                     can_nest: true,
                 }),
-                "",
+                "export default ",
                 true,
                 true,
                 true,

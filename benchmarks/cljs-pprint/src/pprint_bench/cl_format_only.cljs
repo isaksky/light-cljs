@@ -5,5 +5,3 @@
 
 (defn main []
   (cl-format true "~a is ~:r: ~{~d~^, ~}~%" "Bob" 3 [10 20 30]))
-
-main

@@ -152,7 +152,7 @@ impl Watch {
     fn spawn(dir: &Path, port: &str, flags: &[&str]) -> (Child, Receiver<String>, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         let mut child = command
-            .args(["watch", "--entry", "app.main", "--source-paths"])
+            .args(["watch", "--init-fn", "app.main/start", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -249,7 +249,7 @@ impl Runtime {
         let mut child = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
             .arg(DRIVER)
             .arg(build)
-            .arg("--start")
+            .arg("--application")
             .arg("--connect")
             .arg(format!("http://{address}/events"))
             .arg("--messages")
@@ -654,8 +654,8 @@ fn example_build(dir: &Path) -> PathBuf {
         .args([
             "compile",
             "--no-cache",
-            "--entry",
-            "app.main",
+            "--init-fn",
+            "app.main/start",
             "--source-paths",
             EXAMPLE,
         ])
@@ -1064,8 +1064,8 @@ fn loud_example(src: &Path) {
     fs::write(
         &main,
         text.replace(
-            "\n\nstart\n",
-            "\n\n(js/console.log \"main loads\")\n\nstart\n",
+            "\n\n(defn start",
+            "\n\n(js/console.log \"main loads\")\n\n(defn start",
         ),
     )
     .unwrap();
@@ -1291,8 +1291,8 @@ fn a_step_finds_the_hooks_again() {
         .source("app/main.cljs")
         .replace("(defn ^:dev/before-load stop", "(defn stop")
         .replace(
-            "\n\nstart\n",
-            "\n\n(defn ^:dev/after-load-async again [done]\n  (js/console.log \"again\")\n  (done))\n\nstart\n",
+            "\n\n(defn start",
+            "\n\n(defn ^:dev/after-load-async again [done]\n  (js/console.log \"again\")\n  (done))\n\n(defn start",
         );
     let (_, step) = watch.save("app/main.cljs", &main);
     assert!(
@@ -1335,7 +1335,8 @@ fn repeated_steps_find_the_hooks_of_the_changed_definitions() {
     let original = watch.source("app/main.cljs");
     let first = fs::read_to_string(watch.dir.join("before/manifest.json")).unwrap();
     let manifest = |watch: &Watch| fs::read_to_string(watch.dir.join("dev/manifest.json")).unwrap();
-    let edited = |extra: &str| original.replace("\n\nstart\n", &format!("\n\n{extra}\n\nstart\n"));
+    let edited =
+        |extra: &str| original.replace("\n\n(defn start", &format!("\n\n{extra}\n\n(defn start"));
     for round in 1..=3 {
         let (_, step) = watch.save("app/main.cljs", &edited(&format!("(def edits {round})")));
         assert!(
@@ -1526,10 +1527,7 @@ fn hooks_keep_their_namespace_order_across_steps() {
         ("app/main.cljs", "(js/console.log \"main saved again\")"),
     ] {
         let text = watch.source(file);
-        let text = match text.rfind("\n\nstart\n") {
-            Some(at) => format!("{}\n\n{edit}{}", &text[..at], &text[at..]),
-            None => format!("{text}\n{edit}\n"),
-        };
+        let text = format!("{text}\n{edit}\n");
         let (_, step) = watch.save(file, &text);
         assert!(step.starts_with("light-cljs: recompiled "), "{step}");
         runtime.until("message load ");

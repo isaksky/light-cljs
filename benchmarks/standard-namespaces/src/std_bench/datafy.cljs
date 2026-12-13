@@ -7,5 +7,3 @@
   (let [a (atom {:k 1})
         df (d/datafy a)]
     (prn df (d/nav (first df) :k 1))))
-
-main

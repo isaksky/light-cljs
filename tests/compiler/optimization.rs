@@ -1561,6 +1561,8 @@ fn loop_labels_number_the_labeled_statements_around_them_per_function() {
 /// Run the ES module `esm` in Node and return what its default export's
 /// value prints with `console.log`.
 fn module_result(esm: &str) -> String {
+    // These are standalone expressions. The test host explicitly publishes the result.
+    let esm = format!("export default {esm}");
     execute(&format!(
         "import(\"data:text/javascript,\" + encodeURIComponent({esm:?})).then((m) => console.log(m.default));"
     ))
@@ -1640,7 +1642,7 @@ fn advanced_modules_write_the_slice_around_the_program() {
     let prepared = prepare_application(&program(source), advanced.clone());
     let esm = prepared.emit_esm();
     assert!(
-        esm.starts_with("export default (()=>{") && esm.contains("return(()=>{"),
+        esm.starts_with("(()=>{") && esm.contains("return(()=>{"),
         "{esm}"
     );
     assert!(

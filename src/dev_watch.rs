@@ -186,6 +186,7 @@ pub(crate) enum PortRule {
 /// translates a build of `light-cljs.edn` into them (`crate::config_cli`).
 pub(crate) struct Options {
     pub(crate) entry: String,
+    pub(crate) module: light_cljs::module::Module,
     pub(crate) roots: Vec<PathBuf>,
     pub(crate) out_dir: PathBuf,
     pub(crate) poll: Duration,
@@ -198,6 +199,7 @@ pub(crate) struct Options {
     pub(crate) serve_host: Option<String>,
     /// `--reload-dependents`.
     pub(crate) reload_dependents: bool,
+    pub(crate) packages: crate::packages::Packages,
     /// `--nrepl PORT`.
     pub(crate) nrepl: Option<u16>,
     /// `--no-nrepl`: the server's port answers no nREPL client.
@@ -284,7 +286,8 @@ pub(crate) fn poll_value(text: &std::ffi::OsStr) -> Result<u64> {
 }
 
 fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
-    let (mut entry, mut roots, mut out_dir) = (None, Vec::new(), None);
+    let (mut roots, mut out_dir) = (Vec::new(), None);
+    let mut module = light_cljs::module::Module::default();
     let mut poll = Duration::from_millis(100);
     let mut assertions = true;
     let mut load_tests = None;
@@ -296,6 +299,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     let mut cache_dir = None;
     let mut no_cache = false;
     let mut cache_retention = None;
+    let mut packages = crate::packages::Packages::Host;
     let mut macro_limits = crate::MacroLimitFlags::default();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().unwrap_or("");
@@ -304,14 +308,9 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
         match flag {
-            "--entry" if entry.is_none() => {
-                entry = Some(
-                    value()?
-                        .into_string()
-                        .map_err(|_| "entry namespace must be valid UTF-8")?,
-                );
+            "--entry" | "--init-fn" | "--export" => {
+                crate::module_flag(&mut module, flag, value()?)?
             }
-            "--entry" => return Err("--entry may only be specified once".into()),
             "--source-paths" => roots.push(PathBuf::from(value()?)),
             "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
             "--poll-ms" => poll = Duration::from_millis(poll_value(&value()?)?),
@@ -342,6 +341,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
                         .map_err(|_| "--serve-host must be valid UTF-8")?,
                 );
             }
+            "--esbuild" => packages = crate::packages::Packages::esbuild(Path::new(".")),
             "--reload-dependents" => reload_dependents = true,
             "--nrepl" => nrepl = Some(port_value(flag, &value()?)?),
             "--no-nrepl" => no_nrepl = true,
@@ -375,7 +375,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
             }
         }
     }
-    let entry = entry.ok_or("requires --entry NAMESPACE")?;
+    let entry = module.entry()?.to_owned();
     if roots.is_empty() {
         return Err("requires --source-paths DIR".into());
     }
@@ -405,6 +405,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
         crate::apply_load_tests(&mut configuration, load);
     }
     Ok(Options {
+        module,
         entry,
         roots,
         out_dir,
@@ -414,6 +415,7 @@ fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
         port_rule: PortRule::Exact,
         serve_host,
         reload_dependents,
+        packages,
         nrepl,
         no_nrepl,
         nrepl_port_dir: PathBuf::from("."),
@@ -655,6 +657,9 @@ struct Watch {
     base: PathBuf,
     /// The last `manifest.json` and `index.js` written.
     written: [String; 2],
+    packages: crate::packages::Packages,
+    package_entry: String,
+    loader: light_cljs::dev_build::PackageLoader,
     /// The namespaces a failed step left uncompiled, compiled again at the
     /// next change: the one that failed (perhaps over a file that does not
     /// exist yet) and those after it.
@@ -810,6 +815,7 @@ fn start(
         Some(cache) => DevSession::compile_entry(
             &session_options,
             EntryStart {
+                module: &options.module,
                 entry: &options.entry,
                 roots: &options.roots,
                 cache: Some(cache),
@@ -831,6 +837,7 @@ fn start(
             host.opaque_packages = true;
             options.macro_limits.apply(&mut host.evaluator_options);
             crate::analyze_entry(
+                &options.module,
                 &options.entry,
                 &options.roots,
                 &mut host,
@@ -853,6 +860,7 @@ fn start(
         }
     };
     let tag = tag(options);
+    warnings.retain(light_cljs::analyzer::AnalysisWarning::applies_to_module);
     crate::print_tagged_warnings(&tag, &warnings);
     let (seeded, mut program, sources) = compiled?;
     // The build's warnings, located for the server, which shows them to the
@@ -894,6 +902,10 @@ fn start(
         options.mount.as_deref(),
         stats.as_mut().map(|stats| &mut stats.phases),
     )?;
+    let package_entry = light_cljs::dev_build::packages_module(&program);
+    let loader = options
+        .packages
+        .dev(&options.out_dir, !package_entry.is_empty())?;
     let manifest = DevManifest::new(&program);
     drop(program);
     let session_started = stats.is_some().then(Instant::now);
@@ -927,12 +939,19 @@ fn start(
         options.mount.as_deref(),
         &manifest.entry,
     ));
-    // A `require` of the entry, which a seeded session has loaded already.
+    // Require all eager roots. A seeded session has already loaded them.
     let actions = session.source(&SourceInput::new(
         "<watch>",
-        format!("(require '{})", options.entry),
+        options
+            .module
+            .roots()
+            .map(|ns| format!("(require '{ns})\n"))
+            .collect::<String>(),
     ));
-    if let Some(Action::Error(error)) = actions.last() {
+    if let Some(error) = actions.iter().find_map(|a| match a {
+        Action::Error(error) => Some(error),
+        _ => None,
+    }) {
         return Err(crate::eval_cli::diagnostic(error).into());
     }
     if let (Some(stats), Some(started)) = (&mut stats, session_started)
@@ -944,6 +963,9 @@ fn start(
     let base = light_cljs::canonical_path::canonicalize(&options.out_dir)?;
     let mut watch = Watch {
         written: [manifest.to_json(), manifest.index(&session.page_key())],
+        packages: options.packages.clone(),
+        package_entry,
+        loader,
         session,
         provider,
         roots: roots.clone(),
@@ -1901,8 +1923,23 @@ impl Watch {
         // A step that succeeds finds the hooks again in the retained
         // program; a failed one leaves them, as it leaves its namespace's
         // unit.
+        let mut reload_page = false;
         if failed.is_none() {
             self.refresh_hooks();
+            match self.refresh_packages() {
+                Ok(changed) => reload_page = changed,
+                Err(error) => {
+                    let message = error.to_string();
+                    eprintln!("{}{message}", lead(&self.tag));
+                    failed = Some((
+                        "packages.mjs".into(),
+                        Diagnostic {
+                            message,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         }
         self.write_manifest()?;
         recompiled.sort_by_key(|namespace: &String| self.manifest.position(namespace));
@@ -1937,6 +1974,9 @@ impl Watch {
             } else {
                 self.unpushed.extend(recompiled.iter().cloned());
             }
+            if reload_page {
+                load.clear();
+            }
             server.publish(Step {
                 load,
                 warnings: warnings
@@ -1950,6 +1990,9 @@ impl Watch {
                 // with the last step that succeeded, then gets the error.
                 build: (failed.is_none() && !recompiled.is_empty()).then(|| self.build()),
             });
+            if reload_page {
+                server.reload_page();
+            }
         }
         let compiled = failed.is_none() && !recompiled.is_empty();
         let millis = noticed.elapsed().as_secs_f64() * 1000.0;
@@ -2444,11 +2487,45 @@ impl Watch {
         [self.manifest.before_load, self.manifest.after_load] = self.session.hooks(&names);
     }
 
+    /// Ordinary edits keep the existing module instances and page state.
+    /// A new browser bundle needs a fresh page (React singletons, CSS, etc.).
+    fn refresh_packages(&mut self) -> Result<bool> {
+        let entry = self.session.packages_module(self.namespaces());
+        if entry == self.package_entry {
+            return Ok(false);
+        }
+        let write = |text: &str| {
+            self.write(&DevFile {
+                name: "packages.mjs".into(),
+                text: text.into(),
+            })
+        };
+        write(&entry)?;
+        let loader = match self.packages.dev(&self.out_dir, !entry.is_empty()) {
+            Ok(loader) => loader,
+            Err(error) => {
+                write(&self.package_entry)?;
+                return Err(error.into());
+            }
+        };
+        self.loader = loader;
+        self.package_entry = entry;
+        Ok(matches!(
+            self.packages,
+            crate::packages::Packages::Esbuild(_)
+        ))
+    }
+
     /// Write `manifest.json` and `index.js` where they changed.
     fn write_manifest(&mut self) -> Result<()> {
         for (at, name, text) in [
             (0, "manifest.json", self.manifest.to_json()),
-            (1, "index.js", self.manifest.index(&self.session.page_key())),
+            (
+                1,
+                "index.js",
+                self.manifest
+                    .index_with_packages(&self.session.page_key(), self.loader),
+            ),
         ] {
             if text != self.written[at] {
                 self.write(&DevFile {

@@ -511,5 +511,3 @@
               res (run-one f n s rounds)
               ms (aget res 0)]
           (js/console.log (str label "\t" (.toFixed (/ (* ms 1e6) n) 2) "\t" (aget res 1))))))))
-
-main

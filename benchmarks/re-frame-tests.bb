@@ -91,8 +91,6 @@
 " (str/join "\n" (map #(str "               '" %) nss)) "))
 
 (defn ^:export start [])
-;; The light-cljs page calls this; shadow's :browser-test page calls init itself.
-(set! (.-reFrameTestsInit js/globalThis) init)
 (defn ^:export stop [done] (done))
 "))
 
@@ -338,24 +336,23 @@ process.stdout.write(JSON.stringify(out) + '\\n');
 
 (defn build-light!
   "Builds the port with light-cljs MODE (compile or release) and writes the page that runs it;
-  returns the directory the page is in. Each page calls the runner's init (through the global
-  the runner sets) once the program has loaded, as shadow's index.html does."
+  returns the directory the page is in. The module calls the runner's init on startup."
   [project port light mode]
   (let [out (fs/path project "out" (str "light-" mode))]
     (fs/delete-tree out)
     ;; release takes --warnings, the ClojureScript warning-compatible analysis a dev build always
     ;; uses: re-frame.core-instrumented's defmacros, whose call sites the porter spliced, still name
     ;; helpers that exist only under :clj, and strict analysis rejects them as unresolved.
-    (apply sh! port (str light) mode "port" "--out-dir" (str out) "--no-cache"
+    (apply sh! port (str light) mode "port" "--init-fn" "re-frame-tests.runner/init" "--out-dir" (str out) "--no-cache"
            (when (= mode "release") ["--warnings"]))
     (if (= mode "compile")
       ;; The dev build is classic scripts that read React from globalThis.lightCljsPackages, which
       ;; a bundle made by esbuild provides first, as docs/evaluation.md's dev page does.
       (do (esbuild! project out "import * as react from 'react';\nglobalThis.lightCljsPackages = { react };\n")
-          (page! out "bundle.js" "index.js" "globalThis.__lightDevLoaded.then(() => globalThis.reFrameTestsInit());"))
+          (page! out "bundle.js" "index.js"))
       ;; The release build is ES modules importing react; esbuild bundles them for the page.
       (do (esbuild! project out "import './re-frame-tests.runner.js';\n")
-          (page! out "bundle.js" "globalThis.reFrameTestsInit();")))
+          (page! out "bundle.js")))
     (str out)))
 
 (defn run-page!

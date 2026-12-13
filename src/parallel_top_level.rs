@@ -338,7 +338,7 @@ impl ParallelTopLevel {
     pub(super) fn dispatch_ready(
         &mut self,
         current_index: usize,
-        entry_index: usize,
+        entry_index: Option<usize>,
         ordered: &[NamespaceSource],
         analysis: &mut NamespaceAnalysis,
         macros: &MacroHost,
@@ -453,7 +453,7 @@ impl ParallelTopLevel {
             let snap_data_readers = *data_readers;
             let snap_foreign_epoch = self.foreign_mutation_epoch;
             let pool_policy = self.pool_policy;
-            let is_entry = j == entry_index;
+            let is_entry = Some(j) == entry_index;
             let completed = self.completed.clone();
             let shared_for_wake: Arc<SharedCatalog> = session.shared().clone();
 

@@ -1649,6 +1649,9 @@ fn collection_namespace_macros_execute_typed_results_once_with_fresh_runtime_sta
                     "--no-cache",
                     "--entry",
                     "batch.main",
+                    "--esm",
+                    "--export",
+                    "default=batch.main/run",
                     "--source-paths",
                 ])
                 .arg(&example);
@@ -1658,7 +1661,14 @@ fn collection_namespace_macros_execute_typed_results_once_with_fresh_runtime_sta
         Duration::from_secs(30),
     );
     assert_eq!(
-        compiled_collection_program(std::str::from_utf8(&cli.stdout).unwrap()),
+        compiled_collection_program(
+            std::str::from_utf8(&cli.stdout)
+                .unwrap()
+                .strip_prefix("export default ")
+                .unwrap()
+                .trim_end()
+                .trim_end_matches(';')
+        ),
         COLLECTION_PROGRAM_EXPECTED
     );
 }

@@ -10,5 +10,3 @@
                 z/down
                 (z/replace 20))]
     (prn (z/root loc))))
-
-main

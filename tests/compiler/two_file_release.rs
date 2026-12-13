@@ -179,8 +179,8 @@ fn two_file_advanced_output_matches_one_file_byte_for_byte() {
 
 ;; Read a host global fallback so `advanced` cannot constant-fold `f/run` away
 ;; and must keep real runtime calls/expressions from both halves in the output.
-(let [x (or (.-__twoFileInput js/globalThis) 10)]
-  (pr-str [(f/run x) (f/tagged-sum :alpha 4 x) (f/shared-add x 8)]))
+(def result (let [x (or (.-__twoFileInput js/globalThis) 10)]
+  (pr-str [(f/run x) (f/tagged-sum :alpha 4 x) (f/shared-add x 8)])))
 "#;
 
     let one_dir = write_root(
@@ -253,6 +253,9 @@ fn two_file_advanced_output_matches_one_file_byte_for_byte() {
     let (ok_one, cli_one, err_one) = run_cli(&[
         "release",
         "--no-cache",
+        "--esm",
+        "--export",
+        "default=app.main/result",
         "--entry",
         "app.main",
         "--source-paths",
@@ -262,6 +265,9 @@ fn two_file_advanced_output_matches_one_file_byte_for_byte() {
     let (ok_two, cli_two, err_two) = run_cli(&[
         "release",
         "--no-cache",
+        "--esm",
+        "--export",
+        "default=app.main/result",
         "--entry",
         "app.main",
         "--source-paths",
@@ -273,7 +279,16 @@ fn two_file_advanced_output_matches_one_file_byte_for_byte() {
         cli_one.as_bytes(),
         "CLI release bytes diverged"
     );
-    assert_eq!(eval_js(&cli_two), expected);
+    assert_eq!(
+        eval_js(
+            cli_two
+                .strip_prefix("export default ")
+                .unwrap()
+                .trim_end()
+                .trim_end_matches(';')
+        ),
+        expected
+    );
 
     // Divergence guard: commuting `(* x 3)` -> `(* 3 x)` on the two-file side
     // keeps the exact same runtime result but MUST change the emitted bytes.
@@ -451,8 +466,8 @@ fn macro_only_helper_constants_and_runtime_units_absent_at_advanced_and_prepare(
 (ns app.main
   (:require [foo :as f]))
 
-(let [[a b] (f/entry-fn)]
-  (+ a b))
+(def result (let [[a b] (f/entry-fn)]
+  (+ a b)))
 "#;
     let dir = write_root(
         "two-file-macro-only",
@@ -631,6 +646,9 @@ fn macro_only_helper_constants_and_runtime_units_absent_at_advanced_and_prepare(
         "--optimize",
         "prepare",
         "--pseudo-names",
+        "--esm",
+        "--export",
+        "default=app.main/result",
         "--entry",
         "app.main",
         "--source-paths",
@@ -640,24 +658,53 @@ fn macro_only_helper_constants_and_runtime_units_absent_at_advanced_and_prepare(
         ok_prep,
         "CLI compile --optimize prepare --pseudo-names failed: {err_prep}"
     );
-    assert_eq!(cli_prep, prep_js);
+    let module = light_cljs::compiler::analyze_module(
+        &light_cljs::module::Module {
+            exports: vec![("default".into(), "app.main/result".into())],
+            ..Default::default()
+        },
+        &[dir.path().to_owned()],
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        cli_prep,
+        prepare_application(&module, readable(OptimizationLevel::Prepare)).emit_esm()
+    );
 
     let (ok, cli_pseudo, err) = run_cli(&[
         "release",
         "--no-cache",
         "--pseudo-names",
+        "--esm",
+        "--export",
+        "default=app.main/result",
         "--entry",
         "app.main",
         "--source-paths",
         dir.path().to_str().unwrap(),
     ]);
     assert!(ok, "CLI release --pseudo-names failed: {err}");
-    assert_eq!(cli_pseudo, adv_readable_js);
+    assert_eq!(
+        cli_pseudo,
+        prepare_application(&module, readable(OptimizationLevel::Advanced)).emit_esm()
+    );
     assert!(
         !cli_pseudo.contains("__light0_"),
         "dropping clojure.string should remove raw-js hygiene prefixing"
     );
-    assert_eq!(eval_js(&cli_pseudo), expected);
+    assert_eq!(
+        eval_js(
+            cli_pseudo
+                .strip_prefix("export default ")
+                .unwrap()
+                .trim_end()
+                .trim_end_matches(';')
+        ),
+        expected
+    );
 
     // And terse `advanced` runs identically and drops all sentinels too.
     let adv_terse = prepare_application(
@@ -812,11 +859,11 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
 (def feat (lazy/loadable app.feat/run))
 
 (js/lightObserve (pr-str [:before @log/events (lazy/loaded? feat)]))
-(-> (lazy/load feat)
+(def result (-> (lazy/load feat)
     (.then (fn [run]
              (let [v (run 7)]
                (js/lightObserve (pr-str [:after @log/events (lazy/loaded? feat) v]))
-               v))))
+               v)))))
 "#;
 
     let one_dir = write_root(
@@ -837,8 +884,21 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
         ],
     );
 
+    let analyze_result = |root: &Path| {
+        light_cljs::compiler::analyze_module(
+            &light_cljs::module::Module {
+                exports: vec![("default".into(), "app.main/result".into())],
+                ..Default::default()
+            },
+            &[root.to_owned()],
+            &mut MacroHost::new(),
+            AnalysisOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+    };
     // Check chunk-plan invariants across all optimization levels.
-    let two_prog = analyze_root(two_dir.path(), "app.main");
+    let two_prog = analyze_result(two_dir.path());
     for level in OptimizationLevel::ALL {
         let prepared = prepare_application(&two_prog, ApplicationOptions::new(level));
         let chunk_plan = plan(&two_prog, &prepared);
@@ -851,6 +911,8 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
     let (ok_one, stdout_one, stderr_one) = run_cli(&[
         "release",
         "--no-cache",
+        "--export",
+        "default=app.main/result",
         "--entry",
         "app.main",
         "--source-paths",
@@ -866,6 +928,8 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
     let (ok_two, stdout_two, stderr_two) = run_cli(&[
         "release",
         "--no-cache",
+        "--export",
+        "default=app.main/result",
         "--entry",
         "app.main",
         "--source-paths",
@@ -945,6 +1009,8 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
         "release",
         "--no-cache",
         "--pseudo-names",
+        "--export",
+        "default=app.main/result",
         "--entry",
         "app.main",
         "--source-paths",
@@ -1038,7 +1104,7 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
     let lcljs_main = r#"
 (ns app.main (:require [light.lazy :as lazy]))
 (def lfeat (lazy/loadable app.lfeat/run))
-(-> (lazy/load lfeat) (.then (fn [f] (f 6))))
+(def result (-> (lazy/load lfeat) (.then (fn [f] (f 6)))))
 "#;
     let lcljs_one = write_root(
         "two-file-lcljs-chunk-one",
@@ -1056,12 +1122,12 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
         ],
     );
     let lcljs_one_chunks = prepare_application(
-        &analyze_root(lcljs_one.path(), "app.main"),
+        &analyze_result(lcljs_one.path()),
         ApplicationOptions::new(OptimizationLevel::Advanced),
     )
     .emit_chunks();
     let lcljs_two_chunks = prepare_application(
-        &analyze_root(lcljs_two.path(), "app.main"),
+        &analyze_result(lcljs_two.path()),
         ApplicationOptions::new(OptimizationLevel::Advanced),
     )
     .emit_chunks();
@@ -1122,12 +1188,12 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
 (ns app.main (:require [light.lazy :as lazy]))
 (def a (lazy/loadable app.feat-a/go))
 (def b (lazy/loadable app.feat-b/go))
-(-> (js/Promise.all #js [(lazy/load a) (lazy/load b)])
+(def result (-> (js/Promise.all #js [(lazy/load a) (lazy/load b)])
     (.then (fn [fns]
              (let [fa (aget fns 0)
                    fb (aget fns 1)]
                (js/lightObserve (pr-str [(fa 5) (fb 5)]))
-               (+ (fa 5) (fb 5))))))
+               (+ (fa 5) (fb 5)))))))
 "#;
     let shared_one_dir = write_root(
         "two-file-shared-chunk-one",
@@ -1149,12 +1215,12 @@ fn two_file_namespace_chunked_build_places_it_in_lazy_chunk_and_matches_one_file
         ],
     );
     let shared_one_chunks = prepare_application(
-        &analyze_root(shared_one_dir.path(), "app.main"),
+        &analyze_result(shared_one_dir.path()),
         ApplicationOptions::new(OptimizationLevel::Advanced),
     )
     .emit_chunks();
     let shared_two_chunks = prepare_application(
-        &analyze_root(shared_two_dir.path(), "app.main"),
+        &analyze_result(shared_two_dir.path()),
         ApplicationOptions::new(OptimizationLevel::Advanced),
     )
     .emit_chunks();

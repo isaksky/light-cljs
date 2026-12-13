@@ -332,3 +332,36 @@ fn node_test_build_discovers_lcljs_test_namespaces() {
         "{runner}"
     );
 }
+
+#[cfg(light_v8)]
+#[test]
+fn node_test_loads_packages_before_top_level_forms_in_dev_and_release() {
+    let (_dir, project) = copy("config-node-packages", TESTING);
+    fs::write(project.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    let pkg = project.join("node_modules/demo");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("index.js"), "export const answer = 42;").unwrap();
+    fs::write(pkg.join("init.js"), "globalThis.initialized = true;").unwrap();
+    fs::write(
+        project.join("test/example/package_test.cljs"),
+        r#"(ns example.package-test
+          (:require [cljs.test :refer [deftest is]] ["demo" :as d] "demo/init.js"))
+        (def result (when js/initialized d/answer))
+        (deftest package-value (is (= 42 result)))"#,
+    )
+    .unwrap();
+    for command in ["compile", "release"] {
+        let output = light(&project, &[command, "node-test"]);
+        let (stdout, stderr) = texts(&output);
+        assert!(
+            output.status.success() && stdout.contains("6 assertions"),
+            "{stdout}{stderr}"
+        );
+        assert!(!stderr.contains("package-require-no-effect"));
+    }
+}

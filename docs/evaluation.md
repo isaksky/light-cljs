@@ -502,14 +502,13 @@ The CLI is tested by `tests/evaluation/eval_cli.rs` (subprocess runs, Rust only)
 [dev-workflow.md](dev-workflow.md#the-watch-loop)) writes the
 [dev build](compiler.md#dev-builds) of `compile --entry NS --out-dir DIR`
 and keeps it current as the sources change. After the build, a
-`DevSession` loads the same program (a `require` of the entry through the
-source roots), and the watch polls the `.lcljs`, `.cljs` and `.cljc` files under
+`DevSession` loads the same program by requiring all the module roots, and the watch polls the `.lcljs`, `.cljs` and `.cljc` files under
 the roots, comparing each one's modification time and size; hidden files are
 left out. One poll is one step: every file saved since the last poll is in
 it.
 
 ```sh
-light-cljs watch --entry app.main --source-paths src --out-dir dev
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 # light-cljs: recompiled app.view in 4.1 ms
 ```
@@ -542,8 +541,8 @@ a reader sees the old text or the new. Namespaces are compiled in load order, so
   session would not notice, fails the step as `namespace dependency cycle:
   app.macros -> app.view -> app.macros`, as `compile` refuses it.
 
-A rewritten namespace's value is its last form's, or nil when that is a
-directive, as in the first build.
+The loader ignores unit results. A reload runs the configured lifecycle hooks
+and evaluates the changed units. It never calls the initializer again.
 
 A watch step has no deadline and no limit on macro expansions or the forms
 they generate. A step that never ends holds the watch until you stop it.
@@ -578,7 +577,9 @@ with it, the [server](#serve) pushes them.
 
 | Flag | Default | Meaning |
 | --- | ---: | --- |
-| `--entry NS` | required | The entry namespace, as `compile --entry` |
+| `--entry NS` | none | Load this namespace for its effects. Repeatable. |
+| `--init-fn NS/FN` | none | Include the namespace and call the initializer once on page load. |
+| `--export NAME=NS/VAR` | none | Include the namespace and export the binding from `index.mjs`. Repeatable. |
 | `--source-paths DIR` | required | A source root, as `compile`; repeatable |
 | `--out-dir DIR` | required | The dev build directory, created when missing |
 | `--poll-ms N` | 100 | Milliseconds between polls, at least 1 |
@@ -604,7 +605,7 @@ the rewritten units to the running first build through the Node driver.
 dev build over HTTP and pushes each step to the pages running it:
 
 ```sh
-light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 ```
@@ -626,9 +627,8 @@ The server (`light_cljs::dev_server::DevServer`) is a subset of HTTP/1.1 on
   (`If-None-Match` gets `304 Not Modified`) and `Cache-Control: no-cache`.
   A path with a `.` or `..` segment or an encoded `/` names nothing.
 - `GET /` serves the build directory's `index.html`, or when it has none a
-  built-in page that shows console output, loads `index.js`, and calls the
-  program's value when it is a function, as a host calls an application's
-  start function (examples/dev's `start`).
+  built-in page that shows console output and loads `index.js`. The loader
+  calls the configured initializer, such as `app.main/start` in `examples/dev`.
 - `GET /events` is a stream of server-sent events, one JSON object with an
   `op` field per event: `hello` with the runtime ID the server gives the
   connection; then the build as of the last step that succeeded (a `load`
@@ -734,8 +734,9 @@ headers, so the page must come from the server itself.
 ### JavaScript packages in dev
 
 The compiler never resolves packages ([JavaScript
-packages](compiler.md#javascript-packages)), and a dev build reads them where
-every build does, from `globalThis.lightCljsPackages`, at each use. A dev page
+packages](compiler.md#javascript-packages)). A dev build reads them from
+`globalThis.lightCljsPackages` at each use. [Optional esbuild integration](cli.md#javascript-packages-and---esm)
+loads the generated `packages.mjs` entry for the page. A custom dev page
 provides them before `index.js` runs, for example from a vendor module the
 developer builds once with any tool and keeps in the build directory, which
 the server serves:
@@ -746,7 +747,6 @@ the server serves:
   import * as react from "./vendor/react.js";
   globalThis.lightCljsPackages = { react };
   const index = Object.assign(document.createElement("script"), { src: "index.js" });
-  index.onload = () => globalThis.__lightDevLoaded.then(start => start());
   document.head.append(index);
 </script>
 ```
@@ -779,7 +779,7 @@ the watch's only build; if the server runs several builds, an `ID` is required
 and the error lists them:
 
 ```sh
-light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630
 # in another terminal, with the page open:
 light-cljs cljs-repl --connect localhost:9630
 app.main=> (swap! app.state/state update :clicks inc)
@@ -887,7 +887,7 @@ design is "The connected REPL" in
 protocol editors speak, to the same runtimes as `cljs-repl`:
 
 ```sh
-light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630 --nrepl 0
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630 --nrepl 0
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: nREPL at 127.0.0.1:52411, its port in /work/.nrepl-port
 ```

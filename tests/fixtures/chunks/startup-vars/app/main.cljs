@@ -14,5 +14,3 @@
       (.then (fn [f]
                (js/console.log (pr-str (f)) (pr-str (show)) (pr-str (f)))
                nil))))
-
-start
