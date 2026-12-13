@@ -81,7 +81,7 @@ key, value and behavior.
 | `:node-test` `:autorun` runs Node after each dev compile | after `compile`, each `watch` step that compiles, and `release` | One rule for every command; a failing run fails `compile` and `release` |
 | `:browser-test` renders results in its own page with `:devtools {:http-root ...}` | the console, which the built-in dev page shows, and the page's title | The dev server's built-in page already shows console output; the runner adds `PASS`/`FAIL` counts to the title and `globalThis.lightCljsTestResult` for drivers |
 | Release mode defaults `:load-tests false` for every build | `true` for a test build | A test build's release output without tests would run nothing |
-| `:modules`, an explicit chunk graph | Exactly one module with one `:entries` namespace; its chunk is named after the namespace (`app.main.js`), not the module id; no `:init-fn`, `:depends-on`, `:exports` | Chunks are inferred from `light.lazy/loadable` sites (code-splitting.md) and named by the compiler; the entry's value is the startup chunk's default export. More modules arrive with code-splitting's Phase 4 shaping |
+| `:modules`, an explicit chunk graph | One module with optional `:entries`, `:init-fn` and `:exports`. The startup file uses the first root namespace in place of the module id; no `:init-fn`, `:depends-on`, `:exports` | Chunks are inferred from `light.lazy/loadable` sites (code-splitting.md) and named by the compiler; the entry's value is the startup chunk's default export. More modules arrive with code-splitting's Phase 4 shaping |
 | `:optimizations` `:advanced`, `:simple`, `:whitespace` | `:none`, `:prepare`, `:advanced` | light-cljs's optimizer levels (`--optimize`) are not Closure's |
 | `:dependencies`, `:deps`, `:js-options`, `classpath:` | none | The compiler resolves no dependencies and has no classpath: library sources are source paths, and JavaScript packages are host- or bundler-supplied (compiler.md, "JavaScript packages") |
 | `:dev-http`, `:asset-path` | none: the `:http` dev server serves each build's `:output-dir` | One server serves builds, events and REPL on one port (dev-workflow.md, "The server and the client"); chunks import one another by relative URL |
@@ -313,6 +313,8 @@ conditional, and no discard that hides a duplicate key.
 | Flag | Key | Where | Modes |
 |---|---|---|---|
 | `--source-paths DIR` | `:source-paths ["DIR" ...]` | top level | both |
+| `--init-fn NS/FN` | `:modules {:main {:init-fn NS/FN}}` | build | both |
+| `--export NAME=NS/VAR` | `:modules {:main {:exports {NAME NS/VAR}}}` | build | both |
 | `--entry NS` | `:modules {:main {:entries [NS]}}` | build | both |
 | `--out-dir DIR` | `:output-dir "DIR"` | build | both |
 | `--optimize LEVEL` | `:compiler-options {:optimizations :none\|:prepare\|:advanced}` | build | release (ignored in dev, as shadow-cljs ignores it) |
@@ -405,9 +407,10 @@ only in the file, the commands and messages.
 |---|---|---|
 | `:target` | `:esm`, or a test target, `:node-test` or `:browser-test` ("Test builds") | yes |
 | `:output-dir` | directory string | yes |
-| `:modules` | `{ID {:entries [NS]}}`: one module, conventionally `:main`, with one namespace | yes for `:esm`; an error for a test target |
+| `:modules` | one module, conventionally `:main`, with at least one root | yes for `:esm`; an error for a test target |
 | `:ns-regexp` | a JavaScript regular expression string selecting the test namespaces | no; test targets only, `"-test$"` by default |
 | `:autorun` | boolean: run the build in Node once it is written | no; `:node-test` only, `false` by default |
+| `:esbuild` | boolean, run [external esbuild](cli.md#javascript-packages-and---esm) for dev packages and browser releases | no, defaults to `false` for `:esm` and `:browser-test`. Omit for `:node-test` |
 | `:config` | map of keyword to EDN value | no |
 | `:compiler-options` | map, below | no |
 | `:closure-defines` | map of qualified symbol to boolean, number or string | no; release only |
@@ -415,15 +418,15 @@ only in the file, the commands and messages.
 | `:devtools` | `{:reload-strategy :full}` | no; `watch` only |
 | `:dev`, `:release` | a map of any of the keys above but `:dev` and `:release` | no |
 
-- **`:modules`** names the build's entry, the one shadow-cljs concept for
-  it. Its one module's `:entries` holds the namespace `--entry` takes. The
-  release output is what `--out-dir` writes: the startup chunk
-  `NAMESPACE.js`, whose default export is the entry value, one chunk per
-  loadable group and `chunks.json`; the module id appears in messages only.
-  A second module, a second entry, `:init-fn`, `:depends-on`, `:exports`
-  and `:prepend` are errors that point to code-splitting.md "Phase 4:
-  shaping and tooling", where named chunk groups (`--chunk NAME:ns,ns`)
-  become further `:modules` with `:entries` and `:depends-on`.
+- **`:modules`** holds one module. For example,
+  `{:main {:entries [app.setup] :init-fn app.main/init :exports {add app.api/add}}}`.
+  Each field is optional. The initializer and exported Vars include their
+  namespaces automatically. Use qualified symbols for the bindings and
+  JavaScript identifiers (symbols or keywords) for public names, including
+  `default`. The first entry, otherwise the initializer namespace, otherwise
+  the first export's namespace names the startup file. See [module startup](module-startup.md).
+  Release writes that file, lazy chunks and `chunks.json`. Dev writes
+  `index.js` plus `index.mjs` when the module has exports.
 - **`:output-dir`** is shared by both modes unless a mode map overrides
   it, as in shadow-cljs. Each mode writes its own files and leaves others
   alone (the dev build's `manifest.json` and units beside release's
@@ -611,13 +614,12 @@ From lowest to highest, each layer deep-merged over the ones before:
 
 Layers 2-5 merge with shadow-cljs's `deep-merge`: maps by key, vectors
 concatenated keeping distinct elements, sets unioned, anything else
-replaced. The result is then validated, so a merge that adds a second
-`:entries` namespace is an error like any other. Flags then set their one
-setting each:
+replaced. The result is validated before applying individual flags.
 
 | Flag | Effect |
 |---|---|
-| Scalar flags (`--entry`, `--out-dir`, `--optimize`, `--jobs`, `--cache-retention`, `--poll-ms`, `--serve`, the macro limits, ...) | Replace the value |
+| Repeated `--entry` or `--export` | Replace the corresponding list or map |
+| Scalar flags (`--init-fn`, `--out-dir`, `--optimize`, `--jobs`, `--cache-retention`, `--poll-ms`, `--serve`, the macro limits, ...) | Replace the value |
 | `--source-paths` (repeated) | The list replaces `:source-paths` |
 | `--config K=V`, `--define NS/NAME=V` | Set that key; the flag naming one key twice is still an error |
 | `--cache-dir DIR` | Names the store, and turns the cache on over `:cache-level :off`; `--no-cache` turns it off |
@@ -739,7 +741,7 @@ that run.
 | `:dev-http`, `:asset-path`, `:js-options`, `:build-hooks` | the reason from "Deviations", and what to use instead |
 | `:target :browser` | `light-cljs.edn:7:12: :target of build :app must be :esm, :node-test or :browser-test: light-cljs writes ES modules, which run in browsers, Node and bundlers` |
 | `:modules` in a test build, `:autorun` in a `:browser-test` build, `:ns-regexp` or `:autorun` in an `:esm` build | `light-cljs compile test: build :test is a :node-test build, whose entry is the cljs.test runner light-cljs generates; delete its :modules`, and the like, when the command runs the build |
-| A second module or entry, `:init-fn`, `:depends-on` | `light-cljs.edn:9:13: build :app has two modules; chunks are inferred from light.lazy/loadable sites (docs/code-splitting.md), and named chunks arrive with its Phase 4` |
+| A second module or `:depends-on` | `light-cljs.edn:9:13: build :app has two modules; chunks are inferred from light.lazy/loadable sites (docs/code-splitting.md), and named chunks arrive with its Phase 4` |
 | A key in the wrong place | `light-cljs.edn:12:4: :http in build :app is a top-level key, as in shadow-cljs` |
 | A dev-only or release-only key reaching the other mode, where it is an error | `light-cljs.edn:13:10: :closure-defines of build :app applies in dev mode, whose dev build takes no defines; write it under :release` |
 | A bad value | `light-cljs.edn:11:41: :optimizations of build :app must be :none, :prepare or :advanced, got :simple` |
@@ -855,7 +857,7 @@ merged settings with the new ones:
   example
 
   ```sh
-  light-cljs watch --entry app.main --source-paths examples/dev \
+  light-cljs watch --init-fn app.main/start --source-paths examples/dev \
     --out-dir /tmp/light-dev --serve 9630 --nrepl 0
   ```
 
@@ -909,7 +911,7 @@ targets and keys; the deviations table lists where they differ.
   `process.exitCode = 1` when a test failed or threw, so `node FILE` exits
   nonzero; Node waits for timers, so `async` tests with `js/setTimeout`
   finish first. FILE is `<:output-dir>/index.js` for `compile` (a dev build,
-  which Node loads as CommonJS) and `<:output-dir>/light-cljs.test-runner.js`
+  which imports the generated `packages.mjs` first when present) and `<:output-dir>/light-cljs.test-runner.js`
   for `release` (an ES module, which Node runs as one from version 22.12,
   which detects module syntax in a `.js` file). A run that ends before
   `cljs.test` reports its end, as when an `async` test never calls `done`,
@@ -960,12 +962,12 @@ on `js/setTimeout`; `tests/config_file/test_builds.rs` and
  {:features
   {:target :esm
    :output-dir "out/release"
-   :modules {:main {:entries [app.main]}}
+   :modules {:main {:exports {start app.main/start}}}
    :dev {:output-dir "out/dev"}}}}
 ```
 
 `light-cljs release features --optimize none` compiles it at `none` into
-the same directory. The release output is what `release --entry app.main
+the same directory. The release output is what `release --export start=app.main/start
 --source-paths examples/features --out-dir examples/features/out/release`
 writes, byte for byte;
 `examples/features/out/` joins `.gitignore` with the file. `index.html`
@@ -1135,13 +1137,12 @@ Names are decisions for review; the structure is a sketch.
   form is not a map. Inside it, a top-level key says it is one ("is a
   top-level key"), and messages name "the merged build".
 - **Checks after merging at read**: each build's own map with each mode
-  map over it, after `LIGHT_CLJS`, must hold one module of one `:entries`
-  namespace, whichever build and mode a command runs (an unset
+  map over it, after `LIGHT_CLJS`, must hold one module with at least one root, whichever build and mode a command runs (an unset
   variable's nil is not counted; `settings` reports it in the mode that
   reads it).
 - **Checks after merging**, in `settings`: in dev mode, a merge's
   `:closure-defines` (at either level) or `:checked-arrays`, at its key; a
-  second module or `:entries` namespace, at the second; a nil from an
+  second module, at the second; a nil from an
   unset variable without a default where a value is required, at the tag:
   `:source-paths`, `:target`, `:output-dir` or `:modules` themselves, a
   source path, a cache blocker, a module, its `:entries` or its entry, a

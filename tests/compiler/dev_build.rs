@@ -5,7 +5,7 @@
 //! The phase oracles check the dev builds of their programs as well
 //! (tests/support/phase_oracle.rs).
 use super::size_ratchet::ratchet_fixtures::FIXTURES;
-use crate::dev_execution::{none_and_dev, run_dev};
+use crate::dev_execution::{none_and_dev, run_application, run_dev};
 use crate::reload_fixtures::{FIXTURES as RELOAD_FIXTURES, record};
 use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
@@ -19,8 +19,7 @@ use std::{
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/dev");
 
-/// What examples/dev prints when the host calls `start`, its program value:
-/// the same as a dev build and at `none`.
+/// The dev loader calls the explicit initializer and resolves to undefined.
 const EXAMPLE_RECORD: &str = r#"{"id":"program","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":"start\nclicks: [1]\n"}"#;
 
 /// The manifest of the example's dev build.
@@ -49,7 +48,9 @@ fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let named = args
         .iter()
         .any(|arg| *arg == "--cache-dir" || *arg == "--no-cache");
-    if args.contains(&"--entry")
+    if args
+        .iter()
+        .any(|arg| matches!(*arg, "--entry" | "--init-fn" | "--export"))
         && !named
         && let Some(at) = args.iter().position(|arg| *arg == "compile")
     {
@@ -119,14 +120,23 @@ fn example_dev_build_prints_what_the_none_build_prints() {
             "compile",
             "--optimize",
             "none",
-            "--entry",
-            "app.main",
+            "--init-fn",
+            "app.main/start",
             "--source-paths",
             EXAMPLE,
         ]),
     )
     .unwrap();
-    dev_build(Path::new(EXAMPLE), &out);
+    light_cljs(&[
+        "compile",
+        "--no-cache",
+        "--init-fn",
+        "app.main/start",
+        "--source-paths",
+        EXAMPLE,
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
     let mut files = fs::read_dir(&out)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -172,12 +182,15 @@ fn example_dev_build_prints_what_the_none_build_prints() {
     assert!(view.contains(&format!(
         "globalThis.__lightApplicationRoots${key}[\"app.view/render\"] = "
     )));
-    assert_eq!(run_dev(&none, true, &[]).unwrap(), EXAMPLE_RECORD);
-    assert_eq!(run_dev(&out, true, &[]).unwrap(), EXAMPLE_RECORD);
+    assert_eq!(
+        run_dev(&none, false, &[]).unwrap(),
+        r#"{"id":"program","outcome":{"status":"returned","value":null},"trace":[],"stdout":"start\nclicks: [1]\n"}"#
+    );
+    assert_eq!(run_application(&out, &[]).unwrap(), EXAMPLE_RECORD);
     let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
         .arg("-e")
         .arg(format!(
-            "require({:?}); globalThis.__lightDevLoaded.then(start => start());",
+            "require({:?}); globalThis.__lightDevLoaded.catch(e=>{{throw e}});",
             out.join("index.js")
         ))
         .output()
@@ -191,7 +204,7 @@ fn example_dev_build_prints_what_the_none_build_prints() {
 
 /// In a dev build the namespaces examples/features reaches only through
 /// `light.lazy/loadable` load after the entry, as in a single file, and the
-/// entry's value is still the program's: its `start` loads both features.
+/// expression oracle calls `start` to load both features.
 #[test]
 fn features_example_dev_build_prints_what_the_none_build_prints() {
     let dir = TempDir::new("dev-features");
@@ -220,7 +233,16 @@ fn features_example_dev_build_prints_what_the_none_build_prints() {
 fn a_replaced_unit_changes_the_next_render_and_keeps_the_state() {
     let dir = TempDir::new("dev-edit");
     let out = dir.join("dev");
-    dev_build(Path::new(EXAMPLE), &out);
+    light_cljs(&[
+        "compile",
+        "--no-cache",
+        "--init-fn",
+        "app.main/start",
+        "--source-paths",
+        EXAMPLE,
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
     let view = example_view().replace(
         "(js/console.log (describe card))",
         "(js/console.log \"render:\" (describe card))",
@@ -234,7 +256,7 @@ fn a_replaced_unit_changes_the_next_render_and_keeps_the_state() {
     );
     let units = [out.join("app.state.js"), edited.join("app.view.js")];
     assert_eq!(
-        run_dev(&out, true, &units).unwrap(),
+        run_application(&out, &units).unwrap(),
         r#"{"id":"program","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":"start\nclicks: [1]\nreloading\nrender: clicks: [2]\n"}"#
     );
 }
@@ -246,7 +268,16 @@ fn a_replaced_unit_changes_the_next_render_and_keeps_the_state() {
 fn a_replaced_record_definition_keeps_old_instances_usable() {
     let dir = TempDir::new("dev-record");
     let out = dir.join("dev");
-    dev_build(Path::new(EXAMPLE), &out);
+    light_cljs(&[
+        "compile",
+        "--no-cache",
+        "--init-fn",
+        "app.main/start",
+        "--source-paths",
+        EXAMPLE,
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
     let view = r#"(ns app.view
   (:require [app.macros :refer [labeled]]
             [app.state :as state]))
@@ -270,7 +301,7 @@ fn a_replaced_record_definition_keeps_old_instances_usable() {
     let edited = dir.join("edited");
     dev_build(&edited_example(&dir, view), &edited);
     assert_eq!(
-        run_dev(&out, true, &[edited.join("app.view.js")]).unwrap(),
+        run_application(&out, &[edited.join("app.view.js")]).unwrap(),
         r#"{"id":"program","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":"start\nclicks: [1]\nreloading\nold: clicks: [1] 1 true false\nclicks: [2x]\n"}"#
     );
 }
@@ -519,7 +550,7 @@ globalThis.document = {
 };
 require(index);
 globalThis.__lightDevLoaded.then(
-  value => console.log("resolved " + value()),
+  value => console.log("resolved " + value),
   error => console.log("rejected " + error.message.replace(/ file:.*\//, " "))
 ).then(() => {
   globalThis.__lightDev.define("app.reloaded", [], () => console.log("reloaded runs"));
@@ -572,7 +603,7 @@ fn index_requests_every_file_at_once_and_runs_them_in_order() {
         lines,
         "request runtime.js\nrequest client.js\nrequest app.base.js\nrequest app.dep.js\nrequest app.main.js\n\
          script runtime.js\nscript client.js\nscript app.base.js\nbase runs\nscript app.dep.js\ndep runs\n\
-         script app.main.js\nmain runs\nresolved started\nreloaded runs\n"
+         script app.main.js\nmain runs\nresolved undefined\nreloaded runs\n"
     );
 }
 
@@ -805,7 +836,7 @@ fn dev_unit_parenthesizes_define_function_and_preserves_replay_match() {
                if (!known || !known.loaded || !text.includes(String(known.unit))) {{ \
                  throw new Error('replay match failed'); \
                }} \
-               console.log(v); \
+               console.log(globalThis.__lightDev.roots['app.util/f'](41)); \
              }});",
             index = out.join("index.js"),
             unit = out.join("app.util.js"),
@@ -1945,12 +1976,21 @@ fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
                    (js/console.log (two/cljc-val) (two/lcljs-val))\n\
                    (js/console.log (:file (meta #'two/cljc-val)))\n\
                    (js/console.log (:file (meta #'two/lcljs-val))))\n\
-                 start\n",
+                 \n",
             ),
         ],
     );
     let out = dir.join("dev");
-    dev_build(&root, &out);
+    light_cljs(&[
+        "compile",
+        "--no-cache",
+        "--init-fn",
+        "app.main/start",
+        "--source-paths",
+        root.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
 
     let unit_js = fs::read_to_string(out.join("app.two.js")).unwrap();
     let unit_map = fs::read_to_string(out.join("app.two.js.map")).unwrap();
@@ -2006,7 +2046,7 @@ fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
     let run_out = Command::new(&node_bin)
         .arg("-e")
         .arg(format!(
-            "require({:?}); globalThis.__lightDevLoaded.then(start => start());",
+            "require({:?}); globalThis.__lightDevLoaded.catch(e=>{{throw e}});",
             out.join("index.js")
         ))
         .output()

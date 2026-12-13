@@ -5,5 +5,3 @@
 
 (defn main []
   (prn (m/sqrt 9) (m/floor-div 7 2)))
-
-main

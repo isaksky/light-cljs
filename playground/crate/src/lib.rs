@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use light_cljs::analyzer::AnalysisOptions;
-use light_cljs::compiler::analyze_namespace_entry_with_provider;
+use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded_with_provider};
 use light_cljs::host_evaluator::ScriptHost;
 use light_cljs::source_provider::MemorySourceProvider;
 use light_cljs::{
@@ -148,6 +148,7 @@ pub fn compile(
         warnings,
         pseudo_names,
         size_report,
+        module: esm,
     };
     prepare(paths, sources, options, |prepared, result| {
         result.js = Some(if esm {
@@ -177,6 +178,7 @@ pub fn compile_chunks(
         warnings,
         pseudo_names,
         size_report,
+        module: true,
     };
     prepare(paths, sources, options, |prepared, result| {
         let output = prepared.emit_chunks();
@@ -195,6 +197,7 @@ struct Options<'a> {
     warnings: bool,
     pseudo_names: bool,
     size_report: bool,
+    module: bool,
 }
 
 /// Analyze and prepare `options.entry` from the files given as parallel
@@ -228,12 +231,20 @@ fn prepare(
     if host_engine().is_ok() {
         host.set_script_host(Rc::new(BrowserHost));
     }
-    let program = analyze_namespace_entry_with_provider(
+    let module = options.module.then(|| light_cljs::module::Module {
+        entries: vec![options.entry.to_owned()],
+        ..Default::default()
+    });
+    let program = analyze_namespace_entry_recorded_with_provider(
         options.entry,
         &files,
         &mut host,
         analysis,
         &mut collected,
+        EntryRecorders {
+            module: module.as_ref(),
+            ..Default::default()
+        },
     );
     result.warnings = collected
         .iter()
@@ -258,7 +269,7 @@ fn prepare(
         .collect::<Vec<_>>()
         .join("\n");
     match program {
-        Ok(program) => {
+        Ok((program, _)) => {
             let mut application = ApplicationOptions::new(level);
             application.pseudo_names = options.pseudo_names;
             let prepared = prepare_application(&program, application);

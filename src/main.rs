@@ -25,6 +25,7 @@ use light_cljs::{
 mod config_cli;
 mod dev_watch;
 mod eval_cli;
+mod packages;
 mod repl_connect;
 mod test_cli;
 
@@ -70,12 +71,14 @@ With --jobs N after debug compile, compile, or release (experimental), allow the
 With --size-report after debug compile, compile --entry (without --out-dir), or release, also print to stderr which runtime units the output embeds, with their bytes and the source expression that first demanded each.
 With --pseudo-names after debug compile, compile --entry (without --out-dir), or release, keep advanced output readable for debugging: the compiler's own names, the keyed protocol and field names whole, the runtime with its comments and the emitter's layout, instead of short names and no whitespace.
 With --runtime-key KEY after debug compile, compile --entry (without --out-dir), or release, a nonempty string, derive the output's runtime key from KEY as well as from its text and level, so that two builds of one program keep their values apart on one page and two different outputs whose keys collide can be loaded side by side (docs/value-layout.md, section 1); a dev build refuses it.
-With --entry, compile the namespace and its dependencies from explicit source roots.
+Repeat --entry NS to load namespaces. Use --init-fn NS/FN to call a function once on startup.
+Repeat --export NAME=NS/VAR to publish ES module bindings, including default. Both --init-fn and --export include their namespaces automatically.
+With --esbuild (or :esbuild true in a browser build), bundle packages for dev or write a minified release under bundle/. Install esbuild locally or set ESBUILD.
 JavaScript package requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"], supplied by the host.
-With --esm, emit one ES module for a bundler instead: packages become static imports and the entry value is the default export.
-With release --entry ... --out-dir DIR, write a chunked build into DIR (created when missing): ES modules as with --esm, the startup chunk NAMESPACE.js, whose default export is the entry value, and one chunk per group of namespaces only light.lazy/loadable targets reach, which light.lazy/load imports; and chunks.json, which describes them. Other files in DIR are left alone. It works at every --optimize level; at advanced each chunk embeds the runtime units only its roots need, and --size-report lists per chunk its bytes, definitions, constants and runtime units with what first demanded each; the source map flags are refused; a program without loadables is one file, its --esm output.
+With --esm, emit one ES module for a bundler instead: packages become static imports and only explicit exports are published.
+With release --entry ... --out-dir DIR, write a chunked build into DIR (created when missing): ES modules as with --esm, the startup chunk NAMESPACE.js, and one chunk per group of namespaces only light.lazy/loadable targets reach, which light.lazy/load imports; and chunks.json, which describes them. Other files in DIR are left alone. It works at every --optimize level; at advanced each chunk embeds the runtime units only its roots need, and --size-report lists per chunk its bytes, definitions, constants and runtime units with what first demanded each; the source map flags are refused; a program without loadables is one file, its --esm output.
 With compile --entry ... --out-dir DIR, write a reloadable dev build into DIR: runtime.js (the runtime, once), client.js, one NAMESPACE.js unit with its source map per namespace in dependency order, manifest.json and index.js, which loads them in order. Definitions live in a registry, so a unit evaluated again replaces its namespace for every caller; the build runs at none semantics, with warnings for undeclared Vars and arity conflicts.
-With compile, watch or release first and --entry NAMESPACE (with no build id), read no light-cljs.edn and take every setting from flags and defaults (relative paths resolve against the current directory): compile without --out-dir writes a single program to stdout with dev defaults (prepare, asserts kept, deftest loaded), accepting --optimize, --esm, --source-map*, --size-report, --pseudo-names, --runtime-key, --define, --elide-asserts, --no-elide-asserts, --load-tests, --no-load-tests, --warnings, --checked-arrays-*, --config, --cache-*, --macro-memory-limit, --jobs, and --stats; compile with --out-dir DIR writes a reloadable dev build into DIR (accepting --warnings, --checked-arrays-* and --no-elide-asserts; refusing --esm, --optimize, --size-report, --pseudo-names, --runtime-key, --define and --source-map*); release writes a chunked release build into DIR with --out-dir DIR (excluding source map flags) or a single-file release program to stdout without --out-dir, with release defaults (advanced, asserts elided, deftest omitted, undoable with --optimize, --no-elide-asserts and --load-tests); watch requires --source-paths DIR and --out-dir DIR and runs the flag-defined watch, starting the HTTP server only with --serve PORT. --config-merge and --print-config are refused on flag-defined builds.
+With compile, watch or release first and --entry, --init-fn or --export (with no build id), read no light-cljs.edn and take every setting from flags and defaults (relative paths resolve against the current directory): compile without --out-dir writes a single program to stdout with dev defaults (prepare, asserts kept, deftest loaded), accepting --optimize, --esm, --source-map*, --size-report, --pseudo-names, --runtime-key, --define, --elide-asserts, --no-elide-asserts, --load-tests, --no-load-tests, --warnings, --checked-arrays-*, --config, --cache-*, --macro-memory-limit, --jobs, and --stats; compile with --out-dir DIR writes a reloadable dev build into DIR (accepting --warnings, --checked-arrays-* and --no-elide-asserts; refusing --esm, --optimize, --size-report, --pseudo-names, --runtime-key, --define and --source-map*); release writes a chunked release build into DIR with --out-dir DIR (excluding source map flags) or a single-file release program to stdout without --out-dir, with release defaults (advanced, asserts elided, deftest omitted, undoable with --optimize, --no-elide-asserts and --load-tests); watch requires --source-paths DIR and --out-dir DIR and runs the flag-defined watch, starting the HTTP server only with --serve PORT. --config-merge and --print-config are refused on flag-defined builds.
 With compile, watch or release first and build IDs (each written with or without its colon), run those builds of light-cljs.edn, the configuration file in the current directory or the nearest parent, whose directory every relative path in the file and in the flags resolves against (docs/build-configuration.md): compile writes each build's dev build, and release its chunked release build at its :optimizations, :advanced by default, with asserts elided as shadow-cljs's release mode does unless :compiler-options {:elide-asserts false} or --no-elide-asserts, one build after another in the order named, stopping at the first failure; watch writes each build's dev build and watches it, each build on a thread of its own in one process, their startup builds one after another in the order named, always serving them, as shadow-cljs does, from one server on :http's host and port (127.0.0.1 and 9630 by default, 0 for any free port; a port in use gives way to the next one upward unless :http {:strict true}), each build under /ID/ and the first also at /, polling the shared :source-paths once for every build and naming the build at the start of its lines on stderr and of its messages in the overlay ([:ID] recompiled ...), answering nREPL there unless :nrepl false, with :nrepl {:port N} as --nrepl N (.nrepl-port goes in the project directory), :fs-watch {:loop-wait N} as --poll-ms N and :devtools {:reload-strategy :full} as --reload-dependents, and writes the bound port into http.port in :cache-root (.light-cljs by default) while it runs; it reads light-cljs.edn again when the file is saved: an invalid file is reported, on stderr and in the overlays, and the builds keep running, a change of a build's settings restarts that build in the same process, a top-level change every build, from the cache, with connected pages reconnecting, and a change of :http, :nrepl or :fs-watch is reported as applying once the watch starts again. Flags after the ids override the file for every build named: --no-elide-asserts and --warnings (and for release --checked-arrays-warn and --checked-arrays-error) apply too; --serve PORT binds that port or fails, and --no-nrepl is :nrepl false; --source-paths replaces :source-paths, --config sets its key of :config, --cache-dir names the store and turns the cache on, --no-cache turns it off, --cache-blocker adds to the file's blockers, and --cache-retention N replaces the top-level :cache-retention N. With --config-merge DATA (repeatable), EDN text starting with { or a file, its map of build keys is deep-merged over each build after its :dev or :release map. With --print-config, print each build's configuration instead of building it, as EDN a light-cljs.edn could hold: the top-level settings the command reads and the build, merged, flags included, each value with its origin in a ; comment (light-cljs.edn:LINE:COLUMN, (:release) for a mode map, from VARIABLE for #light-cljs/env, LIGHT_CLJS:LINE:COLUMN, --config-merge N:LINE:COLUMN, the flag and what it replaced, or default), one block per id headed ;; build :ID, MODE mode, from PATH; nothing compiles, is written or opens the cache. --entry and --out-dir take one build id; --esm and the source map flags are refused, and watch-only flags are refused except by watch.
 With cljs-repl ID first, evaluate forms read from stdin in the runtimes of build ID of the running light-cljs watch of light-cljs.edn, found as the commands above find it, connected to 127.0.0.1 on the port the watch wrote into http.port in :cache-root, with its session bound to the build as if its first form were (light.dev/repl :ID), in the build's entry namespace; with --connect HOST:PORT (with an optional ID), read no light-cljs.edn and connect to the watch serving at HOST:PORT instead, binding to its only build when no ID is given (or requiring an ID if the watch runs several builds); it takes --print-length and --print-level, and never starts a watch: without one running for the file, or when the watch runs no build ID, it is an error. A build with :target :node-test or :browser-test takes no :modules: its entry is a cljs.test runner light-cljs generates for the namespaces under :source-paths whose name the JavaScript regular expression :ns-regexp finds a match in (-test$ by default); with :autorun true a :node-test build runs in Node after compile and release, which fail when its tests do, and after each watch step that compiles, and a :browser-test page runs its tests again after each reload (docs/build-configuration.md, Test builds). Flag-defined builds (compile|watch|release --entry), cljs-repl --connect, and debug never read light-cljs.edn.
 With test first, discover the cljs.test namespaces of the --source-paths DIRs (or of the :source-paths of light-cljs.edn, found as the commands above find it), those named and those whose name the JavaScript regular expression of --ns-regexp finds a match in (-test$ when neither is given), compile a runner of them with the persistent compiler cache as compile --entry does, and run it in an embedded V8 heap with console but no timers, DOM or Node APIs, draining its promise jobs, so synchronous and promise-based tests run; the report goes to stdout, and the exit status is nonzero unless every test passed (light-cljs test --help).
@@ -648,14 +651,38 @@ fn write_files<'a>(
 /// dev-build mode (`reloadable`), and `--out-dir`.
 #[derive(Default)]
 struct NamespaceFlags {
-    entry: Option<String>,
+    module: light_cljs::module::Module,
     roots: Vec<PathBuf>,
     esm: bool,
+    packages: packages::Packages,
     reloadable: bool,
     out_dir: Option<PathBuf>,
     /// The build of light-cljs.edn being compiled (`compile ID`), no flag's:
     /// a dev build registers it with its entry as its identity.
     build: Option<String>,
+}
+
+fn module_flag(
+    module: &mut light_cljs::module::Module,
+    flag: &str,
+    value: std::ffi::OsString,
+) -> Result<(), String> {
+    let value = value
+        .into_string()
+        .map_err(|_| format!("{flag} requires valid UTF-8"))?;
+    match flag {
+        "--entry" => module.entries.push(value),
+        "--init-fn" if module.init_fn.is_none() => module.init_fn = Some(value),
+        "--init-fn" => return Err("--init-fn may only be specified once".into()),
+        "--export" => {
+            let (name, var) = value
+                .split_once('=')
+                .ok_or("--export requires NAME=NS/VAR")?;
+            module.exports.push((name.to_owned(), var.to_owned()));
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
 
 impl NamespaceFlags {
@@ -667,21 +694,21 @@ impl NamespaceFlags {
     ) -> Result<bool, Box<dyn Error>> {
         match flag {
             "--esm" => self.esm = true,
+            "--esbuild" => self.packages = packages::Packages::esbuild(Path::new(".")),
             "--out-dir" => {
                 self.out_dir = Some(PathBuf::from(
                     args.next().ok_or("--out-dir requires a directory")?,
                 ));
             }
-            "--entry" => {
-                if self.entry.is_some() {
-                    return Err("--entry may only be specified once".into());
-                }
-                self.entry = Some(
-                    args.next()
-                        .ok_or("--entry requires a namespace")?
-                        .into_string()
-                        .map_err(|_| "entry namespace must be valid UTF-8")?,
-                );
+            "--entry" | "--init-fn" | "--export" => {
+                let value = args.next().ok_or_else(|| {
+                    if flag == "--entry" {
+                        "--entry requires a namespace".to_owned()
+                    } else {
+                        format!("{flag} requires a value")
+                    }
+                })?;
+                module_flag(&mut self.module, flag, value)?;
             }
             "--source-paths" => self.roots.push(PathBuf::from(
                 args.next().ok_or("--source-paths requires a directory")?,
@@ -699,6 +726,9 @@ fn build_namespace(
     options: AnalysisOptions,
     flags: CompileFlags,
 ) -> Result<(), Box<dyn Error>> {
+    if matches!(namespace.packages, packages::Packages::Esbuild(_)) && namespace.out_dir.is_none() {
+        return Err("--esbuild requires --out-dir DIR".into());
+    }
     build_namespace_into(namespace, options, flags, None)
 }
 
@@ -720,14 +750,18 @@ fn build_namespace_into(
         }
     };
     let NamespaceFlags {
-        entry,
+        module,
         roots,
         mut esm,
+        packages,
         reloadable,
         out_dir,
         build,
     } = namespace;
-    let entry = entry.ok_or("namespace compilation requires --entry NAMESPACE")?;
+    let entry = module.entry()?.to_owned();
+    if !module.exports.is_empty() && !esm && out_dir.is_none() {
+        return Err("--export requires --esm or --out-dir".into());
+    }
     if flags.no_cache && flags.cache_dir.is_some() {
         return Err("--no-cache and --cache-dir exclude each other".into());
     }
@@ -774,8 +808,8 @@ fn build_namespace_into(
     let cache = flags.cache();
     let mut outputs = None;
     let program = match &cache {
-        Some(cache) => light_cljs::compiler::analyze_namespace_entry_cached_output(
-            &entry,
+        Some(cache) => light_cljs::compiler::analyze_module_cached_output(
+            &module,
             &roots,
             &mut flags.host(),
             options,
@@ -789,6 +823,7 @@ fn build_namespace_into(
             (program, files)
         }),
         None => analyze_entry_on(
+            &module,
             &entry,
             &roots,
             &mut flags.host(),
@@ -802,6 +837,9 @@ fn build_namespace_into(
         ),
     };
     if options.warning_mode {
+        if esm || reloadable {
+            warnings.retain(AnalysisWarning::applies_to_module);
+        }
         print_warnings(&warnings);
     }
     let (mut program, files) = match program {
@@ -823,6 +861,15 @@ fn build_namespace_into(
             stats.as_mut().map(|stats| &mut stats.phases),
             flags.jobs,
         )?;
+        let loader = packages.dev(out_dir, program.has_packages())?;
+        if loader != light_cljs::dev_build::PackageLoader::Host {
+            let key = light_cljs::dev_build::dev_key(build.as_deref(), &entry);
+            let manifest = light_cljs::dev_build::DevManifest::new(&program);
+            fs::write(
+                out_dir.join("index.js"),
+                manifest.index_with_packages(&key, loader),
+            )?;
+        }
         return report_stats(stats, begun, flags.stats_file.as_deref());
     }
     let timer = |on: &Option<CompileStats>| on.is_some().then(Instant::now);
@@ -847,7 +894,7 @@ fn build_namespace_into(
                 layout: layout.clone(),
                 source_map: SourceMapOutput::None,
                 include_sources: false,
-                modules: None,
+                modules: Some(module.fingerprint()),
             })
         });
     if let (Some(outputs), Some(key)) = (outputs.as_mut(), &output_key)
@@ -862,6 +909,7 @@ fn build_namespace_into(
                         .iter()
                         .map(|(name, text)| (name.as_str(), text.as_str())),
                 )?;
+                packages.release(out_dir, &entry)?;
                 true
             }
             (None, [(_, text)]) => {
@@ -897,6 +945,7 @@ fn build_namespace_into(
             .chain([("chunks.json", manifest.as_str())])
             .collect::<Vec<_>>();
         write_files(&out_dir, files.iter().copied())?;
+        packages.release(&out_dir, &entry)?;
         let write = elapsed(started);
         if let (Some(outputs), Some(key)) = (outputs.as_mut(), &output_key) {
             outputs.save(key, &files);
@@ -954,6 +1003,7 @@ fn build_namespace_into(
 /// `encode` keeps the artifacts until then and encodes each with its keys.
 #[allow(clippy::too_many_arguments)]
 fn analyze_entry(
+    module: &light_cljs::module::Module,
     entry: &str,
     roots: &[PathBuf],
     host: &mut MacroHost,
@@ -964,6 +1014,7 @@ fn analyze_entry(
     emission: &dyn Fn(&light_cljs::Program) -> Option<EmissionSettings>,
 ) -> Result<(light_cljs::Program, Vec<(PathBuf, String)>), light_cljs::NamespaceCompileError> {
     analyze_entry_on(
+        module,
         entry,
         roots,
         host,
@@ -982,6 +1033,7 @@ fn analyze_entry(
 /// units on the calling thread's isolate.
 #[allow(clippy::too_many_arguments)]
 fn analyze_entry_on(
+    module: &light_cljs::module::Module,
     entry: &str,
     roots: &[PathBuf],
     host: &mut MacroHost,
@@ -1022,6 +1074,7 @@ fn analyze_entry_on(
             options,
             warnings,
             light_cljs::compiler::EntryRecorders {
+                module: Some(module),
                 stats: stats.as_deref_mut(),
                 manifest: Some(&mut *manifest),
                 capture: Some(&mut sink),
@@ -1031,7 +1084,7 @@ fn analyze_entry_on(
             },
         );
         if let Ok((program, files)) = &analyzed {
-            let (keys, counts) = measure_keys(&environment, manifest, files, entry, roots);
+            let (keys, counts) = measure_keys(&environment, manifest, files, roots);
             let settings = emission(program);
             let mut codec = encode.then(light_cljs::compile_stats::CodecCounts::default);
             if let Some(codec) = codec.as_mut() {
@@ -1077,6 +1130,7 @@ fn analyze_entry_on(
             options,
             warnings,
             light_cljs::compiler::EntryRecorders {
+                module: Some(module),
                 stats,
                 manifest,
                 slots,
@@ -1094,6 +1148,7 @@ fn analyze_entry_on(
         options,
         warnings,
         light_cljs::compiler::EntryRecorders {
+            module: Some(module),
             stats,
             slots,
             blockers,
@@ -1108,12 +1163,11 @@ fn measure_keys(
     environment: &KeyEnvironment,
     manifest: &light_cljs::dependency_manifest::DependencyManifest,
     files: &[(PathBuf, String)],
-    entry: &str,
     roots: &[PathBuf],
 ) -> (NamespaceKeys, light_cljs::compile_stats::KeyCounts) {
     use light_cljs::dependency_manifest::NamespaceId;
     let started = Instant::now();
-    let keys = NamespaceKeys::compute(environment, manifest, files, entry);
+    let keys = NamespaceKeys::compute(environment, manifest, files, "");
     let time = started.elapsed();
     let mut canonical: Vec<PathBuf> = Vec::new();
     for root in roots
@@ -1280,7 +1334,16 @@ fn is_compile_only_flag(flag: &str) -> bool {
 }
 
 fn is_namespace_flag(flag: &str) -> bool {
-    matches!(flag, "--entry" | "--source-paths" | "--esm" | "--out-dir")
+    matches!(
+        flag,
+        "--entry"
+            | "--init-fn"
+            | "--export"
+            | "--source-paths"
+            | "--esm"
+            | "--out-dir"
+            | "--esbuild"
+    )
 }
 
 fn run_debug(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {

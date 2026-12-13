@@ -174,7 +174,7 @@ for (const example of EXAMPLES) {
 // Two lazy features sharing a namespace that startup does not require, so a
 // chunked build is startup, the shared chunk and one chunk per feature. The
 // shared namespace is a .cljc file, which the in-memory provider finds after
-// .cljs. The default export loads both features and resolves to a string.
+// .cljs. The module loads both features and logs the result.
 const LAZY = [
   {
     path: "app/main.cljs",
@@ -194,7 +194,7 @@ const LAZY = [
       (.then (fn [start-reports]
                (str "loaded " (lazy/loaded? editor) ": " (start-reports))))))
 
-start
+(.then (start) (fn [result] (js/console.log result)))
 `,
   },
   {
@@ -237,9 +237,9 @@ start
 ];
 const LAZY_RECORD = {
   id: "app.main.js",
-  outcome: { status: "returned", value: 'loaded true: #{"A" "B" "C"}' },
+  outcome: { status: "returned", value: { $value: "undefined" } },
   trace: [],
-  stdout: "menu: Editor | Reports\neditor: 3 words\n",
+  stdout: 'menu: Editor | Reports\neditor: 3 words\nloaded true: #{"A" "B" "C"}\n',
 };
 const lazyPaths = LAZY.map((file) => file.path);
 const lazySources = LAZY.map((file) => file.source);
@@ -464,7 +464,7 @@ check(
   // compile-time half beside `.cljs` or `.lcljs`.
   const onlyClj = compile(["demo/only.clj"], ["(ns demo.only)\n(def x 1)\n"], "demo.only", "prepare", true, false, false, false);
   check(
-    onlyClj.error === "namespace demo.only not found: expected demo/only.lcljs, .cljs or .cljc in explicit source roots"
+    onlyClj.error === 'namespace demo.only not found: expected demo/only.lcljs, .cljs or .cljc in explicit source roots; if demo.only is a JavaScript package, require it as a string: ["demo.only" :as ...]'
       && (onlyClj.error_file ?? null) === null
       && onlyClj.error_line === 0
       && onlyClj.error_column === 0,
@@ -542,7 +542,7 @@ check(
     "(ns app.lazy-main (:require [light.lazy :as lazy]))\n" +
     "(def feat (lazy/loadable app.lazy-feat/run))\n" +
     "(defn start [] (.then (lazy/load feat) (fn [f] (str #?(:lcljs \"ok:\" :cljs \"no:\") (f 20)))))\n" +
-    "start\n",
+    "(.then (start) (fn [result] (js/console.log result)))\n",
     "(ns app.lazy-feat)\n" +
     "(defmacro double-plus [x] `(+ ~x ~x 2))\n",
     "(ns app.lazy-feat)\n" +
@@ -554,7 +554,7 @@ check(
   if (lazyTwoManifest != null) {
     const record = runModules(lazyTwoChunked.files, lazyTwoChunked.chunks, lazyTwoManifest.startup);
     check(
-      isDeepStrictEqual(record, { id: "app.lazy-main.js", outcome: { status: "returned", value: "ok:42" }, trace: [], stdout: "" }),
+      isDeepStrictEqual(record, { id: "app.lazy-main.js", outcome: { status: "returned", value: { $value: "undefined" } }, trace: [], stdout: "ok:42\n" }),
       `lazy two-file chunked run: ${JSON.stringify(record)}`,
     );
   }

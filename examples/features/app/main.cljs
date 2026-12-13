@@ -1,6 +1,6 @@
 (ns app.main
   "Startup of the code-splitting example: logs the menu when it loads, and the
-  host calls `start` (the default export with --esm) to load the features."
+  host calls `start` (an explicit named export) to load the features."
   (:require [app.shared :as shared]
             [light.lazy :as lazy]))
 
@@ -17,5 +17,3 @@
   (-> (lazy/load editor)
       (.then (fn [start-editor] (start-editor) (lazy/load reports)))
       (.then (fn [start-reports] (start-reports) nil))))
-
-start

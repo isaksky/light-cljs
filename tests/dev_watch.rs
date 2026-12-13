@@ -2777,7 +2777,7 @@ fn an_invalid_reread_is_reported_and_the_build_keeps_its_settings() {
     assert!(lines.is_empty(), "{lines:#?}");
     let message = "unknown key :bogus in build :app; the keys here are :autorun, \
                    :build-options, :closure-defines, :compiler-options, :config, :dev, \
-                   :devtools, :modules, :ns-regexp, :output-dir, :release, :target";
+                   :devtools, :esbuild, :modules, :ns-regexp, :output-dir, :release, :target";
     assert_eq!(
         error,
         format!("light-cljs: {}:12:9: {message}", config.display())
@@ -5817,4 +5817,69 @@ fn watch_two_file_delete_vars_from_either_half() {
             && two_js.contains("\"app.two/cljc-kept\""),
         "{two_js}"
     );
+}
+
+#[test]
+fn watch_updates_packages_only_when_imports_change() {
+    let mut watch = Watch::start("dev-watch-package-entry");
+    assert!(!watch.dev("packages.mjs").exists());
+    let main = watch.source("app/main.cljs");
+    let imported = main.replace("(:require", "(:require [\"my-package\" :as pkg] \"init\"");
+    let (lines, _) = watch.save("app/main.cljs", &imported);
+    assert!(lines.is_empty(), "{lines:?}");
+    let entry = watch.read("packages.mjs");
+    assert!(entry.contains("import * as p0 from \"my-package\";"));
+    assert!(entry.contains("import \"init\";"));
+    let path = watch.dev("packages.mjs");
+    let stamp = || fs::metadata(&path).unwrap().modified().unwrap();
+    let before = stamp();
+    watch.save("app/main.cljs", &imported.replace("reloading", "changed"));
+    assert_eq!(before, stamp());
+    watch.save("app/main.cljs", &main);
+    assert!(watch.read("packages.mjs").is_empty());
+}
+
+#[test]
+fn esbuild_watch_keeps_the_previous_package_bundle_after_an_error() {
+    let tool = std::env::var_os("ESBUILD").unwrap_or_else(|| "esbuild".into());
+    if Command::new(tool).arg("--version").output().is_err() {
+        eprintln!("skipping optional esbuild watch integration");
+        return;
+    }
+    let mut watch = Watch::start_with_args("dev-watch-vendor", &["--esbuild"], |src| {
+        let pkg = src.parent().unwrap().join("node_modules/demo");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("index.js"), "exports.value = 'first';").unwrap();
+        fs::write(pkg.join("extra.js"), "console.log('extra');").unwrap();
+    });
+    let main = watch.source("app/main.cljs");
+    let imported = main.replace("(:require", "(:require [\"demo\" :as pkg]");
+    let (lines, _) = watch.save("app/main.cljs", &imported);
+    assert!(lines.is_empty(), "{lines:?}");
+    let bundle = watch.read("light-packages.mjs");
+    let entry = watch.read("packages.mjs");
+    assert!(bundle.contains("first"));
+    assert!(watch.read("index.js").contains("light-packages.mjs"));
+
+    // An ordinary edit must not re-run esbuild, even if the dependency
+    // becomes unavailable. A changed import list must run it again.
+    let package = watch.dir.join("node_modules/demo/index.js");
+    fs::remove_file(&package).unwrap();
+    let (lines, _) = watch.save("app/main.cljs", &imported.replace("reloading", "changed"));
+    assert!(lines.is_empty(), "{lines:?}");
+    let extra = imported.replace("(:require", "(:require \"demo/extra.js\"");
+    let (lines, _) = watch.save("app/main.cljs", &extra);
+    assert!(
+        lines.iter().any(|line| line.contains("esbuild failed")),
+        "{lines:?}"
+    );
+    assert_eq!(watch.read("light-packages.mjs"), bundle);
+    assert_eq!(watch.read("packages.mjs"), entry);
+
+    fs::write(package, "exports.value = 'second';").unwrap();
+    let (lines, _) = watch.save("app/main.cljs", &extra.replace("reloading", "fixed"));
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(watch.read("light-packages.mjs").contains("second"));
+    watch.save("app/main.cljs", &main);
+    assert!(!watch.read("index.js").contains("light-packages.mjs"));
 }

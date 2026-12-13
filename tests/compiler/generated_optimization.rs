@@ -170,6 +170,20 @@ pub(super) fn analyze(program: &NamespaceProgram, sources: &[(String, String)]) 
     for (path, source) in sources {
         root.write(path, source);
     }
+    if program.lazy.is_some() {
+        let module = light_cljs::module::Module {
+            exports: vec![("default".into(), format!("{}/run-lazy", program.entry))],
+            ..Default::default()
+        };
+        return light_cljs::compiler::analyze_module(
+            &module,
+            std::slice::from_ref(root.0.path()),
+            &mut MacroHost::new(),
+            AnalysisOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    }
     analyze_namespace_entry(
         &program.entry,
         std::slice::from_ref(root.0.path()),

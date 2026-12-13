@@ -34,7 +34,7 @@ protocol. Each phase has a measurable exit criterion.
 A developer runs
 
 ```sh
-light-cljs watch --entry app.main --source-paths src --out-dir dev --serve 9630
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630
 ```
 
 opens `http://localhost:9630/`, edits `src/app/view.cljs`, saves, and sees
@@ -228,16 +228,17 @@ keeps it for every unit it writes for the page.
 
 The requires are the namespace's source requires; `cljs.core` is the
 runtime, which every unit reads. `define` records the unit by namespace and
-runs it against `globalThis.__lightRuntime$KEY` immediately, keeping its value.
+runs it against `globalThis.__lightRuntime$KEY` immediately.
 The same text serves the first load (as a script file) and every reload
 (evaluated by the client with a `sourceURL`), so there is one unit writer.
 `index.js` is a few lines that insert script elements in manifest order, all
 at once with `async = false` so the browser fetches them in parallel and runs
-them in that order, and resolve a promise of the entry namespace's value when
-the last has run (after a file throws or fails to load, `define` skips the
+them in that order, call the configured `:init-fn` once and resolve a
+readiness promise with `undefined` (after a file throws or fails to load, `define` skips the
 later units and the promise rejects once all have settled); in
-Node it requires the files in that order, and the test driver runs them
-itself. The manifest also lists the `^:dev/before-load` and
+Node it requires the files in that order. Reload replaces units and runs
+hooks without replaying the loader. The optional `index.mjs` exposes the
+configured JavaScript bindings and refreshes them on reload. The manifest also lists the `^:dev/before-load` and
 `^:dev/after-load` functions (and their `-async` variants) in definition
 order, which a client needs for the hook protocol. The format is in
 [Dev builds](compiler.md#dev-builds).
@@ -599,28 +600,23 @@ build it ran in goes when it closes.
 
 ### JavaScript packages in dev
 
-The compiler never resolves packages. A dev page provides them before
-`runtime.js` runs, for example from a vendor module the developer builds
-once with any tool:
+The compiler writes the build's package declarations into `packages.mjs`.
+Bindings import the package namespace so a connected REPL can use any
+export. A bare require imports a module for its side effects. In both
+cases the CLI leaves package resolution to the host or an external tool.
 
-```html
-<script type="module">
-  import * as react from "./vendor/react.js";
-  globalThis.lightCljsPackages = { react };
-</script>
-<script src="dev/index.js"></script>
-```
+With [`:esbuild true`](cli.md#javascript-packages-and---esm), the browser
+loader waits for the vendor module before running the first namespace.
+Watch compares the generated imports after a successful compile. A changed
+entry triggers a new bundle and a page reload so all namespaces share the
+same package instances. A bundler error keeps the previous entry and
+bundle and appears in the overlay. Fix the import or install the package
+and save the source again to retry.
 
-Package references read the registry at each use, so replacing a package
-object is seen by code compiled earlier. The dev server serves whatever
-directories it is given; it does not look for `node_modules`.
-
-As built (light-cljs-286): a module script runs after the page's classic
-scripts, so the page above can run a unit before the packages are set. The
-documented page ([JavaScript packages in
-dev](evaluation.md#javascript-packages-in-dev)) adds `index.js` from the
-module once they are, which headless Chrome ran with a stub package read by
-a top-level `def`.
+A [custom page](evaluation.md#javascript-packages-in-dev) can supply the
+registry itself. Package references read it at each use, so replacing a
+package object is visible to code compiled earlier. The dev server serves
+the configured directories and does not resolve packages.
 
 ## Phases
 
@@ -640,7 +636,7 @@ by hand, with no watch loop and no server.
   (`namespace_requires` by source index, which code-splitting Phase 1 also
   wants) and which namespaces declare macros.
 - **CLI.** `compile --entry ... --out-dir DIR`.
-- **Example.** `examples/dev`: `app.state` (a `defonce` atom), `app.macros`
+- **Example.** `cd examples/dev && light-cljs watch app` starts `app.main/start` once. The example contains `app.state` (a `defonce` atom), `app.macros`
   (a macro and a helper), `app.view` (a record, a protocol extended to it,
   a function using the macro, a function that renders state to a string
   through `console.log`), `app.main` (`^:dev/after-load` and

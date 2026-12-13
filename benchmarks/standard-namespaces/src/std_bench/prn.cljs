@@ -4,5 +4,3 @@
 
 (defn main []
   (prn {:a 1 :b [1 2 3]}))
-
-main

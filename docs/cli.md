@@ -32,7 +32,7 @@ If you have not installed the binary (`cargo install --path .`), replace `light-
 
 ## Project builds (`light-cljs.edn`)
 
-`light-cljs.edn` defines a project's builds, modeled on `shadow-cljs.edn`: top-level `:source-paths`, cache settings, dev server/nREPL config, and `:builds` (each with `:target :esm`, `:output-dir`, one module's `:entries` namespace, and `:dev` / `:release` overrides, or a `:node-test` / `:browser-test` test target). See [docs/build-configuration.md](build-configuration.md) for the full schema.
+`light-cljs.edn` defines a project's builds, modeled on `shadow-cljs.edn`: top-level `:source-paths`, cache settings, dev server/nREPL config, and `:builds` (each with `:target :esm`, `:output-dir`, one module with `:entries`, `:init-fn` or `:exports`, and `:dev` / `:release` overrides, or a `:node-test` / `:browser-test` test target). See [docs/build-configuration.md](build-configuration.md) for the full schema.
 
 The subcommands `compile`, `release`, `watch`, and `cljs-repl` walk up from the current directory to locate `light-cljs.edn`. Every relative path in the file and in CLI flags resolves against the file's directory, so running from a subdirectory produces the same output in the same location.
 
@@ -115,7 +115,7 @@ Flags placed *after* the build IDs override `light-cljs.edn` for every named bui
 - `compile` accepts dev-build flags; `watch` accepts watch flags (`--serve PORT` binds that exact port or fails; `--no-nrepl` acts like `:nrepl false`); `release` accepts release-build flags (plus `--warnings`, `--checked-arrays-warn`, `--checked-arrays-error`). All three also accept `--no-elide-asserts` and `--warnings`.
 - `--source-paths DIR` replaces `:source-paths`; `--config KEY=EDN` overrides one `:config` key; `--cache-dir DIR` enables and sets the cache store; `--no-cache` disables caching; `--cache-blocker NS` appends to blockers; `--cache-retention N` overrides top-level `:cache-retention`.
 - `--config-merge DATA` (repeatable) deep-merges an EDN map (inline text starting with `{`, or a file path) over each build after its `:dev` / `:release` overrides.
-- `--entry` and `--out-dir` require a single build ID; `--esm` and source-map flags are rejected on `light-cljs.edn` builds; watch-only flags are accepted only by `watch`.
+- `--entry`, `--init-fn`, `--export` and `--out-dir` require a single build ID; `--esm` and source-map flags are rejected on `light-cljs.edn` builds; watch-only flags are accepted only by `watch`.
 - **`--print-config`** prints the fully merged configuration EDN for each build—with `;` comments showing each value's origin—without compiling or writing files:
 
 ```sh
@@ -130,9 +130,9 @@ light-cljs release features --optimize none --print-config
 
 ---
 
-## Flag-defined builds (`compile`, `release`, `watch` with `--entry`)
+## Flag-defined builds (`compile`, `release`, `watch`)
 
-When `compile`, `release`, or `watch` is given `--entry NAMESPACE` with **no build ID**, it reads no `light-cljs.edn` (even if one exists in the current or a parent directory) and takes every setting from flags and defaults. Relative paths resolve against the current working directory.
+When `compile`, `release`, or `watch` is given `--entry`, `--init-fn` or `--export` with **no build ID**, it reads no `light-cljs.edn` (even if one exists in the current or a parent directory) and takes every setting from flags and defaults. Relative paths resolve against the current working directory.
 
 ```sh
 light-cljs compile --entry app.main --source-paths src                 # whole program to stdout, dev defaults
@@ -146,7 +146,7 @@ light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 808
   - `compile --entry ...` keeps dev defaults (`--optimize prepare` for stdout builds, asserts kept, `deftest` loaded). Adding `--out-dir DIR` writes a reloadable dev build into `DIR` (at `none` semantics with source maps and warning mode, refusing `--esm`, `--optimize`, `--size-report`, `--pseudo-names`, `--runtime-key`, `--define`, and `--source-map*`).
   - `release --entry ...` uses release defaults (`--optimize advanced`, `--elide-asserts`, `--no-load-tests`). Every default can be undone with `--optimize none|prepare`, `--no-elide-asserts`, or `--load-tests`. With `--out-dir DIR` it writes chunked ES modules + `chunks.json` (refusing source-map flags); without `--out-dir` it writes a single-file program (or ES module with `--esm`) to stdout.
   - `watch --entry ...` requires `--source-paths DIR` and `--out-dir DIR`, accepts all watch flags plus `--no-elide-asserts` and `--warnings`, and starts the HTTP server only when `--serve PORT` is passed.
-- **Refused flags:** `--config-merge` and `--print-config` are rejected on flag-defined builds. Passing neither a build ID nor `--entry` stays the `requires one or more build ids (or --entry NAMESPACE)` error.
+- **Refused flags:** `--config-merge` and `--print-config` are rejected on flag-defined builds. Supply a build ID or at least one namespace, initializer or export.
 
 ---
 
@@ -210,23 +210,61 @@ light-cljs compile --entry demo.main --source-paths examples/macros | node
 # 12
 ```
 
+### Namespace loading, application startup and exports
+
+Combine these flags or use any one by itself. Each implies a namespace build.
+
+- Repeat `--entry NS` to load namespaces in order, respecting dependencies.
+- `--init-fn NS/FN` calls the zero-argument initializer once after loading.
+  Hot reload runs the reload hooks. A page refresh starts a new application.
+- Repeat `--export NAME=NS/VAR` for named exports. Use `default` for the
+  default export. Use `--esm` on stdout or specify an output directory.
+
+Initializers and exports include their namespaces automatically. No form
+in a namespace is implicitly called or exported. See [module startup](module-startup.md).
+
 ### JavaScript packages and `--esm`
 
-String libspecs such as `["react" :as r]` read host-supplied packages from `globalThis.lightCljsPackages`. Passing `--esm` with `compile --entry` or `release --entry` emits a single ES module for a bundler (Vite, esbuild, Rollup) with static package imports and the entry value as the default export. See [JavaScript packages](compiler.md#javascript-packages).
+String libspecs such as `["react" :as r]` read host-supplied packages from `globalThis.lightCljsPackages`. Passing `--esm` with `compile --entry` or `release --entry` emits a single ES module for a bundler (Vite, esbuild, Rollup) with static package imports and the requested exports. See [JavaScript packages](compiler.md#javascript-packages).
+
+Dev builds with packages write `packages.mjs` in the output directory.
+It imports each declared package once and fills the registry before any
+namespace runs when loaded by the Node test runner or the esbuild integration.
+To manage the registry yourself, bundle this entry with your own tools and
+load it before `index.js`. The embedded evaluator still requires a host registry.
+
+For browser builds, run `npm install -D esbuild` and set `:esbuild true` on
+the build or pass `--esbuild` with an output directory. The CLI uses
+`ESBUILD` if set, then the project's `node_modules/.bin/esbuild`, then
+`esbuild` on PATH. It never installs tools. Keep the output directory
+under the project so the module resolver can find its dependencies.
+
+- `compile` and `watch` bundle the dev entry into `light-packages.mjs` and
+  load it from `index.js`. The loader links `light-packages.css` when emitted.
+  A change to the generated imports during watch rebuilds the bundle and
+  reloads the page. Ordinary source edits retain state. Restart watch after
+  changing installed packages without changing their imports.
+- `release` keeps the compiler's ES modules and `chunks.json` and also writes
+  minified modules to `bundle/` with code splitting enabled. Import
+  `bundle/ENTRY.js` and link the generated CSS if your packages import styles.
+  The compiler manifest describes the original modules. The bundler runs
+  even on a compiler cache hit.
+- `:node-test` uses Node's native module loader in both modes. Omit
+  `:esbuild` for this target.
 
 ### Code splitting (`release --entry ... --out-dir DIR`)
 
 Adding `--out-dir DIR` to `release --entry` splits a program at its `light.lazy/loadable` sites (`--out-dir` implies `--esm`):
 
-- Writes the startup chunk `NS.js` (default export = entry value), lazy chunks loaded on demand via `import()` when `light.lazy/load` requests them, and `chunks.json` describing each file's imports, namespaces, moved definitions, roots, loadable sites, and size.
+- Writes the startup chunk `NS.js`, lazy chunks loaded on demand via `import()` when `light.lazy/load` requests them, and `chunks.json` describing each file's imports, namespaces, moved definitions, roots, loadable sites, and size.
 - Chunks follow namespaces. At `--optimize advanced` (the default for `release`), side-effect-free definitions, constant-table entries (keywords, symbols, constant collections), and runtime units move into the chunk of the roots that demand them; empty chunks are omitted.
 - Works at every `--optimize` level, leaves unrelated files in `DIR` untouched, rejects source-map flags, and writes a single `--esm` file when there are no loadables.
 - With `--size-report`, prints per-chunk byte counts, definitions, constants, and runtime units with what first demanded each.
 
 ```sh
-light-cljs release --entry app.main \
+light-cljs release --export start=app.main/start \
   --source-paths examples/features --out-dir /tmp/light-features
-node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
+node -e 'import("/tmp/light-features/app.main.js").then(m => m.start())'
 ```
 
 See [Chunked builds](compiler.md#chunked-builds) and [docs/code-splitting.md](code-splitting.md).
@@ -236,17 +274,19 @@ See [Chunked builds](compiler.md#chunked-builds) and [docs/code-splitting.md](co
 Writes a reloadable build into `DIR`: `runtime.js`, `client.js`, one unit + source map per namespace in dependency order, `manifest.json`, and `index.js` (loads via `<script>` in browsers or `require` in Node). Definitions live in a registry read on each call, so re-evaluating a namespace unit updates definitions while preserving `defonce` state.
 
 ```sh
-light-cljs compile --entry app.main --source-paths examples/dev \
+light-cljs compile --init-fn app.main/start --source-paths examples/dev \
   --out-dir /tmp/light-dev
-node -e 'require("/tmp/light-dev/index.js"); __lightDevLoaded.then(start => start())'
+node -e 'require("/tmp/light-dev/index.js")'
 ```
+
+When exports are configured, import them from `index.mjs`. It loads `index.js` and waits for startup. The built-in page only loads `index.js`.
 
 See [Dev builds](compiler.md#dev-builds) and [docs/dev-workflow.md](dev-workflow.md).
 
 ### Flag-defined `watch`, `--serve`, connected REPL, and nREPL
 
 ```sh
-light-cljs watch --entry app.main --source-paths examples/dev --out-dir /tmp/light-dev --serve 9630 --nrepl 0
+light-cljs watch --init-fn app.main/start --source-paths examples/dev --out-dir /tmp/light-dev --serve 9630 --nrepl 0
 ```
 
 - **`watch [--poll-ms N]`** writes a reloadable dev build and polls sources (default `100` ms). Recompiles changed namespaces incrementally against the live program, adds newly required units, recompiles dependents of modified macro namespaces or `light.build`-read files, recompiles `^:dev/always` namespaces and their dependents on every step, and preserves the previous unit on compile errors. Prints one status line per step to stderr.

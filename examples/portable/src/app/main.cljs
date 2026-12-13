@@ -10,5 +10,3 @@
   (let [line (summary)]
     (js/console.log line)
     line))
-
-(start)

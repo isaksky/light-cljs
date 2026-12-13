@@ -26,7 +26,7 @@ export const EXAMPLES = [
 
 (js/console.log (greet "world"))
 
-;; The entry namespace's last form is the program's value.
+;; The playground displays the last expression's value.
 (greet "playground")
 `,
       },

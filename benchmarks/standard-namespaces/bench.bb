@@ -471,7 +471,7 @@
   (doseq [{:keys [id ns]} (concat (rest main-programs) (rest unused-programs))]
     (println (str "\n### light-cljs `--size-report`: `" id "`"))
     (let [r (sh! {} bin "release" "--optimize" "advanced" "--size-report"
-                 "--entry" ns "--source-paths" "src" "--no-cache")]
+                 "--esm" "--export" (str "default=" ns "/main") "--source-paths" "src" "--no-cache")]
       (println (str/trim (:err r))))))
 
 (defn -main [& args]

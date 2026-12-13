@@ -223,9 +223,10 @@ repeatedly without rerunning the pass. `ApplicationOptions::optimize` is an
 the former boolean (`false` is `None`, `true` is `Prepare`).
 `exports: Vec<GlobalId>` explicitly keeps runtime binding identities and their
 source generations. Exports are retention roots; this API does not add a
-JavaScript module export wrapper. For namespaces,
-`compiler::analyze_namespace_entry` returns the combined program to prepare at a
-chosen level; the CLI's `compile --entry` (with or without `--esm`) and
+JavaScript module export wrapper. Use `compiler::analyze_module` with a
+`module::Module` for startup and public ESM names. Use
+`compiler::analyze_namespace_entry` or `compile_namespace` to evaluate a
+namespace and obtain its final expression result. The CLI's `compile --entry` and
 `debug compile` both accept `--optimize LEVEL`. `repl`, scripts (`-e`/`-m`/`FILE`/`-`),
 macro expansion and deferred units never enter this boundary and always share
 the full runtime.
@@ -461,7 +462,8 @@ the summary gives the constant table's entries, how many are collections and
 lazy cells, and its bytes, and a unit's bytes are its terse bytes in the
 slice.
 
-The entry result, all standalone expressions, unknown or effectful initializers,
+Explicit startup calls and exports, expression evaluation results, all
+standalone expressions, unknown or effectful initializers,
 throws, definition tests, and protocol/type/extension declarations retain their
 source/dependency order. Discarded top-level definitions are removable only when
 their initializers are proven inert (primitive literals, function construction,
@@ -1982,7 +1984,7 @@ avoids hoisting expressions out of branches or call arguments.
 The generated unit has a local truth helper, testing `value != null && value !==
 false`. Thus `0`, negative zero, and empty strings are true. The nullish check
 also handles `undefined` when a compiled function is invoked by a host harness.
-Evaluating output produces the program's value; explicit host calls such as
+Expression evaluation produces the program's value. Explicit host calls such as
 `js/console.log` can print.
 
 List analysis dispatches primitive special forms before touching binding vectors
@@ -2094,10 +2096,10 @@ node /tmp/light-demo.js
 # 4
 ```
 
-The library entry point is
-`compile_namespace(entry: &str, source_roots: &[PathBuf])`. At least one
-explicit root is required; CLI `--source-paths DIR` may be repeated after
-`--entry NS`. Every root must exist as a directory. Namespace dots become
+Use `compile_namespace(entry: &str, source_roots: &[PathBuf])` for expression
+evaluation and `compiler::analyze_module` for a build with explicit roots.
+The CLI requires at least one `--source-paths DIR` and accepts the flag
+multiple times. Every root must exist as a directory. Namespace dots become
 directories and hyphens become underscores.
 
 ### Source resolution and two-file namespaces
@@ -2140,7 +2142,10 @@ half are an ambiguity error (`ambiguous namespace foo: <path1>, <path2>`); root
 order never silently selects one (upstream ClojureScript uses classpath
 first-match). When no candidate exists in any root, lookup fails with
 `namespace foo not found: expected foo.lcljs, .cljs or .cljc in explicit source
-roots`.
+roots; if foo is a JavaScript package, require it as a string: ["foo" :as ...]`.
+A JavaScript package is only recognised when its libspec name is a string (see
+"JavaScript packages" below); a symbol such as `[react :as react]` is always
+looked up as a namespace, and this hint points at the string form.
 
 `.lcljs` and `.cljc` files allow reader conditionals (`#?` and `#?@`) selecting
 the first matching `:lcljs`, `:cljs`, or `:default` branch in source order
@@ -2270,9 +2275,10 @@ including shared dependencies. Source forms execute in order within each
 file. Loading an already-Loading namespace reports the cycle path. Missing
 sources, mismatched declarations, analysis errors, and parse errors include the
 originating file/location when available. No output is emitted on failure.
-The result is one combined JavaScript expression whose value is the entry
-namespace's final form (with `--esm`, an ES module whose default export it is; with `--out-dir`, a directory of ES modules, below). There is no package manager or parallel
-scheduler. Builds use the persistent compiler cache by default
+Namespace builds execute top-level effects, followed by any `--init-fn`.
+Only explicit `--export` bindings are published as JavaScript exports.
+See [module startup](module-startup.md) for how this differs from expression
+evaluation and which embedding API to use. Builds use the persistent compiler cache by default
 (light-cljs-328), in `.light-cljs/cache` under the current directory or in
 `--cache-dir DIR`, and are fresh with `--no-cache`: each namespace whose
 conservative key (its source and resolution, the keys of every namespace its compilation depends on, its
@@ -2302,9 +2308,8 @@ worklist: after a source is analyzed, the loader visits each namespace its
 lazy references name, which appends that namespace's unvisited dependencies
 and then the namespace itself; a namespace already loaded is resident, and a
 target may require the namespace that names it. Sources reached only that way
-follow the entry and run after it, and the program's value is still the entry
-namespace's final form, which then stores its value in a global the program
-returns at the end. Once every namespace is analyzed, a Var target its
+follow the eager roots. In single-file output they run before the initializer.
+Expression evaluation saves its entry result across these later sources. Once every namespace is analyzed, a Var target its
 namespace never defines is an error at the site ("lazy target app.editor/start
 is not defined"), as are a non-literal argument, a namespace no source
 provides, a target in the site's own namespace and `cljs.core`. The `Program`
@@ -2387,10 +2392,14 @@ or, in an `EvalSession`, script runner or REPL, from a prelude such as
 same libspecs in `require` and `ns`; there a later binding of the same name
 replaces an earlier package or namespace alias.
 
-A string libspec without `:as`, `:refer` or `:default` binds nothing. It compiles,
-and the warning APIs (`--warnings`, `compile_namespace_with_warnings`) report
-`package-require-no-effect`, because the host rather than the compiler loads
-packages. `:as-alias` on a string is reader-only, as for symbols. Package aliases
+A runtime string libspec without bindings, such as `["some-polyfill"]`,
+emits a side-effect import in ES modules and the dev `packages.mjs` entry.
+A lazy namespace keeps its import in its own chunk, even if optimization
+removes all its definitions. Plain registry expressions and the embedded
+REPL leave loading to the host and still report `package-require-no-effect`.
+See [dev and release package loading](cli.md#javascript-packages-and---esm).
+
+`:as-alias` on a string is reader-only, as for symbols. Package aliases
 cannot reuse a namespace alias and package refers cannot conflict. `:default` on
 a namespace symbol, and package strings in `:use` or `:require-global`, are
 rejected.
@@ -2399,8 +2408,8 @@ rejected.
 
 Add `--esm` to `compile --entry NS` (library: `compiler::compile_namespace_esm`
 or `emitter::emit_esm`) to emit one ES module for Vite, esbuild, Rollup or
-webpack instead of the bare expression. Without the flag the output is
-unchanged.
+webpack. The example below also requests `--export default=app.main/view`.
+Omit that flag to load the module for its effects alone.
 
 ```js
 import { createElement as $react$createElement, useState as $react$useState } from "react";
@@ -2417,13 +2426,13 @@ itself is used as a value (passed around, `(.-x r)`, `aget`, `exists?` or
 `set!`), that package also gets a namespace import (`import * as $react from
 "react"`) that the reference uses directly. Imports are collected after
 application preparation, so packages and exports referenced only by removed
-definitions are not imported, and a string libspec without bindings imports
-nothing. Binding names are `$`, the package name, `$` and the export, where
+definitions are omitted unless explicitly required for side effects.
+Binding names are `$`, the package name, `$` and the export, where
 ASCII letters and digits are kept and every other byte is written as `_xx` hex:
 distinct package names always get distinct bindings, and emitter locals never
-begin with `$`. Declarations follow first-reference order; ES module evaluation
-order loads every package before the program runs. The entry namespace's value
-is the default export.
+begin with `$`. Imports follow first-reference order by default. With explicit
+side effects, each module orders its declared packages by source dependency
+and libspec order. They evaluate before the module body. Only `--export default=NS/VAR` declares a default export.
 
 CommonJS packages are the bundler's concern. When Vite or esbuild cannot detect
 a CommonJS package's named exports statically, `import * as p from "cjs-pkg"`
@@ -2438,8 +2447,8 @@ Add `--out-dir DIR` to `release --entry NS --source-paths DIR` (library:
 instead of printing one module: one ES module per chunk, which
 `light.lazy/loadable` sites load with `import()`, and `chunks.json`, which
 describes them (docs/code-splitting.md, "Phase 2"). `--out-dir` implies
-`--esm`, so packages are static imports and the startup chunk's default
-export is the entry namespace's value. It creates `DIR` when missing and
+`--esm`, so packages are static imports and the startup chunk publishes
+the configured exports. It creates `DIR` when missing and
 writes only the files the manifest names, so other files there, those of an
 earlier build included, stay as they are. It works at `none`, `prepare` and
 `advanced`, with `--pseudo-names`, `--define` and `--elide-asserts`. At
@@ -2459,9 +2468,9 @@ loadable is resident. With `compile --entry`, `--out-dir` names the directory of
 a dev build instead (Dev builds, below).
 
 ```sh
-cargo run --quiet -- release --entry app.main \
+cargo run --quiet -- release --export start=app.main/start \
   --source-paths examples/features --out-dir /tmp/light-features
-node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
+node -e 'import("/tmp/light-features/app.main.js").then(m => m.start())'
 # menu: Editor | Reports
 # editor: 4 documents, first Introduction, ids #{:api :faq :intro :setup}
 # reports: tags Draft, Guide, Reference; drafts FAQ, INTRO; 1050 words
@@ -2555,8 +2564,7 @@ examples/features at `advanced`:
 }
 ```
 
-- `startup`: the file to load first, whose default export is the program's
-  value.
+- `startup`: the file to load first. Import it to run the initializer.
 - `name`: the chunk's name, its file name without `.js`.
 - `file`: the file, which the other chunks import as `./FILE`, so the files
   stay together in one directory.
@@ -2717,8 +2725,8 @@ continuation), in definition order:
 `index.js` loads the files in that order, as script elements after its own
 in a page and with `require` in Node (CommonJS), and sets
 `globalThis.__lightDevLoaded$KEY` and `globalThis.__lightDevLoaded` to a
-promise of the entry namespace's value, the value of the single-file
-output. A file that throws while it runs
+readiness promise that resolves to `undefined` after initialization.
+For explicit exports, `index.mjs` loads the build and publishes the bindings. A file that throws while it runs
 rejects the promise with that error and leaves the later files unloaded; in a
 page the error is the page's next `error` event before the script's `load`.
 Hooks are listed by namespace in load order, and within a namespace in the
@@ -2728,9 +2736,9 @@ reach load after the entry, and their loadables are resident, as in a single
 file.
 
 ```sh
-cargo run --quiet -- compile --entry app.main --source-paths examples/dev \
+cargo run --quiet -- compile --init-fn app.main/start --source-paths examples/dev \
   --out-dir /tmp/light-dev
-node -e 'require("/tmp/light-dev/index.js"); __lightDevLoaded.then(start => start())'
+node -e 'require("/tmp/light-dev/index.js")'
 # start
 # clicks: [1]
 ```

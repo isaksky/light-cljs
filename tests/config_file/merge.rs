@@ -735,10 +735,7 @@ fn config_merge_errors_have_exact_messages() {
         ),
         (
             "{:modules {:main {:entries [a b]}}}".into(),
-            format!(
-                "--config-merge 1:1:31: module :main of the merged build has two entries; give \
-                 one namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             "{:output-dir \"a\"} {}".into(),
@@ -793,10 +790,7 @@ fn merged_settings_are_validated_again() {
         (
             RELEASE,
             "{:modules {:main {:entries [app.other]}}}",
-            format!(
-                "--config-merge 2:1:29: module :main of build :app (release) has two entries; \
-                 give one namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             DEV,
@@ -1115,10 +1109,7 @@ fn modules_are_checked_in_every_build_and_mode_as_the_file_is_read() {
         (
             worker.to_owned(),
             "{:builds {:worker {:modules {:main {:entries [worker.other]}}}}}",
-            format!(
-                "LIGHT_CLJS:1:47: module :main of build :worker (dev) has two entries; give one \
-                 namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             line(
@@ -1126,10 +1117,7 @@ fn modules_are_checked_in_every_build_and_mode_as_the_file_is_read() {
                 ":output-dir \"out\" :release {:modules {:main {:entries [app.other]}}}",
             ),
             "",
-            format!(
-                "light-cljs.edn:1:146: module :main of build :app (release) has two entries; \
-                 give one namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             line(

@@ -327,8 +327,7 @@ pub fn build_runner_sources(
              (defn run []\n  (t/run-tests{quoted}))\n\n\
              (defn ^:dev/after-load rerun []\n  \
              (println \"\\nRunning the tests again after a reload\")\n  \
-             (run))\n\n\
-             (defonce started (do (run) true))\n"
+             (run))\n"
         ),
     };
     [
@@ -525,7 +524,7 @@ mod tests {
         let [_, (_, page)] = build_runner_sources(TestTarget::Browser, &names);
         assert!(!page.contains("js/process"));
         assert!(page.contains("(defn ^:dev/after-load rerun []"));
-        assert!(page.ends_with("(defonce started (do (run) true))\n"));
+        assert!(page.ends_with("  (run))\n"));
         for runner in [node, page] {
             assert!(runner.contains(&format!("(.-{BUILD_RESULT_GLOBAL} js/globalThis)")));
         }

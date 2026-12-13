@@ -3571,6 +3571,7 @@ fn ordinary_dual_use_require_executes_exact_tools_example_through_api_and_cli() 
             }
         }
     }
+    s.write("app.cljs", "(ns app (:require [tools :as t :refer [doubled]])) (js/console.log (pr-str [(doubled 21) (t/doubled 21) (t/twice 21)]))");
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args(["compile", "--no-cache", "--entry", "app", "--source-paths"])
         .arg(s.0.path())
@@ -3582,7 +3583,7 @@ fn ordinary_dual_use_require_executes_exact_tools_example_through_api_and_cli() 
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        inspect(&String::from_utf8(output.stdout).unwrap()),
+        execute(&String::from_utf8(output.stdout).unwrap()),
         "[42 42 42]\n"
     );
 }

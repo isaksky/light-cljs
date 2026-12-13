@@ -22,7 +22,7 @@ pub(crate) fn compile_features(level: OptimizationLevel, esm: bool) -> String {
         .args(["--entry", "app.main", "--source-paths"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/features"));
     if esm {
-        command.arg("--esm");
+        command.args(["--esm", "--export", "default=app.main/start"]);
     }
     let output = command.output().unwrap();
     assert!(

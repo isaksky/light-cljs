@@ -29,8 +29,7 @@
             [cheshire.core :as json]
             [clojure.edn :as edn]
             [clojure.pprint :as pprint]
-            [clojure.string :as str]
-            [edamame.core :as edamame]))
+            [clojure.string :as str]))
 
 (def here (fs/parent (fs/absolutize *file*)))
 (def repo (fs/parent (fs/parent here)))
@@ -404,8 +403,7 @@
 
 (def light-watch-loader
   (str "<script src=\"packages.js\"></script>\n"
-       "<script src=\"index.js\"></script>\n"
-       "<script>globalThis.__lightDevLoaded.then((start) => start());</script>\n"))
+       "<script type=\"module\">import start from './index.mjs'; start();</script>\n"))
 
 (defn build-watch-packages! [esbuild node-modules-dir out-file]
   (let [entry (fs/path node-modules-dir ".gap-watch-packages.mjs")]
@@ -983,10 +981,15 @@
     {:sizes (compressed-sizes out-js)
      :npm-files (shadow-packages (fs/path ex-dir "out/shadow-react-only/manifest.edn"))}))
 
+(defn example-init-fn [port-dir]
+  (let [report (edn/read-string (slurp (fs/file port-dir "port-report.edn")))]
+    (or (some #(when (= [:builds :client :modules :client :init-fn] (:key %)) (:value %)) (:config report))
+        (throw (ex-info "No client initializer in port report" {:port port-dir})))))
+
 (defn light-release-example! [light port-dir ex-dir]
   (let [out (fs/path ex-dir "out/light-release")]
     (fs/delete-tree out)
-    (let [r (sh! {:dir port-dir} light "release" "client" "--no-cache" "--size-report" "--out-dir" (str out))
+    (let [r (sh! {:dir port-dir} light "release" "client" "--init-fn" (str (example-init-fn port-dir)) "--no-cache" "--size-report" "--out-dir" (str out))
           files (vec (fs/glob out "*.js"))]
       (when (not= 1 (count files))
         (throw (ex-info (str "Expected 1 JS file in " out ", got " (count files)) {})))
@@ -1001,19 +1004,6 @@
   {:file (fs/path ex-dir "out/shadow-release/client.js")
    :npm-files (shadow-packages (fs/path ex-dir "out/shadow-release/manifest.edn"))})
 
-(defn example-init-fn [port-dir]
-  (let [report (edn/read-string (slurp (fs/file port-dir "port-report.edn")))
-        f (:value (first (filter #(= [:builds :client :modules :client :init-fn] (:key %)) (:config report))))
-        file (some #(let [p (fs/path port-dir "src" (str (str/replace (munge (namespace f)) "." "/") %))]
-                      (when (fs/exists? p) p))
-                   [".cljs" ".cljc"])
-        last-form (last (edamame/parse-string-all (slurp (fs/file file))
-                                                  {:all true :read-cond :allow :features #{:cljs}
-                                                   :auto-resolve name}))]
-    (when-not (and (seq? last-form) (= 'defn (first last-form)) (= (name f) (name (second last-form))))
-      (throw (ex-info (str "init-fn " f " is not final form of " file) {})))
-    f))
-
 (defn stage-todomvc-browser!
   "Prepare out/browser-light and/or out/browser-shadow for TodoMVC browser checks & runtime."
   [esbuild ex-dir port-dir compiler source-js]
@@ -1025,13 +1015,7 @@
     (fs/create-dirs (fs/parent client))
     (case compiler
       :shadow (fs/copy source-js client)
-      :light (let [f (example-init-fn port-dir)
-                   entry (fs/path ex-dir "out/browser-entry.mjs")]
-               (spit (fs/file entry)
-                     (str "import init from " (pr-str (str "./light-release/" (fs/file-name source-js))) ";\n"
-                          "if (typeof init !== \"function\") throw new Error(" (pr-str (str f " is not default export")) ");\n"
-                          "init();\n"))
-               (esbuild-bundle! esbuild ex-dir entry client "--format=iife")))
+      :light (esbuild-bundle! esbuild ex-dir source-js client "--format=iife"))
     (str bdir)))
 
 (defn run-size-slice!

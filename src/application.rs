@@ -458,8 +458,7 @@ impl PreparedApplication {
     }
     /// One ES module per chunk of the program's [`crate::chunks::plan`]
     /// (docs/code-splitting.md, "Phase 2"), in plan order: startup first,
-    /// whose default export is the program's value, as
-    /// [`PreparedApplication::emit_esm`]'s is. A loadable whose target
+    /// with the same explicit exports as [`PreparedApplication::emit_esm`]. A loadable whose target
     /// another chunk holds imports that chunk, `import("./app.editor.js")`,
     /// unless the target has evaluated before the loadable's chunk runs.
     /// A program of one chunk, one without a loadable whose target another
@@ -793,6 +792,9 @@ pub fn prepare_owned_application_with_slots(
             .iter()
             .filter_map(|target| target.global),
     );
+    if let Some(module) = &prepared.program.module {
+        options.exports.extend_from_slice(&module.exports);
+    }
     let mut retained = retain(&mut prepared, &options.exports);
     // Folding and inlining (Phase 2 step 8) alternate with definition removal:
     // folding removes dead branches and the reads in them, inlining the calls

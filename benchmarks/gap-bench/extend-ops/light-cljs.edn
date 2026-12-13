@@ -4,5 +4,5 @@
  {:bench
   {:target :esm
    :output-dir "out/light"
-   :modules {:main {:entries [extend-ops.main]}}
+   :modules {:main {:exports {default extend-ops.main/main}}}
    :build-options {:cache-level :off}}}}

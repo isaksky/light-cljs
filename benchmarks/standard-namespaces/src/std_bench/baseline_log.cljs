@@ -2,5 +2,3 @@
 
 (defn main []
   (js/console.log "ok"))
-
-main

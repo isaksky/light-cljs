@@ -6,6 +6,8 @@
 //   node tests/support/dev_execution.mjs BUILD [--start] [UNIT ...]
 //   node tests/support/dev_execution.mjs BUILD [--start] --connect URL --messages N
 //
+// --application uses the application loader and its readiness promise.
+// The other mode is an expression oracle for the embedding API.
 // BUILD is a dev build directory, which holds manifest.json, or a file holding
 // the JavaScript expression of a single-file build. The driver loads the
 // build, running a dev build's files as scripts in manifest order, and takes
@@ -40,6 +42,7 @@
 // so its values are read as host values. A function outcome value is recorded
 // as the string "#function". A program that never settles fails the run instead.
 import { readFileSync, statSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { join, resolve } from "node:path";
 import { runInThisContext } from "node:vm";
 
@@ -49,6 +52,7 @@ if (args.length === 0) {
 }
 const build = resolve(args[0]);
 const start = args.includes("--start");
+const application = args.includes("--application") || (args.includes("--connect") && !start);
 const option = name => {
   const at = args.indexOf(name);
   if (at < 0) return null;
@@ -60,7 +64,7 @@ const option = name => {
 const connect = option("--connect");
 const messages = Number(option("--messages") ?? 0);
 if (connect !== null && !(messages > 0)) throw new Error("--connect requires --messages N");
-const units = args.slice(1).filter(arg => arg !== "--start").map(unit => resolve(unit));
+const units = args.slice(1).filter(arg => arg !== "--start" && arg !== "--application").map(unit => resolve(unit));
 if (connect !== null && units.length > 0) throw new Error("--connect applies no unit files");
 const dev = statSync(build).isDirectory();
 const manifest = dev ? JSON.parse(readFileSync(join(build, "manifest.json"), "utf8")) : null;
@@ -90,11 +94,18 @@ const observe = value => { trace.push(value); return value; };
 let result;
 try {
   let value;
-  if (dev) {
-    for (const file of ["runtime.js", "client.js", ...manifest.namespaces.map(namespace => namespace.file)]) {
-      script(join(build, file));
+  if (dev && application) {
+    await import(pathToFileURL(join(build, "index.js")).href);
+    await globalThis.__lightDevLoaded;
+  } else if (dev) {
+    // Expression equivalence tests observe the script's completion value.
+    // The application loader never stores or invokes that value.
+    script(join(build, "runtime.js"));
+    script(join(build, "client.js"));
+    for (const ns of manifest.namespaces) {
+      const result = script(join(build, ns.file));
+      if (ns.name === manifest.entry) value = result;
     }
-    value = globalThis.__lightDev.values[manifest.entry];
   } else {
     const text = readFileSync(build, "utf8").replace(
       " = // Original bounded runtime",

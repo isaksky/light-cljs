@@ -364,9 +364,8 @@ cd examples/portable
 light-cljs compile portable && node out/dev/index.js
 # [light-cljs] meeting: 09:05
 
-light-cljs release portable && node -e 'import("./out/release/app.main.js").then(m => console.log("default:", m.default))'
+light-cljs release portable && node -e 'import("./out/release/app.main.js")'
 # [light-cljs] meeting: 09:05
-# default: [light-cljs] meeting: 09:05
 ```
 
 If the vendored directory also holds a `.cljc` compile-time half beside a

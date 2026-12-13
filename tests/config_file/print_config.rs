@@ -154,7 +154,7 @@ const FEATURES_RELEASE: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/release\"                         ; light-cljs.edn:11:16
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :compiler-options {:optimizations :advanced}      ; default
    :build-options {:cache-level :all}}}}             ; default
 ";
@@ -169,7 +169,7 @@ const FEATURES_DEV: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/dev\"                             ; light-cljs.edn:13:22 (:dev)
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :build-options {:cache-level :all}}}}             ; default
 ";
 
@@ -697,7 +697,7 @@ const FEATURES_WATCH: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/dev\"                             ; light-cljs.edn:13:22 (:dev)
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :build-options {:cache-level :all}}}}             ; default
 ";
 
@@ -716,7 +716,7 @@ const FEATURES_WATCH_FLAGS: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/dev\"                             ; light-cljs.edn:13:22 (:dev)
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :build-options {:cache-level :all}                ; default
    :devtools {:reload-strategy :full}}}}             ; --reload-dependents
 ";

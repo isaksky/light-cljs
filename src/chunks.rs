@@ -327,7 +327,7 @@ impl ChunkedOutput {
         Self { files }
     }
 
-    /// The startup file, whose default export is the program's value.
+    /// The startup file, which publishes the module's requested exports.
     pub fn startup(&self) -> &ChunkFile {
         &self.files[0]
     }
@@ -681,9 +681,10 @@ fn plan_with(
     // The entry is the last source the entry's static closure loads; the
     // sources reached only through lazy references follow it.
     let entry = program
-        .namespace_lazy_only
-        .iter()
-        .rposition(|lazy| !lazy)
+        .module
+        .as_ref()
+        .map(|m| m.source_index)
+        .or_else(|| program.namespace_lazy_only.iter().rposition(|lazy| !lazy))
         .unwrap_or(sources - 1);
 
     // Roots and their reach.
@@ -700,6 +701,19 @@ fn plan_with(
     for (root, &namespace) in root_namespaces.iter().enumerate() {
         visited[namespace] = root;
         pending.push(namespace);
+        if root == STARTUP_ROOT
+            && let Some(module) = &program.module
+        {
+            for name in module.plan.roots() {
+                let Some(&source) = index.get(name) else {
+                    continue;
+                };
+                if visited[source] != root {
+                    visited[source] = root;
+                    pending.push(source);
+                }
+            }
+        }
         while let Some(source) = pending.pop() {
             namespace_signatures[source].insert(root);
             for &required in requires(source) {
@@ -1163,6 +1177,9 @@ impl ChunkPlan {
                 id != STARTUP.0
                     && chunk.roots.is_empty()
                     && !read[id]
+                    && !program.packages.iter().any(|(source, package)| {
+                        package.side_effect && chunk.namespaces.binary_search(source).is_ok()
+                    })
                     && chunk
                         .items
                         .iter()

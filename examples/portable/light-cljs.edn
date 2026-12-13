@@ -8,5 +8,5 @@
  {:portable
   {:target :esm
    :output-dir "out/release"
-   :modules {:main {:entries [app.main]}}
+   :modules {:main {:init-fn app.main/start}}
    :dev {:output-dir "out/dev"}}}}

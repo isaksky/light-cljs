@@ -21,5 +21,3 @@
                  z/root)
         df (data/diff tree [1 [4 9]])]
     (prn (d/nav base :v (:v base)) df)))
-
-main

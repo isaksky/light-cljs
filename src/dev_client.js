@@ -3,7 +3,7 @@
 // after the runtime and before the units.
 //
 // `define(namespace, requires, unit)` records a namespace's unit and runs it
-// against the runtime at once, keeping its value; a unit evaluated again (a
+// against the runtime at once. A unit evaluated again (a
 // reload) replaces the record and runs again.
 //
 // `connect(url, options)` reads the event stream of a dev server
@@ -59,7 +59,6 @@
 // loads; its `runtime` and `roots` are its build's runtime and definitions.
 globalThis.__lightDev = globalThis.__lightDev$LKEY = (() => {
   const units = Object.create(null);
-  const values = Object.create(null);
 
   // The overlay, in a page: a fixed panel listing the diagnostics of the
   // last step.
@@ -325,6 +324,7 @@ globalThis.__lightDev = globalThis.__lightDev$LKEY = (() => {
         overlay.clear();
       }
       switch (message.op) {
+        case "reload-page": return globalThis.location?.reload();
         case "load": return load(message);
         case "warnings":
           for (const warning of message.warnings) {
@@ -426,7 +426,6 @@ globalThis.__lightDev = globalThis.__lightDev$LKEY = (() => {
 
   const dev = {
     units,
-    values,
     repl,
     overlay,
     // The build's runtime and its definitions by `ns/name`.
@@ -451,9 +450,10 @@ globalThis.__lightDev = globalThis.__lightDev$LKEY = (() => {
       // runs again one that threw.
       const record = { requires, unit, loaded: false, defined: defined ?? previous?.defined };
       units[namespace] = record;
-      values[namespace] = unit(globalThis.__lightRuntime$LKEY);
+      const value = unit(globalThis.__lightRuntime$LKEY);
       record.loaded = true;
-      return values[namespace];
+      dev.refreshExports?.();
+      return value;
     },
     connect,
   };

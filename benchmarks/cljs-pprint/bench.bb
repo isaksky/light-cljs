@@ -248,7 +248,7 @@
 
 (defn write-light-dev-runner! [out-dir]
   (let [runner (fs/path out-dir "run.cjs")]
-    (spit (str runner) "require(\"./index.js\");\nglobalThis.__lightDevLoaded.then((main) => main());\n")
+    (spit (str runner) "require(\"./index.js\");\nglobalThis.__lightDevLoaded.catch(e => { throw e; });\n")
     (str runner)))
 
 ;; Scenarios
@@ -262,7 +262,7 @@
     (doseq [{:keys [id ns]} twin-programs]
       (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))]
         (fs/delete-tree out-dir)
-        (sh! {} bin "compile" "--entry" ns "--source-paths" "src"
+        (sh! {} bin "compile" "--init-fn" (str ns "/main") "--source-paths" "src"
              "--cache-dir" cache-dir "--out-dir" out-dir)
         (write-light-dev-runner! out-dir))
       (sh! {} "clojure" "-M:shadow" "compile" id))
@@ -273,7 +273,7 @@
         (doseq [tool tools {:keys [id ns]} progs]
           (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))
                 cmd (case tool
-                      :light [bin "compile" "--entry" ns "--source-paths" "src"
+                      :light [bin "compile" "--init-fn" (str ns "/main") "--source-paths" "src"
                               "--cache-dir" cache-dir "--stats" "--out-dir" out-dir]
                       :shadow ["clojure" "-M:shadow" "compile" id])
                 {:keys [sample]} (timed-run here cmd)]
@@ -298,7 +298,7 @@
     (doseq [{:keys [id ns]} twin-programs]
       (let [out-dir (str (fs/path here (str "out/bench-dev-" id)))]
         (fs/delete-tree out-dir)
-        (sh! {} bin "compile" "--entry" ns "--source-paths" "src"
+        (sh! {} bin "compile" "--init-fn" (str ns "/main") "--source-paths" "src"
              "--cache-dir" cache-dir "--out-dir" out-dir)
         (write-light-dev-runner! out-dir))
       (sh! {} "clojure" "-M:shadow" "compile" id)
@@ -339,9 +339,9 @@
     (fs/delete-tree cache-adv)
     ;; Warm caches before edits
     (doseq [{:keys [id ns]} twin-programs]
-      (sh! {} bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--entry" ns "--source-paths" "src"
+      (sh! {} bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main") "--source-paths" "src"
            "--cache-dir" cache-prep "--out-dir" (str (fs/path here (str "out/bench-leaf-prep-" id))))
-      (sh! {} bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns "--source-paths" "src"
+      (sh! {} bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main") "--source-paths" "src"
            "--cache-dir" cache-adv "--out-dir" (str (fs/path here (str "out/bench-leaf-adv-" id))))
       (sh! {} "clojure" "-M:shadow" "compile" id))
     (with-all-restored files
@@ -358,10 +358,10 @@
                           [:shadow-compile :light-advanced :light-prepare])]
               (doseq [mode modes {:keys [id ns]} progs]
                 (let [cmd (case mode
-                            :light-prepare [bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--entry" ns
+                            :light-prepare [bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main")
                                             "--source-paths" "src" "--cache-dir" cache-prep "--stats"
                                             "--out-dir" (str (fs/path here (str "out/bench-leaf-prep-" id)))]
-                            :light-advanced [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
+                            :light-advanced [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main")
                                              "--source-paths" "src" "--cache-dir" cache-adv "--stats"
                                              "--out-dir" (str (fs/path here (str "out/bench-leaf-adv-" id)))]
                             :shadow-compile ["clojure" "-M:shadow" "compile" id])
@@ -440,7 +440,7 @@
             :let [order (if (even? r) progs (vec (rseq progs)))]]
       (doseq [{:keys [id ns root]} order]
         (let [out-dir (str (fs/path here (str "out/bench-prep-" id)))
-              cmd [bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--entry" ns
+              cmd [bin "release" "--optimize" "prepare" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main")
                    "--source-paths" root "--no-cache" "--stats" "--out-dir" out-dir]
               {:keys [sample stats-raw]} (timed-run here cmd)]
           (swap! last-stats assoc id stats-raw)
@@ -464,7 +464,7 @@
         (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))
               _ (when (= tool :light) (fs/delete-tree out-dir))
               cmd (case tool
-                    :light [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
+                    :light [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main")
                             "--source-paths" "src" "--no-cache" "--stats" "--out-dir" out-dir]
                     :shadow ["clojure" "-M:shadow" "release" id])
               {:keys [sample stats-raw]} (timed-run here cmd)]
@@ -483,7 +483,7 @@
       (doseq [r (range runs)]
         (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))
               _ (fs/delete-tree out-dir)
-              cmd [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
+              cmd [bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main")
                    "--source-paths" "test" "--no-cache" "--stats" "--out-dir" out-dir]
               {:keys [sample stats-raw]} (timed-run here cmd)]
           (swap! last-stats assoc id stats-raw)
@@ -495,7 +495,7 @@
   (doseq [{:keys [id ns]} twin-programs]
     (let [out-dir (str (fs/path here (str "out/bench-adv-" id)))]
       (fs/delete-tree out-dir)
-      (sh! {} bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--entry" ns
+      (sh! {} bin "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--export" (str "default=" ns "/main")
            "--source-paths" "src" "--no-cache" "--out-dir" out-dir)
       (write-light-adv-runner! out-dir ns))
     (fs/delete-if-exists (fs/path here (str "out/shadow-" id ".js")))
@@ -543,7 +543,7 @@
       (fn [original]
         (let [lines (atom [])
               proc (process/process {:dir (str here) :out :stream :err :stream}
-                                    bin "watch" "--entry" ns "--source-paths" "src"
+                                    bin "watch" "--export" (str "default=" ns "/main") "--source-paths" "src"
                                     "--out-dir" out-dir "--cache-dir" cache-dir
                                     "--poll-ms" "50")
               pid (.pid ^Process (:proc proc))

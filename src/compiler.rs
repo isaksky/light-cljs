@@ -807,7 +807,17 @@ impl NamespaceSource {
         origins: &mut Option<HeaderOrigins>,
     ) -> Result<(), NamespaceCompileError> {
         let package = spec.import.namespace;
-        if spec.import.alias.is_none() && spec.import.refers.is_empty() && spec.default.is_none() {
+        let side_effect =
+            spec.import.alias.is_none() && spec.import.refers.is_empty() && spec.default.is_none();
+        if !side_effect || half == SourceHalf::Runtime {
+            self.resolution
+                .packages
+                .push(crate::analyzer::PackageRequire {
+                    name: package.clone(),
+                    side_effect,
+                });
+        }
+        if side_effect {
             match (half, &mut self.compile_half) {
                 (SourceHalf::CompileTime, Some(cljc)) => {
                     cljc.inert_packages.push((package, spec.span));
@@ -2106,7 +2116,7 @@ fn parse_source(
         )
     } else {
         return Err(NamespaceCompileError::new(format!(
-            "namespace {name} not found: expected {}.lcljs, .cljs or .cljc in explicit source roots",
+            "namespace {name} not found: expected {}.lcljs, .cljs or .cljc in explicit source roots; if {name} is a JavaScript package, require it as a string: [\"{name}\" :as ...]",
             name.replace('.', "/").replace('-', "_")
         )));
     };
@@ -2860,8 +2870,8 @@ pub fn compile_namespace_with_macro_warnings(
 
 /// Compile an entry namespace into one ES module for a bundler. JavaScript
 /// package references become static `import` declarations instead of
-/// [`crate::analyzer::PACKAGE_REGISTRY`] lookups, and the entry value is the
-/// default export. See [`crate::emitter::emit_esm`].
+/// [`crate::analyzer::PACKAGE_REGISTRY`] lookups. This loads the namespace for its
+/// effects. Use [`analyze_module`] to request an initializer or exports.
 pub fn compile_namespace_esm(
     entry: &str,
     source_roots: &[PathBuf],
@@ -2881,8 +2891,12 @@ pub fn compile_namespace_esm_with_warnings(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<String, NamespaceCompileError> {
-    analyze_namespace_entry(
-        entry,
+    let module = crate::module::Module {
+        entries: vec![entry.to_owned()],
+        ..Default::default()
+    };
+    analyze_module(
+        &module,
         source_roots,
         &mut MacroHost::new(),
         options,
@@ -2891,11 +2905,35 @@ pub fn compile_namespace_esm_with_warnings(
     .map(|p| crate::emitter::emit_esm(&p))
 }
 
+/// Analyze a module for application or ESM output. Each root loads once.
+/// Use the namespace expression APIs below when the host needs an evaluation result.
+pub fn analyze_module(
+    module: &crate::module::Module,
+    roots: &[PathBuf],
+    host: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+) -> Result<crate::Program, NamespaceCompileError> {
+    let entry = module.entry().map_err(NamespaceCompileError::new)?;
+    analyze_namespace_entry_recorded(
+        entry,
+        roots,
+        host,
+        options,
+        warnings,
+        EntryRecorders {
+            module: Some(module),
+            ..Default::default()
+        },
+    )
+    .map(|(p, _)| p)
+}
+
 /// Load and analyze an entry namespace and its dependencies like
 /// [`compile_namespace`], but return the combined program instead of emitting
 /// it, so the caller picks the optimization level and output format:
 /// `prepare_application(&program, ApplicationOptions::new(level))` followed by
-/// `emit_js()` or `emit_esm()`. The `compile --entry` CLI uses this.
+/// `emit_js()` or `emit_esm()`. Use [`analyze_module`] for application builds.
 pub fn analyze_namespace_entry(
     entry: &str,
     source_roots: &[PathBuf],
@@ -3002,19 +3040,70 @@ pub fn analyze_namespace_entry_cached_output(
     cache: &crate::compile_cache::CacheOptions,
     stats: Option<&mut CompileStats>,
     slots: crate::scheduler::Slots,
-) -> Result<
-    (
-        crate::Program,
-        SourceFiles,
-        crate::compile_cache::OutputCache,
-    ),
-    NamespaceCompileError,
-> {
+) -> Result<CachedOutput, NamespaceCompileError> {
+    analyze_cached_output(
+        None,
+        entry,
+        source_roots,
+        macros,
+        options,
+        warnings,
+        cache,
+        stats,
+        slots,
+    )
+}
+
+/// Analyze explicit module roots with the namespace cache. Use the module
+/// fingerprint in the emission key when reusing a whole output.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_module_cached_output(
+    module: &crate::module::Module,
+    source_roots: &[PathBuf],
+    macros: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+    cache: &crate::compile_cache::CacheOptions,
+    stats: Option<&mut CompileStats>,
+    slots: crate::scheduler::Slots,
+) -> Result<CachedOutput, NamespaceCompileError> {
+    let entry = module.entry().map_err(NamespaceCompileError::new)?;
+    analyze_cached_output(
+        Some(module),
+        entry,
+        source_roots,
+        macros,
+        options,
+        warnings,
+        cache,
+        stats,
+        slots,
+    )
+}
+
+type CachedOutput = (
+    crate::Program,
+    SourceFiles,
+    crate::compile_cache::OutputCache,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_cached_output(
+    module: Option<&crate::module::Module>,
+    entry: &str,
+    source_roots: &[PathBuf],
+    macros: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+    cache: &crate::compile_cache::CacheOptions,
+    stats: Option<&mut CompileStats>,
+    slots: crate::scheduler::Slots,
+) -> Result<CachedOutput, NamespaceCompileError> {
     let mut store = crate::compile_cache::CompileCache::open_with_slots(
         cache,
         macros,
         options,
-        entry,
+        if module.is_some() { "" } else { entry },
         parse_slots(slots),
     );
     let mut stats = stats;
@@ -3028,6 +3117,7 @@ pub fn analyze_namespace_entry_cached_output(
         options,
         warnings,
         EntryRecorders {
+            module,
             stats: stats.as_deref_mut(),
             cache: Some(&mut store),
             slots,
@@ -3116,6 +3206,8 @@ pub fn analyze_namespace_entry_with_dependencies(
 /// the artifacts it installs in place of analysis.
 #[derive(Default)]
 pub struct EntryRecorders<'a> {
+    /// Absent for expression evaluation. Module sources all have statement context.
+    pub module: Option<&'a crate::module::Module>,
     /// Reset, then filled as [`analyze_namespace_entry_with_stats`] fills it.
     pub stats: Option<&'a mut CompileStats>,
     /// Filled as [`analyze_namespace_entry_with_dependencies`] fills it.
@@ -3619,6 +3711,7 @@ fn analyze_entry(
             }),
     };
     let warnings_start = warnings.len();
+    let record_module = recorders.module;
     let result = analyze_entry_with_loader(
         &mut loader,
         entry,
@@ -3630,6 +3723,11 @@ fn analyze_entry(
     );
     locate_warnings(&loader.ordered, &mut warnings[warnings_start..]);
     let mut program = result?;
+    if let Some(module) = record_module {
+        module
+            .link(&mut program)
+            .map_err(NamespaceCompileError::new)?;
+    }
     let mut files = Vec::with_capacity(loader.ordered.len());
     let mut compile_halves = Vec::new();
     for (index, file) in loader.ordered.into_iter().enumerate() {
@@ -3665,6 +3763,7 @@ fn analyze_entry_with_loader(
     recorders: EntryRecorders<'_>,
 ) -> Result<crate::Program, NamespaceCompileError> {
     let EntryRecorders {
+        module,
         mut stats,
         manifest,
         mut capture,
@@ -3703,14 +3802,27 @@ fn analyze_entry_with_loader(
     }
     let mut resolve_parse = Duration::ZERO;
     let started = compile_stats::start(timed);
-    loader.load(entry)?;
+    if let Some(module) = module {
+        if module.entry().map_err(NamespaceCompileError::new)? != entry {
+            return Err(NamespaceCompileError::new("module entry mismatch"));
+        }
+        for ns in module.roots() {
+            loader.load(ns)?;
+        }
+    } else {
+        loader.load(entry)?;
+    }
     compile_stats::add(&mut resolve_parse, started);
     // `--stats`: the parsed trees the loader holds.
     let mut trees = timed.then(ParsedTrees::default);
     if let Some(trees) = &mut trees {
         trees.loaded(&loader.ordered);
     }
-    let entry_index = loader.ordered.len() - 1;
+    let eager_end =
+        loader.ordered.len().checked_sub(1).ok_or_else(|| {
+            NamespaceCompileError::new(format!("no source for namespace {entry}"))
+        })?;
+    let entry_index = module.is_none().then_some(eager_end);
     let initial_warnings = warnings.len();
     source_warnings(&loader.ordered, 0, options, warnings);
     let analysis_started = compile_stats::start(timed);
@@ -4168,7 +4280,7 @@ fn analyze_entry_with_loader(
                         path: &path,
                         text: &file.source,
                         compile_half,
-                        entry: index == entry_index,
+                        entry: Some(index) == entry_index,
                         options,
                         control,
                     },
@@ -4222,7 +4334,7 @@ fn analyze_entry_with_loader(
                         path: &path,
                         text: &file.source,
                         compile_half,
-                        entry: index == entry_index,
+                        entry: Some(index) == entry_index,
                         options,
                         control,
                     },
@@ -4408,7 +4520,7 @@ fn analyze_entry_with_loader(
                                 &input,
                                 file.compile_half_input(),
                                 resolution,
-                                index == entry_index,
+                                Some(index) == entry_index,
                                 macros,
                                 options,
                                 warnings,
@@ -4454,7 +4566,7 @@ fn analyze_entry_with_loader(
                                 .compile_half
                                 .as_deref()
                                 .map(|cljc| (cljc.path_display.as_str(), cljc.source.len())),
-                            entry: index == entry_index,
+                            entry: Some(index) == entry_index,
                             resolution: &resolution,
                             aliases: &file.aliases,
                             requires: &file.requires,
@@ -4620,7 +4732,7 @@ fn analyze_entry_with_loader(
         }
         let _traced = crate::compile_trace::enter(crate::compile_trace::Stage::Finish, 0, None);
         analysis
-            .finish(entry_index, macros)
+            .finish(eager_end, module.is_none(), macros)
             .map_err(|(index, half, error)| {
                 let file = &loader.ordered[index];
                 let message = error.to_string();
@@ -4662,7 +4774,15 @@ fn analyze_entry_with_loader(
         stats.parse_pool = loader.parse_pool;
         compile_stats::add(&mut stats.wall, begun);
     }
-    let program = program?;
+    let mut program = program?;
+    // The loader reads headers even on artifact hits. Keep their package
+    // order independently of optimized expressions and cached declarations.
+    program.packages = loader
+        .ordered
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(index, file)| file.resolution.packages.drain(..).map(move |p| (index, p)))
+        .collect();
     // With the cache, installed namespaces observed nothing: the records it
     // keyed every namespace with, stored ones for those, are the manifest.
     let mut manifest = manifest;

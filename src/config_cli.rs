@@ -151,7 +151,9 @@ const OUTPUT_FLAGS: [&str; 4] = [
 ];
 
 /// The refused flags that take a value, which the message quotes with it.
-const VALUED: [&str; 10] = [
+const VALUED: [&str; 12] = [
+    "--init-fn",
+    "--export",
     "--entry",
     "--out-dir",
     "--source-map",
@@ -232,7 +234,10 @@ pub(crate) fn run(
         let rest: Vec<OsString> = args.collect();
         // Any flag may precede `--entry`; matching a flag's value is harmless because
         // `run_flag_build` still parses flags normally and rejects a missing `--entry`.
-        if rest.iter().any(|arg| arg == "--entry") {
+        if rest
+            .iter()
+            .any(|arg| arg == "--entry" || arg == "--init-fn" || arg == "--export")
+        {
             return run_flag_build(command, rest);
         }
         let words = command.name();
@@ -787,7 +792,7 @@ fn command_flags(
                     .into_string()
                     .map_err(|_| failure(words, "--config-merge must be valid UTF-8"))?,
             ),
-            "--entry" | "--out-dir" if builds > 1 => {
+            "--entry" | "--init-fn" | "--export" | "--out-dir" if builds > 1 => {
                 return Err(refused(
                     words,
                     flag,
@@ -991,16 +996,39 @@ fn entries(settings: &BuildSettings, setting: Setting) -> &[(Value, Value)] {
     }
 }
 
-/// The namespace of the build's one module's one entry.
-fn entry(settings: &BuildSettings) -> Option<String> {
-    let (_, module) = entries(settings, Setting::Modules).first()?;
-    match &module.get("entries")?.kind {
-        ValueKind::Vector(namespaces) => match &namespaces.first()?.kind {
-            ValueKind::Symbol(namespace) => Some(namespace.clone()),
-            _ => None,
-        },
-        _ => None,
+fn module_options(settings: &BuildSettings, flags: &CommandFlags) -> light_cljs::module::Module {
+    let mut plan = flags.namespace.module.clone();
+    let Some((_, module)) = entries(settings, Setting::Modules).first() else {
+        return plan;
+    };
+    if plan.entries.is_empty()
+        && let Some(Value {
+            kind: ValueKind::Vector(names),
+            ..
+        }) = module.get("entries")
+    {
+        plan.entries = names.iter().map(Value::to_edn).collect();
     }
+    if plan.init_fn.is_none() {
+        plan.init_fn = module.get("init-fn").map(Value::to_edn);
+    }
+    if plan.exports.is_empty()
+        && let Some(Value {
+            kind: ValueKind::Map(exports),
+            ..
+        }) = module.get("exports")
+    {
+        plan.exports = exports
+            .iter()
+            .map(|(name, var)| {
+                (
+                    name.to_edn().trim_start_matches(':').to_owned(),
+                    var.to_edn(),
+                )
+            })
+            .collect();
+    }
+    plan
 }
 
 /// The `NS/NAME` of a `--define NS/NAME=VALUE` text: everything before its
@@ -1174,22 +1202,49 @@ fn apply_flags(
             .collect();
         settings.set_by_flag(Setting::SourcePaths, ValueKind::Vector(paths), &typed);
     }
-    if let Some(namespace) = &flags.namespace.entry {
-        // The module keeps the file's id; only its entry is the flag's.
-        let module = entries(settings, Setting::Modules)
+    if flags.namespace.module != Default::default() {
+        let plan = module_options(settings, flags);
+        let id = entries(settings, Setting::Modules)
             .first()
             .and_then(|(id, _)| id.as_keyword())
-            .unwrap_or("main")
-            .to_owned();
-        let entries = ValueKind::Vector(vec![Value::from(ValueKind::Symbol(namespace.clone()))]);
-        let module = ValueKind::Map(vec![(
-            Value::from(named(&module)),
-            Value::from(ValueKind::Map(vec![(
+            .unwrap_or("main");
+        let sym = |s: &String| Value::from(ValueKind::Symbol(s.clone()));
+        let mut fields = Vec::new();
+        let mut typed = Vec::new();
+        if !plan.entries.is_empty() {
+            fields.push((
                 Value::from(named("entries")),
-                Value::from(entries),
-            )])),
+                Value::from(ValueKind::Vector(plan.entries.iter().map(sym).collect())),
+            ));
+            for ns in &flags.namespace.module.entries {
+                typed.push(format!("--entry {ns}"));
+            }
+        }
+        if let Some(init) = &plan.init_fn {
+            fields.push((Value::from(named("init-fn")), sym(init)));
+            if flags.namespace.module.init_fn.is_some() {
+                typed.push(format!("--init-fn {init}"));
+            }
+        }
+        if !plan.exports.is_empty() {
+            fields.push((
+                Value::from(named("exports")),
+                Value::from(ValueKind::Map(
+                    plan.exports
+                        .iter()
+                        .map(|(name, var)| (sym(name), sym(var)))
+                        .collect(),
+                )),
+            ));
+            for (name, var) in &flags.namespace.module.exports {
+                typed.push(format!("--export {name}={var}"));
+            }
+        }
+        let module = ValueKind::Map(vec![(
+            Value::from(named(id)),
+            Value::from(ValueKind::Map(fields)),
         )]);
-        settings.set_by_flag(Setting::Modules, module, &format!("--entry {namespace}"));
+        settings.set_by_flag(Setting::Modules, module, &typed.join(" "));
     }
     if let Some(dir) = &flags.namespace.out_dir {
         settings.set_by_flag(
@@ -1389,6 +1444,12 @@ fn apply_flags(
             &format!("--poll-ms {millis}"),
         );
     }
+    if matches!(
+        flags.namespace.packages,
+        crate::packages::Packages::Esbuild(_)
+    ) {
+        settings.set_by_flag(Setting::Esbuild, ValueKind::Boolean(true), "--esbuild");
+    }
     if flags.reload_dependents {
         settings.set_by_flag(
             Setting::ReloadStrategy,
@@ -1483,7 +1544,8 @@ fn watch_options(
         .unwrap_or(100);
     let cache_root = string(settings, Setting::CacheRoot).unwrap_or(".light-cljs");
     Ok(crate::dev_watch::Options {
-        entry: namespace.entry.ok_or("the build has no entry")?,
+        entry: namespace.module.entry()?.to_owned(),
+        module: namespace.module,
         roots: namespace.roots,
         out_dir: namespace.out_dir.ok_or("the build has no :output-dir")?,
         poll: std::time::Duration::from_millis(poll),
@@ -1497,6 +1559,7 @@ fn watch_options(
                 .or_else(|| string(settings, Setting::HttpHost).map(str::to_owned))
                 .unwrap_or_else(|| "127.0.0.1".to_owned()),
         ),
+        packages: namespace.packages,
         reload_dependents: flags.reload_dependents
             || keyword(settings, Setting::ReloadStrategy) == Some("full"),
         nrepl,
@@ -1729,7 +1792,7 @@ fn test_build(
              light-cljs generates; delete its :modules"
         ));
     }
-    if flags.namespace.entry.is_some() {
+    if flags.namespace.module != Default::default() {
         return Err(format!(
             "--entry: build :{name} is a :{target_name} build, whose entry is the cljs.test \
              runner light-cljs generates; select its tests with :ns-regexp"
@@ -1778,7 +1841,7 @@ fn translate(
     let resolve = |path: &Path| file.resolve(path);
 
     let mut namespace = NamespaceFlags {
-        entry: flags.namespace.entry.clone().or_else(|| entry(settings)),
+        module: module_options(settings, flags),
         roots: if flags.namespace.roots.is_empty() {
             elements(settings, Setting::SourcePaths)
                 .iter()
@@ -1794,6 +1857,15 @@ fn translate(
                 .collect()
         },
         esm: false,
+        packages: if boolean(settings, Setting::Esbuild)
+            || matches!(
+                flags.namespace.packages,
+                crate::packages::Packages::Esbuild(_)
+            ) {
+            crate::packages::Packages::esbuild(file.project_dir())
+        } else {
+            crate::packages::Packages::Host
+        },
         reloadable: !release,
         build: Some(settings.name().to_owned()),
         out_dir: flags
@@ -1806,9 +1878,22 @@ fn translate(
 
     let test = test_build(file, settings, &namespace.roots, flags)?;
     if let Some(test) = &test {
-        namespace.entry = Some(test_runner::RUNNER_NAMESPACE.to_owned());
+        if test.target == TestTarget::Node {
+            if matches!(namespace.packages, crate::packages::Packages::Esbuild(_)) {
+                return Err(":node-test loads packages through Node; omit :esbuild".into());
+            }
+            namespace.packages = crate::packages::Packages::Node;
+        }
+        namespace
+            .module
+            .entries
+            .push(test_runner::RUNNER_NAMESPACE.to_owned());
+        if test.target == TestTarget::Browser {
+            namespace.module.init_fn = Some(format!("{}/run", test_runner::RUNNER_NAMESPACE));
+        }
         namespace.roots.push(test.runner_root.clone());
     }
+    namespace.module.entry()?;
 
     let mut options = AnalysisOptions::default();
     let mut compile = CompileFlags::default();
