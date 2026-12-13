@@ -1,14 +1,20 @@
-<p>Compile ClojureScript to JavaScript without a JVM. The Rust compiler includes V8 for scripts, tests, and the REPL.</p>
+<p>Build, test, and run ClojureScript with one tool. Get fast feedback as you edit and ship compact JavaScript.</p>
 
 <section id="try-it">
   <h2>Try it in your browser</h2>
   <p class="interactive">Change <code>"world"</code> and select <strong>Run</strong>. The <strong>JavaScript</strong> tab shows the optimized output.</p>
   <pre data-example="Hello, world!">(ns hello)
 
+(def doomed? false)
+
+(defmacro unless [condition form]
+  `(when (not ~condition) ~form))
+
 (defn greet [name]
 	(str "Hello, " name "!"))
 
-(greet "world")</pre>
+(unless doomed?
+  (greet "world"))</pre>
 </section>
 
 <section id="differences">

@@ -83,14 +83,11 @@ td:first-child { min-width: 9.5rem; }
 footer { gap: 10px; color: var(--muted); font-size: 13px; padding-top: 20px; }
 
 /* Overview */
-.intro { display: grid; grid-template-columns: 1.48fr 1fr; align-items: center; gap: 10px; }
-.intro h1 { font-size: clamp(48px, 4.2vw, 64px); font-weight: 720; line-height: 1.09; letter-spacing: -.042em; }
-.intro p { font-size: clamp(17px, 1.29vw, 20px); line-height: 1.55; letter-spacing: -.012em; margin: 17px 0 24px; max-width: 43ch; }
-.intro img { width: 111%; margin-left: -4%; }
-.intro + section { border-top: 1px solid var(--line); margin-top: 34px; padding-top: 31px; }
-.actions { display: flex; gap: 12px; }
+.intro p { font-size: 17px; line-height: 1.55; margin: 10px 0 16px; text-wrap: pretty; }
+.intro + section { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 23px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .actions a {
-  gap: 10px; padding: 10px 17px; border-radius: 8px; font-size: 14px; line-height: 1.4;
+  gap: 8px; padding: 8px 14px; border-radius: 8px; font-size: 14px; line-height: 1.4;
   font-weight: 600; white-space: nowrap; border: 1px solid var(--line); color: var(--ink);
 }
 .actions .primary { background: #d94111; color: #fff; border-color: transparent; }
@@ -141,14 +138,14 @@ button#run { font-weight: 550; padding: 4px 11px; border-radius: 6px; background
 button#run:hover { background: var(--accent); }
 button#run .icon { width: 14px; height: 14px; stroke-width: 2; fill: currentColor; }
 .editor { position: relative; }
-.editor pre, .editor textarea { height: calc(6lh + 38px); }
+.editor pre, .editor textarea { height: calc(12lh + 38px); }
 .js .editor pre { overflow: hidden; }
 .editor textarea {
   position: absolute; inset: 0; width: 100%; border: 0; resize: none; color: transparent;
   caret-color: var(--ink); outline-offset: -2px; -webkit-text-fill-color: transparent;
 }
 .editor textarea::selection { background: color-mix(in srgb, var(--code-selection) 60%, transparent); }
-#compiled { min-height: calc(6lh + 38px); max-height: 30rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#compiled { min-height: calc(12lh + 38px); max-height: 30rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .result {
   display: flex; align-items: baseline; gap: 14px; padding: 13px 21px;
   font: 14px/1.7 var(--mono); background: var(--paper); border-top: 1px solid var(--line);
@@ -186,7 +183,6 @@ figcaption { font-weight: 600; }
 @media (max-width: 1320px) {
   :root { --gap: 34px; --left: 267px; --right: 185px; --edge: 26px; }
   #navigation { padding-right: 14px; }
-  .intro { grid-template-columns: 1.5fr 1fr; }
 }
 @media (max-width: 1160px) {
   :root { --gap: 40px; }
@@ -222,7 +218,6 @@ figcaption { font-weight: 600; }
   #search { width: auto; background: transparent; border: none; margin-left: auto; padding: 8px; color: var(--ink); }
   #search span, kbd, .github span { display: none; }
   .playground { margin-left: 14px; }
-  .intro img { width: 105%; }
 }
 @media (max-width: 595px) {
   :root { --edge: 19px; }
@@ -233,12 +228,8 @@ figcaption { font-weight: 600; }
   main { padding-top: 31px; }
   h1 { font-size: min(34px, 8.5vw); }
   h2 { font-size: 23px; }
-  .intro { position: relative; display: block; }
-  .intro h1 { font-size: 44px; }
-  .intro p { max-width: 100%; margin: 18px 0 21px; font-size: 16px; }
-  .intro img { position: absolute; right: -7px; width: 31%; max-width: 114px; top: -19px; }
+  .intro p { font-size: 16px; }
   .actions a { padding: 10px 14px; gap: 7px; }
-  .intro + section { margin-top: 30px; padding-top: 26px; }
   section { margin-top: 35px; }
   .toolbar { padding: 0 10px 0 14px; gap: 12px; }
   .toolbar .copy { margin-right: -5px; }
@@ -251,7 +242,6 @@ figcaption { font-weight: 600; }
   th, td { padding: 9px 12px; }
 }
 @media (max-width: 410px) {
-  .intro img { width: 30%; top: -12px; }
   .toolbar .tab .icon { display: none; }
   .actions a { padding-inline: 12px; }
 }
