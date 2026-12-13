@@ -774,6 +774,8 @@ fn tree_tracks_per_path_and_wildcard_exclusions_across_repeated_diamonds() {
             source_roots: Vec::new(),
             source_root_entries: Vec::new(),
             library_notes: std::collections::BTreeMap::new(),
+            absent_default_dirs: Vec::new(),
+            declared_path_targets: Vec::new(),
         }),
         source_roots: Vec::new(),
         inactive_hint: None,

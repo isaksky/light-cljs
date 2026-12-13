@@ -29,7 +29,8 @@ use crate::{
     },
     jar_extractor::JarExtractError,
     library_manifest::{
-        DEFAULT_SOURCE_PATH, FILE_NAME, LibraryManifest, LibraryName, parse_alias_name,
+        DEFAULT_SOURCE_PATH, FILE_NAME, LibraryManifest, LibraryName, ManifestError,
+        parse_alias_name,
     },
     local_resolver::{
         LibraryOwner, LocalResolveError, LocalResolveErrorKind, PathDeclaration,
@@ -595,6 +596,11 @@ pub struct ResolvedDependencies {
     /// Optional artifact/source notes for selected libraries (such as POM-only
     /// artifacts or Maven JARs with no ClojureScript sources).
     pub library_notes: BTreeMap<LibraryName, LibrarySourceNote>,
+    /// Absent default `"src"` directories for manifests that omitted `:paths`.
+    pub absent_default_dirs: Vec<PathBuf>,
+    /// Declared (lexically normalized) dependency and source paths paired with
+    /// their canonical targets at resolution time.
+    pub declared_path_targets: Vec<(PathBuf, PathBuf)>,
 }
 
 impl ResolvedDependencies {
@@ -614,8 +620,10 @@ impl ResolvedDependencies {
         &self.active_aliases
     }
 
-    /// Filesystem manifests and dependency root directories whose edits or
-    /// disappearance invalidate a running watch built from this resolution.
+    /// Filesystem manifests, dependency root directories, absent default
+    /// directories, and declared symlink targets whose edits, creation,
+    /// disappearance, or retargeting invalidate a running watch built from
+    /// this resolution.
     pub fn watch_inputs(&self) -> DependencyWatchInputs {
         let mut manifests = Vec::new();
         let mut seen_manifests = BTreeSet::new();
@@ -646,12 +654,15 @@ impl ResolvedDependencies {
         DependencyWatchInputs {
             manifests,
             dependency_roots,
+            absent_default_dirs: self.absent_default_dirs.clone(),
+            declared_path_targets: self.declared_path_targets.clone(),
         }
     }
 }
 
-/// Manifest files and resolved root directories that a watch polls to detect
-/// dependency changes or missing cached roots.
+/// Manifest files, resolved root directories, absent default directories, and
+/// declared path targets that a watch polls to detect dependency changes,
+/// symlink retargeting, or missing cached roots.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DependencyWatchInputs {
     /// Root `deps.edn` and each selected local library's `deps.edn` path
@@ -660,6 +671,79 @@ pub struct DependencyWatchInputs {
     /// Resolved source roots and local library directories whose disappearance
     /// triggers re-resolution or a watch diagnostic.
     pub dependency_roots: Vec<PathBuf>,
+    /// Absent default `"src"` directories from manifests that omitted `:paths`,
+    /// whose appearance triggers re-resolution.
+    pub absent_default_dirs: Vec<PathBuf>,
+    /// Declared (lexically normalized) dependency and source paths paired with
+    /// their resolved canonical target at resolution time.
+    pub declared_path_targets: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Observed filesystem state of a watched path checked during resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WatchedPathState {
+    /// Path does not exist (`NotFound` when following symlinks).
+    Missing,
+    /// Path resolves to a directory.
+    Dir,
+    /// Path exists as a non-directory (or could not be inspected).
+    Other,
+}
+
+impl WatchedPathState {
+    pub fn inspect(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Self::Dir,
+            Ok(_) => Self::Other,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Other,
+        }
+    }
+}
+
+/// Filesystem inputs observed before dependency resolution failed, so a
+/// running watch can detect when any of them are created, edited, or
+/// retargeted and retry resolution automatically.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FailedWatchInputs {
+    /// Manifest paths read or inspected, paired with the exact SHA-256 bytes
+    /// observed (`None` when absent or unreadable).
+    pub manifests: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    /// Source roots, local library directories, or absent default directories
+    /// inspected before resolution failed, with their observed state.
+    pub paths: BTreeMap<PathBuf, WatchedPathState>,
+    /// Declared (lexically normalized) paths inspected before resolution
+    /// failed, paired with their observed canonical target (`None` when
+    /// missing or dangling).
+    pub declared_path_targets: BTreeMap<PathBuf, Option<PathBuf>>,
+}
+
+impl FailedWatchInputs {
+    pub fn merge(&mut self, other: Self) {
+        self.manifests.extend(other.manifests);
+        self.paths.extend(other.paths);
+        self.declared_path_targets
+            .extend(other.declared_path_targets);
+    }
+
+    pub fn merge_resolved(&mut self, resolved: &ResolvedDependencies) {
+        let inputs = resolved.watch_inputs();
+        for manifest in inputs.manifests {
+            let digest = std::fs::read(&manifest)
+                .ok()
+                .map(|bytes| sha256::digest(&bytes));
+            self.manifests.insert(manifest, digest);
+        }
+        for root in inputs.dependency_roots {
+            self.paths.insert(root, WatchedPathState::Dir);
+        }
+        for absent in inputs.absent_default_dirs {
+            self.paths.insert(absent, WatchedPathState::Missing);
+        }
+        for (raw, canonical) in inputs.declared_path_targets {
+            self.declared_path_targets.insert(raw, Some(canonical));
+        }
+    }
 }
 
 /// Whether dependency resolution hit the persistent resolution cache or ran
@@ -930,6 +1014,29 @@ fn record_file_stamp(target: &mut BTreeMap<PathBuf, FileStampCheck>, path: PathB
     }
 }
 
+fn decode_manifest_bytes(
+    path: &Path,
+    bytes: Vec<u8>,
+    aliases: &[String],
+) -> Result<LibraryManifest, ManifestError> {
+    let source = String::from_utf8(bytes).map_err(|_| ManifestError {
+        path: path.to_owned(),
+        location: None,
+        message: "cannot read manifest file: stream did not contain valid UTF-8".to_owned(),
+    })?;
+    LibraryManifest::from_source_with_aliases(path, &source, aliases)
+}
+
+fn normalize_declared_manifest(manifest_path: &Path) -> PathBuf {
+    if manifest_path.is_absolute() {
+        lexical_normalize(manifest_path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        resolve_under(&cwd, manifest_path)
+    } else {
+        lexical_normalize(manifest_path)
+    }
+}
+
 type DeferredConfinementKey = (LibraryName, ResolvedCoordinate, LibraryName, PathBuf);
 type LoadedLibraryRoots = Vec<(PathBuf, LibraryRootOrigin)>;
 
@@ -963,10 +1070,14 @@ struct SourceMetadataProvider {
     /// Validation snapshots collected during resolution for the resolution cache.
     local_manifests: BTreeMap<PathBuf, [u8; 32]>,
     absent_local_manifests: BTreeSet<PathBuf>,
+    absent_default_dirs: BTreeSet<PathBuf>,
     declared_path_targets: BTreeSet<(PathBuf, PathBuf)>,
     local_edge_raw_paths: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     required_dirs: BTreeSet<PathBuf>,
     required_files: BTreeMap<PathBuf, FileStampCheck>,
+    /// All filesystem inputs observed during resolution (including any visited
+    /// before an error), used so running watches recover when broken inputs are fixed.
+    observed_inputs: FailedWatchInputs,
 }
 
 impl SourceMetadataProvider {
@@ -987,15 +1098,23 @@ impl SourceMetadataProvider {
             deferred_confinement_errors: BTreeMap::new(),
             local_manifests: BTreeMap::new(),
             absent_local_manifests: BTreeSet::new(),
+            absent_default_dirs: BTreeSet::new(),
             declared_path_targets: BTreeSet::new(),
             local_edge_raw_paths: BTreeMap::new(),
             required_dirs: BTreeSet::new(),
             required_files: BTreeMap::new(),
+            observed_inputs: FailedWatchInputs::default(),
         }
     }
 
     fn record_local_edge_raw(&mut self, declaring_dir: &Path, declared_root: &str, target: &Path) {
         let raw = lexical_normalize(&declaring_dir.join(declared_root));
+        self.observed_inputs
+            .paths
+            .insert(raw.clone(), WatchedPathState::inspect(&raw));
+        self.observed_inputs
+            .declared_path_targets
+            .insert(raw.clone(), canonical_path::canonicalize(&raw).ok());
         self.local_edge_raw_paths
             .entry(target.to_path_buf())
             .or_default()
@@ -1074,6 +1193,13 @@ impl SourceMetadataProvider {
     {
         let confinement = self.confined_local_dirs.get(dir).cloned();
 
+        self.observed_inputs
+            .paths
+            .insert(dir.to_path_buf(), WatchedPathState::inspect(dir));
+        self.observed_inputs
+            .declared_path_targets
+            .insert(dir.to_path_buf(), canonical_path::canonicalize(dir).ok());
+
         match std::fs::metadata(dir) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Err(MetadataLoadError::LocalRootNotDirectory(dir.to_path_buf())),
@@ -1132,8 +1258,15 @@ impl SourceMetadataProvider {
         }
 
         let manifest_path = canonical_dir.join(FILE_NAME);
+        self.observed_inputs
+            .paths
+            .insert(canonical_dir.clone(), WatchedPathState::Dir);
         let (roots, edges, deferred_errors) = match std::fs::symlink_metadata(&manifest_path) {
             Ok(_) => {
+                let canonical_manifest_opt = canonical_path::canonicalize(&manifest_path).ok();
+                self.observed_inputs
+                    .declared_path_targets
+                    .insert(manifest_path.clone(), canonical_manifest_opt.clone());
                 let manifest_to_read = if let Some(checkout_dir) = &confinement {
                     let canonical_manifest =
                         canonical_path::canonicalize(&manifest_path).map_err(|error| {
@@ -1155,13 +1288,44 @@ impl SourceMetadataProvider {
                     }
                     canonical_manifest
                 } else {
-                    manifest_path
+                    manifest_path.clone()
                 };
-                let manifest =
-                    LibraryManifest::read(&manifest_to_read).map_err(LocalResolveError::from)?;
-                if let Ok(raw_bytes) = std::fs::read(&manifest_to_read) {
-                    self.local_manifests
-                        .insert(manifest_to_read.clone(), sha256::digest(&raw_bytes));
+                let raw_bytes = match std::fs::read(&manifest_to_read) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.observed_inputs
+                            .manifests
+                            .insert(manifest_to_read.clone(), None);
+                        return Err(LocalResolveError::from(ManifestError {
+                            path: manifest_to_read,
+                            location: None,
+                            message: format!("cannot read manifest file: {error}"),
+                        })
+                        .into());
+                    }
+                };
+                let digest = sha256::digest(&raw_bytes);
+                self.observed_inputs
+                    .manifests
+                    .insert(manifest_to_read.clone(), Some(digest));
+                let manifest = decode_manifest_bytes(&manifest_to_read, raw_bytes, &[])
+                    .map_err(LocalResolveError::from)?;
+                self.local_manifests
+                    .insert(manifest_to_read.clone(), digest);
+                if confinement.is_none()
+                    && let Some(canonical_manifest) = canonical_manifest_opt
+                {
+                    self.declared_path_targets
+                        .insert((manifest_path, canonical_manifest));
+                }
+                for entry in manifest.paths() {
+                    let raw = lexical_normalize(&canonical_dir.join(&entry.path));
+                    self.observed_inputs
+                        .paths
+                        .insert(raw.clone(), WatchedPathState::inspect(&raw));
+                    self.observed_inputs
+                        .declared_path_targets
+                        .insert(raw.clone(), canonical_path::canonicalize(&raw).ok());
                 }
                 let roots: Vec<(PathBuf, LibraryRootOrigin)> =
                     if let Some(checkout_dir) = &confinement {
@@ -1203,6 +1367,22 @@ impl SourceMetadataProvider {
                             })
                             .collect()
                     };
+                let has_default_root = roots.iter().any(|(_, origin)| {
+                    matches!(
+                        origin,
+                        LibraryRootOrigin::LocalManifest {
+                            defaulted: true,
+                            ..
+                        }
+                    )
+                });
+                if manifest.paths_defaulted() && !has_default_root {
+                    let absent_src = lexical_normalize(&canonical_dir.join(DEFAULT_SOURCE_PATH));
+                    self.absent_default_dirs.insert(absent_src.clone());
+                    self.observed_inputs
+                        .paths
+                        .insert(absent_src, WatchedPathState::Missing);
+                }
                 self.required_dirs.insert(canonical_dir.clone());
                 for (root, origin) in &roots {
                     self.required_dirs.insert(root.clone());
@@ -1241,7 +1421,17 @@ impl SourceMetadataProvider {
                 (roots, edges, deferred_errors)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.observed_inputs
+                    .manifests
+                    .insert(manifest_path.clone(), None);
                 let src_path = canonical_dir.join(DEFAULT_SOURCE_PATH);
+                self.observed_inputs
+                    .paths
+                    .insert(src_path.clone(), WatchedPathState::inspect(&src_path));
+                self.observed_inputs.declared_path_targets.insert(
+                    src_path.clone(),
+                    canonical_path::canonicalize(&src_path).ok(),
+                );
                 match std::fs::metadata(&src_path) {
                     Ok(meta) if meta.is_dir() => {
                         let canonical_src =
@@ -1373,6 +1563,11 @@ impl MetadataProvider for SourceMetadataProvider {
                 }
                 let (roots, edges) = match &resolved.manifest {
                     Some(manifest) => {
+                        if manifest.paths_defaulted() && resolved.source_roots.is_empty() {
+                            self.absent_default_dirs.insert(lexical_normalize(
+                                &resolved.checkout.library_dir.join(DEFAULT_SOURCE_PATH),
+                            ));
+                        }
                         let roots =
                             manifest_roots_with_origins(resolved.source_roots, manifest, true);
                         let edges = edges_from_manifest(manifest, |dep, local_root| {
@@ -1489,19 +1684,79 @@ pub fn resolve_manifest_cached(
     manifest_path: &Path,
     options: &ResolveOptions,
 ) -> Result<ResolvedManifestOutcome, ResolveError> {
-    let (canonical_manifest, root_dir) = canonicalize_manifest_path(manifest_path)?;
+    resolve_manifest_cached_with_watch_inputs(manifest_path, options).map_err(|(error, _)| error)
+}
+
+/// Like [`resolve_manifest_cached`], also returning any filesystem inputs
+/// observed before an error so a running watch can detect when broken inputs
+/// are created, edited, or retargeted and retry resolution.
+pub fn resolve_manifest_cached_with_watch_inputs(
+    manifest_path: &Path,
+    options: &ResolveOptions,
+) -> Result<ResolvedManifestOutcome, (ResolveError, FailedWatchInputs)> {
+    let mut failed = FailedWatchInputs::default();
+    match resolve_manifest_inner(manifest_path, options, &mut failed) {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => Err((error, failed)),
+    }
+}
+
+fn resolve_manifest_inner(
+    manifest_path: &Path,
+    options: &ResolveOptions,
+    failed: &mut FailedWatchInputs,
+) -> Result<ResolvedManifestOutcome, ResolveError> {
+    let declared_manifest = normalize_declared_manifest(manifest_path);
+    let (canonical_manifest, root_dir) = match canonicalize_manifest_path(manifest_path) {
+        Ok(pair) => pair,
+        Err(error) => {
+            failed.manifests.insert(
+                declared_manifest.clone(),
+                std::fs::read(&declared_manifest)
+                    .ok()
+                    .map(|bytes| sha256::digest(&bytes)),
+            );
+            failed.paths.insert(
+                declared_manifest.clone(),
+                WatchedPathState::inspect(&declared_manifest),
+            );
+            failed.declared_path_targets.insert(
+                declared_manifest.clone(),
+                canonical_path::canonicalize(&declared_manifest).ok(),
+            );
+            return Err(error.into());
+        }
+    };
+    let canonical_manifest_target = canonical_path::canonicalize(&canonical_manifest).ok();
+    failed
+        .declared_path_targets
+        .insert(declared_manifest.clone(), canonical_manifest_target.clone());
+    failed.declared_path_targets.insert(
+        canonical_manifest.clone(),
+        canonical_manifest_target.clone(),
+    );
+
     let git_resolver = options.git_resolver();
     let maven_resolver = options.maven_resolver();
     let resolution_cache_dir = options.effective_resolution_cache_dir();
 
-    let (slot_key, root_manifest_sha256) = if let Some(cache_dir) = &resolution_cache_dir {
-        let raw_bytes = std::fs::read(&canonical_manifest).map_err(|error| {
-            LocalResolveError::from(LocalResolveErrorKind::Io {
-                path: canonical_manifest.clone(),
+    let raw_bytes = match std::fs::read(&canonical_manifest) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            failed.manifests.insert(canonical_manifest.clone(), None);
+            return Err(LocalResolveError::from(LocalResolveErrorKind::Io {
+                path: canonical_manifest,
                 message: format!("cannot read manifest: {error}"),
             })
-        })?;
-        let root_sha = sha256::digest(&raw_bytes);
+            .into());
+        }
+    };
+    let root_sha = sha256::digest(&raw_bytes);
+    failed
+        .manifests
+        .insert(canonical_manifest.clone(), Some(root_sha));
+
+    let slot_key = if let Some(cache_dir) = &resolution_cache_dir {
         let slot = CacheSlotKey {
             canonical_manifest: canonical_manifest.clone(),
             aliases: options.aliases.clone(),
@@ -1516,35 +1771,66 @@ pub fn resolve_manifest_cached(
                 cache_status: ResolutionCacheStatus::Hit,
             });
         }
-        (Some(slot), Some(root_sha))
+        Some(slot)
     } else {
-        (None, None)
+        None
     };
 
-    let root_manifest = LibraryManifest::read_with_aliases(&canonical_manifest, &options.aliases)
+    let root_manifest = decode_manifest_bytes(&canonical_manifest, raw_bytes, &options.aliases)
         .map_err(LocalResolveError::from)?;
+    for entry in root_manifest.paths() {
+        let raw = lexical_normalize(&root_dir.join(&entry.path));
+        failed
+            .paths
+            .insert(raw.clone(), WatchedPathState::inspect(&raw));
+        failed
+            .declared_path_targets
+            .insert(raw.clone(), canonical_path::canonicalize(&raw).ok());
+    }
     let root_declared = resolve_manifest_source_roots_with_aliases(
         &LibraryOwner::Project,
         &root_dir,
         &root_manifest,
         &[],
     )?;
+    let root_has_default = root_declared
+        .iter()
+        .any(|(_, decl, _)| matches!(decl, PathDeclaration::ManifestDefault { .. }));
+    let root_absent_default = if root_manifest.paths_defaulted() && !root_has_default {
+        let absent_src = lexical_normalize(&root_dir.join(DEFAULT_SOURCE_PATH));
+        failed
+            .paths
+            .insert(absent_src.clone(), WatchedPathState::Missing);
+        Some(absent_src)
+    } else {
+        None
+    };
 
     let mut root_local_raw_paths: Vec<(PathBuf, PathBuf)> = Vec::new();
     let root_edges = edges_from_manifest(&root_manifest, |_, local_root| {
-        let target = resolve_local_candidate(&root_dir, local_root);
-        root_local_raw_paths.push((
-            lexical_normalize(&root_dir.join(local_root)),
-            target.clone(),
-        ));
+        let raw = lexical_normalize(&root_dir.join(local_root));
+        let canonical_opt = canonical_path::canonicalize(&raw).ok();
+        let target = canonical_opt.clone().unwrap_or_else(|| raw.clone());
+        failed
+            .paths
+            .insert(raw.clone(), WatchedPathState::inspect(&raw));
+        failed
+            .declared_path_targets
+            .insert(raw.clone(), canonical_opt);
+        root_local_raw_paths.push((raw, target.clone()));
         Ok::<PathBuf, ResolveError>(target)
     })?;
     let root_overrides = overrides_from_manifest(&root_manifest, |_, local_root| {
-        let target = resolve_local_candidate(&root_dir, local_root);
-        root_local_raw_paths.push((
-            lexical_normalize(&root_dir.join(local_root)),
-            target.clone(),
-        ));
+        let raw = lexical_normalize(&root_dir.join(local_root));
+        let canonical_opt = canonical_path::canonicalize(&raw).ok();
+        let target = canonical_opt.clone().unwrap_or_else(|| raw.clone());
+        failed
+            .paths
+            .insert(raw.clone(), WatchedPathState::inspect(&raw));
+        failed
+            .declared_path_targets
+            .insert(raw.clone(), canonical_opt);
+        root_local_raw_paths.push((raw, target.clone()));
         Ok::<PathBuf, ResolveError>(target)
     })?;
     let mut root_pinned_libraries: BTreeSet<LibraryName> =
@@ -1556,6 +1842,17 @@ pub fn resolve_manifest_cached(
     }
     let mut provider =
         SourceMetadataProvider::new(git_resolver, maven_resolver, root_pinned_libraries);
+    if let Some(absent_src) = root_absent_default {
+        provider.absent_default_dirs.insert(absent_src);
+    }
+    if let Some(target) = canonical_manifest_target {
+        provider
+            .declared_path_targets
+            .insert((declared_manifest, target.clone()));
+        provider
+            .declared_path_targets
+            .insert((canonical_manifest.clone(), target));
+    }
     for (raw, target) in root_local_raw_paths {
         provider
             .local_edge_raw_paths
@@ -1566,6 +1863,7 @@ pub fn resolve_manifest_cached(
     let graph = match dependency_graph::resolve_graph(&root_spec, &mut provider) {
         Ok(graph) => graph,
         Err(graph_err) => {
+            failed.merge(std::mem::take(&mut provider.observed_inputs));
             if let GraphResolveErrorKind::Cycle { via, .. } = graph_err.kind()
                 && let Some(confinement_err) = provider.deferred_error_for_chain(via)
                 && let Some(child) = via.last()
@@ -1590,6 +1888,7 @@ pub fn resolve_manifest_cached(
         }
         for chain in selected.all_via() {
             if let Some(confinement_err) = provider.deferred_error_for_chain(chain) {
+                failed.merge(std::mem::take(&mut provider.observed_inputs));
                 return Err(GraphResolveError::from(GraphResolveErrorKind::Metadata {
                     library: selected.library.clone(),
                     coordinate: selected.coordinate.clone(),
@@ -1665,6 +1964,10 @@ pub fn resolve_manifest_cached(
         }
     }
 
+    let absent_default_dirs: Vec<PathBuf> = provider.absent_default_dirs.into_iter().collect();
+    let declared_path_targets: Vec<(PathBuf, PathBuf)> =
+        provider.declared_path_targets.into_iter().collect();
+
     let resolved = ResolvedDependencies {
         root_manifest: canonical_manifest,
         root_dir,
@@ -1673,11 +1976,11 @@ pub fn resolve_manifest_cached(
         source_roots,
         source_root_entries,
         library_notes,
+        absent_default_dirs: absent_default_dirs.clone(),
+        declared_path_targets: declared_path_targets.clone(),
     };
 
-    if let (Some(cache_dir), Some(slot), Some(root_sha)) =
-        (resolution_cache_dir, slot_key, root_manifest_sha256)
-    {
+    if let (Some(cache_dir), Some(slot)) = (resolution_cache_dir, slot_key) {
         for pom_path in provider.pom_resolver.loaded_pom_paths() {
             record_file_stamp(&mut provider.required_files, pom_path.clone());
             let prov = MavenResolver::provenance_path_for(&pom_path);
@@ -1689,7 +1992,8 @@ pub fn resolve_manifest_cached(
             root_manifest_sha256: root_sha,
             local_manifests: provider.local_manifests.into_iter().collect(),
             absent_local_manifests: provider.absent_local_manifests.into_iter().collect(),
-            declared_path_targets: provider.declared_path_targets.into_iter().collect(),
+            absent_default_dirs,
+            declared_path_targets,
             required_dirs: provider.required_dirs.into_iter().collect(),
             required_files: provider.required_files.into_values().collect(),
         };
@@ -1762,4 +2066,22 @@ pub fn resolve_and_merge_roots_with_options(
     let resolved = resolve_manifest_with_options(manifest, &effective_options)?;
     let merged = merge_source_roots(project_roots, resolved.source_roots.iter().cloned());
     Ok((merged, Some(resolved)))
+}
+
+/// Like [`resolve_and_merge_roots`], also returning any filesystem inputs
+/// observed before an error so a running watch can detect fixes and retry.
+pub fn resolve_and_merge_roots_with_watch_inputs(
+    project_roots: Vec<PathBuf>,
+    activation: &Activation,
+) -> Result<(Vec<PathBuf>, Option<ResolvedDependencies>), (ResolveError, FailedWatchInputs)> {
+    let Activation::Manifest { manifest, aliases } = activation else {
+        return Ok((project_roots, None));
+    };
+    let mut options = ResolveOptions::default();
+    if !aliases.is_empty() {
+        options.aliases = aliases.clone();
+    }
+    let outcome = resolve_manifest_cached_with_watch_inputs(manifest, &options)?;
+    let merged = merge_source_roots(project_roots, outcome.resolved.source_roots.iter().cloned());
+    Ok((merged, Some(outcome.resolved)))
 }
