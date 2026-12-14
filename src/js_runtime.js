@@ -35,10 +35,16 @@
   }
   //@unit keywordCells requires: keywordOf
   const keywordCells = Object.freeze({has: value => keywordOf(value) !== undefined});
+  //@unit assocMapBrand
+  // Private-field brand for unobservable map/keyword provenance (light-cljs-1273).
+  const assocMapBrand = class extends (function (v) { return v; }) { #b; static add(v) { new assocMapBrand(v); } static has(v) { return typeof v === "object" && v !== null && #b in v; } };
   //@unit KeywordCell
   // A keyword (see `keywordOf`) with `KeywordValue`'s prototype. Nothing in
   // it is frozen. The compile-time runtime stamps it (`stamp`).
   function KeywordCell(ns, name, fqn, hash) { this.ns$LKEY = ns; this.name$LKEY = name; this.fqn$LKEY = fqn; this.hash$LKEY = hash; /*@brand*/ }
+  //@unit KeywordCell.branded effect: KeywordCell when: assocAncestorEligible1,
+  //@ assocAncestorEligibleN requires: assocMapBrand, KeywordCell
+  KeywordCell = function KeywordCell(n, m, f, h) { this.ns$LKEY = n; this.name$LKEY = m; this.fqn$LKEY = f; this.hash$LKEY = h; assocMapBrand.add(this); /*@brand*/ };
   //@unit symbolOf
   // A symbol, the class of kind 21 (`SymbolCell`), as `keywordOf`: its own
   // keyed fields are upstream's `ns`, `name`, `str`, `hash` and `meta` (its
@@ -393,6 +399,9 @@
   // the array and count it was given, as upstream's. The compile-time
   // runtime stamps it (`stamp`).
   function ArrayMapCell(cnt, arr) { this.cnt$LKEY = cnt; this.arr$LKEY = arr; /*@brand*/ }
+  //@unit ArrayMapCell.branded effect: ArrayMapCell when: assocAncestorEligible1,
+  //@ assocAncestorEligibleN requires: ArrayMapCell, assocMapBrand
+  ArrayMapCell = function ArrayMapCell(c, a) { this.cnt$LKEY = c; this.arr$LKEY = a; assocMapBrand.add(this); /*@brand*/ };
   //@unit HashMapCell
   // A hash map, upstream's PersistentHashMap, with `PersistentHashMapValue`'s
   // prototype, kind 29 (light-cljs-1034): its own keyed fields are its count
@@ -404,6 +413,9 @@
   // entries in its trie's order are its own field `traversal`
   // (`hashMapTraversal`, light-cljs-1053).
   function HashMapCell(cnt, root, nil, lit) { this.cnt$LKEY = cnt; this.root$LKEY = root; this.nil$LKEY = nil; this.lit$LKEY = lit; /*@brand*/ }
+  //@unit HashMapCell.branded effect: HashMapCell when: assocAncestorEligible1,
+  //@ assocAncestorEligibleN requires: assocMapBrand, HashMapCell
+  HashMapCell = function HashMapCell(c, r, n, l) { this.cnt$LKEY = c; this.root$LKEY = r; this.nil$LKEY = n; this.lit$LKEY = l; assocMapBrand.add(this); /*@brand*/ };
   //@unit TreeMapCell
   // A sorted map, upstream's PersistentTreeMap, with `treeMapConstructor`'s
   // prototype, kind 30 (light-cljs-1035): its own keyed fields are its
@@ -8827,102 +8839,66 @@
     const key = first(current), more = next(current);
     return assoc(value, key, more == null ? item : assocInSeq(get(value, key), seq(more), item));
   }
-  //@unit assocAncestorPlainKey requires: hash, hashKeyTest, keywordOf, keywordProgramEquiv
+  //@unit assocAncestorPlainKey requires: assocMapBrand, hash, hashKeyTest, keywordOf,
+  //@ keywordProgramEquiv
   function assocAncestorPlainKey(k) {
-    return k == null || typeof k === "string" || typeof k === "number" || typeof k === "boolean"
-      || (keywordOf(k) !== undefined && !keywordProgramEquiv(k));
+    return k == null || typeof k === "string" || typeof k === "number" || typeof k === "boolean" || (assocMapBrand.has(k) && keywordOf(k) !== undefined && !keywordProgramEquiv(k));
   }
   function assocAncestorArrPlain(arr) {
     for (let i = 0; i < arr.length; i += 2) if (!assocAncestorPlainKey(arr[i])) return false;
     return true;
   }
   function assocAncestorArrNoCollide(arr, key, th) {
-    for (let i = 0; i < arr.length; i += 2) {
-      const ek = arr[i];
-      if (ek != null && !hashKeyTest(key, ek) && hash(ek) === th) return false;
-    }
+    for (let i = 0; i < arr.length; i += 2) if (arr[i] != null && !hashKeyTest(key, arr[i]) && hash(arr[i]) === th) return false;
     return true;
   }
   function assocAncestorHashKeySafe(root, key, keyCount) {
     if (key == null || !root) return true;
     const th = hash(key);
-    let node = root, shift = 0;
-    while (node) {
+    for (let node = root, shift = 0; node; shift += 5) {
       const slots = node.slots;
       if (slots === undefined) return false;
       const slot = slots[(th >>> shift) & 31];
       if (slot == null) return !(node.kind === "bitmap" && node.count + keyCount > 16);
-      if (slot.kind === undefined) {
-        if (hashKeyTest(key, slot.key)) return true;
-        return slot.hash !== th && assocAncestorPlainKey(slot.key);
-      }
+      if (slot.kind === undefined) return assocAncestorPlainKey(slot.key) && (slot.hash !== th || hashKeyTest(key, slot.key));
       node = slot;
-      shift += 5;
     }
     return true;
   }
   //@unit assocAncestorEligible1 requires: assocAncestorArrNoCollide, assocAncestorArrPlain,
-  //@ assocAncestorHashKeySafe, hash
+  //@ assocAncestorHashKeySafe, assocMapBrand, hash
   function assocAncestorEligible1(v, key) {
     if (v == null) return true;
-    if (v.slots$LKEY !== undefined) return false;
+    if (!assocMapBrand.has(v) || v.slots$LKEY !== undefined) return false;
     const k = v.cljs$lang$kind$$LKEY;
     if (k === 28 && v.arr$LKEY !== undefined) {
       const arr = v.arr$LKEY;
-      if (arr.length < 16) return true;
-      return arr.length === 16 && assocAncestorArrPlain(arr)
-        && (key == null || assocAncestorArrNoCollide(arr, key, hash(key)));
+      return arr.length <= 16 && assocAncestorArrPlain(arr) && (arr.length < 16 || key == null || assocAncestorArrNoCollide(arr, key, hash(key)));
     }
-    if (k === 29 && v.cnt$LKEY !== undefined) return assocAncestorHashKeySafe(v.root$LKEY, key, 1);
-    return false;
+    return k === 29 && v.cnt$LKEY !== undefined && assocAncestorHashKeySafe(v.root$LKEY, key, 1);
   }
   //@unit assocAncestorEligibleN requires: assocAncestorArrNoCollide, assocAncestorArrPlain,
-  //@ assocAncestorHashKeySafe, hash
+  //@ assocAncestorHashKeySafe, assocMapBrand, hash
   function assocAncestorEligibleN(v, keys) {
-    const n = keys.length;
-    if (v == null) {
-      if (n <= 8) return true;
+    const n = keys.length, uniq = arr => {
       const seen = new Set();
       for (let i = 0; i < n; i++) {
         const tk = keys[i];
         if (tk == null) continue;
         const th = hash(tk);
-        if (seen.has(th)) return false;
+        if (seen.has(th) || (arr && !assocAncestorArrNoCollide(arr, tk, th))) return false;
         seen.add(th);
       }
       return true;
-    }
-    if (v.slots$LKEY !== undefined) return false;
+    };
+    if (v == null) return n <= 8 || uniq(null);
+    if (!assocMapBrand.has(v) || v.slots$LKEY !== undefined) return false;
     const k = v.cljs$lang$kind$$LKEY;
     if (k === 28 && v.arr$LKEY !== undefined) {
       const arr = v.arr$LKEY;
-      if (arr.length > 16) return false;
-      if ((arr.length >> 1) + n <= 8) return true;
-      if (!assocAncestorArrPlain(arr)) return false;
-      const seen = new Set();
-      for (let j = 0; j < n; j++) {
-        const tk = keys[j];
-        if (tk == null) continue;
-        const th = hash(tk);
-        if (seen.has(th) || !assocAncestorArrNoCollide(arr, tk, th)) return false;
-        seen.add(th);
-      }
-      return true;
+      return arr.length <= 16 && assocAncestorArrPlain(arr) && ((arr.length >> 1) + n <= 8 || uniq(arr));
     }
-    if (k === 29 && v.cnt$LKEY !== undefined) {
-      const root = v.root$LKEY, seen = new Set();
-      for (let j = 0; j < n; j++) {
-        const tk = keys[j];
-        if (tk != null) {
-          const th = hash(tk);
-          if (seen.has(th)) return false;
-          seen.add(th);
-        }
-        if (!assocAncestorHashKeySafe(root, tk, n)) return false;
-      }
-      return true;
-    }
-    return false;
+    return k === 29 && v.cnt$LKEY !== undefined && uniq(null) && keys.every(tk => assocAncestorHashKeySafe(v.root$LKEY, tk, n));
   }
   //@unit updateIn requires: apply, assoc, first, fnRest, get, next, seq, updatePath
   function updateIn(value, path, fn, a, b, c) {

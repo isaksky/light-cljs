@@ -1992,6 +1992,254 @@ fn assoc_in_ancestor_sharing_differential() {
                   :let-snap let-snap
                   :shadowed shadowed})"#,
         ),
+        DiffCase::new(
+            "proxy-receiver-effect-order-and-no-guard-probes",
+            r#"(let [dyn-id (fn [x] x)
+                     p-abx (dyn-id [:a :b :x])
+                     p-aby (dyn-id [:a :b :y])
+                     p-abz (dyn-id [:a :b :z])
+                     run-recorded
+                     (fn [f]
+                       (let [events (atom [])
+                             rec! (fn [e] (swap! events conj e))
+                             make-proxy (fn [tag target]
+                                          (js/Proxy. target
+                                            #js {:get (fn [t prop _]
+                                                        (rec! [:get tag (str prop)])
+                                                        (js/Reflect.get t prop t))
+                                                 :has (fn [t prop]
+                                                        (rec! [:has tag (str prop)])
+                                                        (js/Reflect.has t prop))
+                                                 :getPrototypeOf (fn [t]
+                                                                   (rec! [:proto tag])
+                                                                   (js/Reflect.getPrototypeOf t))
+                                                 :ownKeys (fn [t]
+                                                            (rec! [:keys tag])
+                                                            (js/Reflect.ownKeys t))
+                                                 :getOwnPropertyDescriptor (fn [t prop]
+                                                                             (rec! [:desc tag (str prop)])
+                                                                             (js/Reflect.getOwnPropertyDescriptor t prop))}))
+                             out (try [:ok (f make-proxy rec!)] (catch :default e [:err (vec (obs-err e))]))]
+                         [out @events]))
+                     check-eq
+                     (fn [label cand-fn ctrl-fn]
+                       (let [[cand-out cand-ev] (run-recorded cand-fn)
+                             [ctrl-out ctrl-ev] (run-recorded ctrl-fn)]
+                         (assert (= cand-out ctrl-out) (str label " result mismatch"))
+                         (assert (= cand-ev ctrl-ev) (str label " proxy/effect event mismatch"))
+                         cand-out))
+                     ;; 1. Unknown Proxy receiver with pure values: guard must add zero probes
+                     r-pure (check-eq :pure
+                              (fn [mp _]
+                                (let [p (mp :p #js {})]
+                                  (-> (dyn-id p) (assoc-in [:a :b :x] 1) (assoc-in [:a :b :y] 2))))
+                              (fn [mp _]
+                                (let [p (mp :p #js {})]
+                                  (-> (dyn-id p) (assoc-in p-abx 1) (assoc-in p-aby 2)))))
+                     ;; 2. Unknown Proxy receiver with effectful first value: :v1 must log before any Proxy trap
+                     r-eff1 (check-eq :eff1
+                              (fn [mp rec!]
+                                (let [p (mp :p #js {})]
+                                  (-> (dyn-id p)
+                                      (assoc-in [:a :b :x] (do (rec! :v1) 1))
+                                      (assoc-in [:a :b :y] 2))))
+                              (fn [mp rec!]
+                                (let [p (mp :p #js {})]
+                                  (-> (dyn-id p)
+                                      (assoc-in p-abx (do (rec! :v1) 1))
+                                      (assoc-in p-aby 2)))))
+                     ;; 3. Unknown Proxy receiver with throwing first value: zero Proxy traps may fire
+                     r-throw1 (let [[cand-out cand-ev]
+                                    (run-recorded
+                                      (fn [mp rec!]
+                                        (let [p (mp :p #js {})]
+                                          (-> (dyn-id p)
+                                              (assoc-in [:a :b :x] (do (rec! :v1-throw) (throw (ex-info "v1-boom" {}))))
+                                              (assoc-in [:a :b :y] 2)))))]
+                                (assert (= cand-ev [:v1-throw]))
+                                cand-out)
+                     ;; 4. Unknown Proxy receiver with two effectful values
+                     r-eff2 (check-eq :eff2
+                              (fn [mp rec!]
+                                (let [p (mp :p #js {})]
+                                  (-> (dyn-id p)
+                                      (assoc-in [:a :b :x] (do (rec! :e1) 1))
+                                      (assoc-in [:a :b :y] (do (rec! :e2) 2)))))
+                              (fn [mp rec!]
+                                (let [p (mp :p #js {})]
+                                  (-> (dyn-id p)
+                                      (assoc-in p-abx (do (rec! :e1) 1))
+                                      (assoc-in p-aby (do (rec! :e2) 2))))))
+                     ;; 5. Proxy wrapping a real ArrayMap: exact trap count and order must match unfused
+                     r-wrap (check-eq :wrap
+                              (fn [mp _]
+                                (let [p (mp :p {:a {:b {:x 0}}})]
+                                  (-> (dyn-id p) (assoc-in [:a :b :y] 2) (assoc-in [:a :b :z] 3))))
+                              (fn [mp _]
+                                (let [p (mp :p {:a {:b {:x 0}}})]
+                                  (-> (dyn-id p) (assoc-in p-aby 2) (assoc-in p-abz 3)))))
+                     ;; 6. Proxy at intermediate shared ancestor :a
+                     r-mid (check-eq :mid
+                             (fn [mp rec!]
+                               (let [p (mp :p #js {})]
+                                 (-> (dyn-id {:a p})
+                                     (assoc-in [:a :b :x] (do (rec! :m1) 1))
+                                     (assoc-in [:a :b :y] 2))))
+                             (fn [mp rec!]
+                               (let [p (mp :p #js {})]
+                                 (-> (dyn-id {:a p})
+                                     (assoc-in p-abx (do (rec! :m1) 1))
+                                     (assoc-in p-aby 2)))))
+                     ;; 7. Proxy as a sibling key inside an ArrayMap
+                     r-key (check-eq :key
+                             (fn [mp _]
+                               (let [pk (mp :k #js {})
+                                     m (assoc (array-map pk 99) :a {:b {:x 0}})
+                                     res (-> (dyn-id m) (assoc-in [:a :b :y] 2) (assoc-in [:a :b :z] 3))]
+                                 [(get-in res [:a :b]) (get res pk)]))
+                             (fn [mp _]
+                               (let [pk (mp :k #js {})
+                                     m (assoc (array-map pk 99) :a {:b {:x 0}})
+                                     res (-> (dyn-id m) (assoc-in p-aby 2) (assoc-in p-abz 3))]
+                                 [(get-in res [:a :b]) (get res pk)])))
+                     ;; 8. Proxy as a key inside a HashMap (must not be probed during guard or assoc-in)
+                     r-hm-key (let [m-cand-ev (atom [])
+                                    m-ctrl-ev (atom [])
+                                    make-p (fn [ev]
+                                             (js/Proxy. #js {}
+                                               #js {:get (fn [t prop _]
+                                                           (swap! ev conj [:get (str prop)])
+                                                           (js/Reflect.get t prop t))
+                                                    :has (fn [t prop]
+                                                           (swap! ev conj [:has (str prop)])
+                                                           (js/Reflect.has t prop))
+                                                    :getPrototypeOf (fn [t]
+                                                                      (swap! ev conj [:proto])
+                                                                      (js/Reflect.getPrototypeOf t))}))
+                                    pk1 (make-p m-cand-ev)
+                                    m1 (assoc (hamt-of 12) pk1 99 :a {:b {:x 0}})
+                                    _ (reset! m-cand-ev [])
+                                    res1 (-> (dyn-id m1) (assoc-in [:a :b :y] 2) (assoc-in [:a :b :z] 3))
+                                    ev1 @m-cand-ev
+                                    pk2 (make-p m-ctrl-ev)
+                                    m2 (assoc (hamt-of 12) pk2 99 :a {:b {:x 0}})
+                                    _ (reset! m-ctrl-ev [])
+                                    res2 (-> (dyn-id m2) (assoc-in p-aby 2) (assoc-in p-abz 3))
+                                    ev2 @m-ctrl-ev]
+                                (assert (= (get-in res1 [:a :b]) (get-in res2 [:a :b])))
+                                (assert (= ev1 ev2) "hm-key proxy event mismatch")
+                                (get-in res1 [:a :b]))
+                     ;; 9. Proxy key occupying the exact HAMT leaf slot for :a's low 5 hash bits
+                     r-hm-leaf-key (let [h-same-slot (bit-xor (hash :a) 32)
+                                         run-one
+                                         (fn [fused?]
+                                           (let [ev (atom [])
+                                                 ck (CollideKey. :slot :pk h-same-slot)
+                                                 pk (js/Proxy. ck
+                                                      #js {:get (fn [t prop _]
+                                                                  (swap! ev conj [:get (str prop)])
+                                                                  (js/Reflect.get t prop t))
+                                                           :has (fn [t prop]
+                                                                  (swap! ev conj [:has (str prop)])
+                                                                  (js/Reflect.has t prop))
+                                                           :getPrototypeOf (fn [t]
+                                                                             (swap! ev conj [:proto])
+                                                                             (js/Reflect.getPrototypeOf t))})
+                                                 ;; Build a HashMap whose root slot for :a's low 5 bits is leaf `pk`
+                                                 m (hash-map pk 99)
+                                                 _ (reset! ev [])
+                                                 res (if fused?
+                                                       (-> (dyn-id m) (assoc-in [:a :b :y] 2) (assoc-in [:a :b :z] 3))
+                                                       (-> (dyn-id m) (assoc-in p-aby 2) (assoc-in p-abz 3)))]
+                                             [(get-in res [:a :b]) @ev]))
+                                         [r1 ev1] (run-one true)
+                                         [r2 ev2] (run-one false)]
+                                     (assert (= r1 r2))
+                                     (assert (= ev1 ev2) "hm-leaf-key proxy event mismatch")
+                                     r1)]
+                 {:r-pure r-pure
+                  :r-eff1 r-eff1
+                  :r-throw1 r-throw1
+                  :r-eff2 r-eff2
+                  :r-wrap r-wrap
+                  :r-mid r-mid
+                  :r-key r-key
+                  :r-hm-key r-hm-key
+                  :r-hm-leaf-key r-hm-leaf-key})"#,
+        ),
+        DiffCase::new(
+            "intervening-effect-mutates-ancestor-storage-guarded-and-guardless",
+            r#"(let [dyn-id (fn [x] x)
+                     ;; Blocker 2 exact scenario: escaped local m mutated by step 0 value
+                     r-escaped-local (let [m {:a {:x 0}}
+                                           arr (.find (js/Object.values m) js/Array.isArray)]
+                                       (try
+                                         [:ok (-> m
+                                                  (assoc-in [:a :x] (do (aset arr 1 42) 1))
+                                                  (assoc-in [:a :y] 2))]
+                                         (catch :default e [:err (obs-err e)])))
+                     ;; Same scenario with dynamic/guarded receiver (distinct non-pooled map)
+                     r-guarded-v0 (let [m {:a {:x (dyn-id 0)}}
+                                        arr (.find (js/Object.values m) js/Array.isArray)]
+                                    (try
+                                      [:ok (-> (dyn-id m)
+                                               (assoc-in [:a :x] (do (aset arr 1 42) 1))
+                                               (assoc-in [:a :y] 2))]
+                                      (catch :default e [:err (obs-err e)])))
+                     ;; Guarded with two effectful values where step 0 mutates arr
+                     r-guarded-v0-v1 (let [m {:a {:x (dyn-id 0)}}
+                                           arr (.find (js/Object.values m) js/Array.isArray)]
+                                       (try
+                                         [:ok (-> (dyn-id m)
+                                                  (assoc-in [:a :x] (do (aset arr 1 42) (eff :g1 1)))
+                                                  (assoc-in [:a :y] (eff :g2 2)))]
+                                         (catch :default e [:err (obs-err e)])))
+                     ;; Step 1 mutates sibling entry in original m's backing array after step 0 copied m
+                     r-delayed-rebuild (let [m {:a {:x (dyn-id 0)} :other 1}
+                                             arr (.find (js/Object.values m) js/Array.isArray)]
+                                         (-> (dyn-id m)
+                                             (assoc-in [:a :x] 1)
+                                             (assoc-in [:a :y] (do (aset arr 3 999) 2))))
+                     ;; Pre-chain mutation of escaped local initialized with nil child
+                     r-pre-mut-nil (let [m {:a nil :tag (dyn-id 1)}
+                                         arr (.find (js/Object.values m) js/Array.isArray)]
+                                     (aset arr 1 {:b {:x 99}})
+                                     (-> m
+                                         (assoc-in [:a :b :y] 1)
+                                         (assoc-in [:a :b :z] 2)))
+                     ;; Escaped inner child inside fresh outer map literal
+                     r-escaped-inner (let [inner {:b {:x (dyn-id 0)}}
+                                           arr (.find (js/Object.values inner) js/Array.isArray)]
+                                       (try
+                                         [:ok (-> {:a inner}
+                                                  (assoc-in [:a :b :x] (do (aset arr 1 42) 1))
+                                                  (assoc-in [:a :b :y] 2))]
+                                         (catch :default e [:err (obs-err e)])))
+                     ;; Single-use local captured across fn calls
+                     r-captured-fn (let [m {:a {:x (dyn-id 0) :y 0}}
+                                         f (fn [g]
+                                             (-> m
+                                                 (assoc-in [:a :x] (g))
+                                                 (assoc-in [:a :y] 0)))
+                                         res1 (f (fn [] 0))
+                                         arr (.find (js/Object.values res1) js/Array.isArray)]
+                                     (try
+                                       [:ok (f (fn [] (aset arr 1 42) 1))]
+                                       (catch :default e [:err (obs-err e)])))]
+                 (assert (= (first r-escaped-local) :err))
+                 (assert (= (first r-guarded-v0) :err))
+                 (assert (= (first r-guarded-v0-v1) :err))
+                 (assert (= (:other r-delayed-rebuild) 1))
+                 (assert (= (get-in r-pre-mut-nil [:a :b :x]) 99))
+                 (assert (= (first r-escaped-inner) :err))
+                 {:r-escaped-local r-escaped-local
+                  :r-guarded-v0 r-guarded-v0
+                  :r-guarded-v0-v1 r-guarded-v0-v1
+                  :r-delayed-rebuild r-delayed-rebuild
+                  :r-pre-mut-nil r-pre-mut-nil
+                  :r-escaped-inner r-escaped-inner
+                  :r-captured-fn r-captured-fn})"#,
+        ),
     ];
 
     assert_differential_suite("assoc_in_ancestor_sharing", "", &cases);
