@@ -30,9 +30,10 @@ const RESULT_PREFIX: &str = "__PCE_DIFF__ ";
 /// representation kinds, hash consistency, identity checks, effect logs, and
 /// thrown error categories/messages.
 const COMMON_PREAMBLE: &str = r#"
-(def *log* (atom []))
-(defn reset-log! [] (reset! *log* []))
-(defn log! [x] (swap! *log* conj x) x)
+(def *log-arr* (js/Array.))
+(defn reset-log! [] (set! (.-length *log-arr*) 0) nil)
+(defn log! [x] (.push *log-arr* x) x)
+(defn read-log [] (vec *log-arr*))
 (defn eff [tag v] (log! tag) v)
 
 (deftype CollideKey [id tag h]
@@ -108,6 +109,25 @@ const COMMON_PREAMBLE: &str = r#"
     (boolean? x) "boolean"
     :else "other"))
 
+(declare obs-val)
+
+(defn obs-seq [xs]
+  (let [out (js/Array.)]
+    (loop [s (seq xs)]
+      (when s
+        (.push out (obs-val (first s)))
+        (recur (next s))))
+    out))
+
+(defn obs-arr [arr]
+  (let [out (js/Array.)
+        n (.-length arr)]
+    (loop [i 0]
+      (when (< i n)
+        (.push out (obs-val (aget arr i)))
+        (recur (inc i))))
+    out))
+
 (defn obs-val [x]
   (let [k (obs-kind x)]
     (case k
@@ -121,27 +141,41 @@ const COMMON_PREAMBLE: &str = r#"
       "trace-key" #js ["tk" (.-id x) (.-tag x) (.-h x)]
       "custom-map" #js ["custom-map" (.-tag x) (obs-val (.-inner x))]
       ("array-map" "hash-map" "tree-map" "record" "map")
-      (let [entries (into [] (map (fn [e] #js [(obs-val (key e)) (obs-val (val e))])) (seq x))
-            ks (into [] (map obs-val) (keys x))
-            vs (into [] (map obs-val) (vals x))
+      (let [entries (let [acc (js/Array.)]
+                      (loop [s (seq x)]
+                        (when s
+                          (let [e (first s)]
+                            (.push acc #js [(obs-val (key e)) (obs-val (val e))])
+                            (recur (next s)))))
+                      acc)
+            ks (obs-seq (keys x))
+            vs (obs-seq (vals x))
             rkv (let [acc (js/Array.)]
                   (when (satisfies? IKVReduce x)
                     (reduce-kv (fn [_ kk vv] (.push acc #js [(obs-val kk) (obs-val vv)]) nil) nil x))
                   acc)
-            rebuilt (into {} (seq x))
+            rebuilt (into (hash-map) (seq x))
             hash-ok (= (hash x) (hash rebuilt))]
-        #js [k (count x) (obs-val (meta x)) hash-ok (into-array entries) (into-array ks) (into-array vs) rkv])
+        #js [k (count x) (obs-val (meta x)) hash-ok entries ks vs rkv])
       ("vector" "subvec")
-      (let [items (into [] (map obs-val) x)
+      (let [items (obs-seq x)
             hash-ok (= (hash x) (hash (vec x)))]
-        #js [k (count x) (obs-val (meta x)) hash-ok (into-array items)])
+        #js [k (count x) (obs-val (meta x)) hash-ok items])
       ("list" "seq")
-      #js [k (count x) (obs-val (meta x)) (into-array (into [] (map obs-val) x))]
+      #js [k (count x) (obs-val (meta x)) (obs-seq x)]
       "set"
-      #js [k (count x) (obs-val (meta x)) (into-array (into [] (map obs-val) (seq x)))]
+      #js [k (count x) (obs-val (meta x)) (obs-seq (seq x))]
       #js ["other" (pr-str x)])))
 
+(defn assertion-error? [e]
+  (and (instance? js/Error e)
+       (not (instance? ExceptionInfo e))
+       (string? (.-message e))
+       (.startsWith (.-message e) "Assert failed:")))
+
 (defn obs-err [e]
+  (when (assertion-error? e)
+    (throw e))
   (cond
     (instance? ExceptionInfo e)
     #js ["ex-info" (ex-message e) (obs-val (ex-data e))]
@@ -152,11 +186,21 @@ const COMMON_PREAMBLE: &str = r#"
 
 (defn run-case [id f]
   (reset-log!)
+  (let [res (f)
+        log-snapshot (obs-arr *log-arr*)
+        outcome #js ["ok" (obs-val res)]]
+    (js/console.log "__PCE_DIFF__" (js/JSON.stringify #js [id outcome log-snapshot]))))
+
+(defn run-error-case [id f]
+  (reset-log!)
   (let [outcome (try
-                  #js ["ok" (obs-val (f))]
+                  (let [v (f)]
+                    #js ["no-err" v])
                   (catch :default e
                     #js ["err" (obs-err e)]))
-        log-snapshot (obs-val @*log*)]
+        log-snapshot (obs-arr *log-arr*)]
+    (when (= (aget outcome 0) "no-err")
+      (throw (js/Error. (str "Expected error did not occur in case " id ": " (pr-str (aget outcome 1))))))
     (js/console.log "__PCE_DIFF__" (js/JSON.stringify #js [id outcome log-snapshot]))))
 
 (defn hamt-of
@@ -177,6 +221,7 @@ const COMMON_PREAMBLE: &str = r#"
 struct DiffCase {
     id: String,
     body: String,
+    expect_error: bool,
 }
 
 impl DiffCase {
@@ -184,6 +229,15 @@ impl DiffCase {
         Self {
             id: id.into(),
             body: body.into(),
+            expect_error: false,
+        }
+    }
+
+    fn expecting_error(id: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            body: body.into(),
+            expect_error: true,
         }
     }
 }
@@ -226,7 +280,12 @@ fn assert_differential_suite(
     source.push_str(extra_preamble);
     source.push('\n');
     for case in cases {
-        writeln!(source, "(run-case \"{}\" (fn [] {}))", case.id, case.body).unwrap();
+        let runner = if case.expect_error {
+            "run-error-case"
+        } else {
+            "run-case"
+        };
+        writeln!(source, "({runner} \"{}\" (fn [] {}))", case.id, case.body).unwrap();
     }
 
     let oracle = compile_and_run_level(&source, OptimizationLevel::None);
@@ -237,6 +296,19 @@ fn assert_differential_suite(
         oracle.len(),
         cases.len()
     );
+    for case in cases {
+        let expected_prefix = if case.expect_error {
+            format!("[\"{}\",[\"err\",", case.id)
+        } else {
+            format!("[\"{}\",[\"ok\",", case.id)
+        };
+        let observed = &oracle[&case.id];
+        assert!(
+            observed.starts_with(&expected_prefix),
+            "{suite_name}: case `{}` produced unexpected outcome prefix\nexpected prefix: {expected_prefix}\nobserved: {observed}",
+            case.id
+        );
+    }
 
     for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
         let actual = compile_and_run_level(&source, level);
@@ -655,12 +727,12 @@ fn handwritten_variadic_vs_nested_effect_order_differential() {
                                (reset-log!)
                                (let [cm (CustomMap. {:a 1} :cm)
                                      res (assoc (eff :t cm) (eff :k1 :b) (eff :v1 2) (eff :k2 :c) (eff :v2 3))]
-                                 {:res res :log @*log*}))
+                                 {:res res :log (read-log)}))
                      run-nest (fn []
                                 (reset-log!)
                                 (let [cm (CustomMap. {:a 1} :cm)
                                       res (assoc (assoc (eff :t cm) (eff :k1 :b) (eff :v1 2)) (eff :k2 :c) (eff :v2 3))]
-                                  {:res res :log @*log*}))
+                                  {:res res :log (read-log)}))
                      r-var (run-var)
                      r-nest (run-nest)]
                  ;; Variadic evaluates all operands before first -assoc;
@@ -679,14 +751,14 @@ fn handwritten_variadic_vs_nested_effect_order_differential() {
                                                        (eff :k1 :a) (eff :v1 1)
                                                        (eff :k2 :b) (do (log! :v2-throw) (throw (ex-info "later-operand" {:at :v2}))))]
                                            (catch :default e [:err (obs-err e)]))]
-                                 {:out out :log @*log*}))
+                                 {:out out :log (read-log)}))
                      run-nest (fn []
                                 (reset-log!)
                                 (let [out (try
                                             [:ok (assoc (assoc (eff :t 42) (eff :k1 :a) (eff :v1 1))
                                                         (eff :k2 :b) (do (log! :v2-throw) (throw (ex-info "later-operand" {:at :v2}))))]
                                             (catch :default e [:err (obs-err e)]))]
-                                  {:out out :log @*log*}))
+                                  {:out out :log (read-log)}))
                      r-var (run-var)
                      r-nest (run-nest)]
                  ;; Variadic throws later-operand BEFORE assoc sees 42;
@@ -710,14 +782,14 @@ fn handwritten_variadic_vs_nested_effect_order_differential() {
                                            [:ok (assoc (eff :m base) (eff :k1 tk) (eff :v1 1)
                                                        (eff :k2 :b) (do (log! :boom) (throw (ex-info "v2-boom" {}))))]
                                            (catch :default e [:err (obs-err e)]))]
-                                 {:out out :log @*log*}))
+                                 {:out out :log (read-log)}))
                      run-nest (fn []
                                 (reset-log!)
                                 (let [out (try
                                             [:ok (assoc (assoc (eff :m base) (eff :k1 tk) (eff :v1 1))
                                                         (eff :k2 :b) (do (log! :boom) (throw (ex-info "v2-boom" {}))))]
                                             (catch :default e [:err (obs-err e)]))]
-                                  {:out out :log @*log*}))
+                                  {:out out :log (read-log)}))
                      r-var (run-var)
                      r-nest (run-nest)]
                  ;; In variadic, :boom throws before tk's -hash runs; in nested, tk's -hash runs before :k2/:boom!
@@ -732,22 +804,22 @@ fn handwritten_variadic_vs_nested_effect_order_differential() {
                                  (reset-log!)
                                  (let [cm (CustomMap. {:a 1 :b 2 :c 3} :d)
                                        res (dissoc (eff :m cm) (eff :k1 :a) (eff :k2 :b))]
-                                   {:res res :log @*log*}))
+                                   {:res res :log (read-log)}))
                      run-d-nest (fn []
                                   (reset-log!)
                                   (let [cm (CustomMap. {:a 1 :b 2 :c 3} :d)
                                         res (dissoc (dissoc (eff :m cm) (eff :k1 :a)) (eff :k2 :b))]
-                                    {:res res :log @*log*}))
+                                    {:res res :log (read-log)}))
                      run-c-var (fn []
                                  (reset-log!)
                                  (let [cm (CustomMap. {} :c)
                                        res (conj (eff :m cm) (eff :e1 [:a 1]) (eff :e2 [:b 2]))]
-                                   {:res res :log @*log*}))
+                                   {:res res :log (read-log)}))
                      run-c-nest (fn []
                                   (reset-log!)
                                   (let [cm (CustomMap. {} :c)
                                         res (conj (conj (eff :m cm) (eff :e1 [:a 1])) (eff :e2 [:b 2]))]
-                                    {:res res :log @*log*}))
+                                    {:res res :log (read-log)}))
                      dv (run-d-var) dn (run-d-nest)
                      cv (run-c-var) cn (run-c-nest)]
                  (assert (= (:log dv) [:m :k1 :k2 [:custom-dissoc :d :a] [:custom-dissoc :d :b]]))
@@ -983,6 +1055,10 @@ fn protocol_extend_type_on_builtin_collections_differential() {
                      r-nest (-> (eff :m2 {:a 1}) (assoc (eff :k3 :b) (eff :v3 2)) (assoc (eff :k4 :c) (eff :v4 3)))
                      v-var (conj (eff :v [1 2]) (eff :x1 3) (eff :x2 4))
                      v-nest (-> (eff :v2 [1 2]) (conj (eff :x3 3)) (conj (eff :x4 4)))]
+                 (assert (= r-var (hash-map :intercepted true :k :b :v 2 :prev-count 1 :c 3)))
+                 (assert (= r-nest (hash-map :intercepted true :k :b :v 2 :prev-count 1 :c 3)))
+                 (assert (= v-var (list 4 :intercepted 3 2)))
+                 (assert (= v-nest (list 4 :intercepted 3 2)))
                  {:r-var r-var :r-nest r-nest :v-var v-var :v-nest v-nest})"#,
     )];
     assert_differential_suite(
@@ -1428,7 +1504,12 @@ fn generate_map_case(seed: u64, idx: usize, rng: &mut Rng) -> DiffCase {
         }
     }
 
-    DiffCase::new(format!("gen-s{seed}-m{idx}"), body)
+    let expect_error = matches!(shape, 0 | 2) && throw_at.is_some();
+    if expect_error {
+        DiffCase::expecting_error(format!("gen-s{seed}-m{idx}"), body)
+    } else {
+        DiffCase::new(format!("gen-s{seed}-m{idx}"), body)
+    }
 }
 
 fn generate_vector_case(seed: u64, idx: usize, rng: &mut Rng) -> DiffCase {
@@ -1523,4 +1604,122 @@ fn generated_persistent_edits_bucket_2() {
 #[test]
 fn generated_persistent_edits_bucket_3() {
     run_generated_seed_bucket(3, 4);
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic>".to_owned()
+    }
+}
+
+#[test]
+fn failed_assertion_rejects_differential_suite() {
+    let cases = [
+        (
+            "failing_assert",
+            DiffCase::new("failing-assert", "(assert false)"),
+            "Assert failed: false",
+        ),
+        (
+            "failing_assert_with_message",
+            DiffCase::new("failing-assert-msg", "(assert (= 1 2) \"mismatch\")"),
+            "Assert failed: mismatch",
+        ),
+        (
+            "unexpected_throw_in_normal_case",
+            DiffCase::new(
+                "unexpected-throw",
+                "(throw (ex-info \"unexpected-boom\" {:x 1}))",
+            ),
+            "unexpected-boom",
+        ),
+        (
+            "failing_assert_in_expected_error_case",
+            DiffCase::expecting_error("assert-in-err-case", "(assert false)"),
+            "Assert failed: false",
+        ),
+        (
+            "missing_expected_error",
+            DiffCase::expecting_error("missing-err", "{:ok 1}"),
+            "Expected error did not occur in case missing-err",
+        ),
+        (
+            "failing_post_catch_assert",
+            DiffCase::new(
+                "post-catch-assert",
+                r#"(let [err (try (throw (ex-info "inline-boom" {:k 1}))
+                                 (catch :default e (obs-err e)))]
+                     (assert (= (aget err 0) "wrong-kind"))
+                     {:err err})"#,
+            ),
+            "Assert failed:",
+        ),
+        (
+            "failing_assert_inside_obs_err_catch",
+            DiffCase::new(
+                "assert-inside-obs-err",
+                r#"(try
+                     (assert false)
+                     (catch :default e (obs-err e)))"#,
+            ),
+            "Assert failed: false",
+        ),
+    ];
+
+    for (suite_name, case, expected_fragment) in cases {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_differential_suite(suite_name, "", std::slice::from_ref(&case));
+        }));
+        let err = match result {
+            Ok(()) => panic!(
+                "suite `{suite_name}` should have rejected case `{}`",
+                case.id
+            ),
+            Err(err) => err,
+        };
+        let msg = panic_message(err);
+        assert!(
+            msg.contains(expected_fragment),
+            "suite `{suite_name}` panicked without expected fragment `{expected_fragment}`:\n{msg}"
+        );
+    }
+}
+
+#[test]
+fn explicit_expected_error_handling_preserved() {
+    let cases = vec![
+        DiffCase::expecting_error(
+            "expected-uncaught-throw",
+            r#"(do (log! :before-throw)
+                   (throw (ex-info "expected-boom" {:code 7})))"#,
+        ),
+        DiffCase::new(
+            "inline-expected-error-with-assert",
+            r#"(let [err (try
+                           (log! :inline-before)
+                           (throw (ex-info "inline-boom" {:k 1}))
+                           (catch :default e (obs-err e)))]
+                 (assert (= (aget err 0) "ex-info"))
+                 (assert (= (aget err 1) "inline-boom"))
+                 {:err err})"#,
+        ),
+    ];
+
+    let oracle = assert_differential_suite("explicit_expected_errors", "", &cases);
+    assert!(
+        oracle["expected-uncaught-throw"].contains(r#"["err",["ex-info","expected-boom""#)
+            && oracle["expected-uncaught-throw"].contains("before-throw"),
+        "unexpected oracle output: {}",
+        oracle["expected-uncaught-throw"]
+    );
+    assert!(
+        oracle["inline-expected-error-with-assert"].contains(r#"["ok","#)
+            && oracle["inline-expected-error-with-assert"].contains("inline-boom"),
+        "unexpected oracle output: {}",
+        oracle["inline-expected-error-with-assert"]
+    );
 }
