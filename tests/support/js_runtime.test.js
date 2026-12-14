@@ -7661,18 +7661,28 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(readsBatch, getterReads, 'callerTail getter read count must match step-by-step');
   }
 
-  // 2. Protocol getter lookup timing & pre-edit metadata receivers across
-  //    normal and declaration-demand runtimes.
-  const loadFreshVec = demand => {
-    const rt = vm.runInNewContext(baseSrc, {});
+  // 2. Protocol getter lookup timing, accessor-backed builtin rejection,
+  //    dispatch-before-storage-access, and pre-edit metadata receivers across
+  //    normal (with IMeta tracking both off and on) and declaration-demand runtimes.
+  const loadFreshVec = (demand, imetaOff = false) => {
+    let vecCells = 0, active = false;
+    const realm = vm.createContext({
+      __vecCellCount: () => { if (active) vecCells++; },
+      __tailArrCount: () => {},
+    });
+    const src = imetaOff
+      ? instrumentedSrc.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true;', '')
+      : instrumentedSrc;
+    const rt = vm.runInContext(src, realm);
     if (demand) rt.setDeclarationDemand(() => {});
-    return rt;
+    const countCells = fn => { vecCells = 0; active = true; const r = fn(); active = false; return { r, vecCells }; };
+    return { rt, countCells };
   };
-  for (const demand of [false, true]) {
-    const mode = demand ? 'demand' : 'normal';
+  for (const [demand, imetaOff] of [[false, true], [false, false], [true, false]]) {
+    const mode = demand ? 'demand' : imetaOff ? 'imeta-off' : 'normal';
     // Own getter on instance for ICollection/-conj (custom fn and falsy): read once!
     for (const [label, ret] of [['custom', (_s, x) => ['custom', x]], ['undef', undefined], ['null', null], ['false', false]]) {
-      const rt = loadFreshVec(demand), c = rt.core;
+      const { rt } = loadFreshVec(demand, imetaOff), c = rt.core;
       const conjKey = Object.getOwnPropertyNames(c.PersistentVector.prototype).find(k => k.includes('ICollection$_conj$arity$2'));
       for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
         const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
@@ -7695,13 +7705,20 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       }
     }
 
-    // Prototype getter on PersistentVector.prototype returning original builtin slot:
-    // must fire once per conj step with the exact pre-edit vector receiver (never proto).
+    // Prototype getter on PersistentVector.prototype returning original builtin slot
+    // (and one that switches implementation on subsequent calls):
+    // must fire once per conj step with the exact pre-edit vector receiver (never proto),
+    // even when IMeta tracking is off (batching fast path active beforehand).
     {
-      const rt = loadFreshVec(demand), c = rt.core;
+      const { rt, countCells } = loadFreshVec(demand, imetaOff), c = rt.core;
       const proto = c.PersistentVector.prototype;
       const conjKey = Object.getOwnPropertyNames(proto).find(k => k.includes('ICollection$_conj$arity$2'));
       const origDesc = Object.getOwnPropertyDescriptor(proto, conjKey);
+      if (imetaOff) {
+        const probeBase = c.vector(1, 2);
+        const probe = countCells(() => c.conj(probeBase, 'x', 'y', 'z'));
+        assert.equal(probe.vecCells, 1, `${mode} fast path must be active before getter install`);
+      }
       const log = [];
       Object.defineProperty(proto, conjKey, {
         configurable: true,
@@ -7721,15 +7738,158 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
           const wantLog = log.slice();
           assert.equal(c.prStr(got), c.prStr(want), `${mode} proto-getter ${items.length}`);
           assert.deepEqual(gotLog, wantLog, `${mode} proto-getter log ${items.length}`);
+          assert.equal(gotLog.length, items.length, `${mode} proto-getter call count ${items.length}`);
         }
       } finally {
         Object.defineProperty(proto, conjKey, origDesc);
+      }
+
+      // Prototype getter returning builtin on call 1 and a changed custom impl on call 2+.
+      let step = 0;
+      const changedLog = [];
+      Object.defineProperty(proto, conjKey, {
+        configurable: true,
+        get() {
+          step++;
+          changedLog.push(this === proto ? 'proto' : [step, c.count(this)]);
+          return step === 1 ? origDesc.value : (_self, x) => c.vector('changed', x);
+        }
+      });
+      try {
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+          const base = c.vector(1, 2);
+          step = 0; changedLog.length = 0;
+          const got = c.conj(base, ...items), gotLog = changedLog.slice();
+          step = 0; changedLog.length = 0;
+          let want = base;
+          for (const x of items) want = c.conj(want, x);
+          const wantLog = changedLog.slice();
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} proto-getter-switch ${items.length}`);
+          assert.deepEqual(gotLog, wantLog, `${mode} proto-getter-switch log ${items.length}`);
+        }
+      } finally {
+        Object.defineProperty(proto, conjKey, origDesc);
+      }
+
+      // Own getter returning builtin that mutates proto[conjKey] on step 1, and own data
+      // builtin shadowing a custom proto[conjKey]: step 2 must observe proto[conjKey].
+      {
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+          const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
+          const installOwn = (v, onGet) => Object.defineProperty(v, conjKey, {
+            configurable: true,
+            get() { onGet(); return origDesc.value; }
+          });
+          let got, want;
+          installOwn(v1, () => { proto[conjKey] = (_self, x) => c.vector('mutated', x); });
+          try { got = c.conj(v1, ...items); } finally { Object.defineProperty(proto, conjKey, origDesc); }
+          installOwn(v2, () => { proto[conjKey] = (_self, x) => c.vector('mutated', x); });
+          try {
+            want = v2;
+            for (const x of items) want = c.conj(want, x);
+          } finally { Object.defineProperty(proto, conjKey, origDesc); }
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} own-builtin-getter-mutates-proto ${items.length}`);
+        }
+      }
+
+      // Setter-only accessor on proto[conjKey] must not be treated as a data descriptor.
+      {
+        Object.defineProperty(proto, conjKey, { configurable: true, set() {} });
+        try {
+          const base = c.vector(1, 2);
+          let gotErr = null, wantErr = null, got = null, want = null;
+          try { got = c.conj(base, 'a', 'b'); } catch (e) { gotErr = e.message; }
+          try { want = c.conj(c.conj(base, 'a'), 'b'); } catch (e) { wantErr = e.message; }
+          assert.equal(gotErr, wantErr, `${mode} setter-only proto err`);
+          if (!gotErr) assert.equal(c.prStr(got), c.prStr(want), `${mode} setter-only proto val`);
+        } finally {
+          Object.defineProperty(proto, conjKey, origDesc);
+        }
+      }
+
+      // Sub-prototype inheriting PersistentVector.prototype with getter returning builtin.
+      {
+        const sub = Object.create(proto);
+        const subLog = [];
+        Object.defineProperty(sub, conjKey, {
+          configurable: true,
+          get() { subLog.push(c.count(this)); return origDesc.value; }
+        });
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+          const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
+          Object.setPrototypeOf(v1, sub);
+          Object.setPrototypeOf(v2, sub);
+          subLog.length = 0;
+          const got = c.conj(v1, ...items), gotLog = subLog.slice();
+          subLog.length = 0;
+          let want = v2;
+          for (const x of items) want = c.conj(want, x);
+          const wantLog = subLog.slice();
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} subproto-getter ${items.length}`);
+          assert.deepEqual(gotLog, wantLog, `${mode} subproto-getter log ${items.length}`);
+        }
+      }
+    }
+
+    // Dispatch-before-storage-access: a vector with custom -conj and a reflected
+    // throwing tail$LKEY (or cnt$LKEY / callerTail$LKEY) getter must succeed under
+    // variadic conj just as chained conj succeeds.
+    {
+      const { rt } = loadFreshVec(demand, imetaOff), c = rt.core;
+      const proto = c.PersistentVector.prototype;
+      const conjKey = Object.getOwnPropertyNames(proto).find(k => k.includes('ICollection$_conj$arity$2'));
+      const origDesc = Object.getOwnPropertyDescriptor(proto, conjKey);
+      const trapStorage = v => {
+        Object.defineProperty(v, 'tail$LKEY', { configurable: true, get() { throw new Error('tail-boom'); } });
+        Object.defineProperty(v, 'callerTail$LKEY', { configurable: true, get() { throw new Error('callerTail-boom'); } });
+        Object.defineProperty(v, 'cnt$LKEY', { configurable: true, get() { throw new Error('cnt-boom'); } });
+        return v;
+      };
+      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+        // 1. specify! custom -conj + throwing tail getter
+        const vs1 = trapStorage(rt.extendInstance(c.vector(1, 2), [['ICollection', 0], ['ICollection/-conj', 2, (_s, x) => c.vector('spec', x)]], true));
+        const vs2 = trapStorage(rt.extendInstance(c.vector(1, 2), [['ICollection', 0], ['ICollection/-conj', 2, (_s, x) => c.vector('spec', x)]], true));
+        let wantS = vs2;
+        for (const x of items) wantS = c.conj(wantS, x);
+        assert.equal(c.prStr(c.conj(vs1, ...items)), c.prStr(wantS), `${mode} throwing-tail specify ${items.length}`);
+
+        // 2. Own getter custom -conj + throwing tail getter
+        const vg1 = trapStorage(c.vector(1, 2)), vg2 = trapStorage(c.vector(1, 2));
+        let gReads1 = 0, gReads2 = 0;
+        Object.defineProperty(vg1, conjKey, { configurable: true, get() { gReads1++; return (_s, x) => c.vector('own-get', x); } });
+        Object.defineProperty(vg2, conjKey, { configurable: true, get() { gReads2++; return (_s, x) => c.vector('own-get', x); } });
+        let wantG = vg2;
+        for (const x of items) wantG = c.conj(wantG, x);
+        assert.equal(c.prStr(c.conj(vg1, ...items)), c.prStr(wantG), `${mode} throwing-tail own-getter ${items.length}`);
+        assert.equal(gReads1, gReads2, `${mode} throwing-tail own-getter reads ${items.length}`);
+
+        // 3. Prototype custom data -conj + throwing tail getter
+        const vp1 = trapStorage(c.vector(1, 2)), vp2 = trapStorage(c.vector(1, 2));
+        Object.defineProperty(proto, conjKey, { configurable: true, writable: true, value: (_s, x) => c.vector('proto-custom', x) });
+        try {
+          let wantP = vp2;
+          for (const x of items) wantP = c.conj(wantP, x);
+          assert.equal(c.prStr(c.conj(vp1, ...items)), c.prStr(wantP), `${mode} throwing-tail proto-custom ${items.length}`);
+        } finally {
+          Object.defineProperty(proto, conjKey, origDesc);
+        }
+
+        // 4. Prototype getter returning custom -conj + throwing tail getter
+        const vpg1 = trapStorage(c.vector(1, 2)), vpg2 = trapStorage(c.vector(1, 2));
+        Object.defineProperty(proto, conjKey, { configurable: true, get() { return (_s, x) => c.vector('proto-getter', x); } });
+        try {
+          let wantPG = vpg2;
+          for (const x of items) wantPG = c.conj(wantPG, x);
+          assert.equal(c.prStr(c.conj(vpg1, ...items)), c.prStr(wantPG), `${mode} throwing-tail proto-getter ${items.length}`);
+        } finally {
+          Object.defineProperty(proto, conjKey, origDesc);
+        }
       }
     }
 
     // Pre-edit metadata receivers: extend-type PersistentVector IMeta, Object IMeta, specify! IMeta.
     {
-      const rt = loadFreshVec(demand), c = rt.core, log = [];
+      const { rt } = loadFreshVec(demand, imetaOff), c = rt.core, log = [];
       rt.extendType(c.PersistentVector, [['IMeta', 0], ['IMeta/-meta', 1, self => {
         const n = self.cnt$LKEY;
         log.push(n);
@@ -7749,7 +7909,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       }
     }
     {
-      const rt = loadFreshVec(demand), c = rt.core, log = [];
+      const { rt } = loadFreshVec(demand, imetaOff), c = rt.core, log = [];
       rt.extendType(Object, [['IMeta', 0], ['IMeta/-meta', 1, self => {
         const n = self.cnt$LKEY;
         log.push(n);
@@ -7764,7 +7924,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       assert.deepEqual(gotLog, wantLog, `${mode} obj-imeta receivers`);
     }
     {
-      const rt = loadFreshVec(demand), c = rt.core, log = [];
+      const { rt } = loadFreshVec(demand, imetaOff), c = rt.core, log = [];
       const base = c.vector(1, 2);
       rt.extendInstance(base, [['IMeta', 0], ['IMeta/-meta', 1, self => {
         log.push(self.cnt$LKEY);

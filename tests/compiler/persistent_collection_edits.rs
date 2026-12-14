@@ -4814,3 +4814,185 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
         "[[:empty-2 2 1 1] [:empty-3 3 1 1] [:v3-1 4 1 1] [:v3-2 5 1 1] [:v3-3 6 1 1] [:v3-5 8 1 1] [:fill-30-2 32 1 1] [:fill-62-2 64 1 1]]"
     );
 }
+
+#[test]
+fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
+    use light_cljs::runtime_manifest::RuntimeManifest;
+
+    // Self-contained program with no IMeta extensions, no undefined metadata,
+    // and no literal core-slot names, so IMeta tracking stays OFF at :advanced.
+    let source = r#"
+(defn find-conj-key [proto]
+  (let [names (js/Object.getOwnPropertyNames proto)]
+    (loop [i 0]
+      (when (< i (.-length names))
+        (let [k (aget names i)
+              f (aget proto k)]
+          (if (and (instance? js/Function f)
+                   (= (.-length f) 2)
+                   (try (= (f [1] :probe) [1 :probe]) (catch :default _ false)))
+            k
+            (recur (inc i))))))))
+
+(defn find-tail-key [v]
+  (let [names (js/Object.getOwnPropertyNames v)]
+    (loop [i 0]
+      (when (< i (.-length names))
+        (let [k (aget names i)
+              val (aget v k)]
+          (if (and (js/Array.isArray val) (= (.-length val) 2) (= (aget val 0) 10))
+            k
+            (recur (inc i))))))))
+
+(defn run []
+  (let [sample [10 20]
+        proto (js/Object.getPrototypeOf sample)
+        conj-key (find-conj-key proto)
+        tail-key (find-tail-key sample)
+        orig-desc (js/Object.getOwnPropertyDescriptor proto conj-key)
+        _ (assert (some? conj-key))
+        _ (assert (some? tail-key))
+
+        ;; 0. Before installing getters, confirm normal variadic conj works.
+        pre-hit (conj [1 2] :x :y :z)
+
+        ;; 1. BLOCKER 1: Reflected prototype getter returning builtin on call 1
+        ;;    and a changed custom impl on call 2+, with IMeta tracking OFF.
+        step (atom 0)
+        log #js []
+        r-proto-switch
+        (try
+          (js/Object.defineProperty proto conj-key
+            #js {:configurable true
+                 :get (fn []
+                        (this-as self
+                          (let [s (swap! step inc)]
+                            (.push log (if (identical? self proto) :proto [s (count self)]))
+                            (if (= s 1)
+                              (.-value orig-desc)
+                              (fn [_ x] [:changed x])))))})
+          (let [c conj
+                run-case (fn [f]
+                           (reset! step 0)
+                           (set! (.-length log) 0)
+                           (let [res (f)]
+                             [res (vec (.slice log))]))
+                v2 (run-case #(conj [1 2] :a :b))
+                c2 (run-case #(-> [1 2] (c :a) (c :b)))
+                v3 (run-case #(conj [1 2] :a :b :c))
+                c3 (run-case #(-> [1 2] (c :a) (c :b) (c :c)))
+                v5 (run-case #(conj [1 2] :a :b :c :d :e))
+                c5 (run-case #(-> [1 2] (c :a) (c :b) (c :c) (c :d) (c :e)))]
+            (assert (= v2 c2 [[:changed :b] [[1 2] [2 3]]]))
+            (assert (= v3 c3 [[:changed :c] [[1 2] [2 3] [3 2]]]))
+            (assert (= v5 c5 [[:changed :e] [[1 2] [2 3] [3 2] [4 2] [5 2]]]))
+            [v2 v3 v5])
+          (finally
+            (js/Object.defineProperty proto conj-key orig-desc)))
+
+        ;; 2. Reflected prototype getter returning builtin on every call:
+        ;;    must fire once per step with exact pre-edit counts.
+        r-proto-const
+        (try
+          (js/Object.defineProperty proto conj-key
+            #js {:configurable true
+                 :get (fn []
+                        (this-as self
+                          (.push log (if (identical? self proto) :proto (count self)))
+                          (.-value orig-desc)))})
+          (let [c conj
+                run-case (fn [f]
+                           (set! (.-length log) 0)
+                           (let [res (f)]
+                             [res (vec (.slice log))]))
+                v2 (run-case #(conj [1 2] :a :b))
+                c2 (run-case #(-> [1 2] (c :a) (c :b)))
+                v3 (run-case #(conj [1 2] :a :b :c))
+                c3 (run-case #(-> [1 2] (c :a) (c :b) (c :c)))
+                v5 (run-case #(conj [1 2] :a :b :c :d :e))
+                c5 (run-case #(-> [1 2] (c :a) (c :b) (c :c) (c :d) (c :e)))]
+            (assert (= v2 c2 [[1 2 :a :b] [2 3]]))
+            (assert (= v3 c3 [[1 2 :a :b :c] [2 3 4]]))
+            (assert (= v5 c5 [[1 2 :a :b :c :d :e] [2 3 4 5 6]]))
+            [v2 v3 v5])
+          (finally
+            (js/Object.defineProperty proto conj-key orig-desc)))
+
+        ;; 3. BLOCKER 2: Vector with custom -conj and a reflected throwing tail
+        ;;    getter must succeed under variadic conj just like chained conj.
+        make-trapped (fn [custom-fn]
+                       (let [v (vec #js [1 2])]
+                         (js/Object.defineProperty v conj-key
+                           #js {:configurable true :writable true :value custom-fn})
+                         (js/Object.defineProperty v tail-key
+                           #js {:configurable true :get (fn [] (throw (js/Error. "tail-boom")))})
+                         v))
+        custom-fn (fn [_ x] [:custom x])
+        t2-var (conj (make-trapped custom-fn) :a :b)
+        t2-ch (-> (make-trapped custom-fn) (conj :a) (conj :b))
+        t3-var (conj (make-trapped custom-fn) :a :b :c)
+        t3-ch (-> (make-trapped custom-fn) (conj :a) (conj :b) (conj :c))
+        t5-var (conj (make-trapped custom-fn) :a :b :c :d :e)
+        t5-ch (-> (make-trapped custom-fn) (conj :a) (conj :b) (conj :c) (conj :d) (conj :e))
+
+        ;; Also with prototype-level custom -conj + throwing tail getter.
+        make-tail-only-trap (fn []
+                              (let [v (vec #js [1 2])]
+                                (js/Object.defineProperty v tail-key
+                                  #js {:configurable true :get (fn [] (throw (js/Error. "tail-boom")))})
+                                v))
+        r-proto-trap
+        (try
+          (js/Object.defineProperty proto conj-key
+            #js {:configurable true :writable true :value (fn [_ x] [:proto-custom x])})
+          (let [p2-v (conj (make-tail-only-trap) :a :b)
+                p2-c (-> (make-tail-only-trap) (conj :a) (conj :b))
+                p3-v (conj (make-tail-only-trap) :a :b :c)
+                p3-c (-> (make-tail-only-trap) (conj :a) (conj :b) (conj :c))]
+            (assert (= p2-v p2-c))
+            (assert (= p3-v p3-c))
+            [p2-v p3-v])
+          (finally
+            (js/Object.defineProperty proto conj-key orig-desc)))]
+    (assert (= t2-var t2-ch))
+    (assert (= t3-var t3-ch))
+    (assert (= t5-var t5-ch))
+    (js/console.log "__PCE_DIFF__"
+      (js/JSON.stringify
+        #js ["imeta-off-getters-and-throwing-tail"
+             (pr-str [pre-hit r-proto-switch r-proto-const t2-var t3-var t5-var r-proto-trap])]))))
+(run)
+"#;
+
+    // Confirm :advanced keeps IMeta tracking OFF (no slotWrites / hostExt.core / hostExtEscaped).
+    let mut host = MacroHost::new();
+    let forms = parse(source).unwrap();
+    let program = analyze_with_macros(source, &forms, &mut host).unwrap();
+    let prepared = prepare_application(
+        &program,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let manifest = RuntimeManifest::embedded();
+    let units: Vec<&str> = prepared
+        .retention()
+        .units
+        .iter()
+        .map(|u| manifest.unit(u.unit).name)
+        .collect();
+    for forbidden in ["slotWrites", "hostExt.core", "hostExtEscaped"] {
+        assert!(
+            !units.contains(&forbidden),
+            "IMeta-off getter test unexpectedly retained `{forbidden}`"
+        );
+    }
+
+    let oracle = compile_and_run_level(source, OptimizationLevel::None);
+    assert_eq!(oracle.len(), 1);
+    for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
+        let actual = compile_and_run_level(source, level);
+        assert_eq!(
+            actual, oracle,
+            "imeta-off getters/throwing-tail mismatch at {level}"
+        );
+    }
+}
