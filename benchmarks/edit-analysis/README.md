@@ -70,3 +70,11 @@ Single-run wall times on small fixtures are sensitive to OS scheduling, backgrou
    - A change is classified as **`:possible-regression-noisy`** when it exceeds `+5%` and `abs_floor`, but sample ranges overlap without rank separation — re-run with `--baseline-bin` (interleaved A/B rounds) on an idle host to confirm or rule out drift.
    - A change is classified as **`:systematic-regression`** only when `delta > noise_band`, `pct >= +5%`, AND the sample distributions are separated (disjoint min-max ranges or Mann-Whitney U rank dominance `>= 90%` with `n >= 4`).
 3. **Cross-size scaling trend**: host load adds roughly constant or uniform-percentage jitter across sizes, whereas quadratic analysis amplifies the `candidate / baseline` ratio as `N` doubles and pushes the log-log scaling exponent for `prepare-ms` or `analysis-ms` toward `2.0`. Always inspect the scaling-exponent table alongside point deltas.
+
+## Baseline summary notes
+
+See [baseline.md](baseline.md) and [baseline.edn](baseline.edn) for the recorded pre-fusion baseline (`--sizes 512,1024,2048,4096 --runs 5`):
+
+- `prepare-application-ms` (where whole-program analysis, inference, and upcoming collection-edit analysis run) scales linearly across all seven shapes (log-log exponents `0.87–0.95`, max 2x doubling ratios `1.89x–2.03x`).
+- Frontend `analysis-ms` is linear on `nested-calls` (`0.99`) and has a pre-existing `1.20–1.41` baseline exponent on single giant `let` blocks (`let-chains-unrelated-uses`, `many-independent-chains`). Compare against `baseline.edn` rather than treating that pre-existing frontend exponent as an edit-analysis regression.
+
