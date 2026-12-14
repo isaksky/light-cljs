@@ -33,7 +33,7 @@ Separate `preparation` and `edit_analysis` counters are recorded. As `light-cljs
 ```sh
 # Run deterministic work-accounting tests (debug or release):
 cargo test --locked --lib edit_analysis_work
-cargo test --locked --release --lib edit_analysis_work
+cargo test --locked --release --features scheduling-stress --lib edit_analysis_work
 
 # Self-test the Babashka harness and statistical classifiers:
 bb benchmarks/edit-analysis/test.bb
