@@ -175,6 +175,7 @@ mod original_eval_source_probe;
 mod out_var;
 mod parallel_diagnostics;
 mod parallel_top_level;
+mod persistent_collection_edits;
 mod portable_example;
 mod porting_guide;
 mod positional_constructors;
