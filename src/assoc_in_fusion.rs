@@ -7,18 +7,21 @@
 //! trie in `O(total path components)` time, sharing reads and bottom-up
 //! rebuilds of common ancestors when safe and profitable.
 //!
-//! Three lowering modes preserve exact evaluation order, exception timing,
-//! protocol dispatch, metadata, key retention, traversal order, and promotion:
+//! Two lowering modes preserve exact evaluation order, exception timing,
+//! protocol dispatch, metadata, key retention, traversal order, storage
+//! stability across intervening effects, and promotion:
 //! 1. **Guardless**: all shared ancestors are statically proven to be `nil` or
-//!    fresh ordinary literal array maps that will not promote or collide.
+//!    fresh, unescaped ordinary literal array maps (inline or same-frame
+//!    single-use `let`) that will not promote or collide; no effectful leaf
+//!    value can observe or mutate their storage.
 //! 2. **Single-`if` guarded**: at least one shared ancestor requires a runtime
-//!    eligibility check (`assocAncestorEligible1` / `assocAncestorEligibleN`),
-//!    and every leaf value expression is statically pure so operands evaluate
-//!    once before a single branch.
-//! 3. **Zero-duplication `ok`-threaded guarded**: for single-leaf-parent chains
-//!    whose values may have side effects or throw, each value expression
-//!    appears once in source order and runs either the shared leaf edit or the
-//!    original `assoc-in` step depending on the pre-checked guard boolean.
+//!    eligibility check (`assocAncestorEligible1` / `assocAncestorEligibleN`,
+//!    using an unobservable private-field provenance brand), and every value
+//!    after step 0 is statically pure. Step 0's value (which may be effectful)
+//!    evaluates before any guard or ancestor lookup, followed by the pure tail
+//!    values and a single guarded branch. Chains with unknown/escaped ancestors
+//!    and effectful tail values are left unchanged so cached ancestors can
+//!    never go stale across intervening effects.
 
 use crate::analyzer::{
     CoreFnId, Expr, ExprContext, ExprId, ExprKind, LocalBinding, LocalId, Program, RecurTargetId,
@@ -65,6 +68,7 @@ enum PathKey<'a> {
 struct ProgramIndex {
     local_uses: Vec<u32>,
     local_mutated: Vec<bool>,
+    local_same_frame_use: Vec<bool>,
     local_inits: Vec<Option<ExprId>>,
     numeric_locals: Vec<bool>,
 }
@@ -75,18 +79,25 @@ impl ProgramIndex {
         let local_len = program.locals.len();
         let mut local_uses = vec![0u32; local_len];
         let mut local_mutated = vec![false; local_len];
+        let mut local_js_mutated = vec![false; local_len];
         for &local in program.field_bindings.keys() {
             if let Some(slot) = local_mutated.get_mut(local.0) {
                 *slot = true;
             }
+            if let Some(slot) = local_js_mutated.get_mut(local.0) {
+                *slot = true;
+            }
         }
+        let mut local_def_frame = vec![u32::MAX; local_len];
+        let mut local_same_frame_use = vec![true; local_len];
         let mut local_inits = vec![None; local_len];
         let mut loop_bindings: Vec<(RecurTargetId, ExprId)> = Vec::new();
         let mut recur_exprs: HashMap<RecurTargetId, Vec<ExprId>> = HashMap::new();
 
         let mut visited = vec![false; expr_len];
-        let mut stack = vec![program.root];
-        while let Some(id) = stack.pop() {
+        let mut next_frame = 1u32;
+        let mut stack = vec![(program.root, 0u32)];
+        while let Some((id, frame)) = stack.pop() {
             if std::mem::replace(&mut visited[id.0], true) {
                 continue;
             }
@@ -97,18 +108,27 @@ impl ProgramIndex {
                     if let Some(count) = local_uses.get_mut(local.0) {
                         *count = count.saturating_add(1);
                     }
+                    if let Some(&def_frame) = local_def_frame.get(local.0)
+                        && def_frame != frame
+                        && let Some(same) = local_same_frame_use.get_mut(local.0)
+                    {
+                        *same = false;
+                    }
                 }
                 ExprKind::Let { bindings, body } => {
                     for &(local, init) in bindings {
                         if let Some(slot) = local_inits.get_mut(local.0) {
                             *slot = Some(init);
                         }
+                        if let Some(slot) = local_def_frame.get_mut(local.0) {
+                            *slot = frame;
+                        }
                         if !visited[init.0] {
-                            stack.push(init);
+                            stack.push((init, frame));
                         }
                     }
                     if !visited[body.0] {
-                        stack.push(*body);
+                        stack.push((*body, frame));
                     }
                 }
                 ExprKind::Loop {
@@ -122,56 +142,116 @@ impl ProgramIndex {
                             *m = true;
                         }
                         if !visited[init.0] {
-                            stack.push(init);
+                            stack.push((init, frame));
                         }
                     }
+                    let body_frame = next_frame;
+                    next_frame = next_frame.saturating_add(1);
                     if !visited[body.0] {
-                        stack.push(*body);
+                        stack.push((*body, body_frame));
+                    }
+                }
+                ExprKind::Fn { .. } => {
+                    let fn_frame = next_frame;
+                    next_frame = next_frame.saturating_add(1);
+                    visit_children(&program.exprs[id.0].kind, |child| {
+                        if !visited[child.0] {
+                            stack.push((child, fn_frame));
+                        }
+                    });
+                }
+                ExprKind::ExtendType {
+                    target, methods, ..
+                } => {
+                    if !visited[target.0] {
+                        stack.push((*target, frame));
+                    }
+                    for (_, method) in methods {
+                        let m_frame = next_frame;
+                        next_frame = next_frame.saturating_add(1);
+                        if !visited[method.body.0] {
+                            stack.push((method.body, m_frame));
+                        }
+                    }
+                }
+                ExprKind::Reify {
+                    metadata, methods, ..
+                } => {
+                    if let Some(&meta) = metadata.as_ref()
+                        && !visited[meta.0]
+                    {
+                        stack.push((meta, frame));
+                    }
+                    for (_, method) in methods {
+                        let m_frame = next_frame;
+                        next_frame = next_frame.saturating_add(1);
+                        if !visited[method.body.0] {
+                            stack.push((method.body, m_frame));
+                        }
+                    }
+                }
+                ExprKind::DefType {
+                    layout, methods, ..
+                } => {
+                    for &child in layout.body.iter().chain(&layout.masks) {
+                        if !visited[child.0] {
+                            stack.push((child, frame));
+                        }
+                    }
+                    for (_, method) in methods {
+                        let m_frame = next_frame;
+                        next_frame = next_frame.saturating_add(1);
+                        if !visited[method.body.0] {
+                            stack.push((method.body, m_frame));
+                        }
                     }
                 }
                 ExprKind::Recur { target, args } => {
                     recur_exprs.entry(*target).or_default().push(id);
                     for &arg in args {
                         if !visited[arg.0] {
-                            stack.push(arg);
+                            stack.push((arg, frame));
                         }
                     }
                 }
                 ExprKind::SetGlobal { target, value } => {
                     mark_target_local(program, *target, &mut local_mutated);
+                    mark_target_local(program, *target, &mut local_js_mutated);
                     if !visited[target.0] {
-                        stack.push(*target);
+                        stack.push((*target, frame));
                     }
                     if !visited[value.0] {
-                        stack.push(*value);
+                        stack.push((*value, frame));
                     }
                 }
                 ExprKind::Binding { bindings, body } => {
                     for &(target, value) in bindings {
                         mark_target_local(program, target, &mut local_mutated);
+                        mark_target_local(program, target, &mut local_js_mutated);
                         if !visited[target.0] {
-                            stack.push(target);
+                            stack.push((target, frame));
                         }
                         if !visited[value.0] {
-                            stack.push(value);
+                            stack.push((value, frame));
                         }
                     }
                     if !visited[body.0] {
-                        stack.push(*body);
+                        stack.push((*body, frame));
                     }
                 }
                 ExprKind::JsTemplate { args, .. } => {
                     for &arg in args {
                         mark_target_local(program, arg, &mut local_mutated);
+                        mark_target_local(program, arg, &mut local_js_mutated);
                         if !visited[arg.0] {
-                            stack.push(arg);
+                            stack.push((arg, frame));
                         }
                     }
                 }
                 kind => {
                     visit_children(kind, |child| {
                         if !visited[child.0] {
-                            stack.push(child);
+                            stack.push((child, frame));
                         }
                     });
                 }
@@ -187,6 +267,9 @@ impl ProgramIndex {
             };
             let recurs = recur_exprs.get(&target);
             for (pos, &(local, init)) in bindings.iter().enumerate() {
+                if local_js_mutated.get(local.0).copied().unwrap_or(true) {
+                    continue;
+                }
                 if !matches!(program.exprs[init.0].kind, ExprKind::Number(_)) {
                     continue;
                 }
@@ -209,6 +292,7 @@ impl ProgramIndex {
         Self {
             local_uses,
             local_mutated,
+            local_same_frame_use,
             local_inits,
             numeric_locals,
         }
@@ -218,6 +302,21 @@ impl ProgramIndex {
         record_edit_use_lookup(1);
         self.local_uses.get(local.0).copied().unwrap_or(0) == 1
             && !self.local_mutated.get(local.0).copied().unwrap_or(true)
+            && self.local_inits.get(local.0).copied().flatten().is_some()
+    }
+
+    /// True iff `local` is an immutable `let` binding whose single use occurs
+    /// in the same `Fn`/`Loop`/method frame as its definition, proving the
+    /// bound value cannot have escaped elsewhere or across repeated invocations.
+    fn is_fresh_single_use_let(&self, local: LocalId) -> bool {
+        record_edit_use_lookup(1);
+        self.local_uses.get(local.0).copied().unwrap_or(0) == 1
+            && !self.local_mutated.get(local.0).copied().unwrap_or(true)
+            && self
+                .local_same_frame_use
+                .get(local.0)
+                .copied()
+                .unwrap_or(false)
             && self.local_inits.get(local.0).copied().flatten().is_some()
     }
 }
@@ -625,10 +724,9 @@ fn static_provenance<'a>(
                 _ => return StaticProvenance::Unknown,
             },
             ExprKind::Local(local) if depth > 0 => {
-                if index.local_mutated.get(local.0).copied().unwrap_or(true) {
+                if !index.is_fresh_single_use_let(*local) {
                     return StaticProvenance::Unknown;
                 }
-                record_edit_use_lookup(1);
                 let Some(init) = index.local_inits.get(local.0).copied().flatten() else {
                     return StaticProvenance::Unknown;
                 };
@@ -796,14 +894,13 @@ struct GroupPlan {
     prov_is_nil: Vec<bool>,
     statically_eligible: Vec<bool>,
     all_ancestors_proven: bool,
-    all_values_pure: bool,
     single_leaf_parent_only: bool,
     step_targets: Vec<StepTarget>,
 }
 
 /// Build an owned [`GroupPlan`] from `trie` while borrowing `&Program`.
-/// Returns `None` if lowering is not profitable/compact (guarded + potentially
-/// effectful + multi-branch/interleaved).
+/// Returns `None` if guarded ancestors cannot be proven stable across
+/// intervening effects in `steps[1..]`.
 fn build_group_plan<'a>(
     program: &'a Program,
     facts: &ProgramFacts,
@@ -857,23 +954,24 @@ fn build_group_plan<'a>(
     }
 
     let all_ancestors_proven = shared_ancestors.iter().all(|&u| statically_eligible[u]);
-    let all_values_pure = all_ancestors_proven
-        || steps
+    // In guarded mode, step 0's value executes before any guard or ancestor
+    // read, so only subsequent values `steps[1..]` could intervene while
+    // ancestors are cached or their rebuild is delayed. Without static escape
+    // stability, require `steps[1..]` to be pure; otherwise leave original
+    // `assoc-in` operations intact.
+    let tail_values_pure = all_ancestors_proven
+        || steps[1..]
             .iter()
             .all(|s| is_pure_value_expr(program, facts, index, s.val_expr, 4));
+    if !tail_values_pure {
+        return None;
+    }
 
     let single_leaf_parent_only = shared_leaf_parents.len() == 1
         && trie.step_leaves.iter().all(|&leaf_u| {
             let p = trie.nodes[leaf_u].parent.unwrap();
             trie.nodes[p].role == NodeRole::SharedLeafParent
         });
-
-    // Guarded + potentially effectful + multi-branch/interleaved chains would
-    // need two `if`s and multiple locals per step, bloating IR, compile RSS,
-    // and emitted JS. Keep those conservative and unchanged.
-    if !all_ancestors_proven && !all_values_pure && !single_leaf_parent_only {
-        return None;
-    }
 
     let mut step_targets: Vec<StepTarget> = Vec::with_capacity(steps.len());
     for &leaf_u in &trie.step_leaves {
@@ -941,7 +1039,6 @@ fn build_group_plan<'a>(
         prov_is_nil,
         statically_eligible,
         all_ancestors_proven,
-        all_values_pure,
         single_leaf_parent_only,
         step_targets,
     })
@@ -1239,19 +1336,20 @@ fn lower_plan(
         };
     }
 
-    // --------------------------------------------------------- Guard chain (Modes 2 & 3)
+    // --------------------------------------------------------- Mode 2: Single-`if` guarded
+    // Evaluate step 0's value (which may be effectful or mutate escaped
+    // storage) and the pure tail values BEFORE running guards or reading any
+    // shared ancestor.
     let mut prebound_vals: Vec<Option<ValHandle>> = vec![None; steps.len()];
-    if plan.all_values_pure {
-        for (i, step) in steps.iter().enumerate() {
-            let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
-                ValHandle::Trivial(step.val_expr)
-            } else {
-                let v_loc = b.push_local("ai_v");
-                outer_bindings.push((v_loc, step.val_expr));
-                ValHandle::Local(v_loc)
-            };
-            prebound_vals[i] = Some(h);
-        }
+    for (i, step) in steps.iter().enumerate() {
+        let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
+            ValHandle::Trivial(step.val_expr)
+        } else {
+            let v_loc = b.push_local("ai_v");
+            outer_bindings.push((v_loc, step.val_expr));
+            ValHandle::Local(v_loc)
+        };
+        prebound_vals[i] = Some(h);
     }
 
     let mut cur_ok: Option<LocalId> = None;
@@ -1294,157 +1392,101 @@ fn lower_plan(
     }
     let final_ok = cur_ok.expect("guarded mode must have at least one guard");
 
-    // ------------------------------------------------------------- Mode 2: Single-`if`
-    if plan.all_values_pure {
-        let fast_branch = if plan.single_leaf_parent_only {
-            let lp = plan.shared_leaf_parents[0];
-            let mut acc = if plan.prov_is_nil[lp] {
-                b.push_val(ExprKind::Nil)
+    let fast_branch = if plan.single_leaf_parent_only {
+        let lp = plan.shared_leaf_parents[0];
+        let mut acc = if plan.prov_is_nil[lp] {
+            b.push_val(ExprKind::Nil)
+        } else {
+            let p = plan.node_parents[lp].unwrap();
+            let parent_expr = node_handles[p].unwrap().to_expr(b);
+            b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
+        };
+        for (i, _) in steps.iter().enumerate() {
+            let StepTarget::SharedLeafParent { leaf_key_expr, .. } = plan.step_targets[i] else {
+                unreachable!();
+            };
+            let val_expr = prebound_vals[i].unwrap().to_expr(b);
+            acc = b.call_assoc(acc, leaf_key_expr, val_expr);
+        }
+        let mut cur_child = acc;
+        for &u in plan.shared_ancestors.iter().rev() {
+            let (key_expr, _) = plan.children_order[u][0];
+            let anc = node_handles[u].unwrap().to_expr(b);
+            cur_child = b.call_assoc(anc, key_expr, cur_child);
+        }
+        cur_child
+    } else {
+        let mut fast_bindings: Vec<(LocalId, ExprId)> = Vec::new();
+        let mut leaf_parent_cur: Vec<Option<ValHandle>> = vec![None; plan.node_count];
+        for &lp in &plan.shared_leaf_parents {
+            if plan.prov_is_nil[lp] {
+                leaf_parent_cur[lp] = Some(ValHandle::Nil);
             } else {
                 let p = plan.node_parents[lp].unwrap();
                 let parent_expr = node_handles[p].unwrap().to_expr(b);
-                b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
-            };
-            for (i, _) in steps.iter().enumerate() {
-                let StepTarget::SharedLeafParent { leaf_key_expr, .. } = plan.step_targets[i]
-                else {
-                    unreachable!();
-                };
-                let val_expr = prebound_vals[i].unwrap().to_expr(b);
-                acc = b.call_assoc(acc, leaf_key_expr, val_expr);
+                let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap());
+                let loc = b.push_local("ai_lp");
+                fast_bindings.push((loc, get_call));
+                leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
             }
-            let mut cur_child = acc;
-            for &u in plan.shared_ancestors.iter().rev() {
-                let (key_expr, _) = plan.children_order[u][0];
-                let anc = node_handles[u].unwrap().to_expr(b);
-                cur_child = b.call_assoc(anc, key_expr, cur_child);
-            }
-            cur_child
-        } else {
-            let mut fast_bindings: Vec<(LocalId, ExprId)> = Vec::new();
-            let mut leaf_parent_cur: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-            for &lp in &plan.shared_leaf_parents {
-                if plan.prov_is_nil[lp] {
-                    leaf_parent_cur[lp] = Some(ValHandle::Nil);
-                } else {
-                    let p = plan.node_parents[lp].unwrap();
-                    let parent_expr = node_handles[p].unwrap().to_expr(b);
-                    let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap());
-                    let loc = b.push_local("ai_lp");
-                    fast_bindings.push((loc, get_call));
-                    leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
-                }
-            }
-
-            let mut child_results: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-            for (i, _) in steps.iter().enumerate() {
-                let val_h = prebound_vals[i].unwrap();
-                match &plan.step_targets[i] {
-                    StepTarget::SharedLeafParent { lp, leaf_key_expr } => {
-                        let cur_expr = leaf_parent_cur[*lp].unwrap().to_expr(b);
-                        let val_expr = val_h.to_expr(b);
-                        let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, val_expr);
-                        let loc = b.push_local("ai_lp");
-                        fast_bindings.push((loc, assoc_call));
-                        leaf_parent_cur[*lp] = Some(ValHandle::Local(loc));
-                    }
-                    StepTarget::DirectLeaf { leaf_u } => {
-                        child_results[*leaf_u] = Some(val_h);
-                    }
-                    StepTarget::Unshared {
-                        parent_sa,
-                        top_u,
-                        top_key_expr,
-                        suffix_keys,
-                    } => {
-                        let top_val = if plan.prov_is_nil[*parent_sa] {
-                            b.push_val(ExprKind::Nil)
-                        } else {
-                            let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
-                            b.call_get(parent_expr, *top_key_expr)
-                        };
-                        let val_expr = val_h.to_expr(b);
-                        let res = b.lower_unshared_suffix(top_val, suffix_keys, val_expr);
-                        let r_loc = b.push_local("ai_sub");
-                        fast_bindings.push((r_loc, res));
-                        child_results[*top_u] = Some(ValHandle::Local(r_loc));
-                    }
-                }
-            }
-
-            let fast_body =
-                build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results);
-            if fast_bindings.is_empty() {
-                fast_body
-            } else {
-                b.push_val(ExprKind::Let {
-                    bindings: fast_bindings,
-                    body: fast_body,
-                })
-            }
-        };
-
-        let mut slow_acc = root_handle.to_expr(b);
-        for (i, step) in steps.iter().enumerate() {
-            let val_expr = prebound_vals[i].unwrap().to_expr(b);
-            slow_acc = b.call_assoc_in(slow_acc, step.path_expr, val_expr);
         }
 
-        let ok_ref = b.local_ref(final_ok);
-        let body = b.if_expr(ok_ref, fast_branch, slow_acc);
-        return b.push_val(ExprKind::Let {
-            bindings: outer_bindings,
-            body,
-        });
-    }
+        let mut child_results: Vec<Option<ValHandle>> = vec![None; plan.node_count];
+        for (i, _) in steps.iter().enumerate() {
+            let val_h = prebound_vals[i].unwrap();
+            match &plan.step_targets[i] {
+                StepTarget::SharedLeafParent { lp, leaf_key_expr } => {
+                    let cur_expr = leaf_parent_cur[*lp].unwrap().to_expr(b);
+                    let val_expr = val_h.to_expr(b);
+                    let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, val_expr);
+                    let loc = b.push_local("ai_lp");
+                    fast_bindings.push((loc, assoc_call));
+                    leaf_parent_cur[*lp] = Some(ValHandle::Local(loc));
+                }
+                StepTarget::DirectLeaf { leaf_u } => {
+                    child_results[*leaf_u] = Some(val_h);
+                }
+                StepTarget::Unshared {
+                    parent_sa,
+                    top_u,
+                    top_key_expr,
+                    suffix_keys,
+                } => {
+                    let top_val = if plan.prov_is_nil[*parent_sa] {
+                        b.push_val(ExprKind::Nil)
+                    } else {
+                        let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
+                        b.call_get(parent_expr, *top_key_expr)
+                    };
+                    let val_expr = val_h.to_expr(b);
+                    let res = b.lower_unshared_suffix(top_val, suffix_keys, val_expr);
+                    let r_loc = b.push_local("ai_sub");
+                    fast_bindings.push((r_loc, res));
+                    child_results[*top_u] = Some(ValHandle::Local(r_loc));
+                }
+            }
+        }
 
-    // ------------------------------------------- Mode 3: Zero-duplication `ok`-threaded
-    debug_assert!(plan.single_leaf_parent_only);
-    let lp = plan.shared_leaf_parents[0];
-    let p = plan.node_parents[lp].unwrap();
-    let lp_init = if plan.prov_is_nil[lp] {
-        b.push_val(ExprKind::Nil)
-    } else {
-        let parent_expr = node_handles[p].unwrap().to_expr(b);
-        b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
-    };
-    let ok_ref = b.local_ref(final_ok);
-    let root_fallback = root_handle.to_expr(b);
-    let init_cur = b.if_expr(ok_ref, lp_init, root_fallback);
-    let mut cur_loc = b.push_local("ai_cur");
-    outer_bindings.push((cur_loc, init_cur));
-
-    for (i, step) in steps.iter().enumerate() {
-        let StepTarget::SharedLeafParent { leaf_key_expr, .. } = plan.step_targets[i] else {
-            unreachable!();
-        };
-        let val_h = if is_trivial_operand(b.program, b.index, step.val_expr) {
-            ValHandle::Trivial(step.val_expr)
+        let fast_body =
+            build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results);
+        if fast_bindings.is_empty() {
+            fast_body
         } else {
-            let v_loc = b.push_local("ai_v");
-            outer_bindings.push((v_loc, step.val_expr));
-            ValHandle::Local(v_loc)
-        };
-        let ok_ref = b.local_ref(final_ok);
-        let cur_fast = b.local_ref(cur_loc);
-        let val_fast = val_h.to_expr(b);
-        let fast_step = b.call_assoc(cur_fast, leaf_key_expr, val_fast);
-        let cur_slow = b.local_ref(cur_loc);
-        let val_slow = val_h.to_expr(b);
-        let slow_step = b.call_assoc_in(cur_slow, step.path_expr, val_slow);
-        let next_expr = b.if_expr(ok_ref, fast_step, slow_step);
-        let next_loc = b.push_local("ai_cur");
-        outer_bindings.push((next_loc, next_expr));
-        cur_loc = next_loc;
+            b.push_val(ExprKind::Let {
+                bindings: fast_bindings,
+                body: fast_body,
+            })
+        }
+    };
+
+    let mut slow_acc = root_handle.to_expr(b);
+    for (i, step) in steps.iter().enumerate() {
+        let val_expr = prebound_vals[i].unwrap().to_expr(b);
+        slow_acc = b.call_assoc_in(slow_acc, step.path_expr, val_expr);
     }
 
-    let mut leaf_parent_cur: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-    leaf_parent_cur[lp] = Some(ValHandle::Local(cur_loc));
-    let child_results: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-    let rebuild = build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results);
     let ok_ref = b.local_ref(final_ok);
-    let slow_final = b.local_ref(cur_loc);
-    let body = b.if_expr(ok_ref, rebuild, slow_final);
+    let body = b.if_expr(ok_ref, fast_branch, slow_acc);
     b.push_val(ExprKind::Let {
         bindings: outer_bindings,
         body,
@@ -1563,6 +1605,11 @@ fn plan_chain(
         paths.clear();
     };
 
+    let base_is_fresh = !matches!(
+        static_provenance(program, facts, index, base_expr, 4),
+        StaticProvenance::Unknown
+    );
+
     for (i, step) in steps.iter().enumerate() {
         let Some(path) = extract_literal_path(program, step.path_expr) else {
             flush(
@@ -1578,7 +1625,11 @@ fn plan_chain(
             continue;
         };
 
-        if trie.has_conflict(&path) {
+        let guarded_effect_barrier = i > group_start
+            && (group_start > 0 || !base_is_fresh)
+            && !is_pure_value_expr(program, facts, index, step.val_expr, 4);
+
+        if guarded_effect_barrier || trie.has_conflict(&path) {
             flush(
                 &mut segments,
                 &mut planned_groups,
@@ -1975,8 +2026,35 @@ mod tests {
     }
 
     #[test]
-    fn guarded_unknown_receiver_uses_single_key_guard_and_does_not_duplicate_effects() {
-        let js = emit_advanced_readable(
+    fn guarded_effectful_first_value_runs_before_guard_and_multi_effect_guarded_stays_unchanged() {
+        // Effectful first value + pure tail values: fuses safely by evaluating
+        // step 0's value BEFORE the guard and ancestor reads.
+        let js_first_eff = emit_advanced_readable(
+            r#"(def log (atom []))
+               (defn eff [tag v] (swap! log conj tag) v)
+               (defn update-first-eff [m]
+                 (-> m
+                     (assoc-in [:a :b :x] (eff :e1 1))
+                     (assoc-in [:a :b :y] 2)
+                     (assoc-in [:a :b :z] 3)))
+               [(update-first-eff {:a {:b {}}}) (update-first-eff nil)]"#,
+        );
+        assert!(js_first_eff.contains("rt$assocAncestorEligible1("));
+        assert!(!js_first_eff.contains("rt$assocAncestorEligibleN("));
+        assert_eq!(count_substr(&js_first_eff, "\"e1\""), 1);
+        let eff_pos = js_first_eff
+            .find("eff(")
+            .or_else(|| js_first_eff.find("\"e1\""))
+            .unwrap();
+        let guard_pos = js_first_eff.find("rt$assocAncestorEligible1(").unwrap();
+        assert!(
+            eff_pos < guard_pos,
+            "step 0 effectful value must evaluate before guard:\n{js_first_eff}"
+        );
+
+        // Unknown receiver with effectful tail values cannot prove ancestor
+        // storage stability across intervening effects: preserve original assoc-in.
+        let js_multi_eff = emit_advanced_readable(
             r#"(def log (atom []))
                (defn eff [tag v] (swap! log conj tag) v)
                (defn update-dyn [m]
@@ -1986,12 +2064,30 @@ mod tests {
                      (assoc-in [:a :b :z] (eff :e3 3))))
                [(update-dyn {:a {:b {}}}) (update-dyn nil)]"#,
         );
-        assert!(js.contains("rt$assocAncestorEligible1("));
-        assert!(!js.contains("rt$assocAncestorEligibleN("));
-        // Each effectful operand appears exactly once (no fallback body duplication).
-        assert_eq!(count_substr(&js, "\"e1\""), 1);
-        assert_eq!(count_substr(&js, "\"e2\""), 1);
-        assert_eq!(count_substr(&js, "\"e3\""), 1);
+        assert!(
+            !js_multi_eff.contains("assocAncestorEligible"),
+            "guarded chain with effectful tail values must not emit guard:\n{js_multi_eff}"
+        );
+        assert!(
+            js_multi_eff.contains("rt$assocIn("),
+            "guarded chain with effectful tail values must keep original assoc-in:\n{js_multi_eff}"
+        );
+
+        // Fresh unescaped literal map with multiple effectful values still
+        // fuses guardlessly because no effect can reach its storage.
+        let js_fresh_eff = emit_advanced_readable(
+            r#"(def log (atom []))
+               (defn eff [tag v] (swap! log conj tag) v)
+               (defn update-fresh []
+                 (-> {:a {:b {:w 0}}}
+                     (assoc-in [:a :b :x] (eff :e1 1))
+                     (assoc-in [:a :b :y] (eff :e2 2))
+                     (assoc-in [:a :b :z] (eff :e3 3))))
+               [(update-fresh) (update-fresh)]"#,
+        );
+        assert!(!js_fresh_eff.contains("assocAncestorEligible"));
+        assert!(!js_fresh_eff.contains("rt$assocIn("));
+        assert_eq!(count_substr(&js_fresh_eff, "rt$assocSite("), 5);
     }
 
     #[test]

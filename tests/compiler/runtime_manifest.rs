@@ -471,6 +471,12 @@ fn defined_members(body: &str, names: &[&'static str]) -> Vec<&'static str> {
 /// `mapValueAt` is the entry lookup of a map literal that only
 /// `Advanced` output reads (light-cljs-221, light-cljs-1034).
 const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
+    // Private-field brand and conditional cell branding for `:advanced`
+    // sibling `assoc-in` ancestor-eligibility guards (light-cljs-1273).
+    "assocMapBrand",
+    "KeywordCell.branded",
+    "ArrayMapCell.branded",
+    "HashMapCell.branded",
     "stamp",
     "hostExtEscaped",
     "hostExtEscaped.on",
@@ -954,6 +960,17 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
             // in the slice (e.g. 1-arity `filter` + 2-arity `remove`,
             // light-cljs-1205).
             vec![manifest.unit_of("filter").unwrap()]
+        } else if matches!(
+            unit.name,
+            "KeywordCell.branded" | "ArrayMapCell.branded" | "HashMapCell.branded"
+        ) {
+            // Unobservable private-field provenance branding is needed only
+            // when a guarded sibling `assoc-in` eligibility helper is kept
+            // (light-cljs-1273).
+            ["assocAncestorEligible1", "assocAncestorEligibleN"]
+                .into_iter()
+                .map(|name| manifest.unit_of(name).unwrap())
+                .collect()
         } else if unit.name == "MultiFn.tables" {
             // Multimethods keep their tables in their atoms where a unit other
             // than `addMethod` and `getMethod`, which this one fills in, reads
@@ -1144,9 +1161,10 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); `fnWithMeta.print`
     // (light-cljs-1217); `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222);
     // `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230);
-    // `VarCell.deref` (light-cljs-1223); and `MultiFn.apply`,
-    // `installMethods.apply` (light-cljs-1236).
-    assert_eq!(checked, 658);
+    // `VarCell.deref` (light-cljs-1223); `MultiFn.apply`,
+    // `installMethods.apply` (light-cljs-1236); and `KeywordCell.branded`,
+    // `ArrayMapCell.branded`, `HashMapCell.branded` (light-cljs-1273).
+    assert_eq!(checked, 661);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -2037,6 +2055,9 @@ fn units_assigning_a_binding_share_its_unit() {
     assert_eq!(
         shared,
         [
+            "ArrayMapCell <- ArrayMapCell.branded",
+            "HashMapCell <- HashMapCell.branded",
+            "KeywordCell <- KeywordCell.branded",
             "MapEntryType <- MapEntryType.lean",
             "MapEntryType <- MapEntryType.vector",
             "Var <- Var.ctor",
