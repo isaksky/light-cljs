@@ -1,0 +1,1526 @@
+//! Differential tests for persistent collection edits across optimization levels
+//! (`none`, `prepare`, `advanced`) for the `collection-edit-fusion` group
+//! (light-cljs-1264).
+//!
+//! Every hand-written and generated case runs inside an isolated case runner at
+//! `OptimizationLevel::None` (the ordinary oracle), `Prepare`, and `Advanced`,
+//! recording a canonical observation of:
+//! - values, counts, collection kinds/representations, and hash consistency
+//! - identity relationships (`identical?` on retained keys, values, snapshots)
+//! - metadata (`meta` on bases, retained snapshots, and results)
+//! - exact iteration order (`seq` entries, `keys`, `vals`, `reduce-kv`)
+//! - retained snapshots (verified untouched after further independent edits)
+//! - thrown errors (category, message, `ex-data`) and partial effect logs
+//! - source-order effect logs across operands, updaters, comparators and hooks
+//!
+//! Replay a single generated seed with `LIGHT_CLJS_EDIT_DIFF_SEED=<u64>`, or
+//! override the total seed count with `LIGHT_CLJS_EDIT_DIFF_COUNT=<n>`.
+use super::optimization::execute;
+use light_cljs::{
+    ApplicationOptions, MacroHost, OptimizationLevel, analyze_with_macros, parse,
+    prepare_application,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+const RESULT_PREFIX: &str = "__PCE_DIFF__ ";
+
+/// Shared ClojureScript observation and helper preamble used by every
+/// differential suite. Captures ordered map entries (not sorted), metadata,
+/// representation kinds, hash consistency, identity checks, effect logs, and
+/// thrown error categories/messages.
+const COMMON_PREAMBLE: &str = r#"
+(def *log* (atom []))
+(defn reset-log! [] (reset! *log* []))
+(defn log! [x] (swap! *log* conj x) x)
+(defn eff [tag v] (log! tag) v)
+
+(deftype CollideKey [id tag h]
+  IHash
+  (-hash [_] h)
+  IEquiv
+  (-equiv [_ other]
+    (and (instance? CollideKey other) (= id (.-id other)))))
+
+(deftype TraceKey [id tag h throw-hash? throw-equiv?]
+  IHash
+  (-hash [_]
+    (log! [:hash tag])
+    (when throw-hash? (throw (ex-info "hash-boom" {:tag tag :id id})))
+    h)
+  IEquiv
+  (-equiv [_ other]
+    (log! [:equiv tag (if (instance? TraceKey other) (.-tag other) other)])
+    (when throw-equiv? (throw (ex-info "equiv-boom" {:tag tag :id id})))
+    (and (instance? TraceKey other) (= id (.-id other)))))
+
+(defrecord EditRec [a b])
+
+(deftype CustomMap [inner tag]
+  ICounted
+  (-count [_] (count inner))
+  ILookup
+  (-lookup [_ k] (log! [:lookup tag k]) (get inner k))
+  (-lookup [_ k nf] (log! [:lookup tag k]) (get inner k nf))
+  IAssociative
+  (-contains-key? [_ k] (contains? inner k))
+  (-assoc [_ k v]
+    (log! [:custom-assoc tag k v])
+    (CustomMap. (assoc inner k v) tag))
+  IMap
+  (-dissoc [_ k]
+    (log! [:custom-dissoc tag k])
+    (CustomMap. (dissoc inner k) tag))
+  ICollection
+  (-conj [_ entry]
+    (log! [:custom-conj tag entry])
+    (CustomMap. (conj inner entry) tag))
+  ISeqable
+  (-seq [_] (seq inner))
+  IMeta
+  (-meta [_] (log! [:custom-meta tag]) (meta inner))
+  IWithMeta
+  (-with-meta [_ m] (CustomMap. (with-meta inner m) tag)))
+
+(defn obs-kind [x]
+  (cond
+    (nil? x) "nil"
+    (instance? CollideKey x) "collide-key"
+    (instance? TraceKey x) "trace-key"
+    (instance? CustomMap x) "custom-map"
+    (instance? PersistentArrayMap x) "array-map"
+    (instance? PersistentHashMap x) "hash-map"
+    (instance? PersistentTreeMap x) "tree-map"
+    (record? x) "record"
+    (map? x) "map"
+    (instance? Subvec x) "subvec"
+    (vector? x) "vector"
+    (set? x) "set"
+    (list? x) "list"
+    (seq? x) "seq"
+    (keyword? x) "keyword"
+    (symbol? x) "symbol"
+    (number? x) (cond
+                  (js/Number.isNaN x) "nan"
+                  (js/Object.is x -0.0) "neg-zero"
+                  :else "number")
+    (string? x) "string"
+    (boolean? x) "boolean"
+    :else "other"))
+
+(defn obs-val [x]
+  (let [k (obs-kind x)]
+    (case k
+      "nil" nil
+      "nan" #js ["nan"]
+      "neg-zero" #js ["neg-zero"]
+      ("number" "string" "boolean") x
+      "keyword" #js ["kw" (namespace x) (name x)]
+      "symbol" #js ["sym" (namespace x) (name x)]
+      "collide-key" #js ["ck" (.-id x) (.-tag x) (.-h x)]
+      "trace-key" #js ["tk" (.-id x) (.-tag x) (.-h x)]
+      "custom-map" #js ["custom-map" (.-tag x) (obs-val (.-inner x))]
+      ("array-map" "hash-map" "tree-map" "record" "map")
+      (let [entries (into [] (map (fn [e] #js [(obs-val (key e)) (obs-val (val e))])) (seq x))
+            ks (into [] (map obs-val) (keys x))
+            vs (into [] (map obs-val) (vals x))
+            rkv (let [acc (js/Array.)]
+                  (when (satisfies? IKVReduce x)
+                    (reduce-kv (fn [_ kk vv] (.push acc #js [(obs-val kk) (obs-val vv)]) nil) nil x))
+                  acc)
+            rebuilt (into {} (seq x))
+            hash-ok (= (hash x) (hash rebuilt))]
+        #js [k (count x) (obs-val (meta x)) hash-ok (into-array entries) (into-array ks) (into-array vs) rkv])
+      ("vector" "subvec")
+      (let [items (into [] (map obs-val) x)
+            hash-ok (= (hash x) (hash (vec x)))]
+        #js [k (count x) (obs-val (meta x)) hash-ok (into-array items)])
+      ("list" "seq")
+      #js [k (count x) (obs-val (meta x)) (into-array (into [] (map obs-val) x))]
+      "set"
+      #js [k (count x) (obs-val (meta x)) (into-array (into [] (map obs-val) (seq x)))]
+      #js ["other" (pr-str x)])))
+
+(defn obs-err [e]
+  (cond
+    (instance? ExceptionInfo e)
+    #js ["ex-info" (ex-message e) (obs-val (ex-data e))]
+    (instance? js/TypeError e) #js ["type-error" (.-message e)]
+    (instance? js/RangeError e) #js ["range-error" (.-message e)]
+    (instance? js/Error e) #js ["error" (.-message e)]
+    :else #js ["thrown" (obs-val e)]))
+
+(defn run-case [id f]
+  (reset-log!)
+  (let [outcome (try
+                  #js ["ok" (obs-val (f))]
+                  (catch :default e
+                    #js ["err" (obs-err e)]))
+        log-snapshot (obs-val @*log*)]
+    (js/console.log "__PCE_DIFF__" (js/JSON.stringify #js [id outcome log-snapshot]))))
+
+(defn hamt-of
+  "Build a PersistentHashMap of `n` keyword keys :k0 .. :k(n-1)."
+  [n]
+  (loop [i 0 m (hash-map)]
+    (if (< i n)
+      (recur (inc i) (assoc m (keyword (str "k" i)) i))
+      m)))
+
+(defn vec-of [n]
+  (loop [i 0 v []]
+    (if (< i n)
+      (recur (inc i) (conj v i))
+      v)))
+"#;
+
+struct DiffCase {
+    id: String,
+    body: String,
+}
+
+impl DiffCase {
+    fn new(id: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            body: body.into(),
+        }
+    }
+}
+
+fn compile_and_run_level(source: &str, level: OptimizationLevel) -> BTreeMap<String, String> {
+    let mut host = MacroHost::new();
+    let forms = parse(source).unwrap_or_else(|e| panic!("parse failed: {e}\n{source}"));
+    let program = analyze_with_macros(source, &forms, &mut host)
+        .unwrap_or_else(|e| panic!("analyze failed: {e}\n{source}"));
+    let prepared = prepare_application(&program, ApplicationOptions::new(level));
+    let js = prepared.emit_js();
+    let stdout = execute(&format!("{js};"));
+    let mut out = BTreeMap::new();
+    for line in stdout.lines() {
+        if let Some(payload) = line.strip_prefix(RESULT_PREFIX) {
+            let trimmed = payload.trim();
+            // Format is ["case-id", outcome, log]. Extract id cleanly.
+            let rest = trimmed
+                .strip_prefix("[\"")
+                .unwrap_or_else(|| panic!("malformed observation line: {trimmed}"));
+            let end_id = rest
+                .find('"')
+                .unwrap_or_else(|| panic!("missing case id end: {trimmed}"));
+            let id = rest[..end_id].to_owned();
+            let prev = out.insert(id.clone(), trimmed.to_owned());
+            assert!(prev.is_none(), "duplicate differential case id: {id}");
+        }
+    }
+    out
+}
+
+fn assert_differential_suite(
+    suite_name: &str,
+    extra_preamble: &str,
+    cases: &[DiffCase],
+) -> BTreeMap<String, String> {
+    let mut source = String::with_capacity(COMMON_PREAMBLE.len() + extra_preamble.len() + 4096);
+    source.push_str(COMMON_PREAMBLE);
+    source.push('\n');
+    source.push_str(extra_preamble);
+    source.push('\n');
+    for case in cases {
+        writeln!(source, "(run-case \"{}\" (fn [] {}))", case.id, case.body).unwrap();
+    }
+
+    let oracle = compile_and_run_level(&source, OptimizationLevel::None);
+    assert_eq!(
+        oracle.len(),
+        cases.len(),
+        "{suite_name}: oracle missed cases (got {}, expected {})",
+        oracle.len(),
+        cases.len()
+    );
+
+    for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
+        let actual = compile_and_run_level(&source, level);
+        assert_eq!(
+            actual.len(),
+            cases.len(),
+            "{suite_name}: {level} missed cases (got {}, expected {})",
+            actual.len(),
+            cases.len()
+        );
+        for case in cases {
+            let expected = &oracle[&case.id];
+            let got = &actual[&case.id];
+            assert_eq!(
+                got, expected,
+                "{suite_name} mismatch for case `{}` at {level} vs none\nsource:\n{}\nnone:   {expected}\n{level}: {got}",
+                case.id, case.body
+            );
+        }
+    }
+
+    oracle
+}
+
+// ---------------------------------------------------------------------------
+// 1. Token-free array-map copy differential tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn array_map_token_free_copy_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "amap-empty-and-nil-multi-assoc",
+            r#"(let [m0 (with-meta {} {:m 0})
+                     v1 (assoc m0 :a 1 :b 2 :c 3)
+                     c1 (-> m0 (assoc :a 1) (assoc :b 2) (assoc :c 3))
+                     n1 (assoc nil :a 1 :b 2 :c 3)
+                     n2 (-> nil (assoc :a 1) (assoc :b 2) (assoc :c 3))]
+                 (assert (instance? PersistentArrayMap v1))
+                 (assert (instance? PersistentArrayMap c1))
+                 (assert (= v1 c1 n1 n2))
+                 (assert (= (meta v1) {:m 0}))
+                 (assert (= (meta c1) {:m 0}))
+                 (assert (nil? (meta n1)))
+                 (assert (not (identical? m0 v1)))
+                 {:m0 m0 :v1 v1 :c1 c1 :n1 n1 :n2 n2})"#,
+        ),
+        DiffCase::new(
+            "amap-overwrite-key-identity-order-meta",
+            r#"(let [k1 (with-meta [1] {:orig true})
+                     k1-eq (with-meta [1] {:new true})
+                     k2 (CollideKey. :x :orig 77)
+                     k2-eq (CollideKey. :x :new 77)
+                     vobj #js {:v 1}
+                     base (with-meta (array-map k1 :v1 :mid 2 k2 :v2) {:tag :base})
+                     res-var (assoc base k1-eq :v1b k2-eq vobj :tail 9)
+                     res-chain (-> base (assoc k1-eq :v1b) (assoc k2-eq vobj) (assoc :tail 9))]
+                 (assert (instance? PersistentArrayMap res-var))
+                 (assert (instance? PersistentArrayMap res-chain))
+                 (assert (identical? k1 (key (find res-var k1-eq))))
+                 (assert (identical? k2 (key (find res-var k2-eq))))
+                 (assert (identical? k1 (key (find res-chain k1-eq))))
+                 (assert (identical? k2 (key (find res-chain k2-eq))))
+                 (assert (identical? vobj (get res-var k2-eq)))
+                 (assert (identical? vobj (get res-chain k2-eq)))
+                 (assert (= (meta res-var) {:tag :base}))
+                 (assert (= (meta res-chain) {:tag :base}))
+                 {:base base :var res-var :chain res-chain})"#,
+        ),
+        DiffCase::new(
+            "amap-repeated-keys-and-nil-keys",
+            r#"(let [base (with-meta {:a 1 nil :n0 :b 2} {:m :r})
+                     r1 (assoc base :a 10 :c 30 :a 100 nil :n1 :c 300)
+                     r2 (-> base (assoc :a 10) (assoc :c 30) (assoc :a 100) (assoc nil :n1) (assoc :c 300))
+                     r3 (assoc base :x nil :y false :z 0)]
+                 (assert (= r1 r2))
+                 (assert (= (vec (keys r1)) (vec (keys r2))))
+                 {:base base :r1 r1 :r2 r2 :r3 r3})"#,
+        ),
+        DiffCase::new(
+            "amap-stay-at-8-threshold",
+            r#"(let [m5 (with-meta {:a 1 :b 2 :c 3 :d 4 :e 5} {:at 5})
+                     m8-var (assoc m5 :f 6 :g 7 :h 8)
+                     m8-chain (-> m5 (assoc :f 6) (assoc :g 7) (assoc :h 8))
+                     m8-upd-var (assoc m8-var :a 11 :d 44 :h 88 :b 22)
+                     m8-upd-chain (-> m8-chain (assoc :a 11) (assoc :d 44) (assoc :h 88) (assoc :b 22))]
+                 (assert (instance? PersistentArrayMap m8-var))
+                 (assert (instance? PersistentArrayMap m8-chain))
+                 (assert (instance? PersistentArrayMap m8-upd-var))
+                 (assert (instance? PersistentArrayMap m8-upd-chain))
+                 {:m5 m5 :m8-var m8-var :m8-chain m8-chain :upd-var m8-upd-var :upd-chain m8-upd-chain})"#,
+        ),
+        DiffCase::new(
+            "amap-cross-8-permanently-and-temporarily",
+            r#"(let [m7 (with-meta {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7} {:at 7})
+                     p-var (assoc m7 :k8 8 :k9 9)
+                     p-chain (-> m7 (assoc :k8 8) (assoc :k9 9))
+                     ;; Temporarily cross 8 entries (7 -> 9 -> 7): must stay HAMT!
+                     temp-var (-> (assoc m7 :k8 8 :k9 9) (dissoc :k8 :k9))
+                     temp-chain (-> m7 (assoc :k8 8) (assoc :k9 9) (dissoc :k8) (dissoc :k9))
+                     ;; Also 8 keys + 1 existing + 1 new -> 9 keys (HAMT)
+                     m8 (assoc m7 :k8 8)
+                     m9-var (assoc m8 :k1 100 :k9 9)
+                     m9-chain (-> m8 (assoc :k1 100) (assoc :k9 9))]
+                 (assert (instance? PersistentArrayMap m7))
+                 (assert (instance? PersistentArrayMap m8))
+                 (assert (instance? PersistentHashMap p-var))
+                 (assert (instance? PersistentHashMap p-chain))
+                 (assert (instance? PersistentHashMap temp-var))
+                 (assert (instance? PersistentHashMap temp-chain))
+                 (assert (instance? PersistentHashMap m9-var))
+                 (assert (instance? PersistentHashMap m9-chain))
+                 {:m7 m7 :p-var p-var :p-chain p-chain
+                  :temp-var temp-var :temp-chain temp-chain
+                  :m9-var m9-var :m9-chain m9-chain})"#,
+        ),
+        DiffCase::new(
+            "amap-multi-dissoc-and-mixed-chains",
+            r#"(let [base (with-meta {:a 1 :b 2 :c 3 :d 4 :e 5 :f 6} {:tag :d})
+                     d1 (dissoc base :b :missing :e :b)
+                     d2 (-> base (dissoc :b) (dissoc :missing) (dissoc :e) (dissoc :b))
+                     d-empty (dissoc base :a :b :c :d :e :f)
+                     d-nil (dissoc nil :a :b)
+                     mixed (-> base
+                               (assoc :g 7)
+                               (dissoc :c)
+                               (update :a + 10)
+                               (assoc :b 20 :h 8)
+                               (dissoc :d :missing)
+                               (update :g (fnil inc 0)))]
+                 (assert (instance? PersistentArrayMap d1))
+                 (assert (instance? PersistentArrayMap d2))
+                 (assert (empty? d-empty))
+                 (assert (nil? d-nil))
+                 {:base base :d1 d1 :d2 d2 :d-empty d-empty :d-nil d-nil :mixed mixed})"#,
+        ),
+        DiffCase::new(
+            "amap-retained-snapshots-and-branching-edits",
+            r#"(let [base (with-meta {:a 1 :b 2 :c 3} {:v 0})
+                     s1 (assoc base :d 4 :e 5)
+                     s2 (assoc base :d 40 :f 60)
+                     s1b (assoc s1 :a 100 :g 7)
+                     s2b (dissoc (assoc s2 :b 200) :c)
+                     base2 (assoc base :a 999 :z 0)]
+                 (assert (= base {:a 1 :b 2 :c 3}))
+                 (assert (= s1 {:a 1 :b 2 :c 3 :d 4 :e 5}))
+                 (assert (= s2 {:a 1 :b 2 :c 3 :d 40 :f 60}))
+                 {:base base :s1 s1 :s2 s2 :s1b s1b :s2b s2b :base2 base2})"#,
+        ),
+        DiffCase::new(
+            "amap-public-constructor-and-numeric-edge-keys",
+            r#"(let [pub (PersistentArrayMap. {:pub true} 2 #js [:a 1 :b 2] nil)
+                     pub2 (assoc pub :c 3 :a 10)
+                     pub-chain (-> pub (assoc :c 3) (assoc :a 10))
+                     big-amap (array-map :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9)
+                     big-amap2 (assoc big-amap :k1 10 :k10 100)
+                     nums (assoc {0 :zero} -0.0 :neg-zero js/NaN :nan1 js/NaN :nan2)]
+                 {:pub pub :pub2 pub2 :pub-chain pub-chain
+                  :big-amap big-amap :big-amap2 big-amap2 :nums nums})"#,
+        ),
+        DiffCase::new(
+            "amap-let-bound-and-cond-chains",
+            r#"(let [base (with-meta {:a 1 :b 2} {:k :let})
+                     m1 (assoc base :c 3)
+                     m2 (assoc m1 :d 4)
+                     m3 (dissoc m2 :b)
+                     m4 (update m3 :a * 10)
+                     c-res (cond-> base
+                             (eff :p1 true) (assoc :x (eff :vx 10))
+                             (eff :p2 false) (assoc :y (eff :vy 20))
+                             (eff :p3 true) (update :a + (eff :va 5))
+                             (eff :p4 true) (dissoc (eff :dk :b)))]
+                 {:base base :m4 m4 :c-res c-res})"#,
+        ),
+        DiffCase::new(
+            "amap-promote-two-independent-hamts-and-reedit-all",
+            r#"(let [base (with-meta {:a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7} {:origin :amap})
+                     h1 (assoc base :h 8 :i 9 :j 10 :a 100)
+                     h2 (assoc base :h 80 :k 11 :l 12 :a 200)
+                     h1-chain (-> base (assoc :h 8) (assoc :i 9) (assoc :j 10) (assoc :a 100))
+                     base2 (assoc base :x 99)
+                     h1b (assoc h1 :a 101 :m 13 :n 14)
+                     h2b (assoc h2 :a 201 :o 15 :p 16)]
+                 (assert (instance? PersistentArrayMap base))
+                 (assert (instance? PersistentArrayMap base2))
+                 (assert (instance? PersistentHashMap h1))
+                 (assert (instance? PersistentHashMap h2))
+                 (assert (= h1 h1-chain))
+                 (assert (= (get base :a) 1))
+                 (assert (= (get h1 :a) 100))
+                 (assert (= (get h2 :a) 200))
+                 {:base base :h1 h1 :h2 h2 :h1-chain h1-chain :base2 base2 :h1b h1b :h2b h2b})"#,
+        ),
+        DiffCase::new(
+            "amap-unmetadata-fast-path-and-js-interop-opaque-source",
+            r#"(let [box #js {:m {:a 1 :b 2 :c 3}}
+                     opaque (.-m box)
+                     r-var (assoc opaque :d 4 :e 5 :a 10)
+                     r-chain (-> opaque (assoc :d 4) (assoc :e 5) (assoc :a 10))
+                     r-let (let [t1 (assoc opaque :d 4)
+                                 t2 (assoc t1 :e 5)]
+                             (assoc t2 :a 10))
+                     r-dissoc (dissoc r-var :b :e :missing)]
+                 (assert (nil? (meta r-var)))
+                 (assert (nil? (meta r-chain)))
+                 (assert (= r-var r-chain r-let))
+                 {:opaque opaque :r-var r-var :r-chain r-chain :r-let r-let :r-dissoc r-dissoc})"#,
+        ),
+    ];
+
+    assert_differential_suite("array_map_token_free_copy", "", &cases);
+}
+
+// ---------------------------------------------------------------------------
+// 2. HAMT batches & cross-batch mutation detection differential tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hamt_batch_and_cross_batch_isolation_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "hamt-bitmap-retain-base-and-two-derived-reedit-all",
+            r#"(let [base (with-meta (hamt-of 12) {:ver :base})
+                     h1 (assoc base :k0 100 :k5 500 :n1 1 :n2 2 :n3 3 :n4 4)
+                     h2 (assoc base :k0 200 :k5 555 :n1 11 :m1 10 :m2 20 :m3 30)
+                     ;; Re-edit base, h1 (twice independently), and h2 to detect any
+                     ;; leaked edit token or cross-batch node mutation.
+                     base2 (assoc base :k0 999 :b1 1 :b2 2 :k11 111)
+                     h1b (assoc h1 :k0 101 :n1 102 :n4 104 :x1 7 :x2 8)
+                     h1c (dissoc (assoc h1 :n2 222 :y1 9) :k3 :n3)
+                     h2b (assoc h2 :k0 201 :m1 210 :m3 230 :z1 5 :z2 6)]
+                 (assert (instance? PersistentHashMap base))
+                 (assert (instance? PersistentHashMap h1))
+                 (assert (instance? PersistentHashMap h2))
+                 (assert (= (get base :k0) 0))
+                 (assert (nil? (get base :n1)))
+                 (assert (nil? (get base :m1)))
+                 (assert (= (get h1 :k0) 100))
+                 (assert (= (get h1 :n1) 1))
+                 (assert (nil? (get h1 :m1)))
+                 (assert (= (get h2 :k0) 200))
+                 (assert (= (get h2 :n1) 11))
+                 (assert (= (get h2 :m1) 10))
+                 {:base base :h1 h1 :h2 h2 :base2 base2 :h1b h1b :h1c h1c :h2b h2b})"#,
+        ),
+        DiffCase::new(
+            "hamt-array-node-expansion-retain-base-and-two-derived",
+            r#"(let [base (with-meta (hamt-of 24) {:ver :arr-base})
+                     ;; Push past 16 children in root/subnodes in two independent batches
+                     h1 (assoc base :a1 1 :a2 2 :a3 3 :a4 4 :a5 5 :a6 6 :a7 7 :a8 8 :k1 111 :k12 1212)
+                     h2 (assoc base :a1 91 :b2 92 :b3 93 :b4 94 :b5 95 :b6 96 :b7 97 :b8 98 :k1 222 :k12 2424)
+                     base2 (assoc base :c1 31 :c2 32 :c3 33 :k0 -1)
+                     h1b (assoc h1 :a1 1001 :a8 1008 :d1 41 :d2 42)
+                     h2b (assoc h2 :a1 2001 :b8 2008 :e1 51 :e2 52)
+                     ;; Also verify chained form equals variadic form
+                     h1-chain (-> base (assoc :a1 1) (assoc :a2 2) (assoc :a3 3) (assoc :a4 4)
+                                       (assoc :a5 5) (assoc :a6 6) (assoc :a7 7) (assoc :a8 8)
+                                       (assoc :k1 111) (assoc :k12 1212))]
+                 (assert (= h1 h1-chain))
+                 (assert (= (count base) 24))
+                 (assert (= (count h1) 32))
+                 (assert (= (count h2) 32))
+                 {:base base :h1 h1 :h2 h2 :base2 base2 :h1b h1b :h2b h2b :h1-chain h1-chain})"#,
+        ),
+        DiffCase::new(
+            "hamt-deep-64-shared-paths-and-reedit",
+            r#"(let [base (with-meta (hamt-of 64) {:ver :deep64})
+                     h1 (assoc base :k2 200 :k18 1800 :k35 3500 :k63 6300 :k2 202 :extra1 1 :extra2 2)
+                     h2 (assoc base :k2 900 :k18 9800 :k35 9500 :k63 9300 :extra1 91 :extra3 3)
+                     base2 (assoc base :k2 -2 :k63 -63 :bnew 7)
+                     h1b (assoc h1 :k2 203 :extra2 20 :extra4 4)
+                     h2b (assoc h2 :k2 903 :extra3 30 :extra5 5)]
+                 (assert (= (get base :k2) 2))
+                 (assert (= (get h1 :k2) 202))
+                 (assert (= (get h2 :k2) 900))
+                 {:base base :h1 h1 :h2 h2 :base2 base2 :h1b h1b :h2b h2b})"#,
+        ),
+        DiffCase::new(
+            "hamt-collisions-key-identity-and-cross-batch-isolation",
+            r#"(let [c1a (CollideKey. :c1 :orig 42)
+                     c1b (CollideKey. :c1 :dup 42)
+                     c2a (CollideKey. :c2 :orig 42)
+                     c2b (CollideKey. :c2 :dup 42)
+                     c3 (CollideKey. :c3 :orig 42)
+                     c4 (CollideKey. :c4 :orig 42)
+                     d1 (CollideKey. :d1 :orig 99)
+                     d2 (CollideKey. :d2 :orig 99)
+                     base (with-meta (assoc (hamt-of 10) c1a :v1 c2a :v2 d1 :dv1) {:coll true})
+                     h1 (assoc base c1b :v1-h1 c3 :v3-h1 d2 :dv2-h1 :k0 100)
+                     h2 (assoc base c1b :v1-h2 c2b :v2-h2 c4 :v4-h2 d2 :dv2-h2 :k0 200)
+                     ;; Re-edit all three including same-value collision overwrite & dissoc
+                     base2 (assoc base c1b :v1 c3 :v3-base)
+                     h1b (assoc h1 c1b :v1-h1 c2b :v2-h1b c4 :v4-h1b)
+                     h2b (dissoc (assoc h2 c3 :v3-h2b) c2b)]
+                 (assert (identical? c1a (key (find h1 c1b))))
+                 (assert (identical? c1a (key (find h2 c1b))))
+                 (assert (identical? c2a (key (find h2 c2b))))
+                 (assert (= (get base c1a) :v1))
+                 (assert (= (get base c2a) :v2))
+                 (assert (nil? (get base c3)))
+                 (assert (= (get h1 c1a) :v1-h1))
+                 (assert (= (get h1 c3) :v3-h1))
+                 (assert (nil? (get h1 c4)))
+                 (assert (= (get h2 c1a) :v1-h2))
+                 (assert (= (get h2 c4) :v4-h2))
+                 {:base base :h1 h1 :h2 h2 :base2 base2 :h1b h1b :h2b h2b})"#,
+        ),
+        DiffCase::new(
+            "hamt-nil-key-present-and-absent-branches",
+            r#"(let [base-no-nil (with-meta (hamt-of 12) {:nil :absent})
+                     h1 (assoc base-no-nil nil :n1 :k1 10 nil :n1b :k2 20)
+                     h2 (assoc base-no-nil :k1 99 nil :n2 :k3 30)
+                     base-with-nil (assoc base-no-nil nil :orig)
+                     w1 (assoc base-with-nil :k0 1 nil :w1 :k4 40)
+                     w2 (dissoc (assoc base-with-nil nil :w2 :k0 2) nil)
+                     w1b (assoc w1 nil :w1b :k5 50)
+                     w2b (assoc w2 nil :w2b :k6 60)]
+                 (assert (not (contains? base-no-nil nil)))
+                 (assert (= (get base-with-nil nil) :orig))
+                 (assert (= (get h1 nil) :n1b))
+                 (assert (= (get h2 nil) :n2))
+                 (assert (= (get w1 nil) :w1))
+                 (assert (not (contains? w2 nil)))
+                 {:base-no-nil base-no-nil :h1 h1 :h2 h2
+                  :base-with-nil base-with-nil :w1 w1 :w2 w2 :w1b w1b :w2b w2b})"#,
+        ),
+        DiffCase::new(
+            "hamt-mid-batch-exception-preserves-base-and-derived",
+            r#"(let [base (hamt-of 16)
+                     h1 (assoc base :k0 10 :k1 20 :n1 1)
+                     tk-ok (TraceKey. :ok :ok 42 false false)
+                     tk-boom-hash (TraceKey. :bh :bh 42 true false)
+                     tk-col-base (TraceKey. :cb :cb 42 false false)
+                     tk-boom-eq (TraceKey. :be :be 42 false true)
+                     base-col (assoc base tk-col-base :init)
+                     e1 (try
+                          (assoc base :k0 99 tk-ok 1 tk-boom-hash 2 :k2 3)
+                          (catch :default e (obs-err e)))
+                     e2 (try
+                          (assoc base-col :k0 88 tk-boom-eq 2 :k3 4)
+                          (catch :default e (obs-err e)))
+                     ;; Edit base and h1 after failed batches
+                     base-after (assoc base :k0 777 :after 1)
+                     h1-after (assoc h1 :n1 999 :after 2)]
+                 (assert (= (get base :k0) 0))
+                 (assert (= (get h1 :k0) 10))
+                 (assert (= (get base-col tk-col-base) :init))
+                 {:e1 e1 :e2 e2 :base base :h1 h1 :base-col base-col
+                  :base-after base-after :h1-after h1-after})"#,
+        ),
+        DiffCase::new(
+            "hamt-reentrant-batch-during-equiv",
+            r#"(let [base (hamt-of 12)
+                     inner-holder (atom nil)
+                     base2 (assoc base (CollideKey. :r :base 555) :orig)
+                     reentrant-key
+                     (reify
+                       IHash
+                       (-hash [_] (log! :reentrant-hash) 555)
+                       IEquiv
+                       (-equiv [_ other]
+                         (log! :reentrant-equiv)
+                         (when (nil? @inner-holder)
+                           (reset! inner-holder
+                             (assoc base2 :k0 777 :k1 888 :r-in1 1 :r-in2 2)))
+                         (and (instance? CollideKey other) (= :r (.-id other)))))
+                     outer (assoc base2 :k0 111 reentrant-key :outer-v :k2 222 :r-out 3)
+                     inner @inner-holder
+                     ;; Re-edit base2, inner, and outer to confirm zero shared-token leakage
+                     outer2 (assoc outer :k0 112 :r-out2 4)
+                     inner2 (assoc inner :k0 778 :r-in3 5)]
+                 (assert (= (get base2 :k0) 0))
+                 (assert (= (get inner :k0) 777))
+                 (assert (= (get outer :k0) 111))
+                 {:base2 base2 :inner inner :outer outer :outer2 outer2 :inner2 inner2})"#,
+        ),
+        DiffCase::new(
+            "hamt-chained-and-let-retain-base-and-two-derived-reedit-all",
+            r#"(let [base (hamt-of 18)
+                     h1 (-> base (assoc :k0 100) (assoc :k7 700) (assoc :n1 1) (assoc :n2 2) (assoc :n3 3))
+                     h2 (let [t1 (assoc base :k0 200)
+                              t2 (assoc t1 :k7 777)
+                              t3 (assoc t2 :n1 11)]
+                          (assoc t3 :m1 10 :m2 20))
+                     base2 (-> base (assoc :k0 999) (assoc :b1 1) (assoc :b2 2))
+                     h1b (-> h1 (assoc :k0 101) (assoc :n1 102) (assoc :x1 7))
+                     h2b (-> h2 (assoc :k0 201) (assoc :m1 210) (assoc :z1 5))]
+                 (assert (= (get base :k0) 0))
+                 (assert (= (get h1 :k0) 100))
+                 (assert (= (get h2 :k0) 200))
+                 {:base base :h1 h1 :h2 h2 :base2 base2 :h1b h1b :h2b h2b})"#,
+        ),
+        DiffCase::new(
+            "hamt-public-constructor",
+            r#"(let [src (hamt-of 10)
+                     pub (PersistentHashMap. {:pub-hm true} (count src) (.-root src) false nil nil)
+                     h1 (assoc pub :k0 99 :n1 1 :n2 2)
+                     h2 (assoc pub :k0 88 :n3 3 :n4 4)]
+                 {:pub pub :h1 h1 :h2 h2})"#,
+        ),
+    ];
+
+    assert_differential_suite("hamt_batch_isolation", "", &cases);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Handwritten variadics vs nested calls with effectful later operands
+// ---------------------------------------------------------------------------
+
+#[test]
+fn handwritten_variadic_vs_nested_effect_order_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "assoc-custom-target-variadic-vs-nested-effects",
+            r#"(let [run-var (fn []
+                               (reset-log!)
+                               (let [cm (CustomMap. {:a 1} :cm)
+                                     res (assoc (eff :t cm) (eff :k1 :b) (eff :v1 2) (eff :k2 :c) (eff :v2 3))]
+                                 {:res res :log @*log*}))
+                     run-nest (fn []
+                                (reset-log!)
+                                (let [cm (CustomMap. {:a 1} :cm)
+                                      res (assoc (assoc (eff :t cm) (eff :k1 :b) (eff :v1 2)) (eff :k2 :c) (eff :v2 3))]
+                                  {:res res :log @*log*}))
+                     r-var (run-var)
+                     r-nest (run-nest)]
+                 ;; Variadic evaluates all operands before first -assoc;
+                 ;; nested evaluates first -assoc before second pair's operands!
+                 (assert (= (:log r-var) [:t :k1 :v1 :k2 :v2 [:custom-assoc :cm :b 2] [:custom-assoc :cm :c 3]]))
+                 (assert (= (:log r-nest) [:t :k1 :v1 [:custom-assoc :cm :b 2] :k2 :v2 [:custom-assoc :cm :c 3]]))
+                 (reset-log!)
+                 {:var r-var :nest r-nest})"#,
+        ),
+        DiffCase::new(
+            "assoc-invalid-target-throwing-later-operand-variadic-vs-nested",
+            r#"(let [run-var (fn []
+                               (reset-log!)
+                               (let [out (try
+                                           [:ok (assoc (eff :t 42)
+                                                       (eff :k1 :a) (eff :v1 1)
+                                                       (eff :k2 :b) (do (log! :v2-throw) (throw (ex-info "later-operand" {:at :v2}))))]
+                                           (catch :default e [:err (obs-err e)]))]
+                                 {:out out :log @*log*}))
+                     run-nest (fn []
+                                (reset-log!)
+                                (let [out (try
+                                            [:ok (assoc (assoc (eff :t 42) (eff :k1 :a) (eff :v1 1))
+                                                        (eff :k2 :b) (do (log! :v2-throw) (throw (ex-info "later-operand" {:at :v2}))))]
+                                            (catch :default e [:err (obs-err e)]))]
+                                  {:out out :log @*log*}))
+                     r-var (run-var)
+                     r-nest (run-nest)]
+                 ;; Variadic throws later-operand BEFORE assoc sees 42;
+                 ;; nested throws assoc-on-42 BEFORE :k2 / :v2 run!
+                 (assert (= (first (:out r-var)) :err))
+                 (assert (= (aget (second (:out r-var)) 0) "ex-info"))
+                 (assert (= (:log r-var) [:t :k1 :v1 :k2 :v2-throw]))
+                 (assert (= (first (:out r-nest)) :err))
+                 (assert (= (aget (second (:out r-nest)) 0) "error"))
+                 (assert (= (:log r-nest) [:t :k1 :v1]))
+                 (reset-log!)
+                 {:var r-var :nest r-nest})"#,
+        ),
+        DiffCase::new(
+            "assoc-trace-key-and-throwing-later-operand",
+            r#"(let [base (hamt-of 10)
+                     tk (TraceKey. :tk :tk1 123 false false)
+                     run-var (fn []
+                               (reset-log!)
+                               (let [out (try
+                                           [:ok (assoc (eff :m base) (eff :k1 tk) (eff :v1 1)
+                                                       (eff :k2 :b) (do (log! :boom) (throw (ex-info "v2-boom" {}))))]
+                                           (catch :default e [:err (obs-err e)]))]
+                                 {:out out :log @*log*}))
+                     run-nest (fn []
+                                (reset-log!)
+                                (let [out (try
+                                            [:ok (assoc (assoc (eff :m base) (eff :k1 tk) (eff :v1 1))
+                                                        (eff :k2 :b) (do (log! :boom) (throw (ex-info "v2-boom" {}))))]
+                                            (catch :default e [:err (obs-err e)]))]
+                                  {:out out :log @*log*}))
+                     r-var (run-var)
+                     r-nest (run-nest)]
+                 ;; In variadic, :boom throws before tk's -hash runs; in nested, tk's -hash runs before :k2/:boom!
+                 (assert (= (:log r-var) [:m :k1 :v1 :k2 :boom]))
+                 (assert (= (:log r-nest) [:m :k1 :v1 [:hash :tk1] :k2 :boom]))
+                 (reset-log!)
+                 {:var r-var :nest r-nest})"#,
+        ),
+        DiffCase::new(
+            "dissoc-and-conj-variadic-vs-nested-effects",
+            r#"(let [run-d-var (fn []
+                                 (reset-log!)
+                                 (let [cm (CustomMap. {:a 1 :b 2 :c 3} :d)
+                                       res (dissoc (eff :m cm) (eff :k1 :a) (eff :k2 :b))]
+                                   {:res res :log @*log*}))
+                     run-d-nest (fn []
+                                  (reset-log!)
+                                  (let [cm (CustomMap. {:a 1 :b 2 :c 3} :d)
+                                        res (dissoc (dissoc (eff :m cm) (eff :k1 :a)) (eff :k2 :b))]
+                                    {:res res :log @*log*}))
+                     run-c-var (fn []
+                                 (reset-log!)
+                                 (let [cm (CustomMap. {} :c)
+                                       res (conj (eff :m cm) (eff :e1 [:a 1]) (eff :e2 [:b 2]))]
+                                   {:res res :log @*log*}))
+                     run-c-nest (fn []
+                                  (reset-log!)
+                                  (let [cm (CustomMap. {} :c)
+                                        res (conj (conj (eff :m cm) (eff :e1 [:a 1])) (eff :e2 [:b 2]))]
+                                    {:res res :log @*log*}))
+                     dv (run-d-var) dn (run-d-nest)
+                     cv (run-c-var) cn (run-c-nest)]
+                 (assert (= (:log dv) [:m :k1 :k2 [:custom-dissoc :d :a] [:custom-dissoc :d :b]]))
+                 (assert (= (:log dn) [:m :k1 [:custom-dissoc :d :a] :k2 [:custom-dissoc :d :b]]))
+                 (assert (= (:log cv) [:m :e1 :e2 [:custom-conj :c [:a 1]] [:custom-conj :c [:b 2]]]))
+                 (assert (= (:log cn) [:m :e1 [:custom-conj :c [:a 1]] :e2 [:custom-conj :c [:b 2]]]))
+                 (reset-log!)
+                 {:dv dv :dn dn :cv cv :cn cn})"#,
+        ),
+        DiffCase::new(
+            "imeta-and-stateful-updater-interleaved-effects",
+            r#"(let [state (atom 1)
+                     sm (specify! {:a 1}
+                          IMeta (-meta [_] (log! [:meta @state]) {:s @state}))
+                     res-nest (-> sm
+                                  (assoc :b (do (swap! state inc) (eff :b @state)))
+                                  (assoc :c (do (swap! state inc) (eff :c @state))))
+                     st2 (atom 10)
+                     upd-res (-> {:a 1 :b 2}
+                                 (update :a (fn [x] (log! [:u1 @st2]) (+ x @st2)))
+                                 (assoc :b (do (swap! st2 + 5) (eff :b2 @st2)))
+                                 (update :a (fn [x] (log! [:u2 @st2]) (+ x @st2))))]
+                 {:res-nest res-nest :upd-res upd-res})"#,
+        ),
+        DiffCase::new(
+            "pure-variadic-vs-nested-equivalence-and-odd-arity-assoc",
+            r#"(let [am (with-meta {:a 1 :b 2} {:p :am})
+                     hm (with-meta (hamt-of 14) {:p :hm})
+                     v (with-meta [1 2 3] {:p :v})
+                     am-v (assoc am :c 3 :d 4 :a 10)
+                     am-n (-> am (assoc :c 3) (assoc :d 4) (assoc :a 10))
+                     hm-v (assoc hm :k0 99 :n1 1 :n2 2 :k13 130)
+                     hm-n (-> hm (assoc :k0 99) (assoc :n1 1) (assoc :n2 2) (assoc :k13 130))
+                     v-v (conj v 4 5 6)
+                     v-n (-> v (conj 4) (conj 5) (conj 6))
+                     odd-am (assoc am :c 3 :trailing)
+                     odd-hm (assoc hm :n1 1 :trailing)]
+                 (assert (= am-v am-n))
+                 (assert (= (vec (keys am-v)) (vec (keys am-n))))
+                 (assert (= hm-v hm-n))
+                 (assert (= v-v v-n))
+                 (assert (contains? odd-am :trailing))
+                 (assert (nil? (:trailing odd-am)))
+                 (assert (contains? odd-hm :trailing))
+                 (assert (nil? (:trailing odd-hm)))
+                 {:am-v am-v :am-n am-n :hm-v hm-v :hm-n hm-n :v-v v-v :v-n v-n
+                  :odd-am odd-am :odd-hm odd-hm})"#,
+        ),
+    ];
+
+    assert_differential_suite("variadic_vs_nested_effect_order", "", &cases);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Overrides, custom collections, vectors, assoc-in, and cond-> differential tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn overrides_custom_collections_vectors_and_paths_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "local-shadowing-core-edit-fns",
+            r#"(let [assoc (fn [m & kvs] (log! [:shadow-assoc kvs]) (conj (vec m) [:a kvs]))
+                     dissoc (fn [m & ks] (log! [:shadow-dissoc ks]) (conj (vec m) [:d ks]))
+                     conj (fn [c & xs] (log! [:shadow-conj xs]) (into (vec c) xs))
+                     update (fn [m k f & args] (log! [:shadow-update k]) [m k (apply f 0 args)])]
+                 {:a (assoc [] :k 1 :k2 2)
+                  :an (-> [] (assoc :k 1) (assoc :k2 2))
+                  :d (dissoc [] :x :y)
+                  :c (conj [] 1 2 3)
+                  :u (update {:a 1} :a + 5)})"#,
+        ),
+        DiffCase::new(
+            "defrecord-fixed-extra-dissoc-demote-and-meta",
+            r#"(let [r (with-meta (->EditRec 1 2) {:rec true})
+                     r1 (assoc r :a 10 :c 30 :d 40)
+                     r2 (-> r (assoc :a 10) (assoc :c 30) (assoc :d 40))
+                     r-dissoc-extra (dissoc r1 :c :missing)
+                     r-dissoc-fixed (dissoc r1 :a :c)]
+                 (assert (record? r1))
+                 (assert (record? r2))
+                 (assert (record? r-dissoc-extra))
+                 (assert (not (record? r-dissoc-fixed)))
+                 (assert (map? r-dissoc-fixed))
+                 (assert (= (meta r1) {:rec true}))
+                 (assert (= (meta r-dissoc-fixed) {:rec true}))
+                 {:r r :r1 r1 :r2 r2 :extra r-dissoc-extra :fixed r-dissoc-fixed})"#,
+        ),
+        DiffCase::new(
+            "reify-and-specify-custom-dispatch",
+            r#"(let [rf (reify
+                          IAssociative
+                          (-assoc [_ k v] (log! [:reify-assoc k v]) {:k k :v v})
+                          IMap
+                          (-dissoc [_ k] (log! [:reify-dissoc k]) {:dropped k})
+                          ICollection
+                          (-conj [_ x] (log! [:reify-conj x]) [x]))
+                     r-a (assoc rf :x 1 :y 2)
+                     r-d (dissoc rf :x)
+                     r-c (conj rf 9 10)
+                     sm (specify! {:a 1 :b 2}
+                          IAssociative
+                          (-assoc [this k v] (log! [:sp-assoc k v]) (assoc {:base true} k v)))
+                     sv (specify! [1 2]
+                          ICollection
+                          (-conj [_ x] (log! [:sp-conj x]) [x]))
+                     sm-res (assoc sm :c 3 :d 4)
+                     sv-res (conj sv 3 4)]
+                 {:r-a r-a :r-d r-d :r-c r-c :sm-res sm-res :sv-res sv-res})"#,
+        ),
+        DiffCase::new(
+            "sorted-map-and-comparator-effects",
+            r#"(let [cmp (fn [a b]
+                           (log! [:cmp a b])
+                           (when (or (= a :boom) (= b :boom))
+                             (throw (ex-info "cmp-boom" {:a a :b b})))
+                           (compare b a))
+                     sm0 (with-meta (sorted-map-by cmp :b 2 :a 1) {:sorted true})
+                     sm1 (assoc sm0 :d 4 :c 3 :a 10)
+                     sm2 (-> sm0 (assoc :d 4) (assoc :c 3) (assoc :a 10))
+                     sm3 (dissoc sm1 :b :missing)
+                     err (try (assoc sm0 :e 5 :boom 9 :f 6)
+                              (catch :default e (obs-err e)))]
+                 (assert (instance? PersistentTreeMap sm1))
+                 (assert (= (vec (keys sm1)) [:d :c :b :a]))
+                 (assert (= (vec (keys sm2)) [:d :c :b :a]))
+                 {:sm0 sm0 :sm1 sm1 :sm2 sm2 :sm3 sm3 :err err})"#,
+        ),
+        DiffCase::new(
+            "vector-conj-assoc-thresholds-subvec-and-snapshots",
+            r#"(let [v0 (with-meta [0 1 2] {:v :small})
+                     v-var (conj v0 3 4 5 6)
+                     v-chain (-> v0 (conj 3) (conj 4) (conj 5) (conj 6))
+                     ;; Crossing 32-element tail boundary
+                     v30 (with-meta (vec-of 30) {:v 30})
+                     v35-var (conj v30 30 31 32 33 34)
+                     v35-chain (-> v30 (conj 30) (conj 31) (conj 32) (conj 33) (conj 34))
+                     v35-alt (conj v30 99 98 97 96)
+                     ;; Re-edit v30 and v35-var independently
+                     v30-re (conj v30 -1 -2 -3)
+                     v35-re (conj v35-var 35 36)
+                     ;; Crossing shift-growth boundary (1056 = 32 + 32*32)
+                     v1054 (vec-of 1054)
+                     v1058 (conj v1054 1054 1055 1056 1057)
+                     ;; Vector assoc across trie, tail, append-at-count, and OOB/type errors
+                     va (assoc v35-var 0 :zero 31 :t31 34 :t34 35 :appended)
+                     va-chain (-> v35-var (assoc 0 :zero) (assoc 31 :t31) (assoc 34 :t34) (assoc 35 :appended))
+                     va-oob (try (assoc v0 0 :ok 99 :oob) (catch :default e (obs-err e)))
+                     va-badk (try (assoc v0 :not-num 1) (catch :default e (obs-err e)))
+                     ;; Subvec conj & assoc
+                     sv (subvec v35-var 5 10)
+                     sv-c (conj sv :a :b)
+                     sv-a (assoc sv 0 :first 5 :end)
+                     sv-oob (try (assoc sv 6 :oob) (catch :default e (obs-err e)))]
+                 (assert (= v-var v-chain))
+                 (assert (= v35-var v35-chain))
+                 (assert (= (count v30) 30))
+                 (assert (= (count v1058) 1058))
+                 (assert (= (nth v1058 1057) 1057))
+                 (assert (= va va-chain))
+                 {:v0 v0 :v-var v-var :v-chain v-chain
+                  :v30 v30 :v35-var v35-var :v35-alt v35-alt :v30-re v30-re :v35-re v35-re
+                  :v1058-tail [(count v1058) (nth v1058 0) (nth v1058 1055) (nth v1058 1057)]
+                  :va va :va-oob va-oob :va-badk va-badk
+                  :sv sv :sv-c sv-c :sv-a sv-a :sv-oob sv-oob})"#,
+        ),
+        DiffCase::new(
+            "assoc-in-sibling-paths-and-non-associative-error",
+            r#"(let [base (with-meta {:a (with-meta {:b {:x 1} :c {:w 0}} {:ab true}) :v [10 20] :r (->EditRec 1 2)} {:root true})
+                     r1 (-> base
+                            (assoc-in [:a :b :y] 2)
+                            (assoc-in [:a :b :z] 3)
+                            (assoc-in [:a :c :q] 4)
+                            (update-in [:a :b :x] + 10)
+                            (assoc-in [:v 1] 200)
+                            (assoc-in [:r :a] 99)
+                            (assoc-in [:missing :deep :leaf] :ok))
+                     r2 (assoc-in base [:a :b :y] 200)
+                     nil-path (assoc-in nil [:p :q :r] 42)
+                     bad-path (try (assoc-in {:a 42} [:a :b] 1) (catch :default e (obs-err e)))]
+                 (assert (= (get-in base [:a :b :x]) 1))
+                 (assert (nil? (get-in base [:a :b :y])))
+                 (assert (= (meta r1) {:root true}))
+                 {:base base :r1 r1 :r2 r2 :nil-path nil-path :bad-path bad-path})"#,
+        ),
+        DiffCase::new(
+            "cond-arrow-and-other-collections-conj",
+            r#"(let [base (with-meta {:a 1} {:c 1})
+                     c1 (cond-> base
+                          (eff :c1 true) (assoc :b (eff :b1 2))
+                          (eff :c2 false) (assoc :bad (eff :never 99))
+                          (eff :c3 true) (assoc :c (eff :c3v 3) :d (eff :d3v 4))
+                          (eff :c4 true) (update :a + (eff :a4 10)))
+                     c-err (try
+                             (cond-> base
+                               (eff :e1 true) (assoc :b 2)
+                               (do (log! :e2-throw) (throw (ex-info "pred-boom" {}))) (assoc :c 3))
+                             (catch :default e (obs-err e)))
+                     s1 (conj (with-meta #{:a :b} {:s true}) :c :d :a)
+                     s2 (-> (with-meta #{:a :b} {:s true}) (conj :c) (conj :d) (conj :a))
+                     ts1 (conj (sorted-set 3 1) 2 4 1)
+                     l1 (conj (with-meta '(1 2) {:l true}) 3 4)
+                     l2 (-> (with-meta '(1 2) {:l true}) (conj 3) (conj 4))
+                     q1 (conj (.-EMPTY PersistentQueue) :x :y :z)]
+                 (assert (= s1 s2))
+                 (assert (= l1 l2))
+                 {:base base :c1 c1 :c-err c-err :s1 s1 :ts1 ts1 :l1 l1 :q1 (vec q1)})"#,
+        ),
+    ];
+
+    assert_differential_suite("overrides_custom_vectors_paths", "", &cases);
+}
+
+#[test]
+fn protocol_extend_type_on_builtin_collections_differential() {
+    // Kept in isolated programs so extending builtin prototypes does not
+    // pollute the non-extended differential suites above.
+    let ext_assoc_preamble = r#"
+(extend-type PersistentArrayMap
+  IAssociative
+  (-assoc [m k v]
+    (log! [:ext-am-assoc k v])
+    (hash-map :intercepted true :k k :v v :prev-count (count m))))
+(extend-type PersistentVector
+  ICollection
+  (-conj [v x]
+    (log! [:ext-vec-conj x])
+    (list :intercepted x (count v))))
+"#;
+    let ext_assoc_cases = vec![DiffCase::new(
+        "extend-type-iassociative-on-array-map-variadic-and-nested",
+        r#"(let [r-var (assoc (eff :m {:a 1}) (eff :k1 :b) (eff :v1 2) (eff :k2 :c) (eff :v2 3))
+                     r-nest (-> (eff :m2 {:a 1}) (assoc (eff :k3 :b) (eff :v3 2)) (assoc (eff :k4 :c) (eff :v4 3)))
+                     v-var (conj (eff :v [1 2]) (eff :x1 3) (eff :x2 4))
+                     v-nest (-> (eff :v2 [1 2]) (conj (eff :x3 3)) (conj (eff :x4 4)))]
+                 {:r-var r-var :r-nest r-nest :v-var v-var :v-nest v-nest})"#,
+    )];
+    assert_differential_suite(
+        "extend_type_builtin_iassociative",
+        ext_assoc_preamble,
+        &ext_assoc_cases,
+    );
+
+    let ext_imeta_preamble = r#"
+(extend-type PersistentArrayMap
+  IMeta
+  (-meta [_] (log! :ext-am-meta) [:ext-am-meta]))
+(extend-type PersistentHashMap
+  IMeta
+  (-meta [_] (log! :ext-hm-meta) [:ext-hm-meta]))
+"#;
+    let ext_imeta_cases = vec![DiffCase::new(
+        "extend-type-imeta-on-maps-variadic-and-nested",
+        r#"(let [am {:a 1 :b 2}
+                     hm (hamt-of 10)
+                     am-v (assoc am :c 3 :d 4)
+                     am-n (-> am (assoc :c 3) (assoc :d 4))
+                     am-d (dissoc am :a :b)
+                     hm-v (assoc hm :n1 1 :n2 2)
+                     hm-n (-> hm (assoc :n1 1) (assoc :n2 2))]
+                 {:am-v am-v :am-n am-n :am-d am-d :hm-v hm-v :hm-n hm-n})"#,
+    )];
+    assert_differential_suite(
+        "extend_type_builtin_imeta",
+        ext_imeta_preamble,
+        &ext_imeta_cases,
+    );
+
+    let ext_nil_preamble = r#"
+(extend-type nil
+  IAssociative
+  (-assoc [_ k v] (log! [:nil-assoc k v]) {:from-nil k :val v}))
+"#;
+    let ext_nil_cases = vec![DiffCase::new(
+        "extend-type-nil-iassociative",
+        r#"(let [n-var (assoc (eff :n nil) (eff :k1 :a) (eff :v1 1) (eff :k2 :b) (eff :v2 2))
+                 n-nest (-> (eff :n2 nil) (assoc (eff :k3 :a) (eff :v3 1)) (assoc (eff :k4 :b) (eff :v4 2)))]
+             {:n-var n-var :n-nest n-nest})"#,
+    )];
+    assert_differential_suite("extend_type_nil", ext_nil_preamble, &ext_nil_cases);
+}
+
+#[test]
+fn pure_edits_without_public_constructor_references_differential() {
+    // Runs without referencing PersistentArrayMap/PersistentHashMap/PersistentVector
+    // constructors in source so normal non-constructor fast paths and runtime
+    // slicing are exercised directly across none, prepare, and advanced.
+    let source = r#"
+(defn run []
+  (let [am0 {:a 1 :b 2}
+        am1 (assoc am0 :c 3 :d 4 :a 10)
+        am2 (-> am0 (assoc :c 3) (assoc :d 4) (assoc :a 10))
+        am-let (let [t1 (assoc am0 :c 3)
+                     t2 (assoc t1 :d 4)
+                     t3 (dissoc t2 :b)]
+                 (update t3 :a + 100))
+        am7 {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7}
+        hm1 (assoc am7 :k8 8 :k9 9 :k10 10 :k11 11)
+        hm2 (assoc hm1 :k1 100 :k2 200 :n1 1 :n2 2)
+        hm3 (assoc hm1 :k1 900 :k2 800 :m1 9 :m2 8)
+        hm2b (assoc hm2 :k1 101 :n3 3)
+        hm3b (assoc hm3 :k1 901 :m3 7)
+        v0 [1 2 3]
+        v1 (conj v0 4 5 6)
+        v2 (-> v0 (conj 4) (conj 5) (conj 6))
+        ni (assoc-in {:a {:b {:x 1}}} [:a :b :y] 2)
+        ni2 (-> {:a {:b {:x 1}}} (assoc-in [:a :b :y] 2) (assoc-in [:a :b :z] 3))]
+    (assert (= am1 am2))
+    (assert (= v1 v2))
+    (assert (= (get hm1 :k1) 1))
+    (assert (= (get hm2 :k1) 100))
+    (assert (= (get hm3 :k1) 900))
+    (js/console.log "__PCE_DIFF__"
+      (js/JSON.stringify
+        #js ["pure-no-ctors"
+             (pr-str [am0 am1 am2 am-let (vec (keys am1))
+                      (count hm1) (get hm1 :k1) (get hm2 :k1) (get hm3 :k1)
+                      (get hm2b :k1) (get hm3b :k1) (count hm2b) (count hm3b)
+                      v0 v1 v2 ni ni2])]))))
+(run)
+"#;
+    let oracle = compile_and_run_level(source, OptimizationLevel::None);
+    assert_eq!(oracle.len(), 1);
+    for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
+        let actual = compile_and_run_level(source, level);
+        assert_eq!(actual, oracle, "pure_no_ctors mismatch at {level}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deterministic generated differential suite
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+    fn chance(&mut self, num: usize, den: usize) -> bool {
+        self.range(den) < num
+    }
+}
+
+const KEY_POOL: [&str; 16] = [
+    ":a",
+    ":b",
+    ":c",
+    ":d",
+    ":e",
+    ":f",
+    ":g",
+    ":h",
+    ":i",
+    ":j",
+    ":k0",
+    ":k1",
+    ":k5",
+    "nil",
+    "(CollideKey. :ck1 :g1 42)",
+    "(CollideKey. :ck2 :g2 42)",
+];
+
+fn pick_key(rng: &mut Rng, allow_nil_and_collide: bool) -> &'static str {
+    let limit = if allow_nil_and_collide {
+        KEY_POOL.len()
+    } else {
+        13
+    };
+    KEY_POOL[rng.range(limit)]
+}
+
+fn gen_val(rng: &mut Rng, step: usize, effectful: bool) -> String {
+    let raw = match rng.range(6) {
+        0 => format!("{}", rng.range(200)),
+        1 => format!(":v{}", rng.range(16)),
+        2 => "nil".to_owned(),
+        3 => format!("[{} {}]", rng.range(10), step),
+        4 => format!("{{\"n\" {}}}", rng.range(10)),
+        _ => format!("{}", if rng.chance(1, 2) { "true" } else { "false" }),
+    };
+    if effectful {
+        format!("(eff :v{step} {raw})")
+    } else {
+        raw
+    }
+}
+
+fn generate_map_case(seed: u64, idx: usize, rng: &mut Rng) -> DiffCase {
+    // Pick base shape: nil, empty, small array-map, near-threshold array-map,
+    // HAMT (12..28 keys), colliding HAMT, record, or sorted-map.
+    let base_kind = rng.range(8);
+    let allow_special_keys = base_kind != 7; // sorted-map keys must be mutually comparable
+    let with_m = rng.chance(1, 2);
+    let wrap_meta = |expr: String, tag: usize| -> String {
+        if with_m && expr != "nil" {
+            format!("(with-meta {expr} {{:seed {tag}}})")
+        } else {
+            expr
+        }
+    };
+    let base_expr = match base_kind {
+        0 => "nil".to_owned(),
+        1 => wrap_meta("{}".to_owned(), 1),
+        2 => wrap_meta("{:a 1 :b 2 :c 3}".to_owned(), 2),
+        3 => wrap_meta("{:a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7}".to_owned(), 3),
+        4 => wrap_meta(format!("(hamt-of {})", 10 + rng.range(18)), 4),
+        5 => wrap_meta(
+            "(assoc (hamt-of 10) (CollideKey. :ck1 :base 42) :init1 (CollideKey. :ck2 :base 42) :init2)"
+                .to_owned(),
+            5,
+        ),
+        6 => wrap_meta("(->EditRec 1 2)".to_owned(), 6),
+        _ => wrap_meta("(sorted-map :a 1 :c 3 :e 5)".to_owned(), 7),
+    };
+
+    let shape = rng.range(7);
+    let steps = 2 + rng.range(6);
+    let effectful = rng.chance(1, 2);
+    let inject_throw = rng.chance(1, 6);
+    let throw_at = if inject_throw {
+        Some(rng.range(steps))
+    } else {
+        None
+    };
+
+    let mut body = String::new();
+    writeln!(body, "(let [base {base_expr}").unwrap();
+    match shape {
+        // 0: Straight-line let chain with optional retained mid-snapshot + branching re-edit
+        0 => {
+            let mut prev = "base".to_owned();
+            let retain_idx = rng.range(steps);
+            let mut retained = String::from("base");
+            for s in 0..steps {
+                let var = format!("m{s}");
+                let op = if throw_at == Some(s) {
+                    format!(
+                        "(assoc {prev} {} (do (log! :throw-{s}) (throw (ex-info \"gen-boom\" {{:s {s}}}))))",
+                        pick_key(rng, allow_special_keys)
+                    )
+                } else {
+                    match rng.range(4) {
+                        0 => {
+                            let pairs = 1 + rng.range(3);
+                            let mut call = format!("(assoc {prev}");
+                            for p in 0..pairs {
+                                let k = pick_key(rng, allow_special_keys);
+                                let v = gen_val(rng, s * 10 + p, effectful);
+                                write!(call, " {k} {v}").unwrap();
+                            }
+                            call.push(')');
+                            call
+                        }
+                        1 => {
+                            let k = pick_key(rng, allow_special_keys);
+                            format!("(dissoc {prev} {k})")
+                        }
+                        2 => {
+                            let k = pick_key(rng, allow_special_keys);
+                            let delta = rng.range(10);
+                            format!(
+                                "(update {prev} {k} (fn [old] (log! [:u {s}]) (if (number? old) (+ old {delta}) {delta})))"
+                            )
+                        }
+                        _ => {
+                            let k1 = pick_key(rng, allow_special_keys);
+                            let k2 = pick_key(rng, allow_special_keys);
+                            let v = gen_val(rng, s, effectful);
+                            format!(
+                                "(assoc {prev} {k1} {v} {k2} {})",
+                                gen_val(rng, s + 99, false)
+                            )
+                        }
+                    }
+                };
+                writeln!(body, "      {var} {op}").unwrap();
+                if s == retain_idx {
+                    retained = var.clone();
+                }
+                prev = var;
+            }
+            // Branching post-edits on base and retained snapshot
+            let bk = pick_key(rng, allow_special_keys);
+            let rk = pick_key(rng, allow_special_keys);
+            writeln!(
+                body,
+                "      base-re (assoc base {bk} :base-re)\n      ret-re (assoc {retained} {rk} :ret-re)]"
+            )
+            .unwrap();
+            writeln!(
+                body,
+                "  {{:base base :retained {retained} :final {prev} :base-re base-re :ret-re ret-re}})"
+            )
+            .unwrap();
+        }
+        // 1: Handwritten variadic vs nested chain side-by-side (pure operands)
+        1 => {
+            let pairs = 2 + rng.range(5);
+            let mut kvs = Vec::with_capacity(pairs);
+            for p in 0..pairs {
+                kvs.push((pick_key(rng, allow_special_keys), gen_val(rng, p, false)));
+            }
+            write!(body, "      v-res (assoc base").unwrap();
+            for (k, v) in &kvs {
+                write!(body, " {k} {v}").unwrap();
+            }
+            writeln!(body, ")").unwrap();
+            write!(body, "      n-res (-> base").unwrap();
+            for (k, v) in &kvs {
+                write!(body, " (assoc {k} {v})").unwrap();
+            }
+            writeln!(body, ")").unwrap();
+            let k_extra = pick_key(rng, allow_special_keys);
+            writeln!(
+                body,
+                "      v-re (assoc v-res {k_extra} :v-re)\n      n-re (assoc n-res {k_extra} :n-re)]"
+            )
+            .unwrap();
+            writeln!(
+                body,
+                "  (assert (= v-res n-res))\n  {{:base base :v v-res :n n-res :v-re v-re :n-re n-re}})"
+            )
+            .unwrap();
+        }
+        // 2: Threading `->` chain with mixed assoc, dissoc, update
+        2 => {
+            write!(body, "      res (-> base").unwrap();
+            for s in 0..steps {
+                if throw_at == Some(s) {
+                    write!(
+                        body,
+                        " (assoc {} (do (log! :thr-{s}) (throw (ex-info \"thread-boom\" {{:s {s}}}))))",
+                        pick_key(rng, allow_special_keys)
+                    )
+                    .unwrap();
+                } else {
+                    match rng.range(3) {
+                        0 => write!(
+                            body,
+                            " (assoc {} {})",
+                            pick_key(rng, allow_special_keys),
+                            gen_val(rng, s, effectful)
+                        )
+                        .unwrap(),
+                        1 => {
+                            write!(body, " (dissoc {})", pick_key(rng, allow_special_keys)).unwrap()
+                        }
+                        _ => write!(
+                            body,
+                            " (update {} (fn [x] (log! [:tu {s}]) (if (number? x) (inc x) 1)))",
+                            pick_key(rng, allow_special_keys)
+                        )
+                        .unwrap(),
+                    }
+                }
+            }
+            writeln!(body, ")").unwrap();
+            let k_post = pick_key(rng, allow_special_keys);
+            writeln!(body, "      base2 (assoc base {k_post} :post)]").unwrap();
+            writeln!(body, "  {{:base base :res res :base2 base2}})").unwrap();
+        }
+        // 3: cond-> chain
+        3 => {
+            write!(body, "      res (cond-> base").unwrap();
+            for s in 0..steps {
+                let pred = rng.chance(2, 3);
+                let pred_expr = if effectful {
+                    format!("(eff :p{s} {pred})")
+                } else {
+                    format!("{pred}")
+                };
+                if rng.chance(2, 3) {
+                    write!(
+                        body,
+                        " {pred_expr} (assoc {} {})",
+                        pick_key(rng, allow_special_keys),
+                        gen_val(rng, s, effectful)
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        body,
+                        " {pred_expr} (dissoc {})",
+                        pick_key(rng, allow_special_keys)
+                    )
+                    .unwrap();
+                }
+            }
+            writeln!(body, ")]").unwrap();
+            writeln!(body, "  {{:base base :res res}})").unwrap();
+        }
+        // 4: Two independently derived branches from one base, both re-edited
+        4 => {
+            let pairs = 2 + rng.range(5);
+            write!(body, "      h1 (assoc base").unwrap();
+            for p in 0..pairs {
+                write!(
+                    body,
+                    " {} {}",
+                    pick_key(rng, allow_special_keys),
+                    gen_val(rng, p, effectful)
+                )
+                .unwrap();
+            }
+            writeln!(body, ")").unwrap();
+            write!(body, "      h2 (assoc base").unwrap();
+            for p in 0..pairs {
+                write!(
+                    body,
+                    " {} {}",
+                    pick_key(rng, allow_special_keys),
+                    gen_val(rng, 100 + p, effectful)
+                )
+                .unwrap();
+            }
+            writeln!(body, ")").unwrap();
+            let k1 = pick_key(rng, allow_special_keys);
+            let k2 = pick_key(rng, allow_special_keys);
+            let k3 = pick_key(rng, allow_special_keys);
+            writeln!(
+                body,
+                "      base2 (assoc base {k1} :b2 {k2} :b2b)\n      h1b (assoc h1 {k2} :h1b {k3} :h1b2)\n      h2b (assoc h2 {k1} :h2b {k3} :h2b2)]"
+            )
+            .unwrap();
+            writeln!(
+                body,
+                "  {{:base base :h1 h1 :h2 h2 :base2 base2 :h1b h1b :h2b h2b}})"
+            )
+            .unwrap();
+        }
+        // 5: Nested sibling assoc-in paths
+        5 => {
+            let nested_base = if base_kind == 0 {
+                "nil".to_owned()
+            } else {
+                format!("{{:p1 {{:p2 {base_expr}}} :s 1}}")
+            };
+            body.clear();
+            writeln!(body, "(let [base {nested_base}").unwrap();
+            write!(body, "      res (-> base").unwrap();
+            for s in 0..steps {
+                let leaf = pick_key(rng, allow_special_keys);
+                let v = gen_val(rng, s, effectful);
+                let branch = if rng.chance(2, 3) { ":p2" } else { ":p3" };
+                write!(body, " (assoc-in [:p1 {branch} {leaf}] {v})").unwrap();
+            }
+            writeln!(body, ")").unwrap();
+            writeln!(body, "      alt (assoc-in base [:p1 :p2 :alt] :other)]").unwrap();
+            writeln!(body, "  {{:base base :res res :alt alt}})").unwrap();
+        }
+        // 6: Pure single-use let chain (no intermediate retained, base retained)
+        _ => {
+            let mut prev = "base".to_owned();
+            for s in 0..steps {
+                let var = format!("u{s}");
+                let k = pick_key(rng, allow_special_keys);
+                let op = match rng.range(3) {
+                    0 => format!("(assoc {prev} {k} {})", gen_val(rng, s, effectful)),
+                    1 => format!("(dissoc {prev} {k})"),
+                    _ => format!("(update {prev} {k} (fn [old] (if (number? old) (+ old 1) 1)))"),
+                };
+                writeln!(body, "      {var} {op}").unwrap();
+                prev = var;
+            }
+            writeln!(body, "]").unwrap();
+            writeln!(body, "  {{:base base :final {prev}}})").unwrap();
+        }
+    }
+
+    DiffCase::new(format!("gen-s{seed}-m{idx}"), body)
+}
+
+fn generate_vector_case(seed: u64, idx: usize, rng: &mut Rng) -> DiffCase {
+    let base_len = match rng.range(4) {
+        0 => 0,
+        1 => 1 + rng.range(6),
+        2 => 29 + rng.range(6), // crosses 32-element tail boundary
+        _ => 62 + rng.range(5),
+    };
+    let adds = 2 + rng.range(6);
+    let effectful = rng.chance(1, 2);
+    let mut body = String::new();
+    writeln!(
+        body,
+        "(let [base (with-meta (vec-of {base_len}) {{:vl {base_len}}})"
+    )
+    .unwrap();
+    write!(body, "      v1 (conj base").unwrap();
+    for a in 0..adds {
+        write!(body, " {}", gen_val(rng, a, effectful)).unwrap();
+    }
+    writeln!(body, ")").unwrap();
+    write!(body, "      v2 (-> base").unwrap();
+    for a in 0..adds {
+        write!(body, " (conj {})", gen_val(rng, 50 + a, effectful)).unwrap();
+    }
+    writeln!(body, ")").unwrap();
+    let idx0 = rng.range((base_len + adds).max(1));
+    let idx1 = rng.range((base_len + adds).max(1));
+    writeln!(
+        body,
+        "      v1b (assoc v1 {idx0} :e0 {idx1} :e1)\n      v2b (-> v2 (assoc {idx0} :e0) (assoc {idx1} :e1))\n      base2 (conj base :b1 :b2)]"
+    )
+    .unwrap();
+    writeln!(
+        body,
+        "  {{:base base :v1 v1 :v2 v2 :v1b v1b :v2b v2b :base2 base2}})"
+    )
+    .unwrap();
+    DiffCase::new(format!("gen-s{seed}-v{idx}"), body)
+}
+
+fn run_generated_seed_bucket(bucket: usize, total_buckets: usize) {
+    let seeds: Vec<u64> = if let Ok(raw) = std::env::var("LIGHT_CLJS_EDIT_DIFF_SEED") {
+        if bucket != 0 {
+            return;
+        }
+        vec![
+            raw.parse::<u64>()
+                .expect("LIGHT_CLJS_EDIT_DIFF_SEED must be u64"),
+        ]
+    } else {
+        let count: usize = std::env::var("LIGHT_CLJS_EDIT_DIFF_COUNT")
+            .ok()
+            .map(|s| s.parse().expect("LIGHT_CLJS_EDIT_DIFF_COUNT must be usize"))
+            .unwrap_or(24);
+        (0..count)
+            .filter(|i| i % total_buckets == bucket)
+            .map(|i| 0x1264_0000_u64 + i as u64)
+            .collect()
+    };
+
+    let mut cases = Vec::new();
+    for seed in &seeds {
+        let mut rng = Rng::new(*seed);
+        for i in 0..5 {
+            cases.push(generate_map_case(*seed, i, &mut rng));
+        }
+        cases.push(generate_vector_case(*seed, 0, &mut rng));
+    }
+
+    if !cases.is_empty() {
+        assert_differential_suite(&format!("generated_bucket_{bucket}"), "", &cases);
+    }
+}
+
+#[test]
+fn generated_persistent_edits_bucket_0() {
+    run_generated_seed_bucket(0, 4);
+}
+
+#[test]
+fn generated_persistent_edits_bucket_1() {
+    run_generated_seed_bucket(1, 4);
+}
+
+#[test]
+fn generated_persistent_edits_bucket_2() {
+    run_generated_seed_bucket(2, 4);
+}
+
+#[test]
+fn generated_persistent_edits_bucket_3() {
+    run_generated_seed_bucket(3, 4);
+}
