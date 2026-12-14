@@ -506,6 +506,11 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "dissocSite",
     "containsSite",
     "derefSite",
+    // Ancestor-eligibility guards for `:advanced` sibling `assoc-in` sharing
+    // (light-cljs-1273).
+    "assocAncestorPlainKey",
+    "assocAncestorEligible1",
+    "assocAncestorEligibleN",
     "mapEntry.equiv",
     // The lookups' own paths where a program writes a core protocol
     // method's member by name (light-cljs-1066), and the seq walk's

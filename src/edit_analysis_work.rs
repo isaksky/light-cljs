@@ -897,6 +897,103 @@ mod tests {
         );
     }
 
+    /// 5b. Long common prefix depth: fixed K=8 sibling leaves, doubling prefix depth D.
+    /// Total path components = K * (D + 1) doubles linearly with D.
+    fn gen_long_common_prefix_depth(depth: usize, late_overlap: bool) -> String {
+        let siblings = 8usize;
+        let mut prefix = String::new();
+        for d in 0..depth {
+            let _ = write!(prefix, ":p{d} ");
+        }
+        let mut s = String::from("(defn run [base x]\n  (let [m0 base\n");
+        for i in 0..siblings {
+            if late_overlap && i + 1 == siblings {
+                // Descendant-then-ancestor overlap at the very last step
+                let _ = writeln!(
+                    s,
+                    "        m{} (assoc-in m{} [{prefix}] (+ x {i}))",
+                    i + 1,
+                    i
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "        m{} (assoc-in m{} [{prefix}:leaf{i}] (+ x {i}))",
+                    i + 1,
+                    i
+                );
+            }
+        }
+        let _ = writeln!(
+            s,
+            "        ] m{siblings}))\n[(run {{}} 5) (run {{:p0 {{}}}} 9)]"
+        );
+        s
+    }
+
+    /// 5c. Long common prefix width: fixed deep prefix depth D=12, doubling sibling count K.
+    fn gen_long_common_prefix_width(siblings: usize, late_dynamic: bool) -> String {
+        let depth = 12usize;
+        let mut prefix = String::new();
+        for d in 0..depth {
+            let _ = write!(prefix, ":p{d} ");
+        }
+        let mut s = String::from(
+            "(defn dyn-k [x] (if (pos? x) :leaf0 :other))\n(defn run [base x]\n  (let [m0 base\n",
+        );
+        for i in 0..siblings {
+            if late_dynamic && i + 1 == siblings {
+                let _ = writeln!(
+                    s,
+                    "        m{} (assoc-in m{} [{prefix}(dyn-k x)] (+ x {i}))",
+                    i + 1,
+                    i
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "        m{} (assoc-in m{} [{prefix}:leaf{i}] (+ x {i}))",
+                    i + 1,
+                    i
+                );
+            }
+        }
+        let _ = writeln!(
+            s,
+            "        ] m{siblings}))\n[(run {{}} 5) (run {{:p0 {{}}}} -2)]"
+        );
+        s
+    }
+
+    #[test]
+    fn long_common_prefixes_scale_proportionally_to_total_path_components() {
+        let bound = NearLinearBound::default();
+        verify_shape_doubling(
+            "long_common_prefix_depth_success",
+            &[4, 8, 16, 32],
+            |d| gen_long_common_prefix_depth(d, false),
+            bound,
+        );
+        verify_shape_doubling(
+            "long_common_prefix_depth_late_overlap",
+            &[4, 8, 16, 32],
+            |d| gen_long_common_prefix_depth(d, true),
+            bound,
+        );
+        verify_shape_doubling(
+            "long_common_prefix_width_success",
+            &[16, 32, 64, 128],
+            |k| gen_long_common_prefix_width(k, false),
+            bound,
+        );
+        verify_shape_doubling(
+            "long_common_prefix_width_late_dynamic",
+            &[16, 32, 64, 128],
+            |k| gen_long_common_prefix_width(k, true),
+            bound,
+        );
+    }
+
     #[test]
     fn many_independent_chains_scale_near_linearly_for_successes_and_late_failures() {
         let bound = NearLinearBound::default();
