@@ -22,6 +22,13 @@ startup phase breakdown, Node/Chromium runtime & memory, `core-ops`, and
 `extend-type`-active `extend-ops` into one ≤ 8 minute head-to-head scorecard
 with ranked remaining gaps and `--baseline` diffing (`bb benchmarks/gap-bench/run.bb`).
 
+[Persistent collection edit benchmarks](persistent-edits/README.md) time short
+and long persistent collection edit chains against handwritten variadics,
+transients, and shadow-cljs, recording compressed bundle bytes (including a
+no-edits slicing canary), startup latency, uninstrumented throughput, and
+separate V8 allocation-proxy and structural copy-count passes
+(`bb benchmarks/persistent-edits/run.bb`).
+
 ## The shadow-cljs head-to-head
 
 `generated-project/compare.bb` is the one kit for light-cljs against shadow-cljs.
