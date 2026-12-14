@@ -47,7 +47,7 @@
     "  --baseline-bin BIN    Second binary for interleaved A/B comparison (A,B,B,A,...)"
     "  --compare FILE.edn    Compare this run against a saved baseline EDN file"
     "  --shapes LIST         Comma-separated shapes (default: all 7)"
-    "  --sizes LIST          Comma-separated doubling sizes (default: 256,512,1024,2048)"
+    "  --sizes LIST          Comma-separated doubling sizes (default: 512,1024,2048,4096)"
     "  --runs N              Timed rounds per scenario (default: 5)"
     "  --scenarios LIST      Comma-separated: cold,warm,incremental (default: all 3)"
     "  --jobs N              Pass --jobs N to light-cljs (default: 1)"
@@ -617,7 +617,7 @@
                :baseline-bin nil
                :compare nil
                :shapes all-shapes
-               :sizes [256 512 1024 2048]
+               :sizes [512 1024 2048 4096]
                :runs 5
                :scenarios all-scenarios
                :jobs 1
@@ -655,6 +655,12 @@
     (when (and baseline-bin (not (fs/exists? baseline-bin)))
       (throw (ex-info (str "Baseline binary not found: " baseline-bin) {:baseline-bin (str baseline-bin)})))
     (try
+      ;; Untimed binary warmup so the first timed build does not include
+      ;; one-time OS executable verification / dyld cold-start latency.
+      (let [warm-proj (write-fixture-project! (fs/path work-root "_warmup") (first (:shapes opts)) 64)]
+        (when baseline-bin
+          (run-scenario-round! (str baseline-bin) warm-proj :cold (:jobs opts) 0 "warmbin"))
+        (run-scenario-round! (str binary) warm-proj :cold (:jobs opts) 0 "warmbin"))
       (let [cand-results (atom [])
             base-results (atom [])]
         (doseq [shape (:shapes opts)

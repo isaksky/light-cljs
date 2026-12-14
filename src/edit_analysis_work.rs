@@ -282,9 +282,7 @@ mod enabled {
             let (n0, w0) = pair[0];
             let (n1, w1) = pair[1];
             if n0 == 0 || n1 != n0 * 2 {
-                return Err(format!(
-                    "{label}: expected doubled sizes, got {n0} -> {n1}"
-                ));
+                return Err(format!("{label}: expected doubled sizes, got {n0} -> {n1}"));
             }
             if w0 == 0 || w1 == 0 {
                 return Err(format!(
@@ -320,11 +318,7 @@ mod enabled {
                 if ratio > bound.max_delta_ratio {
                     return Err(format!(
                         "{label}: delta ratio ({}->{} vs {}->{}) is {ratio:.3}x (limit {:.3}x); samples={samples:?}",
-                        triple[1].0,
-                        triple[2].0,
-                        triple[0].0,
-                        triple[1].0,
-                        bound.max_delta_ratio
+                        triple[1].0, triple[2].0, triple[0].0, triple[1].0, bound.max_delta_ratio
                     ));
                 }
             }
@@ -388,14 +382,17 @@ pub(crate) fn record_prep_use_lookup(_n: usize) {}
 pub(crate) fn record_prep_copied_or_traversed(_n: usize) {}
 
 #[cfg(not(any(test, feature = "edit-analysis-accounting")))]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn record_edit_visit(_n: usize) {}
 
 #[cfg(not(any(test, feature = "edit-analysis-accounting")))]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn record_edit_use_lookup(_n: usize) {}
 
 #[cfg(not(any(test, feature = "edit-analysis-accounting")))]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn record_edit_copied_or_traversed(_n: usize) {}
 
@@ -409,7 +406,10 @@ mod tests {
         let tree = parse(source).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
         let program = analyze(source, &tree).unwrap_or_else(|e| panic!("analyze failed: {e:?}"));
         let (_prepared, report) = measure(|| {
-            prepare_application(&program, ApplicationOptions::new(OptimizationLevel::Advanced))
+            prepare_application(
+                &program,
+                ApplicationOptions::new(OptimizationLevel::Advanced),
+            )
         });
         report
     }
@@ -495,7 +495,7 @@ mod tests {
         for _ in 0..depth {
             s.push_str("(assoc ");
         }
-        s.push_str("m");
+        s.push('m');
         for i in 0..depth {
             if late_effect_failure && i + 1 == depth {
                 let _ = write!(s, " :k{i} (opaque (+ x {i})))");
@@ -541,7 +541,15 @@ mod tests {
     fn gen_let_chain_unrelated_uses(n: usize, late_escape: bool) -> String {
         let mut s = String::from("(defn run [base x]\n  (let [m0 base\n        u0 (+ x 1)\n");
         for i in 0..n {
-            let _ = writeln!(s, "        m{} (assoc m{} :k{} (+ u{} {}))", i + 1, i, i, i, i);
+            let _ = writeln!(
+                s,
+                "        m{} (assoc m{} :k{} (+ u{} {}))",
+                i + 1,
+                i,
+                i,
+                i,
+                i
+            );
             let _ = writeln!(s, "        u{} (+ u{} {})", i + 1, i, (i % 7) + 1);
         }
         if late_escape {
@@ -562,9 +570,7 @@ mod tests {
     /// 3. Late escapes: long edit chain where an intermediate escapes at the very end
     ///    (either into the return value or captured by a closure + atom).
     fn gen_late_escapes(n: usize, capture_in_closure: bool) -> String {
-        let mut s = String::from(
-            "(def box (atom nil))\n(defn run [base x]\n  (let [m0 base\n",
-        );
+        let mut s = String::from("(def box (atom nil))\n(defn run [base x]\n  (let [m0 base\n");
         for i in 0..n {
             let _ = writeln!(s, "        m{} (assoc m{} :k{} (+ x {}))", i + 1, i, i, i);
         }
@@ -592,7 +598,13 @@ mod tests {
         for i in 0..n {
             let k = keys[i % keys.len()];
             if late_dynamic_key && i + 1 == n {
-                let _ = writeln!(s, "        m{} (assoc m{} (dyn-key x) (+ x {}))", i + 1, i, i);
+                let _ = writeln!(
+                    s,
+                    "        m{} (assoc m{} (dyn-key x) (+ x {}))",
+                    i + 1,
+                    i,
+                    i
+                );
             } else if i % 5 == 4 {
                 let _ = writeln!(s, "        m{} (update m{} {k} inc)", i + 1, i);
             } else if i % 7 == 6 {
@@ -642,7 +654,10 @@ mod tests {
                 );
             }
         }
-        let _ = writeln!(s, "        ] m{n}))\n[(run {{}} 9) (run {{:root {{}}}} -3)]");
+        let _ = writeln!(
+            s,
+            "        ] m{n}))\n[(run {{}} 9) (run {{:root {{}}}} -3)]"
+        );
         s
     }
 
