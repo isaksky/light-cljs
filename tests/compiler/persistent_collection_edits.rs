@@ -1137,7 +1137,7 @@ fn gen_val(rng: &mut Rng, step: usize, effectful: bool) -> String {
         2 => "nil".to_owned(),
         3 => format!("[{} {}]", rng.range(10), step),
         4 => format!("{{\"n\" {}}}", rng.range(10)),
-        _ => format!("{}", if rng.chance(1, 2) { "true" } else { "false" }),
+        _ => (if rng.chance(1, 2) { "true" } else { "false" }).to_owned(),
     };
     if effectful {
         format!("(eff :v{step} {raw})")
