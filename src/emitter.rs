@@ -347,6 +347,10 @@ pub(crate) struct Application<'a> {
     pub pooled_var_symbols: Option<&'a HashSet<NamedLiteralId>>,
     /// At `Advanced`: `ExprKind::Var` expressions eligible for `constVar`.
     pub const_vars: Option<&'a HashSet<ExprId>>,
+    /// At `Advanced`: runtime ancestor-eligibility guard calls inserted by
+    /// `assoc_in_fusion`.
+    pub assoc_ancestor_guards:
+        Option<&'a HashMap<ExprId, crate::assoc_in_fusion::AssocAncestorGuard>>,
     /// At `Advanced`: calls that name the method they run, and definitions
     /// that bind each method to an entry of its own (`crate::call_shapes`).
     pub shapes: Option<&'a CallShapes>,
@@ -2603,6 +2607,9 @@ struct Emitter<'a, 's> {
     pooled_var_symbols: Option<&'a HashSet<NamedLiteralId>>,
     /// At `Advanced`: `ExprKind::Var` expressions eligible for `constVar`.
     const_vars: Option<&'a HashSet<ExprId>>,
+    /// At `Advanced`: runtime ancestor-eligibility guard calls inserted by
+    /// `assoc_in_fusion`.
+    assoc_ancestor_guards: Option<&'a HashMap<ExprId, crate::assoc_in_fusion::AssocAncestorGuard>>,
     /// The output-level cells used so far: the core runtime name and the
     /// direct read that initializes `core$<name>`.
     core_cells: Vec<(&'static str, RuntimeName)>,
@@ -2963,6 +2970,8 @@ impl<'a, 's> Emitter<'a, 's> {
             pooled_var_symbols: direct
                 .and_then(|_| application.and_then(|app| app.pooled_var_symbols)),
             const_vars: direct.and_then(|_| application.and_then(|app| app.const_vars)),
+            assoc_ancestor_guards: direct
+                .and_then(|_| application.and_then(|app| app.assoc_ancestor_guards)),
             core_cells: Vec::new(),
             constants: direct.map(|_| {
                 let slice_id = setup.constant_slice;
@@ -10146,6 +10155,35 @@ impl<'a, 's> Emitter<'a, 's> {
                     // `(satisfies? ICounted x)` reads the protocol's table
                     // without writing it, unless the program replaces it.
                     self.protocol_operand = args.first().copied();
+                }
+                if let Some(guard) = self
+                    .assoc_ancestor_guards
+                    .and_then(|guards| guards.get(&id))
+                {
+                    match guard {
+                        crate::assoc_in_fusion::AssocAncestorGuard::SingleKey => {
+                            self.rt(RuntimeName::direct("assocAncestorEligible1", None));
+                            self.output.push('(');
+                            self.value(args[0]);
+                            self.output.push_str(", ");
+                            self.value(args[1]);
+                            self.output.push(')');
+                        }
+                        crate::assoc_in_fusion::AssocAncestorGuard::MultiKey => {
+                            self.rt(RuntimeName::direct("assocAncestorEligibleN", None));
+                            self.output.push('(');
+                            self.value(args[0]);
+                            self.output.push_str(", [");
+                            for (i, &arg) in args[1..].iter().enumerate() {
+                                if i > 0 {
+                                    self.output.push_str(", ");
+                                }
+                                self.value(arg);
+                            }
+                            self.output.push_str("])");
+                        }
+                    }
+                    return;
                 }
                 if let Some(&index) = self.entry_lookups.and_then(|lookups| lookups.get(&id)) {
                     // `rt$mapValueAt(m, i)`: the entry of a map whose

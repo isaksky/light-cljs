@@ -937,6 +937,8 @@ pub struct ProgramFacts {
     protocol_members_named: bool,
     /// Some program type implements `IEquiv`.
     equiv: bool,
+    /// Some program type, `reify`, or `extend-type` implements `IHash`.
+    implements_hash: bool,
     /// The program writes `IEquiv`'s method member by name, or raw text
     /// spells it.
     equiv_by_name: bool,
@@ -960,6 +962,11 @@ pub struct ProgramFacts {
     implements_reduce: bool,
     /// Emitted code references `cljs.core/vary-meta`.
     has_vary_meta: bool,
+    /// Emitted code references `cljs.core/assoc-in`.
+    has_assoc_in: bool,
+    /// Emitted code references public map constructors `PersistentArrayMap` or
+    /// `PersistentHashMap`.
+    uses_public_map_ctor: bool,
     /// Emitted code contains a literal Var expression (`ExprKind::Var`).
     has_var: bool,
     /// Emitted code extends (or may extend or patch) `Var`, `Object`, `object`,
@@ -1092,6 +1099,7 @@ impl ProgramFacts {
                 .any(|protocol| implements(protocol)(method))
         };
         let mut equiv = false;
+        let mut implements_hash = !full;
         let mut receives_functions = false;
         let mut implements_vector = !full;
         let mut implements_map_entry = !full;
@@ -1101,6 +1109,8 @@ impl ProgramFacts {
         let mut implements_reduce = !full;
         let mut has_chunk_op = false;
         let mut has_vary_meta = false;
+        let mut has_assoc_in = false;
+        let mut uses_public_map_ctor = !full;
         let mut has_var = false;
         let mut var_ifn_extended = !full;
         let mut var_deref_extended = !full;
@@ -1428,6 +1438,7 @@ impl ProgramFacts {
                     }
                     if full {
                         for method in methods {
+                            implements_hash |= implements("IHash")(method);
                             receives_functions |= receives(method);
                             implements_vector |= implements("IVector")(method);
                             implements_map_entry |= implements("IMapEntry")(method);
@@ -1449,6 +1460,7 @@ impl ProgramFacts {
                     }
                     if full {
                         for method in methods {
+                            implements_hash |= implements("IHash")(method);
                             receives_functions |= receives(method);
                             implements_vector |= implements("IVector")(method);
                             implements_map_entry |= implements("IMapEntry")(method);
@@ -1529,6 +1541,14 @@ impl ProgramFacts {
                         }
                         ExprKind::CoreFn(CoreFnId::VaryMeta) if full && emitted[index] => {
                             has_vary_meta = true;
+                        }
+                        ExprKind::CoreFn(CoreFnId::AssocIn) if full && emitted[index] => {
+                            has_assoc_in = true;
+                        }
+                        ExprKind::CoreFn(
+                            CoreFnId::PersistentArrayMap | CoreFnId::PersistentHashMap,
+                        ) if full && emitted[index] => {
+                            uses_public_map_ctor = true;
                         }
                         ExprKind::CoreFn(
                             CoreFnId::Eduction
@@ -1643,6 +1663,7 @@ impl ProgramFacts {
                             }
                             if full {
                                 for method in methods {
+                                    implements_hash |= implements("IHash")(method);
                                     receives_functions |= receives(method);
                                     implements_vector |= implements("IVector")(method);
                                     implements_map_entry |= implements("IMapEntry")(method);
@@ -2040,6 +2061,7 @@ impl ProgramFacts {
             core_method_write,
             protocol_members_named,
             equiv,
+            implements_hash,
             equiv_by_name,
             receives_functions,
             implements_vector,
@@ -2049,6 +2071,8 @@ impl ProgramFacts {
             implements_with_meta,
             implements_reduce,
             has_vary_meta,
+            has_assoc_in,
+            uses_public_map_ctor,
             has_var,
             var_ifn_extended,
             var_deref_extended,
@@ -2188,6 +2212,23 @@ impl ProgramFacts {
     /// Whether any emitted expression references `cljs.core/vary-meta`.
     pub fn has_vary_meta(&self) -> bool {
         self.has_vary_meta
+    }
+
+    /// Whether any emitted expression references `cljs.core/assoc-in`.
+    pub fn has_assoc_in(&self) -> bool {
+        self.has_assoc_in
+    }
+
+    /// Whether any `deftype`, `defrecord`, `reify`, or `extend-type` implements
+    /// `IHash`, or a core protocol slot may be written by name.
+    pub fn implements_hash(&self) -> bool {
+        self.implements_hash || self.core_slots_by_name
+    }
+
+    /// Whether any emitted expression references `PersistentArrayMap` or
+    /// `PersistentHashMap` directly.
+    pub fn uses_public_map_ctor(&self) -> bool {
+        self.uses_public_map_ctor
     }
 
     /// Whether any emitted expression is a literal Var (`ExprKind::Var`).

@@ -8827,6 +8827,103 @@
     const key = first(current), more = next(current);
     return assoc(value, key, more == null ? item : assocInSeq(get(value, key), seq(more), item));
   }
+  //@unit assocAncestorPlainKey requires: hash, hashKeyTest, keywordOf, keywordProgramEquiv
+  function assocAncestorPlainKey(k) {
+    return k == null || typeof k === "string" || typeof k === "number" || typeof k === "boolean"
+      || (keywordOf(k) !== undefined && !keywordProgramEquiv(k));
+  }
+  function assocAncestorArrPlain(arr) {
+    for (let i = 0; i < arr.length; i += 2) if (!assocAncestorPlainKey(arr[i])) return false;
+    return true;
+  }
+  function assocAncestorArrNoCollide(arr, key, th) {
+    for (let i = 0; i < arr.length; i += 2) {
+      const ek = arr[i];
+      if (ek != null && !hashKeyTest(key, ek) && hash(ek) === th) return false;
+    }
+    return true;
+  }
+  function assocAncestorHashKeySafe(root, key, keyCount) {
+    if (key == null || !root) return true;
+    const th = hash(key);
+    let node = root, shift = 0;
+    while (node) {
+      const slots = node.slots;
+      if (slots === undefined) return false;
+      const slot = slots[(th >>> shift) & 31];
+      if (slot == null) return !(node.kind === "bitmap" && node.count + keyCount > 16);
+      if (slot.kind === undefined) {
+        if (hashKeyTest(key, slot.key)) return true;
+        return slot.hash !== th && assocAncestorPlainKey(slot.key);
+      }
+      node = slot;
+      shift += 5;
+    }
+    return true;
+  }
+  //@unit assocAncestorEligible1 requires: assocAncestorArrNoCollide, assocAncestorArrPlain,
+  //@ assocAncestorHashKeySafe, hash
+  function assocAncestorEligible1(v, key) {
+    if (v == null) return true;
+    if (v.slots$LKEY !== undefined) return false;
+    const k = v.cljs$lang$kind$$LKEY;
+    if (k === 28 && v.arr$LKEY !== undefined) {
+      const arr = v.arr$LKEY;
+      if (arr.length < 16) return true;
+      return arr.length === 16 && assocAncestorArrPlain(arr)
+        && (key == null || assocAncestorArrNoCollide(arr, key, hash(key)));
+    }
+    if (k === 29 && v.cnt$LKEY !== undefined) return assocAncestorHashKeySafe(v.root$LKEY, key, 1);
+    return false;
+  }
+  //@unit assocAncestorEligibleN requires: assocAncestorArrNoCollide, assocAncestorArrPlain,
+  //@ assocAncestorHashKeySafe, hash
+  function assocAncestorEligibleN(v, keys) {
+    const n = keys.length;
+    if (v == null) {
+      if (n <= 8) return true;
+      const seen = new Set();
+      for (let i = 0; i < n; i++) {
+        const tk = keys[i];
+        if (tk == null) continue;
+        const th = hash(tk);
+        if (seen.has(th)) return false;
+        seen.add(th);
+      }
+      return true;
+    }
+    if (v.slots$LKEY !== undefined) return false;
+    const k = v.cljs$lang$kind$$LKEY;
+    if (k === 28 && v.arr$LKEY !== undefined) {
+      const arr = v.arr$LKEY;
+      if (arr.length > 16) return false;
+      if ((arr.length >> 1) + n <= 8) return true;
+      if (!assocAncestorArrPlain(arr)) return false;
+      const seen = new Set();
+      for (let j = 0; j < n; j++) {
+        const tk = keys[j];
+        if (tk == null) continue;
+        const th = hash(tk);
+        if (seen.has(th) || !assocAncestorArrNoCollide(arr, tk, th)) return false;
+        seen.add(th);
+      }
+      return true;
+    }
+    if (k === 29 && v.cnt$LKEY !== undefined) {
+      const root = v.root$LKEY, seen = new Set();
+      for (let j = 0; j < n; j++) {
+        const tk = keys[j];
+        if (tk != null) {
+          const th = hash(tk);
+          if (seen.has(th)) return false;
+          seen.add(th);
+        }
+        if (!assocAncestorHashKeySafe(root, tk, n)) return false;
+      }
+      return true;
+    }
+    return false;
+  }
   //@unit updateIn requires: apply, assoc, first, fnRest, get, next, seq, updatePath
   function updateIn(value, path, fn, a, b, c) {
     const argc = arguments.length;

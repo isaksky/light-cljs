@@ -1723,3 +1723,303 @@ fn explicit_expected_error_handling_preserved() {
         oracle["inline-expected-error-with-assert"]
     );
 }
+
+#[test]
+fn assoc_in_ancestor_sharing_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "sibling-leaves-and-nested-forks-static-and-dynamic",
+            r#"(let [dyn-id (fn [x] x)
+                     base (with-meta {:a (with-meta {:b {:x 1 :w 0} :c {:p 10}} {:ab true}) :keep 9} {:root true})
+                     r-static (-> base
+                                  (assoc-in [:a :b :y] 2)
+                                  (assoc-in [:a :b :z] 3)
+                                  (assoc-in [:a :c :q] 20)
+                                  (assoc-in [:a :c :r] 30))
+                     ;; Interleaved nested fork + mixed depth (:a :direct vs :a :b :*)
+                     r-interleaved (-> (dyn-id base)
+                                       (assoc-in [:a :b :y] 2)
+                                       (assoc-in [:a :direct] 77)
+                                       (assoc-in [:a :c :q] 20)
+                                       (assoc-in [:a :b :z] 3)
+                                       (assoc-in [:a :c :r] 30))
+                     ;; Single-use let chain
+                     r-let (let [m0 (dyn-id base)
+                                 m1 (assoc-in m0 [:a :b :y] 2)
+                                 m2 (assoc-in m1 [:a :b :z] 3)
+                                 m3 (assoc-in m2 [:a :c :q] 20)]
+                             m3)
+                     ;; HashMap ancestors (12 keys)
+                     hm-base (assoc (hamt-of 12) :a (assoc (hamt-of 12) :b (hamt-of 12)))
+                     r-hamt (-> (dyn-id hm-base)
+                                (assoc-in [:a :b :x] 100)
+                                (assoc-in [:a :b :y] 200)
+                                (assoc-in [:a :b :z] 300)
+                                (assoc-in [:a :new-branch :leaf] 400))]
+                 (assert (= (get-in base [:a :b :y]) nil))
+                 (assert (= (meta r-static) {:root true}))
+                 (assert (= (meta (:a r-static)) {:ab true}))
+                 (assert (= r-static (dissoc (assoc-in r-interleaved [:a] (dissoc (:a r-interleaved) :direct)) :unused)))
+                 {:base base :r-static r-static :r-interleaved r-interleaved :r-let r-let :r-hamt r-hamt})"#,
+        ),
+        DiffCase::new(
+            "missing-and-nil-parents-and-deep-nil-promotion",
+            r#"(let [dyn-id (fn [x] x)
+                     from-nil-static (-> nil
+                                         (assoc-in [:a :b :x] 1)
+                                         (assoc-in [:a :b :y] 2)
+                                         (assoc-in [:a :c :p] 3))
+                     from-nil-dyn (-> (dyn-id nil)
+                                      (assoc-in [:a :b :x] 1)
+                                      (assoc-in [:a :b :y] 2)
+                                      (assoc-in [:a :c :p] 3))
+                     missing-parent (-> {:other 1}
+                                        (assoc-in [:missing :deep :x] 10)
+                                        (assoc-in [:missing :deep :y] 20)
+                                        (assoc-in [:missing :sib :z] 30))
+                     explicit-nil-child (-> (dyn-id {:a nil :k 5})
+                                            (assoc-in [:a :b :x] 1)
+                                            (assoc-in [:a :b :y] 2))
+                     ;; Nil ancestor crossing 8 children (promotion on nil)
+                     nil-promote (-> (dyn-id nil)
+                                     (assoc-in [:a :k0 :v] 0)
+                                     (assoc-in [:a :k1 :v] 1)
+                                     (assoc-in [:a :k2 :v] 2)
+                                     (assoc-in [:a :k3 :v] 3)
+                                     (assoc-in [:a :k4 :v] 4)
+                                     (assoc-in [:a :k5 :v] 5)
+                                     (assoc-in [:a :k6 :v] 6)
+                                     (assoc-in [:a :k7 :v] 7)
+                                     (assoc-in [:a :k8 :v] 8))]
+                 (assert (= from-nil-static from-nil-dyn))
+                 {:from-nil-static from-nil-static
+                  :from-nil-dyn from-nil-dyn
+                  :missing-parent missing-parent
+                  :explicit-nil-child explicit-nil-child
+                  :nil-promote nil-promote})"#,
+        ),
+        DiffCase::new(
+            "effectful-values-and-throws-static-guarded-hit-and-miss",
+            r#"(let [dyn-id (fn [x] x)
+                     r-static (-> {:a {:b {:x 0}}}
+                                  (assoc-in [:a :b :y] (eff :s1 1))
+                                  (assoc-in [:a :b :z] (eff :s2 2))
+                                  (assoc-in [:a :c :q] (eff :s3 3)))
+                     r-hit (-> (dyn-id {:a {:b {:x 0}}})
+                               (assoc-in [:a :b :y] (eff :h1 1))
+                               (assoc-in [:a :c :q] (eff :h2 2))
+                               (assoc-in [:a :b :z] (eff :h3 3)))
+                     err-val-2 (try
+                                 (-> (dyn-id {:a {:b {:x 0}}})
+                                     (assoc-in [:a :b :y] (eff :ev1 1))
+                                     (assoc-in [:a :b :z] (do (log! :ev2-throw) (throw (ex-info "val2" {}))))
+                                     (assoc-in [:a :b :w] (eff :ev3-never 3)))
+                                 (catch :default e (obs-err e)))
+                     ;; Guard miss on non-associative intermediate (:a = 42): step 1 must throw before step 2 runs
+                     err-bad-mid (try
+                                   (-> (dyn-id {:a 42})
+                                       (assoc-in [:a :b :x] (eff :bm1 1))
+                                       (assoc-in [:a :b :y] (eff :bm2-never 2)))
+                                   (catch :default e (obs-err e)))
+                     ;; Guard hit at :a, non-associative leaf parent (:b = 42): step 1 must throw before step 2 runs
+                     err-bad-leaf (try
+                                    (-> (dyn-id {:a {:b 42}})
+                                        (assoc-in [:a :b :x] (eff :bl1 1))
+                                        (assoc-in [:a :b :y] (eff :bl2-never 2)))
+                                    (catch :default e (obs-err e)))
+                     ;; Non-associative unshared branch (:c = 42) interleaved before step 3
+                     err-bad-unshared (try
+                                        (-> (dyn-id {:a {:b {:x 0} :c 42}})
+                                            (assoc-in [:a :b :y] (eff :bu1 1))
+                                            (assoc-in [:a :c :p :q] (eff :bu2 2))
+                                            (assoc-in [:a :b :z] (eff :bu3-never 3)))
+                                        (catch :default e (obs-err e)))]
+                 {:r-static r-static
+                  :r-hit r-hit
+                  :err-val-2 err-val-2
+                  :err-bad-mid err-bad-mid
+                  :err-bad-leaf err-bad-leaf
+                  :err-bad-unshared err-bad-unshared})"#,
+        ),
+        DiffCase::new(
+            "nonstandard-children-custom-maps-records-vectors-sorted-maps",
+            r#"(let [dyn-id (fn [x] x)
+                     ;; CustomMap at leaf parent: ancestors shared, CustomMap.-assoc runs in exact order
+                     leaf-cm (-> (dyn-id {:a {:b (CustomMap. {:x 0} :leaf-cm)}})
+                                 (assoc-in [:a :b :y] (eff :lcm1 1))
+                                 (assoc-in [:a :b :z] (eff :lcm2 2)))
+                     ;; CustomMap at intermediate ancestor: guard must miss so -lookup/-assoc run twice
+                     mid-cm (-> (dyn-id {:a (CustomMap. {:b {:x 0}} :mid-cm)})
+                                (assoc-in [:a :b :y] (eff :mcm1 1))
+                                (assoc-in [:a :b :z] (eff :mcm2 2)))
+                     ;; CustomMap at unshared child :c: e2 runs BEFORE CustomMap.-lookup(:p)
+                     unshared-cm (-> (dyn-id {:a {:b {:x 0} :c (CustomMap. {:p {:q 0}} :ucm)}})
+                                     (assoc-in [:a :b :y] (eff :uc1 1))
+                                     (assoc-in [:a :c :p :r] (eff :uc2 2))
+                                     (assoc-in [:a :b :z] (eff :uc3 3)))
+                     ;; Vector leaf parent & record & sorted-map
+                     vec-leaf (-> (dyn-id {:a {:v [10 20 30]}})
+                                  (assoc-in [:a :v 0] 100)
+                                  (assoc-in [:a :v 2] 300))
+                     rec-mid (-> (dyn-id {:a (->EditRec {:x 1} 2)})
+                                 (assoc-in [:a :a :y] 2)
+                                 (assoc-in [:a :a :z] 3))
+                     tm-mid (-> (dyn-id {:a (sorted-map :b {:x 1})})
+                                (assoc-in [:a :b :y] 2)
+                                (assoc-in [:a :b :z] 3))]
+                 {:leaf-cm leaf-cm
+                  :mid-cm mid-cm
+                  :unshared-cm unshared-cm
+                  :vec-leaf vec-leaf
+                  :rec-mid rec-mid
+                  :tm-mid tm-mid})"#,
+        ),
+        DiffCase::new(
+            "promotion-at-root-intermediate-and-leaf-and-trace-keys",
+            r#"(let [dyn-id (fn [x] x)
+                     amap8 {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7}
+                     ;; Promotion at root (8 -> 9)
+                     p-root (-> (dyn-id amap8)
+                                (assoc-in [:new :b :x] 1)
+                                (assoc-in [:new :b :y] 2))
+                     ;; Promotion at intermediate ancestor (8 -> 9)
+                     p-mid (-> (dyn-id {:a amap8})
+                               (assoc-in [:a :new :x] 1)
+                               (assoc-in [:a :new :y] 2))
+                     ;; Promotion at leaf parent (7 -> 9)
+                     p-leaf (-> (dyn-id {:a {:b {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6}}})
+                                (assoc-in [:a :b :k7] 7)
+                                (assoc-in [:a :b :k8] 8)
+                                (assoc-in [:a :b :k9] 9))
+                     ;; Promotion of 8-entry map containing TraceKey: must preserve TraceKey.-hash timing vs effects
+                     tk (TraceKey. 1 :tk 12345 false false)
+                     amap8-tk (assoc {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6} tk :tkv)
+                     p-tk (-> (dyn-id amap8-tk)
+                              (assoc-in [:new :x] (eff :ptk1 1))
+                              (assoc-in [:new :y] (eff :ptk2 2)))]
+                 {:p-root p-root :p-mid p-mid :p-leaf p-leaf :p-tk p-tk})"#,
+        ),
+        DiffCase::new(
+            "collision-value-equality-identity-getters-and-positional-duplicates",
+            r#"(let [dyn-id (fn [x] x)
+                     ;; HashMap with CollideKey colliding with :a, and TraceKey values inside :a's submap:
+                     ;; collision-node equalPair must run identically!
+                     ck (CollideKey. 1 :ck (hash :a))
+                     tk-x (TraceKey. 10 :tk-x 77 false false)
+                     tk-y (TraceKey. 11 :tk-y 78 false false)
+                     col-hm (hash-map ck :cval :a {:b {:x tk-x :y tk-y}})
+                     r-col-eq (-> (dyn-id col-hm)
+                                  (assoc-in [:a :b :x] 1)
+                                  (assoc-in [:a :b :y] 2))
+                     ;; Collision-node value identity retention: step 1 changes :x, step 2 writes equal non-identical vec to :y
+                     orig-v [1 2]
+                     col-id-hm (hash-map ck :cval :a {:x 1 :y orig-v})
+                     r-col-id (-> (dyn-id col-id-hm)
+                                  (assoc-in [:a :x] 99)
+                                  (assoc-in [:a :y] [1 2]))
+                     col-id-retained (identical? (get-in r-col-id [:a :y]) orig-v)
+                     ;; Public-constructor PersistentArrayMap with positional duplicates & JS getter
+                     dup-arr #js [:a {:x 1} :a {:x 999}]
+                     dup-map (PersistentArrayMap. nil 2 dup-arr nil)
+                     r-dup (-> (dyn-id dup-map)
+                               (assoc-in [:a :y] 2)
+                               (assoc-in [:a :z] 3))
+                     g-arr #js [:a {:x 1} :b 2]
+                     _ (js/Object.defineProperty g-arr "1"
+                         #js {:enumerable true
+                              :configurable true
+                              :get (fn [] (log! :getter-read) {:x 1})})
+                     g-map (PersistentArrayMap. nil 2 g-arr nil)
+                     r-getter (-> (dyn-id g-map)
+                                  (assoc-in [:a :y] 2)
+                                  (assoc-in [:a :z] 3))]
+                 {:r-col-eq r-col-eq
+                  :r-col-id r-col-id
+                  :col-id-retained col-id-retained
+                  :r-dup r-dup
+                  :r-getter r-getter})"#,
+        ),
+        DiffCase::new(
+            "ambiguous-overlaps-dynamic-aliases-and-shadowed-dispatch",
+            r#"(let [dyn-id (fn [x] x)
+                     base {:a {:b {:x 1}}}
+                     ;; Duplicate leaf path
+                     dup-leaf (-> (dyn-id base)
+                                  (assoc-in [:a :b :x] (eff :dl1 10))
+                                  (assoc-in [:a :b :x] (eff :dl2 20)))
+                     ;; Prefix-then-descendant overlap
+                     pref-desc (-> (dyn-id base)
+                                   (assoc-in [:a :b] {:fresh 1})
+                                   (assoc-in [:a :b :y] 2))
+                     ;; Descendant-then-prefix overlap
+                     desc-pref (-> (dyn-id base)
+                                   (assoc-in [:a :b :y] 2)
+                                   (assoc-in [:a :b] {:overwrite 9}))
+                     ;; Dynamic alias key inside path
+                     k (dyn-id :b)
+                     dyn-key (-> (dyn-id base)
+                                 (assoc-in [:a :b :x] 10)
+                                 (assoc-in [:a k :y] 20))
+                     ;; Dynamic path local
+                     p [:a :b :y]
+                     dyn-path (-> (dyn-id base)
+                                  (assoc-in [:a :b :x] 10)
+                                  (assoc-in p 20))
+                     ;; Empty path [] vs [nil]
+                     empty-path (-> (dyn-id {})
+                                    (assoc-in [] 1)
+                                    (assoc-in [nil] 2))
+                     ;; NaN and -0.0 / 0.0
+                     neg-zero (-> (dyn-id {})
+                                  (assoc-in [-0.0 :x] 1)
+                                  (assoc-in [0.0 :y] 2))
+                     ;; Multi-use intermediate in let must NOT lose snapshot
+                     let-snap (let [m1 (assoc-in base [:a :b :y] 2)
+                                    m2 (assoc-in m1 [:a :b :z] 3)]
+                                [m1 m2])
+                     ;; Shadowed local assoc-in
+                     shadowed (let [assoc-in (fn [m ks v] (log! [:shadow ks v]) {:shadowed [m ks v]})]
+                                (-> base
+                                    (assoc-in [:a :b :y] 2)
+                                    (assoc-in [:a :b :z] 3)))]
+                 {:dup-leaf dup-leaf
+                  :pref-desc pref-desc
+                  :desc-pref desc-pref
+                  :dyn-key dyn-key
+                  :dyn-path dyn-path
+                  :empty-path empty-path
+                  :neg-zero neg-zero
+                  :let-snap let-snap
+                  :shadowed shadowed})"#,
+        ),
+    ];
+
+    assert_differential_suite("assoc_in_ancestor_sharing", "", &cases);
+}
+
+#[test]
+fn assoc_in_protocol_override_and_redef_differential() {
+    // Separate program where `extend-type` overrides `PersistentArrayMap` IAssociative
+    // and `with-redefs` overrides `assoc-in`, ensuring unsafe dispatch is rejected.
+    let cases = vec![DiffCase::new(
+        "with-redefs-assoc-in-and-specify-override",
+        r#"(let [base {:a {:b {:x 1}}}
+                 redef-res (with-redefs [assoc-in (fn [m ks v]
+                                                    (log! [:redef-ai ks v])
+                                                    (assoc m (first ks) v))]
+                             (-> base
+                                 (assoc-in [:a :b :y] 2)
+                                 (assoc-in [:a :b :z] 3)))
+                 spec-map (specify! (clone base)
+                            IAssociative
+                            (-assoc [this k v]
+                              (log! [:spec-assoc k])
+                              (assoc (into {} this) k v)))
+                 spec-res (-> spec-map
+                              (assoc-in [:a :b :y] 2)
+                              (assoc-in [:a :b :z] 3))]
+             {:redef-res redef-res :spec-res spec-res})"#,
+    )];
+
+    assert_differential_suite("assoc_in_protocol_override_and_redef", "", &cases);
+}
