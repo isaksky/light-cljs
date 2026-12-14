@@ -1,6 +1,7 @@
 #!/usr/bin/env bb
-;; Unit tests for benchmarks/persistent-edits/run.bb (no builds or Node runs).
-(require '[clojure.test :refer [deftest is testing run-tests]])
+;; Unit tests for benchmarks/persistent-edits/run.bb and measure-alloc.mjs (no builds).
+(require '[babashka.process :as process]
+         '[clojure.test :refer [deftest is testing run-tests]])
 (load-file (str (.getParent (java.io.File. *file*)) "/run.bb"))
 
 (defn- rejected [options]
@@ -47,5 +48,10 @@
     (is (true? (:skip-shadow opts)))
     (is (true? (:skip-instrumentation opts)))
     (is (= ["amap-assoc-3" "hamt-assoc-8"] (:cases opts)))))
+
+(deftest measure-alloc-rejects-exhausted-retries
+  (let [script (str (.getParent (java.io.File. *file*)) "/measure-alloc.test.mjs")
+        res (process/sh "node" script)]
+    (is (zero? (:exit res)) (str (:err res) (:out res)))))
 
 (let [{:keys [fail error]} (run-tests)] (System/exit (if (zero? (+ fail error)) 0 1)))
