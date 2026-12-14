@@ -1178,7 +1178,8 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `VarCell.deref` (light-cljs-1223); `MultiFn.apply`,
     // `installMethods.apply` (light-cljs-1236) and `VectorCell.copy`.
     // B+ edits, deletion repair, empty, reverse, seek and backing map overrides.
-    assert_eq!(checked, 666);
+    // `PersistentHashMapValue.assocBatch` (light-cljs-1277).
+    assert_eq!(checked, 667);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1347,6 +1348,10 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("hashMapLookup", Kind::Units(&["HashMapCell"])),
     ("assocArrayMap", Kind::Units(&["PersistentArrayMapValue"])),
     ("assocHashMap", Kind::Units(&["PersistentHashMapValue"])),
+    (
+        "assocHashMapBatch",
+        Kind::Units(&["PersistentHashMapValue"]),
+    ),
     ("dissocArrayMap", Kind::Units(&["PersistentArrayMapValue"])),
     ("dissocHashMap", Kind::Units(&["PersistentHashMapValue"])),
     ("hashMapTraversal", Kind::Units(&["PersistentHashMapValue"])),

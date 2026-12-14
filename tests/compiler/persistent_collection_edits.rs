@@ -3942,3 +3942,291 @@ fn cond_thread_private_updates_and_promotion() {
         assert_eq!(compile_and_run_level(&source, level), oracle, "{level}");
     }
 }
+
+#[test]
+fn hamt_batch_expansion_collision_equality_and_reentrancy_differential() {
+    let extra_preamble = r#"
+(deftype TraceVal [v tag throw-eq?]
+  IEquiv
+  (-equiv [_ other]
+    (log! [:val-equiv tag (if (instance? TraceVal other) (.-tag other) other)])
+    (when (or throw-eq? (and (instance? TraceVal other) (.-throw-eq? other)))
+      (throw (ex-info "val-equiv-boom" {:tag tag})))
+    (and (instance? TraceVal other) (= v (.-v other)))))
+"#;
+    let cases = vec![
+        DiffCase::new(
+            "hamt-batch-bitmap-to-array-expansion-and-transient-bitmap",
+            r#"(let [base15 (loop [i 0 m (hash-map)]
+                              (if (< i 15)
+                                (recur (inc i) (assoc m (TraceKey. i i i false false) i))
+                                m))
+                     k15 (TraceKey. 15 15 15 false false)
+                     k16 (TraceKey. 16 16 16 false false)
+                     _ (reset-log!)
+                     b-res (assoc base15 k15 15 k16 16)
+                     b-log (read-log)
+                     _ (reset-log!)
+                     s-res (-> base15 (assoc k15 15) (assoc k16 16))
+                     s-log (read-log)
+                     ;; Transient-built 18-entry bitmap (capacity 19) expands on persistent batch
+                     from-t (persistent!
+                              (-> (transient base15)
+                                  (assoc! k15 15)
+                                  (assoc! k16 16)
+                                  (assoc! (TraceKey. 17 17 17 false false) 17)))
+                     ft-b (assoc from-t (TraceKey. 18 18 18 false false) 18 (TraceKey. 19 19 19 false false) 19)
+                     ft-s (-> from-t
+                              (assoc (TraceKey. 18 18 18 false false) 18)
+                              (assoc (TraceKey. 19 19 19 false false) 19))]
+                 (assert (= b-log s-log))
+                 (assert (= b-res s-res))
+                 (assert (instance? ArrayNodeSeq (seq b-res)))
+                 (assert (instance? ArrayNodeSeq (seq s-res)))
+                 (assert (instance? NodeSeq (seq base15)))
+                 (assert (= ft-b ft-s))
+                 (assert (instance? ArrayNodeSeq (seq ft-b)))
+                 (assert (= (count base15) 15))
+                 (assert (= (count from-t) 18))
+                 (reset-log!)
+                 {:b-log b-log :b-res b-res :s-res s-res :ft-b ft-b :ft-s ft-s :base15 base15})"#,
+        ),
+        DiffCase::new(
+            "hamt-batch-collision-value-equality-retention-and-throw",
+            r#"(let [c1a (CollideKey. :c1 :orig 77)
+                     c1b (CollideKey. :c1 :dup 77)
+                     c2 (CollideKey. :c2 :orig 77)
+                     v-meta-orig (with-meta [1 2] {:keep :orig})
+                     v-meta-new (with-meta [1 2] {:keep :new})
+                     tv-orig (TraceVal. 1 :orig false)
+                     tv-same (TraceVal. 1 :same false)
+                     tv-diff (TraceVal. 2 :diff false)
+                     tv-boom (TraceVal. 1 :boom true)
+                     base-m (assoc (hamt-of 12) c1a v-meta-orig c2 :v2)
+                     r-m (assoc base-m c1b v-meta-new :k0 99 :extra 1)
+                     r-m-seq (-> base-m (assoc c1b v-meta-new) (assoc :k0 99) (assoc :extra 1))
+                     base-tv (assoc (hamt-of 12) c1a tv-orig c2 :v2)
+                     _ (reset-log!)
+                     r-tv-same (assoc base-tv c1b tv-same :k1 88)
+                     log-same (read-log)
+                     _ (reset-log!)
+                     r-tv-diff (assoc base-tv c1b tv-diff :k1 77)
+                     log-diff (read-log)
+                     err (try
+                           (assoc base-tv :k0 555 c1b tv-boom :k2 666)
+                           (catch :default e (obs-err e)))]
+                 (assert (identical? v-meta-orig (get r-m c1b)))
+                 (assert (identical? v-meta-orig (get r-m-seq c1b)))
+                 (assert (= (meta (get r-m c1b)) {:keep :orig}))
+                 (assert (identical? tv-orig (get r-tv-same c1b)))
+                 (assert (identical? tv-diff (get r-tv-diff c1b)))
+                 (assert (= log-same [[:val-equiv :orig :same]]))
+                 (assert (= log-diff [[:val-equiv :orig :diff]]))
+                 (assert (= (get base-tv :k0) 0))
+                 (reset-log!)
+                 {:r-m r-m :r-m-seq r-m-seq :err err :base-tv base-tv :log-same log-same :log-diff log-diff})"#,
+        ),
+        DiffCase::new(
+            "hamt-batch-collision-value-equiv-reentrancy-and-nil-keys",
+            r#"(let [c1a (CollideKey. :rc1 :orig 888)
+                     c1b (CollideKey. :rc1 :dup 888)
+                     c2 (CollideKey. :rc2 :orig 888)
+                     inner-box (atom nil)
+                     base (with-meta (assoc (hamt-of 12) c1a :v1 c2 :v2) {:m :reent})
+                     reent-val (reify
+                                 IEquiv
+                                 (-equiv [_ other]
+                                   (log! [:reent-val-eq other])
+                                   (when (nil? @inner-box)
+                                     (reset! inner-box (assoc base :k0 404 :k1 505 :in 1)))
+                                   (= other :v1)))
+                     ;; Put reent-val in base so collision check calls (-equiv reent-val :v1)
+                     base-rv (assoc (hamt-of 12) c1a reent-val c2 :v2)
+                     outer (assoc base-rv :k0 101 c1b :v1 :k2 202 :out 2)
+                     inner @inner-box
+                     outer2 (assoc outer :k0 102 :out2 3)
+                     inner2 (assoc inner :k0 405 :in2 4)
+                     ;; Explicit undefined vs null nil keys + empty hash-map batch
+                     undef-nil (assoc (hamt-of 10) js/undefined :u1 nil :n2 :trailing)
+                     empty-hm (assoc (hash-map) :a 1 :b 2 :c 3 :a 10 :d 4)]
+                 (assert (identical? reent-val (get outer c1b)))
+                 (assert (= (get base-rv :k0) 0))
+                 (assert (= (get inner :k0) 404))
+                 (assert (= (get outer :k0) 101))
+                 (assert (undefined? (key (find undef-nil nil))))
+                 (assert (= (get undef-nil nil) :n2))
+                 (assert (contains? undef-nil :trailing))
+                 (assert (nil? (:trailing undef-nil)))
+                 (assert (= (count empty-hm) 4))
+                 {:outer-k0 (get outer :k0) :outer2-k0 (get outer2 :k0)
+                  :inner inner :inner2 inner2 :undef-nil undef-nil :empty-hm empty-hm})"#,
+        ),
+        DiffCase::new(
+            "hamt-batch-specify-iassociative-and-imeta",
+            r#"(let [base (hamt-of 10)
+                     sp-a (specify! base
+                            IAssociative
+                            (-assoc [_ k v] (log! [:sp-hm-assoc k v]) (hash-map :from-sp true :k k :v v)))
+                     sp-m (specify! (hamt-of 10)
+                            IMeta
+                            (-meta [_] (log! :sp-hm-meta) {:sp-meta true}))
+                     ra-var (assoc sp-a :x 1 :y 2)
+                     ra-nest (-> sp-a (assoc :x 1) (assoc :y 2))
+                     rm-var (assoc sp-m :x 1 :y 2)
+                     rm-nest (-> sp-m (assoc :x 1) (assoc :y 2))]
+                 (assert (= ra-var ra-nest))
+                 (assert (= rm-var rm-nest))
+                 {:ra-var ra-var :ra-nest ra-nest :rm-var rm-var :rm-nest rm-nest})"#,
+        ),
+    ];
+
+    assert_differential_suite("hamt_batch_edge_semantics", extra_preamble, &cases);
+}
+
+#[test]
+fn hamt_batch_mid_batch_protocol_extension_differential() {
+    let assoc_ext_case = vec![DiffCase::new(
+        "hamt-mid-batch-extend-iassociative",
+        r#"(let [base (hamt-of 10)
+                 trigger (reify
+                           IHash
+                           (-hash [_]
+                             (log! :trigger-hash)
+                             (extend-type PersistentHashMap
+                               IAssociative
+                               (-assoc [m k v]
+                                 (log! [:mid-ext-assoc k v (count m)])
+                                 (array-map :mid-intercepted true :k k :v v)))
+                             9999)
+                           IEquiv
+                           (-equiv [this other] (identical? this other)))
+                 res (assoc base trigger :v1 :k2 :v2 :k3 :v3)]
+             (assert (= (count base) 10))
+             {:res res :base base})"#,
+    )];
+    assert_differential_suite("hamt_mid_batch_extend_iassociative", "", &assoc_ext_case);
+
+    let meta_ext_case = vec![DiffCase::new(
+        "hamt-mid-batch-extend-imeta",
+        r#"(let [base (hamt-of 10)
+                 trigger (reify
+                           IHash
+                           (-hash [_]
+                             (log! :trigger-meta-hash)
+                             (extend-type PersistentHashMap
+                               IMeta
+                               (-meta [m]
+                                 (log! [:mid-ext-meta (count m)])
+                                 {:cnt (count m)}))
+                             8888)
+                           IEquiv
+                           (-equiv [this other] (identical? this other)))
+                 res (assoc base trigger :v1 :k2 :v2 :k3 :v3)]
+             (assert (= (count base) 10))
+             {:res res :base base})"#,
+    )];
+    assert_differential_suite("hamt_mid_batch_extend_imeta", "", &meta_ext_case);
+
+    let pair2_meta_case = vec![DiffCase::new(
+        "hamt-mid-batch-pair2-imeta-pre-edit-receiver",
+        r#"(let [base (with-meta (hamt-of 10) {:orig true})
+                 trigger (reify
+                           IHash
+                           (-hash [_]
+                             (log! :pair2-trigger-hash)
+                             (extend-type PersistentHashMap
+                               IMeta
+                               (-meta [m]
+                                 (log! [:pair2-meta (count m) (get m :p1) (get m :p3)])
+                                 {:cnt (count m) :p1 (get m :p1)}))
+                             7777)
+                           IEquiv
+                           (-equiv [this other] (identical? this other)))
+                 res (assoc base :p1 :v1 trigger :v2 :p3 :v3)]
+             (assert (= (read-log) [:pair2-trigger-hash [:pair2-meta 11 :v1 nil] [:pair2-meta 12 :v1 nil]]))
+             (assert (= (count base) 10))
+             (assert (= (count res) 13))
+             {:res res :base base})"#,
+    )];
+    assert_differential_suite("hamt_mid_batch_pair2_imeta", "", &pair2_meta_case);
+
+    let equiv_owned_meta_case = vec![DiffCase::new(
+        "hamt-mid-batch-equiv-owned-node-imeta-last-pair",
+        r#"(let [base (hamt-of 64)
+                 k1 (reify
+                      IHash (-hash [_] 424242)
+                      IEquiv (-equiv [_ other] (= :same-key (.-tag other))))
+                 _ (set! (.-tag k1) :same-key)
+                 k2 (reify
+                      IHash (-hash [_] 424242)
+                      IEquiv
+                      (-equiv [_ other]
+                        (log! :k2-equiv)
+                        (extend-type PersistentHashMap
+                          IMeta
+                          (-meta [m]
+                            (log! [:equiv-meta (count m) (get m k1)])
+                            {:prev-v (get m k1)}))
+                        (= :same-key (.-tag other))))
+                 _ (set! (.-tag k2) :same-key)
+                 res (assoc base k1 :v1 k2 :v2)]
+             (assert (= (read-log) [:k2-equiv [:equiv-meta 65 :v1]]))
+             (assert (= (count base) 64))
+             (assert (= (get res k1) :v2))
+             {:res-v (get res k1) :res-cnt (count res) :res-meta (meta res)})"#,
+    )];
+    assert_differential_suite(
+        "hamt_mid_batch_equiv_owned_imeta",
+        "",
+        &equiv_owned_meta_case,
+    );
+
+    let obj_meta_case = vec![DiffCase::new(
+        "hamt-mid-batch-extend-object-imeta-pair2",
+        r#"(let [base (with-meta (hamt-of 10) js/undefined)
+                 trigger (reify
+                           IHash
+                           (-hash [_]
+                             (log! :obj-meta-trigger)
+                             (extend-type js/Object
+                               IMeta
+                               (-meta [m]
+                                 (when (instance? PersistentHashMap m)
+                                   (log! [:obj-meta (count m)])
+                                   {:obj-cnt (count m)})))
+                             6666)
+                           IEquiv
+                           (-equiv [this other] (identical? this other)))
+                 res (assoc base :p1 :v1 trigger :v2)]
+             (assert (= (read-log) [:obj-meta-trigger [:obj-meta 11]]))
+             (assert (= (count base) 10))
+             {:res-cnt (count res) :res-meta (meta res)})"#,
+    )];
+    assert_differential_suite("hamt_mid_batch_extend_object_imeta", "", &obj_meta_case);
+
+    let self_spec_meta_case = vec![DiffCase::new(
+        "hamt-mid-batch-specify-self-imeta-pair1",
+        r#"(let [base (hamt-of 10)
+                 trigger (reify
+                           IHash
+                           (-hash [_]
+                             (log! :self-spec-trigger)
+                             (specify! base
+                               IMeta
+                               (-meta [m]
+                                 (log! [:self-spec-meta (count m)])
+                                 {:from :self-spec}))
+                             5555)
+                           IEquiv
+                           (-equiv [this other] (identical? this other)))
+                 res (assoc base trigger :v1 :p2 :v2)]
+             (assert (= (read-log) [:self-spec-trigger [:self-spec-meta 10]]))
+             (assert (= (count base) 10))
+             {:res-cnt (count res) :res-meta (meta res)})"#,
+    )];
+    assert_differential_suite(
+        "hamt_mid_batch_specify_self_imeta",
+        "",
+        &self_spec_meta_case,
+    );
+}
