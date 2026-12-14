@@ -964,6 +964,8 @@ pub struct ProgramFacts {
     has_assoc_in: bool,
     /// Emitted code references `cljs.core/dissoc` or `cljs.core/update`.
     has_dissoc_or_update: bool,
+    /// An assoc-only chain needs at least two calls.
+    has_multiple_assocs: bool,
     /// Emitted code contains a conditional `if` branch applying `assoc`,
     /// `dissoc`, or `update` alongside a local pass-through (`cond->`).
     has_cond_map_edit: bool,
@@ -1110,6 +1112,7 @@ impl ProgramFacts {
         let mut has_vary_meta = false;
         let mut has_assoc_in = false;
         let mut has_dissoc_or_update = false;
+        let mut assoc_count = 0;
         let mut has_cond_map_edit = false;
         let mut has_var = false;
         let mut var_ifn_extended = !full;
@@ -1542,6 +1545,9 @@ impl ProgramFacts {
                         }
                         ExprKind::CoreFn(CoreFnId::AssocIn) if full && emitted[index] => {
                             has_assoc_in = true;
+                        }
+                        ExprKind::CoreFn(CoreFnId::Assoc) if full && emitted[index] => {
+                            assoc_count += 1;
                         }
                         ExprKind::CoreFn(CoreFnId::Dissoc | CoreFnId::Update)
                             if full && emitted[index] =>
@@ -2075,6 +2081,7 @@ impl ProgramFacts {
             has_vary_meta,
             has_assoc_in,
             has_dissoc_or_update,
+            has_multiple_assocs: assoc_count >= 2,
             has_cond_map_edit,
             has_var,
             var_ifn_extended,
@@ -2225,6 +2232,10 @@ impl ProgramFacts {
     /// Whether any emitted expression references `cljs.core/dissoc` or `cljs.core/update`.
     pub fn has_dissoc_or_update(&self) -> bool {
         self.has_dissoc_or_update
+    }
+
+    pub(crate) fn has_map_edit_chain_candidate(&self) -> bool {
+        self.has_dissoc_or_update || self.has_multiple_assocs
     }
 
     /// Whether any emitted expression contains a conditional `assoc`/`dissoc`/`update`
