@@ -2531,6 +2531,7 @@ impl Inference {
 
     /// How many `Local` expressions reachable from the root read `local`.
     pub fn uses(&self, local: LocalId) -> usize {
+        crate::edit_analysis_work::record_prep_use_lookup(1);
         self.uses.get(local.0).map_or(0, |uses| *uses as usize)
     }
 
@@ -4663,6 +4664,7 @@ fn join_all<'p: 'c, 'c, E: WalkEnv<'p, 'c>>(env: &mut E, ids: &[ExprId]) -> Latt
 
 fn walk_expr<'p: 'c, 'c, E: WalkEnv<'p, 'c>>(env: &mut E, id: ExprId) -> LatticeValue {
     use ExprKind as K;
+    crate::edit_analysis_work::record_prep_visit(1);
     env.on_enter_expr();
     let ctx = env.ctx();
     let program = ctx.program;
@@ -4718,18 +4720,22 @@ fn walk_expr<'p: 'c, 'c, E: WalkEnv<'p, 'c>>(env: &mut E, id: ExprId) -> Lattice
             LatticeValue::of(Type::OBJECT)
         }
         K::List(items) => {
+            crate::edit_analysis_work::record_prep_copied_or_traversed(items.len());
             let element = join_all(env, items);
             LatticeValue::of(Type::LIST).with_elements(element)
         }
         K::Vector(items) => {
+            crate::edit_analysis_work::record_prep_copied_or_traversed(items.len());
             let element = join_all(env, items);
             LatticeValue::known_vector(Type::VECTOR).with_elements(element)
         }
         K::Map(items) | K::LiteralMap(items) => {
+            crate::edit_analysis_work::record_prep_copied_or_traversed(items.len());
             walk_discard(env, items);
             LatticeValue::of(Type::MAP)
         }
         K::Set(items) | K::LiteralSet(items) => {
+            crate::edit_analysis_work::record_prep_copied_or_traversed(items.len());
             let element = join_all(env, items);
             LatticeValue::of(Type::SET).with_elements(element)
         }
@@ -4741,12 +4747,16 @@ fn walk_expr<'p: 'c, 'c, E: WalkEnv<'p, 'c>>(env: &mut E, id: ExprId) -> Lattice
             }
         }
         K::Local(local) => {
+            crate::edit_analysis_work::record_prep_use_lookup(1);
             if E::COUNT_USES {
                 env.on_local_read_count(*local);
             }
             read_local(env, *local)
         }
-        K::Global(global) => read_global(env, *global),
+        K::Global(global) => {
+            crate::edit_analysis_work::record_prep_use_lookup(1);
+            read_global(env, *global)
+        }
         K::JsGlobal(_) => LatticeValue::ANY,
         K::JsTemplate { args, .. } => {
             walk_discard(env, args);
@@ -4902,6 +4912,7 @@ fn walk_expr<'p: 'c, 'c, E: WalkEnv<'p, 'c>>(env: &mut E, id: ExprId) -> Lattice
         }
         K::Do(items) => walk_last(env, items),
         K::Let { bindings, body } | K::Loop { bindings, body, .. } => {
+            crate::edit_analysis_work::record_prep_copied_or_traversed(bindings.len());
             for &(local, init) in bindings {
                 let value = walk_expr(env, init);
                 if !E::FINAL_PASS {
@@ -5010,6 +5021,7 @@ fn walk_expr<'p: 'c, 'c, E: WalkEnv<'p, 'c>>(env: &mut E, id: ExprId) -> Lattice
             }
         }
         K::Call { callee, args } => {
+            crate::edit_analysis_work::record_prep_copied_or_traversed(args.len());
             let callee_value = walk_expr(env, *callee);
             let arguments = walk_args(env, args);
             let args_slice = arguments.as_slice();

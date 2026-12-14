@@ -3063,6 +3063,7 @@ fn retain(prepared: &mut PreparedApplication, exports: &[GlobalId]) -> Retained 
         if std::mem::replace(&mut visited[id.0], true) {
             continue;
         }
+        crate::edit_analysis_work::record_prep_visit(1);
         // Below `Advanced`, retained raw JS is an application escape: every
         // top-level form becomes a root and nothing is specialized. A discarded
         // function containing JS is inert and must not turn its compile-time
@@ -3078,6 +3079,7 @@ fn retain(prepared: &mut PreparedApplication, exports: &[GlobalId]) -> Retained 
             pending.extend(top.iter().map(|(id, _)| *id));
         }
         visit_globals(&program.exprs[id.0].kind, |global| {
+            crate::edit_analysis_work::record_prep_use_lookup(1);
             if !std::mem::replace(&mut retained[global.0], true) {
                 pending.extend(&definitions[global.0]);
                 pending.extend(&methods[global.0]);

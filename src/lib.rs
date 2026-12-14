@@ -45,6 +45,10 @@ pub mod dev_nrepl;
 pub mod dev_repl;
 pub mod dev_server;
 pub mod dev_session;
+#[cfg(any(test, feature = "edit-analysis-accounting"))]
+pub mod edit_analysis_work;
+#[cfg(not(any(test, feature = "edit-analysis-accounting")))]
+pub(crate) mod edit_analysis_work;
 pub mod emitter;
 pub mod eval_session;
 pub mod evaluator;

@@ -48,6 +48,9 @@ scheduling-stress = []
 v8-macros = ["dep:v8"]
 # Benchmark-only allocation instrumentation, absent from normal timing runs.
 count-allocations = []
+# Test-only deterministic work accounting for edit analysis and preparation passes.
+# Ordinary release builds omit it completely.
+edit-analysis-accounting = []
 
 [lib]
 # Benchmarks live in benches/. The library's unit-test harness is for cargo test.
