@@ -6,8 +6,8 @@
   Most benches build their input fixtures outside the loop, rotate across a
   4-element JS array so base edits cannot be hoisted, and fold edited
   values and counts into a deterministic numeric checksum so results remain
-  observable across compilers and optimization levels. The literal sibling
-  case keeps its input inline so the compiler can prove its origin."
+  observable across compilers and optimization levels. Literal cases keep
+  their inputs inline so the compiler can prove their origin."
   (:require [clojure.string :as str]))
 
 ;; ---------------------------------------------------------------- data
@@ -268,6 +268,34 @@
                     (update :a inc))]
           (recur (inc i) (+ acc (count r) (:a r) (:b r))))
         acc))))
+
+;; Four increments of the same key. The handwritten variants compute
+;; equivalent values directly from the loop index.
+(defn b-amap-repeat-key-literal-chain [n s]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [r (-> {:a i :b s}
+                  (update :a inc) (update :a inc)
+                  (update :a inc) (update :a inc))]
+        (recur (inc i) (+ acc (count r) (:a r) (:b r))))
+      acc)))
+
+(defn b-amap-repeat-key-literal-variadic [n s]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [r (assoc {:a i :b s} :a (inc i) :a (+ i 2) :a (+ i 3) :a (+ i 4))]
+        (recur (inc i) (+ acc (count r) (:a r) (:b r))))
+      acc)))
+
+(defn b-amap-repeat-key-literal-transient [n s]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [r (-> (transient {:a i :b s})
+                  (assoc! :a (inc i)) (assoc! :a (+ i 2))
+                  (assoc! :a (+ i 3)) (assoc! :a (+ i 4))
+                  persistent!)]
+        (recur (inc i) (+ acc (count r) (:a r) (:b r))))
+      acc)))
 
 ;; ---------------------------------------------------------------- HAMTs (64 keys)
 
@@ -577,6 +605,9 @@
    ["amap-cond-4-mostly-taken" b-amap-cond-4-mostly-taken 200000]
    ["amap-cond-4-mostly-skipped" b-amap-cond-4-mostly-skipped 250000]
    ["amap-repeat-key-chain"    b-amap-repeat-key-chain    200000]
+   ["amap-repeat-key-literal-chain" b-amap-repeat-key-literal-chain 200000]
+   ["amap-repeat-key-literal-variadic" b-amap-repeat-key-literal-variadic 200000]
+   ["amap-repeat-key-literal-transient" b-amap-repeat-key-literal-transient 200000]
    ["hamt-assoc-3-chain"       b-hamt-assoc-3-chain       150000]
    ["hamt-assoc-3-variadic"    b-hamt-assoc-3-variadic    150000]
    ["hamt-assoc-3-transient"   b-hamt-assoc-3-transient   150000]

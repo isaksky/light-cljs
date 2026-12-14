@@ -200,6 +200,7 @@ mod reduce_kv_entries;
 mod reflection_completion;
 mod regex;
 mod reify;
+mod repeated_key_fusion;
 mod research_paths;
 mod residual_bodies;
 mod residual_completion;

@@ -4,7 +4,7 @@
 //!
 //! Recognizes maximal nested call chains (including those produced by `->`)
 //! and adjacent single-use `let` binding chains of `assoc`, `dissoc`, and
-//! `update`. Simulates distinct literal scalar keys in one ordered edit
+//! `update`. Tracks the latest value of each literal scalar key in one ordered edit
 //! representation in `O(total steps)` time, checking every intermediate
 //! operation for array-map promotion (`> 8` entries), running updaters at
 //! their exact original points with exact old values, arities, argument
@@ -22,9 +22,7 @@
 //!   program.
 //! - Never allows constant pooling of the constructed result map so `identical?`
 //!   freshness matches unfused `assoc`/`dissoc`/`update`.
-//! - Skips pure `assoc`-only chains (handled separately by `light-cljs-1270`),
-//!   repeated keys (handled separately by `light-cljs-1274`), and combinations
-//!   that save zero copies.
+//! - Skips distinct-key assoc-only chains and combinations that save zero copies.
 
 use crate::analyzer::{
     CoreFnId, Expr, ExprContext, ExprId, ExprKind, LocalBinding, LocalId, Program, RecurTargetId,
@@ -858,12 +856,6 @@ enum SimMapState<'a> {
     ArrayMap(Vec<SimEntry<'a>>),
 }
 
-enum OwnedFinalEntry {
-    Base(usize),
-    StepAssoc { step_idx: usize, pair_idx: usize },
-    StepUpdate { step_idx: usize },
-}
-
 /// Lifetime-free lowering plan extracted while borrowing `&Program`.
 struct ChainPlan {
     base_is_nil: bool,
@@ -873,13 +865,13 @@ struct ChainPlan {
     base_meta: Option<ExprId>,
     prefix_len: usize,
     /// For each `Update` step in `0..prefix_len`, where its `old` value comes from.
-    update_old_source: Vec<Option<OwnedFinalEntry>>,
+    update_old_source: Vec<Option<SimVal>>,
     final_is_nil: bool,
     /// Final ordered `(key_expr, value_source)` pairs when `!final_is_nil`.
-    final_entries: Vec<(ExprId, OwnedFinalEntry)>,
+    final_entries: Vec<(ExprId, SimVal)>,
 }
 
-/// Plan the maximal safe, profitable distinct-key mixed prefix of `steps` on
+/// Plan the maximal safe, profitable prefix of `steps` on
 /// `base_expr` (inline or absorbed local init).
 fn plan_chain(
     program: &Program,
@@ -918,19 +910,19 @@ fn plan_chain(
         SimMapState::ArrayMap(entries)
     };
 
-    let mut seen_keys: HashSet<PathKey<'_>> = HashSet::new();
-    let mut step_keys_buf: Vec<PathKey<'_>> = Vec::new();
-    let mut update_old_source: Vec<Option<OwnedFinalEntry>> = Vec::new();
+    let mut update_old_source: Vec<Option<SimVal>> = Vec::new();
     let mut prefix_len = 0usize;
-    let mut has_dissoc = false;
-    let mut has_update = false;
+    let mut distinct_assocs_only = true;
     let mut unfused_edit_allocs = 0usize;
 
     for (step_idx, step) in steps.iter().enumerate() {
-        step_keys_buf.clear();
+        // Commit only complete calls. A late dynamic key or promotion in a
+        // variadic call must leave all its operands and dispatch intact.
+        // The snapshot holds at most eight entries, regardless of chain length.
         let mut next_state = state.clone();
         let mut step_allocs = 0usize;
-        let mut step_update_old: Option<Option<OwnedFinalEntry>> = None;
+        let mut step_update_old = None;
+        let mut repeated_assoc = false;
         let mut step_ok = true;
 
         match step.kind {
@@ -944,11 +936,6 @@ fn plan_chain(
                         step_ok = false;
                         break;
                     };
-                    if !seen_keys.insert(key) {
-                        step_ok = false;
-                        break;
-                    }
-                    step_keys_buf.push(key);
                     step_allocs += 1;
                     let sim_val = SimVal::StepAssoc { step_idx, pair_idx };
                     match &mut next_state {
@@ -961,6 +948,8 @@ fn plan_chain(
                         }
                         SimMapState::ArrayMap(entries) => {
                             if let Some(pos) = entries.iter().position(|e| e.key == key) {
+                                repeated_assoc |=
+                                    matches!(entries[pos].val, SimVal::StepAssoc { .. });
                                 entries[pos].val = sim_val;
                             } else if entries.len() >= 8 {
                                 // Crossing 8 entries promotes to PersistentHashMap.
@@ -984,11 +973,6 @@ fn plan_chain(
                         step_ok = false;
                         break;
                     };
-                    if !seen_keys.insert(key) {
-                        step_ok = false;
-                        break;
-                    }
-                    step_keys_buf.push(key);
                     match &mut next_state {
                         SimMapState::Nil => {
                             // `dissoc` on `nil` stays `nil` with zero copies.
@@ -1010,15 +994,11 @@ fn plan_chain(
                     && (facts.replaced(CoreFnId::Apply) || facts.replaced(CoreFnId::ArraySeq))
                 {
                     step_ok = false;
-                } else if let Some(key) = extract_path_key(program, key_expr)
-                    && seen_keys.insert(key)
-                {
-                    step_keys_buf.push(key);
+                } else if let Some(key) = extract_path_key(program, key_expr) {
                     step_allocs += 1;
                     let sim_val = SimVal::StepUpdate { step_idx };
                     match &mut next_state {
                         SimMapState::Nil => {
-                            step_update_old = Some(None);
                             next_state = SimMapState::ArrayMap(vec![SimEntry {
                                 key,
                                 key_expr,
@@ -1027,21 +1007,14 @@ fn plan_chain(
                         }
                         SimMapState::ArrayMap(entries) => {
                             if let Some(pos) = entries.iter().position(|e| e.key == key) {
-                                step_update_old = Some(Some(match entries[pos].val {
-                                    SimVal::Base(i) => OwnedFinalEntry::Base(i),
-                                    SimVal::StepAssoc { step_idx, pair_idx } => {
-                                        OwnedFinalEntry::StepAssoc { step_idx, pair_idx }
-                                    }
-                                    SimVal::StepUpdate { step_idx } => {
-                                        OwnedFinalEntry::StepUpdate { step_idx }
-                                    }
-                                }));
+                                // Save the producer, never its expression. Lowering runs every
+                                // updater once, even if a later edit discards its result.
+                                step_update_old = Some(entries[pos].val);
                                 entries[pos].val = sim_val;
                             } else if entries.len() >= 8 {
                                 // Absent-key `update` on an 8-entry array map promotes.
                                 step_ok = false;
                             } else {
-                                step_update_old = Some(None);
                                 entries.push(SimEntry {
                                     key,
                                     key_expr,
@@ -1057,26 +1030,17 @@ fn plan_chain(
         }
 
         if !step_ok {
-            for &k in &step_keys_buf {
-                seen_keys.remove(&k);
-            }
             break;
         }
 
         state = next_state;
         unfused_edit_allocs += step_allocs;
         prefix_len = step_idx + 1;
-        match step.kind {
-            StepKind::Assoc => {}
-            StepKind::Dissoc => has_dissoc = true,
-            StepKind::Update => has_update = true,
-        }
-        update_old_source.push(step_update_old.flatten());
+        distinct_assocs_only &= step.kind == StepKind::Assoc && !repeated_assoc;
+        update_old_source.push(step_update_old);
     }
 
-    // Require at least 2 fused calls and at least one `dissoc` or `update`
-    // (pure `assoc`-only chains belong to `light-cljs-1270`).
-    if prefix_len < 2 || (!has_dissoc && !has_update) {
+    if prefix_len < 2 || distinct_assocs_only {
         return None;
     }
 
@@ -1101,7 +1065,7 @@ fn plan_chain(
 
     let mut base_entry_used = vec![false; base_entries_with_key.len()];
     for src in update_old_source.iter().flatten() {
-        if let OwnedFinalEntry::Base(idx) = *src {
+        if let SimVal::Base(idx) = *src {
             base_entry_used[idx] = true;
         }
     }
@@ -1111,17 +1075,10 @@ fn plan_chain(
         SimMapState::ArrayMap(entries) => entries
             .into_iter()
             .map(|e| {
-                let src = match e.val {
-                    SimVal::Base(i) => {
-                        base_entry_used[i] = true;
-                        OwnedFinalEntry::Base(i)
-                    }
-                    SimVal::StepAssoc { step_idx, pair_idx } => {
-                        OwnedFinalEntry::StepAssoc { step_idx, pair_idx }
-                    }
-                    SimVal::StepUpdate { step_idx } => OwnedFinalEntry::StepUpdate { step_idx },
-                };
-                (e.key_expr, src)
+                if let SimVal::Base(i) = e.val {
+                    base_entry_used[i] = true;
+                }
+                (e.key_expr, e.val)
             })
             .collect(),
     };
@@ -1348,15 +1305,15 @@ fn lower_plan(
     let mut assoc_handles: Vec<Vec<ValHandle>> = vec![Vec::new(); plan.prefix_len];
     let mut update_handles: Vec<Option<ValHandle>> = vec![None; plan.prefix_len];
 
-    let resolve_source = |src: &OwnedFinalEntry,
+    let resolve_source = |src: &SimVal,
                           base_handles: &[ValHandle],
                           assoc_handles: &[Vec<ValHandle>],
                           update_handles: &[Option<ValHandle>]|
      -> ValHandle {
         match *src {
-            OwnedFinalEntry::Base(idx) => base_handles[idx],
-            OwnedFinalEntry::StepAssoc { step_idx, pair_idx } => assoc_handles[step_idx][pair_idx],
-            OwnedFinalEntry::StepUpdate { step_idx } => {
+            SimVal::Base(idx) => base_handles[idx],
+            SimVal::StepAssoc { step_idx, pair_idx } => assoc_handles[step_idx][pair_idx],
+            SimVal::StepUpdate { step_idx } => {
                 update_handles[step_idx].expect("prior update handle")
             }
         }
@@ -1487,17 +1444,11 @@ fn lower_plan(
         });
     }
 
-    let mut acc = if outer_bindings.is_empty() {
-        map_expr
-    } else {
-        b.push_val(ExprKind::Let {
-            bindings: outer_bindings,
-            body: map_expr,
-        })
-    };
-
-    // 5. Rebuild any remaining suffix steps untouched on top of the fused prefix.
+    // 5. Keep rejected edits in order and flat. An early dynamic key can
+    // leave thousands of let bindings, far deeper than a nested call tree.
     for step in &steps[plan.prefix_len..] {
+        let prior = b.push_local("me_map");
+        outer_bindings.push((prior, map_expr));
         let core = match step.kind {
             StepKind::Assoc => CoreFnId::Assoc,
             StepKind::Dissoc => CoreFnId::Dissoc,
@@ -1505,12 +1456,19 @@ fn lower_plan(
         };
         let callee = b.push_val(ExprKind::CoreFn(core));
         let mut args = Vec::with_capacity(1 + step.rest_args.len());
-        args.push(acc);
+        args.push(b.local_ref(prior));
         args.extend_from_slice(&step.rest_args);
-        acc = b.push_val(ExprKind::Call { callee, args });
+        map_expr = b.push_val(ExprKind::Call { callee, args });
     }
 
-    acc
+    if outer_bindings.is_empty() {
+        map_expr
+    } else {
+        b.push_val(ExprKind::Let {
+            bindings: outer_bindings,
+            body: map_expr,
+        })
+    }
 }
 
 fn rewrite_chain(
@@ -1812,7 +1770,7 @@ impl<'a> Rewriter<'a> {
 /// Fuse profitable mixed `assoc`, `dissoc`, and `update` chains on proven fresh
 /// private literals and `nil`. Returns the number of rewritten chains.
 pub(crate) fn fuse_mixed_map_edits(program: &mut Program, facts: &ProgramFacts) -> usize {
-    if !facts.has_dissoc_or_update()
+    if !facts.has_map_edit_chain_candidate()
         || !facts.core_protocols_intact()
         || !facts.core_slots_runtime_only()
         || facts.equiv_by_name()
@@ -1845,10 +1803,13 @@ pub(crate) fn fuse_mixed_map_edits(program: &mut Program, facts: &ProgramFacts) 
 
 #[cfg(test)]
 mod tests {
+    use crate::analyze;
+    use crate::edit_analysis_work::{NearLinearBound, assert_near_linear_counts, measure};
     use crate::{
         ApplicationOptions, MacroHost, OptimizationLevel, analyze_with_macros, parse,
         prepare_application,
     };
+    use std::fmt::Write as _;
 
     fn emit_advanced_readable(source: &str) -> String {
         let mut host = MacroHost::new();
@@ -1862,6 +1823,48 @@ mod tests {
 
     fn count_substr(haystack: &str, needle: &str) -> usize {
         haystack.matches(needle).count()
+    }
+
+    #[test]
+    fn single_key_long_run_scales_near_linearly_and_fuses() {
+        let gen_single_key = |n: usize| -> String {
+            let mut s = String::from("(defn run [x]\n  (let [m0 {:a x}\n");
+            for i in 0..n {
+                if i % 5 == 4 {
+                    let _ = writeln!(s, "        m{} (assoc m{} :a (+ x {}))", i + 1, i, i);
+                } else {
+                    let _ = writeln!(s, "        m{} (update m{} :a inc)", i + 1, i);
+                }
+            }
+            let _ = writeln!(s, "        ] m{n}))\n[(run 1) (run 2)]");
+            s
+        };
+
+        let mut samples = Vec::new();
+        for n in [32usize, 64, 128, 256] {
+            let src = gen_single_key(n);
+            let tree = parse(&src).unwrap();
+            let program = analyze(&src, &tree).unwrap();
+            let mut options = ApplicationOptions::new(OptimizationLevel::Advanced);
+            options.pseudo_names = true;
+            let (prepared, report) = measure(|| prepare_application(&program, options));
+            let js = prepared.emit_js();
+            assert!(
+                !js.contains("rt$assoc(") && !js.contains("rt$update("),
+                "N={n}: expected all single-key assoc/update writes to fuse away;\ntail:\n{}",
+                &js[js.len().saturating_sub(1500)..]
+            );
+            assert!(
+                !report.edit_analysis.is_zero(),
+                "N={n}: expected non-zero edit_analysis work"
+            );
+            samples.push((n, report.edit_analysis));
+        }
+        assert_near_linear_counts(
+            "single_key_long_run[edit_analysis]",
+            &samples,
+            NearLinearBound::default(),
+        );
     }
 
     #[test]
@@ -1999,6 +2002,15 @@ mod tests {
     }
 
     #[test]
+    fn repeated_key_reads_the_prior_assoc() {
+        let js = emit_advanced_readable(
+            r#"(defn f [x] (-> {:a 1 :b 2} (assoc :a x) (update :a inc))) [(f 2) (f 3)]"#,
+        );
+        assert!(!js.contains("rt$update(") && !js.contains("rt$assocSite("));
+        assert_eq!(count_substr(&js, "rt$arrayMapOfLiteral("), 1);
+    }
+
+    #[test]
     fn skips_unprofitable_pure_assoc_unknown_and_replaced_cases() {
         let skipped_cases: &[(&str, &str)] = &[
             // Dynamic/external receiver
@@ -2037,11 +2049,6 @@ mod tests {
                    (defn f [x] (-> {:a 1 :b 2} (assoc :c x) (dissoc :b)))
                    [dup (f 3)]"#,
                 "rt$dissocSite(",
-            ),
-            // Repeated key (:a edited twice)
-            (
-                r#"(defn f [x] (-> {:a 1 :b 2} (assoc :a x) (update :a inc))) [(f 2) (f 3)]"#,
-                "rt$update(",
             ),
             // Redefined update
             (

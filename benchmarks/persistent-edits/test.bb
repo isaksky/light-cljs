@@ -8,9 +8,12 @@
   (try (selected-cases options) nil (catch clojure.lang.ExceptionInfo e (ex-message e))))
 
 (deftest case-selection-matches-harness
-  (testing "selects all 43 cases in harness order by default"
+  (testing "selects all 46 cases in harness order by default"
     (let [cs (selected-cases {})]
-      (is (= 43 (count cs)))
+      (is (= 46 (count cs)))
+      (is (= ["amap-repeat-key-literal-chain" "amap-repeat-key-literal-variadic"
+              "amap-repeat-key-literal-transient"]
+             (selected-cases {:cases ["amap-repeat-key-literal"]})))
       (is (= ["amap-mixed-chain" "amap-mixed-literal"]
              (selected-cases {:cases ["amap-mixed"]})))
       (is (= ["assoc-in-sibling-3-chain" "assoc-in-sibling-3-literal" "assoc-in-sibling-3-let"]

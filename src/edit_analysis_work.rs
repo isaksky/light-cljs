@@ -864,6 +864,35 @@ mod tests {
     }
 
     #[test]
+    fn single_key_updates_scale_on_private_and_shared_literals() {
+        for shared in [false, true] {
+            verify_shape_doubling(
+                if shared {
+                    "single_key_shared"
+                } else {
+                    "single_key_private"
+                },
+                &[64, 128, 256, 512],
+                |n| {
+                    let mut source = String::from("(defn run [x]\n  (let [m0 ");
+                    source.push_str(if shared { "{:a 0}\n" } else { "{:a x}\n" });
+                    for i in 0..n {
+                        writeln!(source, "m{} (update m{i} :a inc)", i + 1).unwrap();
+                    }
+                    writeln!(source, "] m{n}))").unwrap();
+                    // Expose the matching literal only after the entire chain.
+                    if shared {
+                        source.push_str("(set! (.-shared js/globalThis) {:a 0})\n");
+                    }
+                    source.push_str("(set! (.-run js/globalThis) run)");
+                    source
+                },
+                NearLinearBound::default(),
+            );
+        }
+    }
+
+    #[test]
     fn repeated_keys_scale_near_linearly_for_successes_and_late_failures() {
         let bound = NearLinearBound::default();
         verify_shape_doubling(

@@ -962,9 +962,7 @@ pub fn prepare_owned_application_with_slots(
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
         }
-        if facts.has_dissoc_or_update()
-            && crate::mixed_edit_fusion::fuse_mixed_map_edits(&mut prepared.program, &facts) > 0
-        {
+        if crate::mixed_edit_fusion::fuse_mixed_map_edits(&mut prepared.program, &facts) > 0 {
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
         }
