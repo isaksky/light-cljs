@@ -875,6 +875,7 @@ pub fn closed_functions_with_slots(
         };
         for &id_raw in &order[range] {
             let id = ExprId(id_raw as usize);
+            crate::edit_analysis_work::record_prep_visit(1);
             let kind = &program.exprs[id.0].kind;
             let (atom_proto, proto_inherits, has_arity) = scan_closed_texts(program, kind);
             chunk.has_atom_prototypes |= atom_proto;
@@ -903,11 +904,13 @@ pub fn closed_functions_with_slots(
                     }
                 }
                 ExprKind::Local(local) => {
+                    crate::edit_analysis_work::record_prep_use_lookup(1);
                     if !used_as_atom(id) {
                         chunk.atom_local_escapes.set(local.0);
                     }
                 }
                 ExprKind::Global(global) => {
+                    crate::edit_analysis_work::record_prep_use_lookup(1);
                     if !used_as_atom(id) {
                         chunk.atom_global_escapes.set(global.0);
                     }

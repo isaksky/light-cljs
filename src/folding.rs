@@ -565,6 +565,7 @@ fn lookup_view<S: ExprSource>(src: &S, id: ExprId, key: &Constant) -> Option<Loo
     };
     let mut found = None;
     for (index, item) in items.iter().step_by(stride).enumerate() {
+        crate::edit_analysis_work::record_prep_copied_or_traversed(1);
         if same_key_view(src, key, *item)? {
             // A map finds the value after the key, a set the member.
             let result = items[index * stride + stride - 1];
@@ -617,6 +618,7 @@ fn distinct_view<S: ExprSource>(src: &S, keys: impl Iterator<Item = ExprId>) -> 
     let mut seen = HashSet::new();
     let mut collections = 0;
     for key in keys {
+        crate::edit_analysis_work::record_prep_copied_or_traversed(1);
         let canonical = match Constant::of_view(src, key) {
             Some(Constant::Nil) => Canonical::Nil,
             Some(Constant::Bool(value)) => Canonical::Bool(value),
@@ -3628,11 +3630,13 @@ impl<'p> Folder<'p> {
         if !self.ctx.pre_folded.is_empty() && self.ctx.pre_folded.contains(&id) {
             return;
         }
+        crate::edit_analysis_work::record_prep_visit(1);
         // Read directly from immutable `&'p Program` with zero `mem::replace`
         // churn on untouched nodes.
         let kind: &'p ExprKind = &self.ctx.program.exprs[id.0].kind;
         match kind {
             ExprKind::Global(global) => {
+                crate::edit_analysis_work::record_prep_use_lookup(1);
                 if let Some((at, value)) = &self.ctx.globals[global.0]
                     && !self.ctx.fenced.get(id.0)
                     && self.ctx.position[id.0] != NOWHERE
@@ -3643,6 +3647,7 @@ impl<'p> Folder<'p> {
                 }
             }
             ExprKind::Local(local) => {
+                crate::edit_analysis_work::record_prep_use_lookup(1);
                 if let Some(value) = self.local_value(*local) {
                     let value = value.clone();
                     self.folded += 1;
@@ -3650,6 +3655,7 @@ impl<'p> Folder<'p> {
                 }
             }
             ExprKind::Let { bindings, body } => {
+                crate::edit_analysis_work::record_prep_copied_or_traversed(bindings.len());
                 let body = *body;
                 // Substitution rewrites the reads while it visits the body, so
                 // a body another parent already visited keeps its bindings.
