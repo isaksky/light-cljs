@@ -1,0 +1,22 @@
+;; light-cljs builds of the persistent-edits benchmark (README.md).
+;; :bench    -> :advanced release build for timing, startup, bytes, and V8 alloc proxy
+;; :profile  -> :advanced with :pseudo-names for separate copy-count instrumentation
+;; :no-edits -> :advanced release canary with no eligible persistent collection edits
+{:source-paths ["src"]
+ :builds
+ {:bench
+  {:target :esm
+   :output-dir "out/light"
+   :modules {:main {:exports {default persistent-edits.main/main}}}
+   :build-options {:cache-level :off}}
+  :profile
+  {:target :esm
+   :output-dir "out/light-profile"
+   :modules {:main {:exports {default persistent-edits.main/main}}}
+   :compiler-options {:pseudo-names true}
+   :build-options {:cache-level :off}}
+  :no-edits
+  {:target :esm
+   :output-dir "out/light-no-edits"
+   :modules {:main {:exports {default persistent-edits.no-edits/main}}}
+   :build-options {:cache-level :off}}}}
