@@ -6,7 +6,10 @@
 (load-file (str (babashka.fs/path (babashka.fs/parent *file*) "run.bb")))
 
 (ns edit-analysis.test
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [babashka.process :as process]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
             [edit-analysis.bench :as b]))
 
 (defn assert-eq [actual expected msg]
@@ -16,6 +19,16 @@
 (defn assert-true [v msg]
   (when-not v
     (throw (ex-info (str "ASSERT FAILED: " msg) {:value v}))))
+
+(defn assert-throws-ex-data [f msg]
+  (let [caught (try
+                 (f)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e
+                   {:message (ex-message e) :data (ex-data e)}))]
+    (when-not caught
+      (throw (ex-info (str "ASSERT FAILED (expected ExceptionInfo): " msg) {})))
+    caught))
 
 ;; 1. All 7 shapes generate non-empty, doubling-size sources.
 (doseq [shape b/all-shapes]
@@ -82,5 +95,101 @@
   (assert-eq (:status (b/classify-diff tiny-base tiny-cand {:rel-threshold 0.05 :abs-floor 3.0}))
              :noise
              "sub-floor +1.2ms on 11ms run is noise, not systematic regression"))
+
+;; 5. Zero-baseline regression detection (e.g. warm prepare-ms recorded at 0.0 ms).
+(let [zero-base (b/summarize-samples [0.0 0.0 0.0 0.0 0.0])
+      reg-cand (b/summarize-samples [10.0 10.0 10.0 10.0 10.0])
+      noisy-cand (b/summarize-samples [0.0 0.0 10.0 10.0 10.0])
+      outlier-base (b/summarize-samples [0.0 0.0 0.0 0.0 10.0])
+      mid-cand (b/summarize-samples [5.0 5.0 5.0 5.0 5.0])
+      subfloor-cand (b/summarize-samples [1.0 1.0 1.0 1.0 1.0])
+      reg-diff (b/classify-diff zero-base reg-cand {:rel-threshold 0.05 :abs-floor 2.0})
+      noisy-diff (b/classify-diff zero-base noisy-cand {:rel-threshold 0.05 :abs-floor 2.0})
+      overlap-diff (b/classify-diff outlier-base mid-cand {:rel-threshold 0.05 :abs-floor 2.0})
+      subfloor-diff (b/classify-diff zero-base subfloor-cand {:rel-threshold 0.05 :abs-floor 2.0})
+      same-diff (b/classify-diff zero-base zero-base {:rel-threshold 0.05 :abs-floor 2.0})]
+  (assert-eq (:status reg-diff) :systematic-regression "0 ms -> 10 ms disjoint is systematic regression")
+  (assert-eq (:delta reg-diff) 10.0 "zero-baseline delta is 10.0")
+  (assert-eq (:pct reg-diff) nil "zero-baseline non-zero delta has nil pct")
+  (assert-eq (b/fmt-diff-magnitude :prepare-ms reg-diff) "+10.0 ms" "zero-baseline magnitude renders absolute ms")
+  (assert-eq (:status noisy-diff) :possible-regression-noisy "0 ms -> [0,0,10,10,10] is noisy possible regression")
+  (assert-eq (:status overlap-diff) :possible-regression-noisy "overlapping 0-median baseline vs 5 ms is noisy")
+  (assert-eq (:status subfloor-diff) :noise "0 ms -> 1 ms below 2 ms floor is noise")
+  (assert-eq (:status same-diff) :noise "0 ms -> 0 ms is noise")
+  (assert-eq (:pct same-diff) 0.0 "0 ms -> 0 ms pct is 0.0"))
+
+;; 6. Baseline coverage validation: reject missing and partial matches; detect warm 0-baseline regressions.
+(let [bench-dir (fs/parent *file*)
+      baseline-path (str (fs/path bench-dir "baseline.edn"))
+      run-script (str (fs/path bench-dir "run.bb"))
+      baseline (edn/read-string (slurp baseline-path))
+      mk-row (fn [shape size scenario prepare-samples]
+               {:shape shape
+                :size size
+                :scenario scenario
+                :metrics {:wall-ms (b/summarize-samples [10.0 10.0 10.0 10.0 10.0])
+                          :analysis-ms (b/summarize-samples [1.0 1.0 1.0 1.0 1.0])
+                          :prepare-ms (b/summarize-samples prepare-samples)
+                          :peak-rss-mb (b/summarize-samples [20.0 20.0 20.0 20.0 20.0])}})]
+  ;; 6a. Complete miss (uncovered sizes 8192, 16384, 32768) is rejected.
+  (let [err (assert-throws-ex-data
+             #(b/compare-results baseline
+                                 {:results [(mk-row :nested-calls 8192 :cold [5.0 5.0 5.0 5.0 5.0])
+                                            (mk-row :nested-calls 16384 :cold [5.0 5.0 5.0 5.0 5.0])
+                                            (mk-row :nested-calls 32768 :cold [5.0 5.0 5.0 5.0 5.0])]})
+             "uncovered sizes must throw")]
+    (assert-eq (get-in err [:data :reason]) :no-baseline-coverage "reason is :no-baseline-coverage")
+    (assert-eq (get-in err [:data :matched]) 0 "matched count is 0")
+    (assert-eq (count (get-in err [:data :missing])) 3 "all 3 sizes reported missing"))
+
+  ;; 6b. Partial match (4096 covered, 8192 missing) is rejected.
+  (let [err (assert-throws-ex-data
+             #(b/compare-results baseline
+                                 {:results [(mk-row :nested-calls 4096 :cold [14.0 14.0 14.0 14.0 14.0])
+                                            (mk-row :nested-calls 8192 :cold [28.0 28.0 28.0 28.0 28.0])]})
+             "partial coverage must throw")]
+    (assert-eq (get-in err [:data :reason]) :partial-baseline-coverage "reason is :partial-baseline-coverage")
+    (assert-eq (get-in err [:data :matched]) 1 "matched count is 1")
+    (assert-eq (get-in err [:data :missing]) [[:nested-calls 8192 :cold]] "missing key reported"))
+
+  ;; 6c. Empty candidate results are rejected.
+  (let [err (assert-throws-ex-data
+             #(b/compare-results baseline {:results []})
+             "empty candidate must throw")]
+    (assert-eq (get-in err [:data :reason]) :empty-candidate "reason is :empty-candidate"))
+
+  ;; 6d. Valid subset coverage succeeds and flags a warm prepare-ms increase from the recorded 0.0 baseline.
+  (let [warm-base-row (first (filter #(and (= (:shape %) :nested-calls)
+                                           (= (:size %) 4096)
+                                           (= (:scenario %) :warm))
+                                     (:results baseline)))
+        _ (assert-eq (get-in warm-base-row [:metrics :prepare-ms :median]) 0.0
+                     "committed warm prepare-ms baseline is 0.0")
+        cand-row (assoc-in warm-base-row [:metrics :prepare-ms]
+                           (b/summarize-samples [10.0 10.0 10.0 10.0 10.0]))
+        compared (b/compare-results baseline {:results [cand-row]})
+        md (b/render-markdown {:environment (:environment baseline)
+                               :results [cand-row]
+                               :fits []}
+                              compared)]
+    (assert-eq (count compared) 1 "subset comparison returns 1 row")
+    (assert-eq (get-in (first compared) [:diffs :prepare-ms :status])
+               :systematic-regression
+               "warm prepare-ms jump from committed 0.0 baseline to 10.0 ms is systematic regression")
+    (assert-true (str/includes? md "+10.0 ms (systematic-regression)")
+                 "markdown comparison table renders zero-baseline regression magnitude and status"))
+
+  ;; 6e. CLI fails fast on missing and partial baseline coverage without claiming no regressions.
+  (let [res-miss (process/sh "bb" run-script "--compare" baseline-path "--sizes" "8192,16384,32768")
+        res-part (process/sh "bb" run-script "--compare" baseline-path
+                             "--shapes" "nested-calls" "--sizes" "4096,8192" "--scenarios" "cold")]
+    (assert-true (not (zero? (:exit res-miss))) "CLI exits non-zero on missing baseline coverage")
+    (assert-true (str/includes? (:err res-miss) "No baseline coverage") "CLI reports missing coverage")
+    (assert-true (not (str/includes? (:out res-miss) "No systematic regressions detected"))
+                 "CLI does not print no-regressions on missing coverage")
+    (assert-true (not (zero? (:exit res-part))) "CLI exits non-zero on partial baseline coverage")
+    (assert-true (str/includes? (:err res-part) "Incomplete baseline coverage") "CLI reports partial coverage")
+    (assert-true (not (str/includes? (:out res-part) "No systematic regressions detected"))
+                 "CLI does not print no-regressions on partial coverage")))
 
 (println "edit-analysis/test.bb: all assertions passed")
