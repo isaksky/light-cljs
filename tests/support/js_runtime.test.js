@@ -7534,3 +7534,250 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(c.meta(result), 'tag');
   }
 }
+
+// light-cljs-1268: Variadic vector conj batches in-tail appends with at most
+// one tail copy and one VectorCell, while preserving order, metadata, previous
+// versions, overflow/subvec/public-constructor fallbacks, protocol getter
+// lookup timing, and pre-edit metadata receivers.
+{
+  const vm = require('node:vm');
+  const baseSrc = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const instrumentedSrc = baseSrc
+    .replace(
+      'function VectorCell(meta, cnt, shift, root, tail, hash) {',
+      'function VectorCell(meta, cnt, shift, root, tail, hash) { globalThis.__vecCellCount && globalThis.__vecCellCount();'
+    )
+    .replaceAll(
+      'new Array(',
+      'new (globalThis.__tailArrCount && globalThis.__tailArrCount(), Array)('
+    );
+
+  // 1. Single tail copy & single VectorCell on hits (both hostExt.imeta.on=true
+  //    and simulated :advanced hostExt.imeta.on=false).
+  for (const imetaOff of [false, true]) {
+    let vecCells = 0, tailArrays = 0, slices = 0, active = false;
+    const realm = vm.createContext({
+      __vecCellCount: () => { if (active) vecCells++; },
+      __tailArrCount: () => { if (active) tailArrays++; },
+    });
+    const src = imetaOff
+      ? instrumentedSrc.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true;', '')
+      : instrumentedSrc;
+    const rt = vm.runInContext(src, realm);
+    const c = rt.core;
+    const RealmArray = vm.runInContext('Array', realm);
+    const origSlice = RealmArray.prototype.slice;
+    RealmArray.prototype.slice = function (...args) {
+      if (active) slices++;
+      return origSlice.apply(this, args);
+    };
+
+    const vecOf = n => {
+      let v = c.vector();
+      for (let i = 0; i < n; i++) v = c.conj(v, i);
+      return v;
+    };
+    const measure = fn => {
+      vecCells = 0; tailArrays = 0; slices = 0; active = true;
+      const res = fn();
+      active = false;
+      return { res, vecCells, tailArrays, slices };
+    };
+
+    // Hits: empty, small, exact tail fill (30+2, 29+3, 62+2, 1054+2), and 5-elem/32-elem.
+    const hitCases = [
+      ['empty+2', c.vector(), ['a', 'b']],
+      ['empty+3', c.vector(), ['a', 'b', 'c']],
+      ['empty+5', c.vector(), [1, 2, 3, 4, 5]],
+      ['empty+32', c.vector(), Array.from({length: 32}, (_, i) => i)],
+      ['len3+2', c.withMeta(c.vector(1, 2, 3), c.arrayMap('tag', 1)), [4, 5]],
+      ['len3+3', c.withMeta(c.vector(1, 2, 3), c.arrayMap('tag', 2)), [4, 5, 6]],
+      ['fill-30+2', c.withMeta(vecOf(30), c.arrayMap('m', 30)), [30, 31]],
+      ['fill-29+3', vecOf(29), [29, 30, 31]],
+      ['fill-62+2', c.withMeta(vecOf(62), c.arrayMap('m', 62)), [62, 63]],
+      ['fill-1054+2', vecOf(1054), [1054, 1055]],
+      ['1-elem', vecOf(10), [99]],
+    ];
+    for (const [label, base, items] of hitCases) {
+      const beforeStr = c.prStr(base);
+      const beforeHash = c.hash(base);
+      const beforeMeta = c.meta(base);
+      const { res, vecCells: vc, tailArrays: ta, slices: sl } = measure(() => c.conj(base, ...items));
+      if (imetaOff) {
+        assert.equal(vc, 1, `${label} (imetaOff=${imetaOff}) expected 1 VectorCell, got ${vc}`);
+        assert.equal(ta, 1, `${label} (imetaOff=${imetaOff}) expected 1 tail array, got ${ta}`);
+        assert.equal(sl, 0, `${label} (imetaOff=${imetaOff}) expected 0 slices, got ${sl}`);
+      }
+      let expected = base;
+      for (const x of items) expected = c.conj(expected, x);
+      assert.equal(c.equal(res, expected), true, `${label} value mismatch`);
+      assert.equal(c.meta(res), beforeMeta, `${label} meta identity mismatch`);
+      assert.equal(c.prStr(base), beforeStr, `${label} mutated base`);
+      assert.equal(c.hash(base), beforeHash, `${label} mutated base hash`);
+      assert.equal(c.hash(res), c.hash(expected), `${label} hash mismatch`);
+      // Follow-up conj after exact tail fill overflows cleanly.
+      const next = c.conj(res, 'after');
+      assert.equal(c.equal(next, c.conj(expected, 'after')), true, `${label} follow-up conj mismatch`);
+    }
+
+    // Overflow & non-ordinary fallbacks match step-by-step conj.
+    const sv = c.subvec(vecOf(10), 2, 6);
+    const viewAssoc = c.assoc(sv, 0, 999);
+    const viewPop = c.pop(sv);
+    const entry = c.first(c.arrayMap('k', 'v'));
+    const pubSubvec = c.Subvec(c.arrayMap('sv', 1), vecOf(10), 2, 5, null);
+    const callerTail = [10, 20];
+    let getterReads = 0;
+    Object.defineProperty(callerTail, 0, { enumerable: true, get() { getterReads++; return 10; } });
+    const pubVec = c.PersistentVector(c.arrayMap('pv', 1), 2, 5, null, callerTail, null);
+
+    for (const [label, base, items] of [
+      ['overflow-30+3', vecOf(30), [30, 31, 32]],
+      ['overflow-31+2', vecOf(31), [31, 32]],
+      ['overflow-32+2', vecOf(32), [32, 33]],
+      ['overflow-62+3', vecOf(62), [62, 63, 64]],
+      ['overflow-1054+3', vecOf(1054), [1054, 1055, 1056]],
+      ['overflow-empty+33', c.vector(), Array.from({length: 33}, (_, i) => i)],
+      ['subvec+2', sv, ['x', 'y']],
+      ['subvec+3', sv, ['x', 'y', 'z']],
+      ['view-assoc+2', viewAssoc, ['a', 'b']],
+      ['view-pop+3', viewPop, ['a', 'b', 'c']],
+      ['map-entry+2', entry, ['x', 'y']],
+      ['pub-subvec+2', pubSubvec, ['x', 'y']],
+    ]) {
+      const got = c.conj(base, ...items);
+      let want = base;
+      for (const x of items) want = c.conj(want, x);
+      assert.equal(c.equal(got, want), true, `${label} mismatch`);
+      assert.equal(c.equal(c.meta(got), c.meta(want)), true, `${label} meta mismatch`);
+    }
+    // Public PersistentVector constructor with callerTail getter falls back cleanly.
+    getterReads = 0;
+    const pvBatch = c.conj(pubVec, 30, 40);
+    const readsBatch = getterReads;
+    getterReads = 0;
+    const pvStep = c.conj(c.conj(pubVec, 30), 40);
+    assert.equal(c.equal(pvBatch, pvStep), true);
+    assert.equal(readsBatch, getterReads, 'callerTail getter read count must match step-by-step');
+  }
+
+  // 2. Protocol getter lookup timing & pre-edit metadata receivers across
+  //    normal and declaration-demand runtimes.
+  const loadFreshVec = demand => {
+    const rt = vm.runInNewContext(baseSrc, {});
+    if (demand) rt.setDeclarationDemand(() => {});
+    return rt;
+  };
+  for (const demand of [false, true]) {
+    const mode = demand ? 'demand' : 'normal';
+    // Own getter on instance for ICollection/-conj (custom fn and falsy): read once!
+    for (const [label, ret] of [['custom', (_s, x) => ['custom', x]], ['undef', undefined], ['null', null], ['false', false]]) {
+      const rt = loadFreshVec(demand), c = rt.core;
+      const conjKey = Object.getOwnPropertyNames(c.PersistentVector.prototype).find(k => k.includes('ICollection$_conj$arity$2'));
+      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+        const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
+        let reads1 = 0, reads2 = 0;
+        const makeGetter = counter => ({
+          configurable: true,
+          get() {
+            counter();
+            return typeof ret === 'function' ? (self, x) => c.vector(ret(self, x)) : ret;
+          }
+        });
+        Object.defineProperty(v1, conjKey, makeGetter(() => reads1++));
+        Object.defineProperty(v2, conjKey, makeGetter(() => reads2++));
+        const got = c.conj(v1, ...items);
+        let want = v2;
+        for (const x of items) want = c.conj(want, x);
+        assert.equal(c.prStr(got), c.prStr(want), `${mode} own-getter ${label} ${items.length}`);
+        assert.equal(reads1, reads2, `${mode} own-getter ${label} ${items.length} read count`);
+        if (label === 'custom') assert.equal(reads1, 1, `${mode} own-getter ${label} ${items.length} expected 1 read`);
+      }
+    }
+
+    // Prototype getter on PersistentVector.prototype returning original builtin slot:
+    // must fire once per conj step with the exact pre-edit vector receiver (never proto).
+    {
+      const rt = loadFreshVec(demand), c = rt.core;
+      const proto = c.PersistentVector.prototype;
+      const conjKey = Object.getOwnPropertyNames(proto).find(k => k.includes('ICollection$_conj$arity$2'));
+      const origDesc = Object.getOwnPropertyDescriptor(proto, conjKey);
+      const log = [];
+      Object.defineProperty(proto, conjKey, {
+        configurable: true,
+        get() {
+          log.push(this === proto ? 'proto' : c.count(this));
+          return origDesc.value;
+        }
+      });
+      try {
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+          const base = c.vector(1, 2);
+          log.length = 0;
+          const got = c.conj(base, ...items), gotLog = log.slice();
+          log.length = 0;
+          let want = base;
+          for (const x of items) want = c.conj(want, x);
+          const wantLog = log.slice();
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} proto-getter ${items.length}`);
+          assert.deepEqual(gotLog, wantLog, `${mode} proto-getter log ${items.length}`);
+        }
+      } finally {
+        Object.defineProperty(proto, conjKey, origDesc);
+      }
+    }
+
+    // Pre-edit metadata receivers: extend-type PersistentVector IMeta, Object IMeta, specify! IMeta.
+    {
+      const rt = loadFreshVec(demand), c = rt.core, log = [];
+      rt.extendType(c.PersistentVector, [['IMeta', 0], ['IMeta/-meta', 1, self => {
+        const n = self.cnt$LKEY;
+        log.push(n);
+        return c.arrayMap('len', n);
+      }]]);
+      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+        const base = c.vector(1, 2);
+        log.length = 0;
+        const got = c.conj(base, ...items), gotLog = log.slice();
+        log.length = 0;
+        let want = base;
+        for (const x of items) want = c.conj(want, x);
+        const wantLog = log.slice();
+        assert.equal(c.prStr(got), c.prStr(want), `${mode} ext-imeta ${items.length}`);
+        assert.deepEqual(gotLog, wantLog, `${mode} ext-imeta receivers ${items.length}`);
+        assert.equal(got.meta$LKEY.arr$LKEY[1], want.meta$LKEY.arr$LKEY[1], `${mode} ext-imeta final meta ${items.length}`);
+      }
+    }
+    {
+      const rt = loadFreshVec(demand), c = rt.core, log = [];
+      rt.extendType(Object, [['IMeta', 0], ['IMeta/-meta', 1, self => {
+        const n = self.cnt$LKEY;
+        log.push(n);
+        return c.arrayMap('obj', n);
+      }]]);
+      const base = c.vector(1, 2);
+      log.length = 0;
+      const got = c.conj(base, 'a', 'b', 'c'), gotLog = log.slice();
+      log.length = 0;
+      const want = c.conj(c.conj(c.conj(base, 'a'), 'b'), 'c'), wantLog = log.slice();
+      assert.equal(c.prStr(got), c.prStr(want), `${mode} obj-imeta`);
+      assert.deepEqual(gotLog, wantLog, `${mode} obj-imeta receivers`);
+    }
+    {
+      const rt = loadFreshVec(demand), c = rt.core, log = [];
+      const base = c.vector(1, 2);
+      rt.extendInstance(base, [['IMeta', 0], ['IMeta/-meta', 1, self => {
+        log.push(self.cnt$LKEY);
+        return c.arrayMap('spec', self.cnt$LKEY);
+      }]], true);
+      log.length = 0;
+      const got = c.conj(base, 'a', 'b', 'c'), gotLog = log.slice();
+      log.length = 0;
+      const want = c.conj(c.conj(c.conj(base, 'a'), 'b'), 'c'), wantLog = log.slice();
+      assert.equal(c.prStr(got), c.prStr(want), `${mode} specify-imeta`);
+      assert.deepEqual(gotLog, wantLog, `${mode} specify-imeta receivers`);
+      assert.equal(c.prStr(c.meta(got)), c.prStr(c.meta(want)), `${mode} specify-imeta meta`);
+    }
+  }
+  console.log('variadic_vector_conj_single_tail_copy');
+}

@@ -3626,9 +3626,10 @@
   // under the 100 bytes of bytecode that V8's Maglev inlines
   // (light-cljs-1033): `conj` 42 and `conj2` 61, `assoc` 51 and `assoc3` 73,
   // `dissoc` and `disj` 46 and their two-argument functions 63, `pop` 51.
-  //@unit conj requires: conjOf, slotFirst
-  function conj(coll, item) {
-    return arguments.length === 2 ? conj2(coll, item) : conjOf.apply(null, arguments);
+  //@unit conj requires: conjOf, conjSmall, slotFirst
+  function conj(coll, item, a, b) {
+    const n = arguments.length;
+    return n === 2 ? conj2(coll, item) : n > 2 && n < 5 ? conjSmall(n, coll, item, a, b) : conjOf.apply(null, arguments);
   }
   function conj2(coll, item) {
     if (coll != null && slotFirst.on && coll.cljs$lang$kind$$LKEY !== undefined) {
@@ -3641,19 +3642,28 @@
   conj.cljs$core$IFn$_invoke$arity$0 = () => makeVector([]);
   conj.cljs$core$IFn$_invoke$arity$1 = x => x;
   conj.cljs$core$IFn$_invoke$arity$2 = conj2;
-  //@unit conjOf requires: conj, cons, emptyList, fallbackMethod, isCell, isChunkedCons, isLazy,
-  //@ isView, makeVector, protocolHooks, unsupported
+  //@unit conjOf requires: conj2, cons, emptyList, fallbackMethod, hostExt, isCell, isChunkedCons,
+  //@ isLazy, isView, makeVector, missing, noBranch, PersistentVectorValue, protocolHooks,
+  //@ slotFirst, unsupported, VectorCell, vectorTailOffset
   // Upstream's `conj`: none or one argument, each item in turn, nil the
   // list of the item; a value of a runtime class whose instance slot holds
   // nil or false takes its class's slot, as the old path answered by the
   // class; a seq without `-conj` (a cons, a lazy seq, a seq over an array
-  // or a map) is consed onto, as the old path did.
+  // or a map) is consed onto, as the old path did. Variadic `conj` onto an
+  // ordinary persistent vector with sufficient tail room copies the tail once
+  // when `!hostExt.imeta.on`.
   function conjOf(coll, item) {
     const arity = arguments.length;
     if (arity !== 2) {
       if (arity === 0) return makeVector([]);
-      let result = coll;
-      for (let i = 1; i < arity; i++) result = conj(result, arguments[i]);
+      const q = arity > 4 && slotFirst.on ? vectorConjCheck(coll, arity - 1) : missing;
+      if (q === noBranch) {
+        const d = arity - 1, a = vectorTailCopy(coll, d), l = a.length - d;
+        for (let i = 0; i < d; i++) a[l + i] = arguments[1 + i];
+        return vectorTailCell(coll, a, d);
+      }
+      let result = q === missing ? coll : q ? q.call(coll, coll, item) : conjOf(coll, item);
+      for (let i = q === missing ? 1 : 2; i < arity; i++) result = conj2(result, arguments[i]);
       return result;
     }
     if (coll == null) return cons(item, emptyList, "list");
@@ -3661,6 +3671,31 @@
     if (own) return own.call(coll, coll, item);
     if (isCell(coll) || isChunkedCons(coll) || isView(coll) || isLazy(coll)) return cons(item, coll, "cons");
     return unsupported("conj");
+  }
+  function vectorConjCheck(c, n) {
+    if (hostExt.imeta.on || c == null || c.cljs$lang$kind$$LKEY !== 1 || !c.tail$LKEY || c.callerTail$LKEY) return missing;
+    const l = c.cnt$LKEY - vectorTailOffset(c.cnt$LKEY);
+    if (l !== c.tail$LKEY.length || l + n > 32) return missing;
+    const k = "cljs$core$ICollection$_conj$arity$2$LKEY", m = c[k];
+    return m?.builtin$LKEY === 3 && !hostExt.imeta.on
+      && (!protocolHooks.extend || Object.getPrototypeOf(c) === PersistentVectorValue.prototype && !Object.hasOwn(c, k)) ? noBranch : m;
+  }
+  function vectorTailCopy(c, n) {
+    const t = c.tail$LKEY, l = t.length, a = new Array(l + n);
+    for (let i = 0; i < l; i++) a[i] = t[i];
+    return a;
+  }
+  const vectorTailCell = (c, a, d) => new VectorCell(c.meta$LKEY ?? null, c.cnt$LKEY + d, c.shift$LKEY, c.root$LKEY, a, null);
+  function conjSmall(n, c, x, y, z) {
+    if (!slotFirst.on) return n === 3 ? conjOf(c, x, y) : conjOf(c, x, y, z);
+    const d = n - 1, q = vectorConjCheck(c, d);
+    if (q === noBranch) {
+      const a = vectorTailCopy(c, d), l = a.length - d;
+      a[l] = x; a[l + 1] = y; if (n === 4) a[l + 2] = z;
+      return vectorTailCell(c, a, d);
+    }
+    const r = conj2(q === missing ? conj2(c, x) : q ? q.call(c, c, x) : conjOf(c, x), y);
+    return n === 4 ? conj2(r, z) : r;
   }
   //@unit conjPath requires: cellOf, cons, emptyList, isCell, isChunkedCons, isLazy,
   //@ isView, kindHooks, makeVector, maps, methodKeys, missing, ownMeta, preserveMeta,
@@ -6665,7 +6700,7 @@
   //@ PersistentVectorValue, vectorConj, preservedMeta
   PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
     return makeVector(null, vectorConj(self, item, preservedMeta(self)));
-  });
+  }, 3);
   //@unit PersistentVectorValue.assoc effect: PersistentVectorValue when: assoc, assocOf, assocSite,
   //@ hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, makeVector, outOfBounds,
   //@ PersistentVectorValue, vectorAssoc, vectorConj, preservedMeta
@@ -17974,7 +18009,7 @@
   //@ protocolHooks
   // Only `extend-type` gives implementations that are not the value's own.
   protocolHooks.externalMethod = externalMethod;
-  //@unit protocolHooks.extend effect: extendType, extendInstance when: containsOf,
+  //@unit protocolHooks.extend effect: extendType, extendInstance when: conjOf, containsOf,
   //@ containsPath, containsProtocol, entryPrototype, member___hash, member_arr, member_cnt,
   //@ member_has_nil_QMARK_, member_nil_val, member_root, member_shift, member_tail, ownMap, ownSet,
   //@ treeMapSeqConstructor, vectorIndexOf, vectorPrototype requires: protocolHooks

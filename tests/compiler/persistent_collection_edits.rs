@@ -4473,3 +4473,344 @@ fn hamt_batch_protocol_getters_proxy_and_reentrancy_differential() {
         &proxy_reent_case,
     );
 }
+
+#[test]
+fn variadic_vector_conj_tail_batching_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "empty-and-exact-tail-fill",
+            r#"(let [e0 (with-meta [] {:src :empty})
+                     _ (hash e0)
+                     e2 (conj e0 :a :b)
+                     e3 (conj e0 :a :b :c)
+                     e5 (conj e0 1 2 3 4 5)
+                     e32 (conj e0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                                  16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+                     e33 (conj e0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                                  16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
+                     v30 (with-meta (vec-of 30) {:len 30})
+                     h30 (hash v30)
+                     s30 (seq v30)
+                     f30-2 (conj v30 :x :y)
+                     f30-2-next (conj f30-2 :z)
+                     v29 (with-meta (vec-of 29) {:len 29})
+                     f29-3 (conj v29 :a :b :c)
+                     v62 (with-meta (vec-of 62) {:len 62})
+                     f62-2 (conj v62 :p :q)
+                     f62-2-next (conj f62-2 :r)
+                     v1054 (with-meta (vec-of 1054) {:len 1054})
+                     f1054-2 (conj v1054 :u :v)
+                     f1054-2-next (conj f1054-2 :w)]
+                 (assert (identical? (meta e0) (meta e2)))
+                 (assert (identical? (meta e0) (meta e3)))
+                 (assert (identical? (meta e0) (meta e5)))
+                 (assert (identical? (meta e0) (meta e32)))
+                 (assert (identical? (meta v30) (meta f30-2)))
+                 (assert (= h30 (hash v30)))
+                 (assert (= (vec s30) v30))
+                 (assert (= (count e0) 0))
+                 (assert (= (count v30) 30))
+                 (assert (= (count f30-2) 32))
+                 (assert (= (count f30-2-next) 33))
+                 (assert (= (count f29-3) 32))
+                 (assert (= (count f62-2) 64))
+                 (assert (= (count f62-2-next) 65))
+                 (assert (= (count f1054-2) 1056))
+                 (assert (= (count f1054-2-next) 1057))
+                 {:e0 e0 :e2 e2 :e3 e3 :e5 e5 :e32 e32 :e33 e33
+                  :f30-2 f30-2 :f30-2-next f30-2-next :f29-3 f29-3
+                  :f62-2-last (subvec f62-2 60 64)
+                  :f1054-2-last (subvec f1054-2 1052 1056)
+                  :f1054-next-last (subvec f1054-2-next 1054 1057)})"#,
+        ),
+        DiffCase::new(
+            "overflow-and-undefined-meta",
+            r#"(let [v30 (with-meta (vec-of 30) {:k 30})
+                     o30-3 (conj v30 30 31 32)
+                     v31 (vec-of 31)
+                     o31-2 (conj v31 31 32)
+                     v32 (vec-of 32)
+                     o32-2 (conj v32 32 33)
+                     v62 (vec-of 62)
+                     o62-3 (conj v62 62 63 64)
+                     v1054 (vec-of 1054)
+                     o1054-3 (conj v1054 1054 1055 1056)
+                     v28 (vec-of 28)
+                     o28-8 (conj v28 28 29 30 31 32 33 34 35)
+                     vu (with-meta [1 2] js/undefined)
+                     vu2 (conj vu 3 4)
+                     vu3 (conj vu 3 4 5)]
+                 (assert (undefined? (meta vu2)))
+                 (assert (undefined? (meta vu3)))
+                 (assert (= o30-3 (-> v30 (conj 30) (conj 31) (conj 32))))
+                 (assert (= o31-2 (-> v31 (conj 31) (conj 32))))
+                 (assert (= o32-2 (-> v32 (conj 32) (conj 33))))
+                 (assert (= o62-3 (-> v62 (conj 62) (conj 63) (conj 64))))
+                 (assert (= o1054-3 (-> v1054 (conj 1054) (conj 1055) (conj 1056))))
+                 (assert (= o28-8 (-> v28 (conj 28) (conj 29) (conj 30) (conj 31) (conj 32) (conj 33) (conj 34) (conj 35))))
+                 {:o30-3 o30-3 :o31-2 o31-2 :o32-2 o32-2
+                  :o62-last (subvec o62-3 60 65)
+                  :o1054-last (subvec o1054-3 1052 1057)
+                  :o28-8 o28-8 :vu2 vu2 :vu3 vu3})"#,
+        ),
+        DiffCase::new(
+            "subvec-view-entry-public-ctor-and-custom",
+            r#"(let [base (vec-of 10)
+                     sv (with-meta (subvec base 2 6) {:sv true})
+                     sv2 (conj sv :a :b)
+                     sv3 (conj sv :a :b :c)
+                     view-a (assoc sv 0 :replaced)
+                     view-p (pop sv)
+                     va2 (conj view-a :x :y)
+                     vp3 (conj view-p :x :y :z)
+                     pub-sv (->Subvec {:psv 1} base 1 4 nil)
+                     psv2 (conj pub-sv :m :n)
+                     ent (first {:k :v})
+                     ent2 (conj ent :x :y)
+                     caller-tail #js [10 20]
+                     _ (js/Object.defineProperty caller-tail 0
+                         #js {:enumerable true
+                              :get (fn [] (log! :tail-get) 10)})
+                     pub-v (->PersistentVector {:pv 1} 2 5 nil caller-tail nil)
+                     pv2 (conj pub-v 30 40)
+                     sp-v (specify! [1 2]
+                            ICollection
+                            (-conj [v x] (log! [:sp-conj (count v) x]) (conj [100] x)))
+                     sp2 (conj sp-v :p :q)
+                     sp3 (conj sp-v :p :q :r)
+                     rf (reify ICollection
+                          (-conj [_ x] (log! [:rf-conj x]) [:rf x]))
+                     rf2 (conj rf 1 2 3)]
+                 {:sv2 sv2 :sv3 sv3 :va2 va2 :vp3 vp3 :psv2 psv2 :ent2 ent2
+                  :pv2 pv2 :sp2 sp2 :sp3 sp3 :rf2 rf2})"#,
+        ),
+        DiffCase::new(
+            "protocol-getter-lookup-timing-on-vector",
+            r#"(let [proto (.-prototype PersistentVector)
+                     conj-key (js* "'cljs$core$ICollection$_conj$arity$2$LKEY'")
+                     orig-desc (js/Object.getOwnPropertyDescriptor proto conj-key)
+                     ;; 1. Own getter returning custom fn: read once on step 1.
+                     v-custom (vec-of 2)
+                     _ (js/Object.defineProperty v-custom conj-key
+                         #js {:configurable true
+                              :get (fn []
+                                     (log! :own-custom-get)
+                                     (fn [self x] (log! [:own-custom-call (count self) x]) [:custom x]))})
+                     r-own-2 (conj v-custom :a :b)
+                     r-own-3 (conj v-custom :a :b :c)
+                     ;; 2. Own getter returning undefined: matches step-by-step fallback timing.
+                     v-undef (vec-of 2)
+                     _ (js/Object.defineProperty v-undef conj-key
+                         #js {:configurable true
+                              :get (fn [] (log! :own-undef-get) js/undefined)})
+                     r-undef-2 (conj v-undef :a :b)
+                     ;; 3. Prototype getter returning original builtin slot: fires once per step,
+                     ;;    never with prototype as receiver.
+                     v-p1 (vec-of 2)
+                     v-p2 (vec-of 2)
+                     v-p3 (vec-of 2)
+                     r-proto
+                     (try
+                       (js/Object.defineProperty proto conj-key
+                         #js {:configurable true
+                              :get (fn []
+                                     (this-as self
+                                       (log! [:proto-get (if (identical? self proto) :proto (count self))])
+                                       (.-value orig-desc)))})
+                       [(conj v-p1 :a :b)
+                        (conj v-p2 :a :b :c)
+                        (conj v-p3 :a :b :c :d :e)]
+                       (finally
+                         (js/Object.defineProperty proto conj-key orig-desc)))]
+                 {:r-own-2 r-own-2 :r-own-3 r-own-3 :r-undef-2 r-undef-2 :r-proto r-proto})"#,
+        ),
+    ];
+
+    assert_differential_suite("variadic_vector_conj_tail_batching", "", &cases);
+
+    // Pre-edit metadata receivers: extend-type PersistentVector IMeta, Object IMeta, specify! IMeta.
+    let pre_edit_imeta_preamble = r#"
+(extend-type PersistentVector
+  IMeta
+  (-meta [v]
+    (log! [:ext-vec-meta (count v)])
+    {:from-count (count v)}))
+"#;
+    let pre_edit_imeta_cases = vec![DiffCase::new(
+        "pre-edit-imeta-receivers-on-vector",
+        r#"(let [r2 (conj [1 2] :a :b)
+                 r3 (conj [1 2] :a :b :c)
+                 r5 (conj [1 2] :a :b :c :d :e)]
+             {:r2 r2 :r3 r3 :r5 r5})"#,
+    )];
+    assert_differential_suite(
+        "variadic_vector_conj_pre_edit_imeta",
+        pre_edit_imeta_preamble,
+        &pre_edit_imeta_cases,
+    );
+
+    let obj_imeta_preamble = r#"
+(extend-type js/Object
+  IMeta
+  (-meta [v]
+    (when (vector? v)
+      (log! [:obj-meta (count v)])
+      (count v))))
+"#;
+    let obj_imeta_cases = vec![DiffCase::new(
+        "pre-edit-object-imeta-receivers",
+        r#"(let [r2 (conj [1 2] :a :b)
+                 r3 (conj [1 2] :a :b :c)]
+             {:r2 r2 :r3 r3})"#,
+    )];
+    assert_differential_suite(
+        "variadic_vector_conj_object_imeta",
+        obj_imeta_preamble,
+        &obj_imeta_cases,
+    );
+
+    let spec_imeta_cases = vec![DiffCase::new(
+        "pre-edit-specify-imeta-receiver",
+        r#"(let [v (specify! [1 2]
+                     IMeta
+                     (-meta [self] (log! [:spec-meta (count self)]) {:spec (count self)}))
+                 r2 (conj v :a :b)
+                 r3 (conj v :a :b :c)]
+             {:r2 r2 :r3 r3})"#,
+    )];
+    assert_differential_suite("variadic_vector_conj_specify_imeta", "", &spec_imeta_cases);
+
+    // extend-type PersistentVector ICollection (-conj ...)
+    let ext_conj_preamble = r#"
+(extend-type PersistentVector
+  ICollection
+  (-conj [v x]
+    (log! [:ext-vec-conj (count v) x])
+    (vec (concat v [[:wrapped x]]))))
+"#;
+    let ext_conj_cases = vec![DiffCase::new(
+        "extend-type-vector-conj-variadic",
+        r#"(let [r2 (conj [1 2] :a :b)
+                 r3 (conj [1 2] :a :b :c)
+                 r5 (conj [1 2] :a :b :c :d :e)]
+             {:r2 r2 :r3 r3 :r5 r5})"#,
+    )];
+    assert_differential_suite(
+        "variadic_vector_conj_extend_type_icollection",
+        ext_conj_preamble,
+        &ext_conj_cases,
+    );
+}
+
+#[test]
+fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
+    use light_cljs::runtime_manifest::RuntimeManifest;
+
+    let retained_units = |source: &str| -> Vec<&'static str> {
+        let mut host = MacroHost::new();
+        let forms = parse(source).unwrap();
+        let program = analyze_with_macros(source, &forms, &mut host).unwrap();
+        let prepared = prepare_application(
+            &program,
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+        );
+        let manifest = RuntimeManifest::embedded();
+        prepared
+            .retention()
+            .units
+            .iter()
+            .map(|u| manifest.unit(u.unit).name)
+            .collect()
+    };
+
+    // 1. Program without conj retains none of the conj or vector-conj units.
+    let no_edits_units = retained_units(
+        r#"(let [m {:a 1 :b 2 :c 3}]
+             (js/console.log (+ (:a m) (:b m) (:c m))))"#,
+    );
+    for forbidden in ["conj", "conjOf", "PersistentVectorValue.conj"] {
+        assert!(
+            !no_edits_units.contains(&forbidden),
+            "no-conj program unexpectedly retained `{forbidden}`"
+        );
+    }
+
+    // 2. Program with variadic vector conj retains conjOf & PersistentVectorValue.conj
+    //    without pulling in unrelated collection/transient machinery or requiring `setMeta`
+    //    on `conjOf`/`PersistentVectorValue.conj`.
+    let vec_conj_units = retained_units(
+        r#"(let [v [1 2 3]]
+             (js/console.log (count (conj v 4 5 6))))"#,
+    );
+    assert!(vec_conj_units.contains(&"conjOf"));
+    assert!(vec_conj_units.contains(&"PersistentVectorValue.conj"));
+    for forbidden in [
+        "SubvecValue",
+        "TransientVectorCell",
+        "PersistentHashMapValue",
+        "PersistentArrayMapValue",
+    ] {
+        assert!(
+            !vec_conj_units.contains(&forbidden),
+            "vector-only variadic conj unexpectedly retained `{forbidden}`"
+        );
+    }
+    let manifest = RuntimeManifest::embedded();
+    for unit_name in ["conjOf", "PersistentVectorValue.conj"] {
+        let unit = manifest.unit(manifest.unit_named(unit_name).expect(unit_name));
+        assert!(
+            !unit.requires.contains(&"setMeta"),
+            "`{unit_name}` should construct VectorCell with metadata upfront without `setMeta`"
+        );
+    }
+
+    // 3. Confirm at most 1 VectorCell and 1 tail array allocation on compiled :advanced hits
+    //    (2-elem, 3-elem, 5-elem, empty, exact tail fill, and ordinary 1-element conj).
+    let bench_src = r#"
+(defn vec-of [n]
+  (loop [i 0 v []]
+    (if (< i n) (recur (inc i) (conj v i)) v)))
+(let [v0 []
+      v3 (with-meta [1 2 3] {:m 3})
+      v30 (vec-of 30)
+      v62 (vec-of 62)
+      check (fn [label f]
+              (set! (.-__vc js/globalThis) 0)
+              (set! (.-__ta js/globalThis) 0)
+              (set! (.-__on js/globalThis) true)
+              (let [r (f)]
+                (set! (.-__on js/globalThis) false)
+                [label (count r) (.-__vc js/globalThis) (.-__ta js/globalThis)]))]
+  (js/console.log
+    (pr-str
+      [(check :empty-2 #(conj v0 :a :b))
+       (check :empty-3 #(conj v0 :a :b :c))
+       (check :v3-1 #(conj v3 4))
+       (check :v3-2 #(conj v3 4 5))
+       (check :v3-3 #(conj v3 4 5 6))
+       (check :v3-5 #(conj v3 4 5 6 7 8))
+       (check :fill-30-2 #(conj v30 30 31))
+       (check :fill-62-2 #(conj v62 62 63))])))
+"#;
+    let mut host = MacroHost::new();
+    let forms = parse(bench_src).unwrap();
+    let program = analyze_with_macros(bench_src, &forms, &mut host).unwrap();
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let prepared = prepare_application(&program, opts);
+    let js = prepared.emit_js();
+    let instrumented = js
+        .replace(
+            "function VectorCell(meta, cnt, shift, root, tail, hash) {",
+            "function VectorCell(meta, cnt, shift, root, tail, hash) { if (globalThis.__on) globalThis.__vc++;",
+        )
+        .replace(
+            "new Array(",
+            "new (globalThis.__on && globalThis.__ta++, Array)(",
+        );
+    let out = execute(&format!("{instrumented};"));
+    assert_eq!(
+        out.trim(),
+        "[[:empty-2 2 1 1] [:empty-3 3 1 1] [:v3-1 4 1 1] [:v3-2 5 1 1] [:v3-3 6 1 1] [:v3-5 8 1 1] [:fill-30-2 32 1 1] [:fill-62-2 64 1 1]]"
+    );
+}
