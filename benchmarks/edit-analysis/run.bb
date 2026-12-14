@@ -137,13 +137,21 @@
 (defn classify-diff
   "Distinguish timing/memory noise from systematic regression between baseline
   and candidate sample summaries for one metric.
-  `opts`: {:rel-threshold 0.05 :abs-floor 3.0}"
+  `opts`: {:rel-threshold 0.05 :abs-floor 3.0}
+  When the baseline median is zero (for example, warm `prepare-ms`), relative
+  percentage is undefined for non-zero deltas, so significance is judged by
+  the absolute floor/noise band and distribution separation."
   [base-stat cand-stat {:keys [rel-threshold abs-floor]
                         :or {rel-threshold 0.05 abs-floor 3.0}}]
   (let [b-med (:median base-stat)
         c-med (:median cand-stat)
         delta (- c-med b-med)
-        pct (if (pos? b-med) (/ delta b-med) 0.0)
+        pct (cond
+              (pos? b-med) (/ delta b-med)
+              (zero? delta) 0.0
+              :else nil)
+        rel-up? (if (pos? b-med) (>= pct rel-threshold) true)
+        rel-down? (if (pos? b-med) (<= pct (- rel-threshold)) true)
         combined-iqr (max (:iqr base-stat) (:iqr cand-stat))
         noise-band (max (double abs-floor) (* 2.0 combined-iqr))
         disjoint-up (> (:min cand-stat) (:max base-stat))
@@ -159,18 +167,18 @@
                                  (>= (count (:samples cand-stat)) 4)
                                  (<= (/ u n-prod) 0.10))
         status (cond
-                 (and (> delta noise-band) (>= pct rel-threshold)
+                 (and (> delta noise-band) rel-up?
                       (or disjoint-up rank-separated-up))
                  :systematic-regression
 
-                 (and (< delta (- noise-band)) (<= pct (- rel-threshold))
+                 (and (< delta (- noise-band)) rel-down?
                       (or disjoint-down rank-separated-down))
                  :systematic-improvement
 
-                 (and (> delta abs-floor) (>= pct rel-threshold))
+                 (and (> delta abs-floor) rel-up?)
                  :possible-regression-noisy
 
-                 (and (< delta (- abs-floor)) (<= pct (- rel-threshold)))
+                 (and (< delta (- abs-floor)) rel-down?)
                  :possible-improvement-noisy
 
                  :else :noise)]
@@ -500,6 +508,61 @@
 (defn fmt2 [x] (if x (format "%.2f" (double x)) "-"))
 (defn fmt-pct [x] (if x (format "%+.1f%%" (* 100.0 (double x))) "-"))
 
+(defn metric-unit [m]
+  (case m
+    :peak-rss-mb "MiB"
+    "ms"))
+
+(defn fmt-diff-magnitude [m d]
+  (if (some? (:pct d))
+    (fmt-pct (:pct d))
+    (format "%+.1f %s" (double (:delta d)) (metric-unit m))))
+
+(def compared-metrics
+  [[:wall-ms 3.0]
+   [:analysis-ms 2.0]
+   [:prepare-ms 2.0]
+   [:peak-rss-mb 2.0]])
+
+(defn series-key [row]
+  [(:shape row) (:size row) (:scenario row)])
+
+(defn format-series-key [[shape size scenario]]
+  (str (name shape) " N=" size " " (name scenario)))
+
+(defn validate-baseline-coverage!
+  "Verify that `candidate-keys` is non-empty and every [shape size scenario]
+  key exists in `baseline-data`. Rejects missing and partial matches."
+  [baseline-data candidate-keys]
+  (let [cand-vec (vec candidate-keys)
+        total (count cand-vec)]
+    (when (zero? total)
+      (throw (ex-info "Cannot compare against baseline: candidate has no series."
+                      {:reason :empty-candidate
+                       :total 0
+                       :matched 0
+                       :missing []})))
+    (let [base-keys (into #{} (map series-key) (:results baseline-data))
+          missing (vec (remove base-keys cand-vec))
+          matched (- total (count missing))]
+      (when (seq missing)
+        (let [preview (str/join ", " (map format-series-key (take 5 missing)))
+              extra (when (> (count missing) 5)
+                      (str " (and " (- (count missing) 5) " more)"))
+              reason (if (zero? matched)
+                       :no-baseline-coverage
+                       :partial-baseline-coverage)
+              kind (if (zero? matched)
+                     "No baseline coverage"
+                     "Incomplete baseline coverage")]
+          (throw (ex-info (format "%s: matched %d of %d candidate series; missing %d: %s%s"
+                                  kind matched total (count missing) preview (or extra ""))
+                          {:reason reason
+                           :total total
+                           :matched matched
+                           :missing missing}))))
+      {:total total :matched matched :missing []})))
+
 (defn compute-fits [results]
   (vec
    (for [shape (distinct (map :shape results))
@@ -514,24 +577,29 @@
             (scaling-fit pts)))))
 
 (defn compare-results [baseline-data candidate-data]
-  (let [base-idx (into {} (map (fn [r] [[(:shape r) (:size r) (:scenario r)] r])
+  (let [cand-results (:results candidate-data)
+        _ (validate-baseline-coverage! baseline-data (map series-key cand-results))
+        base-idx (into {} (map (fn [r] [(series-key r) r])
                                (:results baseline-data)))]
-    (vec
-     (for [cand (:results candidate-data)
-           :let [k [(:shape cand) (:size cand) (:scenario cand)]
-                 base (get base-idx k)]
-           :when base]
-       {:shape (:shape cand)
-        :size (:size cand)
-        :scenario (:scenario cand)
-        :diffs (into {}
-                     (for [[m floor] [[:wall-ms 3.0]
-                                      [:analysis-ms 2.0]
-                                      [:prepare-ms 2.0]
-                                      [:peak-rss-mb 2.0]]]
-                       [m (classify-diff (get-in base [:metrics m])
-                                         (get-in cand [:metrics m])
-                                         {:rel-threshold 0.05 :abs-floor floor})]))}))))
+    (mapv (fn [cand]
+            (let [k (series-key cand)
+                  base (get base-idx k)]
+              {:shape (:shape cand)
+               :size (:size cand)
+               :scenario (:scenario cand)
+               :diffs (into {}
+                            (for [[m floor] compared-metrics]
+                              (let [b-stat (get-in base [:metrics m])
+                                    c-stat (get-in cand [:metrics m])]
+                                (when-not (and b-stat c-stat)
+                                  (throw (ex-info (format "Missing metric %s for %s"
+                                                          (name m) (format-series-key k))
+                                                  {:reason :missing-metric
+                                                   :series k
+                                                   :metric m})))
+                                [m (classify-diff b-stat c-stat
+                                                  {:rel-threshold 0.05 :abs-floor floor})])))}))
+          cand-results)))
 
 (defn render-markdown [data comparison]
   (let [env (:environment data)
@@ -587,7 +655,7 @@
       (doseq [row comparison]
         (let [cell (fn [m]
                      (let [d (get-in row [:diffs m])]
-                       (format "%s (%s)" (fmt-pct (:pct d)) (name (:status d)))))]
+                       (format "%s (%s)" (fmt-diff-magnitude m d) (name (:status d)))))]
           (.append sb (format "| %s | %d | %s | %s | %s | %s | %s |\n"
                               (name (:shape row)) (:size row) (name (:scenario row))
                               (cell :wall-ms) (cell :analysis-ms)
@@ -645,95 +713,110 @@
   (let [binary (fs/absolutize (or (:light opts) (fs/path repo "target/release/light-cljs")))
         baseline-bin (when (:baseline-bin opts) (fs/absolutize (:baseline-bin opts)))
         out-prefix (or (:out opts) (str (fs/path repo "benchmarks/edit-analysis/baseline")))
-        temp? (nil? (:work-dir opts))
-        work-root (if temp?
-                    (fs/create-temp-dir {:prefix "light-cljs-edit-analysis-"})
-                    (do (fs/create-dirs (:work-dir opts)) (fs/absolutize (:work-dir opts))))]
-    (when-not (fs/exists? binary)
-      (throw (ex-info (str "Binary not found: " binary " (run `cargo build --locked --release --bin light-cljs`)")
-                      {:binary (str binary)})))
-    (when (and baseline-bin (not (fs/exists? baseline-bin)))
-      (throw (ex-info (str "Baseline binary not found: " baseline-bin) {:baseline-bin (str baseline-bin)})))
-    (try
-      ;; Untimed binary warmup so the first timed build does not include
-      ;; one-time OS executable verification / dyld cold-start latency.
-      (let [warm-proj (write-fixture-project! (fs/path work-root "_warmup") (first (:shapes opts)) 64)]
-        (when baseline-bin
-          (run-scenario-round! (str baseline-bin) warm-proj :cold (:jobs opts) 0 "warmbin"))
-        (run-scenario-round! (str binary) warm-proj :cold (:jobs opts) 0 "warmbin"))
-      (let [cand-results (atom [])
-            base-results (atom [])]
-        (doseq [shape (:shapes opts)
-                size (:sizes opts)]
-          (let [proj-dir (fs/path work-root (str (name shape) "-" size))
-                proj (write-fixture-project! proj-dir shape size)]
-            (doseq [scenario (:scenarios opts)]
-              (if baseline-bin
-                ;; Interleaved A/B rounds: round 0 -> A then B, round 1 -> B then A, ...
-                (do
-                  (warm-cache! (str baseline-bin) proj scenario (:jobs opts) "base")
-                  (warm-cache! (str binary) proj scenario (:jobs opts) "cand")
-                  (let [b-rounds (atom [])
-                        c-rounds (atom [])]
-                    (dotimes [r (:runs opts)]
-                      (let [order (if (even? r) [:base :cand] [:cand :base])]
-                        (doseq [which order]
-                          (if (= which :base)
-                            (swap! b-rounds conj (run-scenario-round! (str baseline-bin) proj scenario (:jobs opts) r "base"))
-                            (swap! c-rounds conj (run-scenario-round! (str binary) proj scenario (:jobs opts) r "cand"))))))
-                    (spit (:workload-file proj) (:workload-original proj))
-                    (swap! base-results conj {:shape shape :size size :scenario scenario
-                                              :nonblank-lines (:nonblank-lines proj)
-                                              :metrics (aggregate-rounds @b-rounds)})
-                    (swap! cand-results conj {:shape shape :size size :scenario scenario
-                                              :nonblank-lines (:nonblank-lines proj)
-                                              :metrics (aggregate-rounds @c-rounds)})))
-                ;; Single-binary baseline/candidate run
-                (do
-                  (warm-cache! (str binary) proj scenario (:jobs opts) "run")
-                  (let [rounds (mapv #(run-scenario-round! (str binary) proj scenario (:jobs opts) % "run")
-                                     (range (:runs opts)))]
-                    (spit (:workload-file proj) (:workload-original proj))
-                    (swap! cand-results conj {:shape shape :size size :scenario scenario
-                                              :nonblank-lines (:nonblank-lines proj)
-                                              :metrics (aggregate-rounds rounds)})))))))
-        (let [env (capture-environment repo binary baseline-bin opts)
-              cand-data {:environment env
-                         :results @cand-results
-                         :fits (compute-fits @cand-results)}
-              base-data (cond
-                          baseline-bin {:environment env
-                                        :results @base-results
-                                        :fits (compute-fits @base-results)}
-                          (:compare opts) (edn/read-string (slurp (:compare opts)))
-                          :else nil)
-              comparison (when base-data (compare-results base-data cand-data))
-              md (render-markdown cand-data comparison)
-              edn-path (str out-prefix ".edn")
-              md-path (str out-prefix ".md")]
-          (fs/create-dirs (fs/parent edn-path))
-          (spit edn-path (with-out-str (pprint/pprint (cond-> cand-data
-                                                        comparison (assoc :comparison comparison)))))
-          (spit md-path md)
-          (println (format "Wrote %s and %s (%d series)" edn-path md-path (count @cand-results)))
-          (when comparison
-            (let [regressions (for [row comparison
-                                    [m d] (:diffs row)
-                                    :when (= (:status d) :systematic-regression)]
-                                [(:shape row) (:size row) (:scenario row) m d])]
-              (if (seq regressions)
-                (do
-                  (println (format "SYSTEMATIC REGRESSIONS DETECTED (%d):" (count regressions)))
-                  (doseq [[sh sz sc m d] regressions]
-                    (println (format "  %s N=%d %s %s: %s -> %s (%s, noise-band=%s)"
-                                     (name sh) sz (name sc) (name m)
-                                     (fmt1 (:baseline-median d)) (fmt1 (:candidate-median d))
-                                     (fmt-pct (:pct d)) (fmt1 (:noise-band d))))))
-                (println "No systematic regressions detected against baseline."))))
-          cand-data))
-      (finally
-        (when temp?
-          (fs/delete-tree work-root))))))
+        temp? (nil? (:work-dir opts))]
+    (when (and baseline-bin (:compare opts))
+      (throw (ex-info "Cannot combine --baseline-bin and --compare"
+                      {:baseline-bin (str baseline-bin) :compare (:compare opts)})))
+    (let [compare-base-data
+          (when (:compare opts)
+            (when-not (fs/exists? (:compare opts))
+              (throw (ex-info (str "Baseline EDN not found: " (:compare opts))
+                              {:compare (:compare opts)})))
+            (let [data (edn/read-string (slurp (:compare opts)))
+                  expected-keys (for [shape (:shapes opts)
+                                      size (:sizes opts)
+                                      scenario (:scenarios opts)]
+                                  [shape size scenario])]
+              (validate-baseline-coverage! data expected-keys)
+              data))]
+      (when-not (fs/exists? binary)
+        (throw (ex-info (str "Binary not found: " binary " (run `cargo build --locked --release --bin light-cljs`)")
+                        {:binary (str binary)})))
+      (when (and baseline-bin (not (fs/exists? baseline-bin)))
+        (throw (ex-info (str "Baseline binary not found: " baseline-bin) {:baseline-bin (str baseline-bin)})))
+      (let [work-root (if temp?
+                        (fs/create-temp-dir {:prefix "light-cljs-edit-analysis-"})
+                        (do (fs/create-dirs (:work-dir opts)) (fs/absolutize (:work-dir opts))))]
+        (try
+          ;; Untimed binary warmup so the first timed build does not include
+          ;; one-time OS executable verification / dyld cold-start latency.
+          (let [warm-proj (write-fixture-project! (fs/path work-root "_warmup") (first (:shapes opts)) 64)]
+            (when baseline-bin
+              (run-scenario-round! (str baseline-bin) warm-proj :cold (:jobs opts) 0 "warmbin"))
+            (run-scenario-round! (str binary) warm-proj :cold (:jobs opts) 0 "warmbin"))
+          (let [cand-results (atom [])
+                base-results (atom [])]
+            (doseq [shape (:shapes opts)
+                    size (:sizes opts)]
+              (let [proj-dir (fs/path work-root (str (name shape) "-" size))
+                    proj (write-fixture-project! proj-dir shape size)]
+                (doseq [scenario (:scenarios opts)]
+                  (if baseline-bin
+                    ;; Interleaved A/B rounds: round 0 -> A then B, round 1 -> B then A, ...
+                    (do
+                      (warm-cache! (str baseline-bin) proj scenario (:jobs opts) "base")
+                      (warm-cache! (str binary) proj scenario (:jobs opts) "cand")
+                      (let [b-rounds (atom [])
+                            c-rounds (atom [])]
+                        (dotimes [r (:runs opts)]
+                          (let [order (if (even? r) [:base :cand] [:cand :base])]
+                            (doseq [which order]
+                              (if (= which :base)
+                                (swap! b-rounds conj (run-scenario-round! (str baseline-bin) proj scenario (:jobs opts) r "base"))
+                                (swap! c-rounds conj (run-scenario-round! (str binary) proj scenario (:jobs opts) r "cand"))))))
+                        (spit (:workload-file proj) (:workload-original proj))
+                        (swap! base-results conj {:shape shape :size size :scenario scenario
+                                                  :nonblank-lines (:nonblank-lines proj)
+                                                  :metrics (aggregate-rounds @b-rounds)})
+                        (swap! cand-results conj {:shape shape :size size :scenario scenario
+                                                  :nonblank-lines (:nonblank-lines proj)
+                                                  :metrics (aggregate-rounds @c-rounds)})))
+                    ;; Single-binary baseline/candidate run
+                    (do
+                      (warm-cache! (str binary) proj scenario (:jobs opts) "run")
+                      (let [rounds (mapv #(run-scenario-round! (str binary) proj scenario (:jobs opts) % "run")
+                                         (range (:runs opts)))]
+                        (spit (:workload-file proj) (:workload-original proj))
+                        (swap! cand-results conj {:shape shape :size size :scenario scenario
+                                                  :nonblank-lines (:nonblank-lines proj)
+                                                  :metrics (aggregate-rounds rounds)})))))))
+            (let [env (capture-environment repo binary baseline-bin opts)
+                  cand-data {:environment env
+                             :results @cand-results
+                             :fits (compute-fits @cand-results)}
+                  base-data (cond
+                              baseline-bin {:environment env
+                                            :results @base-results
+                                            :fits (compute-fits @base-results)}
+                              compare-base-data compare-base-data
+                              :else nil)
+                  comparison (when base-data (compare-results base-data cand-data))
+                  md (render-markdown cand-data comparison)
+                  edn-path (str out-prefix ".edn")
+                  md-path (str out-prefix ".md")]
+              (fs/create-dirs (fs/parent edn-path))
+              (spit edn-path (with-out-str (pprint/pprint (cond-> cand-data
+                                                            comparison (assoc :comparison comparison)))))
+              (spit md-path md)
+              (println (format "Wrote %s and %s (%d series)" edn-path md-path (count @cand-results)))
+              (when comparison
+                (let [regressions (for [row comparison
+                                        [m d] (:diffs row)
+                                        :when (= (:status d) :systematic-regression)]
+                                    [(:shape row) (:size row) (:scenario row) m d])]
+                  (if (seq regressions)
+                    (do
+                      (println (format "SYSTEMATIC REGRESSIONS DETECTED (%d):" (count regressions)))
+                      (doseq [[sh sz sc m d] regressions]
+                        (println (format "  %s N=%d %s %s: %s -> %s (%s, noise-band=%s)"
+                                         (name sh) sz (name sc) (name m)
+                                         (fmt1 (:baseline-median d)) (fmt1 (:candidate-median d))
+                                         (fmt-diff-magnitude m d) (fmt1 (:noise-band d))))))
+                    (println "No systematic regressions detected against baseline."))))
+              cand-data))
+          (finally
+            (when temp?
+              (fs/delete-tree work-root))))))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [opts (parse-args *command-line-args*)

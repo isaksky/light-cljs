@@ -66,9 +66,10 @@ Single-run wall times on small fixtures are sensitive to OS scheduling, backgrou
 2. **Distribution separation and noise floor (`benchmarks/edit-analysis/run.bb --compare`)**:
    - Each metric records `median`, `min`, `max`, `IQR` (`Q3 - Q1`), `MAD`, and the 1-minute host load range.
    - `noise_band = max(abs_floor, 2 * max(baseline_IQR, candidate_IQR))` (`abs_floor` = `3.0 ms` wall, `2.0 ms` analysis/prepare, `2.0 MiB` peak RSS).
-   - A change is classified as **`:noise`** when `|delta| <= abs_floor` or `|pct| < 5%` or within the IQR noise band.
-   - A change is classified as **`:possible-regression-noisy`** when it exceeds `+5%` and `abs_floor`, but sample ranges overlap without rank separation — re-run with `--baseline-bin` (interleaved A/B rounds) on an idle host to confirm or rule out drift.
-   - A change is classified as **`:systematic-regression`** only when `delta > noise_band`, `pct >= +5%`, AND the sample distributions are separated (disjoint min-max ranges or Mann-Whitney U rank dominance `>= 90%` with `n >= 4`).
+   - A change is classified as **`:noise`** when `|delta| <= abs_floor` or (for positive baselines) `|pct| < 5%` or within the IQR noise band.
+   - A change is classified as **`:possible-regression-noisy`** when it exceeds `abs_floor` (and `+5%` when the baseline median is positive), but sample ranges overlap without rank separation — re-run with `--baseline-bin` (interleaved A/B rounds) on an idle host to confirm or rule out drift.
+   - A change is classified as **`:systematic-regression`** only when `delta > noise_band`, `pct >= +5%` (or the baseline median is `0`, as with warm `prepare-ms`, where absolute significance and distribution separation apply), AND the sample distributions are separated (disjoint min-max ranges or Mann-Whitney U rank dominance `>= 90%` with `n >= 4`).
+   - `--compare` validates baseline coverage before running builds and again during `compare-results`, failing fast if any requested `[shape size scenario]` series is missing from the baseline EDN (zero overlap or partial overlap).
 3. **Cross-size scaling trend**: host load adds roughly constant or uniform-percentage jitter across sizes, whereas quadratic analysis amplifies the `candidate / baseline` ratio as `N` doubles and pushes the log-log scaling exponent for `prepare-ms` or `analysis-ms` toward `2.0`. Always inspect the scaling-exponent table alongside point deltas.
 
 ## Baseline summary notes
