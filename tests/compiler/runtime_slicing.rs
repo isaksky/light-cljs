@@ -4806,3 +4806,64 @@ fn map_projections_resume_after_changes_to_sequence_slots() {
                             (conj a x)) [] s)))"#;
     assert_eq!(same_at_every_level(change), "[1 2]\n");
 }
+
+#[test]
+fn hamt_batch_assoc_slices_without_public_transients() {
+    let hamt_source = r#"
+        (let [base (hash-map :a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9)
+              r1 (assoc base :a 10 :j 11 :k 12 :l 13)
+              r2 (assoc base :a 20 :m 14 :n 15)]
+          (js/console.log (pr-str [(count base) (get base :a) (count r1) (get r1 :a) (count r2) (get r2 :a)])))
+    "#;
+    let adv = prepared(hamt_source, OptimizationLevel::Advanced);
+    let kept_units: Vec<&str> = adv.retention().units.iter().map(|u| u.name).collect();
+    assert!(
+        kept_units.contains(&"hashMapAssocBatch"),
+        "HAMT multi-pair assoc should retain `hashMapAssocBatch`: {kept_units:?}"
+    );
+    assert!(
+        kept_units.contains(&"PersistentHashMapValue.assocBatch"),
+        "HAMT multi-pair assoc should retain `PersistentHashMapValue.assocBatch`: {kept_units:?}"
+    );
+    for forbidden in [
+        "TransientHashMapType",
+        "TransientHashMapCell",
+        "TransientArrayMapType",
+        "TransientArrayMapCell",
+        "TransientVectorType",
+        "TransientHashSetType",
+        "asTransient",
+        "persistTransient",
+        "assocTransient",
+        "hashNodeAssocTransient",
+        "editableTransient",
+    ] {
+        assert!(
+            !kept_units.contains(&forbidden),
+            "HAMT multi-pair assoc must not pull transient unit `{forbidden}`: {kept_units:?}"
+        );
+    }
+    let none_out = execute(&terse(hamt_source, OptimizationLevel::None));
+    let adv_out = execute(&terse(hamt_source, OptimizationLevel::Advanced));
+    assert_eq!(adv_out, none_out);
+    assert_eq!(adv_out, "[9 1 12 10 11 20]\n");
+
+    // A program with no PersistentHashMap must slice out `hashMapAssocBatch`.
+    let no_hamt_source = r#"
+        (let [m {:a 1 :b 2}]
+          (js/console.log (:a m) (:b m)))
+    "#;
+    let no_hamt_adv = prepared(no_hamt_source, OptimizationLevel::Advanced);
+    let no_hamt_units: Vec<&str> = no_hamt_adv
+        .retention()
+        .units
+        .iter()
+        .map(|u| u.name)
+        .collect();
+    for forbidden in ["hashMapAssocBatch", "PersistentHashMapValue.assocBatch"] {
+        assert!(
+            !no_hamt_units.contains(&forbidden),
+            "program without PersistentHashMap must not keep `{forbidden}`: {no_hamt_units:?}"
+        );
+    }
+}

@@ -6481,3 +6481,408 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.first(c.mapSeq(f, xs)), 10);
   assert.deepEqual(events, ['get', ['nth', 0], ['invoke', 10], 'get', ['nth', 1], ['invoke', 11]]);
 }
+
+// Persistent HAMT multi-pair assoc batching with a private edit token (light-cljs-1277).
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rc = rt.core;
+  const kw = name => rt.keyword(null, name);
+
+  // Build a 64-key HAMT (root array node + level-1 bitmap nodes).
+  let base64 = rc.hashMap();
+  const keys64 = [];
+  for (let i = 0; i < 64; i++) {
+    const k = kw('k' + i);
+    keys64.push(k);
+    base64 = rc.assoc(base64, k, i);
+  }
+
+  // Find 4 existing keys sharing one level-1 bucket and 4 keys in disjoint buckets.
+  const byBucket = new Map();
+  for (const k of keys64) {
+    const b = rc.hash(k) & 31;
+    if (!byBucket.has(b)) byBucket.set(b, []);
+    byBucket.get(b).push(k);
+  }
+  const sharedBucketKeys = [...byBucket.values()].find(arr => arr.length >= 3);
+  assert.ok(sharedBucketKeys && sharedBucketKeys.length >= 3);
+  const sharedB = rc.hash(sharedBucketKeys[0]) & 31;
+  const sharedKeys = [...sharedBucketKeys.slice(0, 3)];
+  for (let i = 0; sharedKeys.length < 4 && i < 2000; i++) {
+    const cand = kw('sh' + i);
+    if ((rc.hash(cand) & 31) === sharedB) sharedKeys.push(cand);
+  }
+  assert.equal(sharedKeys.length, 4);
+  const disjointKeys = [...byBucket.values()].slice(0, 4).map(arr => arr[0]);
+
+  const countSlices = fn => {
+    const origSlice = Array.prototype.slice;
+    let n = 0;
+    Array.prototype.slice = function (...args) { n++; return origSlice.apply(this, args); };
+    try { return { value: fn(), slices: n }; } finally { Array.prototype.slice = origSlice; }
+  };
+
+  // Shared-path batch copies root once + shared child once (2 slices vs 8 sequential).
+  const sharedBatch = countSlices(() => rc.assoc(base64, sharedKeys[0], 101, sharedKeys[1], 102, sharedKeys[2], 103, sharedKeys[3], 104));
+  const sharedSeq = countSlices(() => {
+    let m = base64;
+    m = rc.assoc(m, sharedKeys[0], 101);
+    m = rc.assoc(m, sharedKeys[1], 102);
+    m = rc.assoc(m, sharedKeys[2], 103);
+    m = rc.assoc(m, sharedKeys[3], 104);
+    return m;
+  });
+  assert.equal(rc.equal(sharedBatch.value, sharedSeq.value), true);
+  assert.ok(sharedBatch.slices < sharedSeq.slices, `expected fewer shared slices: ${sharedBatch.slices} vs ${sharedSeq.slices}`);
+  assert.equal(sharedBatch.slices, 2);
+
+  // Disjoint-path batch copies root once + 4 children (5 slices vs 8 sequential).
+  const disjointBatch = countSlices(() => rc.assoc(base64, disjointKeys[0], 201, disjointKeys[1], 202, disjointKeys[2], 203, disjointKeys[3], 204));
+  const disjointSeq = countSlices(() => {
+    let m = base64;
+    m = rc.assoc(m, disjointKeys[0], 201);
+    m = rc.assoc(m, disjointKeys[1], 202);
+    m = rc.assoc(m, disjointKeys[2], 203);
+    m = rc.assoc(m, disjointKeys[3], 204);
+    return m;
+  });
+  assert.equal(rc.equal(disjointBatch.value, disjointSeq.value), true);
+  assert.ok(disjointBatch.slices < disjointSeq.slices, `expected fewer disjoint slices: ${disjointBatch.slices} vs ${disjointSeq.slices}`);
+  assert.equal(disjointBatch.slices, 5);
+
+  // Duplicate keys in one batch reuse owned path (2 slices vs 6 sequential).
+  const dupBatch = countSlices(() => rc.assoc(base64, disjointKeys[0], 1, disjointKeys[0], 2, disjointKeys[0], 3));
+  assert.equal(dupBatch.slices, 2);
+  assert.equal(rc.get(dupBatch.value, disjointKeys[0]), 3);
+  assert.equal(rc.count(dupBatch.value), 64);
+
+  // Empty hash-map batch makes 0 slice copies.
+  const emptyBatch = countSlices(() => rc.assoc(rc.hashMap(), kw('a'), 1, kw('b'), 2, kw('c'), 3, kw('d'), 4));
+  assert.equal(emptyBatch.slices, 0);
+  assert.equal(rc.count(emptyBatch.value), 4);
+
+  // Independent derived versions from one input + cleared edit token fields.
+  const d1 = rc.assoc(base64, keys64[0], 111, kw('d1a'), 1, kw('d1b'), 2);
+  const d2 = rc.assoc(base64, keys64[0], 222, kw('d2a'), 3, kw('d2b'), 4);
+  const d1b = rc.assoc(d1, keys64[0], 112, kw('d1a'), 10, kw('d1c'), 30);
+  const d2b = rc.assoc(d2, keys64[0], 223, kw('d2a'), 30, kw('d2c'), 40);
+  const b2 = rc.assoc(base64, keys64[0], 999, kw('b2a'), 5);
+  assert.equal(rc.get(base64, keys64[0]), 0);
+  assert.equal(rc.get(d1, keys64[0]), 111);
+  assert.equal(rc.get(d2, keys64[0]), 222);
+  assert.equal(rc.get(d1b, keys64[0]), 112);
+  assert.equal(rc.get(d2b, keys64[0]), 223);
+  assert.equal(rc.get(b2, keys64[0]), 999);
+  assert.equal(rc.get(d1, kw('d1a')), 1);
+  assert.equal(rc.get(d1b, kw('d1a')), 10);
+  assert.equal(rc.get(d2, kw('d2a')), 3);
+  assert.equal(rc.get(d2b, kw('d2a')), 30);
+  const rootKey = Object.keys(d1).find(k => k.startsWith('root$'));
+  assert.ok(rootKey);
+  assert.notEqual(d1[rootKey].edit, d2[rootKey].edit);
+  assert.equal('old' in d1[rootKey].edit, false);
+  assert.equal('entry' in d1[rootKey].edit, false);
+
+  // Bitmap-to-array-node expansion at 16 -> 17 entries within a single batch
+  // matches persistent semantics (ArrayNode + ArrayNodeSeq + retained hash order).
+  const expandLog = [];
+  class ExpKey {
+    constructor(id, h) { this.id = id; this.h = h; }
+  }
+  rt.extendType(ExpKey, [
+    ['IHash', 0, null],
+    ['IHash/-hash', 1, s => { expandLog.push(s.id); return s.h; }],
+    ['IEquiv', 0, null],
+    ['IEquiv/-equiv', 2, (s, o) => o instanceof ExpKey && s.id === o.id],
+  ]);
+  // 15 keys in distinct top-level slots 0..14.
+  let bm15 = rc.hashMap();
+  for (let i = 0; i < 15; i++) bm15 = rc.assoc(bm15, new ExpKey(i, i), i);
+  const k15 = new ExpKey(15, 15), k16 = new ExpKey(16, 16);
+  expandLog.length = 0;
+  const expBatch = rc.assoc(bm15, k15, 15, k16, 16);
+  const batchHashOrder = expandLog.slice();
+  expandLog.length = 0;
+  const expSeq = rc.assoc(rc.assoc(bm15, k15, 15), k16, 16);
+  const seqHashOrder = expandLog.slice();
+  assert.deepEqual(batchHashOrder, seqHashOrder);
+  assert.equal(expBatch[rootKey].kind, 'array');
+  assert.equal(expSeq[rootKey].kind, 'array');
+  assert.equal(rc.seq(expBatch).constructor, rc.seq(expSeq).constructor);
+  assert.equal(rc.equal(expBatch, expSeq), true);
+  assert.equal(bm15[rootKey].kind, 'bitmap');
+  assert.equal(rc.count(bm15), 15);
+
+  // Transient-built 18-entry bitmap node (capacity 19) expands on persistent batch insert.
+  let tbm = rc.transient(bm15);
+  tbm = rc.assocBang(tbm, new ExpKey(15, 15), 15);
+  tbm = rc.assocBang(tbm, new ExpKey(16, 16), 16);
+  tbm = rc.assocBang(tbm, new ExpKey(17, 17), 17);
+  const fromTrans = rc.persistentBang(tbm);
+  assert.equal(fromTrans[rootKey].kind, 'bitmap');
+  const fromTransBatch = rc.assoc(fromTrans, new ExpKey(18, 18), 18, new ExpKey(19, 19), 19);
+  assert.equal(fromTransBatch[rootKey].kind, 'array');
+  assert.equal(fromTrans[rootKey].kind, 'bitmap');
+  assert.equal(rc.count(fromTransBatch), 20);
+
+  // Persistent collision value equality: retains original value object and metadata,
+  // invokes custom IEquiv, and preserves base on throw.
+  const valLog = [];
+  class TraceVal {
+    constructor(v, tag, boom = false) { this.v = v; this.tag = tag; this.boom = boom; }
+  }
+  rt.extendType(TraceVal, [
+    ['IEquiv', 0, null],
+    ['IEquiv/-equiv', 2, (s, o) => {
+      valLog.push([s.tag, o instanceof TraceVal ? o.tag : o]);
+      if (s.boom || (o instanceof TraceVal && o.boom)) throw new Error('val-equiv-boom');
+      return o instanceof TraceVal && s.v === o.v;
+    }],
+  ]);
+  const ck1a = new ExpKey('c1a', 777), ck1b = new ExpKey('c1a', 777), ck2 = new ExpKey('c2', 777);
+  const vOrig = new TraceVal(1, 'orig');
+  const vSame = new TraceVal(1, 'same');
+  const vBoom = new TraceVal(1, 'boom', true);
+  const colBase = rc.assoc(rc.assoc(base64, ck1a, vOrig), ck2, 'v2');
+  valLog.length = 0;
+  const colBatch = rc.assoc(colBase, ck1b, vSame, kw('k0'), 555);
+  assert.equal(rc.get(colBatch, ck1b), vOrig);
+  assert.deepEqual(valLog, [['orig', 'same']]);
+  assert.equal(rc.get(colBatch, kw('k0')), 555);
+  assert.equal(rc.get(colBase, kw('k0')), 0);
+  assert.throws(() => rc.assoc(colBase, kw('k0'), 999, ck1b, vBoom, kw('k1'), 888), /val-equiv-boom/);
+  assert.equal(rc.get(colBase, kw('k0')), 0);
+  assert.equal(rc.get(colBase, ck1a), vOrig);
+
+  // Nil keys (undefined vs null retention) and odd trailing key.
+  const nil1 = rc.assoc(base64, undefined, 'u1', null, 'n2', kw('odd'));
+  assert.equal(rc.count(nil1), 66);
+  assert.equal(rc.get(nil1, null), 'n2');
+  assert.equal(rc.get(nil1, kw('odd')), null);
+  assert.equal(rc.contains(nil1, kw('odd')), true);
+  const nilEntry = rc.find(nil1, null);
+  assert.equal(rc.nth(nilEntry, 0), undefined);
+  assert.equal(rc.nth(nilEntry, 1), 'n2');
+
+  // Reentrancy during -equiv and mid-batch protocol override without replaying pair 1.
+  const reentRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rrc = reentRt.core;
+  let rBase = rrc.hashMap();
+  for (let i = 0; i < 12; i++) rBase = rrc.assoc(rBase, reentRt.keyword(null, 'k' + i), i);
+  const midLog = [];
+  class MidExtKey { constructor(id) { this.id = id; } }
+  reentRt.extendType(MidExtKey, [
+    ['IHash', 0, null],
+    ['IHash/-hash', 1, s => {
+      midLog.push(['hash', s.id]);
+      if (s.id === 'trigger') {
+        reentRt.extendType(rrc.PersistentHashMap, [
+          ['IAssociative', 0, null],
+          ['IAssociative/-assoc', 3, (m, k, v) => { midLog.push(['ext-assoc', k, v]); return ['intercepted', rrc.count(m), k, v]; }],
+        ]);
+      }
+      return 12345;
+    }],
+    ['IEquiv', 0, null],
+    ['IEquiv/-equiv', 2, (s, o) => o instanceof MidExtKey && s.id === o.id],
+  ]);
+  const midRes = rrc.assoc(rBase, new MidExtKey('trigger'), 'v1', reentRt.keyword(null, 'k2'), 'v2');
+  assert.deepEqual(midLog, [['hash', 'trigger'], ['ext-assoc', reentRt.keyword(null, 'k2'), 'v2']]);
+  assert.deepEqual(midRes, ['intercepted', 13, reentRt.keyword(null, 'k2'), 'v2']);
+  assert.equal(rrc.count(rBase), 12);
+
+  // Mid-batch IMeta extension triggered during pair 1 observes -meta for pair 1 and pair 2.
+  const metaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const mrc = metaRt.core;
+  let mBase = mrc.hashMap();
+  for (let i = 0; i < 10; i++) mBase = mrc.assoc(mBase, metaRt.keyword(null, 'k' + i), i);
+  const metaLog = [];
+  class MidMetaKey { constructor(id) { this.id = id; } }
+  metaRt.extendType(MidMetaKey, [
+    ['IHash', 0, null],
+    ['IHash/-hash', 1, s => {
+      metaLog.push(['hash', s.id]);
+      metaRt.extendType(mrc.PersistentHashMap, [
+        ['IMeta', 0, null],
+        ['IMeta/-meta', 1, m => { metaLog.push(['meta', mrc.count(m)]); return mrc.hashMap(metaRt.keyword(null, 'seen'), mrc.count(m)); }],
+      ]);
+      return 54321;
+    }],
+    ['IEquiv', 0, null],
+    ['IEquiv/-equiv', 2, (s, o) => o instanceof MidMetaKey && s.id === o.id],
+  ]);
+  const metaRes = mrc.assoc(mBase, new MidMetaKey('m1'), 'v1', metaRt.keyword(null, 'k99'), 'v2');
+  assert.deepEqual(metaLog, [['hash', 'm1'], ['meta', 10], ['meta', 11]]);
+  assert.equal(mrc.get(mrc.meta(metaRes), metaRt.keyword(null, 'seen')), 12);
+
+  // Mid-batch IMeta extension triggered during pair 2 (in -hash and on the last pair)
+  // observes the exact pre-pair-2 map (with pair 1 applied and original metadata).
+  {
+    const meta2Rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const m2c = meta2Rt.core;
+    const mk = name => meta2Rt.keyword(null, name);
+    let m2Base = m2c.hashMap();
+    for (let i = 0; i < 10; i++) m2Base = m2c.assoc(m2Base, mk('k' + i), i);
+    m2Base = m2c.withMeta(m2Base, m2c.hashMap(mk('orig'), true));
+    const log = [];
+    class Pair2MetaKey { constructor(id, trigger = true) { this.id = id; this.trigger = trigger; } }
+    meta2Rt.extendType(Pair2MetaKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, s => {
+        if (s.trigger) {
+          log.push(['hash', s.id]);
+          meta2Rt.extendType(m2c.PersistentHashMap, [
+            ['IMeta', 0, null],
+            ['IMeta/-meta', 1, m => {
+              const probe = new Pair2MetaKey('p2', false);
+              log.push(['meta', m2c.count(m), m2c.get(m, mk('p1')), m2c.get(m, probe)]);
+              return m2c.hashMap(mk('seen'), m2c.count(m));
+            }],
+          ]);
+        }
+        return 7777;
+      }],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => o instanceof Pair2MetaKey && s.id === o.id],
+    ]);
+    const pk = new Pair2MetaKey('p2');
+    const res = m2c.assoc(m2Base, mk('p1'), 'v1', pk, 'v2', mk('p3'), 'v3');
+    assert.deepEqual(log, [
+      ['hash', 'p2'],
+      ['meta', 11, 'v1', null],
+      ['meta', 12, 'v1', 'v2'],
+    ]);
+    assert.equal(m2c.count(res), 13);
+    assert.equal(m2c.get(res, mk('p1')), 'v1');
+    assert.equal(m2c.get(res, pk), 'v2');
+    assert.equal(m2c.get(res, mk('p3')), 'v3');
+    assert.equal(m2c.count(m2Base), 10);
+  }
+
+  // Mid-batch IMeta extension triggered inside -equiv on a batch-owned node
+  // (last pair of a 64-key HAMT) must not mutate the pre-edit map before -meta runs.
+  {
+    const metaEqRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const eqc = metaEqRt.core;
+    const ek = name => metaEqRt.keyword(null, name);
+    let eqBase = eqc.hashMap();
+    for (let i = 0; i < 64; i++) eqBase = eqc.assoc(eqBase, ek('k' + i), i);
+    const log = [];
+    class EquivMetaKey { constructor(id, trigger) { this.id = id; this.trigger = trigger; } }
+    metaEqRt.extendType(EquivMetaKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, () => 424242],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => {
+        if (s.trigger) {
+          log.push(['equiv-trigger', s.id]);
+          metaEqRt.extendType(eqc.PersistentHashMap, [
+            ['IMeta', 0, null],
+            ['IMeta/-meta', 1, m => {
+              log.push(['meta', eqc.count(m), eqc.get(m, new EquivMetaKey('same', false))]);
+              return eqc.hashMap(ek('seen'), eqc.get(m, new EquivMetaKey('same', false)));
+            }],
+          ]);
+        }
+        return o instanceof EquivMetaKey && s.id === o.id;
+      }],
+    ]);
+    const kFirst = new EquivMetaKey('same', false);
+    const kDup = new EquivMetaKey('same', true);
+    const res = eqc.assoc(eqBase, kFirst, 'v1', kDup, 'v2');
+    assert.deepEqual(log, [
+      ['equiv-trigger', 'same'],
+      ['meta', 65, 'v1'],
+    ]);
+    assert.equal(eqc.get(res, kFirst), 'v2');
+    assert.equal(eqc.count(res), 65);
+    assert.equal(eqc.get(eqBase, kFirst), null);
+  }
+
+  // Mid-batch extend-type js/Object IMeta on pair 2 and explicit undefined metadata.
+  {
+    const objMetaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const omc = objMetaRt.core;
+    const ok = name => objMetaRt.keyword(null, name);
+    let uBase = omc.hashMap();
+    for (let i = 0; i < 10; i++) uBase = omc.assoc(uBase, ok('k' + i), i);
+    uBase = omc.withMeta(uBase, undefined);
+    const uBatch = omc.assoc(uBase, ok('a'), 1, ok('b'), 2);
+    assert.strictEqual(omc.meta(uBatch), undefined);
+    assert.equal(omc.count(uBatch), 12);
+
+    const log = [];
+    class ObjMetaKey { constructor(id) { this.id = id; } }
+    objMetaRt.extendType(ObjMetaKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, s => {
+        objMetaRt.extendType(Object, [
+          ['IMeta', 0, null],
+          ['IMeta/-meta', 1, m => { log.push(['obj-meta', omc.count(m)]); return omc.hashMap(ok('obj'), omc.count(m)); }],
+        ]);
+        return 31337;
+      }],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => o instanceof ObjMetaKey && s.id === o.id],
+    ]);
+    const omRes = (() => {
+      try {
+        return omc.assoc(uBase, ok('p1'), 1, new ObjMetaKey('t'), 2);
+      } finally {
+        delete Object.prototype.cljs$core$IMeta$$LKEY;
+        delete Object.prototype.cljs$core$IMeta$_meta$arity$1$LKEY;
+      }
+    })();
+    assert.deepEqual(log, [['obj-meta', 11]]);
+    assert.equal(omc.count(omRes), 12);
+  }
+
+  // Mid-batch specify! IMeta on self during pair 1 affects pair 1 only, not pair 2.
+  {
+    const spMetaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const smc = spMetaRt.core;
+    const sk = name => spMetaRt.keyword(null, name);
+    let smBase = smc.hashMap();
+    for (let i = 0; i < 10; i++) smBase = smc.assoc(smBase, sk('k' + i), i);
+    const log = [];
+    class SelfSpecifyKey { constructor(id) { this.id = id; } }
+    spMetaRt.extendType(SelfSpecifyKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, () => {
+        spMetaRt.extendInstance(smBase, [
+          ['IMeta', 0, null],
+          ['IMeta/-meta', 1, m => { log.push(['self-meta', smc.count(m)]); return smc.hashMap(sk('from'), 'self'); }],
+        ], true);
+        return 9090;
+      }],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => o instanceof SelfSpecifyKey && s.id === o.id],
+    ]);
+    const smRes = smc.assoc(smBase, new SelfSpecifyKey('s'), 1, sk('p2'), 2);
+    assert.deepEqual(log, [['self-meta', 10]]);
+    assert.equal(smc.get(smc.meta(smRes), sk('from')), 'self');
+    assert.equal(smc.count(smRes), 12);
+  }
+
+  // Unsupported reflection instance (Object.create without cnt$LKEY) matches ordinary path.
+  const fakeHm = Object.create(rc.PersistentHashMap.prototype);
+  const fakeBatch = rc.assoc(fakeHm, kw('a'), 1, kw('b'), 2);
+  const fakeSeq = rc.assoc(rc.assoc(fakeHm, kw('a'), 1), kw('b'), 2);
+  assert.equal(Number.isNaN(rc.count(fakeBatch)), true);
+  assert.equal(Number.isNaN(rc.count(fakeSeq)), true);
+  assert.equal(rc.get(fakeBatch, kw('a')), 1);
+  assert.equal(rc.get(fakeBatch, kw('b')), 2);
+
+  // specify! on a PersistentHashMap instance stays on ordinary path without replaying work.
+  const specLog = [];
+  const specHm = rt.extendInstance(rc.assoc(base64, kw('sp'), 0), [
+    ['IAssociative', 0, null],
+    ['IAssociative/-assoc', 3, (_m, k, v) => { specLog.push([k, v]); return rc.hashMap(kw('from-spec'), v); }],
+  ], true);
+  const specRes = rc.assoc(specHm, kw('x'), 1, kw('y'), 2);
+  assert.deepEqual(specLog, [[kw('x'), 1]]);
+  assert.equal(rc.get(specRes, kw('from-spec')), 1);
+  assert.equal(rc.get(specRes, kw('y')), 2);
+
+  console.log('hamt_batch_assoc_private_edit_token');
+}
