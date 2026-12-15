@@ -1076,6 +1076,25 @@ mod tests {
         s
     }
 
+    /// 8c. Single-use `let` `assoc-in` chain with an implicit `reify` capture in
+    /// the middle, verifying O(N) capture-table indexing and rejection work.
+    fn gen_let_assoc_in_reify_capture_rejection(n: usize) -> String {
+        let mut s = String::from("(defn run [x]\n  (let [m0 nil\n");
+        let mid = n / 2;
+        for i in 0..n {
+            if i == mid {
+                s.push_str("        r (reify IDeref (-deref [_] 0))\n");
+            }
+            let _ = writeln!(
+                s,
+                "        m{} (assoc-in m{i} [:a :b :k{i}] (+ x {i}))",
+                i + 1
+            );
+        }
+        let _ = writeln!(s, "        ] [r m{n}]))\n[(run 5) (run 11)]");
+        s
+    }
+
     #[test]
     fn let_assoc_in_intervening_and_interleaved_chains_scale_near_linearly() {
         let bound = NearLinearBound::default();
@@ -1101,6 +1120,12 @@ mod tests {
             "let_assoc_in_many_interleaved_late_impure",
             &[16, 32, 64, 128],
             |n| gen_let_assoc_in_many_interleaved_chains(n, true),
+            bound,
+        );
+        verify_shape_doubling(
+            "let_assoc_in_reify_capture_rejection",
+            &[16, 32, 64, 128],
+            gen_let_assoc_in_reify_capture_rejection,
             bound,
         );
     }
