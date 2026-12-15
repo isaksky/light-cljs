@@ -4,24 +4,27 @@
 //! Recognizes maximal nested `assoc-in` call chains (including those produced
 //! by `->`) and adjacent single-use `let` chains of `assoc-in`. Groups
 //! compatible non-empty literal scalar key paths into a compile-time prefix
-//! trie in `O(total path components)` time, sharing reads and bottom-up
-//! rebuilds of common ancestors when safe and profitable.
+//! trie in `O(total path components)` time, reading and rebuilding shared
+//! ancestors once when statically proven safe and profitable.
 //!
-//! Two lowering modes preserve exact evaluation order, exception timing,
-//! protocol dispatch, metadata, key retention, traversal order, storage
-//! stability across intervening effects, and promotion:
-//! 1. **Guardless**: all shared ancestors are statically proven to be `nil` or
-//!    fresh, unescaped ordinary literal array maps (inline or same-frame
-//!    single-use `let`) that will not promote or collide; no effectful leaf
-//!    value can observe or mutate their storage.
-//! 2. **Single-`if` guarded**: at least one shared ancestor requires a runtime
-//!    eligibility check (`assocAncestorEligible1` / `assocAncestorEligibleN`,
-//!    using an unobservable private-field provenance brand), and every value
-//!    after step 0 is statically pure. Step 0's value (which may be effectful)
-//!    evaluates before any guard or ancestor lookup, followed by the pure tail
-//!    values and a single guarded branch. Chains with unknown/escaped ancestors
-//!    and effectful tail values are left unchanged so cached ancestors can
-//!    never go stale across intervening effects.
+//! Every rewrite is guardless (zero runtime guard helpers, zero backing-storage
+//! probes) and preserves exact evaluation order, exception timing, protocol
+//! dispatch, metadata, key retention, traversal order, storage stability across
+//! intervening effects, and promotion:
+//! - Every shared ancestor, shared leaf parent, and unshared-suffix intermediate
+//!   node in the rewritten group must be statically proven to be `nil` or a
+//!   fresh, unescaped ordinary array map literal (inline or same-frame
+//!   single-use `let`, with distinct safe scalar keys and no unsafe promotion
+//!   or value-equality collision).
+//! - When any provenance node may be constant-pooled (`ExprKind::Map`,
+//!   `EmptyCollection`, or `WithMeta` over one), every operand in the group
+//!   must also be statically pure so no effect can alias or mutate a pooled
+//!   literal. Guaranteed unpooled sources (`nil`, `CoreFnId::ArrayMap`) allow
+//!   effectful and throwing operands in exact source order.
+//! - Whenever any proof fails (dynamic/escaped receiver, custom or nonstandard
+//!   child, unsafe promotion, overlapping/dynamic paths, effectful operand on
+//!   possibly-pooled storage, protocol override or redefinition), the original
+//!   `assoc-in` calls are retained untouched.
 
 use crate::analyzer::{
     CoreFnId, Expr, ExprContext, ExprId, ExprKind, LocalBinding, LocalId, Program, RecurTargetId,
@@ -33,24 +36,6 @@ use crate::edit_analysis_work::{
 use crate::inference::ProgramFacts;
 use crate::program_fragment::visit_children;
 use std::collections::{HashMap, HashSet, VecDeque};
-
-/// Runtime eligibility guard emitted for a guarded `assoc-in` shared ancestor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AssocAncestorGuard {
-    /// `assocAncestorEligible1(v, key)` (`args = [v, key]`).
-    SingleKey,
-    /// `assocAncestorEligibleN(v, [k1, k2, ...])` (`args = [v, k1, k2, ...]`).
-    MultiKey,
-}
-
-/// Output of [`share_assoc_in_ancestors`].
-#[derive(Default)]
-pub(crate) struct AssocInFusionResult {
-    /// Guard call expressions to emit via `assocAncestorEligible1` / `N`.
-    pub guards: HashMap<ExprId, AssocAncestorGuard>,
-    /// Number of compatible `assoc-in` path groups rewritten.
-    pub rewritten_groups: usize,
-}
 
 /// Borrowed, `Copy`, zero-allocation canonical scalar literal key for prefix-trie indexing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -175,8 +160,16 @@ impl ProgramIndex {
                     }
                 }
                 ExprKind::Reify {
-                    metadata, methods, ..
+                    metadata,
+                    captures,
+                    methods,
+                    ..
                 } => {
+                    for &cap in captures {
+                        if let Some(same) = local_same_frame_use.get_mut(cap.0) {
+                            *same = false;
+                        }
+                    }
                     if let Some(&meta) = metadata.as_ref()
                         && !visited[meta.0]
                     {
@@ -224,6 +217,16 @@ impl ProgramIndex {
                         stack.push((*value, frame));
                     }
                 }
+                ExprKind::JsDelete { receiver, key } => {
+                    mark_target_local(program, *receiver, &mut local_mutated);
+                    mark_target_local(program, *receiver, &mut local_js_mutated);
+                    if !visited[receiver.0] {
+                        stack.push((*receiver, frame));
+                    }
+                    if !visited[key.0] {
+                        stack.push((*key, frame));
+                    }
+                }
                 ExprKind::Binding { bindings, body } => {
                     for &(target, value) in bindings {
                         mark_target_local(program, target, &mut local_mutated);
@@ -259,7 +262,7 @@ impl ProgramIndex {
         }
 
         // Identify simple numeric loop counters so pure arithmetic on loop
-        // counters can use the single-`if` fast path.
+        // counters is recognized as pure.
         let mut numeric_locals = vec![false; local_len];
         for (target, loop_id) in loop_bindings {
             let ExprKind::Loop { bindings, .. } = &program.exprs[loop_id.0].kind else {
@@ -641,20 +644,89 @@ impl<'a> PrefixTrie<'a> {
     }
 }
 
-/// Static provenance of an ancestor value in the trie.
+/// Static provenance of a map/nil node in the prefix trie.
 #[derive(Clone)]
 enum StaticProvenance<'a> {
+    /// Statically proven `nil` (immutable primitive, zero backing storage).
     Nil,
-    OrdinaryArrayMap { entries: Vec<(PathKey<'a>, ExprId)> },
+    /// Statically proven fresh ordinary `PersistentArrayMap` (`<= 8` entries)
+    /// with distinct safe literal scalar keys. `may_be_pooled` is `true` when
+    /// `emitter.rs` (`ConstantPool` / `EmptyCollection`) can hoist or share the
+    /// backing map literal.
+    OrdinaryArrayMap {
+        entries: Vec<(PathKey<'a>, ExprId)>,
+        may_be_pooled: bool,
+    },
     Unknown,
 }
 
 impl<'a> StaticProvenance<'a> {
-    fn is_statically_eligible(&self, child_count: usize) -> bool {
+    fn may_be_pooled(&self) -> bool {
+        matches!(
+            self,
+            StaticProvenance::OrdinaryArrayMap {
+                may_be_pooled: true,
+                ..
+            }
+        )
+    }
+
+    fn count_new_keys(&self, children: &[(PathKey<'a>, ExprId, usize)]) -> usize {
         match self {
-            StaticProvenance::Nil => child_count <= 8,
-            StaticProvenance::OrdinaryArrayMap { entries } => {
-                entries.len().saturating_add(child_count) <= 8
+            StaticProvenance::Nil => children.len(),
+            StaticProvenance::OrdinaryArrayMap { entries, .. } => children
+                .iter()
+                .filter(|&&(k, _, _)| !entries.iter().any(|&(ek, _)| ek == k))
+                .count(),
+            StaticProvenance::Unknown => usize::MAX,
+        }
+    }
+
+    /// Eligibility for a `SharedAncestor` (which may be overwritten multiple
+    /// times in unfused code if a child has `path_count >= 2`).
+    fn is_safe_shared_ancestor(&self, trie: &PrefixTrie<'a>, node_idx: usize) -> bool {
+        let children = &trie.nodes[node_idx].children_order;
+        match self {
+            StaticProvenance::Nil => {
+                // Staying `<= 8` never promotes. Above 8, safe when every child
+                // has `path_count == 1` (each distinct key written once in both
+                // unfused and fused code, so collision-node value equality never runs).
+                children.len() <= 8
+                    || children
+                        .iter()
+                        .all(|&(_, _, child_u)| trie.nodes[child_u].path_count == 1)
+            }
+            StaticProvenance::OrdinaryArrayMap { entries, .. } => {
+                let new_keys = self.count_new_keys(children);
+                entries.len().saturating_add(new_keys) <= 8
+            }
+            StaticProvenance::Unknown => false,
+        }
+    }
+
+    /// Eligibility for a `SharedLeafParent` (each distinct leaf key is written
+    /// once in exact source order).
+    fn is_safe_leaf_parent(&self, children: &[(PathKey<'a>, ExprId, usize)]) -> bool {
+        match self {
+            StaticProvenance::Nil => true,
+            StaticProvenance::OrdinaryArrayMap { entries, .. } => {
+                let new_keys = self.count_new_keys(children);
+                // Staying `<= 8` never promotes. When promoting, disjoint new
+                // literal scalar keys never trigger collision-node value `equalPair`.
+                entries.len().saturating_add(new_keys) <= 8 || new_keys == children.len()
+            }
+            StaticProvenance::Unknown => false,
+        }
+    }
+
+    /// Eligibility for an intermediate node of an `UnsharedSubtree` (single
+    /// literal scalar child key written once).
+    fn is_safe_unshared_node(&self, key: PathKey<'a>) -> bool {
+        match self {
+            StaticProvenance::Nil => true,
+            StaticProvenance::OrdinaryArrayMap { entries, .. } => {
+                let is_new = !entries.iter().any(|&(ek, _)| ek == key);
+                entries.len() + usize::from(is_new) <= 8 || is_new
             }
             StaticProvenance::Unknown => false,
         }
@@ -668,14 +740,22 @@ fn static_provenance<'a>(
     mut id: ExprId,
     depth: u8,
 ) -> StaticProvenance<'a> {
+    let mut unwrapped_with_meta = false;
     for _ in 0..8 {
         match &program.exprs[id.0].kind {
-            ExprKind::Nil => return StaticProvenance::Nil,
+            ExprKind::Nil => {
+                return if unwrapped_with_meta {
+                    StaticProvenance::Unknown
+                } else {
+                    StaticProvenance::Nil
+                };
+            }
             ExprKind::Map(items) => {
                 // Only ordinary fresh array maps (`<= 8` entries, i.e. `<= 16` items)
-                // with distinct safe literal scalar keys are guardless; `LiteralMap`
+                // with distinct safe literal scalar keys are eligible; `LiteralMap`
                 // (positional reader literals) and maps with duplicate/non-literal
-                // keys fall through to `Unknown` (guarded).
+                // keys return `Unknown`. `ExprKind::Map` may be constant-pooled
+                // directly or after phase-2 folding (`may_be_pooled: true`).
                 if items.len() % 2 != 0 || items.len() > 16 {
                     return StaticProvenance::Unknown;
                 }
@@ -691,15 +771,20 @@ fn static_provenance<'a>(
                     }
                     entries.push((key, val_expr));
                 }
-                return StaticProvenance::OrdinaryArrayMap { entries };
+                return StaticProvenance::OrdinaryArrayMap {
+                    entries,
+                    may_be_pooled: true,
+                };
             }
             ExprKind::WithMeta { value, .. } => {
+                unwrapped_with_meta = true;
                 id = *value;
             }
             ExprKind::Call { callee, args } => match program.exprs[callee.0].kind {
                 ExprKind::CoreFn(CoreFnId::WithMeta)
                     if args.len() == 2 && !facts.replaced(CoreFnId::WithMeta) =>
                 {
+                    unwrapped_with_meta = true;
                     id = args[0];
                 }
                 ExprKind::CoreFn(CoreFnId::ArrayMap)
@@ -719,7 +804,11 @@ fn static_provenance<'a>(
                         }
                         entries.push((key, val_expr));
                     }
-                    return StaticProvenance::OrdinaryArrayMap { entries };
+                    // `(array-map ...)` always allocates a fresh unpooled `ArrayMapCell`.
+                    return StaticProvenance::OrdinaryArrayMap {
+                        entries,
+                        may_be_pooled: false,
+                    };
                 }
                 _ => return StaticProvenance::Unknown,
             },
@@ -750,7 +839,7 @@ fn child_provenance<'a>(
 ) -> StaticProvenance<'a> {
     match parent {
         StaticProvenance::Nil => StaticProvenance::Nil,
-        StaticProvenance::OrdinaryArrayMap { entries } => {
+        StaticProvenance::OrdinaryArrayMap { entries, .. } => {
             match entries.iter().find(|&&(k, _)| k == key) {
                 None => StaticProvenance::Nil,
                 Some(&(_, val_expr)) => static_provenance(program, facts, index, val_expr, 4),
@@ -804,13 +893,16 @@ fn is_known_numeric_pure(
                             is_known_numeric_pure(program, facts, index, arg, depth - 1)
                         })
                 }
-                CoreFnId::BitAnd
-                | CoreFnId::BitOr
-                | CoreFnId::BitXor
-                | CoreFnId::BitShiftLeft
+                CoreFnId::BitAnd | CoreFnId::BitOr | CoreFnId::BitXor => {
+                    args.len() >= 2
+                        && args.iter().all(|&arg| {
+                            is_known_numeric_pure(program, facts, index, arg, depth - 1)
+                        })
+                }
+                CoreFnId::BitShiftLeft
                 | CoreFnId::BitShiftRight
                 | CoreFnId::UnsignedBitShiftRight => {
-                    args.len() >= 2
+                    args.len() == 2
                         && args.iter().all(|&arg| {
                             is_known_numeric_pure(program, facts, index, arg, depth - 1)
                         })
@@ -823,7 +915,7 @@ fn is_known_numeric_pure(
 }
 
 /// Conservatively check whether `id` is pure (no observable side effects,
-/// cannot throw, cannot observe intervening mutation).
+/// cannot throw, cannot observe or mutate any storage).
 fn is_pure_value_expr(
     program: &Program,
     facts: &ProgramFacts,
@@ -877,11 +969,13 @@ enum StepTarget {
         parent_sa: usize,
         top_u: usize,
         top_key_expr: ExprId,
-        suffix_keys: Vec<ExprId>,
+        /// Top-down `(node_idx, edge_key_expr_to_child)` pairs from `top_u`
+        /// down to the parent of the leaf.
+        suffix_nodes: Vec<(usize, ExprId)>,
     },
 }
 
-/// Owned, lifetime-free lowering plan extracted from a borrowed `PrefixTrie<'a>`.
+/// Owned, lifetime-free guardless lowering plan extracted from `PrefixTrie<'a>`.
 struct GroupPlan {
     range: std::ops::Range<usize>,
     node_count: usize,
@@ -892,15 +986,13 @@ struct GroupPlan {
     shared_ancestors: Vec<usize>,
     shared_leaf_parents: Vec<usize>,
     prov_is_nil: Vec<bool>,
-    statically_eligible: Vec<bool>,
-    all_ancestors_proven: bool,
     single_leaf_parent_only: bool,
     step_targets: Vec<StepTarget>,
 }
 
-/// Build an owned [`GroupPlan`] from `trie` while borrowing `&Program`.
-/// Returns `None` if guarded ancestors cannot be proven stable across
-/// intervening effects in `steps[1..]`.
+/// Build an owned guardless [`GroupPlan`] from `trie` while borrowing
+/// `&Program`. Returns `None` if any ancestor, leaf parent, unshared suffix
+/// node, or operand cannot be statically proven safe.
 fn build_group_plan<'a>(
     program: &'a Program,
     facts: &ProgramFacts,
@@ -933,46 +1025,40 @@ fn build_group_plan<'a>(
 
     let node_count = trie.nodes.len();
     let mut prov: Vec<StaticProvenance<'a>> = vec![StaticProvenance::Unknown; node_count];
-    let mut statically_eligible: Vec<bool> = vec![false; node_count];
     prov[0] = match base_expr {
         Some(expr) => static_provenance(program, facts, index, expr, 4),
         None => StaticProvenance::Unknown,
     };
+
+    let mut any_may_be_pooled = false;
+
+    // 1. Prove every shared ancestor (root + intermediate shared maps).
     for &u in &shared_ancestors {
         if u > 0 {
             let p = trie.nodes[u].parent.unwrap();
             let key = trie.nodes[u].edge_key.unwrap();
             prov[u] = child_provenance(program, facts, index, &prov[p], key);
         }
-        let child_count = trie.nodes[u].children_order.len();
-        statically_eligible[u] = prov[u].is_statically_eligible(child_count);
+        if !prov[u].is_safe_shared_ancestor(trie, u) {
+            return None;
+        }
+        any_may_be_pooled |= prov[u].may_be_pooled();
     }
+
+    // 2. Prove every shared leaf parent cannot dispatch custom `-assoc` /
+    //    custom key hooks or invalidate any ancestor.
     for &lp in &shared_leaf_parents {
         let p = trie.nodes[lp].parent.unwrap();
         let key = trie.nodes[lp].edge_key.unwrap();
         prov[lp] = child_provenance(program, facts, index, &prov[p], key);
+        if !prov[lp].is_safe_leaf_parent(&trie.nodes[lp].children_order) {
+            return None;
+        }
+        any_may_be_pooled |= prov[lp].may_be_pooled();
     }
 
-    let all_ancestors_proven = shared_ancestors.iter().all(|&u| statically_eligible[u]);
-    // In guarded mode, step 0's value executes before any guard or ancestor
-    // read, so only subsequent values `steps[1..]` could intervene while
-    // ancestors are cached or their rebuild is delayed. Without static escape
-    // stability, require `steps[1..]` to be pure; otherwise leave original
-    // `assoc-in` operations intact.
-    let tail_values_pure = all_ancestors_proven
-        || steps[1..]
-            .iter()
-            .all(|s| is_pure_value_expr(program, facts, index, s.val_expr, 4));
-    if !tail_values_pure {
-        return None;
-    }
-
-    let single_leaf_parent_only = shared_leaf_parents.len() == 1
-        && trie.step_leaves.iter().all(|&leaf_u| {
-            let p = trie.nodes[leaf_u].parent.unwrap();
-            trie.nodes[p].role == NodeRole::SharedLeafParent
-        });
-
+    // 3. Collect step targets and prove every unshared-suffix intermediate node
+    //    cannot dispatch custom `-lookup`/`-assoc` or invalidate ancestors.
     let mut step_targets: Vec<StepTarget> = Vec::with_capacity(steps.len());
     for &leaf_u in &trie.step_leaves {
         let parent_u = trie.nodes[leaf_u].parent.unwrap();
@@ -987,27 +1073,54 @@ fn build_group_plan<'a>(
                 step_targets.push(StepTarget::DirectLeaf { leaf_u });
             }
             NodeRole::UnsharedSubtree => {
-                let mut suffix_rev = vec![trie.nodes[leaf_u].edge_key_expr.unwrap()];
+                let mut suffix_rev = vec![(parent_u, trie.nodes[leaf_u].edge_key_expr.unwrap())];
                 let mut cur = parent_u;
                 loop {
                     let p = trie.nodes[cur].parent.unwrap();
                     if trie.nodes[p].role == NodeRole::SharedAncestor {
                         suffix_rev.reverse();
+                        for &(node_u, _) in &suffix_rev {
+                            let np = trie.nodes[node_u].parent.unwrap();
+                            let nk = trie.nodes[node_u].edge_key.unwrap();
+                            prov[node_u] = child_provenance(program, facts, index, &prov[np], nk);
+                            let child_key = trie.nodes[node_u].children_order[0].0;
+                            if !prov[node_u].is_safe_unshared_node(child_key) {
+                                return None;
+                            }
+                            any_may_be_pooled |= prov[node_u].may_be_pooled();
+                        }
                         step_targets.push(StepTarget::Unshared {
                             parent_sa: p,
                             top_u: cur,
                             top_key_expr: trie.nodes[cur].edge_key_expr.unwrap(),
-                            suffix_keys: suffix_rev,
+                            suffix_nodes: suffix_rev,
                         });
                         break;
                     }
-                    suffix_rev.push(trie.nodes[cur].edge_key_expr.unwrap());
+                    suffix_rev.push((p, trie.nodes[cur].edge_key_expr.unwrap()));
                     cur = p;
                 }
             }
             NodeRole::Leaf(_) => unreachable!("leaf cannot be parent"),
         }
     }
+
+    // 4. Prove operands cannot alias or mutate any possibly-pooled literal.
+    //    Guaranteed unpooled sources (`nil`, `(array-map ...)`) safely preserve
+    //    effectful and throwing operands in exact source order.
+    if any_may_be_pooled
+        && !steps
+            .iter()
+            .all(|s| is_pure_value_expr(program, facts, index, s.val_expr, 4))
+    {
+        return None;
+    }
+
+    let single_leaf_parent_only = shared_leaf_parents.len() == 1
+        && trie.step_leaves.iter().all(|&leaf_u| {
+            let p = trie.nodes[leaf_u].parent.unwrap();
+            trie.nodes[p].role == NodeRole::SharedLeafParent
+        });
 
     let prov_is_nil = prov
         .iter()
@@ -1037,8 +1150,6 @@ fn build_group_plan<'a>(
         shared_ancestors,
         shared_leaf_parents,
         prov_is_nil,
-        statically_eligible,
-        all_ancestors_proven,
         single_leaf_parent_only,
         step_targets,
     })
@@ -1047,7 +1158,6 @@ fn build_group_plan<'a>(
 struct Builder<'a> {
     program: &'a mut Program,
     index: &'a ProgramIndex,
-    guards: &'a mut HashMap<ExprId, AssocAncestorGuard>,
     span: Span,
     source_index: usize,
     compile_half: bool,
@@ -1115,41 +1225,38 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn call_guard(&mut self, target: ExprId, key_exprs: &[ExprId]) -> ExprId {
-        let callee = self.push_val(ExprKind::CoreFn(CoreFnId::Boolean));
-        let mut args = Vec::with_capacity(1 + key_exprs.len());
-        args.push(target);
-        for &k in key_exprs {
-            args.push(self.clone_simple(k));
+    /// Lower a statically proven safe unshared suffix `[(node_0, k_0), ...]`
+    /// onto `target` with already-evaluated `val`, skipping `get` on proven-nil
+    /// nodes and preserving exact `assocInSeq` behavior without `seq`/`first`/`next`.
+    fn lower_unshared_suffix(
+        &mut self,
+        plan: &GroupPlan,
+        target: ExprId,
+        suffix_nodes: &[(usize, ExprId)],
+        val: ExprId,
+    ) -> ExprId {
+        debug_assert!(!suffix_nodes.is_empty());
+        let (cur_node, key_expr) = suffix_nodes[0];
+        if suffix_nodes.len() == 1 {
+            return self.call_assoc(target, key_expr, val);
         }
-        let guard = if key_exprs.len() == 1 {
-            AssocAncestorGuard::SingleKey
-        } else {
-            AssocAncestorGuard::MultiKey
-        };
-        let call_id = self.push_val(ExprKind::Call { callee, args });
-        self.guards.insert(call_id, guard);
-        self.push_val(ExprKind::BooleanHint(call_id))
-    }
-
-    fn if_expr(&mut self, test: ExprId, yes: ExprId, no: ExprId) -> ExprId {
-        self.push_val(ExprKind::If { test, yes, no })
-    }
-
-    /// Lower an unshared suffix `[k_0, ..., k_{r-1}]` (`r >= 1`) onto `target`
-    /// with already-evaluated `val`, preserving exact `assocInSeq` lookup and
-    /// assoc order without `seq`/`first`/`next` overhead.
-    fn lower_unshared_suffix(&mut self, target: ExprId, keys: &[ExprId], val: ExprId) -> ExprId {
-        debug_assert!(!keys.is_empty());
-        if keys.len() == 1 {
-            return self.call_assoc(target, keys[0], val);
+        let next_node = suffix_nodes[1].0;
+        if plan.prov_is_nil[cur_node] {
+            let nil_child = self.push_val(ExprKind::Nil);
+            let inner = self.lower_unshared_suffix(plan, nil_child, &suffix_nodes[1..], val);
+            let nil_target = self.push_val(ExprKind::Nil);
+            return self.call_assoc(nil_target, key_expr, inner);
         }
         let u = self.push_local("ai_u");
-        let u_get = self.local_ref(u);
-        let child = self.call_get(u_get, keys[0]);
-        let inner = self.lower_unshared_suffix(child, &keys[1..], val);
+        let child = if plan.prov_is_nil[next_node] {
+            self.push_val(ExprKind::Nil)
+        } else {
+            let u_get = self.local_ref(u);
+            self.call_get(u_get, key_expr)
+        };
+        let inner = self.lower_unshared_suffix(plan, child, &suffix_nodes[1..], val);
         let u_assoc = self.local_ref(u);
-        let assoc_call = self.call_assoc(u_assoc, keys[0], inner);
+        let assoc_call = self.call_assoc(u_assoc, key_expr, inner);
         self.push_val(ExprKind::Let {
             bindings: vec![(u, target)],
             body: assoc_call,
@@ -1203,7 +1310,7 @@ fn build_bottom_up_rebuild(
     rebuilt[0].expect("rebuilt root")
 }
 
-/// Lower one validated [`GroupPlan`] onto `base_expr`.
+/// Lower one statically proven guardless [`GroupPlan`] onto `base_expr`.
 fn lower_plan(
     b: &mut Builder<'_>,
     base_expr: ExprId,
@@ -1224,175 +1331,20 @@ fn lower_plan(
     };
     node_handles[0] = Some(root_handle);
 
-    // ------------------------------------------------------------------ Mode 1: Guardless
-    if plan.all_ancestors_proven {
-        for &u in plan.shared_ancestors.iter().skip(1) {
-            if plan.prov_is_nil[u] {
-                node_handles[u] = Some(ValHandle::Nil);
-            } else {
-                let p = plan.node_parents[u].unwrap();
-                let parent_expr = node_handles[p].unwrap().to_expr(b);
-                let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[u].unwrap());
-                let loc = b.push_local("ai_anc");
-                outer_bindings.push((loc, get_call));
-                node_handles[u] = Some(ValHandle::Local(loc));
-            }
-        }
-
-        let body = if plan.single_leaf_parent_only {
-            let lp = plan.shared_leaf_parents[0];
-            let mut acc = if plan.prov_is_nil[lp] {
-                b.push_val(ExprKind::Nil)
-            } else {
-                let p = plan.node_parents[lp].unwrap();
-                let parent_expr = node_handles[p].unwrap().to_expr(b);
-                b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
-            };
-            for (i, step) in steps.iter().enumerate() {
-                let StepTarget::SharedLeafParent { leaf_key_expr, .. } = plan.step_targets[i]
-                else {
-                    unreachable!();
-                };
-                acc = b.call_assoc(acc, leaf_key_expr, step.val_expr);
-            }
-            let mut cur_child = acc;
-            for &u in plan.shared_ancestors.iter().rev() {
-                let (key_expr, _) = plan.children_order[u][0];
-                let anc = node_handles[u].unwrap().to_expr(b);
-                cur_child = b.call_assoc(anc, key_expr, cur_child);
-            }
-            cur_child
+    for &u in plan.shared_ancestors.iter().skip(1) {
+        if plan.prov_is_nil[u] {
+            node_handles[u] = Some(ValHandle::Nil);
         } else {
-            let mut leaf_parent_cur: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-            for &lp in &plan.shared_leaf_parents {
-                if plan.prov_is_nil[lp] {
-                    leaf_parent_cur[lp] = Some(ValHandle::Nil);
-                } else {
-                    let p = plan.node_parents[lp].unwrap();
-                    let parent_expr = node_handles[p].unwrap().to_expr(b);
-                    let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap());
-                    let loc = b.push_local("ai_lp");
-                    outer_bindings.push((loc, get_call));
-                    leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
-                }
-            }
-
-            let mut child_results: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-            for (i, step) in steps.iter().enumerate() {
-                match &plan.step_targets[i] {
-                    StepTarget::SharedLeafParent { lp, leaf_key_expr } => {
-                        let cur_expr = leaf_parent_cur[*lp].unwrap().to_expr(b);
-                        let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, step.val_expr);
-                        let loc = b.push_local("ai_lp");
-                        outer_bindings.push((loc, assoc_call));
-                        leaf_parent_cur[*lp] = Some(ValHandle::Local(loc));
-                    }
-                    StepTarget::DirectLeaf { leaf_u } => {
-                        let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
-                            ValHandle::Trivial(step.val_expr)
-                        } else {
-                            let v_loc = b.push_local("ai_v");
-                            outer_bindings.push((v_loc, step.val_expr));
-                            ValHandle::Local(v_loc)
-                        };
-                        child_results[*leaf_u] = Some(h);
-                    }
-                    StepTarget::Unshared {
-                        parent_sa,
-                        top_u,
-                        top_key_expr,
-                        suffix_keys,
-                    } => {
-                        let v_expr = if is_trivial_operand(b.program, b.index, step.val_expr) {
-                            b.clone_simple(step.val_expr)
-                        } else {
-                            let v_loc = b.push_local("ai_v");
-                            outer_bindings.push((v_loc, step.val_expr));
-                            b.local_ref(v_loc)
-                        };
-                        let top_val = if plan.prov_is_nil[*parent_sa] {
-                            b.push_val(ExprKind::Nil)
-                        } else {
-                            let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
-                            b.call_get(parent_expr, *top_key_expr)
-                        };
-                        let res = b.lower_unshared_suffix(top_val, suffix_keys, v_expr);
-                        let r_loc = b.push_local("ai_sub");
-                        outer_bindings.push((r_loc, res));
-                        child_results[*top_u] = Some(ValHandle::Local(r_loc));
-                    }
-                }
-            }
-
-            build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results)
-        };
-        return if outer_bindings.is_empty() {
-            body
-        } else {
-            b.push_val(ExprKind::Let {
-                bindings: outer_bindings,
-                body,
-            })
-        };
-    }
-
-    // --------------------------------------------------------- Mode 2: Single-`if` guarded
-    // Evaluate step 0's value (which may be effectful or mutate escaped
-    // storage) and the pure tail values BEFORE running guards or reading any
-    // shared ancestor.
-    let mut prebound_vals: Vec<Option<ValHandle>> = vec![None; steps.len()];
-    for (i, step) in steps.iter().enumerate() {
-        let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
-            ValHandle::Trivial(step.val_expr)
-        } else {
-            let v_loc = b.push_local("ai_v");
-            outer_bindings.push((v_loc, step.val_expr));
-            ValHandle::Local(v_loc)
-        };
-        prebound_vals[i] = Some(h);
-    }
-
-    let mut cur_ok: Option<LocalId> = None;
-    for &u in &plan.shared_ancestors {
-        if u > 0 {
-            if plan.prov_is_nil[u] {
-                node_handles[u] = Some(ValHandle::Nil);
-            } else {
-                let p = plan.node_parents[u].unwrap();
-                let parent_expr = node_handles[p].unwrap().to_expr(b);
-                let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[u].unwrap());
-                let read_expr = if let Some(ok) = cur_ok {
-                    let ok_ref = b.local_ref(ok);
-                    let nil_expr = b.push_val(ExprKind::Nil);
-                    b.if_expr(ok_ref, get_call, nil_expr)
-                } else {
-                    get_call
-                };
-                let loc = b.push_local("ai_anc");
-                outer_bindings.push((loc, read_expr));
-                node_handles[u] = Some(ValHandle::Local(loc));
-            }
-        }
-
-        if !plan.statically_eligible[u] {
-            let target_expr = node_handles[u].unwrap().to_expr(b);
-            let child_keys: Vec<ExprId> = plan.children_order[u].iter().map(|&(k, _)| k).collect();
-            let guard_call = b.call_guard(target_expr, &child_keys);
-            let ok_expr = if let Some(prev_ok) = cur_ok {
-                let prev_ref = b.local_ref(prev_ok);
-                let false_expr = b.push_val(ExprKind::Bool(false));
-                b.if_expr(prev_ref, guard_call, false_expr)
-            } else {
-                guard_call
-            };
-            let ok_loc = b.push_local("ai_ok");
-            outer_bindings.push((ok_loc, ok_expr));
-            cur_ok = Some(ok_loc);
+            let p = plan.node_parents[u].unwrap();
+            let parent_expr = node_handles[p].unwrap().to_expr(b);
+            let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[u].unwrap());
+            let loc = b.push_local("ai_anc");
+            outer_bindings.push((loc, get_call));
+            node_handles[u] = Some(ValHandle::Local(loc));
         }
     }
-    let final_ok = cur_ok.expect("guarded mode must have at least one guard");
 
-    let fast_branch = if plan.single_leaf_parent_only {
+    let body = if plan.single_leaf_parent_only {
         let lp = plan.shared_leaf_parents[0];
         let mut acc = if plan.prov_is_nil[lp] {
             b.push_val(ExprKind::Nil)
@@ -1401,12 +1353,11 @@ fn lower_plan(
             let parent_expr = node_handles[p].unwrap().to_expr(b);
             b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
         };
-        for (i, _) in steps.iter().enumerate() {
+        for (i, step) in steps.iter().enumerate() {
             let StepTarget::SharedLeafParent { leaf_key_expr, .. } = plan.step_targets[i] else {
                 unreachable!();
             };
-            let val_expr = prebound_vals[i].unwrap().to_expr(b);
-            acc = b.call_assoc(acc, leaf_key_expr, val_expr);
+            acc = b.call_assoc(acc, leaf_key_expr, step.val_expr);
         }
         let mut cur_child = acc;
         for &u in plan.shared_ancestors.iter().rev() {
@@ -1416,7 +1367,6 @@ fn lower_plan(
         }
         cur_child
     } else {
-        let mut fast_bindings: Vec<(LocalId, ExprId)> = Vec::new();
         let mut leaf_parent_cur: Vec<Option<ValHandle>> = vec![None; plan.node_count];
         for &lp in &plan.shared_leaf_parents {
             if plan.prov_is_nil[lp] {
@@ -1426,71 +1376,69 @@ fn lower_plan(
                 let parent_expr = node_handles[p].unwrap().to_expr(b);
                 let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap());
                 let loc = b.push_local("ai_lp");
-                fast_bindings.push((loc, get_call));
+                outer_bindings.push((loc, get_call));
                 leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
             }
         }
 
         let mut child_results: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-        for (i, _) in steps.iter().enumerate() {
-            let val_h = prebound_vals[i].unwrap();
+        for (i, step) in steps.iter().enumerate() {
             match &plan.step_targets[i] {
                 StepTarget::SharedLeafParent { lp, leaf_key_expr } => {
                     let cur_expr = leaf_parent_cur[*lp].unwrap().to_expr(b);
-                    let val_expr = val_h.to_expr(b);
-                    let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, val_expr);
+                    let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, step.val_expr);
                     let loc = b.push_local("ai_lp");
-                    fast_bindings.push((loc, assoc_call));
+                    outer_bindings.push((loc, assoc_call));
                     leaf_parent_cur[*lp] = Some(ValHandle::Local(loc));
                 }
                 StepTarget::DirectLeaf { leaf_u } => {
-                    child_results[*leaf_u] = Some(val_h);
+                    let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
+                        ValHandle::Trivial(step.val_expr)
+                    } else {
+                        let v_loc = b.push_local("ai_v");
+                        outer_bindings.push((v_loc, step.val_expr));
+                        ValHandle::Local(v_loc)
+                    };
+                    child_results[*leaf_u] = Some(h);
                 }
                 StepTarget::Unshared {
                     parent_sa,
                     top_u,
                     top_key_expr,
-                    suffix_keys,
+                    suffix_nodes,
                 } => {
-                    let top_val = if plan.prov_is_nil[*parent_sa] {
+                    let v_expr = if is_trivial_operand(b.program, b.index, step.val_expr) {
+                        b.clone_simple(step.val_expr)
+                    } else {
+                        let v_loc = b.push_local("ai_v");
+                        outer_bindings.push((v_loc, step.val_expr));
+                        b.local_ref(v_loc)
+                    };
+                    let top_val = if plan.prov_is_nil[*top_u] {
                         b.push_val(ExprKind::Nil)
                     } else {
                         let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
                         b.call_get(parent_expr, *top_key_expr)
                     };
-                    let val_expr = val_h.to_expr(b);
-                    let res = b.lower_unshared_suffix(top_val, suffix_keys, val_expr);
+                    let res = b.lower_unshared_suffix(plan, top_val, suffix_nodes, v_expr);
                     let r_loc = b.push_local("ai_sub");
-                    fast_bindings.push((r_loc, res));
+                    outer_bindings.push((r_loc, res));
                     child_results[*top_u] = Some(ValHandle::Local(r_loc));
                 }
             }
         }
 
-        let fast_body =
-            build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results);
-        if fast_bindings.is_empty() {
-            fast_body
-        } else {
-            b.push_val(ExprKind::Let {
-                bindings: fast_bindings,
-                body: fast_body,
-            })
-        }
+        build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results)
     };
 
-    let mut slow_acc = root_handle.to_expr(b);
-    for (i, step) in steps.iter().enumerate() {
-        let val_expr = prebound_vals[i].unwrap().to_expr(b);
-        slow_acc = b.call_assoc_in(slow_acc, step.path_expr, val_expr);
+    if outer_bindings.is_empty() {
+        body
+    } else {
+        b.push_val(ExprKind::Let {
+            bindings: outer_bindings,
+            body,
+        })
     }
-
-    let ok_ref = b.local_ref(final_ok);
-    let body = b.if_expr(ok_ref, fast_branch, slow_acc);
-    b.push_val(ExprKind::Let {
-        bindings: outer_bindings,
-        body,
-    })
 }
 
 /// Owned segment of a maximal `assoc-in` chain after greedy prefix-trie planning.
@@ -1508,6 +1456,14 @@ fn plan_chain(
     base_expr: ExprId,
     steps: &[AssocInStep],
 ) -> (Vec<PlannedSegment>, usize) {
+    // Fast exit: guardless rewriting requires a statically proven base.
+    if matches!(
+        static_provenance(program, facts, index, base_expr, 4),
+        StaticProvenance::Unknown
+    ) {
+        return (Vec::new(), 0);
+    }
+
     let mut segments: Vec<PlannedSegment> = Vec::new();
     let mut planned_groups = 0usize;
 
@@ -1605,11 +1561,6 @@ fn plan_chain(
         paths.clear();
     };
 
-    let base_is_fresh = !matches!(
-        static_provenance(program, facts, index, base_expr, 4),
-        StaticProvenance::Unknown
-    );
-
     for (i, step) in steps.iter().enumerate() {
         let Some(path) = extract_literal_path(program, step.path_expr) else {
             flush(
@@ -1625,11 +1576,7 @@ fn plan_chain(
             continue;
         };
 
-        let guarded_effect_barrier = i > group_start
-            && (group_start > 0 || !base_is_fresh)
-            && !is_pure_value_expr(program, facts, index, step.val_expr, 4);
-
-        if guarded_effect_barrier || trie.has_conflict(&path) {
+        if trie.has_conflict(&path) {
             flush(
                 &mut segments,
                 &mut planned_groups,
@@ -1659,12 +1606,11 @@ fn plan_chain(
 }
 
 /// Rewrite a chain `(base_expr, steps)` if at least one group saves ancestor
-/// lookups and copies compactly. Returns `Some((new_root_expr, groups))`.
+/// lookups and copies safely. Returns `Some((new_root_expr, groups))`.
 fn rewrite_chain(
     program: &mut Program,
     facts: &ProgramFacts,
     index: &ProgramIndex,
-    guards: &mut HashMap<ExprId, AssocAncestorGuard>,
     base_expr: ExprId,
     steps: &[AssocInStep],
     anchor_expr: ExprId,
@@ -1684,7 +1630,6 @@ fn rewrite_chain(
     let mut b = Builder {
         program,
         index,
-        guards,
         span,
         source_index,
         compile_half,
@@ -1712,7 +1657,6 @@ struct Rewriter<'a> {
     index: &'a ProgramIndex,
     orig_expr_len: usize,
     visited: Vec<bool>,
-    guards: HashMap<ExprId, AssocAncestorGuard>,
     rewritten_groups: usize,
 }
 
@@ -1741,15 +1685,9 @@ impl<'a> Rewriter<'a> {
                 self.visit(step.path_expr);
                 self.visit(step.val_expr);
             }
-            if let Some((new_expr, groups)) = rewrite_chain(
-                self.program,
-                self.facts,
-                self.index,
-                &mut self.guards,
-                base_expr,
-                &steps,
-                id,
-            ) {
+            if let Some((new_expr, groups)) =
+                rewrite_chain(self.program, self.facts, self.index, base_expr, &steps, id)
+            {
                 let new_kind = self.program.exprs[new_expr.0].kind.clone();
                 self.program.exprs[id.0].kind = new_kind;
                 self.rewritten_groups += groups;
@@ -1877,7 +1815,6 @@ impl<'a> Rewriter<'a> {
                 self.program,
                 self.facts,
                 self.index,
-                &mut self.guards,
                 base_expr,
                 &steps,
                 anchor,
@@ -1921,13 +1858,12 @@ impl<'a> Rewriter<'a> {
 }
 
 /// Share ancestor edits across compatible sibling `assoc-in` paths in `program`.
-pub(crate) fn share_assoc_in_ancestors(
-    program: &mut Program,
-    facts: &ProgramFacts,
-) -> AssocInFusionResult {
+/// Returns the number of rewritten path groups.
+pub(crate) fn share_assoc_in_ancestors(program: &mut Program, facts: &ProgramFacts) -> usize {
     if !facts.has_assoc_in()
         || !facts.core_protocols_intact()
         || !facts.core_slots_runtime_only()
+        || facts.equiv_by_name()
         || facts.has_dynamic_eval()
         || facts.replaced(CoreFnId::AssocIn)
         || facts.replaced(CoreFnId::Assoc)
@@ -1936,7 +1872,7 @@ pub(crate) fn share_assoc_in_ancestors(
         || facts.replaced(CoreFnId::First)
         || facts.replaced(CoreFnId::Next)
     {
-        return AssocInFusionResult::default();
+        return 0;
     }
 
     let index = ProgramIndex::build(program, facts);
@@ -1949,15 +1885,10 @@ pub(crate) fn share_assoc_in_ancestors(
         index: &index,
         orig_expr_len,
         visited: vec![false; orig_expr_len],
-        guards: HashMap::new(),
         rewritten_groups: 0,
     };
     rewriter.visit(root);
-
-    AssocInFusionResult {
-        guards: rewriter.guards,
-        rewritten_groups: rewriter.rewritten_groups,
-    }
+    rewriter.rewritten_groups
 }
 
 #[cfg(test)]
@@ -1984,17 +1915,12 @@ mod tests {
     #[test]
     fn guardless_literal_map_eliminates_assoc_in_and_saves_lookups_and_copies() {
         let js = emit_advanced_readable(
-            r#"(defn update-lit [x]
+            r#"(defn update-lit [x y z]
                  (-> {:a {:b {:w 0}}}
                      (assoc-in [:a :b :x] x)
-                     (assoc-in [:a :b :y] (+ x 1))
-                     (assoc-in [:a :b :z] (+ x 2))))
-               [(update-lit 1) (update-lit 2)]"#,
-        );
-        // Guardless Mode 1: no runtime eligibility guard, no assocIn retained.
-        assert!(
-            !js.contains("assocAncestorEligible"),
-            "expected guardless lowering for fresh literal map:\n{js}"
+                     (assoc-in [:a :b :y] y)
+                     (assoc-in [:a :b :z] z)))
+               [(update-lit 1 2 3) (update-lit 4 5 6)]"#,
         );
         assert!(
             !js.contains("rt$assocIn("),
@@ -2010,133 +1936,113 @@ mod tests {
     }
 
     #[test]
-    fn guardless_nil_root_eliminates_all_ancestor_lookups() {
+    fn guardless_loop_numeric_operands_on_literal_map_fuses() {
         let js = emit_advanced_readable(
-            r#"(defn from-nil [x]
+            r#"(defn run-loop [n]
+                 (loop [i 0 acc 0]
+                   (if (< i n)
+                     (let [r (-> {:a {:b {:x 0 :y 0 :z 0 :w 7}}}
+                                 (assoc-in [:a :b :x] i)
+                                 (assoc-in [:a :b :y] (+ i 1))
+                                 (assoc-in [:a :b :z] (+ i 2)))]
+                       (recur (inc i) (+ acc (get-in r [:a :b :x]))))
+                     acc)))
+               [(run-loop 2) (run-loop 3)]"#,
+        );
+        assert!(
+            !js.contains("rt$assocIn("),
+            "expected numeric loop operands on fresh literal to fuse:\n{js}"
+        );
+        assert_eq!(count_substr(&js, "rt$assocSite("), 5);
+    }
+
+    #[test]
+    fn guardless_nil_root_and_array_map_allow_effectful_operands() {
+        let js_nil = emit_advanced_readable(
+            r#"(def log (atom []))
+               (defn eff [tag v] (swap! log conj tag) v)
+               (defn from-nil [x]
                  (-> nil
-                     (assoc-in [:a :b :x] x)
-                     (assoc-in [:a :b :y] (+ x 1))))
+                     (assoc-in [:a :b :x] (eff :e1 x))
+                     (assoc-in [:a :b :y] (eff :e2 (+ x 1)))))
                [(from-nil 1) (from-nil 2)]"#,
         );
-        assert!(!js.contains("assocAncestorEligible"));
-        assert!(!js.contains("rt$assocIn("));
-        assert_eq!(count_substr(&js, "rt$getSite("), 0);
+        assert!(!js_nil.contains("rt$assocIn("));
+        assert_eq!(count_substr(&js_nil, "rt$getSite("), 0);
         // 2 leaf assocs + 2 ancestor assocs (:b into nil, :a into nil) = 4 (down from 6).
-        assert_eq!(count_substr(&js, "rt$assocSite("), 4);
-    }
+        assert_eq!(count_substr(&js_nil, "rt$assocSite("), 4);
 
-    #[test]
-    fn guarded_effectful_first_value_runs_before_guard_and_multi_effect_guarded_stays_unchanged() {
-        // Effectful first value + pure tail values: fuses safely by evaluating
-        // step 0's value BEFORE the guard and ancestor reads.
-        let js_first_eff = emit_advanced_readable(
+        let js_amap = emit_advanced_readable(
             r#"(def log (atom []))
                (defn eff [tag v] (swap! log conj tag) v)
-               (defn update-first-eff [m]
-                 (-> m
-                     (assoc-in [:a :b :x] (eff :e1 1))
-                     (assoc-in [:a :b :y] 2)
-                     (assoc-in [:a :b :z] 3)))
-               [(update-first-eff {:a {:b {}}}) (update-first-eff nil)]"#,
-        );
-        assert!(js_first_eff.contains("rt$assocAncestorEligible1("));
-        assert!(!js_first_eff.contains("rt$assocAncestorEligibleN("));
-        assert_eq!(count_substr(&js_first_eff, "\"e1\""), 1);
-        let eff_pos = js_first_eff
-            .find("eff(")
-            .or_else(|| js_first_eff.find("\"e1\""))
-            .unwrap();
-        let guard_pos = js_first_eff.find("rt$assocAncestorEligible1(").unwrap();
-        assert!(
-            eff_pos < guard_pos,
-            "step 0 effectful value must evaluate before guard:\n{js_first_eff}"
-        );
-
-        // Unknown receiver with effectful tail values cannot prove ancestor
-        // storage stability across intervening effects: preserve original assoc-in.
-        let js_multi_eff = emit_advanced_readable(
-            r#"(def log (atom []))
-               (defn eff [tag v] (swap! log conj tag) v)
-               (defn update-dyn [m]
-                 (-> m
+               (defn from-amap []
+                 (-> (array-map :a (array-map :b (array-map :w 0)))
                      (assoc-in [:a :b :x] (eff :e1 1))
                      (assoc-in [:a :b :y] (eff :e2 2))
                      (assoc-in [:a :b :z] (eff :e3 3))))
-               [(update-dyn {:a {:b {}}}) (update-dyn nil)]"#,
+               [(from-amap) (from-amap)]"#,
         );
-        assert!(
-            !js_multi_eff.contains("assocAncestorEligible"),
-            "guarded chain with effectful tail values must not emit guard:\n{js_multi_eff}"
-        );
-        assert!(
-            js_multi_eff.contains("rt$assocIn("),
-            "guarded chain with effectful tail values must keep original assoc-in:\n{js_multi_eff}"
-        );
-
-        // Fresh unescaped literal map with multiple effectful values still
-        // fuses guardlessly because no effect can reach its storage.
-        let js_fresh_eff = emit_advanced_readable(
-            r#"(def log (atom []))
-               (defn eff [tag v] (swap! log conj tag) v)
-               (defn update-fresh []
-                 (-> {:a {:b {:w 0}}}
-                     (assoc-in [:a :b :x] (eff :e1 1))
-                     (assoc-in [:a :b :y] (eff :e2 2))
-                     (assoc-in [:a :b :z] (eff :e3 3))))
-               [(update-fresh) (update-fresh)]"#,
-        );
-        assert!(!js_fresh_eff.contains("assocAncestorEligible"));
-        assert!(!js_fresh_eff.contains("rt$assocIn("));
-        assert_eq!(count_substr(&js_fresh_eff, "rt$assocSite("), 5);
+        assert!(!js_amap.contains("rt$assocIn("));
+        assert_eq!(count_substr(&js_amap, "rt$assocSite("), 5);
     }
 
     #[test]
-    fn guarded_nested_fork_uses_multi_key_guard_on_fork_ancestor() {
+    fn guardless_nested_fork_on_fresh_literal_saves_shared_ancestors() {
         let js = emit_advanced_readable(
-            r#"(defn fork-dyn [m x]
-                 (-> m
+            r#"(defn fork-lit [x y p q]
+                 (-> {:a {:b {:w 0} :c {:r 0}}}
                      (assoc-in [:a :b :x] x)
-                     (assoc-in [:a :b :y] 2)
-                     (assoc-in [:a :c :p] 3)
-                     (assoc-in [:a :c :q] 4)))
-               [(fork-dyn {:a {:b {} :c {}}} 1) (fork-dyn nil 2)]"#,
+                     (assoc-in [:a :b :y] y)
+                     (assoc-in [:a :c :p] p)
+                     (assoc-in [:a :c :q] q)))
+               [(fork-lit 1 2 3 4) (fork-lit 5 6 7 8)]"#,
         );
-        assert!(js.contains("rt$assocAncestorEligible1("));
-        assert!(js.contains("rt$assocAncestorEligibleN("));
+        assert!(
+            !js.contains("rt$assocIn("),
+            "expected nested fork on fresh literal to fuse:\n{js}"
+        );
+        // 4 leaf assocs + 2 (:b, :c into :a) + 1 (:a into root) = 7 (down from 12).
+        assert_eq!(count_substr(&js, "rt$assocSite("), 7);
     }
 
     #[test]
-    fn unsupported_cases_leave_assoc_in_unchanged_without_guard_runtime() {
+    fn unsupported_and_unproven_cases_retain_original_assoc_in() {
         let unsupported_programs = [
+            // Dynamic/escaped receiver (no runtime probes)
+            r#"(defn f [m] (-> m (assoc-in [:a :b :x] 1) (assoc-in [:a :b :y] 2))) [(f {:a {:b {}}}) (f nil)]"#,
+            // Unproven child at leaf parent inside fresh literal (Blocker 1 class)
+            r#"(defn f [custom] (-> {:a custom :other 1} (assoc-in [:a :x] 1) (assoc-in [:a :y] 2))) [(f {}) (f {:w 0})]"#,
+            // Unproven child at unshared suffix inside fresh literal
+            r#"(defn f [custom] (-> {:a {:b {:x 0} :c custom} :other 1} (assoc-in [:a :b :y] 1) (assoc-in [:a :c :p :q] 2) (assoc-in [:a :b :z] 3))) [(f {}) (f nil)]"#,
+            // Possibly constant-pooled map literal with effectful operand
+            r#"(def log (atom [])) (defn eff [t v] (swap! log conj t) v)
+               (defn f [] (-> {:a {:b {:w 0}}} (assoc-in [:a :b :x] (eff :e1 1)) (assoc-in [:a :b :y] (eff :e2 2))))
+               [(f) (f)]"#,
             // Dynamic path key
-            r#"(defn f [m k] (-> m (assoc-in [:a :b :x] 1) (assoc-in [:a k :y] 2))) [(f {} :b) (f {} :c)]"#,
+            r#"(defn f [k] (-> {:a {:b {}}} (assoc-in [:a :b :x] 1) (assoc-in [:a k :y] 2))) [(f :b) (f :c)]"#,
             // Prefix-then-descendant overlap
-            r#"(defn f [m] (-> m (assoc-in [:a :b] {:x 1}) (assoc-in [:a :b :y] 2))) [(f {}) (f nil)]"#,
+            r#"(defn f [] (-> {:a {:b {}}} (assoc-in [:a :b] {:x 1}) (assoc-in [:a :b :y] 2))) [(f) (f)]"#,
             // Descendant-then-prefix overlap
-            r#"(defn f [m] (-> m (assoc-in [:a :b :x] 1) (assoc-in [:a :b] {:y 2}))) [(f {}) (f nil)]"#,
+            r#"(defn f [] (-> {:a {:b {}}} (assoc-in [:a :b :x] 1) (assoc-in [:a :b] {:y 2}))) [(f) (f)]"#,
             // Duplicate leaf path
-            r#"(defn f [m] (-> m (assoc-in [:a :b :x] 1) (assoc-in [:a :b :x] 2))) [(f {}) (f nil)]"#,
+            r#"(defn f [] (-> {:a {:b {}}} (assoc-in [:a :b :x] 1) (assoc-in [:a :b :x] 2))) [(f) (f)]"#,
             // Disjoint prefixes (zero savings)
-            r#"(defn f [m] (-> m (assoc-in [:a :x] 1) (assoc-in [:b :y] 2))) [(f {}) (f nil)]"#,
+            r#"(defn f [] (-> {:a {} :b {}} (assoc-in [:a :x] 1) (assoc-in [:b :y] 2))) [(f) (f)]"#,
             // Multi-use intermediate in let
-            r#"(defn f [m] (let [m1 (assoc-in m [:a :b :x] 1) m2 (assoc-in m1 [:a :b :y] 2)] [m1 m2])) [(f {}) (f nil)]"#,
+            r#"(defn f [] (let [m0 {:a {:b {}}} m1 (assoc-in m0 [:a :b :x] 1) m2 (assoc-in m1 [:a :b :y] 2)] [m1 m2])) [(f) (f)]"#,
             // Replaced assoc-in
-            r#"(defn f [m] (with-redefs [assoc-in (fn [x _ v] (assoc x :k v))] (-> m (assoc-in [:a :b :x] 1) (assoc-in [:a :b :y] 2)))) [(f {}) (f {:z 1})]"#,
+            r#"(defn f [] (with-redefs [assoc-in (fn [x _ v] (assoc x :k v))] (-> {:a {:b {}}} (assoc-in [:a :b :x] 1) (assoc-in [:a :b :y] 2)))) [(f) (f)]"#,
             // Protocol extension on builtin map
             r#"(extend-type PersistentArrayMap IAssociative (-assoc [this k v] this))
-               (defn f [m] (-> m (assoc-in [:a :b :x] 1) (assoc-in [:a :b :y] 2)))
-               [(f {}) (f nil)]"#,
+               (defn f [] (-> {:a {:b {}}} (assoc-in [:a :b :x] 1) (assoc-in [:a :b :y] 2)))
+               [(f) (f)]"#,
         ];
 
         for source in unsupported_programs {
             let js = emit_advanced_readable(source);
             assert!(
-                !js.contains("assocAncestorEligible"),
-                "unsupported case should not emit ancestor guard:\n{source}\n{js}"
-            );
-            assert!(
                 js.contains("rt$assocIn(") || js.contains("core$assocIn"),
-                "unsupported case should keep original assoc-in:\n{source}\n{js}"
+                "unsupported/unproven case should retain original assoc-in:\n{source}\n{js}"
             );
         }
     }

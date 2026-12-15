@@ -2240,6 +2240,145 @@ fn assoc_in_ancestor_sharing_differential() {
                   :r-escaped-inner r-escaped-inner
                   :r-captured-fn r-captured-fn})"#,
         ),
+        DiffCase::new(
+            "leaf-suffix-dispatch-mutates-ancestor-and-backing-storage-probes",
+            r#"(let [dyn-id (fn [x] x)
+                     ;; Blocker 1: custom leaf -assoc returns itself and mutates original m's backing :other to 999 on :y
+                     r-custom-leaf-mut
+                     (let [arr-ref (atom nil)
+                           custom (reify
+                                    ICounted
+                                    (-count [_] 0)
+                                    ILookup
+                                    (-lookup [_ _] nil)
+                                    (-lookup [_ _ nf] nf)
+                                    IAssociative
+                                    (-contains-key? [_ _] false)
+                                    (-assoc [this k v]
+                                      (log! [:mut-custom-assoc k v])
+                                      (when (= k :y)
+                                        (aset @arr-ref 3 999))
+                                      this)
+                                    ISeqable
+                                    (-seq [_] nil))
+                           m {:a custom :other (dyn-id 1)}
+                           arr (.find (js/Object.values m) js/Array.isArray)]
+                       (reset! arr-ref arr)
+                       (let [res (-> (dyn-id m)
+                                     (assoc-in [:a :x] 10)
+                                     (assoc-in [:a :y] 20))]
+                         (assert (= (:other res) 1) (str "expected :other 1, got " (:other res)))
+                         (:other res)))
+                     ;; Blocker 1 variant: custom unshared suffix mutates ancestor :other on step 2
+                     r-custom-suffix-mut
+                     (let [arr-ref (atom nil)
+                           custom (reify
+                                    ICounted
+                                    (-count [_] 0)
+                                    ILookup
+                                    (-lookup [_ _] nil)
+                                    (-lookup [_ _ nf] nf)
+                                    IAssociative
+                                    (-contains-key? [_ _] false)
+                                    (-assoc [this k v]
+                                      (log! [:suffix-custom-assoc k v])
+                                      (aset @arr-ref 3 888)
+                                      this)
+                                    ISeqable
+                                    (-seq [_] nil))
+                           m {:a {:b {:x 0} :c custom} :other (dyn-id 1)}
+                           arr (.find (js/Object.values m) js/Array.isArray)]
+                       (reset! arr-ref arr)
+                       (let [res (-> (dyn-id m)
+                                     (assoc-in [:a :b :y] 1)
+                                     (assoc-in [:a :c :p :q] 2)
+                                     (assoc-in [:a :b :z] 3))]
+                         (assert (= (:other res) 1) (str "expected suffix :other 1, got " (:other res)))
+                         (:other res)))
+                     ;; Blocker 2: logging getter at backing-array index 2 of {:a {:x 0} :other 1}
+                     r-backing-getter
+                     (let [reads (atom 0)
+                           m {:a {:x (dyn-id 0)} :other 1}
+                           arr (.find (js/Object.values m) js/Array.isArray)]
+                       (js/Object.defineProperty arr "2"
+                         #js {:enumerable true
+                              :configurable true
+                              :get (fn []
+                                     (swap! reads inc)
+                                     (log! :arr-idx2-get)
+                                     :other)})
+                       (let [res (-> (dyn-id m)
+                                     (assoc-in [:a :x] 1)
+                                     (assoc-in [:a :y] 2))]
+                         (assert (= @reads 1) (str "expected 1 getter read, got " @reads))
+                         {:res res :reads @reads}))
+                     ;; Blocker 2 variant: Proxy replacing backing array on genuine ArrayMapCell
+                     r-backing-proxy
+                     (let [events (atom [])
+                           m {:a {:x (dyn-id 0)} :other 1}
+                           arr-key (.find (js/Object.keys m) (fn [k] (js/Array.isArray (aget m k))))
+                           orig-arr (aget m arr-key)
+                           p-arr (js/Proxy. orig-arr
+                                   #js {:get (fn [t prop r]
+                                               (swap! events conj [:get (str prop)])
+                                               (js/Reflect.get t prop r))
+                                        :has (fn [t prop]
+                                               (swap! events conj [:has (str prop)])
+                                               (js/Reflect.has t prop))
+                                        :getOwnPropertyDescriptor (fn [t prop]
+                                                                    (swap! events conj [:desc (str prop)])
+                                                                    (js/Reflect.getOwnPropertyDescriptor t prop))})]
+                       (aset m arr-key p-arr)
+                       (let [res (-> (dyn-id m)
+                                     (assoc-in [:a :x] 1)
+                                     (assoc-in [:a :y] 2))]
+                         {:res res :events @events}))
+                     ;; Blocker 2 variant: getter on m's own backing-array property
+                     r-own-prop-getter
+                     (let [reads (atom 0)
+                           m {:a {:x (dyn-id 0)} :other 1}
+                           arr-key (.find (js/Object.keys m) (fn [k] (js/Array.isArray (aget m k))))
+                           orig-arr (aget m arr-key)]
+                       (js/Object.defineProperty m arr-key
+                         #js {:enumerable true
+                              :configurable true
+                              :get (fn []
+                                     (swap! reads inc)
+                                     (log! :own-arr-get)
+                                     orig-arr)})
+                       (let [res (-> (dyn-id m)
+                                     (assoc-in [:a :x] 1)
+                                     (assoc-in [:a :y] 2))]
+                         {:res res :reads @reads}))
+                     ;; Fresh array-map with effectful & throwing values (guardless eligible)
+                     r-fresh-amap-eff
+                     (let [ok (-> (array-map :a (array-map :b (array-map :w 0)))
+                                  (assoc-in [:a :b :x] (eff :am1 1))
+                                  (assoc-in [:a :b :y] (eff :am2 2))
+                                  (assoc-in [:a :c :p] (eff :am3 3)))
+                           err (try
+                                 (-> (array-map :a (array-map :b (array-map :w 0)))
+                                     (assoc-in [:a :b :x] (eff :ame1 1))
+                                     (assoc-in [:a :b :y] (do (log! :ame2-throw) (throw (ex-info "amap-boom" {}))))
+                                     (assoc-in [:a :b :z] (eff :ame3-never 3)))
+                                 (catch :default e (obs-err e)))]
+                       {:ok ok :err err})
+                     ;; Fresh literal leaf promotion (7 -> 9 entries) & single-use let chain
+                     r-fresh-lit-promote
+                     (let [m0 {:a {:b {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6}}}
+                           m1 (assoc-in m0 [:a :b :k7] 7)
+                           m2 (assoc-in m1 [:a :b :k8] 8)
+                           m3 (assoc-in m2 [:a :b :k9] 9)]
+                       (assert (instance? PersistentHashMap (get-in m3 [:a :b])))
+                       m3)]
+                 {:r-custom-leaf-mut r-custom-leaf-mut
+                  :r-custom-suffix-mut r-custom-suffix-mut
+                  :r-backing-getter r-backing-getter
+                  :r-backing-proxy r-backing-proxy
+                  :r-own-prop-getter r-own-prop-getter
+                  :r-fresh-amap-eff r-fresh-amap-eff
+                  :r-fresh-lit-promote r-fresh-lit-promote})"#,
+        ),
     ];
 
     assert_differential_suite("assoc_in_ancestor_sharing", "", &cases);
