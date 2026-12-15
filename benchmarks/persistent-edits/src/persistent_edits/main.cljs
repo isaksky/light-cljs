@@ -196,6 +196,19 @@
           (recur (inc i) (+ acc (count r) (:a r) (:f r))))
         acc))))
 
+;; Inline private literal equivalent of `b-amap-mixed-chain` so the compiler
+;; can prove fresh array-map provenance and fuse the mixed edits directly.
+(defn b-amap-mixed-literal [n s]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [r (-> {:a s :b (+ s 1) :c (+ s 2) :d (+ s 3)}
+                  (assoc :e i)
+                  (dissoc :b)
+                  (update :a + i)
+                  (assoc :f (+ i 1)))]
+        (recur (inc i) (+ acc (count r) (:a r) (:f r))))
+      acc)))
+
 (defn b-amap-let-4-chain [n s]
   (let [ms (make-rot4 make-amap-2 s)]
     (loop [i 0 acc 0]
@@ -514,6 +527,7 @@
    ["amap-dissoc-3-variadic"   b-amap-dissoc-3-variadic   250000]
    ["amap-dissoc-3-transient"  b-amap-dissoc-3-transient  250000]
    ["amap-mixed-chain"         b-amap-mixed-chain         200000]
+   ["amap-mixed-literal"       b-amap-mixed-literal       200000]
    ["amap-let-4-chain"         b-amap-let-4-chain         200000]
    ["amap-cond-4-chain"        b-amap-cond-4-chain        200000]
    ["amap-repeat-key-chain"    b-amap-repeat-key-chain    200000]
