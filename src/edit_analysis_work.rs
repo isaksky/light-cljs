@@ -1197,7 +1197,7 @@ mod tests {
     fn gen_cond_thread_flat(n: usize, late_escape: bool) -> String {
         let mut s = String::from("(defn run [m flags x]\n");
         if late_escape {
-            s.push_str("  (let [t0 m\n");
+            s.push_str("  (let [t0 (array-map :seed m)\n");
             let mid = n / 2;
             for i in 0..n {
                 let op = match i % 3 {

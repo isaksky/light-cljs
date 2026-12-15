@@ -3529,7 +3529,7 @@ fn cond_thread_edits_differential() {
                        (eff :dp1 true) (assoc :d 5)
                        (eff :dp2 true) (dissoc :a)
                        (eff :dp3 true) (assoc :e 6))
-                     ;; Ordinary array map with duplicate keys in backing array hitting condDissocOwn
+                     ;; An exposed backing array with duplicate keys must keep ordinary dissoc.
                      dup-plain (array-map :a 1 :b 2)
                      _ (.push (.find (js/Object.values dup-plain) js/Array.isArray) :a 3)
                      r-dup-plain
@@ -3853,6 +3853,8 @@ fn cond_thread_unknown_receiver_reads_and_storage() {
     let source = format!(
         r#"
 (defn edit [m p q] (cond-> m p (assoc :b 2) q (assoc :c 3)))
+(defn edit-later [m p q]
+  (cond-> m p (assoc :skip 1) q (dissoc :missing) q (update :a inc) q (assoc :d 4)))
 (defn run [f]
   (let [trace #js []
         m (js/Proxy. (array-map :a 1)
@@ -3869,15 +3871,67 @@ fn cond_thread_unknown_receiver_reads_and_storage() {
       backing (.find (js/Object.values input) js/Array.isArray)
       shared (.slice backing)
       _ (aset backing "slice" (fn [] shared))
-      result (edit input true true)]
+      result (edit input true true)
+      later (edit-later input false true)]
   (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["getter" (:a r) (aget arr 1)]))
   (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["slice" (.-length shared) (:c result)]))
+  (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["later" (aget shared 1) (:a later) (:d later)]))
   (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["proxy" (= (run edit) (run (fn [x _ _] (assoc (assoc x :b 2) :c 3))))])))"#
     );
     let baseline = compile_and_run_level(&source, OptimizationLevel::None);
     assert_eq!(baseline["proxy"], r#"["proxy",true]"#);
     assert_eq!(baseline["slice"], r#"["slice",4,3]"#);
+    assert_eq!(baseline["later"], r#"["later",1,2,4]"#);
     for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
         assert_eq!(compile_and_run_level(&source, level), baseline, "{level}");
+    }
+}
+
+#[test]
+fn cond_thread_private_updates_and_promotion() {
+    let source = format!(
+        r#"
+(defn run [take? fail?]
+  (let [events #js []
+        note (fn [x v] (.push events x) v)
+        cb (fn [v a b c] (+ v a b c))
+        _ (js/Object.defineProperty cb "call"
+            #js {{:get (fn [] (note "call" (fn [_ v a b c] (+ v a b c))))}})
+        result
+        (try
+          (let [m (cond-> (array-map :a 0 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8)
+                    (note "skip" false) (assoc :never (throw (js/Error. "skipped")))
+                    (note "first" take?) (-> (assoc :a (note "a" 1)) (update :a inc))
+                    (note "promote" take?) (assoc :i (note "i" 9))
+                    (note "remove" true) (dissoc :h)
+                    (note "update" true) (update :a (note "fn" cb)
+                                           (note "x" 1) (note "y" 2) (note "z" 3))
+                    (note "throw" fail?) (assoc :j (throw (js/Error. "boom")))
+                    (note "last" true) (assoc :b (note "b" 20)))]
+            #js [(instance? PersistentHashMap m) (count m) (pr-str m)])
+          (catch :default ex (.-message ex)))]
+    #js [result events]))
+(js/console.log "{RESULT_PREFIX}" (js/JSON.stringify
+  #js ["results" (run false false) (run true false) (run true true)]))"#
+    );
+    let mut host = MacroHost::new();
+    let forms = parse(&source).unwrap();
+    let program = analyze_with_macros(&source, &forms, &mut host).unwrap();
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let js = prepare_application(&program, opts).emit_js();
+    for helper in ["rt$condAssocOwn(", "rt$condDissocOwn(", "rt$condUpdateOwn("] {
+        assert!(js.contains(helper), "missing {helper}");
+    }
+    let oracle = compile_and_run_level(&source, OptimizationLevel::None);
+    let observed = &oracle["results"];
+    assert!(
+        observed.contains("[false,7,")
+            && observed.contains("[true,8,")
+            && observed.contains("boom"),
+        "{observed}"
+    );
+    for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
+        assert_eq!(compile_and_run_level(&source, level), oracle, "{level}");
     }
 }
