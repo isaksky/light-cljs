@@ -3681,11 +3681,22 @@ fn cond_thread_edits_differential() {
                      r-get-take (cond-> m-get
                                   true (assoc :c 3)
                                   true (assoc :d 4)
-                                  true (dissoc :b))]
+                                  true (dissoc :b))
+                     ;; Attack: CustomMap.-lookup must run BEFORE updater `.call` getter!
+                     cb-fn (fn [old extra] (+ old extra))
+                     _ (js/Object.defineProperty cb-fn "call"
+                         #js {:configurable true
+                              :get (fn []
+                                     (log! :cond-call-getter)
+                                     (fn [_ old extra] [:call-override old extra]))})
+                     r-call-order (cond-> (CustomMap. {:a 5} :cm-call)
+                                    (eff :co1 true) (update :a cb-fn (eff :co-arg 3))
+                                    (eff :co2 true) (assoc :b 9))]
                  {:shared-global shared-global
                   :r-trick r-trick
                   :r-get-skip-id (identical? r-get-skip m-get)
-                  :r-get-take r-get-take})"#,
+                  :r-get-take r-get-take
+                  :r-call-order r-call-order})"#,
         ),
         DiffCase::new(
             "cond-assoc-in-sibling-repeated-promotion-and-forks",

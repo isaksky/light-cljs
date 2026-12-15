@@ -1553,16 +1553,18 @@ impl ProgramFacts {
                                 let is_flat_edit = |expr_id: ExprId| match &program.exprs[expr_id.0]
                                     .kind
                                 {
-                                    ExprKind::Call { callee, args } => matches!(
-                                        program.exprs[callee.0].kind,
-                                        ExprKind::CoreFn(CoreFnId::Assoc) if args.len() == 3
-                                    ) || matches!(
-                                        program.exprs[callee.0].kind,
-                                        ExprKind::CoreFn(CoreFnId::Dissoc) if args.len() == 2
-                                    ) || matches!(
-                                        program.exprs[callee.0].kind,
-                                        ExprKind::CoreFn(CoreFnId::Update) if (3..=6).contains(&args.len())
-                                    ),
+                                    ExprKind::Call { callee, args } => {
+                                        matches!(
+                                            program.exprs[callee.0].kind,
+                                            ExprKind::CoreFn(CoreFnId::Assoc) if args.len() == 3
+                                        ) || matches!(
+                                            program.exprs[callee.0].kind,
+                                            ExprKind::CoreFn(CoreFnId::Dissoc) if args.len() == 2
+                                        ) || matches!(
+                                            program.exprs[callee.0].kind,
+                                            ExprKind::CoreFn(CoreFnId::Update) if (3..=6).contains(&args.len())
+                                        )
+                                    }
                                     _ => false,
                                 };
                                 if (matches!(program.exprs[no.0].kind, ExprKind::Local(_))

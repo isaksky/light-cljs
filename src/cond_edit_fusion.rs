@@ -104,8 +104,7 @@ impl AllowedOps {
     fn from_facts(facts: &ProgramFacts) -> Self {
         let assoc = !facts.replaced(CoreFnId::Assoc);
         let dissoc = !facts.replaced(CoreFnId::Dissoc);
-        let update =
-            assoc && !facts.replaced(CoreFnId::Update) && !facts.replaced(CoreFnId::Get);
+        let update = assoc && !facts.replaced(CoreFnId::Update) && !facts.replaced(CoreFnId::Get);
         Self {
             assoc,
             dissoc,
@@ -127,9 +126,7 @@ fn is_flat_edit_call(program: &Program, id: ExprId, allowed: AllowedOps) -> bool
     match program.exprs[callee.0].kind {
         ExprKind::CoreFn(CoreFnId::Assoc) => allowed.assoc && args.len() == 3,
         ExprKind::CoreFn(CoreFnId::Dissoc) => allowed.dissoc && args.len() == 2,
-        ExprKind::CoreFn(CoreFnId::Update) => {
-            allowed.update && (3..=6).contains(&args.len())
-        }
+        ExprKind::CoreFn(CoreFnId::Update) => allowed.update && (3..=6).contains(&args.len()),
         _ => false,
     }
 }
@@ -224,12 +221,7 @@ fn unwind_cond_flat_edits(
     if src_local != pass_local {
         return None;
     }
-    Some((
-        CondEditGuard { test, negated },
-        src_local,
-        pass_branch,
-        ops,
-    ))
+    Some((CondEditGuard { test, negated }, src_local, pass_branch, ops))
 }
 
 struct UseIndex {
@@ -508,15 +500,14 @@ fn plan_let(
     let mut tail_to_chain: HashMap<LocalId, (usize, u32)> = HashMap::new();
     let mut claimed_binding = vec![false; binding_count];
 
-    let register_tail = |tail_to_chain: &mut HashMap<LocalId, (usize, u32)>,
-                         local: LocalId,
-                         cid: usize| {
-        if index.is_fresh_let_with_uses(local, 1) {
-            tail_to_chain.insert(local, (cid, 1));
-        } else if index.is_fresh_let_with_uses(local, 2) {
-            tail_to_chain.insert(local, (cid, 2));
-        }
-    };
+    let register_tail =
+        |tail_to_chain: &mut HashMap<LocalId, (usize, u32)>, local: LocalId, cid: usize| {
+            if index.is_fresh_let_with_uses(local, 1) {
+                tail_to_chain.insert(local, (cid, 1));
+            } else if index.is_fresh_let_with_uses(local, 2) {
+                tail_to_chain.insert(local, (cid, 2));
+            }
+        };
 
     for (idx, &(local, init)) in bindings.iter().enumerate() {
         local_to_binding.insert(local, idx);
@@ -790,7 +781,11 @@ mod tests {
         let forms = parse(source).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
         let program = analyze_with_macros(source, &forms, &mut host)
             .unwrap_or_else(|e| panic!("analyze failed: {e:?}"));
-        prepare_application(&program, ApplicationOptions::new(OptimizationLevel::Advanced)).emit_js()
+        prepare_application(
+            &program,
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+        )
+        .emit_js()
     }
 
     #[test]
@@ -804,9 +799,18 @@ mod tests {
                    p3 (dissoc :a)))
                [(edit {:a 1} true true true 5) (edit {:a 2} false false false 9)]"#,
         );
-        assert!(js.contains("rt$condAssocOwn("), "expected condAssocOwn:\n{js}");
-        assert!(js.contains("rt$condDissocOwn("), "expected condDissocOwn:\n{js}");
-        assert!(js.contains("rt$condMapElig("), "expected condMapElig:\n{js}");
+        assert!(
+            js.contains("rt$condAssocOwn("),
+            "expected condAssocOwn:\n{js}"
+        );
+        assert!(
+            js.contains("rt$condDissocOwn("),
+            "expected condDissocOwn:\n{js}"
+        );
+        assert!(
+            js.contains("rt$condMapElig("),
+            "expected condMapElig:\n{js}"
+        );
         assert!(
             !js.contains("function update("),
             "fused update should not pull full runtime update:\n{js}"
@@ -820,8 +824,14 @@ mod tests {
                  (-> m (assoc :a x) (assoc :b (+ x 1)) (dissoc :c)))
                [(f {:c 1} 2) (f {:c 3} 4)]"#,
         );
-        assert!(!js.contains("condAssocOwn"), "unexpected condAssocOwn:\n{js}");
-        assert!(!js.contains("condDissocOwn"), "unexpected condDissocOwn:\n{js}");
+        assert!(
+            !js.contains("condAssocOwn"),
+            "unexpected condAssocOwn:\n{js}"
+        );
+        assert!(
+            !js.contains("condDissocOwn"),
+            "unexpected condDissocOwn:\n{js}"
+        );
         assert!(!js.contains("condMapElig"), "unexpected condMapElig:\n{js}");
     }
 
@@ -834,8 +844,14 @@ mod tests {
                    p2 (assoc :b (+ x 1))))
                [(f {} true true 1) (f {} false true 2)]"#,
         );
-        assert!(js.contains("rt$condAssocOwn("), "expected condAssocOwn:\n{js}");
-        assert!(!js.contains("condDissocOwn"), "unexpected condDissocOwn:\n{js}");
+        assert!(
+            js.contains("rt$condAssocOwn("),
+            "expected condAssocOwn:\n{js}"
+        );
+        assert!(
+            !js.contains("condDissocOwn"),
+            "unexpected condDissocOwn:\n{js}"
+        );
     }
 
     #[test]
@@ -875,9 +891,7 @@ mod tests {
         let build_src = |n: usize| {
             let mut body = String::from("(defn run [m flags]\n  (cond-> m\n");
             for i in 0..n {
-                body.push_str(&format!(
-                    "    (aget flags {i}) (assoc :k{i} (+ {i} 1))\n"
-                ));
+                body.push_str(&format!("    (aget flags {i}) (assoc :k{i} (+ {i} 1))\n"));
             }
             body.push_str("  ))\n(run {} #js [true false true false])\n");
             body

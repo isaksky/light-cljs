@@ -1162,42 +1162,40 @@ fn is_pure_value_expr(
         ExprKind::BooleanHint(inner) if depth > 0 => {
             is_pure_value_expr(program, facts, index, *inner, depth - 1)
         }
-        ExprKind::Call { callee, args } if depth > 0 => {
-            match program.exprs[callee.0].kind {
-                ExprKind::CoreFn(CoreFnId::ArrayMap)
-                    if !facts.replaced(CoreFnId::ArrayMap)
-                        && args.len() % 2 == 0
-                        && args.len() <= 16 =>
-                {
-                    let mut seen = HashSet::with_capacity(args.len() / 2);
-                    args.as_chunks::<2>().0.iter().all(|&[key_expr, val_expr]| {
-                        extract_path_key(program, key_expr).is_some_and(|k| seen.insert(k))
-                            && is_pure_value_expr(program, facts, index, val_expr, depth - 1)
-                    })
-                }
-                ExprKind::CoreFn(CoreFnId::Not)
-                    if !facts.replaced(CoreFnId::Not) && args.len() == 1 =>
-                {
-                    is_pure_value_expr(program, facts, index, args[0], depth - 1)
-                }
-                ExprKind::CoreFn(
-                    core @ (CoreFnId::IsZero | CoreFnId::IsPositive | CoreFnId::IsNegative),
-                ) if !facts.replaced(core) && args.len() == 1 => {
-                    is_known_numeric_pure(program, facts, index, args[0], depth - 1)
-                }
-                ExprKind::CoreFn(
-                    core @ (CoreFnId::Less
-                    | CoreFnId::LessEqual
-                    | CoreFnId::Greater
-                    | CoreFnId::GreaterEqual
-                    | CoreFnId::NumericEqual
-                    | CoreFnId::Equal),
-                ) if !facts.replaced(core) && args.len() >= 2 => args
-                    .iter()
-                    .all(|&arg| is_known_numeric_pure(program, facts, index, arg, depth - 1)),
-                _ => is_known_numeric_pure(program, facts, index, id, depth),
+        ExprKind::Call { callee, args } if depth > 0 => match program.exprs[callee.0].kind {
+            ExprKind::CoreFn(CoreFnId::ArrayMap)
+                if !facts.replaced(CoreFnId::ArrayMap)
+                    && args.len() % 2 == 0
+                    && args.len() <= 16 =>
+            {
+                let mut seen = HashSet::with_capacity(args.len() / 2);
+                args.as_chunks::<2>().0.iter().all(|&[key_expr, val_expr]| {
+                    extract_path_key(program, key_expr).is_some_and(|k| seen.insert(k))
+                        && is_pure_value_expr(program, facts, index, val_expr, depth - 1)
+                })
             }
-        }
+            ExprKind::CoreFn(CoreFnId::Not)
+                if !facts.replaced(CoreFnId::Not) && args.len() == 1 =>
+            {
+                is_pure_value_expr(program, facts, index, args[0], depth - 1)
+            }
+            ExprKind::CoreFn(
+                core @ (CoreFnId::IsZero | CoreFnId::IsPositive | CoreFnId::IsNegative),
+            ) if !facts.replaced(core) && args.len() == 1 => {
+                is_known_numeric_pure(program, facts, index, args[0], depth - 1)
+            }
+            ExprKind::CoreFn(
+                core @ (CoreFnId::Less
+                | CoreFnId::LessEqual
+                | CoreFnId::Greater
+                | CoreFnId::GreaterEqual
+                | CoreFnId::NumericEqual
+                | CoreFnId::Equal),
+            ) if !facts.replaced(core) && args.len() >= 2 => args
+                .iter()
+                .all(|&arg| is_known_numeric_pure(program, facts, index, arg, depth - 1)),
+            _ => is_known_numeric_pure(program, facts, index, id, depth),
+        },
         _ => false,
     }
 }
@@ -1281,9 +1279,7 @@ fn build_group_plan<'a>(
     let node_count = trie.nodes.len();
     let mut prov: Vec<StaticProvenance<'a>> = vec![StaticProvenance::Unknown; node_count];
     prov[0] = match base_expr {
-        Some(expr) => {
-            static_provenance_inner(program, facts, index, expr, 4, base_is_cond_owned)
-        }
+        Some(expr) => static_provenance_inner(program, facts, index, expr, 4, base_is_cond_owned),
         None => StaticProvenance::Unknown,
     };
 
@@ -1630,9 +1626,9 @@ fn build_bottom_up_rebuild(
             if plan.node_has_uncond[child_u] {
                 let cur_acc = acc_expr.take().unwrap_or_else(|| acc_handle.to_expr(b));
                 let child_val = match plan.node_roles[child_u] {
-                    NodeRole::SharedAncestor => rebuilt_handles[child_u]
-                        .expect("rebuilt child")
-                        .to_expr(b),
+                    NodeRole::SharedAncestor => {
+                        rebuilt_handles[child_u].expect("rebuilt child").to_expr(b)
+                    }
                     NodeRole::SharedLeafParent => leaf_parent_cur[child_u]
                         .expect("leaf parent final value")
                         .to_expr(b),
@@ -2454,7 +2450,8 @@ impl<'a> Rewriter<'a> {
         let has_assoc_in_site = match &self.program.exprs[id.0].kind {
             ExprKind::Let { bindings, body } => {
                 bindings.iter().any(|&(_, init)| {
-                    is_assoc_in_call(self.program, init) || is_cond_assoc_in_expr(self.program, init)
+                    is_assoc_in_call(self.program, init)
+                        || is_cond_assoc_in_expr(self.program, init)
                 }) || is_cond_assoc_in_expr(self.program, *body)
             }
             _ => unreachable!(),
@@ -2600,12 +2597,11 @@ impl<'a> Rewriter<'a> {
                     }
                 }
                 record_edit_use_lookup(1);
-                let linked_chain =
-                    if tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 2) {
-                        tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
-                    } else {
-                        None
-                    };
+                let linked_chain = if tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 2) {
+                    tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
+                } else {
+                    None
+                };
                 let chain_id = if let Some(cid) = linked_chain {
                     let chain = &mut chains[cid];
                     let start = chain.steps.len();
