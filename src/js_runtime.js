@@ -3768,9 +3768,10 @@
   function assocOf(value, key, item) {
     const arity = arguments.length;
     if (arity > 3) {
-      if (slotFirst.on && value != null && value.cljs$lang$kind$$LKEY === 29)
+      const kind = value == null ? undefined : value.cljs$lang$kind$$LKEY;
+      if (kind === 29 && slotFirst.on)
         return kindHooks.assocHashMapBatch.apply(null, arguments);
-      if (value?.cljs$lang$kind$$LKEY <= 3 && !(value.v$LKEY !== undefined && value.slots$LKEY) && !protocolHooks.builtin?.(value, methodKeys[1], 3))
+      if (kind <= 3 && !(value.v$LKEY !== undefined && value.slots$LKEY) && !protocolHooks.builtin?.(value, methodKeys[1], 3))
         return kindHooks.assocVector(value, value, key, item, Array.prototype.slice.call(arguments, 3));
       let result = assoc(value, key, item);
       for (let i = 3; i < arity; i += 2) result = assoc(result, arguments[i], i + 1 < arity ? arguments[i + 1] : null);
@@ -4105,6 +4106,7 @@
         if (edit?.dead) transientDead();
         return {kind: "array", slots: nodes, edit, capacity: 0, count: n + 1};
       }
+      if (owned && persistent && !edit.ok()) { owned = false; slots = slots.slice(); }
       slots[index] = entry;
       const capacity = persistent ? n + 1 : n < node.capacity ? owned ? node.capacity : n + 1 : n + 4;
       if (owned) { node.capacity = capacity; node.count = n + 1; return node; }
@@ -7293,48 +7295,77 @@
   PersistentArrayMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) { return arrayMapAssoc(self, key, item); });
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
-  //@unit hashMapAssocBatch requires: assoc, hash, hashMapAssocSlot, HashMapCell, hashNodeAssoc,
-  //@ hostExt, metaSlot, PersistentHashMapValue, preserveMeta, setMeta, slotFirst
-  // Multi-pair persistent `assoc` for ordinary hash maps: applies pairs in
-  // order with one fresh private persistent edit token (`edit.persistent`) so
-  // shared nodes copy once and batch-owned bitmap/array nodes update in place.
-  // Bails out to ordinary `assoc` without replaying work if `IMeta`,
-  // `slotFirst`, or `IAssociative` changes mid-batch, preserving the exact
-  // pre-edit map as the `-meta` receiver.
+  //@unit hashMapAssocBatch requires: assoc, assocOf, hash, hashMapAssocSlot, HashMapCell,
+  //@ hashNodeAssoc, hostExt, metaOf, metaSlot, ownMeta, PersistentHashMapValue, preserveMeta,
+  //@ setMeta, slotFirst
+  // Multi-pair persistent `assoc` for ordinary hash maps with one private edit
+  // token per batch; preserves single-read `IAssociative`/`IMeta` dispatch and
+  // bails out without replay on mid-batch protocol or `slotFirst` changes.
   function hashMapAssocBatch(self) {
-    const arity = arguments.length;
-    let built = self, i = 1;
-    if (hashMapPlainMeta(self) && (self.cnt$LKEY !== undefined || "cnt$LKEY" in self) && self.cljs$core$IAssociative$_assoc$arity$3$LKEY === hashMapAssocSlot) {
-      const edit = {persistent: true, ok: hashMapPlainMeta}, result = {};
-      let root = self.root$LKEY, nil = self.nil$LKEY, n = self.cnt$LKEY, origMeta, hasMeta = false;
+    const arity = arguments.length, proto = PersistentHashMapValue.prototype;
+    let built, i = 1;
+    const firstAssoc = self.cljs$core$IAssociative$_assoc$arity$3$LKEY;
+    if (firstAssoc !== hashMapAssocSlot) {
+      built = firstAssoc ? firstAssoc.call(self, self, arguments[1], arguments[2]) : assocOf(self, arguments[1], arguments[2]);
+      i = 3;
+    } else {
+      let n = self.cnt$LKEY, root = self.root$LKEY, nil = self.nil$LKEY, origMeta, hasMeta = false;
+      const edit = {persistent: true, ok: hashMapCheckMeta, m: 1}, result = {};
       for (; i < arity; i += 2) {
         const key = arguments[i], item = i + 1 < arity ? arguments[i + 1] : null;
+        if (i > 1) {
+          const nextAssoc = slotFirst.on && proto.cljs$lang$kind$$LKEY !== undefined && proto.cljs$core$IAssociative$_assoc$arity$3$LKEY;
+          if (nextAssoc !== hashMapAssocSlot) {
+            built = hashMapCellWithMeta(n, root, nil, hasMeta, origMeta);
+            built = nextAssoc ? nextAssoc.call(built, built, key, item) : assocOf(built, key, item);
+            i += 2; break;
+          }
+          edit.m = 0;
+        }
+        const prevN = n, prevRoot = root, prevNil = nil;
         if (key == null) { n += !nil; nil = {key: nil ? nil.key : key, value: item, hash: 0}; }
         else {
-          const prevN = n, prevRoot = root, prevNil = nil, target = i > 1 ? null : self, keyHash = hash(key);
+          const keyHash = hash(key);
           result.old = null;
-          root = hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, hashMapPlainMeta(target) ? edit : null, result);
+          root = hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, edit, result);
           n += !result.old;
-          if (!hashMapPlainMeta(target)) {
-            let prev = self;
-            if (i > 1) { prev = new HashMapCell(prevN, prevRoot, prevNil, null); if (hasMeta) setMeta(prev, origMeta); }
-            built = preserveMeta(prev, new HashMapCell(n, root, nil, null));
+        }
+        if (!(slotFirst.on && !hostExt.imeta.on)) {
+          if (i === 1) edit.m = 0;
+          if (!edit.ok(i === 1 ? self : proto)) {
+            built = hashMapBailMeta(i === 1 ? self : hashMapCellWithMeta(prevN, prevRoot, prevNil, hasMeta, origMeta), n, root, nil, edit.m);
             i += 2; break;
           }
         }
         if (i === 1) { origMeta = self.meta$LKEY; hasMeta = origMeta != null || (origMeta === undefined && hostExt.imeta.on && "meta$LKEY" in self); }
-        if (i + 2 < arity && PersistentHashMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY !== hashMapAssocSlot) { i += 2; break; }
       }
-      if (built === self) {
-        built = new HashMapCell(n, root, nil, null);
-        if (hasMeta) setMeta(built, origMeta);
-      }
+      if (built === undefined) built = hashMapCellWithMeta(n, root, nil, hasMeta, origMeta);
     }
     for (; i < arity; i += 2) built = assoc(built, arguments[i], i + 1 < arity ? arguments[i + 1] : null);
     return built;
   }
-  function hashMapPlainMeta(m) {
-    return slotFirst.on && (!hostExt.imeta.on || ((m || PersistentHashMapValue.prototype).cljs$core$IMeta$_meta$arity$1$LKEY === metaSlot && !Object.prototype.cljs$core$IMeta$_meta$arity$1$LKEY));
+  function hashMapCheckMeta(target) {
+    if (slotFirst.on && !hostExt.imeta.on) return true;
+    if (this.m) return this.m === 1;
+    if (!slotFirst.on) return !(this.m = 2);
+    const t = target || PersistentHashMapValue.prototype;
+    const mm = t.cljs$lang$kind$$LKEY !== undefined && t.cljs$core$IMeta$_meta$arity$1$LKEY;
+    const om = mm === metaSlot ? Object.prototype.cljs$core$IMeta$_meta$arity$1$LKEY : null;
+    if (mm === metaSlot && !om) return (this.m = 1) === 1;
+    this.m = [mm, om];
+    return false;
+  }
+  function hashMapCellWithMeta(n, root, nil, hasMeta, origMeta) {
+    const built = new HashMapCell(n, root, nil, null);
+    if (hasMeta) setMeta(built, origMeta);
+    return built;
+  }
+  function hashMapBailMeta(prev, n, root, nil, em) {
+    const built = new HashMapCell(n, root, nil, null);
+    if (em === 2) return preserveMeta(prev, built);
+    const mm = em[0], m = mm === metaSlot ? em[1].call(prev, prev) : mm ? mm.call(prev, prev) : metaOf(prev);
+    if (m != null || m === undefined && ownMeta(prev)) setMeta(built, m);
+    return built;
   }
   //@unit hashMapAssocSlot requires: builtinSlot, hashMapAssoc
   const hashMapAssocSlot = builtinSlot(function (self, key, item) { return hashMapAssoc(self, key, item); });

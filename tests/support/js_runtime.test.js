@@ -6884,5 +6884,397 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rc.get(specRes, kw('from-spec')), 1);
   assert.equal(rc.get(specRes, kw('y')), 2);
 
+  // BLOCKER 1 regressions: protocol getter lookup semantics, Proxy trap order,
+  // metadata accessors, and reentrancy.
+  const assocSlotKey = 'cljs$core$IAssociative$_assoc$arity$3$LKEY';
+  const metaSlotKey = 'cljs$core$IMeta$_meta$arity$1$LKEY';
+
+  // 1. Initial instance _assoc getter returning custom method first, then saved builtin.
+  {
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gc = gRt.core;
+    const gk = name => gRt.keyword(null, name);
+    let m = gc.hashMap();
+    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const saved = gc.PersistentHashMap.prototype[assocSlotKey];
+    let getterReads = 0, customCalls = 0;
+    Object.defineProperty(m, assocSlotKey, {
+      configurable: true,
+      get() {
+        getterReads++;
+        if (getterReads === 1) {
+          return (_self, _k, _v) => {
+            customCalls++;
+            return gc.hashMap(gk('intercepted'), true);
+          };
+        }
+        return saved;
+      },
+    });
+    const res = gc.assoc(m, gk('b'), 2, gk('c'), 3);
+    assert.equal(getterReads, 1);
+    assert.equal(customCalls, 1);
+    assert.equal(gc.get(res, gk('intercepted')), true);
+    assert.equal(gc.get(res, gk('c')), 3);
+    assert.equal(gc.get(res, gk('b')), null);
+    assert.equal(gc.count(res), 2);
+  }
+
+  // 2. Initial prototype _assoc getter returning custom method first (checking `this === m`), then saved builtin.
+  {
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gc = gRt.core;
+    const gk = name => gRt.keyword(null, name);
+    let m = gc.hashMap();
+    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const proto = gc.PersistentHashMap.prototype;
+    const saved = proto[assocSlotKey];
+    let getterReads = 0, receiverMatches = false;
+    Object.defineProperty(proto, assocSlotKey, {
+      configurable: true,
+      get() {
+        getterReads++;
+        if (getterReads === 1) {
+          receiverMatches = this === m;
+          return () => gc.hashMap(gk('proto-intercepted'), true);
+        }
+        return saved;
+      },
+    });
+    const res = gc.assoc(m, gk('b'), 2, gk('c'), 3);
+    // Pair 1 invokes getter once (custom returns a 1-entry hash map); pair 2 invokes getter once (saved builtin).
+    assert.equal(getterReads, 2);
+    assert.equal(receiverMatches, true);
+    assert.equal(gc.get(res, gk('proto-intercepted')), true);
+    assert.equal(gc.get(res, gk('c')), 3);
+    assert.equal(gc.count(res), 2);
+  }
+
+  // 3. Mid-batch prototype _assoc getter installed during pair 1 returning custom method first, then saved builtin.
+  {
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gc = gRt.core;
+    const gk = name => gRt.keyword(null, name);
+    let m = gc.hashMap();
+    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const proto = gc.PersistentHashMap.prototype;
+    const saved = proto[assocSlotKey];
+    let getterReads = 0;
+    const log = [];
+    class MidAssocGetterKey {}
+    gRt.extendType(MidAssocGetterKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, () => {
+        log.push('hash-trigger');
+        Object.defineProperty(proto, assocSlotKey, {
+          configurable: true,
+          get() {
+            getterReads++;
+            log.push(['assoc-getter', getterReads]);
+            if (getterReads === 1) {
+              return (self, k, v) => {
+                log.push(['custom-assoc', gc.count(self), k, v]);
+                return gc.hashMap(gk('mid-intercepted'), gc.count(self));
+              };
+            }
+            return saved;
+          },
+        });
+        return 12345;
+      }],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => s === o],
+    ]);
+    const res = gc.assoc(m, new MidAssocGetterKey(), 1, gk('b'), 2, gk('c'), 3);
+    assert.deepEqual(log, [
+      'hash-trigger',
+      ['assoc-getter', 1],
+      ['custom-assoc', 11, gk('b'), 2],
+      ['assoc-getter', 2],
+    ]);
+    assert.equal(gc.get(res, gk('mid-intercepted')), 11);
+    assert.equal(gc.get(res, gk('c')), 3);
+    assert.equal(gc.count(res), 2);
+    assert.equal(gc.count(m), 10);
+  }
+
+  // 4. Initial instance IMeta getter: not invoked before _assoc or before hash(k1),
+  //    not invoked at all if hash(k1) throws, and not consumed before dispatch.
+  {
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gc = gRt.core;
+    const gk = name => gRt.keyword(null, name);
+    let m = gc.hashMap();
+    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const savedMeta = gc.PersistentHashMap.prototype[metaSlotKey];
+    const log = [];
+    let metaReads = 0;
+    Object.defineProperty(m, metaSlotKey, {
+      configurable: true,
+      get() {
+        metaReads++;
+        log.push(['meta-getter', metaReads, this === m]);
+        if (metaReads === 1) {
+          return self => {
+            log.push(['custom-meta', gc.count(self)]);
+            return gc.hashMap(gk('meta-intercepted'), true);
+          };
+        }
+        return savedMeta;
+      },
+    });
+    class ThrowHashKey {}
+    gRt.extendType(ThrowHashKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, () => { log.push('throw-hash'); throw new Error('hash-boom'); }],
+    ]);
+    assert.throws(() => gc.assoc(m, new ThrowHashKey(), 1, gk('b'), 2), /hash-boom/);
+    assert.equal(metaReads, 0);
+    assert.deepEqual(log, ['throw-hash']);
+
+    class LogHashKey {}
+    gRt.extendType(LogHashKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, () => { log.push('log-hash'); return 5555; }],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => s === o],
+    ]);
+    log.length = 0;
+    const res = gc.assoc(m, new LogHashKey(), 1, gk('b'), 2, gk('c'), 3);
+    assert.deepEqual(log, [
+      'log-hash',
+      ['meta-getter', 1, true],
+      ['custom-meta', 10],
+    ]);
+    assert.equal(gc.get(gc.meta(res), gk('meta-intercepted')), true);
+    assert.equal(gc.count(res), 13);
+  }
+
+  // 5. Mid-batch prototype IMeta getter installed during pair 2's hash (including empty slot on owned bitmap node)
+  //    and during pair 2's equiv: invoked once, pre-edit map untouched, custom metadata preserved.
+  {
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gc = gRt.core;
+    const gk = name => gRt.keyword(null, name);
+    let m = gc.hashMap();
+    for (let i = 0; i < 64; i++) m = gc.assoc(m, gk('k' + i), i);
+    const proto = gc.PersistentHashMap.prototype;
+    const savedMeta = proto[metaSlotKey];
+    let metaReads = 0;
+    const log = [];
+    class OwnedSlotKey { constructor(h, trigger) { this.h = h; this.trigger = trigger; } }
+    gRt.extendType(OwnedSlotKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, s => {
+        if (s.trigger) {
+          s.trigger = false;
+          log.push('p2-hash');
+          Object.defineProperty(proto, metaSlotKey, {
+            configurable: true,
+            get() {
+              metaReads++;
+              log.push(['proto-meta-getter', metaReads]);
+              if (metaReads === 1) {
+                return prev => {
+                  log.push(['mid-meta', gc.count(prev), gc.get(prev, kA), gc.get(prev, kB)]);
+                  return gc.hashMap(gk('mid-meta-cnt'), gc.count(prev));
+                };
+              }
+              return savedMeta;
+            },
+          });
+        }
+        return s.h;
+      }],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => s === o],
+    ]);
+    // kA creates/owns a branch at low bits 3; kB hits an empty slot in that same owned bitmap node (same low 5 bits, different next 5 bits).
+    const kA = new OwnedSlotKey(3 | (1 << 5) | (1 << 10), false);
+    const kB = new OwnedSlotKey(3 | (2 << 5) | (1 << 10), true);
+    const res = gc.assoc(m, kA, 'va', kB, 'vb', gk('p3'), 'vc');
+    assert.deepEqual(log, [
+      'p2-hash',
+      ['proto-meta-getter', 1],
+      ['mid-meta', 65, 'va', null],
+      ['proto-meta-getter', 2],
+    ]);
+    assert.equal(gc.get(gc.meta(res), gk('mid-meta-cnt')), 65);
+    assert.equal(gc.get(res, kA), 'va');
+    assert.equal(gc.get(res, kB), 'vb');
+    assert.equal(gc.get(res, gk('p3')), 'vc');
+    assert.equal(gc.count(m), 64);
+  }
+
+  // 6. Prototype IMeta getter returning saved metaSlot on pair 1, custom -meta on pair 2 (nil key), saved on pair 3.
+  {
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gc = gRt.core;
+    const gk = name => gRt.keyword(null, name);
+    let m = gc.hashMap();
+    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const proto = gc.PersistentHashMap.prototype;
+    const savedMeta = proto[metaSlotKey];
+    let metaReads = 0;
+    const log = [];
+    Object.defineProperty(proto, metaSlotKey, {
+      configurable: true,
+      get() {
+        metaReads++;
+        log.push(['nil-meta-getter', metaReads]);
+        if (metaReads === 2) {
+          return prev => {
+            log.push(['nil-custom-meta', gc.count(prev), gc.get(prev, null)]);
+            return gc.hashMap(gk('from-nil-pair'), gc.count(prev));
+          };
+        }
+        return savedMeta;
+      },
+    });
+    const res = gc.assoc(m, gk('p1'), 1, null, 'nil-v', gk('p3'), 3);
+    assert.deepEqual(log, [
+      ['nil-meta-getter', 1],
+      ['nil-meta-getter', 2],
+      ['nil-custom-meta', 11, null],
+      ['nil-meta-getter', 3],
+    ]);
+    assert.equal(gc.get(gc.meta(res), gk('from-nil-pair')), 11);
+    assert.equal(gc.get(res, null), 'nil-v');
+    assert.equal(gc.count(res), 13);
+  }
+
+  // 7. Object.prototype IMeta getter returning custom -meta on pair 2, undefined otherwise.
+  {
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gc = gRt.core;
+    const gk = name => gRt.keyword(null, name);
+    let m = gc.hashMap();
+    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    let objReads = 0;
+    const log = [];
+    const res = (() => {
+      Object.defineProperty(Object.prototype, metaSlotKey, {
+        configurable: true,
+        get() {
+          objReads++;
+          log.push(['obj-meta-getter', objReads]);
+          if (objReads === 2) {
+            return prev => {
+              log.push(['obj-custom-meta', gc.count(prev)]);
+              return gc.hashMap(gk('from-obj-getter'), gc.count(prev));
+            };
+          }
+          return undefined;
+        },
+      });
+      try {
+        return gc.assoc(m, gk('p1'), 1, gk('p2'), 2, gk('p3'), 3);
+      } finally {
+        delete Object.prototype[metaSlotKey];
+      }
+    })();
+    assert.deepEqual(log, [
+      ['obj-meta-getter', 1],
+      ['obj-meta-getter', 2],
+      ['obj-custom-meta', 11],
+      ['obj-meta-getter', 3],
+    ]);
+    assert.equal(gc.get(gc.meta(res), gk('from-obj-getter')), 11);
+    assert.equal(gc.count(res), 13);
+  }
+
+  // 8. Proxy wrapping a PersistentHashMap: verify trap order, no speculative traps,
+  //    custom _assoc trap skips field/meta reads, and metadata preservation (ordinary & undefined).
+  {
+    const pRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const pc = pRt.core;
+    const pk = name => pRt.keyword(null, name);
+    let base = pc.hashMap();
+    for (let i = 0; i < 12; i++) base = pc.assoc(base, pk('k' + i), i);
+    base = pc.withMeta(base, pc.hashMap(pk('tag'), 'proxy'));
+
+    const traps = [];
+    class TrackKey {}
+    pRt.extendType(TrackKey, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, () => { traps.push(['hash', 'k1']); return 9999; }],
+      ['IEquiv', 0, null],
+      ['IEquiv/-equiv', 2, (s, o) => s === o],
+    ]);
+    const proxy = new Proxy(base, {
+      get(t, prop, r) { traps.push(['get', String(prop)]); return Reflect.get(t, prop, r); },
+      has(t, prop) { traps.push(['has', String(prop)]); return Reflect.has(t, prop); },
+      getOwnPropertyDescriptor(t, prop) { traps.push(['gopd', String(prop)]); return Reflect.getOwnPropertyDescriptor(t, prop); },
+      getPrototypeOf(t) { traps.push(['gpo']); return Reflect.getPrototypeOf(t); },
+    });
+    const res = pc.assoc(proxy, new TrackKey(), 1, pk('p2'), 2, pk('p3'), 3);
+    assert.deepEqual(traps, [
+      ['get', 'cljs$lang$kind$$LKEY'],
+      ['get', assocSlotKey],
+      ['get', 'cnt$LKEY'],
+      ['get', 'root$LKEY'],
+      ['get', 'nil$LKEY'],
+      ['hash', 'k1'],
+      ['get', 'cljs$lang$kind$$LKEY'],
+      ['get', metaSlotKey],
+      ['get', 'meta$LKEY'],
+    ]);
+    assert.equal(pc.count(res), 15);
+    assert.equal(pc.get(pc.meta(res), pk('tag')), 'proxy');
+
+    // Proxy returning custom _assoc method never touches cnt, root, nil, or IMeta.
+    const customTraps = [];
+    const customProxy = new Proxy(base, {
+      get(t, prop, r) {
+        customTraps.push(['get', String(prop)]);
+        if (prop === assocSlotKey) return () => pc.hashMap(pk('from-proxy'), true);
+        return Reflect.get(t, prop, r);
+      },
+      has(t, prop) { customTraps.push(['has', String(prop)]); return Reflect.has(t, prop); },
+    });
+    const customRes = pc.assoc(customProxy, pk('a'), 1, pk('b'), 2);
+    assert.deepEqual(customTraps, [
+      ['get', 'cljs$lang$kind$$LKEY'],
+      ['get', assocSlotKey],
+    ]);
+    assert.equal(pc.get(customRes, pk('from-proxy')), true);
+    assert.equal(pc.get(customRes, pk('b')), 2);
+    assert.equal(pc.count(customRes), 2);
+
+    // Proxy wrapping a hash map with explicit undefined metadata preserves undefined metadata.
+    const uProxy = new Proxy(pc.withMeta(base, undefined), {});
+    const uRes = pc.assoc(uProxy, pk('a'), 1, pk('b'), 2);
+    assert.strictEqual(pc.meta(uRes), undefined);
+    assert.equal(pc.count(uRes), 14);
+  }
+
+  // 9. Reentrancy: nested assoc inside _assoc getter and inside hash mutating IMeta.
+  {
+    const rRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const rc2 = rRt.core;
+    const rk = name => rRt.keyword(null, name);
+    let m1 = rc2.hashMap(), m2 = rc2.hashMap();
+    for (let i = 0; i < 16; i++) {
+      m1 = rc2.assoc(m1, rk('a' + i), i);
+      m2 = rc2.assoc(m2, rk('b' + i), i);
+    }
+    const saved = rc2.PersistentHashMap.prototype[assocSlotKey];
+    let innerRes = null;
+    Object.defineProperty(m1, assocSlotKey, {
+      configurable: true,
+      get() {
+        innerRes = rc2.assoc(m2, rk('x'), 10, rk('y'), 20, rk('z'), 30);
+        return saved;
+      },
+    });
+    const outerRes = rc2.assoc(m1, rk('p'), 1, rk('q'), 2, rk('r'), 3);
+    assert.equal(rc2.count(m1), 16);
+    assert.equal(rc2.count(m2), 16);
+    assert.equal(rc2.count(innerRes), 19);
+    assert.equal(rc2.count(outerRes), 19);
+    assert.equal(rc2.get(innerRes, rk('z')), 30);
+    assert.equal(rc2.get(outerRes, rk('r')), 3);
+  }
+
   console.log('hamt_batch_assoc_private_edit_token');
 }
