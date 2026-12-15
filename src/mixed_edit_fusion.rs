@@ -937,7 +937,8 @@ fn plan_chain(
             StepKind::Assoc => {
                 let pair_count = step.rest_args.len() / 2;
                 record_edit_copied_or_traversed(pair_count);
-                for (pair_idx, &[key_expr, _]) in step.rest_args.as_chunks::<2>().0.iter().enumerate()
+                for (pair_idx, &[key_expr, _]) in
+                    step.rest_args.as_chunks::<2>().0.iter().enumerate()
                 {
                     let Some(key) = extract_path_key(program, key_expr) else {
                         step_ok = false;
@@ -1201,9 +1202,7 @@ impl<'a> Builder<'a> {
 
 fn is_guaranteed_non_null_pure_callee(program: &Program, facts: &ProgramFacts, id: ExprId) -> bool {
     match program.exprs[id.0].kind {
-        ExprKind::CoreFn(core) => {
-            core.operation().value == CoreOpType::FN && !facts.replaced(core)
-        }
+        ExprKind::CoreFn(core) => core.operation().value == CoreOpType::FN && !facts.replaced(core),
         ExprKind::Keyword(_) | ExprKind::Fn { .. } => true,
         _ => false,
     }
@@ -1284,7 +1283,8 @@ fn lower_plan(
                     let any_extra_impure = extra_args
                         .iter()
                         .any(|&arg| !is_pure_value_expr(program, facts, index, arg, 4));
-                    let fn_safe_inline = is_guaranteed_non_null_pure_callee(program, facts, fn_expr);
+                    let fn_safe_inline =
+                        is_guaranteed_non_null_pure_callee(program, facts, fn_expr);
                     let bind_fn = fn_is_js_global || (any_extra_impure && !fn_safe_inline);
                     let extra = extra_args
                         .iter()
