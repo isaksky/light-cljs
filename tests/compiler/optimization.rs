@@ -3375,3 +3375,140 @@ fn advanced_vary_meta_implements_with_meta_shared_predicate_and_lazy_chunk() {
         assert_eq!(chunk_out, none_out);
     }
 }
+
+#[test]
+fn re_frame_200k_advanced_lowerings_and_mask_only_predicates() {
+    // 1. Mask-only predicates, satisfies?/implements?, alength, true?/false?,
+    //    boolean, nthProtocolSite2, updateSite3/4 (preserving .call getter
+    //    order), reduceSite3, and 5-arg assoc staying on rt$assoc.
+    let source = r#"
+(deftype Box [v]
+  IDeref (-deref [_] v))
+(defrecord Rec [a])
+(def global-v 42)
+(defn run [x b arr]
+  (let [r (Rec. 1)
+        bx (Box. 7)
+        at (atom 3)
+        rf (reify IDeref (-deref [_] 9))
+        dl (delay 11)
+        vo (volatile! 13)
+        rd (reduced 15)
+        q (conj cljs.core/PersistentQueue.EMPTY :q1 :q2)
+        it (seq (.values #js [10 20]))
+        rng (chunk-first (seq (range 5)))
+        preds [(coll? x) (seq? x) (list? x) (sequential? x) (vector? x)
+               (map? x) (set? x) (record? x)
+               (satisfies? ICollection x) (implements? ICollection x)
+               (satisfies? ISeq it) (implements? ISeq it)
+               (satisfies? ISeq rng) (implements? ISeq rng)
+               (satisfies? ISeq q) (implements? IList (list 1))
+               (satisfies? ISequential [1]) (implements? IVector [1])
+               (satisfies? IMap r) (implements? IRecord r)
+               (satisfies? ISet #{1})
+               (satisfies? IDeref bx) (implements? IDeref bx)
+               (satisfies? IDeref at) (implements? IDeref at)
+               (satisfies? IDeref #'global-v) (implements? IDeref #'global-v)
+               (satisfies? IDeref rf) (implements? IDeref rf)
+               (satisfies? IDeref dl) (satisfies? IDeref vo)
+               (satisfies? IDeref rd) (satisfies? IDeref :not-deref)
+               (true? b) (false? b) (boolean (true? b)) (alength arr)
+               (reduce + 0 [1 2 3 4])
+               (-nth [10 20 30] 1)
+               (assoc [1 2 3] 0 9 2 8)
+               (update {:k 1} :k inc)
+               (update {:k 1} :k + 5)]]
+    preds))
+(let [log (atom [])
+      cm (reify
+           ILookup
+           (-lookup [_ k] (swap! log conj [:lookup k]) 5)
+           (-lookup [_ k _] (swap! log conj [:lookup k]) 5)
+           IAssociative
+           (-assoc [_ k v] (swap! log conj [:assoc k v]) {k v})
+           (-contains-key? [_ _] true))
+      f (fn [old extra] (+ old extra))
+      _ (js/Object.defineProperty f "call"
+          #js {:configurable true
+               :get (fn []
+                      (swap! log conj :call-getter)
+                      (fn [_ old extra] (* old extra)))})
+      u3 (update cm :a (let [g (fn [old] (+ old 1))]
+                         (js/Object.defineProperty g "call"
+                           #js {:configurable true
+                                :get (fn []
+                                       (swap! log conj :call-getter-3)
+                                       (fn [_ old] (+ old 10)))})
+                         g))
+      u4 (update cm :b f 3)]
+  (clj->js [(run {:a 1} true #js [1 2 3])
+            (run [1 2] false #js [])
+            (run (list 1) nil #js [9])
+            u3 u4 @log]))
+"#;
+    let out = json_at_every_level(source);
+    assert!(
+        out.contains("[\"lookup\",\"a\"],\"call-getter-3\""),
+        "expected lookup before .call getter in updateSite3: {out}"
+    );
+    assert!(
+        out.contains("[\"lookup\",\"b\"],\"call-getter\""),
+        "expected lookup before .call getter in updateSite4: {out}"
+    );
+
+    let prog = program(source);
+    let adv_js = prepare_application(&prog, readable(OptimizationLevel::Advanced)).emit_js();
+    for expected in [
+        "rt$isCollSite(",
+        "rt$isSeqSite(",
+        "rt$isListSite(",
+        "rt$isSequentialSite(",
+        "rt$isVectorSite(",
+        "rt$isMapSite(",
+        "rt$isSetSite(",
+        "rt$isRecordSite(",
+        "rt$isDerefSite(",
+        "rt$nthProtocolSite2(",
+        "rt$updateSite3(",
+        "rt$updateSite4(",
+        "rt$reduceSite3(",
+    ] {
+        assert!(
+            adv_js.contains(expected),
+            "expected `{expected}` in advanced output"
+        );
+    }
+    assert!(
+        !adv_js.contains("assocSite5"),
+        "5-arg assoc must not emit assocSite5"
+    );
+}
+
+#[test]
+fn extend_type_disables_only_extended_mask_only_predicate() {
+    let source = r#"
+(deftype Custom [v])
+(extend-type Custom
+  IMap
+  (-dissoc [this _] this))
+(defn check [x]
+  [(map? x) (satisfies? IMap x) (implements? IMap x)
+   (vector? x) (satisfies? IVector x)])
+(clj->js [(check (Custom. 1)) (check {:a 1}) (check [1 2])])
+"#;
+    let out = json_at_every_level(source);
+    assert_eq!(
+        out,
+        "[[true,true,true,false,false],[true,true,true,false,false],[false,false,false,true,true]]\n"
+    );
+    let prog = program(source);
+    let adv_js = prepare_application(&prog, readable(OptimizationLevel::Advanced)).emit_js();
+    assert!(
+        !adv_js.contains("rt$isMapSite("),
+        "extended IMap must not lower to isMapSite"
+    );
+    assert!(
+        adv_js.contains("rt$isVectorSite("),
+        "unextended IVector should still lower to isVectorSite"
+    );
+}

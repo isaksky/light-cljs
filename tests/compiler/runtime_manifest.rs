@@ -494,6 +494,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "countSite",
     "nthSite",
     "nthSite3",
+    "nthProtocolSite2",
     "getSite",
     "getSite3",
     "firstSite",
@@ -503,12 +504,24 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "peekSite",
     "conjSite",
     "assocSite",
+    "updateSite3",
+    "updateSite4",
+    "reduceSite3",
     "dissocSite",
     "condAssocOwn",
     "condDissocOwn",
     "condUpdateOwn",
     "containsSite",
     "derefSite",
+    "isCollSite",
+    "isSeqSite",
+    "isListSite",
+    "isSequentialSite",
+    "isVectorSite",
+    "isMapSite",
+    "isSetSite",
+    "isRecordSite",
+    "isDerefSite",
     "mapEntry.equiv",
     // The lookups' own paths where a program writes a core protocol
     // method's member by name (light-cljs-1066), and the seq walk's
@@ -1150,10 +1163,10 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); `fnWithMeta.print`
     // (light-cljs-1217); `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222);
     // `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230);
-    // `VarCell.deref` (light-cljs-1223); and `MultiFn.apply`,
-    // `installMethods.apply` (light-cljs-1236).
+    // `VarCell.deref` (light-cljs-1223); `MultiFn.apply`,
+    // `installMethods.apply` (light-cljs-1236) and `VectorCell.copy`.
     // B+ edits, deletion repair, empty, reverse, seek and backing map overrides.
-    assert_eq!(checked, 665);
+    assert_eq!(checked, 666);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1344,6 +1357,9 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("bSetReverse", Kind::Units(&["buildSortedSet"])),
     ("bSetFrom", Kind::Units(&["buildSortedSet"])),
     ("treeSetSeq", Kind::Units(&["TreeSetCell"])),
+    // Fast plain-`VectorCell` copy and `with-meta` without `Reflect.construct`.
+    ("vectorCellCopy", Kind::Units(&["VectorCell"])),
+    ("vectorWithMeta", Kind::Units(&["VectorCell"])),
     // A var's copy for `with-meta`, which any `VarCell` can reach (light-cljs-1038, light-cljs-1223).
     ("varCopy", Kind::Units(&["VarCell"])),
     // Copying `specify! IFn` slots onto a `with-meta` Var copy (light-cljs-1222).

@@ -3148,10 +3148,12 @@ fn mixed_map_edit_fusion_differential() {
     // Only the 3 intentionally unfused `update` calls remain: `r-let-eff-gap`
     // (effectful non-adjacent base), `upd-absent-then-rem` (8-entry promotion),
     // and `r-cm` (CustomMap). All 27+ eligible `update` calls fused!
-    let remaining_updates = adv_js.matches("rt$update(").count();
+    let remaining_updates = adv_js.matches("rt$update(").count()
+        + adv_js.matches("rt$updateSite3(").count()
+        + adv_js.matches("rt$updateSite4(").count();
     assert_eq!(
         remaining_updates, 3,
-        "expected exactly 3 unfused rt$update calls in mixed_map_edit_fusion_differential, got {remaining_updates}"
+        "expected exactly 3 unfused update calls in mixed_map_edit_fusion_differential, got {remaining_updates}"
     );
 }
 
