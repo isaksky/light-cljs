@@ -4728,22 +4728,39 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
         r#"(let [m {:a 1 :b 2 :c 3}]
              (js/console.log (+ (:a m) (:b m) (:c m))))"#,
     );
-    for forbidden in ["conj", "conjOf", "PersistentVectorValue.conj"] {
+    for forbidden in [
+        "conj",
+        "conjOf",
+        "PersistentVectorValue.conj",
+        "PersistentVectorValue.conjBatch",
+    ] {
         assert!(
             !no_edits_units.contains(&forbidden),
             "no-conj program unexpectedly retained `{forbidden}`"
         );
     }
 
-    // 2. Program with variadic vector conj retains conjOf & PersistentVectorValue.conj
-    //    without pulling in unrelated collection/transient machinery or requiring `setMeta`
-    //    on `conjOf`/`PersistentVectorValue.conj`.
+    // 1b. Program with only 2-arity vector conj drops PersistentVectorValue.conjBatch.
+    let single_conj_units = retained_units(
+        r#"(let [v [1 2 3]]
+             (js/console.log (count (conj v 4))))"#,
+    );
+    assert!(single_conj_units.contains(&"PersistentVectorValue.conj"));
+    assert!(
+        !single_conj_units.contains(&"PersistentVectorValue.conjBatch"),
+        "2-arity vector conj should not retain `PersistentVectorValue.conjBatch`"
+    );
+
+    // 2. Program with variadic vector conj retains conjOf, PersistentVectorValue.conj &
+    //    PersistentVectorValue.conjBatch without pulling in unrelated collection/transient
+    //    machinery or requiring `setMeta`.
     let vec_conj_units = retained_units(
         r#"(let [v [1 2 3]]
              (js/console.log (count (conj v 4 5 6))))"#,
     );
     assert!(vec_conj_units.contains(&"conjOf"));
     assert!(vec_conj_units.contains(&"PersistentVectorValue.conj"));
+    assert!(vec_conj_units.contains(&"PersistentVectorValue.conjBatch"));
     for forbidden in [
         "SubvecValue",
         "TransientVectorCell",
@@ -4756,7 +4773,11 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
         );
     }
     let manifest = RuntimeManifest::embedded();
-    for unit_name in ["conjOf", "PersistentVectorValue.conj"] {
+    for unit_name in [
+        "conjOf",
+        "PersistentVectorValue.conj",
+        "PersistentVectorValue.conjBatch",
+    ] {
         let unit = manifest.unit(manifest.unit_named(unit_name).expect(unit_name));
         assert!(
             !unit.requires.contains(&"setMeta"),
@@ -4844,14 +4865,38 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
             k
             (recur (inc i))))))))
 
+(defn find-meta-key [v]
+  (let [names (js/Object.getOwnPropertyNames v)]
+    (loop [i 0]
+      (when (< i (.-length names))
+        (let [k (aget names i)
+              val (aget v k)]
+          (if (and (map? val) (= (:probe-meta val) 42))
+            k
+            (recur (inc i))))))))
+
+(defn find-cnt-key [v]
+  (let [names (js/Object.getOwnPropertyNames v)]
+    (loop [i 0]
+      (when (< i (.-length names))
+        (let [k (aget names i)
+              val (aget v k)]
+          (if (= val 2)
+            k
+            (recur (inc i))))))))
+
 (defn run []
-  (let [sample [10 20]
+  (let [sample (with-meta [10 20] {:probe-meta 42})
         proto (js/Object.getPrototypeOf sample)
         conj-key (find-conj-key proto)
         tail-key (find-tail-key sample)
+        meta-key (find-meta-key sample)
+        cnt-key (find-cnt-key sample)
         orig-desc (js/Object.getOwnPropertyDescriptor proto conj-key)
         _ (assert (some? conj-key))
         _ (assert (some? tail-key))
+        _ (assert (some? meta-key))
+        _ (assert (some? cnt-key))
 
         ;; 0. Before installing getters, confirm normal variadic conj works.
         pre-hit (conj [1 2] :x :y :z)
@@ -4953,14 +4998,104 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
             (assert (= p3-v p3-c))
             [p2-v p3-v])
           (finally
-            (js/Object.defineProperty proto conj-key orig-desc)))]
+            (js/Object.defineProperty proto conj-key orig-desc)))
+
+        ;; 4. Reflected metadata & storage getters on [1 2] installing prototype
+        ;;    -conj returning [99 x] while IMeta tracking is OFF (light-cljs-1268).
+        run-mutating-getter
+        (fn [install-fn]
+          (let [c conj
+                run-one (fn [f]
+                          (try
+                            (f (install-fn (vec #js [1 2])))
+                            (finally
+                              (js/Object.defineProperty proto conj-key orig-desc))))
+                v2 (run-one #(conj % 3 4))
+                c2 (run-one #(-> % (c 3) (c 4)))
+                v3 (run-one #(conj % 3 4 5))
+                c3 (run-one #(-> % (c 3) (c 4) (c 5)))
+                v5 (run-one #(conj % 3 4 5 6 7))
+                c5 (run-one #(-> % (c 3) (c 4) (c 5) (c 6) (c 7)))]
+            (assert (= v2 c2 [99 4]))
+            (assert (= v3 c3 [99 5]))
+            (assert (= v5 c5 [99 7]))
+            [v2 v3 v5]))
+        r-meta-mut
+        (run-mutating-getter
+          (fn [v]
+            (js/Object.defineProperty v meta-key
+              #js {:configurable true
+                   :get (fn []
+                          (aset proto conj-key (fn [_ x] [99 x]))
+                          nil)})
+            v))
+        r-cnt-mut
+        (run-mutating-getter
+          (fn [v]
+            (js/Object.defineProperty v cnt-key
+              #js {:configurable true
+                   :get (fn []
+                          (aset proto conj-key (fn [_ x] [99 x]))
+                          2)})
+            v))
+        r-tail-mut
+        (run-mutating-getter
+          (fn [v]
+            (js/Object.defineProperty v tail-key
+              #js {:configurable true
+                   :get (fn []
+                          (aset proto conj-key (fn [_ x] [99 x]))
+                          #js [1 2])})
+            v))
+        r-tail-elem-mut
+        (run-mutating-getter
+          (fn [v]
+            (let [t #js [1 2]]
+              (js/Object.defineProperty t 0
+                #js {:configurable true :enumerable true
+                     :get (fn []
+                            (aset proto conj-key (fn [_ x] [99 x]))
+                            1)})
+              (aset v tail-key t))
+            v))
+
+        ;; 5. Externally supplied Proxies: throwing getPrototypeOf/gopd/has,
+        ;;    custom -conj via get trap, and meta get-trap mutating proto -conj.
+        mk-strict-proxy (fn []
+                          (js/Proxy. (vec #js [1 2])
+                            #js {:getPrototypeOf (fn [_] (throw (js/Error. "proto-boom")))
+                                 :getOwnPropertyDescriptor (fn [_ _] (throw (js/Error. "gopd-boom")))
+                                 :has (fn [_ _] (throw (js/Error. "has-boom")))}))
+        p-strict-v (conj (mk-strict-proxy) 3 4 5)
+        p-strict-c (-> (mk-strict-proxy) (conj 3) (conj 4) (conj 5))
+        _ (assert (= p-strict-v p-strict-c [1 2 3 4 5]))
+        mk-conj-proxy (fn []
+                        (js/Proxy. (vec #js [1 2])
+                          #js {:get (fn [t k r]
+                                      (if (= k conj-key)
+                                        (fn [_ x] [88 x])
+                                        (js/Reflect.get t k r)))
+                               :getPrototypeOf (fn [_] (throw (js/Error. "proto-boom")))}))
+        p-conj-v (conj (mk-conj-proxy) 3 4)
+        p-conj-c (-> (mk-conj-proxy) (conj 3) (conj 4))
+        _ (assert (= p-conj-v p-conj-c [88 3 4]))
+        r-proxy-meta-mut
+        (run-mutating-getter
+          (fn [v]
+            (js/Proxy. v
+              #js {:get (fn [t k r]
+                          (when (= k meta-key)
+                            (aset proto conj-key (fn [_ x] [99 x])))
+                          (js/Reflect.get t k r))})))]
     (assert (= t2-var t2-ch))
     (assert (= t3-var t3-ch))
     (assert (= t5-var t5-ch))
     (js/console.log "__PCE_DIFF__"
       (js/JSON.stringify
         #js ["imeta-off-getters-and-throwing-tail"
-             (pr-str [pre-hit r-proto-switch r-proto-const t2-var t3-var t5-var r-proto-trap])]))))
+             (pr-str [pre-hit r-proto-switch r-proto-const t2-var t3-var t5-var r-proto-trap
+                      r-meta-mut r-cnt-mut r-tail-mut r-tail-elem-mut
+                      p-strict-v p-conj-v r-proxy-meta-mut])]))))
 (run)
 "#;
 

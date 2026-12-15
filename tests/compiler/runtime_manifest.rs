@@ -1179,7 +1179,8 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `installMethods.apply` (light-cljs-1236) and `VectorCell.copy`.
     // B+ edits, deletion repair, empty, reverse, seek and backing map overrides.
     // `PersistentHashMapValue.assocBatch` (light-cljs-1277).
-    assert_eq!(checked, 667);
+    // `PersistentVectorValue.conjBatch` (light-cljs-1268).
+    assert_eq!(checked, 668);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1648,6 +1649,8 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("vectorCopy", Kind::Stores(&["vectors"])),
     ("mapCopy", Kind::Maps(&["maps"])),
     ("setQueueCopy", Kind::Stores(&["sets", "queues"])),
+    ("vecConj", Kind::Units(&["PersistentVectorValue"])),
+    ("vecConjBatch", Kind::Units(&["PersistentVectorValue"])),
 ];
 
 /// A kind hook is the branch of a generic operation for one kind of value,

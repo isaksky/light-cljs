@@ -3626,11 +3626,27 @@
   // under the 100 bytes of bytecode that V8's Maglev inlines
   // (light-cljs-1033): `conj` 42 and `conj2` 61, `assoc` 51 and `assoc3` 73,
   // `dissoc` and `disj` 46 and their two-argument functions 63, `pop` 51.
-  //@unit conj requires: conjOf, conjSmall, slotFirst
+  //@unit conj requires: conj2, conjOf, hostExt, kindHooks, slotFirst
   function conj(coll, item, a, b) {
     const n = arguments.length;
-    return n === 2 ? conj2(coll, item) : n > 2 && n < 5 ? conjSmall(n, coll, item, a, b) : conjOf.apply(null, arguments);
+    return n === 2 ? conj2(coll, item) : n > 2 ? conjSmall(n, coll, item, a, b, n > 4 ? arguments : null) : conjOf.apply(null, arguments);
   }
+  const conjKey = "cljs$core$ICollection$_conj$arity$2$LKEY";
+  function conjRest(n, r, y, z, args) {
+    if (args) { for (let i = 2; i < n; i++) r = conj2(r, args[i]); return r; }
+    r = conj2(r, y);
+    return n === 4 ? conj2(r, z) : r;
+  }
+  function conjSmall(n, c, x, y, z, args) {
+    if (!slotFirst.on) return args ? conjOf.apply(null, args) : n === 3 ? conjOf(c, x, y) : conjOf(c, x, y, z);
+    let r, m;
+    if (c != null && c.cljs$lang$kind$$LKEY !== undefined && (m = c.cljs$core$ICollection$_conj$arity$2$LKEY)) {
+      if (m === kindHooks.vecConj && !hostExt.imeta.on) return kindHooks.vecConjBatch(c, n, x, y, z, args, conjKey, m);
+      r = m.call(c, c, x);
+    } else r = conjOf(c, x);
+    return conjRest(n, r, y, z, args);
+  }
+  //@unit conj2 requires: conjOf, slotFirst
   function conj2(coll, item) {
     if (coll != null && slotFirst.on && coll.cljs$lang$kind$$LKEY !== undefined) {
       const method = coll.cljs$core$ICollection$_conj$arity$2$LKEY;
@@ -3642,27 +3658,22 @@
   conj.cljs$core$IFn$_invoke$arity$0 = () => makeVector([]);
   conj.cljs$core$IFn$_invoke$arity$1 = x => x;
   conj.cljs$core$IFn$_invoke$arity$2 = conj2;
-  //@unit conjOf requires: conj2, cons, emptyList, fallbackMethod, hostExt, isCell, isChunkedCons,
-  //@ isLazy, isView, makeVector, PersistentVectorValue, protocolHooks, slotFirst, unsupported,
-  //@ VectorCell, vectorTailOffset
+  //@unit conjOf requires: conj2, cons, emptyList, fallbackMethod, isCell, isChunkedCons,
+  //@ isLazy, isView, makeVector, protocolHooks, unsupported
   // Upstream's `conj`: none or one argument, each item in turn, nil the
   // list of the item; a value of a runtime class whose instance slot holds
   // nil or false takes its class's slot, as the old path answered by the
   // class; a seq without `-conj` (a cons, a lazy seq, a seq over an array
   // or a map) is consed onto, as the old path did. Variadic `conj` onto an
-  // ordinary persistent vector with sufficient tail room copies the tail once
-  // when `!hostExt.imeta.on` and the prototype `-conj` slot is a stable
-  // builtin data descriptor.
+  // ordinary persistent vector with sufficient tail room executes step 1's
+  // property reads in exact `conj2` order and batches remaining elements into
+  // one tail copy via `PersistentVectorValue.conjBatch` only if the prototype
+  // `-conj` slot remains a stable builtin data descriptor and `!hostExt.imeta.on`
+  // after step 1's reads complete.
   function conjOf(coll, item) {
     const arity = arguments.length;
     if (arity !== 2) {
       if (arity === 0) return makeVector([]);
-      const d = arity - 1, v = arity > 4 && slotFirst.on ? vectorBatchCell(coll, d) : null;
-      if (v) {
-        const a = v.tail$LKEY, l = a.length - d;
-        for (let i = 0; i < d; i++) a[l + i] = arguments[1 + i];
-        return v;
-      }
       let result = coll;
       for (let i = 1; i < arity; i++) result = conj2(result, arguments[i]);
       return result;
@@ -3672,32 +3683,6 @@
     if (own) return own.call(coll, coll, item);
     if (isCell(coll) || isChunkedCons(coll) || isView(coll) || isLazy(coll)) return cons(item, coll, "cons");
     return unsupported("conj");
-  }
-  const lookupGetter = Object.prototype.__lookupGetter__;
-  function vectorBatchCell(c, d) {
-    if (hostExt.imeta.on || c == null || c.cljs$lang$kind$$LKEY !== 1) return null;
-    const k = "cljs$core$ICollection$_conj$arity$2$LKEY", p = PersistentVectorValue.prototype;
-    if (Object.getPrototypeOf(c) !== p || Object.hasOwn(c, k)
-      || (lookupGetter ? lookupGetter.call(p, k) : !("value" in (Object.getOwnPropertyDescriptor(p, k) ?? {})))
-      || p[k]?.builtin$LKEY !== 3) return null;
-    const t = c.tail$LKEY;
-    if (!Array.isArray(t) || c.callerTail$LKEY) return null;
-    const cnt = c.cnt$LKEY, l = cnt - vectorTailOffset(cnt);
-    if (l !== t.length || l + d > 32) return null;
-    const a = new Array(l + d);
-    for (let i = 0; i < l; i++) a[i] = t[i];
-    return new VectorCell(c.meta$LKEY ?? null, cnt + d, c.shift$LKEY, c.root$LKEY, a, null);
-  }
-  function conjSmall(n, c, x, y, z) {
-    if (!slotFirst.on) return n === 3 ? conjOf(c, x, y) : conjOf(c, x, y, z);
-    const d = n - 1, v = vectorBatchCell(c, d);
-    if (v) {
-      const a = v.tail$LKEY, l = a.length - d;
-      a[l] = x; a[l + 1] = y; if (n === 4) a[l + 2] = z;
-      return v;
-    }
-    const r = conj2(conj2(c, x), y);
-    return n === 4 ? conj2(r, z) : r;
   }
   //@unit conjPath requires: cellOf, cons, emptyList, isCell, isChunkedCons, isLazy,
   //@ isView, kindHooks, makeVector, maps, methodKeys, missing, ownMeta, preserveMeta,
@@ -3739,7 +3724,7 @@
     }
     return result;
   }
-  //@unit queueFromArray.conj effect: queueFromArray when: conj, conjOf, conjOwn, conjPath,
+  //@unit queueFromArray.conj effect: queueFromArray when: conj, conj2, conjOf, conjOwn, conjPath,
   //@ conjSite, treeMapSeqConstructor requires: conj, kindHooks, makeVector, meta,
   //@ PersistentQueueValue, QueueCell
   kindHooks.conjQueue = (result, item) => {
@@ -3752,7 +3737,7 @@
   //@unit makeVector.conj effect: makeVector, mapEntry when: conjPath requires: kindHooks,
   //@ makeVector, vectorConj
   kindHooks.conjVector = (store, item, meta) => makeVector(null, vectorConj(store, item, meta));
-  //@unit SubvecValue.conj effect: SubvecValue when: conj, conjOf, conjOwn, conjPath, conjSite,
+  //@unit SubvecValue.conj effect: SubvecValue when: conj, conj2, conjOf, conjOwn, conjPath, conjSite,
   //@ treeMapSeqConstructor requires: assoc, kindHooks, meta, SubvecValue
   // A vector with slots and a source is a Subvec its public constructor built.
   kindHooks.conjSubvec = (result, item) => {
@@ -5798,7 +5783,7 @@
   // IComparable ICloneable IIterable IDrop, and the marker IFind: the
   // protocols its native tests (`builtinCoreImplementation`) answer.
   builtinType(PersistentVectorValue, vectorPrototype);
-  PersistentVectorValue.prototype.cljs$lang$kind$$LKEY = kinds.vector;
+  Object.defineProperty(PersistentVectorValue.prototype, "cljs$lang$kind$$LKEY", {value: kinds.vector, enumerable: true});
   PersistentVectorValue.prototype.cljs$lang$protocol_mask$partition0$$LKEY = -1979817185;
   PersistentVectorValue.prototype.cljs$lang$protocol_mask$partition1$$LKEY = 403460;
   PersistentVectorValue.prototype.cljs$core$IFind$$LKEY = protocolSentinel;
@@ -6098,6 +6083,9 @@
       copy[length] = item;
       return new VectorCell(meta, cnt + 1, shift, root, copy, null);
     }
+    return vectorPushFull(meta, cnt, shift, root, tail, item);
+  }
+  function vectorPushFull(meta, cnt, shift, root, tail, item) {
     const grow = (cnt >>> 5) > (1 << shift), leaf = Object.freeze(tail.slice());
     return new VectorCell(meta, cnt + 1, grow ? shift + 5 : shift,
       grow ? [root, vectorPath(shift, leaf)] : vectorPushTail(cnt, shift, root, leaf), [item], null);
@@ -6665,7 +6653,7 @@
   // `directMethod`) do not take them for a program's implementation, so those
   // layers answer as before and never call a slot that serves them.
   const builtinSlots = {has: method => method != null && method.builtin$LKEY !== undefined};
-  function builtinSlot(method, tag = true) { Object.defineProperty(method, "builtin$LKEY", {value: tag}); return method; }
+  function builtinSlot(method) { Object.defineProperty(method, "builtin$LKEY", {value: true}); return method; }
   // A persistent vector's protocol methods are slots of its prototype
   // (docs/value-layout.md, section 3), each a unit kept with the operation
   // that reads it. A slot is complete for every value with the prototype: it
@@ -6697,12 +6685,37 @@
     const store = self;
     return store.cnt$LKEY ? vectorNth(store, store.cnt$LKEY - 1, null) : null;
   });
-  //@unit PersistentVectorValue.conj effect: PersistentVectorValue when: conj, conjOf, conjOwn,
-  //@ conjSite, treeMapSeqConstructor requires: builtinSlot, makeVector,
-  //@ PersistentVectorValue, vectorConj, preservedMeta
-  PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
+  //@unit PersistentVectorValue.conj effect: PersistentVectorValue when: conj, conj2, conjOf,
+  //@ conjOwn, conjSite, treeMapSeqConstructor requires: builtinSlot, kindHooks, makeVector,
+  //@ PersistentVectorValue, preservedMeta, vectorConj
+  kindHooks.vecConj = builtinSlot(function (self, item) {
     return makeVector(null, vectorConj(self, item, preservedMeta(self)));
-  }, 3);
+  });
+  PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = kindHooks.vecConj;
+  //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conj
+  //@ requires: conjRest, hostExt, kindHooks, slotFirst, VectorCell, vectorPushFull,
+  //@ vectorTailOffset, viewTrie
+  kindHooks.vecConjBatch = (get => function (c, n, x, y, z, args, k, fn) {
+    const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c, d = n - 1;
+    const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY, off = cnt - vectorTailOffset(cnt);
+    let r;
+    if (off < 32) {
+      const l = tail.length, fit = (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && off + d <= 32;
+      const a = new Array(fit ? l + d : l + 1), p = VectorCell.prototype;
+      for (let i = 0; i < l; i++) a[i] = tail[i];
+      if (fit && slotFirst.on && !hostExt.imeta.on
+        && (get ? !get.call(p, k) : "value" in (Object.getOwnPropertyDescriptor(p, k) ?? {})) && p[k] === fn
+        && !("sub$LKEY" in p) && !("meta$LKEY" in p)) {
+        if (args) for (let i = 0; i < d; i++) a[l + i] = args[1 + i];
+        else { a[l] = x; a[l + 1] = y; if (d === 3) a[l + 2] = z; }
+        return new VectorCell(meta, cnt + d, shift, root, a, null);
+      }
+      if (fit) a.length = l + 1;
+      a[l] = x;
+      r = new VectorCell(meta, cnt + 1, shift, root, a, null);
+    } else r = vectorPushFull(meta, cnt, shift, root, tail, x);
+    return conjRest(n, r, y, z, args);
+  })(Object.prototype.__lookupGetter__);
   //@unit PersistentVectorValue.assoc effect: PersistentVectorValue when: assoc, assocOf, assocSite,
   //@ hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, makeVector, outOfBounds,
   //@ PersistentVectorValue, vectorAssoc, vectorConj, preservedMeta
@@ -6760,7 +6773,7 @@
   SubvecValue.prototype.cljs$core$IStack$_peek$arity$1$LKEY = builtinSlot(function (self) {
     return self.cnt$LKEY ? vectorNth(self, self.cnt$LKEY - 1, null) : null;
   });
-  //@unit SubvecValue.conjSlot effect: SubvecValue when: conj, conjOf, conjOwn, conjSite,
+  //@unit SubvecValue.conjSlot effect: SubvecValue when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: builtinSlot, kindHooks, makeVector, preserveMeta,
   //@ SubvecValue, vectorConj, preservedMeta
   SubvecValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
@@ -6846,7 +6859,7 @@
     const tail = self.tail$LKEY;
     return tail[1];
   });
-  //@unit MapEntryType.conjSlot effect: MapEntryType when: conj, conjOf, conjOwn, conjSite,
+  //@unit MapEntryType.conjSlot effect: MapEntryType when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: builtinSlot, makeVector, MapEntryType, vectorConj, preservedMeta
   MapEntryType.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
     return makeVector(null, vectorConj(self, item, preservedMeta(self)));
@@ -7650,10 +7663,10 @@
     const built = kindHooks.conjSet(self, self, item);
     return built === missing ? self : preserveMeta(self, built);
   });
-  //@unit PersistentHashSetValue.conjSlot effect: PersistentHashSetValue when: conj, conjOf,
+  //@unit PersistentHashSetValue.conjSlot effect: PersistentHashSetValue when: conj, conj2, conjOf,
   //@ conjOwn, conjSite, treeMapSeqConstructor requires: PersistentHashSetValue, setConjSlot
   PersistentHashSetValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = setConjSlot;
-  //@unit treeSetConstructor.conjSlot effect: treeSetConstructor when: conj, conjOf, conjOwn,
+  //@unit treeSetConstructor.conjSlot effect: treeSetConstructor when: conj, conj2, conjOf, conjOwn,
   //@ conjSite, treeMapSeqConstructor requires: setConjSlot, treeSetConstructor
   treeSetConstructor.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = setConjSlot;
   //@unit hashSetDisjoin requires: setDisjoin
@@ -7730,7 +7743,7 @@
     const q = self.slots$LKEY;
     return first(q !== undefined ? q.front : self);
   });
-  //@unit PersistentQueueValue.conjSlot effect: PersistentQueueValue when: conj, conjOf, conjOwn,
+  //@unit PersistentQueueValue.conjSlot effect: PersistentQueueValue when: conj, conj2, conjOf, conjOwn,
   //@ conjSite, treeMapSeqConstructor requires: builtinSlot, hostExt, kindHooks,
   //@ PersistentQueueValue, preserveMeta, slotFirst
   PersistentQueueValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
@@ -7759,11 +7772,11 @@
     }
     return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
   });
-  //@unit PersistentArrayMapValue.conjSlot effect: PersistentArrayMapValue when: conj, conjOf,
+  //@unit PersistentArrayMapValue.conjSlot effect: PersistentArrayMapValue when: conj, conj2, conjOf,
   //@ conjOwn, conjSite, treeMapSeqConstructor requires: builtinSlot, mapConjSlot,
   //@ PersistentArrayMapValue
   PersistentArrayMapValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) { return mapConjSlot(self, item); });
-  //@unit PersistentHashMapValue.conjSlot effect: PersistentHashMapValue when: conj, conjOf,
+  //@unit PersistentHashMapValue.conjSlot effect: PersistentHashMapValue when: conj, conj2, conjOf,
   //@ conjOwn, conjSite, treeMapSeqConstructor requires: builtinSlot, mapConjSlot,
   //@ PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) { return mapConjSlot(self, item); });
@@ -7797,7 +7810,7 @@
     }
     return mapConjSlot(self, item);
   }
-  //@unit treeMapConstructor.conjSlot effect: treeMapConstructor when: conj, conjOf, conjOwn,
+  //@unit treeMapConstructor.conjSlot effect: treeMapConstructor when: conj, conj2, conjOf, conjOwn,
   //@ conjSite, treeMapSeqConstructor requires: builtinSlot, treeMapConjSlot, treeMapConstructor
   treeMapConstructor.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(treeMapConjSlot);
 
@@ -8625,10 +8638,10 @@
   const listConjSlot = builtinSlot(function (self, item) {
     return preserveMeta(self, listCons(item, self));
   });
-  //@unit ListValue.conjSlot effect: ListValue when: conj, conjOf, conjOwn, conjSite,
+  //@unit ListValue.conjSlot effect: ListValue when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: listConjSlot, ListValue
   ListValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = listConjSlot;
-  //@unit EmptyListValue.conjSlot effect: EmptyListValue when: conj, conjOf, conjOwn, conjSite,
+  //@unit EmptyListValue.conjSlot effect: EmptyListValue when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: EmptyListValue, listConjSlot
   EmptyListValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = listConjSlot;
   //@unit listPopSlot requires: builtinSlot, count, rest
@@ -8898,9 +8911,9 @@
     ? value.cljs$core$ISeqable$_seq$arity$1$LKEY(value) : seq(value))(emptyList);
   //@unit peekSite requires: peek
   const peekSite = v => v == null ? null : v.cljs$core$IStack$_peek$arity$1$LKEY ? v.cljs$core$IStack$_peek$arity$1$LKEY(v) : peek(v);
-  //@unit conjSite requires: conj
+  //@unit conjSite requires: conj2
   const conjSite = (coll, item) => coll != null && coll.cljs$core$ICollection$_conj$arity$2$LKEY
-    ? coll.cljs$core$ICollection$_conj$arity$2$LKEY(coll, item) : conj(coll, item);
+    ? coll.cljs$core$ICollection$_conj$arity$2$LKEY(coll, item) : conj2(coll, item);
   //@unit assocSite requires: assoc
   const assocSite = (value, key, item) => value != null && value.cljs$core$IAssociative$_assoc$arity$3$LKEY
     ? value.cljs$core$IAssociative$_assoc$arity$3$LKEY(value, key, item) : assoc(value, key, item);

@@ -7938,6 +7938,242 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       assert.deepEqual(gotLog, wantLog, `${mode} specify-imeta receivers`);
       assert.equal(c.prStr(c.meta(got)), c.prStr(c.meta(want)), `${mode} specify-imeta meta`);
     }
+
+    // 3. Metadata & storage getter side effects, accessor trap order,
+    //    prototype field accessors, intermediate method changes, and externally
+    //    supplied Proxies (light-cljs-1268 BLOCKER 1 & follow-up checks).
+    {
+      const { rt, countCells } = loadFreshVec(demand, imetaOff), c = rt.core;
+      const proto = c.PersistentVector.prototype;
+      const conjKey = Object.getOwnPropertyNames(proto).find(k => k.includes('ICollection$_conj$arity$2'));
+      const origDesc = Object.getOwnPropertyDescriptor(proto, conjKey);
+      if (imetaOff) {
+        const probeBase = c.vector(1, 2);
+        const probe = countCells(() => c.conj(probeBase, 3, 4));
+        assert.equal(probe.vecCells, 1, `${mode} batching fast path active before getter tests`);
+      }
+
+      // 3a. BLOCKER 1: metadata getter on [1 2] installs prototype -conj returning [99 x]
+      //     (and same for cnt/shift/root/tail/sub storage getters and tail[0] element getter).
+      for (const field of ['meta$LKEY', 'sub$LKEY', 'cnt$LKEY', 'shift$LKEY', 'root$LKEY', 'tail$LKEY', 'tail[0]']) {
+        for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7]]) {
+          const install = (v, log) => {
+            if (field === 'tail[0]') {
+              const t = v.tail$LKEY.slice();
+              Object.defineProperty(t, 0, {
+                configurable: true, enumerable: true,
+                get() { log.push(field); proto[conjKey] = (_s, x) => c.vector(99, x); return 1; }
+              });
+              v.tail$LKEY = t;
+            } else {
+              const origVal = v[field];
+              Object.defineProperty(v, field, {
+                configurable: true, enumerable: true,
+                get() { log.push(field); proto[conjKey] = (_s, x) => c.vector(99, x); return origVal; }
+              });
+            }
+            return v;
+          };
+          const gotLog = [], wantLog = [];
+          let got, want;
+          const v1 = install(c.vector(1, 2), gotLog);
+          try { got = c.conj(v1, ...items); } finally { Object.defineProperty(proto, conjKey, origDesc); }
+          const v2 = install(c.vector(1, 2), wantLog);
+          try {
+            want = v2;
+            for (const x of items) want = c.conj(want, x);
+          } finally { Object.defineProperty(proto, conjKey, origDesc); }
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} ${field}-mutates-proto ${items.length}`);
+          assert.equal(c.prStr(got), c.prStr(c.vector(99, items[items.length - 1])), `${mode} ${field} must observe [99 last]`);
+          assert.deepEqual(gotLog, wantLog, `${mode} ${field} getter count`);
+        }
+      }
+
+      // 3b. Metadata getter installs a prototype *getter* on proto[conjKey] returning builtin,
+      //     or mutates v.tail$LKEY before step 1 reads it, or extends IMeta.
+      {
+        const gLog1 = [], gLog2 = [];
+        const installProtoGetter = (v, gLog) => Object.defineProperty(v, 'meta$LKEY', {
+          configurable: true,
+          get() {
+            Object.defineProperty(proto, conjKey, {
+              configurable: true,
+              get() { gLog.push(c.count(this)); return origDesc.value; }
+            });
+            return null;
+          }
+        });
+        let got, want;
+        try { got = c.conj(installProtoGetter(c.vector(1, 2), gLog1), 3, 4, 5); }
+        finally { Object.defineProperty(proto, conjKey, origDesc); }
+        try {
+          want = installProtoGetter(c.vector(1, 2), gLog2);
+          for (const x of [3, 4, 5]) want = c.conj(want, x);
+        } finally { Object.defineProperty(proto, conjKey, origDesc); }
+        assert.equal(c.prStr(got), c.prStr(want), `${mode} meta-installs-proto-getter`);
+        assert.deepEqual(gLog1, gLog2, `${mode} meta-installs-proto-getter log`);
+      }
+      {
+        const mutateTail = v => Object.defineProperty(v, 'meta$LKEY', {
+          configurable: true,
+          get() { v.tail$LKEY = [10, 20]; return null; }
+        });
+        const got = c.conj(mutateTail(c.vector(1, 2)), 3, 4);
+        const want = c.conj(c.conj(mutateTail(c.vector(1, 2)), 3), 4);
+        assert.equal(c.prStr(got), '[10 20 3 4]', `${mode} meta-mutates-tail`);
+        assert.equal(c.prStr(got), c.prStr(want), `${mode} meta-mutates-tail match`);
+      }
+      {
+        // Own data builtin -conj shadowing a custom proto[conjKey]: step 2 must hit custom proto[conjKey].
+        for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7]]) {
+          const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
+          Object.defineProperty(v1, conjKey, { configurable: true, writable: true, value: origDesc.value });
+          Object.defineProperty(v2, conjKey, { configurable: true, writable: true, value: origDesc.value });
+          proto[conjKey] = (_s, x) => c.vector(77, x);
+          let got, want;
+          try {
+            got = c.conj(v1, ...items);
+            want = v2;
+            for (const x of items) want = c.conj(want, x);
+          } finally { Object.defineProperty(proto, conjKey, origDesc); }
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} own-data-builtin-shadows-custom-proto ${items.length}`);
+        }
+      }
+
+      // 3c. Accessor trap order across meta/sub/cnt/shift/root/tail (normal and throwing tail).
+      for (const throwOnTail of [false, true]) {
+        const order1 = [], order2 = [];
+        const wrapAll = (v, log) => {
+          for (const [k, val] of [['meta$LKEY', null], ['sub$LKEY', undefined], ['cnt$LKEY', 2], ['shift$LKEY', 5], ['root$LKEY', []], ['tail$LKEY', [1, 2]]]) {
+            Object.defineProperty(v, k, {
+              configurable: true,
+              get() {
+                log.push(k);
+                if (throwOnTail && k === 'tail$LKEY') throw new Error('tail-order-boom');
+                return val;
+              }
+            });
+          }
+          return v;
+        };
+        let got = null, want = null, err1 = null, err2 = null;
+        try { got = c.conj(wrapAll(c.vector(1, 2), order1), 3, 4); } catch (e) { err1 = e.message; }
+        try { want = c.conj(c.conj(wrapAll(c.vector(1, 2), order2), 3), 4); } catch (e) { err2 = e.message; }
+        assert.equal(err1, err2, `${mode} trap-order throw=${throwOnTail} err`);
+        if (!err1) assert.equal(c.prStr(got), c.prStr(want), `${mode} trap-order val`);
+        assert.deepEqual(order1, order2, `${mode} trap-order throw=${throwOnTail} log`);
+      }
+
+      // 3d. Prototype sub$LKEY getter and meta$LKEY setter must match sequential conj.
+      {
+        const sLog1 = [], sLog2 = [];
+        let activeLog = sLog1;
+        Object.defineProperty(proto, 'sub$LKEY', {
+          configurable: true,
+          get() { activeLog.push(c.count(this)); return undefined; }
+        });
+        try {
+          const got = c.conj(c.vector(1, 2), 3, 4, 5);
+          activeLog = sLog2;
+          const want = c.conj(c.conj(c.conj(c.vector(1, 2), 3), 4), 5);
+          assert.equal(c.prStr(got), c.prStr(want), `${mode} proto-sub-getter val`);
+          assert.deepEqual(sLog1, sLog2, `${mode} proto-sub-getter log`);
+        } finally {
+          delete proto.sub$LKEY;
+        }
+      }
+
+      // 3e. Externally supplied Proxies: trap order, no spurious getPrototypeOf/gopd/has,
+      //     custom -conj via get trap, meta-trap mutating proto, undefined kind, Proxy tail, revoked Proxy.
+      for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7]]) {
+        // Transparent logging Proxy
+        const tLog1 = [], tLog2 = [];
+        const mkTransparent = log => new Proxy(c.vector(1, 2), {
+          get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); },
+          getPrototypeOf(t) { log.push('getPrototypeOf'); return Reflect.getPrototypeOf(t); },
+          getOwnPropertyDescriptor(t, k) { log.push('gopd:' + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+          has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); },
+        });
+        const gT = c.conj(mkTransparent(tLog1), ...items);
+        let wT = mkTransparent(tLog2);
+        for (const x of items) wT = c.conj(wT, x);
+        assert.equal(c.prStr(gT), c.prStr(wT), `${mode} proxy-transparent ${items.length}`);
+        if (!demand) assert.deepEqual(tLog1, tLog2, `${mode} proxy-transparent traps ${items.length}`);
+
+        // Throwing getPrototypeOf / getOwnPropertyDescriptor / has Proxy
+        const mkStrict = () => new Proxy(c.vector(1, 2), {
+          getPrototypeOf() { throw new Error('unexpected-getPrototypeOf'); },
+          getOwnPropertyDescriptor() { throw new Error('unexpected-gopd'); },
+          has() { throw new Error('unexpected-has'); },
+        });
+        const gS = c.conj(mkStrict(), ...items);
+        let wS = mkStrict();
+        for (const x of items) wS = c.conj(wS, x);
+        assert.equal(c.prStr(gS), c.prStr(wS), `${mode} proxy-throwing-meta-traps ${items.length}`);
+
+        // Proxy intercepting -conj
+        const cLog1 = [], cLog2 = [];
+        const mkConjProxy = log => new Proxy(c.vector(1, 2), {
+          get(t, k, r) {
+            log.push('get:' + String(k));
+            if (k === conjKey) return (_s, x) => c.vector(88, x);
+            return Reflect.get(t, k, r);
+          },
+          getPrototypeOf() { throw new Error('unexpected-getPrototypeOf'); },
+          getOwnPropertyDescriptor() { throw new Error('unexpected-gopd'); },
+        });
+        const gC = c.conj(mkConjProxy(cLog1), ...items);
+        let wC = mkConjProxy(cLog2);
+        for (const x of items) wC = c.conj(wC, x);
+        assert.equal(c.prStr(gC), c.prStr(wC), `${mode} proxy-custom-conj ${items.length}`);
+        if (!demand) assert.deepEqual(cLog1, cLog2, `${mode} proxy-custom-conj traps ${items.length}`);
+
+        // Proxy intercepting meta$LKEY to install proto -conj
+        const mkMetaMutProxy = () => new Proxy(c.vector(1, 2), {
+          get(t, k, r) {
+            if (k === 'meta$LKEY') proto[conjKey] = (_s, x) => c.vector(99, x);
+            return Reflect.get(t, k, r);
+          }
+        });
+        let gM, wM;
+        try { gM = c.conj(mkMetaMutProxy(), ...items); } finally { Object.defineProperty(proto, conjKey, origDesc); }
+        try {
+          wM = mkMetaMutProxy();
+          for (const x of items) wM = c.conj(wM, x);
+        } finally { Object.defineProperty(proto, conjKey, origDesc); }
+        assert.equal(c.prStr(gM), c.prStr(wM), `${mode} proxy-meta-mutates-proto ${items.length}`);
+
+        // Proxy wrapping tail array whose get trap on '0' mutates proto -conj
+        const mkTailProxy = () => {
+          const v = c.vector(1, 2);
+          v.tail$LKEY = new Proxy([1, 2], {
+            get(t, k, r) {
+              if (k === '0') proto[conjKey] = (_s, x) => c.vector(99, x);
+              return Reflect.get(t, k, r);
+            }
+          });
+          return v;
+        };
+        let gPT, wPT;
+        try { gPT = c.conj(mkTailProxy(), ...items); } finally { Object.defineProperty(proto, conjKey, origDesc); }
+        try {
+          wPT = mkTailProxy();
+          for (const x of items) wPT = c.conj(wPT, x);
+        } finally { Object.defineProperty(proto, conjKey, origDesc); }
+        assert.equal(c.prStr(gPT), c.prStr(wPT), `${mode} proxy-tail-mutates-proto ${items.length}`);
+      }
+      // Revoked Proxy throws TypeError matching sequential conj
+      {
+        const { proxy: rev1, revoke: revoke1 } = Proxy.revocable(c.vector(1, 2), {});
+        const { proxy: rev2, revoke: revoke2 } = Proxy.revocable(c.vector(1, 2), {});
+        revoke1(); revoke2();
+        let e1 = null, e2 = null;
+        try { c.conj(rev1, 3, 4); } catch (e) { e1 = e.name; }
+        try { c.conj(c.conj(rev2, 3), 4); } catch (e) { e2 = e.name; }
+        assert.equal(e1, 'TypeError', `${mode} revoked-proxy throws TypeError`);
+        assert.equal(e1, e2, `${mode} revoked-proxy err matches sequential`);
+      }
+    }
   }
   console.log('variadic_vector_conj_single_tail_copy');
 }
