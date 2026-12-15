@@ -1017,4 +1017,91 @@ mod tests {
             bound,
         );
     }
+
+    /// 8a. Single-use `let` `assoc-in` chain interleaved with unrelated bindings
+    /// on a fresh `nil` root (exercises `visit_let` chain linking, split-group
+    /// lowering, and late-escape rejection without per-binding suffix scans).
+    fn gen_let_assoc_in_intervening(n: usize, late_escape: bool) -> String {
+        let mut s = String::from("(defn run [x]\n  (let [m0 nil\n        u0 (+ x 1)\n");
+        for i in 0..n {
+            let _ = writeln!(
+                s,
+                "        m{} (assoc-in m{} [:a :b :k{}] u{i})",
+                i + 1,
+                i,
+                i
+            );
+            let _ = writeln!(s, "        u{} (+ u{i} {})", i + 1, (i % 7) + 1);
+        }
+        if late_escape {
+            let _ = writeln!(s, "        ] [m1 m{n} u{n}]))\n[(run 5) (run 11)]");
+        } else {
+            let _ = writeln!(s, "        ] [m{n} u{n}]))\n[(run 5) (run 11)]");
+        }
+        s
+    }
+
+    /// 8b. Many interleaved `assoc-in` chains inside one `let` (each on its own
+    /// fresh map literal, exercising Phase 1 `LocalId` linking and Phase 3
+    /// bounded intervening-purity prefix sums).
+    fn gen_let_assoc_in_many_interleaved_chains(chains: usize, late_impure: bool) -> String {
+        let mut s = String::from(
+            "(def sink (atom 0))\n(defn opaque [v] (swap! sink + v))\n(defn run [x]\n  (let [\n",
+        );
+        // Interleave chains in windows of 4 so groups overlap and span
+        // intervening bindings.
+        let mut c = 0usize;
+        while c < chains {
+            let end = (c + 4).min(chains);
+            for k in c..end {
+                let _ = writeln!(s, "        a{k}_0 {{:r{k} {{:s{k} {{:w {k}}}}}}}");
+            }
+            for k in c..end {
+                let _ = writeln!(s, "        a{k}_1 (assoc-in a{k}_0 [:r{k} :s{k} :x] x)");
+                let _ = writeln!(s, "        u{k} [x {k}]");
+            }
+            if late_impure && end == chains {
+                s.push_str("        _ (opaque x)\n");
+            }
+            for k in c..end {
+                let _ = writeln!(s, "        a{k}_2 (assoc-in a{k}_1 [:r{k} :s{k} :y] u{k})");
+            }
+            c = end;
+        }
+        s.push_str("        ] [");
+        for k in 0..chains {
+            let _ = write!(s, "a{k}_2 ");
+        }
+        s.push_str("]))\n[(run 3) (run 7)]\n");
+        s
+    }
+
+    #[test]
+    fn let_assoc_in_intervening_and_interleaved_chains_scale_near_linearly() {
+        let bound = NearLinearBound::default();
+        verify_shape_doubling(
+            "let_assoc_in_intervening_success",
+            &[16, 32, 64, 128],
+            |n| gen_let_assoc_in_intervening(n, false),
+            bound,
+        );
+        verify_shape_doubling(
+            "let_assoc_in_intervening_late_escape",
+            &[16, 32, 64, 128],
+            |n| gen_let_assoc_in_intervening(n, true),
+            bound,
+        );
+        verify_shape_doubling(
+            "let_assoc_in_many_interleaved_success",
+            &[16, 32, 64, 128],
+            |n| gen_let_assoc_in_many_interleaved_chains(n, false),
+            bound,
+        );
+        verify_shape_doubling(
+            "let_assoc_in_many_interleaved_late_impure",
+            &[16, 32, 64, 128],
+            |n| gen_let_assoc_in_many_interleaved_chains(n, true),
+            bound,
+        );
+    }
 }

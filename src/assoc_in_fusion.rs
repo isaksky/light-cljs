@@ -1,11 +1,13 @@
 //! Share ancestor reads and rebuilds across sibling `assoc-in` paths
-//! (`light-cljs-1273`, `collection-edit-fusion`).
+//! (`light-cljs-1273`, `light-cljs-1272`, `collection-edit-fusion`).
 //!
 //! Recognizes maximal nested `assoc-in` call chains (including those produced
-//! by `->`) and adjacent single-use `let` chains of `assoc-in`. Groups
-//! compatible non-empty literal scalar key paths into a compile-time prefix
-//! trie in `O(total path components)` time, reading and rebuilding shared
-//! ancestors once when statically proven safe and profitable.
+//! by `->`) and single-use `let` chains of `assoc-in` linked by indexed
+//! [`LocalId`] identities across multiple chains, single-use immutable aliases,
+//! and safe intervening bindings, optionally flowing into the `let` body.
+//! Groups compatible non-empty literal scalar key paths into a compile-time
+//! prefix trie in `O(total path components)` time, reading and rebuilding
+//! shared ancestors once when statically proven safe and profitable.
 //!
 //! Every rewrite is guardless (zero runtime guard helpers, zero backing-storage
 //! probes) and preserves exact evaluation order, exception timing, protocol
@@ -115,6 +117,11 @@ impl ProgramIndex {
         let mut stack = vec![(program.root, 0u32)];
         while let Some((id, frame)) = stack.pop() {
             if std::mem::replace(&mut visited[id.0], true) {
+                if let ExprKind::Local(local) = program.exprs[id.0].kind
+                    && let Some(count) = local_uses.get_mut(local.0)
+                {
+                    *count = count.saturating_add(1);
+                }
                 continue;
             }
             record_edit_visit(1);
@@ -194,14 +201,19 @@ impl ProgramIndex {
                         stack.push((*body, body_frame));
                     }
                 }
-                ExprKind::Fn { .. } => {
-                    let fn_frame = next_frame;
-                    next_frame = next_frame.saturating_add(1);
-                    visit_children(&program.exprs[id.0].kind, |child| {
-                        if !visited[child.0] {
-                            stack.push((child, fn_frame));
+                ExprKind::Fn { methods, .. } => {
+                    for method in methods {
+                        for &cap in &method.captures {
+                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
+                                *same = false;
+                            }
                         }
-                    });
+                        let fn_frame = next_frame;
+                        next_frame = next_frame.saturating_add(1);
+                        if !visited[method.body.0] {
+                            stack.push((method.body, fn_frame));
+                        }
+                    }
                 }
                 ExprKind::ExtendType {
                     target, methods, ..
@@ -210,6 +222,11 @@ impl ProgramIndex {
                         stack.push((*target, frame));
                     }
                     for (_, method) in methods {
+                        for &cap in &method.captures {
+                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
+                                *same = false;
+                            }
+                        }
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
                         if !visited[method.body.0] {
@@ -234,6 +251,11 @@ impl ProgramIndex {
                         stack.push((meta, frame));
                     }
                     for (_, method) in methods {
+                        for &cap in &method.captures {
+                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
+                                *same = false;
+                            }
+                        }
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
                         if !visited[method.body.0] {
@@ -250,6 +272,11 @@ impl ProgramIndex {
                         }
                     }
                     for (_, method) in methods {
+                        for &cap in &method.captures {
+                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
+                                *same = false;
+                            }
+                        }
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
                         if !visited[method.body.0] {
@@ -1027,8 +1054,22 @@ fn is_pure_value_expr(
                         && is_pure_value_expr(program, facts, index, val_expr, depth - 1)
                 })
         }
-        ExprKind::Call { .. } if depth > 0 => {
-            is_known_numeric_pure(program, facts, index, id, depth)
+        ExprKind::Call { callee, args } if depth > 0 => {
+            if matches!(
+                program.exprs[callee.0].kind,
+                ExprKind::CoreFn(CoreFnId::ArrayMap)
+            ) && !facts.replaced(CoreFnId::ArrayMap)
+                && args.len() % 2 == 0
+                && args.len() <= 16
+            {
+                let mut seen = HashSet::with_capacity(args.len() / 2);
+                args.as_chunks::<2>().0.iter().all(|&[key_expr, val_expr]| {
+                    extract_path_key(program, key_expr).is_some_and(|k| seen.insert(k))
+                        && is_pure_value_expr(program, facts, index, val_expr, depth - 1)
+                })
+            } else {
+                is_known_numeric_pure(program, facts, index, id, depth)
+            }
         }
         _ => false,
     }
@@ -1063,6 +1104,7 @@ struct GroupPlan {
     shared_ancestors: Vec<usize>,
     shared_leaf_parents: Vec<usize>,
     prov_is_nil: Vec<bool>,
+    any_may_be_pooled: bool,
     single_leaf_parent_only: bool,
     step_targets: Vec<StepTarget>,
 }
@@ -1227,6 +1269,7 @@ fn build_group_plan<'a>(
         shared_ancestors,
         shared_leaf_parents,
         prov_is_nil,
+        any_may_be_pooled,
         single_leaf_parent_only,
         step_targets,
     })
@@ -1387,14 +1430,15 @@ fn build_bottom_up_rebuild(
     rebuilt[0].expect("rebuilt root")
 }
 
-/// Lower one statically proven guardless [`GroupPlan`] onto `base_expr`.
-fn lower_plan(
+/// Lower one statically proven guardless [`GroupPlan`] onto `base_expr`,
+/// appending any helper bindings directly into `outer_bindings`.
+fn lower_plan_into(
     b: &mut Builder<'_>,
+    outer_bindings: &mut Vec<(LocalId, ExprId)>,
     base_expr: ExprId,
     steps: &[AssocInStep],
     plan: &GroupPlan,
 ) -> ExprId {
-    let mut outer_bindings: Vec<(LocalId, ExprId)> = Vec::new();
     let mut node_handles: Vec<Option<ValHandle>> = vec![None; plan.node_count];
 
     let root_handle = if matches!(b.program.exprs[base_expr.0].kind, ExprKind::Nil) {
@@ -1421,7 +1465,7 @@ fn lower_plan(
         }
     }
 
-    let body = if plan.single_leaf_parent_only {
+    if plan.single_leaf_parent_only {
         let lp = plan.shared_leaf_parents[0];
         let mut acc = if plan.prov_is_nil[lp] {
             b.push_val(ExprKind::Nil)
@@ -1460,54 +1504,87 @@ fn lower_plan(
 
         let mut child_results: Vec<Option<ValHandle>> = vec![None; plan.node_count];
         for (i, step) in steps.iter().enumerate() {
-            match &plan.step_targets[i] {
-                StepTarget::SharedLeafParent { lp, leaf_key_expr } => {
-                    let cur_expr = leaf_parent_cur[*lp].unwrap().to_expr(b);
-                    let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, step.val_expr);
-                    let loc = b.push_local("ai_lp");
-                    outer_bindings.push((loc, assoc_call));
-                    leaf_parent_cur[*lp] = Some(ValHandle::Local(loc));
-                }
-                StepTarget::DirectLeaf { leaf_u } => {
-                    let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
-                        ValHandle::Trivial(step.val_expr)
-                    } else {
-                        let v_loc = b.push_local("ai_v");
-                        outer_bindings.push((v_loc, step.val_expr));
-                        ValHandle::Local(v_loc)
-                    };
-                    child_results[*leaf_u] = Some(h);
-                }
-                StepTarget::Unshared {
-                    parent_sa,
-                    top_u,
-                    top_key_expr,
-                    suffix_nodes,
-                } => {
-                    let v_expr = if is_trivial_operand(b.program, b.index, step.val_expr) {
-                        b.clone_simple(step.val_expr)
-                    } else {
-                        let v_loc = b.push_local("ai_v");
-                        outer_bindings.push((v_loc, step.val_expr));
-                        b.local_ref(v_loc)
-                    };
-                    let top_val = if plan.prov_is_nil[*top_u] {
-                        b.push_val(ExprKind::Nil)
-                    } else {
-                        let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
-                        b.call_get(parent_expr, *top_key_expr)
-                    };
-                    let res = b.lower_unshared_suffix(plan, top_val, suffix_nodes, v_expr);
-                    let r_loc = b.push_local("ai_sub");
-                    outer_bindings.push((r_loc, res));
-                    child_results[*top_u] = Some(ValHandle::Local(r_loc));
-                }
-            }
+            emit_general_step(
+                b,
+                outer_bindings,
+                plan,
+                &node_handles,
+                &mut leaf_parent_cur,
+                &mut child_results,
+                i,
+                step,
+            );
         }
 
         build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results)
-    };
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn emit_general_step(
+    b: &mut Builder<'_>,
+    outer_bindings: &mut Vec<(LocalId, ExprId)>,
+    plan: &GroupPlan,
+    node_handles: &[Option<ValHandle>],
+    leaf_parent_cur: &mut [Option<ValHandle>],
+    child_results: &mut [Option<ValHandle>],
+    plan_step_idx: usize,
+    step: &AssocInStep,
+) {
+    match &plan.step_targets[plan_step_idx] {
+        StepTarget::SharedLeafParent { lp, leaf_key_expr } => {
+            let cur_expr = leaf_parent_cur[*lp].unwrap().to_expr(b);
+            let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, step.val_expr);
+            let loc = b.push_local("ai_lp");
+            outer_bindings.push((loc, assoc_call));
+            leaf_parent_cur[*lp] = Some(ValHandle::Local(loc));
+        }
+        StepTarget::DirectLeaf { leaf_u } => {
+            let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
+                ValHandle::Trivial(step.val_expr)
+            } else {
+                let v_loc = b.push_local("ai_v");
+                outer_bindings.push((v_loc, step.val_expr));
+                ValHandle::Local(v_loc)
+            };
+            child_results[*leaf_u] = Some(h);
+        }
+        StepTarget::Unshared {
+            parent_sa,
+            top_u,
+            top_key_expr,
+            suffix_nodes,
+        } => {
+            let v_expr = if is_trivial_operand(b.program, b.index, step.val_expr) {
+                b.clone_simple(step.val_expr)
+            } else {
+                let v_loc = b.push_local("ai_v");
+                outer_bindings.push((v_loc, step.val_expr));
+                b.local_ref(v_loc)
+            };
+            let top_val = if plan.prov_is_nil[*top_u] {
+                b.push_val(ExprKind::Nil)
+            } else {
+                let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
+                b.call_get(parent_expr, *top_key_expr)
+            };
+            let res = b.lower_unshared_suffix(plan, top_val, suffix_nodes, v_expr);
+            let r_loc = b.push_local("ai_sub");
+            outer_bindings.push((r_loc, res));
+            child_results[*top_u] = Some(ValHandle::Local(r_loc));
+        }
+    }
+}
+
+/// Lower one statically proven guardless [`GroupPlan`] onto `base_expr`.
+fn lower_plan(
+    b: &mut Builder<'_>,
+    base_expr: ExprId,
+    steps: &[AssocInStep],
+    plan: &GroupPlan,
+) -> ExprId {
+    let mut outer_bindings: Vec<(LocalId, ExprId)> = Vec::new();
+    let body = lower_plan_into(b, &mut outer_bindings, base_expr, steps, plan);
     if outer_bindings.is_empty() {
         body
     } else {
@@ -1515,6 +1592,145 @@ fn lower_plan(
             bindings: outer_bindings,
             body,
         })
+    }
+}
+
+/// Progressive lowering state for a guardless [`GroupPlan`] split across
+/// intervening `let` bindings so original evaluation order is preserved.
+struct ActiveGroupState {
+    node_handles: Vec<Option<ValHandle>>,
+    leaf_parent_cur: Vec<Option<ValHandle>>,
+    child_results: Vec<Option<ValHandle>>,
+}
+
+impl ActiveGroupState {
+    fn init(
+        b: &mut Builder<'_>,
+        outer_bindings: &mut Vec<(LocalId, ExprId)>,
+        base_expr: ExprId,
+        plan: &GroupPlan,
+    ) -> Self {
+        let mut node_handles: Vec<Option<ValHandle>> = vec![None; plan.node_count];
+        let root_handle = if matches!(b.program.exprs[base_expr.0].kind, ExprKind::Nil) {
+            ValHandle::Nil
+        } else if is_trivial_operand(b.program, b.index, base_expr) {
+            ValHandle::Trivial(base_expr)
+        } else {
+            let m0 = b.push_local("ai_root");
+            outer_bindings.push((m0, base_expr));
+            ValHandle::Local(m0)
+        };
+        node_handles[0] = Some(root_handle);
+
+        for &u in plan.shared_ancestors.iter().skip(1) {
+            if plan.prov_is_nil[u] {
+                node_handles[u] = Some(ValHandle::Nil);
+            } else {
+                let p = plan.node_parents[u].unwrap();
+                let parent_expr = node_handles[p].unwrap().to_expr(b);
+                let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[u].unwrap());
+                let loc = b.push_local("ai_anc");
+                outer_bindings.push((loc, get_call));
+                node_handles[u] = Some(ValHandle::Local(loc));
+            }
+        }
+
+        let mut leaf_parent_cur: Vec<Option<ValHandle>> = vec![None; plan.node_count];
+        if !plan.single_leaf_parent_only {
+            for &lp in &plan.shared_leaf_parents {
+                if plan.prov_is_nil[lp] {
+                    leaf_parent_cur[lp] = Some(ValHandle::Nil);
+                } else {
+                    let p = plan.node_parents[lp].unwrap();
+                    let parent_expr = node_handles[p].unwrap().to_expr(b);
+                    let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap());
+                    let loc = b.push_local("ai_lp");
+                    outer_bindings.push((loc, get_call));
+                    leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
+                }
+            }
+        }
+
+        Self {
+            node_handles,
+            leaf_parent_cur,
+            child_results: vec![None; plan.node_count],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_site(
+        &mut self,
+        b: &mut Builder<'_>,
+        outer_bindings: &mut Vec<(LocalId, ExprId)>,
+        plan: &GroupPlan,
+        steps: &[AssocInStep],
+        site_plan_range: std::ops::Range<usize>,
+        is_first_site: bool,
+        is_final_site: bool,
+    ) -> Option<ExprId> {
+        if plan.single_leaf_parent_only {
+            let lp = plan.shared_leaf_parents[0];
+            let mut acc = if is_first_site {
+                if plan.prov_is_nil[lp] {
+                    b.push_val(ExprKind::Nil)
+                } else {
+                    let p = plan.node_parents[lp].unwrap();
+                    let parent_expr = self.node_handles[p].unwrap().to_expr(b);
+                    b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
+                }
+            } else {
+                self.leaf_parent_cur[lp].unwrap().to_expr(b)
+            };
+            for step_idx in site_plan_range {
+                let plan_step_idx = step_idx - plan.range.start;
+                let StepTarget::SharedLeafParent { leaf_key_expr, .. } =
+                    plan.step_targets[plan_step_idx]
+                else {
+                    unreachable!();
+                };
+                acc = b.call_assoc(acc, leaf_key_expr, steps[step_idx].val_expr);
+            }
+            if is_final_site {
+                let mut cur_child = acc;
+                for &u in plan.shared_ancestors.iter().rev() {
+                    let (key_expr, _) = plan.children_order[u][0];
+                    let anc = self.node_handles[u].unwrap().to_expr(b);
+                    cur_child = b.call_assoc(anc, key_expr, cur_child);
+                }
+                Some(cur_child)
+            } else {
+                let loc = b.push_local("ai_lp");
+                outer_bindings.push((loc, acc));
+                self.leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
+                None
+            }
+        } else {
+            for step_idx in site_plan_range {
+                let plan_step_idx = step_idx - plan.range.start;
+                emit_general_step(
+                    b,
+                    outer_bindings,
+                    plan,
+                    &self.node_handles,
+                    &mut self.leaf_parent_cur,
+                    &mut self.child_results,
+                    plan_step_idx,
+                    &steps[step_idx],
+                );
+            }
+            if is_final_site {
+                Some(build_bottom_up_rebuild(
+                    b,
+                    plan,
+                    &self.node_handles,
+                    &self.leaf_parent_cur,
+                    &self.child_results,
+                ))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1810,126 +2026,482 @@ impl<'a> Rewriter<'a> {
             ExprKind::Let { bindings, body } => (bindings.clone(), *body),
             _ => unreachable!(),
         };
+        let binding_count = bindings.len();
+        record_edit_copied_or_traversed(binding_count);
 
-        let mut new_bindings: Vec<(LocalId, ExprId)> = Vec::with_capacity(bindings.len());
-        let mut changed = false;
-        let mut absorbed_body = false;
-        let mut i = 0usize;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum SitePos {
+            Binding(usize),
+            Body,
+        }
+        impl SitePos {
+            #[inline]
+            fn index(self, binding_count: usize) -> usize {
+                match self {
+                    SitePos::Binding(idx) => idx,
+                    SitePos::Body => binding_count,
+                }
+            }
+        }
 
-        while i < bindings.len() {
-            let (first_local, first_init) = bindings[i];
-            let Some((base_expr, mut steps)) = unwind_nested_assoc_in(self.program, first_init)
-            else {
-                self.visit(first_init);
-                new_bindings.push((first_local, first_init));
-                i += 1;
-                continue;
-            };
+        struct ChainSite {
+            pos: SitePos,
+            bound_local: Option<LocalId>,
+            step_range: std::ops::Range<usize>,
+            orig_expr: ExprId,
+            incoming_aliases: Vec<usize>,
+        }
 
-            for step in &steps {
+        struct LetChain {
+            base_expr: ExprId,
+            steps: Vec<AssocInStep>,
+            sites: Vec<ChainSite>,
+            pending_aliases: Vec<usize>,
+        }
+
+        // Phase 1: Single linear pass over `bindings` + `body` using indexed
+        // `LocalId` identities to link multiple chains across single-use
+        // immutable bindings, single-use aliases, and arbitrary intervening
+        // bindings without scanning remaining expressions.
+        let mut chains: Vec<LetChain> = Vec::new();
+        let mut tail_to_chain: HashMap<LocalId, usize> = HashMap::new();
+        let mut non_chain_inits: Vec<ExprId> = Vec::new();
+
+        for (idx, &(local, init)) in bindings.iter().enumerate() {
+            if let Some((site_base, site_steps)) = unwind_nested_assoc_in(self.program, init) {
+                for step in &site_steps {
+                    if step.call_id.0 < self.orig_expr_len {
+                        self.visited[step.call_id.0] = true;
+                    }
+                }
+                let linked_chain =
+                    if let ExprKind::Local(src_local) = self.program.exprs[site_base.0].kind {
+                        record_edit_use_lookup(1);
+                        tail_to_chain.remove(&src_local)
+                    } else {
+                        None
+                    };
+                let chain_id = if let Some(cid) = linked_chain {
+                    let chain = &mut chains[cid];
+                    let start = chain.steps.len();
+                    chain.steps.extend(site_steps);
+                    let end = chain.steps.len();
+                    let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
+                    chain.sites.push(ChainSite {
+                        pos: SitePos::Binding(idx),
+                        bound_local: Some(local),
+                        step_range: start..end,
+                        orig_expr: init,
+                        incoming_aliases,
+                    });
+                    cid
+                } else {
+                    let len = site_steps.len();
+                    let cid = chains.len();
+                    chains.push(LetChain {
+                        base_expr: site_base,
+                        steps: site_steps,
+                        sites: vec![ChainSite {
+                            pos: SitePos::Binding(idx),
+                            bound_local: Some(local),
+                            step_range: 0..len,
+                            orig_expr: init,
+                            incoming_aliases: Vec::new(),
+                        }],
+                        pending_aliases: Vec::new(),
+                    });
+                    cid
+                };
+                if self.index.is_single_use_immutable_let(local) {
+                    tail_to_chain.insert(local, chain_id);
+                }
+            } else if let ExprKind::Local(src_local) = self.program.exprs[init.0].kind
+                && !tail_to_chain.is_empty()
+                && let Some(cid) = {
+                    record_edit_use_lookup(1);
+                    tail_to_chain.remove(&src_local)
+                }
+            {
+                if self.index.is_single_use_immutable_let(local) {
+                    chains[cid].pending_aliases.push(idx);
+                    tail_to_chain.insert(local, cid);
+                }
+                non_chain_inits.push(init);
+            } else {
+                non_chain_inits.push(init);
+            }
+        }
+
+        let mut body_in_chain = false;
+        if !tail_to_chain.is_empty()
+            && let Some((body_base, body_steps)) = unwind_nested_assoc_in(self.program, body)
+            && let ExprKind::Local(src_local) = self.program.exprs[body_base.0].kind
+            && let Some(cid) = {
+                record_edit_use_lookup(1);
+                tail_to_chain.remove(&src_local)
+            }
+        {
+            for step in &body_steps {
                 if step.call_id.0 < self.orig_expr_len {
                     self.visited[step.call_id.0] = true;
                 }
             }
+            let chain = &mut chains[cid];
+            let start = chain.steps.len();
+            chain.steps.extend(body_steps);
+            let end = chain.steps.len();
+            let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
+            chain.sites.push(ChainSite {
+                pos: SitePos::Body,
+                bound_local: None,
+                step_range: start..end,
+                orig_expr: body,
+                incoming_aliases,
+            });
+            body_in_chain = true;
+        }
 
-            // Extend across adjacent single-use `let` bindings.
-            let mut end = i + 1;
-            let mut prev_local = first_local;
-            while end < bindings.len() && self.index.is_single_use_immutable_let(prev_local) {
-                let (next_local, next_init) = bindings[end];
-                let Some((next_base, next_steps)) = unwind_nested_assoc_in(self.program, next_init)
-                else {
-                    break;
-                };
-                if !matches!(
-                    self.program.exprs[next_base.0].kind,
-                    ExprKind::Local(l) if l == prev_local
-                ) {
-                    break;
-                }
-                for step in &next_steps {
-                    if step.call_id.0 < self.orig_expr_len {
-                        self.visited[step.call_id.0] = true;
-                    }
-                }
-                steps.extend(next_steps);
-                prev_local = next_local;
-                end += 1;
-            }
-
-            // Also check if the last binding flows directly into `body`.
-            let mut absorbs_body_here = false;
-            if end == bindings.len()
-                && self.index.is_single_use_immutable_let(prev_local)
-                && let Some((body_base, body_steps)) = unwind_nested_assoc_in(self.program, body)
-                && matches!(
-                    self.program.exprs[body_base.0].kind,
-                    ExprKind::Local(l) if l == prev_local
-                )
-            {
-                for step in &body_steps {
-                    if step.call_id.0 < self.orig_expr_len {
-                        self.visited[step.call_id.0] = true;
-                    }
-                }
-                steps.extend(body_steps);
-                absorbs_body_here = true;
-            }
-
-            self.visit(base_expr);
-            for step in &steps {
+        // Visit all sub-expressions in source/chain structure so inner rewrites
+        // complete before outer planning and lowering.
+        for init in non_chain_inits {
+            self.visit(init);
+        }
+        for chain in &chains {
+            self.visit(chain.base_expr);
+            for step in &chain.steps {
                 self.visit(step.path_expr);
                 self.visit(step.val_expr);
             }
-
-            let anchor = if absorbs_body_here {
-                body
-            } else {
-                bindings[end - 1].1
-            };
-
-            if let Some((rewritten, groups)) = rewrite_chain(
-                self.program,
-                self.facts,
-                self.index,
-                base_expr,
-                &steps,
-                anchor,
-            ) {
-                self.rewritten_groups += groups;
-                changed = true;
-                if absorbs_body_here {
-                    body = rewritten;
-                    absorbed_body = true;
-                } else {
-                    new_bindings.push((prev_local, rewritten));
-                }
-            } else {
-                for &(l, init) in &bindings[i..end] {
-                    new_bindings.push((l, init));
-                }
-                if absorbs_body_here {
-                    absorbed_body = true;
-                }
-            }
-
-            i = end;
         }
-
-        if !absorbed_body {
+        if !body_in_chain {
             self.visit(body);
         }
 
-        if changed {
-            if new_bindings.is_empty() {
-                let body_kind = self.program.exprs[body.0].kind.clone();
-                self.program.exprs[id.0].kind = body_kind;
-            } else {
-                self.program.exprs[id.0].kind = ExprKind::Let {
-                    bindings: new_bindings,
-                    body,
-                };
+        // Phase 2: Plan each candidate chain with >= 2 steps.
+        struct PlannedLetGroup {
+            chain_id: usize,
+            plan: Box<GroupPlan>,
+            s_start: usize,
+            s_end: usize,
+            first_pos: usize,
+            last_pos: usize,
+            is_contiguous: bool,
+            accepted: bool,
+        }
+
+        let mut planned_groups: Vec<PlannedLetGroup> = Vec::new();
+        for (chain_id, chain) in chains.iter().enumerate() {
+            if chain.steps.len() < 2 {
+                continue;
             }
+            let (segments, count) = plan_chain(
+                self.program,
+                self.facts,
+                self.index,
+                chain.base_expr,
+                &chain.steps,
+            );
+            if count == 0 {
+                continue;
+            }
+            let mut site_cursor = 0usize;
+            for seg in segments {
+                let PlannedSegment::SharedGroup(plan) = seg else {
+                    continue;
+                };
+                // Currently `plan_chain` only proves groups starting at step 0.
+                if plan.range.start != 0 {
+                    continue;
+                }
+                while site_cursor < chain.sites.len()
+                    && chain.sites[site_cursor].step_range.end <= plan.range.start
+                {
+                    site_cursor += 1;
+                }
+                let s_start = site_cursor;
+                let mut s_end = s_start;
+                while s_end + 1 < chain.sites.len()
+                    && chain.sites[s_end].step_range.end < plan.range.end
+                {
+                    s_end += 1;
+                }
+                let first_pos = chain.sites[s_start].pos.index(binding_count);
+                let last_pos = chain.sites[s_end].pos.index(binding_count);
+                let absorbed_aliases: usize = chain.sites[(s_start + 1)..=s_end]
+                    .iter()
+                    .map(|s| s.incoming_aliases.len())
+                    .sum();
+                let between = last_pos.saturating_sub(first_pos + 1);
+                let internal_sites = s_end.saturating_sub(s_start + 1);
+                let is_contiguous = between == internal_sites + absorbed_aliases;
+                planned_groups.push(PlannedLetGroup {
+                    chain_id,
+                    plan,
+                    s_start,
+                    s_end,
+                    first_pos,
+                    last_pos,
+                    is_contiguous,
+                    accepted: true,
+                });
+            }
+        }
+
+        if planned_groups.is_empty() {
+            return;
+        }
+
+        // Phase 3: For any non-contiguous group whose provenance may be
+        // constant-pooled, verify in O(bindings.len()) prefix-sum passes
+        // (bounded at 3 passes) that every intervening binding strictly
+        // between `first_pos` and `last_pos` is pure (either intrinsically
+        // pure or a pure-operand full site of another surviving group).
+        let needs_intervening_purity = planned_groups
+            .iter()
+            .any(|g| !g.is_contiguous && g.plan.any_may_be_pooled);
+        if needs_intervening_purity {
+            record_edit_copied_or_traversed(binding_count);
+            let intrinsically_pure: Vec<bool> = bindings
+                .iter()
+                .map(|&(_, init)| is_pure_value_expr(self.program, self.facts, self.index, init, 4))
+                .collect();
+
+            let mut site_in_pure_group = vec![false; binding_count];
+            let mut prefix = vec![0usize; binding_count + 1];
+
+            for pass in 0..3 {
+                record_edit_copied_or_traversed(binding_count);
+                if pass < 2 {
+                    site_in_pure_group.fill(false);
+                    for g in &planned_groups {
+                        if !g.accepted {
+                            continue;
+                        }
+                        let chain = &chains[g.chain_id];
+                        for site in &chain.sites[g.s_start..=g.s_end] {
+                            let SitePos::Binding(bidx) = site.pos else {
+                                continue;
+                            };
+                            if site.step_range.start >= g.plan.range.start
+                                && site.step_range.end <= g.plan.range.end
+                                && chain.steps[site.step_range.clone()].iter().all(|s| {
+                                    is_pure_value_expr(
+                                        self.program,
+                                        self.facts,
+                                        self.index,
+                                        s.val_expr,
+                                        4,
+                                    )
+                                })
+                            {
+                                site_in_pure_group[bidx] = true;
+                            }
+                        }
+                    }
+                    prefix[0] = 0;
+                    for k in 0..binding_count {
+                        let impure = usize::from(!intrinsically_pure[k] && !site_in_pure_group[k]);
+                        prefix[k + 1] = prefix[k] + impure;
+                    }
+                } else {
+                    // Pass 3 fallback: require all external intervening bindings
+                    // to be intrinsically pure, excluding the group's own
+                    // intermediate sites in O(1).
+                    prefix[0] = 0;
+                    for k in 0..binding_count {
+                        prefix[k + 1] = prefix[k] + usize::from(!intrinsically_pure[k]);
+                    }
+                }
+
+                let mut rejected_any = false;
+                for g in &mut planned_groups {
+                    if !g.accepted || g.is_contiguous || !g.plan.any_may_be_pooled {
+                        continue;
+                    }
+                    let span_start = (g.first_pos + 1).min(binding_count);
+                    let span_end = g.last_pos.min(binding_count);
+                    let raw_impure = prefix[span_end] - prefix[span_start];
+                    let external_impure = if pass < 2 {
+                        raw_impure
+                    } else {
+                        let own_internal_sites = g.s_end.saturating_sub(g.s_start + 1);
+                        raw_impure.saturating_sub(own_internal_sites)
+                    };
+                    if external_impure > 0 {
+                        g.accepted = false;
+                        rejected_any = true;
+                    }
+                }
+                if !rejected_any {
+                    break;
+                }
+            }
+        }
+
+        let accepted_count = planned_groups.iter().filter(|g| g.accepted).count();
+        if accepted_count == 0 {
+            return;
+        }
+
+        // Phase 4: Emit the rewritten `let` in one linear pass over `0..=B`,
+        // preserving exact source evaluation order for all intervening bindings
+        // and all surviving groups.
+        #[derive(Clone, Copy)]
+        enum PosAction {
+            Keep,
+            Skip,
+            ContiguousGroup(usize),
+            SplitGroupSite { group_id: usize, site_idx: usize },
+        }
+
+        let mut pos_actions = vec![PosAction::Keep; binding_count + 1];
+        for (group_id, g) in planned_groups.iter().enumerate() {
+            if !g.accepted {
+                continue;
+            }
+            let chain = &chains[g.chain_id];
+            for site in &chain.sites[(g.s_start + 1)..=g.s_end] {
+                for &alias_idx in &site.incoming_aliases {
+                    pos_actions[alias_idx] = PosAction::Skip;
+                }
+            }
+            if g.is_contiguous {
+                for site in &chain.sites[g.s_start..g.s_end] {
+                    pos_actions[site.pos.index(binding_count)] = PosAction::Skip;
+                }
+                pos_actions[chain.sites[g.s_end].pos.index(binding_count)] =
+                    PosAction::ContiguousGroup(group_id);
+            } else {
+                for s in g.s_start..=g.s_end {
+                    pos_actions[chain.sites[s].pos.index(binding_count)] =
+                        PosAction::SplitGroupSite {
+                            group_id,
+                            site_idx: s,
+                        };
+                }
+            }
+        }
+
+        let mut active_states: Vec<Option<ActiveGroupState>> =
+            (0..planned_groups.len()).map(|_| None).collect();
+        let mut new_bindings: Vec<(LocalId, ExprId)> = Vec::with_capacity(binding_count);
+
+        for (pos, action) in pos_actions.into_iter().enumerate() {
+            match action {
+                PosAction::Keep => {
+                    if pos < binding_count {
+                        new_bindings.push(bindings[pos]);
+                    }
+                }
+                PosAction::Skip => {}
+                PosAction::ContiguousGroup(group_id) => {
+                    let g = &planned_groups[group_id];
+                    let chain = &chains[g.chain_id];
+                    let end_site = &chain.sites[g.s_end];
+                    let (span, source_index, compile_half) = {
+                        let expr = &self.program.exprs[end_site.orig_expr.0];
+                        (expr.span.clone(), expr.source_index, expr.compile_half)
+                    };
+                    let mut b = Builder {
+                        program: self.program,
+                        index: self.index,
+                        span,
+                        source_index,
+                        compile_half,
+                    };
+                    let mut acc = lower_plan_into(
+                        &mut b,
+                        &mut new_bindings,
+                        chain.base_expr,
+                        &chain.steps[g.plan.range.clone()],
+                        &g.plan,
+                    );
+                    if end_site.step_range.end > g.plan.range.end {
+                        for step in &chain.steps[g.plan.range.end..end_site.step_range.end] {
+                            acc = b.call_assoc_in(acc, step.path_expr, step.val_expr);
+                        }
+                    }
+                    if let Some(bound_local) = end_site.bound_local {
+                        new_bindings.push((bound_local, acc));
+                    } else {
+                        body = acc;
+                    }
+                }
+                PosAction::SplitGroupSite { group_id, site_idx } => {
+                    let g = &planned_groups[group_id];
+                    let chain = &chains[g.chain_id];
+                    let site = &chain.sites[site_idx];
+                    let (span, source_index, compile_half) = {
+                        let expr = &self.program.exprs[site.orig_expr.0];
+                        (expr.span.clone(), expr.source_index, expr.compile_half)
+                    };
+                    let mut b = Builder {
+                        program: self.program,
+                        index: self.index,
+                        span,
+                        source_index,
+                        compile_half,
+                    };
+                    let is_first = site_idx == g.s_start;
+                    let is_final = site_idx == g.s_end;
+                    if is_first {
+                        active_states[group_id] = Some(ActiveGroupState::init(
+                            &mut b,
+                            &mut new_bindings,
+                            chain.base_expr,
+                            &g.plan,
+                        ));
+                    }
+                    let step_lo = site.step_range.start.max(g.plan.range.start);
+                    let step_hi = site.step_range.end.min(g.plan.range.end);
+                    let state = active_states[group_id]
+                        .as_mut()
+                        .expect("split group state initialized at first site");
+                    if let Some(mut acc) = state.emit_site(
+                        &mut b,
+                        &mut new_bindings,
+                        &g.plan,
+                        &chain.steps,
+                        step_lo..step_hi,
+                        is_first,
+                        is_final,
+                    ) {
+                        if site.step_range.end > g.plan.range.end {
+                            for step in &chain.steps[g.plan.range.end..site.step_range.end] {
+                                acc = b.call_assoc_in(acc, step.path_expr, step.val_expr);
+                            }
+                        }
+                        if let Some(bound_local) = site.bound_local {
+                            new_bindings.push((bound_local, acc));
+                        } else {
+                            body = acc;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fold trivial trailing `(let [... r expr] r)` when `r` is a single-use
+        // immutable binding so adjacent `let` chains emit the same compact form
+        // as nested `->` calls.
+        if let ExprKind::Local(body_local) = self.program.exprs[body.0].kind
+            && let Some(&(last_local, last_init)) = new_bindings.last()
+            && last_local == body_local
+            && self.index.is_single_use_immutable_let(last_local)
+        {
+            new_bindings.pop();
+            body = last_init;
+        }
+
+        self.rewritten_groups += accepted_count;
+        if new_bindings.is_empty() {
+            let body_kind = self.program.exprs[body.0].kind.clone();
+            self.program.exprs[id.0].kind = body_kind;
+        } else {
+            self.program.exprs[id.0].kind = ExprKind::Let {
+                bindings: new_bindings,
+                body,
+            };
         }
     }
 }
@@ -2126,5 +2698,313 @@ mod tests {
                 "unsupported/unproven case should retain original assoc-in:\n{source}\n{js}"
             );
         }
+    }
+
+    fn emit_advanced_minified(source: &str) -> String {
+        let mut host = MacroHost::new();
+        let forms = parse(source).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+        let program = analyze_with_macros(source, &forms, &mut host)
+            .unwrap_or_else(|e| panic!("analyze failed: {e:?}"));
+        let opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+        prepare_application(&program, opts).emit_js()
+    }
+
+    #[test]
+    fn single_use_let_chain_with_intervening_bindings_fuses_and_saves_copies() {
+        // Pure intervening bindings on a fresh map literal, ending in a binding.
+        let js_lit_binding = emit_advanced_readable(
+            r#"(defn update-let [x y z]
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] x)
+                       u1 [x y]
+                       m2 (assoc-in m1 [:a :b :y] y)
+                       u2 {:tag z}
+                       m3 (assoc-in m2 [:a :b :z] z)
+                       u3 [u1 u2]]
+                   [m3 u3]))
+               [(update-let 1 2 3) (update-let 4 5 6)]"#,
+        );
+        assert!(
+            !js_lit_binding.contains("rt$assocIn("),
+            "expected let chain ending in binding to fuse:\n{js_lit_binding}"
+        );
+        assert_eq!(count_substr(&js_lit_binding, "rt$assocSite("), 5);
+
+        // Pure intervening bindings on a fresh map literal, ending in `body`.
+        let js_lit_body = emit_advanced_readable(
+            r#"(defn update-let-body [x y z]
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] x)
+                       u1 y
+                       m2 (assoc-in m1 [:a :b :y] u1)
+                       u2 z]
+                   (assoc-in m2 [:a :b :z] u2)))
+               [(update-let-body 1 2 3) (update-let-body 4 5 6)]"#,
+        );
+        assert!(
+            !js_lit_body.contains("rt$assocIn("),
+            "expected let chain ending in body to fuse:\n{js_lit_body}"
+        );
+        assert_eq!(count_substr(&js_lit_body, "rt$assocSite("), 5);
+
+        // Effectful & throwing intervening bindings on unpooled `(array-map ...)` and `nil`.
+        let js_unpooled = emit_advanced_readable(
+            r#"(def log (atom []))
+               (defn eff [tag v] (swap! log conj tag) v)
+               (defn run-amap [boom?]
+                 (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                       m1 (assoc-in m0 [:a :b :x] (eff :e1 1))
+                       u1 (if boom? (throw (ex-info "inter-boom" {})) (eff :inter1 10))
+                       m2 (assoc-in m1 [:a :b :y] (eff :e2 u1))
+                       u2 (eff :inter2 20)]
+                   (assoc-in m2 [:a :b :z] (eff :e3 u2))))
+               [(run-amap false) (run-amap true)]"#,
+        );
+        assert!(
+            !js_unpooled.contains("rt$assocIn("),
+            "expected unpooled let chain with throwing intervening binding to fuse:\n{js_unpooled}"
+        );
+        assert_eq!(count_substr(&js_unpooled, "rt$assocSite("), 5);
+    }
+
+    #[test]
+    fn multiple_interleaved_chains_in_one_let_fuse_independently() {
+        let js_lit = emit_advanced_readable(
+            r#"(defn two-lit-chains [x y p q]
+                 (let [a0 {:a {:b {:w 0}}}
+                       b0 {:p {:q {:r 1}}}
+                       a1 (assoc-in a0 [:a :b :x] x)
+                       b1 (assoc-in b0 [:p :q :u] p)
+                       a2 (assoc-in a1 [:a :b :y] y)
+                       b2 (assoc-in b1 [:p :q :v] q)]
+                   [a2 b2]))
+               [(two-lit-chains 1 2 3 4) (two-lit-chains 5 6 7 8)]"#,
+        );
+        assert!(
+            !js_lit.contains("rt$assocIn("),
+            "expected both interleaved literal chains to fuse:\n{js_lit}"
+        );
+        // 2 leaf assocs + 2 ancestor assocs per chain = 4 * 2 = 8 (down from 12).
+        assert_eq!(count_substr(&js_lit, "rt$assocSite("), 8);
+
+        let js_eff = emit_advanced_readable(
+            r#"(def log (atom []))
+               (defn eff [tag v] (swap! log conj tag) v)
+               (defn two-eff-chains [x]
+                 (let [a0 (array-map :a (array-map :b (array-map :w 0)))
+                       b0 nil
+                       a1 (assoc-in a0 [:a :b :x] (eff :a1 x))
+                       b1 (assoc-in b0 [:p :q :u] (eff :b1 10))
+                       mid (eff :mid 99)
+                       a2 (assoc-in a1 [:a :b :y] (eff :a2 mid))
+                       b2 (assoc-in b1 [:p :q :v] (eff :b2 mid))]
+                   [a2 b2]))
+               [(two-eff-chains 1) (two-eff-chains 2)]"#,
+        );
+        assert!(
+            !js_eff.contains("rt$assocIn("),
+            "expected both interleaved effectful unpooled chains to fuse:\n{js_eff}"
+        );
+        assert_eq!(count_substr(&js_eff, "rt$assocSite("), 8);
+    }
+
+    #[test]
+    fn shadowing_and_single_use_aliases_link_by_indexed_local_id() {
+        // Repeated same-name `m` shadowing across intervening bindings and inner `let` shadow.
+        let js_shadow = emit_advanced_readable(
+            r#"(defn shadow-chain [x y z]
+                 (let [m {:a {:b {:w 0}}}
+                       m (assoc-in m [:a :b :x] x)
+                       u (let [m 999] [m y])
+                       m (assoc-in m [:a :b :y] y)
+                       m (assoc-in m [:a :b :z] z)]
+                   [m u]))
+               [(shadow-chain 1 2 3) (shadow-chain 4 5 6)]"#,
+        );
+        assert!(
+            !js_shadow.contains("rt$assocIn("),
+            "expected same-name shadowed let chain to fuse:\n{js_shadow}"
+        );
+        assert_eq!(count_substr(&js_shadow, "rt$assocSite("), 5);
+
+        // Single-use immutable alias forwarding `m1 -> alias -> m2`.
+        let js_alias = emit_advanced_readable(
+            r#"(defn alias-chain [x y z]
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] x)
+                       a1 m1
+                       m2 (assoc-in a1 [:a :b :y] y)
+                       a2 m2]
+                   (assoc-in a2 [:a :b :z] z)))
+               [(alias-chain 1 2 3) (alias-chain 4 5 6)]"#,
+        );
+        assert!(
+            !js_alias.contains("rt$assocIn("),
+            "expected single-use alias let chain to fuse:\n{js_alias}"
+        );
+        assert_eq!(count_substr(&js_alias, "rt$assocSite("), 5);
+
+        // Unrelated rebinding shadowing `m` must NOT link across the fresh binding.
+        let js_rebind = emit_advanced_readable(
+            r#"(defn rebind-shadow []
+                 (let [m (array-map :a (array-map :b (array-map :w 0)))
+                       m (assoc-in m [:a :b :x] 1)
+                       m (array-map :a (array-map :b (array-map :w 9)))
+                       m (assoc-in m [:a :b :y] 2)]
+                   m))
+               [(rebind-shadow) (rebind-shadow)]"#,
+        );
+        assert!(
+            js_rebind.contains("rt$assocIn("),
+            "unrelated shadowing rebinding must not link separate chains:\n{js_rebind}"
+        );
+
+        // Mid-let shadowing of `assoc-in` must NOT link to the shadowed call.
+        let js_shadow_fn = emit_advanced_readable(
+            r#"(defn shadow-assoc-in []
+                 (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       assoc-in (fn [m ks v] {:shadowed [m ks v]})
+                       m2 (assoc-in m1 [:a :b :y] 2)]
+                   m2))
+               [(shadow-assoc-in) (shadow-assoc-in)]"#,
+        );
+        assert!(
+            js_shadow_fn.contains("rt$assocIn("),
+            "mid-let shadowed assoc-in must not fuse:\n{js_shadow_fn}"
+        );
+    }
+
+    #[test]
+    fn let_chain_rejects_captures_escaping_aliases_later_reads_and_impure_pooled_intervening() {
+        let rejected = [
+            // Closure capture of intermediate `m1`
+            r#"(defn f []
+                 (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       cap (fn [] m1)
+                       m2 (assoc-in m1 [:a :b :y] 2)]
+                   [(cap) m2]))
+               [(f) (f)]"#,
+            // Reify capture of intermediate `m1`
+            r#"(defn f []
+                 (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       r (reify IDeref (-deref [_] m1))
+                       m2 (assoc-in m1 [:a :b :y] 2)]
+                   [@r m2]))
+               [(f) (f)]"#,
+            // Escaping alias reading `m1`
+            r#"(defn f []
+                 (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       alias m1
+                       m2 (assoc-in alias [:a :b :y] 2)]
+                   [alias m2]))
+               [(f) (f)]"#,
+            // Later read of `m1` inside intervening binding
+            r#"(defn f []
+                 (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       seen (get-in m1 [:a :b :x])
+                       m2 (assoc-in m1 [:a :b :y] seen)]
+                   m2))
+               [(f) (f)]"#,
+            // Later read of `m0` after chain
+            r#"(defn f []
+                 (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       m2 (assoc-in m1 [:a :b :y] 2)]
+                   [m0 m2]))
+               [(f) (f)]"#,
+            // Impure intervening binding on potentially constant-pooled map literal
+            r#"(def log (atom []))
+               (defn eff [t v] (swap! log conj t) v)
+               (defn f []
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       _ (eff :inter 0)
+                       m2 (assoc-in m1 [:a :b :y] 2)]
+                   m2))
+               [(f) (f)]"#,
+            // Throwing intervening binding on potentially constant-pooled map literal
+            r#"(defn f [boom?]
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] 1)
+                       _ (when boom? (throw (ex-info "boom" {})))
+                       m2 (assoc-in m1 [:a :b :y] 2)]
+                   m2))
+               [(f false) (f true)]"#,
+        ];
+        for source in rejected {
+            let js = emit_advanced_readable(source);
+            assert!(
+                js.contains("rt$assocIn("),
+                "rejected let chain should retain original assoc-in:\n{source}\n{js}"
+            );
+        }
+    }
+
+    #[test]
+    fn emitted_size_of_let_chain_matches_nested_calls() {
+        let nested = emit_advanced_minified(
+            r#"(defn run [x y z]
+                 (-> {:a {:b {:w 0}}}
+                     (assoc-in [:a :b :x] x)
+                     (assoc-in [:a :b :y] y)
+                     (assoc-in [:a :b :z] z)))
+               [(run 1 2 3) (run 4 5 6)]"#,
+        );
+        let let_ending_in_binding = emit_advanced_minified(
+            r#"(defn run [x y z]
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] x)
+                       m2 (assoc-in m1 [:a :b :y] y)
+                       m3 (assoc-in m2 [:a :b :z] z)]
+                   m3))
+               [(run 1 2 3) (run 4 5 6)]"#,
+        );
+        let let_ending_in_body = emit_advanced_minified(
+            r#"(defn run [x y z]
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] x)
+                       m2 (assoc-in m1 [:a :b :y] y)]
+                   (assoc-in m2 [:a :b :z] z)))
+               [(run 1 2 3) (run 4 5 6)]"#,
+        );
+        let let_with_intervening = emit_advanced_minified(
+            r#"(defn run [x y z]
+                 (let [m0 {:a {:b {:w 0}}}
+                       m1 (assoc-in m0 [:a :b :x] x)
+                       u1 y
+                       m2 (assoc-in m1 [:a :b :y] u1)
+                       u2 z
+                       m3 (assoc-in m2 [:a :b :z] u2)]
+                   m3))
+               [(run 1 2 3) (run 4 5 6)]"#,
+        );
+        assert_eq!(
+            let_ending_in_binding.len(),
+            nested.len(),
+            "adjacent let chain ending in binding should match nested call size ({} vs {}):\nlet:\n{}\nnested:\n{}",
+            let_ending_in_binding.len(),
+            nested.len(),
+            let_ending_in_binding,
+            nested
+        );
+        assert_eq!(
+            let_ending_in_body.len(),
+            nested.len(),
+            "adjacent let chain ending in body should match nested call size ({} vs {})",
+            let_ending_in_body.len(),
+            nested.len()
+        );
+        // Intervening-binding let chain stays compact (only the intervening locals + leaf handle, no assoc-in runtime).
+        assert!(
+            let_with_intervening.len() <= nested.len() + 80,
+            "intervening let chain unexpectedly large ({} vs nested {})",
+            let_with_intervening.len(),
+            nested.len()
+        );
     }
 }
