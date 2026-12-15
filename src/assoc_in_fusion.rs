@@ -16,10 +16,10 @@
 //!   fresh, unescaped ordinary array map literal (inline or same-frame
 //!   single-use `let`, with distinct safe scalar keys and no unsafe promotion
 //!   or value-equality collision).
-//! - When any provenance node may be constant-pooled (`ExprKind::Map`,
-//!   `EmptyCollection`, or `WithMeta` over one), every operand in the group
-//!   must also be statically pure so no effect can alias or mutate a pooled
-//!   literal. Guaranteed unpooled sources (`nil`, `CoreFnId::ArrayMap`) allow
+//! - Empty map literals read a shared static and are never eligible. Other
+//!   map and path literals must have no potential aliases in the constant
+//!   pool. For potentially pooled maps we also require pure operands.
+//!   Guaranteed unpooled sources (`nil`, `CoreFnId::ArrayMap`) allow
 //!   effectful and throwing operands in exact source order.
 //! - Whenever any proof fails (dynamic/escaped receiver, custom or nonstandard
 //!   child, unsafe promotion, overlapping/dynamic paths, effectful operand on
@@ -36,6 +36,7 @@ use crate::edit_analysis_work::{
 use crate::inference::ProgramFacts;
 use crate::program_fragment::visit_children;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Borrowed, `Copy`, zero-allocation canonical scalar literal key for prefix-trie indexing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,8 +50,34 @@ enum PathKey<'a> {
     Keyword(Option<&'a [u16]>, &'a [u16]),
 }
 
+/// Advanced pools equal literal subterms across sites, including inside
+/// metadata wrappers. A separate site could have exposed the backing array
+/// to JS before this chain began. Fingerprint only the scalar path components
+/// or map keys, never descending into values. Equal pool entries must match,
+/// and collisions (including maps with different values) just prevent fusion.
+fn literal_fingerprint(program: &Program, kind: &ExprKind) -> Option<u64> {
+    let (items, stride) = match kind {
+        ExprKind::Map(items) if items.len() <= 16 => (items, 2),
+        ExprKind::Vector(items) | ExprKind::List(items) => (items, 1),
+        _ => return None,
+    };
+    // In particular, {} reads PersistentArrayMap.EMPTY even at a unique
+    // site. Either the binding or its shared storage can have changed.
+    if items.is_empty() {
+        return None;
+    }
+    let mut hash = DefaultHasher::new();
+    std::mem::discriminant(kind).hash(&mut hash);
+    record_edit_copied_or_traversed(items.len() / stride);
+    for &item in items.iter().step_by(stride) {
+        extract_path_key(program, item)?.hash(&mut hash);
+    }
+    Some(hash.finish())
+}
+
 /// Single-pass linear index over reachable expressions and locals.
 struct ProgramIndex {
+    exposed_literals: HashSet<u64>,
     local_uses: Vec<u32>,
     local_mutated: Vec<bool>,
     local_same_frame_use: Vec<bool>,
@@ -80,6 +107,9 @@ impl ProgramIndex {
         let mut recur_exprs: HashMap<RecurTargetId, Vec<ExprId>> = HashMap::new();
 
         let mut visited = vec![false; expr_len];
+        let mut read_only_path = vec![false; expr_len];
+        let mut seen_maps = HashSet::new();
+        let mut exposed_literals = HashSet::new();
         let mut next_frame = 1u32;
         let mut stack = vec![(program.root, 0u32)];
         while let Some((id, frame)) = stack.pop() {
@@ -87,6 +117,28 @@ impl ProgramIndex {
                 continue;
             }
             record_edit_visit(1);
+            let kind = &program.exprs[id.0].kind;
+            // The intact path operations consume the sequence internally.
+            // Reusing a literal for a get-in of the result is safe, but an
+            // equal vector/list elsewhere could already have escaped to JS.
+            if let ExprKind::Call { callee, args } = kind
+                && let Some(&path) = args.get(1)
+                && let ExprKind::CoreFn(core @ (CoreFnId::AssocIn | CoreFnId::GetIn)) =
+                    program.exprs[callee.0].kind
+                && !facts.replaced(core)
+                && matches!(
+                    program.exprs[path.0].kind,
+                    ExprKind::Vector(_) | ExprKind::List(_)
+                )
+            {
+                read_only_path[path.0] = true;
+            }
+            if !read_only_path[id.0]
+                && let Some(key) = literal_fingerprint(program, kind)
+                && (!matches!(kind, ExprKind::Map(_)) || !seen_maps.insert(key))
+            {
+                exposed_literals.insert(key);
+            }
             match &program.exprs[id.0].kind {
                 ExprKind::Local(local) => {
                     record_edit_use_lookup(1);
@@ -293,12 +345,18 @@ impl ProgramIndex {
         }
 
         Self {
+            exposed_literals,
             local_uses,
             local_mutated,
             local_same_frame_use,
             local_inits,
             numeric_locals,
         }
+    }
+
+    fn is_private_literal(&self, program: &Program, id: ExprId) -> bool {
+        literal_fingerprint(program, &program.exprs[id.0].kind)
+            .is_some_and(|key| !self.exposed_literals.contains(&key))
     }
 
     fn is_single_use_immutable_let(&self, local: LocalId) -> bool {
@@ -415,8 +473,12 @@ fn extract_path_key<'a>(program: &'a Program, id: ExprId) -> Option<PathKey<'a>>
 /// Extract a non-empty literal key path from a vector or quoted list literal.
 fn extract_literal_path<'a>(
     program: &'a Program,
+    index: &ProgramIndex,
     path_expr: ExprId,
 ) -> Option<Vec<(PathKey<'a>, ExprId)>> {
+    if !index.is_private_literal(program, path_expr) {
+        return None;
+    }
     let items = match &program.exprs[path_expr.0].kind {
         ExprKind::Vector(items) | ExprKind::List(items) if !items.is_empty() => items,
         _ => return None,
@@ -750,7 +812,7 @@ fn static_provenance<'a>(
                     StaticProvenance::Nil
                 };
             }
-            ExprKind::Map(items) => {
+            ExprKind::Map(items) if index.is_private_literal(program, id) => {
                 // Only ordinary fresh array maps (`<= 8` entries, i.e. `<= 16` items)
                 // with distinct safe literal scalar keys are eligible; `LiteralMap`
                 // (positional reader literals) and maps with duplicate/non-literal
@@ -776,7 +838,7 @@ fn static_provenance<'a>(
                     may_be_pooled: true,
                 };
             }
-            ExprKind::WithMeta { value, .. } => {
+            ExprKind::WithMeta { value, .. } if !facts.replaced(CoreFnId::WithMeta) => {
                 unwrapped_with_meta = true;
                 id = *value;
             }
@@ -1562,7 +1624,7 @@ fn plan_chain(
     };
 
     for (i, step) in steps.iter().enumerate() {
-        let Some(path) = extract_literal_path(program, step.path_expr) else {
+        let Some(path) = extract_literal_path(program, index, step.path_expr) else {
             flush(
                 &mut segments,
                 &mut planned_groups,
