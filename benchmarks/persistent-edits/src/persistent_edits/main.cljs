@@ -378,6 +378,18 @@
         (recur (inc i) (+ acc (get-in r [:root :row :x]) (get-in r [:root :row :z]))))
       acc)))
 
+(defn b-assoc-in-sibling-3-let [n _]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [m0 {:let-root {:let-row {:x 0 :y 0 :z 0 :w 8}}}
+            m1 (assoc-in m0 [:let-root :let-row :x] i)
+            y  (+ i 1)
+            m2 (assoc-in m1 [:let-root :let-row :y] y)
+            z  (+ i 2)
+            r  (assoc-in m2 [:let-root :let-row :z] z)]
+        (recur (inc i) (+ acc (get-in r [:let-root :let-row :x]) (get-in r [:let-root :let-row :z]))))
+      acc)))
+
 ;; ---------------------------------------------------------------- vectors
 
 (defn b-vec-conj-3-chain [n s]
@@ -517,6 +529,7 @@
    ["hamt-mixed-chain"         b-hamt-mixed-chain         120000]
    ["assoc-in-sibling-3-chain" b-assoc-in-sibling-3-chain 150000]
    ["assoc-in-sibling-3-literal" b-assoc-in-sibling-3-literal 150000]
+   ["assoc-in-sibling-3-let"   b-assoc-in-sibling-3-let   150000]
    ["vec-conj-3-chain"         b-vec-conj-3-chain         300000]
    ["vec-conj-3-variadic"      b-vec-conj-3-variadic      300000]
    ["vec-conj-3-transient"     b-vec-conj-3-transient     300000]

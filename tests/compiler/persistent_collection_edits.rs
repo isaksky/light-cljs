@@ -2521,3 +2521,253 @@ fn assoc_in_origin_replaced_metadata_on_unshared_suffix() {
         assert_eq!(observed["origin"], r#"["origin",9,3,2]"#, "{level}");
     }
 }
+
+#[test]
+fn single_use_let_chain_linking_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "intervening-bindings-ending-in-binding-and-body",
+            r#"(let [r-binding
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :b-x 1))
+                           u1 (eff :b-u1 10)
+                           m2 (assoc-in m1 [:a :b :y] (eff :b-y u1))
+                           u2 (eff :b-u2 (+ u1 5))
+                           m3 (assoc-in m2 [:a :b :z] (eff :b-z u2))
+                           u3 (eff :b-u3 [u1 u2])]
+                       [m3 u3 (get-in m3 [:a :b :z])])
+                     r-body
+                     (let [m0 (array-map :a (array-map :b (array-map :w 1)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :bd-x 2))
+                           u1 (eff :bd-u1 20)
+                           m2 (assoc-in m1 [:a :b :y] (eff :bd-y u1))
+                           u2 (eff :bd-u2 (+ u1 7))]
+                       (assoc-in m2 [:a :b :z] (eff :bd-z u2)))
+                     r-nil-body
+                     (let [m1 (assoc-in nil [:p :q :x] (eff :nb-x 3))
+                           u1 (eff :nb-u1 30)
+                           m2 (assoc-in m1 [:p :q :y] (eff :nb-y u1))]
+                       (assoc-in m2 [:p :q :z] (eff :nb-z (+ u1 1))))
+                     r-lit-pure
+                     (let [m0 {:lroot {:lrow {:w 4}}}
+                           m1 (assoc-in m0 [:lroot :lrow :x] 1)
+                           u1 [1 2]
+                           m2 (assoc-in m1 [:lroot :lrow :y] 2)
+                           u2 {:ok u1}
+                           m3 (assoc-in m2 [:lroot :lrow :z] 3)]
+                       [m3 u2])]
+                 {:r-binding r-binding
+                  :r-body r-body
+                  :r-nil-body r-nil-body
+                  :r-lit-pure r-lit-pure})"#,
+        ),
+        DiffCase::new(
+            "multiple-interleaved-chains-and-nested-forks-with-intervening",
+            r#"(let [dyn-id (fn [x] x)
+                     ;; Two eligible interleaved unpooled chains with shared effect log
+                     r-two-eff
+                     (let [a0 (array-map :a (array-map :b (array-map :w 0)))
+                           b0 nil
+                           a1 (assoc-in a0 [:a :b :x] (eff :a1 1))
+                           b1 (assoc-in b0 [:p :q :u] (eff :b1 10))
+                           mid (eff :mid 99)
+                           a2 (assoc-in a1 [:a :b :y] (eff :a2 mid))
+                           b2 (assoc-in b1 [:p :q :v] (eff :b2 (+ mid 1)))]
+                       [a2 b2])
+                     ;; Two eligible interleaved fresh-literal chains (pure)
+                     r-two-lit
+                     (let [a0 {:la {:lb {:lw 10}}}
+                           b0 {:lp {:lq {:lr 20}}}
+                           a1 (assoc-in a0 [:la :lb :x] 1)
+                           b1 (assoc-in b0 [:lp :lq :u] 3)
+                           a2 (assoc-in a1 [:la :lb :y] 2)
+                           b2 (assoc-in b1 [:lp :lq :v] 4)]
+                       [a2 b2])
+                     ;; Eligible chain interleaved with ineligible dynamic chain
+                     r-mixed-elig
+                     (let [a0 (array-map :a (array-map :b (array-map :w 0)))
+                           b0 (dyn-id {:p {:q {:r 0}}})
+                           a1 (assoc-in a0 [:a :b :x] (eff :me-a1 1))
+                           b1 (assoc-in b0 [:p :q :u] (eff :me-b1 10))
+                           a2 (assoc-in a1 [:a :b :y] (eff :me-a2 2))
+                           b2 (assoc-in b1 [:p :q :v] (eff :me-b2 20))]
+                       [a2 b2])
+                     ;; Nested fork + direct leaf + unshared suffix split across intervening bindings
+                     r-fork
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)
+                                                       :c (array-map :r 0)
+                                                       :s (array-map :t (array-map :u 0))))
+                           m1 (assoc-in m0 [:a :b :x] (eff :fk-1 1))
+                           u1 (eff :fk-u1 10)
+                           m2 (assoc-in m1 [:a :direct] (eff :fk-2 u1))
+                           u2 (eff :fk-u2 20)
+                           m3 (assoc-in m2 [:a :s :t :v] (eff :fk-3 u2))
+                           m4 (assoc-in m3 [:a :c :p] (eff :fk-4 4))
+                           u3 (eff :fk-u3 30)
+                           m5 (assoc-in m4 [:a :b :y] (eff :fk-5 u3))]
+                       (assoc-in m5 [:a :c :q] (eff :fk-6 6)))
+                     ;; Partial chain fusion: steps 0..2 fuse across u1, step 2 conflicts (:x again) after u2
+                     r-partial
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :pt-1 1))
+                           u1 (eff :pt-u1 10)
+                           m2 (assoc-in m1 [:a :b :y] (eff :pt-2 u1))
+                           u2 (eff :pt-u2 20)
+                           m3 (assoc-in m2 [:a :b :x] (eff :pt-3 u2))]
+                       [m3 u1 u2])]
+                 {:r-two-eff r-two-eff
+                  :r-two-lit r-two-lit
+                  :r-mixed-elig r-mixed-elig
+                  :r-fork r-fork
+                  :r-partial r-partial})"#,
+        ),
+        DiffCase::new(
+            "shadowing-aliases-captures-and-later-reads",
+            r#"(let [box (atom nil)
+                     ;; Repeated same-name `m` shadowing across intervening bindings & inner `let` shadow
+                     r-shadow-same
+                     (let [m (array-map :a (array-map :b (array-map :w 0)))
+                           m (assoc-in m [:a :b :x] (eff :sh-1 1))
+                           u (let [m 999] (eff :sh-inner m))
+                           m (assoc-in m [:a :b :y] (eff :sh-2 u))
+                           m (assoc-in m [:a :b :z] (eff :sh-3 3))]
+                       [m u])
+                     ;; Unrelated rebinding shadowing `m` must NOT link old chain to new binding
+                     r-shadow-rebind
+                     (let [m (array-map :a (array-map :b (array-map :w 0)))
+                           m (assoc-in m [:a :b :x] (eff :rb-1 1))
+                           m (array-map :a (array-map :b (array-map :w 9)))
+                           m (assoc-in m [:a :b :y] (eff :rb-2 2))]
+                       m)
+                     ;; Mid-let shadowing of `assoc-in`
+                     r-shadow-fn
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :sf-1 1))
+                           assoc-in (fn [m ks v] (log! [:shadow-ai ks v]) {:shadowed [m ks v]})
+                           m2 (assoc-in m1 [:a :b :y] (eff :sf-2 2))]
+                       m2)
+                     ;; Single-use multi-hop immutable alias
+                     r-alias-single
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :as-1 1))
+                           a1 m1
+                           u1 (eff :as-u1 10)
+                           a2 a1
+                           m2 (assoc-in a2 [:a :b :y] (eff :as-2 u1))]
+                       [m2 u1])
+                     ;; Escaping / multi-use alias must retain earlier version
+                     r-alias-escape
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :ae-1 1))
+                           alias m1
+                           m2 (assoc-in alias [:a :b :y] (eff :ae-2 2))]
+                       [alias m2])
+                     ;; Alias to base `m0` that escapes
+                     r-base-alias-escape
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           a0 m0
+                           m1 (assoc-in a0 [:a :b :x] 1)
+                           m2 (assoc-in m1 [:a :b :y] 2)]
+                       [a0 m2])
+                     ;; Closure capture of intermediate `m1`
+                     r-cap-fn
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :cf-1 1))
+                           f (fn [] (get-in m1 [:a :b]))
+                           m2 (assoc-in m1 [:a :b :y] (eff :cf-2 2))]
+                       [(f) m2])
+                     ;; Reify capture of intermediate `m1`
+                     r-cap-reify
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :cr-1 1))
+                           r (reify IDeref (-deref [_] (get-in m1 [:a :b])))
+                           m2 (assoc-in m1 [:a :b :y] (eff :cr-2 2))]
+                       [@r m2])
+                     ;; Atom escape of intermediate `m1`
+                     r-cap-atom
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :ca-1 1))
+                           _ (reset! box m1)
+                           m2 (assoc-in m1 [:a :b :y] (eff :ca-2 2))]
+                       [@box m2])
+                     ;; Later read of `m1` in intervening binding
+                     r-later-read
+                     (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                           m1 (assoc-in m0 [:a :b :x] (eff :lr-1 1))
+                           seen (get-in m1 [:a :b :x])
+                           m2 (assoc-in m1 [:a :b :y] (eff :lr-2 seen))]
+                       [m1 m2 seen])]
+                 (assert (nil? (get-in r-shadow-rebind [:a :b :x])))
+                 (assert (= (get-in r-shadow-rebind [:a :b :w]) 9))
+                 (assert (nil? (get-in (first r-alias-escape) [:a :b :y])))
+                 (assert (= (get-in (second r-alias-escape) [:a :b :y]) 2))
+                 {:r-shadow-same r-shadow-same
+                  :r-shadow-rebind r-shadow-rebind
+                  :r-shadow-fn r-shadow-fn
+                  :r-alias-single r-alias-single
+                  :r-alias-escape r-alias-escape
+                  :r-base-alias-escape r-base-alias-escape
+                  :r-cap-fn r-cap-fn
+                  :r-cap-reify r-cap-reify
+                  :r-cap-atom r-cap-atom
+                  :r-later-read r-later-read})"#,
+        ),
+        DiffCase::new(
+            "throwing-intervening-expressions-and-step-throws",
+            r#"(let [;; Throwing intervening binding on unpooled array-map (chain ending in binding)
+                     t-amap-mid
+                     (try
+                       [:ok (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                                  m1 (assoc-in m0 [:a :b :x] (eff :tam-1 1))
+                                  u1 (do (log! :tam-throw) (throw (ex-info "inter-mid" {:at 1})))
+                                  m2 (assoc-in m1 [:a :b :y] (eff :tam-2-never u1))]
+                              m2)]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; Throwing intervening binding before chain ending in `body` (nil base)
+                     t-nil-before-body
+                     (try
+                       [:ok (let [m1 (assoc-in nil [:a :b :x] (eff :tnb-1 1))
+                                  u1 (eff :tnb-u1 10)
+                                  m2 (assoc-in m1 [:a :b :y] (eff :tnb-2 u1))
+                                  u2 (do (log! :tnb-throw) (throw (ex-info "inter-body" {:at 2})))]
+                              (assoc-in m2 [:a :b :z] (eff :tnb-3-never u2)))]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; Throwing intervening binding on potentially pooled map literal
+                     t-pooled-mid
+                     (try
+                       [:ok (let [m0 {:tp {:tb {:tw 0}}}
+                                  m1 (assoc-in m0 [:tp :tb :x] 1)
+                                  u1 (do (log! :tpm-throw) (throw (ex-info "pooled-mid" {})))
+                                  m2 (assoc-in m1 [:tp :tb :y] u1)]
+                              m2)]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; Throwing step 0 val_expr before intervening binding
+                     t-step0
+                     (try
+                       [:ok (let [m0 (array-map :a (array-map :b (array-map :w 0)))
+                                  m1 (assoc-in m0 [:a :b :x] (do (log! :ts0-throw) (throw (ex-info "s0" {}))))
+                                  u1 (eff :ts0-never-u1 10)
+                                  m2 (assoc-in m1 [:a :b :y] (eff :ts0-never-2 u1))]
+                              m2)]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; Throwing inside interleaved second chain stops first chain before its later step
+                     t-interleaved
+                     (try
+                       [:ok (let [a0 (array-map :a (array-map :b (array-map :w 0)))
+                                  b0 nil
+                                  a1 (assoc-in a0 [:a :b :x] (eff :ti-a1 1))
+                                  b1 (assoc-in b0 [:p :q :u] (do (log! :ti-b1-throw) (throw (ex-info "b1" {}))))
+                                  a2 (assoc-in a1 [:a :b :y] (eff :ti-a2-never 2))
+                                  b2 (assoc-in b1 [:p :q :v] (eff :ti-b2-never 3))]
+                              [a2 b2])]
+                       (catch :default e [:err (obs-err e)]))]
+                 {:t-amap-mid t-amap-mid
+                  :t-nil-before-body t-nil-before-body
+                  :t-pooled-mid t-pooled-mid
+                  :t-step0 t-step0
+                  :t-interleaved t-interleaved})"#,
+        ),
+    ];
+
+    assert_differential_suite("single_use_let_chain_linking", "", &cases);
+}
