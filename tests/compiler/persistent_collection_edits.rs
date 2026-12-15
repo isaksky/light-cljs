@@ -3240,3 +3240,163 @@ fn mixed_map_edit_custom_lookup_and_redef_differential() {
         assert_eq!(obs_empty["empty"], r#"["empty",10,1]"#, "{level}");
     }
 }
+
+#[test]
+fn mixed_map_edit_callback_call_dispatch_differential() {
+    // BLOCKER 1: Preserve explicit callback `.call` dispatch on keywords,
+    // locals, defns, core fns, and getter ordering with impure extra args.
+    let extra_preamble = r#"
+(defn cb-top-defn [x] (+ x 1))
+"#;
+    let callback_cases = vec![
+        DiffCase::new(
+            "callback-own-call-keyword",
+            r#"(let [m {:x 1}]
+                 (js/Object.defineProperty
+                   :x "call"
+                   #js {:configurable true
+                        :value (fn [_ _] :override)})
+                 (try
+                   (-> {:a m :drop 0}
+                       (dissoc :drop)
+                       (update :a :x))
+                   (finally
+                     (js-delete :x "call"))))"#,
+        ),
+        DiffCase::new(
+            "callback-own-call-local-keyword",
+            r#"(let [m {:x 1}
+                     k :x]
+                 (js/Object.defineProperty
+                   :x "call"
+                   #js {:configurable true
+                        :value (fn [_ _] :local-override)})
+                 (try
+                   (-> {:a m :drop-loc 0}
+                       (dissoc :drop-loc)
+                       (update :a k))
+                   (finally
+                     (js-delete :x "call"))))"#,
+        ),
+        DiffCase::new(
+            "callback-own-call-getter-order",
+            r#"(let [m {:x 1}]
+                 (js/Object.defineProperty
+                   :x "call"
+                   #js {:configurable true
+                        :get (fn []
+                               (log! :call-getter)
+                               (fn [_ old arg] [:override old arg]))})
+                 (try
+                   (-> {:a m :drop 0}
+                       (dissoc :drop)
+                       (update :a :x (eff :extra-arg 2)))
+                   (finally
+                     (js-delete :x "call"))))"#,
+        ),
+        DiffCase::new(
+            "callback-own-call-local-fn",
+            r#"(let [f (fn [x] (+ x 1))]
+                 (js/Object.defineProperty
+                   f "call"
+                   #js {:configurable true
+                        :value (fn [_ old] [:fn-override old])})
+                 (-> {:a 10 :drop 0}
+                     (dissoc :drop)
+                     (update :a f)))"#,
+        ),
+        DiffCase::new(
+            "callback-own-call-top-defn",
+            r#"(js/Object.defineProperty
+                 cb-top-defn "call"
+                 #js {:configurable true
+                      :value (fn [_ old] [:defn-override old])})
+               (try
+                 (-> {:a 11 :drop-defn 0}
+                     (dissoc :drop-defn)
+                     (update :a cb-top-defn))
+                 (finally
+                   (js-delete cb-top-defn "call")))"#,
+        ),
+        DiffCase::new(
+            "callback-own-call-core-fn",
+            r#"(js/Object.defineProperty
+                 inc "call"
+                 #js {:configurable true
+                      :value (fn [_ old] [:core-override old])})
+               (try
+                 (-> {:a 12 :drop-core 0}
+                     (dissoc :drop-core)
+                     (update :a inc))
+                 (finally
+                   (js-delete inc "call")))"#,
+        ),
+    ];
+    assert_differential_suite(
+        "mixed_callback_call_dispatch",
+        extra_preamble,
+        &callback_cases,
+    );
+
+    let src = r#"(let [m {:x 1}]
+                   (js/Object.defineProperty :x "call" #js {:configurable true :value (fn [_ _] :override)})
+                   (-> {:a m :drop 0} (dissoc :drop) (update :a :x)))"#;
+    let mut host = MacroHost::new();
+    let forms = parse(src).unwrap();
+    let program = analyze_with_macros(src, &forms, &mut host).unwrap();
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let adv_js = prepare_application(&program, opts).emit_js();
+    let remaining_updates = adv_js.matches("rt$update(").count();
+    assert_eq!(
+        remaining_updates, 0,
+        "callback-kw: expected mixed_edit_fusion to fuse rt$update, got {remaining_updates} remaining"
+    );
+}
+
+#[test]
+fn mixed_map_edit_variadic_rest_storage_differential() {
+    // BLOCKER 2: Preserve fresh indexed rest storage for 4+ extra args
+    // (mutating `(.-arr xs)` must be observable via `(first xs)` and isolated
+    // across repeated invocations).
+    let rest_cases = vec![DiffCase::new(
+        "variadic-rest-fresh-arr-mutation",
+        r#"(let [updater (fn [_ a b c & xs]
+                           (let [before (first xs)]
+                             (aset (.-arr xs) 0 99)
+                             [before (first xs) a b c]))
+                 run-once (fn []
+                            (-> {:a 0 :drop 0}
+                                (dissoc :drop)
+                                (update :a updater 1 2 3 4)))]
+             [(run-once) (run-once)])"#,
+    )];
+    assert_differential_suite("mixed_variadic_rest_storage", "", &rest_cases);
+
+    let redef_array_seq_cases = vec![DiffCase::new(
+        "variadic-rest-redef-array-seq",
+        r#"(with-redefs [array-seq (fn [& _] (log! :redef-array-seq) :wrong)]
+             (-> {:a 0 :drop-redef 0}
+                 (dissoc :drop-redef)
+                 (update :a (fn [old a b c & xs] [old a b c (vec xs)]) 1 2 3 4)))"#,
+    )];
+    assert_differential_suite(
+        "mixed_variadic_rest_redef_array_seq",
+        "",
+        &redef_array_seq_cases,
+    );
+
+    let src = r#"(let [f (fn [_ a b c & xs] (aset (.-arr xs) 0 99) (first xs))]
+                   (-> {:a 0 :drop 0} (dissoc :drop) (update :a f 1 2 3 4)))"#;
+    let mut host = MacroHost::new();
+    let forms = parse(src).unwrap();
+    let program = analyze_with_macros(src, &forms, &mut host).unwrap();
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let adv_js = prepare_application(&program, opts).emit_js();
+    let remaining_updates = adv_js.matches("rt$update(").count();
+    assert_eq!(
+        remaining_updates, 0,
+        "rest-storage: expected mixed_edit_fusion to fuse rt$update, got {remaining_updates} remaining"
+    );
+}

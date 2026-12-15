@@ -30,6 +30,7 @@ use crate::analyzer::{
     CoreFnId, Expr, ExprContext, ExprId, ExprKind, LocalBinding, LocalId, Program, RecurTargetId,
     Span,
 };
+use crate::compiler_data::CompilerLiteralKind;
 use crate::core_operations::Type as CoreOpType;
 use crate::edit_analysis_work::{
     record_edit_copied_or_traversed, record_edit_use_lookup, record_edit_visit,
@@ -1006,7 +1007,9 @@ fn plan_chain(
                 record_edit_copied_or_traversed(1);
                 let key_expr = step.rest_args[0];
                 let extra_count = step.rest_args.len() - 2;
-                if extra_count >= 4 && facts.replaced(CoreFnId::Apply) {
+                if extra_count >= 4
+                    && (facts.replaced(CoreFnId::Apply) || facts.replaced(CoreFnId::ArraySeq))
+                {
                     step_ok = false;
                 } else if let Some(key) = extract_path_key(program, key_expr)
                     && seen_keys.insert(key)
@@ -1278,14 +1281,12 @@ fn lower_plan(
                         extra: extra_args.to_vec(),
                     });
                 } else {
-                    let fn_is_js_global =
-                        matches!(program.exprs[fn_expr.0].kind, ExprKind::JsGlobal(_));
                     let any_extra_impure = extra_args
                         .iter()
                         .any(|&arg| !is_pure_value_expr(program, facts, index, arg, 4));
                     let fn_safe_inline =
                         is_guaranteed_non_null_pure_callee(program, facts, fn_expr);
-                    let bind_fn = fn_is_js_global || (any_extra_impure && !fn_safe_inline);
+                    let bind_fn = any_extra_impure && !fn_safe_inline;
                     let extra = extra_args
                         .iter()
                         .map(|&arg| {
@@ -1397,7 +1398,8 @@ fn lower_plan(
                     });
                 let old_expr = b.handle_to_expr(old_handle);
 
-                let mut call_args = Vec::with_capacity(1 + extra.len());
+                let mut call_args = Vec::with_capacity(2 + extra.len());
+                call_args.push(b.push_val(ExprKind::Nil));
                 call_args.push(old_expr);
                 for (arg_expr, bind_arg) in extra {
                     if bind_arg {
@@ -1408,8 +1410,9 @@ fn lower_plan(
                         call_args.push(arg_expr);
                     }
                 }
-                let call = b.push_val(ExprKind::Call {
-                    callee,
+                let call = b.push_val(ExprKind::MethodCall {
+                    receiver: callee,
+                    method: "call".to_owned(),
                     args: call_args,
                 });
                 let u_loc = b.push_local("me_u");
@@ -1423,11 +1426,20 @@ fn lower_plan(
                         resolve_source(src, &base_handles, &assoc_handles, &update_handles)
                     });
                 let old_expr = b.handle_to_expr(old_handle);
-                let tail_vec = b.push_val(ExprKind::Vector(extra[3..].to_vec()));
+                let tail_arr = b.push_val(ExprKind::ReaderLiteral {
+                    kind: CompilerLiteralKind::JsArray,
+                    items: extra[3..].to_vec(),
+                    quoted: false,
+                });
+                let array_seq_callee = b.push_val(ExprKind::CoreFn(CoreFnId::ArraySeq));
+                let tail_seq = b.push_val(ExprKind::Call {
+                    callee: array_seq_callee,
+                    args: vec![tail_arr],
+                });
                 let apply_callee = b.push_val(ExprKind::CoreFn(CoreFnId::Apply));
                 let call = b.push_val(ExprKind::Call {
                     callee: apply_callee,
-                    args: vec![fn_expr, old_expr, extra[0], extra[1], extra[2], tail_vec],
+                    args: vec![fn_expr, old_expr, extra[0], extra[1], extra[2], tail_seq],
                 });
                 let u_loc = b.push_local("me_u");
                 outer_bindings.push((u_loc, call));
@@ -1911,8 +1923,28 @@ mod tests {
             "expected update/dissoc calls to be eliminated:\n{js}"
         );
         assert!(
-            js.contains("rt$apply("),
-            "expected 4+ extra args update to invoke rt$apply:\n{js}"
+            js.contains("rt$apply(") && js.contains("rt$arraySeq(["),
+            "expected 4+ extra args update to invoke rt$apply with fresh arraySeq rest storage:\n{js}"
+        );
+        assert_eq!(count_substr(&js, "rt$arrayMapOfLiteral("), 1);
+    }
+
+    #[test]
+    fn update_keyword_callee_preserves_explicit_call_dispatch() {
+        let js = emit_advanced_readable(
+            r#"(defn edit-kw [m]
+                 (-> {:a m :drop 0}
+                     (dissoc :drop)
+                     (update :a :x)))
+               [(edit-kw {:x 1}) (edit-kw {:x 2})]"#,
+        );
+        assert!(
+            !js.contains("rt$update(") && !js.contains("rt$dissocSite("),
+            "expected update/dissoc calls to be eliminated:\n{js}"
+        );
+        assert!(
+            js.contains(".call(null,"),
+            "expected keyword updater to preserve explicit .call(null, ...) dispatch:\n{js}"
         );
         assert_eq!(count_substr(&js, "rt$arrayMapOfLiteral("), 1);
     }
