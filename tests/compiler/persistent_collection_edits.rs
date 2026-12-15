@@ -3411,3 +3411,427 @@ fn mixed_map_edit_variadic_rest_storage_differential() {
         "rest-storage: expected mixed_edit_fusion to fuse rt$update, got {remaining_updates} remaining"
     );
 }
+
+#[test]
+fn cond_thread_edits_differential() {
+    let cases = vec![
+        DiffCase::new(
+            "cond-skipped-identity-and-order",
+            r#"(let [m-amap (with-meta {:a 1 :b 2} {:tag :amap})
+                     m-hamt (into {} (map (fn [i] [(keyword (str "k" i)) i]) (range 12)))
+                     m-custom (CustomMap. {:a 1} :cm)
+                     m-rec (->EditRec 10 20)
+                     ;; All branches skipped: exact identity retained across all types
+                     ;; including non-associative 42 (must NOT throw!)
+                     r-amap (cond-> m-amap
+                              (eff :s1 false) (assoc :c (eff :never-1 3))
+                              (eff :s2 nil)   (dissoc (eff :never-2 :a))
+                              (eff :s3 false) (update :b (eff :never-3 inc)))
+                     r-hamt (cond-> m-hamt
+                              (eff :h1 false) (assoc :k0 (eff :never-h1 99))
+                              (eff :h2 false) (dissoc :k1))
+                     r-nil  (cond-> nil
+                              (eff :n1 false) (assoc :a (eff :never-n1 1))
+                              (eff :n2 false) (dissoc :a))
+                     r-cm   (cond-> m-custom
+                              (eff :c1 false) (assoc :x (eff :never-c1 1))
+                              (eff :c2 false) (dissoc :a))
+                     r-rec  (cond-> m-rec
+                              (eff :r1 false) (assoc :a (eff :never-r1 99))
+                              (eff :r2 false) (update :b (eff :never-r2 inc)))
+                     r-num  (cond-> 42
+                              (eff :z1 false) (assoc :a (eff :never-z1 1))
+                              (eff :z2 false) (dissoc :a))
+                     ;; Nil base with taken dissoc then skipped assoc retains nil
+                     r-nil-dissoc (cond-> nil
+                                    (eff :nd1 true) (dissoc (eff :nd-k :a))
+                                    (eff :nd2 false) (assoc :b (eff :never-nd 2)))]
+                 {:amap-id (identical? r-amap m-amap)
+                  :hamt-id (identical? r-hamt m-hamt)
+                  :nil-id (identical? r-nil nil)
+                  :cm-id (identical? r-cm m-custom)
+                  :rec-id (identical? r-rec m-rec)
+                  :num-id (identical? r-num 42)
+                  :nil-dissoc-id (identical? r-nil-dissoc nil)
+                  :r-amap r-amap
+                  :r-cm r-cm
+                  :r-rec r-rec})"#,
+        ),
+        DiffCase::new(
+            "cond-mixed-branches-arities-and-nested",
+            r#"(let [base (with-meta {:a 1 :b 2 :c 3} {:m 7})
+                     ;; Mixed assoc, dissoc, update (3..6 args), true/false folded,
+                     ;; multi-op branch (test runs ONCE), and unsupported mid branch
+                     r-mixed
+                     (cond-> base
+                       true (assoc :d (eff :v-d 4))
+                       false (assoc :never-false (eff :never-f 99))
+                       (eff :t-u1 true) (update :a (eff :fn-u1 +) (eff :a-u1 10))
+                       (eff :t-u2 true) (update :b (eff :fn-u2 +) (eff :a-u2a 1) (eff :a-u2b 2))
+                       (eff :t-u3 true) (update :c (eff :fn-u3 +) (eff :a-u3a 1) (eff :a-u3b 2) (eff :a-u3c 3))
+                       (eff :t-skip false) (update :a (eff :never-fn inc))
+                       (eff :t-multi true) (-> (assoc :e (eff :v-e 5)) (dissoc :b))
+                       (eff :t-unsup true) ((fn [m] (log! [:unsup (:d m)]) (assoc m :u 8)))
+                       (eff :t-after1 true) (assoc :f (eff :v-f 6))
+                       (eff :t-after2 true) (dissoc :c))
+                     ;; Swapped (if test prev (assoc prev ...)) in hand-written let
+                     r-swapped
+                     (let [m0 {:x 1}
+                           m1 (if (eff :sw1 false) m0 (assoc m0 :y (eff :sw-y 2)))
+                           m2 (if (eff :sw2 true) m1 (assoc m1 :z (eff :never-sw-z 3)))
+                           m3 (if (eff :sw3 false) m2 (dissoc m2 :x))]
+                       [m0 m3])
+                     ;; Nested cond-> inside a test and inside a value operand
+                     r-nested
+                     (cond-> {:p 1}
+                       (:ok (cond-> {:ok false}
+                              (eff :nt1 true) (assoc :ok true)
+                              (eff :nt2 true) (assoc :k 2)))
+                       (assoc :inner (cond-> {:v 10}
+                                       (eff :nv1 true) (update :v inc)
+                                       (eff :nv2 false) (assoc :z (eff :never-nv2 0))
+                                       (eff :nv3 true) (assoc :w 20)))
+                       (eff :nt3 true) (assoc :q 2))
+                     ;; Nil base with taken dissoc followed by taken assoc & update
+                     r-nil-to-map
+                     (cond-> nil
+                       (eff :nm1 true) (dissoc :missing)
+                       (eff :nm2 true) (assoc :a 10)
+                       (eff :nm3 true) (update :a + 5)
+                       (eff :nm4 true) (assoc :b 20))]
+                 {:base base
+                  :r-mixed r-mixed
+                  :r-swapped r-swapped
+                  :r-nested r-nested
+                  :r-nil-to-map r-nil-to-map})"#,
+        ),
+        DiffCase::new(
+            "cond-repeated-keys-and-positional-duplicates",
+            r#"(let [base {:a 1 :b 2}
+                     r-rep
+                     (cond-> base
+                       (eff :rk1 true) (assoc :a (eff :rkv1 10))
+                       (eff :rk2 false) (assoc :a (eff :never-rk2 20))
+                       (eff :rk3 true) (update :a (eff :rkf3 +) 5)
+                       (eff :rk4 true) (dissoc :a)
+                       (eff :rk5 true) (update :a (fn [v] (log! [:after-dissoc v]) (if (nil? v) 77 v)))
+                       (eff :rk6 true) (assoc :a 88)
+                       (eff :rk7 true) (assoc :b 99))
+                     ;; Missing-key dissoc on array map must not retain identity
+                     r-miss-dissoc
+                     (cond-> base
+                       (eff :md1 true) (dissoc :not-there)
+                       (eff :md2 false) (assoc :c 3))
+                     ;; Public-constructor positional array map with duplicate keys + conditional dissoc
+                     dup (PersistentArrayMap. nil 4 #js [:a 1 :b 2 :a 3 :c 4] nil)
+                     r-dup
+                     (cond-> dup
+                       (eff :dp1 true) (assoc :d 5)
+                       (eff :dp2 true) (dissoc :a)
+                       (eff :dp3 true) (assoc :e 6))
+                     ;; Ordinary array map with duplicate keys in backing array hitting condDissocOwn
+                     dup-plain (array-map :a 1 :b 2)
+                     _ (.push (.find (js/Object.values dup-plain) js/Array.isArray) :a 3)
+                     r-dup-plain
+                     (cond-> dup-plain
+                       (eff :dpp1 true) (assoc :d 5)
+                       (eff :dpp2 true) (dissoc :a)
+                       (eff :dpp3 true) (assoc :e 6))]
+                 {:base base
+                  :r-rep r-rep
+                  :miss-dissoc-same (identical? r-miss-dissoc base)
+                  :r-miss-dissoc r-miss-dissoc
+                  :r-dup r-dup
+                  :r-dup-plain r-dup-plain})"#,
+        ),
+        DiffCase::new(
+            "cond-promotion-thresholds-and-staying-hamt",
+            r#"(let [m6 (with-meta {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6} {:p :six})
+                     m7 (with-meta {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7} {:p :seven})
+                     ;; 6 -> 8 (stays array-map) vs 6 -> 9 (promotes to hash-map)
+                     stay8 (cond-> m6
+                             true (assoc :k7 7)
+                             true (assoc :k8 8)
+                             false (assoc :k9 9))
+                     prom9 (cond-> m6
+                             true (assoc :k7 7)
+                             true (assoc :k8 8)
+                             true (assoc :k9 9)
+                             true (assoc :k10 10))
+                     ;; 7 -> 8 -> 9 (promotes!) -> dissoc :k1 back to 8 (MUST stay hash-map!)
+                     prom-then-dissoc
+                     (cond-> m7
+                       true (assoc :k8 8)
+                       true (assoc :k9 9)
+                       true (dissoc :k1))
+                     ;; 7 -> 8 -> dissoc :k1 (7) -> assoc :k9 (8, NEVER crossed 8 -> stays array-map!)
+                     stay-via-dissoc
+                     (cond-> m7
+                       true (assoc :k8 8)
+                       true (dissoc :k1)
+                       true (assoc :k9 9))
+                     ;; Promotion with TraceKey present in base map
+                     tk1 (TraceKey. 1 :tk1 42 false false)
+                     tk2 (TraceKey. 2 :tk2 42 false false)
+                     m-tk {tk1 :v1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7}
+                     r-tk (cond-> m-tk
+                            (eff :tk-t1 true) (assoc :k8 8)
+                            (eff :tk-t2 true) (assoc tk2 :v2)
+                            (eff :tk-t3 true) (assoc :k10 10))]
+                 {:m6 m6
+                  :m7 m7
+                  :stay8 stay8
+                  :prom9 prom9
+                  :prom-then-dissoc prom-then-dissoc
+                  :stay-via-dissoc stay-via-dissoc
+                  :r-tk r-tk})"#,
+        ),
+        DiffCase::new(
+            "cond-throws-and-ineligible-receivers",
+            r#"(let [;; Throwing test stops before later tests/operands
+                     t-test
+                     (try
+                       [:ok (cond-> {:a 1}
+                              (eff :tt1 true) (assoc :b (eff :ttv1 2))
+                              (do (log! :tt2-throw) (throw (ex-info "test-boom" {:step 2})))
+                              (assoc :c (eff :never-tt3 3)))]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; Throwing value operand only when selected
+                     t-val
+                     (try
+                       [:ok (cond-> {:a 1}
+                              (eff :tv1 true) (assoc :b 2)
+                              (eff :tv2 true) (assoc :c (do (log! :tv2-throw) (throw (ex-info "val-boom" {}))))
+                              (eff :never-tv3 true) (assoc :d 4))]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; Throwing updater in update
+                     t-upd
+                     (try
+                       [:ok (cond-> {:a 1}
+                              (eff :tu1 true) (assoc :a 10)
+                              (eff :tu2 true) (update :a (fn [v] (log! [:tu-old v]) (throw (ex-info "upd-boom" {:v v}))))
+                              (eff :never-tu3 true) (assoc :b 2))]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; Ineligible receiver 42: skipped step 1 succeeds, taken step 2 throws before step 3!
+                     t-num
+                     (try
+                       [:ok (cond-> 42
+                              (eff :tn1 false) (assoc :a (eff :never-tn1 1))
+                              (eff :tn2 true) (assoc :b (eff :tnv2 2))
+                              (eff :never-tn3 true) (assoc :c 3))]
+                       (catch :default e [:err (obs-err e)]))
+                     ;; CustomMap, Record, TreeMap, Vector, public PersistentArrayMap (slots)
+                     r-cm (cond-> (CustomMap. {:a 1} :cm2)
+                            (eff :cm-t1 true) (assoc :b (eff :cm-v1 2))
+                            (eff :cm-t2 true) (update :a + 10)
+                            (eff :cm-t3 true) (dissoc :b))
+                     r-rec (cond-> (->EditRec 1 2)
+                             true (assoc :a 10)
+                             true (assoc :c 30)
+                             true (dissoc :c))
+                     r-tree (cond-> (sorted-map :b 2 :a 1)
+                              true (assoc :c 3)
+                              true (dissoc :a)
+                              true (update :b + 10))
+                     r-vec (cond-> [10 20 30]
+                             true (assoc 0 11)
+                             true (assoc 3 40)
+                             false (assoc 99 0))
+                     r-slots (cond-> (PersistentArrayMap. {:s 1} 2 #js [:a 1 :b 2] nil)
+                               true (assoc :c 3)
+                               true (dissoc :a)
+                               true (update :b inc))]
+                 {:t-test t-test
+                  :t-val t-val
+                  :t-upd t-upd
+                  :t-num t-num
+                  :r-cm r-cm
+                  :r-rec r-rec
+                  :r-tree r-tree
+                  :r-vec r-vec
+                  :r-slots r-slots})"#,
+        ),
+        DiffCase::new(
+            "cond-adversarial-custom-global-and-backing-getters",
+            r#"(let [;; Attack: CustomMap.-assoc returns a SHARED global ArrayMapCell!
+                     ;; Subsequent taken cond-> edits MUST NOT mutate shared-global!
+                     shared-global {:g 1 :h 2}
+                     trick (reify
+                             IAssociative
+                             (-assoc [_ k v]
+                               (log! [:trick-assoc k v])
+                               shared-global)
+                             (-contains-key? [_ k] false)
+                             ILookup
+                             (-lookup [_ k] nil)
+                             (-lookup [_ k nf] nf))
+                     r-trick (cond-> trick
+                               (eff :tr1 true) (assoc :a 1)
+                               (eff :tr2 true) (assoc :b 2)
+                               (eff :tr3 true) (dissoc :g))
+                     ;; Attack: getter installed on escaped ArrayMapCell's backing array!
+                     m-get (array-map :a 1 :b 2)
+                     arr-get (.find (js/Object.values m-get) js/Array.isArray)
+                     _ (js/Object.defineProperty arr-get "0"
+                         #js {:configurable true :enumerable true
+                              :get (fn [] (log! :getter-0) :a)})
+                     r-get-skip (cond-> m-get
+                                  false (assoc :c 3)
+                                  false (assoc :d 4))
+                     r-get-take (cond-> m-get
+                                  true (assoc :c 3)
+                                  true (assoc :d 4)
+                                  true (dissoc :b))]
+                 {:shared-global shared-global
+                  :r-trick r-trick
+                  :r-get-skip-id (identical? r-get-skip m-get)
+                  :r-get-take r-get-take})"#,
+        ),
+        DiffCase::new(
+            "cond-assoc-in-sibling-repeated-promotion-and-forks",
+            r#"(let [;; Conditional sibling assoc-in on private literal: all skipped retains identity
+                     m-lit {:root {:row {:x 0 :y 0 :z 0 :w 7}}}
+                     r-skip (cond-> m-lit
+                              false (assoc-in [:root :row :x] 1)
+                              false (assoc-in [:root :row :y] 2)
+                              false (assoc-in [:root :row :z] 3))
+                     ;; All taken + repeated leaf key on unpooled array-map with effects
+                     r-take (cond-> (array-map :root (array-map :row (array-map :x 0 :w 7)))
+                              (eff :ai1 true) (assoc-in [:root :row :x] (eff :aiv1 10))
+                              (eff :ai2 false) (assoc-in [:root :row :y] (eff :never-aiv2 20))
+                              (eff :ai3 true) (assoc-in [:root :row :x] (eff :aiv3 30))
+                              (eff :ai4 true) (assoc-in [:root :row :z] (eff :aiv4 40)))
+                     ;; Conditional promotion inside shared leaf parent (7 -> 8 -> 9)
+                     r-prom-stay
+                     (cond-> (array-map :a (array-map :b (array-map :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7)))
+                       true (assoc-in [:a :b :k8] 8)
+                       false (assoc-in [:a :b :k9] 9))
+                     r-prom-go
+                     (cond-> (array-map :a (array-map :b (array-map :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7)))
+                       true (assoc-in [:a :b :k8] 8)
+                       true (assoc-in [:a :b :k9] 9)
+                       true (assoc-in [:a :b :k1] 99))
+                     ;; Conditional nested fork on nil: must preserve exact key insertion order!
+                     r-nil-fork
+                     (cond-> nil
+                       (eff :nf1 false) (assoc-in [:a :x] 1)
+                       (eff :nf2 true)  (assoc-in [:b] 2)
+                       (eff :nf3 true)  (assoc-in [:a :y] 3))
+                     ;; Conditional nested fork where ancestor keys already exist: safe to share!
+                     r-existing-fork
+                     (cond-> (array-map :a (array-map :x 0 :y 0) :b (array-map :p 0 :q 0) :d 1)
+                       (eff :ef1 true)  (assoc-in [:a :x] 10)
+                       (eff :ef2 false) (assoc-in [:d] (eff :never-ef2 2))
+                       (eff :ef3 true)  (assoc-in [:b :p] 20)
+                       (eff :ef4 true)  (assoc-in [:a :y] 30)
+                       (eff :ef5 true)  (assoc-in [:b :q] 40))
+                     ;; Conditional direct-leaf same-value write must allocate fresh root
+                     r-direct-same
+                     (let [m0 (array-map :a (array-map :x 0 :y 0) :d 1)]
+                       (let [r (cond-> m0
+                                 true (assoc-in [:d] 1)
+                                 false (assoc-in [:a :x] 2)
+                                 false (assoc-in [:a :y] 3))]
+                         [(identical? r m0) r]))
+                     ;; Throwing conditional assoc-in test and value
+                     t-ai-throw
+                     (try
+                       [:ok (cond-> (array-map :a (array-map :b (array-map :w 0)))
+                              (eff :ait1 true) (assoc-in [:a :b :x] (eff :aitv1 1))
+                              (eff :ait2 true) (assoc-in [:a :b :y] (do (log! :ait-boom) (throw (ex-info "ai-boom" {}))))
+                              (eff :never-ait3 true) (assoc-in [:a :b :z] 3))]
+                       (catch :default e [:err (obs-err e)]))]
+                 {:r-skip-id (identical? r-skip m-lit)
+                  :r-take r-take
+                  :r-prom-stay r-prom-stay
+                  :r-prom-go r-prom-go
+                  :r-nil-fork r-nil-fork
+                  :r-existing-fork r-existing-fork
+                  :r-direct-same r-direct-same
+                  :t-ai-throw t-ai-throw})"#,
+        ),
+    ];
+
+    assert_differential_suite("cond_thread_edits", "", &cases);
+}
+
+#[test]
+fn cond_thread_protocol_override_and_redef_differential() {
+    let source = format!(
+        r#"{COMMON_PREAMBLE}
+(extend-type PersistentArrayMap
+  IAssociative
+  (-assoc [m k v]
+    (log! [:ext-amap-assoc k v])
+    (PersistentArrayMap. (meta m) (+ (count m) 1) (.concat (.-arr m) #js [k v]) nil)))
+(reset-log!)
+(let [r (cond-> {{:a 1}}
+          true (assoc :b 2)
+          true (assoc :c 3))]
+  (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["ext" (obs-val r) (obs-val (read-log))])))"#
+    );
+    let mut results = Vec::new();
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        results.push((level, compile_and_run_level(&source, level)));
+    }
+    let baseline = &results[0].1;
+    for (level, observed) in &results[1..] {
+        assert_eq!(observed, baseline, "extend-type mismatch at {level}");
+    }
+
+    // Replaced core ops (`assoc`, `dissoc`, `update`, `identical?`)
+    let redef_source = format!(
+        r#"{COMMON_PREAMBLE}
+(let [orig-assoc cljs.core/assoc
+      orig-update cljs.core/update]
+  (set! cljs.core/update (fn [m k f & args]
+                           (log! [:redef-update k])
+                           (apply orig-update m k f args)))
+  (reset-log!)
+  (let [r (cond-> {{:a 1}}
+            true (assoc :b 2)
+            true (update :a + 10)
+            true (assoc :c 3))]
+    (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["redef" (obs-val r) (obs-val (read-log))]))))"#
+    );
+    let mut redef_results = Vec::new();
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        redef_results.push((level, compile_and_run_level(&redef_source, level)));
+    }
+    let redef_base = &redef_results[0].1;
+    for (level, observed) in &redef_results[1..] {
+        assert_eq!(observed, redef_base, "redef update mismatch at {level}");
+    }
+
+    // Replaced `identical?` must not break conditional `assoc-in` skipped identity
+    let ident_source = format!(
+        r#"{COMMON_PREAMBLE}
+(set! cljs.core/identical? (fn [a b] (log! :redef-ident) false))
+(reset-log!)
+(let [m0 (array-map :root (array-map :row (array-map :x 0 :w 7)))
+      r (cond-> m0
+          false (assoc-in [:root :row :x] 1)
+          false (assoc-in [:root :row :y] 2))]
+  (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["ident" (js/Object.is r m0) (obs-val r) (obs-val (read-log))])))"#
+    );
+    let mut ident_results = Vec::new();
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        ident_results.push((level, compile_and_run_level(&ident_source, level)));
+    }
+    let ident_base = &ident_results[0].1;
+    for (level, observed) in &ident_results[1..] {
+        assert_eq!(observed, ident_base, "redef identical? mismatch at {level}");
+    }
+}

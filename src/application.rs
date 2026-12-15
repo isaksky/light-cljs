@@ -261,6 +261,9 @@ pub struct PreparedApplication {
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
     entry_lookups: HashMap<ExprId, usize>,
+    /// `Advanced`: analyzed `let` expressions containing eligible conditional
+    /// flat map edit chains (`crate::cond_edit_fusion`).
+    cond_edits: HashMap<ExprId, crate::cond_edit_fusion::CondEditPlan>,
     /// `Advanced`: direct calls and dispatcher-free definitions
     /// (`crate::call_shapes`).
     shapes: Option<CallShapes>,
@@ -408,6 +411,7 @@ impl PreparedApplication {
             inference: self.inference.as_ref().filter(|_| advanced),
             methods: advanced.then_some(&self.direct_methods),
             entries: advanced.then_some(&self.entry_lookups),
+            cond_edits: advanced.then_some(&self.cond_edits),
             basis: !advanced || self.type_basis,
             type_static: self.type_static.filter(|_| advanced),
             member_units: if advanced { &self.member_units } else { &[] },
@@ -761,6 +765,7 @@ pub fn prepare_owned_application_with_slots(
         inference: None,
         direct_methods: HashMap::new(),
         entry_lookups: HashMap::new(),
+        cond_edits: HashMap::new(),
         type_basis: true,
         type_static: None,
         member_units: Vec::new(),
@@ -952,9 +957,9 @@ pub fn prepare_owned_application_with_slots(
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs(prepared.program.exprs.len());
         }
-        if facts.has_assoc_in()
-            && crate::assoc_in_fusion::share_assoc_in_ancestors(&mut prepared.program, &facts) > 0
-        {
+        let assoc_in_rewrote = facts.has_assoc_in()
+            && crate::assoc_in_fusion::share_assoc_in_ancestors(&mut prepared.program, &facts) > 0;
+        if assoc_in_rewrote {
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
         }
@@ -1032,6 +1037,10 @@ pub fn prepare_owned_application_with_slots(
         // (light-cljs-221).
         prepared.entry_lookups =
             crate::folding::entry_lookups_with_slots(&prepared.program, inference.facts(), slots);
+        if inference.facts().has_cond_map_edit() || assoc_in_rewrote {
+            prepared.cond_edits =
+                crate::cond_edit_fusion::analyze(&prepared.program, inference.facts());
+        }
         if inference.facts().has_var() {
             prepared.pooled_var_symbols =
                 collect_pooled_var_symbols(&prepared.program, &prepared.entry_lookups);

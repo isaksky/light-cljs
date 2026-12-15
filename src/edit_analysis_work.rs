@@ -1191,4 +1191,77 @@ mod tests {
             bound,
         );
     }
+
+    /// 9a. `cond->` mixed flat map edits (`assoc`, `dissoc`, `update`), plus a
+    /// late-escape variant where a mid-chain binding escapes into a closure.
+    fn gen_cond_thread_flat(n: usize, late_escape: bool) -> String {
+        let mut s = String::from("(defn run [m flags x]\n");
+        if late_escape {
+            s.push_str("  (let [t0 m\n");
+            let mid = n / 2;
+            for i in 0..n {
+                let op = match i % 3 {
+                    0 => format!("(assoc t{i} :k{} (+ x {i}))", i % 6),
+                    1 => format!("(dissoc t{i} :k{})", (i + 2) % 6),
+                    _ => format!("(update t{i} :k{} (fn [v] (if (nil? v) {i} (+ v 1))))", i % 6),
+                };
+                let _ = writeln!(s, "        t{} (if (aget flags {i}) {op} t{i})", i + 1);
+                if i == mid {
+                    let _ = writeln!(s, "        snap (fn [] t{})", i + 1);
+                }
+            }
+            let _ = writeln!(s, "        ] [snap t{n}]))\n(run {{:k0 1}} #js [true false] 3)");
+        } else {
+            s.push_str("  (cond-> m\n");
+            for i in 0..n {
+                let op = match i % 3 {
+                    0 => format!("(assoc :k{} (+ x {i}))", i % 6),
+                    1 => format!("(dissoc :k{})", (i + 2) % 6),
+                    _ => format!("(update :k{} (fn [v] (if (nil? v) {i} (+ v 1))))", i % 6),
+                };
+                let _ = writeln!(s, "    (aget flags {i}) {op}");
+            }
+            s.push_str("  ))\n(run {:k0 1} #js [true false] 3)\n");
+        }
+        s
+    }
+
+    /// 9b. `cond->` sibling `assoc-in` edits on a private literal map.
+    fn gen_cond_thread_assoc_in(n: usize) -> String {
+        let mut s = String::from(
+            "(defn run [flags x]\n  (cond-> (array-map :root (array-map :row (array-map :seed 0)))\n",
+        );
+        for i in 0..n {
+            let _ = writeln!(
+                s,
+                "    (aget flags {i}) (assoc-in [:root :row :k{}] (+ x {i}))",
+                i % 6
+            );
+        }
+        s.push_str("  ))\n[(run #js [true false] 3) (run #js [false false] 5)]\n");
+        s
+    }
+
+    #[test]
+    fn cond_thread_edits_scale_near_linearly() {
+        let bound = NearLinearBound::default();
+        verify_shape_doubling(
+            "cond_thread_flat_success",
+            &[16, 32, 64, 128],
+            |n| gen_cond_thread_flat(n, false),
+            bound,
+        );
+        verify_shape_doubling(
+            "cond_thread_flat_late_escape",
+            &[16, 32, 64, 128],
+            |n| gen_cond_thread_flat(n, true),
+            bound,
+        );
+        verify_shape_doubling(
+            "cond_thread_assoc_in_success",
+            &[16, 32, 64, 128],
+            gen_cond_thread_assoc_in,
+            bound,
+        );
+    }
 }
