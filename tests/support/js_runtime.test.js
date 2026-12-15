@@ -6522,6 +6522,17 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     try { return { value: fn(), slices: n }; } finally { Array.prototype.slice = origSlice; }
   };
 
+  // Only batches that can avoid repeated metadata installation are
+  // profitable. Keep the plain and two-pair cases on ordinary assoc.
+  const tag = rc.hashMap(kw('tag'), true);
+  const plain = base64;
+  base64 = rc.withMeta(base64, tag);
+  const plainBatch = countSlices(() => rc.assoc(plain, sharedKeys[0], 1, sharedKeys[1], 2, sharedKeys[2], 3));
+  assert.equal(plainBatch.slices, 6);
+  const two = countSlices(() => rc.assoc(base64, sharedKeys[0], 1, sharedKeys[1], 2));
+  assert.equal(two.slices, 4);
+  assert.strictEqual(rc.meta(two.value), tag);
+
   // Shared-path batch copies root once + shared child once (2 slices vs 8 sequential).
   const sharedBatch = countSlices(() => rc.assoc(base64, sharedKeys[0], 101, sharedKeys[1], 102, sharedKeys[2], 103, sharedKeys[3], 104));
   const sharedSeq = countSlices(() => {
@@ -6535,6 +6546,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rc.equal(sharedBatch.value, sharedSeq.value), true);
   assert.ok(sharedBatch.slices < sharedSeq.slices, `expected fewer shared slices: ${sharedBatch.slices} vs ${sharedSeq.slices}`);
   assert.equal(sharedBatch.slices, 2);
+  assert.strictEqual(rc.meta(sharedBatch.value), tag);
 
   // Disjoint-path batch copies root once + 4 children (5 slices vs 8 sequential).
   const disjointBatch = countSlices(() => rc.assoc(base64, disjointKeys[0], 201, disjointKeys[1], 202, disjointKeys[2], 203, disjointKeys[3], 204));
@@ -6557,7 +6569,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rc.count(dupBatch.value), 64);
 
   // Empty hash-map batch makes 0 slice copies.
-  const emptyBatch = countSlices(() => rc.assoc(rc.hashMap(), kw('a'), 1, kw('b'), 2, kw('c'), 3, kw('d'), 4));
+  const emptyBatch = countSlices(() => rc.assoc(rc.withMeta(rc.hashMap(), tag), kw('a'), 1, kw('b'), 2, kw('c'), 3, kw('d'), 4));
   assert.equal(emptyBatch.slices, 0);
   assert.equal(rc.count(emptyBatch.value), 4);
 
@@ -6612,6 +6624,11 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rc.equal(expBatch, expSeq), true);
   assert.equal(bm15[rootKey].kind, 'bitmap');
   assert.equal(rc.count(bm15), 15);
+  expandLog.length = 0;
+  const expanded = rc.assoc(rc.withMeta(bm15, tag), k15, 15, k16, 16, null, 17);
+  assert.deepEqual(expandLog, seqHashOrder);
+  assert.equal(expanded[rootKey].kind, 'array');
+  assert.equal(rc.count(expanded), 18);
 
   // Transient-built 18-entry bitmap node (capacity 19) expands on persistent batch insert.
   let tbm = rc.transient(bm15);
@@ -6624,6 +6641,11 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(fromTransBatch[rootKey].kind, 'array');
   assert.equal(fromTrans[rootKey].kind, 'bitmap');
   assert.equal(rc.count(fromTransBatch), 20);
+  const expandedTransient = rc.assoc(rc.withMeta(fromTrans, tag), null, 0,
+    new ExpKey(18, 18), 18, new ExpKey(19, 19), 19);
+  assert.equal(expandedTransient[rootKey].kind, 'array');
+  assert.equal(rc.count(expandedTransient), 21);
+  assert.equal(fromTrans[rootKey].kind, 'bitmap');
 
   // Persistent collision value equality: retains original value object and metadata,
   // invokes custom IEquiv, and preserves base on throw.
@@ -6650,6 +6672,11 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(valLog, [['orig', 'same']]);
   assert.equal(rc.get(colBatch, kw('k0')), 555);
   assert.equal(rc.get(colBase, kw('k0')), 0);
+  valLog.length = 0;
+  const same = rc.assoc(colBase, kw('k0'), 1, ck1b, vSame, kw('k0'), 2);
+  assert.equal(rc.get(same, ck1b), vOrig);
+  assert.deepEqual(valLog, [['orig', 'same']]);
+  assert.strictEqual(rc.nth(rc.find(same, ck1b), 0), ck1a);
   assert.throws(() => rc.assoc(colBase, kw('k0'), 999, ck1b, vBoom, kw('k1'), 888), /val-equiv-boom/);
   assert.equal(rc.get(colBase, kw('k0')), 0);
   assert.equal(rc.get(colBase, ck1a), vOrig);
@@ -7307,6 +7334,15 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     } else assert.strictEqual(result, undefined);
   }
 
+  for (const more of [false, true]) {
+    const {c, base, trigger} = fixture(proto => { proto[assocKey] = () => undefined; });
+    const result = c.assoc(c.withMeta(base, 'tag'), 1, 1, trigger, 2, 3, 3, ...(more ? [4, 4] : []));
+    if (more) {
+      assert.equal(c.count(result), 1);
+      assert.equal(c.get(result, 4), 4);
+    } else assert.strictEqual(result, undefined);
+  }
+
   for (const slot of [assocKey, metaKey, kindKey]) {
     const seen = [];
     const {c, base, trigger} = fixture(proto => {
@@ -7327,6 +7363,25 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     if (slot === metaKey) assert.equal(c.meta(result), 'previous');
   }
 
+  // Repeat with an eligible batch. Even an accessor that returns the
+  // builtin can retain its receiver while later pairs edit the same path.
+  for (const slot of [assocKey, metaKey, kindKey]) {
+    const seen = [];
+    const {c, base, trigger} = fixture(proto => {
+      const saved = proto[slot];
+      Object.defineProperty(proto, slot, {configurable: true, get() {
+        seen.push(this);
+        return saved;
+      }});
+    });
+    const result = c.assoc(c.withMeta(base, 'tag'), 1, 1, trigger, 2, 1, 3, 1, 4);
+    const previous = seen[0];
+    assert.equal(previous.cnt$LKEY, slot === assocKey ? 3 : 2);
+    assert.equal(c.get(previous, 1), 1);
+    assert.equal(c.get(result, 1), 4);
+    assert.equal(c.meta(result), 'tag');
+  }
+
   {
     const {c, base} = fixture();
     const log = [];
@@ -7335,7 +7390,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       if (k === assocKey && log.length === 3) return () => c.hashMap('custom', true);
       return Reflect.get(t, k, r);
     }});
-    const result = c.assoc(proxy, 1, 1, 2, 2);
+    const result = c.assoc(proxy, 1, 1, 2, 2, 3, 3);
     assert.deepEqual(log, [kindKey, kindKey, assocKey]);
     assert.equal(c.get(result, 'custom'), true);
   }
@@ -7354,5 +7409,20 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const result = c.assoc(base, 1, 1, trigger, 2);
     assert.deepEqual(log, [['get', 2], ['set', 3, 2]]);
     assert.equal(c.meta(result), 2);
+  }
+
+  {
+    const seen = [];
+    const {c, base, trigger} = fixture(proto => {
+      Object.defineProperty(proto, 'meta$LKEY', {set(value) {
+        seen.push(this);
+        Object.defineProperty(this, 'meta$LKEY', {value, writable: true});
+      }});
+    });
+    const result = c.assoc(c.withMeta(base, 'tag'), 1, 1, trigger, 2, 1, 3);
+    assert.equal(seen.length, 2);
+    assert.equal(c.get(seen[0], 1), 1);
+    assert.strictEqual(seen[1], result);
+    assert.equal(c.meta(result), 'tag');
   }
 }

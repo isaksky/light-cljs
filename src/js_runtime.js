@@ -3769,8 +3769,10 @@
     const arity = arguments.length;
     if (arity > 3) {
       const kind = value == null ? undefined : value.cljs$lang$kind$$LKEY;
-      if (kind === 29 && slotFirst.on)
-        return kindHooks.assocHashMapBatch.apply(null, arguments);
+      // Checking mutable slots pays for itself only when at least two
+      // further pairs can reuse the first result's metadata field.
+      if (kind === 29 && arity >= 6 && slotFirst.on && kindHooks.assocHashMapBatch)
+        return kindHooks.assocHashMapBatch(arguments);
       if (kind <= 3 && !(value.v$LKEY !== undefined && value.slots$LKEY) && !protocolHooks.builtin?.(value, methodKeys[1], 3))
         return kindHooks.assocVector(value, value, key, item, Array.prototype.slice.call(arguments, 3));
       let result = assoc(value, key, item);
@@ -4060,17 +4062,15 @@
       if (keyHash === node.hash) {
         const index = node.entries.findIndex(old => effects ? hashKeyTest(entry.key, old.key) : entry.key === old.key);
         if (edit?.dead) transientDead();
-        if (index >= 0) {
-          result.old = node.entries[index];
+        const entries = node.entries.slice();
+        if (index < 0) entries.push(entry);
+        else {
+          result.old = entries[index];
           // Persistent collision nodes compare values with public equality;
           // transient replacement uses identity, as does an ordinary leaf.
           if (effects && persistent && equalPair(result.old.value, entry.value)) {
             result.entry = result.old; return node;
           }
-        }
-        const entries = node.entries.slice();
-        if (index < 0) entries.push(entry);
-        else {
           entries[index] = {key: result.old.key, value: entry.value, hash: result.old.hash};
           result.entry = entries[index];
         }
@@ -4087,7 +4087,7 @@
     let owned = edit && node.edit === edit, slots = owned ? node.slots : node.slots.slice();
     if (node.kind === "array") {
       const child = hashNodeAssoc(slot, shift + 5, keyHash, entry, edit, result, effects);
-      if (owned && persistent && !edit.ok()) { owned = false; slots = slots.slice(); }
+      if (owned && persistent && edit.reuse && !edit.ok()) { owned = false; slots = slots.slice(); }
       slots[index] = child;
       if (!owned) return {kind: "array", slots, edit, capacity: 0, count: slot ? n : n + 1};
       if (!slot) node.count++;
@@ -4106,7 +4106,7 @@
         if (edit?.dead) transientDead();
         return {kind: "array", slots: nodes, edit, capacity: 0, count: n + 1};
       }
-      if (owned && persistent && !edit.ok()) { owned = false; slots = slots.slice(); }
+      if (owned && persistent && edit.reuse && !edit.ok()) { owned = false; slots = slots.slice(); }
       slots[index] = entry;
       const capacity = persistent ? n + 1 : n < node.capacity ? owned ? node.capacity : n + 1 : n + 4;
       if (owned) { node.capacity = capacity; node.count = n + 1; return node; }
@@ -4117,7 +4117,12 @@
     else if (effects ? hashKeyTest(entry.key, slot.key) : entry.key === slot.key) {
       if (edit?.dead) transientDead();
       result.old = slot;
-      next = result.entry = {key: slot.key, value: entry.value, hash: slot.hash};
+      // With effects the incoming entry is fresh. Layout builders can
+      // pass a retained leaf, so those still allocate a replacement.
+      if (effects) {
+        entry.key = slot.key; entry.hash = slot.hash;
+        next = result.entry = entry;
+      } else next = result.entry = {key: slot.key, value: entry.value, hash: slot.hash};
     } else {
       const oldHash = effects ? hash(slot.key) : slot.hash;
       if (edit?.dead) transientDead();
@@ -4127,7 +4132,7 @@
         next = hashNodeAssoc(next, shift + 5, keyHash, entry, edit, {}, effects);
       }
     }
-    if (owned && persistent && !edit.ok()) { owned = false; slots = slots.slice(); }
+    if (owned && persistent && edit.reuse && !edit.ok()) { owned = false; slots = slots.slice(); }
     slots[index] = next;
     return owned ? node : bitmapNode(slots, edit, persistent ? node.capacity : n + 1, n);
   }
@@ -7178,27 +7183,26 @@
   // one path of its trie, as `putHashEntry` and `updatedMap` would build it;
   // a public constructor's map too, whose count is its `cnt`
   // (light-cljs-1036).
-  function hashMapAssoc(self, key, item, edit) {
+  function hashMapAssoc(self, key, item, edit = null) {
     const cnt = self.cnt$LKEY;
     let root = self.root$LKEY, nil = self.nil$LKEY, n = cnt;
     if (key == null) { n += !nil; nil = {key: nil ? nil.key : key, value: item, hash: 0}; }
     else {
-      const keyHash = hash(key), result = {};
+      const keyHash = hash(key), result = {old: null, entry: null};
       root = hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, edit, result);
       n += !result.old;
     }
-    if (edit) {
-      if (edit.reuse && edit.ok()) {
-        self.cnt$LKEY = n; self.root$LKEY = root; self.nil$LKEY = nil;
-        return self;
-      }
-      edit.reuse = !edit.reuse && edit.ok();
+    if (edit && edit.reuse && edit.ok()) {
+      self.cnt$LKEY = n; self.root$LKEY = root; self.nil$LKEY = nil;
+      return self;
     }
+    const first = edit && !edit.reuse && edit.plain();
     const built = new HashMapCell(n, root, nil, null);
+    if (edit && edit.reuse) edit.reuse = false;
     if (slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null) return built;
     const metadata = preservedMeta(self);
     if (metadata !== null) {
-      if (edit) edit.reuse = false;
+      if (first) edit.reuse = edit.ok();
       setMeta(built, metadata);
     }
     return built;
@@ -7315,21 +7319,25 @@
   // subsequent dispatch, prove the slots are ordinary data properties.
   // Reading them on the prototype would give an accessor the wrong receiver.
   // Once a hook can see a version, retire the token and resume ordinary assoc.
-  function hashMapAssocBatch(self, key, item) {
+  function hashMapAssocBatch(args) {
+    const self = args[0], key = args[1], item = args[2];
     const method = self.cljs$lang$kind$$LKEY !== undefined && self.cljs$core$IAssociative$_assoc$arity$3$LKEY;
-    const edit = {persistent: true, reuse: false, safe: false, ok: hashMapBatchSafe};
-    let built = method === hashMapAssocSlot ? hashMapAssoc(self, key, item, edit)
-      : method ? method.call(self, self, key, item) : assocOf(self, key, item);
-    const proto = HashMapCell.prototype;
-    let i = 3;
-    for (; i < arguments.length && edit.reuse && slotFirst.on &&
-         Object.getOwnPropertyDescriptor(proto, "cljs$lang$kind$$LKEY")?.value === 29 &&
-         Object.getOwnPropertyDescriptor(proto, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot; i += 2) {
-      edit.safe = false;
-      built = hashMapAssoc(built, arguments[i], i + 1 < arguments.length ? arguments[i + 1] : null, edit);
-    }
-    for (; i < arguments.length; i += 2) built = assoc(built, arguments[i], i + 1 < arguments.length ? arguments[i + 1] : null);
+    let built, i = 3;
+    if (method === hashMapAssocSlot) {
+      const edit = {persistent: true, reuse: false, safe: false, ok: hashMapBatchSafe, plain: hashMapPlainCell};
+      built = hashMapAssoc(self, key, item, edit);
+      for (; edit.reuse && i < args.length; i += 2) {
+        edit.safe = false;
+        built = hashMapAssoc(built, args[i], i + 1 < args.length ? args[i + 1] : null, edit);
+      }
+    } else built = method ? method.call(self, self, key, item) : assocOf(self, key, item);
+    for (; i < args.length; i += 2) built = assoc(built, args[i], i + 1 < args.length ? args[i + 1] : null);
     return built;
+  }
+  function hashMapPlainCell() {
+    const p = HashMapCell.prototype;
+    return Object.getPrototypeOf(p) === mapPrototype &&
+      !("cnt$LKEY" in p || "root$LKEY" in p || "nil$LKEY" in p || "lit$LKEY" in p || "meta$LKEY" in p);
   }
   // Hashing or equality may install an accessor. Check after the last
   // callback, before the first owned write as the trie recursion unwinds.
@@ -7337,11 +7345,10 @@
   function hashMapBatchSafe() {
     if (this.safe) return true;
     const p = HashMapCell.prototype;
-    return this.safe = slotFirst.on && Object.getPrototypeOf(p) === mapPrototype &&
-      !("cnt$LKEY" in p || "root$LKEY" in p || "nil$LKEY" in p || "lit$LKEY" in p || "meta$LKEY" in p) &&
-      (!this.reuse || !hostExt.imeta.on ||
-       Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
-       Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
+    return this.safe = slotFirst.on && hashMapPlainCell() &&
+      Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
+      Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot &&
+      (!hostExt.imeta.on || Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
        !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype));
   }
   //@unit hashMapAssocSlot requires: builtinSlot, hashMapAssoc
