@@ -7385,7 +7385,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   {
     const {c, base} = fixture();
     const log = [];
-    const proxy = new Proxy(base, {get(t, k, r) {
+    const proxy = new Proxy(c.withMeta(base, 'tag'), {get(t, k, r) {
       log.push(k);
       if (k === assocKey && log.length === 3) return () => c.hashMap('custom', true);
       return Reflect.get(t, k, r);
