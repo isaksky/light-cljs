@@ -2093,7 +2093,7 @@ mod tests {
             // Dynamic/external receiver
             (
                 r#"(defn f [m] (-> m (assoc :c 3) (dissoc :b) (update :a inc))) [(f {:a 1 :b 2}) (f {:a 3 :b 4})]"#,
-                "rt$update(",
+                "rt$updateSite3(",
             ),
             // Pure assoc-only chain belongs to light-cljs-1270
             (
@@ -2118,7 +2118,7 @@ mod tests {
             // Empty {} reads shared PersistentArrayMap.EMPTY
             (
                 r#"(defn f [x] (-> {} (assoc :a x) (update :b (fnil inc 0)))) [(f 1) (f 2)]"#,
-                "rt$update(",
+                "rt$updateSite3(",
             ),
             // Pooled duplicate literal across two sites
             (

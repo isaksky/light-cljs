@@ -935,6 +935,10 @@ pub struct ProgramFacts {
     /// The program reads or writes a core protocol's keyed member or a
     /// protocol mask by name, or raw text spells one.
     protocol_members_named: bool,
+    /// Bitmask of core protocols extended by any `extend-type` / `specify!`
+    /// (bits: 0=ICollection, 1=IList, 2=ISequential, 3=IVector, 4=IMap,
+    /// 5=ISet, 6=IRecord, 7=IDeref, 8=ISeq).
+    core_extended_predicates: u16,
     /// Some program type implements `IEquiv`.
     equiv: bool,
     /// The program writes `IEquiv`'s method member by name, or raw text
@@ -1056,6 +1060,7 @@ impl ProgramFacts {
         let mut assigned = vec![false; program.globals.len()];
         let mut replaced = vec![false; CoreFnId::ALL.len()];
         let mut extended = Vec::new();
+        let mut core_extended_predicates: u16 = 0;
         let mut lookup_targets = Vec::new();
         // Extensions name core protocols and their methods by `Builtin` keys,
         // and also mark the program's own protocols with arity-0 `ns/Name` ones,
@@ -1431,6 +1436,35 @@ impl ProgramFacts {
                     if methods.iter().any(core_protocol) {
                         extended.push(*target);
                         pessimistic = true;
+                        for method in methods {
+                            if implements("ICollection")(method) {
+                                core_extended_predicates |= 1 << 0;
+                            }
+                            if implements("IList")(method) {
+                                core_extended_predicates |= 1 << 1;
+                            }
+                            if implements("ISequential")(method) {
+                                core_extended_predicates |= 1 << 2;
+                            }
+                            if implements("IVector")(method) {
+                                core_extended_predicates |= 1 << 3;
+                            }
+                            if implements("IMap")(method) {
+                                core_extended_predicates |= 1 << 4;
+                            }
+                            if implements("ISet")(method) {
+                                core_extended_predicates |= 1 << 5;
+                            }
+                            if implements("IRecord")(method) {
+                                core_extended_predicates |= 1 << 6;
+                            }
+                            if implements("IDeref")(method) {
+                                core_extended_predicates |= 1 << 7;
+                            }
+                            if implements("ISeq")(method) {
+                                core_extended_predicates |= 1 << 8;
+                            }
+                        }
                     }
                     if full && methods.iter().any(lookup) {
                         lookup_targets.push(*target);
@@ -2069,6 +2103,7 @@ impl ProgramFacts {
             core_slots_by_name,
             core_method_write,
             protocol_members_named,
+            core_extended_predicates,
             equiv,
             equiv_by_name,
             receives_functions,
@@ -2130,6 +2165,29 @@ impl ProgramFacts {
     /// first, without reading the value's kind (light-cljs-1016).
     pub fn core_slots_runtime_only(&self) -> bool {
         self.core_protocols && !self.core_slots_by_name
+    }
+
+    /// Whether a mask-backed core protocol has no `extend-type`/`specify!`
+    /// extension anywhere in the program (and `core_slots_runtime_only()` holds),
+    /// so its `partition0` mask bit alone is exact on every runtime class,
+    /// `deftype`, `defrecord`, and `reify`.
+    pub fn core_predicate_mask_only(&self, core: CoreFnId) -> bool {
+        if !self.core_slots_runtime_only() || self.protocol_members_named {
+            return false;
+        }
+        let bit = match core {
+            CoreFnId::IsColl | CoreFnId::ICollection => 1 << 0,
+            CoreFnId::IsList | CoreFnId::IList => 1 << 1,
+            CoreFnId::IsSequential | CoreFnId::ISequential => 1 << 2,
+            CoreFnId::IsVector | CoreFnId::IVector => 1 << 3,
+            CoreFnId::IsMap | CoreFnId::IMap => 1 << 4,
+            CoreFnId::IsSet | CoreFnId::ISet => 1 << 5,
+            CoreFnId::IsRecord | CoreFnId::IRecord => 1 << 6,
+            CoreFnId::IDeref => 1 << 7,
+            CoreFnId::IsSeq | CoreFnId::ISeq => 1 << 8,
+            _ => return false,
+        };
+        (self.core_extended_predicates & bit) == 0
     }
 
     /// The first expression that writes a core protocol method's keyed

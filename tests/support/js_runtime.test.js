@@ -2253,7 +2253,7 @@ console.log('kind tables stay private to the runtime');
     cycle: ['cell$LKEY', 'all$LKEY', 'prev$LKEY', 'current$LKEY', 'next$LKEY'], keySeq: ['cell$LKEY', 'mseq$LKEY'],
     arrayMap: ['cnt$LKEY', 'arr$LKEY'], hashMap: ['cnt$LKEY', 'root$LKEY', 'nil$LKEY', 'lit$LKEY'], sortedMap: ['comp$LKEY', 'tree$LKEY', 'cnt$LKEY'],
     transientArrayMap: ['editable$LKEY', 'arr$LKEY'], transientHashMap: ['edit$LKEY', 'cnt$LKEY', 'root$LKEY', 'nil$LKEY'],
-    arraySet: ['entries$LKEY', 'skind$LKEY'], hashSet: ['entries$LKEY', 'skind$LKEY'], transientSet: ['state$LKEY'], queue: ['arr$LKEY'],
+    arraySet: ['entries$LKEY', 'skind$LKEY'], hashSet: ['entries$LKEY', 'skind$LKEY'], transientSet: ['state$LKEY'], queue: ['front$LKEY', 'rear$LKEY', 'cnt$LKEY'],
     reduced: ['val$LKEY'], iteratorSeq: [], delay: ['state$LKEY'], uuid: ['uuid$LKEY', 'hash$LKEY'], eduction: [],
     treeNode: [...trie, 'left$LKEY', 'right$LKEY', 'red$LKEY'], sortedMapSeq: ['cell$LKEY', 'stack$LKEY', 'ascending$LKEY', 'cnt$LKEY'],
     sortedSet: ['treeMap$LKEY']};
@@ -6181,4 +6181,207 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(weakRefCreated, 0);
   }
   console.log('ifn_subclass_prototype_chain');
+}
+
+// Regression tests for re-frame-200k runtime fast paths & protocol invalidation:
+// 1) Amortized O(1) PersistentQueue (QueueCell front/rear lists, branching persistence,
+//    reversals, with-meta, count, peek, first, seq).
+// 2) VectorCell.copy fast path + invalidation on extend-type IWithMeta/IMeta & specify!.
+// 3) seqReduceFrom on ChunkedCons (ArrayChunk), ListCell, ConsCell + reduced + invalidation.
+// 4) smallVecTail fast paths in every, get-in, assoc-in, update-in + ISeqable invalidation.
+// 5) predicateCombination (some-fn / every-pred) array fast paths & lazy pred seqs.
+{
+  const loadFresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  // 1) Amortized O(1) PersistentQueue
+  {
+    const rt = loadFresh(), c = rt.core;
+    let q = c.PersistentQueue.EMPTY;
+    assert.equal(c.count(q), 0);
+    assert.equal(c.peek(q), null);
+    assert.equal(c.seq(q), null);
+    assert.equal(c.count(c.pop(q)), 0);
+    // Push 200 items, branch at 100, pop across multiple front/rear reversals
+    let mid = null;
+    for (let i = 0; i < 200; i++) {
+      q = c.conj(q, i);
+      if (i === 99) mid = q;
+    }
+    assert.equal(c.count(q), 200);
+    assert.equal(c.count(mid), 100);
+    assert.equal(c.peek(q), 0);
+    assert.equal(c.first(q), 0);
+    const qMeta = c.withMeta(q, c.hashMap('tag', 1));
+    assert.equal(c.get(c.meta(qMeta), 'tag'), 1);
+    assert.equal(c.get(c.meta(c.pop(qMeta)), 'tag'), 1);
+    assert.equal(c.get(c.meta(c.conj(qMeta, 200)), 'tag'), 1);
+    // Pop 150 items from q, verifying FIFO order and that mid/q remain intact
+    let cur = q;
+    for (let i = 0; i < 150; i++) {
+      assert.equal(c.peek(cur), i);
+      assert.equal(c.count(cur), 200 - i);
+      cur = c.pop(cur);
+    }
+    assert.equal(c.count(cur), 50);
+    assert.equal(c.peek(cur), 150);
+    // Interleaved conj + pop across reversal boundary
+    cur = c.conj(c.conj(cur, 200), 201);
+    const restArr = c.toArray(cur);
+    assert.equal(restArr.length, 52);
+    assert.equal(restArr[0], 150);
+    assert.equal(restArr[49], 199);
+    assert.equal(restArr[50], 200);
+    assert.equal(restArr[51], 201);
+    // Original snapshots untouched (structural sharing)
+    assert.equal(c.count(q), 200);
+    assert.equal(c.peek(q), 0);
+    assert.equal(c.count(mid), 100);
+    assert.equal(c.toArray(mid)[99], 99);
+    // Pop all remaining to empty
+    while (c.count(cur) > 0) cur = c.pop(cur);
+    assert.equal(c.peek(cur), null);
+    assert.equal(c.seq(cur), null);
+    assert.equal(c.count(c.pop(cur)), 0);
+  }
+  // 2) VectorCell.copy fast path + IWithMeta / IMeta / specify! invalidation
+  {
+    const rt = loadFresh(), c = rt.core;
+    const v = c.vector(1, 2, 3);
+    const m = c.hashMap('k', 42);
+    const vm = c.withMeta(v, m);
+    assert.equal(c.equal(vm, v), true);
+    assert.equal(c.meta(vm), m);
+    assert.equal(c.withMeta(vm, m), vm); // same meta returns identical vector
+    assert.equal(c.meta(v), null);
+    // specify! invalidates fast path on that instance
+    const sp = rt.extendInstance(c.vector(7, 8), [
+      ['IWithMeta', 0, null],
+      ['IWithMeta/-with-meta', 2, (_s, meta) => ['spec-wm', meta]],
+    ], true);
+    assert.deepEqual(c.withMeta(sp, m), ['spec-wm', m]);
+    // extend-type PersistentVector IWithMeta invalidates fast path globally
+    rt.extendType(c.PersistentVector, [
+      ['IWithMeta', 0, null],
+      ['IWithMeta/-with-meta', 2, (_s, meta) => ['ext-wm', meta]],
+    ]);
+    assert.deepEqual(c.withMeta(c.vector(9), m), ['ext-wm', m]);
+  }
+  // 3) seqReduceFrom on ChunkedCons, ListCell, ConsCell + reduced + invalidation
+  {
+    const rt = loadFresh(), c = rt.core;
+    // ChunkedCons via (map inc [0..99])
+    const chunked = c.mapSeq(x => x + 1, c.vec(Array.from({length: 100}, (_, i) => i)));
+    assert.equal(c.reduce((a, b) => a + b, 0, chunked), 5050);
+    // Early termination with reduced inside ChunkedCons
+    assert.equal(c.reduce((a, b) => b === 10 ? c.reduced(a) : a + b, 0, chunked), 45);
+    // ListCell & ConsCell
+    assert.equal(c.reduce((a, b) => a + b, 0, c.list(1, 2, 3, 4)), 10);
+    assert.equal(c.reduce((a, b) => a + b, 0, c.cons(10, c.list(1, 2))), 13);
+    // extend-type ArrayChunk ICounted invalidates chunked fast path
+    rt.extendType(c.ArrayChunk, [
+      ['ICounted', 0, null],
+      ['ICounted/-count', 1, _s => 1],
+    ]);
+    const ch2 = c.chunkCons(c.arrayChunk([10, 20, 30]), null);
+    assert.equal(c.reduce((a, b) => a + b, 0, ch2), 10);
+  }
+  // 4) smallVecTail in every, getIn, assocIn, updateIn + ISeqable invalidation
+  {
+    const rt = loadFresh(), c = rt.core;
+    assert.equal(c.every(x => x > 0, c.vector()), true);
+    assert.equal(c.every(x => x > 0, c.vector(1, 2, 3)), true);
+    assert.equal(c.every(x => x > 0, c.vector(1, -1, 3)), false);
+    const v33 = c.vec(Array.from({length: 33}, (_, i) => i + 1));
+    assert.equal(c.every(x => x > 0, v33), true);
+    const nested = c.hashMap('a', c.hashMap('b', 10));
+    assert.equal(c.getIn(nested, c.vector('a', 'b')), 10);
+    assert.equal(c.getIn(nested, c.vector('a', 'missing'), 'nf'), 'nf');
+    assert.equal(c.getIn(c.assocIn(nested, c.vector('a', 'c'), 20), c.vector('a', 'c')), 20);
+    assert.equal(c.getIn(c.updateIn(nested, c.vector('a', 'b'), (x, y) => x + y, 5), c.vector('a', 'b')), 15);
+    // extend-type PersistentVector ISeqable invalidates smallVecTail
+    rt.extendType(c.PersistentVector, [
+      ['ISeqable', 0, null],
+      ['ISeqable/-seq', 1, _s => c.list('a', 'b')],
+    ]);
+    assert.equal(c.getIn(nested, c.vector('x')), 10);
+  }
+  // 5) predicateCombination (some-fn / every-pred)
+  {
+    const rt = loadFresh(), c = rt.core;
+    const sf2 = c.someFn(x => x === 1 ? 'one' : false, x => x === 2 ? 'two' : null);
+    assert.equal(sf2.call(null), null);
+    assert.equal(sf2.call(null, 1), 'one');
+    assert.equal(sf2.call(null, 2), 'two');
+    assert.equal(sf2.call(null, 3), null);
+    assert.equal(sf2.call(null, 3, 2), 'two');
+    const sf4 = c.someFn(x => x === 1, x => x === 2, x => x === 3, x => x === 4 ? 'four' : false);
+    assert.equal(sf4.call(null, 4), 'four');
+    assert.equal(sf4.call(null, 5), null);
+    const ep2 = c.everyPred(x => x > 0, x => x < 10);
+    assert.equal(ep2.call(null), true);
+    assert.equal(ep2.call(null, 5), true);
+    assert.equal(ep2.call(null, 5, 11), false);
+    const ep4 = c.everyPred(x => x > 0, x => x < 10, x => x !== 5, x => x % 2 === 0);
+    assert.equal(ep4.call(null, 2, 4, 6, 8), true);
+    assert.equal(ep4.call(null, 2, 4, 5, 8), false);
+    // extend-type IndexedSeq ISeqable invalidates predicateConstructor array snapshot
+    rt.extendType(c.IndexedSeq, [
+      ['ISeqable', 0, null],
+      ['ISeqable/-seq', 1, _s => c.list(x => x === 99)],
+    ]);
+    const sfExt = c.someFn(x => x === 1, x => x === 2, x => x === 3, x => x === 4);
+    assert.equal(sfExt.call(null, 99), true);
+    assert.equal(sfExt.call(null, 4), null);
+  }
+  // 6) PersistentQueue empty-pop meta, JSON stripping, public constructor & countPath
+  {
+    const rt = loadFresh(), c = rt.core;
+    const em = c.withMeta(c.PersistentQueue.EMPTY, c.hashMap('tag', 'empty'));
+    const emPop = c.pop(em);
+    assert.equal(c.count(emPop), 0);
+    assert.equal(c.get(c.meta(emPop), 'tag'), 'empty');
+    const q = c.conj(c.conj(c.PersistentQueue.EMPTY, 'x'), 'y');
+    assert.equal(JSON.stringify(q), '{}');
+    const pub = c.PersistentQueue(c.hashMap('k', 1), 2, c.list(10), c.vector(20), null);
+    assert.equal(c.count(pub), 2);
+    assert.equal(c.peek(pub), 10);
+    assert.equal(c.peek(c.pop(pub)), 20);
+    assert.equal(c.count(c.conj(pub, 30)), 3);
+  }
+  // 7) swap! / reset! on Atom (2..5+ args) and custom ISwap / IReset
+  {
+    const rt = loadFresh(), c = rt.core;
+    const a = c.atom(1);
+    assert.equal(c.swap(a, x => x + 1), 2);
+    assert.equal(c.swap(a, (x, y) => x + y, 3), 5);
+    assert.equal(c.swap(a, (x, y, z) => x + y + z, 4, 5), 14);
+    assert.equal(c.swap(a, (x, y, z, w) => x + y + z + w, 1, 2, 3), 20);
+    assert.equal(c.reset(a, 0), 0);
+    const custom = rt.reify('swap_custom_test', [], [], () => [
+      ['IReset', 0, null],
+      ['IReset/-reset!', 2, (self, v) => { self.v = v; return v; }],
+      ['ISwap', 0, null],
+      ['ISwap/-swap!', 2, (self, f) => { self.v = f.call(null, self.v); return self.v; }],
+      ['ISwap/-swap!', 3, (self, f, x) => { self.v = f.call(null, self.v, x); return self.v; }],
+      ['ISwap/-swap!', 4, (self, f, x, y) => { self.v = f.call(null, self.v, x, y); return self.v; }],
+      ['ISwap/-swap!', 5, (self, f, x, y, more) => { self.v = c.apply(f, self.v, x, y, more); return self.v; }],
+    ]);
+    assert.equal(c.reset(custom, 10), 10);
+    assert.equal(c.swap(custom, x => x + 1), 11);
+    assert.equal(c.swap(custom, (x, y) => x + y, 4), 15);
+    assert.equal(c.swap(custom, (x, y, z) => x + y + z, 5, 6), 26);
+    assert.equal(c.swap(custom, (x, y, z, w) => x + y + z + w, 1, 2, 3), 32);
+  }
+  // 8) firstOf on PersistentVector with callerTail & ISeqable extension
+  {
+    const rt = loadFresh(), c = rt.core;
+    const rawArr = ['first-val', 'second-val'];
+    const pv = c.PersistentVector(null, 2, 5, null, rawArr, null);
+    assert.equal(c.first(pv), 'first-val');
+    rt.extendType(c.PersistentVector, [
+      ['ISeqable', 0, null],
+      ['ISeqable/-seq', 1, _s => c.list('override')],
+    ]);
+    assert.equal(c.first(c.vector(1, 2, 3)), 'override');
+  }
+  console.log('re_frame_200k_fast_paths_and_invalidations');
 }

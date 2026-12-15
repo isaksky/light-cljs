@@ -5232,12 +5232,18 @@ impl<'a, 's> Emitter<'a, 's> {
             (C::Identical, [_, _]) => self.infix(" === ", args),
             (C::IsNil, [value]) => self.wrapped("", *value, " == null"),
             (C::IsSome, [value]) => self.wrapped("", *value, " != null"),
+            (C::IsTrue, [value]) => self.wrapped("", *value, " === true"),
+            (C::IsFalse, [value]) => self.wrapped("", *value, " === false"),
+            (C::ALength, [value]) => self.wrapped("(", *value, ").length"),
             (C::IsZero, [value]) => self.wrapped("", *value, " === 0"),
             (C::IsPositive, [value]) => self.wrapped("", *value, " > 0"),
             (C::IsNegative, [value]) => self.wrapped("", *value, " < 0"),
             // Typed lowerings. `not` is `x == null || x === false`.
             (C::Not, [value]) if inference.value(*value).truth_is_js() => {
                 self.wrapped("!", *value, "")
+            }
+            (C::Boolean, [value]) if Type::BOOLEAN.contains(inference.ty(*value)) => {
+                self.value(*value)
             }
             (C::Equal | C::NotEqual, [left, right]) => {
                 return self.equality(inference, *left, *right, core == C::NotEqual);
@@ -5334,6 +5340,38 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.value(*coll);
                 self.output.push(')');
             }
+            (C::Satisfies | C::Implements, [protocol, value]) => {
+                if let ExprKind::CoreFn(proto) = self.program.exprs[protocol.0].kind
+                    && !self.replaced(proto.runtime_name())
+                    && inference.facts().core_predicate_mask_only(proto)
+                {
+                    let entry = match proto {
+                        C::ICollection => Some("isCollSite"),
+                        C::IList => Some("isListSite"),
+                        C::ISequential => Some("isSequentialSite"),
+                        C::IVector => Some("isVectorSite"),
+                        C::IMap => Some("isMapSite"),
+                        C::ISet => Some("isSetSite"),
+                        C::IRecord => Some("isRecordSite"),
+                        C::IDeref => Some("isDerefSite"),
+                        C::ISeq => Some("isSeqSite"),
+                        _ => None,
+                    };
+                    if let Some(entry) = entry {
+                        let text = self.runtime_read(
+                            RuntimeName::direct(entry, None),
+                            self.site,
+                            NameUse::Call,
+                        );
+                        self.output.push_str(&text);
+                        self.output.push('(');
+                        self.value(*value);
+                        self.output.push(')');
+                        return true;
+                    }
+                }
+                return false;
+            }
             (C::Get, [receiver, key]) => {
                 return match self.program.exprs[key.0].kind {
                     ExprKind::Keyword(literal) => self.field_read(inference, *receiver, literal),
@@ -5373,6 +5411,7 @@ impl<'a, 's> Emitter<'a, 's> {
             (C::Count, 1) => "countSite",
             (C::Nth, 2) => "nthSite",
             (C::Nth, 3) => "nthSite3",
+            (C::NthProtocol, 2) => "nthProtocolSite2",
             (C::Get, 2) => "getSite",
             (C::Get, 3) => "getSite3",
             (C::First, 1) => "firstSite",
@@ -5382,9 +5421,26 @@ impl<'a, 's> Emitter<'a, 's> {
             (C::Peek, 1) => "peekSite",
             (C::Conj, 2) => "conjSite",
             (C::Assoc, 3) => "assocSite",
+            (C::Update, 3) => "updateSite3",
+            (C::Update, 4) => "updateSite4",
+            (C::Reduce, 3) => "reduceSite3",
             (C::Dissoc, 2) => "dissocSite",
             (C::Contains, 2) => "containsSite",
             (C::Deref, 1) => "derefSite",
+            (C::IsColl, 1) if inference.facts().core_predicate_mask_only(C::IsColl) => "isCollSite",
+            (C::IsSeq, 1) if inference.facts().core_predicate_mask_only(C::IsSeq) => "isSeqSite",
+            (C::IsList, 1) if inference.facts().core_predicate_mask_only(C::IsList) => "isListSite",
+            (C::IsSequential, 1) if inference.facts().core_predicate_mask_only(C::IsSequential) => {
+                "isSequentialSite"
+            }
+            (C::IsVector, 1) if inference.facts().core_predicate_mask_only(C::IsVector) => {
+                "isVectorSite"
+            }
+            (C::IsMap, 1) if inference.facts().core_predicate_mask_only(C::IsMap) => "isMapSite",
+            (C::IsSet, 1) if inference.facts().core_predicate_mask_only(C::IsSet) => "isSetSite",
+            (C::IsRecord, 1) if inference.facts().core_predicate_mask_only(C::IsRecord) => {
+                "isRecordSite"
+            }
             _ => return false,
         };
         let text = self.runtime_read(RuntimeName::direct(entry, None), self.site, NameUse::Call);
