@@ -1098,9 +1098,8 @@ mod tests {
     /// 9a. Many independent eligible mixed `assoc`/`dissoc`/`update` chains on
     /// fresh private literal maps in one `let` block.
     fn gen_many_mixed_literal_chains(chains: usize, late_failure: bool) -> String {
-        let mut s = String::from(
-            "(defn dyn-k [x] (if (pos? x) :d :e))\n(defn run [x]\n  (let [acc0 0\n",
-        );
+        let mut s =
+            String::from("(defn dyn-k [x] (if (pos? x) :d :e))\n(defn run [x]\n  (let [acc0 0\n");
         for c in 0..chains {
             let _ = writeln!(s, "        m{c}_0 {{:seed {c} :drop 1 :cnt 2}}");
             let _ = writeln!(s, "        m{c}_1 (assoc m{c}_0 :a (+ x {c}))");
