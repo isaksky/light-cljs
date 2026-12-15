@@ -7680,6 +7680,77 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   };
   for (const [demand, imetaOff] of [[false, true], [false, false], [true, false]]) {
     const mode = demand ? 'demand' : imetaOff ? 'imeta-off' : 'normal';
+    // Construction of the first result can change the second dispatch.
+    {
+      const { core: c } = loadFreshVec(demand, imetaOff).rt;
+      const p = c.PersistentVector.prototype, key = 'cljs$core$ICollection$_conj$arity$2$LKEY';
+      const builtin = p[key], v = c.vector(1, 2);
+      for (const field of ['hash$LKEY', 'cnt$LKEY', 'shift$LKEY', 'root$LKEY', 'tail$LKEY', 'meta$LKEY']) {
+        const append = many => {
+          Object.defineProperty(p, field, { configurable: true, set(value) {
+            delete p[field];
+            this[field] = value;
+            p[key] = (_self, x) => c.vector(99, x);
+          } });
+          try { return c.prStr(many ? c.conj(v, 3, 4) : c.conj(c.conj(v, 3), 4)); }
+          finally { delete p[field]; p[key] = builtin; }
+        };
+        assert.equal(append(false), '[99 4]');
+        assert.equal(append(true), '[99 4]', `${mode} ${field} setter`);
+      }
+    }
+
+    // Slot-first dispatch looks up method.call before metadata and storage.
+    // Declaration demand uses conjPath instead of method.call for both arities.
+    if (!demand) {
+      const { core: c } = loadFreshVec(demand, imetaOff).rt;
+      const method = c.PersistentVector.prototype.cljs$core$ICollection$_conj$arity$2$LKEY;
+      const v = c.vector(1, 2), log = [];
+      Object.defineProperty(v, 'meta$LKEY', { get() { throw Error('storage'); } });
+      Object.defineProperty(method, 'call', { configurable: true, get() { throw Error('method.call'); } });
+      assert.throws(() => c.conj(v, 3), /method\.call/);
+      assert.throws(() => c.conj(v, 3, 4), /method\.call/);
+      delete method.call;
+      function custom(receiver, self, x) {
+        assert.equal(this, method);
+        assert.equal(receiver, self);
+        log.push(x);
+        return c.vector(99, x);
+      }
+      method.call = custom;
+      assert.equal(c.prStr(c.conj(v, 3, 4, 5)), '[99 5]');
+      assert.deepEqual(log, [3, 4, 5]);
+      delete method.call;
+      const changing = c.vector(1, 2);
+      Object.defineProperty(changing, 'meta$LKEY', { get() { method.call = custom; return null; } });
+      assert.equal(c.prStr(c.conj(changing, 6, 7)), '[99 7]');
+      assert.deepEqual(log, [3, 4, 5, 7]);
+      delete method.call;
+      const native = method.call;
+      let calls = 0;
+      Object.defineProperty(method, 'call', { configurable: true, get() {
+        assert.equal(this, method);
+        return ++calls === 1 ? native : custom;
+      } });
+      assert.equal(c.prStr(c.conj(c.vector(1), 8, 9)), '[99 9]');
+      assert.equal(calls, 2);
+      assert.deepEqual(log, [3, 4, 5, 7, 9]);
+    }
+
+    // The kind slot remains an ordinary property, even without a variadic call.
+    {
+      const { core: c } = loadFreshVec(demand, imetaOff).rt;
+      const p = c.PersistentVector.prototype, k = 'cljs$lang$kind$$LKEY', kind = p[k];
+      const v = c.vector(1, 2), reads = [];
+      assert.deepEqual(Object.getOwnPropertyDescriptor(p, k),
+        { value: kind, writable: true, configurable: true, enumerable: true });
+      Object.defineProperty(p, k, { get() { reads.push(this.cnt$LKEY); return kind; } });
+      const result = c.conj(v, 3, 4, 5);
+      // Declaration demand and IMeta dispatch can consult kind repeatedly.
+      assert.deepEqual(imetaOff ? reads : [...new Set(reads)], [2, 3, 4]);
+      assert.equal(c.prStr(result), '[1 2 3 4 5]');
+    }
+
     // Own getter on instance for ICollection/-conj (custom fn and falsy): read once!
     for (const [label, ret] of [['custom', (_s, x) => ['custom', x]], ['undef', undefined], ['null', null], ['false', false]]) {
       const { rt } = loadFreshVec(demand, imetaOff), c = rt.core;
