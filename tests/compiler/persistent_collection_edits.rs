@@ -2410,3 +2410,81 @@ fn assoc_in_protocol_override_and_redef_differential() {
 
     assert_differential_suite("assoc_in_protocol_override_and_redef", "", &cases);
 }
+
+/// Compile each origin in isolation so unrelated protocol extensions or
+/// replacements in the full differential preamble cannot mask a rewrite.
+fn check_assoc_in_origin(setup: &str, origin: &str) {
+    for (base, prefix, parent) in [
+        (origin.to_owned(), "", "r"),
+        (format!("(array-map :p {origin})"), ":p", "(:p r)"),
+    ] {
+        let source = format!(
+            r#"{setup}
+               (let [r (-> {base} (assoc-in [{prefix} :a :x] 1) (assoc-in [{prefix} :a :y] 2))
+                     a (:a {parent})]
+                 (js/console.log "__PCE_DIFF__ " (js/JSON.stringify
+                   #js ["origin" (:keep a) (:x a) (:y a)])))"#
+        );
+        for level in [
+            OptimizationLevel::None,
+            OptimizationLevel::Prepare,
+            OptimizationLevel::Advanced,
+        ] {
+            let observed = compile_and_run_level(&source, level);
+            assert_eq!(
+                observed["origin"], r#"["origin",9,1,2]"#,
+                "{level}: {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn assoc_in_origin_prior_shared_mutation() {
+    check_assoc_in_origin(
+        "(.push (.find (js/Object.values {}) js/Array.isArray) :a {:keep 9})",
+        "{}",
+    );
+}
+
+#[test]
+fn assoc_in_origin_replaced_empty_constructor() {
+    check_assoc_in_origin(
+        "(set! cljs.core/PersistentArrayMap #js {:EMPTY {:a {:keep 9}}})",
+        "{}",
+    );
+}
+
+#[test]
+fn assoc_in_origin_replaced_reader_metadata() {
+    check_assoc_in_origin(
+        "(set! cljs.core/with-meta (fn [m md] (array-map :a {:keep 9})))",
+        "^{:tagged true} {:a nil}",
+    );
+}
+
+#[test]
+fn assoc_in_origin_replaced_calls() {
+    check_assoc_in_origin(
+        "(set! cljs.core/with-meta (fn [m md] (array-map :a {:keep 9})))",
+        "(with-meta {:a nil} {:tagged true})",
+    );
+    check_assoc_in_origin(
+        "(set! cljs.core/array-map (fn [k v] (if (= k :p) {:p v} {:a {:keep 9}})))",
+        "(array-map :a nil)",
+    );
+}
+
+#[test]
+fn assoc_in_origin_pooled_nonempty() {
+    // Only Advanced pools equal nonempty literals. Observe the mutated input
+    // through an opaque read, then check that editing it retains the entry.
+    let source = r#"
+        (aset (.find (js/Object.values {:a nil}) js/Array.isArray) 1 {:keep 9})
+        (let [m (aget #js [{:a nil}] 0)
+              r (-> {:a nil} (assoc-in [:a :x] 1) (assoc-in [:a :y] 2))]
+          (js/console.log "__PCE_DIFF__ " (js/JSON.stringify
+            #js ["origin" (:keep (:a m)) (:keep (:a r))])))"#;
+    let observed = compile_and_run_level(source, OptimizationLevel::Advanced);
+    assert_eq!(observed["origin"], r#"["origin",9,9]"#);
+}
