@@ -3219,6 +3219,17 @@ fn mixed_map_edit_custom_lookup_and_redef_differential() {
     ];
     assert_differential_suite("mixed_redefs", "", &redef_cases);
 
+    // 3b. Implicit reify capture in the same let block must preserve captured intermediates.
+    let reify_capture_cases = vec![DiffCase::new(
+        "mixed-reify-implicit-capture",
+        r#"(let [m0 {:a 1 :b 2}
+                 m1 (dissoc m0 :b)
+                 m2 (update m1 :a inc)
+                 r (reify IDeref (-deref [_] 0))]
+             [@r m2])"#,
+    )];
+    assert_differential_suite("mixed_reify_implicit_capture", "", &reify_capture_cases);
+
     // 4. Pooled map literal mutation and shared empty {} mutation (isolated programs)
     let pooled_src = r#"
         (aset (.find (js/Object.values {:pa 1 :pb 2}) js/Array.isArray) 1 99)
