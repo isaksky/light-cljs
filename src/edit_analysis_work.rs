@@ -1203,14 +1203,20 @@ mod tests {
                 let op = match i % 3 {
                     0 => format!("(assoc t{i} :k{} (+ x {i}))", i % 6),
                     1 => format!("(dissoc t{i} :k{})", (i + 2) % 6),
-                    _ => format!("(update t{i} :k{} (fn [v] (if (nil? v) {i} (+ v 1))))", i % 6),
+                    _ => format!(
+                        "(update t{i} :k{} (fn [v] (if (nil? v) {i} (+ v 1))))",
+                        i % 6
+                    ),
                 };
                 let _ = writeln!(s, "        t{} (if (aget flags {i}) {op} t{i})", i + 1);
                 if i == mid {
                     let _ = writeln!(s, "        snap (fn [] t{})", i + 1);
                 }
             }
-            let _ = writeln!(s, "        ] [snap t{n}]))\n(run {{:k0 1}} #js [true false] 3)");
+            let _ = writeln!(
+                s,
+                "        ] [snap t{n}]))\n(run {{:k0 1}} #js [true false] 3)"
+            );
         } else {
             s.push_str("  (cond-> m\n");
             for i in 0..n {

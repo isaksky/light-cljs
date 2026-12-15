@@ -302,7 +302,8 @@ pub(crate) struct Application<'a> {
     pub entries: Option<&'a std::collections::HashMap<ExprId, usize>>,
     /// At `Advanced`: analyzed `let` expressions containing eligible
     /// conditional flat map edit chains (`crate::cond_edit_fusion`).
-    pub cond_edits: Option<&'a std::collections::HashMap<ExprId, crate::cond_edit_fusion::CondEditPlan>>,
+    pub cond_edits:
+        Option<&'a std::collections::HashMap<ExprId, crate::cond_edit_fusion::CondEditPlan>>,
     /// Whether types get their static `getBasis` method, which at `Advanced`
     /// only a program that names it can call (`crate::rta`).
     pub basis: bool,
@@ -7227,9 +7228,11 @@ impl<'a, 's> Emitter<'a, 's> {
                     NameUse::Call,
                 );
                 self.indentation();
-                write!(self.output, "const ce_v = ce_f.call(null, {get_site}({m_name}, ").unwrap();
+                write!(self.output, "const ce_old = {get_site}({m_name}, ").unwrap();
                 self.emit_cond_arg(key_arg);
-                self.output.push(')');
+                self.output.push_str(");\n");
+                self.indentation();
+                self.output.push_str("const ce_v = ce_f.call(null, ce_old");
                 for i in 0..extra_args.len() {
                     write!(self.output, ", ce_a{i}").unwrap();
                 }
@@ -7305,7 +7308,11 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.emit_cond_arg(val_arg);
                 self.output.push_str(");\n");
                 self.indentation();
-                writeln!(self.output, "{o_name} = ce_e && {elig_fn}({m_name}) ? 1 : -1;").unwrap();
+                writeln!(
+                    self.output,
+                    "{o_name} = ce_e && {elig_fn}({m_name}) ? 1 : -1;"
+                )
+                .unwrap();
             }
         } else if is_last_op {
             let cond_assoc = self.runtime_read(
