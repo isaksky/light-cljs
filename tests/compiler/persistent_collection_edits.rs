@@ -3846,3 +3846,38 @@ fn cond_thread_protocol_override_and_redef_differential() {
         assert_eq!(observed, ident_base, "redef identical? mismatch at {level}");
     }
 }
+
+#[test]
+fn cond_thread_unknown_receiver_reads_and_storage() {
+    // Compare proxy traces within a build because runtime property names differ by level.
+    let source = format!(
+        r#"
+(defn edit [m p q] (cond-> m p (assoc :b 2) q (assoc :c 3)))
+(defn run [f]
+  (let [trace #js []
+        m (js/Proxy. (array-map :a 1)
+            #js {{:get (fn [t k _] (.push trace k) (js/Reflect.get t k t))}})
+        r (f m true true)]
+    [(get r :a) (get r :c) (js/JSON.stringify trace)]))
+(let [m (array-map :a 0)
+      k (.find (js/Object.keys m) (fn [k] (js/Array.isArray (aget m k))))
+      arr (aget m k)
+      _ (js/Object.defineProperty m k
+          #js {{:get (fn [] (aset arr 1 (inc (aget arr 1))) arr)}})
+      r (edit m true true)
+      input (array-map :a 1)
+      backing (.find (js/Object.values input) js/Array.isArray)
+      shared (.slice backing)
+      _ (aset backing "slice" (fn [] shared))
+      result (edit input true true)]
+  (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["getter" (:a r) (aget arr 1)]))
+  (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["slice" (.-length shared) (:c result)]))
+  (js/console.log "{RESULT_PREFIX}" (js/JSON.stringify #js ["proxy" (= (run edit) (run (fn [x _ _] (assoc (assoc x :b 2) :c 3))))])))"#
+    );
+    let baseline = compile_and_run_level(&source, OptimizationLevel::None);
+    assert_eq!(baseline["proxy"], r#"["proxy",true]"#);
+    assert_eq!(baseline["slice"], r#"["slice",4,3]"#);
+    for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
+        assert_eq!(compile_and_run_level(&source, level), baseline, "{level}");
+    }
+}

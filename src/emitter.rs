@@ -300,10 +300,8 @@ pub(crate) struct Application<'a> {
     /// keys (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
     pub entries: Option<&'a std::collections::HashMap<ExprId, usize>>,
-    /// At `Advanced`: analyzed `let` expressions containing eligible
-    /// conditional flat map edit chains (`crate::cond_edit_fusion`).
-    pub cond_edits:
-        Option<&'a std::collections::HashMap<ExprId, crate::cond_edit_fusion::CondEditPlan>>,
+    /// Calls on private maps in eligible conditional chains.
+    pub cond_edits: Option<&'a crate::cond_edit_fusion::EditCalls>,
     /// Whether types get their static `getBasis` method, which at `Advanced`
     /// only a program that names it can call (`crate::rta`).
     pub basis: bool,
@@ -2585,11 +2583,7 @@ struct Emitter<'a, 's> {
     direct_methods: Option<&'a std::collections::HashMap<ExprId, String>>,
     /// At `Advanced`: lookups that read a map entry by index.
     entry_lookups: Option<&'a std::collections::HashMap<ExprId, usize>>,
-    /// At `Advanced`: analyzed `let` expressions with fused conditional map edits.
-    cond_edits:
-        Option<&'a std::collections::HashMap<ExprId, crate::cond_edit_fusion::CondEditPlan>>,
-    /// Current nesting depth of `emit_cond_edit_let` for deterministic local names.
-    cond_edit_depth: usize,
+    cond_edits: Option<&'a crate::cond_edit_fusion::EditCalls>,
     /// Whether types get their static `getBasis` method: below `Advanced`
     /// always, at `Advanced` when the program names it.
     type_basis: bool,
@@ -2958,8 +2952,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 .filter(|_| direct.is_some()),
             cond_edits: application
                 .and_then(|application| application.cond_edits)
-                .filter(|_| direct.is_some()),
-            cond_edit_depth: 0,
+                .filter(|calls| direct.is_some() && !calls.is_empty()),
             type_basis: direct.is_none() || application.is_none_or(|application| application.basis),
             record_methods: application
                 .filter(|_| direct.is_some())
@@ -6466,10 +6459,6 @@ impl<'a, 's> Emitter<'a, 's> {
                 self.output.push_str("}\n");
             }
             ExprKind::Let { bindings, body } => {
-                if let Some(plan) = self.cond_edits.and_then(|plans| plans.get(&id)) {
-                    self.emit_cond_edit_let(bindings, *body, context, top, plan);
-                    return;
-                }
                 self.indentation();
                 self.output.push_str("{\n");
                 self.indent += 1;
@@ -6840,557 +6829,6 @@ impl<'a, 's> Emitter<'a, 's> {
                 );
                 self.insert(start, &alias);
             }
-        }
-    }
-
-    fn is_cond_edit_scalar_literal(&self, id: ExprId) -> bool {
-        matches!(
-            self.program.exprs[id.0].kind,
-            ExprKind::Nil
-                | ExprKind::Bool(_)
-                | ExprKind::Number(_)
-                | ExprKind::String(_)
-                | ExprKind::Keyword(_)
-                | ExprKind::Symbol(_)
-        )
-    }
-
-    /// Emit an `ExprKind::Let` containing one or more fused conditional flat map
-    /// edit chains (`crate::cond_edit_fusion`, `light-cljs-1275`).
-    fn emit_cond_edit_let(
-        &mut self,
-        bindings: &[(LocalId, ExprId)],
-        body: ExprId,
-        context: ExprContext,
-        top: bool,
-        plan: &'a crate::cond_edit_fusion::CondEditPlan,
-    ) {
-        #[derive(Clone, Copy)]
-        enum PosAction {
-            Keep,
-            Skip,
-            InitBase(usize),
-            Site { chain_id: usize, site_idx: usize },
-        }
-
-        let binding_count = bindings.len();
-        let mut pos_actions = vec![PosAction::Keep; binding_count + 1];
-        for (cid, chain) in plan.chains.iter().enumerate() {
-            if let Some(b_idx) = chain.absorbed_base_binding {
-                pos_actions[b_idx] = PosAction::InitBase(cid);
-            }
-            for (site_idx, site) in chain.sites.iter().enumerate() {
-                for &alias_idx in &site.incoming_aliases {
-                    pos_actions[alias_idx] = PosAction::Skip;
-                }
-                pos_actions[site.pos] = PosAction::Site {
-                    chain_id: cid,
-                    site_idx,
-                };
-            }
-        }
-
-        let depth = self.cond_edit_depth;
-        self.cond_edit_depth += 1;
-
-        struct ChainRuntime {
-            m_name: String,
-            o_name: String,
-            total_ops: usize,
-            emitted_ops: usize,
-            o_nonzero: bool,
-        }
-
-        let mut states: Vec<ChainRuntime> = plan
-            .chains
-            .iter()
-            .enumerate()
-            .map(|(cid, chain)| ChainRuntime {
-                m_name: format!("ce_m_{depth}_{cid}"),
-                o_name: format!("ce_o_{depth}_{cid}"),
-                total_ops: chain.sites.iter().map(|s| s.ops.len()).sum(),
-                emitted_ops: 0,
-                o_nonzero: false,
-            })
-            .collect();
-
-        self.indentation();
-        self.output.push_str("{\n");
-        self.indent += 1;
-        let non_fn_base = self.non_fn_locals.len();
-
-        for (pos, action) in pos_actions.into_iter().enumerate() {
-            match action {
-                PosAction::Keep => {
-                    if pos < binding_count {
-                        let (local, init) = bindings[pos];
-                        let non_fn = self.is_non_fn_binding(local, init);
-                        if let Some(function) = self.local_function(local) {
-                            self.local_entries(init, function, false);
-                        } else if self.lifts(init) {
-                            self.indentation();
-                            self.output.push_str("let ");
-                            self.local(local);
-                            self.output.push_str(";\n");
-                            self.lifted(init, Lifted::Local(local));
-                        } else {
-                            let head = self.lift_head(init);
-                            let keyword = self.local_declaration_keyword(local);
-                            self.indentation();
-                            self.output.push_str(keyword);
-                            self.local(local);
-                            self.output.push_str(" = ");
-                            self.value(init);
-                            self.output.push_str(";\n");
-                            self.head_written(head);
-                        }
-                        if non_fn {
-                            self.non_fn_locals.push(local);
-                        }
-                    } else {
-                        self.top_statement = top;
-                        self.emit(body, context);
-                    }
-                }
-                PosAction::Skip => {}
-                PosAction::InitBase(cid) => {
-                    let base_expr = plan.chains[cid].base_expr;
-                    let head = self.lift_head(base_expr);
-                    self.indentation();
-                    write!(self.output, "let {} = ", states[cid].m_name).unwrap();
-                    self.value(base_expr);
-                    writeln!(self.output, ", {} = 0;", states[cid].o_name).unwrap();
-                    self.head_written(head);
-                }
-                PosAction::Site { chain_id, site_idx } => {
-                    let chain = &plan.chains[chain_id];
-                    let site = &chain.sites[site_idx];
-                    if site_idx == 0 && chain.absorbed_base_binding.is_none() {
-                        let base_expr = chain.base_expr;
-                        let head = self.lift_head(base_expr);
-                        self.indentation();
-                        write!(self.output, "let {} = ", states[chain_id].m_name).unwrap();
-                        self.value(base_expr);
-                        writeln!(self.output, ", {} = 0;", states[chain_id].o_name).unwrap();
-                        self.head_written(head);
-                    }
-                    if let Some(guard) = site.guard {
-                        let head = self.lift_head(guard.test);
-                        self.indentation();
-                        if guard.negated {
-                            self.output.push_str("if (!(");
-                            self.condition(guard.test);
-                            self.output.push_str(")) {\n");
-                        } else {
-                            self.output.push_str("if (");
-                            self.condition(guard.test);
-                            self.output.push_str(") {\n");
-                        }
-                        self.head_written(head);
-                        self.indent += 1;
-                    }
-                    let wrap_each_op = site.guard.is_none() || site.ops.len() > 1;
-                    for op in &site.ops {
-                        let is_first_op = states[chain_id].emitted_ops == 0;
-                        let is_last_op =
-                            states[chain_id].emitted_ops + 1 == states[chain_id].total_ops;
-                        let o_nonzero = states[chain_id].o_nonzero;
-                        self.emit_cond_edit_op(
-                            &states[chain_id].m_name,
-                            &states[chain_id].o_name,
-                            op,
-                            is_first_op,
-                            is_last_op,
-                            o_nonzero,
-                            wrap_each_op,
-                        );
-                        states[chain_id].emitted_ops += 1;
-                        if site.guard.is_none()
-                            && matches!(
-                                op,
-                                crate::cond_edit_fusion::CondEditOp::Assoc { .. }
-                                    | crate::cond_edit_fusion::CondEditOp::Update { .. }
-                            )
-                        {
-                            states[chain_id].o_nonzero = true;
-                        }
-                    }
-                    if site.guard.is_some() {
-                        self.indent -= 1;
-                        self.indentation();
-                        self.output.push_str("}\n");
-                    }
-                    if site_idx + 1 == chain.sites.len() {
-                        if let Some(local) = site.bound_local {
-                            let keyword = self.local_declaration_keyword(local);
-                            self.indentation();
-                            self.output.push_str(keyword);
-                            self.local(local);
-                            writeln!(self.output, " = {};", states[chain_id].m_name).unwrap();
-                        } else {
-                            self.top_statement = top;
-                            if context == ExprContext::Return {
-                                self.indentation();
-                                self.return_open();
-                                self.output.push_str(&states[chain_id].m_name);
-                                self.return_close();
-                                self.output.push_str(";\n");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        self.non_fn_locals.truncate(non_fn_base);
-        self.cond_edit_depth -= 1;
-        self.indent -= 1;
-        self.indentation();
-        self.output.push_str("}\n");
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_cond_edit_op(
-        &mut self,
-        m_name: &str,
-        o_name: &str,
-        op: &crate::cond_edit_fusion::CondEditOp,
-        is_first_op: bool,
-        is_last_op: bool,
-        o_nonzero: bool,
-        wrap_block: bool,
-    ) {
-        use crate::cond_edit_fusion::CondEditOp;
-        let prev_site = self.site;
-        match op {
-            CondEditOp::Assoc { call_id, key, val } => {
-                self.site = Some(*call_id);
-                let key_lit = self.is_cond_edit_scalar_literal(*key);
-                let val_lit = self.is_cond_edit_scalar_literal(*val);
-                let needs_block = wrap_block && (!key_lit || !val_lit || is_first_op);
-                if needs_block {
-                    self.indentation();
-                    self.output.push_str("{\n");
-                    self.indent += 1;
-                }
-                if !key_lit {
-                    let head = self.lift_head(*key);
-                    self.indentation();
-                    self.output.push_str("const ce_k = ");
-                    self.value(*key);
-                    self.output.push_str(";\n");
-                    self.head_written(head);
-                }
-                if !val_lit {
-                    let head = self.lift_head(*val);
-                    self.indentation();
-                    self.output.push_str("const ce_v = ");
-                    self.value(*val);
-                    self.output.push_str(";\n");
-                    self.head_written(head);
-                }
-                let key_arg = (!key_lit).then_some("ce_k").map(Ok).unwrap_or(Err(*key));
-                let val_arg = (!val_lit).then_some("ce_v").map(Ok).unwrap_or(Err(*val));
-                self.emit_cond_assoc_apply(
-                    m_name,
-                    o_name,
-                    *call_id,
-                    key_arg,
-                    val_arg,
-                    is_first_op,
-                    is_last_op,
-                    o_nonzero,
-                );
-                if needs_block {
-                    self.indent -= 1;
-                    self.indentation();
-                    self.output.push_str("}\n");
-                }
-            }
-            CondEditOp::Dissoc { call_id, key } => {
-                self.site = Some(*call_id);
-                let key_lit = self.is_cond_edit_scalar_literal(*key);
-                let needs_block = wrap_block && !key_lit;
-                if needs_block {
-                    self.indentation();
-                    self.output.push_str("{\n");
-                    self.indent += 1;
-                }
-                if !key_lit {
-                    let head = self.lift_head(*key);
-                    self.indentation();
-                    self.output.push_str("const ce_k = ");
-                    self.value(*key);
-                    self.output.push_str(";\n");
-                    self.head_written(head);
-                }
-                let key_arg = (!key_lit).then_some("ce_k").map(Ok).unwrap_or(Err(*key));
-                let dissoc_site = self.runtime_read(
-                    RuntimeName::direct("dissocSite", None),
-                    Some(*call_id),
-                    NameUse::Call,
-                );
-                if is_first_op {
-                    let elig_fn = self.runtime_read(
-                        RuntimeName::direct("condMapElig", None),
-                        Some(*call_id),
-                        NameUse::Call,
-                    );
-                    self.indentation();
-                    write!(
-                        self.output,
-                        "if ({m_name} != null) {{ const ce_e = {elig_fn}({m_name}); {m_name} = {dissoc_site}({m_name}, "
-                    )
-                    .unwrap();
-                    self.emit_cond_arg(key_arg);
-                    writeln!(self.output, "); {o_name} = ce_e ? 1 : -1; }}").unwrap();
-                } else if is_last_op || o_nonzero {
-                    let cond_dissoc = self.runtime_read(
-                        RuntimeName::direct("condDissocOwn", None),
-                        Some(*call_id),
-                        NameUse::Call,
-                    );
-                    self.indentation();
-                    write!(self.output, "if ({o_name} > 0) {cond_dissoc}({m_name}, ").unwrap();
-                    self.emit_cond_arg(key_arg);
-                    write!(self.output, "); else {m_name} = {dissoc_site}({m_name}, ").unwrap();
-                    self.emit_cond_arg(key_arg);
-                    self.output.push_str(");\n");
-                } else {
-                    let cond_dissoc = self.runtime_read(
-                        RuntimeName::direct("condDissocOwn", None),
-                        Some(*call_id),
-                        NameUse::Call,
-                    );
-                    let elig_fn = self.runtime_read(
-                        RuntimeName::direct("condMapElig", None),
-                        Some(*call_id),
-                        NameUse::Call,
-                    );
-                    self.indentation();
-                    write!(self.output, "if ({o_name} > 0) {cond_dissoc}({m_name}, ").unwrap();
-                    self.emit_cond_arg(key_arg);
-                    write!(
-                        self.output,
-                        "); else if ({m_name} != null) {{ const ce_e = {o_name} === 0 && {elig_fn}({m_name}); {m_name} = {dissoc_site}({m_name}, "
-                    )
-                    .unwrap();
-                    self.emit_cond_arg(key_arg);
-                    writeln!(self.output, "); {o_name} = ce_e ? 1 : -1; }}").unwrap();
-                }
-                if needs_block {
-                    self.indent -= 1;
-                    self.indentation();
-                    self.output.push_str("}\n");
-                }
-            }
-            CondEditOp::Update {
-                call_id,
-                key,
-                func,
-                extra_args,
-            } => {
-                self.site = Some(*call_id);
-                let key_lit = self.is_cond_edit_scalar_literal(*key);
-                if wrap_block {
-                    self.indentation();
-                    self.output.push_str("{\n");
-                    self.indent += 1;
-                }
-                if !key_lit {
-                    let head = self.lift_head(*key);
-                    self.indentation();
-                    self.output.push_str("const ce_k = ");
-                    self.value(*key);
-                    self.output.push_str(";\n");
-                    self.head_written(head);
-                }
-                {
-                    let head = self.lift_head(*func);
-                    self.indentation();
-                    self.output.push_str("const ce_f = ");
-                    self.value(*func);
-                    self.output.push_str(";\n");
-                    self.head_written(head);
-                }
-                for (i, &arg) in extra_args.iter().enumerate() {
-                    let head = self.lift_head(arg);
-                    self.indentation();
-                    write!(self.output, "const ce_a{i} = ").unwrap();
-                    self.value(arg);
-                    self.output.push_str(";\n");
-                    self.head_written(head);
-                }
-                let key_arg = (!key_lit).then_some("ce_k").map(Ok).unwrap_or(Err(*key));
-                let get_site = self.runtime_read(
-                    RuntimeName::direct("getSite", None),
-                    Some(*call_id),
-                    NameUse::Call,
-                );
-                self.indentation();
-                write!(self.output, "const ce_old = {get_site}({m_name}, ").unwrap();
-                self.emit_cond_arg(key_arg);
-                self.output.push_str(");\n");
-                self.indentation();
-                self.output.push_str("const ce_v = ce_f.call(null, ce_old");
-                for i in 0..extra_args.len() {
-                    write!(self.output, ", ce_a{i}").unwrap();
-                }
-                self.output.push_str(");\n");
-                self.emit_cond_assoc_apply(
-                    m_name,
-                    o_name,
-                    *call_id,
-                    key_arg,
-                    Ok("ce_v"),
-                    is_first_op,
-                    is_last_op,
-                    o_nonzero,
-                );
-                if wrap_block {
-                    self.indent -= 1;
-                    self.indentation();
-                    self.output.push_str("}\n");
-                }
-            }
-        }
-        self.site = prev_site;
-    }
-
-    fn emit_cond_arg(&mut self, arg: Result<&str, ExprId>) {
-        match arg {
-            Ok(name) => self.output.push_str(name),
-            Err(expr) => self.value(expr),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_cond_assoc_apply(
-        &mut self,
-        m_name: &str,
-        o_name: &str,
-        call_id: ExprId,
-        key_arg: Result<&str, ExprId>,
-        val_arg: Result<&str, ExprId>,
-        is_first_op: bool,
-        is_last_op: bool,
-        o_nonzero: bool,
-    ) {
-        let assoc_site = self.runtime_read(
-            RuntimeName::direct("assocSite", None),
-            Some(call_id),
-            NameUse::Call,
-        );
-        if is_first_op {
-            if is_last_op {
-                self.indentation();
-                write!(self.output, "{m_name} = {assoc_site}({m_name}, ").unwrap();
-                self.emit_cond_arg(key_arg);
-                self.output.push_str(", ");
-                self.emit_cond_arg(val_arg);
-                self.output.push_str(");\n");
-            } else {
-                let elig_fn = self.runtime_read(
-                    RuntimeName::direct("condMapElig", None),
-                    Some(call_id),
-                    NameUse::Call,
-                );
-                self.indentation();
-                writeln!(
-                    self.output,
-                    "const ce_e = {m_name} == null || {elig_fn}({m_name});"
-                )
-                .unwrap();
-                self.indentation();
-                write!(self.output, "{m_name} = {assoc_site}({m_name}, ").unwrap();
-                self.emit_cond_arg(key_arg);
-                self.output.push_str(", ");
-                self.emit_cond_arg(val_arg);
-                self.output.push_str(");\n");
-                self.indentation();
-                writeln!(
-                    self.output,
-                    "{o_name} = ce_e && {elig_fn}({m_name}) ? 1 : -1;"
-                )
-                .unwrap();
-            }
-        } else if is_last_op {
-            let cond_assoc = self.runtime_read(
-                RuntimeName::direct("condAssocOwn", None),
-                Some(call_id),
-                NameUse::Call,
-            );
-            self.indentation();
-            write!(
-                self.output,
-                "{m_name} = {o_name} > 0 ? {cond_assoc}({m_name}, "
-            )
-            .unwrap();
-            self.emit_cond_arg(key_arg);
-            self.output.push_str(", ");
-            self.emit_cond_arg(val_arg);
-            write!(self.output, ") : {assoc_site}({m_name}, ").unwrap();
-            self.emit_cond_arg(key_arg);
-            self.output.push_str(", ");
-            self.emit_cond_arg(val_arg);
-            self.output.push_str(");\n");
-        } else if o_nonzero {
-            let cond_assoc = self.runtime_read(
-                RuntimeName::direct("condAssocOwn", None),
-                Some(call_id),
-                NameUse::Call,
-            );
-            self.indentation();
-            write!(
-                self.output,
-                "if ({o_name} > 0) {{ const ce_p = {m_name}; {m_name} = {cond_assoc}({m_name}, "
-            )
-            .unwrap();
-            self.emit_cond_arg(key_arg);
-            self.output.push_str(", ");
-            self.emit_cond_arg(val_arg);
-            write!(
-                self.output,
-                "); if ({m_name} !== ce_p) {o_name} = -1; }} else {{ {m_name} = {assoc_site}({m_name}, "
-            )
-            .unwrap();
-            self.emit_cond_arg(key_arg);
-            self.output.push_str(", ");
-            self.emit_cond_arg(val_arg);
-            self.output.push_str("); }\n");
-        } else {
-            let cond_assoc = self.runtime_read(
-                RuntimeName::direct("condAssocOwn", None),
-                Some(call_id),
-                NameUse::Call,
-            );
-            let elig_fn = self.runtime_read(
-                RuntimeName::direct("condMapElig", None),
-                Some(call_id),
-                NameUse::Call,
-            );
-            self.indentation();
-            write!(
-                self.output,
-                "if ({o_name} > 0) {{ const ce_p = {m_name}; {m_name} = {cond_assoc}({m_name}, "
-            )
-            .unwrap();
-            self.emit_cond_arg(key_arg);
-            self.output.push_str(", ");
-            self.emit_cond_arg(val_arg);
-            write!(
-                self.output,
-                "); if ({m_name} !== ce_p) {o_name} = -1; }} else {{ const ce_e = {o_name} === 0 && ({m_name} == null || {elig_fn}({m_name})); {m_name} = {assoc_site}({m_name}, "
-            )
-            .unwrap();
-            self.emit_cond_arg(key_arg);
-            self.output.push_str(", ");
-            self.emit_cond_arg(val_arg);
-            writeln!(
-                self.output,
-                "); {o_name} = ce_e && {elig_fn}({m_name}) ? 1 : -1; }}"
-            )
-            .unwrap();
         }
     }
 
@@ -8279,9 +7717,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 catches, finally, ..
             } => !catches.is_empty() || finally.is_some(),
             ExprKind::Let { .. } => {
-                (flags & SCOPE_STATEMENT != 0
-                    || self.cond_edits.is_some_and(|plans| plans.contains_key(&id)))
-                    && self.short_circuit(id, true).is_none()
+                flags & SCOPE_STATEMENT != 0 && self.short_circuit(id, true).is_none()
             }
             ExprKind::LetFn { .. } => flags & SCOPE_STATEMENT != 0,
             ExprKind::If { .. } => flags & SCOPE_STATEMENT != 0,
@@ -10732,6 +10168,18 @@ impl<'a, 's> Emitter<'a, 's> {
                 }
                 if let Some(membership) = self.membership(id) {
                     self.membership_value(&membership, membership.contains);
+                    return;
+                }
+                if let Some(&entry) = self.cond_edits.and_then(|calls| calls.get(&id)) {
+                    let text = self.runtime_read(
+                        RuntimeName::direct(entry, None),
+                        self.site,
+                        NameUse::Call,
+                    );
+                    self.output.push_str(&text);
+                    self.output.push('(');
+                    self.arguments(args);
+                    self.output.push(')');
                     return;
                 }
                 if self.lowered_call(*callee, args) {

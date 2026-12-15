@@ -261,9 +261,8 @@ pub struct PreparedApplication {
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
     entry_lookups: HashMap<ExprId, usize>,
-    /// `Advanced`: analyzed `let` expressions containing eligible conditional
-    /// flat map edit chains (`crate::cond_edit_fusion`).
-    cond_edits: HashMap<ExprId, crate::cond_edit_fusion::CondEditPlan>,
+    /// Private conditional map edits, indexed by call site.
+    cond_edits: crate::cond_edit_fusion::EditCalls,
     /// `Advanced`: direct calls and dispatcher-free definitions
     /// (`crate::call_shapes`).
     shapes: Option<CallShapes>,

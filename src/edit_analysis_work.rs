@@ -1218,7 +1218,7 @@ mod tests {
                 "        ] [snap t{n}]))\n(run {{:k0 1}} #js [true false] 3)"
             );
         } else {
-            s.push_str("  (cond-> m\n");
+            s.push_str("  (cond-> (array-map :seed m)\n");
             for i in 0..n {
                 let op = match i % 3 {
                     0 => format!("(assoc :k{} (+ x {i}))", i % 6),
