@@ -4848,6 +4848,28 @@ fn hamt_batch_assoc_slices_without_public_transients() {
     assert_eq!(adv_out, none_out);
     assert_eq!(adv_out, "[9 1 12 10 11 20]\n");
 
+    // Exercise the profitable path in the actual minified runtime. Comparing
+    // descriptors by keyed string must still work after key substitution.
+    let with_metadata = r#"
+        (let [base (with-meta (hash-map 1 0) :tag)
+              _ (js/startCounting)
+              edited (assoc base 1 1 1 2 1 3 1 4)
+              copies (js/stopCounting)]
+          (js/console.log copies (get base 1) (get edited 1) (= :tag (meta edited))))
+    "#;
+    let counter = r#"
+        const slice = Array.prototype.slice;
+        let copies = 0;
+        globalThis.startCounting = () => {
+          Array.prototype.slice = function (...args) { copies++; return slice.apply(this, args); };
+        };
+        globalThis.stopCounting = () => { Array.prototype.slice = slice; return copies; };
+    "#;
+    for level in [OptimizationLevel::None, OptimizationLevel::Advanced] {
+        let js = terse(with_metadata, level);
+        assert_eq!(execute(&format!("{counter}\n{js}")), "1 0 4 true\n");
+    }
+
     // A program with no PersistentHashMap must slice out `hashMapAssocBatch`.
     let no_hamt_source = r#"
         (let [m {:a 1 :b 2}]
