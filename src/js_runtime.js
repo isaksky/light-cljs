@@ -957,7 +957,7 @@
   // any `IMeta` extension on `Object`/`Object.prototype` or a runtime
   // class/value or any explicit `undefined` metadata write.
   // Updated via `patchDeclaration` so declaration transactions undo/redo cleanly.
-  const hostExt = {p0: 0, p1: 0, fn: false, seq: false, imeta: runtimeKey.slice(1) === "LKEY" ? {on: false, seq: false, wm: false} : (() => { const k = globalThis[Symbol.for("light-cljs.runtime-keys")], m = k.imeta || (k.imeta = {}); return m[runtimeKey] || (m[runtimeKey] = {on: false, seq: false, wm: false}); })()};
+  const hostExt = {p0: 0, p1: 0, metaWritten: false, fn: false, seq: false, imeta: runtimeKey.slice(1) === "LKEY" ? {on: false, seq: false, wm: false} : (() => { const k = globalThis[Symbol.for("light-cljs.runtime-keys")], m = k.imeta || (k.imeta = {}); return m[runtimeKey] || (m[runtimeKey] = {on: false, seq: false, wm: false}); })()};
   //@unit hostExt.core effect: core when: hostExt requires: hostExt
   // Non-sliced builds expose the `core` protocol objects directly, so code may
   // assign host properties onto them without `extend-type` (light-cljs-251).
@@ -3756,8 +3756,8 @@
     }
     return assocOf(value, key, item);
   }
-  //@unit assocOf requires: ArrayMapCell, assoc, fallbackMethod, kindHooks, methodKeys,
-  //@ protocolHooks, slotFirst, unsupported
+  //@unit assocOf requires: ArrayMapCell, assoc, fallbackMethod, hostExt, kindHooks,
+  //@ methodKeys, protocolHooks, slotFirst, unsupported
   // Upstream's `assoc`: each further key and value in turn (a trailing key
   // gets nil, as upstream's takes `(second kvs)`), nil an array map of the
   // key; a value of a runtime class whose instance slot holds nil or false
@@ -3771,7 +3771,7 @@
       const kind = value == null ? undefined : value.cljs$lang$kind$$LKEY;
       // Checking mutable slots pays for itself only when at least two
       // further pairs can reuse the first result's metadata field.
-      if (kind === 29 && arity >= 6 && slotFirst.on && kindHooks.assocHashMapBatch)
+      if (kind === 29 && arity >= 6 && hostExt.metaWritten && slotFirst.on && kindHooks.assocHashMapBatch)
         return kindHooks.assocHashMapBatch(arguments);
       if (kind <= 3 && !(value.v$LKEY !== undefined && value.slots$LKEY) && !protocolHooks.builtin?.(value, methodKeys[1], 3))
         return kindHooks.assocVector(value, value, key, item, Array.prototype.slice.call(arguments, 3));
@@ -7342,10 +7342,11 @@
   // Hashing or equality may install an accessor. Check after the last
   // callback, before the first owned write as the trie recursion unwinds.
   // Otherwise even a getter returning the builtin could retain a changed map.
+  // Accessor descriptors must not inherit a value from Object.prototype.
   function hashMapBatchSafe() {
     if (this.safe) return true;
     const p = HashMapCell.prototype;
-    return this.safe = slotFirst.on && hashMapPlainCell() &&
+    return this.safe = slotFirst.on && hashMapPlainCell() && !("value" in Object.prototype) &&
       Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
       Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot &&
       (!hostExt.imeta.on || Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
@@ -12499,6 +12500,9 @@
   // or JSON lists metadata, as none listed it in the store that held it
   // before light-cljs-1053.
   function setMeta(value, metadata) {
+    // Until the first metadata write, skip even allocating a candidate
+    // token. This is only a hint: assoc still checks each actual result.
+    hostExt.metaWritten = true;
     if (metadata === undefined) hostExt.imeta.on = true;
     if ("meta$LKEY" in value) value.meta$LKEY = metadata;
     else Object.defineProperty(value, "meta$LKEY", {value: metadata, writable: true, configurable: true});
