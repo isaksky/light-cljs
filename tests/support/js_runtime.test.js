@@ -6884,7 +6884,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rc.get(specRes, kw('from-spec')), 1);
   assert.equal(rc.get(specRes, kw('y')), 2);
 
-  // BLOCKER 1 regressions: protocol getter lookup semantics, Proxy trap order,
+  // Protocol getter lookup semantics, Proxy trap order,
   // metadata accessors, and reentrancy.
   const assocSlotKey = 'cljs$core$IAssociative$_assoc$arity$3$LKEY';
   const metaSlotKey = 'cljs$core$IMeta$_meta$arity$1$LKEY';
@@ -7210,6 +7210,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const res = pc.assoc(proxy, new TrackKey(), 1, pk('p2'), 2, pk('p3'), 3);
     assert.deepEqual(traps, [
       ['get', 'cljs$lang$kind$$LKEY'],
+      ['get', 'cljs$lang$kind$$LKEY'],
       ['get', assocSlotKey],
       ['get', 'cnt$LKEY'],
       ['get', 'root$LKEY'],
@@ -7234,6 +7235,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     });
     const customRes = pc.assoc(customProxy, pk('a'), 1, pk('b'), 2);
     assert.deepEqual(customTraps, [
+      ['get', 'cljs$lang$kind$$LKEY'],
       ['get', 'cljs$lang$kind$$LKEY'],
       ['get', assocSlotKey],
     ]);
@@ -7277,4 +7279,80 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   }
 
   console.log('hamt_batch_assoc_private_edit_token');
+}
+
+// Each hook can observe and retain the preceding persistent version, even
+// when it returns the built-in method. Use a fresh runtime per mutation.
+{
+  const assocKey = 'cljs$core$IAssociative$_assoc$arity$3$LKEY';
+  const metaKey = 'cljs$core$IMeta$_meta$arity$1$LKEY';
+  const kindKey = 'cljs$lang$kind$$LKEY';
+  function fixture(install) {
+    const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const c = rt.core, base = c.hashMap(0, 0), proto = Object.getPrototypeOf(base);
+    class Trigger {}
+    rt.extendType(Trigger, [
+      ['IHash', 0, null],
+      ['IHash/-hash', 1, () => { install(proto); return 2; }],
+    ]);
+    return {c, base, trigger: new Trigger()};
+  }
+
+  for (const more of [false, true]) {
+    const {c, base, trigger} = fixture(proto => { proto[assocKey] = () => undefined; });
+    const result = c.assoc(base, trigger, 1, 3, 3, ...(more ? [4, 4] : []));
+    if (more) {
+      assert.equal(c.count(result), 1);
+      assert.equal(c.get(result, 4), 4);
+    } else assert.strictEqual(result, undefined);
+  }
+
+  for (const slot of [assocKey, metaKey, kindKey]) {
+    const seen = [];
+    const {c, base, trigger} = fixture(proto => {
+      const saved = proto[slot];
+      Object.defineProperty(proto, slot, {configurable: true, get() {
+        seen.push(this);
+        if (this.cnt$LKEY !== 2) return saved;
+        if (slot === assocKey) return self => self;
+        if (slot === metaKey) return () => 'previous';
+        return saved;
+      }});
+    });
+    const result = slot === assocKey ? c.assoc(base, trigger, 1, 3, 3) : c.assoc(base, 1, 1, trigger, 2);
+    const prev = seen[0];
+    assert.equal(prev.cnt$LKEY, 2);
+    assert.equal(c.get(prev, slot === assocKey ? 3 : trigger), null);
+    if (slot === assocKey) assert.strictEqual(result, prev);
+    if (slot === metaKey) assert.equal(c.meta(result), 'previous');
+  }
+
+  {
+    const {c, base} = fixture();
+    const log = [];
+    const proxy = new Proxy(base, {get(t, k, r) {
+      log.push(k);
+      if (k === assocKey && log.length === 3) return () => c.hashMap('custom', true);
+      return Reflect.get(t, k, r);
+    }});
+    const result = c.assoc(proxy, 1, 1, 2, 2);
+    assert.deepEqual(log, [kindKey, kindKey, assocKey]);
+    assert.equal(c.get(result, 'custom'), true);
+  }
+
+  {
+    const log = [];
+    const {c, base, trigger} = fixture(proto => {
+      Object.defineProperty(proto, 'meta$LKEY', {
+        get() { log.push(['get', this.cnt$LKEY]); return this.cnt$LKEY; },
+        set(value) {
+          log.push(['set', this.cnt$LKEY, value]);
+          Object.defineProperty(this, 'meta$LKEY', {value, writable: true});
+        }
+      });
+    });
+    const result = c.assoc(base, 1, 1, trigger, 2);
+    assert.deepEqual(log, [['get', 2], ['set', 3, 2]]);
+    assert.equal(c.meta(result), 2);
+  }
 }

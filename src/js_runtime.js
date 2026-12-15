@@ -7172,22 +7172,36 @@
     const built = new HashMapCell(cnt, root, nil, null);
     return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
   }
-  //@unit hashMapAssoc requires: hash, HashMapCell, hashNodeAssoc, hostExt, preserveMeta, slotFirst
+  //@unit hashMapAssoc requires: hash, HashMapCell, hashNodeAssoc, hostExt, preservedMeta, setMeta,
+  //@ slotFirst
   // `assoc` of a hash map: a hash map of its fields with the new entry along
   // one path of its trie, as `putHashEntry` and `updatedMap` would build it;
   // a public constructor's map too, whose count is its `cnt`
   // (light-cljs-1036).
-  function hashMapAssoc(self, key, item) {
+  function hashMapAssoc(self, key, item, edit) {
     const cnt = self.cnt$LKEY;
     let root = self.root$LKEY, nil = self.nil$LKEY, n = cnt;
     if (key == null) { n += !nil; nil = {key: nil ? nil.key : key, value: item, hash: 0}; }
     else {
       const keyHash = hash(key), result = {};
-      root = hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, null, result);
+      root = hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, edit, result);
       n += !result.old;
     }
+    if (edit) {
+      if (edit.reuse && edit.ok()) {
+        self.cnt$LKEY = n; self.root$LKEY = root; self.nil$LKEY = nil;
+        return self;
+      }
+      edit.reuse = !edit.reuse && edit.ok();
+    }
     const built = new HashMapCell(n, root, nil, null);
-    return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
+    if (slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null) return built;
+    const metadata = preservedMeta(self);
+    if (metadata !== null) {
+      if (edit) edit.reuse = false;
+      setMeta(built, metadata);
+    }
+    return built;
   }
   //@unit arrayMapDissoc requires: arrayIndex, ArrayMapCell, arrayMapEntries, dissocEntries,
   //@ equalPair, hostExt, keywordOf, keywordProgramEquiv, preserveMeta, slotFirst
@@ -7295,77 +7309,40 @@
   PersistentArrayMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) { return arrayMapAssoc(self, key, item); });
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
-  //@unit hashMapAssocBatch requires: assoc, assocOf, hash, hashMapAssocSlot, HashMapCell,
-  //@ hashNodeAssoc, hostExt, metaOf, metaSlot, ownMeta, PersistentHashMapValue, preserveMeta,
-  //@ setMeta, slotFirst
-  // Multi-pair persistent `assoc` for ordinary hash maps with one private edit
-  // token per batch; preserves single-read `IAssociative`/`IMeta` dispatch and
-  // bails out without replay on mid-batch protocol or `slotFirst` changes.
-  function hashMapAssocBatch(self) {
-    const arity = arguments.length, proto = PersistentHashMapValue.prototype;
-    let built, i = 1;
-    const firstAssoc = self.cljs$core$IAssociative$_assoc$arity$3$LKEY;
-    if (firstAssoc !== hashMapAssocSlot) {
-      built = firstAssoc ? firstAssoc.call(self, self, arguments[1], arguments[2]) : assocOf(self, arguments[1], arguments[2]);
-      i = 3;
-    } else {
-      let n = self.cnt$LKEY, root = self.root$LKEY, nil = self.nil$LKEY, origMeta, hasMeta = false;
-      const edit = {persistent: true, ok: hashMapCheckMeta, m: 1}, result = {};
-      for (; i < arity; i += 2) {
-        const key = arguments[i], item = i + 1 < arity ? arguments[i + 1] : null;
-        if (i > 1) {
-          const nextAssoc = slotFirst.on && proto.cljs$lang$kind$$LKEY !== undefined && proto.cljs$core$IAssociative$_assoc$arity$3$LKEY;
-          if (nextAssoc !== hashMapAssocSlot) {
-            built = hashMapCellWithMeta(n, root, nil, hasMeta, origMeta);
-            built = nextAssoc ? nextAssoc.call(built, built, key, item) : assocOf(built, key, item);
-            i += 2; break;
-          }
-          edit.m = 0;
-        }
-        const prevN = n, prevRoot = root, prevNil = nil;
-        if (key == null) { n += !nil; nil = {key: nil ? nil.key : key, value: item, hash: 0}; }
-        else {
-          const keyHash = hash(key);
-          result.old = null;
-          root = hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, edit, result);
-          n += !result.old;
-        }
-        if (!(slotFirst.on && !hostExt.imeta.on)) {
-          if (i === 1) edit.m = 0;
-          if (!edit.ok(i === 1 ? self : proto)) {
-            built = hashMapBailMeta(i === 1 ? self : hashMapCellWithMeta(prevN, prevRoot, prevNil, hasMeta, origMeta), n, root, nil, edit.m);
-            i += 2; break;
-          }
-        }
-        if (i === 1) { origMeta = self.meta$LKEY; hasMeta = origMeta != null || (origMeta === undefined && hostExt.imeta.on && "meta$LKEY" in self); }
-      }
-      if (built === undefined) built = hashMapCellWithMeta(n, root, nil, hasMeta, origMeta);
+  //@unit hashMapAssocBatch requires: assoc, assocOf, hashMapAssoc, hashMapAssocSlot, HashMapCell,
+  //@ hostExt, mapPrototype, metaSlot, slotFirst
+  // Use the first result cell as the private accumulator. Before each
+  // subsequent dispatch, prove the slots are ordinary data properties.
+  // Reading them on the prototype would give an accessor the wrong receiver.
+  // Once a hook can see a version, retire the token and resume ordinary assoc.
+  function hashMapAssocBatch(self, key, item) {
+    const method = self.cljs$lang$kind$$LKEY !== undefined && self.cljs$core$IAssociative$_assoc$arity$3$LKEY;
+    const edit = {persistent: true, reuse: false, safe: false, ok: hashMapBatchSafe};
+    let built = method === hashMapAssocSlot ? hashMapAssoc(self, key, item, edit)
+      : method ? method.call(self, self, key, item) : assocOf(self, key, item);
+    const proto = HashMapCell.prototype;
+    let i = 3;
+    for (; i < arguments.length && edit.reuse && slotFirst.on &&
+         Object.getOwnPropertyDescriptor(proto, "cljs$lang$kind$$LKEY")?.value === 29 &&
+         Object.getOwnPropertyDescriptor(proto, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot; i += 2) {
+      edit.safe = false;
+      built = hashMapAssoc(built, arguments[i], i + 1 < arguments.length ? arguments[i + 1] : null, edit);
     }
-    for (; i < arity; i += 2) built = assoc(built, arguments[i], i + 1 < arity ? arguments[i + 1] : null);
+    for (; i < arguments.length; i += 2) built = assoc(built, arguments[i], i + 1 < arguments.length ? arguments[i + 1] : null);
     return built;
   }
-  function hashMapCheckMeta(target) {
-    if (slotFirst.on && !hostExt.imeta.on) return true;
-    if (this.m) return this.m === 1;
-    if (!slotFirst.on) return !(this.m = 2);
-    const t = target || PersistentHashMapValue.prototype;
-    const mm = t.cljs$lang$kind$$LKEY !== undefined && t.cljs$core$IMeta$_meta$arity$1$LKEY;
-    const om = mm === metaSlot ? Object.prototype.cljs$core$IMeta$_meta$arity$1$LKEY : null;
-    if (mm === metaSlot && !om) return (this.m = 1) === 1;
-    this.m = [mm, om];
-    return false;
-  }
-  function hashMapCellWithMeta(n, root, nil, hasMeta, origMeta) {
-    const built = new HashMapCell(n, root, nil, null);
-    if (hasMeta) setMeta(built, origMeta);
-    return built;
-  }
-  function hashMapBailMeta(prev, n, root, nil, em) {
-    const built = new HashMapCell(n, root, nil, null);
-    if (em === 2) return preserveMeta(prev, built);
-    const mm = em[0], m = mm === metaSlot ? em[1].call(prev, prev) : mm ? mm.call(prev, prev) : metaOf(prev);
-    if (m != null || m === undefined && ownMeta(prev)) setMeta(built, m);
-    return built;
+  // Hashing or equality may install an accessor. Check after the last
+  // callback, before the first owned write as the trie recursion unwinds.
+  // Otherwise even a getter returning the builtin could retain a changed map.
+  function hashMapBatchSafe() {
+    if (this.safe) return true;
+    const p = HashMapCell.prototype;
+    return this.safe = slotFirst.on && Object.getPrototypeOf(p) === mapPrototype &&
+      !("cnt$LKEY" in p || "root$LKEY" in p || "nil$LKEY" in p || "lit$LKEY" in p || "meta$LKEY" in p) &&
+      (!this.reuse || !hostExt.imeta.on ||
+       Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
+       Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
+       !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype));
   }
   //@unit hashMapAssocSlot requires: builtinSlot, hashMapAssoc
   const hashMapAssocSlot = builtinSlot(function (self, key, item) { return hashMapAssoc(self, key, item); });
