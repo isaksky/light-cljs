@@ -2488,3 +2488,36 @@ fn assoc_in_origin_pooled_nonempty() {
     let observed = compile_and_run_level(source, OptimizationLevel::Advanced);
     assert_eq!(observed["origin"], r#"["origin",9,9]"#);
 }
+
+#[test]
+fn assoc_in_origin_pooled_path() {
+    let source = r#"
+        (let [tail (.find (js/Object.values [:a :x])
+                     (fn [v] (and (js/Array.isArray v) (= 2 (.-length v)))))]
+          (aset tail 1 :changed)
+          (let [r (-> nil (assoc-in [:a :x] 1) (assoc-in [:a :y] 2))]
+            (js/console.log "__PCE_DIFF__ " (js/JSON.stringify
+              #js ["origin" (:changed (:a r)) (:x (:a r)) (:y (:a r))]))))"#;
+    let observed = compile_and_run_level(source, OptimizationLevel::Advanced);
+    assert_eq!(observed["origin"], r#"["origin",1,null,2]"#);
+}
+
+#[test]
+fn assoc_in_origin_replaced_metadata_on_unshared_suffix() {
+    let source = r#"
+        (set! cljs.core/with-meta (fn [m md] (array-map :b {:keep 9})))
+        (let [r (-> (array-map :a nil :other ^{:tagged true} {:b nil})
+                    (assoc-in [:a :x] 1)
+                    (assoc-in [:other :b :z] 3)
+                    (assoc-in [:a :y] 2))]
+          (js/console.log "__PCE_DIFF__ " (js/JSON.stringify
+            #js ["origin" (:keep (:b (:other r))) (:z (:b (:other r))) (:y (:a r))])))"#;
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        let observed = compile_and_run_level(source, level);
+        assert_eq!(observed["origin"], r#"["origin",9,3,2]"#, "{level}");
+    }
+}
