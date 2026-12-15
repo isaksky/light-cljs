@@ -233,6 +233,32 @@
           (recur (inc i) (+ acc (count r) (:c r) (:e r))))
         acc))))
 
+(defn b-amap-cond-4-mostly-taken [n s]
+  (let [ms (make-rot4 make-amap-2 s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [take? (pos? (bit-and i 7))
+              r (cond-> (aget ms (bit-and i 3))
+                  take? (assoc :c i)
+                  take? (assoc :d (+ i 1))
+                  take? (update :b + 1)
+                  take? (dissoc :a))]
+          (recur (inc i) (+ acc (count r) (or (:c r) 0) (:b r))))
+        acc))))
+
+(defn b-amap-cond-4-mostly-skipped [n s]
+  (let [ms (make-rot4 make-amap-2 s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [take? (zero? (bit-and i 7))
+              r (cond-> (aget ms (bit-and i 3))
+                  take? (assoc :c i)
+                  take? (assoc :d (+ i 1))
+                  take? (update :b + 1)
+                  take? (dissoc :a))]
+          (recur (inc i) (+ acc (count r) (or (:c r) 0) (:b r))))
+        acc))))
+
 (defn b-amap-repeat-key-chain [n s]
   (let [ms (make-rot4 make-amap-4 s)]
     (loop [i 0 acc 0]
@@ -403,6 +429,26 @@
         (recur (inc i) (+ acc (get-in r [:let-root :let-row :x]) (get-in r [:let-root :let-row :z]))))
       acc)))
 
+(defn b-assoc-in-cond-3-mostly-taken [n _]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [r (cond-> {:cond-t-root {:cond-t-row {:x 0 :y 0 :z 0 :w 9}}}
+                (pos? (bit-and i 7)) (assoc-in [:cond-t-root :cond-t-row :x] i)
+                (pos? (bit-and i 7)) (assoc-in [:cond-t-root :cond-t-row :y] (+ i 1))
+                (pos? (bit-and i 7)) (assoc-in [:cond-t-root :cond-t-row :z] (+ i 2)))]
+        (recur (inc i) (+ acc (get-in r [:cond-t-root :cond-t-row :x]) (get-in r [:cond-t-root :cond-t-row :z]))))
+      acc)))
+
+(defn b-assoc-in-cond-3-mostly-skipped [n _]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [r (cond-> {:cond-s-root {:cond-s-row {:x 0 :y 0 :z 0 :w 10}}}
+                (zero? (bit-and i 7)) (assoc-in [:cond-s-root :cond-s-row :x] i)
+                (zero? (bit-and i 7)) (assoc-in [:cond-s-root :cond-s-row :y] (+ i 1))
+                (zero? (bit-and i 7)) (assoc-in [:cond-s-root :cond-s-row :z] (+ i 2)))]
+        (recur (inc i) (+ acc (get-in r [:cond-s-root :cond-s-row :x]) (get-in r [:cond-s-root :cond-s-row :z]))))
+      acc)))
+
 ;; ---------------------------------------------------------------- vectors
 
 (defn b-vec-conj-3-chain [n s]
@@ -530,6 +576,8 @@
    ["amap-mixed-literal"       b-amap-mixed-literal       200000]
    ["amap-let-4-chain"         b-amap-let-4-chain         200000]
    ["amap-cond-4-chain"        b-amap-cond-4-chain        200000]
+   ["amap-cond-4-mostly-taken" b-amap-cond-4-mostly-taken 200000]
+   ["amap-cond-4-mostly-skipped" b-amap-cond-4-mostly-skipped 250000]
    ["amap-repeat-key-chain"    b-amap-repeat-key-chain    200000]
    ["hamt-assoc-3-chain"       b-hamt-assoc-3-chain       150000]
    ["hamt-assoc-3-variadic"    b-hamt-assoc-3-variadic    150000]
@@ -544,6 +592,8 @@
    ["assoc-in-sibling-3-chain" b-assoc-in-sibling-3-chain 150000]
    ["assoc-in-sibling-3-literal" b-assoc-in-sibling-3-literal 150000]
    ["assoc-in-sibling-3-let"   b-assoc-in-sibling-3-let   150000]
+   ["assoc-in-cond-3-mostly-taken" b-assoc-in-cond-3-mostly-taken 150000]
+   ["assoc-in-cond-3-mostly-skipped" b-assoc-in-cond-3-mostly-skipped 250000]
    ["vec-conj-3-chain"         b-vec-conj-3-chain         300000]
    ["vec-conj-3-variadic"      b-vec-conj-3-variadic      300000]
    ["vec-conj-3-transient"     b-vec-conj-3-transient     300000]
