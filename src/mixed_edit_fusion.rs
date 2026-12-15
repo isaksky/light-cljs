@@ -143,7 +143,6 @@ impl ProgramIndex {
     fn build(program: &Program, facts: &ProgramFacts) -> Option<Self> {
         let expr_len = program.exprs.len();
         let local_len = program.locals.len();
-        let mut local_uses = vec![0u32; local_len];
         let mut local_mutated = vec![false; local_len];
         let mut local_js_mutated = vec![false; local_len];
         for &local in program.field_bindings.keys() {
@@ -154,21 +153,76 @@ impl ProgramIndex {
                 *slot = true;
             }
         }
-        let mut local_def_frame = vec![u32::MAX; local_len];
-        let mut local_same_frame_use = vec![true; local_len];
+        struct UseWalk<'a> {
+            program: &'a Program,
+            visited: Vec<bool>,
+            stack: Vec<(ExprId, u32)>,
+            local_uses: Vec<u32>,
+            local_def_frame: Vec<u32>,
+            local_same_frame_use: Vec<bool>,
+        }
+
+        impl<'a> UseWalk<'a> {
+            fn record_use(&mut self, local: LocalId, frame: u32) {
+                record_edit_use_lookup(1);
+                if let Some(count) = self.local_uses.get_mut(local.0) {
+                    *count = count.saturating_add(1);
+                }
+                if let Some(&def_frame) = self.local_def_frame.get(local.0)
+                    && def_frame != frame
+                    && let Some(same) = self.local_same_frame_use.get_mut(local.0)
+                {
+                    *same = false;
+                }
+            }
+
+            // Capture tables in `Reify.captures` and `FnMethod.captures` are
+            // emitted directly by `emitter.rs` even without an `ExprKind::Local`
+            // in any method body. Count every capture as a cross-frame use so
+            // captured chain intermediates and bases are never eliminated.
+            fn mark_captures(&mut self, caps: &[LocalId]) {
+                record_edit_use_lookup(caps.len());
+                for &cap in caps {
+                    if let Some(count) = self.local_uses.get_mut(cap.0) {
+                        *count = count.saturating_add(1);
+                    }
+                    if let Some(same) = self.local_same_frame_use.get_mut(cap.0) {
+                        *same = false;
+                    }
+                }
+            }
+
+            fn push_child(&mut self, child: ExprId, child_frame: u32) {
+                if !self.visited[child.0] {
+                    self.stack.push((child, child_frame));
+                } else if let ExprKind::Local(local) = self.program.exprs[child.0].kind {
+                    self.record_use(local, child_frame);
+                }
+            }
+        }
+
+        let mut walk = UseWalk {
+            program,
+            visited: vec![false; expr_len],
+            stack: vec![(program.root, 0u32)],
+            local_uses: vec![0u32; local_len],
+            local_def_frame: vec![u32::MAX; local_len],
+            local_same_frame_use: vec![true; local_len],
+        };
         let mut local_inits = vec![None; local_len];
         let mut loop_bindings: Vec<(RecurTargetId, ExprId)> = Vec::new();
         let mut recur_exprs: HashMap<RecurTargetId, Vec<ExprId>> = HashMap::new();
 
-        let mut visited = vec![false; expr_len];
         let mut seen_maps = HashSet::new();
         let mut exposed_maps = HashSet::new();
         let mut candidate_bases = Vec::new();
         let mut next_frame = 1u32;
-        let mut stack = vec![(program.root, 0u32)];
 
-        while let Some((id, frame)) = stack.pop() {
-            if std::mem::replace(&mut visited[id.0], true) {
+        while let Some((id, frame)) = walk.stack.pop() {
+            if std::mem::replace(&mut walk.visited[id.0], true) {
+                if let ExprKind::Local(local) = program.exprs[id.0].kind {
+                    walk.record_use(local, frame);
+                }
                 continue;
             }
             record_edit_visit(1);
@@ -186,32 +240,19 @@ impl ProgramIndex {
             }
             match kind {
                 ExprKind::Local(local) => {
-                    record_edit_use_lookup(1);
-                    if let Some(count) = local_uses.get_mut(local.0) {
-                        *count = count.saturating_add(1);
-                    }
-                    if let Some(&def_frame) = local_def_frame.get(local.0)
-                        && def_frame != frame
-                        && let Some(same) = local_same_frame_use.get_mut(local.0)
-                    {
-                        *same = false;
-                    }
+                    walk.record_use(*local, frame);
                 }
                 ExprKind::Let { bindings, body } => {
                     for &(local, init) in bindings {
                         if let Some(slot) = local_inits.get_mut(local.0) {
                             *slot = Some(init);
                         }
-                        if let Some(slot) = local_def_frame.get_mut(local.0) {
+                        if let Some(slot) = walk.local_def_frame.get_mut(local.0) {
                             *slot = frame;
                         }
-                        if !visited[init.0] {
-                            stack.push((init, frame));
-                        }
+                        walk.push_child(init, frame);
                     }
-                    if !visited[body.0] {
-                        stack.push((*body, frame));
-                    }
+                    walk.push_child(*body, frame);
                 }
                 ExprKind::Loop {
                     target,
@@ -223,37 +264,29 @@ impl ProgramIndex {
                         if let Some(m) = local_mutated.get_mut(local.0) {
                             *m = true;
                         }
-                        if !visited[init.0] {
-                            stack.push((init, frame));
-                        }
+                        walk.push_child(init, frame);
                     }
                     let body_frame = next_frame;
                     next_frame = next_frame.saturating_add(1);
-                    if !visited[body.0] {
-                        stack.push((*body, body_frame));
-                    }
+                    walk.push_child(*body, body_frame);
                 }
-                ExprKind::Fn { .. } => {
-                    let fn_frame = next_frame;
-                    next_frame = next_frame.saturating_add(1);
-                    visit_children(kind, |child| {
-                        if !visited[child.0] {
-                            stack.push((child, fn_frame));
-                        }
-                    });
+                ExprKind::Fn { methods, .. } => {
+                    for method in methods {
+                        walk.mark_captures(&method.captures);
+                        let fn_frame = next_frame;
+                        next_frame = next_frame.saturating_add(1);
+                        walk.push_child(method.body, fn_frame);
+                    }
                 }
                 ExprKind::ExtendType {
                     target, methods, ..
                 } => {
-                    if !visited[target.0] {
-                        stack.push((*target, frame));
-                    }
+                    walk.push_child(*target, frame);
                     for (_, method) in methods {
+                        walk.mark_captures(&method.captures);
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
-                        if !visited[method.body.0] {
-                            stack.push((method.body, m_frame));
-                        }
+                        walk.push_child(method.body, m_frame);
                     }
                 }
                 ExprKind::Reify {
@@ -262,101 +295,74 @@ impl ProgramIndex {
                     methods,
                     ..
                 } => {
-                    for &cap in captures {
-                        if let Some(same) = local_same_frame_use.get_mut(cap.0) {
-                            *same = false;
-                        }
-                    }
-                    if let Some(&meta) = metadata.as_ref()
-                        && !visited[meta.0]
-                    {
-                        stack.push((meta, frame));
+                    walk.mark_captures(captures);
+                    if let Some(&meta) = metadata.as_ref() {
+                        walk.push_child(meta, frame);
                     }
                     for (_, method) in methods {
+                        walk.mark_captures(&method.captures);
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
-                        if !visited[method.body.0] {
-                            stack.push((method.body, m_frame));
-                        }
+                        walk.push_child(method.body, m_frame);
                     }
                 }
                 ExprKind::DefType {
                     layout, methods, ..
                 } => {
                     for &child in layout.body.iter().chain(&layout.masks) {
-                        if !visited[child.0] {
-                            stack.push((child, frame));
-                        }
+                        walk.push_child(child, frame);
                     }
                     for (_, method) in methods {
+                        walk.mark_captures(&method.captures);
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
-                        if !visited[method.body.0] {
-                            stack.push((method.body, m_frame));
-                        }
+                        walk.push_child(method.body, m_frame);
                     }
                 }
                 ExprKind::Recur { target, args } => {
                     recur_exprs.entry(*target).or_default().push(id);
                     for &arg in args {
-                        if !visited[arg.0] {
-                            stack.push((arg, frame));
-                        }
+                        walk.push_child(arg, frame);
                     }
                 }
                 ExprKind::SetGlobal { target, value } => {
                     mark_target_local(program, *target, &mut local_mutated);
                     mark_target_local(program, *target, &mut local_js_mutated);
-                    if !visited[target.0] {
-                        stack.push((*target, frame));
-                    }
-                    if !visited[value.0] {
-                        stack.push((*value, frame));
-                    }
+                    walk.push_child(*target, frame);
+                    walk.push_child(*value, frame);
                 }
                 ExprKind::JsDelete { receiver, key } => {
                     mark_target_local(program, *receiver, &mut local_mutated);
                     mark_target_local(program, *receiver, &mut local_js_mutated);
-                    if !visited[receiver.0] {
-                        stack.push((*receiver, frame));
-                    }
-                    if !visited[key.0] {
-                        stack.push((*key, frame));
-                    }
+                    walk.push_child(*receiver, frame);
+                    walk.push_child(*key, frame);
                 }
                 ExprKind::Binding { bindings, body } => {
                     for &(target, value) in bindings {
                         mark_target_local(program, target, &mut local_mutated);
                         mark_target_local(program, target, &mut local_js_mutated);
-                        if !visited[target.0] {
-                            stack.push((target, frame));
-                        }
-                        if !visited[value.0] {
-                            stack.push((value, frame));
-                        }
+                        walk.push_child(target, frame);
+                        walk.push_child(value, frame);
                     }
-                    if !visited[body.0] {
-                        stack.push((*body, frame));
-                    }
+                    walk.push_child(*body, frame);
                 }
                 ExprKind::JsTemplate { args, .. } => {
                     for &arg in args {
                         mark_target_local(program, arg, &mut local_mutated);
                         mark_target_local(program, arg, &mut local_js_mutated);
-                        if !visited[arg.0] {
-                            stack.push((arg, frame));
-                        }
+                        walk.push_child(arg, frame);
                     }
                 }
                 other => {
                     visit_children(other, |child| {
-                        if !visited[child.0] {
-                            stack.push((child, frame));
-                        }
+                        walk.push_child(child, frame);
                     });
                 }
             }
         }
+
+        let local_uses = walk.local_uses;
+        let local_same_frame_use = walk.local_same_frame_use;
 
         let mut numeric_locals = vec![false; local_len];
         for (target, loop_id) in loop_bindings {
@@ -418,13 +424,6 @@ impl ProgramIndex {
             None => true,
             Some(key) => !self.exposed_maps.contains(&key),
         }
-    }
-
-    fn is_single_use_immutable_let(&self, local: LocalId) -> bool {
-        record_edit_use_lookup(1);
-        self.local_uses.get(local.0).copied().unwrap_or(0) == 1
-            && !self.local_mutated.get(local.0).copied().unwrap_or(true)
-            && self.local_inits.get(local.0).copied().flatten().is_some()
     }
 
     fn is_fresh_single_use_let(&self, local: LocalId) -> bool {
@@ -1664,7 +1663,7 @@ impl<'a> Rewriter<'a> {
 
             let mut end = i + 1;
             let mut prev_local = first_local;
-            while end < bindings.len() && self.index.is_single_use_immutable_let(prev_local) {
+            while end < bindings.len() && self.index.is_fresh_single_use_let(prev_local) {
                 let (next_local, next_init) = bindings[end];
                 let Some((next_base, next_steps)) = unwind_nested_edits(self.program, next_init)
                 else {
@@ -1688,7 +1687,7 @@ impl<'a> Rewriter<'a> {
 
             let mut absorbs_body_here = false;
             if end == bindings.len()
-                && self.index.is_single_use_immutable_let(prev_local)
+                && self.index.is_fresh_single_use_let(prev_local)
                 && let Some((body_base, body_steps)) = unwind_nested_edits(self.program, body)
                 && matches!(
                     self.program.exprs[body_base.0].kind,
