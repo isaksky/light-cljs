@@ -257,9 +257,6 @@ pub struct PreparedApplication {
     /// already-initialized top-level global or unreplaced core operation,
     /// emitted via `constVar` so invocation and `deref` skip the getter call.
     const_vars: HashSet<ExprId>,
-    /// `Advanced`: runtime ancestor-eligibility guard calls inserted by
-    /// [`crate::assoc_in_fusion::share_assoc_in_ancestors`].
-    assoc_ancestor_guards: HashMap<ExprId, crate::assoc_in_fusion::AssocAncestorGuard>,
     /// `Advanced`: lookups of constant keys in map literals with constant keys
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
@@ -435,9 +432,6 @@ impl PreparedApplication {
             keeps_full_remove: !advanced || self.keeps_full_remove,
             pooled_var_symbols: advanced.then_some(&self.pooled_var_symbols),
             const_vars: advanced.then_some(&self.const_vars),
-            assoc_ancestor_guards: advanced
-                .then_some(&self.assoc_ancestor_guards)
-                .filter(|g| !g.is_empty()),
             shapes: self.shapes.as_ref().filter(|_| advanced),
             terse: self.terse,
         }
@@ -780,7 +774,6 @@ pub fn prepare_owned_application_with_slots(
         keeps_full_remove: false,
         pooled_var_symbols: HashSet::new(),
         const_vars: HashSet::new(),
-        assoc_ancestor_guards: HashMap::new(),
         shapes: None,
         movable: Vec::new(),
         rejected_defines: Vec::new(),
@@ -959,14 +952,11 @@ pub fn prepare_owned_application_with_slots(
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs(prepared.program.exprs.len());
         }
-        if facts.has_assoc_in() {
-            let assoc_in_result =
-                crate::assoc_in_fusion::share_assoc_in_ancestors(&mut prepared.program, &facts);
-            if assoc_in_result.rewritten_groups > 0 {
-                prepared.assoc_ancestor_guards = assoc_in_result.guards;
-                candidates.resize(prepared.program.exprs.len(), false);
-                facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
-            }
+        if facts.has_assoc_in()
+            && crate::assoc_in_fusion::share_assoc_in_ancestors(&mut prepared.program, &facts) > 0
+        {
+            candidates.resize(prepared.program.exprs.len(), false);
+            facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
         }
         prepared.replaced_core = facts.replaced_names();
         // Parameters of closed functions join the arguments of their calls

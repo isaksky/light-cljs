@@ -897,15 +897,16 @@ mod tests {
         );
     }
 
-    /// 5b. Long common prefix depth: fixed K=8 sibling leaves, doubling prefix depth D.
-    /// Total path components = K * (D + 1) doubles linearly with D.
+    /// 5b. Long common prefix depth: fixed K=8 sibling leaves on a fresh `nil`
+    /// root, doubling prefix depth D so the prefix trie builds, proves, and
+    /// rewrites in `O(total path components)` work.
     fn gen_long_common_prefix_depth(depth: usize, late_overlap: bool) -> String {
         let siblings = 8usize;
         let mut prefix = String::new();
         for d in 0..depth {
             let _ = write!(prefix, ":p{d} ");
         }
-        let mut s = String::from("(defn run [base x]\n  (let [m0 base\n");
+        let mut s = String::from("(defn run [x]\n  (let [m0 nil\n");
         for i in 0..siblings {
             if late_overlap && i + 1 == siblings {
                 // Descendant-then-ancestor overlap at the very last step
@@ -924,14 +925,12 @@ mod tests {
                 );
             }
         }
-        let _ = writeln!(
-            s,
-            "        ] m{siblings}))\n[(run {{}} 5) (run {{:p0 {{}}}} 9)]"
-        );
+        let _ = writeln!(s, "        ] m{siblings}))\n[(run 5) (run 9)]");
         s
     }
 
-    /// 5c. Long common prefix width: fixed deep prefix depth D=12, doubling sibling count K.
+    /// 5c. Long common prefix width: fixed deep prefix depth D=12 on a fresh
+    /// `nil` root, doubling sibling count K.
     fn gen_long_common_prefix_width(siblings: usize, late_dynamic: bool) -> String {
         let depth = 12usize;
         let mut prefix = String::new();
@@ -939,7 +938,7 @@ mod tests {
             let _ = write!(prefix, ":p{d} ");
         }
         let mut s = String::from(
-            "(defn dyn-k [x] (if (pos? x) :leaf0 :other))\n(defn run [base x]\n  (let [m0 base\n",
+            "(defn dyn-k [x] (if (pos? x) :leaf0 :other))\n(defn run [x]\n  (let [m0 nil\n",
         );
         for i in 0..siblings {
             if late_dynamic && i + 1 == siblings {
@@ -958,10 +957,7 @@ mod tests {
                 );
             }
         }
-        let _ = writeln!(
-            s,
-            "        ] m{siblings}))\n[(run {{}} 5) (run {{:p0 {{}}}} -2)]"
-        );
+        let _ = writeln!(s, "        ] m{siblings}))\n[(run 5) (run -2)]");
         s
     }
 
