@@ -52,13 +52,13 @@ enum PathKey<'a> {
 
 /// Advanced pools equal literal subterms across sites, including inside
 /// metadata wrappers. A separate site could have exposed the backing array
-/// to JS before this chain began. Fingerprint only the scalar path components
-/// or map keys, never descending into values. Equal pool entries must match,
-/// and collisions (including maps with different values) just prevent fusion.
+/// to JS before this chain began. Fingerprint scalar items without descending
+/// into map values. Equal pool entries must match, and collisions (including
+/// maps with different nested values) just prevent fusion.
 fn literal_fingerprint(program: &Program, kind: &ExprKind) -> Option<u64> {
-    let (items, stride) = match kind {
-        ExprKind::Map(items) if items.len() <= 16 => (items, 2),
-        ExprKind::Vector(items) | ExprKind::List(items) => (items, 1),
+    let items = match kind {
+        ExprKind::Map(items) if items.len() <= 16 => items,
+        ExprKind::Vector(items) | ExprKind::List(items) => items,
         _ => return None,
     };
     // In particular, {} reads PersistentArrayMap.EMPTY even at a unique
@@ -68,9 +68,9 @@ fn literal_fingerprint(program: &Program, kind: &ExprKind) -> Option<u64> {
     }
     let mut hash = DefaultHasher::new();
     std::mem::discriminant(kind).hash(&mut hash);
-    record_edit_copied_or_traversed(items.len() / stride);
-    for &item in items.iter().step_by(stride) {
-        extract_path_key(program, item)?.hash(&mut hash);
+    record_edit_copied_or_traversed(items.len());
+    for &item in items {
+        extract_path_key(program, item).hash(&mut hash);
     }
     Some(hash.finish())
 }
@@ -1999,6 +1999,8 @@ mod tests {
 
     #[test]
     fn guardless_loop_numeric_operands_on_literal_map_fuses() {
+        // The other map has the same keys as the edited leaf but different
+        // scalar values, so the emitter cannot pool them together.
         let js = emit_advanced_readable(
             r#"(defn run-loop [n]
                  (loop [i 0 acc 0]
@@ -2009,7 +2011,7 @@ mod tests {
                                  (assoc-in [:a :b :z] (+ i 2)))]
                        (recur (inc i) (+ acc (get-in r [:a :b :x]))))
                      acc)))
-               [(run-loop 2) (run-loop 3)]"#,
+               [(run-loop 2) (run-loop 3) {:x 1 :y 2 :z 3 :w 7}]"#,
         );
         assert!(
             !js.contains("rt$assocIn("),
