@@ -504,7 +504,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "conjSite",
     "assocSite",
     "dissocSite",
-    "condMapElig",
+    "condUpdateOwn",
     "condAssocOwn",
     "condDissocOwn",
     "containsSite",

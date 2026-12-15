@@ -1,29 +1,12 @@
-//! Fuse eligible conditional map edit sequences produced by `cond->`
-//! (`light-cljs-1275`, `collection-edit-fusion`).
+//! Conditional map edits (light-cljs-1275). Recognize the analyzed let/if
+//! links of cond->, leaving the control flow and operands in place. Only
+//! change the entry points of calls on a private map. No receiver probes,
+//! delayed dispatch, or branch-specific copies of the remaining chain.
 //!
-//! Recognizes analyzed `let` control-flow chains of conditional (`(if test (op m ...) m)`)
-//! and mixed unconditional/conditional flat map edits (`assoc`, `dissoc`, `update`,
-//! including folded `true`/`false` branches and single-use aliases) in a single linear
-//! pass over reachable expressions using indexed [`LocalId`] use counts and capture-table
-//! checks.
-//!
-//! Lowering preserves exact test order and count, evaluates only selected operands,
-//! retains original receiver identity when no edit runs, avoids enumerating branch
-//! combinations or duplicating fallback bodies, and scales linearly in analysis work
-//! and generated code size:
-//! - When no edit runs, zero copies and zero allocations occur and the original value
-//!   is returned untouched (`identical?`).
-//! - On the first taken edit of an ordinary `PersistentArrayMap` (or `nil`), the runtime's
-//!   ordinary `assocSite` / `dissocSite` runs at the exact original point, allocating one
-//!   fresh backing copy and `ArrayMapCell`. Subsequent taken edits in the same chain
-//!   update that private copy in place via `condAssocOwn` / `condDissocOwn`, promoting
-//!   cleanly via `arrayMapPromote` if an edit crosses eight entries and staying a HAMT
-//!   afterward (including subsequent `dissoc`).
-//! - On ineligible receivers (`PersistentHashMap`, `CustomMap`, records, sorted maps,
-//!   vectors, public-constructor maps with `slots`, non-associative values), the first
-//!   taken edit immediately dispatches through the original operation at its original
-//!   point and marks the chain unowned so all later edits dispatch normally with zero
-//!   duplicated fallback bodies.
+//! Each link consumes either one local reference or both references of
+//! (if test (edit m ...) m). The use index includes captures. Starting at
+//! an unpooled allocation means even the first taken edit can use the
+//! existing storage. A skipped link passes the exact same value through.
 
 use crate::analyzer::{CoreFnId, ExprId, ExprKind, LocalId, Program};
 use crate::edit_analysis_work::{
@@ -33,195 +16,50 @@ use crate::inference::ProgramFacts;
 use crate::program_fragment::visit_children;
 use std::collections::HashMap;
 
-/// One flat persistent map edit operation inside a `cond->` site.
-#[derive(Clone, Debug)]
-pub(crate) enum CondEditOp {
-    /// 3-argument `(assoc prev key val)`.
-    Assoc {
-        call_id: ExprId,
-        key: ExprId,
-        val: ExprId,
-    },
-    /// 2-argument `(dissoc prev key)`.
-    Dissoc { call_id: ExprId, key: ExprId },
-    /// 3..=6-argument `(update prev key func extra_args...)`.
-    Update {
-        call_id: ExprId,
-        key: ExprId,
-        func: ExprId,
-        extra_args: Vec<ExprId>,
-    },
-}
+pub(crate) type EditCalls = HashMap<ExprId, &'static str>;
 
-/// Conditional branch guard `(if test active pass)` (or swapped if `negated`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CondEditGuard {
-    pub(crate) test: ExprId,
-    pub(crate) negated: bool,
-}
-
-/// One site (binding or `let` body) participating in a conditional edit chain.
-#[derive(Clone, Debug)]
-pub(crate) struct CondEditSite {
-    /// Binding index in `bindings`, or `bindings.len()` for `body`.
-    pub(crate) pos: usize,
-    /// Bound `LocalId` if this site is a binding, or `None` if it is `body`.
-    pub(crate) bound_local: Option<LocalId>,
-    /// `Some` for a conditional `if` step; `None` for an unconditional step.
-    pub(crate) guard: Option<CondEditGuard>,
-    /// Ordered flat map edits executed when this site runs (inner-to-outer).
-    pub(crate) ops: Vec<CondEditOp>,
-    /// Single-use alias binding indices absorbed immediately before this site.
-    pub(crate) incoming_aliases: Vec<usize>,
-}
-
-/// One fused conditional edit chain inside an `ExprKind::Let`.
-#[derive(Clone, Debug)]
-pub(crate) struct CondEditChain {
-    /// Expression providing the initial receiver before the first site.
-    pub(crate) base_expr: ExprId,
-    /// Optional `let` binding index absorbed into the chain initialization so
-    /// `base_expr` is evaluated at its exact original position without an extra local.
-    pub(crate) absorbed_base_binding: Option<usize>,
-    /// Ordered edit sites in this chain (at least 2 total ops and >= 1 conditional site).
-    pub(crate) sites: Vec<CondEditSite>,
-}
-
-/// Emission plan for an `ExprKind::Let` containing one or more conditional edit chains.
-#[derive(Clone, Debug)]
-pub(crate) struct CondEditPlan {
-    pub(crate) chains: Vec<CondEditChain>,
-}
-
-#[derive(Clone, Copy)]
-struct AllowedOps {
-    assoc: bool,
-    dissoc: bool,
-    update: bool,
-}
-
-impl AllowedOps {
-    fn from_facts(facts: &ProgramFacts) -> Self {
-        let assoc = !facts.replaced(CoreFnId::Assoc);
-        let dissoc = !facts.replaced(CoreFnId::Dissoc);
-        let update = assoc && !facts.replaced(CoreFnId::Update) && !facts.replaced(CoreFnId::Get);
-        Self {
-            assoc,
-            dissoc,
-            update,
-        }
-    }
-
-    #[inline]
-    fn any(self) -> bool {
-        self.assoc || self.dissoc || self.update
-    }
-}
-
-#[inline]
-fn is_flat_edit_call(program: &Program, id: ExprId, allowed: AllowedOps) -> bool {
+fn edit(program: &Program, id: ExprId, facts: &ProgramFacts) -> Option<(ExprId, &'static str)> {
     let ExprKind::Call { callee, args } = &program.exprs[id.0].kind else {
-        return false;
-    };
-    match program.exprs[callee.0].kind {
-        ExprKind::CoreFn(CoreFnId::Assoc) => allowed.assoc && args.len() == 3,
-        ExprKind::CoreFn(CoreFnId::Dissoc) => allowed.dissoc && args.len() == 2,
-        ExprKind::CoreFn(CoreFnId::Update) => allowed.update && (3..=6).contains(&args.len()),
-        _ => false,
-    }
-}
-
-/// Unwind nested flat map edit calls into `(base_expr, ops)` in inner-to-outer
-/// (source) evaluation order.
-fn unwind_nested_flat_edits(
-    program: &Program,
-    id: ExprId,
-    allowed: AllowedOps,
-) -> Option<(ExprId, Vec<CondEditOp>)> {
-    if !is_flat_edit_call(program, id, allowed) {
-        return None;
-    }
-    let mut ops = Vec::new();
-    let mut cur = id;
-    while let ExprKind::Call { callee, args } = &program.exprs[cur.0].kind {
-        let op = match program.exprs[callee.0].kind {
-            ExprKind::CoreFn(CoreFnId::Assoc) if allowed.assoc && args.len() == 3 => {
-                CondEditOp::Assoc {
-                    call_id: cur,
-                    key: args[1],
-                    val: args[2],
-                }
-            }
-            ExprKind::CoreFn(CoreFnId::Dissoc) if allowed.dissoc && args.len() == 2 => {
-                CondEditOp::Dissoc {
-                    call_id: cur,
-                    key: args[1],
-                }
-            }
-            ExprKind::CoreFn(CoreFnId::Update)
-                if allowed.update && (3..=6).contains(&args.len()) =>
-            {
-                CondEditOp::Update {
-                    call_id: cur,
-                    key: args[1],
-                    func: args[2],
-                    extra_args: args[3..].to_vec(),
-                }
-            }
-            _ => break,
-        };
-        ops.push(op);
-        cur = args[0];
-    }
-    ops.reverse();
-    record_edit_copied_or_traversed(ops.len());
-    Some((cur, ops))
-}
-
-#[inline]
-fn is_cond_flat_edit_expr(program: &Program, id: ExprId, allowed: AllowedOps) -> bool {
-    let ExprKind::If { yes, no, .. } = program.exprs[id.0].kind else {
-        return false;
-    };
-    (matches!(program.exprs[no.0].kind, ExprKind::Local(_))
-        && is_flat_edit_call(program, yes, allowed))
-        || (matches!(program.exprs[yes.0].kind, ExprKind::Local(_))
-            && is_flat_edit_call(program, no, allowed))
-}
-
-/// Unwind a conditional flat map edit `(if test (op ... prev ...) prev)` (or
-/// swapped branches). Returns `(guard, prev_local, prev_expr_id, ops)`.
-fn unwind_cond_flat_edits(
-    program: &Program,
-    id: ExprId,
-    allowed: AllowedOps,
-) -> Option<(CondEditGuard, LocalId, ExprId, Vec<CondEditOp>)> {
-    let ExprKind::If { test, yes, no } = program.exprs[id.0].kind else {
         return None;
     };
-    let (active_branch, pass_branch, negated) =
-        if matches!(program.exprs[no.0].kind, ExprKind::Local(_))
-            && is_flat_edit_call(program, yes, allowed)
+    let ExprKind::CoreFn(core) = program.exprs[callee.0].kind else {
+        return None;
+    };
+    let name = match (core, args.len()) {
+        (CoreFnId::Assoc, 3) => "condAssocOwn",
+        (CoreFnId::Dissoc, 2) => "condDissocOwn",
+        (CoreFnId::Update, 3..=6)
+            if !facts.replaced(CoreFnId::Assoc) && !facts.replaced(CoreFnId::Get) =>
         {
-            (yes, no, false)
-        } else if matches!(program.exprs[yes.0].kind, ExprKind::Local(_))
-            && is_flat_edit_call(program, no, allowed)
-        {
-            (no, yes, true)
-        } else {
-            return None;
-        };
-    let ExprKind::Local(pass_local) = program.exprs[pass_branch.0].kind else {
-        return None;
+            "condUpdateOwn"
+        }
+        _ => return None,
     };
-    let (site_base, ops) = unwind_nested_flat_edits(program, active_branch, allowed)?;
-    let ExprKind::Local(src_local) = program.exprs[site_base.0].kind else {
-        return None;
+    (!facts.replaced(core) && scalar_key(program, args[1])).then_some((args[0], name))
+}
+
+fn scalar_key(program: &Program, key: ExprId) -> bool {
+    matches!(
+        program.exprs[key.0].kind,
+        ExprKind::Nil
+            | ExprKind::Bool(_)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Keyword(_)
+    )
+}
+
+pub(crate) fn conditional_edit(program: &Program, yes: ExprId, no: ExprId) -> bool {
+    let active = |id: ExprId| {
+        matches!(&program.exprs[id.0].kind, ExprKind::Call {callee, ..}
+        if matches!(program.exprs[callee.0].kind, ExprKind::CoreFn(CoreFnId::Assoc | CoreFnId::Dissoc | CoreFnId::Update)))
     };
-    if src_local != pass_local {
-        return None;
-    }
-    Some((CondEditGuard { test, negated }, src_local, pass_branch, ops))
+    (matches!(program.exprs[no.0].kind, ExprKind::Local(_)) && active(yes))
+        || (matches!(program.exprs[yes.0].kind, ExprKind::Local(_)) && active(no))
+}
+
+fn candidate(program: &Program, id: ExprId) -> bool {
+    matches!(program.exprs[id.0].kind, ExprKind::If {yes, no, ..} if conditional_edit(program, yes, no))
 }
 
 struct UseIndex {
@@ -233,7 +71,7 @@ struct UseIndex {
 }
 
 impl UseIndex {
-    fn build(program: &Program, allowed: AllowedOps) -> Option<Self> {
+    fn build(program: &Program) -> Option<Self> {
         let expr_len = program.exprs.len();
         let local_len = program.locals.len();
         let mut local_mutated = vec![false; local_len];
@@ -312,7 +150,7 @@ impl UseIndex {
                     walk.record_use(*local, frame);
                 }
                 ExprKind::Let { bindings, body } => {
-                    let mut has_cond_edit = is_cond_flat_edit_expr(program, *body, allowed);
+                    let mut has_cond_edit = candidate(program, *body);
                     for &(local, init) in bindings {
                         if let Some(slot) = local_inits.get_mut(local.0) {
                             *slot = Some(init);
@@ -320,7 +158,7 @@ impl UseIndex {
                         if let Some(slot) = walk.local_def_frame.get_mut(local.0) {
                             *slot = frame;
                         }
-                        if !has_cond_edit && is_cond_flat_edit_expr(program, init, allowed) {
+                        if !has_cond_edit && candidate(program, init) {
                             has_cond_edit = true;
                         }
                         walk.push_child(init, frame);
@@ -435,12 +273,6 @@ impl UseIndex {
     }
 
     #[inline]
-    fn is_immutable_local(&self, local: LocalId) -> bool {
-        record_edit_use_lookup(1);
-        !self.local_mutated.get(local.0).copied().unwrap_or(true)
-    }
-
-    #[inline]
     fn is_fresh_let_with_uses(&self, local: LocalId, expected_uses: u32) -> bool {
         record_edit_use_lookup(1);
         self.local_uses.get(local.0).copied().unwrap_or(0) == expected_uses
@@ -474,289 +306,140 @@ fn mark_target_local(program: &Program, mut id: ExprId, mutated: &mut [bool]) {
     }
 }
 
+/// Map literals of constants (including {}) can escape even from a single
+/// source site, e.g. via the skipped result of an earlier invocation.
+/// Require a variable item after folding or an explicit fresh constructor.
+/// A bounded alias walk also accepts a constructor outside the macro's let.
+fn private_base(program: &Program, index: &UseIndex, facts: &ProgramFacts, mut id: ExprId) -> bool {
+    for _ in 0..8 {
+        record_edit_visit(1);
+        let items = match &program.exprs[id.0].kind {
+            ExprKind::Nil => return true,
+            ExprKind::Local(local) if index.is_fresh_let_with_uses(*local, 1) => {
+                id = index.local_inits[local.0].unwrap();
+                continue;
+            }
+            ExprKind::Call { callee, args }
+                if matches!(
+                    program.exprs[callee.0].kind,
+                    ExprKind::CoreFn(CoreFnId::ArrayMap)
+                ) && !facts.replaced(CoreFnId::ArrayMap) =>
+            {
+                args
+            }
+            ExprKind::Map(items)
+                if items.len() <= 16
+                    && items.iter().any(|item| {
+                        matches!(
+                            program.exprs[item.0].kind,
+                            ExprKind::Local(_) | ExprKind::Call { .. } | ExprKind::Global(_)
+                        )
+                    }) =>
+            {
+                items
+            }
+            _ => return false,
+        };
+        record_edit_copied_or_traversed(items.len().min(16));
+        return items.len() <= 16
+            && items.len() % 2 == 0
+            && items.iter().step_by(2).all(|&k| scalar_key(program, k));
+    }
+    false
+}
+
+#[derive(Default)]
+struct Chain {
+    calls: Vec<(ExprId, &'static str)>,
+    conditional: bool,
+}
+
 fn plan_let(
     program: &Program,
     index: &UseIndex,
-    let_id: ExprId,
-    allowed: AllowedOps,
-) -> Option<CondEditPlan> {
-    let ExprKind::Let { bindings, body } = &program.exprs[let_id.0].kind else {
-        return None;
+    facts: &ProgramFacts,
+    id: ExprId,
+    result: &mut EditCalls,
+) {
+    let ExprKind::Let { bindings, body } = &program.exprs[id.0].kind else {
+        unreachable!()
     };
-    let binding_count = bindings.len();
-    record_edit_copied_or_traversed(binding_count);
-
-    struct DraftChain {
-        base_expr: ExprId,
-        base_is_cond_start: bool,
-        sites: Vec<CondEditSite>,
-        pending_aliases: Vec<usize>,
-        total_ops: usize,
-        has_conditional: bool,
-    }
-
-    let mut local_to_binding: HashMap<LocalId, usize> = HashMap::with_capacity(binding_count);
-    let mut chains: Vec<DraftChain> = Vec::new();
-    let mut tail_to_chain: HashMap<LocalId, (usize, u32)> = HashMap::new();
-    let mut claimed_binding = vec![false; binding_count];
-
-    let register_tail =
-        |tail_to_chain: &mut HashMap<LocalId, (usize, u32)>, local: LocalId, cid: usize| {
-            if index.is_fresh_let_with_uses(local, 1) {
-                tail_to_chain.insert(local, (cid, 1));
-            } else if index.is_fresh_let_with_uses(local, 2) {
-                tail_to_chain.insert(local, (cid, 2));
-            }
-        };
-
-    for (idx, &(local, init)) in bindings.iter().enumerate() {
-        local_to_binding.insert(local, idx);
-        if let Some((site_base, site_ops)) = unwind_nested_flat_edits(program, init, allowed) {
-            let linked_chain = if let ExprKind::Local(src_local) = program.exprs[site_base.0].kind {
-                record_edit_use_lookup(1);
-                if tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 1) {
-                    tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
-                } else {
-                    None
+    let mut chains: Vec<Chain> = Vec::new();
+    let mut tails = HashMap::<LocalId, usize>::new();
+    record_edit_copied_or_traversed(bindings.len());
+    for (bound, init) in bindings
+        .iter()
+        .map(|&(l, e)| (Some(l), e))
+        .chain([(None, *body)])
+    {
+        let (mut base, pass) = match program.exprs[init.0].kind {
+            ExprKind::If { yes, no, .. } => {
+                match (&program.exprs[yes.0].kind, &program.exprs[no.0].kind) {
+                    (_, ExprKind::Local(l)) => (yes, Some(*l)),
+                    (ExprKind::Local(l), _) => (no, Some(*l)),
+                    _ => continue,
                 }
-            } else {
-                None
-            };
-            let op_count = site_ops.len();
-            let chain_id = if let Some(cid) = linked_chain {
-                let chain = &mut chains[cid];
-                chain.total_ops += op_count;
-                let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
-                chain.sites.push(CondEditSite {
-                    pos: idx,
-                    bound_local: Some(local),
-                    guard: None,
-                    ops: site_ops,
-                    incoming_aliases,
-                });
-                cid
-            } else {
-                let cid = chains.len();
-                chains.push(DraftChain {
-                    base_expr: site_base,
-                    base_is_cond_start: false,
-                    sites: vec![CondEditSite {
-                        pos: idx,
-                        bound_local: Some(local),
-                        guard: None,
-                        ops: site_ops,
-                        incoming_aliases: Vec::new(),
-                    }],
-                    pending_aliases: Vec::new(),
-                    total_ops: op_count,
-                    has_conditional: false,
-                });
-                cid
-            };
-            claimed_binding[idx] = true;
-            register_tail(&mut tail_to_chain, local, chain_id);
-        } else if let Some((guard, src_local, pass_expr, site_ops)) =
-            unwind_cond_flat_edits(program, init, allowed)
-            && index.is_immutable_local(src_local)
-        {
-            record_edit_use_lookup(1);
-            let linked_chain = if index.is_fresh_let_with_uses(src_local, 2)
-                && tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 2)
-            {
-                tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
-            } else {
-                None
-            };
-            let op_count = site_ops.len();
-            let chain_id = if let Some(cid) = linked_chain {
-                let chain = &mut chains[cid];
-                chain.total_ops += op_count;
-                chain.has_conditional = true;
-                let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
-                chain.sites.push(CondEditSite {
-                    pos: idx,
-                    bound_local: Some(local),
-                    guard: Some(guard),
-                    ops: site_ops,
-                    incoming_aliases,
-                });
-                cid
-            } else {
-                let cid = chains.len();
-                chains.push(DraftChain {
-                    base_expr: pass_expr,
-                    base_is_cond_start: true,
-                    sites: vec![CondEditSite {
-                        pos: idx,
-                        bound_local: Some(local),
-                        guard: Some(guard),
-                        ops: site_ops,
-                        incoming_aliases: Vec::new(),
-                    }],
-                    pending_aliases: Vec::new(),
-                    total_ops: op_count,
-                    has_conditional: true,
-                });
-                cid
-            };
-            claimed_binding[idx] = true;
-            register_tail(&mut tail_to_chain, local, chain_id);
-        } else if let ExprKind::Local(src_local) = program.exprs[init.0].kind
-            && !tail_to_chain.is_empty()
-            && tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 1)
-            && let Some((cid, _)) = {
-                record_edit_use_lookup(1);
-                tail_to_chain.remove(&src_local)
             }
+            _ => (init, None),
+        };
+        // Nested edits within a branch execute in the original call order.
+        // We only collect their ids, so no reversal or copying of prefixes.
+        let mut calls = Vec::new();
+        while let Some((receiver, name)) = edit(program, base, facts) {
+            calls.push((base, name));
+            base = receiver;
+        }
+        record_edit_copied_or_traversed(calls.len());
+        if let Some(pass) = pass
+            && (calls.is_empty()
+                || !matches!(program.exprs[base.0].kind, ExprKind::Local(l) if l == pass))
         {
-            if index.is_fresh_let_with_uses(local, 1) {
-                chains[cid].pending_aliases.push(idx);
-                tail_to_chain.insert(local, (cid, 1));
-            } else if index.is_fresh_let_with_uses(local, 2) {
-                chains[cid].pending_aliases.push(idx);
-                tail_to_chain.insert(local, (cid, 2));
+            continue;
+        }
+        let linked = if let ExprKind::Local(l) = program.exprs[base.0].kind {
+            if !index.is_fresh_let_with_uses(l, if pass.is_some() { 2 } else { 1 }) {
+                continue;
             }
-        }
-    }
-
-    // Check `body` for a trailing unconditional or conditional edit site.
-    if !tail_to_chain.is_empty()
-        && let Some((body_base, body_ops)) = unwind_nested_flat_edits(program, *body, allowed)
-        && let ExprKind::Local(src_local) = program.exprs[body_base.0].kind
-        && tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 1)
-        && let Some((cid, _)) = {
-            record_edit_use_lookup(1);
-            tail_to_chain.remove(&src_local)
-        }
-    {
-        let chain = &mut chains[cid];
-        chain.total_ops += body_ops.len();
-        let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
-        chain.sites.push(CondEditSite {
-            pos: binding_count,
-            bound_local: None,
-            guard: None,
-            ops: body_ops,
-            incoming_aliases,
-        });
-    } else if let Some((guard, src_local, pass_expr, body_ops)) =
-        unwind_cond_flat_edits(program, *body, allowed)
-        && index.is_immutable_local(src_local)
-    {
-        record_edit_use_lookup(1);
-        let linked_chain = if index.is_fresh_let_with_uses(src_local, 2)
-            && tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 2)
-        {
-            tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
+            base = index.local_inits[l.0].unwrap();
+            tails.remove(&l)
         } else {
             None
         };
-        let op_count = body_ops.len();
-        if let Some(cid) = linked_chain {
-            let chain = &mut chains[cid];
-            chain.total_ops += op_count;
-            chain.has_conditional = true;
-            let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
-            chain.sites.push(CondEditSite {
-                pos: binding_count,
-                bound_local: None,
-                guard: Some(guard),
-                ops: body_ops,
-                incoming_aliases,
-            });
+        let cid = if let Some(cid) = linked {
+            cid
         } else {
-            chains.push(DraftChain {
-                base_expr: pass_expr,
-                base_is_cond_start: true,
-                sites: vec![CondEditSite {
-                    pos: binding_count,
-                    bound_local: None,
-                    guard: Some(guard),
-                    ops: body_ops,
-                    incoming_aliases: Vec::new(),
-                }],
-                pending_aliases: Vec::new(),
-                total_ops: op_count,
-                has_conditional: true,
-            });
-        }
-    }
-
-    // Keep only chains with at least 2 total ops and at least 1 conditional site.
-    let mut accepted: Vec<CondEditChain> = Vec::new();
-    let mut absorbed_bindings = vec![false; binding_count];
-    for chain in chains {
-        if chain.total_ops < 2 || !chain.has_conditional {
-            continue;
-        }
-        // Absorb the initial `t0 = init` binding of `cond->` into the chain's
-        // state variable when `t0` is bound in this `let` and exclusively used
-        // by `sites[0]`.
-        let mut base_expr = chain.base_expr;
-        let mut absorbed_base_binding = None;
-        if let ExprKind::Local(base_local) = program.exprs[chain.base_expr.0].kind
-            && let Some(&b_idx) = local_to_binding.get(&base_local)
-            && !claimed_binding[b_idx]
-            && !absorbed_bindings[b_idx]
-        {
-            let expected_uses = if chain.base_is_cond_start { 2 } else { 1 };
-            let init_expr = bindings[b_idx].1;
-            if index.is_fresh_let_with_uses(base_local, expected_uses)
-                && !matches!(
-                    program.exprs[init_expr.0].kind,
-                    ExprKind::Fn { .. }
-                        | ExprKind::Let { .. }
-                        | ExprKind::LetFn { .. }
-                        | ExprKind::Loop { .. }
-                        | ExprKind::Try { .. }
-                        | ExprKind::Throw(_)
-                        | ExprKind::Case { .. }
-                        | ExprKind::Binding { .. }
-                        | ExprKind::WithOutStr(_)
-                )
-            {
-                absorbed_bindings[b_idx] = true;
-                absorbed_base_binding = Some(b_idx);
-                base_expr = init_expr;
+            if calls.is_empty() || !private_base(program, index, facts, base) {
+                continue;
             }
+            chains.push(Chain::default());
+            chains.len() - 1
+        };
+        chains[cid].calls.extend(calls);
+        chains[cid].conditional |= pass.is_some();
+        if let Some(l) = bound {
+            tails.insert(l, cid);
         }
-        accepted.push(CondEditChain {
-            base_expr,
-            absorbed_base_binding,
-            sites: chain.sites,
-        });
     }
-
-    if accepted.is_empty() {
-        None
-    } else {
-        Some(CondEditPlan { chains: accepted })
+    for chain in chains {
+        if chain.conditional && chain.calls.len() >= 2 {
+            result.extend(chain.calls);
+        }
     }
 }
 
-/// Analyze `program` for eligible conditional flat map edit chains (`cond->`).
-pub(crate) fn analyze(program: &Program, facts: &ProgramFacts) -> HashMap<ExprId, CondEditPlan> {
-    let mut plans = HashMap::new();
-    if !facts.core_protocols_intact()
-        || !facts.core_slots_runtime_only()
-        || facts.equiv_by_name()
-        || facts.has_dynamic_eval()
+pub(crate) fn analyze(program: &Program, facts: &ProgramFacts) -> EditCalls {
+    let mut result = EditCalls::new();
+    if facts.core_protocols_intact()
+        && facts.core_slots_runtime_only()
+        && !facts.equiv_by_name()
+        && !facts.has_dynamic_eval()
+        && let Some(index) = UseIndex::build(program)
     {
-        return plans;
-    }
-    let allowed = AllowedOps::from_facts(facts);
-    if !allowed.any() {
-        return plans;
-    }
-    let Some(index) = UseIndex::build(program, allowed) else {
-        return plans;
-    };
-    for &let_id in &index.candidate_lets {
-        if let Some(plan) = plan_let(program, &index, let_id, allowed) {
-            plans.insert(let_id, plan);
+        for &id in &index.candidate_lets {
+            plan_let(program, &index, facts, id, &mut result);
         }
     }
-    plans
+    result
 }
 
 #[cfg(test)]
@@ -792,7 +475,7 @@ mod tests {
     fn cond_thread_mixed_fuses_without_duplicating_operands() {
         let js = emit_advanced_readable(
             r#"(defn edit [m p1 p2 p3 x]
-                 (cond-> m
+                 (cond-> {:a m :b x}
                    true (assoc :c x)
                    p1 (assoc :d (+ x 1))
                    p2 (update :c + 2)
@@ -808,8 +491,8 @@ mod tests {
             "expected condDissocOwn:\n{js}"
         );
         assert!(
-            js.contains("rt$condMapElig("),
-            "expected condMapElig:\n{js}"
+            js.contains("rt$condUpdateOwn("),
+            "expected a private update:\n{js}"
         );
         assert!(
             !js.contains("function update("),
@@ -832,14 +515,17 @@ mod tests {
             !js.contains("condDissocOwn"),
             "unexpected condDissocOwn:\n{js}"
         );
-        assert!(!js.contains("condMapElig"), "unexpected condMapElig:\n{js}");
+        assert!(
+            !js.contains("condMapElig"),
+            "unexpected a private update:\n{js}"
+        );
     }
 
     #[test]
     fn assoc_only_cond_thread_slices_out_dissoc_helper() {
         let js = emit_advanced_readable(
             r#"(defn f [m p1 p2 x]
-                 (cond-> m
+                 (cond-> (array-map :seed m)
                    p1 (assoc :a x)
                    p2 (assoc :b (+ x 1))))
                [(f {} true true 1) (f {} false true 2)]"#,
@@ -858,7 +544,7 @@ mod tests {
     fn captured_or_escaped_intermediate_does_not_fuse_across_escape() {
         let js = emit_advanced_readable(
             r#"(defn f [m p1 p2]
-                 (let [m1 (if p1 (assoc m :a 1) m)
+                 (let [m (array-map :seed m) m1 (if p1 (assoc m :a 1) m)
                        snap (fn [] m1)
                        m2 (if p2 (assoc m1 :b 2) m1)]
                    [(snap) m2]))
@@ -875,7 +561,7 @@ mod tests {
         let js = emit_advanced_readable(
             r#"(set! cljs.core/assoc (fn [m k v] m))
                (defn f [m p1 p2]
-                 (cond-> m
+                 (cond-> (array-map :seed m)
                    p1 (assoc :a 1)
                    p2 (assoc :b 2)))
                [(f {} true true) (f {} false false)]"#,
@@ -889,7 +575,7 @@ mod tests {
     #[test]
     fn generated_code_size_grows_linearly_with_cond_clauses() {
         let build_src = |n: usize| {
-            let mut body = String::from("(defn run [m flags]\n  (cond-> m\n");
+            let mut body = String::from("(defn run [m flags]\n  (cond-> (array-map :seed m)\n");
             for i in 0..n {
                 body.push_str(&format!("    (aget flags {i}) (assoc :k{i} (+ {i} 1))\n"));
             }

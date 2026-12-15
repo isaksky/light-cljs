@@ -1368,6 +1368,13 @@ fn build_group_plan<'a>(
         }
     }
 
+    // A previous invocation can return a pooled base or child unchanged on
+    // the skipped path. It may now have observable getters, even at a unique
+    // literal site. Never hoist reads above a condition on such storage.
+    if has_conditional && any_may_be_pooled {
+        return None;
+    }
+
     // 4. Prove operands and conditional tests cannot alias or mutate any
     //    possibly-pooled literal. Guaranteed unpooled sources (`nil`,
     //    `(array-map ...)`) safely preserve effectful and throwing tests and
@@ -3689,10 +3696,10 @@ mod tests {
     }
 
     #[test]
-    fn cond_thread_assoc_in_shares_ancestors_preserves_identity_and_composes() {
+    fn cond_thread_assoc_in_shares_ancestors_preserves_identity() {
         let js = emit_advanced_readable(
             r#"(defn edit [p1 p2 p3 x y z]
-                 (cond-> {:root {:row {:x 0 :y 0 :z 0 :w 7}}}
+                 (cond-> (array-map :root (array-map :row (array-map :x 0 :y 0 :z 0 :w 7)))
                    p1 (assoc-in [:root :row :x] x)
                    p2 (assoc-in [:root :row :y] y)
                    p3 (assoc-in [:root :row :z] z)))
@@ -3707,9 +3714,21 @@ mod tests {
             "expected skipped-identity === guard:\n{js}"
         );
         assert!(
-            js.contains("rt$condAssocOwn("),
-            "expected leaf-parent conditional assoc edits to compose with cond_edit_fusion:\n{js}"
+            !js.contains("rt$condAssocOwn("),
+            "the leaf is also used to test skipped identity and must stay persistent:\n{js}"
         );
+    }
+
+    #[test]
+    fn cond_thread_assoc_in_retains_reads_on_possibly_pooled_maps() {
+        let js = emit_advanced_readable(
+            r#"(defn edit [p q]
+                 (cond-> {:root {:row {:x 0 :y 0 :z 0 :w 7}}}
+                   p (assoc-in [:root :row :x] 1)
+                   q (assoc-in [:root :row :y] 2)))
+               [(edit false false) (edit true true)]"#,
+        );
+        assert!(js.contains("rt$assocIn("), "{js}");
     }
 
     #[test]

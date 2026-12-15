@@ -8705,39 +8705,43 @@
   //@unit dissocSite requires: dissoc
   const dissocSite = (value, key) => value != null && value.cljs$core$IMap$_dissoc$arity$2$LKEY
     ? value.cljs$core$IMap$_dissoc$arity$2$LKEY(value, key) : dissoc(value, key);
-  //@unit condMapElig
-  const condMapElig = m => m != null && m.cljs$lang$kind$$LKEY === 28 && m.arr$LKEY !== undefined && !m.slots$LKEY;
-  //@unit condAssocOwn requires: arrayIndex, arrayMapPromote
+  //@unit condAssocOwn requires: arrayIndex, ArrayMapCell, arrayMapPromote, assocSite
+  // Only the compiler's private, unpooled array maps and nil enter a
+  // chain. After promotion keep using persistent HAMT operations.
   function condAssocOwn(m, key, item) {
-    const arr = m.arr$LKEY;
-    const index = arrayIndex(arr, key);
-    if (index >= 0) { arr[index + 1] = item; return m; }
-    if (arr.length >= 16) return arrayMapPromote(m, arr, key, item);
-    arr.push(key, item);
-    m.cnt$LKEY++;
+    if (m == null) return new ArrayMapCell(1, [key, item]);
+    if (m.cljs$lang$kind$$LKEY !== 28) return assocSite(m, key, item);
+    const arr = m.arr$LKEY, index = arrayIndex(arr, key);
+    if (index >= 0) arr[index + 1] = item;
+    else {
+      if (arr.length >= 16) return arrayMapPromote(m, arr, key, item);
+      arr.push(key, item);
+      m.cnt$LKEY++;
+    }
     return m;
   }
-  //@unit condDissocOwn requires: arrayIndex, equalPair, keywordOf, keywordProgramEquiv
+  //@unit condDissocOwn requires: arrayIndex, dissocSite
   function condDissocOwn(m, key) {
-    const arr = m.arr$LKEY;
-    let index = arrayIndex(arr, key);
-    if (index < 0) return m;
-    const n = arr.length;
-    if (n === 2) { arr.length = 0; m.cnt$LKEY = 0; return m; }
-    let write = 0;
-    if (keywordOf(key) !== undefined && !keywordProgramEquiv(key)) {
-      let from = 0;
-      for (; index >= 0; from = index + 2, index = arrayIndex(arr, key, from))
-        for (let i = from; i < index; i++) arr[write++] = arr[i];
-      for (let i = from; i < n; i++) arr[write++] = arr[i];
-    } else {
-      for (let i = 0; i < n; i += 2)
-        if (!equalPair(key, arr[i])) { arr[write++] = arr[i]; arr[write++] = arr[i + 1]; }
+    if (m == null) return m;
+    if (m.cljs$lang$kind$$LKEY !== 28) return dissocSite(m, key);
+    const arr = m.arr$LKEY, index = arrayIndex(arr, key);
+    if (index >= 0) {
+      // Ordinary maps with scalar keys have at most one matching entry.
+      for (let i = index + 2; i < arr.length; i++) arr[i - 2] = arr[i];
+      arr.length -= 2;
+      m.cnt$LKEY--;
     }
-    while (write < n - 2) { arr[write++] = undefined; arr[write++] = undefined; }
-    arr.length = write;
-    m.cnt$LKEY = write >> 1;
     return m;
+  }
+  //@unit condUpdateOwn requires: condAssocOwn, get
+  function condUpdateOwn(m, key, fn, x, y, z) {
+    const old = get(m, key);
+    switch (arguments.length) {
+      case 3: return condAssocOwn(m, key, fn.call(null, old));
+      case 4: return condAssocOwn(m, key, fn.call(null, old, x));
+      case 5: return condAssocOwn(m, key, fn.call(null, old, x, y));
+      case 6: return condAssocOwn(m, key, fn.call(null, old, x, y, z));
+    }
   }
   //@unit containsSite requires: contains
   const containsSite = (value, key) => value != null && value.cljs$core$IAssociative$_contains_key_QMARK_$arity$2$LKEY

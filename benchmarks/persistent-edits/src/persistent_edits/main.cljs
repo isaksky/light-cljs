@@ -234,30 +234,28 @@
         acc))))
 
 (defn b-amap-cond-4-mostly-taken [n s]
-  (let [ms (make-rot4 make-amap-2 s)]
-    (loop [i 0 acc 0]
-      (if (< i n)
-        (let [take? (pos? (bit-and i 7))
-              r (cond-> (aget ms (bit-and i 3))
-                  take? (assoc :c i)
-                  take? (assoc :d (+ i 1))
-                  take? (update :b + 1)
-                  take? (dissoc :a))]
-          (recur (inc i) (+ acc (count r) (or (:c r) 0) (:b r))))
-        acc))))
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [take? (pos? (bit-and i 7))
+            r (cond-> {:a i :b (+ s i)}
+                take? (assoc :c i)
+                take? (assoc :d (+ i 1))
+                take? (update :b + 1)
+                take? (dissoc :a))]
+        (recur (inc i) (+ acc (count r) (or (:c r) 0) (:b r))))
+      acc)))
 
 (defn b-amap-cond-4-mostly-skipped [n s]
-  (let [ms (make-rot4 make-amap-2 s)]
-    (loop [i 0 acc 0]
-      (if (< i n)
-        (let [take? (zero? (bit-and i 7))
-              r (cond-> (aget ms (bit-and i 3))
-                  take? (assoc :c i)
-                  take? (assoc :d (+ i 1))
-                  take? (update :b + 1)
-                  take? (dissoc :a))]
-          (recur (inc i) (+ acc (count r) (or (:c r) 0) (:b r))))
-        acc))))
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [take? (zero? (bit-and i 7))
+            r (cond-> {:a i :b (+ s i)}
+                take? (assoc :c i)
+                take? (assoc :d (+ i 1))
+                take? (update :b + 1)
+                take? (dissoc :a))]
+        (recur (inc i) (+ acc (count r) (or (:c r) 0) (:b r))))
+      acc)))
 
 (defn b-amap-repeat-key-chain [n s]
   (let [ms (make-rot4 make-amap-4 s)]
@@ -432,7 +430,7 @@
 (defn b-assoc-in-cond-3-mostly-taken [n _]
   (loop [i 0 acc 0]
     (if (< i n)
-      (let [r (cond-> {:cond-t-root {:cond-t-row {:x 0 :y 0 :z 0 :w 9}}}
+      (let [r (cond-> (array-map :cond-t-root (array-map :cond-t-row (array-map :x 0 :y 0 :z 0 :w 9)))
                 (pos? (bit-and i 7)) (assoc-in [:cond-t-root :cond-t-row :x] i)
                 (pos? (bit-and i 7)) (assoc-in [:cond-t-root :cond-t-row :y] (+ i 1))
                 (pos? (bit-and i 7)) (assoc-in [:cond-t-root :cond-t-row :z] (+ i 2)))]
@@ -442,7 +440,7 @@
 (defn b-assoc-in-cond-3-mostly-skipped [n _]
   (loop [i 0 acc 0]
     (if (< i n)
-      (let [r (cond-> {:cond-s-root {:cond-s-row {:x 0 :y 0 :z 0 :w 10}}}
+      (let [r (cond-> (array-map :cond-s-root (array-map :cond-s-row (array-map :x 0 :y 0 :z 0 :w 10)))
                 (zero? (bit-and i 7)) (assoc-in [:cond-s-root :cond-s-row :x] i)
                 (zero? (bit-and i 7)) (assoc-in [:cond-s-root :cond-s-row :y] (+ i 1))
                 (zero? (bit-and i 7)) (assoc-in [:cond-s-root :cond-s-row :z] (+ i 2)))]
