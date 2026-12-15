@@ -86,7 +86,7 @@ struct ProgramIndex {
 }
 
 impl ProgramIndex {
-    fn build(program: &Program, facts: &ProgramFacts) -> Self {
+    fn build(program: &Program, facts: &ProgramFacts) -> Option<Self> {
         let expr_len = program.exprs.len();
         let local_len = program.locals.len();
         let mut local_uses = vec![0u32; local_len];
@@ -110,6 +110,7 @@ impl ProgramIndex {
         let mut read_only_path = vec![false; expr_len];
         let mut seen_maps = HashSet::new();
         let mut exposed_literals = HashSet::new();
+        let mut bases = Vec::new();
         let mut next_frame = 1u32;
         let mut stack = vec![(program.root, 0u32)];
         while let Some((id, frame)) = stack.pop() {
@@ -118,6 +119,11 @@ impl ProgramIndex {
             }
             record_edit_visit(1);
             let kind = &program.exprs[id.0].kind;
+            if let ExprKind::Call { args, .. } = kind
+                && is_assoc_in_call(program, id)
+            {
+                bases.push(args[0]);
+            }
             // The intact path operations consume the sequence internally.
             // Reusing a literal for a get-in of the result is safe, but an
             // equal vector/list elsewhere could already have escaped to JS.
@@ -344,14 +350,23 @@ impl ProgramIndex {
             }
         }
 
-        Self {
+        let index = Self {
             exposed_literals,
             local_uses,
             local_mutated,
             local_same_frame_use,
             local_inits,
             numeric_locals,
-        }
+        };
+        // Skip the rewrite walk and its binding/step allocations when all
+        // chains start at unknown inputs. The provenance walk is bounded.
+        let eligible = bases.into_iter().any(|base| {
+            !matches!(
+                static_provenance(program, facts, &index, base, 4),
+                StaticProvenance::Unknown
+            )
+        });
+        eligible.then_some(index)
     }
 
     fn is_private_literal(&self, program: &Program, id: ExprId) -> bool {
@@ -1937,7 +1952,9 @@ pub(crate) fn share_assoc_in_ancestors(program: &mut Program, facts: &ProgramFac
         return 0;
     }
 
-    let index = ProgramIndex::build(program, facts);
+    let Some(index) = ProgramIndex::build(program, facts) else {
+        return 0;
+    };
     let orig_expr_len = program.exprs.len();
     let root = program.root;
 
