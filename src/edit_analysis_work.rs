@@ -1095,6 +1095,46 @@ mod tests {
         s
     }
 
+    /// 9a. Many independent eligible mixed `assoc`/`dissoc`/`update` chains on
+    /// fresh private literal maps in one `let` block.
+    fn gen_many_mixed_literal_chains(chains: usize, late_failure: bool) -> String {
+        let mut s = String::from(
+            "(defn dyn-k [x] (if (pos? x) :d :e))\n(defn run [x]\n  (let [acc0 0\n",
+        );
+        for c in 0..chains {
+            let _ = writeln!(s, "        m{c}_0 {{:seed {c} :drop 1 :cnt 2}}");
+            let _ = writeln!(s, "        m{c}_1 (assoc m{c}_0 :a (+ x {c}))");
+            let _ = writeln!(s, "        m{c}_2 (dissoc m{c}_1 :drop)");
+            if late_failure {
+                let _ = writeln!(s, "        m{c}_3 (update m{c}_2 (dyn-k x) (fnil inc 0))");
+            } else {
+                let _ = writeln!(s, "        m{c}_3 (update m{c}_2 :cnt + x)");
+            }
+            let _ = writeln!(s, "        acc{} (+ acc{c} (get m{c}_3 :cnt 0))", c + 1);
+        }
+        let _ = writeln!(s, "        ] acc{chains}))\n[(run 5) (run -3)]");
+        s
+    }
+
+    /// 9b. Single long mixed chain with many distinct missing-key `dissoc`s
+    /// (guards against quadratic `seen_keys` scans).
+    fn gen_long_mixed_dissoc_chain(n: usize) -> String {
+        let mut s = String::from(
+            "(defn run [x]\n  (let [m0 {:a x :b 1 :c 2}\n        m1 (update m0 :a + 1)\n",
+        );
+        for i in 0..n {
+            let _ = writeln!(s, "        m{} (dissoc m{} :miss{i})", i + 2, i + 1);
+        }
+        let _ = writeln!(
+            s,
+            "        m{} (assoc m{} :z (+ x 2))\n        ] m{}))\n[(run 7) (run 13)]",
+            n + 2,
+            n + 1,
+            n + 2
+        );
+        s
+    }
+
     #[test]
     fn let_assoc_in_intervening_and_interleaved_chains_scale_near_linearly() {
         let bound = NearLinearBound::default();
@@ -1126,6 +1166,29 @@ mod tests {
             "let_assoc_in_reify_capture_rejection",
             &[16, 32, 64, 128],
             gen_let_assoc_in_reify_capture_rejection,
+            bound,
+        );
+    }
+
+    #[test]
+    fn mixed_edit_fusion_scales_near_linearly() {
+        let bound = NearLinearBound::default();
+        verify_shape_doubling(
+            "mixed_literal_chains_success",
+            &[16, 32, 64, 128],
+            |n| gen_many_mixed_literal_chains(n, false),
+            bound,
+        );
+        verify_shape_doubling(
+            "mixed_literal_chains_late_failure",
+            &[16, 32, 64, 128],
+            |n| gen_many_mixed_literal_chains(n, true),
+            bound,
+        );
+        verify_shape_doubling(
+            "long_mixed_dissoc_chain",
+            &[32, 64, 128, 256],
+            gen_long_mixed_dissoc_chain,
             bound,
         );
     }

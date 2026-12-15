@@ -962,6 +962,8 @@ pub struct ProgramFacts {
     has_vary_meta: bool,
     /// Emitted code references `cljs.core/assoc-in`.
     has_assoc_in: bool,
+    /// Emitted code references `cljs.core/dissoc` or `cljs.core/update`.
+    has_dissoc_or_update: bool,
     /// Emitted code contains a literal Var expression (`ExprKind::Var`).
     has_var: bool,
     /// Emitted code extends (or may extend or patch) `Var`, `Object`, `object`,
@@ -1104,6 +1106,7 @@ impl ProgramFacts {
         let mut has_chunk_op = false;
         let mut has_vary_meta = false;
         let mut has_assoc_in = false;
+        let mut has_dissoc_or_update = false;
         let mut has_var = false;
         let mut var_ifn_extended = !full;
         let mut var_deref_extended = !full;
@@ -1535,6 +1538,11 @@ impl ProgramFacts {
                         }
                         ExprKind::CoreFn(CoreFnId::AssocIn) if full && emitted[index] => {
                             has_assoc_in = true;
+                        }
+                        ExprKind::CoreFn(CoreFnId::Dissoc | CoreFnId::Update)
+                            if full && emitted[index] =>
+                        {
+                            has_dissoc_or_update = true;
                         }
                         ExprKind::CoreFn(
                             CoreFnId::Eduction
@@ -2056,6 +2064,7 @@ impl ProgramFacts {
             implements_reduce,
             has_vary_meta,
             has_assoc_in,
+            has_dissoc_or_update,
             has_var,
             var_ifn_extended,
             var_deref_extended,
@@ -2200,6 +2209,11 @@ impl ProgramFacts {
     /// Whether any emitted expression references `cljs.core/assoc-in`.
     pub fn has_assoc_in(&self) -> bool {
         self.has_assoc_in
+    }
+
+    /// Whether any emitted expression references `cljs.core/dissoc` or `cljs.core/update`.
+    pub fn has_dissoc_or_update(&self) -> bool {
+        self.has_dissoc_or_update
     }
 
     /// Whether any emitted expression is a literal Var (`ExprKind::Var`).
