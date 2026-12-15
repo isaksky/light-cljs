@@ -17,6 +17,7 @@ pub mod artifact_codec;
 mod artifact_install;
 pub mod artifact_store;
 pub(crate) mod assoc_in_fusion;
+pub(crate) mod cond_edit_fusion;
 mod build_services;
 pub mod cache_key;
 pub mod cache_policy;

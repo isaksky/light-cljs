@@ -371,8 +371,12 @@ impl ProgramIndex {
         // Skip the rewrite walk and its binding/step allocations when all
         // chains start at unknown inputs. The provenance walk is bounded.
         let eligible = bases.into_iter().any(|base| {
+            let allow_cond_base = matches!(
+                program.exprs[base.0].kind,
+                ExprKind::Local(local) if index.is_fresh_cond_link_let(local)
+            );
             !matches!(
-                static_provenance(program, facts, &index, base, 4),
+                static_provenance_inner(program, facts, &index, base, 4, allow_cond_base),
                 StaticProvenance::Unknown
             )
         });
@@ -391,6 +395,22 @@ impl ProgramIndex {
     fn is_fresh_single_use_let(&self, local: LocalId) -> bool {
         record_edit_use_lookup(1);
         self.local_uses.get(local.0).copied().unwrap_or(0) == 1
+            && !self.local_mutated.get(local.0).copied().unwrap_or(true)
+            && self
+                .local_same_frame_use
+                .get(local.0)
+                .copied()
+                .unwrap_or(false)
+            && self.local_inits.get(local.0).copied().flatten().is_some()
+    }
+
+    /// True iff `local` is an immutable same-frame `let` binding with exactly
+    /// two references — matching the two references of a `cond->` step
+    /// `(if test (assoc-in local ...) local)` (receiver + pass-through), so
+    /// `local` cannot appear in `test`, operands, other bindings, or captures.
+    fn is_fresh_cond_link_let(&self, local: LocalId) -> bool {
+        record_edit_use_lookup(1);
+        self.local_uses.get(local.0).copied().unwrap_or(0) == 2
             && !self.local_mutated.get(local.0).copied().unwrap_or(true)
             && self
                 .local_same_frame_use
@@ -526,11 +546,20 @@ fn is_assoc_in_call(program: &Program, id: ExprId) -> bool {
     )
 }
 
+/// Conditional guard for a `cond->` site `(if test active pass)`.
+#[derive(Clone, Copy, Debug)]
+struct CondGuard {
+    test_expr: ExprId,
+    negated: bool,
+}
+
 /// One `assoc-in` call in a chain.
 struct AssocInStep {
     call_id: ExprId,
     path_expr: ExprId,
     val_expr: ExprId,
+    /// Conditional guard if this step belongs to a conditional `cond->` site.
+    guard: Option<CondGuard>,
 }
 
 /// Unwind nested 3-arg `(assoc-in ...)` calls into `(base_expr, steps)` in
@@ -554,12 +583,64 @@ fn unwind_nested_assoc_in(program: &Program, id: ExprId) -> Option<(ExprId, Vec<
             call_id: cur,
             path_expr: args[1],
             val_expr: args[2],
+            guard: None,
         });
         cur = args[0];
     }
     steps.reverse();
     record_edit_copied_or_traversed(steps.len());
     Some((cur, steps))
+}
+
+#[inline]
+fn is_cond_assoc_in_expr(program: &Program, id: ExprId) -> bool {
+    let ExprKind::If { yes, no, .. } = program.exprs[id.0].kind else {
+        return false;
+    };
+    (matches!(program.exprs[no.0].kind, ExprKind::Local(_)) && is_assoc_in_call(program, yes))
+        || (matches!(program.exprs[yes.0].kind, ExprKind::Local(_))
+            && is_assoc_in_call(program, no))
+}
+
+/// Unwind a conditional `assoc-in` site produced by `cond->`:
+/// `(if test (assoc-in ... prev ...) prev)` (or swapped branches).
+/// Returns `(guard, prev_local, prev_expr_id, steps)`.
+fn unwind_cond_assoc_in(
+    program: &Program,
+    id: ExprId,
+) -> Option<(CondGuard, LocalId, ExprId, Vec<AssocInStep>)> {
+    let ExprKind::If { test, yes, no } = program.exprs[id.0].kind else {
+        return None;
+    };
+    let (active_branch, pass_branch, negated) =
+        if matches!(program.exprs[no.0].kind, ExprKind::Local(_)) && is_assoc_in_call(program, yes)
+        {
+            (yes, no, false)
+        } else if matches!(program.exprs[yes.0].kind, ExprKind::Local(_))
+            && is_assoc_in_call(program, no)
+        {
+            (no, yes, true)
+        } else {
+            return None;
+        };
+    let ExprKind::Local(pass_local) = program.exprs[pass_branch.0].kind else {
+        return None;
+    };
+    let (site_base, mut steps) = unwind_nested_assoc_in(program, active_branch)?;
+    let ExprKind::Local(src_local) = program.exprs[site_base.0].kind else {
+        return None;
+    };
+    if src_local != pass_local {
+        return None;
+    }
+    let guard = CondGuard {
+        test_expr: test,
+        negated,
+    };
+    for step in &mut steps {
+        step.guard = Some(guard);
+    }
+    Some((guard, src_local, pass_branch, steps))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,6 +663,8 @@ struct TrieNode<'a> {
     children_order: Vec<(PathKey<'a>, ExprId, usize)>,
     path_count: usize,
     leaf_step: Option<usize>,
+    has_repeated_leaf: bool,
+    has_non_leaf_child: bool,
     parent: Option<usize>,
     edge_key: Option<PathKey<'a>>,
     edge_key_expr: Option<ExprId>,
@@ -599,6 +682,8 @@ impl<'a> TrieNode<'a> {
             children_order: Vec::new(),
             path_count: 0,
             leaf_step: None,
+            has_repeated_leaf: false,
+            has_non_leaf_child: false,
             parent,
             edge_key,
             edge_key_expr,
@@ -647,8 +732,11 @@ impl<'a> PrefixTrie<'a> {
     }
 
     /// Check in `O(path.len())` whether inserting `path` conflicts with any
-    /// existing leaf or ancestor in this trie (duplicate leaf, prefix of
-    /// existing path, or descendant of existing leaf).
+    /// existing leaf or ancestor in this trie (prefix of existing path,
+    /// descendant of existing leaf, or repeated leaf under a mixed ancestor).
+    /// Repeated leaf paths of length >= 2 targeting an all-leaf parent
+    /// (`SharedLeafParent`) are allowed because all leaf writes execute in
+    /// exact source order on the same leaf parent.
     fn has_conflict(&self, path: &[(PathKey<'a>, ExprId)]) -> bool {
         let mut cur = 0usize;
         for (idx, &(key, _)) in path.iter().enumerate() {
@@ -656,10 +744,26 @@ impl<'a> PrefixTrie<'a> {
             if self.nodes[cur].leaf_step.is_some() {
                 return true;
             }
+            let is_last = idx + 1 == path.len();
+            if !is_last && self.nodes[cur].has_repeated_leaf {
+                return true;
+            }
             match self.nodes[cur].find_child(key) {
                 Some(next) => {
+                    if is_last {
+                        // Allow repeated leaf only at depth >= 2 under an
+                        // all-leaf parent (`SharedLeafParent`).
+                        if path.len() >= 2
+                            && self.nodes[next].leaf_step.is_some()
+                            && self.nodes[next].children_order.is_empty()
+                            && !self.nodes[cur].has_non_leaf_child
+                        {
+                            return false;
+                        }
+                        return true;
+                    }
                     cur = next;
-                    if idx + 1 == path.len() || self.nodes[cur].leaf_step.is_some() {
+                    if self.nodes[cur].leaf_step.is_some() {
                         return true;
                     }
                 }
@@ -675,7 +779,14 @@ impl<'a> PrefixTrie<'a> {
         self.nodes[0].path_count += 1;
         for (idx, &(key, key_expr)) in path.iter().enumerate() {
             record_edit_copied_or_traversed(1);
+            let is_last = idx + 1 == path.len();
+            if !is_last {
+                self.nodes[cur].has_non_leaf_child = true;
+            }
             let next = if let Some(existing) = self.nodes[cur].find_child(key) {
+                if is_last {
+                    self.nodes[cur].has_repeated_leaf = true;
+                }
                 existing
             } else {
                 let child_id = self.nodes.len();
@@ -686,7 +797,7 @@ impl<'a> PrefixTrie<'a> {
             };
             cur = next;
             self.nodes[cur].path_count += 1;
-            if idx + 1 == path.len() {
+            if is_last && self.nodes[cur].leaf_step.is_none() {
                 self.nodes[cur].leaf_step = Some(step_idx);
             }
         }
@@ -788,19 +899,14 @@ impl<'a> StaticProvenance<'a> {
         }
     }
 
-    /// Eligibility for a `SharedLeafParent` (each distinct leaf key is written
-    /// once in exact source order).
-    fn is_safe_leaf_parent(&self, children: &[(PathKey<'a>, ExprId, usize)]) -> bool {
-        match self {
-            StaticProvenance::Nil => true,
-            StaticProvenance::OrdinaryArrayMap { entries, .. } => {
-                let new_keys = self.count_new_keys(children);
-                // Staying `<= 8` never promotes. When promoting, disjoint new
-                // literal scalar keys never trigger collision-node value `equalPair`.
-                entries.len().saturating_add(new_keys) <= 8 || new_keys == children.len()
-            }
-            StaticProvenance::Unknown => false,
-        }
+    /// Eligibility for a `SharedLeafParent` (every leaf `assoc` executes in
+    /// exact source order on the same leaf parent map, preserving conditional
+    /// promotion and repeated-key semantics).
+    fn is_safe_leaf_parent(&self, _children: &[(PathKey<'a>, ExprId, usize)]) -> bool {
+        matches!(
+            self,
+            StaticProvenance::Nil | StaticProvenance::OrdinaryArrayMap { .. }
+        )
     }
 
     /// Eligibility for an intermediate node of an `UnsharedSubtree` (single
@@ -821,8 +927,19 @@ fn static_provenance<'a>(
     program: &'a Program,
     facts: &ProgramFacts,
     index: &ProgramIndex,
+    id: ExprId,
+    depth: u8,
+) -> StaticProvenance<'a> {
+    static_provenance_inner(program, facts, index, id, depth, false)
+}
+
+fn static_provenance_inner<'a>(
+    program: &'a Program,
+    facts: &ProgramFacts,
+    index: &ProgramIndex,
     mut id: ExprId,
     depth: u8,
+    mut allow_cond_base: bool,
 ) -> StaticProvenance<'a> {
     let mut unwrapped_with_meta = false;
     for _ in 0..8 {
@@ -862,6 +979,7 @@ fn static_provenance<'a>(
             }
             ExprKind::WithMeta { value, .. } if !facts.replaced(CoreFnId::WithMeta) => {
                 unwrapped_with_meta = true;
+                allow_cond_base = false;
                 id = *value;
             }
             ExprKind::Call { callee, args } => match program.exprs[callee.0].kind {
@@ -869,6 +987,7 @@ fn static_provenance<'a>(
                     if args.len() == 2 && !facts.replaced(CoreFnId::WithMeta) =>
                 {
                     unwrapped_with_meta = true;
+                    allow_cond_base = false;
                     id = args[0];
                 }
                 ExprKind::CoreFn(CoreFnId::ArrayMap)
@@ -897,12 +1016,18 @@ fn static_provenance<'a>(
                 _ => return StaticProvenance::Unknown,
             },
             ExprKind::Local(local) if depth > 0 => {
-                if !index.is_fresh_single_use_let(*local) {
+                let owned = if allow_cond_base {
+                    index.is_fresh_cond_link_let(*local)
+                } else {
+                    index.is_fresh_single_use_let(*local)
+                };
+                if !owned {
                     return StaticProvenance::Unknown;
                 }
                 let Some(init) = index.local_inits.get(local.0).copied().flatten() else {
                     return StaticProvenance::Unknown;
                 };
+                allow_cond_base = false;
                 id = init;
             }
             ExprKind::Do(items) if items.len() == 1 => {
@@ -1034,21 +1159,43 @@ fn is_pure_value_expr(
                         && is_pure_value_expr(program, facts, index, val_expr, depth - 1)
                 })
         }
+        ExprKind::BooleanHint(inner) if depth > 0 => {
+            is_pure_value_expr(program, facts, index, *inner, depth - 1)
+        }
         ExprKind::Call { callee, args } if depth > 0 => {
-            if matches!(
-                program.exprs[callee.0].kind,
+            match program.exprs[callee.0].kind {
                 ExprKind::CoreFn(CoreFnId::ArrayMap)
-            ) && !facts.replaced(CoreFnId::ArrayMap)
-                && args.len() % 2 == 0
-                && args.len() <= 16
-            {
-                let mut seen = HashSet::with_capacity(args.len() / 2);
-                args.as_chunks::<2>().0.iter().all(|&[key_expr, val_expr]| {
-                    extract_path_key(program, key_expr).is_some_and(|k| seen.insert(k))
-                        && is_pure_value_expr(program, facts, index, val_expr, depth - 1)
-                })
-            } else {
-                is_known_numeric_pure(program, facts, index, id, depth)
+                    if !facts.replaced(CoreFnId::ArrayMap)
+                        && args.len() % 2 == 0
+                        && args.len() <= 16 =>
+                {
+                    let mut seen = HashSet::with_capacity(args.len() / 2);
+                    args.as_chunks::<2>().0.iter().all(|&[key_expr, val_expr]| {
+                        extract_path_key(program, key_expr).is_some_and(|k| seen.insert(k))
+                            && is_pure_value_expr(program, facts, index, val_expr, depth - 1)
+                    })
+                }
+                ExprKind::CoreFn(CoreFnId::Not)
+                    if !facts.replaced(CoreFnId::Not) && args.len() == 1 =>
+                {
+                    is_pure_value_expr(program, facts, index, args[0], depth - 1)
+                }
+                ExprKind::CoreFn(
+                    core @ (CoreFnId::IsZero | CoreFnId::IsPositive | CoreFnId::IsNegative),
+                ) if !facts.replaced(core) && args.len() == 1 => {
+                    is_known_numeric_pure(program, facts, index, args[0], depth - 1)
+                }
+                ExprKind::CoreFn(
+                    core @ (CoreFnId::Less
+                    | CoreFnId::LessEqual
+                    | CoreFnId::Greater
+                    | CoreFnId::GreaterEqual
+                    | CoreFnId::NumericEqual
+                    | CoreFnId::Equal),
+                ) if !facts.replaced(core) && args.len() >= 2 => args
+                    .iter()
+                    .all(|&arg| is_known_numeric_pure(program, facts, index, arg, depth - 1)),
+                _ => is_known_numeric_pure(program, facts, index, id, depth),
             }
         }
         _ => false,
@@ -1084,6 +1231,8 @@ struct GroupPlan {
     shared_ancestors: Vec<usize>,
     shared_leaf_parents: Vec<usize>,
     prov_is_nil: Vec<bool>,
+    node_has_uncond: Vec<bool>,
+    has_conditional: bool,
     any_may_be_pooled: bool,
     single_leaf_parent_only: bool,
     step_targets: Vec<StepTarget>,
@@ -1092,15 +1241,22 @@ struct GroupPlan {
 /// Build an owned guardless [`GroupPlan`] from `trie` while borrowing
 /// `&Program`. Returns `None` if any ancestor, leaf parent, unshared suffix
 /// node, or operand cannot be statically proven safe.
+#[allow(clippy::too_many_arguments)]
 fn build_group_plan<'a>(
     program: &'a Program,
     facts: &ProgramFacts,
     index: &ProgramIndex,
     base_expr: Option<ExprId>,
+    base_is_cond_owned: bool,
     range: std::ops::Range<usize>,
     steps: &[AssocInStep],
     trie: &mut PrefixTrie<'a>,
 ) -> Option<GroupPlan> {
+    let has_conditional = steps.iter().any(|s| s.guard.is_some());
+    if has_conditional && facts.replaced(CoreFnId::Identical) {
+        return None;
+    }
+
     trie.classify_roles();
 
     let mut shared_ancestors: Vec<usize> = Vec::new();
@@ -1125,7 +1281,9 @@ fn build_group_plan<'a>(
     let node_count = trie.nodes.len();
     let mut prov: Vec<StaticProvenance<'a>> = vec![StaticProvenance::Unknown; node_count];
     prov[0] = match base_expr {
-        Some(expr) => static_provenance(program, facts, index, expr, 4),
+        Some(expr) => {
+            static_provenance_inner(program, facts, index, expr, 4, base_is_cond_owned)
+        }
         None => StaticProvenance::Unknown,
     };
 
@@ -1139,6 +1297,16 @@ fn build_group_plan<'a>(
             prov[u] = child_provenance(program, facts, index, &prov[p], key);
         }
         if !prov[u].is_safe_shared_ancestor(trie, u) {
+            return None;
+        }
+        // Conditional edits on >= 2 newly inserted keys under the same shared
+        // ancestor can change key insertion order depending on which branch
+        // runs first. Require at most 1 newly inserted child key per shared
+        // ancestor when any step is conditional.
+        if has_conditional
+            && trie.nodes[u].children_order.len() >= 2
+            && prov[u].count_new_keys(&trie.nodes[u].children_order) >= 2
+        {
             return None;
         }
         any_may_be_pooled |= prov[u].may_be_pooled();
@@ -1204,15 +1372,34 @@ fn build_group_plan<'a>(
         }
     }
 
-    // 4. Prove operands cannot alias or mutate any possibly-pooled literal.
-    //    Guaranteed unpooled sources (`nil`, `(array-map ...)`) safely preserve
-    //    effectful and throwing operands in exact source order.
+    // 4. Prove operands and conditional tests cannot alias or mutate any
+    //    possibly-pooled literal. Guaranteed unpooled sources (`nil`,
+    //    `(array-map ...)`) safely preserve effectful and throwing tests and
+    //    operands in exact source order.
     if any_may_be_pooled
-        && !steps
-            .iter()
-            .all(|s| is_pure_value_expr(program, facts, index, s.val_expr, 4))
+        && !steps.iter().all(|s| {
+            is_pure_value_expr(program, facts, index, s.val_expr, 4)
+                && s.guard
+                    .is_none_or(|g| is_pure_value_expr(program, facts, index, g.test_expr, 4))
+        })
     {
         return None;
+    }
+
+    // 5. Propagate whether each node is guaranteed to receive at least one
+    //    unconditional edit (allowing identity checks to be omitted there).
+    let mut node_has_uncond = vec![false; node_count];
+    for (step_idx, &leaf_u) in trie.step_leaves.iter().enumerate() {
+        if steps[step_idx].guard.is_none() {
+            let mut cur = Some(leaf_u);
+            while let Some(u) = cur {
+                if node_has_uncond[u] {
+                    break;
+                }
+                node_has_uncond[u] = true;
+                cur = trie.nodes[u].parent;
+            }
+        }
     }
 
     let single_leaf_parent_only = shared_leaf_parents.len() == 1
@@ -1249,6 +1436,8 @@ fn build_group_plan<'a>(
         shared_ancestors,
         shared_leaf_parents,
         prov_is_nil,
+        node_has_uncond,
+        has_conditional,
         any_may_be_pooled,
         single_leaf_parent_only,
         step_targets,
@@ -1325,6 +1514,23 @@ impl<'a> Builder<'a> {
         })
     }
 
+    fn call_identical(&mut self, a: ExprId, b: ExprId) -> ExprId {
+        let callee = self.push_val(ExprKind::CoreFn(CoreFnId::Identical));
+        self.push_val(ExprKind::Call {
+            callee,
+            args: vec![a, b],
+        })
+    }
+
+    fn make_if(&mut self, test: ExprId, active: ExprId, inactive: ExprId, negated: bool) -> ExprId {
+        let (yes, no) = if negated {
+            (inactive, active)
+        } else {
+            (active, inactive)
+        };
+        self.push_val(ExprKind::If { test, yes, no })
+    }
+
     /// Lower a statically proven safe unshared suffix `[(node_0, k_0), ...]`
     /// onto `target` with already-evaluated `val`, skipping `get` on proven-nil
     /// nodes and preserving exact `assocInSeq` behavior without `seq`/`first`/`next`.
@@ -1383,31 +1589,125 @@ impl ValHandle {
 }
 
 /// Emit bottom-up rebuild of shared ancestors (`shared_ancestors` in top-down order).
+#[allow(clippy::too_many_arguments)]
 fn build_bottom_up_rebuild(
     b: &mut Builder<'_>,
+    outer_bindings: &mut Vec<(LocalId, ExprId)>,
     plan: &GroupPlan,
     node_handles: &[Option<ValHandle>],
+    leaf_parent_orig: &[Option<ValHandle>],
     leaf_parent_cur: &[Option<ValHandle>],
+    child_orig: &[Option<ValHandle>],
     child_results: &[Option<ValHandle>],
+    direct_cond: &[Option<(LocalId, bool)>],
 ) -> ExprId {
-    let mut rebuilt: Vec<Option<ExprId>> = vec![None; plan.node_count];
-    for &u in plan.shared_ancestors.iter().rev() {
-        let mut acc = node_handles[u].expect("shared ancestor handle").to_expr(b);
-        for &(key_expr, child_u) in &plan.children_order[u] {
-            let child_val = match plan.node_roles[child_u] {
-                NodeRole::SharedAncestor => rebuilt[child_u].expect("rebuilt child"),
-                NodeRole::SharedLeafParent => leaf_parent_cur[child_u]
-                    .expect("leaf parent final value")
-                    .to_expr(b),
-                NodeRole::Leaf(_) | NodeRole::UnsharedSubtree => child_results[child_u]
-                    .expect("leaf/unshared child result")
-                    .to_expr(b),
-            };
-            acc = b.call_assoc(acc, key_expr, child_val);
+    if !plan.has_conditional {
+        let mut rebuilt: Vec<Option<ExprId>> = vec![None; plan.node_count];
+        for &u in plan.shared_ancestors.iter().rev() {
+            let mut acc = node_handles[u].expect("shared ancestor handle").to_expr(b);
+            for &(key_expr, child_u) in &plan.children_order[u] {
+                let child_val = match plan.node_roles[child_u] {
+                    NodeRole::SharedAncestor => rebuilt[child_u].expect("rebuilt child"),
+                    NodeRole::SharedLeafParent => leaf_parent_cur[child_u]
+                        .expect("leaf parent final value")
+                        .to_expr(b),
+                    NodeRole::Leaf(_) | NodeRole::UnsharedSubtree => child_results[child_u]
+                        .expect("leaf/unshared child result")
+                        .to_expr(b),
+                };
+                acc = b.call_assoc(acc, key_expr, child_val);
+            }
+            rebuilt[u] = Some(acc);
         }
-        rebuilt[u] = Some(acc);
+        return rebuilt[0].expect("rebuilt root");
     }
-    rebuilt[0].expect("rebuilt root")
+
+    let mut rebuilt_handles: Vec<Option<ValHandle>> = vec![None; plan.node_count];
+    for &u in plan.shared_ancestors.iter().rev() {
+        let mut acc_handle = node_handles[u].expect("shared ancestor handle");
+        let mut acc_expr: Option<ExprId> = None;
+        for &(key_expr, child_u) in &plan.children_order[u] {
+            if plan.node_has_uncond[child_u] {
+                let cur_acc = acc_expr.take().unwrap_or_else(|| acc_handle.to_expr(b));
+                let child_val = match plan.node_roles[child_u] {
+                    NodeRole::SharedAncestor => rebuilt_handles[child_u]
+                        .expect("rebuilt child")
+                        .to_expr(b),
+                    NodeRole::SharedLeafParent => leaf_parent_cur[child_u]
+                        .expect("leaf parent final value")
+                        .to_expr(b),
+                    NodeRole::Leaf(_) | NodeRole::UnsharedSubtree => child_results[child_u]
+                        .expect("leaf/unshared child result")
+                        .to_expr(b),
+                };
+                acc_expr = Some(b.call_assoc(cur_acc, key_expr, child_val));
+            } else {
+                // Materialize `acc` to a handle so it is not evaluated twice
+                // across the conditional `if` branches.
+                if let Some(expr) = acc_expr.take() {
+                    let loc = b.push_local("ai_acc");
+                    outer_bindings.push((loc, expr));
+                    acc_handle = ValHandle::Local(loc);
+                }
+                match plan.node_roles[child_u] {
+                    NodeRole::Leaf(_) => {
+                        let (cond_loc, negated) =
+                            direct_cond[child_u].expect("conditional direct leaf guard");
+                        let child_val = child_results[child_u]
+                            .expect("direct leaf value")
+                            .to_expr(b);
+                        let acc_active = acc_handle.to_expr(b);
+                        let assoc_call = b.call_assoc(acc_active, key_expr, child_val);
+                        let acc_inactive = acc_handle.to_expr(b);
+                        let test = b.local_ref(cond_loc);
+                        acc_expr = Some(b.make_if(test, assoc_call, acc_inactive, negated));
+                    }
+                    NodeRole::SharedAncestor
+                    | NodeRole::SharedLeafParent
+                    | NodeRole::UnsharedSubtree => {
+                        let (c_orig, c_cur) = match plan.node_roles[child_u] {
+                            NodeRole::SharedAncestor => (
+                                node_handles[child_u].expect("orig ancestor"),
+                                rebuilt_handles[child_u].expect("rebuilt ancestor"),
+                            ),
+                            NodeRole::SharedLeafParent => (
+                                leaf_parent_orig[child_u].expect("orig leaf parent"),
+                                leaf_parent_cur[child_u].expect("cur leaf parent"),
+                            ),
+                            NodeRole::UnsharedSubtree => (
+                                child_orig[child_u].expect("orig unshared"),
+                                child_results[child_u].expect("cur unshared"),
+                            ),
+                            NodeRole::Leaf(_) => unreachable!(),
+                        };
+                        let cmp_cur = c_cur.to_expr(b);
+                        let cmp_orig = c_orig.to_expr(b);
+                        let same = b.call_identical(cmp_cur, cmp_orig);
+                        let acc_same = acc_handle.to_expr(b);
+                        let acc_edit = acc_handle.to_expr(b);
+                        let val_edit = c_cur.to_expr(b);
+                        let assoc_call = b.call_assoc(acc_edit, key_expr, val_edit);
+                        acc_expr = Some(b.push_val(ExprKind::If {
+                            test: same,
+                            yes: acc_same,
+                            no: assoc_call,
+                        }));
+                    }
+                }
+            }
+        }
+        if u == 0 {
+            return acc_expr.unwrap_or_else(|| acc_handle.to_expr(b));
+        }
+        if let Some(expr) = acc_expr {
+            let loc = b.push_local("ai_reb");
+            outer_bindings.push((loc, expr));
+            rebuilt_handles[u] = Some(ValHandle::Local(loc));
+        } else {
+            rebuilt_handles[u] = Some(acc_handle);
+        }
+    }
+    unreachable!("shared_ancestors always contains root 0")
 }
 
 /// Lower one statically proven guardless [`GroupPlan`] onto `base_expr`,
@@ -1482,7 +1782,9 @@ fn lower_plan_into(
             }
         }
 
+        let mut child_orig: Vec<Option<ValHandle>> = vec![None; plan.node_count];
         let mut child_results: Vec<Option<ValHandle>> = vec![None; plan.node_count];
+        let mut direct_cond: Vec<Option<(LocalId, bool)>> = vec![None; plan.node_count];
         for (i, step) in steps.iter().enumerate() {
             emit_general_step(
                 b,
@@ -1490,13 +1792,28 @@ fn lower_plan_into(
                 plan,
                 &node_handles,
                 &mut leaf_parent_cur,
+                &mut child_orig,
                 &mut child_results,
+                &mut direct_cond,
                 i,
                 step,
+                None,
             );
         }
 
-        build_bottom_up_rebuild(b, plan, &node_handles, &leaf_parent_cur, &child_results)
+        let empty_orig: Vec<Option<ValHandle>> = Vec::new();
+        let empty_cond: Vec<Option<(LocalId, bool)>> = Vec::new();
+        build_bottom_up_rebuild(
+            b,
+            outer_bindings,
+            plan,
+            &node_handles,
+            &empty_orig,
+            &leaf_parent_cur,
+            &child_orig,
+            &child_results,
+            &empty_cond,
+        )
     }
 }
 
@@ -1507,27 +1824,59 @@ fn emit_general_step(
     plan: &GroupPlan,
     node_handles: &[Option<ValHandle>],
     leaf_parent_cur: &mut [Option<ValHandle>],
+    child_orig: &mut [Option<ValHandle>],
     child_results: &mut [Option<ValHandle>],
+    direct_cond: &mut [Option<(LocalId, bool)>],
     plan_step_idx: usize,
     step: &AssocInStep,
+    site_cond_override: Option<(LocalId, bool)>,
 ) {
+    let eff_guard = match site_cond_override {
+        Some((cond_loc, negated)) => Some((b.local_ref(cond_loc), negated, Some(cond_loc))),
+        None => step.guard.map(|g| (g.test_expr, g.negated, None)),
+    };
     match &plan.step_targets[plan_step_idx] {
         StepTarget::SharedLeafParent { lp, leaf_key_expr } => {
-            let cur_expr = leaf_parent_cur[*lp].unwrap().to_expr(b);
+            let cur_handle = leaf_parent_cur[*lp].unwrap();
+            let cur_expr = cur_handle.to_expr(b);
             let assoc_call = b.call_assoc(cur_expr, *leaf_key_expr, step.val_expr);
+            let next_expr = if let Some((test, negated, _)) = eff_guard {
+                let inactive = cur_handle.to_expr(b);
+                b.make_if(test, assoc_call, inactive, negated)
+            } else {
+                assoc_call
+            };
             let loc = b.push_local("ai_lp");
-            outer_bindings.push((loc, assoc_call));
+            outer_bindings.push((loc, next_expr));
             leaf_parent_cur[*lp] = Some(ValHandle::Local(loc));
         }
         StepTarget::DirectLeaf { leaf_u } => {
-            let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
-                ValHandle::Trivial(step.val_expr)
-            } else {
+            if let Some((test, negated, existing_loc)) = eff_guard {
+                let cond_loc = match existing_loc {
+                    Some(l) => l,
+                    None => {
+                        let l = b.push_local("ai_c");
+                        outer_bindings.push((l, test));
+                        l
+                    }
+                };
+                let cond_ref = b.local_ref(cond_loc);
+                let nil_expr = b.push_val(ExprKind::Nil);
+                let guarded_val = b.make_if(cond_ref, step.val_expr, nil_expr, negated);
                 let v_loc = b.push_local("ai_v");
-                outer_bindings.push((v_loc, step.val_expr));
-                ValHandle::Local(v_loc)
-            };
-            child_results[*leaf_u] = Some(h);
+                outer_bindings.push((v_loc, guarded_val));
+                child_results[*leaf_u] = Some(ValHandle::Local(v_loc));
+                direct_cond[*leaf_u] = Some((cond_loc, negated));
+            } else {
+                let h = if is_trivial_operand(b.program, b.index, step.val_expr) {
+                    ValHandle::Trivial(step.val_expr)
+                } else {
+                    let v_loc = b.push_local("ai_v");
+                    outer_bindings.push((v_loc, step.val_expr));
+                    ValHandle::Local(v_loc)
+                };
+                child_results[*leaf_u] = Some(h);
+            }
         }
         StepTarget::Unshared {
             parent_sa,
@@ -1535,23 +1884,56 @@ fn emit_general_step(
             top_key_expr,
             suffix_nodes,
         } => {
-            let v_expr = if is_trivial_operand(b.program, b.index, step.val_expr) {
-                b.clone_simple(step.val_expr)
+            if let Some((test, negated, _)) = eff_guard {
+                let orig_handle = if plan.prov_is_nil[*top_u] {
+                    ValHandle::Nil
+                } else {
+                    let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
+                    let get_call = b.call_get(parent_expr, *top_key_expr);
+                    let o_loc = b.push_local("ai_uo");
+                    outer_bindings.push((o_loc, get_call));
+                    ValHandle::Local(o_loc)
+                };
+                child_orig[*top_u] = Some(orig_handle);
+                // Evaluate `step.val_expr` strictly inside the active branch.
+                let active_body = if is_trivial_operand(b.program, b.index, step.val_expr) {
+                    let v_expr = b.clone_simple(step.val_expr);
+                    let top_val = orig_handle.to_expr(b);
+                    b.lower_unshared_suffix(plan, top_val, suffix_nodes, v_expr)
+                } else {
+                    let v_loc = b.push_local("ai_v");
+                    let v_expr = b.local_ref(v_loc);
+                    let top_val = orig_handle.to_expr(b);
+                    let res = b.lower_unshared_suffix(plan, top_val, suffix_nodes, v_expr);
+                    b.push_val(ExprKind::Let {
+                        bindings: vec![(v_loc, step.val_expr)],
+                        body: res,
+                    })
+                };
+                let inactive = orig_handle.to_expr(b);
+                let guarded = b.make_if(test, active_body, inactive, negated);
+                let r_loc = b.push_local("ai_sub");
+                outer_bindings.push((r_loc, guarded));
+                child_results[*top_u] = Some(ValHandle::Local(r_loc));
             } else {
-                let v_loc = b.push_local("ai_v");
-                outer_bindings.push((v_loc, step.val_expr));
-                b.local_ref(v_loc)
-            };
-            let top_val = if plan.prov_is_nil[*top_u] {
-                b.push_val(ExprKind::Nil)
-            } else {
-                let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
-                b.call_get(parent_expr, *top_key_expr)
-            };
-            let res = b.lower_unshared_suffix(plan, top_val, suffix_nodes, v_expr);
-            let r_loc = b.push_local("ai_sub");
-            outer_bindings.push((r_loc, res));
-            child_results[*top_u] = Some(ValHandle::Local(r_loc));
+                let v_expr = if is_trivial_operand(b.program, b.index, step.val_expr) {
+                    b.clone_simple(step.val_expr)
+                } else {
+                    let v_loc = b.push_local("ai_v");
+                    outer_bindings.push((v_loc, step.val_expr));
+                    b.local_ref(v_loc)
+                };
+                let top_val = if plan.prov_is_nil[*top_u] {
+                    b.push_val(ExprKind::Nil)
+                } else {
+                    let parent_expr = node_handles[*parent_sa].unwrap().to_expr(b);
+                    b.call_get(parent_expr, *top_key_expr)
+                };
+                let res = b.lower_unshared_suffix(plan, top_val, suffix_nodes, v_expr);
+                let r_loc = b.push_local("ai_sub");
+                outer_bindings.push((r_loc, res));
+                child_results[*top_u] = Some(ValHandle::Local(r_loc));
+            }
         }
     }
 }
@@ -1576,11 +1958,15 @@ fn lower_plan(
 }
 
 /// Progressive lowering state for a guardless [`GroupPlan`] split across
-/// intervening `let` bindings so original evaluation order is preserved.
+/// intervening `let` bindings or conditional `cond->` sites so original
+/// evaluation order and skipped-branch identity are preserved.
 struct ActiveGroupState {
     node_handles: Vec<Option<ValHandle>>,
+    leaf_parent_orig: Vec<Option<ValHandle>>,
     leaf_parent_cur: Vec<Option<ValHandle>>,
+    child_orig: Vec<Option<ValHandle>>,
     child_results: Vec<Option<ValHandle>>,
+    direct_cond: Vec<Option<(LocalId, bool)>>,
 }
 
 impl ActiveGroupState {
@@ -1615,26 +2001,32 @@ impl ActiveGroupState {
             }
         }
 
+        let mut leaf_parent_orig: Vec<Option<ValHandle>> = vec![None; plan.node_count];
         let mut leaf_parent_cur: Vec<Option<ValHandle>> = vec![None; plan.node_count];
-        if !plan.single_leaf_parent_only {
+        if !plan.single_leaf_parent_only || plan.has_conditional {
             for &lp in &plan.shared_leaf_parents {
-                if plan.prov_is_nil[lp] {
-                    leaf_parent_cur[lp] = Some(ValHandle::Nil);
+                let handle = if plan.prov_is_nil[lp] {
+                    ValHandle::Nil
                 } else {
                     let p = plan.node_parents[lp].unwrap();
                     let parent_expr = node_handles[p].unwrap().to_expr(b);
                     let get_call = b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap());
                     let loc = b.push_local("ai_lp");
                     outer_bindings.push((loc, get_call));
-                    leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
-                }
+                    ValHandle::Local(loc)
+                };
+                leaf_parent_orig[lp] = Some(handle);
+                leaf_parent_cur[lp] = Some(handle);
             }
         }
 
         Self {
             node_handles,
+            leaf_parent_orig,
             leaf_parent_cur,
+            child_orig: vec![None; plan.node_count],
             child_results: vec![None; plan.node_count],
+            direct_cond: vec![None; plan.node_count],
         }
     }
 
@@ -1646,46 +2038,112 @@ impl ActiveGroupState {
         plan: &GroupPlan,
         steps: &[AssocInStep],
         site_plan_range: std::ops::Range<usize>,
+        site_guard: Option<CondGuard>,
         is_first_site: bool,
         is_final_site: bool,
     ) -> Option<ExprId> {
         if plan.single_leaf_parent_only {
             let lp = plan.shared_leaf_parents[0];
-            let mut acc = if is_first_site {
-                if plan.prov_is_nil[lp] {
-                    b.push_val(ExprKind::Nil)
+            if plan.has_conditional {
+                let cur_handle = self.leaf_parent_cur[lp].unwrap();
+                let mut acc = cur_handle.to_expr(b);
+                for step_idx in site_plan_range {
+                    let plan_step_idx = step_idx - plan.range.start;
+                    let StepTarget::SharedLeafParent { leaf_key_expr, .. } =
+                        plan.step_targets[plan_step_idx]
+                    else {
+                        unreachable!();
+                    };
+                    acc = b.call_assoc(acc, leaf_key_expr, steps[step_idx].val_expr);
+                }
+                let next_expr = if let Some(guard) = site_guard {
+                    let inactive = cur_handle.to_expr(b);
+                    b.make_if(guard.test_expr, acc, inactive, guard.negated)
                 } else {
-                    let p = plan.node_parents[lp].unwrap();
-                    let parent_expr = self.node_handles[p].unwrap().to_expr(b);
-                    b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
-                }
-            } else {
-                self.leaf_parent_cur[lp].unwrap().to_expr(b)
-            };
-            for step_idx in site_plan_range {
-                let plan_step_idx = step_idx - plan.range.start;
-                let StepTarget::SharedLeafParent { leaf_key_expr, .. } =
-                    plan.step_targets[plan_step_idx]
-                else {
-                    unreachable!();
+                    acc
                 };
-                acc = b.call_assoc(acc, leaf_key_expr, steps[step_idx].val_expr);
-            }
-            if is_final_site {
-                let mut cur_child = acc;
-                for &u in plan.shared_ancestors.iter().rev() {
-                    let (key_expr, _) = plan.children_order[u][0];
-                    let anc = self.node_handles[u].unwrap().to_expr(b);
-                    cur_child = b.call_assoc(anc, key_expr, cur_child);
+                if is_final_site {
+                    if plan.node_has_uncond[0] {
+                        let mut cur_child = next_expr;
+                        for &u in plan.shared_ancestors.iter().rev() {
+                            let (key_expr, _) = plan.children_order[u][0];
+                            let anc = self.node_handles[u].unwrap().to_expr(b);
+                            cur_child = b.call_assoc(anc, key_expr, cur_child);
+                        }
+                        Some(cur_child)
+                    } else {
+                        let final_lp = b.push_local("ai_lp");
+                        outer_bindings.push((final_lp, next_expr));
+                        let mut cur_child = b.local_ref(final_lp);
+                        for &u in plan.shared_ancestors.iter().rev() {
+                            let (key_expr, _) = plan.children_order[u][0];
+                            let anc = self.node_handles[u].unwrap().to_expr(b);
+                            cur_child = b.call_assoc(anc, key_expr, cur_child);
+                        }
+                        let cmp_cur = b.local_ref(final_lp);
+                        let cmp_orig = self.leaf_parent_orig[lp].unwrap().to_expr(b);
+                        let same = b.call_identical(cmp_cur, cmp_orig);
+                        let orig_root = self.node_handles[0].unwrap().to_expr(b);
+                        Some(b.push_val(ExprKind::If {
+                            test: same,
+                            yes: orig_root,
+                            no: cur_child,
+                        }))
+                    }
+                } else {
+                    let loc = b.push_local("ai_lp");
+                    outer_bindings.push((loc, next_expr));
+                    self.leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
+                    None
                 }
-                Some(cur_child)
             } else {
-                let loc = b.push_local("ai_lp");
-                outer_bindings.push((loc, acc));
-                self.leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
-                None
+                let mut acc = if is_first_site {
+                    if plan.prov_is_nil[lp] {
+                        b.push_val(ExprKind::Nil)
+                    } else {
+                        let p = plan.node_parents[lp].unwrap();
+                        let parent_expr = self.node_handles[p].unwrap().to_expr(b);
+                        b.call_get(parent_expr, plan.node_edge_key_exprs[lp].unwrap())
+                    }
+                } else {
+                    self.leaf_parent_cur[lp].unwrap().to_expr(b)
+                };
+                for step_idx in site_plan_range {
+                    let plan_step_idx = step_idx - plan.range.start;
+                    let StepTarget::SharedLeafParent { leaf_key_expr, .. } =
+                        plan.step_targets[plan_step_idx]
+                    else {
+                        unreachable!();
+                    };
+                    acc = b.call_assoc(acc, leaf_key_expr, steps[step_idx].val_expr);
+                }
+                if is_final_site {
+                    let mut cur_child = acc;
+                    for &u in plan.shared_ancestors.iter().rev() {
+                        let (key_expr, _) = plan.children_order[u][0];
+                        let anc = self.node_handles[u].unwrap().to_expr(b);
+                        cur_child = b.call_assoc(anc, key_expr, cur_child);
+                    }
+                    Some(cur_child)
+                } else {
+                    let loc = b.push_local("ai_lp");
+                    outer_bindings.push((loc, acc));
+                    self.leaf_parent_cur[lp] = Some(ValHandle::Local(loc));
+                    None
+                }
             }
         } else {
+            // If a single conditional site contains multiple steps, evaluate
+            // its test once into a shared local so test count is preserved.
+            let site_cond_override = if let Some(guard) = site_guard
+                && site_plan_range.len() > 1
+            {
+                let c_loc = b.push_local("ai_c");
+                outer_bindings.push((c_loc, guard.test_expr));
+                Some((c_loc, guard.negated))
+            } else {
+                None
+            };
             for step_idx in site_plan_range {
                 let plan_step_idx = step_idx - plan.range.start;
                 emit_general_step(
@@ -1694,18 +2152,25 @@ impl ActiveGroupState {
                     plan,
                     &self.node_handles,
                     &mut self.leaf_parent_cur,
+                    &mut self.child_orig,
                     &mut self.child_results,
+                    &mut self.direct_cond,
                     plan_step_idx,
                     &steps[step_idx],
+                    site_cond_override,
                 );
             }
             if is_final_site {
                 Some(build_bottom_up_rebuild(
                     b,
+                    outer_bindings,
                     plan,
                     &self.node_handles,
+                    &self.leaf_parent_orig,
                     &self.leaf_parent_cur,
+                    &self.child_orig,
                     &self.child_results,
+                    &self.direct_cond,
                 ))
             } else {
                 None
@@ -1727,11 +2192,12 @@ fn plan_chain(
     facts: &ProgramFacts,
     index: &ProgramIndex,
     base_expr: ExprId,
+    base_is_cond_owned: bool,
     steps: &[AssocInStep],
 ) -> (Vec<PlannedSegment>, usize) {
     // Fast exit: guardless rewriting requires a statically proven base.
     if matches!(
-        static_provenance(program, facts, index, base_expr, 4),
+        static_provenance_inner(program, facts, index, base_expr, 4, base_is_cond_owned),
         StaticProvenance::Unknown
     ) {
         return (Vec::new(), 0);
@@ -1796,6 +2262,7 @@ fn plan_chain(
                 facts,
                 index,
                 group_base,
+                base_is_cond_owned && group_range.start == 0,
                 group_range.clone(),
                 &steps[group_range.clone()],
                 &mut taken,
@@ -1812,6 +2279,7 @@ fn plan_chain(
                     facts,
                     index,
                     group_base,
+                    base_is_cond_owned && group_range.start == 0,
                     group_range.clone(),
                     &steps[group_range.clone()],
                     &mut trimmed,
@@ -1891,7 +2359,7 @@ fn rewrite_chain(
     if steps.len() < 2 {
         return None;
     }
-    let (segments, planned_groups) = plan_chain(program, facts, index, base_expr, steps);
+    let (segments, planned_groups) = plan_chain(program, facts, index, base_expr, false, steps);
     if planned_groups == 0 {
         return None;
     }
@@ -1981,15 +2449,17 @@ impl<'a> Rewriter<'a> {
     }
 
     fn visit_let(&mut self, id: ExprId) {
-        // Fast path: if no binding is an `assoc-in` call, visit children without
-        // cloning the binding vector.
-        let has_assoc_in_binding = match &self.program.exprs[id.0].kind {
-            ExprKind::Let { bindings, .. } => bindings
-                .iter()
-                .any(|&(_, init)| is_assoc_in_call(self.program, init)),
+        // Fast path: if no binding or body is an `assoc-in` or conditional
+        // `assoc-in` expression, visit children without cloning the binding vector.
+        let has_assoc_in_site = match &self.program.exprs[id.0].kind {
+            ExprKind::Let { bindings, body } => {
+                bindings.iter().any(|&(_, init)| {
+                    is_assoc_in_call(self.program, init) || is_cond_assoc_in_expr(self.program, init)
+                }) || is_cond_assoc_in_expr(self.program, *body)
+            }
             _ => unreachable!(),
         };
-        if !has_assoc_in_binding {
+        if !has_assoc_in_site {
             let mut children = Vec::new();
             visit_children(&self.program.exprs[id.0].kind, |child| {
                 if child.0 < self.orig_expr_len && !self.visited[child.0] {
@@ -2029,11 +2499,13 @@ impl<'a> Rewriter<'a> {
             bound_local: Option<LocalId>,
             step_range: std::ops::Range<usize>,
             orig_expr: ExprId,
+            guard: Option<CondGuard>,
             incoming_aliases: Vec<usize>,
         }
 
         struct LetChain {
             base_expr: ExprId,
+            base_is_cond_owned: bool,
             steps: Vec<AssocInStep>,
             sites: Vec<ChainSite>,
             pending_aliases: Vec<usize>,
@@ -2041,11 +2513,26 @@ impl<'a> Rewriter<'a> {
 
         // Phase 1: Single linear pass over `bindings` + `body` using indexed
         // `LocalId` identities to link multiple chains across single-use
-        // immutable bindings, single-use aliases, and arbitrary intervening
-        // bindings without scanning remaining expressions.
+        // immutable bindings, conditional `cond->` bindings (`uses == 2`),
+        // single-use aliases, and arbitrary intervening bindings without
+        // scanning remaining expressions.
         let mut chains: Vec<LetChain> = Vec::new();
-        let mut tail_to_chain: HashMap<LocalId, usize> = HashMap::new();
+        // Maps tail `LocalId` -> `(chain_id, expected_uses)` where `expected_uses`
+        // is `1` for unconditional/alias consumption and `2` for conditional `if`
+        // consumption `(if test (edit tail ...) tail)`.
+        let mut tail_to_chain: HashMap<LocalId, (usize, u32)> = HashMap::new();
         let mut non_chain_inits: Vec<ExprId> = Vec::new();
+
+        let register_tail = |index: &ProgramIndex,
+                             tail_to_chain: &mut HashMap<LocalId, (usize, u32)>,
+                             local: LocalId,
+                             cid: usize| {
+            if index.is_fresh_single_use_let(local) {
+                tail_to_chain.insert(local, (cid, 1));
+            } else if index.is_fresh_cond_link_let(local) {
+                tail_to_chain.insert(local, (cid, 2));
+            }
+        };
 
         for (idx, &(local, init)) in bindings.iter().enumerate() {
             if let Some((site_base, site_steps)) = unwind_nested_assoc_in(self.program, init) {
@@ -2057,7 +2544,11 @@ impl<'a> Rewriter<'a> {
                 let linked_chain =
                     if let ExprKind::Local(src_local) = self.program.exprs[site_base.0].kind {
                         record_edit_use_lookup(1);
-                        tail_to_chain.remove(&src_local)
+                        if tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 1) {
+                            tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -2072,6 +2563,7 @@ impl<'a> Rewriter<'a> {
                         bound_local: Some(local),
                         step_range: start..end,
                         orig_expr: init,
+                        guard: None,
                         incoming_aliases,
                     });
                     cid
@@ -2080,31 +2572,89 @@ impl<'a> Rewriter<'a> {
                     let cid = chains.len();
                     chains.push(LetChain {
                         base_expr: site_base,
+                        base_is_cond_owned: false,
                         steps: site_steps,
                         sites: vec![ChainSite {
                             pos: SitePos::Binding(idx),
                             bound_local: Some(local),
                             step_range: 0..len,
                             orig_expr: init,
+                            guard: None,
                             incoming_aliases: Vec::new(),
                         }],
                         pending_aliases: Vec::new(),
                     });
                     cid
                 };
-                if self.index.is_fresh_single_use_let(local) {
-                    tail_to_chain.insert(local, chain_id);
+                register_tail(self.index, &mut tail_to_chain, local, chain_id);
+            } else if let Some((guard, src_local, pass_expr, site_steps)) =
+                unwind_cond_assoc_in(self.program, init)
+                && self.index.is_fresh_cond_link_let(src_local)
+            {
+                if init.0 < self.orig_expr_len {
+                    self.visited[init.0] = true;
                 }
+                for step in &site_steps {
+                    if step.call_id.0 < self.orig_expr_len {
+                        self.visited[step.call_id.0] = true;
+                    }
+                }
+                record_edit_use_lookup(1);
+                let linked_chain =
+                    if tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 2) {
+                        tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
+                    } else {
+                        None
+                    };
+                let chain_id = if let Some(cid) = linked_chain {
+                    let chain = &mut chains[cid];
+                    let start = chain.steps.len();
+                    chain.steps.extend(site_steps);
+                    let end = chain.steps.len();
+                    let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
+                    chain.sites.push(ChainSite {
+                        pos: SitePos::Binding(idx),
+                        bound_local: Some(local),
+                        step_range: start..end,
+                        orig_expr: init,
+                        guard: Some(guard),
+                        incoming_aliases,
+                    });
+                    cid
+                } else {
+                    let len = site_steps.len();
+                    let cid = chains.len();
+                    chains.push(LetChain {
+                        base_expr: pass_expr,
+                        base_is_cond_owned: true,
+                        steps: site_steps,
+                        sites: vec![ChainSite {
+                            pos: SitePos::Binding(idx),
+                            bound_local: Some(local),
+                            step_range: 0..len,
+                            orig_expr: init,
+                            guard: Some(guard),
+                            incoming_aliases: Vec::new(),
+                        }],
+                        pending_aliases: Vec::new(),
+                    });
+                    cid
+                };
+                register_tail(self.index, &mut tail_to_chain, local, chain_id);
             } else if let ExprKind::Local(src_local) = self.program.exprs[init.0].kind
                 && !tail_to_chain.is_empty()
-                && let Some(cid) = {
+                && tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 1)
+                && let Some((cid, _)) = {
                     record_edit_use_lookup(1);
                     tail_to_chain.remove(&src_local)
                 }
             {
                 if self.index.is_fresh_single_use_let(local) {
                     chains[cid].pending_aliases.push(idx);
-                    tail_to_chain.insert(local, cid);
+                    tail_to_chain.insert(local, (cid, 1));
+                } else if self.index.is_fresh_cond_link_let(local) {
+                    chains[cid].pending_aliases.push(idx);
+                    tail_to_chain.insert(local, (cid, 2));
                 }
                 non_chain_inits.push(init);
             } else {
@@ -2116,7 +2666,8 @@ impl<'a> Rewriter<'a> {
         if !tail_to_chain.is_empty()
             && let Some((body_base, body_steps)) = unwind_nested_assoc_in(self.program, body)
             && let ExprKind::Local(src_local) = self.program.exprs[body_base.0].kind
-            && let Some(cid) = {
+            && tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 1)
+            && let Some((cid, _)) = {
                 record_edit_use_lookup(1);
                 tail_to_chain.remove(&src_local)
             }
@@ -2136,8 +2687,59 @@ impl<'a> Rewriter<'a> {
                 bound_local: None,
                 step_range: start..end,
                 orig_expr: body,
+                guard: None,
                 incoming_aliases,
             });
+            body_in_chain = true;
+        } else if let Some((guard, src_local, pass_expr, body_steps)) =
+            unwind_cond_assoc_in(self.program, body)
+            && self.index.is_fresh_cond_link_let(src_local)
+        {
+            if body.0 < self.orig_expr_len {
+                self.visited[body.0] = true;
+            }
+            for step in &body_steps {
+                if step.call_id.0 < self.orig_expr_len {
+                    self.visited[step.call_id.0] = true;
+                }
+            }
+            record_edit_use_lookup(1);
+            let linked_chain = if tail_to_chain.get(&src_local).is_some_and(|&(_, u)| u == 2) {
+                tail_to_chain.remove(&src_local).map(|(cid, _)| cid)
+            } else {
+                None
+            };
+            if let Some(cid) = linked_chain {
+                let chain = &mut chains[cid];
+                let start = chain.steps.len();
+                chain.steps.extend(body_steps);
+                let end = chain.steps.len();
+                let incoming_aliases = std::mem::take(&mut chain.pending_aliases);
+                chain.sites.push(ChainSite {
+                    pos: SitePos::Body,
+                    bound_local: None,
+                    step_range: start..end,
+                    orig_expr: body,
+                    guard: Some(guard),
+                    incoming_aliases,
+                });
+            } else {
+                let len = body_steps.len();
+                chains.push(LetChain {
+                    base_expr: pass_expr,
+                    base_is_cond_owned: true,
+                    steps: body_steps,
+                    sites: vec![ChainSite {
+                        pos: SitePos::Body,
+                        bound_local: None,
+                        step_range: 0..len,
+                        orig_expr: body,
+                        guard: Some(guard),
+                        incoming_aliases: Vec::new(),
+                    }],
+                    pending_aliases: Vec::new(),
+                });
+            }
             body_in_chain = true;
         }
 
@@ -2148,6 +2750,11 @@ impl<'a> Rewriter<'a> {
         }
         for chain in &chains {
             self.visit(chain.base_expr);
+            for site in &chain.sites {
+                if let Some(guard) = site.guard {
+                    self.visit(guard.test_expr);
+                }
+            }
             for step in &chain.steps {
                 self.visit(step.path_expr);
                 self.visit(step.val_expr);
@@ -2179,6 +2786,7 @@ impl<'a> Rewriter<'a> {
                 self.facts,
                 self.index,
                 chain.base_expr,
+                chain.base_is_cond_owned,
                 &chain.steps,
             );
             if count == 0 {
@@ -2204,6 +2812,15 @@ impl<'a> Rewriter<'a> {
                     && chain.sites[s_end].step_range.end < plan.range.end
                 {
                     s_end += 1;
+                }
+                // Never split a multi-step conditional `if` site across group
+                // boundaries (which would duplicate its test).
+                if (chain.sites[s_start].guard.is_some()
+                    && chain.sites[s_start].step_range.start < plan.range.start)
+                    || (chain.sites[s_end].guard.is_some()
+                        && chain.sites[s_end].step_range.end > plan.range.end)
+                {
+                    continue;
                 }
                 let first_pos = chain.sites[s_start].pos.index(binding_count);
                 let last_pos = chain.sites[s_end].pos.index(binding_count);
@@ -2264,6 +2881,15 @@ impl<'a> Rewriter<'a> {
                             };
                             if site.step_range.start >= g.plan.range.start
                                 && site.step_range.end <= g.plan.range.end
+                                && site.guard.is_none_or(|gd| {
+                                    is_pure_value_expr(
+                                        self.program,
+                                        self.facts,
+                                        self.index,
+                                        gd.test_expr,
+                                        4,
+                                    )
+                                })
                                 && chain.steps[site.step_range.clone()].iter().all(|s| {
                                     is_pure_value_expr(
                                         self.program,
@@ -2345,7 +2971,7 @@ impl<'a> Rewriter<'a> {
                     pos_actions[alias_idx] = PosAction::Skip;
                 }
             }
-            if g.is_contiguous {
+            if g.is_contiguous && !g.plan.has_conditional {
                 for site in &chain.sites[g.s_start..g.s_end] {
                     pos_actions[site.pos.index(binding_count)] = PosAction::Skip;
                 }
@@ -2443,6 +3069,7 @@ impl<'a> Rewriter<'a> {
                         &g.plan,
                         &chain.steps,
                         step_lo..step_hi,
+                        site.guard,
                         is_first,
                         is_final,
                     ) {
@@ -3062,6 +3689,62 @@ mod tests {
             "intervening let chain unexpectedly large ({} vs nested {})",
             let_with_intervening.len(),
             nested.len()
+        );
+    }
+
+    #[test]
+    fn cond_thread_assoc_in_shares_ancestors_preserves_identity_and_composes() {
+        let js = emit_advanced_readable(
+            r#"(defn edit [p1 p2 p3 x y z]
+                 (cond-> {:root {:row {:x 0 :y 0 :z 0 :w 7}}}
+                   p1 (assoc-in [:root :row :x] x)
+                   p2 (assoc-in [:root :row :y] y)
+                   p3 (assoc-in [:root :row :z] z)))
+               [(edit true true true 1 2 3) (edit false false false 4 5 6)]"#,
+        );
+        assert!(
+            !js.contains("rt$assocIn("),
+            "expected conditional assoc-in to fuse:\n{js}"
+        );
+        assert!(
+            js.contains("==="),
+            "expected skipped-identity === guard:\n{js}"
+        );
+        assert!(
+            js.contains("rt$condAssocOwn("),
+            "expected leaf-parent conditional assoc edits to compose with cond_edit_fusion:\n{js}"
+        );
+    }
+
+    #[test]
+    fn cond_thread_assoc_in_repeated_leaf_keys_share_ancestors() {
+        let js = emit_advanced_readable(
+            r#"(defn edit [p1 p2 p3 x]
+                 (cond-> (array-map :a (array-map :b (array-map :x 0 :w 7)))
+                   p1 (assoc-in [:a :b :x] x)
+                   p2 (assoc-in [:a :b :x] (+ x 1))
+                   p3 (assoc-in [:a :b :y] (+ x 2))))
+               [(edit true true true 1) (edit false false false 2)]"#,
+        );
+        assert!(
+            !js.contains("rt$assocIn("),
+            "expected repeated-leaf conditional assoc-in to fuse:\n{js}"
+        );
+    }
+
+    #[test]
+    fn cond_thread_assoc_in_rejects_ambiguous_new_key_order_on_nil_fork() {
+        let js = emit_advanced_readable(
+            r#"(defn edit [p1 p2 p3]
+                 (cond-> nil
+                   p1 (assoc-in [:a :x] 1)
+                   p2 (assoc-in [:b] 2)
+                   p3 (assoc-in [:a :y] 3)))
+               [(edit false true true) (edit true false true)]"#,
+        );
+        assert!(
+            js.contains("rt$assocIn("),
+            "conditional multi-new-key fork on nil must stay unfused to preserve insertion order:\n{js}"
         );
     }
 }

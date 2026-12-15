@@ -964,6 +964,9 @@ pub struct ProgramFacts {
     has_assoc_in: bool,
     /// Emitted code references `cljs.core/dissoc` or `cljs.core/update`.
     has_dissoc_or_update: bool,
+    /// Emitted code contains a conditional `if` branch applying `assoc`,
+    /// `dissoc`, or `update` alongside a local pass-through (`cond->`).
+    has_cond_map_edit: bool,
     /// Emitted code contains a literal Var expression (`ExprKind::Var`).
     has_var: bool,
     /// Emitted code extends (or may extend or patch) `Var`, `Object`, `object`,
@@ -1107,6 +1110,7 @@ impl ProgramFacts {
         let mut has_vary_meta = false;
         let mut has_assoc_in = false;
         let mut has_dissoc_or_update = false;
+        let mut has_cond_map_edit = false;
         let mut has_var = false;
         let mut var_ifn_extended = !full;
         let mut var_deref_extended = !full;
@@ -1543,6 +1547,32 @@ impl ProgramFacts {
                             if full && emitted[index] =>
                         {
                             has_dissoc_or_update = true;
+                        }
+                        ExprKind::If { yes, no, .. } if full && emitted[index] => {
+                            if !has_cond_map_edit {
+                                let is_flat_edit = |expr_id: ExprId| match &program.exprs[expr_id.0]
+                                    .kind
+                                {
+                                    ExprKind::Call { callee, args } => matches!(
+                                        program.exprs[callee.0].kind,
+                                        ExprKind::CoreFn(CoreFnId::Assoc) if args.len() == 3
+                                    ) || matches!(
+                                        program.exprs[callee.0].kind,
+                                        ExprKind::CoreFn(CoreFnId::Dissoc) if args.len() == 2
+                                    ) || matches!(
+                                        program.exprs[callee.0].kind,
+                                        ExprKind::CoreFn(CoreFnId::Update) if (3..=6).contains(&args.len())
+                                    ),
+                                    _ => false,
+                                };
+                                if (matches!(program.exprs[no.0].kind, ExprKind::Local(_))
+                                    && is_flat_edit(*yes))
+                                    || (matches!(program.exprs[yes.0].kind, ExprKind::Local(_))
+                                        && is_flat_edit(*no))
+                                {
+                                    has_cond_map_edit = true;
+                                }
+                            }
                         }
                         ExprKind::CoreFn(
                             CoreFnId::Eduction
@@ -2065,6 +2095,7 @@ impl ProgramFacts {
             has_vary_meta,
             has_assoc_in,
             has_dissoc_or_update,
+            has_cond_map_edit,
             has_var,
             var_ifn_extended,
             var_deref_extended,
@@ -2214,6 +2245,12 @@ impl ProgramFacts {
     /// Whether any emitted expression references `cljs.core/dissoc` or `cljs.core/update`.
     pub fn has_dissoc_or_update(&self) -> bool {
         self.has_dissoc_or_update
+    }
+
+    /// Whether any emitted expression contains a conditional `assoc`/`dissoc`/`update`
+    /// branch paired with a local pass-through (the `cond->` control-flow shape).
+    pub fn has_cond_map_edit(&self) -> bool {
+        self.has_cond_map_edit
     }
 
     /// Whether any emitted expression is a literal Var (`ExprKind::Var`).
