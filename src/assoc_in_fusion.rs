@@ -91,7 +91,6 @@ impl ProgramIndex {
     fn build(program: &Program, facts: &ProgramFacts) -> Option<Self> {
         let expr_len = program.exprs.len();
         let local_len = program.locals.len();
-        let mut local_uses = vec![0u32; local_len];
         let mut local_mutated = vec![false; local_len];
         let mut local_js_mutated = vec![false; local_len];
         for &local in program.field_bindings.keys() {
@@ -102,25 +101,78 @@ impl ProgramIndex {
                 *slot = true;
             }
         }
-        let mut local_def_frame = vec![u32::MAX; local_len];
-        let mut local_same_frame_use = vec![true; local_len];
+        struct UseWalk<'a> {
+            program: &'a Program,
+            visited: Vec<bool>,
+            stack: Vec<(ExprId, u32)>,
+            local_uses: Vec<u32>,
+            local_def_frame: Vec<u32>,
+            local_same_frame_use: Vec<bool>,
+        }
+
+        impl<'a> UseWalk<'a> {
+            fn record_use(&mut self, local: LocalId, frame: u32) {
+                record_edit_use_lookup(1);
+                if let Some(count) = self.local_uses.get_mut(local.0) {
+                    *count = count.saturating_add(1);
+                }
+                if let Some(&def_frame) = self.local_def_frame.get(local.0)
+                    && def_frame != frame
+                    && let Some(same) = self.local_same_frame_use.get_mut(local.0)
+                {
+                    *same = false;
+                }
+            }
+
+            // Capture tables in `Reify.captures` and `FnMethod.captures` are
+            // read directly by `emitter.rs` even when no `ExprKind::Local`
+            // remains in any method body (implicit `reify` lexical captures, or
+            // folded dead branches inside `IFn` methods with `recur`). Count
+            // each entry as a cross-frame use so captured chain tails, bases,
+            // and aliases are never eliminated or treated as private.
+            fn mark_captures(&mut self, caps: &[LocalId]) {
+                record_edit_use_lookup(caps.len());
+                for &cap in caps {
+                    if let Some(count) = self.local_uses.get_mut(cap.0) {
+                        *count = count.saturating_add(1);
+                    }
+                    if let Some(same) = self.local_same_frame_use.get_mut(cap.0) {
+                        *same = false;
+                    }
+                }
+            }
+
+            fn push_child(&mut self, child: ExprId, child_frame: u32) {
+                if !self.visited[child.0] {
+                    self.stack.push((child, child_frame));
+                } else if let ExprKind::Local(local) = self.program.exprs[child.0].kind {
+                    self.record_use(local, child_frame);
+                }
+            }
+        }
+
+        let mut walk = UseWalk {
+            program,
+            visited: vec![false; expr_len],
+            stack: vec![(program.root, 0u32)],
+            local_uses: vec![0u32; local_len],
+            local_def_frame: vec![u32::MAX; local_len],
+            local_same_frame_use: vec![true; local_len],
+        };
         let mut local_inits = vec![None; local_len];
         let mut loop_bindings: Vec<(RecurTargetId, ExprId)> = Vec::new();
         let mut recur_exprs: HashMap<RecurTargetId, Vec<ExprId>> = HashMap::new();
 
-        let mut visited = vec![false; expr_len];
         let mut read_only_path = vec![false; expr_len];
         let mut seen_maps = HashSet::new();
         let mut exposed_literals = HashSet::new();
         let mut bases = Vec::new();
         let mut next_frame = 1u32;
-        let mut stack = vec![(program.root, 0u32)];
-        while let Some((id, frame)) = stack.pop() {
-            if std::mem::replace(&mut visited[id.0], true) {
-                if let ExprKind::Local(local) = program.exprs[id.0].kind
-                    && let Some(count) = local_uses.get_mut(local.0)
-                {
-                    *count = count.saturating_add(1);
+
+        while let Some((id, frame)) = walk.stack.pop() {
+            if std::mem::replace(&mut walk.visited[id.0], true) {
+                if let ExprKind::Local(local) = program.exprs[id.0].kind {
+                    walk.record_use(local, frame);
                 }
                 continue;
             }
@@ -154,32 +206,19 @@ impl ProgramIndex {
             }
             match &program.exprs[id.0].kind {
                 ExprKind::Local(local) => {
-                    record_edit_use_lookup(1);
-                    if let Some(count) = local_uses.get_mut(local.0) {
-                        *count = count.saturating_add(1);
-                    }
-                    if let Some(&def_frame) = local_def_frame.get(local.0)
-                        && def_frame != frame
-                        && let Some(same) = local_same_frame_use.get_mut(local.0)
-                    {
-                        *same = false;
-                    }
+                    walk.record_use(*local, frame);
                 }
                 ExprKind::Let { bindings, body } => {
                     for &(local, init) in bindings {
                         if let Some(slot) = local_inits.get_mut(local.0) {
                             *slot = Some(init);
                         }
-                        if let Some(slot) = local_def_frame.get_mut(local.0) {
+                        if let Some(slot) = walk.local_def_frame.get_mut(local.0) {
                             *slot = frame;
                         }
-                        if !visited[init.0] {
-                            stack.push((init, frame));
-                        }
+                        walk.push_child(init, frame);
                     }
-                    if !visited[body.0] {
-                        stack.push((*body, frame));
-                    }
+                    walk.push_child(*body, frame);
                 }
                 ExprKind::Loop {
                     target,
@@ -191,47 +230,29 @@ impl ProgramIndex {
                         if let Some(m) = local_mutated.get_mut(local.0) {
                             *m = true;
                         }
-                        if !visited[init.0] {
-                            stack.push((init, frame));
-                        }
+                        walk.push_child(init, frame);
                     }
                     let body_frame = next_frame;
                     next_frame = next_frame.saturating_add(1);
-                    if !visited[body.0] {
-                        stack.push((*body, body_frame));
-                    }
+                    walk.push_child(*body, body_frame);
                 }
                 ExprKind::Fn { methods, .. } => {
                     for method in methods {
-                        for &cap in &method.captures {
-                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
-                                *same = false;
-                            }
-                        }
+                        walk.mark_captures(&method.captures);
                         let fn_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
-                        if !visited[method.body.0] {
-                            stack.push((method.body, fn_frame));
-                        }
+                        walk.push_child(method.body, fn_frame);
                     }
                 }
                 ExprKind::ExtendType {
                     target, methods, ..
                 } => {
-                    if !visited[target.0] {
-                        stack.push((*target, frame));
-                    }
+                    walk.push_child(*target, frame);
                     for (_, method) in methods {
-                        for &cap in &method.captures {
-                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
-                                *same = false;
-                            }
-                        }
+                        walk.mark_captures(&method.captures);
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
-                        if !visited[method.body.0] {
-                            stack.push((method.body, m_frame));
-                        }
+                        walk.push_child(method.body, m_frame);
                     }
                 }
                 ExprKind::Reify {
@@ -240,111 +261,73 @@ impl ProgramIndex {
                     methods,
                     ..
                 } => {
-                    for &cap in captures {
-                        if let Some(same) = local_same_frame_use.get_mut(cap.0) {
-                            *same = false;
-                        }
-                    }
-                    if let Some(&meta) = metadata.as_ref()
-                        && !visited[meta.0]
-                    {
-                        stack.push((meta, frame));
+                    walk.mark_captures(captures);
+                    if let Some(&meta) = metadata.as_ref() {
+                        walk.push_child(meta, frame);
                     }
                     for (_, method) in methods {
-                        for &cap in &method.captures {
-                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
-                                *same = false;
-                            }
-                        }
+                        walk.mark_captures(&method.captures);
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
-                        if !visited[method.body.0] {
-                            stack.push((method.body, m_frame));
-                        }
+                        walk.push_child(method.body, m_frame);
                     }
                 }
                 ExprKind::DefType {
                     layout, methods, ..
                 } => {
                     for &child in layout.body.iter().chain(&layout.masks) {
-                        if !visited[child.0] {
-                            stack.push((child, frame));
-                        }
+                        walk.push_child(child, frame);
                     }
                     for (_, method) in methods {
-                        for &cap in &method.captures {
-                            if let Some(same) = local_same_frame_use.get_mut(cap.0) {
-                                *same = false;
-                            }
-                        }
+                        walk.mark_captures(&method.captures);
                         let m_frame = next_frame;
                         next_frame = next_frame.saturating_add(1);
-                        if !visited[method.body.0] {
-                            stack.push((method.body, m_frame));
-                        }
+                        walk.push_child(method.body, m_frame);
                     }
                 }
                 ExprKind::Recur { target, args } => {
                     recur_exprs.entry(*target).or_default().push(id);
                     for &arg in args {
-                        if !visited[arg.0] {
-                            stack.push((arg, frame));
-                        }
+                        walk.push_child(arg, frame);
                     }
                 }
                 ExprKind::SetGlobal { target, value } => {
                     mark_target_local(program, *target, &mut local_mutated);
                     mark_target_local(program, *target, &mut local_js_mutated);
-                    if !visited[target.0] {
-                        stack.push((*target, frame));
-                    }
-                    if !visited[value.0] {
-                        stack.push((*value, frame));
-                    }
+                    walk.push_child(*target, frame);
+                    walk.push_child(*value, frame);
                 }
                 ExprKind::JsDelete { receiver, key } => {
                     mark_target_local(program, *receiver, &mut local_mutated);
                     mark_target_local(program, *receiver, &mut local_js_mutated);
-                    if !visited[receiver.0] {
-                        stack.push((*receiver, frame));
-                    }
-                    if !visited[key.0] {
-                        stack.push((*key, frame));
-                    }
+                    walk.push_child(*receiver, frame);
+                    walk.push_child(*key, frame);
                 }
                 ExprKind::Binding { bindings, body } => {
                     for &(target, value) in bindings {
                         mark_target_local(program, target, &mut local_mutated);
                         mark_target_local(program, target, &mut local_js_mutated);
-                        if !visited[target.0] {
-                            stack.push((target, frame));
-                        }
-                        if !visited[value.0] {
-                            stack.push((value, frame));
-                        }
+                        walk.push_child(target, frame);
+                        walk.push_child(value, frame);
                     }
-                    if !visited[body.0] {
-                        stack.push((*body, frame));
-                    }
+                    walk.push_child(*body, frame);
                 }
                 ExprKind::JsTemplate { args, .. } => {
                     for &arg in args {
                         mark_target_local(program, arg, &mut local_mutated);
                         mark_target_local(program, arg, &mut local_js_mutated);
-                        if !visited[arg.0] {
-                            stack.push((arg, frame));
-                        }
+                        walk.push_child(arg, frame);
                     }
                 }
                 kind => {
                     visit_children(kind, |child| {
-                        if !visited[child.0] {
-                            stack.push((child, frame));
-                        }
+                        walk.push_child(child, frame);
                     });
                 }
             }
         }
+        let local_uses = walk.local_uses;
+        let local_same_frame_use = walk.local_same_frame_use;
 
         // Identify simple numeric loop counters so pure arithmetic on loop
         // counters is recognized as pure.
@@ -401,16 +384,10 @@ impl ProgramIndex {
             .is_some_and(|key| !self.exposed_literals.contains(&key))
     }
 
-    fn is_single_use_immutable_let(&self, local: LocalId) -> bool {
-        record_edit_use_lookup(1);
-        self.local_uses.get(local.0).copied().unwrap_or(0) == 1
-            && !self.local_mutated.get(local.0).copied().unwrap_or(true)
-            && self.local_inits.get(local.0).copied().flatten().is_some()
-    }
-
-    /// True iff `local` is an immutable `let` binding whose single use occurs
+    /// True iff `local` is an immutable `let` binding whose single reference
+    /// (including capture tables in `Fn`/`Reify`/`ExtendType`/`DefType`) occurs
     /// in the same `Fn`/`Loop`/method frame as its definition, proving the
-    /// bound value cannot have escaped elsewhere or across repeated invocations.
+    /// bound value cannot be captured, observed elsewhere, or re-entered.
     fn is_fresh_single_use_let(&self, local: LocalId) -> bool {
         record_edit_use_lookup(1);
         self.local_uses.get(local.0).copied().unwrap_or(0) == 1
@@ -432,6 +409,9 @@ fn mark_target_local(program: &Program, mut id: ExprId, mutated: &mut [bool]) {
                     *slot = true;
                 }
                 return;
+            }
+            ExprKind::BooleanHint(inner) => {
+                id = inner;
             }
             ExprKind::Property { receiver, .. } | ExprKind::JsIndex { receiver, .. } => {
                 id = receiver;
@@ -2112,7 +2092,7 @@ impl<'a> Rewriter<'a> {
                     });
                     cid
                 };
-                if self.index.is_single_use_immutable_let(local) {
+                if self.index.is_fresh_single_use_let(local) {
                     tail_to_chain.insert(local, chain_id);
                 }
             } else if let ExprKind::Local(src_local) = self.program.exprs[init.0].kind
@@ -2122,7 +2102,7 @@ impl<'a> Rewriter<'a> {
                     tail_to_chain.remove(&src_local)
                 }
             {
-                if self.index.is_single_use_immutable_let(local) {
+                if self.index.is_fresh_single_use_let(local) {
                     chains[cid].pending_aliases.push(idx);
                     tail_to_chain.insert(local, cid);
                 }
@@ -2487,7 +2467,7 @@ impl<'a> Rewriter<'a> {
         if let ExprKind::Local(body_local) = self.program.exprs[body.0].kind
             && let Some(&(last_local, last_init)) = new_bindings.last()
             && last_local == body_local
-            && self.index.is_single_use_immutable_let(last_local)
+            && self.index.is_fresh_single_use_let(last_local)
         {
             new_bindings.pop();
             body = last_init;
@@ -2894,6 +2874,68 @@ mod tests {
                        m2 (assoc-in m1 [:a :b :y] 2)]
                    [@r m2]))
                [(f) (f)]"#,
+            // Implicit reify capture of `m1` without any method body read (capture-table only)
+            r#"(defn f []
+                 (let [m1 (assoc-in nil [:a :x] 1)
+                       r (reify IDeref (-deref [_] 0))
+                       m2 (assoc-in m1 [:a :y] 2)]
+                   [r m2]))
+               [(f) (f)]"#,
+            // Implicit reify capture of single-use alias `a1` (with `m1` shadowed) without body read
+            r#"(defn f []
+                 (let [m1 (assoc-in nil [:a :x] 1)
+                       a1 m1
+                       m1 0
+                       r (reify IDeref (-deref [_] 0))
+                       m2 (assoc-in a1 [:a :y] 2)]
+                   [r m1 m2]))
+               [(f) (f)]"#,
+            // Implicit reify capture nested inside an intervening fn
+            r#"(defn f []
+                 (let [m1 (assoc-in nil [:a :x] 1)
+                       g (fn [] (reify IDeref (-deref [_] 0)))
+                       m2 (assoc-in m1 [:a :y] 2)]
+                   [(g) m2]))
+               [(f) (f)]"#,
+            // Implicit reify capture inside the next step's value operand
+            r#"(defn f []
+                 (let [m1 (assoc-in nil [:a :x] 1)
+                       m2 (assoc-in m1 [:a :y] (reify IDeref (-deref [_] 0)))]
+                   m2))
+               [(f) (f)]"#,
+            // Implicit reify capture AFTER `m2` while `m1` is still in lexical scope
+            r#"(defn f []
+                 (let [m1 (assoc-in nil [:a :x] 1)
+                       m2 (assoc-in m1 [:a :y] 2)
+                       r (reify IDeref (-deref [_] 0))]
+                   [r m2]))
+               [(f) (f)]"#,
+            // Capture-table-only `method.captures` in `fn` after Phase-2 dead-branch folding
+            r#"(defn f []
+                 (let [m1 (assoc-in nil [:a :x] 1)
+                       a1 m1
+                       m1 0
+                       g (fn [n]
+                           (if (let [dead false] dead)
+                             a1
+                             (+ n 40)))
+                       m2 (assoc-in a1 [:a :y] 2)]
+                   [(g 2) m1 m2]))
+               [(f) (f)]"#,
+            // Capture-table-only `method.captures` in `specify!` after Phase-2 dead-branch folding
+            r#"(defn f []
+                 (let [m1 (assoc-in nil [:a :x] 1)
+                       a1 m1
+                       m1 0
+                       g (specify! {}
+                           IFn
+                           (-invoke ([_ n]
+                             (if (let [dead false] dead)
+                               a1
+                               (+ n 40)))))
+                       m2 (assoc-in a1 [:a :y] 2)]
+                   [(g 2) m1 m2]))
+               [(f) (f)]"#,
             // Escaping alias reading `m1`
             r#"(defn f []
                  (let [m0 (array-map :a (array-map :b (array-map :w 0)))
@@ -2943,6 +2985,21 @@ mod tests {
                 "rejected let chain should retain original assoc-in:\n{source}\n{js}"
             );
         }
+
+        // Positive control: a `reify` defined BEFORE `m1` does not capture `m1`,
+        // so the chain after `r` still fuses.
+        let js_reify_before = emit_advanced_readable(
+            r#"(defn f []
+                 (let [r (reify IDeref (-deref [_] 0))
+                       m1 (assoc-in nil [:a :x] 1)
+                       m2 (assoc-in m1 [:a :y] 2)]
+                   [@r m2]))
+               [(f) (f)]"#,
+        );
+        assert!(
+            !js_reify_before.contains("rt$assocIn("),
+            "reify before chain does not capture m1 and should still fuse:\n{js_reify_before}"
+        );
     }
 
     #[test]

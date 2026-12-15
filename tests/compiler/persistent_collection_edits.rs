@@ -2683,6 +2683,71 @@ fn single_use_let_chain_linking_differential() {
                            r (reify IDeref (-deref [_] (get-in m1 [:a :b])))
                            m2 (assoc-in m1 [:a :b :y] (eff :cr-2 2))]
                        [@r m2])
+                     ;; Implicit reify capture of `m1` without any body read (capture-table only)
+                     r-cap-reify-implicit
+                     (let [m1 (assoc-in nil [:a :x] (eff :cri-1 1))
+                           r (reify IDeref (-deref [_] 0))
+                           m2 (assoc-in m1 [:a :y] (eff :cri-2 2))]
+                       [@r m2])
+                     ;; Implicit reify capture of shadowed-tail alias `a1` without any body read
+                     r-cap-reify-alias
+                     (let [m1 (assoc-in nil [:a :x] (eff :cra-1 1))
+                           a1 m1
+                           m1 0
+                           r (reify IDeref (-deref [_] 0))
+                           m2 (assoc-in a1 [:a :y] (eff :cra-2 2))]
+                       [@r m1 m2])
+                     ;; Implicit reify nested inside intervening fn and inside m2 operand
+                     r-cap-reify-nested
+                     (let [r1 (let [m1 (assoc-in nil [:a :x] (eff :crn-1 1))
+                                    f (fn [] (reify IDeref (-deref [_] 7)))
+                                    m2 (assoc-in m1 [:a :y] (eff :crn-2 2))]
+                                [@(f) m2])
+                           r2 (let [m1 (assoc-in nil [:a :x] (eff :crn-3 3))
+                                    m2 (assoc-in m1 [:a :y] (reify IDeref (-deref [_] 8)))]
+                                [@(get-in m2 [:a :y]) (get-in m2 [:a :x])])
+                           r3 (let [m1 (assoc-in nil [:a :x] (eff :crn-4 4))
+                                    m2 (assoc-in m1 [:a :y] (eff :crn-5 5))
+                                    r (reify IDeref (-deref [_] 9))]
+                                [@r m2])]
+                       [r1 r2 r3])
+                     ;; Capture-table-only method.captures after dead-branch folding (`fn`, `specify!`, `reify` IFn+recur)
+                     r-cap-method-table-only
+                     (let [r-fn
+                           (let [m1 (assoc-in nil [:a :x] (eff :cmt-1 1))
+                                 a1 m1
+                                 m1 0
+                                 f (fn [n]
+                                     (if (let [dead false] dead)
+                                       a1
+                                       (+ n 40)))
+                                 m2 (assoc-in a1 [:a :y] (eff :cmt-2 2))]
+                             [(f 2) m1 m2])
+                           r-spec
+                           (let [m1 (assoc-in nil [:a :x] (eff :cmt-3 3))
+                                 a1 m1
+                                 m1 0
+                                 f (specify! {}
+                                     IFn
+                                     (-invoke ([_ n]
+                                       (if (let [dead false] dead)
+                                         a1
+                                         (+ n 40)))))
+                                 m2 (assoc-in a1 [:a :y] (eff :cmt-4 4))]
+                             [(f 2) m1 m2])
+                           r-reify-ifn
+                           (let [m1 (assoc-in nil [:a :x] (eff :cmt-5 5))
+                                 a1 m1
+                                 m1 0
+                                 f (reify
+                                     IFn
+                                     (-invoke [_ n]
+                                       (if (let [dead false] dead)
+                                         a1
+                                         (if (pos? n) (recur (dec n)) 42))))
+                                 m2 (assoc-in a1 [:a :y] (eff :cmt-6 6))]
+                             [(f 2) m1 m2])]
+                       [r-fn r-spec r-reify-ifn])
                      ;; Atom escape of intermediate `m1`
                      r-cap-atom
                      (let [m0 (array-map :a (array-map :b (array-map :w 0)))
@@ -2709,6 +2774,10 @@ fn single_use_let_chain_linking_differential() {
                   :r-base-alias-escape r-base-alias-escape
                   :r-cap-fn r-cap-fn
                   :r-cap-reify r-cap-reify
+                  :r-cap-reify-implicit r-cap-reify-implicit
+                  :r-cap-reify-alias r-cap-reify-alias
+                  :r-cap-reify-nested r-cap-reify-nested
+                  :r-cap-method-table-only r-cap-method-table-only
                   :r-cap-atom r-cap-atom
                   :r-later-read r-later-read})"#,
         ),
