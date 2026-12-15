@@ -87,6 +87,7 @@ pub mod macro_host;
 pub mod manifest_prefix;
 pub mod maven_pom;
 pub mod maven_resolver;
+pub(crate) mod mixed_edit_fusion;
 pub mod module;
 pub mod namespace_artifact;
 pub mod parser;

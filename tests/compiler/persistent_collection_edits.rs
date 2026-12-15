@@ -2840,3 +2840,403 @@ fn single_use_let_chain_linking_differential() {
 
     assert_differential_suite("single_use_let_chain_linking", "", &cases);
 }
+
+// ---------------------------------------------------------------------------
+// 7. Mixed assoc / dissoc / update fusion differential tests (light-cljs-1271)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mixed_map_edit_fusion_differential() {
+    let extra_preamble = r#"
+(def js-recv-host
+  #js {:tag "host"
+       :m0 (js* "function(old) { return [old, this === null, this && this.tag]; }")
+       :m4 (js* "function(old, a, b, c, d) { return [old, a, b, c, d, this === arguments.callee, this && this.tag]; }")})
+(set! (.-__mixedGlobalHost js/globalThis) js-recv-host)
+(def js-this-check-small
+  (js* "function(old, a) { return [old, a, this === null]; }"))
+(def js-this-check-apply
+  (js* "function selfFn(old, a, b, c, d) { return [old, a, b, c, d, this === selfFn]; }"))
+(defn mixed-multi-arity
+  ([x] [:a1 x])
+  ([x y] [:a2 x y])
+  ([x y z] [:a3 x y z])
+  ([x y z w] [:a4 x y z w])
+  ([x y z w & more] [:avar x y z w (vec more) (seq? more)]))
+(defrecord MixedIfnObj [bias]
+  IFn
+  (-invoke [_ x] (+ bias x))
+  (-invoke [_ x a] (+ bias x a))
+  (-invoke [_ x a b c d] (+ bias x a b c d)))
+"#;
+
+    let cases = vec![
+        DiffCase::new(
+            "mixed-fresh-literals-let-and-with-meta",
+            r#"(let [r-lit (-> {:a 10 :b 20 :c 30 :d 40}
+                              (assoc :e 50)
+                              (dissoc :b)
+                              (update :a + 5)
+                              (assoc :f 60))
+                     r-amap (-> (array-map :a 1 :b 2 :c 3)
+                                (dissoc :b)
+                                (update :a * 10)
+                                (assoc :d 4))
+                     r-meta-call (-> (with-meta {:a 100 :b 200 :c 300} {:tag :mc})
+                                     (assoc :d 400)
+                                     (dissoc :b)
+                                     (update :a inc))
+                     r-meta-reader (-> ^{:tag :mr} {:a 101 :b 201 :c 301}
+                                       (assoc :d 401)
+                                       (dissoc :b)
+                                       (update :a inc))
+                     r-meta-nil (-> (with-meta {:a 7 :b 8} nil)
+                                    (dissoc :b)
+                                    (update :a inc))
+                     r-let-adj (let [m0 {:k1 1 :k2 2 :k3 3}
+                                     m1 (assoc m0 :k4 4)
+                                     m2 (dissoc m1 :k2)
+                                     m3 (update m2 :k1 + 9)]
+                                 (assoc m3 :k5 5))
+                     r-let-body (let [m0 {:p 1 :q 2 :r 3}]
+                                  (-> m0 (dissoc :q) (update :p inc) (assoc :s 4)))
+                     r-let-pure-gap (let [m0 {:u 10 :v 20}
+                                          z (eff :gap 7)
+                                          m1 (assoc m0 :w z)
+                                          m2 (dissoc m1 :v)]
+                                      (update m2 :u + z))
+                     r-let-eff-gap (let [m0 {:u (eff :m0-u 10) :v 20}
+                                         z (eff :gap2 7)
+                                         m1 (assoc m0 :w z)
+                                         m2 (dissoc m1 :v)]
+                                     (update m2 :u + z))]
+                 (assert (instance? PersistentArrayMap r-lit))
+                 (assert (= (vec (keys r-lit)) [:a :c :d :e :f]))
+                 (assert (= (meta r-meta-call) {:tag :mc}))
+                 (assert (= (meta r-meta-reader) {:tag :mr}))
+                 (assert (nil? (meta r-meta-nil)))
+                 {:r-lit r-lit :r-amap r-amap :r-meta-call r-meta-call
+                  :r-meta-reader r-meta-reader :r-meta-nil r-meta-nil
+                  :r-let-adj r-let-adj :r-let-body r-let-body
+                  :r-let-pure-gap r-let-pure-gap :r-let-eff-gap r-let-eff-gap})"#,
+        ),
+        DiffCase::new(
+            "mixed-eight-entry-promotion-and-non-promotion",
+            r#"(let [;; 8 entries -> add 9th -> remove 1st: MUST promote to PersistentHashMap!
+                     add-then-rem (-> {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8}
+                                      (assoc :k9 9)
+                                      (dissoc :k1))
+                     ;; 8 entries -> update absent 9th -> remove 1st: MUST promote!
+                     upd-absent-then-rem (-> {:k1 11 :k2 12 :k3 13 :k4 14 :k5 15 :k6 16 :k7 17 :k8 18}
+                                             (update :k9 (fnil inc 0))
+                                             (dissoc :k1))
+                     ;; 7 entries -> variadic assoc adding 2 -> dissoc 2: MUST promote!
+                     var-cross-then-rem (-> {:k1 21 :k2 22 :k3 23 :k4 24 :k5 25 :k6 26 :k7 27}
+                                            (assoc :k8 28 :k9 29)
+                                            (dissoc :k1 :k2))
+                     ;; 8 entries -> remove 1st -> add 9th: NEVER crosses 8, STAYS ArrayMap!
+                     rem-then-add (-> {:k1 31 :k2 32 :k3 33 :k4 34 :k5 35 :k6 36 :k7 37 :k8 38}
+                                      (dissoc :k1)
+                                      (assoc :k9 39))
+                     ;; 8 entries -> update present -> remove -> add -> update present: STAYS ArrayMap!
+                     upd-pres-rem-add (-> {:k1 41 :k2 42 :k3 43 :k4 44 :k5 45 :k6 46 :k7 47 :k8 48}
+                                          (update :k1 + 10)
+                                          (dissoc :k2)
+                                          (assoc :k9 49)
+                                          (update :k8 * 2))
+                     ;; Prefix stays <= 8, then later step promotes -> suffix runs on fused 8-entry map!
+                     prefix-then-promote (-> {:k1 51 :k2 52 :k3 53 :k4 54 :k5 55 :k6 56 :k7 57}
+                                             (update :k1 inc)
+                                             (dissoc :k2)
+                                             (assoc :k8 58)
+                                             (assoc :k9 59)
+                                             (assoc :k10 60)
+                                             (dissoc :k3))]
+                 (assert (instance? PersistentHashMap add-then-rem))
+                 (assert (instance? PersistentHashMap upd-absent-then-rem))
+                 (assert (instance? PersistentHashMap var-cross-then-rem))
+                 (assert (instance? PersistentArrayMap rem-then-add))
+                 (assert (= (vec (keys rem-then-add)) [:k2 :k3 :k4 :k5 :k6 :k7 :k8 :k9]))
+                 (assert (instance? PersistentArrayMap upd-pres-rem-add))
+                 (assert (instance? PersistentHashMap prefix-then-promote))
+                 {:add-then-rem add-then-rem
+                  :upd-absent-then-rem upd-absent-then-rem
+                  :var-cross-then-rem var-cross-then-rem
+                  :rem-then-add rem-then-add
+                  :upd-pres-rem-add upd-pres-rem-add
+                  :prefix-then-promote prefix-then-promote})"#,
+        ),
+        DiffCase::new(
+            "mixed-nil-empty-and-fresh-identity",
+            r#"(let [n-dissoc (-> nil (dissoc :a) (dissoc :b))
+                     n-dissoc-assoc (-> nil (dissoc :a) (assoc :b 2))
+                     n-dissoc-assoc-upd (-> nil (dissoc :a) (assoc :b 2) (update :c (fnil inc 0)))
+                     n-upd-assoc (-> nil (update :a (fnil inc 10)) (assoc :b 20))
+                     empty-res (-> {:ea 1 :eb 2} (dissoc :ea) (dissoc :eb))
+                     empty-meta (-> (with-meta {:ea 11 :eb 12} {:em true}) (dissoc :ea) (dissoc :eb))
+                     empty-then-add (-> {:ea 21} (dissoc :ea) (assoc :eb 22))
+                     ;; Fresh identity on all-constant fused results (must NOT constant-pool!)
+                     make-const (fn [] (-> {:ca 1 :cb 2} (assoc :cc 3) (dissoc :cb)))
+                     c1 (make-const)
+                     c2 (make-const)
+                     lit {:ca 1 :cc 3}
+                     make-empty (fn [] (-> {:da 1 :db 2} (dissoc :da) (dissoc :db)))
+                     e1 (make-empty)
+                     e2 (make-empty)]
+                 (assert (nil? n-dissoc))
+                 (assert (instance? PersistentArrayMap empty-res))
+                 (assert (empty? empty-res))
+                 (assert (= (meta empty-meta) {:em true}))
+                 (assert (not (identical? c1 c2)))
+                 (assert (not (identical? c1 lit)))
+                 (assert (not (identical? e1 e2)))
+                 (assert (not (identical? e1 {})))
+                 {:n-dissoc n-dissoc :n-dissoc-assoc n-dissoc-assoc
+                  :n-dissoc-assoc-upd n-dissoc-assoc-upd :n-upd-assoc n-upd-assoc
+                  :empty-res empty-res :empty-meta empty-meta
+                  :empty-then-add empty-then-add :c1 c1})"#,
+        ),
+        DiffCase::new(
+            "mixed-updater-arities-receivers-and-callables",
+            r#"(let [ifn-obj (->MixedIfnObj 100)
+                     kw-map {:x 42}
+                     fn-var #'mixed-multi-arity
+                     ;; Arities 0..5 extra args (total args 1..6)
+                     r-arities (-> {:a0 1 :a1 1 :a2 1 :a3 1 :a4 1 :a5 1 :drop 0}
+                                   (dissoc :drop)
+                                   (update :a0 mixed-multi-arity)
+                                   (update :a1 mixed-multi-arity 2)
+                                   (update :a2 mixed-multi-arity 2 3)
+                                   (update :a3 mixed-multi-arity 2 3 4)
+                                   (update :a4 mixed-multi-arity 2 3 4 5)
+                                   (update :a5 mixed-multi-arity 2 3 4 5 6))
+                     ;; JS receiver semantics: <= 3 extra args -> this===null; 4+ -> this===fn; js/obj.method detached!
+                     r-recv (-> {:j0 10 :j1 11 :j4 12 :jm4 13 :g0 14 :g4 15 :drop 0}
+                                (dissoc :drop)
+                                (update :j0 js-recv-host.m0)
+                                (update :j1 js-this-check-small 2)
+                                (update :j4 js-this-check-apply 2 3 4 5)
+                                (update :jm4 js-recv-host.m4 2 3 4 5)
+                                (update :g0 js/globalThis.__mixedGlobalHost.m0)
+                                (update :g4 js/globalThis.__mixedGlobalHost.m4 2 3 4 5))
+                     ;; Non-function IFn callables: keyword, map, set, vector, Var, deftype/defrecord IFn
+                     r-callables (-> {:kw kw-map :mp :k :st :yes :vc 1 :vr 5 :rec0 1 :rec1 2 :rec4 3}
+                                     (dissoc :missing)
+                                     (update :kw :x)
+                                     (update :mp {:k :found})
+                                     (update :st #{:yes :no})
+                                     (update :vc [:zero :one :two])
+                                     (update :vr fn-var 6 7 8 9)
+                                     (update :rec0 ifn-obj)
+                                     (update :rec1 ifn-obj 10)
+                                     (update :rec4 ifn-obj 1 2 3 4))
+                     ;; Absent key passes nil as old value
+                     r-absent (-> {:present 1 :drop 2}
+                                  (dissoc :drop)
+                                  (update :absent (fn [old a b c d] [old a b c d]) 1 2 3 4))
+                     ;; Shadowed local update/assoc/dissoc must NOT be fused
+                     r-shadow (let [update (fn [m k _] (log! [:shadow-upd k]) (assoc m k :shadowed))]
+                                (-> {:sa 1 :sb 2}
+                                    (dissoc :sb)
+                                    (update :sa inc)))]
+                 {:r-arities r-arities
+                  :r-recv r-recv
+                  :r-callables r-callables
+                  :r-absent r-absent
+                  :r-shadow r-shadow})"#,
+        ),
+        DiffCase::new(
+            "mixed-effects-and-exceptions-exact-order",
+            r#"(let [;; Base dissoc'd key with side effect MUST still evaluate in exact order
+                     r-eff-order (-> {:a (eff :base-a 1) :b (eff :base-b 2)}
+                                     (assoc :c (eff :assoc-c 3))
+                                     (dissoc :b)
+                                     (update :a (eff :upd-fn (fn [old x] (log! [:upd-run old x]) (+ old x)))
+                                                (eff :upd-arg 10))
+                                     (assoc :d (eff :assoc-d 4)))
+                     ;; Exception in base value stops everything after
+                     e-base (try
+                              (-> {:a (eff :eb-a 1) :b (do (log! :eb-throw) (throw (ex-info "base-boom" {})))}
+                                  (dissoc :b)
+                                  (assoc :c (eff :eb-never 3)))
+                              (catch :default e (obs-err e)))
+                     ;; Exception in metadata expr stops edits
+                     e-meta (try
+                              (-> (with-meta {:a (eff :em-a 1) :b 2}
+                                             (do (log! :em-throw) (throw (ex-info "meta-boom" {}))))
+                                  (dissoc :b)
+                                  (assoc :c (eff :em-never 3)))
+                              (catch :default e (obs-err e)))
+                     ;; Exception in assoc value before update
+                     e-assoc (try
+                               (-> {:a 101 :b 102}
+                                   (assoc :c (do (log! :ea-throw) (throw (ex-info "assoc-boom" {}))))
+                                   (update :a (fn [x] (log! :ea-never) (inc x))))
+                               (catch :default e (obs-err e)))
+                     ;; Non-callable (nil) updater with throwing extra arg: arg error MUST throw before nil.call TypeError!
+                     e-nil-fn-arg-throw
+                     (try
+                       (-> {:a 201 :b 202}
+                           (dissoc :b)
+                           (update :a (eff :en-fn nil)
+                                      (do (log! :en-arg-throw) (throw (ex-info "arg-before-call" {}))))
+                           (assoc :c (eff :en-never 3)))
+                       (catch :default e (obs-err e)))
+                     ;; Non-callable (nil) updater with succeeding args: args run, then TypeError, later steps don't run
+                     e-nil-fn-call
+                     (try
+                       (-> {:a 301 :b 302}
+                           (dissoc :b)
+                           (update :a (eff :ec-fn nil) (eff :ec-arg 1))
+                           (assoc :c (eff :ec-never 3)))
+                       (catch :default e (obs-err e)))
+                     ;; Exception inside updater body runs after earlier steps, stops later steps
+                     e-upd-body
+                     (try
+                       (-> {:a 401 :b 402}
+                           (assoc :c (eff :eu-c 3))
+                           (dissoc :b)
+                           (update :a (fn [old] (log! [:eu-old old]) (throw (ex-info "upd-boom" {}))))
+                           (assoc :d (eff :eu-never 4)))
+                       (catch :default e (obs-err e)))
+                     ;; Exception in step AFTER updater: updater side effect MUST already be logged!
+                     e-after-upd
+                     (try
+                       (-> {:a 501 :b 502}
+                           (update :a (fn [old] (log! [:eau-upd old]) (+ old 5)))
+                           (assoc :c (do (log! :eau-throw) (throw (ex-info "after-upd" {})))))
+                       (catch :default e (obs-err e)))
+                     ;; 4+ extra args: nil callee + throwing 4th arg throws arg error first
+                     e-apply-arg-throw
+                     (try
+                       (-> {:a 601 :b 602}
+                           (dissoc :b)
+                           (update :a (eff :ea4-fn nil) (eff :ea4-1 1) (eff :ea4-2 2) (eff :ea4-3 3)
+                                      (do (log! :ea4-throw) (throw (ex-info "arg4-boom" {})))))
+                       (catch :default e (obs-err e)))]
+                 {:r-eff-order r-eff-order
+                  :e-base e-base :e-meta e-meta :e-assoc e-assoc
+                  :e-nil-fn-arg-throw e-nil-fn-arg-throw :e-nil-fn-call e-nil-fn-call
+                  :e-upd-body e-upd-body :e-after-upd e-after-upd
+                  :e-apply-arg-throw e-apply-arg-throw})"#,
+        ),
+        DiffCase::new(
+            "mixed-custom-map-unchanged",
+            r#"(let [cm (CustomMap. {:a 1 :b 2} :cm)
+                     r-cm (-> cm (assoc :c 3) (dissoc :b) (update :a + 10))]
+                 {:r-cm r-cm})"#,
+        ),
+    ];
+
+    assert_differential_suite("mixed_map_edit_fusion", extra_preamble, &cases);
+
+    // Verify that fusion actually ran on this exact suite at Advanced (i.e.
+    // nothing in the preamble disabled core_protocols_intact).
+    let mut full_src = String::from(COMMON_PREAMBLE);
+    full_src.push('\n');
+    full_src.push_str(extra_preamble);
+    full_src.push('\n');
+    for case in &cases {
+        writeln!(full_src, "(run-case \"{}\" (fn [] {}))", case.id, case.body).unwrap();
+    }
+    let mut host = MacroHost::new();
+    let forms = parse(&full_src).unwrap();
+    let program = analyze_with_macros(&full_src, &forms, &mut host).unwrap();
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let adv_js = prepare_application(&program, opts).emit_js();
+    // Only the 3 intentionally unfused `update` calls remain: `r-let-eff-gap`
+    // (effectful non-adjacent base), `upd-absent-then-rem` (8-entry promotion),
+    // and `r-cm` (CustomMap). All 27+ eligible `update` calls fused!
+    let remaining_updates = adv_js.matches("rt$update(").count();
+    assert_eq!(
+        remaining_updates, 3,
+        "expected exactly 3 unfused rt$update calls in mixed_map_edit_fusion_differential, got {remaining_updates}"
+    );
+}
+
+#[test]
+fn mixed_map_edit_custom_lookup_and_redef_differential() {
+    // 0. Custom ILookup via specify! (isolated so it does not disable core_protocols elsewhere)
+    let specify_cases = vec![DiffCase::new(
+        "specify-amap-ilookup",
+        r#"(let [sp (specify! (clone {:a 5 :b 6})
+                      ILookup
+                      (-lookup ([_ k] (log! [:sp-get k]) 100))
+                      (-lookup ([_ k _] (log! [:sp-get3 k]) 100)))]
+             (-> sp (dissoc :b) (update :a + 1)))"#,
+    )];
+    assert_differential_suite("mixed_specify_ilookup", "", &specify_cases);
+    // 1. Custom ILookup on PersistentArrayMap
+    let lookup_cases = vec![DiffCase::new(
+        "extend-amap-ilookup",
+        r#"(extend-type PersistentArrayMap
+             ILookup
+             (-lookup ([this k] (log! [:ext-lookup2 k]) 777))
+             (-lookup ([this k nf] (log! [:ext-lookup3 k]) 777)))
+           (-> {:a 1 :b 2} (dissoc :b) (update :a + 1))"#,
+    )];
+    assert_differential_suite("mixed_extend_amap_ilookup", "", &lookup_cases);
+
+    // 2. Custom ILookup on nil
+    let nil_lookup_cases = vec![DiffCase::new(
+        "extend-nil-ilookup",
+        r#"(extend-protocol ILookup
+             nil
+             (-lookup ([_ k] (log! [:nil-lookup2 k]) 50))
+             (-lookup ([_ k _] (log! [:nil-lookup3 k]) 50)))
+           (-> nil (update :a + 5) (assoc :b 2))"#,
+    )];
+    assert_differential_suite("mixed_extend_nil_ilookup", "", &nil_lookup_cases);
+
+    // 3. Redefined update, get, apply, with-meta, and array-map
+    let redef_cases = vec![
+        DiffCase::new(
+            "with-redefs-update",
+            r#"(with-redefs [update (fn [m k f & args]
+                                      (log! [:redef-upd k])
+                                      (assoc m k (+ 1000 (apply f (get m k) args))))]
+                 (-> {:a 1 :b 2} (dissoc :b) (update :a + 5) (assoc :c 3)))"#,
+        ),
+        DiffCase::new(
+            "with-redefs-get",
+            r#"(with-redefs [get (fn [m k] (log! [:redef-get k]) 99)]
+                 (-> {:a 1 :b 2} (dissoc :b) (update :a inc)))"#,
+        ),
+        DiffCase::new(
+            "with-redefs-apply-3-vs-4-extra-args",
+            r#"(with-redefs [apply (fn [& _] (log! :redef-apply) :wrong)]
+                 {:small (-> {:a 1 :b 2} (dissoc :b) (update :a + 2 3 4))
+                  :large (-> {:a 1 :b 2} (dissoc :b) (update :a + 2 3 4 5))})"#,
+        ),
+        DiffCase::new(
+            "with-redefs-with-meta-and-array-map",
+            r#"{:wm (with-redefs [with-meta (fn [m md] (log! [:redef-wm md]) (assoc m :wm true))]
+                      (-> (with-meta {:a 1 :b 2} {:m 1}) (dissoc :b) (update :a inc) (assoc :c 3)))
+                :am (with-redefs [array-map (fn [& _] (log! :redef-am) {:custom 1})]
+                      (-> (array-map :a 1 :b 2) (dissoc :b) (update :a inc)))}"#,
+        ),
+    ];
+    assert_differential_suite("mixed_redefs", "", &redef_cases);
+
+    // 4. Pooled map literal mutation and shared empty {} mutation (isolated programs)
+    let pooled_src = r#"
+        (aset (.find (js/Object.values {:pa 1 :pb 2}) js/Array.isArray) 1 99)
+        (let [r (-> {:pa 1 :pb 2} (dissoc :pb) (update :pa inc))]
+          (js/console.log "__PCE_DIFF__ " (js/JSON.stringify #js ["pooled" (:pa r) (:pb r)])))"#;
+    let obs_pooled = compile_and_run_level(pooled_src, OptimizationLevel::Advanced);
+    assert_eq!(obs_pooled["pooled"], r#"["pooled",100,null]"#);
+
+    let empty_src = r#"
+        (.push (.find (js/Object.values {}) js/Array.isArray) :keep 9)
+        (let [r (-> {} (assoc :a 1) (update :keep (fnil inc 0)))]
+          (js/console.log "__PCE_DIFF__ " (js/JSON.stringify #js ["empty" (:keep r) (:a r)])))"#;
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        let obs_empty = compile_and_run_level(empty_src, level);
+        assert_eq!(obs_empty["empty"], r#"["empty",10,1]"#, "{level}");
+    }
+}
