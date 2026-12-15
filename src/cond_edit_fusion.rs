@@ -516,9 +516,33 @@ mod tests {
             "unexpected condDissocOwn:\n{js}"
         );
         assert!(
-            !js.contains("condMapElig"),
+            !js.contains("condMapElig") && !js.contains("condUpdateOwn"),
             "unexpected a private update:\n{js}"
         );
+    }
+
+    #[test]
+    fn cond_thread_never_probes_unknown_shared_or_pooled_inputs() {
+        let js = emit_advanced_readable(
+            r#"(defn edit [m p q]
+                 (let [saved (array-map :a 1)]
+                   [saved
+                    (cond-> m p (dissoc :a) q (assoc :c 1))
+                    (cond-> saved p (update :a inc) q (assoc :c 1))
+                    (cond-> {} p (assoc :b 1) q (assoc :c 1))
+                    (cond-> {:a 1} p (assoc :b 1) q (assoc :c 1))
+                    (cond-> (PersistentArrayMap. nil 1 #js [:a 1] nil)
+                      p (assoc :b 1) q (assoc :c 1))]))
+               [(edit {} true true) (edit nil false false)]"#,
+        );
+        for helper in [
+            "condMapElig",
+            "condAssocOwn",
+            "condDissocOwn",
+            "condUpdateOwn",
+        ] {
+            assert!(!js.contains(helper), "unexpected {helper}");
+        }
     }
 
     #[test]

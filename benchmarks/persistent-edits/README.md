@@ -23,6 +23,13 @@ A companion canary, `src/persistent_edits/no_edits.cljs`, contains no eligible
 edit chains so runtime slicing overhead is tracked directly in raw, gzip, and
 Brotli bytes.
 
+For conditional edits, `amap-cond-4-chain` rotates through existing maps and
+serves as a control. The mostly-taken and mostly-skipped cases construct a
+fresh input per iteration. All guards pass on seven of eight iterations or
+one of eight, respectively. The flat cases use a map literal with dynamic
+values. The nested cases use `array-map` at every level so a skipped result
+cannot expose a pooled ancestor to a later iteration.
+
 ## Commands
 
 ```sh
