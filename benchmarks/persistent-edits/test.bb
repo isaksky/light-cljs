@@ -8,9 +8,11 @@
   (try (selected-cases options) nil (catch clojure.lang.ExceptionInfo e (ex-message e))))
 
 (deftest case-selection-matches-harness
-  (testing "selects all 36 cases in harness order by default"
+  (testing "selects all 37 cases in harness order by default"
     (let [cs (selected-cases {})]
-      (is (= 36 (count cs)))
+      (is (= 37 (count cs)))
+      (is (= ["assoc-in-sibling-3-chain" "assoc-in-sibling-3-literal"]
+             (selected-cases {:cases ["assoc-in-sibling-3"]})))
       (is (= "amap-assoc-3-chain" (first cs)))
       (is (= "vec-assoc-4-transient" (last cs)))))
   (testing "exact names and hyphen-delimited prefixes"

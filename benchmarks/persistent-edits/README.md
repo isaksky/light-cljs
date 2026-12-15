@@ -4,14 +4,15 @@ Repeatable Node benchmarks for persistent collection edit chains (short and long
 against handwritten variadics, transients, and `shadow-cljs` (`light-cljs-1264`,
 `collection-edit-fusion` group).
 
-One portable ClojureScript source, `src/persistent_edits/main.cljs`, defines 36
+One portable ClojureScript source, `src/persistent_edits/main.cljs`, defines 37
 cases across:
 - **Array maps (`<= 8` entries):** 3-step and 6-step `assoc` chains, 6->10 key
   promotion, 3-key `dissoc`, mixed `assoc`/`dissoc`/`update`, single-use `let`
   chains, `cond->`, and repeated-key updates.
 - **Persistent HAMTs (64 keys):** 3-pair and 8-pair `assoc`, 4-key `dissoc`,
   and mixed `assoc`/`dissoc`/`update`.
-- **Nested maps:** sibling `assoc-in` paths (`[:a :b :x]`, `[:a :b :y]`, `[:a :b :z]`).
+- **Nested maps:** sibling `assoc-in` paths on rotating inputs and on an inline
+  literal eligible for ancestor sharing. Use `--cases assoc-in-sibling-3` for both.
 - **Persistent vectors:** 3-item (in-tail) and 8-item (crossing 32-element tail)
   `conj`, plus 4-index `assoc` across trie and tail.
 
