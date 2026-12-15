@@ -3,10 +3,11 @@
   short and long chains, handwritten variadics, and transients, compilable
   by both light-cljs and shadow-cljs (benchmarks/persistent-edits/README.md).
 
-  Every bench builds its input fixtures outside the loop, rotates across a
-  4-element JS array so base edits cannot be hoisted, and folds edited
+  Most benches build their input fixtures outside the loop, rotate across a
+  4-element JS array so base edits cannot be hoisted, and fold edited
   values and counts into a deterministic numeric checksum so results remain
-  observable across compilers and optimization levels."
+  observable across compilers and optimization levels. The literal sibling
+  case keeps its input inline so the compiler can prove its origin."
   (:require [clojure.string :as str]))
 
 ;; ---------------------------------------------------------------- data
@@ -365,6 +366,18 @@
           (recur (inc i) (+ acc (get-in r [:a :b :x]) (get-in r [:a :b :z]))))
         acc))))
 
+;; Unlike the rotating inputs above, this map and its nested children never
+;; escape before the edits. Use the same paths again to observe the result.
+(defn b-assoc-in-sibling-3-literal [n _]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [r (-> {:root {:row {:x 0 :y 0 :z 0 :w 7}}}
+                  (assoc-in [:root :row :x] i)
+                  (assoc-in [:root :row :y] (+ i 1))
+                  (assoc-in [:root :row :z] (+ i 2)))]
+        (recur (inc i) (+ acc (get-in r [:root :row :x]) (get-in r [:root :row :z]))))
+      acc)))
+
 ;; ---------------------------------------------------------------- vectors
 
 (defn b-vec-conj-3-chain [n s]
@@ -503,6 +516,7 @@
    ["hamt-dissoc-4-transient"  b-hamt-dissoc-4-transient  120000]
    ["hamt-mixed-chain"         b-hamt-mixed-chain         120000]
    ["assoc-in-sibling-3-chain" b-assoc-in-sibling-3-chain 150000]
+   ["assoc-in-sibling-3-literal" b-assoc-in-sibling-3-literal 150000]
    ["vec-conj-3-chain"         b-vec-conj-3-chain         300000]
    ["vec-conj-3-variadic"      b-vec-conj-3-variadic      300000]
    ["vec-conj-3-transient"     b-vec-conj-3-transient     300000]
