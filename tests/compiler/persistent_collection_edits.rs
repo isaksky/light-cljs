@@ -4230,3 +4230,246 @@ fn hamt_batch_mid_batch_protocol_extension_differential() {
         &self_spec_meta_case,
     );
 }
+
+#[test]
+fn hamt_batch_protocol_getters_proxy_and_reentrancy_differential() {
+    let helper_preamble = r#"
+(defn find-slot-key [m op]
+  (let [seen (atom nil)
+        px (js/Proxy. m #js {:get (fn [t prop r]
+                                    (let [v (js/Reflect.get t prop r)]
+                                      (when (and (nil? @seen) (fn? v))
+                                        (reset! seen prop))
+                                      v))})]
+    (op px)
+    @seen))
+"#;
+
+    let init_assoc_getter_case = vec![DiffCase::new(
+        "hamt-initial-instance-assoc-getter-not-consumed",
+        r#"(let [m (hamt-of 10)
+                 proto (.-prototype PersistentHashMap)
+                 slot (find-slot-key m #(assoc % :probe 1))
+                 saved (aget proto slot)
+                 reads (atom 0)
+                 _ (js/Object.defineProperty
+                     m slot
+                     #js {:configurable true
+                          :get (fn []
+                                 (let [n (swap! reads inc)]
+                                   (log! [:assoc-getter n])
+                                   (if (== n 1)
+                                     (fn [_self k v]
+                                       (log! [:custom-assoc k v])
+                                       {:intercepted true})
+                                     saved)))})
+                 res (assoc m :b 2 :c 3)]
+             (assert (= res {:intercepted true :c 3}))
+             (assert (= @reads 1))
+             (assert (= (read-log) [[:assoc-getter 1] [:custom-assoc :b 2]]))
+             {:res res :reads @reads})"#,
+    )];
+    assert_differential_suite(
+        "hamt_initial_assoc_getter",
+        helper_preamble,
+        &init_assoc_getter_case,
+    );
+
+    let mid_assoc_getter_case = vec![DiffCase::new(
+        "hamt-mid-batch-proto-assoc-getter-not-consumed",
+        r#"(let [m (hamt-of 10)
+                 proto (.-prototype PersistentHashMap)
+                 slot (find-slot-key m #(assoc % :probe 1))
+                 saved (aget proto slot)
+                 reads (atom 0)
+                 trigger (reify
+                           IHash
+                           (-hash [_]
+                             (log! :p1-hash)
+                             (js/Object.defineProperty
+                               proto slot
+                               #js {:configurable true
+                                    :get (fn []
+                                           (let [n (swap! reads inc)]
+                                             (log! [:mid-assoc-getter n])
+                                             (if (== n 1)
+                                               (fn [self k v]
+                                                 (log! [:mid-custom-assoc (count self) k v])
+                                                 (hash-map :mid-intercepted (count self)))
+                                               saved)))})
+                             4321)
+                           IEquiv
+                           (-equiv [this other] (identical? this other)))
+                 res (assoc m trigger 1 :b 2 :c 3)]
+             (assert (= res {:mid-intercepted 11 :c 3}))
+             (assert (= @reads 2))
+             (assert (= (read-log)
+                        [:p1-hash
+                         [:mid-assoc-getter 1]
+                         [:mid-custom-assoc 11 :b 2]
+                         [:mid-assoc-getter 2]]))
+             (assert (= (count m) 10))
+             {:res res :reads @reads})"#,
+    )];
+    assert_differential_suite(
+        "hamt_mid_batch_assoc_getter",
+        helper_preamble,
+        &mid_assoc_getter_case,
+    );
+
+    let imeta_getter_case = vec![DiffCase::new(
+        "hamt-initial-and-mid-batch-imeta-getters",
+        r#"(let [;; Activate IMeta dispatch path in sliced :advanced as well as full builds.
+                 m (with-meta (hamt-of 10) js/undefined)
+                 proto (.-prototype PersistentHashMap)
+                 slot (find-slot-key m #(meta %))
+                 saved (aget proto slot)
+                 reads (atom 0)
+                 _ (js/Object.defineProperty
+                     m slot
+                     #js {:configurable true
+                          :get (fn []
+                                 (let [n (swap! reads inc)]
+                                   (log! [:init-meta-getter n])
+                                   (if (== n 1)
+                                     (fn [self]
+                                       (log! [:init-custom-meta (count self)])
+                                       {:meta-intercepted true})
+                                     saved)))})
+                 boom (reify
+                        IHash
+                        (-hash [_] (log! :boom-hash) (throw (js/Error. "boom")))
+                        IEquiv
+                        (-equiv [this other] (identical? this other)))
+                 err (try (assoc m boom 1 :b 2) (catch :default e (.-message e)))
+                 _ (assert (= err "boom"))
+                 _ (assert (= @reads 0))
+                 _ (assert (= (read-log) [:boom-hash]))
+                 k1 (reify
+                      IHash
+                      (-hash [_] (log! :k1-hash) 7171)
+                      IEquiv
+                      (-equiv [this other] (identical? this other)))
+                 r1 (assoc m k1 1 :b 2 :c 3)]
+             (assert (= (meta r1) {:meta-intercepted true}))
+             (assert (= @reads 1))
+             (assert (= (read-log) [:boom-hash :k1-hash [:init-meta-getter 1] [:init-custom-meta 10]]))
+             (assert (= (count r1) 13))
+             {:r1-cnt (count r1) :r1-meta (meta r1) :reads @reads})"#,
+    )];
+    assert_differential_suite("hamt_imeta_getters", helper_preamble, &imeta_getter_case);
+
+    let mid_imeta_getter_case = vec![DiffCase::new(
+        "hamt-mid-batch-proto-imeta-getter-owned-node",
+        r#"(let [m (with-meta (hamt-of 64) js/undefined)
+                 proto (.-prototype PersistentHashMap)
+                 slot (find-slot-key m #(meta %))
+                 saved (aget proto slot)
+                 reads (atom 0)
+                 triggered (atom false)
+                 k1 (reify
+                      IHash (-hash [_] 1059)
+                      IEquiv (-equiv [this other] (identical? this other)))
+                 k2 (reify
+                      IHash
+                      (-hash [this]
+                        (when-not @triggered
+                          (reset! triggered true)
+                          (log! :p2-meta-trigger)
+                          (js/Object.defineProperty
+                            proto slot
+                            #js {:configurable true
+                                 :get (fn []
+                                        (let [n (swap! reads inc)]
+                                          (log! [:mid-meta-getter n])
+                                          (if (== n 1)
+                                            (fn [prev]
+                                              (log! [:mid-custom-meta (count prev) (get prev k1) (get prev this)])
+                                              {:mid-meta (count prev)})
+                                            saved)))})
+                        )
+                        1091)
+                      IEquiv (-equiv [this other] (identical? this other)))
+                 res (assoc m k1 :v1 k2 :v2 :p3 :v3)
+                 reads-after-assoc @reads
+                 log-after-assoc (read-log)]
+             (assert (= reads-after-assoc 2))
+             (assert (= log-after-assoc
+                        [:p2-meta-trigger
+                         [:mid-meta-getter 1]
+                         [:mid-custom-meta 65 :v1 nil]
+                         [:mid-meta-getter 2]]))
+             (assert (= (meta res) {:mid-meta 65}))
+             (assert (= (count res) 67))
+             (assert (= (count m) 64))
+             {:res-cnt (count res) :res-meta (meta res) :reads reads-after-assoc})"#,
+    )];
+    assert_differential_suite(
+        "hamt_mid_batch_imeta_getter",
+        helper_preamble,
+        &mid_imeta_getter_case,
+    );
+
+    let proxy_reent_case = vec![DiffCase::new(
+        "hamt-proxy-trap-order-and-reentrant-getter",
+        r#"(let [base (with-meta (hamt-of 12) {:tag :px})
+                 proto (.-prototype PersistentHashMap)
+                 assoc-slot (find-slot-key base #(assoc % :probe 1))
+                 meta-slot (find-slot-key base #(meta %))
+                 saved (aget proto assoc-slot)
+                 traps (atom [])
+                 k1 (reify
+                      IHash (-hash [_] (swap! traps conj :hash-k1) 8881)
+                      IEquiv (-equiv [this other] (identical? this other)))
+                 px (js/Proxy.
+                      base
+                      #js {:get (fn [t prop r]
+                                  (let [v (js/Reflect.get t prop r)
+                                        tag (cond
+                                              (== prop assoc-slot) :assoc
+                                              (== prop meta-slot) :imeta
+                                              (== v 12) :cnt
+                                              (= v {:tag :px}) :meta
+                                              :else :other)]
+                                    (swap! traps conj [:get tag])
+                                    v))
+                           :has (fn [t prop]
+                                  (swap! traps conj [:has (js/String prop)])
+                                  (js/Reflect.has t prop))
+                           :getOwnPropertyDescriptor (fn [t prop]
+                                                       (swap! traps conj [:gopd (js/String prop)])
+                                                       (js/Reflect.getOwnPropertyDescriptor t prop))
+                           :getPrototypeOf (fn [t]
+                                             (swap! traps conj [:gpo])
+                                             (js/Reflect.getPrototypeOf t))})
+                 r1 (assoc px k1 1 :p2 2 :p3 3)
+                 tlog @traps
+                 assoc-idx (.indexOf (to-array (map pr-str tlog)) "[:get :assoc]")
+                 cnt-idx (.indexOf (to-array (map pr-str tlog)) "[:get :cnt]")
+                 hash-idx (.indexOf (to-array (map pr-str tlog)) ":hash-k1")
+                 meta-idx (.indexOf (to-array (map pr-str tlog)) "[:get :meta]")
+                 _ (assert (and (>= assoc-idx 0) (< assoc-idx cnt-idx) (< cnt-idx hash-idx) (< hash-idx meta-idx)))
+                 _ (assert (not-any? #(and (vector? %) (#{:has :gopd :gpo} (first %))) tlog))
+                 ;; Reentrant assoc inside _assoc getter
+                 m2 (hamt-of 12)
+                 inner (atom nil)
+                 _ (js/Object.defineProperty
+                     m2 assoc-slot
+                     #js {:configurable true
+                          :get (fn []
+                                 (reset! inner (assoc base :x 10 :y 20 :z 30))
+                                 saved)})
+                 r2 (assoc m2 :a 1 :b 2 :c 3)]
+             (assert (= (count r1) 15))
+             (assert (= (meta r1) {:tag :px}))
+             (assert (= (count r2) 15))
+             (assert (= (count @inner) 15))
+             (assert (= (count base) 12))
+             {:r1-cnt (count r1) :r1-meta (meta r1) :r2-cnt (count r2) :inner-cnt (count @inner)})"#,
+    )];
+    assert_differential_suite(
+        "hamt_proxy_and_reentrancy",
+        helper_preamble,
+        &proxy_reent_case,
+    );
+}
