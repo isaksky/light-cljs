@@ -3512,3 +3512,36 @@ fn extend_type_disables_only_extended_mask_only_predicate() {
         "unextended IVector should still lower to isVectorSite"
     );
 }
+
+#[test]
+fn callbacks_can_extend_sequence_protocols_between_steps() {
+    // Only sliced builds can assume the core protocol tables have not escaped.
+    for (source, expected) in [
+        (
+            r#"(reduce (fn [n x]
+                      (when (= x 1) (extend-type List INext (-next [_] nil)))
+                      (inc n)) 0 (list 1 2 3))"#,
+            "1",
+        ),
+        (
+            r#"(reduce (fn [n x]
+                      (when (= x 2) (extend-type ChunkedCons INext (-next [s] (list (first s)))))
+                      (+ n x)) 0 (chunk-cons (array-chunk #js [1 2 3]) nil))"#,
+            "5",
+        ),
+        (
+            r#"(reduce (fn [n x]
+                      (when (= x 1) (extend-type ArrayChunk ICounted (-count [_] 1)))
+                      (+ n x)) 0 (chunk-cons (array-chunk #js [1 2 3]) (list 4)))"#,
+            "5",
+        ),
+        (
+            r#"(let [p (every-pred (constantly false))]
+              (extend-type List ISeq (-first [_] (constantly true)))
+              (p 1))"#,
+            "true",
+        ),
+    ] {
+        assert_eq!(json_at_every_level(source).trim(), expected, "{source}");
+    }
+}

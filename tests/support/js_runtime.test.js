@@ -6188,8 +6188,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 //    reversals, with-meta, count, peek, first, seq).
 // 2) VectorCell.copy fast path + invalidation on extend-type IWithMeta/IMeta & specify!.
 // 3) seqReduceFrom on ChunkedCons (ArrayChunk), ListCell, ConsCell + reduced + invalidation.
-// 4) smallVecTail fast paths in every, get-in, assoc-in, update-in + ISeqable invalidation.
-// 5) predicateCombination (some-fn / every-pred) array fast paths & lazy pred seqs.
+// 4) Small vectors in every, get-in, assoc-in, update-in + ISeqable invalidation.
+// 5) predicateCombination (some-fn / every-pred) and lazy predicate sequences.
 {
   const loadFresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
   // 1) Amortized O(1) PersistentQueue
@@ -6276,7 +6276,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     // ListCell & ConsCell
     assert.equal(c.reduce((a, b) => a + b, 0, c.list(1, 2, 3, 4)), 10);
     assert.equal(c.reduce((a, b) => a + b, 0, c.cons(10, c.list(1, 2))), 13);
-    // extend-type ArrayChunk ICounted invalidates chunked fast path
+    // Chunk traversal honors an extended count.
     rt.extendType(c.ArrayChunk, [
       ['ICounted', 0, null],
       ['ICounted/-count', 1, _s => 1],
@@ -6284,7 +6284,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const ch2 = c.chunkCons(c.arrayChunk([10, 20, 30]), null);
     assert.equal(c.reduce((a, b) => a + b, 0, ch2), 10);
   }
-  // 4) smallVecTail in every, getIn, assocIn, updateIn + ISeqable invalidation
+  // 4) Small vectors in every, getIn, assocIn, updateIn + ISeqable invalidation
   {
     const rt = loadFresh(), c = rt.core;
     assert.equal(c.every(x => x > 0, c.vector()), true);
@@ -6297,7 +6297,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(c.getIn(nested, c.vector('a', 'missing'), 'nf'), 'nf');
     assert.equal(c.getIn(c.assocIn(nested, c.vector('a', 'c'), 20), c.vector('a', 'c')), 20);
     assert.equal(c.getIn(c.updateIn(nested, c.vector('a', 'b'), (x, y) => x + y, 5), c.vector('a', 'b')), 15);
-    // extend-type PersistentVector ISeqable invalidates smallVecTail
+    // An extended vector must use the replacement sequence.
     rt.extendType(c.PersistentVector, [
       ['ISeqable', 0, null],
       ['ISeqable/-seq', 1, _s => c.list('a', 'b')],
@@ -6323,7 +6323,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const ep4 = c.everyPred(x => x > 0, x => x < 10, x => x !== 5, x => x % 2 === 0);
     assert.equal(ep4.call(null, 2, 4, 6, 8), true);
     assert.equal(ep4.call(null, 2, 4, 5, 8), false);
-    // extend-type IndexedSeq ISeqable invalidates predicateConstructor array snapshot
+    // An extended predicate tail must retain its sequence behavior.
     rt.extendType(c.IndexedSeq, [
       ['ISeqable', 0, null],
       ['ISeqable/-seq', 1, _s => c.list(x => x === 99)],
@@ -6384,4 +6384,95 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(c.first(c.vector(1, 2, 3)), 'override');
   }
   console.log('re_frame_200k_fast_paths_and_invalidations');
+}
+
+// A callback can change dispatch for the very next step of a traversal.
+{
+  const fresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  for (const kind of ['List', 'Cons', 'ChunkedCons']) {
+    const rt = fresh(), c = rt.core;
+    const xs = kind === 'List' ? c.list(1, 2, 3) : kind === 'Cons' ? c.cons(1, c.list(2, 3))
+      : c.chunkCons(c.arrayChunk([0, 1, 2, 3], 1), c.list(4));
+    const seen = [];
+    const stop = kind === 'ChunkedCons' ? 2 : 1;
+    const sum = c.reduce((a, x) => {
+      seen.push(x);
+      if (x === stop) rt.extendType(c[kind], [
+        ['INext', 0, null], ['INext/-next', 1, s => { assert.equal(c.first(s), stop); return null; }]
+      ]);
+      return a + x;
+    }, 0, xs);
+    assert.deepEqual(seen, stop === 1 ? [1] : [1, 2], kind);
+    assert.equal(sum, stop === 1 ? 1 : 3);
+  }
+  {
+    const rt = fresh(), c = rt.core;
+    const xs = c.chunkCons(c.arrayChunk([1, 2, 3]), c.list(4));
+    assert.equal(c.reduce((a, x) => {
+      if (x === 1) rt.extendType(c.ArrayChunk, [['ICounted', 0, null], ['ICounted/-count', 1, () => 1]]);
+      return a + x;
+    }, 0, xs), 5);
+  }
+  {
+    const rt = fresh(), c = rt.core;
+    const pred = Object.defineProperty(() => true, 'call', {get() { throw Error('unused predicate'); }});
+    assert.equal(c.every(pred, c.vector()), true);
+    assert.equal(c.every(pred, null), true);
+  }
+  for (const op of ['every', 'map1', 'map2', 'map3']) {
+    const rt = fresh(), c = rt.core, events = [];
+    const f = Object.defineProperty(() => true, 'call', {get() {
+      events.push('call');
+      return (_, ...xs) => { events.push(xs); return true; };
+    }});
+    rt.extendType(c.List, [['ISeq', 0, null], ['ISeq/-first', 1, s => {
+      events.push('first'); return s.first$LKEY;
+    }]]);
+    const args = [1, 2, 3].slice(0, op === 'every' ? 1 : Number(op[3]));
+    const lists = args.map(x => c.list(x));
+    if (op === 'every') assert.equal(c.every(f, ...lists), true);
+    else {
+      const mapped = c.mapSeq(f, ...lists);
+      assert.deepEqual(events, []);
+      assert.equal(c.first(mapped), true);
+    }
+    assert.deepEqual(events, ['call', ...args.map(() => 'first'), args], op);
+  }
+  {
+    const rt = fresh(), c = rt.core;
+    const pred = c.everyPred(() => false);
+    rt.extendType(c.List, [['ISeq', 0, null], ['ISeq/-first', 1, () => () => true]]);
+    assert.equal(pred(1), true);
+    assert.equal(c.everyPred(() => false)(1), true);
+  }
+  for (const arity of [2, 4]) {
+    const rt = fresh(), c = rt.core, seen = [];
+    const p = x => {
+      seen.push(x);
+      if (x === 1) rt.extendType(arity === 2 ? c.List : c.Cons, [
+        ['INext', 0, null], ['INext/-next', 1, () => null]
+      ]);
+      return false;
+    };
+    const some = c.someFn(p, ...Array(arity - 1).fill(() => true));
+    assert.equal(some(1, 2, 3, 4), null);
+    assert.deepEqual(seen, [1, 2, 3, 4]);
+  }
+}
+
+// Reading .call can itself replace the chunk's indexed lookup. Each lookup
+// must follow the getter and precede the corresponding invocation.
+{
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const c = rt.core, events = [];
+  const chunk = c.arrayChunk([1, 2]), xs = c.chunkCons(chunk, null);
+  const f = Object.defineProperty(() => 0, 'call', {get() {
+    events.push('get');
+    rt.extendInstance(chunk, [['IIndexed', 0, null], ['IIndexed/-nth', 2, (_, i) => {
+      events.push(['nth', i]); return i + 10;
+    }]], true);
+    return (_, x) => { events.push(['invoke', x]); return x; };
+  }});
+  assert.equal(c.first(c.mapSeq(f, xs)), 10);
+  assert.deepEqual(events, ['get', ['nth', 0], ['invoke', 10], 'get', ['nth', 1], ['invoke', 11]]);
 }

@@ -957,17 +957,17 @@
   // any `IMeta` extension on `Object`/`Object.prototype` or a runtime
   // class/value or any explicit `undefined` metadata write.
   // Updated via `patchDeclaration` so declaration transactions undo/redo cleanly.
-  const hostExt = {p0: 0, p1: 0, fn: false, seq: false, imeta: runtimeKey.slice(1) === "LKEY" ? {on: false, seq: false, chunk: false, wm: false} : (() => { const k = globalThis[Symbol.for("light-cljs.runtime-keys")], m = k.imeta || (k.imeta = {}); return m[runtimeKey] || (m[runtimeKey] = {on: false, seq: false, chunk: false, wm: false}); })()};
+  const hostExt = {p0: 0, p1: 0, fn: false, seq: false, imeta: runtimeKey.slice(1) === "LKEY" ? {on: false, seq: false, wm: false} : (() => { const k = globalThis[Symbol.for("light-cljs.runtime-keys")], m = k.imeta || (k.imeta = {}); return m[runtimeKey] || (m[runtimeKey] = {on: false, seq: false, wm: false}); })()};
   //@unit hostExt.core effect: core when: hostExt requires: hostExt
   // Non-sliced builds expose the `core` protocol objects directly, so code may
   // assign host properties onto them without `extend-type` (light-cljs-251).
-  hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.chunk = hostExt.imeta.wm = true;
+  hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;
   //@unit hostExtEscaped
   // Marker unit kept at `:advanced` when a `hostExt`-tracked core protocol
   // escapes as a value (`escaped_dispatcher` in src/emitter.rs).
   const hostExtEscaped = null;
   //@unit hostExtEscaped.on effect: hostExtEscaped when: hostExt requires: hostExt
-  hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.chunk = hostExt.imeta.wm = true;
+  hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;
   //@unit hostExtSeqEscaped
   // Marker unit kept at `:advanced` when a sequence or reduce core dispatcher
   // escapes as a value (`escaped_dispatcher` in src/emitter.rs).
@@ -3114,34 +3114,14 @@
     }
     return init;
   }
-  //@unit seqReduceFrom requires: first, fixedFn2, hostExt, isReduced, next, ownSeqs, reducedValue,
-  //@ seq, slotFirst
-  function seqReduceFrom(cur, rf, init) {
+  //@unit seqReduceFrom requires: first, fixedFn2, isReduced, next, reducedValue
+  // The tail walk of `seqReduce` from an already-obtained seq `current`,
+  // without calling `seq` on it again (light-cljs-1081).
+  function seqReduceFrom(current, rf, init) {
     const step = fixedFn2(rf);
-    while (cur != null) {
-      if (slotFirst.on && !ownSeqs.on && !hostExt.seq && !hostExt.imeta.seq) {
-        const k = cur.cljs$lang$kind$$LKEY;
-        if (k === 17 && !hostExt.imeta.chunk && !(hostExt.p0 & 18)) {
-          const c = cur.chunk$LKEY;
-          if (c != null && c.cljs$lang$kind$$LKEY === 18 && c.arr$LKEY != null && c.step$LKEY === null && typeof c.off$LKEY === "number" && c.end$LKEY > c.off$LKEY) {
-            for (let a = c.arr$LKEY, i = c.off$LKEY, e = c.end$LKEY; i < e; i++) {
-              init = step ? step(init, a[i]) : rf.call(null, init, a[i]);
-              if (isReduced(init)) return reducedValue(init);
-            }
-            cur = cur.more$LKEY;
-            if (cur != null) cur = seq(cur);
-            continue;
-          }
-        } else if ((k === 12 && cur.count$LKEY !== undefined) || (k === 14 && cur.cell$LKEY !== undefined)) {
-          init = step ? step(init, cur.first$LKEY) : rf.call(null, init, cur.first$LKEY);
-          if (isReduced(init)) return reducedValue(init);
-          cur = k === 12 ? (cur.count$LKEY === 1 ? null : cur.rest$LKEY) : (cur.rest$LKEY != null ? seq(cur.rest$LKEY) : null);
-          continue;
-        }
-      }
-      init = step ? step(init, first(cur)) : rf.call(null, init, first(cur));
+    for (; current != null; current = next(current)) {
+      init = step ? step(init, first(current)) : rf.call(null, init, first(current));
       if (isReduced(init)) return reducedValue(init);
-      cur = next(cur);
     }
     return init;
   }
@@ -8739,9 +8719,9 @@
   // what `:advanced` output calls for a core operation of a fixed arity
   // where only the runtime's classes, the program's types and `reify`
   // values can hold a core protocol's keyed slot, all of them values with a
-  // keyed kind (`ProgramFacts::core_slots_runtime_only`). Each reads the
-  // receiver's keyed slot once, fast-paths `nil`, and calls the `*Of`
-  // fallback directly without re-entering the arity/slot-first wrapper.
+  // keyed kind (`ProgramFacts::core_slots_runtime_only`). Use the keyed slot when
+  // present and defer to the operation otherwise. In particular, `seq`
+  // checks the empty list for overrides, including across runtime copies.
   //@unit countSite requires: count
   const countSite = v => v == null ? 0 : v.cljs$core$ICounted$_count$arity$1$LKEY ? v.cljs$core$ICounted$_count$arity$1$LKEY(v) : count(v);
   //@unit nthSite requires: nth
@@ -8765,11 +8745,13 @@
   //@unit nextSite requires: next
   const nextSite = v => v == null ? null : v.cljs$core$INext$_next$arity$1$LKEY ? v.cljs$core$INext$_next$arity$1$LKEY(v) : next(v);
   //@unit seqSite requires: emptyList, seq
-  const seqSite = (e => v => v == null || v === e ? null : v.cljs$core$ISeqable$_seq$arity$1$LKEY ? v.cljs$core$ISeqable$_seq$arity$1$LKEY(v) : seq(v))(emptyList);
+  const seqSite = (empty => value => value != null && value !== empty && value.cljs$core$ISeqable$_seq$arity$1$LKEY
+    ? value.cljs$core$ISeqable$_seq$arity$1$LKEY(value) : seq(value))(emptyList);
   //@unit peekSite requires: peek
   const peekSite = v => v == null ? null : v.cljs$core$IStack$_peek$arity$1$LKEY ? v.cljs$core$IStack$_peek$arity$1$LKEY(v) : peek(v);
   //@unit conjSite requires: conj
-  const conjSite = (c, x) => c != null && c.cljs$core$ICollection$_conj$arity$2$LKEY ? c.cljs$core$ICollection$_conj$arity$2$LKEY(c, x) : conj(c, x);
+  const conjSite = (coll, item) => coll != null && coll.cljs$core$ICollection$_conj$arity$2$LKEY
+    ? coll.cljs$core$ICollection$_conj$arity$2$LKEY(coll, item) : conj(coll, item);
   //@unit assocSite requires: assoc
   const assocSite = (value, key, item) => value != null && value.cljs$core$IAssociative$_assoc$arity$3$LKEY
     ? value.cljs$core$IAssociative$_assoc$arity$3$LKEY(value, key, item) : assoc(value, key, item);
@@ -8901,14 +8883,9 @@
   protocolHooks.count = count;
   protocolHooks.has = contains;
 
-  //@unit smallVecTail requires: hostExt, ownSeqs, slotFirst
-  const smallVecTail = v => slotFirst.on && !ownSeqs.on && !hostExt.seq && !hostExt.imeta.seq && v != null && v.cljs$lang$kind$$LKEY === 1
-    && v.cnt$LKEY <= 32 && v.tail$LKEY !== undefined && !v.callerTail$LKEY ? v.tail$LKEY : null;
-  //@unit every requires: first, fixedFn1, next, seq, smallVecTail, truth
-  function every(pred, value) {
-    const p1 = fixedFn1(pred), a = smallVecTail(value);
-    if (a !== null) { for (let i = 0, n = value.cnt$LKEY; i < n; i++) if (!truth(p1 ? p1(a[i]) : pred.call(null, a[i]))) return false; return true; }
-    for (let c = seq(value); c !== null; c = next(c)) if (!truth(p1 ? p1(first(c)) : pred.call(null, first(c)))) return false;
+  //@unit every requires: first, next, seq, truth
+  function every(predicate, value) {
+    for (let current = seq(value); current !== null; current = next(current)) if (!truth(predicate.call(null, first(current)))) return false;
     return true;
   }
   //@unit find requires: arrayIndex, collectionEntryIndex, contains, get, hash, hashNodeFind,
@@ -8945,45 +8922,41 @@
     return mapEntry(key, get(value, key));
   }
 
-  //@unit getIn requires: first, get, invalidArity, missing, next, seq, smallVecTail
+  //@unit getIn requires: first, get, invalidArity, missing, next, seq
   function getIn(value, keys, notFound) {
-    const fb = arguments.length === 3;
-    if (arguments.length !== 2 && !fb) return invalidArity(arguments.length);
-    const a = smallVecTail(keys);
-    if (a !== null) {
-      for (let i = 0, n = keys.cnt$LKEY; i < n; i++) { value = fb ? get(value, a[i], missing) : get(value, a[i]); if (fb && value === missing) return notFound; }
-      return value;
+    if (arguments.length !== 2 && arguments.length !== 3) return invalidArity(arguments.length);
+    const fallback = arguments.length === 3;
+    for (let path = seq(keys); path !== null; path = next(path)) {
+      value = fallback ? get(value, first(path), missing) : get(value, first(path));
+      if (value === missing) return notFound;
     }
-    for (let p = seq(keys); p !== null; p = next(p)) { value = fb ? get(value, first(p), missing) : get(value, first(p)); if (value === missing) return notFound; }
     return value;
   }
-  //@unit assocIn requires: assoc, first, get, next, seq, smallVecTail
+  //@unit assocIn requires: assoc, first, get, next, seq
   function assocIn(value, path, item) {
-    const a = smallVecTail(path);
-    return a !== null && path.cnt$LKEY > 0 ? assocInVec(value, a, 0, path.cnt$LKEY, item) : assocInSeq(value, seq(path), item);
+    return assocInSeq(value, seq(path), item);
   }
-  function assocInVec(v, a, i, n, item) { const k = a[i]; return assoc(v, k, i + 1 < n ? assocInVec(get(v, k), a, i + 1, n, item) : item); }
-  function assocInSeq(v, c, item) { const k = first(c), m = next(c); return assoc(v, k, m == null ? item : assocInSeq(get(v, k), seq(m), item)); }
-  //@unit updateIn requires: apply, assoc, first, fnRest, get, next, seq, smallVecTail, updatePath
+  function assocInSeq(value, current, item) {
+    const key = first(current), more = next(current);
+    return assoc(value, key, more == null ? item : assocInSeq(get(value, key), seq(more), item));
+  }
+  //@unit updateIn requires: apply, assoc, first, fnRest, get, next, seq, updatePath
   function updateIn(value, path, fn, a, b, c) {
     const argc = arguments.length;
-    if (argc >= 3 && argc <= 6) {
-      const t = smallVecTail(path);
-      return t !== null && path.cnt$LKEY > 0 ? updateInVec(value, t, 0, path.cnt$LKEY, fn, a, b, c, argc) : updateInSeq(value, seq(path), fn, a, b, c, argc);
-    }
+    if (argc >= 3 && argc <= 6) return updateInSeq(value, seq(path), fn, a, b, c, argc);
     const args = [];
     for (let i = 3; i < argc; i++) args.push(arguments[i]);
     return updatePath(value, path, old => apply(fn, old, a, b, c, fnRest(args, 3)));
   }
-  function updateInVec(v, arr, i, n, fn, a, b, c, argc) {
-    const k = arr[i], old = get(v, k);
-    return assoc(v, k, i + 1 < n ? updateInVec(old, arr, i + 1, n, fn, a, b, c, argc)
-      : argc === 3 ? fn.call(null, old) : argc === 4 ? fn.call(null, old, a) : argc === 5 ? fn.call(null, old, a, b) : fn.call(null, old, a, b, c));
-  }
-  function updateInSeq(v, cur, fn, a, b, c, argc) {
-    const k = first(cur), m = next(cur), old = get(v, k);
-    return assoc(v, k, m != null ? updateInSeq(old, seq(m), fn, a, b, c, argc)
-      : argc === 3 ? fn.call(null, old) : argc === 4 ? fn.call(null, old, a) : argc === 5 ? fn.call(null, old, a, b) : fn.call(null, old, a, b, c));
+  function updateInSeq(value, current, fn, a, b, c, argc) {
+    const key = first(current), more = next(current), old = get(value, key);
+    if (more != null) return assoc(value, key, updateInSeq(old, seq(more), fn, a, b, c, argc));
+    let nextVal;
+    if (argc === 3) nextVal = fn.call(null, old);
+    else if (argc === 4) nextVal = fn.call(null, old, a);
+    else if (argc === 5) nextVal = fn.call(null, old, a, b);
+    else nextVal = fn.call(null, old, a, b, c);
+    return assoc(value, key, nextVal);
   }
   //@unit updatePath requires: assoc, first, get, next, seq
   function updatePath(value, path, updateLeaf) {
@@ -12143,7 +12116,7 @@
   //@unit slotWrites.hostExt effect: slotWrites when: hostExt requires: hostExt
   // A program that writes a core protocol member by name may also overwrite
   // seq/print/predicate/meta slots directly without going through `extend-type`.
-  hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.chunk = hostExt.imeta.wm = true;
+  hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;
   //@unit declarationReceiver compile-time requires: demandProtocol
   function declarationReceiver(value) { demandProtocol("Object", value); return value; }
   //@unit patchDeclaration mutator
@@ -14351,14 +14324,10 @@
   function markCoreTarget(t, methods, patch) {
     let k = t?.cljs$lang$kind$$LKEY, o = t === Object.prototype, coreExt = isCoreExtension(methods);
     if ((o || k !== undefined && (tabledKind(k) || !hostExt.seq && (k === 31 || k === 32))) && coreExt) fieldComparisons.on = false;
-    if ((o || k === 17 || k === 18) && coreExt) {
-      if (patch) { if (!hostExt.imeta.chunk) patch(hostExt.imeta, "chunk", {value: true, writable: true, configurable: true, enumerable: true}); }
-      else hostExt.imeta.chunk = true;
-    }
     if (o || t === String.prototype || t === Number.prototype || t === Boolean.prototype || t === Symbol.prototype || t === BigInt.prototype) {
       let set = (x, p, v) => patch ? patch(x, p, {value: v, writable: true, configurable: true, enumerable: true}) : (x[p] = v);
       for (let [p, v] of [["p0", -1], ["p1", -1], ["fn", true], ["seq", true]]) set(hostExt, p, v);
-      if (o) for (let p of ["on", "seq", "chunk", "wm"]) if (!patch || !hostExt.imeta[p]) set(hostExt.imeta, p, true);
+      if (o) for (let p of ["on", "seq", "wm"]) if (!patch || !hostExt.imeta[p]) set(hostExt.imeta, p, true);
     }
     return o || t != null && k < 64;
   }
@@ -15292,10 +15261,11 @@
     const vec = slice.vec$LKEY, end = slice.base$LKEY + slice.arr$LKEY.length;
     return end < count(vec) ? new ChunkedSeqCell(vectorChunk(vec, end), 0, vec, end) : emptyList;
   }
-  //@unit chunkStore requires: chunkOf, hostExt, protocolHooks, slotFirst
-  function chunkStore(chunk) {
-    return !protocolHooks.programMethod || (slotFirst.on && !hostExt.imeta.chunk && !(hostExt.p0 & 18)) ? chunkOf(chunk) : undefined;
-  }
+  //@unit chunkStore requires: chunkOf, protocolHooks
+  // A runtime chunk's store where no protocol implementation exists, which
+  // then gives the items and count that `nth` and `count` give; else
+  // undefined (light-cljs-237).
+  function chunkStore(chunk) { return protocolHooks.programMethod ? undefined : chunkOf(chunk); }
   //@unit chunkItem requires: nth
   // Item `i` of a chunk, below its count: from `store`, its `chunkStore`.
   function chunkItem(chunk, store, i) { return store === undefined ? nth(chunk, i) : store.step$LKEY !== null ? store.first$LKEY + i * store.step$LKEY : store.arr$LKEY[store.off$LKEY + i]; }
@@ -15460,22 +15430,19 @@
     return lazySequence(() => {
       const s = seq(coll);
       if (s === null) return null;
-      const f1 = fixedFn1(fn);
       if (isChunkedSeq(s)) {
-        const ch = chunkFirst(s), st = chunkStore(ch), sz = st !== undefined ? st.end$LKEY - st.off$LKEY : count(ch), out = new Array(sz);
-        if (st !== undefined && st.step$LKEY === null) for (let a = st.arr$LKEY, o = st.off$LKEY, i = 0; i < sz; i++) out[i] = f1 ? f1(a[o + i]) : fn.call(null, a[o + i]);
-        else for (let i = 0; i < sz; i++) out[i] = f1 ? f1(chunkItem(ch, st, i)) : fn.call(null, chunkItem(ch, st, i));
-        return chunkCons(arrayChunk(out), mapSeq1(fn, chunkRest(s)));
+        const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), items = [];
+        for (let i = 0; i < size; i++) items.push(fn.call(null, chunkItem(chunk, store, i)));
+        return chunkCons(arrayChunk(items), mapSeq1(fn, chunkRest(s)));
       }
-      return cons(f1 ? f1(first(s)) : fn.call(null, first(s)), mapSeq1(fn, rest(s)));
+      return cons(fn.call(null, first(s)), mapSeq1(fn, rest(s)));
     });
   }
   function mapSeq2(fn, c1, c2) {
     return lazySequence(() => {
       const s1 = seq(c1), s2 = seq(c2);
       if (s1 === null || s2 === null) return null;
-      const f2 = fixedFn2(fn);
-      return cons(f2 ? f2(first(s1), first(s2)) : fn.call(null, first(s1), first(s2)), mapSeq2(fn, rest(s1), rest(s2)));
+      return cons(fn.call(null, first(s1), first(s2)), mapSeq2(fn, rest(s1), rest(s2)));
     });
   }
   //@unit mapManySteps requires: cons, every, first, lazySequence, mapSeq, rest, seq
@@ -15492,10 +15459,9 @@
       const s = seq(coll), at = index;
       if (s !== null) {
         if (isChunkedSeq(s)) {
-          const chunk = chunkFirst(s), st = chunkStore(chunk), sz = st !== undefined ? st.end$LKEY - st.off$LKEY : count(chunk), values = [];
-          if (st !== undefined && st.step$LKEY === null) for (let a = st.arr$LKEY, o = st.off$LKEY, i = 0; i < sz; i++) { const v = indexed ? fn.call(null, at + i, a[o + i]) : fn.call(null, a[o + i]); if (!keepOnly || v != null) values.push(v); }
-          else for (let i = 0; i < sz; i++) { const v = indexed ? fn.call(null, at + i, chunkItem(chunk, st, i)) : fn.call(null, chunkItem(chunk, st, i)); if (!keepOnly || v != null) values.push(v); }
-          return chunkCons(arrayChunk(values), indexedSequence(fn, chunkRest(s), at + sz, keepOnly, indexed));
+          const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
+          for (let i = 0; i < size; i++) { const value = indexed ? fn.call(null, at + i, chunkItem(chunk, store, i)) : fn.call(null, chunkItem(chunk, store, i)); if (!keepOnly || value != null) values.push(value); }
+          return chunkCons(arrayChunk(values), indexedSequence(fn, chunkRest(s), at + size, keepOnly, indexed));
         }
         const value = indexed ? fn.call(null, at, first(s)) : fn.call(null, first(s)), tail = rest(s);
         if (!keepOnly || value != null) return cons(value, indexedSequence(fn, tail, at + 1, keepOnly, indexed));
@@ -15536,9 +15502,8 @@
       const s = seq(coll);
       if (s !== null) {
         if (isChunkedSeq(s)) {
-          const ch = chunkFirst(s), st = chunkStore(ch), values = [];
-          if (st !== undefined && st.step$LKEY === null) for (let a = st.arr$LKEY, i = st.off$LKEY, e = st.end$LKEY; i < e; i++) { if (truth(pred.call(null, a[i]))) values.push(a[i]); }
-          else for (let i = 0, sz = st !== undefined ? st.end$LKEY - st.off$LKEY : count(ch); i < sz; i++) { const v = chunkItem(ch, st, i); if (truth(pred.call(null, v))) values.push(v); }
+          const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
+          for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(pred.call(null, v))) values.push(v); }
           return chunkCons(arrayChunk(values), filterSeqChunked(pred, chunkRest(s)));
         }
         const value = first(s), tail = rest(s);
@@ -15572,9 +15537,8 @@
       const s = seq(coll);
       if (s !== null) {
         if (isChunkedSeq(s)) {
-          const ch = chunkFirst(s), st = chunkStore(ch), values = [];
-          if (st !== undefined && st.step$LKEY === null) for (let a = st.arr$LKEY, i = st.off$LKEY, e = st.end$LKEY; i < e; i++) { if (truth(pred.call(null, a[i]))) values.push(a[i]); }
-          else for (let i = 0, sz = st !== undefined ? st.end$LKEY - st.off$LKEY : count(ch); i < sz; i++) { const v = chunkItem(ch, st, i); if (truth(pred.call(null, v))) values.push(v); }
+          const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
+          for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(pred.call(null, v))) values.push(v); }
           return chunkCons(arrayChunk(values), filter(pred, chunkRest(s)));
         }
         const value = first(s), tail = rest(s);
@@ -15910,54 +15874,55 @@
   function constantly(x) { return callable2(() => x, () => x, () => x, () => x); }
   //@unit predicateCombination requires: callable, first, next, seq, truth
   function predicateCombination(predicates, small, existential) {
-    const arr = Array.isArray(predicates);
+    // The first three arguments visit each predicate in turn. CLJS's 1-3
+    // predicate variants then visit each tail argument; the 4+ variant instead
+    // traverses that tail once per predicate. Neither tail is materialized.
     const fixed = args => {
       if (!args.length) return existential ? null : true;
-      let r = null;
-      if (arr) {
-        for (let i = 0; i < predicates.length; i++) { const p = predicates[i]; for (let j = 0; j < args.length; j++) { r = p.call(null, args[j]); if (truth(r) === existential) return existential ? r : false; } }
-      } else {
-        for (let ps = seq(predicates); ps !== null; ps = next(ps)) { const p = first(ps); for (let j = 0; j < args.length; j++) { r = p.call(null, args[j]); if (truth(r) === existential) return existential ? r : false; } }
+      let result = null;
+      for (let ps = seq(predicates); ps !== null; ps = next(ps)) {
+        const predicate = first(ps);
+        for (const arg of args) {
+          result = predicate.call(null, arg);
+          if (truth(result) === existential) return existential ? result : false;
+        }
       }
-      return existential ? small ? r : null : true;
+      // Fixed-arity some-fn with 1-3 predicates returns the final false/nil
+      // value; its variadic and 4+ predicate variants use some, returning nil.
+      return existential ? small ? result : null : true;
     };
-    const c1 = arr ? x => {
-      let r = null;
-      for (let i = 0; i < predicates.length; i++) { r = predicates[i].call(null, x); if (truth(r) === existential) return existential ? r : false; }
-      return existential ? small ? r : null : true;
-    } : x => fixed([x]);
     const tail = args => {
       if (small) {
         for (let xs = seq(args); xs !== null; xs = next(xs)) {
-          const v = first(xs);
-          if (arr) { for (let i = 0; i < predicates.length; i++) { const r = predicates[i].call(null, v); if (truth(r) === existential) return existential ? r : false; } }
-          else for (let ps = seq(predicates); ps !== null; ps = next(ps)) { const r = first(ps).call(null, v); if (truth(r) === existential) return existential ? r : false; }
+          const value = first(xs);
+          for (let ps = seq(predicates); ps !== null; ps = next(ps)) {
+            const result = first(ps).call(null, value);
+            if (truth(result) === existential) return existential ? result : false;
+          }
         }
-      } else if (arr) {
-        for (let i = 0; i < predicates.length; i++) { const p = predicates[i]; for (let xs = seq(args); xs !== null; xs = next(xs)) { const r = p.call(null, first(xs)); if (truth(r) === existential) return existential ? r : false; } }
       } else {
-        for (let ps = seq(predicates); ps !== null; ps = next(ps)) { const p = first(ps); for (let xs = seq(args); xs !== null; xs = next(xs)) { const r = p.call(null, first(xs)); if (truth(r) === existential) return existential ? r : false; } }
+        for (let ps = seq(predicates); ps !== null; ps = next(ps)) {
+          const predicate = first(ps);
+          for (let xs = seq(args); xs !== null; xs = next(xs)) {
+            const result = predicate.call(null, first(xs));
+            if (truth(result) === existential) return existential ? result : false;
+          }
+        }
       }
       return existential ? null : true;
     };
-    return callable(3, {0: () => existential ? null : true, 1: c1, 2: (x, y) => fixed([x, y]), 3: (x, y, z) => fixed([x, y, z])},
-      (x, y, z, args) => { const r = fixed([x, y, z]); return truth(r) === existential ? r : tail(args); });
-  }
-  //@unit predicateConstructor requires: callable, cons, hostExt, ownSeqs, predicateCombination,
-  //@ slotFirst
-  function predicateConstructor(existential) {
-    return callable(3, {
-      1: p => predicateCombination([p], true, existential),
-      2: (p, q) => predicateCombination([p, q], true, existential),
-      3: (p, q, r) => predicateCombination([p, q, r], true, existential)
-    }, (p, q, r, ps) => {
-      if (slotFirst.on && !ownSeqs.on && !hostExt.seq && !hostExt.imeta.seq && (ps == null || (ps.cljs$lang$kind$$LKEY === 5 && Array.isArray(ps.arr$LKEY)))) {
-        const list = [p, q, r];
-        if (ps != null) for (let a = ps.arr$LKEY, i = ps.i$LKEY; i < a.length; i++) list.push(a[i]);
-        return predicateCombination(list, false, existential);
-      }
-      return predicateCombination(cons(p, cons(q, cons(r, ps))), false, existential);
+    return callable(3, {0: () => existential ? null : true, 1: x => fixed([x]),
+      2: (x, y) => fixed([x, y]), 3: (x, y, z) => fixed([x, y, z])},
+    (x, y, z, args) => {
+      const result = fixed([x, y, z]);
+      return truth(result) === existential ? result : tail(args);
     });
+  }
+  //@unit predicateConstructor requires: callable, cons, listFromArray, predicateCombination
+  function predicateConstructor(existential) {
+    const build = (...ps) => predicateCombination(listFromArray(ps), true, existential);
+    return callable(3, {1: p => build(p), 2: (p, q) => build(p, q), 3: (p, q, r) => build(p, q, r)},
+      (p, q, r, ps) => predicateCombination(cons(p, cons(q, cons(r, ps))), false, existential));
   }
   //@unit someFn requires: predicateConstructor
   const someFn = predicateConstructor(true), everyPred = predicateConstructor(false);
