@@ -5783,7 +5783,7 @@
   // IComparable ICloneable IIterable IDrop, and the marker IFind: the
   // protocols its native tests (`builtinCoreImplementation`) answer.
   builtinType(PersistentVectorValue, vectorPrototype);
-  Object.defineProperty(PersistentVectorValue.prototype, "cljs$lang$kind$$LKEY", {value: kinds.vector, enumerable: true});
+  PersistentVectorValue.prototype.cljs$lang$kind$$LKEY = kinds.vector;
   PersistentVectorValue.prototype.cljs$lang$protocol_mask$partition0$$LKEY = -1979817185;
   PersistentVectorValue.prototype.cljs$lang$protocol_mask$partition1$$LKEY = 403460;
   PersistentVectorValue.prototype.cljs$core$IFind$$LKEY = protocolSentinel;
@@ -6653,7 +6653,7 @@
   // `directMethod`) do not take them for a program's implementation, so those
   // layers answer as before and never call a slot that serves them.
   const builtinSlots = {has: method => method != null && method.builtin$LKEY !== undefined};
-  function builtinSlot(method) { Object.defineProperty(method, "builtin$LKEY", {value: true}); return method; }
+  function builtinSlot(method, tag = true) { Object.defineProperty(method, "builtin$LKEY", {value: tag}); return method; }
   // A persistent vector's protocol methods are slots of its prototype
   // (docs/value-layout.md, section 3), each a unit kept with the operation
   // that reads it. A slot is complete for every value with the prototype: it
@@ -6693,9 +6693,13 @@
   });
   PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = kindHooks.vecConj;
   //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conj
-  //@ requires: conjRest, hostExt, kindHooks, slotFirst, VectorCell, vectorPushFull,
-  //@ vectorTailOffset, viewTrie
+  //@ requires: conjRest, fnCall, hostExt, kindHooks, slotFirst, VectorCell, vectorPrototype,
+  //@ vectorPushFull, vectorTailOffset, viewTrie
+  // Resolve call once before storage, even for Proxy receivers.
   kindHooks.vecConjBatch = (get => function (c, n, x, y, z, args, k, fn) {
+    const call = fn.call;
+    if (call !== fnCall || !slotFirst.on || hostExt.imeta.on)
+      return conjRest(n, Reflect.apply(call, fn, [c, c, x]), y, z, args);
     const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c, d = n - 1;
     const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY, off = cnt - vectorTailOffset(cnt);
     let r;
@@ -6703,9 +6707,14 @@
       const l = tail.length, fit = (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && off + d <= 32;
       const a = new Array(fit ? l + d : l + 1), p = VectorCell.prototype;
       for (let i = 0; i < l; i++) a[i] = tail[i];
-      if (fit && slotFirst.on && !hostExt.imeta.on
-        && (get ? !get.call(p, k) : "value" in (Object.getOwnPropertyDescriptor(p, k) ?? {})) && p[k] === fn
-        && !("sub$LKEY" in p) && !("meta$LKEY" in p)) {
+      // Construction and subsequent dispatch must both be inert.
+      if (fit && slotFirst.on && !hostExt.imeta.on && get
+        && Object.getPrototypeOf(p) === vectorPrototype
+        && !("sub$LKEY" in p) && !("meta$LKEY" in p) && !("cnt$LKEY" in p)
+        && !("shift$LKEY" in p) && !("root$LKEY" in p) && !("tail$LKEY" in p) && !("hash$LKEY" in p)
+        && !get(p, "cljs$lang$kind$$LKEY") && p.cljs$lang$kind$$LKEY !== undefined
+        && !get(p, k) && p[k] === fn
+        && Object.getPrototypeOf(fn) === Function.prototype && !get(fn, "call") && fn.call === fnCall) {
         if (args) for (let i = 0; i < d; i++) a[l + i] = args[1 + i];
         else { a[l] = x; a[l + 1] = y; if (d === 3) a[l + 2] = z; }
         return new VectorCell(meta, cnt + d, shift, root, a, null);
@@ -6715,7 +6724,7 @@
       r = new VectorCell(meta, cnt + 1, shift, root, a, null);
     } else r = vectorPushFull(meta, cnt, shift, root, tail, x);
     return conjRest(n, r, y, z, args);
-  })(Object.prototype.__lookupGetter__);
+  })(Object.prototype.__lookupGetter__ && fnCall.bind(Object.prototype.__lookupGetter__));
   //@unit PersistentVectorValue.assoc effect: PersistentVectorValue when: assoc, assocOf, assocSite,
   //@ hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, makeVector, outOfBounds,
   //@ PersistentVectorValue, vectorAssoc, vectorConj, preservedMeta

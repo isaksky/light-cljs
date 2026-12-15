@@ -4901,6 +4901,42 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
         ;; 0. Before installing getters, confirm normal variadic conj works.
         pre-hit (conj [1 2] :x :y :z)
 
+        ;; Find the shortened kind key by its value, without naming a core slot.
+        kind-key (.find (js/Object.getOwnPropertyNames proto)
+                   (fn [k] (= 1 (aget proto k))))
+        kind-desc (js/Object.getOwnPropertyDescriptor proto kind-key)
+        _ (assert (and (.-configurable kind-desc) (.-writable kind-desc)
+                       (.-enumerable kind-desc)))
+        reads #js []
+        _ (try
+            (js/Object.defineProperty proto kind-key
+              #js {:get (fn [] (this-as self (.push reads (aget self cnt-key))) 1)})
+            (let [r (conj sample 3 4 5)]
+              (assert (= [2 3 4] (vec (js/Set. reads))))
+              (assert (= [10 20 3 4 5] r)))
+            (finally (js/Object.defineProperty proto kind-key kind-desc)))
+
+        ;; A constructor setter can change the next dispatch on the first result.
+        _ (try
+            (js/Object.defineProperty proto cnt-key
+              #js {:configurable true
+                   :set (fn [n]
+                          (js/Reflect.deleteProperty proto cnt-key)
+                          (this-as self (aset self cnt-key n))
+                          (aset proto conj-key (fn [_ x] [99 x])))})
+            (assert (= [99 4] (conj sample 3 4)))
+            (finally
+              (js/Reflect.deleteProperty proto cnt-key)
+              (js/Object.defineProperty proto conj-key orig-desc)))
+
+        ;; Custom call is observable even when the slot itself is the builtin.
+        builtin (.-value orig-desc)
+        _ (try
+            (js/Object.defineProperty builtin "call"
+              #js {:configurable true :value (fn [_ _ x] [88 x])})
+            (assert (= [88 4] (conj sample 3 4)))
+            (finally (js/Reflect.deleteProperty builtin "call")))
+
         ;; 1. BLOCKER 1: Reflected prototype getter returning builtin on call 1
         ;;    and a changed custom impl on call 2+, with IMeta tracking OFF.
         step (atom 0)
