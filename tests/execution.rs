@@ -2507,8 +2507,9 @@ fn destructuring_and_assertions_execute_without_the_shared_encoder() {
 #[test]
 fn destructured_method_conditions_check_each_arity_and_receiver_context() {
     let mut sources = Vec::new();
+    // Named type methods evaluate these body maps with % as an ordinary Var.
     for kind in ["deftype", "defrecord"] {
-        sources.push(format!("(defprotocol P (run [this input] [this input other])) ({kind} T [a] P (run [_ [x]] {{:pre [(pos? x)] :post [(pos? %)]}} (- x a)) (run [_ {{:keys [x]}} [y]] {{:pre [(pos? x) (pos? y)] :post [(pos? %)]}} (- (+ x y) a))) (let [t (->T 2)] (array (fn [x] (run t [x])) (fn [x y] (run t {{:x x}} [y]))))"));
+        sources.push(format!("(declare %) (defprotocol P (run [this input] [this input other])) ({kind} T [a] P (run [_ [x]] {{:pre [(pos? x)] :post [(pos? %)]}} (- x a)) (run [_ {{:keys [x]}} [y]] {{:pre [(pos? x) (pos? y)] :post [(pos? %)]}} (- (+ x y) a))) (let [t (->T 2)] (array (fn [x] (run t [x])) (fn [x y] (run t {{:x x}} [y]))))"));
     }
     sources.push("(defprotocol P (run [this input] [this input other])) (let [a 2 t (reify P (run [_ [x]] {:pre [(pos? x)] :post [(pos? %)]} (- x a)) (run [_ {:keys [x]} [y]] {:pre [(pos? x) (pos? y)] :post [(pos? %)]} (- (+ x y) a)))] (array (fn [x] (run t [x])) (fn [x y] (run t {:x x} [y]))))".into());
     sources.push("(let [a 2 t (reify IFn (-invoke [_ [x]] {:pre [(pos? x)] :post [(pos? %)]} (- x a)) (-invoke [_ {:keys [x]} [y]] {:pre [(pos? x) (pos? y)] :post [(pos? %)]} (- (+ x y) a)))] (array (fn [x] (t [x])) (fn [x y] (t {:x x} [y]))))".into());
