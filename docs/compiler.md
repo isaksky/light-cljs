@@ -2853,6 +2853,10 @@ Ordinary ECMAScript operations are available during expansion; external host
 facilities remain explicit. A reused host starts each clean compilation with
 fresh source-defined mutable roots. `.clj` files are never read, in any role.
 
+The compiler realizes lazy macro results while converting them to forms. If
+realization throws, the diagnostic gives the path in the result and includes
+the exception message when it can be read without invoking user code.
+
 ### Compiled core bootstrap
 
 Core macro algorithms are first-party `.cljs` declarations
