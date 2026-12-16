@@ -10586,15 +10586,16 @@
       && entry.cljs$core$IIndexed$_nth$arity$2$LKEY === entryNthSlot;
   }
   const entryWitness = Object.create(MapEntryType.prototype);
-  //@unit KeySeqCell.type effect: KeySeqCell requires: arrayMapSeqNext, emptyList, entryKey,
-  //@ entryVal, first, hashMapSeqNext, isEntryCell, KeySeqCell, methodKeys, next, noBranch,
-  //@ protocolHooks, sequencePrototype, slotFirst
+  //@unit projectionProto requires: sequencePrototype
+  const projectionProto = Object.create(sequencePrototype);
+  //@unit KeySeqCell.type effect: KeySeqCell requires: emptyList, entryKey, entryVal, first,
+  //@ isEntryCell, KeySeqCell, methodKeys, next, noBranch, projectionProto, protocolHooks, slotFirst
   // Project the current entry on demand. A B+ cursor inherits these slots
   // and overrides just kfirst and knext. Map projections honor the backing
   // seq and entry slots, including overrides installed between steps.
-  KeySeqCell.prototype = Object.create(sequencePrototype);
-  KeySeqCell.prototype.cljs$lang$kind$$LKEY = 26;
-  KeySeqCell.prototype.kfirst$LKEY = function () {
+  KeySeqCell.prototype = projectionProto;
+  projectionProto.cljs$lang$kind$$LKEY = 26;
+  projectionProto.kfirst$LKEY = function () {
     const entries = this.mseq$LKEY, keyed = this.cell$LKEY === "keys", on = slotFirst.on;
     const own = on && entries.cljs$lang$kind$$LKEY !== undefined ? entries.cljs$core$ISeq$_first$arity$1$LKEY : undefined;
     let entry = own ? own.call(entries, entries) : noBranch;
@@ -10605,88 +10606,91 @@
     }
     return keyed ? (protocolHooks.keyProtocol ?? entryKey)(entry) : (protocolHooks.valProtocol ?? entryVal)(entry);
   };
-  KeySeqCell.prototype.knext$LKEY = function () {
+  projectionProto.knext$LKEY = function () {
     const entries = this.mseq$LKEY, own = slotFirst.on && entries.cljs$lang$kind$$LKEY !== undefined ? entries.cljs$core$INext$_next$arity$1$LKEY : undefined;
-    // Keep direct calls to the common steppers so V8 can inline both.
-    let following = own === arrayMapSeqNext ? arrayMapSeqNext(entries) : own === hashMapSeqNext ? hashMapSeqNext(entries)
-      : own ? own.call(entries, entries) : noBranch;
+    let following = own ? own.call(entries, entries) : noBranch;
     if (following === noBranch) following = protocolHooks.satisfies?.(methodKeys[39], entries) ? protocolHooks.nextProtocol(entries) : next(entries);
     return following == null ? null : new KeySeqCell(this.cell$LKEY, following);
   };
-  Object.defineProperties(KeySeqCell.prototype, {
+  Object.defineProperties(projectionProto, {
     first$LKEY: {configurable: true, get() { return this.kfirst$LKEY(); }},
     rest$LKEY: {configurable: true, get() { return this.knext$LKEY() ?? emptyList; }}
   });
-  //@unit keySeqWitness requires: KeySeqCell
-  const keySeqWitness = Object.create(KeySeqCell.prototype);
   //@unit KeySeqCell.firstSlot effect: KeySeqCell when: first, firstOf, firstSite requires: arrayMapSeqFirst,
-  //@ builtinSlot, hashMapSeqFirst, KeySeqCell, ownEntryItems, slotFirst
-  KeySeqCell.prototype.cljs$core$ISeq$_first$arity$1$LKEY = builtinSlot(function (self) {
-    const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, nodes = entries.nodes$LKEY;
-    const i = entries.i$LKEY, keyed = self.cell$LKEY === "keys";
-    if ((pairs || nodes && i < nodes.length) && i >= 0 && entries.root$LKEY.entries$LKEY === null
-      && entries.cljs$core$ISeq$_first$arity$1$LKEY === (pairs ? arrayMapSeqFirst : hashMapSeqFirst)
-      && slotFirst.on && ownEntryItems(keyed))
-      return pairs ? pairs[keyed ? i : i + 1] : keyed ? nodes[i].key : nodes[i].value;
-    return self.kfirst$LKEY();
-  });
+  //@ builtinSlot, hashMapSeqFirst, ownEntryItems, projectionProto, slotFirst
+  projectionProto.cljs$core$ISeq$_first$arity$1$LKEY = builtinSlot((function () {
+    // Keep array-map and hash-map field reads separate in these hot slots.
+    // The small outer functions also inline at polymorphic first/next sites.
+    function keySeqFirst(self) {
+      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, keyed = self.cell$LKEY === "keys";
+      if (pairs !== undefined) {
+        const i = entries.i$LKEY;
+        return i >= 0 && entries.root$LKEY.entries$LKEY === null && entries.cljs$core$ISeq$_first$arity$1$LKEY === arrayMapSeqFirst && slotFirst.on && ownEntryItems(keyed)
+          ? pairs[keyed ? i : i + 1] : self.kfirst$LKEY();
+      }
+      const nodes = entries.nodes$LKEY;
+      if (nodes !== undefined) {
+        const i = entries.i$LKEY;
+        return i >= 0 && i < nodes.length && entries.root$LKEY.entries$LKEY === null && entries.cljs$core$ISeq$_first$arity$1$LKEY === hashMapSeqFirst && slotFirst.on && ownEntryItems(keyed)
+          ? (keyed ? nodes[i].key : nodes[i].value) : self.kfirst$LKEY();
+      }
+      return self.kfirst$LKEY();
+    }
+    return function (self) { return keySeqFirst(self); };
+  })());
   //@unit KeySeqCell.restSlot effect: KeySeqCell when: rest, restOf, restSite requires: builtinSlot,
-  //@ emptyList, KeySeqCell
-  KeySeqCell.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = builtinSlot(self => self.knext$LKEY() ?? emptyList);
-  //@unit KeySeqCell.nextSlot effect: KeySeqCell when: next, nextSite requires: builtinSlot,
-  //@ KeySeqCell, rest, seq
-  KeySeqCell.prototype.cljs$core$INext$_next$arity$1$LKEY = builtinSlot((function () {
-    const restOwn = KeySeqCell.prototype.cljs$core$ISeq$_rest$arity$1$LKEY;
-    return self => self.cljs$core$ISeq$_rest$arity$1$LKEY === restOwn ? self.knext$LKEY() : seq(rest(self));
+  //@ emptyList, projectionProto
+  projectionProto.cljs$core$ISeq$_rest$arity$1$LKEY = builtinSlot(self => self.knext$LKEY() ?? emptyList);
+  //@unit KeySeqCell.nextSlot effect: KeySeqCell when: next, nextSite requires: ArrayMapIndexCell,
+  //@ arrayMapSeqNext, builtinSlot, hashMapSeqNext, KeySeqCell, projectionProto, rest, seq,
+  //@ slotFirst
+  projectionProto.cljs$core$INext$_next$arity$1$LKEY = builtinSlot((function () {
+    const restOwn = projectionProto.cljs$core$ISeq$_rest$arity$1$LKEY;
+    function keySeqNext(self) {
+      if (self.cljs$core$ISeq$_rest$arity$1$LKEY !== restOwn) return seq(rest(self));
+      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY;
+      if (pairs !== undefined && slotFirst.on && entries.cljs$core$INext$_next$arity$1$LKEY === arrayMapSeqNext) {
+        const i = entries.i$LKEY + 2;
+        return i < pairs.length ? new KeySeqCell(self.cell$LKEY, new ArrayMapIndexCell(pairs, i, entries.root$LKEY)) : null;
+      }
+      const nodes = entries.nodes$LKEY;
+      if (nodes !== undefined && slotFirst.on && entries.cljs$core$INext$_next$arity$1$LKEY === hashMapSeqNext) {
+        const i = entries.i$LKEY + 1;
+        return i < nodes.length ? new KeySeqCell(self.cell$LKEY, new entries.cljs$lang$cell$$LKEY(nodes, i, entries.root$LKEY)) : null;
+      }
+      return self.knext$LKEY();
+    }
+    return function (self) { return keySeqNext(self); };
   })());
   //@unit KeySeqCell.seqSlot effect: KeySeqCell when: seq, seqOf, seqSite requires: cellSeqSlot,
-  //@ KeySeqCell
-  KeySeqCell.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY = cellSeqSlot;
+  //@ projectionProto
+  projectionProto.cljs$core$ISeqable$_seq$arity$1$LKEY = cellSeqSlot;
   //@unit KeySeqCell.reduceSlot effect: KeySeqCell when: reduce, reduceOf requires: ArrayMapIndexCell,
-  //@ arrayMapSeqFirst, arrayMapSeqNext, arraySeqWitness, call0, cellSeqSlot, fixedFn2,
-  //@ hashMapSeqFirst, hashMapSeqNext, isReduced, KeySeqCell, keySeqWitness, next, ownEntryItems,
+  //@ call0, fixedFn2, hostExt, isReduced, KeySeqCell, next, ownEntryItems, projectionProto,
   //@ reducedValue, reduceSlot, seqReduce, seqReduceFrom, slotFirst
-  // Array and hash projections can walk raw storage until a callback
-  // changes a slot or realizes an entry. Resume from that exact position.
-  KeySeqCell.prototype.cljs$core$IReduce$_reduce$arity$2$LKEY = KeySeqCell.prototype.cljs$core$IReduce$_reduce$arity$3$LKEY = reduceSlot((function () {
-    const proto = KeySeqCell.prototype;
-    const firstOwn = proto.cljs$core$ISeq$_first$arity$1$LKEY;
-    const restOwn = proto.cljs$core$ISeq$_rest$arity$1$LKEY;
-    const nextOwn = proto.cljs$core$INext$_next$arity$1$LKEY;
-    return function (self, rf, init, arity) {
-      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, items = pairs ?? entries.nodes$LKEY;
-      if (!items) return seqReduce(self, rf, init, arity);
-      const keyed = self.cell$LKEY === "keys", start = entries.i$LKEY, root = entries.root$LKEY;
-      const getFirst = pairs ? arrayMapSeqFirst : hashMapSeqFirst, getNext = pairs ? arrayMapSeqNext : hashMapSeqNext;
-      if (!slotFirst.on || start < 0 || root.entries$LKEY !== null
-        || self.cljs$core$ISeqable$_seq$arity$1$LKEY !== cellSeqSlot
-        || self.cljs$core$ISeq$_first$arity$1$LKEY !== firstOwn
-        || self.cljs$core$ISeq$_rest$arity$1$LKEY !== restOwn
-        || self.cljs$core$INext$_next$arity$1$LKEY !== nextOwn
-        || entries.cljs$core$ISeq$_first$arity$1$LKEY !== getFirst
-        || entries.cljs$core$INext$_next$arity$1$LKEY !== getNext || !ownEntryItems(keyed))
-        return seqReduce(self, rf, init, arity);
-      const Cell = pairs ? ArrayMapIndexCell : entries.cljs$lang$cell$$LKEY;
-      const witness = pairs ? arraySeqWitness : Object.create(Object.getPrototypeOf(entries));
-      const step = fixedFn2(rf), n = items.length;
-      if (arity === 2 && start >= n) return call0(rf);
-      for (let i = start; i < n; i += pairs ? 2 : 1) {
-        const val = pairs ? items[keyed ? i : i + 1] : keyed ? items[i].key : items[i].value;
-        if (arity === 2 && i === start) { init = val; continue; }
-        init = step ? step(init, val) : rf.call(null, init, val);
-        if (isReduced(init)) return reducedValue(init);
-        const cur = i === start ? self : keySeqWitness, seqCur = i === start ? entries : witness;
-        if (!slotFirst.on || root.entries$LKEY !== null
-          || cur.cljs$core$INext$_next$arity$1$LKEY !== nextOwn
-          || cur.cljs$core$ISeq$_rest$arity$1$LKEY !== restOwn
-          || keySeqWitness.cljs$core$ISeq$_first$arity$1$LKEY !== firstOwn
-          || seqCur.cljs$core$INext$_next$arity$1$LKEY !== getNext
-          || witness.cljs$core$ISeq$_first$arity$1$LKEY !== getFirst || !ownEntryItems(keyed))
-          return seqReduceFrom(next(i === start ? self : new KeySeqCell(self.cell$LKEY, new Cell(items, i, root))), rf, init);
+  // An extension of a seq slot, a direct slot write or an escaped seq
+  // dispatcher sets hostExt.seq. Check it again after every callback,
+  // along with the entry cache and entry slots. If any changed, resume
+  // at the current projection's next so a specified rest is honored.
+  projectionProto.cljs$core$IReduce$_reduce$arity$2$LKEY = projectionProto.cljs$core$IReduce$_reduce$arity$3$LKEY = reduceSlot(function (self, rf, init, arity) {
+    const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, items = pairs ?? entries.nodes$LKEY;
+    const keyed = self.cell$LKEY === "keys", start = entries.i$LKEY, root = entries.root$LKEY;
+    if (!items || start < 0 || !slotFirst.on || hostExt.seq || root.entries$LKEY !== null || !ownEntryItems(keyed))
+      return seqReduce(self, rf, init, arity);
+    const step = fixedFn2(rf), n = items.length;
+    if (arity === 2 && start >= n) return call0(rf);
+    for (let i = start; i < n; i += pairs ? 2 : 1) {
+      const val = pairs ? items[keyed ? i : i + 1] : keyed ? items[i].key : items[i].value;
+      if (arity === 2 && i === start) { init = val; continue; }
+      init = step ? step(init, val) : rf.call(null, init, val);
+      if (isReduced(init)) return reducedValue(init);
+      if (!slotFirst.on || hostExt.seq || root.entries$LKEY !== null || !ownEntryItems(keyed)) {
+        const Cell = pairs ? ArrayMapIndexCell : entries.cljs$lang$cell$$LKEY;
+        return seqReduceFrom(next(i === start ? self : new KeySeqCell(self.cell$LKEY, new Cell(items, i, root))), rf, init);
       }
-      return init;
-    };
-  })());
+    }
+    return init;
+  });
   //@unit classMasks
   // Gives a class's prototype its keyed masks, partition 0 and 1.
   function classMasks(Type, partition0, partition1) {
@@ -10884,8 +10888,8 @@
   //@ requires: CycleValue, metaSlot
   CycleValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
   //@unit KeySeqCell.metaSlot effect: KeySeqCell when: meta, metaSlot, treeMapSeqConstructor
-  //@ requires: KeySeqCell, metaSlot
-  KeySeqCell.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
+  //@ requires: metaSlot, projectionProto
+  projectionProto.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
   //@unit ReSeqCell.metaSlot effect: ReSeqCell when: meta, metaSlot, treeMapSeqConstructor requires: metaSlot,
   //@ ReSeqCell
   ReSeqCell.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
@@ -11308,14 +11312,12 @@
   function treeSetMember(set, key, notFound) {
     const map = set.treeMap$LKEY;
     if (map?.bRoot$LKEY) {
-      const comp = map.comp$LKEY;
-      let page = map.bRoot$LKEY;
-      for (;;) {
-        const i = bSetBound(page.k, key, comp);
-        if (i === page.k.length) return notFound;
-        if (!page.c) return comp(key, page.k[i]) === 0 ? page.k[i] : notFound;
-        page = page.c[i];
+      for (let page = map.bRoot$LKEY; page; ) {
+        const i = bSetBound(page.k, key, map.comp$LKEY);
+        if (i >= 0) return page.k[i];
+        page = page.c?.[~i];
       }
+      return notFound;
     }
     if (isTreeMap(map)) { const node = treeEntryAt(map, key); return node === null ? notFound : treeKey(node); }
     const members = sets.get(set), comparator = comparatorOf(set), i = sortedPosition(members, key, comparator);
@@ -11461,16 +11463,23 @@
   function bSetStore(comp, root, count) {
     return {comp$LKEY: comp, bRoot$LKEY: root, cnt$LKEY: count, map$LKEY: null};
   }
-  //@unit bSetBound
-  // First key >= query in comparator order, or the end of the page.
+  //@unit bSetBound requires: compareKeys
+  // A hit gives the stored representative's index, even in a branch
+  // whose bounds are actual keys. Encode a miss as ~insertionIndex.
   function bSetBound(keys, key, comp) {
     let lo = 0, hi = keys.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      if (comp(key, keys[mid]) > 0) lo = mid + 1;
+      // Use compareKeys' numeric rule only for two numbers with the
+      // default comparator. NaN and signed zero compare as before.
+      const v = keys[mid];
+      const order = comp === compareKeys && typeof key === "number" && typeof v === "number"
+        ? (key < v ? -1 : key > v ? 1 : 0) : comp(key, v);
+      if (order === 0) return mid;
+      if (order > 0) lo = mid + 1;
       else hi = mid;
     }
-    return lo;
+    return ~lo;
   }
   //@unit bSetPage
   // Short private fields for keys (k) and children (c).
@@ -11486,8 +11495,13 @@
   function bSetEdit(page, key, comp, repair) {
     const add = !repair, keys = page.k, children = page.c, n = keys.length;
     let i = bSetBound(keys, key, comp);
+    if (i >= 0) {
+      if (add) return page;
+    } else {
+      if (!add && !children) return page;
+      i = ~i;
+    }
     if (!children) {
-      if ((i < n && comp(key, keys[i]) === 0) === add) return page;
       const delta = add ? 1 : -1, out = new Array(n + delta);
       for (let j = 0; j < i; j++) out[j] = keys[j];
       if (add) out[i] = key;
@@ -11504,19 +11518,24 @@
     next[i] = child;
     bounds[i] = bSetMax(child);
     if (child.k.length > 32) {
-      next[i] = bSetSlice(child, 0, 16);
-      next.splice(i + 1, 0, bSetSlice(child, 16));
+      next.splice(i, 1, ...bSetSplit(child, key));
       bounds.splice(i, 0, bSetMax(next[i]));
-    } else if (child.k.length < 16) repair(next, bounds, i);
+    } else if (child.k.length < 16) return repair(next, bounds, i);
     return bSetPage(bounds, next);
+  }
+  // Leave the extra key on the side away from the growing edge. This
+  // lets each completed page lose a key without merging or borrowing.
+  function bSetSplit(page, key) {
+    const mid = bSetMax(page) === key ? 17 : 16;
+    return [bSetSlice(page, 0, mid), bSetSlice(page, mid)];
   }
   function bSetUpdate(store, key, repair) {
     let root = bSetEdit(store.bRoot$LKEY, key, store.comp$LKEY, repair);
     if (root === store.bRoot$LKEY) return store;
     if (root.k.length > 32) {
-      const children = [bSetSlice(root, 0, 16), bSetSlice(root, 16)];
+      const children = bSetSplit(root, key);
       root = bSetPage(children.map(bSetMax), children);
-    } else if (root.c?.length === 1) root = root.c[0];
+    }
     return bSetStore(store.comp$LKEY, root, store.cnt$LKEY + (repair ? -1 : 1));
   }
   //@unit bSetRepair requires: bSetMax, bSetPage, bSetSlice
@@ -11525,6 +11544,8 @@
     const j = i ? i - 1 : 0, left = next[j], right = next[j + 1];
     const both = bSetPage(left.k.concat(right.k), left.c && left.c.concat(right.c));
     if (both.k.length <= 32) {
+      // Only the root can have just two children. Collapse it immediately.
+      if (next.length === 2) return both;
       next.splice(j, 2, both);
       bounds.splice(j, 1);
     } else {
@@ -11533,6 +11554,7 @@
       next[j + 1] = bSetSlice(both, mid);
       bounds[j] = bSetMax(next[j]);
     }
+    return bSetPage(bounds, next);
   }
   //@unit bSetWalk
   function bSetWalk(page, visit) {
@@ -11582,14 +11604,16 @@
     this.cell$LKEY = "keys"; this.mseq$LKEY = leaf; this.i$LKEY = i;
     this.step$LKEY = step; this.stack$LKEY = stack; /*@brand*/
   }
-  //@unit BSetSeq.type effect: BSetSeq requires: bSetCursor, BSetSeq, KeySeqCell
-  BSetSeq.prototype = Object.create(KeySeqCell.prototype);
-  BSetSeq.prototype.kfirst$LKEY = function () { return this.mseq$LKEY.k[this.i$LKEY]; };
-  BSetSeq.prototype.knext$LKEY = function () {
-    const step = this.step$LKEY, i = this.i$LKEY + step;
-    if (i >= 0 && i < this.mseq$LKEY.k.length) return new BSetSeq(this.mseq$LKEY, i, step, this.stack$LKEY);
-    // Each stack frame is [branch, child index, parent frame].
+  //@unit cursorProto requires: KeySeqCell
+  const cursorProto = Object.create(KeySeqCell.prototype);
+  //@unit BSetSeq.type effect: BSetSeq requires: bSetCursor, BSetSeq, cursorProto
+  BSetSeq.prototype = cursorProto;
+  cursorProto.kfirst$LKEY = function () { return this.mseq$LKEY.k[this.i$LKEY]; };
+  cursorProto.knext$LKEY = function () {
+    const step = this.step$LKEY, i = this.i$LKEY + step, leaf = this.mseq$LKEY;
     let frame = this.stack$LKEY;
+    if (i >= 0 && i < leaf.k.length) return new BSetSeq(leaf, i, step, frame);
+    // Each stack frame is [branch, child index, parent frame].
     while (frame) {
       const j = frame[1] + step;
       if (j >= 0 && j < frame[0].c.length)
@@ -11645,14 +11669,15 @@
     const comp = store.comp$LKEY, step = truth(ascending) ? 1 : -1;
     let page = store.bRoot$LKEY, stack = null;
     while (page.c) {
-      const index = Math.min(bSetBound(page.k, key, comp), page.k.length - 1);
+      const hit = bSetBound(page.k, key, comp);
+      const index = hit >= 0 ? hit : Math.min(~hit, page.k.length - 1);
       stack = [page, index, stack];
       page = page.c[index];
     }
-    const keys = page.k, i = bSetBound(keys, key, comp);
+    const keys = page.k, hit = bSetBound(keys, key, comp), i = hit >= 0 ? hit : ~hit;
     if (step > 0 && i === keys.length) return null;
     const cursor = new BSetSeq(page, i, step, stack);
-    return step < 0 && (i === keys.length || comp(key, keys[i]) !== 0) ? cursor.knext$LKEY() : cursor;
+    return step < 0 && hit < 0 ? cursor.knext$LKEY() : cursor;
   };
   //@unit sortedSet requires: buildSortedSet, compareKeys
   function sortedSet(...items) { return buildSortedSet(compareKeys, items); }
