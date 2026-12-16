@@ -5427,18 +5427,20 @@ impl<'a, 's> Emitter<'a, 's> {
             (C::Dissoc, 2) => "dissocSite",
             (C::Contains, 2) => "containsSite",
             (C::Deref, 1) => "derefSite",
-            (C::IsColl, 1) if inference.facts().core_predicate_mask_only(C::IsColl) => "isCollSite",
-            (C::IsSeq, 1) if inference.facts().core_predicate_mask_only(C::IsSeq) => "isSeqSite",
-            (C::IsList, 1) if inference.facts().core_predicate_mask_only(C::IsList) => "isListSite",
-            (C::IsSequential, 1) if inference.facts().core_predicate_mask_only(C::IsSequential) => {
+            (C::IsColl, 1) if inference.facts().core_predicate_mask_only(C::ICollection) => {
+                "isCollSite"
+            }
+            (C::IsSeq, 1) if inference.facts().core_predicate_mask_only(C::ISeq) => "isSeqSite",
+            (C::IsList, 1) if inference.facts().core_predicate_mask_only(C::IList) => "isListSite",
+            (C::IsSequential, 1) if inference.facts().core_predicate_mask_only(C::ISequential) => {
                 "isSequentialSite"
             }
-            (C::IsVector, 1) if inference.facts().core_predicate_mask_only(C::IsVector) => {
+            (C::IsVector, 1) if inference.facts().core_predicate_mask_only(C::IVector) => {
                 "isVectorSite"
             }
-            (C::IsMap, 1) if inference.facts().core_predicate_mask_only(C::IsMap) => "isMapSite",
-            (C::IsSet, 1) if inference.facts().core_predicate_mask_only(C::IsSet) => "isSetSite",
-            (C::IsRecord, 1) if inference.facts().core_predicate_mask_only(C::IsRecord) => {
+            (C::IsMap, 1) if inference.facts().core_predicate_mask_only(C::IMap) => "isMapSite",
+            (C::IsSet, 1) if inference.facts().core_predicate_mask_only(C::ISet) => "isSetSite",
+            (C::IsRecord, 1) if inference.facts().core_predicate_mask_only(C::IRecord) => {
                 "isRecordSite"
             }
             _ => return false,
