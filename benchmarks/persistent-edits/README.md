@@ -387,3 +387,85 @@ found no systematic regression. Across doubled sizes, preparation took
 at most 2.03 times as long. At 8,192, cold, warm and incremental wall
 times were 443, 25 and 285 ms (IQR 0.3, 1.1 and 3.5 ms), changes of
 +0.9%, +0.8% and −1.4%. Peak RSS changed by at most 0.2% at that size.
+
+## Vector appends with IMeta active (light-cljs-1293)
+
+On December 16, 2026 we compared `445cb6878` and `420a03c73` on a
+virtual Apple M3 Ultra (24 CPUs, 32 GiB), macOS 15.7.3, Node 26.12.1.
+Build both with `cargo build --locked --release`. In a temporary copy
+of this fixture, define `(def active-meta (with-meta [] js/undefined))`
+and read its count in `main` before running the benchmarks. This enables
+metadata dispatch without changing the vectors in the loop. Use `[]`
+instead for the control. Repeat `b-vec-conj-3-variadic` for the item counts
+and starting lengths below at 100,000 iterations, appending consecutive
+integers from `i`. Set the starting length for all three eight-item cases
+to ten.
+
+Run `BIN release bench --jobs 1`, `BIN release profile --jobs 1` and
+`clojure -M:shadow release bench` (shadow-cljs 3.5.3). Alternate the
+two light-cljs bundles over seven processes each with
+`node run-light.mjs time 7 5 CASES 1` and run three processes with
+`node out/shadow.js time 7 5 CASES 1`. Select just the cases below.
+All checksums agreed. Times are medians in ns/op, with process ranges
+for the two light-cljs releases. The hash map control exercises the
+other user of the shared guard.
+
+| Appends and input length | Base | IMeta batching | shadow-cljs |
+| --- | ---: | ---: | ---: |
+| 3 to 10 | 66 (64–67) | 74 (73–77) | 76 |
+| 7 to 0 | 92 (91–96) | 95 (93–97) | 127 |
+| 7 to 10 | 139 (136–143) | 105 (102–110) | 181 |
+| 7 to 25 | 232 (227–239) | 119 (112–124) | 269 |
+| 7 to 28 | 265 (250–269) | 265 (259–271) | 266 |
+| 7 to 32 | 172 (166–177) | 165 (160–178) | 178 |
+| 8 to 10 | 188 (181–192) | 104 (100–108) | 205 |
+| 8 to 10, chain | 178 (173–179) | 180 (174–185) | 180 |
+| 8 to 10, transient | 69 (67–72) | 69 (65–73) | 297 |
+| 16 to 10 | 419 (406–428) | 117 (115–124) | 454 |
+| 22 to 10 | 624 (621–632) | 133 (128–136) | 684 |
+| HAMT, 8 pairs | 651 (641–674) | 664 (643–677) | 787 |
+
+`measure-copies.mjs` counted one cell per fitting variadic call at
+seven or more items, down from one per item. Both overflow cases
+still built seven cells. The allocation tests also counted one tail
+per hit. Median startup over eleven alternating runs of
+`node run-light.mjs startup` went from 60 ms (59–63) to 61 ms (59–63).
+
+Run order influenced short calls. In nine alternating repeats with
+seven rounds, running just `vec-conj-3-variadic` gave 81 vs 80 ns.
+Running only the empty and length-28 seven-item cases together gave
+120 vs 107 ns and 273 vs 278 ns. With IMeta off, seven appends to
+length ten took 105 vs 99 ns in the full vector run. Overflow at
+length 28 cost more with IMeta off in both orders (266 vs 281 ns
+in the vector run, 267 vs 279 ns in the repeat). The seven-item
+cutoff keeps the copy savings and gains on fitting nonempty tails.
+
+### Compressed size and compile time
+
+Repeat the [HAMT size comparison](#size-and-build-time) with
+`--no-cache --jobs 1 --stats`. Both generated checksums matched
+(183853 and 484264). The no-edits bundle was byte-identical, and all
+existing size ceilings held. The vector and hash map paths now share
+the method and metadata checks. Both ordinary and fallback `conj`
+use the same loop for remaining items.
+
+| Project | Base gzip | Change | Base Brotli | Change |
+| --- | ---: | ---: | ---: | ---: |
+| No edits | 5,333 | 0 | 4,831 | 0 |
+| 50k | 266,361 | −5 | 199,258 | +34 |
+| 200k | 874,350 | −11 | 608,755 | −220 |
+| Penpot | 2,113,285 | −4 | 1,605,602 | +12 |
+| Three large apps | 3,253,996 | −20 | 2,413,615 | −174 |
+
+Four more cold 200k builds per revision (ABBA twice) took a median
+5,671 ms (5,617–5,699) vs 5,631 ms (5,597–5,669). Preparation took
+743 vs 753 ms and peak RSS was 936 vs 930 MB. Every repeat reproduced
+its revision's bundle byte for byte.
+
+`bb benchmarks/edit-analysis/run.bb --baseline-bin BASE --light BIN
+--shapes large-no-match --sizes 2048,4096,8192 --runs 5 --jobs 1 --out target/scale`
+found no systematic regression. At 8,192, cold, warm and incremental
+wall times were 439, 26 and 288 ms (IQR 3.1, 0.2 and 3.4 ms), changes
+of −1.1%, −3.3% and +0.1%. Peak RSS changed by at most 0.3% there.
+No compiler pass changed. The 14 `cargo test --locked --lib edit_analysis_work`
+tests passed, including doubled inputs with late failures.

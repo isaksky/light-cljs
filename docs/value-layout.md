@@ -3292,7 +3292,12 @@ The runtime first reads the method, metadata and storage in the order
 of a single append. Even the last tail element can have a getter that
 changes dispatch. Before filling the new tail, the runtime checks that
 the next vector would use ordinary fields, the builtin method and its
-standard `.call`. If a check fails, it finishes the first append and
+standard `.call`. With `IMeta` dispatch active, the first append still
+consults the input's `-meta`, including an instance override. Later
+appends can reuse that metadata, even explicit `undefined`, only if
+the vector prototype still supplies the builtin `-meta` with its standard
+`.call` and `Object` has no `-meta` extension. Declaration demand disables
+batching. If a check fails, the runtime finishes the first append and
 dispatches the remaining items one at a time. It never retries the first
 append. A program using only binary `conj` can drop the batch
 helper from its advanced slice.
