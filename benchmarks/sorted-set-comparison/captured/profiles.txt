@@ -1,0 +1,52 @@
+out/light-get.cpuprofile
+53.6 compareKeys light-profile.js:6176
+16.4 __light0_g48 light-profile.js:8432
+4.1 anonymous light-profile.js:8838
+3.6 equalPairOf light-profile.js:5336
+3.0 __light0_g51 light-profile.js:8519
+2.7 equalPair light-profile.js:5307
+2.4 __light0_l480 light-profile.js:8959
+2.1 __light0_l480 light-profile.js:8884
+2.0 numericEqual light-profile.js:1444
+1.8 __light0_g50 light-profile.js:8506
+0.8 anonymous light-profile.js:8510
+0.8 (garbage collector) :0
+out/light-repeat.cpuprofile
+20.8 compareKeys light-profile.js:6176
+16.5 __light0_g52 light-profile.js:8530
+6.4 __light0_g48 light-profile.js:8432
+5.9 __light0_g22 light-profile.js:8392
+5.3 (garbage collector) :0
+5.0 anonymous light-profile.js:8838
+4.0 anonymous light-profile.js:8768
+3.6 anonymous light-profile.js:8914
+3.1 numericEqual light-profile.js:1444
+3.1 equalPair light-profile.js:5307
+3.0 __light0_g26 light-profile.js:8404
+2.7 equalPairOf light-profile.js:5336
+out/shadow-get.cpuprofile
+40.5 $cljs$core$compare$$ shadow-profile.js:2059
+20.9 $me$tonsky$persistent_sorted_set$binary_search_l$$ shadow-profile.js:8363
+15.7 $module$contents$goog$array_defaultCompare$$ shadow-profile.js:23
+4.1 $JSCompiler_prototypeAlias$$.$me$tonsky$persistent_sorted_set$INode$node_lookup$arity$3$ shadow-profile.js:8655
+3.7 $JSCompiler_prototypeAlias$$.$me$tonsky$persistent_sorted_set$INode$node_lookup$arity$3$ shadow-profile.js:8711
+2.7 $JSCompiler_prototypeAlias$$.$cljs$core$ILookup$_lookup$arity$3$ shadow-profile.js:8750
+2.0 $me$tonsky$persistent_sorted_set$node_lookup$$ shadow-profile.js:8563
+1.7 $me$tonsky$persistent_sorted_set$lookup_exact$$ shadow-profile.js:8374
+0.9 $me$tonsky$persistent_sorted_set$cut_n_splice$$ shadow-profile.js:8386
+0.7 (garbage collector) :0
+0.6 $me$tonsky$persistent_sorted_set$lookup_range$$ shadow-profile.js:8381
+0.6 $cljs$core$get$cljs$0core$0IFn$0_invoke$0arity$03$$ shadow-profile.js:1737
+out/shadow-repeat.cpuprofile
+29.2 $me$tonsky$persistent_sorted_set$cut_n_splice$$ shadow-profile.js:8386
+17.4 $cljs$core$compare$$ shadow-profile.js:2059
+8.0 $JSCompiler_prototypeAlias$$.$me$tonsky$persistent_sorted_set$INode$node_disj$arity$6$ shadow-profile.js:8674
+7.6 $me$tonsky$persistent_sorted_set$binary_search_l$$ shadow-profile.js:8363
+5.9 $module$contents$goog$array_defaultCompare$$ shadow-profile.js:23
+4.6 $me$tonsky$persistent_sorted_set$eq_arr$$ shadow-profile.js:8472
+3.8 (garbage collector) :0
+2.3 $me$tonsky$persistent_sorted_set$disj$$ shadow-profile.js:9056
+2.3 $me$tonsky$persistent_sorted_set$merge_n_split$$ shadow-profile.js:8417
+2.1 $JSCompiler_prototypeAlias$$.$me$tonsky$persistent_sorted_set$INode$node_disj$arity$6$ shadow-profile.js:8725
+2.0 $me$tonsky$persistent_sorted_set$rotate$$ shadow-profile.js:8616
+1.8 $me$tonsky$persistent_sorted_set$node_disj$$ shadow-profile.js:8597
