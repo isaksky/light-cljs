@@ -212,6 +212,70 @@ fn compiled_reader_registration_builtins_metadata_unicode_and_macros() {
 }
 
 #[test]
+fn cljs_reader_preserves_typed_handler_results_at_each_optimization_level() {
+    use light_cljs::{ApplicationOptions, OptimizationLevel, prepare_application};
+
+    let dir = TempDir::new("reader-typed-results");
+    std::fs::write(
+        dir.join("reader_typed_results.cljs"),
+        include_str!("../fixtures/compiler-reader-typed-results.cljs"),
+    )
+    .unwrap();
+    let program = light_cljs::compiler::analyze_namespace_entry(
+        "reader-typed-results",
+        std::slice::from_ref(dir.path()),
+        &mut MacroHost::new(),
+        Default::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let expected = concat!(
+        "[true true true true true true true true true true ",
+        "[\"reader\" \"<edn-read-string>\" 1 14] [\"reader\" \"strict.edn\" 2 15] ",
+        "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
+        "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
+        "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
+        "[\"limit\" \"<read-string>\" 1 14] true []]"
+    );
+    for level in OptimizationLevel::ALL {
+        let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
+        assert_eq!(crate::canonical_json::node(&js), expected, "at {level}");
+    }
+}
+
+#[cfg(light_v8)]
+#[test]
+fn typed_reader_results_cannot_cross_compiler_form_boundaries() {
+    use light_cljs::compiler_data::{Name, Source};
+
+    let expected = "Unsupported macro result protocol/type instance";
+    let mut host = MacroHost::new();
+    host.register_compiler_data_reader(Name::new(None, "typed"), "(deftype T [value]) ->T")
+        .unwrap();
+    let error = host
+        .read_compiler_form(&Source::new("typed.cljs", "#typed 1"))
+        .unwrap_err();
+    assert!(error.message.contains(expected), "{error}");
+
+    let dir = TempDir::new("typed-macro-result");
+    std::fs::write(
+        dir.join("typed_macro_result.cljs"),
+        r##"(ns typed-macro-result (:require [cljs.reader :as reader]))
+            (deftype T [value])
+            (defmacro read-typed [] (reader/read-string {:readers {'typed ->T}} "#typed 1"))
+            (read-typed)"##,
+    )
+    .unwrap();
+    let error = light_cljs::compile_namespace_with_macros(
+        "typed-macro-result",
+        std::slice::from_ref(dir.path()),
+        &mut host,
+    )
+    .unwrap_err();
+    assert!(error.message.contains(expected), "{error}");
+}
+
+#[test]
 fn streams_share_cursor_reentry_is_located_and_nested_inputs_restore() {
     both(
         r##"(require '[cljs.reader :as r] '[clojure.edn :as edn])

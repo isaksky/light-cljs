@@ -18151,8 +18151,8 @@
   readerJsLiterals.array = compilerForms.jsArray; readerJsLiterals.object = compilerForms.jsObject;
   //@unit reader requires: conj, contains, coreCells, first, freshKeyword, gensym, hashMap, hashSet,
   //@ holdsVector, inspect, into, isCell, isChunkedCons, isRecord, isView, keywordOf, listFromArray,
-  //@ mapFromArray, maps, merge, meta, next, nsName, PersistentQueueValue, prStr, readerJsLiterals,
-  //@ rePattern, seq, setFromArray, sets, str, symbol, symbolOf, toArray, uuid, uuids,
+  //@ mapFromArray, maps, merge, meta, nsName, PersistentQueueValue, prStr, readerJsLiterals,
+  //@ rePattern, rest, seq, setFromArray, sets, str, symbol, symbolOf, toArray, typeNames, uuid, uuids,
   //@ vectorFromArray, withMeta
   // First-party bounded EDN and explicit synchronous input capability runtime.
   const reader = (rt => {
@@ -18361,8 +18361,30 @@
     }
     return result;
   }
-  function validate(s, root, depth, allowBuiltins) {
+  function resultKind(value) {
+    if (value === null || typeof value !== 'object') return null;
+    // Check the kind slot without calling a getter on an arbitrary result.
+    for (let owner = value, depth = 0; owner !== null; owner = Object.getPrototypeOf(owner)) {
+      if (++depth > MAX_DEPTH) return null;
+      const slot = Object.getOwnPropertyDescriptor(owner, 'cljs$lang$kind$$LKEY');
+      if (!slot) continue;
+      if (!Object.hasOwn(slot, 'value')) return null;
+      // Iterate and Cycle are unbounded and their steps can execute user code.
+      if (slot.value === 24 || slot.value === 25) return 'unbounded-seq';
+      if (slot.value !== 64 && slot.value !== 65) break;
+      const type = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
+      return owner !== value && typeNames.has(type) && type.prototype === owner ? 'type' : null;
+    }
+    return rt.ednKind(value);
+  }
+  function validate(s, root, depth, profile) {
     const active = new WeakSet(); let nodes = 0;
+    function sequenceTail(tail) {
+      const kind = resultKind(tail);
+      if (kind === 'unbounded-seq') fail(s, 'EDN sequence limit exceeded', 'limit');
+      if (tail == null || typeof tail === 'string' || ['seq', 'vector', 'map', 'set'].includes(kind)) return seq(tail);
+      fail(s, 'Unsupported EDN sequence tail');
+    }
     function visit(value, d) {
       if (++nodes > MAX_NODES || d + activeDepth > MAX_DEPTH) fail(s, 'EDN result limit exceeded', 'limit');
       if (value === null || ['boolean', 'number', 'string'].includes(typeof value)) return;
@@ -18370,14 +18392,20 @@
       if (active.has(value)) fail(s, 'Cyclic EDN reader result', 'limit');
       active.add(value);
       try {
-        const kind = rt.ednKind(value);
-        if (allowBuiltins && ['instant', 'uuid'].includes(kind)) return;
+        const kind = resultKind(value);
+        // Handler-created records and types are opaque at this boundary. Their
+        // fields and protocol methods belong to the program that uses them.
+        if (profile === 'reader' && kind === 'type') return;
+        if (profile !== 'edn' && ['instant', 'uuid'].includes(kind)) return;
+        if (kind === 'unbounded-seq') fail(s, 'EDN sequence limit exceeded', 'limit');
         if (kind === 'seq') {
           const seen = new WeakSet(); let cursor = seq(value);
           while (cursor !== null) {
             if (++nodes > MAX_NODES || seen.has(cursor)) fail(s, 'EDN sequence limit exceeded', 'limit');
-            seen.add(cursor); if (rt.ednKind(cursor) !== 'seq') fail(s, 'Unsupported EDN sequence tail');
-            visit(first(cursor), d + 1); cursor = next(cursor);
+            if (resultKind(cursor) !== 'seq') fail(s, 'Unsupported EDN sequence tail');
+            seen.add(cursor); visit(first(cursor), d + 1);
+            // Check the raw tail before seq can realize a lazy sequence.
+            cursor = sequenceTail(rest(cursor));
           }
         } else {
           if (!['symbol', 'keyword', 'vector', 'map', 'set'].includes(kind)) fail(s, 'Unsupported EDN reader result');
@@ -18386,7 +18414,11 @@
           if (data.items) for (const item of data.items) visit(item, d + 1);
           if (data.entries) for (const pair of data.entries) { visit(pair[0], d + 1); visit(pair[1], d + 1); }
         }
-        const metadata = meta(value); if (metadata != null) visit(metadata, d + 1);
+        const metadata = Object.getOwnPropertyDescriptor(value, 'meta$LKEY');
+        if (metadata) {
+          if (!Object.hasOwn(metadata, 'value')) fail(s, 'Unsupported EDN reader result');
+          if (metadata.value != null) visit(metadata.value, d + 1);
+        }
       } finally { active.delete(value); }
     }
     visit(root, depth);
@@ -18519,7 +18551,7 @@
         result = uuid(value);
       } else if (opts.fallback != null) result = opts.fallback.call(null, symbol, value);
       else fail(s, 'No reader function for tag ' + tag);
-      validate(s, result, depth + 1, opts.profile !== 'edn');
+      validate(s, result, depth + 1, opts.profile);
       return result;
     }
     function syntaxQuote(value, gensyms = new Map(), depth = 0) {

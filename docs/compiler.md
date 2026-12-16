@@ -1463,7 +1463,10 @@ the pinned upstream implementation has JavaScript-level quirks:
 
 `clojure.edn/read` and `read-string` implement a strict data profile.
 `cljs.reader` exposes code-data reading, built-in tags and compiler-emitted tag
-parser registration. Reader cursors live in JavaScript. `cljs.reader/input-provider`
+parser registration. Its tag handlers can return `defrecord` and `deftype`
+instances directly or inside collections. The reader preserves each instance
+and leaves its fields and protocols to the application. Reader cursors live
+in JavaScript. `cljs.reader/input-provider`
 and `Evaluator::input_provider` accept explicit synchronous chunk providers;
 `string-push-back-reader` needs no host capability. Core `read`, `read-string`,
 `read-line` and `with-in-str` share those cursors. There is no ambient stdin or
