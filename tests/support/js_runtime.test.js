@@ -7345,6 +7345,40 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(c.count(result), 4);
   }
 
+  // Inherited .call can change after runtime initialization, even while
+  // hashing the last key, when only metadata dispatch remains.
+  for (const slot of [assocKey, metaKey]) {
+    for (const when of ['initial', 'second', 'last']) {
+      const seen = [], call = Function.prototype.call;
+      function intercept() {
+        Function.prototype.call = function (receiver, ...args) {
+          if (this === method) {
+            seen.push(receiver);
+            if (slot === metaKey) return 'intercepted';
+            args[2] = 'intercepted';
+          }
+          return Reflect.apply(call, this, [receiver, ...args]);
+        };
+      }
+      const {c, base, trigger} = fixture(intercept);
+      const method = Object.getPrototypeOf(base)[slot];
+      const tagged = c.withMeta(base, slot === metaKey ? undefined : 'tag');
+      const last = when === 'last' ? trigger : 3;
+      let result;
+      try {
+        if (when === 'initial') intercept();
+        result = c.assoc(tagged, 1, 1, when === 'second' ? trigger : 2, 2, last, 3);
+      } finally {
+        Function.prototype.call = call;
+      }
+      const start = when === 'initial' ? 0 : (when === 'second' ? 1 : 2) + (slot === assocKey ? 1 : 0);
+      assert.deepEqual(seen.map(m => c.count(m)), [1, 2, 3].slice(start), slot + ' ' + when);
+      for (const m of seen) assert.equal(c.get(m, last), null);
+      if (slot === metaKey) assert.equal(c.meta(result), 'intercepted');
+      else assert.equal(c.get(result, last), when === 'last' ? 3 : 'intercepted');
+    }
+  }
+
   // Reenter during an owned edit, deriving a second batch from the same input.
   {
     let nested;
