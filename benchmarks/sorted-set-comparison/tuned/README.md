@@ -187,8 +187,69 @@ The probe added 27 gzip bytes and saved 10 Brotli bytes versus the first
 B+ build. It saved 1,001 gzip bytes and 809 Brotli bytes versus red-black.
 Code using the public map view grew by 140 gzip bytes versus the first
 B+ build. The editor chunk is 17,183 bytes against its existing 17,200-byte
-ceiling. The previous application size, startup and retained-history results
-cover the first B+ build. This run does not remeasure them or browser engines.
+ceiling.
+
+## Independent checks
+
+### Compiled lookup loop
+
+The [compiled loop](verify/pages.cljs) repeats 4,096 random queries in
+ClojureScript. This changes both the query stream and the call pattern
+from the boundary test above. In two runs, revised B+ improved on the
+first B+ lookup time at every sampled size in both insertion orders.
+Compared with red-black, hits were consistently slower at the sampled
+sizes from 33 to 128. At 33 shuffled keys, just after the first page
+split, they took 58–61% longer. At 4,096 keys they took 21–23% less
+time with shuffled insertion. The magnitude depends on the workload.
+
+Median ns per successful lookup, in the [initial run](pages-initial.txt)
+and [repeat](pages-repeat.txt), respectively.
+
+| Insertion order and size | Red-black | First B+ | Revised |
+|---|---:|---:|---:|
+| Ascending 32 | 23.5 / 22.9 | 26.0 / 25.0 | 14.7 / 14.2 |
+| Shuffled 32 | 15.1 / 15.7 | 25.2 / 25.9 | 16.8 / 16.1 |
+| Shuffled 33 | 16.3 / 16.0 | 32.1 / 33.7 | 25.8 / 25.7 |
+| Shuffled 100 | 22.3 / 23.0 | 37.0 / 39.2 | 27.7 / 30.6 |
+| Shuffled 4096 | 72.0 / 77.0 | 62.8 / 65.9 | 55.6 / 60.8 |
+
+The [driver](pages.cjs) rotates the builds across five processes per
+build. Each process takes the median of five trials after two warmups,
+checks the sums and verifies the original set after deletion. The logs
+also include half-miss queries and deletion from a fixed root. Run the
+following from the same directory with the variables in Reproduce set.
+
+```sh
+mkdir -p out/pages
+for pair in "redblack:$REDBLACK" "bplus:$BPLUS" "optimized:$LIGHT"; do
+  "${pair#*:}" release --entry verify.pages --source-paths tuned --no-cache > "out/pages/${pair%%:*}.js"
+done
+(cd out/pages && node ../../tuned/pages.cjs)
+```
+
+### Application size, startup and retained versions
+
+The [generated application and history benchmarks](../integrated/extra/run.bb)
+used the same three binaries, rotating the starting build each round.
+To reproduce pairwise against the revised build, run
+`BEFORE_LIGHT="$REDBLACK" bb integrated/extra/run.bb` and repeat with
+`BEFORE_LIGHT="$BPLUS"`. These measurements cover Node on V8 only.
+
+| Measurement | Red-black | First B+ | Revised |
+|---|---:|---:|---:|
+| Generated 50,073 lines, gzip bytes | 264813 | 264381 | 264312 |
+| With explicit sorted sets, gzip bytes | 266191 | 266999 | 267061 |
+| Import with sets, ms | 33.3 | 33.3 | 33.4 |
+| Through first result with sets, ms | 125.6 | 125.3 | 125.2 |
+| Retained bytes per delete/insert pair | 2016 | 1744 | 1744 |
+| Time per delete/insert pair, ns | 1982 | 729 | 668 |
+
+With sorted sets the revised app grew 870 gzip bytes (0.33%) versus
+red-black and remained below Shadow's 281,994 bytes. Startup quartiles
+overlapped across 21 fresh processes per build. The retained-version test
+keeps 8,192 successive versions of a 100,000-key set alive. Across seven
+processes the median incremental heap cost fell 13.5% versus red-black.
+This measures shared history separately from the single-set footprint.
 
 ## Reproduce
 
