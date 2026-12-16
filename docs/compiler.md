@@ -398,10 +398,9 @@ It requires a private array map or `nil` and ordinary core dispatch.
 Shared map literals, including `{}`, and unknown receivers keep ordinary
 calls. A dynamic key or a ninth live entry ends fusion before the whole
 call, even if a later edit would bring the count back to eight.
-For short runs of `inc` and `dec` on one key, the compiler can emit
-individual arithmetic operations when neither function escapes. If the
-program exposes either function to JavaScript, fusion keeps callback
-dispatch so a custom `.call` still runs.
+Each unary update still looks up the updater’s `.call` method after the
+preceding update completes. Even for `inc`, coercing a JavaScript object
+can change the method inherited from `Function.prototype`.
 
 Compiler machinery in the runtime (the compiler form bridge, declaration
 demand and transactions, the namespace registry, the macro reader context,

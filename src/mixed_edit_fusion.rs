@@ -135,14 +135,7 @@ struct ProgramIndex {
     local_same_frame_use: Vec<bool>,
     local_inits: Vec<Option<ExprId>>,
     numeric_locals: Vec<bool>,
-    private_inc_dec: bool,
-}
-
-fn inc_or_dec(program: &Program, id: ExprId) -> bool {
-    matches!(
-        program.exprs[id.0].kind,
-        ExprKind::CoreFn(CoreFnId::Inc | CoreFnId::Dec)
-    )
+    shared: Vec<bool>,
 }
 
 impl ProgramIndex {
@@ -162,6 +155,7 @@ impl ProgramIndex {
         struct UseWalk<'a> {
             program: &'a Program,
             visited: Vec<bool>,
+            shared: Vec<bool>,
             stack: Vec<(ExprId, u32)>,
             local_uses: Vec<u32>,
             local_def_frame: Vec<u32>,
@@ -201,8 +195,11 @@ impl ProgramIndex {
             fn push_child(&mut self, child: ExprId, child_frame: u32) {
                 if !self.visited[child.0] {
                     self.stack.push((child, child_frame));
-                } else if let ExprKind::Local(local) = self.program.exprs[child.0].kind {
-                    self.record_use(local, child_frame);
+                } else {
+                    self.shared[child.0] = true;
+                    if let ExprKind::Local(local) = self.program.exprs[child.0].kind {
+                        self.record_use(local, child_frame);
+                    }
                 }
             }
         }
@@ -210,6 +207,7 @@ impl ProgramIndex {
         let mut walk = UseWalk {
             program,
             visited: vec![false; expr_len],
+            shared: vec![false; expr_len],
             stack: vec![(program.root, 0u32)],
             local_uses: vec![0u32; local_len],
             local_def_frame: vec![u32::MAX; local_len],
@@ -223,13 +221,10 @@ impl ProgramIndex {
         let mut exposed_maps = HashSet::new();
         let mut candidate_bases = Vec::new();
         let mut next_frame = 1u32;
-        let mut private_inc_dec = !facts.var_ifn_extended()
-            && !facts.has_var()
-            && !facts.replaced(CoreFnId::Inc)
-            && !facts.replaced(CoreFnId::Dec);
 
         while let Some((id, frame)) = walk.stack.pop() {
             if std::mem::replace(&mut walk.visited[id.0], true) {
+                walk.shared[id.0] = true;
                 if let ExprKind::Local(local) = program.exprs[id.0].kind {
                     walk.record_use(local, frame);
                 }
@@ -249,27 +244,6 @@ impl ProgramIndex {
                 exposed_maps.insert(key);
             }
             match kind {
-                // A first-class reference can give an updater its own .call
-                // property, even through JS outside the program. Skip only
-                // leaves consumed directly by a call or by ordinary update.
-                ExprKind::CoreFn(CoreFnId::Inc | CoreFnId::Dec) => private_inc_dec = false,
-                ExprKind::Call { callee, args } if inc_or_dec(program, *callee) => {
-                    for &arg in args {
-                        walk.push_child(arg, frame);
-                    }
-                }
-                ExprKind::Call { callee, args }
-                    if args.len() == 3
-                        && matches!(
-                            program.exprs[callee.0].kind,
-                            ExprKind::CoreFn(CoreFnId::Update)
-                        )
-                        && inc_or_dec(program, args[2]) =>
-                {
-                    walk.push_child(*callee, frame);
-                    walk.push_child(args[0], frame);
-                    walk.push_child(args[1], frame);
-                }
                 ExprKind::Local(local) => {
                     walk.record_use(*local, frame);
                 }
@@ -425,7 +399,7 @@ impl ProgramIndex {
         }
 
         let index = Self {
-            private_inc_dec,
+            shared: walk.shared,
             exposed_maps,
             local_uses,
             local_mutated,
@@ -1214,43 +1188,53 @@ fn lower_plan(
         (expr.span.clone(), expr.source_index, expr.compile_half)
     };
 
-    // A short run on one key can use the existing direct arithmetic emitter.
-    // This avoids one synthetic local and a .call site per step. Keep each
-    // operation separate for coercion, exceptions and IEEE-754 rounding.
-    // Longer runs stay flat, even when the original let has thousands of links.
-    if index.private_inc_dec
-        && steps.len() <= 16
-        && plan.prefix_len == steps.len()
+    // A run of unary updates on one key needs only a sequence of calls
+    // and the final map. Even an unescaped inc inherits Function.prototype.call,
+    // which coercing the previous value can replace. Bind each result before
+    // looking up the next .call (nesting the calls would reverse the lookups).
+    //
+    // Reuse the discarded update calls, callees and redundant keys so dense
+    // inputs don't grow the expression arena and all its side tables. Leave
+    // shared nodes alone, including any shared by earlier optimizations.
+    if plan.prefix_len == steps.len()
         && plan.base_meta.is_none()
-        && plan
-            .base_entries
-            .iter()
-            .all(|&(_, v)| is_trivial_operand(program, index, v))
+        && plan.base_entries.iter().all(|&(_, v)| is_trivial_operand(program, index, v))
         && steps.iter().enumerate().all(|(i, step)| {
             step.kind == StepKind::Update
                 && step.rest_args.len() == 2
-                && inc_or_dec(program, step.rest_args[1])
-                && (i == 0
-                    || matches!(plan.update_old_source[i],
-                    Some(SimVal::StepUpdate { step_idx }) if step_idx + 1 == i))
+                && !index.shared[step.call_id.0]
+                && matches!(program.exprs[step.call_id.0].kind, ExprKind::Call { callee, .. } if !index.shared[callee.0])
+                && (i == 0 || (!index.shared[step.rest_args[0].0] &&
+                    matches!(plan.update_old_source[i],
+                    Some(SimVal::StepUpdate { step_idx }) if step_idx + 1 == i)))
         })
     {
-        let mut b = Builder {
-            program,
-            span,
-            source_index,
-            compile_half,
-        };
+        let mut b = Builder { program, span, source_index, compile_half };
+        let nil = steps[1].rest_args[0];
+        b.program.exprs[nil.0].kind = ExprKind::Nil;
         let mut value = match plan.update_old_source[0] {
             Some(SimVal::Base(i)) => plan.base_entries[i].1,
-            None => b.push_val(ExprKind::Nil),
+            None => nil,
             _ => unreachable!(),
         };
-        for step in steps {
-            value = b.push_val(ExprKind::Call {
-                callee: step.rest_args[1],
-                args: vec![value],
-            });
+        let mut bindings = Vec::with_capacity(steps.len() - 1);
+        for (i, step) in steps.iter().enumerate() {
+            let ExprKind::Call { callee, .. } = b.program.exprs[step.call_id.0].kind else { unreachable!() };
+            let call = ExprKind::MethodCall {
+                receiver: step.rest_args[1],
+                method: "call".to_owned(),
+                args: vec![nil, value],
+            };
+            if i + 1 == steps.len() {
+                b.program.exprs[callee.0].kind = call;
+                value = callee;
+            } else {
+                b.program.exprs[step.call_id.0].kind = call;
+                let local = b.push_local("me_u");
+                bindings.push((local, step.call_id));
+                b.program.exprs[callee.0].kind = ExprKind::Local(local);
+                value = callee;
+            }
         }
         let mut items = Vec::with_capacity(2 * plan.final_entries.len());
         for &(key, source) in &plan.final_entries {
@@ -1261,7 +1245,15 @@ fn lower_plan(
                 SimVal::StepAssoc { .. } => unreachable!(),
             });
         }
-        return b.push_val(ExprKind::Map(items));
+        let body = if steps.len() > 2 {
+            let id = steps[2].rest_args[0];
+            b.program.exprs[id.0].kind = ExprKind::Map(items);
+            id
+        } else {
+            b.push_val(ExprKind::Map(items))
+        };
+        b.program.exprs[anchor_expr.0].kind = ExprKind::Let { bindings, body };
+        return anchor_expr;
     }
 
     // Precompute purity/triviality flags while borrowing `&Program`.
