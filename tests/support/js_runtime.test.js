@@ -2963,6 +2963,88 @@ console.log('keyword_intern_keys: unqualified and qualified literals never share
 }
 console.log('map transients and public map constructors read their fields once');
 
+// Built-in sorted sets store keys in B+ leaves. Check every page after
+// splits, merges and redistributions. The model is independent of the maps.
+{
+  function verify(set, model) {
+    const store = set.treeMap$LKEY, expected = [...model].sort(store.comp$LKEY);
+    assert.equal(store.map$LKEY, null, 'normal operations never realize a red-black map');
+    assert.equal(c.count(set), model.size);
+    let depth;
+    function walk(page, level) {
+      assert.ok(page.k.length <= 32);
+      if (level) assert.ok(page.k.length >= 16);
+      if (!page.c) {
+        depth ??= level;
+        assert.equal(level, depth);
+        return page.k;
+      }
+      assert.ok(page.c.length >= 2);
+      assert.deepEqual(page.k, page.c.map(child => child.k.at(-1)));
+      return page.c.flatMap(child => walk(child, level + 1));
+    }
+    assert.deepEqual(walk(store.bRoot$LKEY, 0), expected);
+    assert.deepEqual(c.toArray(set), expected);
+    assert.deepEqual(c.toArray(c.rseq(set)), expected.slice().reverse());
+    assert.deepEqual([...set], expected);
+    for (const bound of [-1, 0, 30.5, 123, 1024.5, 3000, 4096]) {
+      for (const forward of [false, true]) {
+        const keys = forward ? expected : expected.slice().reverse();
+        const wanted = keys.filter(k => (forward ? 1 : -1) * store.comp$LKEY(k, bound) >= 0);
+        assert.deepEqual(c.toArray(c.sortedSeqFromProtocol(set, bound, forward)), wanted);
+      }
+      assert.equal(c.get(set, bound, 'absent'), model.has(bound) ? bound : 'absent');
+    }
+    assert.equal(store.map$LKEY, null);
+  }
+  for (const cmp of [c.compare, (a, b) => b - a]) {
+    let seed = 421;
+    const next = n => { seed = (Math.imul(1664525, seed) + 1013904223) >>> 0; return Math.floor(seed * n / 2 ** 32); };
+    const keys = Array.from({length: 4096}, (_, i) => i);
+    for (let i = keys.length - 1; i > 0; i--) {
+      const j = next(i + 1);
+      [keys[i], keys[j]] = [keys[j], keys[i]];
+    }
+    for (const bulk of [false, true]) {
+      let set = bulk ? c.sortedSetBy(cmp, ...keys, ...keys) : c.sortedSetBy(cmp);
+      if (!bulk) for (const k of keys) set = c.conj(set, k);
+      const saved = set, model = new Set(keys), cursor = c.seq(set);
+      verify(set, model);
+      const inserted = c.conj(set, 4097);
+      const old = saved.treeMap$LKEY.bRoot$LKEY.c;
+      assert.ok(inserted.treeMap$LKEY.bRoot$LKEY.c.some(child => old.includes(child)));
+      for (let i = 0; i < 6000; i++) {
+        const k = next(4096);
+        if (next(2)) { set = c.conj(set, k); model.add(k); }
+        else { set = c.disj(set, k); model.delete(k); }
+        if (i % 1000 === 0) verify(set, model);
+      }
+      for (const k of keys) {
+        set = c.disj(set, k);
+        if (model.delete(k) && model.size % 500 === 0) verify(set, model);
+      }
+      assert.equal(c.count(set), 0);
+      verify(saved, new Set(keys));
+      assert.deepEqual(c.toArray(cursor), keys.slice().sort(cmp));
+    }
+  }
+  // Array.sort normally moves undefined to the end without consulting cmp.
+  const order = [undefined, null, false, 0, 'x'];
+  const special = c.sortedSetBy((a, b) => order.indexOf(a) - order.indexOf(b), ...order.slice().reverse());
+  assert.deepEqual(c.toArray(special), order);
+  for (const key of order) {
+    assert.equal(c.get(special, key, 'absent'), key);
+    assert.equal(c.get(c.disj(special, key), key, 'absent'), 'absent');
+  }
+  const first = Array.from({length: 1100}, (_, id) => ({id}));
+  const reps = c.sortedSetBy((a, b) => a.id - b.id, ...first, ...first.map(({id}) => ({id})));
+  for (const key of first) {
+    assert.equal(c.get(reps, {id: key.id}), key);
+    assert.equal(c.conj(reps, {id: key.id}), reps);
+  }
+}
+console.log('B+ sorted sets preserve snapshots, occupancy and bounded traversal');
+
 // A sorted map is a red-black tree whose nodes are map entries
 // (light-cljs-1035): random `assoc` and `dissoc` keep upstream's invariants
 // (a black root, no red node under a red one, as many black nodes on every

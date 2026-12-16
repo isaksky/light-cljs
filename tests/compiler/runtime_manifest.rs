@@ -1144,7 +1144,8 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230);
     // `VarCell.deref` (light-cljs-1223); and `MultiFn.apply`,
     // `installMethods.apply` (light-cljs-1236).
-    assert_eq!(checked, 658);
+    // B+ edits, deletion repair, empty, reverse, seek and backing map overrides.
+    assert_eq!(checked, 665);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1328,6 +1329,12 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     // A sorted set's members, seq, comparator, count and lookup, of its tree
     // map (light-cljs-1038).
     ("treeSetMembers", Kind::Units(&["TreeSetCell"])),
+    ("setBacking", Kind::Units(&["TreeSetCell"])),
+    ("bSetEdit", Kind::Units(&["buildSortedSet"])),
+    ("bSetRemove", Kind::Units(&["buildSortedSet"])),
+    ("bSetEmpty", Kind::Units(&["buildSortedSet"])),
+    ("bSetReverse", Kind::Units(&["buildSortedSet"])),
+    ("bSetFrom", Kind::Units(&["buildSortedSet"])),
     ("treeSetSeq", Kind::Units(&["TreeSetCell"])),
     // A var's copy for `with-meta`, which any `VarCell` can reach (light-cljs-1038, light-cljs-1223).
     ("varCopy", Kind::Units(&["VarCell"])),
@@ -1632,6 +1639,7 @@ fn kind_hooks_are_installed_wherever_their_kind_can_be_built() {
                 "IterateCell",
                 "CycleCell",
                 "KeySeqCell",
+                "BSetSeq",
                 "TreeMapStackCell",
                 "ArrayMapIndexCell",
                 "NodeSeqCell",
@@ -2147,6 +2155,7 @@ fn units_assigning_a_binding_share_its_unit() {
             "tapLimit <- configureHostHooks",
             "tapLimit <- drainTaps",
             "tapLimit <- tapGreater",
+            "treeSetBacking <- treeSetBacking.overrides",
         ]
     );
 }

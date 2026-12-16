@@ -1,0 +1,16 @@
+default light core 283.2 127.4 13.1
+default shadow core 591.6 198.6 80.0
+default shadow pss 421.8 183.8 12.6
+default light pss 542.3 235.3 12.7
+numeric light core 347.6 209.0 13.1
+numeric shadow core 645.4 216.8 80.0
+numeric shadow pss 423.8 185.8 12.6
+numeric light pss 545.4 235.7 12.7
+string light core 442.5 271.5 13.0
+string shadow core 822.8 399.2 80.0
+string shadow pss 606.1 372.0 12.6
+string light pss 643.0 377.1 12.6
+object light core 392.1 275.5 13.1
+object shadow core 680.6 290.0 80.0
+object shadow pss 449.8 247.9 12.7
+object light pss 560.1 306.2 12.6

@@ -3741,11 +3741,20 @@ Sorted collections require an explicit editable protocol extension for transient
 collection's comparator and map/set entry distinction. Empty sorted-map traversals
 are nil; sorted-set protocol traversals retain the upstream lazy-sequence result.
 
-Sorted storage uses private immutable arrays with binary comparator search:
-lookup is O(log n), updates copy O(n) entries, and traversal materialization is
-O(n). This is not a red/black tree. `PersistentTreeMap`, `PersistentTreeSet`, and
-`PersistentTreeMapSeq` retain public type identities and constructor arities;
-opaque upstream node storage is not exposed.
+Sorted maps use persistent red-black trees. Built-in sorted sets use persistent
+B+ trees with up to 32 keys per leaf. Lookup, edits and seeking a range boundary
+take O(log n) time. Walking a range of k elements after the seek takes O(k)
+amortized time. Bulk set construction sorts the input stably and packs the
+first representative of each comparator class into leaves. Use a consistent
+comparator. Its invocation order and call count can differ from repeated
+`conj`.
+
+`PersistentTreeMap`, `PersistentTreeSet` and `PersistentTreeMapSeq` retain their
+public types and constructor arities. A set created with the positional
+constructor keeps the supplied map. Reading `.-tree-map` on a built-in set
+materializes and caches a sorted map of its keys with nil values in O(n)
+time and space. Relevant protocol overrides on that map or its type route
+operations through the map. See [value layout](value-layout.md#sorted-set-storage).
 
 ### Positional factories for implemented core types
 

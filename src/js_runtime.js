@@ -569,9 +569,8 @@
   //@unit TreeSetCell
   // A sorted set, upstream's PersistentTreeSet, with `treeSetConstructor`'s
   // prototype, kind 44 (`treeSetOf`, light-cljs-1038): its own keyed field
-  // `treeMap` is upstream's `tree-map`, the sorted map (`TreeMapCell`) whose
-  // keys are its members, each with a nil value; a public constructor's set
-  // holds the map it was given, as it was given (undefined among them), so
+  // `treeMap` is the B+ store for built-in sets. A public constructor's
+  // set holds the map it was given (undefined among them), so
   // its tests read the field's presence where it is undefined. Nothing in
   // it is frozen. The compile-time runtime stamps it (`stamp`).
   function TreeSetCell(treeMap) { this.treeMap$LKEY = treeMap; /*@brand*/ }
@@ -1055,8 +1054,8 @@
   protocolHooks.methodKey = methodKey;
   //@unit installMethods.FnKey effect: installMethods when: isFn requires: methodKey, methodKeys
   methodKeys[0] = methodKey("Fn");
-  //@unit installMethods.IAssociativeAssocKey effect: installMethods when: assocOf, assocPath
-  //@ requires: methodKey, methodKeys
+  //@unit installMethods.IAssociativeAssocKey effect: installMethods when: bSetOverrides, assocOf,
+  //@ assocPath requires: methodKey, methodKeys
   methodKeys[1] = methodKey("IAssociative/-assoc");
   //@unit installMethods.IAssociativeContainsKeyKey effect: installMethods when: containsOf,
   //@ containsPath requires: methodKey, methodKeys
@@ -1082,8 +1081,8 @@
   //@unit installMethods.IComparableCompareKey effect: installMethods when: compareKeys requires: methodKey,
   //@ methodKeys
   methodKeys[9] = methodKey("IComparable/-compare");
-  //@unit installMethods.ICountedCountKey effect: installMethods when: countOf, countPath requires: methodKey,
-  //@ methodKeys
+  //@unit installMethods.ICountedCountKey effect: installMethods when: bSetOverrides, countOf,
+  //@ countPath requires: methodKey, methodKeys
   methodKeys[10] = methodKey("ICounted/-count");
   //@unit installMethods.ICountedKey effect: installMethods when: accumulatingCount, classEquiv,
   //@ equalPairOf, isCounted, isEmpty, objectEquiv, structuralEqualPair requires: methodKey,
@@ -1097,8 +1096,8 @@
   //@unit installMethods.IEditableCollectionKey effect: installMethods when: into requires: methodKey,
   //@ methodKeys
   methodKeys[14] = methodKey("IEditableCollection");
-  //@unit installMethods.IEmptyableCollectionEmptyKey effect: installMethods when: empty requires: methodKey,
-  //@ methodKeys
+  //@unit installMethods.IEmptyableCollectionEmptyKey effect: installMethods when: bSetOverrides,
+  //@ empty requires: methodKey, methodKeys
   methodKeys[15] = methodKey("IEmptyableCollection/-empty");
   //@unit installMethods.IEncodeClojureKey effect: installMethods when: jsToClj requires: methodKey,
   //@ methodKeys
@@ -1144,8 +1143,8 @@
   //@unit installMethods.ILookupLookupKey effect: installMethods when: getOf, getPath requires: methodKey,
   //@ methodKeys
   methodKeys[30] = methodKey("ILookup/-lookup");
-  //@unit installMethods.IMapDissocKey effect: installMethods when: dissocOf, dissocPath requires: methodKey,
-  //@ methodKeys
+  //@unit installMethods.IMapDissocKey effect: installMethods when: bSetOverrides, dissocOf,
+  //@ dissocPath requires: methodKey, methodKeys
   methodKeys[31] = methodKey("IMap/-dissoc");
   //@unit installMethods.IMapEntryKey effect: installMethods when: isMapEntry requires: methodKey,
   //@ methodKeys
@@ -1156,8 +1155,8 @@
   //@unit installMethods.IMetaKey effect: installMethods when: printsMeta requires: methodKey,
   //@ methodKeys
   methodKeys[34] = methodKey("IMeta");
-  //@unit installMethods.IMetaMetaKey effect: installMethods when: metaOf, metaSupported requires: methodKey,
-  //@ methodKeys
+  //@unit installMethods.IMetaMetaKey effect: installMethods when: bSetOverrides, metaOf,
+  //@ metaSupported requires: methodKey, methodKeys
   methodKeys[35] = methodKey("IMeta/-meta");
   //@unit installMethods.INamedKey effect: installMethods when: name, namespace requires: methodKey,
   //@ methodKeys
@@ -3680,8 +3679,7 @@
   //@ copyEntries, kindHooks, makeSet, meta, missing, PersistentHashSetValue, putMember, sets,
   //@ treeSetOf
   // The set `conj` builds, or `missing` where it adds nothing. A hash set's
-  // trie copies one path (`putMember`); a sorted set's tree map adds the
-  // member with a nil value, as upstream's (light-cljs-1038).
+  // trie and the B+ tree copy one path. Public sets edit the supplied map.
   kindHooks.conjSet = (previous, result, item) => {
     if (result.slots$LKEY) {
       const slots = result.slots$LKEY, source = slots["hash-map"], updated = assoc(source, item, null);
@@ -3689,7 +3687,7 @@
     }
     const tree = treeSetOf(result);
     if (tree !== undefined) {
-      const map = tree.treeMap$LKEY, updated = assoc(map, item, null);
+      const map = kindHooks.setBacking(tree), updated = map?.bRoot$LKEY ? kindHooks.bSetEdit(map, item) : assoc(map, item, null);
       return updated === map ? missing : new tree.cljs$lang$cell$$LKEY(updated);
     }
     const original = sets.get(result);
@@ -6241,8 +6239,8 @@
     const mapKind = value.cljs$lang$kind$$LKEY;
     if (mapKind === 28 && value.arr$LKEY !== undefined) return (value.arr$LKEY.length + 1) >> 1;
     if ((mapKind === 29 || mapKind === 30) && (value.cnt$LKEY !== undefined || "cnt$LKEY" in value)) return value.cnt$LKEY;
-    // A sorted set counts its tree map, as upstream's (light-cljs-1038).
-    if (mapKind === 44 && (value.treeMap$LKEY !== undefined || "treeMap$LKEY" in value)) return count(value.treeMap$LKEY);
+    // Public constructors also accept a map with a custom count.
+    if (mapKind === 44 && (value.treeMap$LKEY !== undefined || "treeMap$LKEY" in value)) return kindHooks.treeSetCount(value);
     const entries = maps.get(value);
     if (entries) return entries.length;
     const members = sets.get(value);
@@ -6269,11 +6267,11 @@
     }
     return result;
   }
-  //@unit count.seqs effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, ChunkedCons, compilerFormBridge, cons,
-  //@ listFromArray, Cons, cycleNode, emptyList, EmptyListValue, Eduction, extendInstance, extendType,
-  //@ iterateNode, iteration, iteratorSeq, ISeqable, LazySeq, ListValue, mapProjection, rangeNode,
-  //@ RepeatValue, reSeq, treeMapSeqConstructor when: countOf, countPath requires: accumulatingCount,
-  //@ kindHooks
+  //@unit count.seqs effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
+  //@ hashMapSeqNext, ChunkedCons, compilerFormBridge, cons, listFromArray, Cons, cycleNode,
+  //@ emptyList, EmptyListValue, Eduction, extendInstance, extendType, iterateNode, iteration,
+  //@ iteratorSeq, ISeqable, LazySeq, ListValue, mapProjection, rangeNode, RepeatValue, reSeq,
+  //@ treeMapSeqConstructor when: countOf, countPath requires: accumulatingCount, kindHooks
   // Only these units, and a program type implementing `ISeqable`
   // (`PROTOCOL_ROOTS` in src/runtime_slice.rs), build values `count` walks.
   kindHooks.countSeq = accumulatingCount;
@@ -7439,12 +7437,10 @@
   treeSetConstructor.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY = builtinSlot(function (self) {
     return fieldComparisons.on ? setSeqs.seq(self, self) : kindHooks.seqSet(self, sets.get(self));
   });
-  // A sorted set's `-count` and `-lookup` (light-cljs-1066), upstream's
-  // PersistentTreeSet's: its tree map's count, and the member its tree map
-  // holds, which `count` and `get` answered by its kind before.
+  // The count and stored representative of either backing store.
   //@unit treeSetConstructor.countSlot effect: treeSetConstructor when: count, countOf, countSite,
-  //@ countSlot requires: builtinSlot, count, treeSetConstructor
-  treeSetConstructor.prototype.cljs$core$ICounted$_count$arity$1$LKEY = builtinSlot(function (self) { return count(self.treeMap$LKEY); });
+  //@ countSlot requires: builtinSlot, kindHooks, treeSetConstructor
+  treeSetConstructor.prototype.cljs$core$ICounted$_count$arity$1$LKEY = builtinSlot(function (self) { return kindHooks.treeSetCount(self); });
   //@unit treeSetConstructor.lookupSlot effect: treeSetConstructor when: arrayMapContains, get,
   //@ getOf, getSite, getSite3 requires: builtinSlot, treeSetConstructor, treeSetMember
   treeSetConstructor.prototype.cljs$core$ILookup$_lookup$arity$2$LKEY = builtinSlot(function (self, key) { return treeSetMember(self, key, null); });
@@ -7467,11 +7463,12 @@
   function hashSetDisjoin(self, ...keys) {
     return setDisjoin(self, self.entries$LKEY, keys);
   }
-  //@unit treeSetDisjoin requires: dissoc, preserveMeta
+  //@unit treeSetDisjoin requires: dissoc, kindHooks, preserveMeta, treeSetBacking
   function treeSetDisjoin(self, key) {
-    const map = self.treeMap$LKEY;
-    let updated = dissoc(map, key);
-    for (let i = 2; i < arguments.length; i++) updated = dissoc(updated, arguments[i]);
+    const map = treeSetBacking(self);
+    let updated = map;
+    for (let i = 1; i < arguments.length; i++)
+      updated = updated?.bRoot$LKEY ? kindHooks.bSetRemove(updated, arguments[i]) : dissoc(updated, arguments[i]);
     return updated === map ? self : preserveMeta(self, new self.cljs$lang$cell$$LKEY(updated));
   }
   // A set's `-disjoin` (light-cljs-1068), upstream's: a hash set's removes
@@ -9358,12 +9355,13 @@
     }
     return !other;
   };
-  //@unit cons.equiv effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, emptyList, Cons, ListValue,
-  //@ EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge, mapProjection, cycleNode,
-  //@ treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue,
-  //@ IndexedSeqValue, queueFromArray, LazySeq, Eduction, ISequential, extendType, extendInstance
-  //@ when: classEquiv, equalPairOf, objectEquiv, structuralEqualPair requires: count, countedValue,
-  //@ equalPair, first, kindHooks, methodKeys, next, protocolHooks, seq, sequential
+  //@unit cons.equiv effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
+  //@ hashMapSeqNext, emptyList, Cons, ListValue, EmptyListValue, RepeatValue, cons, listFromArray,
+  //@ compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor, reSeq, iterateNode,
+  //@ ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq,
+  //@ Eduction, ISequential, extendType, extendInstance when: classEquiv, equalPairOf, objectEquiv,
+  //@ structuralEqualPair requires: count, countedValue, equalPair, first, kindHooks, methodKeys,
+  //@ next, protocolHooks, seq, sequential
   // Sequential values: vectors, cells, views, queues and lazy seqs, and the
   // values of a program type that implements `ISequential`, which keep the
   // protocol's unit (`PROTOCOL_ROOTS` in src/runtime_slice.rs), as
@@ -9403,11 +9401,11 @@
   function comparedSequential(value) {
     return holdsVector(value) || !!kindHooks.comparedSeq?.(value);
   }
-  //@unit cons.compared effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, emptyList, Cons, ListValue,
-  //@ EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge, mapProjection, cycleNode,
-  //@ treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue,
-  //@ IndexedSeqValue, queueFromArray, LazySeq when: comparedSequential requires: cellOf, isCell,
-  //@ isChunkedCons, isLazy, isView, kindHooks, queues
+  //@unit cons.compared effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
+  //@ hashMapSeqNext, emptyList, Cons, ListValue, EmptyListValue, RepeatValue, cons, listFromArray,
+  //@ compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor, reSeq, iterateNode,
+  //@ ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq when: comparedSequential
+  //@ requires: cellOf, isCell, isChunkedCons, isLazy, isView, kindHooks, queues
   kindHooks.comparedSeq = value => isCell(value) ? !["cycle", "iterate"].includes(cellOf(value).cell$LKEY)
     : isChunkedCons(value) || isView(value) || queues.has(value) || isLazy(value);
 
@@ -9631,12 +9629,13 @@
     return objectHash(value);
   }
 
-  //@unit makeVector.hash effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, makeVector, mapEntry, emptyList, Cons,
-  //@ ListValue, EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge, mapProjection,
-  //@ cycleNode, treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode, view,
-  //@ ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq when: hashOf, hashStructural, seqHash,
-  //@ vectorHash requires: cellOf, chunkedConsOf, hashOrderedColl, heldHash, holdHash, holdsVector,
-  //@ kindHooks, lazyOf, queues, viewOf
+  //@unit makeVector.hash effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
+  //@ hashMapSeqNext, makeVector, mapEntry, emptyList, Cons, ListValue, EmptyListValue, RepeatValue,
+  //@ cons, listFromArray, compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor,
+  //@ reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue,
+  //@ queueFromArray, LazySeq when: hashOf, hashStructural, seqHash, vectorHash requires: cellOf,
+  //@ chunkedConsOf, hashOrderedColl, heldHash, holdHash, holdsVector, kindHooks, lazyOf, queues,
+  //@ viewOf
   // Sequential values (see `makeVector.equiv`): the hash cached in the
   // value's `hash` field (`heldHash`), else computed.
   kindHooks.hashSequential = value => {
@@ -10446,10 +10445,10 @@
     return atoms.has(value) ? value.meta : null;
   }
   //@unit empty requires: cellOf, collectionWithMeta, comparatorOf, emptyList, holdsVector,
-  //@ isArrayMap, isCell, isChunkedCons, isEntryCell, isLazy, isTreeMap, isView, makeMap, makeSet,
-  //@ makeVector, mapKinds, maps, mapTypes, meta, methodKeys, PersistentHashSetValue, preserveMeta,
-  //@ protocolHooks, queueFromArray, queues, recordTypeOf, setKinds, sets, treeSetOf, VectorCell,
-  //@ preservedMeta, viewOf
+  //@ isArrayMap, isCell, isChunkedCons, isEntryCell, isLazy, isTreeMap, isView, kindHooks, makeMap,
+  //@ makeSet, makeVector, mapKinds, maps, mapTypes, meta, methodKeys, PersistentHashSetValue,
+  //@ preservedMeta, preserveMeta, protocolHooks, queueFromArray, queues, recordTypeOf, setKinds,
+  //@ sets, treeSetOf, VectorCell, viewOf
   function empty(value) {
     const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys[15], 1);
     if (method) return method.call(value, value);
@@ -10457,9 +10456,12 @@
     if (recordTypeOf(value) !== undefined || isEntryCell(value)) return null;
     if (holdsVector(value)) return makeVector(null, new VectorCell(preservedMeta(value), 0, 5, [], [], null));
     if (maps.has(value)) return preserveMeta(value, makeMap(mapTypes[mapKinds.get(value)], isArrayMap(value) || isTreeMap(value) || Array.isArray(maps.get(value)) ? [] : {root: null, nil: null, length: 0}, mapKinds.get(value), comparatorOf(value)));
-    // A sorted set's empty tree map keeps its comparator (light-cljs-1038).
+    // Empty sorted sets keep their comparator.
     const tree = treeSetOf(value);
-    if (tree !== undefined) return preserveMeta(value, new tree.cljs$lang$cell$$LKEY(empty(tree.treeMap$LKEY)));
+    if (tree !== undefined) {
+      const map = kindHooks.setBacking(tree);
+      return preserveMeta(value, new tree.cljs$lang$cell$$LKEY(map?.bRoot$LKEY ? kindHooks.bSetEmpty(map) : empty(map)));
+    }
     if (sets.has(value)) return preserveMeta(value, makeSet(PersistentHashSetValue, Array.isArray(sets.get(value)) ? [] : {root: null, nil: null, length: 0}, setKinds.get(value)));
     if (queues.has(value)) return preserveMeta(value, queueFromArray([]));
     if (cellOf(value)?.cell$LKEY === "list" && cellOf(value).count$LKEY === 0 && cellOf(value).cljs$lang$kind$$LKEY !== 12) return value;
@@ -10547,13 +10549,15 @@
     }
     noMethod("IStack.-pop");
   }
-  //@unit rseq requires: comparatorOf, holdsVector, IndexedSeqValue, isTreeMap, kindHooks,
-  //@ methodKeys, noMethod, protocolHooks, RSeqType, toArray, vectorItems, view, viewOf
+  //@unit rseq requires: comparatorOf, fieldComparisons, holdsVector, IndexedSeqValue, isTreeMap,
+  //@ kindHooks, methodKeys, noMethod, protocolHooks, RSeqType, toArray, vectorItems, view, viewOf
   function rseq(value) {
     const method = protocolHooks.builtin?.(value, methodKeys[47], 1);
     if (method) return method.call(value, value);
     // A sorted map's walks its tree from its last node (light-cljs-1035).
     if (isTreeMap(value)) return kindHooks.seqTree(value, false);
+    if (value?.cljs$lang$kind$$LKEY === 44 && value.treeMap$LKEY?.bRoot$LKEY && fieldComparisons.on)
+      return kindHooks.bSetReverse(value.treeMap$LKEY);
     if (!holdsVector(value) && viewOf(value)?.view$LKEY !== "indexed" && comparatorOf(value) === undefined)
       noMethod("IReversible.-rseq");
     // A vector's items copy leaf by leaf; one a public constructor built, or
@@ -10582,23 +10586,12 @@
       && entry.cljs$core$IIndexed$_nth$arity$2$LKEY === entryNthSlot;
   }
   const entryWitness = Object.create(MapEntryType.prototype);
-  //@unit KeySeqCell.type effect: KeySeqCell requires: emptyList, entryKey, entryVal, first,
-  //@ isEntryCell, KeySeqCell, methodKeys, next, noBranch, protocolHooks, sequencePrototype,
-  //@ slotFirst
-  // A key or value seq's prototype, of no public type: its `first` is the
-  // key or value of its first entry, its `rest` the projection of the
-  // entries' next, each read when a step asks. As upstream's KeySeq calls
-  // `-first` and `-next` of its entries' seq and `-key` of the entry, each
-  // calls the slot that holds one (light-cljs-1064): the map seqs', a map
-  // entry's that `extend-type` gave it, else a map entry's own `-key` and
-  // `-val`. As the slot-first wrappers, it reads a seq's slots only where the
-  // seq has a keyed kind, so a host seq's member written without its
-  // protocol stays unread. Where none does, or a compiler session demands
-  // declarations (`slotFirst`), it takes the protocol's dispatcher, as before.
-  // Its slots below call plain methods (no getters on the fast or fallback
-  // slot paths, light-cljs-1081); `first$LKEY` and `rest$LKEY` stay on the
-  // prototype for `firstSeq`/`restSeq`/`reduceWalk` when `slotFirst` is off
-  // or `ownSeqs` is on.
+  //@unit KeySeqCell.type effect: KeySeqCell requires: arrayMapSeqNext, emptyList, entryKey,
+  //@ entryVal, first, hashMapSeqNext, isEntryCell, KeySeqCell, methodKeys, next, noBranch,
+  //@ protocolHooks, sequencePrototype, slotFirst
+  // Project the current entry on demand. A B+ cursor inherits these slots
+  // and overrides just kfirst and knext. Map projections honor the backing
+  // seq and entry slots, including overrides installed between steps.
   KeySeqCell.prototype = Object.create(sequencePrototype);
   KeySeqCell.prototype.cljs$lang$kind$$LKEY = 26;
   KeySeqCell.prototype.kfirst$LKEY = function () {
@@ -10614,7 +10607,9 @@
   };
   KeySeqCell.prototype.knext$LKEY = function () {
     const entries = this.mseq$LKEY, own = slotFirst.on && entries.cljs$lang$kind$$LKEY !== undefined ? entries.cljs$core$INext$_next$arity$1$LKEY : undefined;
-    let following = own ? own.call(entries, entries) : noBranch;
+    // Keep direct calls to the common steppers so V8 can inline both.
+    let following = own === arrayMapSeqNext ? arrayMapSeqNext(entries) : own === hashMapSeqNext ? hashMapSeqNext(entries)
+      : own ? own.call(entries, entries) : noBranch;
     if (following === noBranch) following = protocolHooks.satisfies?.(methodKeys[39], entries) ? protocolHooks.nextProtocol(entries) : next(entries);
     return following == null ? null : new KeySeqCell(this.cell$LKEY, following);
   };
@@ -10622,185 +10617,72 @@
     first$LKEY: {configurable: true, get() { return this.kfirst$LKEY(); }},
     rest$LKEY: {configurable: true, get() { return this.knext$LKEY() ?? emptyList; }}
   });
-  // A key or value seq's slots, on the prototype its type sets above,
-  // which a slot set before it would miss (light-cljs-1064). Each steps as
-  // upstream's KeySeq and ValSeq (light-cljs-1081): `-first` is
-  // `(-key (-first mseq))`, `-next` honors a specified `-rest` (`seq(rest(self))`)
-  // and otherwise projects `(-next mseq)`, `-rest` that or the empty list,
-  // `-seq` itself. The slot functions stay tiny wrappers around `keySeqFirst`,
-  // `keySeqRest`, and `keySeqNext` so V8 keeps polymorphic `firstSite`/`nextSite`
-  // call sites (such as `lazy-walk-1000`) within its inlining budget while
-  // monomorphic key/value walks inline both levels.
   //@unit keySeqWitness requires: KeySeqCell
   const keySeqWitness = Object.create(KeySeqCell.prototype);
   //@unit KeySeqCell.firstSlot effect: KeySeqCell when: first, firstOf, firstSite requires: arrayMapSeqFirst,
   //@ builtinSlot, hashMapSeqFirst, KeySeqCell, ownEntryItems, slotFirst
-  KeySeqCell.prototype.cljs$core$ISeq$_first$arity$1$LKEY = builtinSlot((function () {
-    function keySeqFirst(self) {
-      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, keyed = self.cell$LKEY === "keys";
-      if (pairs !== undefined) {
-        const i = entries.i$LKEY;
-        return i >= 0 && entries.root$LKEY.entries$LKEY === null && entries.cljs$core$ISeq$_first$arity$1$LKEY === arrayMapSeqFirst && slotFirst.on && ownEntryItems(keyed)
-          ? pairs[keyed ? i : i + 1] : self.kfirst$LKEY();
-      }
-      const nodes = entries.nodes$LKEY;
-      if (nodes !== undefined) {
-        const i = entries.i$LKEY;
-        return i >= 0 && i < nodes.length && entries.root$LKEY.entries$LKEY === null && entries.cljs$core$ISeq$_first$arity$1$LKEY === hashMapSeqFirst && slotFirst.on && ownEntryItems(keyed)
-          ? (keyed ? nodes[i].key : nodes[i].value) : self.kfirst$LKEY();
-      }
-      return self.kfirst$LKEY();
-    }
-    return function (self) { return keySeqFirst(self); };
-  })());
-  //@unit KeySeqCell.restSlot effect: KeySeqCell when: rest, restOf, restSite requires: ArrayMapIndexCell,
-  //@ arrayMapSeqNext, builtinSlot, emptyList, hashMapSeqNext, KeySeqCell, slotFirst
-  KeySeqCell.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = builtinSlot((function () {
-    function keySeqRest(self) {
-      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY;
-      if (pairs !== undefined) {
-        if (entries.cljs$core$INext$_next$arity$1$LKEY !== arrayMapSeqNext || !slotFirst.on) return self.knext$LKEY() ?? emptyList;
-        const i = entries.i$LKEY + 2;
-        return i < pairs.length ? new KeySeqCell(self.cell$LKEY, new ArrayMapIndexCell(pairs, i, entries.root$LKEY)) : emptyList;
-      }
-      const nodes = entries.nodes$LKEY;
-      if (nodes !== undefined) {
-        if (entries.cljs$core$INext$_next$arity$1$LKEY !== hashMapSeqNext || !slotFirst.on) return self.knext$LKEY() ?? emptyList;
-        const i = entries.i$LKEY + 1;
-        return i < nodes.length ? new KeySeqCell(self.cell$LKEY, new entries.cljs$lang$cell$$LKEY(nodes, i, entries.root$LKEY)) : emptyList;
-      }
-      return self.knext$LKEY() ?? emptyList;
-    }
-    return function (self) { return keySeqRest(self); };
-  })());
-  //@unit KeySeqCell.nextSlot effect: KeySeqCell when: next, nextSite requires: ArrayMapIndexCell,
-  //@ arrayMapSeqNext, builtinSlot, hashMapSeqNext, KeySeqCell, rest, seq, slotFirst
+  KeySeqCell.prototype.cljs$core$ISeq$_first$arity$1$LKEY = builtinSlot(function (self) {
+    const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, nodes = entries.nodes$LKEY;
+    const i = entries.i$LKEY, keyed = self.cell$LKEY === "keys";
+    if ((pairs || nodes && i < nodes.length) && i >= 0 && entries.root$LKEY.entries$LKEY === null
+      && entries.cljs$core$ISeq$_first$arity$1$LKEY === (pairs ? arrayMapSeqFirst : hashMapSeqFirst)
+      && slotFirst.on && ownEntryItems(keyed))
+      return pairs ? pairs[keyed ? i : i + 1] : keyed ? nodes[i].key : nodes[i].value;
+    return self.kfirst$LKEY();
+  });
+  //@unit KeySeqCell.restSlot effect: KeySeqCell when: rest, restOf, restSite requires: builtinSlot,
+  //@ emptyList, KeySeqCell
+  KeySeqCell.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = builtinSlot(self => self.knext$LKEY() ?? emptyList);
+  //@unit KeySeqCell.nextSlot effect: KeySeqCell when: next, nextSite requires: builtinSlot,
+  //@ KeySeqCell, rest, seq
   KeySeqCell.prototype.cljs$core$INext$_next$arity$1$LKEY = builtinSlot((function () {
     const restOwn = KeySeqCell.prototype.cljs$core$ISeq$_rest$arity$1$LKEY;
-    function keySeqNext(self) {
-      if (self.cljs$core$ISeq$_rest$arity$1$LKEY !== restOwn) return seq(rest(self));
-      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY;
-      if (pairs !== undefined) {
-        if (entries.cljs$core$INext$_next$arity$1$LKEY !== arrayMapSeqNext || !slotFirst.on) return self.knext$LKEY();
-        const i = entries.i$LKEY + 2;
-        return i < pairs.length ? new KeySeqCell(self.cell$LKEY, new ArrayMapIndexCell(pairs, i, entries.root$LKEY)) : null;
-      }
-      const nodes = entries.nodes$LKEY;
-      if (nodes !== undefined) {
-        if (entries.cljs$core$INext$_next$arity$1$LKEY !== hashMapSeqNext || !slotFirst.on) return self.knext$LKEY();
-        const i = entries.i$LKEY + 1;
-        return i < nodes.length ? new KeySeqCell(self.cell$LKEY, new entries.cljs$lang$cell$$LKEY(nodes, i, entries.root$LKEY)) : null;
-      }
-      return self.knext$LKEY();
-    }
-    return function (self) { return keySeqNext(self); };
+    return self => self.cljs$core$ISeq$_rest$arity$1$LKEY === restOwn ? self.knext$LKEY() : seq(rest(self));
   })());
   //@unit KeySeqCell.seqSlot effect: KeySeqCell when: seq, seqOf, seqSite requires: cellSeqSlot,
   //@ KeySeqCell
   KeySeqCell.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY = cellSeqSlot;
-  //@unit keySeqReduce requires: call0, entryKey, entryVal, fixedFn2, hostExt, isEntryCell, isReduced,
-  //@ mapProjection, next, protocolHooks, reducedValue, seqReduce, seqReduceFrom, slotFirst, viewAt,
-  //@ viewOf
-  // Fast reduction for `KeySeqCell` over non-chunked view seqs (`IndexedSeq`
-  // or shared-profile map seqs) when no `ISeq`/`ISeqable`/`INext` extension
-  // is active (`!hostExt.seq`); rechecks `hostExt.seq` after every callback so
-  // mid-reduction `specify!`/`extend-type` resumes via `seqReduceFrom`.
-  function keySeqReduce(ks, rf, init, arity) {
-    if (!slotFirst.on || hostExt.seq) return seqReduce(ks, rf, init, arity);
-    const entries = ks.mseq$LKEY, slice = viewOf(entries);
-    if (slice && !slice.vec$LKEY) {
-      const arr = slice.arr$LKEY, keyed = ks.cell$LKEY === "keys", len = arr.length, start = slice.i$LKEY;
-      let i = start;
-      if (arity === 2) {
-        if (i >= len) return call0(rf);
-        const e = arr[i++];
-        const m = isEntryCell(e) ? (keyed ? e.cljs$core$IMapEntry$_key$arity$1$LKEY : e.cljs$core$IMapEntry$_val$arity$1$LKEY) : null;
-        init = m ? m.call(e, e) : isEntryCell(e) ? (keyed ? entryKey(e) : entryVal(e)) : keyed ? (protocolHooks.keyProtocol ?? entryKey)(e) : (protocolHooks.valProtocol ?? entryVal)(e);
-      }
-      const step = fixedFn2(rf);
-      for (; i < len; i++) {
-        const e = arr[i];
-        const m = isEntryCell(e) ? (keyed ? e.cljs$core$IMapEntry$_key$arity$1$LKEY : e.cljs$core$IMapEntry$_val$arity$1$LKEY) : null;
-        const item = m ? m.call(e, e) : isEntryCell(e) ? (keyed ? entryKey(e) : entryVal(e)) : keyed ? (protocolHooks.keyProtocol ?? entryKey)(e) : (protocolHooks.valProtocol ?? entryVal)(e);
-        init = step ? step(init, item) : rf.call(null, init, item);
-        if (isReduced(init)) return reducedValue(init);
-        if (!slotFirst.on || hostExt.seq)
-          return seqReduceFrom(next(i === start ? ks : mapProjection(viewAt(slice, i), keyed ? 0 : 1, true)), rf, init);
-      }
-      return init;
-    }
-    return seqReduce(ks, rf, init, arity);
-  }
   //@unit KeySeqCell.reduceSlot effect: KeySeqCell when: reduce, reduceOf requires: ArrayMapIndexCell,
   //@ arrayMapSeqFirst, arrayMapSeqNext, arraySeqWitness, call0, cellSeqSlot, fixedFn2,
-  //@ hashMapSeqFirst, hashMapSeqNext, isReduced, KeySeqCell, keySeqReduce, keySeqWitness, next,
-  //@ ownEntryItems, reducedValue, reduceSlot, seqReduce, seqReduceFrom, slotFirst
-  // Its `-reduce`: of an array-map or hash-map seq whose steps its slots would
-  // take directly from its flat pairs or traversal nodes, where no `specify!`
-  // replaced the key seq's own or cached an entry, those keys or values from
-  // its index, without seqs or entries (light-cljs-1081). After every
-  // callback, revalidate dispatch assumptions and resume from the current
-  // cell's `next` via `seqReduceFrom` if any protocol or entry cache changed.
-  // Other backing seqs delegate to `keySeqReduce` (view fast path or `seqReduce`).
+  //@ hashMapSeqFirst, hashMapSeqNext, isReduced, KeySeqCell, keySeqWitness, next, ownEntryItems,
+  //@ reducedValue, reduceSlot, seqReduce, seqReduceFrom, slotFirst
+  // Array and hash projections can walk raw storage until a callback
+  // changes a slot or realizes an entry. Resume from that exact position.
   KeySeqCell.prototype.cljs$core$IReduce$_reduce$arity$2$LKEY = KeySeqCell.prototype.cljs$core$IReduce$_reduce$arity$3$LKEY = reduceSlot((function () {
     const proto = KeySeqCell.prototype;
     const firstOwn = proto.cljs$core$ISeq$_first$arity$1$LKEY;
     const restOwn = proto.cljs$core$ISeq$_rest$arity$1$LKEY;
     const nextOwn = proto.cljs$core$INext$_next$arity$1$LKEY;
     return function (self, rf, init, arity) {
-      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, nodes = pairs === undefined ? entries.nodes$LKEY : undefined;
-      if (pairs === undefined && nodes === undefined) return keySeqReduce(self, rf, init, arity);
+      const entries = self.mseq$LKEY, pairs = entries.pairs$LKEY, items = pairs ?? entries.nodes$LKEY;
+      if (!items) return seqReduce(self, rf, init, arity);
       const keyed = self.cell$LKEY === "keys", start = entries.i$LKEY, root = entries.root$LKEY;
+      const getFirst = pairs ? arrayMapSeqFirst : hashMapSeqFirst, getNext = pairs ? arrayMapSeqNext : hashMapSeqNext;
       if (!slotFirst.on || start < 0 || root.entries$LKEY !== null
         || self.cljs$core$ISeqable$_seq$arity$1$LKEY !== cellSeqSlot
         || self.cljs$core$ISeq$_first$arity$1$LKEY !== firstOwn
         || self.cljs$core$ISeq$_rest$arity$1$LKEY !== restOwn
         || self.cljs$core$INext$_next$arity$1$LKEY !== nextOwn
-        || !ownEntryItems(keyed))
+        || entries.cljs$core$ISeq$_first$arity$1$LKEY !== getFirst
+        || entries.cljs$core$INext$_next$arity$1$LKEY !== getNext || !ownEntryItems(keyed))
         return seqReduce(self, rf, init, arity);
-      if (pairs !== undefined) {
-        if (entries.cljs$core$ISeq$_first$arity$1$LKEY !== arrayMapSeqFirst
-          || entries.cljs$core$INext$_next$arity$1$LKEY !== arrayMapSeqNext)
-          return seqReduce(self, rf, init, arity);
-        const n = pairs.length, item = keyed ? 0 : 1;
-        let i = start;
-        if (arity === 2) { if (i >= n) return call0(rf); init = pairs[i + item]; i += 2; }
-        const step = fixedFn2(rf);
-        for (; i < n; i += 2) {
-          init = step ? step(init, pairs[i + item]) : rf.call(null, init, pairs[i + item]);
-          if (isReduced(init)) return reducedValue(init);
-          const cur = i === start ? self : keySeqWitness, seqCur = i === start ? entries : arraySeqWitness;
-          if (!slotFirst.on || root.entries$LKEY !== null
-            || cur.cljs$core$INext$_next$arity$1$LKEY !== nextOwn
-            || cur.cljs$core$ISeq$_rest$arity$1$LKEY !== restOwn
-            || keySeqWitness.cljs$core$ISeq$_first$arity$1$LKEY !== firstOwn
-            || seqCur.cljs$core$INext$_next$arity$1$LKEY !== arrayMapSeqNext
-            || arraySeqWitness.cljs$core$ISeq$_first$arity$1$LKEY !== arrayMapSeqFirst
-            || !ownEntryItems(keyed))
-            return seqReduceFrom(next(i === start ? self : new KeySeqCell(self.cell$LKEY, new ArrayMapIndexCell(pairs, i, root))), rf, init);
-        }
-        return init;
-      }
-      if (entries.cljs$core$ISeq$_first$arity$1$LKEY !== hashMapSeqFirst
-        || entries.cljs$core$INext$_next$arity$1$LKEY !== hashMapSeqNext)
-        return seqReduce(self, rf, init, arity);
-      const n = nodes.length, Cell = entries.cljs$lang$cell$$LKEY, seqWitness = Object.create(Object.getPrototypeOf(entries));
-      let i = start;
-      if (arity === 2) { if (i >= n) return call0(rf); init = keyed ? nodes[i].key : nodes[i].value; i++; }
-      const step = fixedFn2(rf);
-      for (; i < n; i++) {
-        const val = keyed ? nodes[i].key : nodes[i].value;
+      const Cell = pairs ? ArrayMapIndexCell : entries.cljs$lang$cell$$LKEY;
+      const witness = pairs ? arraySeqWitness : Object.create(Object.getPrototypeOf(entries));
+      const step = fixedFn2(rf), n = items.length;
+      if (arity === 2 && start >= n) return call0(rf);
+      for (let i = start; i < n; i += pairs ? 2 : 1) {
+        const val = pairs ? items[keyed ? i : i + 1] : keyed ? items[i].key : items[i].value;
+        if (arity === 2 && i === start) { init = val; continue; }
         init = step ? step(init, val) : rf.call(null, init, val);
         if (isReduced(init)) return reducedValue(init);
-        const cur = i === start ? self : keySeqWitness, seqCur = i === start ? entries : seqWitness;
+        const cur = i === start ? self : keySeqWitness, seqCur = i === start ? entries : witness;
         if (!slotFirst.on || root.entries$LKEY !== null
           || cur.cljs$core$INext$_next$arity$1$LKEY !== nextOwn
           || cur.cljs$core$ISeq$_rest$arity$1$LKEY !== restOwn
           || keySeqWitness.cljs$core$ISeq$_first$arity$1$LKEY !== firstOwn
-          || seqCur.cljs$core$INext$_next$arity$1$LKEY !== hashMapSeqNext
-          || seqWitness.cljs$core$ISeq$_first$arity$1$LKEY !== hashMapSeqFirst
-          || !ownEntryItems(keyed))
-          return seqReduceFrom(next(i === start ? self : new KeySeqCell(self.cell$LKEY, new Cell(nodes, i, root))), rf, init);
+          || seqCur.cljs$core$INext$_next$arity$1$LKEY !== getNext
+          || witness.cljs$core$ISeq$_first$arity$1$LKEY !== getFirst || !ownEntryItems(keyed))
+          return seqReduceFrom(next(i === start ? self : new KeySeqCell(self.cell$LKEY, new Cell(items, i, root))), rf, init);
       }
       return init;
     };
@@ -11384,51 +11266,57 @@
   function treeSetConstructor(metadata, treeMap, cachedHash) {
     return metaFields(new TreeSetCell(treeMap), metadata, cachedHash);
   }
-  //@unit TreeSetCell.members effect: TreeSetCell when: sets requires: ArrayMapEntry, isTreeMap,
-  //@ kindHooks, mapTraversal, treeKey, treeLeft, treeRight
-  // A sorted set's members in their order, as the entries `sets.get` gives
-  // (light-cljs-1038): a fresh frozen array of entries of its tree map's
-  // keys, walked in order, which the readers that take every member read
-  // once per operation (printing, hashing, equality); of the map's entries
-  // where a public constructor gave it another map.
+  //@unit TreeSetCell.members effect: TreeSetCell when: sets requires: ArrayMapEntry, bSetWalk,
+  //@ isTreeMap, kindHooks, mapTraversal, treeKey, treeLeft, treeRight
+  // Materialize only for operations that consume all entries. Read keys
+  // alone even on foreign public tree nodes whose values may be getters.
   kindHooks.treeSetMembers = set => {
-    const map = set.treeMap$LKEY;
-    if (!isTreeMap(map)) return Object.freeze(map == null ? [] : mapTraversal(map).map(entry => new ArrayMapEntry(entry.key, null)));
-    const members = [], walk = node => { if (node != null) { walk(treeLeft(node)); members.push(new ArrayMapEntry(treeKey(node), null)); walk(treeRight(node)); } };
-    walk(map.tree$LKEY);
+    const map = set.treeMap$LKEY, members = [], put = key => members.push(new ArrayMapEntry(key, null));
+    if (map?.bRoot$LKEY) bSetWalk(map.bRoot$LKEY, put);
+    else if (isTreeMap(map)) {
+      const walk = node => { if (node != null) { walk(treeLeft(node)); put(treeKey(node)); walk(treeRight(node)); } };
+      walk(map.tree$LKEY);
+    } else if (map != null) for (const entry of mapTraversal(map)) put(entry.key);
     return Object.freeze(members);
   };
-  //@unit TreeSetCell.seq effect: TreeSetCell when: setSeqs requires: isTreeMap, KeySeqCell,
-  //@ kindHooks, sets, treeMapSeq
-  // A sorted set's seq, upstream's `(keys tree-map)`: the keys of its tree
-  // map's seq (light-cljs-1038); the seq of its members where a public
-  // constructor gave it another map.
+  //@unit TreeSetCell.seq effect: TreeSetCell when: setSeqs requires: bSetCursor, isTreeMap,
+  //@ KeySeqCell, kindHooks, sets, treeMapSeq
+  // A leaf cursor for built-ins, the supplied map's projection otherwise.
   kindHooks.treeSetSeq = set => {
     const map = set.treeMap$LKEY;
-    if (!isTreeMap(map)) { const members = sets.get(set); return members.length ? kindHooks.seqSet(set, members) : null; }
+    if (map?.bRoot$LKEY) return bSetCursor(map.bRoot$LKEY, 1);
+    if (!isTreeMap(map)) return kindHooks.seqSet(set, sets.get(set));
     const s = treeMapSeq(map, true);
     return s === null ? null : new KeySeqCell("keys", s);
   };
   //@unit TreeSetCell.comparator effect: TreeSetCell when: comparatorOf requires: compareKeys,
   //@ isTreeMap, kindHooks
-  // A sorted set's comparator, its tree map's (`comparatorOf`), or `compare`
-  // where a public constructor gave it no sorted map.
   kindHooks.treeSetComparator = set => {
-    const map = set.treeMap$LKEY, comp = isTreeMap(map) ? map.comp$LKEY : undefined;
-    return comp === undefined ? compareKeys : comp;
+    const map = set.treeMap$LKEY;
+    return (map?.bRoot$LKEY || isTreeMap(map)) && map.comp$LKEY !== undefined ? map.comp$LKEY : compareKeys;
   };
-  //@unit TreeSetCell.count effect: TreeSetCell when: setCount requires: count, kindHooks
-  // `count` of a sorted set: its tree map's `count` (upstream's), which a
-  // protocol implementation of the map's may answer.
-  kindHooks.treeSetCount = set => count(set.treeMap$LKEY);
-  //@unit treeSetMember requires: comparatorOf, isTreeMap, sets, sortedPosition, treeEntryAt,
-  //@ treeKey
-  // The member of a sorted set equal to `key`, else `notFound`: the key of
-  // the node of its tree map that holds it (`treeEntryAt`), as upstream's;
-  // a search of its members where a public constructor gave it no sorted
-  // map. A sorted set's `-lookup` (light-cljs-1066) and `lookup`'s branch.
+  //@unit TreeSetCell.count effect: TreeSetCell when: setCount, count, countPath, countOf,
+  //@ countSite, countSlot requires: count, kindHooks, treeSetBacking
+  // A protocol implementation on the supplied or exposed map can answer count.
+  kindHooks.treeSetCount = set => {
+    const map = treeSetBacking(set);
+    return map?.bRoot$LKEY ? map.cnt$LKEY : count(map);
+  };
+  //@unit treeSetMember requires: bSetBound, comparatorOf, isTreeMap, sets, sortedPosition,
+  //@ treeEntryAt, treeKey
+  // Return the stored representative even when only the comparator agrees.
   function treeSetMember(set, key, notFound) {
     const map = set.treeMap$LKEY;
+    if (map?.bRoot$LKEY) {
+      const comp = map.comp$LKEY;
+      let page = map.bRoot$LKEY;
+      for (;;) {
+        const i = bSetBound(page.k, key, comp);
+        if (i === page.k.length) return notFound;
+        if (!page.c) return comp(key, page.k[i]) === 0 ? page.k[i] : notFound;
+        page = page.c[i];
+      }
+    }
     if (isTreeMap(map)) { const node = treeEntryAt(map, key); return node === null ? notFound : treeKey(node); }
     const members = sets.get(set), comparator = comparatorOf(set), i = sortedPosition(members, key, comparator);
     return i < members.length && comparator.call(null, members[i].key, key) === 0 ? members[i].key : notFound;
@@ -11565,22 +11453,215 @@
   function sortedMapBy(comparator, ...pairs) {
     return buildSortedMap(fnComparator(comparator), pairs);
   }
-  //@unit buildSortedSet requires: buildSortedMap, TreeSetCell
-  // A sorted set of `items`: its tree map of each item in turn with a nil
-  // value (light-cljs-1038), as upstream's `sorted-set` conjs them.
-  function buildSortedSet(comparator, items) {
-    const pairs = [];
-    for (const item of items) pairs.push(item, null);
-    return new TreeSetCell(buildSortedMap(comparator, pairs));
+  //@unit bSetStore
+  // Sorted sets own a persistent B+ tree. Each branch has one upper bound
+  // (the child's last key) per child. Only leaves store members. All pages
+  // except the root hold 16..32 keys, and all leaves are at the same depth.
+  // Clones share the store, including its lazily exposed tree-map.
+  function bSetStore(comp, root, count) {
+    return {comp$LKEY: comp, bRoot$LKEY: root, cnt$LKEY: count, map$LKEY: null};
   }
+  //@unit bSetBound
+  // First key >= query in comparator order, or the end of the page.
+  function bSetBound(keys, key, comp) {
+    let lo = 0, hi = keys.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (comp(key, keys[mid]) > 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  //@unit bSetPage
+  // Short private fields for keys (k) and children (c).
+  function bSetPage(keys, children = null) { return {k: keys, c: children}; }
+  const bSetMax = page => page.k[page.k.length - 1];
+  //@unit bSetSlice requires: bSetPage
+  function bSetSlice(page, start, end) {
+    return bSetPage(page.k.slice(start, end), page.c && page.c.slice(start, end));
+  }
+  //@unit bSetEdit requires: bSetBound, bSetMax, bSetPage, bSetSlice, bSetStore
+  // Insert or remove one key. A no-op returns the original page all the
+  // way up. The parent repairs overflow/underflow before returning.
+  function bSetEdit(page, key, comp, repair) {
+    const add = !repair, keys = page.k, children = page.c, n = keys.length;
+    let i = bSetBound(keys, key, comp);
+    if (!children) {
+      if ((i < n && comp(key, keys[i]) === 0) === add) return page;
+      const delta = add ? 1 : -1, out = new Array(n + delta);
+      for (let j = 0; j < i; j++) out[j] = keys[j];
+      if (add) out[i] = key;
+      for (let j = add ? i : i + 1; j < n; j++) out[j + delta] = keys[j];
+      return bSetPage(out);
+    }
+    if (i === n) {
+      if (repair) return page;
+      i--;
+    }
+    const child = bSetEdit(children[i], key, comp, repair);
+    if (child === children[i]) return page;
+    const next = children.slice(), bounds = keys.slice();
+    next[i] = child;
+    bounds[i] = bSetMax(child);
+    if (child.k.length > 32) {
+      next[i] = bSetSlice(child, 0, 16);
+      next.splice(i + 1, 0, bSetSlice(child, 16));
+      bounds.splice(i, 0, bSetMax(next[i]));
+    } else if (child.k.length < 16) repair(next, bounds, i);
+    return bSetPage(bounds, next);
+  }
+  function bSetUpdate(store, key, repair) {
+    let root = bSetEdit(store.bRoot$LKEY, key, store.comp$LKEY, repair);
+    if (root === store.bRoot$LKEY) return store;
+    if (root.k.length > 32) {
+      const children = [bSetSlice(root, 0, 16), bSetSlice(root, 16)];
+      root = bSetPage(children.map(bSetMax), children);
+    } else if (root.c?.length === 1) root = root.c[0];
+    return bSetStore(store.comp$LKEY, root, store.cnt$LKEY + (repair ? -1 : 1));
+  }
+  //@unit bSetRepair requires: bSetMax, bSetPage, bSetSlice
+  // Merge neighboring pages if they fit, else redistribute evenly.
+  function bSetRepair(next, bounds, i) {
+    const j = i ? i - 1 : 0, left = next[j], right = next[j + 1];
+    const both = bSetPage(left.k.concat(right.k), left.c && left.c.concat(right.c));
+    if (both.k.length <= 32) {
+      next.splice(j, 2, both);
+      bounds.splice(j, 1);
+    } else {
+      const mid = both.k.length >>> 1;
+      next[j] = bSetSlice(both, 0, mid);
+      next[j + 1] = bSetSlice(both, mid);
+      bounds[j] = bSetMax(next[j]);
+    }
+  }
+  //@unit bSetWalk
+  function bSetWalk(page, visit) {
+    if (page.c) for (const child of page.c) bSetWalk(child, visit);
+    else page.k.forEach(visit);
+  }
+  //@unit bSetMap requires: bSetWalk, TreeMapCell, treeOfPairs
+  // The public tree-map field is a real, identity-stable PersistentTreeMap.
+  // Build it without replaying comparisons or hashing the members.
+  function bSetMap(store) {
+    if (!store?.bRoot$LKEY) return store;
+    if (store.map$LKEY === null) {
+      const pairs = [];
+      bSetWalk(store.bRoot$LKEY, key => pairs.push(key, null));
+      store.map$LKEY = new TreeMapCell(store.comp$LKEY, treeOfPairs(pairs), store.cnt$LKEY);
+    }
+    return store.map$LKEY;
+  }
+  //@unit treeSetBacking
+  let treeSetBacking = set => set.treeMap$LKEY;
+  //@unit TreeSetCell.backing effect: TreeSetCell when: conjPath, setConjSlot, empty requires: kindHooks,
+  //@ treeSetBacking
+  kindHooks.setBacking = set => treeSetBacking(set);
+  //@unit bSetOverrides requires: builtinSlots, keySlot, methodKeys, TreeMapCell
+  // Read live slots on the public view or on its prototype. A program
+  // can replace them after creating a set. A read of tree-map by itself
+  // must not turn future edits into red-black edits.
+  function bSetOverrides(store) {
+    const map = store.map$LKEY ?? TreeMapCell.prototype;
+    const custom = (key, arity) => {
+      const method = map[keySlot(key, arity)];
+      return method && !builtinSlots.has(method);
+    };
+    return custom(methodKeys[10], 1) || custom(methodKeys[1], 3) || custom(methodKeys[31], 2)
+      || custom(methodKeys[15], 1) || custom(methodKeys[35], 1);
+  }
+  //@unit treeSetBacking.overrides effect: markCoreTarget, slotWrites when: treeSetBacking requires: bSetMap,
+  //@ bSetOverrides, treeSetBacking
+  treeSetBacking = (read => set => {
+    const store = read(set);
+    return store?.bRoot$LKEY && bSetOverrides(store) ? bSetMap(store) : store;
+  })(treeSetBacking);
+  //@unit BSetSeq
+  // Same seq contracts as a map's key projection. The leaf, position and
+  // immutable stack of pending siblings suffice in either direction.
+  function BSetSeq(leaf, i, step, stack) {
+    this.cell$LKEY = "keys"; this.mseq$LKEY = leaf; this.i$LKEY = i;
+    this.step$LKEY = step; this.stack$LKEY = stack; /*@brand*/
+  }
+  //@unit BSetSeq.type effect: BSetSeq requires: bSetCursor, BSetSeq, KeySeqCell
+  BSetSeq.prototype = Object.create(KeySeqCell.prototype);
+  BSetSeq.prototype.kfirst$LKEY = function () { return this.mseq$LKEY.k[this.i$LKEY]; };
+  BSetSeq.prototype.knext$LKEY = function () {
+    const step = this.step$LKEY, i = this.i$LKEY + step;
+    if (i >= 0 && i < this.mseq$LKEY.k.length) return new BSetSeq(this.mseq$LKEY, i, step, this.stack$LKEY);
+    // Each stack frame is [branch, child index, parent frame].
+    let frame = this.stack$LKEY;
+    while (frame) {
+      const j = frame[1] + step;
+      if (j >= 0 && j < frame[0].c.length)
+        return bSetCursor(frame[0].c[j], step, [frame[0], j, frame[2]]);
+      frame = frame[2];
+    }
+    return null;
+  };
+  //@unit bSetCursor requires: BSetSeq
+  function bSetCursor(page, step, stack) {
+    if (!page.k.length) return null;
+    while (page.c) {
+      const index = step > 0 ? 0 : page.k.length - 1;
+      stack = [page, index, stack];
+      page = page.c[index];
+    }
+    return new BSetSeq(page, step > 0 ? 0 : page.k.length - 1, step, stack);
+  }
+  //@unit buildSortedSet requires: bSetMax, bSetPage, bSetStore, TreeSetCell
+  // Stable sort of indices leaves undefined under the comparator's control
+  // and preserves the first representative of each equivalence class.
+  // Distribute each level evenly, including the last page.
+  function buildSortedSet(comparator, items) {
+    const order = items.map((_, i) => i).sort((a, b) => comparator(items[a], items[b]));
+    const keys = [];
+    for (const i of order) if (!keys.length || comparator(items[i], keys[keys.length - 1]) !== 0) keys.push(items[i]);
+    let level = keys;
+    do {
+      const n = level.length, pages = Math.ceil(n / 32) || 1, next = [];
+      for (let i = 0; i < pages; i++) {
+        const part = level.slice(i * n / pages, (i + 1) * n / pages);
+        next.push(level === keys ? bSetPage(part) : bSetPage(part.map(bSetMax), part));
+      }
+      level = next;
+    } while (level.length > 1);
+    return new TreeSetCell(bSetStore(comparator, level[0], keys.length));
+  }
+  //@unit buildSortedSet.edit effect: buildSortedSet when: conjPath, setConjSlot requires: bSetUpdate,
+  //@ kindHooks
+  kindHooks.bSetEdit = bSetUpdate;
+  //@unit buildSortedSet.remove effect: buildSortedSet when: treeSetDisjoin requires: bSetRepair,
+  //@ bSetUpdate, kindHooks
+  kindHooks.bSetRemove = (store, key) => bSetUpdate(store, key, bSetRepair);
+  //@unit buildSortedSet.empty effect: buildSortedSet when: empty requires: bSetPage, bSetStore,
+  //@ kindHooks
+  kindHooks.bSetEmpty = store => bSetStore(store.comp$LKEY, bSetPage([]), 0);
+  //@unit buildSortedSet.reverse effect: buildSortedSet when: rseq requires: bSetCursor, kindHooks
+  kindHooks.bSetReverse = store => bSetCursor(store.bRoot$LKEY, -1, null);
+  //@unit buildSortedSet.from effect: buildSortedSet when: sortedSeqFrom requires: bSetBound,
+  //@ BSetSeq, kindHooks, truth
+  // For reverse seeks, step back if the first candidate is strictly greater.
+  kindHooks.bSetFrom = (store, key, ascending) => {
+    const comp = store.comp$LKEY, step = truth(ascending) ? 1 : -1;
+    let page = store.bRoot$LKEY, stack = null;
+    while (page.c) {
+      const index = Math.min(bSetBound(page.k, key, comp), page.k.length - 1);
+      stack = [page, index, stack];
+      page = page.c[index];
+    }
+    const keys = page.k, i = bSetBound(keys, key, comp);
+    if (step > 0 && i === keys.length) return null;
+    const cursor = new BSetSeq(page, i, step, stack);
+    return step < 0 && (i === keys.length || comp(key, keys[i]) !== 0) ? cursor.knext$LKEY() : cursor;
+  };
   //@unit sortedSet requires: buildSortedSet, compareKeys
   function sortedSet(...items) { return buildSortedSet(compareKeys, items); }
   //@unit sortedSetBy requires: buildSortedSet, fnComparator
   function sortedSetBy(comparator, ...items) {
     return buildSortedSet(fnComparator(comparator), items);
   }
-  //@unit sortedSeqFrom requires: comparatorOf, identity, isTreeMap, mapSeq, sets, sortedPosition,
-  //@ treeKey, treeLeft, treeRight, treeSetOf, treeStackPush, treeStackSeq, truth
+  //@unit sortedSeqFrom requires: comparatorOf, identity, isTreeMap, kindHooks, mapSeq, sets,
+  //@ sortedPosition, treeKey, treeLeft, treeRight, treeSetOf, treeStackPush, treeStackSeq, truth
   function sortedSeqFrom(value, key, ascending) {
     // A sorted map's, upstream's: the stack of the path to `key`, of the
     // nodes at or past it in the seq's order, of an unknown count.
@@ -11596,10 +11677,9 @@
       }
       return stack == null ? null : treeStackSeq(stack, ascending);
     }
-    // A sorted set's, upstream's: the keys of its tree map's
-    // (light-cljs-1038); the search of its members where a public
-    // constructor gave it no sorted map.
+    // Keep the lazy projection, even for an empty suffix.
     const set = treeSetOf(value);
+    if (set?.treeMap$LKEY?.bRoot$LKEY) return mapSeq(identity, kindHooks.bSetFrom(set.treeMap$LKEY, key, ascending));
     if (set !== undefined && isTreeMap(set.treeMap$LKEY)) return mapSeq(treeKey, sortedSeqFrom(set.treeMap$LKEY, key, ascending));
     const entries = sets.get(value), comparator = comparatorOf(value);
     let i = sortedPosition(entries, key, comparator);
@@ -14428,7 +14508,7 @@
       return other != null && this.constructor === other.constructor &&
         Type.members.every(member => equalPair(this[member], other[member])) && equalPair(this.__extmap, other.__extmap);
     }]]);
-  //@unit recordMethods.meta effect: recordMethods when: metaOf, metaSupported requires: recordMethodTable
+  //@unit recordMethods.meta effect: recordMethods when: bSetOverrides, metaOf, metaSupported requires: recordMethodTable
   recordMethodTable.push(() => [
     ["IMeta/-meta", 1, function () { return this.__meta; }]]);
   //@unit recordMethods.withMeta effect: recordMethods when: collectionWithMeta, withMetaSupported
@@ -14443,7 +14523,7 @@
     ["ILookup/-lookup", 3, function (_self, key, fallback) {
       const index = recordKeywordFieldIndex(Type, key); return index < 0 ? get(this.__extmap, key, fallback) : this[Type.members[index]];
     }]]);
-  //@unit recordMethods.count effect: recordMethods when: countOf, countPath, countProtocol
+  //@unit recordMethods.count effect: recordMethods when: bSetOverrides, countOf, countPath, countProtocol
   //@ requires: count, recordMethodTable
   recordMethodTable.push(Type => [
     ["ICounted/-count", 1, function () { return Type.fieldNames.length + count(this.__extmap); }]]);
@@ -14464,7 +14544,7 @@
       const extmap = this.__extmap;
       return !(extmap == null && !protocolHooks.extend) && contains(extmap, key);
     }]]);
-  //@unit recordMethods.assoc effect: recordMethods when: assocOf, assocPath, assocProtocol
+  //@unit recordMethods.assoc effect: recordMethods when: bSetOverrides, assocOf, assocPath, assocProtocol
   //@ requires: assoc, recordCopy, recordKeywordFieldIndex, recordMethodTable
   recordMethodTable.push(Type => [
     ["IAssociative/-assoc", 3, function (_self, key, value) {
@@ -14501,7 +14581,7 @@
     }
     return reduce(put, new ArrayMapCell(0, []), self);
   };
-  //@unit recordMethods.dissoc effect: recordMethods when: dissocOf, dissocPath, dissocProtocol
+  //@unit recordMethods.dissoc effect: recordMethods when: bSetOverrides, dissocOf, dissocPath, dissocProtocol
   //@ requires: collectionWithMeta, dissoc, recordCopy, recordDissoc, recordFieldIndex,
   //@ recordMethodTable, seq
   recordMethodTable.push(Type => [
@@ -16268,13 +16348,14 @@
     if (typeof value === "symbol") return write(writer, "#object[" + String(value) + "]");
     return write(writer, "#object[" + (value.constructor?.cljs$lang$ctorStr?.replaceAll("/", ".") || value.constructor?.name || "Object") + " " + String(value) + "]");
   }
-  //@unit printsMeta.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, Atom, ChunkedCons,
-  //@ collectionWithMeta, compilerFormBridge, Cons, cons, listFromArray, cycleNode, emptyList,
-  //@ EmptyListValue, fnWithMeta, IndexedSeqValue, installMethods, iterateNode, LazySeq, ListValue,
-  //@ makeIFn, makeMap, makeReify, makeSet, recordMethods, VarCell, makeVector, mapEntry,
-  //@ mapProjection, queueFromArray, rangeNode, reify, RepeatValue, reSeq, symbol, SymbolValue,
-  //@ treeMapConstructor, treeMapSeqConstructor, treeSetConstructor, view, ChunkedSeqValue
-  //@ when: printWriterImpl requires: kindHooks, meta, printsMeta, printWriter, write
+  //@unit printsMeta.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor,
+  //@ hashMapSeq, hashMapSeqNext, Atom, ChunkedCons, collectionWithMeta, compilerFormBridge, Cons,
+  //@ cons, listFromArray, cycleNode, emptyList, EmptyListValue, fnWithMeta, IndexedSeqValue,
+  //@ installMethods, iterateNode, LazySeq, ListValue, makeIFn, makeMap, makeReify, makeSet,
+  //@ recordMethods, VarCell, makeVector, mapEntry, mapProjection, queueFromArray, rangeNode, reify,
+  //@ RepeatValue, reSeq, symbol, SymbolValue, treeMapConstructor, treeMapSeqConstructor,
+  //@ treeSetConstructor, view, ChunkedSeqValue when: printWriterImpl requires: kindHooks, meta,
+  //@ printsMeta, printWriter, write
   // Only values of these kinds, and of types with protocol implementations,
   // have metadata to print.
   kindHooks.printMetadata = (value, writer, options) => {
@@ -16336,11 +16417,12 @@
     const storage = vectorStorage(value) ?? [];
     return printSequential(writer, printWriter, "[", " ", "]", options, Array.isArray(storage) ? storage : Array.from(storage));
   }, [1, 2, 3]);
-  //@unit cons.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, ChunkedCons, compilerFormBridge, Cons,
-  //@ cons, listFromArray, cycleNode, emptyList, EmptyListValue, IndexedSeqValue, iterateNode,
-  //@ LazySeq, ListValue, mapProjection, queueFromArray, rangeNode, RepeatValue, reSeq,
-  //@ treeMapSeqConstructor, view, ChunkedSeqValue when: printWriterImpl requires: isCell,
-  //@ isChunkedCons, isLazy, isView, kindHooks, printKind, printSequential, printWriter, queues
+  //@unit cons.print effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
+  //@ hashMapSeqNext, ChunkedCons, compilerFormBridge, Cons, cons, listFromArray, cycleNode,
+  //@ emptyList, EmptyListValue, IndexedSeqValue, iterateNode, LazySeq, ListValue, mapProjection,
+  //@ queueFromArray, rangeNode, RepeatValue, reSeq, treeMapSeqConstructor, view, ChunkedSeqValue
+  //@ when: printWriterImpl requires: isCell, isChunkedCons, isLazy, isView, kindHooks, printKind,
+  //@ printSequential, printWriter, queues
   kindHooks.print = printKind(kindHooks.print, value => isCell(value) || isChunkedCons(value) || isView(value) || queues.has(value) || isLazy(value),
     (value, writer, options) => printSequential(writer, printWriter, queues.has(value) ? "#queue [" : "(", " ", queues.has(value) ? "]" : ")", options, value),
     [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 23, 24, 25, 26, 27, 36]);
@@ -16356,11 +16438,12 @@
   //@ printKind, printSequential, printWriter, sets, setTraversal
   kindHooks.print = printKind(kindHooks.print, value => sets.has(value),
     (value, writer, options) => printSequential(writer, (e, target, opts) => printWriter(e.key, target, opts), "#{", " ", "}", options, setTraversal(value)), [33, 44]);
-  //@unit printSequential.seq effect: arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, ChunkedCons, compilerFormBridge,
-  //@ Cons, cons, listFromArray, cycleNode, emptyList, EmptyListValue, IndexedSeqValue,
-  //@ installMethods, iterateNode, LazySeq, ListValue, mapProjection, prSequentialWriter,
-  //@ queueFromArray, rangeNode, RepeatValue, reSeq, treeMapSeqConstructor, view, ChunkedSeqValue
-  //@ when: printSequential requires: first, next, printHooks, seq
+  //@unit printSequential.seq effect: arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
+  //@ hashMapSeqNext, ChunkedCons, compilerFormBridge, Cons, cons, listFromArray, cycleNode,
+  //@ emptyList, EmptyListValue, IndexedSeqValue, installMethods, iterateNode, LazySeq, ListValue,
+  //@ mapProjection, prSequentialWriter, queueFromArray, rangeNode, RepeatValue, reSeq,
+  //@ treeMapSeqConstructor, view, ChunkedSeqValue when: printSequential requires: first, next,
+  //@ printHooks, seq
   // What `printSequential` walks other than arrays: the seqs these build, and
   // what the public entry and protocol implementations pass.
   printHooks.seq = seq;
@@ -16457,11 +16540,12 @@
   }
   //@unit str requires: strOne
   function str(...values) { let text = ""; for (let i = 0; i < values.length; i++) text += strOne(values[i]); return text; }
-  //@unit str.collections effect: applyDirect, arrayMapSeq, arrayMapSeqNext, hashMapSeq, hashMapSeqNext, makeVector, mapEntry, emptyList,
-  //@ Cons, ListValue, EmptyListValue, RepeatValue, cons, listFromArray, compilerFormBridge,
-  //@ mapProjection, cycleNode, treeMapSeqConstructor, reSeq, iterateNode, ChunkedCons, rangeNode,
-  //@ view, ChunkedSeqValue, IndexedSeqValue, queueFromArray, LazySeq, makeMap, treeMapConstructor,
-  //@ recordMethods, makeSet, treeSetConstructor when: strOne requires: kindHooks, print
+  //@unit str.collections effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
+  //@ hashMapSeqNext, makeVector, mapEntry, emptyList, Cons, ListValue, EmptyListValue, RepeatValue,
+  //@ cons, listFromArray, compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor,
+  //@ reSeq, iterateNode, ChunkedCons, rangeNode, view, ChunkedSeqValue, IndexedSeqValue,
+  //@ queueFromArray, LazySeq, makeMap, treeMapConstructor, recordMethods, makeSet,
+  //@ treeSetConstructor when: strOne requires: kindHooks, print
   kindHooks.strCollection = value => print(value, true);
   //@unit displayStr
   // `str` of one value for error messages, through `toString` for collections.
@@ -17248,10 +17332,10 @@
   //@ requires: meta, publicFields, treeMapConstructor
   publicFields(treeMapConstructor, ["meta"], null, meta);
   //@unit treeSetConstructor.fields effect: treeSetConstructor when: member_tree_map, member___hash
-  //@ requires: publicFields, treeSetConstructor
+  //@ requires: bSetMap, publicFields, treeSetConstructor
   // Its own field (light-cljs-1038): the tree map that holds its members,
   // the one a public constructor gave it.
-  publicFields(treeSetConstructor, ["tree-map", "__hash"], value => value.treeMap$LKEY);
+  publicFields(treeSetConstructor, ["tree-map", "__hash"], value => bSetMap(value.treeMap$LKEY));
   //@unit treeSetConstructor.metaField effect: treeSetConstructor when: member_meta, resetMeta
   //@ requires: meta, publicFields, treeSetConstructor
   publicFields(treeSetConstructor, ["meta"], null, meta);
@@ -17742,10 +17826,10 @@
   //@unit protocolHooks.nextProtocol effect: installMethods when: KeySeqCell requires: nextProtocol,
   //@ protocolHooks
   protocolHooks.nextProtocol = nextProtocol;
-  //@unit protocolHooks.keyProtocol effect: installMethods when: KeySeqCell, keySeqReduce requires: keyProtocol,
+  //@unit protocolHooks.keyProtocol effect: installMethods when: KeySeqCell requires: keyProtocol,
   //@ protocolHooks
   protocolHooks.keyProtocol = keyProtocol;
-  //@unit protocolHooks.valProtocol effect: installMethods when: KeySeqCell, keySeqReduce requires: protocolHooks,
+  //@unit protocolHooks.valProtocol effect: installMethods when: KeySeqCell requires: protocolHooks,
   //@ valProtocol
   protocolHooks.valProtocol = valProtocol;
   //@unit protocolHooks.atom effect: installMethods when: getGlobalHierarchy requires: atom,

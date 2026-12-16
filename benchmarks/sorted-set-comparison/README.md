@@ -5,7 +5,12 @@ ClojureScript workload for their own built-in sorted set and for
 [persistent-sorted-set 0.3.1](https://github.com/tonsky/persistent-sorted-set/blob/0.3.1/src-clojure/me/tonsky/persistent_sorted_set.cljs)
 (PSS), a B+ tree with arrays of up to 32 keys.
 
-**Decision.** There is a strong case for compact storage and direct traversal
+The [integrated results](integrated/README.md) cover the new built-in B+
+set, including release sizes. This page preserves the red-black baseline
+and describes the common harness. Running it uses the selected compiler's
+current implementation.
+
+**Baseline decision.** There is a strong case for compact storage and direct traversal
 for large sorted collections. Keep the current default while testing a runtime
 implementation against medium-size updates, comparator behavior, protocol
 extensions, startup and compressed release size. PSS itself lacks some of
@@ -95,8 +100,7 @@ binary search. A hot comparator alone does not explain the compiler gap.
   setup before a 3.5-second loop for the selected operation.
 - This isolates operations inspired by the library stress tests. It omits
   the full randomized suite, four-million-element overflow case, retained
-  historical versions and end-to-end DataScript workloads. It does not
-  measure the cost of integrating a B+ tree into the public runtime.
+  historical versions and end-to-end DataScript workloads.
 
 For map behavior and the cost of keeping earlier versions alive, see the
 [standalone JS prototype](../bplus-tree/README.md). Its lookup test mixes
