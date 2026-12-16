@@ -543,6 +543,20 @@ fn dev_runtime(source: &str) -> String {
 /// cells like every other unit's ([`rewrite_task_state`]).
 fn compiler_hooks(runtime: &str) -> String {
     const ENCODE_END: &str = "      return visit(value, \"$\", 0);\n    }\n    return Object.freeze({version: 5, decode, encode,";
+    // The full application runtime also embeds the bridge. Add exception
+    // inspection only to the runtime the compiler uses.
+    const LAZY_REALIZATION_DETAIL: &str = r#"    const isNativeError = Error.isError;
+    const {getOwnPropertyDescriptor, hasOwn} = Object;
+    function lazyRealizationDetail(error) {
+      let message = compilerExceptionMessage(error);
+      // The native brand check excludes proxies before any descriptor read.
+      if (message === undefined && isNativeError?.(error)) {
+        const descriptor = getOwnPropertyDescriptor(error, "message");
+        if (descriptor && hasOwn(descriptor, "value")) message = descriptor.value;
+      }
+      return typeof message === "string" && message ? ": " + message : "";
+    }
+"#;
     // Every line holds `readerViews`, which tells the hook's lines from the
     // embedded runtime's (tests/compiler/runtime_manifest.rs).
     const READER_CONTEXT: &str = concat!(
@@ -622,7 +636,17 @@ fn compiler_hooks(runtime: &str) -> String {
         "    if (!declared.native?.(value)) throw new Error(\"No protocol method \" + key.key + \" defined for this value\"); // interpreterDispatch\n",
         "    return undefined; }; // interpreterDispatch\n",
     );
-    const HOOKS: [(&str, &str, &str); 17] = [
+    const HOOKS: [(&str, &str, &str); 19] = [
+        (
+            "    let terminal = null;\n    const fail = (category, path) => {\n",
+            "    let terminal",
+            LAZY_REALIZATION_DETAIL,
+        ),
+        (
+            "catch (error) { fail(\"lazy realization failure\", path); }",
+            "); }",
+            " + lazyRealizationDetail(error)",
+        ),
         (
             "  const namespaces = new Map();\n",
             "",
