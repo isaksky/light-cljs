@@ -3836,6 +3836,12 @@ Each page holds keys (`k`) and either child pages (`c`) or null for a leaf.
 Branch keys are child maxima in comparator order. A lookup can return
 the stored key immediately on a comparator hit, even in a branch. A miss
 in a branch descends to the first child with a greater maximum, if any.
+For a numeric query with the default comparator, lookup uses the lower
+middle key as its first probe. With two children this tests the dividing
+key before the maximum of the entire set. Encountering a non-number
+resumes ordinary comparator search on that page. NaN queries keep the
+ordinary probe order because they compare equal to every number. Custom
+comparators, edits and range seeks use the ordinary search throughout.
 All leaves have equal depth.
 Each non-root page contains 16 to 32 keys. An edit copies a path and may
 split a page, merge neighbors or redistribute them. The root can split or
