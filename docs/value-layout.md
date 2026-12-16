@@ -3280,6 +3280,23 @@ take emptied kind tables and a lookup per call; the class layout gives them
 by construction. An `extend-type` of `IFn` replaces `call` on the class
 prototype (shadowing the frozen base's), as it does today.
 
+### Persistent vector appends
+
+Variadic `conj` can append seven or more items to a persistent vector
+with one new tail and one new vector. All the items must fit in the
+current 32-element tail. The input keeps its tail and the result shares
+the input's trie. The [vector benchmarks](../benchmarks/persistent-edits/README.md#variadic-vector-appends-light-cljs-1268)
+explain the cutoff.
+
+The runtime first reads the method, metadata and storage in the order
+of a single append. Even the last tail element can have a getter that
+changes dispatch. Before filling the new tail, the runtime checks that
+the next vector would use ordinary fields, the builtin method and its
+standard `.call`. If a check fails, it finishes the first append and
+dispatches the remaining items one at a time. It never retries the first
+append. A program using only binary `conj` can drop the batch
+helper from its advanced slice.
+
 ### Persistent hash map edits
 
 For variadic `assoc` with three or more pairs, a hash map can reuse the

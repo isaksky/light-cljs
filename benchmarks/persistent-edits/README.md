@@ -285,60 +285,105 @@ One noisy warm no-match result (+14.7%) prompted a repeat with
 Warm times changed by −1.4% and −0.7% in that run. No compiler pass
 was added.
 
-## Variadic vector appends (light-cljs-1268, 2026-12-16)
+## Variadic vector appends (light-cljs-1268)
 
-On Node 26.12.1, Apple M3 Ultra (Virtual), macOS 15.7.3, compare
-`323eb2ad1` with `c3175694e` (release binary SHA-256 prefixes
-`9ea1e8fe5b719729` and `a5e2b5cfa4ad292e`). Build each with
-`cargo build --locked --release --bin light-cljs`. Use
-`bb benchmarks/persistent-edits/run.bb --light BIN --cases vec-conj
---runs 5 --rounds 4 --startup-runs 9 --skip-shadow --out PREFIX`.
-Temporarily repeat the 3-item variadic with 1, 2, 12, 15, 16, 20 and 22
-items, using 100,000 iterations for all eight variadics. Keep the four
-rotating 10-item inputs and append `i` through `(+ i (dec n-items))`.
-The table gives median ns/op across processes and the observed range.
-The shadow column retains the medians from the earlier sweep with
-`--skip-shadow` omitted and chains and transients included at 16.
+On December 16, 2026, we compared `f3d5e437b` with `470591d50` on an
+Apple M3 Ultra (Virtual), macOS 15.7.3, Node 26.12.1. Build with
+`cargo build --locked --release`. Both revisions ran the same expanded
+fixture. The runtime assumes standard JavaScript built-ins and checks
+for overrides on application objects, including the method's own
+`.call`. It no longer examines the source text of built-ins at startup.
 
-| Items | Baseline | Candidate | shadow-cljs 3.5.3 |
-| ---: | ---: | ---: | ---: |
-| 1 | 25.4 (25–27) | 24.9 (25–26) | 31.9 |
-| 2 | 50.5 (49–52) | 50.3 (49–51) | 74.8 |
-| 3 | 70.6 (69–71) | 69.9 (69–71) | 233.3 |
-| 12 | 262.8 (261–268) | 259.6 (259–265) | 834.8 |
-| 15 | 344.1 (342–348) | 339.9 (339–345) | 1,080 |
-| 16 | 374.0 (370–377) | 297.5 (296–303) | 1,088 |
-| 20 | 498.4 (493–505) | 312.1 (307–312) | 1,396 |
-| 22 | 560.3 (555–566) | 320.3 (313–325) | 1,572 |
+### Where batching pays
 
-The guard costs more than the copies on short tails with few new items.
-An earlier direct V8 sweep with the guard enabled measured 288 ns for 12
-items on a 10-item tail versus 252 ns for sequential dispatch. Batching
-starts at 16. At that point the variadic fell from 16 cells and 4,289 B/op
-to one cell and 512 B/op. Adding the chain and transient and running
-`--cases vec-conj-16` separately gave 320 ns for the variadic, 411 ns for
-the chain and 107 ns for the transient. Startup was 58.9 (57–61) and
-59.3 (57–61) ms. The no-edits canary stayed at 18,692 bytes, 5,244 gzip
-and 4,723 Brotli.
+To find the crossover, temporarily lower the guard to two items in
+`src/js_runtime.js`. Evaluate each runtime in Node without the three
+`hostExt.p0 = hostExt.p1 = -1` initializers, as in the sliced test.
+Use fixed-arity calls on four rotating vectors, append consecutive
+integers starting at the loop index and sum the result counts and last
+items. Alternate revisions for four warmups and seven samples of 25,000
+calls, then repeat with arities in reverse order.
 
-The 8-item overflow variadic slowed from 237 to 257 ns in the full sweep.
-Repeating with `node run-light.mjs time 7 7
-vec-conj-8-chain,vec-conj-8-variadic,vec-conj-16-variadic 1` in five
-interleaved processes per build gave 251 (248–252) and 260 (254–263) ns
-for overflow. Both take eight sequential steps. The 16-item case took
-392 (384–413) and 297 (293–304) ns in that run.
+On ten-item vectors, forcing two appends through the guard cost 88–94 ns
+versus 57–59 ns on the base. Three cost 89–95 versus 73–74 ns. Five
+already helped at that length, but on empty vectors five lost and six
+only broke even (88–90 versus 90–91 ns). Seven won in both orders even
+from empty (89–92 versus 102–109 ns). The release cutoff is seven.
 
-For `benchmarks/generated-project/generate.bb DIR --seed 42 --lines SIZE`,
-run `BIN release bench` in each project. The cumulative gzip -9n / Brotli
--q 11 deltas for the runtime change against the same baseline were +881 /
-+764 bytes at 50k lines, +829 / +768 for 55k with `--shape re-frame`
-(55,596 nonblank lines), and +858 / +732 at 200k. The largest increase
-was 0.39%. Both local Penpot ports failed on the baseline compiler.
+### Compiled results
+
+In a temporary copy of this fixture, repeat `b-vec-conj-3-variadic` for
+1, 2, 6, 7, 9, 12, 16 and 22 items on the same ten-item vectors. Use
+100,000 iterations for each new case. Repeat seven with a chain,
+transients, and separate variadics on lengths 0, 25, 28 and 32. Mixed
+cases rotate lengths 1, 10, 16 and 29. Keep the original three-item
+and eight-item cases unchanged. Run `BIN release bench --jobs 1`,
+`BIN release profile --jobs 1` and `clojure -M:shadow release bench`.
+Use the wrappers and allocation commands above with seed 7, five
+rounds, scale 1 and just the vector append cases. Alternate the order
+of the two light-cljs builds for seven processes each. Run three
+shadow-cljs 3.5.3 processes. All checksums agreed.
+
+Median ns/op and process ranges for the light-cljs builds follow.
+The last column gives the shadow-cljs median.
+
+| Items and input | Base | Batch | shadow-cljs |
+| --- | ---: | ---: | ---: |
+| 1 | 31.9 (30–33) | 31.6 (30–32) | 29.4 |
+| 2 | 63.5 (63–65) | 62.9 (58–64) | 77.0 |
+| 3 | 59.2 (56–61) | 61.3 (58–63) | 243.9 |
+| 6 | 144.7 (139–150) | 142.9 (138–146) | 443.3 |
+| 7 | 152.1 (150–155) | 94.3 (89–96) | 537.2 |
+| 7, chain | 154.8 (149–165) | 162.3 (157–171) | 433.2 |
+| 7, transient | 67.7 (62–69) | 74.4 (70–80) | 279.8 |
+| 7, empty | 95.2 (93–96) | 84.6 (80–87) | 377.7 |
+| 7, exact fill | 226.0 (220–231) | 104.9 (101–108) | 688.6 |
+| 7, overflow | 236.5 (231–250) | 268.3 (252–271) | 536.2 |
+| 7, full | 161.5 (150–172) | 170.9 (166–176) | 389.9 |
+| 7, mixed | 161.2 (154–165) | 144.6 (138–149) | 500.5 |
+| 8, overflow | 243.1 (241–259) | 263.9 (259–272) | 568.9 |
+| 16 | 397.0 (392–428) | 110.5 (107–121) | 1,153.2 |
+| 16, mixed | 365.1 (356–370) | 178.0 (172–180) | 1,075.9 |
+| 22 | 603.4 (598–611) | 123.2 (117–124) | 1,666.6 |
+
+Run order mattered. In seven alternating repeats of `node run-light.mjs
+time 7 7 vec-conj-7-overflow,vec-conj-8-variadic,vec-conj-7-full,vec-conj-7-variadic 1`,
+overflow changed from 260 to 265 ns and 271 to 266 ns. Both still
+take one step per item. Full tails took 170 ns on both builds. Repeating
+with just 1, 2, 3 and the 7-item chain, transient and mixed controls
+gave 31 to 30, 51 to 55, 63 to 68, 163 to 164, 68 to 65 and 171 to
+134 ns respectively. Short variadics can pay a few ns for the arity check.
+
+At seven items, `measure-copies.mjs` counted one vector cell per hit,
+seven on overflow and 2.5 on mixed inputs. `measure-alloc.mjs` estimated
+1,624 to 560 B/op on hits, 2,353 to 2,465 on overflow and 2,386 to
+980 on mixed inputs. Nine fresh processes per build measured startup
+at 61.8 (59–69) and 61.4 (58–64) ms.
+
+### Vector bundle sizes and build time
+
+Use the [HAMT comparison](#size-and-build-time) commands above for
+generated projects and Penpot, including `--jobs 1 --no-cache --stats`.
+Generated checksums again matched 183853 and 484264. The no-edits
+bundle was byte-identical. Of 63 advanced fixtures, 43 stayed the same
+size, one shrank and 19 grew. No new compiler pass runs.
+
+| Project | Base gzip | Change | Base Brotli | Change |
+| --- | ---: | ---: | ---: | ---: |
+| No edits | 5,333 | 0 | 4,831 | 0 |
+| 50k | 265,900 | +461 | 198,881 | +377 |
+| 200k | 873,906 | +444 | 608,821 | −66 |
+| Penpot | 2,112,811 | +474 | 1,605,975 | −373 |
+| Three large apps | 3,252,617 | +1,379 | 2,413,677 | −62 |
+
+Four more cold 200k builds per revision (ABBA twice) gave median
+wall times of 5,711 (5,574–5,896) and 5,656 (5,575–5,685) ms. Median
+preparation took 777 and 740 ms and peak RSS was 929 and 918 MB.
+Every repeat reproduced the corresponding bundle byte for byte.
 
 `bb benchmarks/edit-analysis/run.bb --baseline-bin BASE --light BIN
---shapes large-no-match --sizes 2048,4096,8192 --runs 4 --jobs 1 --out PREFIX`
-flagged one noisy incremental result at 8192 (+24%, IQR 148 ms).
-Repeating with `--sizes 8192 --runs 8` gave cold, warm and incremental
-medians of 423, 25 and 276 ms (IQR 7, 0.1 and 6 ms), within 1% of
-baseline. Preparation took 29, 0 and 29 ms and peak RSS was 129, 49
-and 125 MiB (within 0.4% of baseline). The change adds no compiler pass.
+--shapes large-no-match --sizes 2048,4096,8192 --runs 5 --jobs 1 --out PREFIX`
+found no systematic regression. Across doubled sizes, preparation took
+at most 2.03 times as long. At 8,192, cold, warm and incremental wall
+times were 443, 25 and 285 ms (IQR 0.3, 1.1 and 3.5 ms), changes of
++0.9%, +0.8% and −1.4%. Peak RSS changed by at most 0.2% at that size.
