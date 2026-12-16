@@ -1202,13 +1202,21 @@ and `Prepare` output does not change.
   - writes `(:k rec)` and `(get rec :k)` as the field's property when `rec`
     is a record of a known type with a field `k` and no program `ILookup`;
   - writes every other call of `count`, `nth`, `get`, `(:k m)`, `first`,
-    `rest`, `next`, `seq`, `peek`, `conj`, `assoc`, `dissoc` and `contains?`
+    `rest`, `next`, `seq`, `peek`, `conj`, `assoc`, `dissoc`, `contains?`,
+    two-argument `-nth`, three-argument `reduce` and three- or four-argument `update`
     at the arities their slot-first wrappers serve as a call of the
     operation's call-site entry, `rt$countSite(x)`, `rt$getSite(m, k)`,
     which calls the value's keyed slot or else the operation
     (light-cljs-1016, docs/value-layout.md). These need, besides core
     protocols intact, that the program writes no core protocol member by
-    name and spells none in raw text;
+    name and spells none in raw text. An unfused `update` finishes lookup
+    before reading the updater's `.call` and dispatches `assoc` after it returns.
+    A five-argument `assoc` keeps the variadic path, including vector batching.
+  - uses the protocol mask for collection predicates and the corresponding
+    `satisfies?` and `implements?` calls when the program neither extends
+    the protocol nor exposes its dispatch table or names protocol members.
+    The `ISeq` and `IDeref` tests also recognize runtime values whose
+    membership depends on their representation (light-cljs-1278).
   - writes `(str ...)` as its operands' texts joined with `+`, as upstream's
     `str` macro does (light-cljs-1023): a string operand as it is, a number
     or boolean as a template (`` `${i}` ``), any other through
