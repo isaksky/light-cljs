@@ -1,5 +1,9 @@
 # Built-in B+ sorted sets on V8
 
+These results cover the first B+ implementation at `5612d05a6`. See the
+[follow-up comparison](../tuned/README.md) for the changes to projection
+traversal, lookup and deletion.
+
 **Recommendation.** Keep the integrated set implementation on this branch for
 application testing. The large-set wins justify the change for data-heavy
 workloads. Check the small-set and shared map traversal costs below before

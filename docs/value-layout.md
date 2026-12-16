@@ -3833,11 +3833,17 @@ constructor and factory keep their original map verbatim, including unusual
 counts, metadata, cached hashes and protocol implementations.
 
 Each page holds keys (`k`) and either child pages (`c`) or null for a leaf.
-Branch keys are child maxima in comparator order. Binary search chooses
-the first maximum at or beyond a query. All leaves have equal depth.
+Branch keys are child maxima in comparator order. A lookup can return
+the stored key immediately on a comparator hit, even in a branch. A miss
+in a branch descends to the first child with a greater maximum, if any.
+All leaves have equal depth.
 Each non-root page contains 16 to 32 keys. An edit copies a path and may
 split a page, merge neighbors or redistribute them. The root can split or
 collapse. A duplicate insert or absent removal returns the same set.
+Splitting on append gives 17 keys to the left page and 16 to the right.
+Other splits give 16 to the left and 17 to the right. For monotone input
+this leaves room for a deletion in each completed page. A merge of the
+root's only two children returns the combined page as the new root.
 Stable sorting of input indices preserves the first equivalent key and lets
 the comparator order JavaScript undefined. Packing distributes the final
 partial page across its level.
@@ -3848,9 +3854,11 @@ Forward and reverse seeks descend directly to the bound. Empty suffixes
 still have the lazy wrapper expected by ISorted. When extensions require
 the general sequence path the runtime can materialize the members.
 Hashing, equality, printing and host set iteration continue to consume
-ordered members. Projection slots share their stepping logic, and array
-and hash projections share a reduction loop that rechecks overrides and
-entry caches after each callback. Other projections use sequence reduction.
+ordered members. The key and value sequence slots walk array-map pairs and
+hash-map nodes on separate paths. Their shared reduction loop rechecks
+`hostExt.seq`, the entry slots and the entry cache after each callback.
+If a callback installs a sequence extension, reduction resumes from the
+current cell's `next`. Other projections use sequence reduction.
 
 The public `tree_map` getter builds a real red-black map once from the
 ordered keys, without calling the comparator or hashing a key. Clones and
@@ -3858,5 +3866,5 @@ metadata copies share the cache. The compatibility path checks the live
 count, assoc, dissoc, empty and metadata slots. An override can cause
 updates to continue with the resulting map. Ordinary updates keep the B+
 store. Deletion repair, range seeking and map compatibility have separate
-runtime units. The [integrated benchmark](../benchmarks/sorted-set-comparison/integrated/README.md)
+runtime units. The [performance comparison](../benchmarks/sorted-set-comparison/tuned/README.md)
 measures both the operations and the emitted size.

@@ -5,8 +5,9 @@ ClojureScript workload for their own built-in sorted set and for
 [persistent-sorted-set 0.3.1](https://github.com/tonsky/persistent-sorted-set/blob/0.3.1/src-clojure/me/tonsky/persistent_sorted_set.cljs)
 (PSS), a B+ tree with arrays of up to 32 keys.
 
-The [integrated results](integrated/README.md) cover the new built-in B+
-set, including release sizes. This page preserves the red-black baseline
+The [follow-up measurements](tuned/README.md) compare all three light
+implementations and Shadow. The [first integrated results](integrated/README.md)
+include application size and startup. This page preserves the red-black baseline
 and describes the common harness. Running it uses the selected compiler's
 current implementation.
 

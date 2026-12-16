@@ -4720,6 +4720,16 @@ fn sorted_set_pages_and_backing_map_are_demand_driven() {
 
 #[test]
 fn sorted_set_cursors_and_public_map_are_stable_across_levels() {
+    // A slice that only walks a B+ cursor still needs the inherited
+    // projection slots, even without a call to keys or vals.
+    assert_eq!(
+        same_at_every_level("(first (next (rseq (sorted-set 3 1 2))))"),
+        "2\n"
+    );
+    assert_eq!(
+        same_at_every_level("(first (-sorted-seq-from (sorted-set 3 1 2) 2 true))"),
+        "2\n"
+    );
     let source = r#"
         (let [xs (range 2050)
               s (with-meta (apply sorted-set-by > xs) {:a 1})
@@ -4759,4 +4769,21 @@ fn sorted_set_cursors_and_public_map_are_stable_across_levels() {
             IEmptyableCollection (-empty [_] (sorted-map 7 nil)))
           (pr-str [(vec (conj s 3)) (vec (disj s 1)) (vec (empty s))]))"#;
     assert_eq!(same_at_every_level(edits), "[[42] [16] [7]]\n");
+}
+
+#[test]
+fn map_projections_resume_after_changes_to_sequence_slots() {
+    let source = r#"
+        (let [xs (vals {:a 1 :b 2 :c 3})
+              before (reduce + 0 xs)]
+          (set! (.-cljs$core$ISeq$_rest$arity$1 xs) (fn [_] (list 42)))
+          (pr-str [before (reduce + 0 xs) (vec (next xs))]))"#;
+    assert_eq!(same_at_every_level(source), "[6 43 [42]]\n");
+    let change = r#"
+        (let [s (vals {:a 1 :b 2 :c 3 :d 4})]
+          (pr-str (reduce (fn [a x]
+                            (when (= x 2)
+                              (extend-type PersistentArrayMapSeq INext (-next [_] nil)))
+                            (conj a x)) [] s)))"#;
+    assert_eq!(same_at_every_level(change), "[1 2]\n");
 }

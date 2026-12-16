@@ -640,10 +640,16 @@ const HOOK_TABLES: [&str; 7] = [
 /// The `<table>.<key>` hooks a unit body fills in.
 /// The keyed protocol slots a unit body assigns on a prototype
 /// (`T.prototype.cljs$core$ICounted$_count$arity$1$LKEY = ...`), as `.name`.
+/// Include slots installed via the shared KeySeqCell prototype binding.
 fn installed_slots(text: &str) -> Vec<&str> {
     text.lines()
         .filter_map(|line| line.trim().split_once(" = ").map(|(target, _)| target))
-        .filter_map(|target| target.split_once(".prototype").map(|(_, slot)| slot))
+        .filter_map(|target| {
+            target
+                .split_once(".prototype")
+                .map(|(_, slot)| slot)
+                .or_else(|| target.strip_prefix("projectionProto"))
+        })
         .filter(|slot| slot.contains("$arity$") && slot.ends_with("$LKEY"))
         .collect()
 }

@@ -3042,6 +3042,42 @@ console.log('map transients and public map constructors read their fields once')
     assert.equal(c.get(reps, {id: key.id}), key);
     assert.equal(c.conj(reps, {id: key.id}), reps);
   }
+  // Branch maxima are actual representatives. A hit needs no second
+  // comparison or descent, even when the query is a different object.
+  const probes = [];
+  const byId = c.sortedSetBy((a, b) => { probes.push(b); return a.id - b.id; }, ...first);
+  const bounds = byId.treeMap$LKEY.bRoot$LKEY.k, pivot = bounds[bounds.length >>> 1];
+  probes.length = 0;
+  assert.equal(c.get(byId, {id: pivot.id}), pivot);
+  assert.deepEqual(probes, [pivot]);
+  assert.equal(c.get(c.disj(byId, {id: pivot.id}), pivot, 'missing'), 'missing');
+  assert.equal(c.get(byId, pivot), pivot);
+  assert.ok(Object.is(c.get(c.sortedSet(-0), 0), -0));
+  assert.equal(c.get(c.sortedSet(0), NaN), 0);
+  assert.equal(c.get(c.sortedSetBy((a, b) => Math.abs(a) - Math.abs(b), -5, 5), 5), -5);
+  assert.throws(() => c.get(c.sortedSet(1), '1'), /Cannot compare/);
+  // Monotone insertions in either direction should leave completed
+  // leaves with room to delete once without touching a sibling.
+  for (const direction of [1, -1]) {
+    let s = c.sortedSet();
+    for (let i = 0; i < 100; i++) {
+      s = c.conj(s, direction * i);
+      if (i === 32) {
+        const other = c.disj(s, direction * 32);
+        assert.equal(other.treeMap$LKEY.bRoot$LKEY.c, null);
+        assert.equal(c.count(other), 32);
+        assert.equal(c.count(s), 33);
+      }
+    }
+    const children = s.treeMap$LKEY.bRoot$LKEY.c;
+    for (let i = 0; i < 100; i++) {
+      const edited = c.disj(s, direction * i);
+      const pages = edited.treeMap$LKEY.bRoot$LKEY.c;
+      assert.equal(pages.length, children.length);
+      assert.equal(pages.filter((page, j) => page !== children[j]).length, 1);
+      assert.equal(c.get(s, direction * i), direction * i);
+    }
+  }
 }
 console.log('B+ sorted sets preserve snapshots, occupancy and bounded traversal');
 
