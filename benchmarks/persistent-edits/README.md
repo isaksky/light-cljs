@@ -169,3 +169,85 @@ Across five alternating cold builds of this generated app, median wall time
 was 5257 → 5478 ms (IQR 455 → 449 ms), preparation was 740 → 814 ms
 (IQR 97 → 119 ms) and peak memory was 880 → 891 MiB. Both timing changes
 were smaller than the respective interquartile ranges.
+
+## Persistent HAMT assoc (light-cljs-1277)
+
+On an Apple M3 Ultra VM (24 CPUs, 32 GiB, macOS 15.7.3), Node 26.12.1
+(V8 14.6), compare `22b628907` with `8fd645487`. Build each with
+`cargo build --locked --release --bin light-cljs`. Run the following
+on both revisions, adding `--skip-shadow` when reusing the shadow result.
+
+```sh
+bb benchmarks/persistent-edits/run.bb --light target/release/light-cljs \
+  --cases hamt-assoc --runs 5 --rounds 5 --startup-runs 9
+```
+
+For the tagged run replace `make-hamt-64` in the `make-rot4` calls with
+`(fn [seed] (with-meta (make-hamt-64 seed) {:tag seed}))`. Median ns/op
+on the tagged 64-key maps were as follows.
+
+| Pairs | Base variadic | Batched | Chain | Transient | shadow variadic |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 537 | 442 | 540 | 211 | 279 |
+| 8 | 1,397 | 932 | 1,402 | 429 | 678 |
+
+The three-pair run used one map cell and four slices, down from three
+cells and six slices. Eight pairs used one cell and eight slices, down
+from eight cells and sixteen slices. The allocation proxy fell from
+3,592 to 2,486 and from 9,497 to 6,145 bytes/op. Startup medians were
+60.9 and 61.3 ms with overlapping ranges. Untagged variadics took
+225 and 558 ns on the base, 217 and 554 ns on the branch.
+
+For a separate full-runtime probe, evaluate each revision's
+`src/js_runtime.js` in Node. Build maps with 12, 64, 1,024 and 4,096
+keyword keys starting at `:k0`. Use fixed-arity calls on the same input,
+varying integer values. Update the first keys, insert absent keys, or
+choose keys sharing the low five hash bits of `:k0`. Alternate revisions
+for three warmups and seven samples of 25,000 calls per case. Repeat
+with arities reversed. Across cases, the median time savings with
+metadata were 8–11%, 12–13% and 19–24% for three, four and eight pairs.
+One and two pairs remained unbatched and cost 6–9% and 6–12% more in
+this probe. The compiled tagged chains changed by at most 2%.
+Untagged medians were within 3% before any metadata write. After an
+unrelated metadata write, checking the first result before declining
+a batch cost 21%, 19% and 14% at three, four and eight pairs in one
+run. Testing a WeakSet of all tagged values made tagged single edits
+74% slower, so the runtime uses a write flag and the normal metadata read.
+
+### Size and build time
+
+Measure `:advanced` output with `gzip -9cn` and `brotli -q 11 -c`.
+Generate the two projects with `bb benchmarks/generated-project/generate.bb
+DIR --seed 42 --lines SIZE`, then run `light-cljs release bench --no-cache
+--jobs 1 --stats` and `node run-light.mjs 42 3` in each. The checksums
+were 183853 and 484264 for both revisions. For Penpot use `light-cljs
+compile --esm --entry app.main --source-paths PORT/src --source-paths
+PORT/vendor --source-paths PORT/compat --macro-memory-limit 4000000000
+--optimize advanced --elide-asserts --jobs 1 --no-cache --stats`
+with `PORT` set to the Penpot port directory.
+
+| Project | Base gzip | Gzip change | Base Brotli | Brotli change |
+| --- | ---: | ---: | ---: | ---: |
+| No edits | 5,244 | +14 | 4,723 | +15 |
+| 50k | 264,312 | +656 | 197,693 | +538 |
+| 200k | 872,475 | +611 | 607,283 | +74 |
+| Penpot | 2,110,764 | +610 | 1,603,467 | +4,276 |
+
+Across three cold 200k builds per revision, median wall time went from
+6,012 to 6,048 ms, preparation from 842 to 841 ms and peak RSS from
+941 to 940 MB (`/usr/bin/time -l`). Wall times ranged from 5,989 to
+6,589 ms on the base and 6,001 to 6,049 ms on the branch.
+
+```sh
+bb benchmarks/edit-analysis/run.bb --baseline-bin target/bin-a/light-cljs \
+  --light target/bin-b/light-cljs --shapes nested-calls,large-no-match \
+  --sizes 2048,4096,8192 --runs 5 --jobs 1 --out target/equal
+```
+
+All 18 cold, warm and incremental wall, analysis and preparation time
+comparisons fell within the harness noise band. An 11-run repeat of
+cold and incremental builds at 2,048 and 4,096 cleared a noisy no-match
+RSS increase but found a 4.1 MiB increase for incremental nested calls
+at 4,096 (81.0 to 85.1 MiB). Nine more incremental runs at 4,096,
+8,192 and 16,384 showed +5.2% with overlapping samples at 4,096 and
++0.1% and −0.1% at the larger sizes. No compiler pass was added.

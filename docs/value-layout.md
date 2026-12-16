@@ -3280,6 +3280,21 @@ take emptied kind tables and a lookup per call; the class layout gives them
 by construction. An `extend-type` of `IFn` replaces `call` on the class
 prototype (shadowing the frozen base's), as it does today.
 
+### Persistent hash map edits
+
+For variadic `assoc` with three or more pairs, a hash map can reuse the
+first result cell when it carries metadata. Each batch gets a fresh edit
+token. A bitmap or array node is writable only if it carries that token,
+so two batches starting from the same map copy their shared paths
+independently. Collision nodes still compare values with public equality,
+and a bitmap still expands at the persistent threshold.
+
+Hashing or equality can change protocol dispatch. Before writing an owned
+node the runtime checks whether a hook could observe the previous map.
+If so, it copies the path, finishes that edit and dispatches the remaining
+pairs normally. Earlier calls are never replayed. Array maps keep their
+own dispatch and use no batch token.
+
 ### Equality and hashing
 
 `=` is identity, else the value's keyed `-equiv` slot (host values by
