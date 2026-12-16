@@ -7323,11 +7323,12 @@
     const self = args[0], key = args[1], item = args[2];
     const method = self.cljs$lang$kind$$LKEY !== undefined && self.cljs$core$IAssociative$_assoc$arity$3$LKEY;
     let built, i = 3;
-    if (method === hashMapAssocSlot) {
-      const edit = {persistent: true, reuse: false, safe: false, ok: hashMapBatchSafe, plain: hashMapPlainCell};
+    if (method === hashMapAssocSlot && hashMapPlainAssoc()) {
+      const edit = {persistent: true, reuse: false, safe: false, last: false, ok: hashMapBatchSafe, plain: hashMapPlainCell};
       built = hashMapAssoc(self, key, item, edit);
       for (; edit.reuse && i < args.length; i += 2) {
         edit.safe = false;
+        edit.last = i + 2 >= args.length;
         built = hashMapAssoc(built, args[i], i + 1 < args.length ? args[i + 1] : null, edit);
       }
     } else built = method ? method.call(self, self, key, item) : assocOf(self, key, item);
@@ -7339,17 +7340,23 @@
     return Object.getPrototypeOf(p) === mapPrototype &&
       !("cnt$LKEY" in p || "root$LKEY" in p || "nil$LKEY" in p || "lit$LKEY" in p || "meta$LKEY" in p);
   }
+  // Even a builtin can override the .call used by assoc3 or meta.
+  function hashMapPlainAssoc() {
+    return Object.getPrototypeOf(hashMapAssocSlot) === Function.prototype && !Object.hasOwn(hashMapAssocSlot, "call");
+  }
   // Hashing or equality may install an accessor. Check after the last
   // callback, before the first owned write as the trie recursion unwinds.
   // Otherwise even a getter returning the builtin could retain a changed map.
   // Accessor descriptors must not inherit a value from Object.prototype.
+  // The first edit already read metadata. The last has no further dispatch.
   function hashMapBatchSafe() {
     if (this.safe) return true;
     const p = HashMapCell.prototype;
     return this.safe = slotFirst.on && hashMapPlainCell() && !("value" in Object.prototype) &&
       Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
-      Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot &&
-      (!hostExt.imeta.on || Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
+      (this.last || Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot && hashMapPlainAssoc()) &&
+      (!this.reuse || !hostExt.imeta.on || Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
+       Object.getPrototypeOf(metaSlot) === Function.prototype && !Object.hasOwn(metaSlot, "call") &&
        !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype));
   }
   //@unit hashMapAssocSlot requires: builtinSlot, hashMapAssoc

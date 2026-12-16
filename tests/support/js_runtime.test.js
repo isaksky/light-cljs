@@ -7325,6 +7325,41 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     return {c, base, trigger: new Trigger()};
   }
 
+  // The builtin itself can have a custom .call. Its receiver is just as
+  // observable as the receiver of a protocol getter.
+  for (const slot of [assocKey, metaKey]) {
+    const seen = [];
+    function intercept(proto) {
+      const method = proto[slot];
+      method.call = function (receiver, ...args) {
+        seen.push(receiver);
+        return Reflect.apply(method, receiver, args);
+      };
+    }
+    const {c, base, trigger} = fixture(intercept);
+    const tagged = c.withMeta(base, 'tag');
+    if (slot === assocKey) intercept(Object.getPrototypeOf(base));
+    const result = c.assoc(tagged, 1, 1, trigger, 2, 3, 3);
+    assert.deepEqual(seen.map(m => c.count(m)), slot === assocKey ? [1, 2, 3] : [2, 3]);
+    assert.equal(c.get(seen.at(-1), 3), null);
+    assert.equal(c.count(result), 4);
+  }
+
+  // Reenter during an owned edit, deriving a second batch from the same input.
+  {
+    let nested;
+    const {c, base, trigger} = fixture(() => {
+      nested = c.assoc(tagged, 1, 'inner', 3, 3, 4, 4);
+    });
+    const tagged = c.withMeta(base, 'tag');
+    const outer = c.assoc(tagged, 1, 'outer', trigger, 2, 5, 5);
+    assert.equal(c.get(outer, 1), 'outer');
+    assert.equal(c.get(nested, 1), 'inner');
+    assert.equal(c.get(nested, 5), null);
+    assert.equal(c.get(outer, 4), null);
+    assert.equal(c.count(tagged), 1);
+  }
+
   for (const more of [false, true]) {
     const {c, base, trigger} = fixture(proto => { proto[assocKey] = () => undefined; });
     const result = c.assoc(base, trigger, 1, 3, 3, ...(more ? [4, 4] : []));
