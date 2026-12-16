@@ -135,6 +135,14 @@ struct ProgramIndex {
     local_same_frame_use: Vec<bool>,
     local_inits: Vec<Option<ExprId>>,
     numeric_locals: Vec<bool>,
+    private_inc_dec: bool,
+}
+
+fn inc_or_dec(program: &Program, id: ExprId) -> bool {
+    matches!(
+        program.exprs[id.0].kind,
+        ExprKind::CoreFn(CoreFnId::Inc | CoreFnId::Dec)
+    )
 }
 
 impl ProgramIndex {
@@ -215,6 +223,10 @@ impl ProgramIndex {
         let mut exposed_maps = HashSet::new();
         let mut candidate_bases = Vec::new();
         let mut next_frame = 1u32;
+        let mut private_inc_dec = !facts.var_ifn_extended()
+            && !facts.has_var()
+            && !facts.replaced(CoreFnId::Inc)
+            && !facts.replaced(CoreFnId::Dec);
 
         while let Some((id, frame)) = walk.stack.pop() {
             if std::mem::replace(&mut walk.visited[id.0], true) {
@@ -237,6 +249,27 @@ impl ProgramIndex {
                 exposed_maps.insert(key);
             }
             match kind {
+                // A first-class reference can give an updater its own .call
+                // property, even through JS outside the program. Skip only
+                // leaves consumed directly by a call or by ordinary update.
+                ExprKind::CoreFn(CoreFnId::Inc | CoreFnId::Dec) => private_inc_dec = false,
+                ExprKind::Call { callee, args } if inc_or_dec(program, *callee) => {
+                    for &arg in args {
+                        walk.push_child(arg, frame);
+                    }
+                }
+                ExprKind::Call { callee, args }
+                    if args.len() == 3
+                        && matches!(
+                            program.exprs[callee.0].kind,
+                            ExprKind::CoreFn(CoreFnId::Update)
+                        )
+                        && inc_or_dec(program, args[2]) =>
+                {
+                    walk.push_child(*callee, frame);
+                    walk.push_child(args[0], frame);
+                    walk.push_child(args[1], frame);
+                }
                 ExprKind::Local(local) => {
                     walk.record_use(*local, frame);
                 }
@@ -392,6 +425,7 @@ impl ProgramIndex {
         }
 
         let index = Self {
+            private_inc_dec,
             exposed_maps,
             local_uses,
             local_mutated,
@@ -1179,6 +1213,56 @@ fn lower_plan(
         let expr = &program.exprs[anchor_expr.0];
         (expr.span.clone(), expr.source_index, expr.compile_half)
     };
+
+    // A short run on one key can use the existing direct arithmetic emitter.
+    // This avoids one synthetic local and a .call site per step. Keep each
+    // operation separate for coercion, exceptions and IEEE-754 rounding.
+    // Longer runs stay flat, even when the original let has thousands of links.
+    if index.private_inc_dec
+        && steps.len() <= 16
+        && plan.prefix_len == steps.len()
+        && plan.base_meta.is_none()
+        && plan
+            .base_entries
+            .iter()
+            .all(|&(_, v)| is_trivial_operand(program, index, v))
+        && steps.iter().enumerate().all(|(i, step)| {
+            step.kind == StepKind::Update
+                && step.rest_args.len() == 2
+                && inc_or_dec(program, step.rest_args[1])
+                && (i == 0
+                    || matches!(plan.update_old_source[i],
+                    Some(SimVal::StepUpdate { step_idx }) if step_idx + 1 == i))
+        })
+    {
+        let mut b = Builder {
+            program,
+            span,
+            source_index,
+            compile_half,
+        };
+        let mut value = match plan.update_old_source[0] {
+            Some(SimVal::Base(i)) => plan.base_entries[i].1,
+            None => b.push_val(ExprKind::Nil),
+            _ => unreachable!(),
+        };
+        for step in steps {
+            value = b.push_val(ExprKind::Call {
+                callee: step.rest_args[1],
+                args: vec![value],
+            });
+        }
+        let mut items = Vec::with_capacity(2 * plan.final_entries.len());
+        for &(key, source) in &plan.final_entries {
+            items.push(key);
+            items.push(match source {
+                SimVal::Base(i) => plan.base_entries[i].1,
+                SimVal::StepUpdate { .. } => value,
+                SimVal::StepAssoc { .. } => unreachable!(),
+            });
+        }
+        return b.push_val(ExprKind::Map(items));
+    }
 
     // Precompute purity/triviality flags while borrowing `&Program`.
     let base_val_trivial: Vec<bool> = plan
