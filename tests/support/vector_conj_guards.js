@@ -25,13 +25,21 @@ module.exports = function checkVectorConjGuards(make, batch, step, probe) {
       assert.equal(probe.many, append === batch ? 1 : 0, label + ' conjMany');
       assert.equal(probe.batch, append === batch ? entries : 0, label + ' vecConjBatch');
       assert.equal(probe.cells, append === batch ? cells : 7, label + ' VectorCells');
-      return [r.cnt$LKEY, r.shift$LKEY, Array.from(r.tail$LKEY), log];
+      return [r.cnt$LKEY, r.shift$LKEY, Array.from(r.tail$LKEY), log.slice()];
     }
     assert.deepEqual(run(batch), run(steps), label);
   }
 
   const pair = () => make(2, [1, 2]);
   check('ordinary', pair, 1);
+  check('custom dispatch before storage', log => {
+    const v = pair();
+    Object.defineProperty(v, key, {value(self, x) {
+      log.push(x);
+      return make(2, [99, x]);
+    }});
+    return Object.defineProperty(v, 'tail$LKEY', {get() { throw Error('tail read'); }});
+  }, 7, 0);
   check('tail length differs from offset', () => make(2, [1]));
   // At 0x7fffffe0 the tail is full, so use the next count to isolate the limit.
   check('large matching count', () => make(0x7fffffe1, [1]));
@@ -75,6 +83,51 @@ module.exports = function checkVectorConjGuards(make, batch, step, probe) {
     });
   } finally {
     Object.setPrototypeOf(method, fnParent);
+  }
+
+  try {
+    check('own method.call getter', log => {
+      Object.defineProperty(method, 'call', {configurable: true,
+        get() { log.push('call'); return fnParent.call; }});
+      return pair();
+    });
+    check('custom method.call', log => {
+      Object.defineProperty(method, 'call', {configurable: true, value(receiver, self, x) {
+        log.push(x);
+        return Reflect.apply(method, receiver, [self, x]);
+      }});
+      return pair();
+    });
+  } finally {
+    delete method.call;
+  }
+
+  // Each constructor write can expose an intermediate result.
+  for (const field of ['meta$LKEY', 'cnt$LKEY', 'shift$LKEY', 'root$LKEY', 'tail$LKEY', 'hash$LKEY']) {
+    try {
+      check('prototype setter ' + field, log => {
+        const v = pair();
+        Object.defineProperty(proto, field, {configurable: true, set(value) {
+          log.push('set');
+          Object.defineProperty(this, field, {value, writable: true, configurable: true});
+        }});
+        return v;
+      });
+    } finally {
+      delete proto[field];
+    }
+  }
+
+  const kind = 'cljs$lang$kind$$LKEY';
+  const kindDesc = Object.getOwnPropertyDescriptor(proto, kind);
+  try {
+    check('prototype kind getter', log => {
+      Object.defineProperty(proto, kind, {configurable: true,
+        get() { log.push(this.cnt$LKEY); return kindDesc.value; }});
+      return pair();
+    });
+  } finally {
+    Object.defineProperty(proto, kind, kindDesc);
   }
 
   try {
