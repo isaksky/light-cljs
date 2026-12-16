@@ -2579,6 +2579,65 @@ mod javascript_form_bridge {
         }
         assert_eq!(hits.load(Ordering::Relaxed), 0);
     }
+
+    #[test]
+    fn lazy_failure_diagnostics_never_call_arbitrary_hooks() {
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let call = read("(macros/identity)");
+        for thrown in [
+            "Object.defineProperty(new Error(), 'message', {get(){probe('bad'); return 'getter';}})",
+            "Object.assign(new Error(), {message: {toString(){probe('bad'); return 'coerced';}}})",
+            "new Proxy(new Error(), {get(){probe('bad');}, getOwnPropertyDescriptor(){probe('bad');}, getPrototypeOf(){probe('bad');}})",
+            "Symbol('unusual error')",
+        ] {
+            let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
+            let h = hits.clone();
+            e.install_callback("probe", move |_, _| {
+                h.fetch_add(1, Ordering::Relaxed);
+                Ok(String::new())
+            })
+            .unwrap();
+            let f = e
+                .evaluate_js(&format!(
+                    "()=>rt.core.vector(new rt.core.LazySeq(null,()=>{{throw {thrown};}},null))"
+                ))
+                .unwrap();
+            let error = MacroHost::new()
+                .expand_javascript(&e, f, &call, &Datum::new(DatumKind::Nil), origin(&call))
+                .unwrap_err();
+            assert!(
+                error.contains(
+                    "Unsupported macro result lazy realization failure at $[0]; definition "
+                ),
+                "{thrown}: {error}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn lazy_realization_keeps_the_sequence_limit_diagnostic() {
+        let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let lazy = e
+            .call(function(&e, "(fn* [] (lazy-seq (list 1)))"), &[])
+            .unwrap();
+        let error = e
+            .export_data(
+                lazy,
+                ConversionLimits {
+                    nodes: 2,
+                    depth: 128,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("Unsupported macro result sequence limit at $"),
+            "{error}"
+        );
+    }
 }
 
 mod same_file_javascript_macros {
@@ -2586,6 +2645,35 @@ mod same_file_javascript_macros {
 
     fn javascript_host() -> MacroHost {
         MacroHost::new()
+    }
+
+    #[test]
+    fn lazy_macro_errors_keep_the_original_message_and_locations() {
+        for (body, path, message) in [
+            (
+                r#"(lazy-seq (throw (js/Error. "deliberate failure")))"#,
+                "$",
+                "deliberate failure",
+            ),
+            (
+                r#"[42 (lazy-seq (throw (ex-info "nested failure" {:reason :test})))]"#,
+                "$[1]",
+                "nested failure",
+            ),
+        ] {
+            let source = format!("(defmacro kaboom [] {body})\n(kaboom)");
+            let error = compile_with_macros(&source, &mut javascript_host())
+                .unwrap_err()
+                .to_string();
+            for detail in [
+                "macro cljs.user/kaboom",
+                "cljs.user:2:1",
+                "definition cljs.user:1:1",
+                &format!("Unsupported macro result lazy realization failure at {path}: {message}"),
+            ] {
+                assert!(error.contains(detail), "{body}: {error}");
+            }
+        }
     }
 
     #[test]
