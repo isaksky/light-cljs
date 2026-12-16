@@ -173,10 +173,11 @@ were smaller than the respective interquartile ranges.
 ## Persistent HAMT assoc (light-cljs-1277)
 
 On an Apple M3 Ultra VM (24 CPUs, 32 GiB, macOS 15.7.3), Node 26.12.1
-(V8 14.6), compare `22b628907` with `448cc5915`. Build each with
+(V8 14.6), compare `671a18633` with `11f10676f`. Build each with
 `cargo build --locked --release --bin light-cljs`. Run the following
-on both revisions. The December 16 rerun used `--skip-shadow` and
-retained the earlier shadow measurements on the same fixture.
+on both revisions. Run shadow-cljs 3.5.3 alongside the base and use
+`--skip-shadow` on the candidate. Limit Java to three CPUs with
+`JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=3`.
 
 ```sh
 bb benchmarks/persistent-edits/run.bb --light target/release/light-cljs \
@@ -189,15 +190,25 @@ on the tagged 64-key maps were as follows.
 
 | Pairs | Base variadic | Batched | Chain | Transient | shadow variadic |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3 | 533 | 450 | 538 | 206 | 279 |
-| 8 | 1,392 | 1,096 | 1,355 | 426 | 678 |
+| 3 | 555 | 442 | 562 | 214 | 301 |
+| 8 | 1,418 | 1,021 | 1,386 | 446 | 700 |
 
 The three-pair run used one map cell and four slices, down from three
 cells and six slices. Eight pairs used one cell and eight slices, down
 from eight cells and sixteen slices. The allocation proxy fell from
-3,504 to 2,576 and from 9,689 to 6,634 bytes/op. Startup medians were
-63.1 and 59.4 ms with overlapping ranges. Untagged variadics took
-224 and 557 ns on the base, 228 and 557 ns on the branch.
+3,490 to 2,387 and from 10,074 to 5,841 bytes/op. The five process
+medians ranged from 531–573 to 426–534 ns for three pairs and from
+1,410–1,474 to 989–1,071 ns for eight. Startup medians were 72.8 and
+62.8 ms. The base had a 166 ms outlier.
+
+With the unchanged fixture, the initial five-run comparison showed an
+11% slowdown on plain three-pair variadics. To reduce run-order effects,
+alternate revisions for eleven rounds of `node run-light.mjs time 7 5
+hamt-assoc-3-chain,hamt-assoc-3-variadic,hamt-assoc-8-chain,hamt-assoc-8-variadic,hamt-mixed-chain 1`,
+reversing the order each round. Plain three- and eight-pair variadics
+still paid about 3% for dispatch (231 to 238 and 542 to 558 ns). The
+corresponding single-pair chains went from 257 to 249 and 574 to 569 ns.
+The mixed edit chain went from 273 to 275 ns. All checksums agreed.
 
 For a separate full-runtime probe, evaluate each revision's
 `src/js_runtime.js` in Node. Build maps with 12, 64, 1,024 and 4,096
@@ -205,26 +216,27 @@ keyword keys starting at `:k0`. Use fixed-arity calls on the same input,
 varying integer values. Update the first keys, insert absent keys, or
 choose keys sharing the low five hash bits of `:k0`. Use a fresh Node
 process for each metadata mode, alternating revisions for three warmups
-and seven samples of 25,000 calls per case. Repeat with arities reversed.
+and seven samples of 20,000 calls per case. For mixed calls alternate
+tagged and plain inputs at the same site. Repeat with arities reversed.
 The table shows the median percentage change in time across the twelve
 cases in each order. Negative values mean less time.
 
 | Input | 1 pair | 2 pairs | 3 pairs | 4 pairs | 8 pairs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Tagged, ascending | −2.3 | +3.3 | −2.6 | −6.1 | −12.0 |
-| Tagged, descending | +4.8 | +5.2 | −5.1 | −7.8 | −14.4 |
-| Plain, ascending | −1.3 | −1.8 | +3.1 | +0.9 | +0.4 |
-| Plain, descending | +0.5 | −1.4 | +3.1 | +1.6 | +0.2 |
-| Plain after metadata write, ascending | +1.6 | −2.3 | +3.5 | +2.2 | −0.6 |
-| Plain after metadata write, descending | +0.7 | −1.1 | +3.0 | +1.6 | −0.5 |
+| Tagged, ascending | −2.5 | −3.2 | −5.6 | −8.1 | −13.5 |
+| Tagged, descending | +1.6 | +2.8 | −10.6 | −13.6 | −22.0 |
+| Plain, ascending | −2.8 | −3.6 | −1.3 | −1.0 | −2.4 |
+| Plain, descending | −0.7 | −5.7 | −0.9 | −2.8 | −1.6 |
+| Mixed, ascending | −3.9 | −3.2 | +1.7 | +1.8 | −3.3 |
+| Mixed, descending | +5.3 | +4.3 | −2.0 | −2.7 | −6.8 |
 
-On `8fd645487` tagged single edits cost 6–9% more, and plain batches
-after an unrelated metadata write cost 14–21% more. The new path keeps
-single edits separate and checks the input cell for metadata without
-invoking a Proxy trap. It pays for a private field per hash map. One
-and two pairs stay on ordinary dispatch. For longer tagged batches,
-the guard checks inherited `.call` once for both protocol slots after
-each potentially observable edit.
+The speedup held in both orders for tagged batches of at least three
+pairs. Single and two-pair results varied with run order, as did mixed
+three- and four-pair results. One and two pairs stay on ordinary dispatch.
+A private field per hash map lets the longer calls reject untagged inputs
+without triggering Proxy traps. The guard checks the original cell
+prototype by identity before inspecting it and respects custom `.call`
+properties on the protocol methods.
 
 ### Size and build time
 
@@ -233,23 +245,30 @@ Generate the two projects with `bb benchmarks/generated-project/generate.bb
 DIR --seed 42 --lines SIZE`, then run `light-cljs release bench --no-cache
 --jobs 1 --stats` and `node run-light.mjs 42 3` in each. The checksums
 were 183853 and 484264 for both revisions. For Penpot use `light-cljs
-compile --esm --entry app.main --source-paths PORT/src --source-paths
+compile --warnings --esm --entry app.main --source-paths PORT/src --source-paths
 PORT/vendor --source-paths PORT/compat --macro-memory-limit 4000000000
 --optimize advanced --elide-asserts --jobs 1 --no-cache --stats`
-with `PORT` set to the Penpot port directory.
+with `PORT` set to `research/penpot-port`. Both builds need `--warnings`
+for the vendored libraries.
 
 | Project | Base gzip | Gzip change | Base Brotli | Brotli change |
 | --- | ---: | ---: | ---: | ---: |
-| No edits | 5,244 | 0 | 4,723 | 0 |
-| 50k | 264,312 | +892 | 197,693 | +666 |
-| 200k | 872,475 | +806 | 607,283 | +930 |
-| Penpot | 2,110,764 | +743 | 1,603,467 | +891 |
+| No edits | 5,362 | 0 | 4,831 | 0 |
+| 50k | 265,019 | +881 | 198,082 | +799 |
+| 200k | 873,097 | +809 | 607,709 | +1,112 |
+| Penpot | 2,111,949 | +862 | 1,603,765 | +2,210 |
+| Three large apps | 3,250,065 | +2,552 | 2,409,556 | +4,121 |
 
-Across six cold 200k builds per revision (ABBAAB, then BAABBA), median
-wall time went from 6,624 to 6,467 ms, preparation from 899 to 900 ms
-and peak RSS from 928 to 933 MB (`/usr/bin/time -l`). Wall times ranged
-from 5,701 to 8,313 ms on the base and 5,752 to 7,049 ms on the branch.
-The overlapping ranges make the wall-time difference inconclusive.
+The combined increase was 0.08% gzip and 0.17% Brotli. The plain
+persistent-edits fixture grew by 825 and 753 bytes respectively.
+Of 63 size fixtures, 45 advanced slices stayed the same size. The
+readable runtime grew by 6,077 bytes.
+
+Across four more cold 200k builds per revision (ABBA twice), median
+wall time went from 5,969 to 6,127 ms, preparation from 766 to 784 ms
+and peak RSS from 939 to 936 MB (`--stats`). Wall times ranged
+from 5,846 to 7,206 ms on the base and 6,012 to 6,153 ms on the branch.
+All eight outputs matched their respective first builds byte for byte.
 
 ```sh
 bb benchmarks/edit-analysis/run.bb --baseline-bin target/bin-a/light-cljs \
@@ -259,7 +278,9 @@ bb benchmarks/edit-analysis/run.bb --baseline-bin target/bin-a/light-cljs \
 
 The harness found no systematic regression across the 18 cold, warm
 and incremental series. At 8,192, cold wall time changed by −0.5% for
-nested calls and −0.7% for the no-match case. Incremental wall time
-changed by +2.3% and −0.4%, and incremental peak RSS by −0.1% and
-+0.5%. These changes were within the noise band. No compiler pass
+both shapes. Incremental wall time changed by +0.6% for nested calls and
++3.9% for the no-match case, and incremental peak RSS by −0.1% and +0.4%.
+One noisy warm no-match result (+14.7%) prompted a repeat with
+`--shapes large-no-match --sizes 4096,8192 --scenarios warm --runs 15`.
+Warm times changed by −1.4% and −0.7% in that run. No compiler pass
 was added.
