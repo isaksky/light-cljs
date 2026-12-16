@@ -2845,6 +2845,13 @@ fn single_use_let_chain_linking_differential() {
 // 7. Mixed assoc / dissoc / update fusion differential tests (light-cljs-1271)
 // ---------------------------------------------------------------------------
 
+pub(super) fn unfused_updates(js: &str) -> usize {
+    ["rt$update(", "rt$updateSite3(", "rt$updateSite4("]
+        .iter()
+        .map(|site| js.matches(site).count())
+        .sum()
+}
+
 #[test]
 fn mixed_map_edit_fusion_differential() {
     let extra_preamble = r#"
@@ -3148,9 +3155,7 @@ fn mixed_map_edit_fusion_differential() {
     // Only the 3 intentionally unfused `update` calls remain: `r-let-eff-gap`
     // (effectful non-adjacent base), `upd-absent-then-rem` (8-entry promotion),
     // and `r-cm` (CustomMap). All 27+ eligible `update` calls fused!
-    let remaining_updates = adv_js.matches("rt$update(").count()
-        + adv_js.matches("rt$updateSite3(").count()
-        + adv_js.matches("rt$updateSite4(").count();
+    let remaining_updates = unfused_updates(&adv_js);
     assert_eq!(
         remaining_updates, 3,
         "expected exactly 3 unfused update calls in mixed_map_edit_fusion_differential, got {remaining_updates}"
@@ -3360,7 +3365,7 @@ fn mixed_map_edit_callback_call_dispatch_differential() {
     let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
     opts.pseudo_names = true;
     let adv_js = prepare_application(&program, opts).emit_js();
-    let remaining_updates = adv_js.matches("rt$update(").count();
+    let remaining_updates = unfused_updates(&adv_js);
     assert_eq!(
         remaining_updates, 0,
         "callback-kw: expected mixed_edit_fusion to fuse rt$update, got {remaining_updates} remaining"
@@ -3407,7 +3412,7 @@ fn mixed_map_edit_variadic_rest_storage_differential() {
     let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
     opts.pseudo_names = true;
     let adv_js = prepare_application(&program, opts).emit_js();
-    let remaining_updates = adv_js.matches("rt$update(").count();
+    let remaining_updates = unfused_updates(&adv_js);
     assert_eq!(
         remaining_updates, 0,
         "rest-storage: expected mixed_edit_fusion to fuse rt$update, got {remaining_updates} remaining"

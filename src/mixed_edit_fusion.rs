@@ -1902,6 +1902,12 @@ mod tests {
         haystack.matches(needle).count()
     }
 
+    fn has_update_call(js: &str) -> bool {
+        ["rt$update(", "rt$updateSite3(", "rt$updateSite4("]
+            .iter()
+            .any(|site| js.contains(site))
+    }
+
     #[test]
     fn single_key_long_run_scales_near_linearly_and_fuses() {
         let gen_single_key = |n: usize| -> String {
@@ -1927,7 +1933,7 @@ mod tests {
             let (prepared, report) = measure(|| prepare_application(&program, options));
             let js = prepared.emit_js();
             assert!(
-                !js.contains("rt$assoc(") && !js.contains("rt$update("),
+                !js.contains("rt$assoc(") && !has_update_call(&js),
                 "N={n}: expected all single-key assoc/update writes to fuse away;\ntail:\n{}",
                 &js[js.len().saturating_sub(1500)..]
             );
@@ -1958,7 +1964,7 @@ mod tests {
         assert!(
             !js.contains("rt$assocSite(")
                 && !js.contains("rt$dissocSite(")
-                && !js.contains("rt$update("),
+                && !has_update_call(&js),
             "expected assoc/dissoc/update calls to be eliminated:\n{js}"
         );
         assert_eq!(
@@ -1982,7 +1988,7 @@ mod tests {
         assert!(
             !js.contains("rt$assocSite(")
                 && !js.contains("rt$dissocSite(")
-                && !js.contains("rt$update("),
+                && !has_update_call(&js),
             "expected let chain edits to be eliminated:\n{js}"
         );
         assert_eq!(count_substr(&js, "rt$arrayMapOfLiteral("), 1);
@@ -1998,7 +2004,7 @@ mod tests {
                [(edit-4 + 1 2 3 4) (edit-4 + 5 6 7 8)]"#,
         );
         assert!(
-            !js.contains("rt$update(") && !js.contains("rt$dissocSite("),
+            !has_update_call(&js) && !js.contains("rt$dissocSite("),
             "expected update/dissoc calls to be eliminated:\n{js}"
         );
         assert!(
@@ -2018,7 +2024,7 @@ mod tests {
                [(edit-kw {:x 1}) (edit-kw {:x 2})]"#,
         );
         assert!(
-            !js.contains("rt$update(") && !js.contains("rt$dissocSite("),
+            !has_update_call(&js) && !js.contains("rt$dissocSite("),
             "expected update/dissoc calls to be eliminated:\n{js}"
         );
         assert!(
@@ -2038,7 +2044,7 @@ mod tests {
                [(edit-js -3) (edit-js -5)]"#,
         );
         assert!(
-            !js.contains("rt$update(") && !js.contains("rt$dissocSite("),
+            !has_update_call(&js) && !js.contains("rt$dissocSite("),
             "expected update/dissoc calls to be eliminated:\n{js}"
         );
         assert!(
@@ -2083,7 +2089,7 @@ mod tests {
         let js = emit_advanced_readable(
             r#"(defn f [x] (-> {:a 1 :b 2} (assoc :a x) (update :a inc))) [(f 2) (f 3)]"#,
         );
-        assert!(!js.contains("rt$update(") && !js.contains("rt$assocSite("));
+        assert!(!has_update_call(&js) && !js.contains("rt$assocSite("));
         assert_eq!(count_substr(&js, "rt$arrayMapOfLiteral("), 1);
     }
 
