@@ -4681,8 +4681,9 @@ fn variadic_vector_conj_tail_batching_differential() {
         "pre-edit-imeta-receivers-on-vector",
         r#"(let [r2 (conj [1 2] :a :b)
                  r3 (conj [1 2] :a :b :c)
-                 r5 (conj [1 2] :a :b :c :d :e)]
-             {:r2 r2 :r3 r3 :r5 r5})"#,
+                 r5 (conj [1 2] :a :b :c :d :e)
+                 r7 (conj [1 2] :a :b :c :d :e :f :g)]
+             {:r2 r2 :r3 r3 :r5 r5 :r7 r7})"#,
     )];
     assert_differential_suite(
         "variadic_vector_conj_pre_edit_imeta",
@@ -4701,8 +4702,9 @@ fn variadic_vector_conj_tail_batching_differential() {
     let obj_imeta_cases = vec![DiffCase::new(
         "pre-edit-object-imeta-receivers",
         r#"(let [r2 (conj [1 2] :a :b)
-                 r3 (conj [1 2] :a :b :c)]
-             {:r2 r2 :r3 r3})"#,
+                 r3 (conj [1 2] :a :b :c)
+                 r7 (conj [1 2] :a :b :c :d :e :f :g)]
+             {:r2 r2 :r3 r3 :r7 r7})"#,
     )];
     assert_differential_suite(
         "variadic_vector_conj_object_imeta",
@@ -4774,6 +4776,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
         "conjOf",
         "PersistentVectorValue.conj",
         "PersistentVectorValue.conjBatch",
+        "batchSlot",
     ] {
         assert!(
             !no_edits_units.contains(&forbidden),
@@ -4787,6 +4790,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
              (js/console.log (count (conj v 4))))"#,
     );
     assert!(single_conj_units.contains(&"PersistentVectorValue.conj"));
+    assert!(!single_conj_units.contains(&"batchSlot"));
     assert!(
         !single_conj_units.contains(&"PersistentVectorValue.conjBatch"),
         "2-arity vector conj should not retain `PersistentVectorValue.conjBatch`"
@@ -4802,6 +4806,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
     assert!(vec_conj_units.contains(&"conjOf"));
     assert!(vec_conj_units.contains(&"PersistentVectorValue.conj"));
     assert!(vec_conj_units.contains(&"PersistentVectorValue.conjBatch"));
+    assert!(vec_conj_units.contains(&"batchSlot"));
     for forbidden in [
         "SubvecValue",
         "TransientVectorCell",
@@ -4858,6 +4863,14 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
        (check :v3-5 #(conj v3 4 5 6 7 8))
        (check :fill-30-2 #(conj v30 30 31))
        (check :fill-62-2 #(conj v62 62 63))])))
+;; Explicit undefined enables IMeta for the rest of the program.
+(let [v (with-meta [0] js/undefined)]
+  (set! (.-__vc js/globalThis) 0)
+  (set! (.-__ta js/globalThis) 0)
+  (set! (.-__on js/globalThis) true)
+  (let [r (conj v 1 2 3 4 5 6 7)]
+    (set! (.-__on js/globalThis) false)
+    (js/console.log (undefined? (meta r)) (count r) (.-__vc js/globalThis) (.-__ta js/globalThis))))
 "#;
     let mut host = MacroHost::new();
     let forms = parse(bench_src).unwrap();
@@ -4878,7 +4891,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
     let out = execute(&format!("{instrumented};"));
     assert_eq!(
         out.trim(),
-        "[[:empty-6 6 6 6] [:empty-7 7 1 1] [:empty-16 16 1 1] [:v3-16 19 1 1] [:fill-48-16 64 1 1] [:empty-2 2 2 2] [:empty-3 3 3 3] [:v3-1 4 1 1] [:v3-2 5 2 2] [:v3-3 6 3 3] [:v3-5 8 5 5] [:fill-30-2 32 2 2] [:fill-62-2 64 2 2]]"
+        "[[:empty-6 6 6 6] [:empty-7 7 1 1] [:empty-16 16 1 1] [:v3-16 19 1 1] [:fill-48-16 64 1 1] [:empty-2 2 2 2] [:empty-3 3 3 3] [:v3-1 4 1 1] [:v3-2 5 2 2] [:v3-3 6 3 3] [:v3-5 8 5 5] [:fill-30-2 32 2 2] [:fill-62-2 64 2 2]]\ntrue 8 1 1"
     );
 }
 
