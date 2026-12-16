@@ -3283,14 +3283,22 @@ prototype (shadowing the frozen base's), as it does today.
 ### Persistent hash map edits
 
 For variadic `assoc` with three or more pairs, a hash map can reuse the
-first result cell when it carries metadata. Each batch gets a fresh edit
-token. A bitmap or array node is writable only if it carries that token,
-so two batches starting from the same map copy their shared paths
-independently. Collision nodes still compare values with public equality,
-and a bitmap still expands at the persistent threshold.
+first result cell when it carries metadata. Fresh `HashMapCell` instances
+have a private field so the runtime can check for an own metadata key
+without triggering Proxy traps. A proxy, a copy from another runtime,
+or a map without that key goes through ordinary dispatch. The first
+edit still reads metadata in the usual order.
+
+Each batch gets a fresh edit token. A bitmap or array node is writable
+only if it carries that token, so two batches starting from the same map
+copy their shared paths independently. Collision nodes still compare
+values with public equality, and a bitmap still expands at the persistent
+threshold.
 
 Hashing or equality can change protocol dispatch. Before writing an owned
-node the runtime checks whether a hook could observe the previous map.
+node the runtime checks whether a hook could observe the previous map,
+including through an override of `Function.prototype.call` on the
+assoc or metadata dispatch path.
 If so, it copies the path, finishes that edit and dispatches the remaining
 pairs normally. Earlier calls are never replayed. Array maps keep their
 own dispatch and use no batch token.
