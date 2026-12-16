@@ -14,12 +14,11 @@ module.exports = function checkVectorConjGuards(make, view, batch, step, probe, 
     return v;
   };
   const steps = repeat(step);
-  const appends = [batch];
-  if (direct) appends.push(repeat(direct));
+  const directSteps = direct && repeat(direct);
 
   // Compare storage directly. Traversing a synthetic two-billion-item vector
   // would require building an entire trie just to check a tail append.
-  function check(label, setup, cells = 7, entries = 1) {
+  function check(label, setup, cells = 7, entries = 1, directLog) {
     function run(append) {
       const log = [];
       const v = setup(log);
@@ -31,7 +30,10 @@ module.exports = function checkVectorConjGuards(make, view, batch, step, probe, 
       return {count: r.cnt$LKEY, shift: r.shift$LKEY, tail: Array.from(r.tail$LKEY), log: log.slice()};
     }
     const expected = run(steps);
-    for (const append of appends) assert.deepEqual(run(append), expected, label);
+    assert.deepEqual(run(batch), expected, label);
+    if (directSteps) {
+      assert.deepEqual(run(directSteps), {...expected, log: directLog ?? expected.log}, label);
+    }
     return expected;
   }
 
@@ -115,7 +117,7 @@ module.exports = function checkVectorConjGuards(make, view, batch, step, probe, 
     assert.deepEqual(custom.log, [3, 4, 5, 6, 7, 8, 9]);
 
     const failure = Error('third call');
-    for (const append of [steps, ...appends]) {
+    for (const append of [steps, batch, directSteps].filter(Boolean)) {
       const seen = [];
       Object.defineProperty(method, 'call', {configurable: true, get() {
         seen.push('get');
@@ -151,11 +153,13 @@ module.exports = function checkVectorConjGuards(make, view, batch, step, probe, 
   const kind = 'cljs$lang$kind$$LKEY';
   const kindDesc = Object.getOwnPropertyDescriptor(proto, kind);
   try {
-    check('prototype kind getter', log => {
+    // The advanced site checks the slot directly and skips the keyed kind.
+    const kinds = check('prototype kind getter', log => {
       Object.defineProperty(proto, kind, {configurable: true,
         get() { log.push(this.cnt$LKEY); return kindDesc.value; }});
       return pair();
-    });
+    }, 7, 1, []);
+    assert.deepEqual(kinds.log, [2, 3, 4, 5, 6, 7, 8]);
   } finally {
     Object.defineProperty(proto, kind, kindDesc);
   }

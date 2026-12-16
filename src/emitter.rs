@@ -5419,9 +5419,7 @@ impl<'a, 's> Emitter<'a, 's> {
             (C::Next, 1) => "nextSite",
             (C::Seq, 1) => "seqSite",
             (C::Peek, 1) => "peekSite",
-            // A runtime-only slot can still have an application-defined
-            // `.call`. Share first-class conj's single lookup and invocation.
-            (C::Conj, 2) => "conj2",
+            (C::Conj, 2) => "conjSite",
             (C::Assoc, 3) => "assocSite",
             (C::Update, 3) => "updateSite3",
             (C::Update, 4) => "updateSite4",

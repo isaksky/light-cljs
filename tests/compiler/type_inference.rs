@@ -784,7 +784,7 @@ fn core_operations_call_their_site_entries() {
         "rt$seqSite(",
         "rt$peekSite(",
         "rt$containsSite(",
-        "rt$conj2(",
+        "rt$conjSite(",
         "rt$assocSite(",
         "rt$dissocSite(",
     ] {
