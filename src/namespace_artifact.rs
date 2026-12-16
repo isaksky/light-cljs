@@ -103,8 +103,10 @@ pub struct NamespaceArtifact {
     /// The namespaces the analysis, deferred units included, added to the
     /// compile-time registry that `all-ns` and `find-ns` read, in the order
     /// it added them: its own when it ran a source macro, those a unit or
-    /// macro it registered named, those `create-ns` made. A pool worker's
-    /// unit adds to the registry where the unit is charged, as a serial
+    /// macro it registered named, those `create-ns` made. A macro declaration
+    /// also records the end of its registration even if the namespace
+    /// already existed, so installation can replay the current prefix.
+    /// A worker's unit adds to the registry where it is charged, as a serial
     /// build's does. Installing the first part adds them, so that later
     /// namespaces list what they would after the analysis (light-cljs-1004).
     pub registry: Vec<RegistryEntry>,
@@ -186,16 +188,14 @@ pub struct Bodies {
     pub charges: Vec<UnitCharge>,
 }
 
-/// A namespace an analysis added to the compile-time registry
+/// A compile-time namespace registry entry to replay at installation
 /// ([`NamespaceArtifact::registry`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegistryEntry {
     pub namespace: String,
-    /// Whether a registration of a unit's or macro's program added it, as
-    /// it adds every namespace of that program the registry lacks, in
-    /// program order; otherwise a source macro call in it, or `create-ns`.
-    /// Installation adds the program's namespaces before it that the
-    /// registry lacks first, as the registration would have.
+    /// A unit or macro registration adds all missing program namespaces
+    /// through this one in program order. A source macro call or explicit
+    /// `create-ns` adds only the named namespace and sets this to false.
     pub registered: bool,
     /// The deferred unit whose analysis added it, by the rule that places
     /// that analysis in a build with a unit pool, or `None` for the

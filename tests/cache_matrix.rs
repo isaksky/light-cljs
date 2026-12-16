@@ -1357,6 +1357,127 @@ fn installed_registrations_keep_the_registry_order() {
     }
 }
 
+/// A cached macro declaration registers its current program. A namespace
+/// that used to precede it can disappear or move past the declaration,
+/// even when it still precedes the first cache miss (deferred replay).
+#[test]
+fn installed_registrations_ignore_removed_or_later_namespaces() {
+    for jobs in ["1", "4"] {
+        let options = ["--jobs", jobs];
+        let project = Project::new(&[
+            ("p.cljs", "(ns p) (def x 1)"),
+            (
+                "mac.cljs",
+                "(ns mac) (defmacro listed [] (pr-str [(boolean (find-ns 'p)) (map str (all-ns))]))",
+            ),
+            (
+                "user.cljs",
+                "(ns user (:require [mac :refer [listed]])) (defn f [] (listed))",
+            ),
+            (
+                "main.cljs",
+                "(ns main (:require [p] [mac] [user])) (js/console.log (user/f))",
+            ),
+        ]);
+        let (_, before) = project.checked("main", &options);
+        assert!(before.starts_with("[true "), "{before}");
+        for (requires, count) in [("[mac] [p] [user]", 4), ("[mac] [user]", 3)] {
+            project.write(
+                "main.cljs",
+                &format!("(ns main (:require {requires})) (js/console.log (user/f))"),
+            );
+            let (mixed, after) = project.checked("main", &options);
+            assert_eq!(
+                mixed.rows(),
+                [
+                    "user miss view: earlier namespaces changed",
+                    "main miss source: source changed"
+                ],
+                "{jobs} jobs, {requires}"
+            );
+            assert!(
+                after.starts_with("[false ") && !after.contains("\"p\""),
+                "{after}"
+            );
+            let warm = project.cached("main", &options);
+            warm.assert_all_hits(count);
+            assert_eq!(warm.js, mixed.js);
+        }
+    }
+}
+
+/// The observer calls a macro from m0, so evaluating a cached macro from
+/// the provider under test cannot repair an incomplete registration.
+fn check_known_provider(files: &[(&str, &str)], before: &str, after: &str, expected: &str) {
+    for jobs in ["1", "4"] {
+        let options = ["--jobs", jobs];
+        let project = Project::new(files);
+        project.write(
+            "user.cljs",
+            "(ns user (:require [m0 :refer [listed]])) (js/console.log (listed))",
+        );
+        let main = |requires: &str| {
+            project.write(
+                "main.cljs",
+                &format!("(ns main (:require [m0] {requires} [user]))"),
+            );
+        };
+        main(before);
+        project.checked("main", &options);
+        main(after);
+        let (mixed, printed) = project.checked("main", &options);
+        assert_eq!(
+            mixed.rows(),
+            [
+                "user miss view: earlier namespaces changed",
+                "main miss source: source changed"
+            ],
+            "{jobs} jobs"
+        );
+        assert_eq!(printed.trim(), expected);
+        let warm = project.cached("main", &options);
+        warm.assert_all_hits(mixed.stat("cache.hits") + 2);
+        assert_eq!(warm.js, mixed.js);
+    }
+}
+
+#[test]
+fn cached_macro_in_preloaded_namespace_registers_new_predecessors() {
+    // cljs.user already exists at startup. Originally only p was new.
+    check_known_provider(
+        &[
+            (
+                "m0.cljs",
+                "(ns m0) (defmacro listed [] (pr-str (map str (all-ns))))",
+            ),
+            ("p.cljs", "(ns p) (def x 1)"),
+            ("q.cljs", "(ns q) (def x 1)"),
+            ("cljs/user.cljs", "(ns cljs.user) (defmacro mk [] 1)"),
+        ],
+        "[p] [cljs.user] [q]",
+        "[q] [cljs.user] [p]",
+        r#"("cljs.user" "cljs.core" "m0" "q" "user")"#,
+    );
+}
+
+#[test]
+fn cached_macro_registers_its_namespace_after_create_ns_is_removed() {
+    // The first build's registration added nothing at all.
+    check_known_provider(
+        &[
+            (
+                "m0.cljs",
+                "(ns m0) (defmacro prime [] (create-ns 'mac) nil) (defmacro listed [] (boolean (find-ns 'mac)))",
+            ),
+            ("a.cljs", "(ns a (:require [m0 :refer [prime]])) (prime)"),
+            ("mac.cljs", "(ns mac) (defmacro mk [] 1)"),
+        ],
+        "[a] [mac]",
+        "[mac]",
+        "true",
+    );
+}
+
 /// A namespace whose only source macro call is in a function body is added
 /// to the registry by that unit's analysis: on the coordinator with one job
 /// or an engine-less pool, where installing its artifact adds it too, and

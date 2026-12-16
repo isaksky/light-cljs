@@ -2790,7 +2790,7 @@ impl CompilationSession {
     /// Add `entries`, the namespaces an installed artifact's analysis added
     /// to the compile-time registry, in its order, as that analysis did:
     /// before one a registration added, the namespaces of `program` before
-    /// it (`position` finds them) that the registry may lack, as the
+    /// its resolved position that the registry may lack, as the
     /// registration added them. Before the session starts, when it starts.
     /// They are not logged: the next capture is of the analyses after the
     /// installed one (light-cljs-1004). Every entry counts as logged, with
@@ -2798,21 +2798,17 @@ impl CompilationSession {
     /// the analysis ran; a namespace only placements of a lower rank than
     /// the coordinator's own logged is added `pooled`, so that a later touch
     /// logs it again, as it would have after that analysis (light-cljs-1006).
-    pub fn reserve_namespaces(
+    pub fn reserve_namespaces<'a>(
         &self,
-        entries: &[crate::namespace_artifact::RegistryEntry],
+        entries: impl Iterator<Item = (&'a crate::namespace_artifact::RegistryEntry, Option<usize>)>,
         program: &crate::arena::Arena<String>,
-        position: impl Fn(&str) -> Option<usize>,
     ) -> Result<(), String> {
-        if entries.is_empty() {
-            return Ok(());
-        }
         // The program's namespaces before this position are in the
         // registry, or among `names`.
         let mut ensured = self.namespaces_ensured.get();
         let mut names = Vec::new();
         let mut seen = self.namespaces_seen.borrow_mut();
-        for entry in entries {
+        for (entry, position) in entries {
             let rank = placement_rank(entry.unit);
             note_rank(&mut seen, &entry.namespace, rank);
             // With engines in the pool, a unit the pool takes added its
@@ -2820,10 +2816,7 @@ impl CompilationSession {
             if !self.analyzes_on_coordinator(entry.unit) {
                 continue;
             }
-            if entry.registered
-                && let Some(at) = position(&entry.namespace)
-                && at < program.len()
-            {
+            if let Some(at) = position {
                 if at > ensured {
                     for name in program.range(ensured..at) {
                         // In the registration's placement, as it adds them.

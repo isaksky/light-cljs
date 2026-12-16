@@ -56,7 +56,9 @@ pub(crate) struct InstallIndex {
     /// buffer installed namespace-registry entries so `reserve_namespaces`
     /// runs after `start_pool` with the true pool policy.
     defer_registry: bool,
-    deferred_registry: Vec<RegistryEntry>,
+    /// Registration positions are resolved at install time, before the
+    /// program can grow to include later namespaces.
+    deferred_registry: Vec<(RegistryEntry, Option<usize>)>,
 }
 
 impl InstallIndex {
@@ -75,7 +77,15 @@ impl InstallIndex {
     ) -> Result<(), String> {
         self.defer_registry = false;
         let entries = std::mem::take(&mut self.deferred_registry);
-        reserve_registry(&entries, program, self, macro_host)
+        if !entries.is_empty()
+            && let Some(session) = macro_host.session_handle()
+        {
+            session.reserve_namespaces(
+                entries.iter().map(|(entry, at)| (entry, *at)),
+                &program.namespaces,
+            )?;
+        }
+        Ok(())
     }
 
     /// Note where the compilation's own allocations begin.
@@ -404,6 +414,7 @@ fn reserve_generated_names(
 /// `find-ns` read, as the analysis did (light-cljs-1004).
 fn reserve_registry(
     entries: &[RegistryEntry],
+    source_index: usize,
     program: &Program,
     index: &mut InstallIndex,
     macro_host: &MacroHost,
@@ -411,17 +422,32 @@ fn reserve_registry(
     if entries.is_empty() {
         return Ok(());
     }
+    // A cached registration may have named namespaces that no longer
+    // precede this artifact. Resolve against its own program prefix even
+    // when replay waits for the pool. Explicit create-ns needs no source.
+    index.extend(program);
+    let entries = entries.iter().filter_map(|entry| {
+        let at = if entry.registered {
+            let &at = index.namespaces.get(&entry.namespace)?;
+            if at > source_index {
+                return None;
+            }
+            Some(at)
+        } else {
+            None
+        };
+        Some((entry, at))
+    });
     if index.defer_registry {
-        index.deferred_registry.extend_from_slice(entries);
+        index
+            .deferred_registry
+            .extend(entries.map(|(entry, at)| (entry.clone(), at)));
         return Ok(());
     }
     let Some(session) = macro_host.session_handle() else {
         return Ok(());
     };
-    index.extend(program);
-    session.reserve_namespaces(entries, &program.namespaces, |name| {
-        index.namespaces.get(name).copied()
-    })
+    session.reserve_namespaces(entries, &program.namespaces)
 }
 
 /// What the artifact names outside itself, resolved before anything changes.
@@ -1231,17 +1257,31 @@ impl Installer<'_> {
         self.resolved.first_unit + unit.0 as usize
     }
 
-    fn run(mut self, macro_host: &mut MacroHost) -> Result<ir::ExprId, String> {
+    fn begin_namespace(&mut self, macro_host: &mut MacroHost) -> Result<(), String> {
         let artifact = self.artifact;
-        let namespace = artifact.header.namespace.as_str();
         charge(artifact, macro_host);
         reserve_generated_names(&artifact.names, self.index, macro_host)?;
         if self.resolved.new_namespace {
-            self.program.namespaces.push(namespace.to_owned());
+            self.program
+                .namespaces
+                .push(artifact.header.namespace.clone());
         }
-        reserve_registry(&artifact.registry, self.program, self.index, macro_host)?;
+        reserve_registry(
+            &artifact.registry,
+            self.resolved.source_index,
+            self.program,
+            self.index,
+            macro_host,
+        )?;
         // Prepared units and macros keep the namespaces: shared, not copied.
         self.program.namespaces.freeze();
+        Ok(())
+    }
+
+    fn run(mut self, macro_host: &mut MacroHost) -> Result<ir::ExprId, String> {
+        self.begin_namespace(macro_host)?;
+        let artifact = self.artifact;
+        let namespace = artifact.header.namespace.as_str();
         let program = &*self.program;
         self.bases = Bases {
             exprs: program.exprs.len(),
@@ -1483,15 +1523,9 @@ impl Installer<'_> {
         ir: &mut SemanticIr,
         reader_context: &mut ReaderContext,
     ) -> Result<ir::ExprId, String> {
+        self.begin_namespace(macro_host)?;
         let artifact = self.artifact;
         let namespace = artifact.header.namespace.as_str();
-        charge(artifact, macro_host);
-        reserve_generated_names(&artifact.names, self.index, macro_host)?;
-        if self.resolved.new_namespace {
-            self.program.namespaces.push(namespace.to_owned());
-        }
-        reserve_registry(&artifact.registry, self.program, self.index, macro_host)?;
-        self.program.namespaces.freeze();
         let program = &*self.program;
         self.bases = Bases {
             exprs: program.exprs.len(),
