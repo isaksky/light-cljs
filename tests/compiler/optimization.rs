@@ -3545,3 +3545,16 @@ fn callbacks_can_extend_sequence_protocols_between_steps() {
         assert_eq!(json_at_every_level(source).trim(), expected, "{source}");
     }
 }
+
+#[test]
+fn reduce_site_preserves_reducer_lookup_for_nil() {
+    let source = r#"
+      (defn run [coll]
+        (let [calls (atom 0)
+              rf (fn [a b] (+ a b))]
+          (js/Object.defineProperty rf "call"
+            #js {:get (fn [] (swap! calls inc) nil)})
+          (array (reduce rf 42 coll) @calls)))
+      (run nil)"#;
+    assert_eq!(json_at_every_level(source).trim(), "[42,1]");
+}

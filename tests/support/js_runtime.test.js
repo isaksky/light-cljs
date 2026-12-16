@@ -6370,6 +6370,11 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(c.swap(custom, (x, y) => x + y, 4), 15);
     assert.equal(c.swap(custom, (x, y, z) => x + y + z, 5, 6), 26);
     assert.equal(c.swap(custom, (x, y, z, w) => x + y + z + w, 1, 2, 3), 32);
+    // Non-atom swap! walks the argument seq before invoking the method.
+    rt.extendType(c.IndexedSeq, [
+      ['ISeqable', 0, null], ['ISeqable/-seq', 1, () => c.list(81)],
+    ]);
+    assert.equal(c.swap(custom, (_, x) => x, 3), 81);
   }
   // 8) firstOf on PersistentVector with callerTail & ISeqable extension
   {
