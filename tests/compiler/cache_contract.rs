@@ -8,6 +8,7 @@
 //! unit, protocol/record and chunk suites run on their multi-namespace
 //! fixtures: every mix of hits and misses it tries emits byte for byte what
 //! the uncached compilation emits at `none`, `prepare` and `advanced`.
+use super::optimization::execute;
 use crate::temp_dir::TempDir;
 use light_cljs::analyzer::{AnalysisOptions, AnalysisWarning, CheckedArrays};
 use light_cljs::artifact_codec::{self, DecodeLimits, ManifestFields};
@@ -27,7 +28,6 @@ use light_cljs::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const LEVELS: [OptimizationLevel; 3] = [
     OptimizationLevel::None,
@@ -493,19 +493,6 @@ impl Sources {
     fn roots(&self) -> Vec<PathBuf> {
         vec![self.0.path().to_path_buf()]
     }
-}
-
-fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("compiler integration requires Node");
-    assert!(
-        output.status.success(),
-        "{}\n{js}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
 }
 
 fn run(program: &light_cljs::Program) -> String {
