@@ -191,7 +191,7 @@ pub(crate) fn finish(
         .as_ref()
         .map(|s| s.take_captured())
         .unwrap_or_default();
-    let registry = match &session {
+    let mut registry = match &session {
         Some(session) => session.take_namespaces()?,
         None => Vec::new(),
     };
@@ -287,6 +287,21 @@ pub(crate) fn finish(
     // ([`finish_bodies`]).
     let units = DeferredUnits::default();
     let macros = c.macros(input.namespace, captured_macros)?;
+    // Declaring a macro registers the program through this namespace.
+    // The runtime logs only additions, so the endpoint can be missing if
+    // the namespace already existed (e.g. cljs.user or an earlier create-ns).
+    // Keep it even for an empty log: a hit may have different predecessors.
+    if !macros.is_empty()
+        && !registry.iter().any(|entry| {
+            entry.registered && entry.unit.is_none() && entry.namespace == input.namespace
+        })
+    {
+        registry.push(RegistryEntry {
+            namespace: input.namespace.to_owned(),
+            registered: true,
+            unit: None,
+        });
+    }
     let expansions = captured_expansions
         .into_iter()
         .map(|expansion| {

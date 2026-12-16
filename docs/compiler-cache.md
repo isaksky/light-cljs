@@ -824,11 +824,25 @@ artifact with its real keys. Penpot's numbers are in
   runs touches it; installing marks the namespaces it adds the same way.
   So the artifacts stay byte-identical across `--jobs` here too, and each
   configuration installs the entries of the placements its coordinator
-  analyzes. The key needs no new input: what a hit adds
-  follows from its own analysis, and the declaration chain already keys the
-  earlier namespaces that change the order. `tests/cache_matrix.rs`
+  analyzes.
+
+  The declaration chain invalidates a macro caller when earlier namespaces
+  change, but the macro declaration itself can still hit. Each artifact
+  that declares macros records a registration through its own namespace,
+  even if that namespace already existed and the runtime logged no new
+  names. This lets replay include newly earlier namespaces. Installation
+  resolves registration entries against the current program through the
+  installing namespace and drops names outside that prefix. It does this
+  before buffering entries for a deferred pool start because later
+  namespaces may be present by the time replay runs. Explicit `create-ns`
+  calls can add names outside the program, so their entries survive this
+  check. No additional cache key input is needed.
+  `tests/cache_matrix.rs`
   (`declaration_view_preserves_namespace_inventory_on_mixed_hits`,
   `installed_registrations_keep_the_registry_order`,
+  `installed_registrations_ignore_removed_or_later_namespaces`,
+  `cached_macro_in_preloaded_namespace_registers_new_predecessors`,
+  `cached_macro_registers_its_namespace_after_create_ns_is_removed`,
   `unit_registry_additions_install_where_the_unit_ran`,
   `registry_additions_publish_the_same_artifacts_at_every_jobs`,
   `coordinator_unit_repeats_a_worker_unit_registry_addition`,
@@ -836,8 +850,7 @@ artifact with its real keys. Penpot's numbers are in
   clean build, the warm build with every namespace a hit and a one-file
   edit against the uncached build at `--jobs 1` and 4, with and without
   worker engines, and the artifacts' bytes at one job and with worker
-  engines. A namespace a macro
-  makes with `create-ns` is added like the others.
+  engines.
 
 #### A narrower view for source-macro users (proposal, light-cljs-1000)
 
