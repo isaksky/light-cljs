@@ -3297,8 +3297,9 @@ threshold.
 
 Hashing or equality can change protocol dispatch. Before writing an owned
 node the runtime checks whether a hook could observe the previous map,
-including through an override of `Function.prototype.call` on the
-assoc or metadata dispatch path.
+including through a custom `.call` on the assoc or metadata method.
+It checks the identity of the original cell prototype before inspecting
+its fields so a replacement Proxy sees only ordinary dispatch.
 If so, it copies the path, finishes that edit and dispatches the remaining
 pairs normally. Earlier calls are never replayed. Array maps keep their
 own dispatch and use no batch token.
