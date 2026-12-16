@@ -6691,11 +6691,18 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rc.nth(nilEntry, 0), undefined);
   assert.equal(rc.nth(nilEntry, 1), 'n2');
 
-  // Reentrancy during -equiv and mid-batch protocol override without replaying pair 1.
+  // Each isolated runtime needs a branded map with its own metadata field.
+  function taggedHamt(rt, n = 10) {
+    const c = rt.core;
+    let m = c.hashMap();
+    for (let i = 0; i < n; i++) m = c.assoc(m, rt.keyword(null, 'k' + i), i);
+    return c.withMeta(m, c.hashMap(rt.keyword(null, 'tag'), true));
+  }
+
+  // Mid-batch protocol override without replaying earlier pairs.
   const reentRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
   const rrc = reentRt.core;
-  let rBase = rrc.hashMap();
-  for (let i = 0; i < 12; i++) rBase = rrc.assoc(rBase, reentRt.keyword(null, 'k' + i), i);
+  const rBase = taggedHamt(reentRt, 12);
   const midLog = [];
   class MidExtKey { constructor(id) { this.id = id; } }
   reentRt.extendType(MidExtKey, [
@@ -6713,16 +6720,16 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     ['IEquiv', 0, null],
     ['IEquiv/-equiv', 2, (s, o) => o instanceof MidExtKey && s.id === o.id],
   ]);
-  const midRes = rrc.assoc(rBase, new MidExtKey('trigger'), 'v1', reentRt.keyword(null, 'k2'), 'v2');
+  const midRes = rrc.assoc(rBase, reentRt.keyword(null, 'k0'), 42,
+    new MidExtKey('trigger'), 'v1', reentRt.keyword(null, 'k2'), 'v2');
   assert.deepEqual(midLog, [['hash', 'trigger'], ['ext-assoc', reentRt.keyword(null, 'k2'), 'v2']]);
   assert.deepEqual(midRes, ['intercepted', 13, reentRt.keyword(null, 'k2'), 'v2']);
   assert.equal(rrc.count(rBase), 12);
 
-  // Mid-batch IMeta extension triggered during pair 1 observes -meta for pair 1 and pair 2.
+  // Mid-batch IMeta extension triggered during pair 1 observes each pre-edit map.
   const metaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
   const mrc = metaRt.core;
-  let mBase = mrc.hashMap();
-  for (let i = 0; i < 10; i++) mBase = mrc.assoc(mBase, metaRt.keyword(null, 'k' + i), i);
+  const mBase = taggedHamt(metaRt);
   const metaLog = [];
   class MidMetaKey { constructor(id) { this.id = id; } }
   metaRt.extendType(MidMetaKey, [
@@ -6738,11 +6745,12 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     ['IEquiv', 0, null],
     ['IEquiv/-equiv', 2, (s, o) => o instanceof MidMetaKey && s.id === o.id],
   ]);
-  const metaRes = mrc.assoc(mBase, new MidMetaKey('m1'), 'v1', metaRt.keyword(null, 'k99'), 'v2');
-  assert.deepEqual(metaLog, [['hash', 'm1'], ['meta', 10], ['meta', 11]]);
+  const metaRes = mrc.assoc(mBase, new MidMetaKey('m1'), 'v1', metaRt.keyword(null, 'k99'), 'v2',
+    metaRt.keyword(null, 'k0'), 42);
+  assert.deepEqual(metaLog, [['hash', 'm1'], ['meta', 10], ['meta', 11], ['meta', 12]]);
   assert.equal(mrc.get(mrc.meta(metaRes), metaRt.keyword(null, 'seen')), 12);
 
-  // Mid-batch IMeta extension triggered during pair 2 (in -hash and on the last pair)
+  // Mid-batch IMeta extension triggered during pair 2 in -hash
   // observes the exact pre-pair-2 map (with pair 1 applied and original metadata).
   {
     const meta2Rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
@@ -6792,9 +6800,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const metaEqRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const eqc = metaEqRt.core;
     const ek = name => metaEqRt.keyword(null, name);
-    let eqBase = eqc.hashMap();
-    for (let i = 0; i < 64; i++) eqBase = eqc.assoc(eqBase, ek('k' + i), i);
+    const eqBase = taggedHamt(metaEqRt, 64);
     const log = [];
+    let previous;
     class EquivMetaKey { constructor(id, trigger) { this.id = id; this.trigger = trigger; } }
     metaEqRt.extendType(EquivMetaKey, [
       ['IHash', 0, null],
@@ -6806,6 +6814,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
           metaEqRt.extendType(eqc.PersistentHashMap, [
             ['IMeta', 0, null],
             ['IMeta/-meta', 1, m => {
+              previous = m;
               log.push(['meta', eqc.count(m), eqc.get(m, new EquivMetaKey('same', false))]);
               return eqc.hashMap(ek('seen'), eqc.get(m, new EquivMetaKey('same', false)));
             }],
@@ -6816,12 +6825,16 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     ]);
     const kFirst = new EquivMetaKey('same', false);
     const kDup = new EquivMetaKey('same', true);
-    const res = eqc.assoc(eqBase, kFirst, 'v1', kDup, 'v2');
+    const res = eqc.assoc(eqBase, ek('k0'), 42, kFirst, 'v1', kDup, 'v2');
     assert.deepEqual(log, [
       ['equiv-trigger', 'same'],
       ['meta', 65, 'v1'],
     ]);
     assert.equal(eqc.get(res, kFirst), 'v2');
+    assert.equal(previous[rootKey].edit.persistent, true);
+    assert.equal(eqc.get(previous, kFirst), 'v1');
+    assert.equal(eqc.get(previous, ek('k0')), 42);
+    assert.equal(eqc.get(eqBase, ek('k0')), 0);
     assert.equal(eqc.count(res), 65);
     assert.equal(eqc.get(eqBase, kFirst), null);
   }
@@ -6854,23 +6867,23 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     ]);
     const omRes = (() => {
       try {
-        return omc.assoc(uBase, ok('p1'), 1, new ObjMetaKey('t'), 2);
+        return omc.assoc(uBase, ok('p1'), 1, new ObjMetaKey('t'), 2, ok('p3'), 3);
       } finally {
         delete Object.prototype.cljs$core$IMeta$$LKEY;
         delete Object.prototype.cljs$core$IMeta$_meta$arity$1$LKEY;
       }
     })();
-    assert.deepEqual(log, [['obj-meta', 11]]);
-    assert.equal(omc.count(omRes), 12);
+    assert.deepEqual(log, [['obj-meta', 11], ['obj-meta', 12]]);
+    assert.equal(omc.get(omc.meta(omRes), ok('obj')), 12);
+    assert.equal(omc.count(omRes), 13);
   }
 
-  // Mid-batch specify! IMeta on self during pair 1 affects pair 1 only, not pair 2.
+  // Mid-batch specify! IMeta on self during pair 1 affects pair 1 only.
   {
     const spMetaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const smc = spMetaRt.core;
     const sk = name => spMetaRt.keyword(null, name);
-    let smBase = smc.hashMap();
-    for (let i = 0; i < 10; i++) smBase = smc.assoc(smBase, sk('k' + i), i);
+    const smBase = taggedHamt(spMetaRt);
     const log = [];
     class SelfSpecifyKey { constructor(id) { this.id = id; } }
     spMetaRt.extendType(SelfSpecifyKey, [
@@ -6885,10 +6898,10 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       ['IEquiv', 0, null],
       ['IEquiv/-equiv', 2, (s, o) => o instanceof SelfSpecifyKey && s.id === o.id],
     ]);
-    const smRes = smc.assoc(smBase, new SelfSpecifyKey('s'), 1, sk('p2'), 2);
+    const smRes = smc.assoc(smBase, new SelfSpecifyKey('s'), 1, sk('p2'), 2, sk('p3'), 3);
     assert.deepEqual(log, [['self-meta', 10]]);
     assert.equal(smc.get(smc.meta(smRes), sk('from')), 'self');
-    assert.equal(smc.count(smRes), 12);
+    assert.equal(smc.count(smRes), 13);
   }
 
   // Unsupported reflection instance (Object.create without cnt$LKEY) matches ordinary path.
@@ -6900,29 +6913,43 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rc.get(fakeBatch, kw('a')), 1);
   assert.equal(rc.get(fakeBatch, kw('b')), 2);
 
-  // specify! on a PersistentHashMap instance stays on ordinary path without replaying work.
+  // A tagged instance with specify! dispatches the first pair once and resumes ordinary assoc.
   const specLog = [];
   const specHm = rt.extendInstance(rc.assoc(base64, kw('sp'), 0), [
     ['IAssociative', 0, null],
     ['IAssociative/-assoc', 3, (_m, k, v) => { specLog.push([k, v]); return rc.hashMap(kw('from-spec'), v); }],
   ], true);
-  const specRes = rc.assoc(specHm, kw('x'), 1, kw('y'), 2);
+  const specRes = rc.assoc(specHm, kw('x'), 1, kw('y'), 2, kw('z'), 3);
   assert.deepEqual(specLog, [[kw('x'), 1]]);
   assert.equal(rc.get(specRes, kw('from-spec')), 1);
   assert.equal(rc.get(specRes, kw('y')), 2);
+  assert.equal(rc.get(specRes, kw('z')), 3);
 
   // Protocol getter lookup semantics, Proxy trap order,
   // metadata accessors, and reentrancy.
   const assocSlotKey = 'cljs$core$IAssociative$_assoc$arity$3$LKEY';
   const metaSlotKey = 'cljs$core$IMeta$_meta$arity$1$LKEY';
 
+  // Falsy instance slots fall back to the class method for the first pair.
+  for (const method of [false, null, undefined]) {
+    const m = taggedHamt(rt);
+    m[assocSlotKey] = method;
+    const res = rc.assoc(m, kw('k0'), 100, kw('b'), 2, kw('c'), 3);
+    assert.equal(rc.get(m, kw('k0')), 0);
+    assert.equal(rc.count(m), 10);
+    assert.equal(rc.count(res), 12);
+    assert.equal(rc.get(res, kw('k0')), 100);
+    assert.equal(rc.get(res, kw('b')), 2);
+    assert.equal(rc.get(res, kw('c')), 3);
+    assert.strictEqual(rc.meta(res), rc.meta(m));
+  }
+
   // 1. Initial instance _assoc getter returning custom method first, then saved builtin.
   {
     const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
-    let m = gc.hashMap();
-    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const m = taggedHamt(gRt);
     const saved = gc.PersistentHashMap.prototype[assocSlotKey];
     let getterReads = 0, customCalls = 0;
     Object.defineProperty(m, assocSlotKey, {
@@ -6938,13 +6965,14 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         return saved;
       },
     });
-    const res = gc.assoc(m, gk('b'), 2, gk('c'), 3);
+    const res = gc.assoc(m, gk('b'), 2, gk('c'), 3, gk('d'), 4);
     assert.equal(getterReads, 1);
     assert.equal(customCalls, 1);
     assert.equal(gc.get(res, gk('intercepted')), true);
     assert.equal(gc.get(res, gk('c')), 3);
     assert.equal(gc.get(res, gk('b')), null);
-    assert.equal(gc.count(res), 2);
+    assert.equal(gc.get(res, gk('d')), 4);
+    assert.equal(gc.count(res), 3);
   }
 
   // 2. Initial prototype _assoc getter returning custom method first (checking `this === m`), then saved builtin.
@@ -6952,8 +6980,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
-    let m = gc.hashMap();
-    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const m = taggedHamt(gRt);
     const proto = gc.PersistentHashMap.prototype;
     const saved = proto[assocSlotKey];
     let getterReads = 0, receiverMatches = false;
@@ -6968,13 +6995,14 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         return saved;
       },
     });
-    const res = gc.assoc(m, gk('b'), 2, gk('c'), 3);
-    // Pair 1 invokes getter once (custom returns a 1-entry hash map); pair 2 invokes getter once (saved builtin).
-    assert.equal(getterReads, 2);
+    const res = gc.assoc(m, gk('b'), 2, gk('c'), 3, gk('d'), 4);
+    // Pair 1 invokes getter once (custom returns a 1-entry hash map); pairs 2 and 3 each read the saved builtin once.
+    assert.equal(getterReads, 3);
     assert.equal(receiverMatches, true);
     assert.equal(gc.get(res, gk('proto-intercepted')), true);
     assert.equal(gc.get(res, gk('c')), 3);
-    assert.equal(gc.count(res), 2);
+    assert.equal(gc.get(res, gk('d')), 4);
+    assert.equal(gc.count(res), 3);
   }
 
   // 3. Mid-batch prototype _assoc getter installed during pair 1 returning custom method first, then saved builtin.
@@ -6982,8 +7010,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
-    let m = gc.hashMap();
-    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const m = taggedHamt(gRt);
     const proto = gc.PersistentHashMap.prototype;
     const saved = proto[assocSlotKey];
     let getterReads = 0;
@@ -7031,8 +7058,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
-    let m = gc.hashMap();
-    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const m = taggedHamt(gRt);
     const savedMeta = gc.PersistentHashMap.prototype[metaSlotKey];
     const log = [];
     let metaReads = 0;
@@ -7055,7 +7081,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       ['IHash', 0, null],
       ['IHash/-hash', 1, () => { log.push('throw-hash'); throw new Error('hash-boom'); }],
     ]);
-    assert.throws(() => gc.assoc(m, new ThrowHashKey(), 1, gk('b'), 2), /hash-boom/);
+    assert.throws(() => gc.assoc(m, new ThrowHashKey(), 1, gk('b'), 2, gk('c'), 3), /hash-boom/);
     assert.equal(metaReads, 0);
     assert.deepEqual(log, ['throw-hash']);
 
@@ -7077,14 +7103,13 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(gc.count(res), 13);
   }
 
-  // 5. Mid-batch prototype IMeta getter installed during pair 2's hash (including empty slot on owned bitmap node)
-  //    and during pair 2's equiv: invoked once, pre-edit map untouched, custom metadata preserved.
+  // 5. Prototype IMeta getter installed during pair 2's hash (empty slot on an
+  //    owned bitmap node) sees the untouched pre-edit map.
   {
     const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
-    let m = gc.hashMap();
-    for (let i = 0; i < 64; i++) m = gc.assoc(m, gk('k' + i), i);
+    const m = taggedHamt(gRt, 64);
     const proto = gc.PersistentHashMap.prototype;
     const savedMeta = proto[metaSlotKey];
     let metaReads = 0;
@@ -7138,8 +7163,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
-    let m = gc.hashMap();
-    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const m = taggedHamt(gRt);
     const proto = gc.PersistentHashMap.prototype;
     const savedMeta = proto[metaSlotKey];
     let metaReads = 0;
@@ -7175,8 +7199,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
-    let m = gc.hashMap();
-    for (let i = 0; i < 10; i++) m = gc.assoc(m, gk('k' + i), i);
+    const m = taggedHamt(gRt);
     let objReads = 0;
     const log = [];
     const res = (() => {
@@ -7277,16 +7300,12 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(pc.count(uRes), 14);
   }
 
-  // 9. Reentrancy: nested assoc inside _assoc getter and inside hash mutating IMeta.
+  // 9. Reentrancy: nested batch inside the outer batch's _assoc getter.
   {
     const rRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
     const rc2 = rRt.core;
     const rk = name => rRt.keyword(null, name);
-    let m1 = rc2.hashMap(), m2 = rc2.hashMap();
-    for (let i = 0; i < 16; i++) {
-      m1 = rc2.assoc(m1, rk('a' + i), i);
-      m2 = rc2.assoc(m2, rk('b' + i), i);
-    }
+    const m1 = taggedHamt(rRt, 16), m2 = taggedHamt(rRt, 16);
     const saved = rc2.PersistentHashMap.prototype[assocSlotKey];
     let innerRes = null;
     Object.defineProperty(m1, assocSlotKey, {
