@@ -178,10 +178,7 @@ fn source_macros_referrals_imports_and_ordered_effects_keep_the_declared_owner()
         );
         engine.release(value).unwrap();
     }
-    let output = std::process::Command::new("node")
-        .args(["-e", &format!("console.log({javascript});")])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&format!("console.log({javascript});")).unwrap();
     assert!(
         output.status.success(),
         "{}",

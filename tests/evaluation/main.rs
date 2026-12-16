@@ -23,6 +23,10 @@ mod protocol;
 #[allow(dead_code)]
 mod temp_dir;
 
+#[path = "../support/node.rs"]
+#[allow(dead_code)]
+mod node;
+
 // The Node driver of dev builds (tests/support/dev_execution.mjs).
 #[path = "../support/dev_execution.rs"]
 #[allow(dead_code)]
