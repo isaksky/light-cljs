@@ -4889,6 +4889,10 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
     // Self-contained program with no IMeta extensions, no undefined metadata,
     // and no literal core-slot names, so IMeta tracking stays OFF at :advanced.
     let source = r#"
+(defn batch7 [v] (conj v 3 4 5 6 7 8 9))
+(defn steps7 [v]
+  (let [c conj] (-> v (c 3) (c 4) (c 5) (c 6) (c 7) (c 8) (c 9))))
+
 (defn find-conj-key [proto]
   (let [names (js/Object.getOwnPropertyNames proto)]
     (loop [i 0]
@@ -4945,7 +4949,8 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
         _ (assert (some? cnt-key))
 
         ;; 0. Before installing getters, confirm normal variadic conj works.
-        pre-hit (conj [1 2] :x :y :z)
+        pre-hit (batch7 [1 2])
+        _ (assert (= pre-hit (steps7 [1 2])))
 
         ;; Find the shortened kind key by its value, without naming a core slot.
         kind-key (.find (js/Object.getOwnPropertyNames proto)
@@ -4960,20 +4965,31 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
             (let [r (conj sample 3 4 5)]
               (assert (= [2 3 4] (vec (js/Set. reads))))
               (assert (= [10 20 3 4 5] r)))
+            (set! (.-length reads) 0)
+            (let [r (batch7 sample)
+                  log (.slice reads)
+                  _ (set! (.-length reads) 0)
+                  s (steps7 sample)]
+              (assert (= (.join log ",") (.join reads ",")))
+              (assert (= [2 3 4 5 6 7 8] (vec (js/Set. log))))
+              (assert (= [10 20 3 4 5 6 7 8 9] r s)))
             (finally (js/Object.defineProperty proto kind-key kind-desc)))
 
         ;; A constructor setter can change the next dispatch on the first result.
-        _ (try
+        with-setter (fn [append]
+          (try
             (js/Object.defineProperty proto cnt-key
               #js {:configurable true
                    :set (fn [n]
                           (js/Reflect.deleteProperty proto cnt-key)
                           (this-as self (aset self cnt-key n))
                           (aset proto conj-key (fn [_ x] [99 x])))})
-            (assert (= [99 4] (conj sample 3 4)))
+            (append sample)
             (finally
               (js/Reflect.deleteProperty proto cnt-key)
-              (js/Object.defineProperty proto conj-key orig-desc)))
+              (js/Object.defineProperty proto conj-key orig-desc))))
+        _ (assert (= [99 4] (with-setter #(conj % 3 4))))
+        _ (assert (= [99 9] (with-setter batch7) (with-setter steps7)))
 
         ;; Custom call is observable even when the slot itself is the builtin.
         builtin (.-value orig-desc)
@@ -5066,6 +5082,9 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
         t3-ch (-> (make-trapped custom-fn) (conj :a) (conj :b) (conj :c))
         t5-var (conj (make-trapped custom-fn) :a :b :c :d :e)
         t5-ch (-> (make-trapped custom-fn) (conj :a) (conj :b) (conj :c) (conj :d) (conj :e))
+        _ (assert (= [:custom 3 4 5 6 7 8 9]
+                     (batch7 (make-trapped custom-fn))
+                     (steps7 (make-trapped custom-fn))))
 
         ;; Also with prototype-level custom -conj + throwing tail getter.
         make-tail-only-trap (fn []
@@ -5083,6 +5102,9 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
                 p3-c (-> (make-tail-only-trap) (conj :a) (conj :b) (conj :c))]
             (assert (= p2-v p2-c))
             (assert (= p3-v p3-c))
+            (assert (= [:proto-custom 9]
+                       (batch7 (make-tail-only-trap))
+                       (steps7 (make-tail-only-trap))))
             [p2-v p3-v])
           (finally
             (js/Object.defineProperty proto conj-key orig-desc)))
