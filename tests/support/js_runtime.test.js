@@ -7586,8 +7586,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     }));
     require('./vector_conj_guards')(
       (n, tail) => c.PersistentVector(null, n, 5, null, tail, null),
+      () => c.pop(c.subvec(c.vector(0, 1, 2, 3), 1, 4)),
       v => c.conj(v, 3, 4, 5, 6, 7, 8, 9),
-      (v, x) => c.conj(v, x),
+      c.conj,
       probe);
   }
   for (const imetaOff of [false, true]) {
@@ -7728,24 +7729,32 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const countCells = fn => { vecCells = 0; active = true; const r = fn(); active = false; return { r, vecCells }; };
     return { rt, countCells };
   };
-  // Installing IMeta from the first read changes every subsequent receiver.
-  // A non-numeric public count must be coerced only by the original append.
-  for (const change of ['IMeta', 'count']) {
+  // A method.call getter runs before preservedMeta, a storage getter after
+  // dispatch. Either can turn off slot-first dispatch or install IMeta.
+  for (const [change, field] of [['IMeta', 'call'], ['IMeta', 'meta$LKEY'],
+                                 ['demand', 'call'], ['demand', 'meta$LKEY'], ['count', 'cnt$LKEY']]) {
     const run = batch => {
-      const {rt} = loadFreshVec(false, true), c = rt.core, v = c.vector(1, 2), reads = [];
-      if (change === 'IMeta') {
-        Object.defineProperty(v, 'meta$LKEY', { get() {
-          rt.extendType(c.PersistentVector, [['IMeta', 0], ['IMeta/-meta', 1, self => {
+      const {rt, countCells} = loadFreshVec(false, true), c = rt.core, v = c.vector(1, 2), reads = [];
+      if (change === 'count') {
+        // A non-numeric count must be coerced only by the original append.
+        v.cnt$LKEY = { valueOf() { reads.push(2); return 2; } };
+      } else {
+        const target = field === 'call' ? c.PersistentVector.prototype.cljs$core$ICollection$_conj$arity$2$LKEY : v;
+        const original = target[field];
+        Object.defineProperty(target, field, { configurable: true, get() {
+          delete target[field];
+          if (change === 'demand') rt.setDeclarationDemand(() => {});
+          else rt.extendType(c.PersistentVector, [['IMeta', 0], ['IMeta/-meta', 1, self => {
             reads.push(self.cnt$LKEY);
             return self.cnt$LKEY;
           }]]);
-          return null;
+          return original;
         } });
-      } else v.cnt$LKEY = { valueOf() { reads.push(2); return 2; } };
-      const result = batch ? c.conj(v, ...batchItems) : batchItems.reduce((r, x) => c.conj(r, x), v);
-      return [c.prStr(result), result.meta$LKEY, reads];
+      }
+      const {r, vecCells} = countCells(() => batch ? c.conj(v, ...batchItems) : steps(c, v));
+      return [c.prStr(r), r.meta$LKEY, reads, vecCells];
     };
-    assert.deepEqual(run(true), run(false), change);
+    assert.deepEqual(run(true), run(false), change + ' from ' + field);
   }
   for (const [demand, imetaOff] of [[false, true], [false, false], [true, false]]) {
     const mode = demand ? 'demand' : imetaOff ? 'imeta-off' : 'normal';
