@@ -1,4 +1,5 @@
 //! Complete equality upstream bodies, pinned references and source provenance.
+use super::optimization::execute;
 use crate::temp_dir::TempDir;
 use light_cljs::evaluator::RUNTIME_SOURCE;
 #[cfg(light_v8)]
@@ -32,17 +33,7 @@ fn both(source: &str, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    assert_eq!(execute(&script).trim(), expected, "Node: {source}");
 }
 
 const FIXTURES: &str = include_str!("../fixtures/compiler-equality.tsv");

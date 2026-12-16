@@ -16329,6 +16329,36 @@
     if (arguments.length !== 7) return invalidArity(arguments.length);
     return printSequential(writer, printOne, begin, separator, end, options, coll);
   }
+  //@unit printPrefixMap requires: invalidArity, keyProtocol, prSequentialWriter, seq, valProtocol,
+  //@ writeText
+  function printPrefixMap(prefix, value, printOne, writer, options) {
+    if (arguments.length !== 5) return invalidArity(arguments.length);
+    return prSequentialWriter(writer, (entry, target, opts) => {
+      printOne.call(null, keyProtocol(entry), target, opts);
+      writeText(target, " ");
+      return printOne.call(null, valProtocol(entry), target, opts);
+    }, [prefix, "{"].join(""), ", ", "}", options, seq(value));
+  }
+  //@unit printMap requires: coreCells, first, invalidArity, isMap, kindHooks, mapEntry, namedOf,
+  //@ namespace, next, nth, printPrefixMap, seq, truth
+  function printMap(value, printOne, writer, options) {
+    if (arguments.length !== 4) return invalidArity(arguments.length);
+    // Only a map can lift its keys' namespace. Validate all entries before
+    // printing, even when a print limit will hide some of them.
+    if (isMap(value) && truth(coreCells.printNamespaceMaps)) {
+      const lifted = [];
+      let ns = null, current = seq(value);
+      for (; current != null; current = next(current)) {
+        const entry = first(current), key = nth(entry, 0, null), item = nth(entry, 1, null);
+        const keyNs = namedOf(key) ? namespace(key) : null;
+        if (!truth(keyNs) || (ns != null && ns !== keyNs)) break;
+        ns = keyNs;
+        lifted.push(mapEntry(kindHooks.unqualified(key), item));
+      }
+      if (current == null && ns != null) return printPrefixMap("#:" + ns, lifted, printOne, writer, options);
+    }
+    return printPrefixMap(null, value, printOne, writer, options);
+  }
   //@unit printSeq.hook effect: installMethods when: makeMap.print, makeVector.print,
   //@ printMapEntries, printSequential, printValues, writeText requires: hostExt, protocolHooks,
   //@ slotFirst
@@ -16409,8 +16439,9 @@
       printKey(ns ? kindHooks.unqualified(entry.key) : entry.key, target, opts); writeText(target, " "); return printWriter(entry.value, target, opts);
     }, begin, ", ", "}", options, entries);
   }
-  //@unit makeKeyword.namespaceOf effect: makeKeyword, SymbolValue, symbol when: printMapEntries
-  //@ requires: coreCells, freshKeyword, keywordOf, kindHooks, name, namedOf, symbol, truth
+  //@unit makeKeyword.namespaceOf effect: makeKeyword, printMap, SymbolValue, symbol
+  //@ when: printMap, printMapEntries requires: coreCells, freshKeyword, keywordOf, kindHooks, name,
+  //@ namedOf, symbol, truth
   // The namespace `*print-namespace-maps*` lifts out of keys that all have
   // it, else a falsy value; of a map's entries, or its keys and values,
   // flat (`pairs`).
@@ -18825,8 +18856,9 @@
   //@ PersistentQueueValue, PersistentTreeMapFactory, PersistentTreeMapSeqFactory,
   //@ PersistentTreeSetFactory, PersistentVectorValue, pop, popBang, popBangProtocol, popProtocol,
   //@ pr, preferMethodProtocol, prefers, primSeq, printCore, printForHost, println, printlnStr,
-  //@ printMetaQ, printStr, prn, prnStr, prnStrWithOpts, protocolSentinel, prSequentialWriter,
-  //@ prSeqWriter, prStr, prStrStar, prStrWithOpts, prWriter, prWriterFn, quot, randomSample, range,
+  //@ printMap, printMetaQ, printPrefixMap, printStr, prn, prnStr, prnStrWithOpts, protocolSentinel,
+  //@ prSequentialWriter, prSeqWriter, prStr, prStrStar, prStrWithOpts, prWriter, prWriterFn, quot,
+  //@ randomSample, range,
   //@ RangedIterator, rangedIterator, RangedIteratorFactory, RangeFactory, RangeValue, reader,
   //@ realized, reduce, Reduced, reduced, reduceKv, reduceProtocol, reductions, reFind,
   //@ registerReaderNamespace, rem, reMatches, remove, removeAllMethods, removeMethodProtocol,
@@ -18939,7 +18971,8 @@
     isDistinct, sort, sortBy, someFn, everyPred, memoize, parseLong, parseDouble, parseUuid,
     parseBoolean, isJsSymbol, isSpecialSymbol, groupBy, frequencies, trampoline, comparator,
     updateVals, updateKeys, out, setPrintFn, setPrintErrFn, stringPrint, enableConsolePrint,
-    prStrWithOpts, prnStrWithOpts, prSequentialWriter, prSeqWriter, prWriterFn, printMetaQ, printForHost,
+    prStrWithOpts, prnStrWithOpts, prSequentialWriter, prSeqWriter, prWriterFn, printMap, printPrefixMap,
+    printMetaQ, printForHost,
     println, prn, pr, newline, prnStr, printStr, printlnStr, TaggedLiteral, taggedLiteral,
     isTaggedLiteral, splitVAt, partitionV, partitionVAll, jsIterable, iteration, cljToJs, jsToClj,
     keyToJs, IEncodeJS, IEncodeClojure, munge, mungeStr, demunge, treeSeq, flatten,

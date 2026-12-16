@@ -2201,7 +2201,7 @@ fn units_assigning_a_binding_share_its_unit() {
 /// (`multi_names` in src/rta.rs), whose `name` differs, so a unit that calls
 /// them must never pass them a multimethod or be reached only through `name`,
 /// `namespace`, `-name` or `-namespace`, which keep the symbol: the ident
-/// predicates, `derive`, `definitionVar`, `makeKeyword.namespaceOf` and
+/// predicates, `derive`, `definitionVar`, `printMap`, `makeKeyword.namespaceOf` and
 /// `cljToJs` call them on keywords and symbols only, `nameProtocol` and
 /// `namespaceProtocol` are `-name` and `-namespace`, and the others are
 /// compile-time or the core table that reflection reads. A new caller fails
@@ -2228,6 +2228,7 @@ fn units_calling_name_or_namespace_are_known() {
             "derive",
             "definitionVar.meta",
             "compilerMacroVar",
+            "printMap",
             "makeKeyword.namespaceOf",
             "cljToJs",
             "nameProtocol",

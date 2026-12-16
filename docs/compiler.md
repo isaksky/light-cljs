@@ -3832,7 +3832,12 @@ and is reachable as `(var *out*)`; core `print`, `println`, `pr`, `prn`, and
 `with-out-str` ignore `*out*` and continue to go through `*print-fn*`, matching
 upstream ClojureScript. Public `pr-str*`, `StringBufferWriter`, and
 `->StringBufferWriter` execute in applications and macro computations;
-`pr-str*` calls the printing protocol with nil options. Functions with metadata
+`pr-str*` calls the printing protocol with nil options. Custom
+`IPrintWithWriter` implementations can call `(print-map coll print-one writer opts)`
+in either phase. It sends each key and value to `print-one` with the supplied
+writer and options. When `*print-namespace-maps*` is true, it lifts a shared
+namespace from keyword and symbol keys. `print-prefix-map` takes an explicit
+prefix as its first argument and preserves key namespaces. Functions with metadata
 (`MetaFnCell`, `light-cljs-1217`) print via their wrapped function's `#object[...]` form (with `^{...}` when `*print-meta*` is on) instead of an object with 22 arity keys, and because those arity slots live on `MetaFnCell.prototype`, `Object.keys` returns `[]` and `js->clj` returns `{}`.
 
 ## Compiler warnings
