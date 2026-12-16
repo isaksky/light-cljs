@@ -1529,6 +1529,11 @@ and `clojure.core/F`, or an alias for `cljs.core`, select the core
 implementation. Same-named members of user namespaces remain ordinary globals.
 Saved core references retain their function identity after shadowing.
 
+`hash-combine` combines a numeric seed with a supplied numeric hash.
+`mix-collection-hash` takes a collection's accumulated hash and element count
+and applies the same final Murmur3 mix used by the built-in collections. Both
+functions are available in application and macro code.
+
 Keyword conversion is bounded to strings/keywords/symbols and a nil namespace;
 two-argument inputs outside that domain fail with `Error`, even where upstream
 permits arbitrary values. Keyword literals own UTF-16 namespace/name information.

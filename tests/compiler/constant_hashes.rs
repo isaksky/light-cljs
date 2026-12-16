@@ -19,8 +19,8 @@ use super::optimization::{execute, readable};
 #[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{
-    ApplicationOptions, OptimizationLevel, Program, analyze as analyze_source, parse,
-    prepare_application,
+    ApplicationOptions, MacroHost, OptimizationLevel, Program, analyze as analyze_source,
+    analyze_with_macros, parse, prepare_application,
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -50,6 +50,70 @@ fn every_level(source: &str, expected: &str) {
             format!("{expected}\n"),
             "at {level}: {source}"
         );
+    }
+}
+
+#[test]
+fn public_hash_helpers_match_clojurescript_in_both_phases() {
+    let probe = r#"
+        (defn hash-probe []
+          [(hash-combine 0 0)
+           (cljs.core/hash-combine -17 -23)
+           (vec (map hash-combine [2147483647 -2147483648 4294967297]
+                                  [2147483647 -2147483649 -4294967297]))
+           (mix-collection-hash 0 0)
+           (cljs.core/mix-collection-hash -17 -23)
+           (vec (map cljs.core/mix-collection-hash [2147483647 -2147483648 4294967297]
+                                                  [2147483647 -2147483649 -4294967297]))
+           (mix-collection-hash 994 2)
+           (mix-collection-hash 3 2)
+           (hash []) (hash [1 2]) (hash (list 1 2)) (hash #{1 2}) (hash {:a 1 :b 2})
+           (hash (symbol "item")) (hash (symbol "demo" "item"))
+           (hash (keyword "item")) (hash (keyword "demo" "item"))])
+    "#;
+    // Printed by (prn (hash-probe)) on ClojureScript 1.12.134.
+    let expected = concat!(
+        "[-1640531527 1640532658 [1103660680 2117564856 -1640531463] ",
+        "-15128758 409828307 [1997171797 -116053376 1763518737] ",
+        "1185709346 -1751407317 -2017569654 1185709346 1185709346 -1751407317 ",
+        "-1374557948 1889905329 1895081106 249373802 254549579]",
+    );
+    let source = format!(
+        "{probe}\n(defmacro hash-snapshot [] (hash-probe))\n(pr-str [(hash-probe) (hash-snapshot)])"
+    );
+    let program =
+        analyze_with_macros(&source, &parse(&source).unwrap(), &mut MacroHost::new()).unwrap();
+    for level in OptimizationLevel::ALL {
+        let js = emit(&program, level);
+        assert_eq!(
+            execute(&format!("console.log({js});")),
+            format!("[{expected} {expected}]\n"),
+            "at {level}"
+        );
+    }
+}
+
+#[test]
+fn unused_public_hash_helpers_drop_at_advanced() {
+    for (name, used, unused, expected) in [
+        (
+            "hash-combine",
+            "hashCombine",
+            "mixCollectionHash",
+            "-1640531527\n",
+        ),
+        (
+            "mix-collection-hash",
+            "mixCollectionHash",
+            "hashCombine",
+            "-15128758\n",
+        ),
+    ] {
+        let source = format!(r#"(js/console.log ({name} (js/Number "0") 0))"#);
+        let js = emit_readable(&program(&source), OptimizationLevel::Advanced);
+        assert!(js.contains(used), "missing {used}");
+        assert!(!js.contains(unused), "retained {unused}");
+        assert_eq!(execute(&js), expected);
     }
 }
 

@@ -564,6 +564,8 @@ KeywordIdentical	keyword-identical?	fn	[any any]	boolean	boolean	pure	-	keywordI
 SymbolIdentical	symbol-identical?	fn	[any any]	boolean	boolean	pure	-	symbolIdentical
 Compare	compare	fn	[any any]	number	any	throws	dispatch	compareKeys
 Hash	hash	fn	[any]	number	any	pure	dispatch	hash
+HashCombine	hash-combine	fn	[number number]	number	any	pure	-	hashCombine
+MixCollectionHash	mix-collection-hash	fn	[number number]	number	any	pure	-	mixCollectionHash
 HashOrderedColl	hash-ordered-coll	fn	[seqable]	number	any	pure	dispatch	hashOrderedColl
 HashUnorderedColl	hash-unordered-coll	fn	[seqable]	number	any	pure	dispatch	hashUnorderedColl
 HashDouble	hash-double	fn	[number]	number	any	pure	-	hashDouble
