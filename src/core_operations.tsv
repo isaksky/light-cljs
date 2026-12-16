@@ -317,6 +317,8 @@ StringPrint	string-print	fn	-	any	any	effect	invoke	stringPrint
 PrSequentialWriter	pr-sequential-writer	fn	-	any	any	effect	invoke	prSequentialWriter
 PrSeqWriter	pr-seq-writer	fn	-	any	any	effect	invoke	prSeqWriter
 PrWriterFn	pr-writer	fn	-	any	any	effect	invoke	prWriterFn
+PrintMap	print-map	fn	-	any	any	effect	invoke	printMap
+PrintPrefixMap	print-prefix-map	fn	-	any	any	effect	invoke	printPrefixMap
 SystemTime	system-time	fn	[]	number	any	effect	-	systemTime
 ;;
 ;; Hierarchies and multimethods (global and per-multimethod mutable state)
