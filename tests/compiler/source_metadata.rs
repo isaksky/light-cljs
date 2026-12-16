@@ -20,13 +20,7 @@ fn both(source: &str, host: &mut MacroHost, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &js]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+    assert_eq!(super::optimization::execute(&js).trim(), expected);
 }
 #[test]
 fn reserved_metadata_and_macro_definitions_keep_source_sites_in_both_engines() {
