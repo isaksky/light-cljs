@@ -29,6 +29,10 @@ no-edits slicing canary), startup latency, uninstrumented throughput, and
 separate V8 allocation-proxy and structural copy-count passes
 (`bb benchmarks/persistent-edits/run.bb`).
 
+[Persistent B+ tree experiment](bplus-tree/README.md) compares sorted map
+and set operations, retained heap and version history against the runtime's
+red-black trees on Node (`node --expose-gc benchmarks/bplus-tree/run.mjs`).
+
 ## The shadow-cljs head-to-head
 
 `generated-project/compare.bb` is the one kit for light-cljs against shadow-cljs.
