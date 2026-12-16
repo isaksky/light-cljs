@@ -173,9 +173,10 @@ were smaller than the respective interquartile ranges.
 ## Persistent HAMT assoc (light-cljs-1277)
 
 On an Apple M3 Ultra VM (24 CPUs, 32 GiB, macOS 15.7.3), Node 26.12.1
-(V8 14.6), compare `22b628907` with `8fd645487`. Build each with
+(V8 14.6), compare `22b628907` with `448cc5915`. Build each with
 `cargo build --locked --release --bin light-cljs`. Run the following
-on both revisions, adding `--skip-shadow` when reusing the shadow result.
+on both revisions. The December 16 rerun used `--skip-shadow` and
+retained the earlier shadow measurements on the same fixture.
 
 ```sh
 bb benchmarks/persistent-edits/run.bb --light target/release/light-cljs \
@@ -188,31 +189,42 @@ on the tagged 64-key maps were as follows.
 
 | Pairs | Base variadic | Batched | Chain | Transient | shadow variadic |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3 | 537 | 442 | 540 | 211 | 279 |
-| 8 | 1,397 | 932 | 1,402 | 429 | 678 |
+| 3 | 533 | 450 | 538 | 206 | 279 |
+| 8 | 1,392 | 1,096 | 1,355 | 426 | 678 |
 
 The three-pair run used one map cell and four slices, down from three
 cells and six slices. Eight pairs used one cell and eight slices, down
 from eight cells and sixteen slices. The allocation proxy fell from
-3,592 to 2,486 and from 9,497 to 6,145 bytes/op. Startup medians were
-60.9 and 61.3 ms with overlapping ranges. Untagged variadics took
-225 and 558 ns on the base, 217 and 554 ns on the branch.
+3,504 to 2,576 and from 9,689 to 6,634 bytes/op. Startup medians were
+63.1 and 59.4 ms with overlapping ranges. Untagged variadics took
+224 and 557 ns on the base, 228 and 557 ns on the branch.
 
 For a separate full-runtime probe, evaluate each revision's
 `src/js_runtime.js` in Node. Build maps with 12, 64, 1,024 and 4,096
 keyword keys starting at `:k0`. Use fixed-arity calls on the same input,
 varying integer values. Update the first keys, insert absent keys, or
-choose keys sharing the low five hash bits of `:k0`. Alternate revisions
-for three warmups and seven samples of 25,000 calls per case. Repeat
-with arities reversed. Across cases, the median time savings with
-metadata were 8–11%, 12–13% and 19–24% for three, four and eight pairs.
-One and two pairs remained unbatched and cost 6–9% and 6–12% more in
-this probe. The compiled tagged chains changed by at most 2%.
-Untagged medians were within 3% before any metadata write. After an
-unrelated metadata write, checking the first result before declining
-a batch cost 21%, 19% and 14% at three, four and eight pairs in one
-run. Testing a WeakSet of all tagged values made tagged single edits
-74% slower, so the runtime uses a write flag and the normal metadata read.
+choose keys sharing the low five hash bits of `:k0`. Use a fresh Node
+process for each metadata mode, alternating revisions for three warmups
+and seven samples of 25,000 calls per case. Repeat with arities reversed.
+The table shows the median percentage change in time across the twelve
+cases in each order. Negative values mean less time.
+
+| Input | 1 pair | 2 pairs | 3 pairs | 4 pairs | 8 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tagged, ascending | −2.3 | +3.3 | −2.6 | −6.1 | −12.0 |
+| Tagged, descending | +4.8 | +5.2 | −5.1 | −7.8 | −14.4 |
+| Plain, ascending | −1.3 | −1.8 | +3.1 | +0.9 | +0.4 |
+| Plain, descending | +0.5 | −1.4 | +3.1 | +1.6 | +0.2 |
+| Plain after metadata write, ascending | +1.6 | −2.3 | +3.5 | +2.2 | −0.6 |
+| Plain after metadata write, descending | +0.7 | −1.1 | +3.0 | +1.6 | −0.5 |
+
+On `8fd645487` tagged single edits cost 6–9% more, and plain batches
+after an unrelated metadata write cost 14–21% more. The new path keeps
+single edits separate and checks the input cell for metadata without
+invoking a Proxy trap. It pays for a private field per hash map. One
+and two pairs stay on ordinary dispatch. For longer tagged batches,
+the guard checks inherited `.call` once for both protocol slots after
+each potentially observable edit.
 
 ### Size and build time
 
@@ -228,15 +240,16 @@ with `PORT` set to the Penpot port directory.
 
 | Project | Base gzip | Gzip change | Base Brotli | Brotli change |
 | --- | ---: | ---: | ---: | ---: |
-| No edits | 5,244 | +14 | 4,723 | +15 |
-| 50k | 264,312 | +656 | 197,693 | +538 |
-| 200k | 872,475 | +611 | 607,283 | +74 |
-| Penpot | 2,110,764 | +610 | 1,603,467 | +4,276 |
+| No edits | 5,244 | 0 | 4,723 | 0 |
+| 50k | 264,312 | +892 | 197,693 | +666 |
+| 200k | 872,475 | +806 | 607,283 | +930 |
+| Penpot | 2,110,764 | +743 | 1,603,467 | +891 |
 
-Across three cold 200k builds per revision, median wall time went from
-6,012 to 6,048 ms, preparation from 842 to 841 ms and peak RSS from
-941 to 940 MB (`/usr/bin/time -l`). Wall times ranged from 5,989 to
-6,589 ms on the base and 6,001 to 6,049 ms on the branch.
+Across six cold 200k builds per revision (ABBAAB, then BAABBA), median
+wall time went from 6,624 to 6,467 ms, preparation from 899 to 900 ms
+and peak RSS from 928 to 933 MB (`/usr/bin/time -l`). Wall times ranged
+from 5,701 to 8,313 ms on the base and 5,752 to 7,049 ms on the branch.
+The overlapping ranges make the wall-time difference inconclusive.
 
 ```sh
 bb benchmarks/edit-analysis/run.bb --baseline-bin target/bin-a/light-cljs \
@@ -244,10 +257,9 @@ bb benchmarks/edit-analysis/run.bb --baseline-bin target/bin-a/light-cljs \
   --sizes 2048,4096,8192 --runs 5 --jobs 1 --out target/equal
 ```
 
-All 18 cold, warm and incremental wall, analysis and preparation time
-comparisons fell within the harness noise band. An 11-run repeat of
-cold and incremental builds at 2,048 and 4,096 cleared a noisy no-match
-RSS increase but found a 4.1 MiB increase for incremental nested calls
-at 4,096 (81.0 to 85.1 MiB). Nine more incremental runs at 4,096,
-8,192 and 16,384 showed +5.2% with overlapping samples at 4,096 and
-+0.1% and −0.1% at the larger sizes. No compiler pass was added.
+The harness found no systematic regression across the 18 cold, warm
+and incremental series. At 8,192, cold wall time changed by −0.5% for
+nested calls and −0.7% for the no-match case. Incremental wall time
+changed by +2.3% and −0.4%, and incremental peak RSS by −0.1% and
++0.5%. These changes were within the noise band. No compiler pass
+was added.
