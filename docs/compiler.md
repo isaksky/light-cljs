@@ -3557,6 +3557,12 @@ property writes follow JavaScript interop. Parameters and lexical bindings can
 shadow fields. Field reads and writes inside returned functions remain attached
 to the method's actual receiver and observe later mutation.
 
+An immutable collection's `IHash` method can use
+`(caching-hash this hash-unordered-coll _hash)` with a mutable `_hash` field.
+Initialize the field to `nil` to compute the hash on first use. The macro
+stores the result after the hash function returns and returns any cached
+non-nil value, including zero.
+
 As upstream's constructor does, an instance holds each field as an own data
 property under its munged name (a record's `__meta`, `__extmap` and `__hash`
 slots follow), then its two protocol masks. The emitter writes the assignments

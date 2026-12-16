@@ -106,6 +106,90 @@ fn custom_reduction_uses_protocols_without_requiring_a_sequence() {
     );
 }
 
+const CACHING_HASH_SOURCE: &str = r#"
+(deftype CachedCollection [items compute events ^:mutable cached-hash]
+  ISeqable
+  (-seq [_] (seq items))
+  IHash
+  (-hash [this]
+    (caching-hash
+      (do (swap! events conj :receiver) this)
+      (do (swap! events conj :function) compute)
+      cached-hash)))
+
+(let [events (atom [])
+      fail? (atom true)
+      compute (fn [coll]
+                (swap! events conj :compute)
+                (if @fail?
+                  (throw (js/Error. "hash failed"))
+                  (if (seq coll) (hash-ordered-coll coll) 0)))
+      a (CachedCollection. [1 2] compute events nil)
+      b (CachedCollection. [1 2] compute events nil)
+      zero (CachedCollection. [] compute events js/undefined)
+      prefilled (CachedCollection. [7] compute events 0)
+      failure (try (hash a) (catch js/Error e (.-message e)))
+      empty-after-throw? (nil? (.-cached-hash a))
+      after-throw @events]
+  (reset! fail? false)
+  (let [expected (hash [1 2])
+        first-hash? (= expected (hash a))
+        after-miss @events
+        second-hash? (= expected (hash a))
+        after-hit @events
+        b-empty? (nil? (.-cached-hash b))
+        b-hash? (= expected (hash b))
+        zero-hashes [(hash zero) (hash zero) (hash prefilled)]]
+    [failure empty-after-throw?
+     (= [:function :receiver :compute] after-throw)
+     first-hash? second-hash? b-empty? b-hash? zero-hashes
+     (= (into after-throw [:function :receiver :compute]) after-miss)
+     (= after-miss after-hit)
+     (= (into after-hit [:function :receiver :compute :function :receiver :compute])
+        @events)]))
+"#;
+
+#[test]
+fn caching_hash_keeps_per_instance_results_at_every_optimization_level() {
+    assert_eq!(
+        run(&format!("(clj->js (do {CACHING_HASH_SOURCE}))")),
+        "[\"hash failed\",true,true,true,true,true,true,[0,0,0],true,true,true]\n"
+    );
+}
+
+#[test]
+fn caching_hash_rejects_invalid_targets() {
+    for (source, target, message) in [
+        (
+            "(deftype T [cache] IHash (-hash [this] (caching-hash this identity cache)))",
+            "cache",
+            "Can't set! local var or non-mutable field",
+        ),
+        (
+            "(deftype T [^:mutable cache] Object (f [this cache] (caching-hash this identity cache)))",
+            "cache",
+            "Can't set! local var or non-mutable field",
+        ),
+        (
+            "(deftype T [^:mutable cache] IHash (-hash [this] (caching-hash this identity (.-cache this))))",
+            "(caching-hash",
+            "caching-hash requires a symbol as its cache target",
+        ),
+        (
+            "(caching-hash nil identity)",
+            "(caching-hash",
+            "caching-hash requires three arguments",
+        ),
+    ] {
+        let error = compile(source).unwrap_err();
+        let light_cljs::CompileError::Analysis(error) = error else {
+            panic!("{error}");
+        };
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(source[error.span.start..].starts_with(target), "{error}");
+    }
+}
+
 #[test]
 fn immutable_fields_shadowed_fields_and_bad_methods_have_located_errors() {
     for source in [
@@ -137,7 +221,14 @@ fn immutable_fields_shadowed_fields_and_bad_methods_have_located_errors() {
 /// Complete sources in both compiler phases and both host lifecycles, each run in
 /// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
+    use super::CACHING_HASH_SOURCE;
     use crate::phase_oracle::{Case, run};
+
+    #[test]
+    fn caching_hash_in_application_and_macro_code() {
+        run(&[Case::expression("caching-hash", CACHING_HASH_SOURCE)
+            .printing("[\"hash failed\" true true true true true true [0 0 0] true true true]")]);
+    }
 
     #[test]
     fn deftype_test_namespace() {
