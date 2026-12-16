@@ -8760,7 +8760,7 @@
   //@unit updateSite4 requires: assocSite, getSite
   const updateSite4 = (v, k, f, a) => { const o = getSite(v, k); return assocSite(v, k, f.call(null, o, a)); };
   //@unit reduceSite3 requires: reduceOf
-  const reduceSite3 = (rf, i, c) => c == null ? i : c.cljs$core$IReduce$_reduce$arity$3$LKEY ? c.cljs$core$IReduce$_reduce$arity$3$LKEY(c, rf, i) : reduceOf(rf, i, c);
+  const reduceSite3 = (rf, i, c) => c != null && c.cljs$core$IReduce$_reduce$arity$3$LKEY ? c.cljs$core$IReduce$_reduce$arity$3$LKEY(c, rf, i) : reduceOf(rf, i, c);
   //@unit dissocSite requires: dissoc
   const dissocSite = (v, k) => v == null ? v : v.cljs$core$IMap$_dissoc$arity$2$LKEY ? v.cljs$core$IMap$_dissoc$arity$2$LKEY(v, k) : dissoc(v, k);
   //@unit condAssocOwn requires: arrayIndex, ArrayMapCell, arrayMapPromote, assocSite
@@ -12960,7 +12960,7 @@
     const result = stateProtocol(value, "ISwap/-swap!", methodKeys[59], inputs);
     return pair ? vector(oldState, result) : result;
   }
-  //@unit swap requires: apply, cons, fnRest, isAtomCell, resetAtom, slotFirst, swapState
+  //@unit swap requires: apply, cons, fnRest, hostExt, isAtomCell, resetAtom, slotFirst, swapState
   function swap(value, fn, ...args) {
     if (arguments.length < 2) return swapState(value, fn, cons(undefined, cons(undefined, null)), false, true);
     // An atom's `swap!` passes `fn` its arguments as they came, or past two
@@ -12972,9 +12972,11 @@
   }
   function swapNonAtom(v, fn, args) {
     const n = args.length;
-    if (v != null && slotFirst.on && v.cljs$lang$kind$$LKEY !== undefined) {
-      const m = n === 0 ? v.cljs$core$ISwap$_swap_BANG_$arity$2$LKEY : n === 1 ? v.cljs$core$ISwap$_swap_BANG_$arity$3$LKEY : n === 2 ? v.cljs$core$ISwap$_swap_BANG_$arity$4$LKEY : v.cljs$core$ISwap$_swap_BANG_$arity$5$LKEY;
-      if (m) return n <= 2 ? m.call(v, v, fn, ...args) : m.call(v, v, fn, args[0], args[1], fnRest(args, 2));
+    // Preserve swapState's argument walk under seq extensions, and the
+    // original indexed tail (including its offset) at variadic arities.
+    if (v != null && slotFirst.on && n <= 2 && (!n || (!hostExt.seq && !hostExt.imeta.seq)) && v.cljs$lang$kind$$LKEY !== undefined) {
+      const m = n === 0 ? v.cljs$core$ISwap$_swap_BANG_$arity$2$LKEY : n === 1 ? v.cljs$core$ISwap$_swap_BANG_$arity$3$LKEY : v.cljs$core$ISwap$_swap_BANG_$arity$4$LKEY;
+      if (m) return m.call(v, v, fn, ...args);
     }
     return swapState(v, fn, fnRest(args, 0), false, n > 2);
   }
