@@ -7313,7 +7313,7 @@
   PersistentArrayMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) { return arrayMapAssoc(self, key, item); });
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
-  //@unit hashMapAssocBatch requires: assoc, assocOf, hashMapAssoc, hashMapAssocSlot, HashMapCell,
+  //@unit hashMapAssocBatch requires: assoc, assocOf, fnCall, hashMapAssoc, hashMapAssocSlot, HashMapCell,
   //@ hostExt, mapPrototype, metaSlot, slotFirst
   // Use the first result cell as the private accumulator. Before each
   // subsequent dispatch, prove the slots are ordinary data properties.
@@ -7323,7 +7323,7 @@
     const self = args[0], key = args[1], item = args[2];
     const method = self.cljs$lang$kind$$LKEY !== undefined && self.cljs$core$IAssociative$_assoc$arity$3$LKEY;
     let built, i = 3;
-    if (method === hashMapAssocSlot && hashMapPlainAssoc()) {
+    if (method === hashMapAssocSlot && hashMapPlainCall(method)) {
       const edit = {persistent: true, reuse: false, safe: false, last: false, ok: hashMapBatchSafe, plain: hashMapPlainCell};
       built = hashMapAssoc(self, key, item, edit);
       for (; edit.reuse && i < args.length; i += 2) {
@@ -7341,8 +7341,9 @@
       !("cnt$LKEY" in p || "root$LKEY" in p || "nil$LKEY" in p || "lit$LKEY" in p || "meta$LKEY" in p);
   }
   // Even a builtin can override the .call used by assoc3 or meta.
-  function hashMapPlainAssoc() {
-    return Object.getPrototypeOf(hashMapAssocSlot) === Function.prototype && !Object.hasOwn(hashMapAssocSlot, "call");
+  function hashMapPlainCall(method) {
+    return Object.getPrototypeOf(method) === Function.prototype && !Object.hasOwn(method, "call") &&
+      !("value" in Object.prototype) && Object.getOwnPropertyDescriptor(Function.prototype, "call")?.value === fnCall;
   }
   // Hashing or equality may install an accessor. Check after the last
   // callback, before the first owned write as the trie recursion unwinds.
@@ -7354,9 +7355,9 @@
     const p = HashMapCell.prototype;
     return this.safe = slotFirst.on && hashMapPlainCell() && !("value" in Object.prototype) &&
       Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
-      (this.last || Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot && hashMapPlainAssoc()) &&
+      (this.last || Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot && hashMapPlainCall(hashMapAssocSlot)) &&
       (!this.reuse || !hostExt.imeta.on || Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
-       Object.getPrototypeOf(metaSlot) === Function.prototype && !Object.hasOwn(metaSlot, "call") &&
+       hashMapPlainCall(metaSlot) &&
        !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype));
   }
   //@unit hashMapAssocSlot requires: builtinSlot, hashMapAssoc
