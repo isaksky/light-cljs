@@ -93,12 +93,9 @@ fn package_contract_cases_execute_against_a_host_registry() {
         let js = compile_namespace(entry, &[root]).unwrap_or_else(|e| panic!("{id}: {e}"));
         let export = row.get("export").str();
         assert_eq!(export, "run");
-        let stdout = run_node(node().args([
-            "-e",
-            &format!(
-                "const run = {js};\nconst trace = [];\nconst value = run((x) => trace.push(x));\nconsole.log(JSON.stringify({{outcome: {{status: \"returned\", value}}, trace}}));"
-            ),
-        ]));
+        let stdout = super::optimization::execute(&format!(
+            "const run = {js};\nconst trace = [];\nconst value = run((x) => trace.push(x));\nconsole.log(JSON.stringify({{outcome: {{status: \"returned\", value}}, trace}}));"
+        ));
         let (program_output, result) = stdout
             .trim_end()
             .rsplit_once('\n')

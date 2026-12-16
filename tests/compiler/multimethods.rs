@@ -1,4 +1,5 @@
 //! Canonical hierarchy/multimethod behavior and phase-owned declaration demand.
+use super::optimization::execute;
 #[cfg(light_v8)]
 use light_cljs::EvalOptions;
 #[cfg(light_v8)]
@@ -7,7 +8,6 @@ use light_cljs::evaluator::RUNTIME_SOURCE;
 #[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn both(source: &str, expected: &str) {
     let mut host = MacroHost::new();
@@ -25,17 +25,7 @@ fn both(source: &str, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    assert_eq!(execute(&script).trim(), expected, "Node: {source}");
 }
 #[cfg(light_v8)]
 fn printed(s: &mut EvalSession, source: &str) -> String {
