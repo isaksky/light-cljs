@@ -388,6 +388,17 @@ builders make, down to their entries and trie nodes. At every level,
 empty `[]`, `{}`, `#{}` and `()` literals are the runtime's `EMPTY`
 singletons, as upstream, so `(identical? [] [])` is true.
 
+At `Advanced`, a chain such as
+`(-> {:a x} (update :a f) (update :a g) (assoc :a y))` can build just
+the final map. The compiler still calls `f` with `x`, calls `g` with that
+result and then evaluates `y`. It tracks the latest value for each literal
+key in insertion order. Removing and reinserting a key moves it to the end.
+The same optimization applies to adjacent single-use `let` bindings.
+It requires a private array map or `nil` and ordinary core dispatch.
+Shared map literals, including `{}`, and unknown receivers keep ordinary
+calls. A dynamic key or a ninth live entry ends fusion before the whole
+call, even if a later edit would bring the count back to eight.
+
 Compiler machinery in the runtime (the compiler form bridge, declaration
 demand and transactions, the namespace registry, the macro reader context,
 `inspect` and the `eval` stub) is marked `compile-time` in the unit manifest,
