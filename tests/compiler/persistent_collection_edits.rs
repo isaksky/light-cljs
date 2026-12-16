@@ -691,6 +691,7 @@ fn hamt_batch_and_cross_batch_isolation_differential() {
         DiffCase::new(
             "hamt-chained-and-let-retain-base-and-two-derived-reedit-all",
             r#"(let [base (hamt-of 18)
+                     tagged (with-meta base {:tag :batch})
                      h1 (-> base (assoc :k0 100) (assoc :k7 700) (assoc :n1 1) (assoc :n2 2) (assoc :n3 3))
                      h2 (let [t1 (assoc base :k0 200)
                               t2 (assoc t1 :k7 777)
@@ -699,6 +700,8 @@ fn hamt_batch_and_cross_batch_isolation_differential() {
                      base2 (-> base (assoc :k0 999) (assoc :b1 1) (assoc :b2 2))
                      h1b (-> h1 (assoc :k0 101) (assoc :n1 102) (assoc :x1 7))
                      h2b (-> h2 (assoc :k0 201) (assoc :m1 210) (assoc :z1 5))]
+                 (assert (= h1 (assoc tagged :k0 100 :k7 700 :n1 1 :n2 2 :n3 3)))
+                 (assert (= h2 (assoc tagged :k0 200 :k7 777 :n1 11 :m1 10 :m2 20)))
                  (assert (= (get base :k0) 0))
                  (assert (= (get h1 :k0) 100))
                  (assert (= (get h2 :k0) 200))
@@ -4272,6 +4275,7 @@ fn hamt_batch_protocol_getters_proxy_and_reentrancy_differential() {
         r#"(mapv (fn [method]
                    (let [m (tagged-hamt 10)
                          slot (find-slot-key m #(assoc % :probe 1))
+                         _ (assert (fn? (aget m slot)))
                          _ (aset m slot method)
                          res (assoc m :k0 100 :b 2 :c 3)]
                      (assert (= (get m :k0) 0))
