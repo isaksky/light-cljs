@@ -2,6 +2,7 @@
 //! edit fusion (`light-cljs-1274`).
 
 use super::optimization::execute;
+use super::persistent_collection_edits::unfused_updates;
 use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, analyze_with_macros, parse,
     prepare_application,
@@ -375,7 +376,7 @@ fn demonstrates_fewer_writes_and_bounded_work_on_long_single_key_runs() {
     let js_const = compile_advanced(&const_run);
     assert!(
         !js_const.contains("rt$assoc(")
-            && !js_const.contains("rt$update(")
+            && unfused_updates(&js_const) == 0
             && !js_const.contains("rt$inc(")
             && !js_const.contains("ordinaryMapForEdit"),
         "constant 200-step single-key run should avoid map writes and direct inc calls"
@@ -392,7 +393,7 @@ fn demonstrates_fewer_writes_and_bounded_work_on_long_single_key_runs() {
     let js_dyn = compile_advanced(&dyn_run);
     assert!(
         !js_dyn.contains("rt$assoc(")
-            && !js_dyn.contains("rt$update(")
+            && unfused_updates(&js_dyn) == 0
             && !js_dyn.contains("ordinaryMapForEdit"),
         "dynamic 200-step single-key run on fresh map should eliminate all assoc/update writes"
     );
@@ -409,7 +410,7 @@ fn demonstrates_fewer_writes_and_bounded_work_on_long_single_key_runs() {
     let js_nil = compile_advanced(&nil_run);
     assert!(
         !js_nil.contains("rt$assoc(")
-            && !js_nil.contains("rt$update(")
+            && unfused_updates(&js_nil) == 0
             && !js_nil.contains("rt$inc(")
             && !js_nil.contains("ordinaryMapForEdit"),
         "200-step single-key run on nil should avoid map writes and direct inc calls"
@@ -1015,7 +1016,8 @@ fn fused_overwrites_keep_call_getters_arguments_and_old_values() {
       (pr-str h))))
 "#;
     let js = compile_advanced(source);
-    for site in ["rt$assocSite(", "rt$dissocSite(", "rt$update("] {
+    assert_eq!(unfused_updates(&js), 0);
+    for site in ["rt$assocSite(", "rt$dissocSite("] {
         assert!(!js.contains(site), "unexpected unfused {site}");
     }
     assert_eq!(js.matches("rt$arrayMapOfLiteral(").count(), 1);
@@ -1053,7 +1055,8 @@ fn rejected_suffix_after_two_repeated_updates_stays_flat() {
     }
     source.push_str("] m2048)) (js/console.log (:a (run 1 :a)) (:a (run 1 :b)))");
     let js = compile_advanced(&source);
-    assert_eq!(js.matches("rt$update(").count(), 2046);
+    assert_eq!(js.matches("rt$updateSite3(").count(), 2046);
+    assert_eq!(unfused_updates(&js), 2046);
     assert_eq!(execute(&format!("{js};")).trim(), "2049 2048");
 }
 
@@ -1087,7 +1090,7 @@ fn explicit_core_call_dispatch_survives_overwrites_and_promotion() {
   (finally (js-delete inc "call")))
 "#;
     let js = compile_advanced(source);
-    assert!(!js.contains("rt$update("));
+    assert_eq!(unfused_updates(&js), 0);
     for level in [
         OptimizationLevel::None,
         OptimizationLevel::Prepare,
@@ -1123,7 +1126,7 @@ console.log(globalThis.edit(10));
         );
     }
     let js = compile_advanced(body);
-    assert!(!js.contains("rt$update("));
+    assert_eq!(unfused_updates(&js), 0);
     assert_eq!(js.matches(r#"(rt$inc)["call"](null,"#).count(), 2);
     assert_eq!(js.matches(r#"(rt$dec)["call"](null,"#).count(), 1);
     let driver = r#"
@@ -1146,7 +1149,7 @@ fn repeated_increments_look_up_inherited_call_after_coercion() {
 "#;
     let js = compile_advanced(source);
     assert_eq!(js.matches("rt$repeatUpdateLiteral(").count(), 1);
-    assert!(!js.contains("rt$update("));
+    assert_eq!(unfused_updates(&js), 0);
     let driver = r#"
 const original = Function.prototype.call;
 let result;
