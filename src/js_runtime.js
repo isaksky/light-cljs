@@ -3719,7 +3719,7 @@
     return result;
   }
   //@unit queueFromArray.conj effect: queueFromArray when: conj, conj2, conjOf, conjOwn, conjPath,
-  //@ treeMapSeqConstructor requires: conj, kindHooks, makeVector, meta,
+  //@ conjSite, treeMapSeqConstructor requires: conj, kindHooks, makeVector, meta,
   //@ PersistentQueueValue, QueueCell
   kindHooks.conjQueue = (result, item) => {
     const q = result?.slots$LKEY;
@@ -3731,7 +3731,7 @@
   //@unit makeVector.conj effect: makeVector, mapEntry when: conjPath requires: kindHooks,
   //@ makeVector, vectorConj
   kindHooks.conjVector = (store, item, meta) => makeVector(null, vectorConj(store, item, meta));
-  //@unit SubvecValue.conj effect: SubvecValue when: conj, conj2, conjOf, conjOwn, conjPath,
+  //@unit SubvecValue.conj effect: SubvecValue when: conj, conj2, conjOf, conjOwn, conjPath, conjSite,
   //@ treeMapSeqConstructor requires: assoc, kindHooks, meta, SubvecValue
   // A vector with slots and a source is a Subvec its public constructor built.
   kindHooks.conjSubvec = (result, item) => {
@@ -6680,7 +6680,7 @@
     return store.cnt$LKEY ? vectorNth(store, store.cnt$LKEY - 1, null) : null;
   });
   //@unit PersistentVectorValue.conj effect: PersistentVectorValue when: conj, conj2, conjOf,
-  //@ conjOwn, treeMapSeqConstructor requires: builtinSlot, kindHooks, makeVector,
+  //@ conjOwn, conjSite, treeMapSeqConstructor requires: builtinSlot, kindHooks, makeVector,
   //@ PersistentVectorValue, preservedMeta, vectorConj
   kindHooks.vecConj = builtinSlot(function (self, item) {
     return makeVector(null, vectorConj(self, item, preservedMeta(self)));
@@ -6787,7 +6787,7 @@
   SubvecValue.prototype.cljs$core$IStack$_peek$arity$1$LKEY = builtinSlot(function (self) {
     return self.cnt$LKEY ? vectorNth(self, self.cnt$LKEY - 1, null) : null;
   });
-  //@unit SubvecValue.conjSlot effect: SubvecValue when: conj, conj2, conjOf, conjOwn,
+  //@unit SubvecValue.conjSlot effect: SubvecValue when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: builtinSlot, kindHooks, makeVector, preserveMeta,
   //@ SubvecValue, vectorConj, preservedMeta
   SubvecValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
@@ -6873,7 +6873,7 @@
     const tail = self.tail$LKEY;
     return tail[1];
   });
-  //@unit MapEntryType.conjSlot effect: MapEntryType when: conj, conj2, conjOf, conjOwn,
+  //@unit MapEntryType.conjSlot effect: MapEntryType when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: builtinSlot, makeVector, MapEntryType, vectorConj, preservedMeta
   MapEntryType.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
     return makeVector(null, vectorConj(self, item, preservedMeta(self)));
@@ -7673,10 +7673,10 @@
     return built === missing ? self : preserveMeta(self, built);
   });
   //@unit PersistentHashSetValue.conjSlot effect: PersistentHashSetValue when: conj, conj2, conjOf,
-  //@ conjOwn, treeMapSeqConstructor requires: PersistentHashSetValue, setConjSlot
+  //@ conjOwn, conjSite, treeMapSeqConstructor requires: PersistentHashSetValue, setConjSlot
   PersistentHashSetValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = setConjSlot;
   //@unit treeSetConstructor.conjSlot effect: treeSetConstructor when: conj, conj2, conjOf, conjOwn,
-  //@ treeMapSeqConstructor requires: setConjSlot, treeSetConstructor
+  //@ conjSite, treeMapSeqConstructor requires: setConjSlot, treeSetConstructor
   treeSetConstructor.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = setConjSlot;
   //@unit hashSetDisjoin requires: setDisjoin
   function hashSetDisjoin(self, ...keys) {
@@ -7753,7 +7753,7 @@
     return first(q !== undefined ? q.front : self);
   });
   //@unit PersistentQueueValue.conjSlot effect: PersistentQueueValue when: conj, conj2, conjOf, conjOwn,
-  //@ treeMapSeqConstructor requires: builtinSlot, hostExt, kindHooks,
+  //@ conjSite, treeMapSeqConstructor requires: builtinSlot, hostExt, kindHooks,
   //@ PersistentQueueValue, preserveMeta, slotFirst
   PersistentQueueValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) {
     const built = kindHooks.conjQueue(self, item);
@@ -7782,11 +7782,11 @@
     return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
   });
   //@unit PersistentArrayMapValue.conjSlot effect: PersistentArrayMapValue when: conj, conj2, conjOf,
-  //@ conjOwn, treeMapSeqConstructor requires: builtinSlot, mapConjSlot,
+  //@ conjOwn, conjSite, treeMapSeqConstructor requires: builtinSlot, mapConjSlot,
   //@ PersistentArrayMapValue
   PersistentArrayMapValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) { return mapConjSlot(self, item); });
   //@unit PersistentHashMapValue.conjSlot effect: PersistentHashMapValue when: conj, conj2, conjOf,
-  //@ conjOwn, treeMapSeqConstructor requires: builtinSlot, mapConjSlot,
+  //@ conjOwn, conjSite, treeMapSeqConstructor requires: builtinSlot, mapConjSlot,
   //@ PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(function (self, item) { return mapConjSlot(self, item); });
   //@unit treeMapConjSlot requires: assoc, assocOf, entryNth, entryNthRead, entryNthSlot, mapConjSlot,
@@ -7820,7 +7820,7 @@
     return mapConjSlot(self, item);
   }
   //@unit treeMapConstructor.conjSlot effect: treeMapConstructor when: conj, conj2, conjOf, conjOwn,
-  //@ treeMapSeqConstructor requires: builtinSlot, treeMapConjSlot, treeMapConstructor
+  //@ conjSite, treeMapSeqConstructor requires: builtinSlot, treeMapConjSlot, treeMapConstructor
   treeMapConstructor.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = builtinSlot(treeMapConjSlot);
 
   // The seqs over an array or a string (`viewOf`) answer `first`, `rest`,
@@ -8647,10 +8647,10 @@
   const listConjSlot = builtinSlot(function (self, item) {
     return preserveMeta(self, listCons(item, self));
   });
-  //@unit ListValue.conjSlot effect: ListValue when: conj, conj2, conjOf, conjOwn,
+  //@unit ListValue.conjSlot effect: ListValue when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: listConjSlot, ListValue
   ListValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = listConjSlot;
-  //@unit EmptyListValue.conjSlot effect: EmptyListValue when: conj, conj2, conjOf, conjOwn,
+  //@unit EmptyListValue.conjSlot effect: EmptyListValue when: conj, conj2, conjOf, conjOwn, conjSite,
   //@ treeMapSeqConstructor requires: EmptyListValue, listConjSlot
   EmptyListValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = listConjSlot;
   //@unit listPopSlot requires: builtinSlot, count, rest
@@ -8920,6 +8920,13 @@
     ? value.cljs$core$ISeqable$_seq$arity$1$LKEY(value) : seq(value))(emptyList);
   //@unit peekSite requires: peek
   const peekSite = v => v == null ? null : v.cljs$core$IStack$_peek$arity$1$LKEY ? v.cljs$core$IStack$_peek$arity$1$LKEY(v) : peek(v);
+  //@unit conjSite requires: conj2
+  // A keyed slot can still hold a method with an own or inherited .call.
+  // Read both once, as conj2 does, retaining the site's host fallback.
+  const conjSite = (coll, item) => {
+    const method = coll != null && coll.cljs$core$ICollection$_conj$arity$2$LKEY;
+    return method ? method.call(coll, coll, item) : conj2(coll, item);
+  };
   //@unit assocSite requires: assoc
   const assocSite = (value, key, item) => value != null && value.cljs$core$IAssociative$_assoc$arity$3$LKEY
     ? value.cljs$core$IAssociative$_assoc$arity$3$LKEY(value, key, item) : assoc(value, key, item);

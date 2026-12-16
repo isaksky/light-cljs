@@ -4791,6 +4791,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
              (js/console.log (count (conj v 4))))"#,
     );
     assert!(single_conj_units.contains(&"PersistentVectorValue.conj"));
+    assert!(single_conj_units.contains(&"conjSite"));
     assert!(single_conj_units.contains(&"conj2"));
     assert!(!single_conj_units.contains(&"conj"));
     assert!(!single_conj_units.contains(&"batchSlot"));
@@ -4927,6 +4928,7 @@ fn variadic_vector_conj_imeta_off_batch_guards() {
         );
     }
     let js = prepared.emit_js();
+    assert!(js.contains("rt$conjSite("));
     let checks = RuntimeKey::written(&js)
         .unwrap()
         .apply(include_str!("../support/vector_conj_guards.js"));
