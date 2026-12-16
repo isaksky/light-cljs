@@ -3626,27 +3626,20 @@
   // under the 100 bytes of bytecode that V8's Maglev inlines
   // (light-cljs-1033): `conj2` 61, `assoc` 51 and `assoc3` 73,
   // `dissoc` and `disj` 46 and their two-argument functions 63, `pop` 51.
-  //@unit conj requires: conj2, conjOf, hostExt, kindHooks, slotFirst
+  //@unit conj requires: conj2, conjOf, conjRest, kindHooks, slotFirst
   function conj(coll, item) {
     const n = arguments.length;
     if (n === 2) return conj2(coll, item);
     // Seven items amortize the dispatch checks even on an empty tail.
     // More than 32 never fit. The collection is the first argument.
-    if (n >= 8 && n <= 33 && slotFirst.on && !hostExt.imeta.on && kindHooks.vecConjBatch)
+    if (n >= 8 && n <= 33 && slotFirst.on && kindHooks.vecConjBatch)
       return conjMany(coll, item, arguments);
     return conjOf.apply(null, arguments);
   }
   function conjMany(c, x, args) {
-    let m;
-    if (c != null && c.cljs$lang$kind$$LKEY !== undefined && (m = c.cljs$core$ICollection$_conj$arity$2$LKEY)) {
-      if (m === kindHooks.vecConj) return kindHooks.vecConjBatch(c, x, args, m, "cljs$core$ICollection$_conj$arity$2$LKEY");
-      return conjRest(m.call(c, c, x), args);
-    }
-    return conjRest(conjOf(c, x), args);
-  }
-  function conjRest(r, args) {
-    for (let i = 2; i < args.length; i++) r = conj2(r, args[i]);
-    return r;
+    const m = c != null && c.cljs$lang$kind$$LKEY !== undefined && c.cljs$core$ICollection$_conj$arity$2$LKEY;
+    if (m && m === kindHooks.vecConj) return kindHooks.vecConjBatch(c, x, args, m, "cljs$core$ICollection$_conj$arity$2$LKEY");
+    return conjRest(m ? m.call(c, c, x) : conjOf(c, x), args);
   }
   //@unit conj2 requires: conjOf, slotFirst
   function conj2(coll, item) {
@@ -3670,21 +3663,20 @@
   // ordinary persistent vector with sufficient tail room executes step 1's
   // property reads in exact `conj2` order and batches remaining elements into
   // one tail copy via `PersistentVectorValue.conjBatch` only if the prototype
-  // `-conj` slot remains a stable builtin data descriptor and `!hostExt.imeta.on`
-  // after step 1's reads complete.
+  // and metadata dispatch are still ordinary after step 1's reads complete.
   function conjOf(coll, item) {
     const arity = arguments.length;
-    if (arity !== 2) {
-      if (arity === 0) return makeVector([]);
-      let result = coll;
-      for (let i = 1; i < arity; i++) result = conj2(result, arguments[i]);
-      return result;
-    }
+    if (arity !== 2) return arity ? conjRest(coll, arguments, 1) : makeVector([]);
     if (coll == null) return cons(item, emptyList, "list");
     const own = fallbackMethod(coll, "cljs$core$ICollection$_conj$arity$2$LKEY", protocolHooks.builtin, 7, 2);
     if (own) return own.call(coll, coll, item);
     if (isCell(coll) || isChunkedCons(coll) || isView(coll) || isLazy(coll)) return cons(item, coll, "cons");
     return unsupported("conj");
+  }
+  // A batch fallback has already performed the first append.
+  function conjRest(r, args, i = 2) {
+    for (; i < args.length; i++) r = conj2(r, args[i]);
+    return r;
   }
   //@unit conjPath requires: cellOf, cons, emptyList, isCell, isChunkedCons, isLazy,
   //@ isView, kindHooks, makeVector, maps, methodKeys, missing, ownMeta, preserveMeta,
@@ -6694,16 +6686,28 @@
     return makeVector(null, vectorConj(self, item, preservedMeta(self)));
   });
   PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = kindHooks.vecConj;
-  //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conj
-  //@ requires: conjRest, hostExt, kindHooks, slotFirst, VectorCell, vectorPrototype,
+  //@unit batchSlot requires: hostExt, metaSlot
+  // Only inspect the original prototype, after the last application callback.
+  // Even a builtin can have an observable .call, and metaSlot itself checks
+  // for an IMeta extension on Object before reading the receiver's field.
+  function batchSlot(p, key, method) {
+    return Object.getOwnPropertyDescriptor(p, key)?.value === method &&
+      Object.getPrototypeOf(method) === Function.prototype && !Object.hasOwn(method, "call");
+  }
+  function batchMeta(p) {
+    return !hostExt.imeta.on || batchSlot(p, "cljs$core$IMeta$_meta$arity$1$LKEY", metaSlot) &&
+      !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype);
+  }
+  //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conj requires: batchMeta,
+  //@ batchSlot, conjRest, fnCall, kindHooks, preservedMeta, slotFirst, VectorCell, vectorPrototype,
   //@ vectorPushFull, vectorTailOffset, viewTrie
   // Read the first method, metadata and storage exactly as conj2 does.
   // A getter may change subsequent dispatch, even on the last tail read.
   kindHooks.vecConjBatch = (p => (c, x, args, fn, key) => {
     const call = fn.call;
-    if (call !== Function.prototype.call || !slotFirst.on || hostExt.imeta.on)
+    if (call !== fnCall || !slotFirst.on)
       return conjRest(Reflect.apply(call, fn, [c, c, x]), args);
-    const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c;
+    const meta = preservedMeta(c), s = c.sub$LKEY ? viewTrie(c) : c;
     const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY;
     const off = cnt - vectorTailOffset(cnt);
     if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, tail, x), args);
@@ -6713,13 +6717,12 @@
     for (let i = 0; i < l; i++) a[i] = tail[i];
     // Only inspect the original prototype. Setters could expose a partial
     // result or change its method, and even a getter returning fn must run.
-    if (fit && slotFirst.on && !hostExt.imeta.on
+    if (fit && slotFirst.on
       && VectorCell.prototype === p && Object.getPrototypeOf(p) === vectorPrototype
       && !("sub$LKEY" in p || "meta$LKEY" in p || "cnt$LKEY" in p || "shift$LKEY" in p
         || "root$LKEY" in p || "tail$LKEY" in p || "hash$LKEY" in p)
       && Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 1
-      && Object.getOwnPropertyDescriptor(p, key)?.value === fn
-      && Object.getPrototypeOf(fn) === Function.prototype && !Object.hasOwn(fn, "call")) {
+      && batchSlot(p, key, fn) && batchMeta(p)) {
       for (let j = 0; j < d; j++) a[l + j] = args[j + 1];
       return new VectorCell(meta, cnt + d, shift, root, a, null);
     }
@@ -7376,8 +7379,9 @@
   PersistentArrayMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) { return arrayMapAssoc(self, key, item); });
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
-  //@unit hashMapAssocBatch requires: assoc, assocOf, fnCall, hashMapAssocRoot, hashMapAssocSlot,
-  //@ HashMapCell, hashMapNilEntry, hostExt, mapPrototype, metaSlot, preservedMeta, setMeta, slotFirst
+  //@unit hashMapAssocBatch requires: assoc, assocOf, batchMeta, batchSlot, fnCall,
+  //@ hashMapAssocRoot, hashMapAssocSlot, HashMapCell, hashMapNilEntry, hostExt, mapPrototype,
+  //@ preservedMeta, setMeta, slotFirst
   // Use the first result cell as the private accumulator. Before each
   // subsequent dispatch, prove the slots are ordinary data properties.
   // Reading them on the prototype would give an accessor the wrong receiver.
@@ -7434,10 +7438,6 @@
     return HashMapCell.prototype === p && Object.getPrototypeOf(p) === mapPrototype &&
       !("cnt$LKEY" in p || "root$LKEY" in p || "nil$LKEY" in p || "lit$LKEY" in p || "meta$LKEY" in p);
   }
-  // Even a builtin can override the .call used by assoc3 or meta.
-  function hashMapPlainCall(method) {
-    return Object.getPrototypeOf(method) === Function.prototype && !Object.hasOwn(method, "call");
-  }
   // Hashing or equality may install an accessor. Check after the last
   // callback, before the first owned write as the trie recursion unwinds.
   // Otherwise even a getter returning the builtin could retain a changed map.
@@ -7447,10 +7447,8 @@
     const p = hashMapCellPrototype;
     return this.safe = slotFirst.on && hashMapPlainCell() && (this.last && !hostExt.imeta.on ||
       Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
-      (this.last || Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot && hashMapPlainCall(hashMapAssocSlot)) &&
-      (!this.reuse || !hostExt.imeta.on || Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
-       hashMapPlainCall(metaSlot) &&
-       !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype)));
+      (this.last || batchSlot(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY", hashMapAssocSlot)) &&
+      (!this.reuse || batchMeta(p)));
   }
   //@unit hashMapAssocSlot requires: builtinSlot, hashMapAssoc
   const hashMapAssocSlot = builtinSlot(function (self, key, item) { return hashMapAssoc(self, key, item); });
@@ -11079,91 +11077,91 @@
   // The `-meta` slot (`metaSlot`) of each runtime class whose values are in
   // `metaValue`'s stores but the vars, atoms and functions with metadata
   // (light-cljs-1070), set where every prototype here is the class's last.
-  //@unit PersistentVectorValue.metaSlot effect: PersistentVectorValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit PersistentVectorValue.metaSlot effect: PersistentVectorValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, PersistentVectorValue
   PersistentVectorValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit SubvecValue.metaSlot effect: SubvecValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit SubvecValue.metaSlot effect: SubvecValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: metaSlot, SubvecValue
   SubvecValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit MapEntryType.metaSlot effect: MapEntryType when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit MapEntryType.metaSlot effect: MapEntryType when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: MapEntryType, metaSlot
   MapEntryType.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit IndexedSeqValue.metaSlot effect: IndexedSeqValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit IndexedSeqValue.metaSlot effect: IndexedSeqValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: IndexedSeqValue, metaSlot
   IndexedSeqValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit ChunkedSeqValue.metaSlot effect: ChunkedSeqValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit ChunkedSeqValue.metaSlot effect: ChunkedSeqValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: ChunkedSeqValue, metaSlot
   ChunkedSeqValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit NodeSeqType.metaSlot effect: NodeSeqType when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit NodeSeqType.metaSlot effect: NodeSeqType when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: metaSlot, NodeSeqType
   NodeSeqType.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit ArrayNodeSeqType.metaSlot effect: ArrayNodeSeqType when: hashMapAssocBatch, meta, metaSlot,
+  //@unit ArrayNodeSeqType.metaSlot effect: ArrayNodeSeqType when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: ArrayNodeSeqType, metaSlot
   ArrayNodeSeqType.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit PersistentArrayMapSeqType.metaSlot effect: PersistentArrayMapSeqType when: hashMapAssocBatch, meta, metaSlot,
+  //@unit PersistentArrayMapSeqType.metaSlot effect: PersistentArrayMapSeqType when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, PersistentArrayMapSeqType
   PersistentArrayMapSeqType.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit RSeqType.metaSlot effect: RSeqType when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor requires: metaSlot,
+  //@unit RSeqType.metaSlot effect: RSeqType when: batchSlot, meta, metaSlot, treeMapSeqConstructor requires: metaSlot,
   //@ RSeqType
   RSeqType.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit treeMapSeqConstructor.metaSlot effect: treeMapSeqConstructor when: hashMapAssocBatch, meta, metaSlot,
+  //@unit treeMapSeqConstructor.metaSlot effect: treeMapSeqConstructor when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, treeMapSeqConstructor
   treeMapSeqConstructor.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit ListValue.metaSlot effect: ListValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor requires: ListValue,
+  //@unit ListValue.metaSlot effect: ListValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor requires: ListValue,
   //@ metaSlot
   ListValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit EmptyListValue.metaSlot effect: EmptyListValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit EmptyListValue.metaSlot effect: EmptyListValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: EmptyListValue, metaSlot
   EmptyListValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit Cons.metaSlot effect: Cons when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor requires: Cons,
+  //@unit Cons.metaSlot effect: Cons when: batchSlot, meta, metaSlot, treeMapSeqConstructor requires: Cons,
   //@ metaSlot
   Cons.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit IntegerRangeValue.metaSlot effect: IntegerRangeValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit IntegerRangeValue.metaSlot effect: IntegerRangeValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: IntegerRangeValue, metaSlot
   IntegerRangeValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit RangeValue.metaSlot effect: RangeValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit RangeValue.metaSlot effect: RangeValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: metaSlot, RangeValue
   RangeValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit RepeatValue.metaSlot effect: RepeatValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit RepeatValue.metaSlot effect: RepeatValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: metaSlot, RepeatValue
   RepeatValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit IterateValue.metaSlot effect: IterateValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit IterateValue.metaSlot effect: IterateValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: IterateValue, metaSlot
   IterateValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit CycleValue.metaSlot effect: CycleValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit CycleValue.metaSlot effect: CycleValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: CycleValue, metaSlot
   CycleValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit KeySeqCell.metaSlot effect: KeySeqCell when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit KeySeqCell.metaSlot effect: KeySeqCell when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: metaSlot, projectionProto
   projectionProto.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit ReSeqCell.metaSlot effect: ReSeqCell when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor requires: metaSlot,
+  //@unit ReSeqCell.metaSlot effect: ReSeqCell when: batchSlot, meta, metaSlot, treeMapSeqConstructor requires: metaSlot,
   //@ ReSeqCell
   ReSeqCell.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit LazySeq.metaSlot effect: LazySeq when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor requires: LazySeq,
+  //@unit LazySeq.metaSlot effect: LazySeq when: batchSlot, meta, metaSlot, treeMapSeqConstructor requires: LazySeq,
   //@ metaSlot
   LazySeq.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit ChunkedCons.metaSlot effect: ChunkedCons when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit ChunkedCons.metaSlot effect: ChunkedCons when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: ChunkedCons, metaSlot
   ChunkedCons.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit SymbolValue.metaSlot effect: SymbolValue when: hashMapAssocBatch, meta, metaSlot, treeMapSeqConstructor
+  //@unit SymbolValue.metaSlot effect: SymbolValue when: batchSlot, meta, metaSlot, treeMapSeqConstructor
   //@ requires: metaSlot, SymbolValue
   SymbolValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit PersistentArrayMapValue.metaSlot effect: PersistentArrayMapValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit PersistentArrayMapValue.metaSlot effect: PersistentArrayMapValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, PersistentArrayMapValue
   PersistentArrayMapValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit PersistentHashMapValue.metaSlot effect: PersistentHashMapValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit PersistentHashMapValue.metaSlot effect: PersistentHashMapValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit treeMapConstructor.metaSlot effect: treeMapConstructor when: hashMapAssocBatch, meta, metaSlot,
+  //@unit treeMapConstructor.metaSlot effect: treeMapConstructor when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, treeMapConstructor
   treeMapConstructor.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit PersistentHashSetValue.metaSlot effect: PersistentHashSetValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit PersistentHashSetValue.metaSlot effect: PersistentHashSetValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, PersistentHashSetValue
   PersistentHashSetValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit treeSetConstructor.metaSlot effect: treeSetConstructor when: hashMapAssocBatch, meta, metaSlot,
+  //@unit treeSetConstructor.metaSlot effect: treeSetConstructor when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, treeSetConstructor
   treeSetConstructor.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
-  //@unit PersistentQueueValue.metaSlot effect: PersistentQueueValue when: hashMapAssocBatch, meta, metaSlot,
+  //@unit PersistentQueueValue.metaSlot effect: PersistentQueueValue when: batchSlot, meta, metaSlot,
   //@ treeMapSeqConstructor requires: metaSlot, PersistentQueueValue
   PersistentQueueValue.prototype.cljs$core$IMeta$_meta$arity$1$LKEY = metaSlot;
   // The editable collections' `-as-transient` and `-with-meta` slots

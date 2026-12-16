@@ -7647,12 +7647,10 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       const beforeHash = c.hash(base);
       const beforeMeta = c.meta(base);
       const { res, vecCells: vc, tailArrays: ta, slices: sl } = measure(() => c.conj(base, ...items));
-      if (imetaOff) {
-        const copies = items.length < 7 ? items.length : 1;
-        assert.equal(vc, copies, label + ' VectorCell count');
-        assert.equal(ta, copies, label + ' tail array count');
-        assert.equal(sl, 0, `${label} (imetaOff=${imetaOff}) expected 0 slices, got ${sl}`);
-      }
+      const copies = items.length < 7 ? items.length : 1;
+      assert.equal(vc, copies, label + ' VectorCell count');
+      assert.equal(ta, copies, label + ' tail array count');
+      assert.equal(sl, 0, `${label} (imetaOff=${imetaOff}) expected 0 slices, got ${sl}`);
       let expected = base;
       for (const x of items) expected = c.conj(expected, x);
       assert.equal(c.equal(res, expected), true, `${label} value mismatch`);
@@ -7727,8 +7725,68 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const rt = vm.runInContext(src, realm);
     if (demand) rt.setDeclarationDemand(() => {});
     const countCells = fn => { vecCells = 0; active = true; const r = fn(); active = false; return { r, vecCells }; };
-    return { rt, countCells };
+    return { rt, countCells, RealmObject: vm.runInContext('Object', realm) };
   };
+  const metaKey = 'cljs$core$IMeta$_meta$arity$1$LKEY';
+  // An unrelated extension enables IMeta. An instance method runs once,
+  // then ordinary vectors inherit its metadata without further dispatch.
+  {
+    const {rt, countCells} = loadFreshVec(false, true), c = rt.core;
+    rt.extendType(c.Symbol, [['IMeta', 0], ['IMeta/-meta', 1, () => 42]]);
+    const v = c.vector(1, 2), tag = {}, log = [];
+    v[metaKey] = self => { log.push(self); return tag; };
+    const {r, vecCells} = countCells(() => c.conj(v, ...batchItems));
+    assert.equal(vecCells, 1);
+    assert.deepEqual(log, [v]);
+    assert.equal(c.meta(r), tag);
+  }
+  // IMeta can expose every pre-append receiver, even if the first lookup
+  // still finds the builtin. Make the change on the last tail read.
+  for (const change of ['method', 'own call', 'inherited call', 'Object']) {
+    const run = batch => {
+      const {rt, countCells, RealmObject} = loadFreshVec(false), c = rt.core;
+      const proto = c.PersistentVector.prototype, method = proto[metaKey];
+      const log = [], v = c.vector(1, 2);
+      Object.defineProperty(v.tail$LKEY, 1, {get() {
+        if (change === 'method') {
+          Object.defineProperty(proto, metaKey, {get() { log.push(this.cnt$LKEY); return method; }});
+        } else if (change === 'Object') {
+          Object.defineProperty(RealmObject.prototype, metaKey, {get() {
+            log.push('object');
+            return self => self.cnt$LKEY;
+          }});
+        } else {
+          const target = change === 'own call' ? method : Object.create(Object.getPrototypeOf(method));
+          if (target !== method) Object.setPrototypeOf(method, target);
+          Object.defineProperty(target, 'call', {get() {
+            log.push('call');
+            return (_, self) => self.cnt$LKEY;
+          }});
+        }
+        return 2;
+      }});
+      const {r, vecCells} = countCells(() => batch ? c.conj(v, ...batchItems) : steps(c, v));
+      assert.equal(log.length, batchItems.length - 1);
+      return [r.meta$LKEY, log, vecCells];
+    };
+    assert.deepEqual(run(true), run(false), 'late IMeta ' + change);
+  }
+  // Only the public input has this method. Once it enables declaration
+  // demand, subsequent appends must consult the compiler on each receiver.
+  {
+    const run = batch => {
+      const {rt} = loadFreshVec(false), c = rt.core, v = c.vector(1, 2), log = [];
+      v[metaKey] = self => {
+        log.push(['input', self.cnt$LKEY]);
+        rt.setDeclarationDemand((key, receiver) => log.push([key, receiver.cnt$LKEY]));
+        return 42;
+      };
+      const r = batch ? c.conj(v, ...batchItems) : steps(c, v);
+      assert.deepEqual(log.filter(([k]) => k === 'ICollection').map(([, n]) => n), batchItems.slice(0, -1));
+      return [r.meta$LKEY, log];
+    };
+    assert.deepEqual(run(true), run(false));
+  }
   // A method.call getter runs before preservedMeta, a storage getter after
   // dispatch. Either can turn off slot-first dispatch or install IMeta.
   for (const [change, field] of [['IMeta', 'call'], ['IMeta', 'meta$LKEY'],
@@ -8072,8 +8130,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       }
     }
     {
-      const { rt } = loadFreshVec(demand, imetaOff), c = rt.core, log = [];
-      rt.extendType(Object, [['IMeta', 0], ['IMeta/-meta', 1, self => {
+      const { rt, RealmObject } = loadFreshVec(demand, imetaOff), c = rt.core, log = [];
+      rt.extendType(RealmObject, [['IMeta', 0], ['IMeta/-meta', 1, self => {
         const n = self.cnt$LKEY;
         log.push(n);
         return c.arrayMap('obj', n);
@@ -8084,6 +8142,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       log.length = 0;
       const want = steps(c, base), wantLog = log.slice();
       assert.equal(c.prStr(got), c.prStr(want), `${mode} obj-imeta`);
+      if (!demand) assert.deepEqual(gotLog, batchItems.map(x => x - 1));
       assert.deepEqual(gotLog, wantLog, `${mode} obj-imeta receivers`);
     }
     {
