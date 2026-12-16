@@ -561,8 +561,9 @@ sets and records, and the values of the WeakMap stores that section 2 gives
   set's trie) and `skind` (what `setKinds` answers); a set transient a
   `TransientHashSetCell` (34) whose `state` field holds its state, as the
   map transients' did after light-cljs-1012; a reduced value a
-  `ReducedCell` (35) with `val`; a queue a `QueueCell` (36) with `arr`, its
-  items; an iterator seq an `IteratorSeqCell` (37) with `first`, `iter` and
+  `ReducedCell` (35) with `val`. A queue is a `QueueCell` (36) with `front`,
+  `rear` and `cnt` (light-cljs-1278). An iterator seq is an
+  `IteratorSeqCell` (37) with `first`, `iter` and
   `tail`; a delay a `DelayCell` (40) with `state` (its thunk and value); a
   UUID a `UUIDCell` (42) with `uuid` and `hash`; an eduction an
   `EductionCell` (43) with its read-only `xform` and `coll`. `Atom` (38),
@@ -581,6 +582,13 @@ sets and records, and the values of the WeakMap stores that section 2 gives
   `setComparators`, until light-cljs-1035's sorted maps settle what a
   sorted set holds. `with-meta` and `clone` build a set's or queue's copy
   by its class (`setQueueCopy`) and copy only real stores.
+- **Queue versions.** A nonempty queue has a front list in FIFO order.
+  `conj` puts each subsequent item at the head of a reversed rear list.
+  When `pop` exhausts the front, it reverses the rear into a new front
+  without changing any earlier version. This amortizes removal along a
+  linear history. Branches from the same version can repeat the reversal.
+  `seq` materializes the items in order for the existing indexed view.
+  Public constructor queues still use the caller's count, front and rear.
 - **What is left** (light-cljs-1037 and light-cljs-1038, before
   light-cljs-1022): records, program types and `reify` (`TypeBrand`,
   `typeFields`, `recordTypes`, `reifyValues`, and the records' updates,
