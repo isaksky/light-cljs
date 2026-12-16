@@ -49,6 +49,7 @@ pub(crate) fn native(name: &str) -> bool {
             | "defmethod"
             | "defmulti"
             | "vswap!"
+            | "caching-hash"
             | "for"
             | "doseq"
     )
@@ -382,6 +383,32 @@ pub(crate) fn expand(
                         .collect(),
                 ),
             ])),
+            _ => None,
+        },
+        "caching-hash" => match args {
+            [coll, hash_fn, cache] if matches!(cache.kind(), DatumKind::Symbol(_)) => {
+                let names = gensym(&["cached_hash", "computed_hash"])?;
+                let cached = &names[0];
+                let computed = &names[1];
+                Some(list(vec![
+                    symbol("let*"),
+                    vector(vec![cached.clone(), cache.clone()]),
+                    list(vec![
+                        symbol("if"),
+                        list(vec![core("nil?"), cached.clone()]),
+                        list(vec![
+                            symbol("let*"),
+                            vector(vec![
+                                computed.clone(),
+                                list(vec![hash_fn.clone(), coll.clone()]),
+                            ]),
+                            list(vec![symbol("set!"), cache.clone(), computed.clone()]),
+                            computed.clone(),
+                        ]),
+                        cached.clone(),
+                    ]),
+                ]))
+            }
             _ => None,
         },
         _ => None,
@@ -1948,6 +1975,18 @@ mod tests {
             "(vswap! v + 1 2)",
             "(vswap! (f) assoc :a 1)",
             "(vswap! v)",
+        ]);
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn caching_hash_expands_as_its_definition() {
+        compare_all(&[
+            "(caching-hash this hash-unordered-coll _hash)",
+            "(caching-hash (receiver) (hash-fn) cached-hash)",
+            "(caching-hash this identity (.-cache this))",
+            "(caching-hash this identity)",
+            "(caching-hash this identity cache extra)",
         ]);
     }
 }

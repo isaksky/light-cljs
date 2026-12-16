@@ -52,6 +52,7 @@ pub fn core_macro(name: &str) -> bool {
             | "case"
             | "letfn"
             | "vswap!"
+            | "caching-hash"
             | "with-in-str"
             | "js-debugger"
             | "js-comment"

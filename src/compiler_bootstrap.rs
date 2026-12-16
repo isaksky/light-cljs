@@ -37,6 +37,7 @@ const MACROS: &[(&str, &str)] = &[
     ("while", "while"),
     ("dotimes", "dotimes"),
     ("vswap!", "vswap!"),
+    ("caching-hash", "caching-hash"),
     ("doto", "doto"),
     ("js-obj", "js-obj"),
     ("hash-map", "hash-map"),
