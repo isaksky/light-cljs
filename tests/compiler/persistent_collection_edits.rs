@@ -4889,6 +4889,7 @@ fn variadic_vector_conj_imeta_off_batch_guards() {
     let source = r#"
 (js/checkVectorConjGuards
   (fn [n tail] (->PersistentVector nil n 5 nil tail nil))
+  (fn [] (pop (subvec [0 1 2 3] 1 4)))
   (fn [v] (conj v 3 4 5 6 7 8 9))
   ;; Pass conj itself so the oracle takes conj2, just like conjRest.
   conj

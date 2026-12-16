@@ -3,7 +3,7 @@
 // Run the same seven-item calls against the IMeta-off Node runtime and the
 // compiler's readable :advanced slice. Count cells because some invalid public
 // counts give identical final storage even if a guard is accidentally removed.
-module.exports = function checkVectorConjGuards(make, batch, step, probe) {
+module.exports = function checkVectorConjGuards(make, view, batch, step, probe) {
   const assert = require('node:assert/strict');
   const proto = Object.getPrototypeOf(make(2, [1, 2]));
   const key = 'cljs$core$ICollection$_conj$arity$2$LKEY';
@@ -32,6 +32,11 @@ module.exports = function checkVectorConjGuards(make, batch, step, probe) {
 
   const pair = () => make(2, [1, 2]);
   check('ordinary', pair, 1);
+  check('vector view', () => {
+    const v = view();
+    step(v, 0); // Materialize the view's cached trie before counting appends.
+    return v;
+  }, 1);
   check('custom dispatch before storage', log => {
     const v = pair();
     Object.defineProperty(v, key, {value(self, x) {
