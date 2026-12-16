@@ -4785,14 +4785,14 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
         );
     }
 
-    // 3. Confirm at most 1 VectorCell and 1 tail array allocation on compiled :advanced hits
-    //    (2-elem, 3-elem, 5-elem, empty, exact tail fill, and ordinary 1-element conj).
+    // 3. Count one cell and tail per ordinary step below the cutoff, one per batch above it.
     let bench_src = r#"
 (defn vec-of [n]
   (loop [i 0 v []]
     (if (< i n) (recur (inc i) (conj v i)) v)))
 (let [v0 []
       v3 (with-meta [1 2 3] {:m 3})
+      v48 (vec-of 48)
       v30 (vec-of 30)
       v62 (vec-of 62)
       check (fn [label f]
@@ -4804,7 +4804,10 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
                 [label (count r) (.-__vc js/globalThis) (.-__ta js/globalThis)]))]
   (js/console.log
     (pr-str
-      [(check :empty-2 #(conj v0 :a :b))
+      [(check :empty-16 #(conj v0 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
+       (check :v3-16 #(conj v3 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
+       (check :fill-48-16 #(conj v48 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
+       (check :empty-2 #(conj v0 :a :b))
        (check :empty-3 #(conj v0 :a :b :c))
        (check :v3-1 #(conj v3 4))
        (check :v3-2 #(conj v3 4 5))
@@ -4832,7 +4835,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
     let out = execute(&format!("{instrumented};"));
     assert_eq!(
         out.trim(),
-        "[[:empty-2 2 1 1] [:empty-3 3 1 1] [:v3-1 4 1 1] [:v3-2 5 1 1] [:v3-3 6 1 1] [:v3-5 8 1 1] [:fill-30-2 32 1 1] [:fill-62-2 64 1 1]]"
+        "[[:empty-16 16 1 1] [:v3-16 19 1 1] [:fill-48-16 64 1 1] [:empty-2 2 2 2] [:empty-3 3 3 3] [:v3-1 4 1 1] [:v3-2 5 2 2] [:v3-3 6 3 3] [:v3-5 8 5 5] [:fill-30-2 32 2 2] [:fill-62-2 64 2 2]]"
     );
 }
 
@@ -4935,6 +4938,7 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
             (js/Object.defineProperty builtin "call"
               #js {:configurable true :value (fn [_ _ x] [88 x])})
             (assert (= [88 4] (conj sample 3 4)))
+            (assert (= [88 18] (conj sample 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)))
             (finally (js/Reflect.deleteProperty builtin "call")))
 
         ;; 1. BLOCKER 1: Reflected prototype getter returning builtin on call 1
@@ -5046,6 +5050,7 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
                             (f (install-fn (vec #js [1 2])))
                             (finally
                               (js/Object.defineProperty proto conj-key orig-desc))))
+                _ (assert (= [99 18] (run-one #(conj % 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))))
                 v2 (run-one #(conj % 3 4))
                 c2 (run-one #(-> % (c 3) (c 4)))
                 v3 (run-one #(conj % 3 4 5))

@@ -3624,27 +3624,29 @@
   // compile-time runtime (`operationPaths`).
   // The arity with a slot is a function of its own, so that each stays
   // under the 100 bytes of bytecode that V8's Maglev inlines
-  // (light-cljs-1033): `conj` 42 and `conj2` 61, `assoc` 51 and `assoc3` 73,
+  // (light-cljs-1033): `conj2` 61, `assoc` 51 and `assoc3` 73,
   // `dissoc` and `disj` 46 and their two-argument functions 63, `pop` 51.
   //@unit conj requires: conj2, conjOf, hostExt, kindHooks, slotFirst
-  function conj(coll, item, a, b) {
+  function conj(coll, item) {
     const n = arguments.length;
-    return n === 2 ? conj2(coll, item) : n > 2 ? conjSmall(n, coll, item, a, b, n > 4 ? arguments : null) : conjOf.apply(null, arguments);
+    if (n === 2) return conj2(coll, item);
+    // On V8, checking for interceptors pays for itself from 16 items.
+    // Larger than 32 cannot fit. The first argument is the collection.
+    if (n >= 17 && n <= 33 && slotFirst.on && !hostExt.imeta.on && kindHooks.vecConjBatch)
+      return conjMany(coll, item, arguments);
+    return conjOf.apply(null, arguments);
   }
-  const conjKey = "cljs$core$ICollection$_conj$arity$2$LKEY";
-  function conjRest(n, r, y, z, args) {
-    if (args) { for (let i = 2; i < n; i++) r = conj2(r, args[i]); return r; }
-    r = conj2(r, y);
-    return n === 4 ? conj2(r, z) : r;
-  }
-  function conjSmall(n, c, x, y, z, args) {
-    if (!slotFirst.on) return args ? conjOf.apply(null, args) : n === 3 ? conjOf(c, x, y) : conjOf(c, x, y, z);
-    let r, m;
+  function conjMany(c, x, args) {
+    let m;
     if (c != null && c.cljs$lang$kind$$LKEY !== undefined && (m = c.cljs$core$ICollection$_conj$arity$2$LKEY)) {
-      if (m === kindHooks.vecConj && !hostExt.imeta.on) return kindHooks.vecConjBatch(c, n, x, y, z, args, conjKey, m);
-      r = m.call(c, c, x);
-    } else r = conjOf(c, x);
-    return conjRest(n, r, y, z, args);
+      if (m === kindHooks.vecConj) return kindHooks.vecConjBatch(c, x, args, m, "cljs$core$ICollection$_conj$arity$2$LKEY");
+      return conjRest(m.call(c, c, x), args);
+    }
+    return conjRest(conjOf(c, x), args);
+  }
+  function conjRest(r, args) {
+    for (let i = 2; i < args.length; i++) r = conj2(r, args[i]);
+    return r;
   }
   //@unit conj2 requires: conjOf, slotFirst
   function conj2(coll, item) {
@@ -6693,38 +6695,64 @@
   });
   PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = kindHooks.vecConj;
   //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conj
-  //@ requires: conjRest, fnCall, hostExt, kindHooks, slotFirst, VectorCell, vectorPrototype,
+  //@ requires: conjRest, hostExt, kindHooks, slotFirst, VectorCell, vectorPrototype,
   //@ vectorPushFull, vectorTailOffset, viewTrie
-  // Resolve call once before storage, even for Proxy receivers.
-  kindHooks.vecConjBatch = (get => function (c, n, x, y, z, args, k, fn) {
-    const call = fn.call;
-    if (call !== fnCall || !slotFirst.on || hostExt.imeta.on)
-      return conjRest(n, Reflect.apply(call, fn, [c, c, x]), y, z, args);
-    const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c, d = n - 1;
-    const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY, off = cnt - vectorTailOffset(cnt);
-    let r;
-    if (off < 32) {
-      const l = tail.length, fit = (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && off + d <= 32;
-      const a = new Array(fit ? l + d : l + 1), p = VectorCell.prototype;
-      for (let i = 0; i < l; i++) a[i] = tail[i];
-      // Construction and subsequent dispatch must both be inert.
-      if (fit && slotFirst.on && !hostExt.imeta.on && get
+  // A wrapper (even a Proxy) installed before startup must see every call.
+  // Only enable the shortcut for the named V8 intrinsics. An unfamiliar
+  // function rendering or an accessor leaves the ordinary loop in charge.
+  kindHooks.vecConjBatch = (() => {
+    const intrinsic = (p, key) => {
+      const f = Object.getOwnPropertyDescriptor(p, key)?.value;
+      return typeof f === "function" && Reflect.apply(Function.prototype.toString, f, []) === "function " + key + "() { [native code] }" && f;
+    };
+    const callVector = intrinsic(Function.prototype, "call"), arrayVector = intrinsic(globalThis, "Array");
+    const vectorGetter = intrinsic(Object.prototype, "__lookupGetter__");
+    if (!callVector || !arrayVector || !vectorGetter) return null;
+    const get = callVector.bind(vectorGetter), ap = arrayVector.prototype;
+    return (c, x, args, fn, k) => {
+      const call = fn.call;
+      if (call !== callVector || !slotFirst.on || hostExt.imeta.on)
+        return conjRest(Reflect.apply(call, fn, [c, c, x]), args);
+      // Perform exactly the first append's reads, including all Proxy traps.
+      const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c;
+      const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY, off = cnt - vectorTailOffset(cnt);
+      if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, tail, x), args);
+      const l = tail.length, d = args.length - 1, p = VectorCell.prototype;
+      let fit = typeof cnt === "number" && (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && l + d <= 32
+        && !get(globalThis, "Array") && Array === arrayVector;
+      const a = new Array(fit ? l + d : l + 1);
+      for (let i = 0; i < l; i++) {
+        const value = tail[i];
+        // A tail getter can install an indexed setter that retains this array.
+        // Restore the first append’s length before that setter can see it.
+        if (fit && (Object.getPrototypeOf(ap) !== Object.prototype || i in ap)) {
+          fit = false;
+          a.length = l + 1;
+        }
+        a[i] = value;
+      }
+      // Nothing may intercept construction or the remaining dispatches.
+      if (fit && slotFirst.on && !hostExt.imeta.on
+        && !get(globalThis, "Array") && Array === arrayVector && Object.getPrototypeOf(ap) === Object.prototype
         && Object.getPrototypeOf(p) === vectorPrototype
         && !("sub$LKEY" in p) && !("meta$LKEY" in p) && !("cnt$LKEY" in p)
         && !("shift$LKEY" in p) && !("root$LKEY" in p) && !("tail$LKEY" in p) && !("hash$LKEY" in p)
         && !get(p, "cljs$lang$kind$$LKEY") && p.cljs$lang$kind$$LKEY !== undefined
         && !get(p, k) && p[k] === fn
-        && Object.getPrototypeOf(fn) === Function.prototype && !get(fn, "call") && fn.call === fnCall) {
-        if (args) for (let i = 0; i < d; i++) a[l + i] = args[1 + i];
-        else { a[l] = x; a[l + 1] = y; if (d === 3) a[l + 2] = z; }
-        return new VectorCell(meta, cnt + d, shift, root, a, null);
+        && Object.getPrototypeOf(fn) === Function.prototype && Object.hasOwn(Function.prototype, "call")
+        && !get(fn, "call") && fn.call === callVector) {
+        let i = 0;
+        while (i < l + d && !(i in ap)) i++;
+        if (i === l + d) {
+          for (let j = 0; j < d; j++) a[l + j] = args[j + 1];
+          return new VectorCell(meta, cnt + d, shift, root, a, null);
+        }
       }
       if (fit) a.length = l + 1;
       a[l] = x;
-      r = new VectorCell(meta, cnt + 1, shift, root, a, null);
-    } else r = vectorPushFull(meta, cnt, shift, root, tail, x);
-    return conjRest(n, r, y, z, args);
-  })(Object.prototype.__lookupGetter__ && fnCall.bind(Object.prototype.__lookupGetter__));
+      return conjRest(new VectorCell(meta, cnt + 1, shift, root, a, null), args);
+    };
+  })();
   //@unit PersistentVectorValue.assoc effect: PersistentVectorValue when: assoc, assocOf, assocSite,
   //@ hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, makeVector, outOfBounds,
   //@ PersistentVectorValue, vectorAssoc, vectorConj, preservedMeta
