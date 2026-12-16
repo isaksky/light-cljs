@@ -39,7 +39,11 @@
       plain (js* "({get constructor() { throw new Error('constructor getter'); }, get cljs$lang$kind$$LKEY() { throw new Error('kind getter'); }})")
       forged (js* "({__proto__: {cljs$lang$kind$$LKEY: 64}})")
       getter-meta (js* "Object.defineProperty(~{value}, 'meta$LKEY', {get() { throw new Error('metadata getter'); }})" (vector 1))
-      deep (loop [n 32 value saved-type] (if (zero? n) value (recur (dec n) [value])))]
+      deep (loop [n 32 value saved-type] (if (zero? n) value (recur (dec n) [value])))
+      realizations (atom 0)
+      iterate-result (fn [_] (iterate (fn [n] (swap! realizations inc) (inc n)) 1))
+      ;; The leading Cons lets cycle take the source's seq without forcing its tail.
+      cycle-result (fn [_] (cycle (cons 1 (lazy-seq (swap! realizations inc) [2]))))]
   (pr-str
     [(and (instance? R record) (record? record) (= {:a 1} (:value record) (payload record)))
      (and (instance? T typed) (= [2] (.-value typed) (payload typed)))
@@ -61,4 +65,12 @@
      (rejection #(reader/read-string {:readers {'demo/bad (constantly (with-meta [1] {:host plain}))}} "#demo/bad nil"))
      (rejection #(reader/read-string {:readers {'demo/bad (constantly deep)}} "#demo/bad nil"))
      (identical? saved-type (first (reader/read-string {:readers {'demo/type (constantly (list saved-type))}} "#demo/type nil")))
+     (mapv (fn [[kind handler]]
+             [kind
+              (rejection #(reader/read-string {:readers {'demo/bad handler}} "#demo/bad nil"))
+              @realizations
+              (rejection #(reader/read {:readers {'demo/bad (fn [value] (cons saved-type (handler value)))}}
+                                       (reader/string-push-back-reader "\n#demo/bad nil" "unbounded.edn")))
+              @realizations])
+           [[:iterate iterate-result] [:cycle cycle-result]])
      @effects]))

@@ -235,7 +235,9 @@ fn cljs_reader_preserves_typed_handler_results_at_each_optimization_level() {
         "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
         "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
         "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
-        "[\"limit\" \"<read-string>\" 1 14] true []]"
+        "[\"limit\" \"<read-string>\" 1 14] true ",
+        "[[:iterate [\"limit\" \"<read-string>\" 1 14] 0 [\"limit\" \"unbounded.edn\" 2 14] 0] ",
+        "[:cycle [\"limit\" \"<read-string>\" 1 14] 0 [\"limit\" \"unbounded.edn\" 2 14] 0]] []]"
     );
     for level in OptimizationLevel::ALL {
         let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
