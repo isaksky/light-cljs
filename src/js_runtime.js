@@ -7434,17 +7434,16 @@
   // A sorted set's seq is its tree map's keys (`setSeqs`, light-cljs-1038),
   // the seq of its members once an extension emptied the kind tables
   // (`fieldComparisons`), as `seq` gave them before light-cljs-1054.
-  treeSetConstructor.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY = builtinSlot(function (self) {
-    return fieldComparisons.on ? setSeqs.seq(self, self) : kindHooks.seqSet(self, sets.get(self));
-  });
+  treeSetConstructor.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY = builtinSlot(self =>
+    fieldComparisons.on ? setSeqs.seq(self, self) : kindHooks.seqSet(self, sets.get(self)));
   // The count and stored representative of either backing store.
   //@unit treeSetConstructor.countSlot effect: treeSetConstructor when: count, countOf, countSite,
   //@ countSlot requires: builtinSlot, kindHooks, treeSetConstructor
-  treeSetConstructor.prototype.cljs$core$ICounted$_count$arity$1$LKEY = builtinSlot(function (self) { return kindHooks.treeSetCount(self); });
+  treeSetConstructor.prototype.cljs$core$ICounted$_count$arity$1$LKEY = builtinSlot(self => kindHooks.treeSetCount(self));
   //@unit treeSetConstructor.lookupSlot effect: treeSetConstructor when: arrayMapContains, get,
   //@ getOf, getSite, getSite3 requires: builtinSlot, treeSetConstructor, treeSetMember
-  treeSetConstructor.prototype.cljs$core$ILookup$_lookup$arity$2$LKEY = builtinSlot(function (self, key) { return treeSetMember(self, key, null); });
-  treeSetConstructor.prototype.cljs$core$ILookup$_lookup$arity$3$LKEY = builtinSlot(function (self, key, notFound) { return treeSetMember(self, key, notFound); });
+  treeSetConstructor.prototype.cljs$core$ILookup$_lookup$arity$2$LKEY = builtinSlot((self, key) => treeSetMember(self, key, null));
+  treeSetConstructor.prototype.cljs$core$ILookup$_lookup$arity$3$LKEY = builtinSlot(treeSetMember);
   // A set's `-conj`, the sorted set's too (light-cljs-1068): itself where
   // it holds the item, else the set with it and its metadata, as `conj`
   // gave them before.
@@ -11275,8 +11274,8 @@
   // Materialize only for operations that consume all entries. Read keys
   // alone even on foreign public tree nodes whose values may be getters.
   kindHooks.treeSetMembers = set => {
-    const map = set.treeMap$LKEY, members = [], put = key => members.push(new ArrayMapEntry(key, null));
-    if (map?.bRoot$LKEY) bSetWalk(map.bRoot$LKEY, put);
+    const map = set.treeMap$LKEY, root = map?.bRoot$LKEY, members = [], put = key => members.push(new ArrayMapEntry(key, null));
+    if (root) bSetWalk(root, put);
     else if (isTreeMap(map)) {
       const walk = node => { if (node != null) { walk(treeLeft(node)); put(treeKey(node)); walk(treeRight(node)); } };
       walk(map.tree$LKEY);
@@ -11287,8 +11286,8 @@
   //@ KeySeqCell, kindHooks, sets, treeMapSeq
   // A leaf cursor for built-ins, the supplied map's projection otherwise.
   kindHooks.treeSetSeq = set => {
-    const map = set.treeMap$LKEY;
-    if (map?.bRoot$LKEY) return bSetCursor(map.bRoot$LKEY, 1);
+    const map = set.treeMap$LKEY, root = map?.bRoot$LKEY;
+    if (root) return bSetCursor(root, 1);
     if (!isTreeMap(map)) return kindHooks.seqSet(set, sets.get(set));
     const s = treeMapSeq(map, true);
     return s === null ? null : new KeySeqCell("keys", s);
@@ -11306,22 +11305,42 @@
     const map = treeSetBacking(set);
     return map?.bRoot$LKEY ? map.cnt$LKEY : count(map);
   };
-  //@unit treeSetMember requires: bSetBound, comparatorOf, isTreeMap, sets, sortedPosition,
-  //@ treeEntryAt, treeKey
+  //@unit treeSetMember requires: bSetBound, collectionEntryIndex, compareKeys, isTreeMap,
+  //@ sets, treeEntryAt, treeKey
   // Return the stored representative even when only the comparator agrees.
   function treeSetMember(set, key, notFound) {
     const map = set.treeMap$LKEY;
-    if (map?.bRoot$LKEY) {
-      for (let page = map.bRoot$LKEY; page; ) {
-        const i = bSetBound(page.k, key, map.comp$LKEY);
+    let page = map?.bRoot$LKEY;
+    if (page) {
+      const comp = map.comp$LKEY;
+      // Choose the numeric path once per lookup. Probe the lower middle
+      // so a two-child root tests the separator before the overall maximum.
+      // A NaN query compares equal to any number: keep the usual probe order.
+      // On a non-number (including nil), retry this page with the comparator.
+      if (comp === compareKeys && typeof key === "number" && key === key) {
+        numeric: while (page) {
+          const keys = page.k;
+          let lo = 0, hi = keys.length;
+          while (lo < hi) {
+            const mid = (lo + hi - 1) >>> 1, v = keys[mid];
+            if (typeof v !== "number") break numeric;
+            if (key < v) hi = mid;
+            else if (key > v) lo = mid + 1;
+            else return v;
+          }
+          page = page.c?.[lo];
+        }
+      }
+      while (page) {
+        const i = bSetBound(page.k, key, comp);
         if (i >= 0) return page.k[i];
         page = page.c?.[~i];
       }
       return notFound;
     }
     if (isTreeMap(map)) { const node = treeEntryAt(map, key); return node === null ? notFound : treeKey(node); }
-    const members = sets.get(set), comparator = comparatorOf(set), i = sortedPosition(members, key, comparator);
-    return i < members.length && comparator.call(null, members[i].key, key) === 0 ? members[i].key : notFound;
+    const members = sets.get(set), i = collectionEntryIndex(set, members, key);
+    return i < 0 ? notFound : members[i].key;
   }
   //@unit TreeSetCell.lookup effect: TreeSetCell when: lookup requires: kindHooks, treeSetMember
   kindHooks.treeSetLookup = treeSetMember;
@@ -11463,18 +11482,14 @@
   function bSetStore(comp, root, count) {
     return {comp$LKEY: comp, bRoot$LKEY: root, cnt$LKEY: count, map$LKEY: null};
   }
-  //@unit bSetBound requires: compareKeys
+  //@unit bSetBound
   // A hit gives the stored representative's index, even in a branch
   // whose bounds are actual keys. Encode a miss as ~insertionIndex.
   function bSetBound(keys, key, comp) {
     let lo = 0, hi = keys.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      // Use compareKeys' numeric rule only for two numbers with the
-      // default comparator. NaN and signed zero compare as before.
-      const v = keys[mid];
-      const order = comp === compareKeys && typeof key === "number" && typeof v === "number"
-        ? (key < v ? -1 : key > v ? 1 : 0) : comp(key, v);
+      const order = comp(key, keys[mid]);
       if (order === 0) return mid;
       if (order > 0) lo = mid + 1;
       else hi = mid;
@@ -11487,7 +11502,7 @@
   const bSetMax = page => page.k[page.k.length - 1];
   //@unit bSetSlice requires: bSetPage
   function bSetSlice(page, start, end) {
-    return bSetPage(page.k.slice(start, end), page.c && page.c.slice(start, end));
+    return bSetPage(page.k.slice(start, end), page.c?.slice(start, end));
   }
   //@unit bSetEdit requires: bSetBound, bSetMax, bSetPage, bSetSlice, bSetStore
   // Insert or remove one key. A no-op returns the original page all the
@@ -11530,13 +11545,14 @@
     return [bSetSlice(page, 0, mid), bSetSlice(page, mid)];
   }
   function bSetUpdate(store, key, repair) {
-    let root = bSetEdit(store.bRoot$LKEY, key, store.comp$LKEY, repair);
-    if (root === store.bRoot$LKEY) return store;
+    const before = store.bRoot$LKEY, comp = store.comp$LKEY;
+    let root = bSetEdit(before, key, comp, repair);
+    if (root === before) return store;
     if (root.k.length > 32) {
       const children = bSetSplit(root, key);
       root = bSetPage(children.map(bSetMax), children);
     }
-    return bSetStore(store.comp$LKEY, root, store.cnt$LKEY + (repair ? -1 : 1));
+    return bSetStore(comp, root, store.cnt$LKEY + (repair ? -1 : 1));
   }
   //@unit bSetRepair requires: bSetMax, bSetPage, bSetSlice
   // Merge neighboring pages if they fit, else redistribute evenly.
@@ -11625,12 +11641,12 @@
   //@unit bSetCursor requires: BSetSeq
   function bSetCursor(page, step, stack) {
     if (!page.k.length) return null;
-    while (page.c) {
+    for (;;) {
       const index = step > 0 ? 0 : page.k.length - 1;
+      if (!page.c) return new BSetSeq(page, index, step, stack);
       stack = [page, index, stack];
       page = page.c[index];
     }
-    return new BSetSeq(page, step > 0 ? 0 : page.k.length - 1, step, stack);
   }
   //@unit buildSortedSet requires: bSetMax, bSetPage, bSetStore, TreeSetCell
   // Stable sort of indices leaves undefined under the comparator's control

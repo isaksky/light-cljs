@@ -1,0 +1,86 @@
+operation	redblack	bplus	tuned	shadow
+controls keys-small	93.81	92.75	86.55	82.29
+controls vals-small	92.62	57.15	61.47	98.98
+controls keys-hash100	2841.26	1871.26	2416.48	9119.39
+controls vals-hash100	3186.35	2337.81	4016.62	7027.50
+controls into-vec-keys-small	196.41	107.74	153.44	427.65
+controls sorted-map-assoc-100	232.49	197.74	194.29	378.50
+controls str-sorted-map-20	8722.61	8684.36	7254.54	29066.08
+controls into-sorted-map-small	571.47	644.68	710.33	1096.95
+controls disj-sorted-set-100	233.84	140.19	114.35	299.91
+integers 32 build	136.85	69.77	72.43	174.45
+integers 32 bulk	93.26	70.92	70.07	138.72
+integers 32 duplicates	47.82	28.27	27.99	87.41
+integers 32 repeat	29.68	15.26	16.73	50.23
+integers 32 get	22.23	18.09	11.48	30.76
+integers 32 remove	91.60	52.97	59.30	167.81
+integers 32 seq	53.28	18.52	19.37	46.72
+integers 32 reduce	46.32	27.61	24.69	36.39
+integers 32 seek	511.72	599.04	506.67	639.32
+integers 4096 build	300.72	239.77	231.54	381.71
+integers 4096 bulk	311.27	158.15	155.69	389.52
+integers 4096 duplicates	147.32	107.74	117.72	272.96
+integers 4096 repeat	82.19	52.95	50.52	106.96
+integers 4096 get	120.36	79.03	61.85	98.72
+integers 4096 remove	343.97	187.38	202.89	477.96
+integers 4096 seq	24.15	15.63	15.64	31.77
+integers 4096 reduce	32.34	13.05	12.72	24.72
+integers 4096 seek	566.73	428.38	445.47	507.73
+integers 65536 build	560.51	277.95	285.92	665.84
+integers 65536 bulk	576.06	222.25	218.17	609.69
+integers 65536 duplicates	358.29	186.83	188.43	463.07
+integers 65536 repeat	198.90	77.72	78.91	205.86
+integers 65536 get	336.15	125.57	112.81	209.06
+integers 65536 remove	899.82	319.37	319.04	907.73
+integers 65536 seq	39.97	9.50	9.33	42.37
+integers 65536 reduce	47.14	12.00	12.65	35.34
+integers 65536 seek	609.93	400.77	439.33	605.47
+integers 65536 heap	159.61	12.73	12.74	80.01
+default build	531.18	298.94	285.92	618.19
+default hit	302.28	128.77	112.86	196.32
+default heap	160.05	13.10	13.08	80.02
+numeric build	599.40	356.06	354.57	658.68
+numeric hit	366.24	193.56	191.39	234.12
+numeric heap	160.06	13.11	13.11	80.02
+string build	893.20	490.79	579.23	904.07
+string hit	590.11	266.57	277.01	437.86
+string heap	160.05	13.03	13.03	80.02
+object build	895.19	459.91	474.81	890.87
+object hit	581.80	272.46	265.60	374.92
+object heap	160.06	13.11	13.11	80.04
+ascending 15 hit	30.70	18.64	18.04	27.40
+ascending 15 disj	111.26	100.51	66.93	156.08
+ascending 16 hit	31.16	20.28	15.54	28.81
+ascending 16 disj	116.48	73.34	65.48	158.55
+ascending 17 hit	30.06	19.59	17.67	29.17
+ascending 17 disj	124.42	76.55	65.88	167.99
+ascending 31 hit	37.65	27.20	24.89	36.21
+ascending 31 disj	146.67	107.82	85.34	186.47
+ascending 32 hit	39.45	23.93	20.92	35.50
+ascending 32 disj	143.40	112.31	86.58	193.22
+ascending 33 hit	28.73	38.06	26.48	37.42
+ascending 33 disj	139.89	182.64	158.92	204.06
+ascending 34 hit	34.98	40.41	26.25	36.75
+ascending 34 disj	203.31	129.53	98.40	184.19
+ascending 48 hit	31.43	34.28	27.49	39.66
+ascending 48 disj	207.70	141.82	109.68	206.88
+ascending 49 hit	31.04	33.22	27.27	40.18
+ascending 49 disj	252.28	134.32	102.77	209.64
+ascending 50 hit	32.10	34.12	28.05	41.11
+ascending 50 disj	347.45	172.58	149.74	216.82
+ascending 63 hit	46.50	36.67	30.76	43.40
+ascending 63 disj	219.32	159.33	126.39	206.56
+ascending 64 hit	34.44	36.44	29.78	44.36
+ascending 64 disj	177.16	146.22	110.28	213.88
+ascending 65 hit	35.57	38.96	30.80	44.91
+ascending 65 disj	226.27	133.94	128.22	211.54
+ascending 100 hit	37.34	40.05	31.61	49.35
+ascending 100 disj	275.42	144.10	107.81	250.41
+ascending 128 hit	47.84	42.16	34.99	52.51
+ascending 128 disj	230.96	157.73	108.21	240.63
+ascending 256 hit	45.65	46.09	39.05	61.26
+ascending 256 disj	244.98	202.88	115.79	276.39
+ascending 1024 hit	69.77	73.82	54.19	80.81
+ascending 1024 disj	277.08	218.28	149.16	354.16
+ascending 4096 hit	113.57	74.61	65.72	114.79
+ascending 4096 disj	374.25	240.54	170.85	488.79

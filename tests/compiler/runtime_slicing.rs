@@ -4719,6 +4719,25 @@ fn sorted_set_pages_and_backing_map_are_demand_driven() {
 }
 
 #[test]
+fn sorted_set_lookup_across_the_first_split() {
+    let source = r#"
+        (let [xs (range 0 66 2)
+              s (into (sorted-set) xs)
+              by-pair (into (sorted-set-by #(compare (quot %1 2) (quot %2 2))) xs)
+              supplied (PersistentTreeSet. nil {2 :two} nil)
+              t (disj s 32)]
+          (pr-str [(get s 0) (get s 32) (get s 34) (get s 64)
+                   (get s 33 :missing) (get s 66 :missing)
+                   (get by-pair 33) (get by-pair 65)
+                   (get supplied 2) (get supplied 3 :missing)
+                   (get (conj s nil) -1 :missing) (get t 32 :missing) (get s 32)]))"#;
+    assert_eq!(
+        same_at_every_level(source),
+        "[0 32 34 64 :missing :missing 32 64 2 :missing :missing :missing 32]\n"
+    );
+}
+
+#[test]
 fn sorted_set_cursors_and_public_map_are_stable_across_levels() {
     // A slice that only walks a B+ cursor still needs the inherited
     // projection slots, even without a call to keys or vals.

@@ -3056,6 +3056,25 @@ console.log('map transients and public map constructors read their fields once')
   assert.equal(c.get(c.sortedSet(0), NaN), 0);
   assert.equal(c.get(c.sortedSetBy((a, b) => Math.abs(a) - Math.abs(b), -5, 5), 5), -5);
   assert.throws(() => c.get(c.sortedSet(1), '1'), /Cannot compare/);
+  // Exercise both sides of each separator, including a non-numeric
+  // first leaf, a NaN query and numeric keys with a custom comparator.
+  for (const n of [31, 32, 33, 34, 49, 50, 128, 1025]) {
+    const xs = Array.from({length: n}, (_, i) => i ? i * 2 : -0);
+    const ascending = xs.reduce((s, x) => c.conj(s, x), c.sortedSet());
+    const mixed = c.sortedSet(null, ...xs);
+    const byMagnitude = c.sortedSetBy((a, b) => Math.abs(a) - Math.abs(b), ...xs);
+    for (const s of [ascending, mixed, byMagnitude]) {
+      for (const x of xs) {
+        assert.ok(Object.is(c.get(s, s === byMagnitude ? -x : x, 'missing'), x));
+        assert.equal(c.get(s, x + 1, 'missing'), 'missing');
+      }
+      assert.equal(c.get(s, -0.5, 'missing'), 'missing');
+    }
+    assert.equal(c.get(mixed, null, 'missing'), null);
+    const maxima = ascending.treeMap$LKEY.bRoot$LKEY.k;
+    assert.equal(c.get(ascending, NaN), maxima[maxima.length >>> 1]);
+    assert.throws(() => c.get(c.sortedSet(...xs.map(String)), 1), /Cannot compare/);
+  }
   // Monotone insertions in either direction should leave completed
   // leaves with room to delete once without touching a sibling.
   for (const direction of [1, -1]) {
