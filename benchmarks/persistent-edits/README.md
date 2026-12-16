@@ -288,47 +288,57 @@ was added.
 ## Variadic vector appends (light-cljs-1268, 2026-12-16)
 
 On Node 26.12.1, Apple M3 Ultra (Virtual), macOS 15.7.3, compare
-`323eb2ad1` with the runtime in this change (release binary SHA-256 prefix
-`fe7379bf95352722`). Build each with `cargo build --locked --release --bin light-cljs`.
-Use `bb benchmarks/persistent-edits/run.bb --light BIN --cases vec-conj
---runs 5 --rounds 4 --startup-runs 9 --out PREFIX`. For this sweep, temporarily
-repeat the 3-item case with 1, 2, 12, 15, 16, 20 and 22 items at 100,000
-iterations each, keeping the four rotating 10-item inputs and appending
-`i` through `(+ i (dec n-items))`. Include the chain and transient at 16.
+`323eb2ad1` with `c3175694e` (release binary SHA-256 prefixes
+`9ea1e8fe5b719729` and `a5e2b5cfa4ad292e`). Build each with
+`cargo build --locked --release --bin light-cljs`. Use
+`bb benchmarks/persistent-edits/run.bb --light BIN --cases vec-conj
+--runs 5 --rounds 4 --startup-runs 9 --skip-shadow --out PREFIX`.
+Temporarily repeat the 3-item variadic with 1, 2, 12, 15, 16, 20 and 22
+items, using 100,000 iterations for all eight variadics. Keep the four
+rotating 10-item inputs and append `i` through `(+ i (dec n-items))`.
 The table gives median ns/op across processes and the observed range.
+The shadow column retains the medians from the earlier sweep with
+`--skip-shadow` omitted and chains and transients included at 16.
 
 | Items | Baseline | Candidate | shadow-cljs 3.5.3 |
 | ---: | ---: | ---: | ---: |
-| 1 | 30.5 (29–32) | 30.4 (30–44) | 31.9 |
-| 2 | 62.6 (61–65) | 62.6 (60–65) | 74.8 |
-| 3 | 61.7 (61–66) | 72.4 (72–73) | 233.3 |
-| 12 | 274.6 (268–284) | 277.5 (271–301) | 834.8 |
-| 15 | 344.7 (341–361) | 342.9 (340–358) | 1,080 |
-| 16 | 377.6 (371–380) | 306.0 (297–309) | 1,088 |
-| 20 | 497.3 (492–508) | 316.4 (315–321) | 1,396 |
-| 22 | 517.1 (511–525) | 325.0 (316–327) | 1,572 |
+| 1 | 25.4 (25–27) | 24.9 (25–26) | 31.9 |
+| 2 | 50.5 (49–52) | 50.3 (49–51) | 74.8 |
+| 3 | 70.6 (69–71) | 69.9 (69–71) | 233.3 |
+| 12 | 262.8 (261–268) | 259.6 (259–265) | 834.8 |
+| 15 | 344.1 (342–348) | 339.9 (339–345) | 1,080 |
+| 16 | 374.0 (370–377) | 297.5 (296–303) | 1,088 |
+| 20 | 498.4 (493–505) | 312.1 (307–312) | 1,396 |
+| 22 | 560.3 (555–566) | 320.3 (313–325) | 1,572 |
 
 The guard costs more than the copies on short tails with few new items.
-A direct V8 sweep with the guard enabled measured 288 ns for 12 items
-on a 10-item tail versus 252 ns for sequential dispatch. Start batching at
-16. Three items were slower in the mixed sweep. Repeating just the stock
-three-item chain, variadic and transient cases in five interleaved processes
-per build (six rounds) gave 67.1 (65–71) and 68.8 (67–73) ns for the variadic.
-At 16 items the candidate chain took 407 ns and the transient 105 ns.
-The variadic fell from 16 cells and 4,289 B/op to one cell and 512 B/op.
-Startup was 58.4 (58–62) and 59.0 (57–60) ms. The no-edits canary stayed
-at 18,692 bytes, 5,244 gzip and 4,723 Brotli.
+An earlier direct V8 sweep with the guard enabled measured 288 ns for 12
+items on a 10-item tail versus 252 ns for sequential dispatch. Batching
+starts at 16. At that point the variadic fell from 16 cells and 4,289 B/op
+to one cell and 512 B/op. Adding the chain and transient and running
+`--cases vec-conj-16` separately gave 320 ns for the variadic, 411 ns for
+the chain and 107 ns for the transient. Startup was 58.9 (57–61) and
+59.3 (57–61) ms. The no-edits canary stayed at 18,692 bytes, 5,244 gzip
+and 4,723 Brotli.
+
+The 8-item overflow variadic slowed from 237 to 257 ns in the full sweep.
+Repeating with `node run-light.mjs time 7 7
+vec-conj-8-chain,vec-conj-8-variadic,vec-conj-16-variadic 1` in five
+interleaved processes per build gave 251 (248–252) and 260 (254–263) ns
+for overflow. Both take eight sequential steps. The 16-item case took
+392 (384–413) and 297 (293–304) ns in that run.
 
 For `benchmarks/generated-project/generate.bb DIR --seed 42 --lines SIZE`,
 run `BIN release bench` in each project. The cumulative gzip -9n / Brotli
--q 11 deltas for the runtime change against the same baseline were +754 /
-+490 bytes at 50k lines, +705 / +1,027 for 55k with `--shape re-frame`
-(55,596 nonblank lines), and +726 / +188 at 200k. The largest increase
+-q 11 deltas for the runtime change against the same baseline were +881 /
++764 bytes at 50k lines, +829 / +768 for 55k with `--shape re-frame`
+(55,596 nonblank lines), and +858 / +732 at 200k. The largest increase
 was 0.39%. Both local Penpot ports failed on the baseline compiler.
 
 `bb benchmarks/edit-analysis/run.bb --baseline-bin BASE --light BIN
 --shapes large-no-match --sizes 2048,4096,8192 --runs 4 --jobs 1 --out PREFIX`
-classified all wall and preparation changes as noise. At 8192 the cold,
-warm and incremental medians were 421, 26 and 266 ms (IQR 7, 2 and 1 ms),
-preparation took 29, 0 and 28 ms, and peak RSS was 129, 49 and 125 MiB
-(within 0.3% of baseline). The change adds no compiler pass.
+flagged one noisy incremental result at 8192 (+24%, IQR 148 ms).
+Repeating with `--sizes 8192 --runs 8` gave cold, warm and incremental
+medians of 423, 25 and 276 ms (IQR 7, 0.1 and 6 ms), within 1% of
+baseline. Preparation took 29, 0 and 29 ms and peak RSS was 129, 49
+and 125 MiB (within 0.4% of baseline). The change adds no compiler pass.
