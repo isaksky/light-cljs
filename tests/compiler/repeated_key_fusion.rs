@@ -1123,7 +1123,8 @@ console.log(globalThis.edit(10));
     }
     let js = compile_advanced(body);
     assert!(!js.contains("rt$update("));
-    assert!(!js.contains("rt$inc") && !js.contains("rt$dec"));
+    assert_eq!(js.matches(r#"(rt$inc)["call"](null,"#).count(), 2);
+    assert_eq!(js.matches(r#"(rt$dec)["call"](null,"#).count(), 1);
     let driver = r#"
 console.log(globalThis.edit({valueOf() { console.log("coerce"); return 10; }}));
 console.log(globalThis.edit(9007199254740992));
@@ -1133,4 +1134,41 @@ try { globalThis.edit(2n); } catch (e) { console.log(e.name); }
         run_level_with_suffix(body, OptimizationLevel::Advanced, driver).trim(),
         "coerce\n11\n9007199254740992\nTypeError"
     );
+}
+
+#[test]
+fn repeated_increments_look_up_inherited_call_after_coercion() {
+    let source = r#"
+(set! (.-edit js/globalThis)
+  (fn [x] (-> {:a x} (update :a inc) (update :a inc))))
+(set! (.-observe js/globalThis) (fn [m] (:a m)))
+"#;
+    let driver = r#"
+const original = Function.prototype.call;
+let result;
+try {
+  result = globalThis.edit({valueOf() {
+    Function.prototype.call = function(_, old) {
+      // Leave unrelated runtime calls (e.g. seq on a map) alone.
+      if (typeof old === "number") return old + 100;
+      return Reflect.apply(original, this, arguments);
+    };
+    return 10;
+  }});
+} finally {
+  Function.prototype.call = original;
+}
+console.log(globalThis.observe(result));
+"#;
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        assert_eq!(
+            run_level_with_suffix(source, level, driver).trim(),
+            "111",
+            "{level:?}"
+        );
+    }
 }
