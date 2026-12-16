@@ -9501,8 +9501,7 @@
   }
 
   //@unit rotateLeft
-  // ClojureScript's public Murmur3 collection/name hashes. Number hashes
-  // follow the JavaScript Number profile, including signed zero and nonfinite values.
+  // Murmur3 helpers for collection and named-value hashes.
   function rotateLeft(value, distance) { return (value << distance) | (value >>> (32 - distance)); }
   //@unit mixK1 requires: rotateLeft
   function mixK1(value) { return Math.imul(rotateLeft(Math.imul(value, 0xcc9e2d51), 15), 0x1b873593); }
@@ -9524,12 +9523,12 @@
     if (value.length & 1) h ^= mixK1(value.charCodeAt(value.length - 1));
     return fmix(h, value.length * 2);
   }
-  //@unit hashNamed requires: hashChars, stringHash
+  //@unit hashCombine
+  const hashCombine = (seed, valueHash) =>
+    seed ^ (valueHash + 0x9e3779b9 + (seed << 6) + (seed >> 2));
+  //@unit hashNamed requires: hashChars, hashCombine, stringHash
   // The hash of a keyword's or symbol's fields (`namedOf`).
-  function hashNamed(value) {
-    const seed = hashChars(value.name$LKEY);
-    return seed ^ (stringHash(value.ns$LKEY) + 0x9e3779b9 + (seed << 6) + (seed >> 2));
-  }
+  const hashNamed = value => hashCombine(hashChars(value.name$LKEY), stringHash(value.ns$LKEY));
   //@unit hashDouble
   function hashDouble(value) {
     const buffer = new ArrayBuffer(8), view = new DataView(buffer);
@@ -18788,8 +18787,8 @@
   //@ ExceptionInfo, exData, exInfo, exMessage, ffirst, filter, filterv, find, findNs, findProtocol,
   //@ first, firstProtocol, flatten, float, floats, flushWriter, Fn, fnext, fnil, force,
   //@ frequencies, gensym, get, getGlobalHierarchy, getIn, getMethodProtocol, getValidator, greater,
-  //@ greaterEqual, groupBy, haltWhen, hash, HashCollisionNode, hashDouble, hashMap, HashMapIter,
-  //@ HashMapLite, hashOrderedColl, hashProtocol, hashSet, HashSetIter, hashUnorderedColl,
+  //@ greaterEqual, groupBy, haltWhen, hash, HashCollisionNode, hashCombine, hashDouble, hashMap,
+  //@ HashMapIter, HashMapLite, hashOrderedColl, hashProtocol, hashSet, HashSetIter, hashUnorderedColl,
   //@ hostRandInt, hostRandNth, hostRandomUuid, hostShuffle, IAssociative, IAtom, IChunk,
   //@ IChunkedNext, IChunkedSeq, ICloneable, ICollection, IComparable, ICounted, identical,
   //@ identity, IDeref, IDerefWithTimeout, IDrop, IEditableCollection, IEmptyableCollection,
@@ -18815,8 +18814,8 @@
   //@ kvReduceProtocol, last, LazySeq, less, lessEqual, list, listStar, ListValue, loadFile, long,
   //@ longArray, longs, lookupProtocol, macroexpand, macroexpand1, macroReaderFunction, makeArray,
   //@ makeHierarchy, mapcat, MapEntryType, mapIndexed, mapSeq, mapv, max, maxKey, memoize, merge,
-  //@ mergeWith, meta, metaProtocol, methods, min, minKey, mkBoundFn, mod, MultiFn, MultiFnFactory,
-  //@ multiply, munge, mungeStr, name, nameProtocol, Namespace, namespace, NamespaceFactory,
+  //@ mergeWith, meta, metaProtocol, methods, min, minKey, mixCollectionHash, mkBoundFn, mod, MultiFn,
+  //@ MultiFnFactory, multiply, munge, mungeStr, name, nameProtocol, Namespace, namespace, NamespaceFactory,
   //@ namespaceProtocol, NeverEquiv, newline, next, nextProtocol, nfirst, nnext, NodeSeqType, not,
   //@ notAny, notEmpty, notEqual, notEvery, notifyWatches, nsName, nth, nthnext, nthProtocol,
   //@ nthrest, numericEqual, objectArray, ObjMap, ObjMapIterator, out, parents, parseBoolean,
@@ -18927,7 +18926,8 @@
     IIterable, reduceKv, subvec, equivMap, SeqIter, RangedIterator, seqIter, rangedIterator,
     reduceProtocol, kvReduceProtocol, assocProtocol, assocNProtocol, dissocProtocol, conjProtocol,
     emptyProtocol, disjoinProtocol, peekProtocol, popProtocol, rseqProtocol, compareProtocol,
-    iteratorProtocol, hashOrderedColl, hashUnorderedColl, hashDouble, stringHash, rotateLeft, imul,
+    iteratorProtocol, hashOrderedColl, hashUnorderedColl, hashCombine, mixCollectionHash,
+    hashDouble, stringHash, rotateLeft, imul,
     compare: compareKeys, INamed, nameProtocol, namespaceProtocol, IHash, IEquiv, hashProtocol,
     equivProtocol, type, Fn, IList, IFn, ISeqable, ISeq, INext, ICounted, IIndexed, ILookup,
     ISequential, IAssociative, seqProtocol, firstProtocol, restProtocol, nextProtocol,
