@@ -1,0 +1,134 @@
+"use strict";
+
+// Run the same seven-item calls against the IMeta-off Node runtime and the
+// compiler's readable :advanced slice. Count cells because some invalid public
+// counts give identical final storage even if a guard is accidentally removed.
+module.exports = function checkVectorConjGuards(make, batch, step, probe) {
+  const assert = require('node:assert/strict');
+  const proto = Object.getPrototypeOf(make(2, [1, 2]));
+  const key = 'cljs$core$ICollection$_conj$arity$2$LKEY';
+  const desc = Object.getOwnPropertyDescriptor(proto, key);
+  const method = desc.value;
+  const steps = v => {
+    for (let x = 3; x <= 9; x++) v = step(v, x);
+    return v;
+  };
+
+  // Compare storage directly. Traversing a synthetic two-billion-item vector
+  // would require building an entire trie just to check a tail append.
+  function check(label, setup, cells = 7, entries = 1) {
+    function run(append) {
+      const log = [];
+      const v = setup(log);
+      probe.cells = probe.many = probe.batch = 0;
+      const r = append(v);
+      assert.equal(probe.many, append === batch ? 1 : 0, label + ' conjMany');
+      assert.equal(probe.batch, append === batch ? entries : 0, label + ' vecConjBatch');
+      assert.equal(probe.cells, append === batch ? cells : 7, label + ' VectorCells');
+      return [r.cnt$LKEY, r.shift$LKEY, Array.from(r.tail$LKEY), log];
+    }
+    assert.deepEqual(run(batch), run(steps), label);
+  }
+
+  const pair = () => make(2, [1, 2]);
+  check('ordinary', pair, 1);
+  check('tail length differs from offset', () => make(2, [1]));
+  // At 0x7fffffe0 the tail is full, so use the next count to isolate the limit.
+  check('large matching count', () => make(0x7fffffe1, [1]));
+  check('fractional count', () => make(1.5, [1]));
+  check('coercible count', log => make({valueOf() { log.push('count'); return 2; }}, [1, 2]));
+  for (const n of [26, 32]) {
+    check('overflow at ' + n, () => make(n, Array.from({length: n}, (_, i) => i)));
+  }
+  check('caller tail', log => {
+    const tail = [1, 2];
+    Object.defineProperty(tail, 0, {get() { log.push('read'); return 1; }});
+    return make(2, tail);
+  }, 1);
+  check('metadata replaces tail', log => {
+    const v = pair();
+    return Object.defineProperty(v, 'meta$LKEY', {get() {
+      log.push('meta');
+      v.tail$LKEY = [10, 20];
+      return null;
+    }});
+  }, 1);
+
+  const parent = Object.getPrototypeOf(proto);
+  try {
+    // Searching this new parent for fields would itself be observable.
+    Object.setPrototypeOf(proto, new Proxy(parent, {
+      has() { throw Error('unexpected prototype search'); }
+    }));
+    check('changed vector prototype parent', pair);
+  } finally {
+    Object.setPrototypeOf(proto, parent);
+  }
+
+  const fnParent = Object.getPrototypeOf(method);
+  try {
+    check('inherited method.call', log => {
+      Object.setPrototypeOf(method, Object.create(fnParent, {
+        call: {get() { log.push('call'); return fnParent.call; }}
+      }));
+      return pair();
+    });
+  } finally {
+    Object.setPrototypeOf(method, fnParent);
+  }
+
+  try {
+    check('prototype sub getter', log => {
+      Object.defineProperty(proto, 'sub$LKEY', {configurable: true,
+        get() { log.push(this.cnt$LKEY); return undefined; }});
+      return pair();
+    });
+  } finally {
+    delete proto.sub$LKEY;
+  }
+
+  try {
+    check('metadata installs method getter', log => {
+      Object.defineProperty(proto, key, desc);
+      return Object.defineProperty(pair(), 'meta$LKEY', {get() {
+        Object.defineProperty(proto, key, {configurable: true,
+          get() { log.push(this.cnt$LKEY); return method; }});
+        return null;
+      }});
+    });
+  } finally {
+    Object.defineProperty(proto, key, desc);
+  }
+
+  // An own builtin on the input reaches the descriptor guard. Without it the
+  // setter-only method is already absent on the first dispatch.
+  try {
+    Object.defineProperty(proto, key, {configurable: true, set() {}});
+    for (const own of [false, true]) {
+      const v = pair();
+      if (own) Object.defineProperty(v, key, desc);
+      // A sliced build may omit the protocol fallback of the full runtime.
+      const observe = append => {
+        probe.cells = 0;
+        let r;
+        try { r = append(v); }
+        catch (e) { return [probe.cells, e.name, e.message]; }
+        return [probe.cells, r.cnt$LKEY, Array.from(r.tail$LKEY)];
+      };
+      probe.many = probe.batch = 0;
+      assert.deepEqual(observe(batch), observe(steps), 'setter-only method');
+      assert.equal(probe.many, 1);
+      assert.equal(probe.batch, own ? 1 : 0);
+    }
+  } finally {
+    Object.defineProperty(proto, key, desc);
+  }
+
+  const {proxy, revoke} = Proxy.revocable(pair(), {});
+  revoke();
+  probe.many = probe.batch = 0;
+  assert.throws(() => batch(proxy), {name: 'TypeError'});
+  assert.throws(() => steps(proxy), {name: 'TypeError'});
+  assert.equal(probe.many, 1);
+  assert.equal(probe.batch, 0);
+};

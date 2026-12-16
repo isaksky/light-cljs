@@ -4883,6 +4883,45 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
 }
 
 #[test]
+fn variadic_vector_conj_imeta_off_batch_guards() {
+    use light_cljs::runtime_key::RuntimeKey;
+
+    let source = r#"
+(js/checkVectorConjGuards
+  (fn [n tail] (->PersistentVector nil n 5 nil tail nil))
+  (fn [v] (conj v 3 4 5 6 7 8 9))
+  ;; Pass conj itself so the oracle takes conj2, just like conjRest.
+  conj
+  js/globalThis)
+"#;
+    let mut host = MacroHost::new();
+    let forms = parse(source).unwrap();
+    let program = analyze_with_macros(source, &forms, &mut host).unwrap();
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    let js = prepare_application(&program, opts).emit_js();
+    let checks = RuntimeKey::written(&js)
+        .unwrap()
+        .apply(include_str!("../support/vector_conj_guards.js"));
+    let instrumented = js
+        .replace(
+            "function VectorCell(meta, cnt, shift, root, tail, hash) {",
+            "function VectorCell(meta, cnt, shift, root, tail, hash) { globalThis.cells++;",
+        )
+        .replace(
+            "function conjMany(c, x, args) {",
+            "function conjMany(c, x, args) { globalThis.many++;",
+        )
+        .replace(
+            "(c, x, args, fn, key) => {",
+            "(c, x, args, fn, key) => { globalThis.batch++;",
+        );
+    execute(&format!(
+        "{checks}\nglobalThis.checkVectorConjGuards = module.exports;\n{instrumented};"
+    ));
+}
+
+#[test]
 fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
     use light_cljs::runtime_manifest::RuntimeManifest;
 

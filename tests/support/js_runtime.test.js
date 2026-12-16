@@ -7576,6 +7576,20 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Omit the full runtime’s escaped protocol initializers as in an advanced slice.
   const slicedSrc = instrumentedSrc.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;', '');
   assert.notEqual(slicedSrc, instrumentedSrc);
+  {
+    const probe = {};
+    const src = slicedSrc
+      .replace('function conjMany(c, x, args) {', '$& globalThis.many++;')
+      .replace('(c, x, args, fn, key) => {', '$& globalThis.batch++;');
+    const {core: c} = vm.runInNewContext(src, Object.assign(probe, {
+      __vecCellCount() { probe.cells++; },
+    }));
+    require('./vector_conj_guards')(
+      (n, tail) => c.PersistentVector(null, n, 5, null, tail, null),
+      v => c.conj(v, 3, 4, 5, 6, 7, 8, 9),
+      (v, x) => c.conj(v, x),
+      probe);
+  }
   for (const imetaOff of [false, true]) {
     let vecCells = 0, tailArrays = 0, slices = 0, active = false;
     const realm = vm.createContext({
