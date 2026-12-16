@@ -3630,9 +3630,9 @@
   function conj(coll, item) {
     const n = arguments.length;
     if (n === 2) return conj2(coll, item);
-    // On V8, checking for interceptors pays for itself from 16 items.
-    // Larger than 32 cannot fit. The first argument is the collection.
-    if (n >= 17 && n <= 33 && slotFirst.on && !hostExt.imeta.on && kindHooks.vecConjBatch)
+    // Seven items amortize the dispatch checks even on an empty tail.
+    // More than 32 never fit. The collection is the first argument.
+    if (n >= 8 && n <= 33 && slotFirst.on && !hostExt.imeta.on && kindHooks.vecConjBatch)
       return conjMany(coll, item, arguments);
     return conjOf.apply(null, arguments);
   }
@@ -6697,68 +6697,36 @@
   //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conj
   //@ requires: conjRest, hostExt, kindHooks, slotFirst, VectorCell, vectorPrototype,
   //@ vectorPushFull, vectorTailOffset, viewTrie
-  // A wrapper (even a Proxy) installed before startup must see every call.
-  // Only enable the shortcut for the named V8 intrinsics. An unfamiliar
-  // function rendering or an accessor leaves the ordinary loop in charge.
-  // Capture guard operations too. Even the last tail read can replace them.
-  kindHooks.vecConjBatch = (() => {
-    const g = globalThis, fp = Function.prototype, op = Object.prototype;
-    const nativeFn = (f, key) => typeof f === "function" && fp.toString.apply(f) === "function " + key + "() { [native code] }" && f;
-    let descriptor;
-    try {
-      descriptor = nativeFn(Object.getOwnPropertyDescriptor, "getOwnPropertyDescriptor");
-      if (!descriptor || !nativeFn(fp.apply, "apply") || !nativeFn(fp.toString, "toString")) return null;
-    } catch { return null; }
-    const intrinsic = (p, key) => nativeFn(descriptor(p, key)?.value, key);
-    const callVector = intrinsic(fp, "call"), arrayVector = intrinsic(g, "Array");
-    const getter = intrinsic(op, "__lookupGetter__"), bind = intrinsic(fp, "bind");
-    const proto = intrinsic(Object, "getPrototypeOf"), own = intrinsic(Object, "hasOwn"), invoke = intrinsic(Reflect, "apply");
-    if (!callVector || !arrayVector || !getter || !bind || !proto || !own || !invoke) return null;
-    const get = invoke(bind, callVector, [getter]), ap = arrayVector.prototype;
-    return (c, x, args, fn, k) => {
-      const call = fn.call;
-      if (call !== callVector || !slotFirst.on || hostExt.imeta.on)
-        return conjRest(invoke(call, fn, [c, c, x]), args);
-      // Perform exactly the first append's reads, including all Proxy traps.
-      const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c;
-      const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY, off = cnt - vectorTailOffset(cnt);
-      if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, tail, x), args);
-      const l = tail.length, d = args.length - 1, p = VectorCell.prototype;
-      let fit = typeof cnt === "number" && (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && l + d <= 32
-        && !get(g, "Array") && Array === arrayVector;
-      const a = new Array(fit ? l + d : l + 1);
-      for (let i = 0; i < l; i++) {
-        const value = tail[i];
-        // A tail getter can install an indexed setter that retains this array.
-        // Restore the first append’s length before that setter can see it.
-        if (fit && (proto(ap) !== op || i in ap)) {
-          fit = false;
-          a.length = l + 1;
-        }
-        a[i] = value;
-      }
-      // Nothing may intercept construction or the remaining dispatches.
-      if (fit && slotFirst.on && !hostExt.imeta.on
-        && !get(g, "Array") && Array === arrayVector && proto(ap) === op
-        && proto(p) === vectorPrototype
-        && !("sub$LKEY" in p) && !("meta$LKEY" in p) && !("cnt$LKEY" in p)
-        && !("shift$LKEY" in p) && !("root$LKEY" in p) && !("tail$LKEY" in p) && !("hash$LKEY" in p)
-        && !get(p, "cljs$lang$kind$$LKEY") && p.cljs$lang$kind$$LKEY !== undefined
-        && !get(p, k) && p[k] === fn
-        && proto(fn) === fp && own(fp, "call")
-        && !get(fn, "call") && fn.call === callVector) {
-        let i = 0;
-        while (i < l + d && !(i in ap)) i++;
-        if (i === l + d) {
-          for (let j = 0; j < d; j++) a[l + j] = args[j + 1];
-          return new VectorCell(meta, cnt + d, shift, root, a, null);
-        }
-      }
-      if (fit) a.length = l + 1;
-      a[l] = x;
-      return conjRest(new VectorCell(meta, cnt + 1, shift, root, a, null), args);
-    };
-  })();
+  // Read the first method, metadata and storage exactly as conj2 does.
+  // A getter may change subsequent dispatch, even on the last tail read.
+  kindHooks.vecConjBatch = (p => (c, x, args, fn, key) => {
+    const call = fn.call;
+    if (call !== Function.prototype.call || !slotFirst.on || hostExt.imeta.on)
+      return conjRest(Reflect.apply(call, fn, [c, c, x]), args);
+    const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c;
+    const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY;
+    const off = cnt - vectorTailOffset(cnt);
+    if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, tail, x), args);
+    const l = tail.length, d = args.length - 1;
+    const fit = typeof cnt === "number" && (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && l + d <= 32;
+    const a = new Array(fit ? l + d : l + 1);
+    for (let i = 0; i < l; i++) a[i] = tail[i];
+    // Only inspect the original prototype. Setters could expose a partial
+    // result or change its method, and even a getter returning fn must run.
+    if (fit && slotFirst.on && !hostExt.imeta.on
+      && VectorCell.prototype === p && Object.getPrototypeOf(p) === vectorPrototype
+      && !("sub$LKEY" in p || "meta$LKEY" in p || "cnt$LKEY" in p || "shift$LKEY" in p
+        || "root$LKEY" in p || "tail$LKEY" in p || "hash$LKEY" in p)
+      && Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 1
+      && Object.getOwnPropertyDescriptor(p, key)?.value === fn
+      && Object.getPrototypeOf(fn) === Function.prototype && !Object.hasOwn(fn, "call")) {
+      for (let j = 0; j < d; j++) a[l + j] = args[j + 1];
+      return new VectorCell(meta, cnt + d, shift, root, a, null);
+    }
+    if (fit) a.length = l + 1;
+    a[l] = x;
+    return conjRest(new VectorCell(meta, cnt + 1, shift, root, a, null), args);
+  })(VectorCell.prototype);
   //@unit PersistentVectorValue.assoc effect: PersistentVectorValue when: assoc, assocOf, assocSite,
   //@ hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, makeVector, outOfBounds,
   //@ PersistentVectorValue, vectorAssoc, vectorConj, preservedMeta
