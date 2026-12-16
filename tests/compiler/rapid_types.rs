@@ -290,6 +290,7 @@ fn runtime_names_in_javascript_global_paths_and_strings_keep_their_units() {
 fn reachable_methods_follow_construction_inside_methods_to_a_least_fixed_point() {
     // A's method makes a B and B's method an A, but nothing makes either.
     let source = "(defprotocol P (m [x]))
+         (declare B)
          (deftype A [] P (m [_] (str \"A-METHOD\" (m (B.)))))
          (deftype B [] P (m [_] (str \"B-METHOD\" (m (A.)))))
          (deftype C [] P (m [_] \"C-METHOD\"))
@@ -302,6 +303,7 @@ fn reachable_methods_follow_construction_inside_methods_to_a_least_fixed_point()
     // Once one is made, the other's method can run as well; a method nothing
     // calls stays out of both.
     let source = "(defprotocol P (m [x n]) (unused [x]))
+         (declare B)
          (deftype A [] P (m [_ n] (if (pos? n) (m (B.) (dec n)) \"A-DONE\")) (unused [_] \"A-UNUSED\"))
          (deftype B [] P (m [_ n] (if (pos? n) (m (A.) (dec n)) \"B-DONE\")) (unused [_] \"B-UNUSED\"))
          (m (A.) 3)";
