@@ -4773,6 +4773,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
     );
     for forbidden in [
         "conj",
+        "conj2",
         "conjOf",
         "PersistentVectorValue.conj",
         "PersistentVectorValue.conjBatch",
@@ -4790,6 +4791,8 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
              (js/console.log (count (conj v 4))))"#,
     );
     assert!(single_conj_units.contains(&"PersistentVectorValue.conj"));
+    assert!(single_conj_units.contains(&"conj2"));
+    assert!(!single_conj_units.contains(&"conj"));
     assert!(!single_conj_units.contains(&"batchSlot"));
     assert!(
         !single_conj_units.contains(&"PersistentVectorValue.conjBatch"),
@@ -4898,22 +4901,32 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
 #[test]
 fn variadic_vector_conj_imeta_off_batch_guards() {
     use light_cljs::runtime_key::RuntimeKey;
+    use light_cljs::runtime_manifest::RuntimeManifest;
 
     let source = r#"
 (js/checkVectorConjGuards
   (fn [n tail] (->PersistentVector nil n 5 nil tail nil))
   (fn [] (pop (subvec [0 1 2 3] 1 4)))
   (fn [v] (conj v 3 4 5 6 7 8 9))
-  ;; Pass conj itself so the oracle takes conj2, just like conjRest.
   conj
-  js/globalThis)
+  js/globalThis
+  (fn [v x] (conj v x)))
 "#;
     let mut host = MacroHost::new();
     let forms = parse(source).unwrap();
     let program = analyze_with_macros(source, &forms, &mut host).unwrap();
     let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
     opts.pseudo_names = true;
-    let js = prepare_application(&program, opts).emit_js();
+    let prepared = prepare_application(&program, opts);
+    let manifest = RuntimeManifest::embedded();
+    for unit in &prepared.retention().units {
+        let name = manifest.unit(unit.unit).name;
+        assert!(
+            !matches!(name, "slotWrites" | "hostExt.core" | "hostExtEscaped"),
+            "{name}"
+        );
+    }
+    let js = prepared.emit_js();
     let checks = RuntimeKey::written(&js)
         .unwrap()
         .apply(include_str!("../support/vector_conj_guards.js"));

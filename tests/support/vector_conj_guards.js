@@ -3,16 +3,19 @@
 // Run the same seven-item calls against the IMeta-off Node runtime and the
 // compiler's readable :advanced slice. Count cells because some invalid public
 // counts give identical final storage even if a guard is accidentally removed.
-module.exports = function checkVectorConjGuards(make, view, batch, step, probe) {
+module.exports = function checkVectorConjGuards(make, view, batch, step, probe, direct) {
   const assert = require('node:assert/strict');
   const proto = Object.getPrototypeOf(make(2, [1, 2]));
   const key = 'cljs$core$ICollection$_conj$arity$2$LKEY';
   const desc = Object.getOwnPropertyDescriptor(proto, key);
   const method = desc.value;
-  const steps = v => {
-    for (let x = 3; x <= 9; x++) v = step(v, x);
+  const repeat = append => v => {
+    for (let x = 3; x <= 9; x++) v = append(v, x);
     return v;
   };
+  const steps = repeat(step);
+  const appends = [batch];
+  if (direct) appends.push(repeat(direct));
 
   // Compare storage directly. Traversing a synthetic two-billion-item vector
   // would require building an entire trie just to check a tail append.
@@ -25,9 +28,11 @@ module.exports = function checkVectorConjGuards(make, view, batch, step, probe) 
       assert.equal(probe.many, append === batch ? 1 : 0, label + ' conjMany');
       assert.equal(probe.batch, append === batch ? entries : 0, label + ' vecConjBatch');
       assert.equal(probe.cells, append === batch ? cells : 7, label + ' VectorCells');
-      return [r.cnt$LKEY, r.shift$LKEY, Array.from(r.tail$LKEY), log.slice()];
+      return {count: r.cnt$LKEY, shift: r.shift$LKEY, tail: Array.from(r.tail$LKEY), log: log.slice()};
     }
-    assert.deepEqual(run(batch), run(steps), label);
+    const expected = run(steps);
+    for (const append of appends) assert.deepEqual(run(append), expected, label);
+    return expected;
   }
 
   const pair = () => make(2, [1, 2]);
@@ -80,12 +85,13 @@ module.exports = function checkVectorConjGuards(make, view, batch, step, probe) 
 
   const fnParent = Object.getPrototypeOf(method);
   try {
-    check('inherited method.call', log => {
+    const inherited = check('inherited method.call', log => {
       Object.setPrototypeOf(method, Object.create(fnParent, {
         call: {get() { log.push('call'); return fnParent.call; }}
       }));
       return pair();
     });
+    assert.deepEqual(inherited.log, Array(7).fill('call'));
   } finally {
     Object.setPrototypeOf(method, fnParent);
   }
@@ -96,13 +102,32 @@ module.exports = function checkVectorConjGuards(make, view, batch, step, probe) 
         get() { log.push('call'); return fnParent.call; }});
       return pair();
     });
-    check('custom method.call', log => {
+    const custom = check('custom method.call', log => {
       Object.defineProperty(method, 'call', {configurable: true, value(receiver, self, x) {
+        assert.equal(this, method);
+        assert.equal(receiver, self);
         log.push(x);
-        return Reflect.apply(method, receiver, [self, x]);
+        return Reflect.apply(method, receiver, [self, -x]);
       }});
       return pair();
     });
+    assert.deepEqual(custom.tail, [1, 2, -3, -4, -5, -6, -7, -8, -9]);
+    assert.deepEqual(custom.log, [3, 4, 5, 6, 7, 8, 9]);
+
+    const failure = Error('third call');
+    for (const append of [steps, ...appends]) {
+      const seen = [];
+      Object.defineProperty(method, 'call', {configurable: true, get() {
+        seen.push('get');
+        if (seen.length === 5) throw failure;
+        return function(receiver, self, x) {
+          seen.push(x);
+          return Reflect.apply(method, receiver, [self, x]);
+        };
+      }});
+      assert.throws(() => append(pair()), e => e === failure);
+      assert.deepEqual(seen, ['get', 3, 'get', 4, 'get']);
+    }
   } finally {
     delete method.call;
   }
