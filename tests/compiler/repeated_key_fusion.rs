@@ -1067,3 +1067,35 @@ fn repeated_assocs_evaluate_even_overwritten_values() {
     assert_eq!(js.matches("rt$arrayMapOfLiteral(").count(), 1);
     assert_eq!(execute(&format!("{js};")).trim(), "2\n3\n3");
 }
+
+#[test]
+fn explicit_core_call_dispatch_survives_overwrites_and_promotion() {
+    let source = r#"
+(defn edit [x]
+  (-> {:a x :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8}
+      (update :a inc)
+      (update :a inc)
+      (assoc :a 99 :ninth 9)
+      (dissoc :ninth)))
+(js/Object.defineProperty inc "call"
+  #js {:configurable true
+       :value (fn [_ x] (js/console.log x) (+ x 5))})
+(try
+  (let [result (edit 10)]
+    (js/console.log (:a result) (instance? PersistentHashMap result)))
+  (finally (js-delete inc "call")))
+"#;
+    let js = compile_advanced(source);
+    assert!(!js.contains("rt$update("));
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        assert_eq!(
+            run_level(source, level).trim(),
+            "10\n15\n99 true",
+            "{level:?}"
+        );
+    }
+}
