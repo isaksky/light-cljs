@@ -59,6 +59,35 @@ fn warning_mode_retains_strict_default_and_reports_before_later_failure() {
 }
 
 #[test]
+fn warnings_flag_emits_named_type_methods_with_forward_vars() {
+    let source = "(deftype T [x] ICounted (-count [_] (later x)))\n\
+                  (defprotocol P (f [this]))\n\
+                  (defrecord R [x] P (f [_] ((fn [] (later x)))))\n\
+                  (defn later [x] (inc x))\n\
+                  (js/console.log (count (->T 1)) (f (->R 2)))";
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["debug", "compile", "--warnings", "-e", source])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let starts = source.match_indices("(later ").map(|(start, _)| start + 1);
+    let expected: String = starts
+        .zip([(1, 38), (3, 36)])
+        .map(|(start, (line, column))| {
+            format!(
+                "WARNING: <text>.cljc:{line}:{column}: Use of undeclared Var cljs.user/later \
+                 [undeclared-var] (bytes {start}..{})\n",
+                start + "later".len()
+            )
+        })
+        .collect();
+    assert_eq!(stderr, expected);
+    let js = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(crate::canonical_json::node_stdout(&js), "2 3\n");
+}
+
+#[test]
 fn arithmetic_types_join_loop_recur_and_exclude_nonreturning_throw_paths() {
     assert_eq!(
         messages("(loop [x \"a\"] (if (identical? \"a\" x) (recur true) (+ 3 x)))"),

@@ -909,6 +909,31 @@ fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {
 }
 
 #[cfg(light_v8)]
+#[test]
+fn warning_mode_session_runs_named_type_methods_with_forward_vars() {
+    let input = "(deftype T [x] ICounted (-count [_] (later x)))\n\
+                 (defprotocol P (f [this]))\n\
+                 (defrecord R [x] P (f [_] ((fn [] (later x)))))\n\
+                 (defn later [x] (inc x))\n\
+                 [(count (->T 1)) (f (->R 2))]\n";
+    let output = run(&["repl", "--warnings"], input);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .ends_with("[2 3]\n")
+    );
+    assert_eq!(
+        stderr,
+        "WARNING: <stdin>.cljc:1:38: Use of undeclared Var cljs.user/later [undeclared-var] \
+         (bytes 37..42)\n\
+         WARNING: <stdin>.cljc:3:36: Use of undeclared Var cljs.user/later [undeclared-var] \
+         (bytes 35..40)\n"
+    );
+}
+
+#[cfg(light_v8)]
 /// The files of examples/dev load through `require` in `repl`, with every
 /// clause of their `ns` forms, and reload: a `require :reload` of
 /// `app.view` and a `[app.state :reload true]` keep the `defonce` state.

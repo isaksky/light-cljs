@@ -7,6 +7,25 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn named_type_methods_resolve_fields_parameters_factories_and_namespace_vars() {
+    assert_eq!(
+        run("(defprotocol P (copy-with [this n]))
+             (def offset 2)
+             (declare adjust)
+             (let [offset 100]
+               (deftype T [x] P
+                 (copy-with [_ n] ((fn [] (->T (adjust (+ x n offset)))))))
+               (defrecord R [x] P
+                 (copy-with [_ n]
+                   (map->R {:x (.-x (->R (adjust (+ x n offset))))}))))
+             (defn adjust [x] (* x 2))
+             (array (.-x (copy-with (->T 3) 4))
+                    (:x (copy-with (->R 5) 6)))"),
+        "[18,26]\n"
+    );
+}
+
+#[test]
 fn record_updates_preserve_fields_and_drop_nominal_type_only_on_field_dissociation() {
     assert_eq!(
         run(

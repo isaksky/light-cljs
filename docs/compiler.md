@@ -2045,13 +2045,15 @@ the text as written, by the default's kind. A define that names no
 is listed by `PreparedApplication::rejected_defines()` in the API, which
 ignores it.
 
-Resolution is source ordered: a definition is visible to its own initializer
-and later analyzed forms. The default API rejects undeclared/forward references,
-including inside functions and unselected branches. The warning API (`--warnings`)
-reproduces the standard compiler's warn-and-emit behavior for these forms. An
-explicit preceding `(def name)` or `declare` permits a later assignment to that
-identity. No namespace/global state survives across separate calls to `compile`
-or `compile_namespace`.
+Resolution follows source order. A definition is visible to its own initializer
+and later analyzed forms. Strict analysis rejects undeclared Vars at their use,
+including inside functions, unselected branches, and `deftype` and `defrecord`
+methods. Those methods can use their fields and parameters, their type's generated
+factories, and visible namespace Vars. Named types isolate their methods from
+enclosing lexical bindings. A preceding `(def name)` or `declare` permits a
+forward reference. Warning mode (`--warnings`) reports
+undeclared Vars and still emits JavaScript. No namespace or global state survives
+across separate calls to `compile` or `compile_namespace`.
 
 ### Dynamic binding and Vars
 
