@@ -301,6 +301,58 @@ fn unresolved_bare_names_remain_strict_while_dotted_host_paths_resolve() {
 }
 
 #[test]
+fn strict_named_type_methods_reject_unresolved_symbols_at_their_use() {
+    for (before, name, after) in [
+        (
+            "(deftype T [x] ICounted (-count [_] (",
+            "no-such-fn",
+            " x)))",
+        ),
+        (
+            "(deftype T [x] ICounted (-count [_] ((fn [] (",
+            "later",
+            " x))))) (defn later [x] x)",
+        ),
+        (
+            "(defprotocol P (f [this])) (defrecord R [x] P (f [_] (",
+            "later",
+            " x))) (defn later [x] x)",
+        ),
+        (
+            "(defprotocol P (f [this])) (defrecord R [λ] P (f [_] ((fn [] (",
+            "no-such-fn",
+            " λ)))))",
+        ),
+        (
+            "(let [outer 1] (deftype T [] Object (f [_] ",
+            "outer",
+            ")))",
+        ),
+        (
+            "(let [outer 1] (defrecord R [] Object (f [_] (fn [] ",
+            "outer",
+            "))))",
+        ),
+    ] {
+        let source = format!("{before}{name}{after}");
+        let Err(error) = analyze(&source, &parse(&source).unwrap()) else {
+            panic!("expected an unresolved symbol in {source}");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unresolved symbol: {name}")),
+            "{source}: {error}"
+        );
+        assert_eq!(
+            error.span,
+            before.len()..before.len() + name.len(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn invalid_special_forms_have_source_diagnostics() {
     for source in [
         "(if)",

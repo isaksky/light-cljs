@@ -18,8 +18,8 @@ fn original_closure_and_ownership_controls() {
     .unwrap();
     for reuse in [false, true] {
         for (name, source, rejection) in [
-            ("original-complete", format!("(ns user)\n(defmacro upstream [] (list 'quote (do {ORIGINAL})))\n(defn run [] (upstream))\n"), Some("unavailable definition: user/kept")),
-            ("original-split", format!("(ns user)\n{}(defmacro upstream [] (list 'quote ((p (->R 2)))))\n(defn run [] (upstream))\n", ORIGINAL.strip_suffix("((p (->R 2)))").unwrap()), Some("unavailable definition: user/->R")),
+            ("original-complete", format!("(ns user)\n(defmacro upstream [] (list 'quote (do {ORIGINAL})))\n(defn run [] (upstream))\n"), Some("unresolved symbol: kept")),
+            ("original-split", format!("(ns user)\n{}(defmacro upstream [] (list 'quote ((p (->R 2)))))\n(defn run [] (upstream))\n", ORIGINAL.strip_suffix("((p (->R 2)))").unwrap()), Some("unresolved symbol: kept")),
             ("ordinary-declared-missing", "(ns user)\n(declare absent) (defmacro upstream [] absent) (defn run [] (upstream))\n".to_string(), Some("unavailable definition: user/absent")),
             // This is a distinct source/setup control, never a substitute original adapter.
             ("explicit-global-control", format!("(ns user)\n(def kept [99])\n(defmacro upstream [] (list 'quote (do {ORIGINAL})))\n(defn run [] (upstream))\n"), None),

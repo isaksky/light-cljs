@@ -8190,7 +8190,7 @@ impl Analyzer<'_> {
             "undeclared-var",
             format!("Use of undeclared Var {namespace}/{symbol}"),
         );
-        if self.options.warning_mode || self.type_fields.is_some() {
+        if self.options.warning_mode {
             let global = self.reserve_global(&namespace, &symbol, id);
             Ok(ExprKind::Global(global))
         } else {
