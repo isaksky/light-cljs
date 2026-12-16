@@ -7193,18 +7193,21 @@
   // one path of its trie, as `putHashEntry` and `updatedMap` would build it;
   // a public constructor's map too, whose count is its `cnt`
   // (light-cljs-1036).
-  function hashMapAssoc(self, key, item, edit = null) {
-    const cnt = self.cnt$LKEY;
-    let root = self.root$LKEY, nil = self.nil$LKEY, n = cnt;
-    if (key == null) { n += !nil; nil = {key: nil ? nil.key : key, value: item, hash: 0}; }
+  function hashMapAssoc(self, key, item) {
+    let n = self.cnt$LKEY, root = self.root$LKEY, nil = self.nil$LKEY;
+    if (key == null) { n += !nil; nil = hashMapNilEntry(nil, key, item); }
     else {
-      const keyHash = hash(key), result = {old: null, entry: null};
-      root = hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, edit, result);
+      const result = {old: null, entry: null};
+      root = hashMapAssocRoot(root, key, item, null, result);
       n += !result.old;
     }
-    if (edit) return edit.finish(self, n, root, nil);
     const built = new HashMapCell(n, root, nil, null);
     return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
+  }
+  function hashMapNilEntry(nil, key, item) { return {key: nil ? nil.key : key, value: item, hash: 0}; }
+  function hashMapAssocRoot(root, key, item, edit, result) {
+    const keyHash = hash(key);
+    return hashNodeAssoc(root, 0, keyHash, {key, value: item, hash: keyHash}, edit, result);
   }
   //@unit arrayMapDissoc requires: arrayIndex, ArrayMapCell, arrayMapEntries, dissocEntries,
   //@ equalPair, hostExt, keywordOf, keywordProgramEquiv, preserveMeta, slotFirst
@@ -7312,8 +7315,8 @@
   PersistentArrayMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) { return arrayMapAssoc(self, key, item); });
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
-  //@unit hashMapAssocBatch requires: assoc, assocOf, fnCall, hashMapAssoc, hashMapAssocSlot,
-  //@ HashMapCell, hostExt, mapPrototype, metaSlot, preservedMeta, setMeta, slotFirst
+  //@unit hashMapAssocBatch requires: assoc, assocOf, fnCall, hashMapAssocRoot, hashMapAssocSlot,
+  //@ HashMapCell, hashMapNilEntry, hostExt, mapPrototype, metaSlot, preservedMeta, setMeta, slotFirst
   // Use the first result cell as the private accumulator. Before each
   // subsequent dispatch, prove the slots are ordinary data properties.
   // Reading them on the prototype would give an accessor the wrong receiver.
@@ -7326,29 +7329,38 @@
     // does, even when it is an accessor. Later receivers are private.
     const call = method && method.call;
     if (method === hashMapAssocSlot && call === fnCall) {
-      const edit = {persistent: true, reuse: false, safe: false, last: false, ok: hashMapBatchSafe, finish: hashMapBatchFinish};
-      built = hashMapAssoc(self, key, item, edit);
+      const edit = {persistent: true, reuse: false, safe: false, last: false, ok: hashMapBatchSafe};
+      built = hashMapBatchStep(self, key, item, edit);
       for (; edit.reuse && i < args.length; i += 2) {
         edit.safe = false;
         edit.last = i + 2 >= args.length;
-        built = hashMapAssoc(built, args[i], i + 1 < args.length ? args[i + 1] : null, edit);
+        built = hashMapBatchStep(built, args[i], i + 1 < args.length ? args[i + 1] : null, edit);
       }
     } else built = method ? Reflect.apply(call, method, [self, self, key, item]) : assocOf(self, key, item);
     for (; i < args.length; i += 2) built = assoc(built, args[i], i + 1 < args.length ? args[i + 1] : null);
     return built;
   }
-  function hashMapBatchFinish(self, n, root, nil) {
-    if (this.reuse && this.ok()) {
+  // Keep the single-pair entry point monomorphic even after V8 has seen
+  // batches. Both paths share the nil entry and trie update.
+  function hashMapBatchStep(self, key, item, edit) {
+    let n = self.cnt$LKEY, root = self.root$LKEY, nil = self.nil$LKEY;
+    if (key == null) { n += !nil; nil = hashMapNilEntry(nil, key, item); }
+    else {
+      const result = {old: null, entry: null};
+      root = hashMapAssocRoot(root, key, item, edit, result);
+      n += !result.old;
+    }
+    if (edit.reuse && edit.ok()) {
       self.cnt$LKEY = n; self.root$LKEY = root; self.nil$LKEY = nil;
       return self;
     }
-    const first = !this.reuse && hashMapPlainCell();
+    const first = !edit.reuse && hashMapPlainCell();
     const built = new HashMapCell(n, root, nil, null);
-    this.reuse = false;
+    edit.reuse = false;
     if (slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null) return built;
     const metadata = preservedMeta(self);
     if (metadata !== null) {
-      if (first) this.reuse = this.ok();
+      if (first) edit.reuse = edit.ok();
       setMeta(built, metadata);
     }
     return built;
