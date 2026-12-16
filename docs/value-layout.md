@@ -1892,9 +1892,9 @@ entries' `noBranch` tests. `=`, `hash` and the reductions keep theirs
   time, nil (`(conj nil x)` a list, `(assoc nil k v)` an array map), a host
   value's program method, and for `conj` the cons of the item onto a seq
   without `-conj` (a cons, a lazy seq, a seq over an array or a map,
-  read by the recognisers `cons` keeps anyway). `conjSite`, `assocSite`
-  and `dissocSite` call the slot, then the operation, without the
-  `noBranch` test.
+  read by the recognisers `cons` keeps anyway). `assocSite` and
+  `dissocSite` call the slot, then the operation, without the
+  `noBranch` test. Binary `conj` sites now use `conj2` (light-cljs-1294).
 - **Slots for every class the old paths recognised.** `-conj` of the
   lists (`listConjSlot`, a list with the list's metadata) and the sorted
   set (the hash set's, now `setConjSlot`); `-disjoin` of the hash set
@@ -3281,6 +3281,11 @@ by construction. An `extend-type` of `IFn` replaces `call` on the class
 prototype (shadowing the frozen base's), as it does today.
 
 ### Persistent vector appends
+
+At `:advanced`, a direct `(conj v x)` and a call through a first-class
+`conj` share `conj2`. Even when only keyed values can have a `-conj` slot,
+application code can give the method its own `.call` or a prototype
+with a `.call` getter. Each append must observe that lookup.
 
 Variadic `conj` can append seven or more items to a persistent vector
 with one new tail and one new vector. All the items must fit in the
