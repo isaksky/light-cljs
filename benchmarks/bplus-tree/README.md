@@ -121,3 +121,10 @@ Map model, rechecks retained versions after edits, drains packed and
 incremental trees, checks B+ occupancy, child maxima and equal leaf depth,
 and covers descending order and comparator-equivalent object keys. Equal
 keys retain the first representative and maps take the last value.
+
+## Related experiment
+
+[Sorted sets under two compilers](../sorted-set-comparison/README.md)
+compares each compiler's built-ins with the same ClojureScript B+ tree
+library. It also tests string and object keys. The workloads differ,
+so compare implementations within each experiment.
