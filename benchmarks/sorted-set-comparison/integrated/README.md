@@ -113,9 +113,9 @@ The main release was 1,028 bytes smaller with gzip and 799 bytes smaller
 with Brotli. The map-view example grew by 696 and 598 bytes respectively.
 The compatibility path needs both tree implementations when code reads
 the map. Other programs can omit units for that view, deletion repair or
-seeking. The totals also reflect changes to shared sequence code. These
-programs do not establish compressed size for a 50,000-line application,
-browser performance, compiler cost or startup.
+seeking. The totals also reflect changes to shared sequence code.
+See the [application results](#application-size-startup-and-saved-versions)
+for a larger workload.
 
 Shadow's release bundles were smaller. Its probe used 29,333 gzip bytes
 and 24,725 Brotli bytes. Its keys bundle used 25,659 and 21,712. Each
@@ -161,6 +161,46 @@ the embedded engine. The JS tests also passed. They check page occupancy,
 equal leaf depth, child maxima, structural sharing, retained roots and cursors,
 custom comparators and representative identity. The full repository suite
 was outside this focused run.
+
+## Application size, startup and saved versions
+
+Run `bb integrated/extra/run.bb` from `benchmarks/sorted-set-comparison` with
+the two compiler paths from the reproduction instructions below. It creates
+a fresh output directory under `out/`. Measurements use the same machine and
+Node version as above, the original local release at checkout `b45191af9`
+and the B+ release at `5612d05a6`.
+
+The [generator](../../generated-project/README.md) produced 50,073 nonblank
+lines at seed 42. The second variant adds a sorted-set workload to the entry
+point. It builds 1,536 members, edits and reduces the set, uses a descending
+comparator and seeks in both directions. All three builds produced the same
+output for input 42 and three iterations.
+
+| Advanced JavaScript, gzip -9n bytes | Old light | B+ light | Change | Shadow |
+|---|---:|---:|---:|---:|
+| Generated application | 264,813 | 264,381 | −432 | — |
+| With sorted sets | 266,191 | 266,999 | +808 | 281,994 |
+
+The small probe shrank, while the application using sorted sets grew 0.30%.
+The two programs retain different parts of the runtime. The B+ application
+was 5.3% smaller than the corresponding shadow-cljs build.
+
+Across 21 fresh Node processes per light build, alternating order after one
+warm-up each, the median import time moved from 30.9 to 31.0 ms. Median time
+from the start of import through the first printed result moved from 114.2
+to 113.6 ms. The middle halves overlapped (111.8–115.8 and 112.5–116.2 ms).
+These [timings](load.json) exclude process launch and use the version with
+sets. They provide no clear evidence of a startup change.
+
+The [history workload](extra/verify/history.cljs) starts with 100,000 shuffled
+even integers, then replaces each of the first 8,192 keys with its odd
+neighbor and keeps every resulting set. Over seven alternating fresh
+processes per build, median cost per remove/add pair fell from 1,736 to
+631 ns. Each saved version retained 1,744 additional bytes, down from
+2,016 (13%). This is a smaller saving than retaining only the final set.
+The [samples](versions.json) are pairs of ns and bytes. Each process warms
+up once, forces two GCs before and after the timed loop, and checks the
+original, intermediate and final sums outside the timer.
 
 ## Reproduce
 
