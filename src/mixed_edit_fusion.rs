@@ -10,8 +10,8 @@
 //! their exact original points with exact old values, arities, argument
 //! evaluation order, and receiver semantics (`fn.call(null, ...)` for `0..=3`
 //! extra args, runtime `apply` for `4+` extra args), and constructing the final
-//! array map once via `ExprKind::Map` (`rt$arrayMapOfLiteral`) with zero new
-//! runtime helpers.
+//! array map once. Nested runs of the same core updater on a literal entry
+//! use a single loop over that value (`repeatUpdateLiteral`).
 //!
 //! Safety & profitability:
 //! - Guardless only: never emits speculative runtime probes on unknown or
@@ -135,7 +135,6 @@ struct ProgramIndex {
     local_same_frame_use: Vec<bool>,
     local_inits: Vec<Option<ExprId>>,
     numeric_locals: Vec<bool>,
-    shared: Vec<bool>,
 }
 
 impl ProgramIndex {
@@ -155,7 +154,6 @@ impl ProgramIndex {
         struct UseWalk<'a> {
             program: &'a Program,
             visited: Vec<bool>,
-            shared: Vec<bool>,
             stack: Vec<(ExprId, u32)>,
             local_uses: Vec<u32>,
             local_def_frame: Vec<u32>,
@@ -195,11 +193,8 @@ impl ProgramIndex {
             fn push_child(&mut self, child: ExprId, child_frame: u32) {
                 if !self.visited[child.0] {
                     self.stack.push((child, child_frame));
-                } else {
-                    self.shared[child.0] = true;
-                    if let ExprKind::Local(local) = self.program.exprs[child.0].kind {
-                        self.record_use(local, child_frame);
-                    }
+                } else if let ExprKind::Local(local) = self.program.exprs[child.0].kind {
+                    self.record_use(local, child_frame);
                 }
             }
         }
@@ -207,7 +202,6 @@ impl ProgramIndex {
         let mut walk = UseWalk {
             program,
             visited: vec![false; expr_len],
-            shared: vec![false; expr_len],
             stack: vec![(program.root, 0u32)],
             local_uses: vec![0u32; local_len],
             local_def_frame: vec![u32::MAX; local_len],
@@ -224,7 +218,6 @@ impl ProgramIndex {
 
         while let Some((id, frame)) = walk.stack.pop() {
             if std::mem::replace(&mut walk.visited[id.0], true) {
-                walk.shared[id.0] = true;
                 if let ExprKind::Local(local) = program.exprs[id.0].kind {
                     walk.record_use(local, frame);
                 }
@@ -399,7 +392,6 @@ impl ProgramIndex {
         }
 
         let index = Self {
-            shared: walk.shared,
             exposed_maps,
             local_uses,
             local_mutated,
@@ -1188,74 +1180,6 @@ fn lower_plan(
         (expr.span.clone(), expr.source_index, expr.compile_half)
     };
 
-    // A run of unary updates on one key needs only a sequence of calls
-    // and the final map. Even an unescaped inc inherits Function.prototype.call,
-    // which coercing the previous value can replace. Bind each result before
-    // looking up the next .call (nesting the calls would reverse the lookups).
-    //
-    // Reuse the discarded update calls, callees and redundant keys so dense
-    // inputs don't grow the expression arena and all its side tables. Leave
-    // shared nodes alone, including any shared by earlier optimizations.
-    if plan.prefix_len == steps.len()
-        && plan.base_meta.is_none()
-        && plan.base_entries.iter().all(|&(_, v)| is_trivial_operand(program, index, v))
-        && steps.iter().enumerate().all(|(i, step)| {
-            step.kind == StepKind::Update
-                && step.rest_args.len() == 2
-                && !index.shared[step.call_id.0]
-                && matches!(program.exprs[step.call_id.0].kind, ExprKind::Call { callee, .. } if !index.shared[callee.0])
-                && (i == 0 || (!index.shared[step.rest_args[0].0] &&
-                    matches!(plan.update_old_source[i],
-                    Some(SimVal::StepUpdate { step_idx }) if step_idx + 1 == i)))
-        })
-    {
-        let mut b = Builder { program, span, source_index, compile_half };
-        let nil = steps[1].rest_args[0];
-        b.program.exprs[nil.0].kind = ExprKind::Nil;
-        let mut value = match plan.update_old_source[0] {
-            Some(SimVal::Base(i)) => plan.base_entries[i].1,
-            None => nil,
-            _ => unreachable!(),
-        };
-        let mut bindings = Vec::with_capacity(steps.len() - 1);
-        for (i, step) in steps.iter().enumerate() {
-            let ExprKind::Call { callee, .. } = b.program.exprs[step.call_id.0].kind else { unreachable!() };
-            let call = ExprKind::MethodCall {
-                receiver: step.rest_args[1],
-                method: "call".to_owned(),
-                args: vec![nil, value],
-            };
-            if i + 1 == steps.len() {
-                b.program.exprs[callee.0].kind = call;
-                value = callee;
-            } else {
-                b.program.exprs[step.call_id.0].kind = call;
-                let local = b.push_local("me_u");
-                bindings.push((local, step.call_id));
-                b.program.exprs[callee.0].kind = ExprKind::Local(local);
-                value = callee;
-            }
-        }
-        let mut items = Vec::with_capacity(2 * plan.final_entries.len());
-        for &(key, source) in &plan.final_entries {
-            items.push(key);
-            items.push(match source {
-                SimVal::Base(i) => plan.base_entries[i].1,
-                SimVal::StepUpdate { .. } => value,
-                SimVal::StepAssoc { .. } => unreachable!(),
-            });
-        }
-        let body = if steps.len() > 2 {
-            let id = steps[2].rest_args[0];
-            b.program.exprs[id.0].kind = ExprKind::Map(items);
-            id
-        } else {
-            b.push_val(ExprKind::Map(items))
-        };
-        b.program.exprs[anchor_expr.0].kind = ExprKind::Let { bindings, body };
-        return anchor_expr;
-    }
-
     // Precompute purity/triviality flags while borrowing `&Program`.
     let base_val_trivial: Vec<bool> = plan
         .base_entries
@@ -1547,7 +1471,66 @@ fn lower_plan(
     }
 }
 
+/// A nested run that can be emitted directly from its existing operands.
+/// Keep the IR intact for inference and for any emission without this table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RepeatedUpdate {
+    pub base: ExprId,
+    pub slot: usize,
+    pub updater: ExprId,
+    pub count: usize,
+}
+
+pub(crate) type RepeatedUpdates = HashMap<ExprId, RepeatedUpdate>;
+
+fn repeated_update(
+    program: &Program,
+    facts: &ProgramFacts,
+    base: ExprId,
+    steps: &[EditStep],
+    plan: &ChainPlan,
+) -> Option<RepeatedUpdate> {
+    if plan.prefix_len != steps.len() || !matches!(program.exprs[base.0].kind, ExprKind::Map(_)) {
+        return None;
+    }
+    let Some(SimVal::Base(entry)) = plan.update_old_source[0] else {
+        return None;
+    };
+    let updater = steps[0].rest_args[1];
+    let ExprKind::CoreFn(core) = program.exprs[updater.0].kind else {
+        return None;
+    };
+    // Reading an unreplaced core binding once is safe. Its .call property
+    // must still be read on every iteration, after the preceding invocation.
+    if facts.replaced(core) || core.operation().value != CoreOpType::FN {
+        return None;
+    }
+    let mut prior = base;
+    for (i, step) in steps.iter().enumerate() {
+        let ExprKind::Call { args, .. } = &program.exprs[step.call_id.0].kind else {
+            return None;
+        };
+        if args[0] != prior
+            || args.len() != 3
+            || !matches!(program.exprs[args[2].0].kind, ExprKind::CoreFn(f) if f == core)
+            || (i > 0
+                && !matches!(plan.update_old_source[i],
+                Some(SimVal::StepUpdate { step_idx }) if step_idx + 1 == i))
+        {
+            return None;
+        }
+        prior = step.call_id;
+    }
+    Some(RepeatedUpdate {
+        base,
+        slot: 2 * entry + 1,
+        updater,
+        count: steps.len(),
+    })
+}
+
 fn rewrite_chain(
+    repeats: &mut RepeatedUpdates,
     program: &mut Program,
     facts: &ProgramFacts,
     index: &ProgramIndex,
@@ -1556,10 +1539,15 @@ fn rewrite_chain(
     anchor_expr: ExprId,
 ) -> Option<ExprId> {
     let plan = plan_chain(program, facts, index, base_expr, steps)?;
+    if let Some(run) = repeated_update(program, facts, base_expr, steps, &plan) {
+        repeats.insert(anchor_expr, run);
+        return None;
+    }
     Some(lower_plan(program, facts, index, steps, &plan, anchor_expr))
 }
 
 struct Rewriter<'a> {
+    repeats: &'a mut RepeatedUpdates,
     program: &'a mut Program,
     facts: &'a ProgramFacts,
     index: &'a ProgramIndex,
@@ -1592,9 +1580,15 @@ impl<'a> Rewriter<'a> {
                     self.visit(arg);
                 }
             }
-            if let Some(new_expr) =
-                rewrite_chain(self.program, self.facts, self.index, base_expr, &steps, id)
-            {
+            if let Some(new_expr) = rewrite_chain(
+                self.repeats,
+                self.program,
+                self.facts,
+                self.index,
+                base_expr,
+                &steps,
+                id,
+            ) {
                 let new_kind = self.program.exprs[new_expr.0].kind.clone();
                 self.program.exprs[id.0].kind = new_kind;
                 self.rewritten_chains += 1;
@@ -1753,6 +1747,7 @@ impl<'a> Rewriter<'a> {
             };
 
             if let Some(rewritten) = rewrite_chain(
+                self.repeats,
                 self.program,
                 self.facts,
                 self.index,
@@ -1805,6 +1800,7 @@ impl<'a> Rewriter<'a> {
                 let (actual_base, absorbed_pos) =
                     self.resolve_absorbed_base(body_base, &let_pos, &new_bindings, &removed);
                 if let Some(rewritten) = rewrite_chain(
+                    self.repeats,
                     self.program,
                     self.facts,
                     self.index,
@@ -1845,7 +1841,11 @@ impl<'a> Rewriter<'a> {
 
 /// Fuse profitable mixed `assoc`, `dissoc`, and `update` chains on proven fresh
 /// private literals and `nil`. Returns the number of rewritten chains.
-pub(crate) fn fuse_mixed_map_edits(program: &mut Program, facts: &ProgramFacts) -> usize {
+pub(crate) fn fuse_mixed_map_edits(
+    program: &mut Program,
+    facts: &ProgramFacts,
+    repeats: &mut RepeatedUpdates,
+) -> usize {
     if !facts.has_map_edit_chain_candidate()
         || !facts.core_protocols_intact()
         || !facts.core_slots_runtime_only()
@@ -1866,6 +1866,7 @@ pub(crate) fn fuse_mixed_map_edits(program: &mut Program, facts: &ProgramFacts) 
     let root = program.root;
 
     let mut rewriter = Rewriter {
+        repeats,
         program,
         facts,
         index: &index,

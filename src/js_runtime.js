@@ -12925,6 +12925,15 @@
     if (volatiles.has(value)) return value.state = state;
     return stateProtocol(value, "IVolatile/-vreset!", methodKeys[62], [state]);
   }
+  //@unit repeatUpdateLiteral requires: arrayMapOfLiteral
+  // The compiler supplies a fresh array of distinct literal pairs and the
+  // offset of an existing value. Each call may change the next .call lookup.
+  function repeatUpdateLiteral(pairs, slot, fn, count) {
+    let value = pairs[slot];
+    while (count-- > 0) value = fn.call(null, value);
+    pairs[slot] = value;
+    return arrayMapOfLiteral(pairs);
+  }
   //@unit update requires: apply, assoc, fnRest, get
   function update(value, key, fn, x, y, z) {
     const old = get(value, key);
