@@ -3547,6 +3547,19 @@ fn callbacks_can_extend_sequence_protocols_between_steps() {
 }
 
 #[test]
+fn escaped_protocol_table_stays_live_for_predicates() {
+    let source = r#"
+      (defn check [x] (array (map? x) (satisfies? IMap x) (implements? IMap x)))
+      (let [x #js {} before (check x)]
+        (aset IMap "object" true)
+        (array before (check x)))"#;
+    assert_eq!(
+        json_at_every_level(source).trim(),
+        "[[false,false,false],[true,true,false]]"
+    );
+}
+
+#[test]
 fn reduce_site_preserves_reducer_lookup_for_nil() {
     let source = r#"
       (defn run [coll]
