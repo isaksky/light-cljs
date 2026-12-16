@@ -7572,6 +7572,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     );
 
   const batchItems = Array.from({length: 16}, (_, i) => i + 3);
+  const steps = (c, v) => batchItems.reduce((r, x) => c.conj(r, x), v);
   // Omit the full runtime’s escaped protocol initializers as in an advanced slice.
   const slicedSrc = instrumentedSrc.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;', '');
   assert.notEqual(slicedSrc, instrumentedSrc);
@@ -7687,13 +7688,14 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       assert.equal(c.equal(got, want), true, `${label} mismatch`);
       assert.equal(c.equal(c.meta(got), c.meta(want)), true, `${label} meta mismatch`);
     }
-    // Public PersistentVector constructor with callerTail getter falls back cleanly.
+    // A public tail is copied once even when its elements are accessors.
     getterReads = 0;
-    const pvBatch = c.conj(pubVec, 30, 40);
+    const pvBatch = c.conj(pubVec, ...batchItems);
     const readsBatch = getterReads;
     getterReads = 0;
-    const pvStep = c.conj(c.conj(pubVec, 30), 40);
+    const pvStep = steps(c, pubVec);
     assert.equal(c.equal(pvBatch, pvStep), true);
+    assert.equal(readsBatch, 1);
     assert.equal(readsBatch, getterReads, 'callerTail getter read count must match step-by-step');
   }
 
@@ -7936,8 +7938,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         try {
           const base = c.vector(1, 2);
           let gotErr = null, wantErr = null, got = null, want = null;
-          try { got = c.conj(base, 'a', 'b'); } catch (e) { gotErr = e.message; }
-          try { want = c.conj(c.conj(base, 'a'), 'b'); } catch (e) { wantErr = e.message; }
+          try { got = c.conj(base, ...batchItems); } catch (e) { gotErr = e.message; }
+          try { want = steps(c, base); } catch (e) { wantErr = e.message; }
           assert.equal(gotErr, wantErr, `${mode} setter-only proto err`);
           if (!gotErr) assert.equal(c.prStr(got), c.prStr(want), `${mode} setter-only proto val`);
         } finally {
@@ -8055,9 +8057,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       }]]);
       const base = c.vector(1, 2);
       log.length = 0;
-      const got = c.conj(base, 'a', 'b', 'c'), gotLog = log.slice();
+      const got = c.conj(base, ...batchItems), gotLog = log.slice();
       log.length = 0;
-      const want = c.conj(c.conj(c.conj(base, 'a'), 'b'), 'c'), wantLog = log.slice();
+      const want = steps(c, base), wantLog = log.slice();
       assert.equal(c.prStr(got), c.prStr(want), `${mode} obj-imeta`);
       assert.deepEqual(gotLog, wantLog, `${mode} obj-imeta receivers`);
     }
@@ -8069,9 +8071,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         return c.arrayMap('spec', self.cnt$LKEY);
       }]], true);
       log.length = 0;
-      const got = c.conj(base, 'a', 'b', 'c'), gotLog = log.slice();
+      const got = c.conj(base, ...batchItems), gotLog = log.slice();
       log.length = 0;
-      const want = c.conj(c.conj(c.conj(base, 'a'), 'b'), 'c'), wantLog = log.slice();
+      const want = steps(c, base), wantLog = log.slice();
       assert.equal(c.prStr(got), c.prStr(want), `${mode} specify-imeta`);
       assert.deepEqual(gotLog, wantLog, `${mode} specify-imeta receivers`);
       assert.equal(c.prStr(c.meta(got)), c.prStr(c.meta(want)), `${mode} specify-imeta meta`);
@@ -8142,11 +8144,10 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
           }
         });
         let got, want;
-        try { got = c.conj(installProtoGetter(c.vector(1, 2), gLog1), 3, 4, 5); }
+        try { got = c.conj(installProtoGetter(c.vector(1, 2), gLog1), ...batchItems); }
         finally { Object.defineProperty(proto, conjKey, origDesc); }
         try {
-          want = installProtoGetter(c.vector(1, 2), gLog2);
-          for (const x of [3, 4, 5]) want = c.conj(want, x);
+          want = steps(c, installProtoGetter(c.vector(1, 2), gLog2));
         } finally { Object.defineProperty(proto, conjKey, origDesc); }
         assert.equal(c.prStr(got), c.prStr(want), `${mode} meta-installs-proto-getter`);
         assert.deepEqual(gLog1, gLog2, `${mode} meta-installs-proto-getter log`);
@@ -8156,9 +8157,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
           configurable: true,
           get() { v.tail$LKEY = [10, 20]; return null; }
         });
-        const got = c.conj(mutateTail(c.vector(1, 2)), 3, 4);
-        const want = c.conj(c.conj(mutateTail(c.vector(1, 2)), 3), 4);
-        assert.equal(c.prStr(got), '[10 20 3 4]', `${mode} meta-mutates-tail`);
+        const got = c.conj(mutateTail(c.vector(1, 2)), ...batchItems);
+        const want = steps(c, mutateTail(c.vector(1, 2)));
+        assert.equal(c.prStr(got), c.prStr(c.vector(10, 20, ...batchItems)), `${mode} meta-mutates-tail`);
         assert.equal(c.prStr(got), c.prStr(want), `${mode} meta-mutates-tail match`);
       }
       {
@@ -8218,9 +8219,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
           get() { activeLog.push(c.count(this)); return undefined; }
         });
         try {
-          const got = c.conj(c.vector(1, 2), 3, 4, 5);
+          const got = c.conj(c.vector(1, 2), ...batchItems);
           activeLog = sLog2;
-          const want = c.conj(c.conj(c.conj(c.vector(1, 2), 3), 4), 5);
+          const want = steps(c, c.vector(1, 2));
           assert.equal(c.prStr(got), c.prStr(want), `${mode} proto-sub-getter val`);
           assert.deepEqual(sLog1, sLog2, `${mode} proto-sub-getter log`);
         } finally {
@@ -8313,8 +8314,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         const { proxy: rev2, revoke: revoke2 } = Proxy.revocable(c.vector(1, 2), {});
         revoke1(); revoke2();
         let e1 = null, e2 = null;
-        try { c.conj(rev1, 3, 4); } catch (e) { e1 = e.name; }
-        try { c.conj(c.conj(rev2, 3), 4); } catch (e) { e2 = e.name; }
+        try { c.conj(rev1, ...batchItems); } catch (e) { e1 = e.name; }
+        try { steps(c, rev2); } catch (e) { e2 = e.name; }
         assert.equal(e1, 'TypeError', `${mode} revoked-proxy throws TypeError`);
         assert.equal(e1, e2, `${mode} revoked-proxy err matches sequential`);
       }
