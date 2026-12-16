@@ -6700,32 +6700,38 @@
   // A wrapper (even a Proxy) installed before startup must see every call.
   // Only enable the shortcut for the named V8 intrinsics. An unfamiliar
   // function rendering or an accessor leaves the ordinary loop in charge.
+  // Capture guard operations too. Even the last tail read can replace them.
   kindHooks.vecConjBatch = (() => {
-    const intrinsic = (p, key) => {
-      const f = Object.getOwnPropertyDescriptor(p, key)?.value;
-      return typeof f === "function" && Reflect.apply(Function.prototype.toString, f, []) === "function " + key + "() { [native code] }" && f;
-    };
-    const callVector = intrinsic(Function.prototype, "call"), arrayVector = intrinsic(globalThis, "Array");
-    const vectorGetter = intrinsic(Object.prototype, "__lookupGetter__");
-    if (!callVector || !arrayVector || !vectorGetter) return null;
-    const get = callVector.bind(vectorGetter), ap = arrayVector.prototype;
+    const g = globalThis, fp = Function.prototype, op = Object.prototype;
+    const nativeFn = (f, key) => typeof f === "function" && fp.toString.apply(f) === "function " + key + "() { [native code] }" && f;
+    let descriptor;
+    try {
+      descriptor = nativeFn(Object.getOwnPropertyDescriptor, "getOwnPropertyDescriptor");
+      if (!descriptor || !nativeFn(fp.apply, "apply") || !nativeFn(fp.toString, "toString")) return null;
+    } catch { return null; }
+    const intrinsic = (p, key) => nativeFn(descriptor(p, key)?.value, key);
+    const callVector = intrinsic(fp, "call"), arrayVector = intrinsic(g, "Array");
+    const getter = intrinsic(op, "__lookupGetter__"), bind = intrinsic(fp, "bind");
+    const proto = intrinsic(Object, "getPrototypeOf"), own = intrinsic(Object, "hasOwn"), invoke = intrinsic(Reflect, "apply");
+    if (!callVector || !arrayVector || !getter || !bind || !proto || !own || !invoke) return null;
+    const get = invoke(bind, callVector, [getter]), ap = arrayVector.prototype;
     return (c, x, args, fn, k) => {
       const call = fn.call;
       if (call !== callVector || !slotFirst.on || hostExt.imeta.on)
-        return conjRest(Reflect.apply(call, fn, [c, c, x]), args);
+        return conjRest(invoke(call, fn, [c, c, x]), args);
       // Perform exactly the first append's reads, including all Proxy traps.
       const meta = c.meta$LKEY ?? null, s = c.sub$LKEY ? viewTrie(c) : c;
       const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY, off = cnt - vectorTailOffset(cnt);
       if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, tail, x), args);
       const l = tail.length, d = args.length - 1, p = VectorCell.prototype;
       let fit = typeof cnt === "number" && (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && l + d <= 32
-        && !get(globalThis, "Array") && Array === arrayVector;
+        && !get(g, "Array") && Array === arrayVector;
       const a = new Array(fit ? l + d : l + 1);
       for (let i = 0; i < l; i++) {
         const value = tail[i];
         // A tail getter can install an indexed setter that retains this array.
         // Restore the first append’s length before that setter can see it.
-        if (fit && (Object.getPrototypeOf(ap) !== Object.prototype || i in ap)) {
+        if (fit && (proto(ap) !== op || i in ap)) {
           fit = false;
           a.length = l + 1;
         }
@@ -6733,13 +6739,13 @@
       }
       // Nothing may intercept construction or the remaining dispatches.
       if (fit && slotFirst.on && !hostExt.imeta.on
-        && !get(globalThis, "Array") && Array === arrayVector && Object.getPrototypeOf(ap) === Object.prototype
-        && Object.getPrototypeOf(p) === vectorPrototype
+        && !get(g, "Array") && Array === arrayVector && proto(ap) === op
+        && proto(p) === vectorPrototype
         && !("sub$LKEY" in p) && !("meta$LKEY" in p) && !("cnt$LKEY" in p)
         && !("shift$LKEY" in p) && !("root$LKEY" in p) && !("tail$LKEY" in p) && !("hash$LKEY" in p)
         && !get(p, "cljs$lang$kind$$LKEY") && p.cljs$lang$kind$$LKEY !== undefined
         && !get(p, k) && p[k] === fn
-        && Object.getPrototypeOf(fn) === Function.prototype && Object.hasOwn(Function.prototype, "call")
+        && proto(fn) === fp && own(fp, "call")
         && !get(fn, "call") && fn.call === callVector) {
         let i = 0;
         while (i < l + d && !(i in ap)) i++;

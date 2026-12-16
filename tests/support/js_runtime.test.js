@@ -7555,13 +7555,30 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Compare against separate binary calls in independent realms. In particular,
   // a .call wrapper installed before loading the runtime is not an intrinsic.
   for (const when of ['preload', 'before', 'metadata', 'tail']) {
-    for (const hook of ['call', 'call getter', 'call proxy', 'array methods', 'array constructor', 'index']) {
+    for (const hook of ['call', 'call getter', 'call proxy', 'array methods', 'array constructor', 'index',
+                        'getPrototypeOf', 'hasOwn', 'getOwnPropertyDescriptor', 'apply']) {
       const run = batch => {
         const realm = vm.createContext({});
         vm.runInContext(`
-          const call = Function.prototype.call, A = Array;
+          const call = Function.prototype.call, A = Array, apply = Reflect.apply;
           let method, active = false, log = '', saved;
           function install(hook) {
+            if (['getPrototypeOf', 'hasOwn', 'getOwnPropertyDescriptor', 'apply'].includes(hook)) {
+              const owner = hook === 'apply' ? Reflect : Object, orig = owner[hook];
+              owner[hook] = new Proxy(orig, {
+                apply(target, self, args) {
+                  // Unrelated startup code inspects other descriptors.
+                  if (hook === 'getOwnPropertyDescriptor' && args[1] !== 'call')
+                    return apply(target, self, args);
+                  throw Error('unexpected ' + hook);
+                }
+              });
+              // Exercise the fallback for a changed method.call as well.
+              if (hook === 'apply' && method) method.call = function() {
+                log += 'c';
+                return apply(call, this, arguments);
+              };
+            }
             function wrap(receiver, self, x) {
               if (active && this === method) log += 'c' + x;
               return Reflect.apply(call, this, arguments);
