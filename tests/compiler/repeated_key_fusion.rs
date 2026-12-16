@@ -1099,3 +1099,38 @@ fn explicit_core_call_dispatch_survives_overwrites_and_promotion() {
         );
     }
 }
+
+#[test]
+fn repeated_numeric_updates_respect_escaped_functions_and_coercion() {
+    let body = r#"
+(set! (.-edit js/globalThis)
+  (fn [x] (:a (-> {:a x :b 3} (update :a inc) (update :a dec) (update :a inc)))))
+"#;
+    let source = format!("(set! (.-escaped js/globalThis) inc)\n{body}");
+    let driver = r#"
+globalThis.escaped.call = (_, x) => { console.log("inc", x); return x + 5; };
+console.log(globalThis.edit(10));
+"#;
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        assert_eq!(
+            run_level_with_suffix(&source, level, driver).trim(),
+            "inc 10\ninc 14\n19"
+        );
+    }
+    let js = compile_advanced(body);
+    assert!(!js.contains("rt$update("));
+    assert!(!js.contains("rt$inc") && !js.contains("rt$dec"));
+    let driver = r#"
+console.log(globalThis.edit({valueOf() { console.log("coerce"); return 10; }}));
+console.log(globalThis.edit(9007199254740992));
+try { globalThis.edit(2n); } catch (e) { console.log(e.name); }
+"#;
+    assert_eq!(
+        run_level_with_suffix(body, OptimizationLevel::Advanced, driver).trim(),
+        "coerce\n11\n9007199254740992\nTypeError"
+    );
+}
