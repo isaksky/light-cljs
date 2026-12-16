@@ -4804,7 +4804,9 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
                 [label (count r) (.-__vc js/globalThis) (.-__ta js/globalThis)]))]
   (js/console.log
     (pr-str
-      [(check :empty-16 #(conj v0 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
+      [(check :empty-6 #(conj v0 1 2 3 4 5 6))
+       (check :empty-7 #(conj v0 1 2 3 4 5 6 7))
+       (check :empty-16 #(conj v0 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
        (check :v3-16 #(conj v3 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
        (check :fill-48-16 #(conj v48 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
        (check :empty-2 #(conj v0 :a :b))
@@ -4835,7 +4837,7 @@ fn variadic_vector_conj_runtime_retention_and_single_tail_copy() {
     let out = execute(&format!("{instrumented};"));
     assert_eq!(
         out.trim(),
-        "[[:empty-16 16 1 1] [:v3-16 19 1 1] [:fill-48-16 64 1 1] [:empty-2 2 2 2] [:empty-3 3 3 3] [:v3-1 4 1 1] [:v3-2 5 2 2] [:v3-3 6 3 3] [:v3-5 8 5 5] [:fill-30-2 32 2 2] [:fill-62-2 64 2 2]]"
+        "[[:empty-6 6 6 6] [:empty-7 7 1 1] [:empty-16 16 1 1] [:v3-16 19 1 1] [:fill-48-16 64 1 1] [:empty-2 2 2 2] [:empty-3 3 3 3] [:v3-1 4 1 1] [:v3-2 5 2 2] [:v3-3 6 3 3] [:v3-5 8 5 5] [:fill-30-2 32 2 2] [:fill-62-2 64 2 2]]"
     );
 }
 
@@ -4941,7 +4943,7 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
             (assert (= [88 18] (conj sample 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)))
             (finally (js/Reflect.deleteProperty builtin "call")))
 
-        ;; 1. BLOCKER 1: Reflected prototype getter returning builtin on call 1
+        ;; 1. Reflected prototype getter returning builtin on call 1
         ;;    and a changed custom impl on call 2+, with IMeta tracking OFF.
         step (atom 0)
         log #js []
@@ -4971,6 +4973,8 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
             (assert (= v2 c2 [[:changed :b] [[1 2] [2 3]]]))
             (assert (= v3 c3 [[:changed :c] [[1 2] [2 3] [3 2]]]))
             (assert (= v5 c5 [[:changed :e] [[1 2] [2 3] [3 2] [4 2] [5 2]]]))
+            (assert (= (run-case #(conj [1 2] :a :b :c :d :e :f :g))
+                       (run-case #(-> [1 2] (c :a) (c :b) (c :c) (c :d) (c :e) (c :f) (c :g)))))
             [v2 v3 v5])
           (finally
             (js/Object.defineProperty proto conj-key orig-desc)))
@@ -4999,11 +5003,13 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
             (assert (= v2 c2 [[1 2 :a :b] [2 3]]))
             (assert (= v3 c3 [[1 2 :a :b :c] [2 3 4]]))
             (assert (= v5 c5 [[1 2 :a :b :c :d :e] [2 3 4 5 6]]))
+            (assert (= (run-case #(conj [1 2] :a :b :c :d :e :f :g))
+                       [[1 2 :a :b :c :d :e :f :g] [2 3 4 5 6 7 8]]))
             [v2 v3 v5])
           (finally
             (js/Object.defineProperty proto conj-key orig-desc)))
 
-        ;; 3. BLOCKER 2: Vector with custom -conj and a reflected throwing tail
+        ;; 3. Vector with custom -conj and a reflected throwing tail
         ;;    getter must succeed under variadic conj just like chained conj.
         make-trapped (fn [custom-fn]
                        (let [v (vec #js [1 2])]
@@ -5110,6 +5116,7 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
         p-strict-v (conj (mk-strict-proxy) 3 4 5)
         p-strict-c (-> (mk-strict-proxy) (conj 3) (conj 4) (conj 5))
         _ (assert (= p-strict-v p-strict-c [1 2 3 4 5]))
+        _ (assert (= (conj (mk-strict-proxy) 3 4 5 6 7 8 9) [1 2 3 4 5 6 7 8 9]))
         mk-conj-proxy (fn []
                         (js/Proxy. (vec #js [1 2])
                           #js {:get (fn [t k r]
@@ -5120,6 +5127,7 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
         p-conj-v (conj (mk-conj-proxy) 3 4)
         p-conj-c (-> (mk-conj-proxy) (conj 3) (conj 4))
         _ (assert (= p-conj-v p-conj-c [88 3 4]))
+        _ (assert (= (conj (mk-conj-proxy) 3 4 5 6 7 8 9) [88 3 4 5 6 7 8 9]))
         r-proxy-meta-mut
         (run-mutating-getter
           (fn [v]

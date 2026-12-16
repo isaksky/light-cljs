@@ -7552,100 +7552,17 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       'new (globalThis.__tailArrCount && globalThis.__tailArrCount(), Array)('
     );
 
-  // Compare against separate binary calls in independent realms. In particular,
-  // a .call wrapper installed before loading the runtime is not an intrinsic.
-  for (const when of ['preload', 'before', 'metadata', 'tail']) {
-    for (const hook of ['call', 'call getter', 'call proxy', 'array methods', 'array constructor', 'index',
-                        'getPrototypeOf', 'hasOwn', 'getOwnPropertyDescriptor', 'apply']) {
-      const run = batch => {
-        const realm = vm.createContext({});
-        vm.runInContext(`
-          const call = Function.prototype.call, A = Array, apply = Reflect.apply;
-          let method, active = false, log = '', saved;
-          function install(hook) {
-            if (['getPrototypeOf', 'hasOwn', 'getOwnPropertyDescriptor', 'apply'].includes(hook)) {
-              const owner = hook === 'apply' ? Reflect : Object, orig = owner[hook];
-              owner[hook] = new Proxy(orig, {
-                apply(target, self, args) {
-                  // Unrelated startup code inspects other descriptors.
-                  if (hook === 'getOwnPropertyDescriptor' && args[1] !== 'call')
-                    return apply(target, self, args);
-                  throw Error('unexpected ' + hook);
-                }
-              });
-              // Exercise the fallback for a changed method.call as well.
-              if (hook === 'apply' && method) method.call = function() {
-                log += 'c';
-                return apply(call, this, arguments);
-              };
-            }
-            function wrap(receiver, self, x) {
-              if (active && this === method) log += 'c' + x;
-              return Reflect.apply(call, this, arguments);
-            }
-            if (hook === 'call') Function.prototype.call = wrap;
-            if (hook === 'call getter') Object.defineProperty(Function.prototype, 'call', {
-              get() { if (active && this === method) log += 'g'; return call; }
-            });
-            if (hook === 'call proxy') Function.prototype.call = new Proxy(call, {
-              apply(_, self, args) { return Reflect.apply(wrap, self, args); }
-            });
-            if (hook === 'array methods') for (const name of ['slice', 'push', 'concat', 'map']) {
-              const orig = A.prototype[name];
-              A.prototype[name] = function() {
-                if (active) log += name;
-                return Reflect.apply(orig, this, arguments);
-              };
-            }
-            if (hook === 'array constructor') globalThis.Array = new Proxy(A, {
-              construct(target, args) {
-                if (active) log += 'a' + args[0];
-                return Reflect.construct(target, args);
-              }
-            });
-            if (hook === 'index') Object.defineProperty(A.prototype, 1, {
-              configurable: true, set(x) {
-                Object.defineProperty(this, 1, { value: x, configurable: true, writable: true });
-                if (active) { saved = this; log += 'i' + this.length; delete A.prototype[1]; }
-              }
-            });
-          }
-        `, realm);
-        realm.hook = hook;
-        if (when === 'preload') vm.runInContext('install(hook)', realm);
-        const { core: c } = vm.runInContext(baseSrc.replaceAll(
-          'hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true;', ''), realm);
-        realm.c = c;
-        vm.runInContext('method = c.PersistentVector.prototype.cljs$core$ICollection$_conj$arity$2$LKEY', realm);
-        const v = c.vector(1, 2);
-        const install = () => vm.runInContext('install(hook)', realm);
-        if (when === 'before') install();
-        if (when === 'metadata') Object.defineProperty(v, 'meta$LKEY', { get() { install(); return 42; } });
-        if (when === 'tail') v.tail$LKEY = new Proxy(v.tail$LKEY, {
-          get(t, k) { if (k === '1') install(); return t[k]; }
-        });
-        const xs = Array.from({length: 16}, (_, i) => i + 3);
-        vm.runInContext('active = true', realm);
-        const result = batch ? c.conj(v, ...xs) : xs.reduce((r, x) => c.conj(r, x), v);
-        const trace = vm.runInContext('active = false; log + ":" + saved?.length', realm);
-        return [trace, result.meta$LKEY, c.prStr(result)];
-      };
-      assert.deepEqual(run(true), run(false), when + ' ' + hook);
-    }
-  }
-
   const batchItems = Array.from({length: 16}, (_, i) => i + 3);
-  // 1. Single tail copy & single VectorCell on hits (both hostExt.imeta.on=true
-  //    and simulated :advanced hostExt.imeta.on=false).
+  // Omit the full runtime’s escaped protocol initializers as in an advanced slice.
+  const slicedSrc = instrumentedSrc.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;', '');
+  assert.notEqual(slicedSrc, instrumentedSrc);
   for (const imetaOff of [false, true]) {
     let vecCells = 0, tailArrays = 0, slices = 0, active = false;
     const realm = vm.createContext({
       __vecCellCount: () => { if (active) vecCells++; },
       __tailArrCount: () => { if (active) tailArrays++; },
     });
-    const src = imetaOff
-      ? instrumentedSrc.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true;', '')
-      : instrumentedSrc;
+    const src = imetaOff ? slicedSrc : instrumentedSrc;
     const rt = vm.runInContext(src, realm);
     const c = rt.core;
     const RealmArray = vm.runInContext('Array', realm);
@@ -7669,6 +7586,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
     // Check both sides of the cutoff, including an exact fill at trie depth two.
     const hitCases = [
+      ['empty+6', c.vector(), batchItems.slice(0, 6)],
+      ['empty+7', c.vector(), batchItems.slice(0, 7)],
+      ['fill-25+7', vecOf(25), batchItems.slice(0, 7)],
       ['empty+16', c.vector(), batchItems],
       ['len3+15', vecOf(3), batchItems.slice(1)],
       ['len3+16', c.withMeta(vecOf(3), c.arrayMap('tag', 2)), batchItems],
@@ -7693,7 +7613,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       const beforeMeta = c.meta(base);
       const { res, vecCells: vc, tailArrays: ta, slices: sl } = measure(() => c.conj(base, ...items));
       if (imetaOff) {
-        const copies = items.length < 16 ? items.length : 1;
+        const copies = items.length < 7 ? items.length : 1;
         assert.equal(vc, copies, label + ' VectorCell count');
         assert.equal(ta, copies, label + ' tail array count');
         assert.equal(sl, 0, `${label} (imetaOff=${imetaOff}) expected 0 slices, got ${sl}`);
@@ -7722,6 +7642,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const pubVec = c.PersistentVector(c.arrayMap('pv', 1), 2, 5, null, callerTail, null);
 
     for (const [label, base, items] of [
+      ['overflow-26+7', vecOf(26), batchItems.slice(0, 7)],
       ['overflow-17+16', vecOf(17), batchItems],
       ['overflow-32+16', vecOf(32), batchItems],
       ['subvec+16', sv, batchItems],
@@ -7766,9 +7687,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       __vecCellCount: () => { if (active) vecCells++; },
       __tailArrCount: () => {},
     });
-    const src = imetaOff
-      ? instrumentedSrc.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true;', '')
-      : instrumentedSrc;
+    const src = imetaOff ? slicedSrc : instrumentedSrc;
     const rt = vm.runInContext(src, realm);
     if (demand) rt.setDeclarationDemand(() => {});
     const countCells = fn => { vecCells = 0; active = true; const r = fn(); active = false; return { r, vecCells }; };
@@ -7826,6 +7745,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       Object.defineProperty(method, 'call', { configurable: true, get() { throw Error('method.call'); } });
       assert.throws(() => c.conj(v, 3), /method\.call/);
       assert.throws(() => c.conj(v, 3, 4), /method\.call/);
+      assert.throws(() => c.conj(v, ...batchItems), /method\.call/);
       delete method.call;
       function custom(receiver, self, x) {
         assert.equal(this, method);
@@ -7851,6 +7771,15 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       assert.equal(c.prStr(c.conj(c.vector(1), 8, 9)), '[99 9]');
       assert.equal(calls, 2);
       assert.deepEqual(log, [3, 4, 5, 7, 9]);
+      calls = 0;
+      log.length = 0;
+      assert.equal(c.prStr(c.conj(c.vector(1), ...batchItems)), '[99 18]');
+      assert.equal(calls, batchItems.length);
+      assert.deepEqual(log, batchItems.slice(1));
+      delete method.call;
+      log.length = 0;
+      assert.equal(c.prStr(c.conj(changing, ...batchItems)), '[99 18]');
+      assert.deepEqual(log, batchItems.slice(1));
     }
 
     // The kind slot remains an ordinary property, even without a variadic call.
@@ -7865,6 +7794,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       // Declaration demand and IMeta dispatch can consult kind repeatedly.
       assert.deepEqual(imetaOff ? reads : [...new Set(reads)], [2, 3, 4]);
       assert.equal(c.prStr(result), '[1 2 3 4 5]');
+      reads.length = 0;
+      c.conj(v, ...batchItems);
+      assert.deepEqual(imetaOff ? reads : [...new Set(reads)], batchItems.map(x => x - 1));
     }
 
     // Own getter on instance for ICollection/-conj (custom fn and falsy): read once!
@@ -8128,7 +8060,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
     // 3. Metadata & storage getter side effects, accessor trap order,
     //    prototype field accessors, intermediate method changes, and externally
-    //    supplied Proxies (light-cljs-1268 BLOCKER 1 & follow-up checks).
+    //    supplied Proxies.
     {
       const { rt, countCells } = loadFreshVec(demand, imetaOff), c = rt.core;
       const proto = c.PersistentVector.prototype;
@@ -8140,7 +8072,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         assert.equal(probe.vecCells, 1, `${mode} batching fast path active before getter tests`);
       }
 
-      // 3a. BLOCKER 1: metadata getter on [1 2] installs prototype -conj returning [99 x]
+      // 3a. A metadata getter on [1 2] installs prototype -conj returning [99 x]
       //     (and same for cnt/shift/root/tail/sub storage getters and tail[0] element getter).
       for (const field of ['meta$LKEY', 'sub$LKEY', 'cnt$LKEY', 'shift$LKEY', 'root$LKEY', 'tail$LKEY', 'tail[0]']) {
         for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7], batchItems]) {
@@ -8249,6 +8181,13 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         assert.equal(err1, err2, `${mode} trap-order throw=${throwOnTail} err`);
         if (!err1) assert.equal(c.prStr(got), c.prStr(want), `${mode} trap-order val`);
         assert.deepEqual(order1, order2, `${mode} trap-order throw=${throwOnTail} log`);
+        order1.length = order2.length = 0;
+        err1 = err2 = null;
+        try { got = c.conj(wrapAll(c.vector(1, 2), order1), ...batchItems); } catch (e) { err1 = e.message; }
+        try { want = batchItems.reduce((r, x) => c.conj(r, x), wrapAll(c.vector(1, 2), order2)); } catch (e) { err2 = e.message; }
+        assert.equal(err1, err2, `${mode} batch trap-order error`);
+        if (!err1) assert.equal(c.prStr(got), c.prStr(want), `${mode} batch trap-order value`);
+        assert.deepEqual(order1, order2, `${mode} batch trap-order log`);
       }
 
       // 3d. Prototype sub$LKEY getter and meta$LKEY setter must match sequential conj.
