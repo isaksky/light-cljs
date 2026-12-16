@@ -425,6 +425,7 @@ fn demonstrates_fewer_writes_and_bounded_work_on_long_single_key_runs() {
     unknown_run
         .push_str("      ))\n(let [a (js/Array. {:a 10} nil)]\n  (js/console.log (:a (run-unknown (aget a 0))) (:a (run-unknown (aget a 1)))))\n");
     let js_unknown = compile_advanced(&unknown_run);
+    assert!(!js_unknown.contains("repeatUpdateLiteral"));
     assert!(
         !js_unknown.contains("ordinaryMapForEdit"),
         "unknown-base chains must not emit a runtime eligibility guard"
@@ -1143,6 +1144,9 @@ fn repeated_increments_look_up_inherited_call_after_coercion() {
   (fn [x] (-> {:a x} (update :a inc) (update :a inc))))
 (set! (.-observe js/globalThis) (fn [m] (:a m)))
 "#;
+    let js = compile_advanced(source);
+    assert_eq!(js.matches("rt$repeatUpdateLiteral(").count(), 1);
+    assert!(!js.contains("rt$update("));
     let driver = r#"
 const original = Function.prototype.call;
 let result;
@@ -1168,6 +1172,37 @@ console.log(globalThis.observe(result));
         assert_eq!(
             run_level_with_suffix(source, level, driver).trim(),
             "111",
+            "{level:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_core_calls_update_only_the_selected_slot_in_order() {
+    let source = r#"
+(defn mark [x] (js/console.log x) x)
+(defn edit [x]
+  (-> {:first (mark 1) :target x :last (mark 3)}
+      (update :target dec)
+      (update :target dec)
+      (update :target dec)))
+(js/Object.defineProperty dec "call"
+  #js {:configurable true
+       :get (fn [] (js/console.log "get")
+              (fn [_ x] (js/console.log x) (- x 1)))})
+(try
+  (js/console.log (pr-str (edit 10)))
+  (finally (js-delete dec "call")))
+"#;
+    assert!(compile_advanced(source).contains("rt$repeatUpdateLiteral("));
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Prepare,
+        OptimizationLevel::Advanced,
+    ] {
+        assert_eq!(
+            run_level(source, level).trim(),
+            "1\n3\nget\n10\nget\n9\nget\n8\n{:first 1, :target 7, :last 3}",
             "{level:?}"
         );
     }

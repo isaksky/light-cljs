@@ -300,6 +300,7 @@ pub(crate) struct Application<'a> {
     /// keys (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
     pub entries: Option<&'a std::collections::HashMap<ExprId, usize>>,
+    pub repeated_updates: Option<&'a crate::mixed_edit_fusion::RepeatedUpdates>,
     /// Calls on private maps in eligible conditional chains.
     pub cond_edits: Option<&'a crate::cond_edit_fusion::EditCalls>,
     /// Whether types get their static `getBasis` method, which at `Advanced`
@@ -2583,6 +2584,7 @@ struct Emitter<'a, 's> {
     direct_methods: Option<&'a std::collections::HashMap<ExprId, String>>,
     /// At `Advanced`: lookups that read a map entry by index.
     entry_lookups: Option<&'a std::collections::HashMap<ExprId, usize>>,
+    repeated_updates: Option<&'a crate::mixed_edit_fusion::RepeatedUpdates>,
     cond_edits: Option<&'a crate::cond_edit_fusion::EditCalls>,
     /// Whether types get their static `getBasis` method: below `Advanced`
     /// always, at `Advanced` when the program names it.
@@ -2950,6 +2952,9 @@ impl<'a, 's> Emitter<'a, 's> {
             entry_lookups: application
                 .and_then(|application| application.entries)
                 .filter(|_| direct.is_some()),
+            repeated_updates: application
+                .and_then(|a| a.repeated_updates)
+                .filter(|calls| direct.is_some() && !calls.is_empty()),
             cond_edits: application
                 .and_then(|application| application.cond_edits)
                 .filter(|calls| direct.is_some() && !calls.is_empty()),
@@ -10168,6 +10173,23 @@ impl<'a, 's> Emitter<'a, 's> {
                 }
                 if let Some(membership) = self.membership(id) {
                     self.membership_value(&membership, membership.contains);
+                    return;
+                }
+                if let Some(run) = self.repeated_updates.and_then(|calls| calls.get(&id)) {
+                    let ExprKind::Map(items) = &self.program.exprs[run.base.0].kind else {
+                        unreachable!("repeated update requires a map literal")
+                    };
+                    let text = self.runtime_read(
+                        RuntimeName::direct("repeatUpdateLiteral", None),
+                        self.site,
+                        NameUse::Call,
+                    );
+                    self.output.push_str(&text);
+                    self.output.push_str("([");
+                    self.arguments(items);
+                    write!(self.output, "], {}, ", run.slot).unwrap();
+                    self.value(run.updater);
+                    write!(self.output, ", {})", run.count).unwrap();
                     return;
                 }
                 if let Some(&entry) = self.cond_edits.and_then(|calls| calls.get(&id)) {

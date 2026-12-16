@@ -539,6 +539,8 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "protocolFallback",
     "multiTables",
     "addMethodDirect",
+    // Rooted directly at repeated unary updates on a map literal.
+    "repeatUpdateLiteral",
     // Direct-root Var constructor for immutable top-level definitions at
     // `Advanced` (light-cljs-1223).
     "constVar",

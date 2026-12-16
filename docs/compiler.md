@@ -401,6 +401,9 @@ call, even if a later edit would bring the count back to eight.
 Each unary update still looks up the updater’s `.call` method after the
 preceding update completes. Even for `inc`, coercing a JavaScript object
 can change the method inherited from `Function.prototype`.
+For nested calls with the same unreplaced core updater and an existing
+literal key, a loop carries the latest value and stores it once in the new
+array. Other fused updates use ordered local bindings.
 
 Compiler machinery in the runtime (the compiler form bridge, declaration
 demand and transactions, the namespace registry, the macro reader context,

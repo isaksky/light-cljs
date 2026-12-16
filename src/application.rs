@@ -261,6 +261,7 @@ pub struct PreparedApplication {
     /// (or locals bound to them), with the index of the entry each reads
     /// (`crate::folding::entry_lookups`).
     entry_lookups: HashMap<ExprId, usize>,
+    repeated_updates: crate::mixed_edit_fusion::RepeatedUpdates,
     /// Private conditional map edits, indexed by call site.
     cond_edits: crate::cond_edit_fusion::EditCalls,
     /// `Advanced`: direct calls and dispatcher-free definitions
@@ -410,6 +411,7 @@ impl PreparedApplication {
             inference: self.inference.as_ref().filter(|_| advanced),
             methods: advanced.then_some(&self.direct_methods),
             entries: advanced.then_some(&self.entry_lookups),
+            repeated_updates: advanced.then_some(&self.repeated_updates),
             cond_edits: advanced.then_some(&self.cond_edits),
             basis: !advanced || self.type_basis,
             type_static: self.type_static.filter(|_| advanced),
@@ -764,6 +766,7 @@ pub fn prepare_owned_application_with_slots(
         inference: None,
         direct_methods: HashMap::new(),
         entry_lookups: HashMap::new(),
+        repeated_updates: HashMap::new(),
         cond_edits: HashMap::new(),
         type_basis: true,
         type_static: None,
@@ -962,7 +965,12 @@ pub fn prepare_owned_application_with_slots(
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
         }
-        if crate::mixed_edit_fusion::fuse_mixed_map_edits(&mut prepared.program, &facts) > 0 {
+        if crate::mixed_edit_fusion::fuse_mixed_map_edits(
+            &mut prepared.program,
+            &facts,
+            &mut prepared.repeated_updates,
+        ) > 0
+        {
             candidates.resize(prepared.program.exprs.len(), false);
             facts.extend_exprs_keeping_vary_meta(prepared.program.exprs.len());
         }
