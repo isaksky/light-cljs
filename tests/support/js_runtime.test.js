@@ -7325,6 +7325,29 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     return {c, base, trigger: new Trigger()};
   }
 
+  // A replacement cell prototype participates in construction, but assoc
+  // never needs to reflect on it. Compare the actual dispatches as well.
+  for (const when of ['initial', 'second']) {
+    function run(batch) {
+      const log = [];
+      const {c, base, trigger} = fixture(() => { if (when === 'second') replace(); });
+      const tagged = c.withMeta(base, 'tag'), Cell = base.cljs$lang$cell$$LKEY;
+      function replace() {
+        Cell.prototype = new Proxy(Cell.prototype, {
+          getPrototypeOf() { throw Error('unexpected prototype probe'); },
+          get(t, k, r) { log.push(k); return Reflect.get(t, k, r); }
+        });
+      }
+      if (when === 'initial') replace();
+      const result = batch ? c.assoc(tagged, 1, 1, trigger, 2, 3, 3)
+        : c.assoc(c.assoc(c.assoc(tagged, 1, 1), trigger, 2), 3, 3);
+      return [c.count(tagged), c.count(result), c.get(result, 3), c.meta(result), log];
+    }
+    const sequential = run(false);
+    assert.deepEqual(sequential.slice(0, 4), [1, 4, 3, 'tag']);
+    assert.deepEqual(run(true), sequential);
+  }
+
   // The builtin itself can have a custom .call. Its receiver is just as
   // observable as the receiver of a protocol getter.
   for (const slot of [assocKey, metaKey]) {
@@ -7349,28 +7372,25 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // hashing the last key, when only metadata dispatch remains.
   for (const slot of [assocKey, metaKey]) {
     for (const when of ['initial', 'second', 'last']) {
-      const seen = [], call = Function.prototype.call;
+      const seen = [];
       function intercept() {
-        Function.prototype.call = function (receiver, ...args) {
-          if (this === method) {
+        Object.setPrototypeOf(method, {
+          __proto__: Function.prototype,
+          call(receiver, ...args) {
             seen.push(receiver);
             if (slot === metaKey) return 'intercepted';
             args[2] = 'intercepted';
+            return Reflect.apply(this, receiver, args);
           }
-          return Reflect.apply(call, this, [receiver, ...args]);
-        };
+        });
       }
       const {c, base, trigger} = fixture(intercept);
       const method = Object.getPrototypeOf(base)[slot];
       const tagged = c.withMeta(base, slot === metaKey ? undefined : 'tag');
       const last = when === 'last' ? trigger : 3;
-      let result;
-      try {
-        if (when === 'initial') intercept();
-        result = c.assoc(tagged, 1, 1, when === 'second' ? trigger : 2, 2, last, 3);
-      } finally {
-        Function.prototype.call = call;
-      }
+      if (when === 'initial') intercept();
+      const result = c.assoc(tagged, 1, 1, when === 'second' ? trigger : 2, 2, last, 3);
+      Object.setPrototypeOf(method, Function.prototype);
       const start = when === 'initial' ? 0 : (when === 'second' ? 1 : 2) + (slot === assocKey ? 1 : 0);
       assert.deepEqual(seen.map(m => c.count(m)), [1, 2, 3].slice(start), slot + ' ' + when);
       for (const m of seen) assert.equal(c.get(m, last), null);
@@ -7385,19 +7405,15 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const {c, base} = fixture();
     const tagged = c.withMeta(base, undefined);
     const proto = Object.getPrototypeOf(base);
-    const original = Object.getOwnPropertyDescriptor(Function.prototype, 'call');
     const seen = [];
-    let result;
-    try {
-      Object.defineProperty(Function.prototype, 'call', {configurable: true, get() {
+    for (const slot of [assocKey, metaKey]) {
+      Object.defineProperty(proto[slot], 'call', {get() {
         if (this === proto[assocKey]) seen.push('assoc');
         if (this === proto[metaKey]) seen.push('meta');
-        return original.value;
+        return Function.prototype.call;
       }});
-      result = c.assoc(tagged, 1, 1, 2, 2, 3, 3);
-    } finally {
-      Object.defineProperty(Function.prototype, 'call', original);
     }
+    const result = c.assoc(tagged, 1, 1, 2, 2, 3, 3);
     assert.deepEqual(seen, ['assoc', 'meta', 'assoc', 'meta', 'assoc', 'meta']);
     assert.equal(c.count(result), 4);
   }

@@ -7365,9 +7365,12 @@
     }
     return built;
   }
+  // The cell constructor is exposed. Its replacement prototype may be a
+  // Proxy, so compare identity before reflecting on the original object.
+  const hashMapCellPrototype = HashMapCell.prototype;
   function hashMapPlainCell() {
-    const p = HashMapCell.prototype;
-    return Object.getPrototypeOf(p) === mapPrototype &&
+    const p = hashMapCellPrototype;
+    return HashMapCell.prototype === p && Object.getPrototypeOf(p) === mapPrototype &&
       !("cnt$LKEY" in p || "root$LKEY" in p || "nil$LKEY" in p || "lit$LKEY" in p || "meta$LKEY" in p);
   }
   // Even a builtin can override the .call used by assoc3 or meta.
@@ -7377,13 +7380,11 @@
   // Hashing or equality may install an accessor. Check after the last
   // callback, before the first owned write as the trie recursion unwinds.
   // Otherwise even a getter returning the builtin could retain a changed map.
-  // Accessor descriptors must not inherit a value from Object.prototype.
   // The first edit already read metadata. The last has no further dispatch.
   function hashMapBatchSafe() {
     if (this.safe) return true;
-    const p = HashMapCell.prototype;
+    const p = hashMapCellPrototype;
     return this.safe = slotFirst.on && hashMapPlainCell() && (this.last && !hostExt.imeta.on ||
-      !("value" in Object.prototype) && Object.getOwnPropertyDescriptor(Function.prototype, "call")?.value === fnCall &&
       Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 29 &&
       (this.last || Object.getOwnPropertyDescriptor(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY")?.value === hashMapAssocSlot && hashMapPlainCall(hashMapAssocSlot)) &&
       (!this.reuse || !hostExt.imeta.on || Object.getOwnPropertyDescriptor(p, "cljs$core$IMeta$_meta$arity$1$LKEY")?.value === metaSlot &&
