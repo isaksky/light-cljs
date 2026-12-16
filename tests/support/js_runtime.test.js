@@ -7552,6 +7552,72 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       'new (globalThis.__tailArrCount && globalThis.__tailArrCount(), Array)('
     );
 
+  // Compare against separate binary calls in independent realms. In particular,
+  // a .call wrapper installed before loading the runtime is not an intrinsic.
+  for (const when of ['preload', 'before', 'metadata', 'tail']) {
+    for (const hook of ['call', 'call getter', 'call proxy', 'array methods', 'array constructor', 'index']) {
+      const run = batch => {
+        const realm = vm.createContext({});
+        vm.runInContext(`
+          const call = Function.prototype.call, A = Array;
+          let method, active = false, log = '', saved;
+          function install(hook) {
+            function wrap(receiver, self, x) {
+              if (active && this === method) log += 'c' + x;
+              return Reflect.apply(call, this, arguments);
+            }
+            if (hook === 'call') Function.prototype.call = wrap;
+            if (hook === 'call getter') Object.defineProperty(Function.prototype, 'call', {
+              get() { if (active && this === method) log += 'g'; return call; }
+            });
+            if (hook === 'call proxy') Function.prototype.call = new Proxy(call, {
+              apply(_, self, args) { return Reflect.apply(wrap, self, args); }
+            });
+            if (hook === 'array methods') for (const name of ['slice', 'push', 'concat', 'map']) {
+              const orig = A.prototype[name];
+              A.prototype[name] = function() {
+                if (active) log += name;
+                return Reflect.apply(orig, this, arguments);
+              };
+            }
+            if (hook === 'array constructor') globalThis.Array = new Proxy(A, {
+              construct(target, args) {
+                if (active) log += 'a' + args[0];
+                return Reflect.construct(target, args);
+              }
+            });
+            if (hook === 'index') Object.defineProperty(A.prototype, 1, {
+              configurable: true, set(x) {
+                Object.defineProperty(this, 1, { value: x, configurable: true, writable: true });
+                if (active) { saved = this; log += 'i' + this.length; delete A.prototype[1]; }
+              }
+            });
+          }
+        `, realm);
+        realm.hook = hook;
+        if (when === 'preload') vm.runInContext('install(hook)', realm);
+        const { core: c } = vm.runInContext(baseSrc.replaceAll(
+          'hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true;', ''), realm);
+        realm.c = c;
+        vm.runInContext('method = c.PersistentVector.prototype.cljs$core$ICollection$_conj$arity$2$LKEY', realm);
+        const v = c.vector(1, 2);
+        const install = () => vm.runInContext('install(hook)', realm);
+        if (when === 'before') install();
+        if (when === 'metadata') Object.defineProperty(v, 'meta$LKEY', { get() { install(); return 42; } });
+        if (when === 'tail') v.tail$LKEY = new Proxy(v.tail$LKEY, {
+          get(t, k) { if (k === '1') install(); return t[k]; }
+        });
+        const xs = Array.from({length: 16}, (_, i) => i + 3);
+        vm.runInContext('active = true', realm);
+        const result = batch ? c.conj(v, ...xs) : xs.reduce((r, x) => c.conj(r, x), v);
+        const trace = vm.runInContext('active = false; log + ":" + saved?.length', realm);
+        return [trace, result.meta$LKEY, c.prStr(result)];
+      };
+      assert.deepEqual(run(true), run(false), when + ' ' + hook);
+    }
+  }
+
+  const batchItems = Array.from({length: 16}, (_, i) => i + 3);
   // 1. Single tail copy & single VectorCell on hits (both hostExt.imeta.on=true
   //    and simulated :advanced hostExt.imeta.on=false).
   for (const imetaOff of [false, true]) {
@@ -7584,8 +7650,14 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       return { res, vecCells, tailArrays, slices };
     };
 
-    // Hits: empty, small, exact tail fill (30+2, 29+3, 62+2, 1054+2), and 5-elem/32-elem.
+    // Check both sides of the cutoff, including an exact fill at trie depth two.
     const hitCases = [
+      ['empty+16', c.vector(), batchItems],
+      ['len3+15', vecOf(3), batchItems.slice(1)],
+      ['len3+16', c.withMeta(vecOf(3), c.arrayMap('tag', 2)), batchItems],
+      ['fill-16+16', vecOf(16), batchItems],
+      ['fill-48+16', vecOf(48), batchItems],
+      ['fill-1040+16', vecOf(1040), batchItems],
       ['empty+2', c.vector(), ['a', 'b']],
       ['empty+3', c.vector(), ['a', 'b', 'c']],
       ['empty+5', c.vector(), [1, 2, 3, 4, 5]],
@@ -7604,8 +7676,9 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       const beforeMeta = c.meta(base);
       const { res, vecCells: vc, tailArrays: ta, slices: sl } = measure(() => c.conj(base, ...items));
       if (imetaOff) {
-        assert.equal(vc, 1, `${label} (imetaOff=${imetaOff}) expected 1 VectorCell, got ${vc}`);
-        assert.equal(ta, 1, `${label} (imetaOff=${imetaOff}) expected 1 tail array, got ${ta}`);
+        const copies = items.length < 16 ? items.length : 1;
+        assert.equal(vc, copies, label + ' VectorCell count');
+        assert.equal(ta, copies, label + ' tail array count');
         assert.equal(sl, 0, `${label} (imetaOff=${imetaOff}) expected 0 slices, got ${sl}`);
       }
       let expected = base;
@@ -7632,6 +7705,12 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const pubVec = c.PersistentVector(c.arrayMap('pv', 1), 2, 5, null, callerTail, null);
 
     for (const [label, base, items] of [
+      ['overflow-17+16', vecOf(17), batchItems],
+      ['overflow-32+16', vecOf(32), batchItems],
+      ['subvec+16', sv, batchItems],
+      ['view+16', viewAssoc, batchItems],
+      ['map-entry+16', entry, batchItems],
+      ['public+16', pubVec, batchItems],
       ['overflow-30+3', vecOf(30), [30, 31, 32]],
       ['overflow-31+2', vecOf(31), [31, 32]],
       ['overflow-32+2', vecOf(32), [32, 33]],
@@ -7678,6 +7757,25 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     const countCells = fn => { vecCells = 0; active = true; const r = fn(); active = false; return { r, vecCells }; };
     return { rt, countCells };
   };
+  // Installing IMeta from the first read changes every subsequent receiver.
+  // A non-numeric public count must be coerced only by the original append.
+  for (const change of ['IMeta', 'count']) {
+    const run = batch => {
+      const {rt} = loadFreshVec(false, true), c = rt.core, v = c.vector(1, 2), reads = [];
+      if (change === 'IMeta') {
+        Object.defineProperty(v, 'meta$LKEY', { get() {
+          rt.extendType(c.PersistentVector, [['IMeta', 0], ['IMeta/-meta', 1, self => {
+            reads.push(self.cnt$LKEY);
+            return self.cnt$LKEY;
+          }]]);
+          return null;
+        } });
+      } else v.cnt$LKEY = { valueOf() { reads.push(2); return 2; } };
+      const result = batch ? c.conj(v, ...batchItems) : batchItems.reduce((r, x) => c.conj(r, x), v);
+      return [c.prStr(result), result.meta$LKEY, reads];
+    };
+    assert.deepEqual(run(true), run(false), change);
+  }
   for (const [demand, imetaOff] of [[false, true], [false, false], [true, false]]) {
     const mode = demand ? 'demand' : imetaOff ? 'imeta-off' : 'normal';
     // Construction of the first result can change the second dispatch.
@@ -7686,17 +7784,18 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       const p = c.PersistentVector.prototype, key = 'cljs$core$ICollection$_conj$arity$2$LKEY';
       const builtin = p[key], v = c.vector(1, 2);
       for (const field of ['hash$LKEY', 'cnt$LKEY', 'shift$LKEY', 'root$LKEY', 'tail$LKEY', 'meta$LKEY']) {
-        const append = many => {
+        const append = items => {
           Object.defineProperty(p, field, { configurable: true, set(value) {
             delete p[field];
             this[field] = value;
             p[key] = (_self, x) => c.vector(99, x);
           } });
-          try { return c.prStr(many ? c.conj(v, 3, 4) : c.conj(c.conj(v, 3), 4)); }
+          try { return c.prStr(items ? c.conj(v, ...items) : c.conj(c.conj(v, 3), 4)); }
           finally { delete p[field]; p[key] = builtin; }
         };
-        assert.equal(append(false), '[99 4]');
-        assert.equal(append(true), '[99 4]', `${mode} ${field} setter`);
+        assert.equal(append(null), '[99 4]');
+        assert.equal(append(batchItems), '[99 18]', mode + ' batch ' + field);
+        assert.equal(append([3, 4]), '[99 4]', `${mode} ${field} setter`);
       }
     }
 
@@ -7755,7 +7854,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     for (const [label, ret] of [['custom', (_s, x) => ['custom', x]], ['undef', undefined], ['null', null], ['false', false]]) {
       const { rt } = loadFreshVec(demand, imetaOff), c = rt.core;
       const conjKey = Object.getOwnPropertyNames(c.PersistentVector.prototype).find(k => k.includes('ICollection$_conj$arity$2'));
-      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e'], batchItems]) {
         const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
         let reads1 = 0, reads2 = 0;
         const makeGetter = counter => ({
@@ -7787,7 +7886,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       const origDesc = Object.getOwnPropertyDescriptor(proto, conjKey);
       if (imetaOff) {
         const probeBase = c.vector(1, 2);
-        const probe = countCells(() => c.conj(probeBase, 'x', 'y', 'z'));
+        const probe = countCells(() => c.conj(probeBase, ...batchItems));
         assert.equal(probe.vecCells, 1, `${mode} fast path must be active before getter install`);
       }
       const log = [];
@@ -7799,7 +7898,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         }
       });
       try {
-        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e'], batchItems]) {
           const base = c.vector(1, 2);
           log.length = 0;
           const got = c.conj(base, ...items), gotLog = log.slice();
@@ -7827,7 +7926,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         }
       });
       try {
-        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e'], batchItems]) {
           const base = c.vector(1, 2);
           step = 0; changedLog.length = 0;
           const got = c.conj(base, ...items), gotLog = changedLog.slice();
@@ -7845,7 +7944,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       // Own getter returning builtin that mutates proto[conjKey] on step 1, and own data
       // builtin shadowing a custom proto[conjKey]: step 2 must observe proto[conjKey].
       {
-        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e'], batchItems]) {
           const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
           const installOwn = (v, onGet) => Object.defineProperty(v, conjKey, {
             configurable: true,
@@ -7886,7 +7985,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
           configurable: true,
           get() { subLog.push(c.count(this)); return origDesc.value; }
         });
-        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+        for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e'], batchItems]) {
           const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
           Object.setPrototypeOf(v1, sub);
           Object.setPrototypeOf(v2, sub);
@@ -7916,7 +8015,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         Object.defineProperty(v, 'cnt$LKEY', { configurable: true, get() { throw new Error('cnt-boom'); } });
         return v;
       };
-      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e'], batchItems]) {
         // 1. specify! custom -conj + throwing tail getter
         const vs1 = trapStorage(rt.extendInstance(c.vector(1, 2), [['ICollection', 0], ['ICollection/-conj', 2, (_s, x) => c.vector('spec', x)]], true));
         const vs2 = trapStorage(rt.extendInstance(c.vector(1, 2), [['ICollection', 0], ['ICollection/-conj', 2, (_s, x) => c.vector('spec', x)]], true));
@@ -7966,7 +8065,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         log.push(n);
         return c.arrayMap('len', n);
       }]]);
-      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
+      for (const items of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e'], batchItems]) {
         const base = c.vector(1, 2);
         log.length = 0;
         const got = c.conj(base, ...items), gotLog = log.slice();
@@ -8020,14 +8119,14 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       const origDesc = Object.getOwnPropertyDescriptor(proto, conjKey);
       if (imetaOff) {
         const probeBase = c.vector(1, 2);
-        const probe = countCells(() => c.conj(probeBase, 3, 4));
+        const probe = countCells(() => c.conj(probeBase, ...batchItems));
         assert.equal(probe.vecCells, 1, `${mode} batching fast path active before getter tests`);
       }
 
       // 3a. BLOCKER 1: metadata getter on [1 2] installs prototype -conj returning [99 x]
       //     (and same for cnt/shift/root/tail/sub storage getters and tail[0] element getter).
       for (const field of ['meta$LKEY', 'sub$LKEY', 'cnt$LKEY', 'shift$LKEY', 'root$LKEY', 'tail$LKEY', 'tail[0]']) {
-        for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7]]) {
+        for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7], batchItems]) {
           const install = (v, log) => {
             if (field === 'tail[0]') {
               const t = v.tail$LKEY.slice();
@@ -8096,7 +8195,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       }
       {
         // Own data builtin -conj shadowing a custom proto[conjKey]: step 2 must hit custom proto[conjKey].
-        for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7]]) {
+        for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7], batchItems]) {
           const v1 = c.vector(1, 2), v2 = c.vector(1, 2);
           Object.defineProperty(v1, conjKey, { configurable: true, writable: true, value: origDesc.value });
           Object.defineProperty(v2, conjKey, { configurable: true, writable: true, value: origDesc.value });
@@ -8156,7 +8255,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
       // 3e. Externally supplied Proxies: trap order, no spurious getPrototypeOf/gopd/has,
       //     custom -conj via get trap, meta-trap mutating proto, undefined kind, Proxy tail, revoked Proxy.
-      for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7]]) {
+      for (const items of [[3, 4], [3, 4, 5], [3, 4, 5, 6, 7], batchItems]) {
         // Transparent logging Proxy
         const tLog1 = [], tLog2 = [];
         const mkTransparent = log => new Proxy(c.vector(1, 2), {

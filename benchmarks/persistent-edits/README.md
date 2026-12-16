@@ -284,3 +284,51 @@ One noisy warm no-match result (+14.7%) prompted a repeat with
 `--shapes large-no-match --sizes 4096,8192 --scenarios warm --runs 15`.
 Warm times changed by −1.4% and −0.7% in that run. No compiler pass
 was added.
+
+## Variadic vector appends (light-cljs-1268, 2026-12-16)
+
+On Node 26.12.1, Apple M3 Ultra (Virtual), macOS 15.7.3, compare
+`323eb2ad1` with the runtime in this change (release binary SHA-256 prefix
+`fe7379bf95352722`). Build each with `cargo build --locked --release --bin light-cljs`.
+Use `bb benchmarks/persistent-edits/run.bb --light BIN --cases vec-conj
+--runs 5 --rounds 4 --startup-runs 9 --out PREFIX`. For this sweep, temporarily
+repeat the 3-item case with 1, 2, 12, 15, 16, 20 and 22 items at 100,000
+iterations each, keeping the four rotating 10-item inputs and appending
+`i` through `(+ i (dec n-items))`. Include the chain and transient at 16.
+The table gives median ns/op across processes and the observed range.
+
+| Items | Baseline | Candidate | shadow-cljs 3.5.3 |
+| ---: | ---: | ---: | ---: |
+| 1 | 30.5 (29–32) | 30.4 (30–44) | 31.9 |
+| 2 | 62.6 (61–65) | 62.6 (60–65) | 74.8 |
+| 3 | 61.7 (61–66) | 72.4 (72–73) | 233.3 |
+| 12 | 274.6 (268–284) | 277.5 (271–301) | 834.8 |
+| 15 | 344.7 (341–361) | 342.9 (340–358) | 1,080 |
+| 16 | 377.6 (371–380) | 306.0 (297–309) | 1,088 |
+| 20 | 497.3 (492–508) | 316.4 (315–321) | 1,396 |
+| 22 | 517.1 (511–525) | 325.0 (316–327) | 1,572 |
+
+The guard costs more than the copies on short tails with few new items.
+A direct V8 sweep with the guard enabled measured 288 ns for 12 items
+on a 10-item tail versus 252 ns for sequential dispatch. Start batching at
+16. Three items were slower in the mixed sweep. Repeating just the stock
+three-item chain, variadic and transient cases in five interleaved processes
+per build (six rounds) gave 67.1 (65–71) and 68.8 (67–73) ns for the variadic.
+At 16 items the candidate chain took 407 ns and the transient 105 ns.
+The variadic fell from 16 cells and 4,289 B/op to one cell and 512 B/op.
+Startup was 58.4 (58–62) and 59.0 (57–60) ms. The no-edits canary stayed
+at 18,692 bytes, 5,244 gzip and 4,723 Brotli.
+
+For `benchmarks/generated-project/generate.bb DIR --seed 42 --lines SIZE`,
+run `BIN release bench` in each project. The cumulative gzip -9n / Brotli
+-q 11 deltas for the runtime change against the same baseline were +754 /
++490 bytes at 50k lines, +705 / +1,027 for 55k with `--shape re-frame`
+(55,596 nonblank lines), and +726 / +188 at 200k. The largest increase
+was 0.39%. Both local Penpot ports failed on the baseline compiler.
+
+`bb benchmarks/edit-analysis/run.bb --baseline-bin BASE --light BIN
+--shapes large-no-match --sizes 2048,4096,8192 --runs 4 --jobs 1 --out PREFIX`
+classified all wall and preparation changes as noise. At 8192 the cold,
+warm and incremental medians were 421, 26 and 266 ms (IQR 7, 2 and 1 ms),
+preparation took 29, 0 and 28 ms, and peak RSS was 129, 49 and 125 MiB
+(within 0.3% of baseline). The change adds no compiler pass.
