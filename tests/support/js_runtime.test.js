@@ -7379,6 +7379,29 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     }
   }
 
+  // A getter returning the intrinsic is itself observable. Read it only
+  // for real dispatch, with the method as its receiver.
+  {
+    const {c, base} = fixture();
+    const tagged = c.withMeta(base, undefined);
+    const proto = Object.getPrototypeOf(base);
+    const original = Object.getOwnPropertyDescriptor(Function.prototype, 'call');
+    const seen = [];
+    let result;
+    try {
+      Object.defineProperty(Function.prototype, 'call', {configurable: true, get() {
+        if (this === proto[assocKey]) seen.push('assoc');
+        if (this === proto[metaKey]) seen.push('meta');
+        return original.value;
+      }});
+      result = c.assoc(tagged, 1, 1, 2, 2, 3, 3);
+    } finally {
+      Object.defineProperty(Function.prototype, 'call', original);
+    }
+    assert.deepEqual(seen, ['assoc', 'meta', 'assoc', 'meta', 'assoc', 'meta']);
+    assert.equal(c.count(result), 4);
+  }
+
   // Reenter during an owned edit, deriving a second batch from the same input.
   {
     let nested;
