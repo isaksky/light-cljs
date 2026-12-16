@@ -320,14 +320,26 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
         RUNTIME.contains(EXCEPTION_MESSAGE_MARKER) && !RUNTIME.contains(EXCEPTION_MESSAGE_RECORD)
     );
     assert!(!RUNTIME_SOURCE.contains(EXCEPTION_MESSAGE_MARKER));
+    assert!(!RUNTIME.contains("lazyRealizationDetail"));
+    let (before_lazy_detail, lazy_detail_and_rest) = RUNTIME_SOURCE
+        .split_once("    const isNativeError = Error.isError;\n")
+        .unwrap();
+    let after_lazy_detail = lazy_detail_and_rest
+        .find("    let terminal = null;\n")
+        .unwrap();
     assert_eq!(
-        RUNTIME_SOURCE
-            .split_inclusive('\n')
-            .filter(|line| !hook(line))
-            .collect::<String>()
-            .replace("stamp(this);", "/*@brand*/")
-            .replace(STAMPED_TEST, STAMPED_MARKER)
-            .replace(EXCEPTION_MESSAGE_RECORD, EXCEPTION_MESSAGE_MARKER),
+        [
+            before_lazy_detail,
+            &lazy_detail_and_rest[after_lazy_detail..]
+        ]
+        .concat()
+        .split_inclusive('\n')
+        .filter(|line| !hook(line))
+        .collect::<String>()
+        .replace("stamp(this);", "/*@brand*/")
+        .replace(STAMPED_TEST, STAMPED_MARKER)
+        .replace(EXCEPTION_MESSAGE_RECORD, EXCEPTION_MESSAGE_MARKER)
+        .replace(" + lazyRealizationDetail(error)", ""),
         RUNTIME
     );
     assert!(!RUNTIME.contains("//@"));

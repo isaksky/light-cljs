@@ -9999,12 +9999,11 @@
   ChunkedCons.prototype.cljs$core$IHash$_hash$arity$1$LKEY = seqHash;
 
   //@unit compilerFormBridge compile-time requires: atoms, cellOf, chunkedConsFirst, chunkedConsOf,
-  //@ chunkedConsRest, compilerExceptionMessage, EmptyListCell, generatedNames, holdsVector,
-  //@ ifnValues, isCell, isChunkedCons, isLazy, isTypeValue, isView, jsObject, keyword, lazyOf,
-  //@ lazyStep, listFromArray, mapFromArray, maps, mapTraversal, metaFunctions, name, namedOf,
-  //@ ownMeta, queueFromArray, queues, rePattern, setFromArray, setMeta, sets, setTraversal,
-  //@ stamped, symbol, symbolOf, toArray, uuid, uuids, vars, vectorFromArray, vectorItems,
-  //@ vectorNth, vectorStore, viewAt, viewOf, volatiles
+  //@ chunkedConsRest, EmptyListCell, generatedNames, holdsVector, ifnValues, isCell, isChunkedCons,
+  //@ isLazy, isTypeValue, isView, jsObject, keyword, lazyOf, lazyStep, listFromArray, mapFromArray,
+  //@ maps, mapTraversal, metaFunctions, name, namedOf, ownMeta, queueFromArray, queues, rePattern,
+  //@ setFromArray, setMeta, sets, setTraversal, stamped, symbol, symbolOf, toArray, uuid, uuids,
+  //@ vars, vectorFromArray, vectorItems, vectorNth, vectorStore, viewAt, viewOf, volatiles
   // Versioned in-process compiler bridge. Descriptors are private arrays,
   // never printed text or JSON. Only brands above authorize language values.
   function compilerFormBridge() {
@@ -10016,21 +10015,9 @@
     const regexSource = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get);
     const regexFlags = [["hasIndices","d"],["global","g"],["ignoreCase","i"],["multiline","m"],["dotAll","s"],["unicode","u"],["sticky","y"]]
       .map(([property, letter]) => [Object.getOwnPropertyDescriptor(RegExp.prototype, property)?.get, letter]);
-    const isNativeError = Error.isError;
-    const {getOwnPropertyDescriptor, hasOwn} = Object;
-    function realizationMessage(error) {
-      const recorded = compilerExceptionMessage(error);
-      if (recorded !== undefined) return recorded;
-      // The native brand check excludes proxies before any descriptor read.
-      if (isNativeError?.(error)) {
-        const descriptor = getOwnPropertyDescriptor(error, "message");
-        if (descriptor && hasOwn(descriptor, "value") && typeof descriptor.value === "string")
-          return descriptor.value;
-      }
-    }
     let terminal = null;
-    const fail = (category, path, detail) => {
-      const message = "Unsupported macro result " + category + " at " + path + (detail ? ": " + detail : "");
+    const fail = (category, path) => {
+      const message = "Unsupported macro result " + category + " at " + path;
       if (category.includes("limit")) terminal ??= message;
       throw new Error(message);
     };
@@ -10218,7 +10205,7 @@
               while (stamped(current) && isLazy(current)) {
                 if (--remaining < 0) fail("sequence limit", path);
                 try { current = lazyStep(lazyOf(current)); }
-                catch (error) { fail("lazy realization failure", path, realizationMessage(error)); }
+                catch (error) { fail("lazy realization failure", path); }
               }
               if (current == null) break;
               // A vector, or a chunked seq over one, ends the sequence: a chunked
