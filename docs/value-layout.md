@@ -770,7 +770,9 @@ What light-cljs-1038 landed: sorted sets, vars, functions with metadata and
 string writers are classes, so no runtime value of section 2 keeps a store
 of its own (after light-cljs-1037's records).
 
-- **Sorted sets.** A sorted set is upstream's PersistentTreeSet, a
+- **Sorted sets.** This describes the original implementation. See
+  [sorted set storage](#sorted-set-storage) for the current layout.
+  A sorted set is upstream's PersistentTreeSet, a
   `TreeSetCell` (kind 44, `treeSetOf`) whose own keyed field `treeMap` is
   its `tree-map`: a sorted map (`TreeMapCell`) whose keys are its members,
   each with a nil value. `sorted-set` and `sorted-set-by` build that map as
@@ -3144,7 +3146,7 @@ slots and plain field names: only the runtime's own methods reach them, and
 | hash map | `PersistentHashMap` (`PersistentHashMapValue`); nodes `BitmapIndexedNode`, `ArrayNode`, `HashCollisionNode` | meta, cnt, root, hasNil, nilVal, hash; the nodes keep today's fields (edit, bitmap, arr, occupied count, capacity) | the trie's private fields | 1012 |
 | sorted map | `PersistentTreeMap` (`treeMapConstructor`); `RedNode`, `BlackNode` as map entries | comp, tree, cnt, meta, hash; key, val, left, right, hash | `maps`, `sortedComparators` | 1012, tree 1035 |
 | map transients | `TransientArrayMap`, `TransientHashMap` (`...Type`) | editable, len, arr; edit, root, count, hasNil, nilVal (as `HashMapCell`'s cnt, root, nil) | `transients` | 1012, fields 1036 |
-| sets | `PersistentHashSet`, `PersistentTreeSet`, `TransientHashSet` | meta, the members as today (an array set's array, a hash set's trie), hash; meta, treeMap, hash; the transient's members | `sets` (kind 6), `setKinds` | 1013, sorted 1038 |
+| sets | `PersistentHashSet`, `PersistentTreeSet`, `TransientHashSet` | array or trie for hash sets, [B+ store or supplied map](#sorted-set-storage) for sorted sets, metadata and hash, transient members | `sets` (kind 6), `setKinds` | 1013, sorted 1038 |
 | queue | `PersistentQueue`, `PersistentQueueSeq` (`PersistentQueueValue`) | meta, count, front, rear, hash; meta, front, rear, hash | `queues` | 1013 |
 | atom, volatile | `Atom`, `Volatile` | state, meta, validator, watches; state | `atoms`, `volatiles` | 1013 |
 | reduced, delay | `Reduced`, `Delay` | val; f, value | `reducedValues`, `delays` | 1013 |
@@ -3821,3 +3823,40 @@ makes setup cheap rather than lazy:
   output at one iteration on workload 200k and 800k and the re-frame-shaped
   app, and TodoMVC's page load to interactive, including parse and compile
   time per byte of output.
+
+### Sorted set storage
+
+`TreeSetCell` still has kind 44 and one keyed `treeMap` field. For
+`sorted-set` and `sorted-set-by` this field holds a B+ store with the
+comparator, count, root and a cache for the public map view. The positional
+constructor and factory keep their original map verbatim, including unusual
+counts, metadata, cached hashes and protocol implementations.
+
+Each page holds keys (`k`) and either child pages (`c`) or null for a leaf.
+Branch keys are child maxima in comparator order. Binary search chooses
+the first maximum at or beyond a query. All leaves have equal depth.
+Each non-root page contains 16 to 32 keys. An edit copies a path and may
+split a page, merge neighbors or redistribute them. The root can split or
+collapse. A duplicate insert or absent removal returns the same set.
+Stable sorting of input indices preserves the first equivalent key and lets
+the comparator order JavaScript undefined. Packing distributes the final
+partial page across its level.
+
+`BSetSeq` inherits the key sequence slots. A cursor points to a leaf and
+index, with a direction and an immutable stack of pending siblings.
+Forward and reverse seeks descend directly to the bound. Empty suffixes
+still have the lazy wrapper expected by ISorted. When extensions require
+the general sequence path the runtime can materialize the members.
+Hashing, equality, printing and host set iteration continue to consume
+ordered members. Projection slots share their stepping logic, and array
+and hash projections share a reduction loop that rechecks overrides and
+entry caches after each callback. Other projections use sequence reduction.
+
+The public `tree_map` getter builds a real red-black map once from the
+ordered keys, without calling the comparator or hashing a key. Clones and
+metadata copies share the cache. The compatibility path checks the live
+count, assoc, dissoc, empty and metadata slots. An override can cause
+updates to continue with the resulting map. Ordinary updates keep the B+
+store. Deletion repair, range seeking and map compatibility have separate
+runtime units. The [integrated benchmark](../benchmarks/sorted-set-comparison/integrated/README.md)
+measures both the operations and the emitted size.

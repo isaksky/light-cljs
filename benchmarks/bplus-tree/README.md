@@ -1,7 +1,12 @@
 # Persistent B+ trees versus light-cljs sorted collections on V8
 
-**Keep the current built-ins for now. Test a runtime-integrated B+ set
-first if large sorted collections matter in applications.** At 100,000
+The [runtime integration](../sorted-set-comparison/integrated/README.md)
+now tests the set recommendation below. This page records the earlier
+standalone experiment. On the integrated branch the red-black set adapter
+passes an explicit sorted map to the positional set constructor.
+
+**Original recommendation.** Test a runtime-integrated B+ set first
+if large sorted collections matter in applications. At 100,000
 entries the prototype won every timed operation. Map and set lookups
 took 169 and 154 ns versus 449 and 440 ns. Retaining the latest tree
 cost 41 and 22 bytes per entry versus 160 for either red-black tree.
@@ -86,7 +91,7 @@ All operations after construction use incrementally built trees.
 
 - **Incremental** builds from empty via persistent inserts. **Bulk** takes
   the same shuffled keys or flat pairs through the runtime's
-  `buildSortedSet` / `buildSortedMap` (repeated tree insertion) and B+'s
+  original `buildSortedSet` / `buildSortedMap` (repeated tree insertion) and B+'s
   stable index sort, deduplication and packing. Both avoid variadic call
   limits. **Pack** isolates building from identical sorted unique flat
   pairs, including null set values, via the existing internal `treeOfPairs`

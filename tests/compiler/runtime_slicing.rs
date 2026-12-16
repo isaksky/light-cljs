@@ -4686,3 +4686,77 @@ fn subvec_and_vector_updates_construct_meta_and_hash_upfront() {
         "unexpected output: {none_out}"
     );
 }
+
+#[test]
+fn sorted_set_pages_and_backing_map_are_demand_driven() {
+    let units = |source| embedded(&prepared(source, OptimizationLevel::Advanced));
+    let ordinary = units("(do (extend-type Atom ICounted (-count [_] 1)) (conj #{} 1))");
+    for name in [
+        "bSetStore",
+        "bSetCursor",
+        "bSetMap",
+        "bSetOverrides",
+        "bSetEdit",
+    ] {
+        assert!(!ordinary.contains(&name), "{name}");
+    }
+    let insert = units("(conj (sorted-set) 1)");
+    for name in ["bSetStore", "bSetEdit"] {
+        assert!(insert.contains(&name), "{name}");
+    }
+    for name in [
+        "bSetRepair",
+        "bSetMap",
+        "treePut",
+        "treeRemove",
+        "buildSortedSet.from",
+    ] {
+        assert!(!insert.contains(&name), "{name}");
+    }
+    assert!(units("(disj (sorted-set 1) 1)").contains(&"bSetRepair"));
+    assert!(units("(.-tree-map (sorted-set 1))").contains(&"bSetMap"));
+    assert!(units("(subseq (sorted-set 1) >= 0)").contains(&"buildSortedSet.from"));
+}
+
+#[test]
+fn sorted_set_cursors_and_public_map_are_stable_across_levels() {
+    let source = r#"
+        (let [xs (range 2050)
+              s (with-meta (apply sorted-set-by > xs) {:a 1})
+              t (reduce disj s (range 0 2050 2))
+              u (into (empty t) xs)
+              ks (with-meta (seq t) {:cursor true})
+              m (.-tree-map s) k (with-meta [1] {:first true})
+              reps (sorted-set-by #(compare (count %1) (count %2)) k [2] [1 2])]
+          (pr-str [(count s) (count t) (= s u) (= t (set (range 1 2050 2)))
+                   (= (hash s) (hash (set xs))) (meta t) (meta ks) (first (next ks))
+                   (reduce + 0 (take 3 ks)) (reduce + (take 3 (rseq t)))
+                   (vec (subseq t >= 68 < 58))
+                   (vec (rsubseq t > 66 <= 58))
+                   (identical? k (get reps [9])) (identical? reps (conj reps [8]))
+                   (identical? t (disj t 2)) (vec (sorted-set 1 nil 1 0))
+                   (instance? PersistentTreeMap m) (identical? m (.-tree-map (clone s)))
+                   (identical? (-comparator s) (-comparator m))
+                   (count m) (get m 1024 :absent) (first (keys m))
+                   (count (conj s 2050)) (count s)]))"#;
+    assert_eq!(
+        same_at_every_level(source),
+        "[2050 1025 true true true {:a 1} {:cursor true} 2047 6141 9 [67 65 63 61 59] [59 61 63 65] true true true [nil 0 1] true true true 2050 nil 2049 2051 2050]\n"
+    );
+    for change in [
+        "(specify! (.-tree-map s) ICounted (-count [_] 9))",
+        "(extend-type PersistentTreeMap ICounted (-count [_] 9))",
+        "(set! (.. PersistentTreeMap -prototype -cljs$core$ICounted$_count$arity$1) (fn [_] 9))",
+    ] {
+        let source = format!("(let [s (sorted-set 1 2)] {change} (count s))");
+        assert_eq!(same_at_every_level(&source), "9\n", "{change}");
+    }
+    let edits = r#"
+        (let [s (sorted-set 1 2) m (.-tree-map s)]
+          (specify! m
+            IAssociative (-assoc [_ k v] (sorted-map 42 nil))
+            IMap (-dissoc [_ k] (sorted-map 16 nil))
+            IEmptyableCollection (-empty [_] (sorted-map 7 nil)))
+          (pr-str [(vec (conj s 3)) (vec (disj s 1)) (vec (empty s))]))"#;
+    assert_eq!(same_at_every_level(edits), "[[42] [16] [7]]\n");
+}

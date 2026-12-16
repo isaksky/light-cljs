@@ -7,7 +7,7 @@ import {Tree} from './tree.mjs';
 const source = readFileSync(new URL('../../src/js_runtime.js', import.meta.url), 'utf8');
 const {core, internals: rb} = (0, eval)(source.replace(
   /\/\/@exports\s+return Object.freeze\(\{/, `//@exports
-  return Object.freeze({internals: {compareKeys, buildSortedMap, buildSortedSet,
+  return Object.freeze({internals: {compareKeys, buildSortedMap,
     treeOfPairs, TreeMapCell, TreeSetCell, sortedSeqFrom, treeSeqNext,
     treeMapLookup, treeMapAssoc, treeMapDissoc, treeSetMember, setConjSlot,
     treeSetDisjoin},`));
@@ -18,8 +18,15 @@ export function collections(set, cmp = compare) {
   const mapOf = set ? s => s.treeMap$LKEY : m => m;
   const redBlack = {
     name: 'RB',
-    empty: () => set ? core.sortedSetBy(cmp) : core.sortedMapBy(cmp),
-    build: input => set ? rb.buildSortedSet(cmp, input) : rb.buildSortedMap(cmp, input),
+    // Keep the original red-black reference even after sorted-set switched
+    // to B+ pages. The public constructor still accepts the backing map.
+    empty: () => set ? new rb.TreeSetCell(core.sortedMapBy(cmp)) : core.sortedMapBy(cmp),
+    build(input) {
+      if (!set) return rb.buildSortedMap(cmp, input);
+      const pairs = [];
+      for (const key of input) pairs.push(key, null);
+      return new rb.TreeSetCell(rb.buildSortedMap(cmp, pairs));
+    },
     pack(pairs) {
       const map = new rb.TreeMapCell(cmp, rb.treeOfPairs(pairs), pairs.length / 2);
       return set ? new rb.TreeSetCell(map) : map;
