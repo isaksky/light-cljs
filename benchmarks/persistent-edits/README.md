@@ -469,3 +469,55 @@ wall times were 439, 26 and 288 ms (IQR 3.1, 0.2 and 3.4 ms), changes
 of −1.1%, −3.3% and +0.1%. Peak RSS changed by at most 0.3% there.
 No compiler pass changed. The 14 `cargo test --locked --lib edit_analysis_work`
 tests passed, including doubled inputs with late failures.
+
+## Binary vector dispatch (light-cljs-1294)
+
+On December 16, 2026 we compared `c72e348b3` and `2a6371c8e` on the
+same virtual M3 Ultra (24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1).
+Build with `cargo build --locked --release` and repeat the
+[HAMT size comparison](#size-and-build-time). Both generated projects
+returned the expected checksums, 183853 and 484264. Penpot and the
+no-edits canary were byte-identical across revisions.
+
+| Project | Base gzip | Change | Base Brotli | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 50k | 266,356 | +5 | 199,292 | +3 |
+| 200k | 874,339 | +16 | 608,535 | +154 |
+| Penpot | 2,113,281 | 0 | 1,605,614 | 0 |
+| Three large apps | 3,253,976 | +21 | 2,413,441 | +157 |
+
+Each generated bundle grew by 15 uncompressed bytes for the shared
+`conjSite` method lookup and `.call`. Since the pre-HAMT baseline
+`671a18633`, the three apps grew by 3,932 bytes gzip (0.12%) and
+4,042 bytes Brotli (0.17%). The binary-only slice still drops batching.
+
+Run the unmodified fixture with `BIN release bench --jobs 1` and
+`node run-light.mjs time 7 5 CASES 1` for the six `vec-conj-` cases.
+Alternate five processes per revision, plus three runs with
+`node out/shadow.js` (shadow-cljs 3.5.3). Median ns/op follow.
+All checksums matched. `measure-copies.mjs` on the profile builds
+gave identical counts, including three and eight cells per chain.
+Median startup was 61 ms on both builds (58–61 ms, eleven alternating
+runs of `node run-light.mjs startup` each).
+
+| Appends | Base | With method.call | shadow-cljs |
+| --- | ---: | ---: | ---: |
+| 3, chain | 81 | 82 | 87 |
+| 3, variadic | 69 | 69 | 91 |
+| 3, transient | 58 | 57 | 124 |
+| 8, chain | 276 | 292 | 248 |
+| 8, variadic | 293 | 295 | 568 |
+| 8, transient | 130 | 136 | 157 |
+
+The eight-append chain pays for the observable lookup on each call.
+Repeating just `vec-conj-8-chain` with seven rounds and seven processes
+per revision gave 280 ns (278–285) and 294 ns (286–299), about 5% slower.
+
+Four more cold 200k builds per revision (ABBA twice) reproduced each
+bundle byte for byte. Median wall time was 5,625 ms (5,586–5,687) and
+5,639 ms (5,608–5,668), preparation 743 and 741 ms, peak RSS 929 and
+924 MB. No compiler pass changed. Repeating the IMeta section's
+`large-no-match` command found no systematic regression across nine
+series. At 8,192, cold, warm and incremental medians were 447, 26 and
+286 ms (IQR 5.3, 1.2 and 1.7 ms), changes of +0.3%, +3.1% and +0.2%.
+All 14 work-count tests passed, including doubled rejected inputs.
