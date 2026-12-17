@@ -7715,13 +7715,17 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // 2. Protocol getter lookup timing, accessor-backed builtin rejection,
   //    dispatch-before-storage-access, and pre-edit metadata receivers across
   //    normal (with IMeta tracking both off and on) and declaration-demand runtimes.
-  const loadFreshVec = (demand, imetaOff = false) => {
+  const loadFreshVec = (demand, imetaOff = false, onVecConj) => {
     let vecCells = 0, active = false;
     const realm = vm.createContext({
       __vecCellCount: () => { if (active) vecCells++; },
       __tailArrCount: () => {},
+      onVecConj,
     });
-    const src = imetaOff ? slicedSrc : instrumentedSrc;
+    let src = imetaOff ? slicedSrc : instrumentedSrc;
+    if (onVecConj) src = src.replace(
+      'kindHooks.vecConj = builtinSlot(function (self, item) {', '$& onVecConj(self);'
+    );
     const rt = vm.runInContext(src, realm);
     if (demand) rt.setDeclarationDemand(() => {});
     const countCells = fn => { vecCells = 0; active = true; const r = fn(); active = false; return { r, vecCells }; };
@@ -7792,7 +7796,10 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   for (const [change, field] of [['IMeta', 'call'], ['IMeta', 'meta$LKEY'],
                                  ['demand', 'call'], ['demand', 'meta$LKEY'], ['count', 'cnt$LKEY']]) {
     const run = batch => {
-      const {rt, countCells} = loadFreshVec(false, true), c = rt.core, v = c.vector(1, 2), reads = [];
+      const calls = [], reads = [];
+      const demandOnCall = change === 'demand' && field === 'call';
+      const {rt, countCells} = loadFreshVec(false, true, demandOnCall ? self => calls.push(self) : null);
+      const c = rt.core, v = c.vector(1, 2);
       if (change === 'count') {
         // A non-numeric count must be coerced only by the original append.
         v.cnt$LKEY = { valueOf() { reads.push(2); return 2; } };
@@ -7801,7 +7808,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         const original = target[field];
         Object.defineProperty(target, field, { configurable: true, get() {
           delete target[field];
-          if (change === 'demand') rt.setDeclarationDemand(() => {});
+          if (change === 'demand') rt.setDeclarationDemand((key, receiver) => reads.push([key, receiver?.cnt$LKEY]));
           else rt.extendType(c.PersistentVector, [['IMeta', 0], ['IMeta/-meta', 1, self => {
             reads.push(self.cnt$LKEY);
             return self.cnt$LKEY;
@@ -7810,7 +7817,17 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
         } });
       }
       const {r, vecCells} = countCells(() => batch ? c.conj(v, ...batchItems) : steps(c, v));
-      return [c.prStr(r), r.meta$LKEY, reads, vecCells];
+      const appendReads = reads.slice();
+      if (change === 'demand') {
+        assert.deepEqual(appendReads[0], demandOnCall ? ['IMeta', 2] : ['ICollection', 3]);
+      }
+      // Both paths use preservedMeta, so check the early fallback separately.
+      // Only the first append invokes the already selected vector method.
+      if (demandOnCall) {
+        assert.equal(calls.length, 1, 'demand from call must invoke the selected vector method once');
+        assert.equal(calls[0], v);
+      }
+      return [c.prStr(r), r.meta$LKEY, appendReads, vecCells];
     };
     assert.deepEqual(run(true), run(false), change + ' from ' + field);
   }
