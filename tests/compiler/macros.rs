@@ -84,10 +84,7 @@ impl Sources {
     }
 }
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("compiler integration requires Node");
+    let output = crate::node::eval(js).expect("compiler integration requires Node");
     assert!(
         output.status.success(),
         "{}\n{js}",
@@ -3726,7 +3723,7 @@ fn required_unrelated_initializers_run_only_in_application_and_failure_is_not_sw
         "(ns tools) (def unavailable (throw (js/Error. \"runtime-only\"))) (defmacro answer [] 42)",
     );
     let js = s.compile("app").unwrap();
-    let output = Command::new("node").args(["--eval", &js]).output().unwrap();
+    let output = crate::node::eval(&js).unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("runtime-only"));
 }

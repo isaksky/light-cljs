@@ -5,7 +5,6 @@ use light_cljs::{
     parse,
 };
 use std::{
-    process::Command,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -65,7 +64,7 @@ fn compiler_units_execute_with_identical_expected_results_in_embedded_engine_and
             light_cljs::evaluator::RUNTIME_SOURCE,
             emit_js_unit(&p)
         );
-        let out = Command::new("node").args(["-e", &script]).output().unwrap();
+        let out = crate::node::eval(&script).unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -100,7 +99,7 @@ fn complete_collection_fixture_preserves_typed_values_and_printing_in_both_engin
         observer,
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let out = crate::node::eval(&script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -132,7 +131,7 @@ fn compile_time_inspect_tests_the_stamp_before_the_keyed_kind() {
         "const rt = {}; console.log(({probe})(rt));",
         light_cljs::evaluator::RUNTIME_SOURCE
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let out = crate::node::eval(&script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -372,7 +371,7 @@ fn wide_radix_literals_round_once_in_applications_and_macro_arguments() {
                 emit_js_unit(&p),
                 light_cljs::evaluator::RUNTIME_SOURCE
             );
-            let out = Command::new("node").args(["-e", &script]).output().unwrap();
+            let out = crate::node::eval(&script).unwrap();
             assert!(
                 out.status.success(),
                 "{}",
@@ -430,7 +429,7 @@ fn quoted_javascript_macro_literals_execute_in_fresh_embedded_and_node_heaps() {
                 light_cljs::evaluator::RUNTIME_SOURCE,
                 emit_js_unit(&p)
             );
-            let out = Command::new("node").args(["-e", &script]).output().unwrap();
+            let out = crate::node::eval(&script).unwrap();
             assert!(
                 out.status.success(),
                 "{}",

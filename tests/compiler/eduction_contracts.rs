@@ -3,7 +3,6 @@ use light_cljs::evaluator::RUNTIME_SOURCE;
 #[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn program(source: &str) -> light_cljs::Program {
     analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new()).unwrap()
@@ -19,7 +18,7 @@ fn both(source: &str, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let out = crate::node::eval(&script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -178,10 +177,7 @@ fn abandoned_prefixes_and_reducer_cycles_are_collected_in_both_engines() {
         );
     }
     let script = format!("const rt = {RUNTIME_SOURCE}; for(let i=0;i<3;i++) console.log({batch});");
-    let out = Command::new("node")
-        .args(["--expose-gc", "--max-old-space-size=32", "-e", &script])
-        .output()
-        .unwrap();
+    let out = crate::node::run(&["--expose-gc", "--max-old-space-size=32", "-"], &script).unwrap();
     assert!(
         out.status.success(),
         "{}",

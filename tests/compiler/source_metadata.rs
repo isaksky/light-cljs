@@ -8,7 +8,6 @@ use light_cljs::{EvalOptions, EvalSession};
 use light_cljs::{
     MacroHost, analyze_with_macros, emitter::emit_js_unit, evaluator::RUNTIME_SOURCE, parse,
 };
-use std::process::Command;
 fn both(source: &str, host: &mut MacroHost, expected: &str) {
     let p = analyze_with_macros(source, &parse(source).unwrap(), host).unwrap();
     #[cfg(light_v8)]
@@ -115,10 +114,7 @@ fn ordinary_namespace_files_and_macro_generated_definitions_keep_paths() {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(e.print(e.evaluate_js(&js).unwrap()).unwrap(), expected);
     }
-    let out = Command::new("node")
-        .args(["-e", &format!("console.log({js});")])
-        .output()
-        .unwrap();
+    let out = crate::node::eval(&format!("console.log({js});")).unwrap();
     assert!(
         out.status.success(),
         "{}",
