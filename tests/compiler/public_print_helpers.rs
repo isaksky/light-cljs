@@ -201,7 +201,7 @@ fn both(source: &str, expected: &str, host: &mut MacroHost) {
     let actual = context.string(&script).unwrap();
     #[cfg(light_v8)]
     assert_eq!(actual, expected, "embedded engine: {source}");
-    let output = Command::new("node").args(["-p", &script]).output().unwrap();
+    let output = crate::node::print(&script).unwrap();
     assert!(
         output.status.success(),
         "{}",
