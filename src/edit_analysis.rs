@@ -14,7 +14,9 @@ use crate::edit_analysis_work::{
     record_edit_visit as visit,
 };
 use crate::inference::{Inference, ProgramFacts};
+use crate::mixed_edit_fusion::{PathKey, extract_path_key};
 use crate::program_fragment::visit_children;
+use std::collections::{HashMap, HashSet};
 
 /// Provenance of ordinary runtime values. Pooled constants, public class
 /// constructors, and values that may have escaped lose this proof.
@@ -663,6 +665,139 @@ impl EditAnalysis {
             previous.can_delay =
                 previous.unobserved && !producer.may_have_effects && producer.effect_epoch == epoch;
         }
+    }
+}
+
+pub(crate) type KeywordAssocs = HashMap<ExprId, Vec<ExprId>>;
+
+fn assoc_args(program: &Program, id: ExprId) -> Option<&[ExprId]> {
+    let ExprKind::Call { callee, args } = &program.exprs[id.0].kind else {
+        return None;
+    };
+    (matches!(
+        program.exprs[callee.0].kind,
+        ExprKind::CoreFn(CoreFnId::Assoc)
+    ) && valid_edit(CoreFnId::Assoc, args.len()))
+    .then_some(args)
+}
+
+/// Start at the innermost call and follow the sole receiver edges outwards.
+/// Only a literal or a direct constructor can start a batch. In particular,
+/// never try the remaining suffix after a late rejection. Leave the IR intact
+/// for other analyses, and build the use index only on a plausible match.
+pub(crate) fn keyword_assocs(program: &Program, inference: &Inference) -> KeywordAssocs {
+    let facts = inference.facts();
+    let mut batches = HashMap::new();
+    if !facts.has_multiple_assocs()
+        || !facts.core_slots_runtime_only()
+        || facts.replaced(CoreFnId::Assoc)
+    {
+        return batches;
+    }
+    let mut analysis = None;
+    for (i, expr) in program.exprs.iter().enumerate() {
+        visit(1);
+        if !matches!(expr.kind, ExprKind::Call { .. }) {
+            continue;
+        }
+        let Some(outer) = assoc_args(program, ExprId(i)) else {
+            continue;
+        };
+        let Some(inner) = assoc_args(program, outer[0]) else {
+            continue;
+        };
+        let base = inner[0];
+        let items = match &program.exprs[base.0].kind {
+            ExprKind::Nil => &[][..],
+            ExprKind::Map(items) => items.as_slice(),
+            ExprKind::Call { callee, args }
+                if matches!(
+                    program.exprs[callee.0].kind,
+                    ExprKind::CoreFn(CoreFnId::ArrayMap | CoreFnId::HashMap)
+                ) =>
+            {
+                args.as_slice()
+            }
+            _ => continue,
+        };
+        let index = analysis.get_or_insert_with(|| EditAnalysis::new(program, inference));
+        if !index.standard_runtime {
+            break;
+        }
+        if let Some((last, args)) = index.keyword_batch(program, outer[0], base, items) {
+            batches.insert(last, args);
+        }
+    }
+    batches
+}
+
+impl EditAnalysis {
+    fn keyword_batch(
+        &self,
+        program: &Program,
+        mut call: ExprId,
+        base: ExprId,
+        items: &[ExprId],
+    ) -> Option<(ExprId, Vec<ExprId>)> {
+        let input = self.get(base);
+        if !matches!(
+            input.origin,
+            Origin::Nil | Origin::ArrayMap | Origin::HashMap
+        ) || input.may_have_effects
+            || input.uses.sole_receiver() != Some(call)
+        {
+            return None;
+        }
+        let mut args = vec![base];
+        let mut keys = HashSet::new();
+        let first = call;
+        loop {
+            let value = self.get(call);
+            let edit = value.edit?;
+            if edit.dispatch != Dispatch::Native {
+                return None;
+            }
+            let pairs = &assoc_args(program, call)?[1..];
+            traversed(pairs.len());
+            for pair in pairs.chunks_exact(2) {
+                let key @ PathKey::Keyword(..) = extract_path_key(program, pair[0])? else {
+                    return None;
+                };
+                if !keys.insert(key) || self.get(pair[1]).may_have_effects {
+                    return None;
+                }
+            }
+            args.extend_from_slice(pairs);
+            let Some(next) = value
+                .uses
+                .sole_receiver()
+                .filter(|&id| assoc_args(program, id).is_some_and(|a| a[0] == call))
+            else {
+                break;
+            };
+            if !edit.unobserved {
+                return None;
+            }
+            call = next;
+        }
+        if call == first {
+            return None;
+        }
+        // can_delay conservatively includes value equality on a HAMT
+        // collision. A local value need not itself be scalar when no edit
+        // can compare it: either the map stays small or every key is new.
+        // The constructor proof already excluded non-scalar keys and effects.
+        if input.origin == Origin::HashMap || items.len() / 2 + keys.len() > 8 {
+            traversed(items.len());
+            for &id in items.iter().step_by(2) {
+                if matches!(program.exprs[id.0].kind, ExprKind::Keyword(_))
+                    && keys.contains(&extract_path_key(program, id)?)
+                {
+                    return None;
+                }
+            }
+        }
+        Some((call, args))
     }
 }
 

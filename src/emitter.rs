@@ -301,6 +301,7 @@ pub(crate) struct Application<'a> {
     /// (`crate::folding::entry_lookups`).
     pub entries: Option<&'a std::collections::HashMap<ExprId, usize>>,
     pub repeated_updates: Option<&'a crate::mixed_edit_fusion::RepeatedUpdates>,
+    pub keyword_assocs: Option<&'a crate::edit_analysis::KeywordAssocs>,
     /// Calls on private maps in eligible conditional chains.
     pub cond_edits: Option<&'a crate::cond_edit_fusion::EditCalls>,
     /// Whether types get their static `getBasis` method, which at `Advanced`
@@ -2585,6 +2586,7 @@ struct Emitter<'a, 's> {
     /// At `Advanced`: lookups that read a map entry by index.
     entry_lookups: Option<&'a std::collections::HashMap<ExprId, usize>>,
     repeated_updates: Option<&'a crate::mixed_edit_fusion::RepeatedUpdates>,
+    keyword_assocs: Option<&'a crate::edit_analysis::KeywordAssocs>,
     cond_edits: Option<&'a crate::cond_edit_fusion::EditCalls>,
     /// Whether types get their static `getBasis` method: below `Advanced`
     /// always, at `Advanced` when the program names it.
@@ -2954,6 +2956,9 @@ impl<'a, 's> Emitter<'a, 's> {
                 .filter(|_| direct.is_some()),
             repeated_updates: application
                 .and_then(|a| a.repeated_updates)
+                .filter(|calls| direct.is_some() && !calls.is_empty()),
+            keyword_assocs: application
+                .and_then(|a| a.keyword_assocs)
                 .filter(|calls| direct.is_some() && !calls.is_empty()),
             cond_edits: application
                 .and_then(|application| application.cond_edits)
@@ -10250,7 +10255,16 @@ impl<'a, 's> Emitter<'a, 's> {
                     write!(self.output, ", {})", run.count).unwrap();
                     return;
                 }
-                if let Some(&entry) = self.cond_edits.and_then(|calls| calls.get(&id)) {
+                let edit = self
+                    .keyword_assocs
+                    .and_then(|calls| calls.get(&id))
+                    .map(|batch| ("assocKeywords", batch.as_slice()))
+                    .or_else(|| {
+                        self.cond_edits
+                            .and_then(|calls| calls.get(&id))
+                            .map(|&entry| (entry, args.as_slice()))
+                    });
+                if let Some((entry, args)) = edit {
                     let text = self.runtime_read(
                         RuntimeName::direct(entry, None),
                         self.site,

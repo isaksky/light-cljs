@@ -40,7 +40,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Borrowed, `Copy`, zero-allocation canonical scalar literal key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PathKey<'a> {
+pub(crate) enum PathKey<'a> {
     Nil,
     Bool(bool),
     /// IEEE-754 bits of a non-NaN, non-`-0.0` number.
@@ -53,7 +53,7 @@ enum PathKey<'a> {
 /// Extract a zero-allocation borrowed scalar literal key, rejecting `NaN`,
 /// `-0.0`, dynamic expressions, collections, symbols, and keywords with
 /// embedded `/` splits.
-fn extract_path_key<'a>(program: &'a Program, id: ExprId) -> Option<PathKey<'a>> {
+pub(crate) fn extract_path_key<'a>(program: &'a Program, id: ExprId) -> Option<PathKey<'a>> {
     match program.exprs[id.0].kind {
         ExprKind::Nil => Some(PathKey::Nil),
         ExprKind::Bool(b) => Some(PathKey::Bool(b)),

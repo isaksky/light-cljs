@@ -9129,6 +9129,38 @@
   //@unit assocSite requires: assoc
   const assocSite = (value, key, item) => value != null && value.cljs$core$IAssociative$_assoc$arity$3$LKEY
     ? value.cljs$core$IAssociative$_assoc$arity$3$LKEY(value, key, item) : assoc(value, key, item);
+  //@unit assocKeywords requires: arrayIndex, ArrayMapCell, arrayMapPromote, hashMapAssocRoot,
+  //@ HashMapCell
+  // Variadic assoc for proven, untagged maps and ordinary keyword searches.
+  // The compiler rules out callbacks and observable intermediate receivers.
+  // The input's backing array and trie nodes may still be shared.
+  function assocKeywords(m) {
+    let i = 1;
+    if (m == null || m.cljs$lang$kind$$LKEY === 28) {
+      const arr = m == null ? [] : m.arr$LKEY.slice();
+      for (; i < arguments.length; i += 2) {
+        const key = arguments[i], item = arguments[i + 1], index = arrayIndex(arr, key);
+        if (index >= 0) arr[index + 1] = item;
+        else if (arr.length < 16) arr.push(key, item);
+        else {
+          m = arrayMapPromote(new ArrayMapCell(arr.length >> 1, arr), arr, key, item);
+          i += 2;
+          break;
+        }
+      }
+      if (i === arguments.length && m?.cljs$lang$kind$$LKEY !== 29)
+        return new ArrayMapCell(arr.length >> 1, arr);
+      if (i === arguments.length) return m;
+    }
+    const edit = {persistent: true};
+    let root = m.root$LKEY, n = m.cnt$LKEY;
+    for (; i < arguments.length; i += 2) {
+      const result = {};
+      root = hashMapAssocRoot(root, arguments[i], arguments[i + 1], edit, result);
+      n += !result.old;
+    }
+    return new HashMapCell(n, root, m.nil$LKEY, null);
+  }
   //@unit updateSite3 requires: assocSite, getSite
   const updateSite3 = (v, k, f) => { const o = getSite(v, k); return assocSite(v, k, f.call(null, o)); };
   //@unit updateSite4 requires: assocSite, getSite

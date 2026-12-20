@@ -516,6 +516,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "peekSite",
     "conjSite",
     "assocSite",
+    "assocKeywords",
     "updateSite3",
     "updateSite4",
     "reduceSite3",
