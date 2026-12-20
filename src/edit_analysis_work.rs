@@ -8,10 +8,11 @@
 //! [`check_near_linear`] / [`assert_near_linear_counts`] verify that doubled
 //! inputs scale near-linearly rather than quadratically.
 //!
-//! Future collection-edit analysis and fusion passes (`light-cljs-1269`–`1275`)
-//! record into `edit_analysis` via [`record_edit_visit`],
-//! [`record_edit_use_lookup`], and [`record_edit_copied_or_traversed`], and are
-//! automatically checked by the doubling-size scaling suite once non-zero.
+//! Collection-edit analysis and fusion passes record into `edit_analysis`
+//! via [`record_edit_visit`], [`record_edit_use_lookup`], and
+//! [`record_edit_copied_or_traversed`]. The preparation tests below cover
+//! enabled rewrites. [`crate::edit_analysis`] measures its on-demand index
+//! separately, including temporary storage on rejected chains.
 
 #[cfg(any(test, feature = "edit-analysis-accounting"))]
 mod enabled {
@@ -382,17 +383,14 @@ pub(crate) fn record_prep_use_lookup(_n: usize) {}
 pub(crate) fn record_prep_copied_or_traversed(_n: usize) {}
 
 #[cfg(not(any(test, feature = "edit-analysis-accounting")))]
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn record_edit_visit(_n: usize) {}
 
 #[cfg(not(any(test, feature = "edit-analysis-accounting")))]
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn record_edit_use_lookup(_n: usize) {}
 
 #[cfg(not(any(test, feature = "edit-analysis-accounting")))]
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn record_edit_copied_or_traversed(_n: usize) {}
 
@@ -445,8 +443,7 @@ mod tests {
 
         assert_near_linear_counts(&format!("{label}[prep]"), &prep_samples, bound);
 
-        // Once collection-edit analysis hooks in (light-cljs-1269+), assert the
-        // exact same near-linear bound on its dedicated counters.
+        // Apply the same bound when a preparation pass examines edit candidates.
         if edit_samples.iter().any(|&(_, c)| !c.is_zero()) {
             let active_metrics = [
                 (

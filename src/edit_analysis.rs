@@ -127,6 +127,7 @@ impl Default for ExprFacts {
 pub struct EditAnalysis {
     exprs: Vec<ExprFacts>,
     locals: Vec<LocalFacts>,
+    standard_runtime: bool,
     #[cfg(test)]
     scratch_bytes: usize,
 }
@@ -146,14 +147,31 @@ enum Role {
 }
 
 impl EditAnalysis {
+    /// Use inference for this exact program, after the last IR rewrite.
     pub fn new(program: &Program, inference: &Inference) -> Self {
+        let facts = inference.facts();
         let mut index = Self {
             exprs: vec![ExprFacts::default(); program.exprs.len()],
             locals: vec![LocalFacts::default(); program.locals.len()],
+            // A core class's public properties (including EMPTY and
+            // fromArrays) may be replaced independently of the operation.
+            standard_runtime: facts.core_slots_runtime_only()
+                && !facts.equiv_by_name()
+                && !facts.has_dynamic_eval()
+                && ![
+                    CoreFnId::PersistentArrayMap,
+                    CoreFnId::PersistentHashMap,
+                    CoreFnId::PersistentVector,
+                    CoreFnId::PersistentHashSet,
+                    CoreFnId::Hash,
+                    CoreFnId::Equal,
+                ]
+                .into_iter()
+                .any(|op| facts.replaced(op)),
             #[cfg(test)]
             scratch_bytes: 0,
         };
-        let order = index.index_uses(program, inference.facts());
+        let order = index.index_uses(program, facts);
         let mut epoch = 0;
         for step in order {
             visit(1);
@@ -490,6 +508,9 @@ impl EditAnalysis {
         origin: Origin,
         items: &[ExprId],
     ) {
+        if !self.standard_runtime {
+            return;
+        }
         traversed(items.len());
         value.origin = origin;
         value.scalar_keys = match origin {
@@ -514,7 +535,10 @@ impl EditAnalysis {
         let input = *self.get(args[0]);
         let source = input.alias_of.unwrap_or(args[0]);
         let producer = *self.get(source);
-        let dispatch = if input.uses.crosses_boundary || producer.uses.crosses_boundary {
+        let dispatch = if !self.standard_runtime
+            || input.uses.crosses_boundary
+            || producer.uses.crosses_boundary
+        {
             Dispatch::Unknown
         } else {
             dispatch(program, inference, core, source, args[0], input.origin)
@@ -550,10 +574,12 @@ impl EditAnalysis {
                     edit.may_alias_input = core != CoreFnId::Assoc;
                     // Promotion can hash every existing key. A collision in
                     // a HAMT can additionally invoke equality on an old value.
+                    // The first pair on nil only stores its value.
+                    let first_pair = input.origin == Origin::Nil && args.len() == 3;
                     result.may_have_effects = core != CoreFnId::Assoc
                         || !operands_safe
                         || !result.scalar_keys
-                        || !result.scalar_values;
+                        || (!first_pair && !result.scalar_values);
                 }
                 CoreFnId::Dissoc | CoreFnId::Disj => {
                     result.may_have_effects = !operands_safe
@@ -626,10 +652,7 @@ fn dispatch(
     };
     use Origin as O;
     let facts = inference.facts();
-    if !facts.core_slots_runtime_only()
-        || facts.equiv_by_name()
-        || facts.has_dynamic_eval()
-        || matches!(core, AssocIn | UpdateIn)
+    if matches!(core, AssocIn | UpdateIn)
         || (core == Update && (facts.replaced(Get) || facts.replaced(Assoc)))
     {
         return Dispatch::Unknown;
@@ -891,6 +914,9 @@ mod tests {
 
     #[test]
     fn sole_receiver_does_not_prove_safe_timing() {
+        // Storing a parameter in the first array-map entry doesn't inspect it.
+        let first = binding("(fn [x] (let [m (assoc nil :a x)] (assoc m :b 2)))", "m");
+        assert!(first.edit.unwrap().can_delay);
         for body in [
             "(assoc m :b (js/f))",
             "(assoc m (.-key js/obj) 2)",
@@ -970,6 +996,7 @@ mod tests {
         }
         for source in [
             "(set! cljs.core/get (fn [m k] nil)) (let [r (update (array-map) :a inc)] r)",
+            "(set! cljs.core/PersistentArrayMap #js {:EMPTY 42}) (let [r (assoc {} :a 1)] r)",
             "(extend-type js/Object IMeta (-meta [x] nil)) (let [r (assoc (array-map) :a 1)] r)",
             "(let [r (assoc-in nil [:a :b] 2)] r)",
         ] {
