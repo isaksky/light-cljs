@@ -758,12 +758,22 @@ impl EditAnalysis {
                 return None;
             }
             let pairs = &assoc_args(program, call)?[1..];
+            // Flattening existing variadics must not approach the engine's
+            // argument limit. Bound both the proof and the emitted call.
+            if args.len() + pairs.len() > 1 + 2 * 128 {
+                return None;
+            }
             traversed(pairs.len());
             for pair in pairs.chunks_exact(2) {
                 let key @ PathKey::Keyword(..) = extract_path_key(program, pair[0])? else {
                     return None;
                 };
-                if !keys.insert(key) || self.get(pair[1]).may_have_effects {
+                let item = pair[1];
+                if !keys.insert(key)
+                    || !(scalar(program, item)
+                        || matches!(program.exprs[item.0].kind, ExprKind::Local(_)))
+                    || self.get(item).may_have_effects
+                {
                     return None;
                 }
             }
@@ -787,7 +797,9 @@ impl EditAnalysis {
         // collision. A local value need not itself be scalar when no edit
         // can compare it: either the map stays small or every key is new.
         // The constructor proof already excluded non-scalar keys and effects.
-        if input.origin == Origin::HashMap || items.len() / 2 + keys.len() > 8 {
+        if !self.get(call).scalar_values
+            && (input.origin == Origin::HashMap || items.len() / 2 + keys.len() > 8)
+        {
             traversed(items.len());
             for &id in items.iter().step_by(2) {
                 if matches!(program.exprs[id.0].kind, ExprKind::Keyword(_))
@@ -1010,6 +1022,31 @@ mod tests {
         let stored = if escape { "m1" } else { "nil" };
         write!(source, "] [(assoc m{n} :end {operand}) {stored}])").unwrap();
         source
+    }
+
+    #[test]
+    fn keyword_batches_visit_each_chain_once_including_late_rejections() {
+        for reject in [false, true] {
+            let mut work = Vec::new();
+            for n in [8, 16, 32, 64] {
+                let mut source = format!("(fn [x] {}{{:seed x}}", "(assoc ".repeat(n));
+                for i in 0..n {
+                    let key = if reject && i + 1 == n { 0 } else { i };
+                    write!(source, " :k{key} x)").unwrap();
+                }
+                source.push(')');
+                let (program, inference) = analyze_source(&source);
+                let (batches, report) = measure(|| keyword_assocs(&program, &inference));
+                if reject {
+                    assert!(batches.is_empty());
+                } else {
+                    assert_eq!(batches.len(), 1);
+                    assert_eq!(batches.values().next().unwrap().len(), 1 + 2 * n);
+                }
+                work.push((n, report.edit_analysis));
+            }
+            assert_near_linear_counts("keyword assoc", &work, NearLinearBound::default());
+        }
     }
 
     #[test]

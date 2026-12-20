@@ -5390,3 +5390,103 @@ fn keyword_assoc_batches_threaded_and_nested_calls_once() {
          4 4"
     );
 }
+
+#[test]
+fn keyword_assoc_promotes_at_the_ninth_insertion() {
+    let source = r#"
+(defn run [x]
+  (let [a (-> nil (assoc :a x :b 2 :c 3 :d 4) (assoc :e 5 :f 6 :g 7 :h 8))
+        b (-> {:a x :b 2 :c 3 :d 4 :e 5 :f 6}
+              (assoc :g 7) (assoc :h 8) (assoc :i 9))
+        c (-> (array-map :a x :b 2 :c 3 :d 4 :e 5 :f 6)
+              (assoc :g 7) (assoc :h 8) (assoc :i 9) (assoc :j 10))
+        d (assoc c :a 42)]
+    (js/console.log "__PCE_DIFF__"
+      (js/JSON.stringify
+        #js ["promotion" (instance? PersistentArrayMap a)
+             (instance? PersistentHashMap b) (instance? PersistentHashMap c)
+             (pr-str a) (pr-str b) (pr-str c) (pr-str d)
+             (identical? x (:a c)) (hash b) (hash c) (nil? (meta c))]))))
+(run [12])
+"#;
+    let advanced = keyword_assoc_js(source);
+    assert_eq!(advanced.matches("rt$assocKeywords(").count(), 3);
+    let expected = compile_and_run_level(source, OptimizationLevel::None);
+    assert!(expected["promotion"].starts_with(r#"["promotion",true,true,true,"#));
+    for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
+        assert_eq!(compile_and_run_level(source, level), expected);
+    }
+}
+
+#[test]
+fn keyword_assoc_keeps_original_calls_on_uncertain_receivers_and_operands() {
+    let source = r#"
+(defn run [m x k]
+  [(-> m (assoc :a 1) (assoc :b 2))
+   (-> {:pooled 0} (assoc :a 1) (assoc :b 2))
+   (-> {} (assoc :a 1) (assoc :b 2))
+   (-> (sorted-map) (assoc :a 1) (assoc :b 2))
+   (-> (with-meta {:a x} {:tag x}) (assoc :a 1) (assoc :b 2))
+   (-> {:a x} (assoc :b 1) (assoc :c 2) (assoc k 3))
+   (-> (array-map :x x) (assoc :a 1) (assoc :b 2) (assoc :a 3))
+   (-> {:a x} (assoc :b 1) (assoc :c 2) (assoc :d (.-value x)))
+   (-> {:a x} (assoc :b 1) (assoc :c 2) (assoc :d (js/f)))
+   (-> (array-map k x) (assoc :a 1) (assoc :b 2))
+   (-> {:a x :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9}
+       (assoc :a 1) (assoc :j 2) (assoc :k 3))])
+[(run js/m js/x js/k) (run js/n js/y js/l)]
+"#;
+    let js = keyword_assoc_js(source);
+    assert!(!js.contains("assocKeywords"));
+    assert!(js.contains("rt$assocSite(rt$assocSite("));
+}
+
+#[test]
+fn keyword_assoc_observable_dispatch_precedes_later_operands() {
+    for (body, expected) in [
+        (
+            r#"(deftype Stop []
+               IAssociative
+               (-assoc [_ k v] (mark "dispatch") (throw (js/Error. "stop"))))
+            (try (-> (Stop.) (assoc :a (mark "first")) (assoc :b (mark "late")))
+              (catch :default e (mark (.-message e))))"#,
+            "first,dispatch,stop",
+        ),
+        (
+            r#"(deftype Key []
+               IHash (-hash [_] (mark "hash") (throw (js/Error. "promotion"))))
+            (try (-> (array-map (Key.) 0 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8)
+                     (assoc :i 9) (assoc :j (mark "late")))
+              (catch :default e (mark (.-message e))))"#,
+            "hash,promotion",
+        ),
+        (
+            r#"(extend-type Keyword IEquiv
+               (-equiv [_ _] (mark "equiv") (throw (js/Error. "stop"))))
+            (try (-> (array-map :x 0) (assoc :a 1) (assoc :b (mark "late")))
+              (catch :default e (mark (.-message e))))"#,
+            "equiv,stop",
+        ),
+        (
+            r#"(let [assoc (fn [m k v] (mark (name k)) m)]
+               (-> nil (assoc :a (mark "one")) (assoc :b (mark "two"))))"#,
+            "one,a,two,b",
+        ),
+        (
+            r#"(with-redefs [assoc (fn [m k v] (mark (name k)) m)]
+               (-> nil (assoc :a (mark "one")) (assoc :b (mark "two"))))"#,
+            "one,a,two,b",
+        ),
+    ] {
+        let source = format!(
+            r#"
+            (def log (array))
+            (defn mark [s] (.push log s) s)
+            {body}
+            (js/console.log (.join log ","))"#
+        );
+        let js = keyword_assoc_js(&source);
+        assert!(!js.contains("assocKeywords"), "{body}");
+        assert_eq!(execute(&js).trim(), expected, "{body}");
+    }
+}
