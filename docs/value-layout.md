@@ -3362,6 +3362,25 @@ edit token or ownership check is involved. The first non-scalar key or
 ninth distinct insertion resumes ordinary `assoc` at that pair, so
 equality, hashing and promotion run in order.
 
+Variadic `dissoc` can compact one fresh array for [three or more
+removals](../benchmarks/persistent-edits/README.md#variadic-array-map-dissoc-light-cljs-1267).
+The first key uses the usual search and equality checks. Even a miss
+produces a fresh map. If the first result holds three to eight entries,
+or up to eight with metadata, the next two keys must be strings, numbers
+or nil to start batching. The runtime scans at most eight pairs per
+remaining scalar key and stops at the first other key. It retains the
+survivors in order. If a positional map has several matching keys, the
+copy drops all matches but shrinks by one pair, filling any remaining
+space with `undefined`. A later nil removal can match that space.
+
+The same prototype and metadata checks protect the first result as
+for `assoc`. A public constructor, an observable slice or a changed
+method keeps ordinary dispatch. Unlike insertion, removal also calls
+`=` when copying after a hit. Batching requires that the host equality
+dispatcher cannot have been extended or exposed and that neither
+boxed primitive prototype supplies an equality method. A runtime that
+exposes all core protocols therefore removes each key separately.
+
 ### Equality and hashing
 
 `=` is identity, else the value's keyed `-equiv` slot (host values by
