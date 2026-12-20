@@ -4851,7 +4851,7 @@
       // Three removals can amortize the slot checks on a larger array map.
       if (arity >= 4 && arrayMapScalar(arguments[2]) && arrayMapScalar(arguments[3]) &&
           value != null && slotFirst.on && !(hostExt.p0 & 2097152) && kindHooks.dissocArrayMapBatch)
-        return kindHooks.dissocArrayMapBatch(arguments);
+        return kindHooks.dissocArrayMapBatch.apply(null, arguments);
       let result = value;
       for (let i = 1; i < arity; i++) result = dissoc(result, arguments[i]);
       return result;
@@ -7326,18 +7326,23 @@
   // (`dissocEntries`). A keyword without a program's `IEquiv`, whose `=`
   // runs no program code, takes `arrayIndex`'s search instead of `=` per
   // key (light-cljs-1034).
-  function arrayMapDissoc(self, key) {
-    const arr = self.arr$LKEY;
-    if (self.slots$LKEY) return dissocEntries(self, arrayMapEntries(arr), [key]);
+  // The batch supplies the array it already read and needs only the
+  // retained pairs, or null for a miss so it can check slice and species.
+  // Keep the copy loop here: a separate helper slows single-key removals.
+  function arrayMapDissoc(self, key, arr) {
+    const copyOnly = arguments.length === 3;
+    if (!copyOnly) {
+      arr = self.arr$LKEY;
+      if (self.slots$LKEY) return dissocEntries(self, arrayMapEntries(arr), [key]);
+    }
     const n = arr.length;
-    const index = arrayIndex(arr, key);
-    const retained = index < 0 ? arr.slice() : arrayMapRetained(arr, n, key, index);
-    const built = new ArrayMapCell(retained.length >> 1, retained);
-    return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
-  }
-  function arrayMapRetained(arr, n, key, index) {
-    const retained = [];
-    if (n !== 2) {
+    let index = arrayIndex(arr, key), retained;
+    if (index < 0) {
+      if (copyOnly) return null;
+      retained = arr.slice();
+    } else if (n === 2) retained = [];
+    else {
+      retained = [];
       if (keywordOf(key) !== undefined && !keywordProgramEquiv(key)) {
         // The pairs before each equal key, which only a positional array
         // repeats, then the rest.
@@ -7347,7 +7352,9 @@
       } else for (let i = 0; i < n; i += 2) if (!equalPair(key, arr[i])) retained.push(arr[i], arr[i + 1]);
       while (retained.length < n - 2) retained.push(undefined, undefined);
     }
-    return retained;
+    if (copyOnly) return retained;
+    const built = new ArrayMapCell(retained.length >> 1, retained);
+    return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
   }
   //@unit hashMapDissoc requires: hash, HashMapCell, hashNodeRemove, hostExt, preserveMeta, slotFirst
   // `dissoc` of one key from a hash map: a hash map of its fields without
@@ -7590,13 +7597,12 @@
   // The operation's own path of an array map (`dissoc`, light-cljs-1036).
   kindHooks.dissocArrayMap = arrayMapDissoc;
   //@unit PersistentArrayMapValue.dissocBatch effect: PersistentArrayMapValue when: dissocOf
-  //@ requires: arrayIndex, arrayIndexOf, ArrayMapCell, arrayMapDissocSlot, arrayMapEntries,
-  //@ arrayMapRetained, arrayMapScalar, arrayMapSlice, batchMeta, batchSlot, dissoc, dissocEntries,
-  //@ dissocOf, fnCall, hostExt, kindHooks, plainArrayMap, preservedMeta, setMeta, slotFirst
+  //@ requires: arrayIndexOf, ArrayMapCell, arrayMapDissoc, arrayMapDissocSlot, arrayMapEntries,
+  //@ arrayMapScalar, arrayMapSlice, batchMeta, batchSlot, dissoc, dissocEntries, dissocOf, fnCall,
+  //@ hostExt, kindHooks, plainArrayMap, preservedMeta, setMeta, slotFirst
   // Dispatch the first key exactly as dissoc2 does. Only its private copy
   // can be compacted. A custom slice or species can publish the first result.
-  kindHooks.dissocArrayMapBatch = (p => args => {
-    const self = args[0], key = args[1];
+  kindHooks.dissocArrayMapBatch = (p => function (self, key) {
     const method = self.cljs$lang$kind$$LKEY !== undefined && self.cljs$core$IMap$_dissoc$arity$2$LKEY;
     let built, i = 2;
     batch: {
@@ -7608,10 +7614,8 @@
       }
       const arr = self.arr$LKEY;
       if (self.slots$LKEY) { built = dissocEntries(self, arrayMapEntries(arr), [key]); break batch; }
-      const n = arr.length, index = arrayIndex(arr, key);
-      let copy, fresh = true;
-      if (index >= 0) copy = arrayMapRetained(arr, n, key, index);
-      else {
+      let copy = arrayMapDissoc(self, key, arr), fresh = true;
+      if (copy === null) {
         const length = arrayMapSlice(arr);
         if (typeof length === "number") {
           copy = [];
@@ -7637,8 +7641,8 @@
           Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 28 &&
           batchSlot(p, "cljs$core$IMap$_dissoc$arity$2$LKEY", arrayMapDissocSlot) && batchMeta(p)) {
         let end = copy.length;
-        for (; i < args.length; i++) {
-          const k = args[i];
+        for (; i < arguments.length; i++) {
+          const k = arguments[i];
           if (i > 3 && !arrayMapScalar(k)) break;
           let write = arrayIndexOf(copy, k, 0, end);
           if (write < 0) continue;
@@ -7659,7 +7663,7 @@
       }
       if (metadata !== null) setMeta(built, metadata);
     }
-    for (; i < args.length; i++) built = dissoc(built, args[i]);
+    for (; i < arguments.length; i++) built = dissoc(built, arguments[i]);
     return built;
   })(ArrayMapCell.prototype);
   //@unit PersistentHashMapValue.dissocSlot effect: PersistentHashMapValue when: dissoc, dissocOf,
