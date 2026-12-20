@@ -1181,7 +1181,8 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `PersistentHashMapValue.assocBatch` (light-cljs-1277).
     // `PersistentVectorValue.conjBatch` (light-cljs-1268).
     // `PersistentArrayMapValue.assocBatch` (light-cljs-1266).
-    assert_eq!(checked, 669);
+    // `PersistentArrayMapValue.dissocBatch` (light-cljs-1267).
+    assert_eq!(checked, 670);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1359,6 +1360,10 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         Kind::Units(&["PersistentHashMapValue"]),
     ),
     ("dissocArrayMap", Kind::Units(&["PersistentArrayMapValue"])),
+    (
+        "dissocArrayMapBatch",
+        Kind::Units(&["PersistentArrayMapValue"]),
+    ),
     ("dissocHashMap", Kind::Units(&["PersistentHashMapValue"])),
     ("hashMapTraversal", Kind::Units(&["PersistentHashMapValue"])),
     // A sorted map's lookup, `assoc`, `dissoc`, `find`, `reduce-kv` and

@@ -8633,3 +8633,133 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   }
   console.log('variadic_array_map_assoc_single_copy');
 }
+
+// A miss still returns a fresh map. Count distinct arrays, including the
+// first missed or repeated key, without counting the input (light-cljs-1267).
+{
+  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const sliced = source.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;', '');
+  assert.notEqual(sliced, source);
+  const arr = 'arr$LKEY', slot = 'cljs$core$IMap$_dissoc$arity$2$LKEY';
+  const steps = (c, m, keys) => keys.reduce((v, k) => c.dissoc(v, k), m);
+  {
+    const copies = new Set();
+    const rt = eval(sliced
+      .replace('function ArrayMapCell(cnt, arr) {', '$& copies.add(arr);')
+      .replace(/function (Transient(?:Array|Hash)MapCell|editableTransient|hashNodeRemove)\([^)]*\) \{/g,
+        '$& throw Error("unexpected $1");'));
+    const c = rt.core, tag = {}, keep = {}, val = {};
+    const base = c.withMeta(c.arrayMap('a', 1, keep, val, undefined, 2, -0, 3, 'z', 4, 5, 5, 6, 6, 7, 7), tag);
+    const before = Object.freeze(base[arr]);
+    const dup = rt.mapFromShape({keys: [1, 2, 2, 3, 4, 2]}, ['a', 'b', 'c', 'd', 'e', 'f']);
+    for (const [m, keys, expected] of [
+      [base, ['a', 0, null, 'a', 5, 7], [keep, val, 'z', 4, 6, 6]],
+      [base, ['?', 0, undefined, NaN, 'z', 6], ['a', 1, keep, val, 5, 5, 7, 7]],
+      [base, ['?', NaN, 8, 8, 8, 9], before],
+      [dup, [9, 2, 9, 9, 9, 9], [1, 'a', 3, 'd', 4, 'e', undefined, undefined, undefined, undefined]],
+      [dup, [1, 2, null, undefined, 4, 3, 3], []],
+    ]) {
+      const separate = steps(c, m, keys);
+      copies.clear();
+      const r = c.dissoc(m, ...keys);
+      assert.equal(copies.size, 1);
+      assert.ok(copies.has(r[arr]));
+      assert.notEqual(r, m);
+      assert.notEqual(r[arr], m[arr]);
+      assert.deepEqual(r[arr], expected);
+      assert.deepEqual(r[arr], separate[arr]);
+      assert.equal(c.count(r), expected.length / 2);
+      assert.equal(c.meta(r), c.meta(m));
+      if (m === base) assert.equal(c.get(r, keep), val);
+    }
+    assert.equal(base[arr], before);
+    assert.deepEqual(dup[arr], [1, 'a', 2, 'b', 2, 'c', 3, 'd', 4, 'e', 2, 'f']);
+    for (const nil of [null, undefined]) assert.equal(c.dissoc(nil, 1, 2, 3, 4, 5, 6), nil);
+  }
+  // Compare dispatch and all exposed versions with separate calls. The
+  // first search, the copy itself and metadata can each change the next call.
+  for (const mode of ['receiver', 'slot', 'call', 'setter', 'metadata', 'IMeta', 'IEquiv',
+    'first', 'later', 'throw', 'public', 'slice', 'species', 'hole']) {
+    const run = variadic => {
+      const rt = (0, eval)(sliced), c = rt.core, log = [], versions = [];
+      const tag = {}, keys = [0, 1, 2, 3, 4, 5, 6], raw = [0, 'a', 1, 'b', 1, 'c', 2, 'd'];
+      let m = c.withMeta(c.arrayMap(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6), tag);
+      const p = Object.getPrototypeOf(m), saved = p[slot];
+      const observe = (v, k) => {
+        log.push(['dissoc', k]);
+        versions.push(v[arr]);
+        return Reflect.apply(saved, v, [v, k]);
+      };
+      if (mode === 'receiver') m = new Proxy(m, {
+        get(t, k, r) { log.push(k); return Reflect.get(t, k, r); },
+        getPrototypeOf() { throw Error('unexpected prototype probe'); },
+        getOwnPropertyDescriptor() { throw Error('unexpected descriptor probe'); },
+      });
+      if (mode === 'slot') Object.defineProperty(m, slot, {get() { log.push('slot'); return false; }});
+      if (mode === 'call') Object.defineProperty(saved, 'call', {get() {
+        log.push('call');
+        return (_this, ...args) => observe(...args);
+      }});
+      if (mode === 'setter') Object.defineProperty(p, arr, {configurable: true, set(a) {
+        versions.push(a);
+        delete p[arr];
+        this[arr] = a;
+      }});
+      if (mode === 'metadata') Object.defineProperty(m, 'meta$LKEY', {get() {
+        log.push('meta');
+        p[slot] = observe;
+        return tag;
+      }});
+      if (mode === 'IMeta') rt.extendType(c.PersistentArrayMap, [
+        ['IMeta', 0, null], ['IMeta/-meta', 1, v => versions.push(v[arr])],
+      ]);
+      if (mode === 'IEquiv') Object.defineProperty(m, 'meta$LKEY', {get() {
+        rt.extendType('number', [['IEquiv', 0, null], ['IEquiv/-equiv', 2, (x, y) => {
+          log.push([x, y]);
+          return y === 6;
+        }]]);
+        return tag;
+      }});
+      if (mode === 'first' || mode === 'later' || mode === 'throw') {
+        const probe = rt.keyword(null, 'probe');
+        probe.cljs$core$IEquiv$_equiv$arity$2$LKEY = (_, k) => {
+          log.push(['equiv', k]);
+          if (mode === 'throw') throw Error('probe');
+          p[slot] = observe;
+          return k === (mode === 'first' ? 0 : 5);
+        };
+        keys[mode === 'first' ? 0 : 5] = probe;
+      }
+      const traced = a => new Proxy(a, {
+        get(t, k, r) { log.push(['get', k]); return Reflect.get(t, k, r); },
+        has(t, k) { log.push(['has', k]); return k in t; },
+      });
+      if (mode === 'public') m = new c.PersistentArrayMap(tag, 4, traced(raw), 42);
+      if (mode === 'slice' || mode === 'species' || mode === 'hole') {
+        keys[0] = 99;
+        const a = m[arr];
+        if (mode === 'slice') a.slice = function () {
+          const copy = Array.prototype.slice.call(this);
+          versions.push(copy);
+          return copy;
+        };
+        if (mode === 'species') a.constructor = {
+          get [Symbol.species]() { log.push('species'); return function (n) {
+            const copy = new Array(n);
+            versions.push(copy);
+            return copy;
+          }; }
+        };
+        if (mode === 'hole') delete a[1];
+        m[arr] = traced(a);
+      }
+      const edit = () => variadic ? c.dissoc(m, ...keys) : steps(c, m, keys);
+      if (mode === 'throw') { assert.throws(edit, /probe/); return log; }
+      const r = edit();
+      assert.ok(log.length || versions.length);
+      return [log.slice(), versions, r[arr], c.count(r), c.meta(r), Array.from(m[arr]), raw];
+    };
+    assert.deepEqual(run(true), run(false), mode);
+  }
+  console.log('variadic_array_map_dissoc_single_copy');
+}

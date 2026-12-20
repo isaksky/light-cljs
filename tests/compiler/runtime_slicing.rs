@@ -4904,17 +4904,7 @@ fn hamt_batch_assoc_slices_without_public_transients() {
     }
 }
 
-#[test]
-fn array_map_batch_assoc_copies_once_without_transients() {
-    let program = r#"
-        (let [m (with-meta (array-map 0 0 1 1) :tag)
-              _ (js/startCounting)
-              r (assoc m 0 10 1 11 2 20 0 12 3)
-              copies (js/stopCounting)]
-          (js/console.log copies (get m 0) (count m) (get r 0) (count r)
-                         (nil? (get r 3 42)) (= :tag (meta r))))
-    "#;
-    let counter = r#"
+const ARRAY_MAP_SLICE_COUNTER: &str = r#"
         const slice = Array.prototype.slice;
         let copies = 0;
         globalThis.startCounting = () => {
@@ -4922,14 +4912,8 @@ fn array_map_batch_assoc_copies_once_without_transients() {
         };
         globalThis.stopCounting = () => { Array.prototype.slice = slice; return copies; };
     "#;
-    for level in [OptimizationLevel::None, OptimizationLevel::Advanced] {
-        let js = terse(program, level);
-        assert_eq!(
-            execute(&format!("{counter}\n{js}")),
-            "0 0 2 12 4 true true\n"
-        );
-    }
-    let unit = "PersistentArrayMapValue.assocBatch";
+
+fn check_array_map_batch_slice(program: &str, unit: &str) {
     let advanced = prepared(program, OptimizationLevel::Advanced);
     let units = &advanced.retention().units;
     assert!(units.iter().any(|u| u.name == unit));
@@ -4942,6 +4926,8 @@ fn array_map_batch_assoc_copies_once_without_transients() {
                     | "asTransient"
                     | "editableTransient"
                     | "assocTransient"
+                    | "removeTransient"
+                    | "makeMap.dissocTransient"
                     | "persistTransient"
                     | "hashNodeAssocTransient"
             ),
@@ -4951,4 +4937,45 @@ fn array_map_batch_assoc_copies_once_without_transients() {
     }
     let lookup = prepared("(get (array-map 1 2) 1)", OptimizationLevel::Advanced);
     assert!(!lookup.retention().units.iter().any(|u| u.name == unit));
+}
+
+#[test]
+fn array_map_batch_assoc_copies_once_without_transients() {
+    let program = r#"
+        (let [m (with-meta (array-map 0 0 1 1) :tag)
+              _ (js/startCounting)
+              r (assoc m 0 10 1 11 2 20 0 12 3)
+              copies (js/stopCounting)]
+          (js/console.log copies (get m 0) (count m) (get r 0) (count r)
+                         (nil? (get r 3 42)) (= :tag (meta r))))
+    "#;
+    for level in [OptimizationLevel::None, OptimizationLevel::Advanced] {
+        let js = terse(program, level);
+        assert_eq!(
+            execute(&format!("{ARRAY_MAP_SLICE_COUNTER}\n{js}")),
+            "0 0 2 12 4 true true\n"
+        );
+    }
+    check_array_map_batch_slice(program, "PersistentArrayMapValue.assocBatch");
+}
+
+#[test]
+fn array_map_batch_dissoc_keeps_order_without_transients() {
+    let program = r#"
+        (let [m (with-meta (array-map 0 10 1 11 2 12 3 13 4 14 nil 15) :tag)
+              _ (js/startCounting)
+              r (dissoc m 1 1 nil 9 2 3)
+              copies (js/stopCounting)]
+          (js/console.log copies (pr-str r) (count m) (get m 1) (= :tag (meta r))))
+    "#;
+    // The full runtime exposes the host equality dispatcher. Both misses
+    // take a slice there. The advanced slice can reuse the first hit.
+    for (level, slices) in [(OptimizationLevel::None, 2), (OptimizationLevel::Advanced, 0)] {
+        let js = terse(program, level);
+        assert_eq!(
+            execute(&format!("{ARRAY_MAP_SLICE_COUNTER}\n{js}")),
+            format!("{slices} {{0 10, 4 14}} 6 11 true\n")
+        );
+    }
+    check_array_map_batch_slice(program, "PersistentArrayMapValue.dissocBatch");
 }
