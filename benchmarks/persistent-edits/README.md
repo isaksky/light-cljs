@@ -4,14 +4,16 @@ Repeatable Node benchmarks for persistent collection edit chains (short and long
 against handwritten variadics, transients, and `shadow-cljs` (`light-cljs-1264`,
 `collection-edit-fusion` group).
 
-One portable ClojureScript source, `src/persistent_edits/main.cljs`, defines 46
+One portable ClojureScript source, `src/persistent_edits/main.cljs`, defines 57
 cases across:
 - **Array maps (`<= 8` entries):** 3-step and 6-step `assoc` chains, 6->10 key
   promotion, 3-key `dissoc`, mixed `assoc`/`dissoc`/`update` (rotating input
   and inline literal), single-use `let` chains, `cond->` (mixed, mostly-taken,
   and mostly-skipped), and repeated-key updates. Use `--cases amap-repeat-key`
   for the rotating input and four increments on a private literal alongside
-  equivalent variadic and transient edits.
+  equivalent variadic and transient edits. Use `--cases amap-scalar` for
+  one to eight numeric edits and the five-pair chain, transient, metadata
+  and string controls.
 - **Persistent HAMTs (64 keys):** 3-pair and 8-pair `assoc`, 4-key `dissoc`,
   and mixed `assoc`/`dissoc`/`update`.
 - **Nested maps:** sibling `assoc-in` paths on rotating inputs, an inline
@@ -521,3 +523,146 @@ bundle byte for byte. Median wall time was 5,625 ms (5,586–5,687) and
 series. At 8,192, cold, warm and incremental medians were 447, 26 and
 286 ms (IQR 5.3, 1.2 and 1.7 ms), changes of +0.3%, +3.1% and +0.2%.
 All 14 work-count tests passed, including doubled rejected inputs.
+
+## Variadic array-map assoc (light-cljs-1266)
+
+Compare `9e638e032` with `0a3eed9e` on the same virtual Apple M3 Ultra
+(24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1, V8 14.6, babashka 1.13.230).
+Build each with `cargo build --locked --release --bin light-cljs -j 8`.
+Save the binaries as `$BASE` and `$NEW` and use the newer 57-case fixture
+for both runs.
+
+```sh
+cases=amap-scalar,amap-assoc-3,amap-assoc-6,amap-promote-4-variadic
+JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=3 bb benchmarks/persistent-edits/run.bb \
+  --light "$BASE" --light-commit 9e638e032 --cases "$cases" --runs 3 --rounds 5 \
+  --startup-runs 7 --out target/before
+cp -R benchmarks/persistent-edits/out/light benchmarks/persistent-edits/out/light-before
+bb benchmarks/persistent-edits/run.bb --light "$NEW" --light-commit 0a3eed9e \
+  --cases "$cases" --runs 3 --rounds 5 --startup-runs 7 --skip-shadow \
+  --baseline target/before.edn --out target/after
+```
+
+### Choosing the cutoff
+
+For the cutoff probe only, change `arity >= 10` to `arity >= 4` in the
+array-map branch of `assocOf`. Evaluate each runtime source in Node,
+both as written and with the lines starting `hostExt.p0 = hostExt.p1 = -1;`
+removed to model sliced programs without host extensions. Use a separate
+process per runtime, key type and arity order. Rotate through four
+two-entry maps, overwrite their first keys, then insert successive keys
+up to eight. Call `assoc` at fixed arities with value `i + j` for iteration
+`i` and pair `j`, and sum the last edited value. Alternate revisions for
+three rounds of four warmups and seven samples of 50,000 calls each.
+
+Each cell below is the median change in ns/op across processes, in
+ascending / descending arity order. Negative numbers mean less time.
+
+| Pairs | Numeric, full | Numeric, extensions off | String, full | String, extensions off |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | +121% / +155% | +125% / +52% | +96% / +144% | +117% / +52% |
+| 3 | +58% / +46% | +25% / +32% | +52% / +42% | +27% / +26% |
+| 4 | +12% / +1% | −12% / −6% | +9% / +2% | −5% / −7% |
+| 5 | −12% / −19% | −29% / −26% | −9% / −13% | −20% / −21% |
+| 6 | −28% / −32% | −40% / −38% | −19% / −23% | −28% / −29% |
+| 8 | −44% / −53% | −57% / −54% | −31% / −36% | −39% / −36% |
+
+Five pairs was the first consistent win. Only the first key can require
+user equality. Later non-scalar keys and the ninth distinct insertion
+resume ordinary dispatch. An initial guard passed four keys to an
+eligibility method, adding 5.7% to six-keyword calls in a mixed run.
+The final guard stops at the first ineligible key.
+
+### Release timings and allocations
+
+For the light-cljs timings below, alternate `PERSISTENT_EDITS_LIGHT_OUT`
+between `out/light-before` and `out/light` from this directory, reversing
+order every other round. Run `node run-light.mjs time 7 7 CASES 1` in
+nine fresh processes per revision with the exact case names in the table,
+comma-separated and prefixed with `amap-`. Report median ns/op (min–max).
+The shadow-cljs 3.5.3 column uses the three runs above.
+
+| Case | Base | Batch | Change | shadow-cljs |
+| --- | ---: | ---: | ---: | ---: |
+| assoc-3-chain | 116.7 (114.3–119.1) | 116.6 (115.8–117.7) | −0.2% | 115.6 |
+| assoc-3-variadic | 104.3 (102.8–110.0) | 103.8 (103.3–104.9) | −0.5% | 127.6 |
+| assoc-6-variadic | 248.3 (242.0–259.8) | 259.8 (256.8–265.9) | +4.6% | 291.9 |
+| scalar-1 | 18.8 (18.3–19.2) | 18.9 (18.6–19.5) | +1.0% | 22.9 |
+| scalar-2 | 37.4 (34.4–41.7) | 34.5 (34.0–36.9) | −7.8% | 58.9 |
+| scalar-3 | 65.2 (60.2–69.9) | 61.3 (60.1–66.6) | −5.9% | 90.8 |
+| scalar-4 | 99.5 (91.4–105.6) | 93.5 (91.3–104.8) | −6.0% | 124.6 |
+| scalar-5 | 127.6 (119.5–137.5) | 90.0 (88.3–91.3) | −29.5% | 167.1 |
+| scalar-6 | 153.2 (146.8–161.8) | 95.9 (94.1–103.2) | −37.4% | 206.3 |
+| scalar-8 | 209.2 (200.9–224.7) | 110.9 (107.5–113.1) | −47.0% | 278.1 |
+| scalar-5-chain | 108.9 (106.1–112.6) | 120.0 (117.7–122.7) | +10.3% | 106.4 |
+| scalar-5-transient | 72.7 (71.4–75.5) | 71.7 (71.4–73.3) | −1.3% | 90.1 |
+| scalar-5-tagged | 586.7 (577.6–597.9) | 182.0 (176.9–185.3) | −69.0% | 149.6 |
+| scalar-5-string | 162.9 (160.6–167.5) | 131.8 (129.0–134.7) | −19.1% | 172.2 |
+| promote-4-variadic | 468.1 (462.6–478.0) | 467.1 (459.8–476.8) | −0.2% | 703.1 |
+
+Two controls slowed down in this order. Repeating each alone with
+`node run-light.mjs time 7 9 CASE 1` for nine alternating processes
+gave 229.5 (224.3–236.8) vs 229.3 (225.9–234.0) ns for the six-keyword
+variadic and 116.8 (113.9–120.8) vs 116.6 (113.6–119.2) ns for the
+five-call chain. Both stay on ordinary dispatch. The mixed result is
+sensitive to which cases have warmed the runtime. The five-pair variadic
+still won in isolation, 136.9 vs 93.4 ns. The three-argument control
+(`amap-scalar-1`, scale 3) took 17.7 (17.0–17.9) vs 17.4 (17.2–18.7) ns.
+
+Checksums matched. Median startup over eleven alternating invocations
+of `node run-light.mjs startup` was 61.6 ms (59.7–63.8) vs 61.3 ms
+(59.6–63.7). The six-keyword allocation estimate rose from 2,819 to
+3,404 B/op in the mixed run. Three isolated runs gave the same median
+of 3,397 B/op and six ordinary copies on both revisions.
+
+The allocation proxy comes from separate runs of `measure-alloc.mjs`
+with `--expose-gc --min-semi-space-size=64 --max-semi-space-size=64`.
+In the instrumented profile build, a growing batch built the first cell
+before reading metadata and a second cell with its final count. Both
+shared one new backing array. The runtime test counts distinct arrays
+and freezes the input. No transient or HAMT edit code ran.
+
+| Case | Slices | Array map cells | Base B/op | Batch B/op | shadow-cljs B/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| scalar-1 | 1 → 1 | 1 → 1 | 128 | 128 | 152 |
+| scalar-5 | 5 → 0 | 5 → 2 | 1,409 | 608 | 1,755 |
+| scalar-6 | 6 → 0 | 6 → 2 | 1,872 | 624 | 2,178 |
+| scalar-8 | 8 → 0 | 8 → 2 | 2,921 | 472 | 3,073 |
+| scalar-5-tagged | 5 → 0 | 5 → 2 | 2,281 | 808 | 1,753 |
+| scalar-5-string | 5 → 0 | 5 → 2 | 2,041 | 744 | 1,756 |
+
+### Size and build costs
+
+Repeat the [HAMT size commands](#size-and-build-time) with
+`--no-cache --jobs 1 --stats`. Both generated workloads printed the same
+checksums, 183853 and 484264. The no-edits canary was byte-identical.
+
+| Project | Base gzip | Change | Base Brotli | Change |
+| --- | ---: | ---: | ---: | ---: |
+| No edits | 5,362 | 0 | 4,831 | 0 |
+| Persistent edits | 35,689 | +592 | 31,250 | +411 |
+| Generated 50k | 266,361 | +572 | 199,295 | +586 |
+| Generated 200k | 874,355 | +505 | 608,689 | +125 |
+| Penpot port | 2,113,281 | +509 | 1,605,614 | +2,878 |
+| Three large apps | 3,253,997 | +1,586 | 2,413,598 | +3,589 |
+
+The combined change was +0.05% gzip and +0.15% Brotli. Since the
+pre-HAMT baseline `671a18633`, the three apps grew by 5,518 bytes gzip
+(0.17%) and 7,631 bytes Brotli (0.32%). The readable runtime grew by
+4,412 bytes locally. Fourteen advanced size fixtures needed more room.
+
+Four more cold 200k builds per revision (ABBA twice) reproduced each
+revision's bundle byte for byte. Median wall time went from 5,759 ms
+(5,600–5,842) to 5,836 ms (5,621–6,011), preparation from 837 ms
+(823–878) to 862 ms (825–912) and peak RSS from 926 MB (921–931) to
+935 MB (926–942). All ranges overlapped. No compiler pass changed.
+
+```sh
+bb benchmarks/edit-analysis/run.bb --baseline-bin "$BASE" --light "$NEW" \
+  --shapes large-no-match --sizes 2048,4096,8192 --runs 5 --jobs 1 --out target/nomatch
+```
+
+The no-match benchmark found no systematic regression in nine series.
+At 8,192, cold, warm and incremental medians were 420.4, 24.9 and
+280.5 ms (IQR 1.2, 0.7 and 3.9 ms), changes of −0.5%, −1.6% and −0.1%.
+Peak RSS changed by +0.5%, +0.2% and +0.1% respectively.
