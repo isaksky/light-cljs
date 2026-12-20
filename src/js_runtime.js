@@ -7635,7 +7635,7 @@
       // includes undefined), but copying also uses =. Another runtime can
       // extend a boxed primitive without updating this copy's host flags.
       const equiv = "cljs$core$IEquiv$_equiv$arity$2$LKEY";
-      if (safe && (copy.length >= 10 || metadata !== null) && copy.length <= 16 && !(copy.length & 1) &&
+      if (safe && (copy.length >= 6 || metadata !== null) && copy.length <= 16 && !(copy.length & 1) &&
           slotFirst.on && !(hostExt.p0 & 2097152) && !(equiv in Number.prototype || equiv in String.prototype) &&
           plainArrayMap(p) &&
           Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 28 &&
