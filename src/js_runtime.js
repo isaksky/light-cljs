@@ -3625,7 +3625,7 @@
   // The arity with a slot is a function of its own, so that each stays
   // under the 100 bytes of bytecode that V8's Maglev inlines
   // (light-cljs-1033): `conj2` 61, `assoc` 51 and `assoc3` 73,
-  // `dissoc` and `disj` 46 and their two-argument functions 63, `pop` 51.
+  // `dissoc` 86, `disj` 46 and their two-argument functions 63, `pop` 51.
   //@unit conj requires: conj2, conjOf, conjRest, kindHooks, slotFirst
   function conj(coll, item) {
     const n = arguments.length;
@@ -4828,9 +4828,16 @@
     return publicHashSet(null, constantMapFromArray(pairs), null);
   }
 
-  //@unit dissoc requires: dissocOf, slotFirst
+  //@unit dissoc requires: arrayMapScalar, dissocOf, hostExt, kindHooks, slotFirst
   function dissoc(value, key) {
-    return arguments.length === 2 ? dissoc2(value, key) : dissocOf.apply(null, arguments);
+    if (arguments.length === 2) return dissoc2(value, key);
+    const batch = arguments.length >= 4 && dissocBatch(value, arguments[2], arguments[3]);
+    return (batch || dissocOf).apply(null, arguments);
+  }
+  // Forward the arguments once. The first search may call user equality.
+  function dissocBatch(value, second, third) {
+    return arrayMapScalar(second) && arrayMapScalar(third) && value != null &&
+      slotFirst.on && !(hostExt.p0 & 2097152) && kindHooks.dissocArrayMapBatch;
   }
   function dissoc2(value, key) {
     if (value != null && slotFirst.on && value.cljs$lang$kind$$LKEY !== undefined) {
@@ -4839,8 +4846,7 @@
     }
     return dissocOf(value, key);
   }
-  //@unit dissocOf requires: arrayMapScalar, dissoc, fallbackMethod, hostExt, kindHooks,
-  //@ protocolHooks, slotFirst, unsupported
+  //@unit dissocOf requires: dissoc, fallbackMethod, protocolHooks, unsupported
   // Upstream's `dissoc`: none or one argument, each key in turn, nil
   // itself; a value of a runtime class whose instance slot holds nil or
   // false takes its class's slot, as the old path answered by the class.
@@ -4848,10 +4854,6 @@
     const arity = arguments.length;
     if (arity !== 2) {
       if (arity === 0) return null;
-      // Three removals can amortize the slot checks on a larger array map.
-      if (arity >= 4 && arrayMapScalar(arguments[2]) && arrayMapScalar(arguments[3]) &&
-          value != null && slotFirst.on && !(hostExt.p0 & 2097152) && kindHooks.dissocArrayMapBatch)
-        return kindHooks.dissocArrayMapBatch.apply(null, arguments);
       let result = value;
       for (let i = 1; i < arity; i++) result = dissoc(result, arguments[i]);
       return result;
@@ -7596,10 +7598,10 @@
   PersistentArrayMapValue.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = arrayMapDissocSlot;
   // The operation's own path of an array map (`dissoc`, light-cljs-1036).
   kindHooks.dissocArrayMap = arrayMapDissoc;
-  //@unit PersistentArrayMapValue.dissocBatch effect: PersistentArrayMapValue when: dissocOf
-  //@ requires: arrayIndexOf, ArrayMapCell, arrayMapDissoc, arrayMapDissocSlot, arrayMapEntries,
-  //@ arrayMapScalar, arrayMapSlice, batchMeta, batchSlot, dissoc, dissocEntries, dissocOf, fnCall,
-  //@ hostExt, kindHooks, plainArrayMap, preservedMeta, setMeta, slotFirst
+  //@unit PersistentArrayMapValue.dissocBatch effect: PersistentArrayMapValue when: dissoc requires: arrayIndexOf,
+  //@ ArrayMapCell, arrayMapDissoc, arrayMapDissocSlot, arrayMapEntries, arrayMapScalar,
+  //@ arrayMapSlice, batchMeta, batchSlot, dissoc, dissocEntries, dissocOf, fnCall, hostExt,
+  //@ kindHooks, plainArrayMap, preservedMeta, setMeta, slotFirst
   // Dispatch the first key exactly as dissoc2 does. Only its private copy
   // can be compacted. A custom slice or species can publish the first result.
   kindHooks.dissocArrayMapBatch = (p => function (self, key) {
@@ -7615,7 +7617,12 @@
       const arr = self.arr$LKEY;
       if (self.slots$LKEY) { built = dissocEntries(self, arrayMapEntries(arr), [key]); break batch; }
       let copy = arrayMapDissoc(self, key, arr), fresh = true;
-      if (copy === null) {
+      // A miss needs a slice. Checking species and copying by hand pays
+      // only for longer runs. A native slice may have escaped to user code.
+      if (copy === null && arguments.length < 7) {
+        copy = arr.slice();
+        fresh = false;
+      } else if (copy === null) {
         const length = arrayMapSlice(arr);
         if (typeof length === "number") {
           copy = [];

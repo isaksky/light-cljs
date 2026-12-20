@@ -3365,9 +3365,13 @@ equality, hashing and promotion run in order.
 Variadic `dissoc` can compact one fresh array for [three or more
 removals](../benchmarks/persistent-edits/README.md#variadic-array-map-dissoc-light-cljs-1267).
 The first key uses the usual search and equality checks. Even a miss
-produces a fresh map. If the first result holds three to eight entries,
-or up to eight with metadata, the next two keys must be strings, numbers
-or nil to start batching. The runtime scans at most eight pairs per
+produces a fresh map. On a first-key miss, calls with fewer than six
+keys use ordinary slices and skip batching. Longer calls can amortize
+the checks for a custom slice or species constructor.
+
+Batching requires three to eight entries after the first removal, or
+up to eight with metadata. The next two keys must be strings, numbers
+or nil. The runtime scans at most eight pairs per
 remaining scalar key and stops at the first other key. It retains the
 survivors in order. If a positional map has several matching keys, the
 copy drops all matches but shrinks by one pair, filling any remaining

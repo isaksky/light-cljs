@@ -8691,6 +8691,24 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       assert.equal(copies.size, size === 3 ? 3 : 1);
       assert.deepEqual(r[arr], size === 3 ? [] : [3, 3]);
     }
+    // Short runs that start with a miss use the ordinary slice. A long
+    // run can pay for checking that the first copy is private.
+    const one = c.arrayMap(0, 1);
+    copies.clear();
+    const missed = c.dissoc(one, 1, 2, 3);
+    assert.equal(copies.size, 3);
+    assert.notEqual(missed, one);
+    assert.notEqual(missed[arr], one[arr]);
+    assert.deepEqual(missed[arr], [0, 1]);
+    for (const n of [3, 5, 6]) {
+      const keys = [99, 5, 6, 7, 0, 'a'].slice(0, n);
+      const separate = steps(c, base, keys);
+      copies.clear();
+      const r = c.dissoc(base, ...keys);
+      assert.equal(copies.size, n === 6 ? 1 : n);
+      assert.deepEqual(r[arr], separate[arr]);
+      assert.equal(c.meta(r), tag);
+    }
   }
 
   // An extension from another copy of the runtime reaches the same boxed
