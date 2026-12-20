@@ -9132,7 +9132,7 @@
   //@unit assocKeywords requires: arrayIndex, ArrayMapCell, arrayMapPromote, hashMapAssocRoot,
   //@ HashMapCell
   // Variadic assoc for proven, untagged maps and ordinary keyword searches.
-  // The compiler rules out callbacks and observable intermediate receivers.
+  // The compiler proves later reads stable and intermediate values private.
   // The input's backing array and trie nodes may still be shared.
   function assocKeywords(m) {
     if (m != null && m.cljs$lang$kind$$LKEY === 29) return assocKeywordTrie(m, arguments, 1);

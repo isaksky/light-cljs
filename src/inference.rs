@@ -2550,6 +2550,7 @@ fn chunk_escapes(program: &Program, emitted: &[bool]) -> bool {
 pub struct Inference {
     values: Vec<CompactInferred>,
     locals: Vec<CompactInferred>,
+    pinned: Vec<bool>,
     uses: Vec<u32>,
     facts: ProgramFacts,
     rounds: usize,
@@ -2613,7 +2614,7 @@ impl Inference {
                 solved = solver.solve(crate::scheduler::Slots::ONE, parallel_dirty_min_nodes);
             }
         }
-        let (values, locals, uses, rounds, parameters) = match solved {
+        let (values, locals, uses, rounds, parameters, pinned) = match solved {
             Some((rounds, form_nodes)) => {
                 let values = solver.populate_values(slots, &form_nodes, parallel_final_min_nodes);
                 let Solver {
@@ -2622,8 +2623,8 @@ impl Inference {
                 let locals = state
                     .locals
                     .into_iter()
-                    .zip(ctx.pinned)
-                    .map(|(value, pinned)| {
+                    .zip(&ctx.pinned)
+                    .map(|(value, &pinned)| {
                         if pinned {
                             CompactInferred::ANY
                         } else {
@@ -2631,7 +2632,7 @@ impl Inference {
                         }
                     })
                     .collect();
-                (values, locals, uses, rounds, ctx.parameters)
+                (values, locals, uses, rounds, ctx.parameters, ctx.pinned)
             }
             None => {
                 let Solver { ctx, uses, .. } = solver;
@@ -2641,6 +2642,7 @@ impl Inference {
                     uses,
                     ROUND_LIMIT,
                     ctx.parameters,
+                    ctx.pinned,
                 )
             }
         };
@@ -2651,6 +2653,7 @@ impl Inference {
         Self {
             values,
             locals,
+            pinned,
             uses,
             facts,
             rounds,
@@ -2676,6 +2679,12 @@ impl Inference {
         self.locals
             .get(local.0)
             .map_or(Inferred::ANY, |value| value.to_inferred())
+    }
+
+    /// Locals pinned to `any` because a write or an escaped `arguments`
+    /// object can change the binding, even during a callback.
+    pub(crate) fn pinned(&self, local: LocalId) -> bool {
+        self.pinned.get(local.0).copied().unwrap_or(true)
     }
 
     /// How many `Local` expressions reachable from the root read `local`.

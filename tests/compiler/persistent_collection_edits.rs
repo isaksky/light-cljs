@@ -5442,6 +5442,27 @@ fn keyword_assoc_keeps_original_calls_on_uncertain_receivers_and_operands() {
 }
 
 #[test]
+fn keyword_assoc_reads_aliased_parameter_after_promotion() {
+    // In a non-module function, writing arguments[0] also changes x.
+    // Promoting the map coerces :i's cached hash before the :j operand.
+    let source = r#"
+(defn edit [x]
+  (let [a (js-arguments)]
+    (.call (.__lookupSetter__ :i "_hash") :i
+           #js {:valueOf (fn [] (.call (.-fill #js []) a 99) 0)})
+    (:j (-> {:a x :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8}
+            (assoc :i 9) (assoc :j x)))))
+(js/console.log "__PCE_DIFF__" (js/JSON.stringify #js ["arguments" (edit 1)]))
+"#;
+    let expected = compile_and_run_level(source, OptimizationLevel::None);
+    assert_eq!(expected["arguments"], r#"["arguments",99]"#);
+    for level in [OptimizationLevel::Prepare, OptimizationLevel::Advanced] {
+        assert_eq!(compile_and_run_level(source, level), expected, "{level}");
+    }
+    assert!(!keyword_assoc_js(source).contains("assocKeywords"));
+}
+
+#[test]
 fn keyword_assoc_preserves_value_equality_in_a_hamt_collision() {
     // Aa and BB have the same namespace hash. Replacing :Aa/x can ask
     // the retained value for equality, even with ordinary keyword keys.

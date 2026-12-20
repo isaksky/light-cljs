@@ -730,7 +730,7 @@ pub(crate) fn keyword_assocs(program: &Program, inference: &Inference) -> Keywor
         if !index.standard_runtime {
             break;
         }
-        if let Some((last, args)) = index.keyword_batch(program, outer[0], base, items) {
+        if let Some((last, args)) = index.keyword_batch(program, inference, outer[0], base, items) {
             batches.insert(last, args);
         }
     }
@@ -741,6 +741,7 @@ impl EditAnalysis {
     fn keyword_batch(
         &self,
         program: &Program,
+        inference: &Inference,
         mut call: ExprId,
         base: ExprId,
         items: &[ExprId],
@@ -777,6 +778,15 @@ impl EditAnalysis {
                 if !keys.insert(key)
                     || !simple_item(program, item)
                     || self.get(item).may_have_effects
+                {
+                    return None;
+                }
+                // Only later calls move reads across a dispatch. Even a
+                // keyword's cached hash can run a coercion that writes a
+                // parameter through the function's arguments object.
+                if call != first
+                    && let ExprKind::Local(local) = program.exprs[item.0].kind
+                    && inference.pinned(local)
                 {
                     return None;
                 }
@@ -1042,6 +1052,28 @@ mod tests {
             assert!(batches.is_empty());
             assert_eq!(report.edit_analysis.visits, candidates);
             assert_eq!(report.edit_analysis.use_lookups, 0);
+        }
+    }
+
+    #[test]
+    fn keyword_batches_only_move_stable_local_reads() {
+        let (program, inference) = analyze_source(
+            "(fn [x]
+               [(js-arguments)
+                (assoc (assoc nil :a x) :b 2)
+                (assoc (assoc (assoc nil :a 1) :b 2) :c 3 :d x)
+                (fn [y] (assoc (assoc nil :a 1) :b y))
+                (fn [] (assoc (assoc nil :a 1) :b x))])",
+        );
+        let batches = keyword_assocs(&program, &inference);
+        // x is safe in the first call, and y belongs to another function.
+        // Neither a later variadic pair nor a closure can read x early.
+        assert_eq!(batches.len(), 2);
+        for args in batches.values() {
+            assert_eq!(args.len(), 5);
+            if let ExprKind::Local(local) = program.exprs[args[4].0].kind {
+                assert_eq!(program.locals[local.0].name, "y");
+            }
         }
     }
 
