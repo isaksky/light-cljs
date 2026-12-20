@@ -8711,6 +8711,36 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     }
   }
 
+  // Native slice coerces length before IsArray. Revocation during that
+  // coercion must throw before the outer proxy can observe a constructor read.
+  // A non-array borrowing slice also skips constructor, without rereading length.
+  for (const revoke of [true, false]) {
+    const {core: c} = (0, eval)(sliced), keys = [1, 2, 3, 4, 5, 6];
+    const run = variadic => {
+      const m = c.arrayMap(0, 1), log = [];
+      const inner = Proxy.revocable(revoke ? m[arr] : {0: 0, 1: 1, length: 2, slice: Array.prototype.slice}, {});
+      let lengths = 0;
+      m[arr] = new Proxy(inner.proxy, {
+        get(t, k, r) {
+          log.push(k);
+          if (k === 'length' && ++lengths === 3) return {valueOf() {
+            log.push('coerce');
+            if (revoke) inner.revoke();
+            return 2;
+          }};
+          if (k === 'constructor') throw Error('unexpected constructor read');
+          return Reflect.get(t, k, r);
+        },
+      });
+      const edit = () => variadic ? c.dissoc(m, ...keys) : steps(c, m, keys);
+      if (revoke) assert.throws(edit, TypeError);
+      else assert.deepEqual(edit()[arr], [0, 1]);
+      return log;
+    };
+    const separate = run(false);
+    assert.deepEqual(run(true), separate);
+  }
+
   // An extension from another copy of the runtime reaches the same boxed
   // primitive prototype without updating our host extension flags.
   {
