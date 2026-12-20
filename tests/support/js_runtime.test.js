@@ -8458,6 +8458,146 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       assert.deepEqual(before, [original, 0, 'a', 1]);
       assert.equal(base[arr], before);
     }
+    // Short calls and keys that can run application code keep ordinary dispatch.
+    copies.clear();
+    c.assoc(base, 1, 1, 2, 2, 3, 3, 4, 4);
+    assert.equal(copies.size, 4);
+    copies.clear();
+    c.assoc(base, 1, 1, equal, 2, 3, 3, 4, 4, 5, 5);
+    assert.equal(copies.size, 5);
+  }
+
+  for (const demand of [false, true]) {
+    const rt = (0, eval)(source), c = rt.core;
+    if (demand) rt.setDeclarationDemand(() => {});
+    const tag = {}, base = c.withMeta(c.arrayMap(-0, 0, undefined, 1), tag);
+    const result = c.assoc(base, 0, 2, null, 3, NaN, 4, NaN, 5, 0, 6, 'last');
+    assert.deepEqual(result[arr], [-0, 6, undefined, 3, NaN, 4, NaN, 5, 'last', null]);
+    assert.deepEqual(base[arr], [-0, 0, undefined, 1]);
+    assert.equal(c.meta(result), tag);
+    const tagged = c.withMeta(c.arrayMap(), undefined);
+    assert.equal(c.meta(c.assoc(tagged, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6)), undefined);
+
+    const eight = Array.from({length: 8}, (_, i) => [i, i]).flat();
+    for (const m of [c.withMeta(c.arrayMap(...eight), tag), new c.PersistentArrayMap(tag, 8, eight, null)]) {
+      for (const pos of [-1, 0, 1, 3, 4, 5]) {
+        const pairs = Array.from({length: 6}, (_, i) => [pos === i ? 8 : 0, 100 + i]).flat();
+        const got = c.assoc(m, ...pairs), expected = steps(c, m, pairs);
+        assert.ok(got instanceof (pos < 0 ? c.PersistentArrayMap : c.PersistentHashMap));
+        assert.equal(c.prStr(got), c.prStr(expected));
+        assert.equal(c.meta(got), tag);
+        assert.equal(c.get(m, 0), 0);
+        assert.equal(c.count(m), 8);
+        if (pos >= 0) assert.ok(c.dissoc(got, 8) instanceof c.PersistentHashMap);
+      }
+    }
+    const pairs = [0, 'a', 0, 'b', 1, 1, 2, 2, 3, 3];
+    const raw = [0, 0, 0, 1], pub = new c.PersistentArrayMap(tag, 2, raw, 7);
+    assert.deepEqual(c.assoc(pub, ...pairs)[arr], steps(c, pub, pairs)[arr]);
+    assert.deepEqual(raw, [0, 0, 0, 1]);
+  }
+
+  // Observable inputs get exactly the reads of the original operation.
+  // A custom slice or species can expose its output after just one edit.
+  for (const mode of ['slice', 'species', 'ordinary']) {
+    const {core: c} = (0, eval)(source);
+    const run = batch => {
+      const log = [], m = c.arrayMap(0, 1, 1, 2), a = m[arr];
+      let seen;
+      delete a[3];
+      if (mode === 'slice') a.slice = function () { return seen = Array.prototype.slice.call(this); };
+      if (mode === 'species') a.constructor = {
+        get [Symbol.species]() { log.push('species'); return function (n) { return seen = new Array(n); }; }
+      };
+      m[arr] = new Proxy(a, {
+        get(t, k, receiver) { log.push(['get', k]); return Reflect.get(t, k, receiver); },
+        has(t, k) { log.push(['has', k]); return k in t; },
+      });
+      const receiver = new Proxy(m, {
+        get(t, k, r) { log.push(['map', k]); return Reflect.get(t, k, r); },
+        getPrototypeOf() { throw Error('unexpected prototype probe'); },
+        getOwnPropertyDescriptor() { throw Error('unexpected descriptor probe'); },
+      });
+      const pairs = [0, 11, 0, 22, 2, 33, 3, 44, 4, 55];
+      // assocOf reads the receiver kind before the first ordinary dispatch.
+      if (!batch) void receiver.cljs$lang$kind$$LKEY;
+      const edited = batch ? c.assoc(receiver, ...pairs) : steps(c, receiver, pairs);
+      if (seen) {
+        assert.equal(seen.length, 4);
+        assert.equal(seen[1], 11);
+        assert.notEqual(seen, edited[arr]);
+      }
+      assert.equal(3 in edited[arr], false);
+      return [log, edited[arr]];
+    };
+    assert.deepEqual(run(true), run(false));
+  }
+
+  // Getters and callbacks can retain earlier versions or change the next
+  // dispatch. Compare their ordered observations to separate assoc calls.
+  for (const mode of ['slot', 'call', 'metadata', 'setter', 'equality', 'IMeta']) {
+    const run = batch => {
+      const rt = (0, eval)(source), c = rt.core, m = c.arrayMap(0, 0);
+      const p = Object.getPrototypeOf(m), saved = p[slot], log = [], versions = [];
+      const observe = (self, k, v) => {
+        log.push(['assoc', k, v]);
+        versions.push(self);
+        return Reflect.apply(saved, self, [self, k, v]);
+      };
+      const pairs = [0, 10, 1, 11, 2, 12, 3, 13, 4, 14, 5, 15, 6, 16];
+      if (mode === 'slot') Object.defineProperty(m, slot, {get() { log.push('slot'); return false; }});
+      if (mode === 'call') Object.defineProperty(saved, 'call', {get() {
+        log.push('call');
+        return (_this, ...args) => observe(...args);
+      }});
+      if (mode === 'metadata') Object.defineProperty(m, 'meta$LKEY', {get() {
+        log.push('meta');
+        p[slot] = observe;
+        return 42;
+      }});
+      if (mode === 'IMeta') rt.extendType(c.PersistentArrayMap, [
+        ['IMeta', 0, null],
+        ['IMeta/-meta', 1, self => { versions.push(self); return versions.length; }],
+      ]);
+      if (mode === 'setter') Object.defineProperty(p, arr, {configurable: true, set(a) {
+        versions.push(this);
+        delete p[arr];
+        this[arr] = a;
+      }});
+      if (mode === 'equality') {
+        class K {}
+        rt.extendType(K, [['IEquiv', 0, null], ['IEquiv/-equiv', 2, (_, k) => {
+          log.push(['equal', k]);
+          p[slot] = observe;
+          return k === 2;
+        }]]);
+        pairs[10] = new K();
+      }
+      const r = batch ? c.assoc(m, ...pairs) : steps(c, m, pairs);
+      assert.ok(log.length || versions.length);
+      return [log, versions.map(v => v[arr]), r[arr], c.meta(r), m[arr]];
+    };
+    assert.deepEqual(run(true), run(false), mode);
+  }
+
+  // The ninth distinct insertion hashes the keys seen so far, including
+  // overwrites at size eight. Its callbacks can change dispatch for pair six.
+  {
+    const rt = (0, eval)(source), c = rt.core, log = [];
+    class Key {}
+    rt.extendType(Key, [['IHash', 0, null], ['IHash/-hash', 1, () => {
+      log.push('hash');
+      c.PersistentHashMap.prototype[slot] = (m, k, v) => {
+        log.push([c.count(m), c.get(m, 0), c.get(m, 7), k, v]);
+        return m;
+      };
+      return 77;
+    }]]);
+    const m = c.arrayMap(new Key(), 0, 0, 0, 1, 1, 2, 2, 3, 3);
+    const edited = c.assoc(m, 4, 40, 5, 50, 6, 60, 0, 10, 7, 70, 8, 80);
+    assert.deepEqual(log, ['hash', [9, 10, 70, 8, 80]]);
+    assert.equal(c.count(edited), 9);
+    assert.equal(c.count(m), 5);
   }
   console.log('variadic_array_map_assoc_single_copy');
 }

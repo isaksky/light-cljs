@@ -344,6 +344,39 @@ fn assert_differential_suite(
 fn array_map_token_free_copy_differential() {
     let cases = vec![
         DiffCase::new(
+            "amap-scalar-batch-and-promotion",
+            r#"(let [original (CollideKey. 1 :old 42)
+                     equal (CollideKey. 1 :new 42)
+                     base (with-meta (array-map original 0 1 1 2 2) :origin)
+                     a (assoc base equal 10 1 11 3 13 3 14 nil 15 "k" 16)
+                     b (assoc base 3 13 4 14 5 15 6 16 7 17 7 27)
+                     promoted (assoc base 3 13 4 14 5 15 6 16 7 17 7 27 8 18 9 19)
+                     smaller (dissoc promoted 8 9)
+                     from-nil (assoc nil 0 10 1 11 0 12 2 13 nil 14)]
+                 (assert (identical? original (key (find a equal))))
+                 (assert (= [original 1 2 3 nil "k"] (vec (keys a))))
+                 (assert (= [10 11 2 14 15 16] (vec (vals a))))
+                 (assert (instance? PersistentArrayMap b))
+                 (assert (instance? PersistentHashMap smaller))
+                 (assert (= b smaller))
+                 (assert (= 19 (get promoted 9)))
+                 (assert (= :origin (meta promoted) (meta b) (meta a)))
+                 (assert (= 0 (get base original)))
+                 (assert (= {0 12 1 11 2 13 nil 14} from-nil))
+                 [base a b promoted smaller from-nil])"#,
+        ),
+        DiffCase::expecting_error(
+            "amap-scalar-batch-then-throwing-key",
+            r#"(try
+                 (assoc (array-map 0 0) 0 10 1 11 2 12 3 13 4 14
+                        (TraceKey. 7 :boom 7 false true) (eff :value 15)
+                        6 (eff :last 16))
+                 (catch :default e
+                   (assert (= "equiv-boom" (ex-message e)))
+                   (assert (= [:value :last [:equiv :boom 0]] (read-log)))
+                   (throw e)))"#,
+        ),
+        DiffCase::new(
             "amap-empty-and-nil-multi-assoc",
             r#"(let [m0 (with-meta {} {:m 0})
                      v1 (assoc m0 :a 1 :b 2 :c 3)
