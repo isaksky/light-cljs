@@ -680,6 +680,7 @@ fn dispatch(
         Dispatch::Unknown
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,36 +705,46 @@ mod tests {
         Inference::new(program, facts, &closed_functions(program, &[]))
     }
 
-    fn rejected_chain(n: usize) -> String {
+    fn chain(n: usize, operand: &str, escape: bool) -> String {
         let mut source = String::from("(let [m0 (array-map)\n");
         for i in 0..n {
             writeln!(source, "a{i} m{i} m{} (assoc a{i} :k {i})", i + 1).unwrap();
         }
-        // The early result escapes only at the end. The last use is also
-        // separated from its producer by a potentially throwing operand.
-        write!(source, "] [(assoc m{n} :end (js/f)) m1])").unwrap();
+        let stored = if escape { "m1" } else { "nil" };
+        write!(source, "] [(assoc m{n} :end {operand}) {stored}])").unwrap();
         source
     }
 
     #[test]
     fn late_rejection_has_linear_work_and_storage() {
-        let mut work = Vec::new();
-        let mut storage = Vec::new();
-        for n in [128, 256, 512, 1024, 2048] {
-            let (program, inference) = analyze_source(&rejected_chain(n));
-            let (facts, report) = measure(|| EditAnalysis::new(&program, &inference));
-            let first = facts.get(init(&program, "m1"));
-            assert!(first.uses.stored);
-            assert_eq!(first.uses.count, 2);
-            assert_eq!(first.uses.sole_receiver(), None);
-            let last = facts.get(init(&program, &format!("m{n}")));
-            assert!(last.uses.sole_receiver().is_some(), "{last:?}");
-            assert!(!last.edit.unwrap().can_delay);
-            work.push((n, report.edit_analysis));
-            storage.push((n, facts.storage_bytes() as u64));
+        for (label, operand, escape) in [
+            ("late escape", "(js/f)", true),
+            ("late effect only", "(js/f)", false),
+            ("uninterrupted", "1", false),
+        ] {
+            let mut work = Vec::new();
+            let mut storage = Vec::new();
+            for n in [128, 256, 512, 1024, 2048] {
+                let (program, inference) = analyze_source(&chain(n, operand, escape));
+                let (facts, report) = measure(|| EditAnalysis::new(&program, &inference));
+                let first = facts.get(init(&program, "m1"));
+                if escape {
+                    assert!(first.uses.stored);
+                    assert_eq!(first.uses.count, 2);
+                    assert_eq!(first.uses.sole_receiver(), None);
+                } else {
+                    assert!(first.edit.unwrap().can_delay);
+                }
+                let last = facts.get(init(&program, &format!("m{n}")));
+                assert!(last.uses.sole_receiver().is_some(), "{last:?}");
+                assert_eq!(last.edit.unwrap().unobserved, !escape);
+                assert_eq!(last.edit.unwrap().can_delay, operand == "1");
+                work.push((n, report.edit_analysis));
+                storage.push((n, facts.storage_bytes() as u64));
+            }
+            assert_near_linear_counts(label, &work, NearLinearBound::default());
+            check_near_linear(label, &storage, NearLinearBound::default()).unwrap();
         }
-        assert_near_linear_counts("late escape", &work, NearLinearBound::default());
-        check_near_linear("index bytes", &storage, NearLinearBound::default()).unwrap();
     }
 
     fn init(program: &Program, name: &str) -> ExprId {
