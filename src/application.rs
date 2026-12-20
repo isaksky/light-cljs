@@ -262,6 +262,8 @@ pub struct PreparedApplication {
     /// (`crate::folding::entry_lookups`).
     entry_lookups: HashMap<ExprId, usize>,
     repeated_updates: crate::mixed_edit_fusion::RepeatedUpdates,
+    /// Argument lists of maximal, straight-line keyword assoc chains.
+    keyword_assocs: crate::edit_analysis::KeywordAssocs,
     /// Private conditional map edits, indexed by call site.
     cond_edits: crate::cond_edit_fusion::EditCalls,
     /// `Advanced`: direct calls and dispatcher-free definitions
@@ -412,6 +414,7 @@ impl PreparedApplication {
             methods: advanced.then_some(&self.direct_methods),
             entries: advanced.then_some(&self.entry_lookups),
             repeated_updates: advanced.then_some(&self.repeated_updates),
+            keyword_assocs: advanced.then_some(&self.keyword_assocs),
             cond_edits: advanced.then_some(&self.cond_edits),
             basis: !advanced || self.type_basis,
             type_static: self.type_static.filter(|_| advanced),
@@ -767,6 +770,7 @@ pub fn prepare_owned_application_with_slots(
         direct_methods: HashMap::new(),
         entry_lookups: HashMap::new(),
         repeated_updates: HashMap::new(),
+        keyword_assocs: HashMap::new(),
         cond_edits: HashMap::new(),
         type_basis: true,
         type_static: None,
@@ -1042,6 +1046,8 @@ pub fn prepare_owned_application_with_slots(
         // (light-cljs-221).
         prepared.entry_lookups =
             crate::folding::entry_lookups_with_slots(&prepared.program, inference.facts(), slots);
+        prepared.keyword_assocs =
+            crate::edit_analysis::keyword_assocs(&prepared.program, &inference);
         if inference.facts().has_cond_map_edit() || assoc_in_rewrote {
             prepared.cond_edits =
                 crate::cond_edit_fusion::analyze(&prepared.program, inference.facts());

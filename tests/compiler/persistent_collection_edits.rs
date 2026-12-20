@@ -5344,3 +5344,49 @@ fn variadic_vector_conj_imeta_off_getters_and_throwing_tail_differential() {
         );
     }
 }
+
+fn keyword_assoc_js(source: &str) -> String {
+    let mut host = MacroHost::new();
+    let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
+    let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+    opts.pseudo_names = true;
+    prepare_application(&program, opts).emit_js()
+}
+
+#[test]
+fn keyword_assoc_batches_threaded_and_nested_calls_once() {
+    let source = r#"
+(defn edit [x]
+  (let [a (-> {:a x :b 2}
+              (assoc :a 0) (assoc :ns/a x) (assoc :c 3)
+              (assoc :d 4) (assoc :e 5) (assoc :f 6))
+        h (assoc (assoc (assoc (assoc (assoc (assoc
+               {:a x :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9}
+               :j x) :k 11) :l 12) :m 13) :n 14) :o 15)]
+    (js/console.log (pr-str a) (count h) (:a h) (:j h) (:o h))))
+(edit 42)
+(edit 24)
+"#;
+    let js = keyword_assoc_js(source);
+    assert_eq!(js.matches("rt$assocKeywords(").count(), 2);
+    assert!(!js.contains("rt$assocSite("));
+    assert!(!js.contains("rt$transient("));
+    let instrumented = js
+        .replace(
+            "function ArrayMapCell(cnt, arr) {",
+            "function ArrayMapCell(cnt, arr) { ++arrays;",
+        )
+        .replace(
+            "function HashMapCell(cnt, root, nil, lit) {",
+            "function HashMapCell(cnt, root, nil, lit) { ++tries;",
+        );
+    let output = execute(&format!(
+        "let arrays = 0, tries = 0; {instrumented}; console.log(arrays, tries);"
+    ));
+    assert_eq!(
+        output.trim(),
+        "{:a 0, :b 2, :ns/a 42, :c 3, :d 4, :e 5, :f 6} 15 42 42 15\n\
+         {:a 0, :b 2, :ns/a 24, :c 3, :d 4, :e 5, :f 6} 15 24 24 15\n\
+         4 4"
+    );
+}

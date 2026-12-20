@@ -2302,6 +2302,10 @@ impl ProgramFacts {
         self.has_dissoc_or_update || self.has_multiple_assocs
     }
 
+    pub(crate) fn has_multiple_assocs(&self) -> bool {
+        self.has_multiple_assocs
+    }
+
     /// Whether any emitted expression contains a conditional `assoc`/`dissoc`/`update`
     /// branch paired with a local pass-through (the `cond->` control-flow shape).
     pub fn has_cond_map_edit(&self) -> bool {
