@@ -1136,7 +1136,7 @@ impl ProgramFacts {
         let mut has_assoc_in = false;
         let mut has_dissoc_or_update = false;
         let mut assoc_count = 0;
-        let mut nested_assocs = Vec::new();
+        let mut nested_assocs = Some(Vec::new());
         let mut has_cond_map_edit = false;
         let mut has_var = false;
         let mut var_ifn_extended = !full;
@@ -1379,6 +1379,12 @@ impl ProgramFacts {
                 // Raw text may assign its holes.
                 ExprKind::JsTemplate { segments, args } => {
                     if full {
+                        // EditAnalysis rejects opaque JS anywhere in the
+                        // program. Avoid constructing its index just to
+                        // discover this barrier again on a large build.
+                        if emitted[index] {
+                            nested_assocs = None;
+                        }
                         core_slots_by_name |= args.iter().any(core_slot_target)
                             || segments.iter().any(|segment| spelled(segment, false));
                         if emitted[index]
@@ -1609,7 +1615,9 @@ impl ProgramFacts {
                                     ExprKind::Call { .. }
                                 ) =>
                         {
-                            nested_assocs.push(ExprId(index));
+                            if let Some(calls) = &mut nested_assocs {
+                                calls.push(ExprId(index));
+                            }
                         }
                         ExprKind::CoreFn(CoreFnId::Dissoc | CoreFnId::Update)
                             if full && emitted[index] =>
@@ -2155,7 +2163,7 @@ impl ProgramFacts {
             has_assoc_in,
             has_dissoc_or_update,
             has_multiple_assocs: assoc_count >= 2,
-            nested_assocs,
+            nested_assocs: nested_assocs.unwrap_or_default(),
             has_cond_map_edit,
             has_var,
             var_ifn_extended,

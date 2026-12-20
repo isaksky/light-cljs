@@ -1029,12 +1029,20 @@ mod tests {
     }
 
     #[test]
-    fn effectful_outer_operand_does_not_require_a_use_index() {
-        let (program, inference) = analyze_source("(fn [x] (assoc (assoc {:a x} :b 2) :c (js/f)))");
-        let (batches, report) = measure(|| keyword_assocs(&program, &inference));
-        assert!(batches.is_empty());
-        assert_eq!(report.edit_analysis.visits, 1);
-        assert_eq!(report.edit_analysis.use_lookups, 0);
+    fn effectful_outer_operand_and_raw_js_do_not_require_a_use_index() {
+        for (source, candidates) in [
+            ("(fn [x] (assoc (assoc {:a x} :b 2) :c (js/f)))", 1),
+            (
+                r#"(fn [x] (assoc (assoc {:a x} :b 2) :c 3)) (js* "work()")"#,
+                0,
+            ),
+        ] {
+            let (program, inference) = analyze_source(source);
+            let (batches, report) = measure(|| keyword_assocs(&program, &inference));
+            assert!(batches.is_empty());
+            assert_eq!(report.edit_analysis.visits, candidates);
+            assert_eq!(report.edit_analysis.use_lookups, 0);
+        }
     }
 
     #[test]
