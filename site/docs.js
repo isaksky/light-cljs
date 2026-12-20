@@ -126,6 +126,88 @@ function navigation() {
   window.addEventListener("resize", track);
 }
 
+function benchmark() {
+  const figure = find(".live-bench");
+  if (!figure) return;
+  const scenarios = [[6.35, 41.54], [5.19, 38.85], [1.26, 41.67]];
+  const tabs = figure.querySelectorAll("[data-build]");
+  const bars = Array.from(figure.querySelectorAll(".plot .row"));
+  const control = figure.querySelector("#playback");
+  const clock = figure.querySelector(".axis time");
+  const ticks = figure.querySelectorAll(".axis span");
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const icons = {
+    Pause: '<path d="M3 2h3.5v12H3zm6.5 0H13v12H9.5z"/>',
+    Resume: '<path d="M3 1v14l11-7z"/>',
+    Replay: '<path d="M2 2v4.5h4.5M2.5 6a6 6 0 1 1 0 4" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+  };
+  let times, elapsed, start, frame, duration, state;
+  function setState(name) {
+    state = name;
+    control.innerHTML = '<svg aria-hidden="true" viewBox="0 0 16 16">' + icons[name] + "</svg>" + name;
+    control.setAttribute("aria-label", name + " benchmark animation");
+    control.hidden = false;
+  }
+  function draw() {
+    bars.forEach((row, index) => {
+      row.querySelector("em").style.transform = "scaleX(" + Math.min(1, elapsed / times[index]) + ")";
+    });
+    const complete = elapsed >= duration;
+    clock.hidden = complete;
+    const width = clock.parentElement.clientWidth;
+    ticks.forEach((tick, index) => {
+      const distance = Math.abs(elapsed - index * 15) * width / 45;
+      tick.style.visibility = !complete && distance < 33 ? "hidden" : "";
+    });
+    if (complete) return;
+    clock.style.left = (elapsed / 45 * 100) + "%";
+    const label = (Math.floor(elapsed * 10) / 10).toFixed(1) + "s";
+    if (label !== clock.textContent) clock.textContent = label;
+  }
+  function update(now) {
+    elapsed = Math.min(duration, Math.max(0, (now - start) / 1000));
+    draw();
+    if (elapsed < duration) frame = requestAnimationFrame(update);
+    else setState("Replay");
+  }
+  function play() {
+    cancelAnimationFrame(frame);
+    start = performance.now() - elapsed * 1000;
+    setState("Pause");
+    update(start + elapsed * 1000);
+  }
+  function select(index) {
+    cancelAnimationFrame(frame);
+    times = scenarios[index];
+    duration = Math.max(...times);
+    tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", i === index));
+    bars.forEach((row, i) => {
+      row.querySelector("i").style.width = (times[i] / 45 * 100) + "%";
+      row.querySelector("b").textContent = times[i].toFixed(2) + " s";
+    });
+    if (reduced.matches) {
+      elapsed = duration;
+      draw();
+      setState("Replay");
+    } else {
+      elapsed = 0;
+      play();
+    }
+  }
+  control.onclick = () => {
+    if (state === "Pause") {
+      cancelAnimationFrame(frame);
+      setState("Resume");
+    } else {
+      if (state === "Replay") elapsed = 0;
+      play();
+    }
+  };
+  tabs.forEach((tab, i) => { tab.onclick = () => select(i); });
+  reduced.addEventListener("change", () => select(scenarios.indexOf(times)));
+  select(0);
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   for (const code of document.querySelectorAll("code.cljs")) highlight(code, code.textContent);
   for (const button of document.querySelectorAll(".copy")) {
@@ -142,6 +224,7 @@ document.addEventListener("DOMContentLoaded", () => {
     };
   }
   if (find(".example")) import(new URL("example.js", base)).then(module => module.setup(highlight));
+  benchmark();
   navigation();
   search();
 });

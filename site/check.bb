@@ -36,7 +36,7 @@
 
 (defn check-examples [root]
   (let [app (fs/create-dirs (fs/path root "hello"))
-        example (first (snippets "index"))]
+        example (first (filter #(get-in % [:attrs :data-example]) (snippets "index")))]
     (check app (pr-str (get-in example [:attrs :data-example])) compiler "-e" (docs/text example))
     (p/shell {:dir (str app)} compiler "init")
     (doseq [slug ["testing" "dependencies" "porting" "differences"]]

@@ -207,7 +207,7 @@ light-cljs test --ns-regexp '^app\.(math|util)-test$'   # by pattern
 
 ## Source dependencies (`deps.edn` and `light-cljs deps`)
 
-light-cljs resolves `deps.edn` source libraries in Rust at the CLI boundary into ordinary compiler source roots—with no JVM, external Clojure resolver, Maven executable, dependency build hooks, or npm installation. Existing projects never opt into dependency resolution implicitly just because a `deps.edn` sits nearby.
+The CLI resolves `deps.edn` source libraries into ordinary compiler source roots—with no JVM, external Clojure resolver, Maven executable, dependency build hooks, or npm installation. Existing projects never opt into dependency resolution implicitly just because a `deps.edn` sits nearby.
 
 ### Activation flags
 

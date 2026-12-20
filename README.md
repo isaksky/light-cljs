@@ -1,9 +1,9 @@
 # light-cljs
 
-light-cljs is a Clojure-to-JavaScript compiler written in Rust. It reads
-`.lcljs`/`.cljs`/`.cljc` source, resolves and analyzes it in Rust, and emits
-self-contained JavaScript carrying its own persistent-collection runtime. The
-same compiler powers a project build tool (`light-cljs.edn` with `compile`,
+light-cljs compiles Clojure to JavaScript. It reads `.lcljs`, `.cljs`, and
+`.cljc` files and emits self-contained JavaScript with its own runtime
+for persistent collections. The same compiler powers a project build tool
+(`light-cljs.edn` with `compile`,
 `watch`, `release`, and `cljs-repl`), a script runner, a `cljs.test` runner
 (`light-cljs test`), and a REPL backed by an embedded V8 isolate.
 No Node, JVM, or installed `cljs.core` is required to run code.
@@ -23,7 +23,7 @@ By design, light-cljs is not a drop-in replacement for shadow-cljs: it omits the
 JVM, the Google Closure Library, and a built-in npm resolver in favor of a single JS
 runtime, lower memory, and faster builds. Opt-in `deps.edn` source libraries
 (local paths, pinned Git commits, and exact Clojars/Maven Central releases)
-resolve in Rust at the CLI boundary without a JVM. Work continues on runtime
+resolve in the CLI without a JVM. Work continues on runtime
 performance, additional pure-Clojure libraries, and prebuilt releases.
 See [Known boundaries](#known-boundaries).
 
@@ -31,8 +31,9 @@ See [Known boundaries](#known-boundaries).
 
 ### Build
 
-Requires Rust 1.91+, [babashka](https://babashka.org/) (`bb`), Git, and a C/C++
-toolchain. The first build downloads the pinned prebuilt V8 engine (x86_64 and
+Install [Cargo](https://rustup.rs/) (1.91 or later),
+[babashka](https://babashka.org/) (`bb`), Git, and a C/C++ toolchain.
+The first build downloads the pinned prebuilt V8 engine (x86_64 and
 arm64 on macOS, Linux, and Windows). Node.js is only needed to run emitted JS
 outside the embedded evaluator and for parts of the test suite.
 
@@ -220,21 +221,21 @@ size on some small apps.
 flowchart LR
     Src[".lcljs / .cljs / .cljc"] --> Tok["Tokenizer"]
 
-    subgraph Frontend["Frontend (Rust)"]
+    subgraph Frontend["Frontend"]
         Tok --> Parse["Parser"]
         Parse --> Read["Reader"]
         Read --> Analyze["Analyzer"]
     end
 
     subgraph Macros["Macro Expansion"]
-        Native["Native Core Macros (Rust)"]
+        Native["Native Core Macros"]
         V8Macro["User Macros (V8 / Browser JS)"]
     end
 
     Analyze <--> Native
     Analyze <--> V8Macro
 
-    subgraph Backend["Backend (Rust)"]
+    subgraph Backend["Backend"]
         Prep["Optimizer & Prep"] --> Emit["JS Emitter"]
         RT["Sliced js_runtime.js"] --> Emit
     end
@@ -249,8 +250,8 @@ flowchart LR
 | --- | --- | --- |
 | **Tokenizer & Parser** | Zero-copy byte-span tokenization into a flat syntax arena ([lexer](docs/lexer.md), [parser](docs/parser.md)). | `src/lib.rs`, `src/parser.rs` |
 | **Reader** | Reader conditionals, syntax quote, `#()`, namespaced maps, tagged literals; custom data readers run in a separate V8 isolate. | `src/compiler_reader.rs`, `src/compiler_data.rs` |
-| **Analyzer** | Resolves bindings into a `Program` arena, expands binding/destructuring macros in Rust, and tracks core op types, purity, and runtime units. | `src/analyzer.rs`, `src/core_operations.tsv` |
-| **Macros** | Hot core macros (`cond`, `when`, `and`, `->`, `case`, `for`, `doseq`, …) expand natively in Rust; `defmacro`s compile through the same pipeline and run in V8 (or the browser host in WASM). | `src/native_core_macros.rs`, `src/macro_host.rs` |
+| **Analyzer** | Resolves bindings into a `Program` arena, expands binding and destructuring macros, and tracks core op types, purity, and runtime units. | `src/analyzer.rs`, `src/core_operations.tsv` |
+| **Macros** | The compiler expands common macros such as `cond` and `when` directly. User macros run as JavaScript in V8 or the browser. | `src/native_core_macros.rs`, `src/macro_host.rs` |
 | **Optimizer & Emitter** | Dead-code elimination, type inference, specialization/inlining, code splitting, and JS emission with only the reachable slice of `js_runtime.js`. | `src/application.rs`, `src/emitter.rs`, `src/js_runtime.js` |
 | **Evaluation** | Incremental compilation and execution in a persistent embedded V8 isolate for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.rs`, `src/v8_session.rs` |
 
@@ -292,7 +293,7 @@ the examples with the release binary and Node.js.
 | [examples/dev](examples/dev) | Dev workflow: `defonce`, macros, records, and reload hooks |
 | [examples/dev-two-file](examples/dev-two-file) | Dev workflow with a two-file `.cljc` + `.lcljs` namespace |
 | [examples/native](examples/native) | Standalone scripts for `light-cljs FILE` |
-| [examples/embedding.rs](examples/embedding.rs), [examples/evaluator.rs](examples/evaluator.rs) | Rust embedding API |
+| [examples/embedding.rs](examples/embedding.rs), [examples/evaluator.rs](examples/evaluator.rs) | Embedding API |
 
 ## Testing
 
@@ -320,7 +321,7 @@ oracles, reference ClojureScript comparisons, and benchmarks.
   - [docs/dev-workflow.md](docs/dev-workflow.md) — reloadable builds, watch server, overlays, and nREPL
   - [docs/porting.md](docs/porting.md) — porting, publishing, consuming, and patching ClojureScript libraries with `.lcljs`, `:lcljs`, two-file namespaces, and `deps.edn`
   - [docs/code-splitting.md](docs/code-splitting.md) — `light.lazy/loadable` and chunked ES module builds
-  - [docs/evaluation.md](docs/evaluation.md) — `EvalSession` Rust embedding API, scripts (`-e`/`-m`/`FILE`), and `repl`
+  - [docs/evaluation.md](docs/evaluation.md) — `EvalSession` embedding API, scripts (`-e`/`-m`/`FILE`), and `repl`
 - **Compiler internals**
   - [docs/compiler.md](docs/compiler.md) — pipeline, supported forms, runtime semantics, macros, interop, and differences
   - [docs/advanced-optimization.md](docs/advanced-optimization.md) — `--optimize advanced` passes and design

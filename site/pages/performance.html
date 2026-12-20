@@ -1,10 +1,10 @@
-<p>A clean build starts a native compiler. A repeat build can skip macro expansion, optimization, and even JavaScript generation. A running watch keeps the analyzed program in memory.</p>
+<p>A clean build starts a single executable. A repeat build can skip macro expansion, optimization, and even JavaScript generation. A running watch keeps the analyzed program in memory.</p>
 
 <section id="clean">
   <h2>What happens on a clean build?</h2>
-  <p>The <code>light-cljs</code> executable contains the Rust compiler and V8. It can read your first source file without starting a JVM or loading compiler code from a classpath.</p>
+  <p>The compiler can read your first source file without starting a JVM or loading compiler code from a classpath.</p>
   <p>The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/lexer.md">tokenizer</a> records the start and end of each token in the source text. For a symbol such as <code>app.core/greet</code>, the parser keeps those offsets. It does not allocate another string for the name. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/parser.md">parser</a> reads one token ahead, so it never stores a list of all the tokens in the file.</p>
-  <p>Rust also expands common macros such as <code>when</code>, <code>cond</code>, and <code>-&gt;</code>. The compiler can expand those forms without converting each one into a JavaScript value, calling V8, and converting the result back. Your own macros still run in JavaScript.</p>
+  <p>The compiler can expand common macros such as <code>when</code>, <code>cond</code>, and <code>-&gt;</code> without calling V8. That saves the work of converting each form to a JavaScript value and converting the result back. Your own macros run as JavaScript in V8.</p>
   <p>By default, a build uses one job. The experimental <a href="cli/#diagnostics"><code>--jobs</code> flag</a> trades memory for parallel work. A project with little independent work can take longer with extra jobs.</p>
 </section>
 
