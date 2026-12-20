@@ -262,21 +262,6 @@ fn run_node_stdin(js: &str) -> String {
     stdout.trim().to_owned()
 }
 
-fn run_node_script(js: &str) -> String {
-    let out = Command::new("node")
-        .arg("-e")
-        .arg(js)
-        .output()
-        .expect("run node");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(
-        out.status.success(),
-        "node -e failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    stdout.trim().to_owned()
-}
-
 #[test]
 fn local_development_example_runs_compile_eval_and_respects_opt_in() {
     let dir = TempDir::new("doc-local-dev");
@@ -701,7 +686,7 @@ fn separately_supplied_npm_package_with_source_library_example() {
     let wrapped = format!(
         "globalThis.lightCljsPackages = {{\"my-formatter\": {{shout: (s) => s.toUpperCase()}}}};\n{js}"
     );
-    assert_eq!(run_node_script(&wrapped), "NPM-PEER");
+    assert_eq!(run_node_stdin(&wrapped), "NPM-PEER");
 
     let (esm, _) = run_ok(
         &app_dir,
