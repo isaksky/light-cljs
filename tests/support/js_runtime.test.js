@@ -8465,6 +8465,20 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     copies.clear();
     c.assoc(base, 1, 1, equal, 2, 3, 3, 4, 4, 5, 5);
     assert.equal(copies.size, 5);
+
+    // An ordinary insertion can also copy straight into the final storage.
+    // A full slice followed by push would grow the just-copied backing.
+    const slice = Array.prototype.slice;
+    let slices = 0, added;
+    copies.clear();
+    Array.prototype.slice = function (...args) { slices++; return slice.apply(this, args); };
+    try { added = c.assoc(base, 2, 3); } finally { Array.prototype.slice = slice; }
+    assert.equal(slices, 0);
+    assert.equal(copies.size, 1);
+    assert.ok(copies.has(added[arr]));
+    assert.deepEqual(added[arr], [original, 0, 'a', 1, 2, 3]);
+    assert.equal(c.meta(added), tag);
+    assert.deepEqual(before, [original, 0, 'a', 1]);
   }
 
   for (const demand of [false, true]) {
@@ -8501,24 +8515,41 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // A custom slice or species can expose its output after just one edit.
   for (const mode of ['slice', 'species', 'ordinary']) {
     const {core: c} = (0, eval)(source);
-    const run = batch => {
+    const run = op => {
       const log = [], m = c.arrayMap(0, 1, 1, 2), a = m[arr];
-      let seen;
       delete a[3];
-      if (mode === 'slice') a.slice = function () { return seen = Array.prototype.slice.call(this); };
+      let seen;
+      if (mode === 'slice') a.slice = function () {
+        log.push('slice');
+        return seen = Array.prototype.slice.call(this);
+      };
       if (mode === 'species') a.constructor = {
         get [Symbol.species]() { log.push('species'); return function (n) { return seen = new Array(n); }; }
       };
-      m[arr] = new Proxy(a, {
-        get(t, k, receiver) { log.push(['get', k]); return Reflect.get(t, k, receiver); },
+      const input = m[arr] = new Proxy(a, {
+        get(t, k, r) { log.push(['get', k]); return Reflect.get(t, k, r); },
         has(t, k) { log.push(['has', k]); return k in t; },
       });
+      // Compare a three-argument insertion with the original slice and push.
+      if (op === 'insert' || op === 'native') {
+        let result;
+        if (op === 'native') {
+          for (let i = 0, n = input.length; i < n; i += 2) void input[i];
+          void input.length; // promotion check
+          result = input.slice();
+          result.push(2, 3);
+        } else result = c.assoc(m, 2, 3)[arr];
+        if (seen) assert.equal(result, seen);
+        assert.equal(3 in result, false);
+        assert.equal(a.length, 4);
+        return [log, result];
+      }
       const receiver = new Proxy(m, {
         get(t, k, r) { log.push(['map', k]); return Reflect.get(t, k, r); },
         getPrototypeOf() { throw Error('unexpected prototype probe'); },
         getOwnPropertyDescriptor() { throw Error('unexpected descriptor probe'); },
       });
-      const pairs = [0, 11, 0, 22, 2, 33, 3, 44, 4, 55];
+      const batch = op === 'batch', pairs = [0, 11, 0, 22, 2, 33, 3, 44, 4, 55];
       // assocOf reads the receiver kind before the first ordinary dispatch.
       if (!batch) void receiver.cljs$lang$kind$$LKEY;
       const edited = batch ? c.assoc(receiver, ...pairs) : steps(c, receiver, pairs);
@@ -8530,7 +8561,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
       assert.equal(3 in edited[arr], false);
       return [log, edited[arr]];
     };
-    assert.deepEqual(run(true), run(false));
+    assert.deepEqual(run('insert'), run('native'), mode);
+    assert.deepEqual(run('batch'), run('steps'), mode);
   }
 
   // Getters and callbacks can retain earlier versions or change the next

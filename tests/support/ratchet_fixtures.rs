@@ -1711,9 +1711,10 @@
 //! Preserve none/prepare headroom and round the 15 exceeded advanced
 //! ceilings and the shared feature chunk (127,608) to the next 100 bytes.
 //!
-//! light-cljs-1266 adds 4,412 readable bytes for array-map batch assoc.
+//! light-cljs-1266 adds 4,890 readable bytes for array-map batch assoc and
+//! copying directly into the final array for ordinary insertions.
 //! Preserve none/prepare headroom and round the 14 exceeded advanced
-//! ceilings and shared feature chunk (129,220) to the next 100 bytes.
+//! ceilings and shared feature chunk (129,396) to the next 100 bytes.
 
 pub struct Fixture {
     pub name: &'static str,
@@ -1733,28 +1734,28 @@ pub const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "console-log-sum",
         source: "(js/console.log (+ 1 2))",
-        ceilings: [933_201, 933_201, 200],
+        ceilings: [933_679, 933_679, 200],
         removed: [0, 0, 0],
         printed: "3\nundefined\n",
     },
     Fixture {
         name: "println-hi",
         source: r#"(enable-console-print!) (println "hi")"#,
-        ceilings: [933_201, 933_201, 6_200],
+        ceilings: [933_679, 933_679, 6_200],
         removed: [0, 0, 0],
         printed: "hi\nnull\n",
     },
     Fixture {
         name: "vector-printed",
         source: "(enable-console-print!) (println [1 2 3])",
-        ceilings: [933_201, 933_201, 14_900],
+        ceilings: [933_679, 933_679, 14_900],
         removed: [0, 0, 0],
         printed: "[1 2 3]\nnull\n",
     },
     Fixture {
         name: "map-printed",
         source: "(enable-console-print!) (println {})",
-        ceilings: [933_201, 933_201, 23_700],
+        ceilings: [933_679, 933_679, 23_700],
         removed: [0, 0, 0],
         printed: "{}\nnull\n",
     },
@@ -1762,21 +1763,21 @@ pub const FIXTURES: &[Fixture] = &[
         name: "seq-pipeline",
         source: "(js/console.log (->> (map inc (range 10)) (filter even?) (partition 2) \
                  (drop 1) (mapcat identity) into-array))",
-        ceilings: [933_201, 933_201, 53_000],
+        ceilings: [933_679, 933_679, 53_000],
         removed: [0, 0, 0],
         printed: "[ 6, 8 ]\nundefined\n",
     },
     Fixture {
         name: "add",
         source: "(+ 1 2)",
-        ceilings: [933_201, 933_201, 100],
+        ceilings: [933_679, 933_679, 100],
         removed: [0, 0, 0],
         printed: "3\n",
     },
     Fixture {
         name: "rest-fn",
         source: "(fn [& xs] xs)",
-        ceilings: [933_201, 933_201, 18_900],
+        ceilings: [933_679, 933_679, 18_900],
         removed: [0, 0, 0],
         printed: "#function\n",
     },
@@ -1787,7 +1788,7 @@ pub const FIXTURES: &[Fixture] = &[
         name: "keyword-case",
         source: "(defn kind [k] (case k :a 1 :b 2 3))
                  (+ (kind :a) (* 10 (kind :b)) (* 100 (kind :c)))",
-        ceilings: [934_201, 934_201, 5_000],
+        ceilings: [934_679, 934_679, 5_000],
         removed: [0, 0, 0],
         printed: "321\n",
     },
@@ -1796,7 +1797,7 @@ pub const FIXTURES: &[Fixture] = &[
         source: "(defprotocol Area (area [shape]))
                  (defrecord Rect [w h] Area (area [_] (* w h)))
                  (area (->Rect 3 4))",
-        ceilings: [934_201, 934_201, 7_100],
+        ceilings: [934_679, 934_679, 7_100],
         removed: [0, 0, 0],
         printed: "12\n",
     },
@@ -1812,7 +1813,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (def lookup (let [k :a] (get {:a 1} k)))
                  (def literal [1 2 3])
                  (:x (->Point 1 2))"#,
-        ceilings: [934_201, 934_201, 7_000],
+        ceilings: [934_679, 934_679, 7_000],
         removed: [0, 1, 6],
         printed: "1\n",
     },
@@ -1823,7 +1824,7 @@ pub const FIXTURES: &[Fixture] = &[
         source: "(defn score [m] (+ (get m :a 0) (get m :b 0) (:c m 0) (get m :ns/d 0)))
                  (defn kind [k] (case k :x 1 :y 2 0))
                  (reduce + (map score [{:a 1 :b 2} {:c 3 :ns/d 4} {:a 5 :c (kind :y)}]))",
-        ceilings: [934_201, 934_201, 69_200],
+        ceilings: [934_679, 934_679, 69_200],
         removed: [0, 0, 0],
         printed: "17\n",
     },
@@ -1840,7 +1841,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (reduce + (map (fn [i] (let [r (row i)]
                                           (+ (count (:pos r)) (count (get-in r [:meta :dims])))))
                                 (range 10)))",
-        ceilings: [934_201, 934_201, 47_800],
+        ceilings: [934_679, 934_679, 47_800],
         removed: [0, 0, 1],
         printed: "50\n",
     },
@@ -1856,7 +1857,7 @@ pub const FIXTURES: &[Fixture] = &[
                        [x y] [3 4]]
                    (+ (* width height) (count title) x y (count (:modes CONFIG))
                       (allowed? (keyword (.toLowerCase \"FAST\")))))",
-        ceilings: [934_201, 934_201, 5_400],
+        ceilings: [934_679, 934_679, 5_400],
         removed: [0, 0, 1],
         printed: "307214\n",
     },
@@ -1871,7 +1872,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (defrecord Circle [r] Shape (area [_] (* 3 r r)) (perimeter [_] (* 6 r)))
                  (defrecord Tri [a b c] Shape (area [_] (* a b)) (perimeter [_] (+ a b c)))
                  (area (->Square 3))",
-        ceilings: [936_201, 936_201, 7_100],
+        ceilings: [936_679, 936_679, 7_100],
         removed: [0, 0, 0],
         printed: "9\n",
     },
@@ -1903,7 +1904,7 @@ pub const FIXTURES: &[Fixture] = &[
                  [(->R1 1 2) (->R2 2 3) (->R3 3 4) (->R4 4 5) (->R5 5 6) (->R6 6 7) (->R7 7 8) \
                  (->R8 8 9) (T1. 9 10) (T2. 10 11) (T3. 11 12) (T4. 12 13) (T5. 13 14) \
                  (T6. 14 15) (T7. 15 16) (T8. 16 17)])",
-        ceilings: [944_201, 944_201, 50_000],
+        ceilings: [944_679, 944_679, 50_000],
         removed: [0, 0, 0],
         printed: "819\n",
     },
@@ -1920,7 +1921,7 @@ pub const FIXTURES: &[Fixture] = &[
                                 (range 36)))
                  (+ (get table {:id 3 :kind :row}) (get table [:pos 5 6]) (get table #{7 :tag})
                     (get table {:id 11 :kind :row} 0))",
-        ceilings: [934_201, 934_201, 94_400],
+        ceilings: [934_679, 934_679, 94_600],
         removed: [0, 0, 0],
         printed: "62\n",
     },
@@ -1934,7 +1935,7 @@ pub const FIXTURES: &[Fixture] = &[
         name: "event-maps",
         source: "(defn event [i] {:type :click :x i :y (- 100 i) :button 0 :target \"submit\"})
                  (reduce + (map (fn [i] (let [e (event i)] (+ (:x e) (:y e) (count e)))) (range 10)))",
-        ceilings: [934_201, 934_201, 67_100],
+        ceilings: [934_679, 934_679, 67_100],
         removed: [0, 0, 1],
         printed: "1050\n",
     },
@@ -1945,14 +1946,14 @@ pub const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "vector-only",
         source: r#"(js/console.log (.join (js/Array.from [1 2 3]) " "))"#,
-        ceilings: [933_201, 933_201, 7_600],
+        ceilings: [933_679, 933_679, 7_600],
         removed: [0, 0, 0],
         printed: "1 2 3\nundefined\n",
     },
     Fixture {
         name: "keyword-only",
         source: "(js/console.log (.toString :a))",
-        ceilings: [933_201, 933_201, 4_900],
+        ceilings: [933_679, 933_679, 4_900],
         removed: [0, 0, 0],
         printed: ":a\nundefined\n",
     },
@@ -1963,14 +1964,14 @@ pub const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "map-only",
         source: "(js/console.log (.get {:a 1} :a))",
-        ceilings: [933_201, 933_201, 16_700],
+        ceilings: [933_679, 933_679, 16_700],
         removed: [0, 0, 0],
         printed: "1\nundefined\n",
     },
     Fixture {
         name: "atom-str",
         source: "(js/console.log (str @(atom 1) 2))",
-        ceilings: [933_201, 933_201, 5_900],
+        ceilings: [933_679, 933_679, 5_900],
         removed: [0, 0, 0],
         printed: "12\nundefined\n",
     },
@@ -1982,7 +1983,7 @@ pub const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "set-only",
         source: r#"(js/console.log (.has #{1 2 3} 2) (.join (js/Array.from #{1 2 3}) " "))"#,
-        ceilings: [933_201, 933_201, 9_700],
+        ceilings: [933_679, 933_679, 9_700],
         removed: [0, 0, 0],
         printed: "true 1 3 2\nundefined\n",
     },
@@ -1992,7 +1993,7 @@ pub const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "mapv-count",
         source: "(js/console.log (count (mapv inc [1 2 3])))",
-        ceilings: [933_201, 933_201, 71_300],
+        ceilings: [933_679, 933_679, 71_300],
         removed: [0, 0, 0],
         printed: "3\nundefined\n",
     },
@@ -2004,7 +2005,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (defn add ([x] x) ([x y] (+ x y)))
                  (js* "void 0")
                  (add 1 2)"#,
-        ceilings: [934_201, 934_201, 100],
+        ceilings: [934_679, 934_679, 100],
         removed: [0, 0, 2],
         printed: "3\n",
     },
@@ -2021,7 +2022,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (defn area ([w] (area w w)) ([w h] (* w h)))
                  (defn fib ([n] (fib n 0 1)) ([n a b] (if (zero? n) a (recur (dec n) b (+ a b)))))
                  (+ (clamp 15) (area 3) (area 2 5) (fib 10))",
-        ceilings: [936_201, 936_201, 400],
+        ceilings: [936_679, 936_679, 400],
         removed: [0, 0, 2],
         printed: "84\n",
     },
@@ -2045,7 +2046,7 @@ pub const FIXTURES: &[Fixture] = &[
                    (if (< i 10)
                      (recur (inc i) (score acc [1 2 3] i (if (even? i) \"\" \"word\") (if (odd? i) :heavy :light)))
                      acc))",
-        ceilings: [935_201, 935_201, 19_300],
+        ceilings: [935_679, 935_679, 19_300],
         removed: [0, 0, 3],
         printed: "419\n",
     },
@@ -2061,7 +2062,7 @@ pub const FIXTURES: &[Fixture] = &[
                  (defn area [w h] (debug-log "area" w h {:w w :h h}) (* w h))
                  (when DEBUG (debug-log "startup" {:debug true}))
                  (area (.-length "abc") 4)"#,
-        ceilings: [934_201, 934_201, 100],
+        ceilings: [934_679, 934_679, 100],
         removed: [0, 0, 3],
         printed: "12\n",
     },
@@ -2077,7 +2078,7 @@ pub const FIXTURES: &[Fixture] = &[
                                    ([i acc] (if (< i n) (recur (inc i) (+ acc (clamp i) (area i 2))) acc)))]
                        (+ (walk -3) (area 3)))))
                  (score 12 0 10)",
-        ceilings: [936_201, 936_201, 500],
+        ceilings: [936_679, 936_679, 500],
         removed: [0, 0, 0],
         printed: "194\n",
     },
@@ -2099,7 +2100,7 @@ pub const FIXTURES: &[Fixture] = &[
                    (+ (reduce add-cost 0 (filter heavy? items))
                       (reduce + (map (fn [item] (count (:label item))) items))
                       @counter))",
-        ceilings: [935_201, 935_201, 72_100],
+        ceilings: [935_679, 935_679, 72_100],
         removed: [0, 0, 1],
         printed: "26\n",
     },
@@ -2125,7 +2126,7 @@ pub const FIXTURES: &[Fixture] = &[
                                           (str (tag plain item true)
                                                (tag sale item (> (:qty item) 2))))
                                         items))))",
-        ceilings: [936_201, 936_201, 81_100],
+        ceilings: [936_679, 936_679, 81_100],
         removed: [0, 0, 0],
         printed: "28.5a-bbbb%cccccc%\n",
     },
@@ -2138,7 +2139,7 @@ pub const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "defmulti",
         source: "(defmulti m :k) (defmethod m :a [_] 1) (js/console.log (m {:k :a}))",
-        ceilings: [934_201, 934_201, 20_600],
+        ceilings: [934_679, 934_679, 20_600],
         removed: [0, 0, 0],
         printed: "1\nundefined\n",
     },
@@ -2154,7 +2155,7 @@ pub const FIXTURES: &[Fixture] = &[
                    cljs.core/PersistentTreeSet (specize* [s] [:sorted (count s)])
                    default (specize* [x] :other))
                  (js/console.log (pr-str (map specize* [#{1 2} [3] (seq #{4}) (= #{5} #{5})])))",
-        ceilings: [934_201, 934_201, 71_000],
+        ceilings: [934_679, 934_679, 71_000],
         removed: [0, 0, 0],
         printed: "([:set 2] :other :other :other)\nundefined\n",
     },
@@ -2209,7 +2210,7 @@ const FEATURES_REPORTS: (&str, &str) = (
 /// features holds (`size_ratchet::FEATURES_STARTUP_SLACK`).
 pub const FEATURES_CHUNK_CEILINGS: &[(&str, usize)] = &[
     ("app.main.js", 8_600),
-    ("app.editor+app.reports.js", 129_300),
+    ("app.editor+app.reports.js", 129_400),
     ("app.editor.js", 17_200),
     ("app.reports.js", 5_900),
 ];
@@ -2232,7 +2233,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
             FEATURES_EDITOR,
             FEATURES_REPORTS,
         ],
-        ceilings: [952_201, 952_201, 156_900],
+        ceilings: [952_679, 952_679, 157_100],
         removed: [0, 0, 21],
         printed: "menu: Editor | Reports\n#function\n",
     },
@@ -2256,7 +2257,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
             FEATURES_EDITOR,
             FEATURES_REPORTS,
         ],
-        ceilings: [951_201, 951_201, 156_500],
+        ceilings: [951_679, 951_679, 156_700],
         removed: [0, 0, 20],
         printed: "menu: Editor | Reports\n#function\n",
     },
@@ -2273,7 +2274,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
             ),
             GREET,
         ],
-        ceilings: [934_201, 934_201, 1_000],
+        ceilings: [934_679, 934_679, 1_000],
         removed: [0, 1, 2],
         printed: "null\nhello lazy\n",
     },
@@ -2292,7 +2293,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
             ),
             GREET,
         ],
-        ceilings: [934_201, 934_201, 300],
+        ceilings: [934_679, 934_679, 300],
         removed: [0, 0, 0],
         printed: "null\nhello lazy\n",
     },
@@ -2309,7 +2310,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"no tests\")
              nil",
         )],
-        ceilings: [1_025_201, 966_201, 200],
+        ceilings: [1_025_679, 966_679, 200],
         removed: [0, 40, 77],
         printed: "no tests\nnull\n",
     },
@@ -2323,7 +2324,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (test-vars [#'one])
              nil",
         )],
-        ceilings: [1_028_201, 985_201, 167_600],
+        ceilings: [1_028_679, 985_679, 167_700],
         removed: [0, 25, 43],
         printed: "true\nnull\n",
     },
@@ -2341,7 +2342,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (pprint {:a 1 :b (vec (range 20)) :c #{:x :y :z} :d '(foo bar baz)})
              nil",
         )],
-        ceilings: [1_409_201, 1_409_201, 199_900],
+        ceilings: [1_409_679, 1_409_679, 200_100],
         removed: [0, 0, 227],
         printed: "{:a 1,\n :b [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19],\n :c #{:y :z :x}, \n :d (foo bar baz)}\n\nnull\n",
     },
@@ -2355,7 +2356,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (cl-format true \"~a is ~:r: ~{~d~^, ~}~%\" \"Bob\" 3 [10 20 30])
              nil",
         )],
-        ceilings: [1_409_201, 1_409_201, 255_300],
+        ceilings: [1_409_679, 1_409_679, 255_300],
         removed: [0, 0, 111],
         printed: "Bob is third: 10, 20, 30\n\nnull\n",
     },
@@ -2374,7 +2375,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (prn (m/sqrt 9) (m/floor-div 7 2))
              nil",
         )],
-        ceilings: [978_201, 940_201, 29_000],
+        ceilings: [978_679, 940_679, 29_000],
         removed: [0, 53, 77],
         printed: "3 3\nnull\n",
     },
@@ -2390,7 +2391,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log 1)
              nil",
         )],
-        ceilings: [978_201, 938_201, 200],
+        ceilings: [978_679, 938_679, 200],
         removed: [0, 56, 79],
         printed: "1\nnull\n",
     },
@@ -2410,7 +2411,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                   (p/nav {:x 3 :y 4} :x 3))
              nil",
         )],
-        ceilings: [935_201, 935_201, 69_600],
+        ceilings: [935_679, 935_679, 69_600],
         removed: [0, 0, 0],
         printed: "{:x 3, :y 4} 3\nnull\n",
     },
@@ -2426,7 +2427,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn df (d/nav (first df) :k 1)))
              nil",
         )],
-        ceilings: [938_201, 938_201, 89_500],
+        ceilings: [938_679, 938_679, 89_700],
         removed: [0, 0, 1],
         printed: "[{:k 1}] 1\nnull\n",
     },
@@ -2439,7 +2440,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log \"ok\")
              nil",
         )],
-        ceilings: [937_201, 937_201, 200],
+        ceilings: [937_679, 937_679, 200],
         removed: [0, 2, 3],
         printed: "ok\nnull\n",
     },
@@ -2458,7 +2459,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (z/root loc)))
              nil",
         )],
-        ceilings: [953_201, 940_201, 109_100],
+        ceilings: [953_679, 940_679, 109_300],
         removed: [0, 17, 18],
         printed: "[1 [20 3] 4]\nnull\n",
     },
@@ -2473,7 +2474,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                              {:a 1 :b 3 :c [1 4]}))
              nil",
         )],
-        ceilings: [974_201, 956_201, 133_000],
+        ceilings: [974_679, 956_679, 133_000],
         removed: [0, 15, 15],
         printed: "({:c [nil 2], :b 2} {:c [nil 4], :b 3} {:c [1], :a 1})\nnull\n",
     },
@@ -2503,7 +2504,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (prn (d/nav base :v (:v base)) df))
              nil",
         )],
-        ceilings: [1_045_201, 975_201, 158_600],
+        ceilings: [1_045_679, 975_679, 158_800],
         removed: [0, 85, 111],
         printed: "3 [[nil [nil 3]] [nil [nil 9]] [1 [4]]]\nnull\n",
     },
@@ -2521,7 +2522,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (add :a 1 :b 2) (add :a 1 {:b 2 :c 3}) (add {:a 4 :b 5}))
              nil",
         )],
-        ceilings: [934_201, 934_201, 58_500],
+        ceilings: [934_679, 934_679, 58_500],
         removed: [0, 0, 0],
         printed: "3 6 9\nnull\n",
     },
@@ -2544,7 +2545,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (pr-str [t (count t) (hash t) (vec (seq t)) t3 (vec (seq t3)) (into {} d) (merge d3 {:z 1})])))
              nil",
         )],
-        ceilings: [936_201, 936_201, 134_600],
+        ceilings: [936_679, 936_679, 134_800],
         removed: [0, 0, 0],
         printed: "[{nil 2, :f8 8, :f5 5, :f3 3, :f2 2, :f7 7, :t 1, :x 1, :f6 6, :f4 4} 10 -286617326 [[nil 2] [:f8 8] [:f5 5] [:f3 3] [:f2 2] [:f7 7] [:t 1] [:x 1] [:f6 6] [:f4 4]] {:b 2, :c 3, :x 1, :q 1} [[:b 2] [:c 3] [:x 1] [:q 1]] {nil 2, :f8 8, :f1 1, :f5 5, :f3 3, :f2 2, :f7 7, :x 1, :f6 6, :f4 4} {:b 2, :c 3, :x 1, :z 1}]\nnull\n",
     },
@@ -2565,7 +2566,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (m (js/Object.)))
              nil",
         )],
-        ceilings: [934_201, 934_201, 5_400],
+        ceilings: [934_679, 934_679, 5_400],
         removed: [0, 0, 0],
         printed: "2\nnull\n",
     },
@@ -2584,7 +2585,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (:a (meta a)) (:b (meta b))))
              nil",
         )],
-        ceilings: [934_201, 934_201, 73_600],
+        ceilings: [934_679, 934_679, 73_800],
         removed: [0, 0, 0],
         printed: "1 2\nnull\n",
     },
@@ -2616,7 +2617,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (step {:a 1} 3))
              nil",
         )],
-        ceilings: [935_201, 935_201, 78_800],
+        ceilings: [935_679, 935_679, 79_000],
         removed: [0, 0, 0],
         printed: "62\nnull\n",
     },
@@ -2639,7 +2640,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (pr-str [(r) (meta r) @log])))
              nil",
         )],
-        ceilings: [935_201, 935_201, 84_000],
+        ceilings: [935_679, 935_679, 84_200],
         removed: [0, 0, 0],
         printed: "[7 {:a 1} []]\nnull\n",
     },
@@ -2661,7 +2662,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
                (js/console.log (pr-str [(meta r1) (r2) (meta r2)])))
              nil",
         )],
-        ceilings: [934_201, 934_201, 67_000],
+        ceilings: [934_679, 934_679, 67_000],
         removed: [0, 0, 0],
         printed: "[{:a 1} 9 {:b 2}]\nnull\n",
     },
@@ -2680,7 +2681,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str (dm (fn [] 1)) (dm mm) (dm js/Math.max) (meta (dm [1]))))
              nil",
         )],
-        ceilings: [934_201, 934_201, 83_700],
+        ceilings: [934_679, 934_679, 83_900],
         removed: [0, 0, 0],
         printed: ":no :no :no {:o 1}\nnull\n",
     },
@@ -2696,7 +2697,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (first (remove odd? (quote (1 2 3 4)))))
              nil",
         )],
-        ceilings: [933_201, 933_201, 23_800],
+        ceilings: [933_679, 933_679, 23_800],
         removed: [0, 0, 0],
         printed: "2\nnull\n",
     },
@@ -2712,7 +2713,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (first (filter odd? (quote (1 2 3 4)))))
              nil",
         )],
-        ceilings: [933_201, 933_201, 23_700],
+        ceilings: [933_679, 933_679, 23_700],
         removed: [0, 0, 0],
         printed: "1\nnull\n",
     },
@@ -2728,7 +2729,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str [(into [] (filter odd?) [1 2 3 4]) (vec (filter even? [1 2 3 4]))]))
              nil",
         )],
-        ceilings: [933_201, 933_201, 71_000],
+        ceilings: [933_679, 933_679, 71_000],
         removed: [0, 0, 0],
         printed: "[[1 3] [2 4]]\nnull\n",
     },
@@ -2743,7 +2744,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str (into [] (filter odd?) [1 2 3 4])))
              nil",
         )],
-        ceilings: [933_201, 933_201, 70_200],
+        ceilings: [933_679, 933_679, 70_200],
         removed: [0, 0, 0],
         printed: "[1 3]\nnull\n",
     },
@@ -2758,7 +2759,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (pr-str (mapv vec (map filter [odd? even?] [[1 2 3 4] [1 2 3 4]]))))
              nil",
         )],
-        ceilings: [933_201, 933_201, 78_700],
+        ceilings: [933_679, 933_679, 78_700],
         removed: [0, 0, 0],
         printed: "[[1 3] [2 4]]\nnull\n",
     },
@@ -2783,7 +2784,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (p (map clone [[1] {:a 1} #{1} (sorted-set 1) #queue [1]]))\n\
              nil",
         )],
-        ceilings: [936_201, 936_201, 196_500],
+        ceilings: [936_679, 936_679, 196_700],
         removed: [0, 0, 0],
         printed: "({:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1} {:m 1})\n({:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:n 1} {:ns app.main, :name f, :n 1, :file \"app/main.cljs\", :column 1, :line 4, :arglists ([x]), :doc nil, :test nil} {:a 1, :n 1} {:n 1} {:n 1} {:n 1})\n[#{3} #{3} #{} {} {0 0, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7, 8 8, 9 9, 10 10, 11 11, 12 12, 13 13, 14 14, 15 15, 16 16, 17 17, 18 18, 19 19}]\n([1] {:a 1} #{1} #{1} #queue [1])\nnull\n",
     },
@@ -2800,7 +2801,7 @@ pub const NAMESPACE_FIXTURES: &[NamespaceFixture] = &[
              (js/console.log (#'f 41) (@#'f 41))\n\
              nil",
         )],
-        ceilings: [934_201, 934_201, 200],
+        ceilings: [934_679, 934_679, 200],
         removed: [0, 0, 0],
         printed: "42 42\nnull\n",
     },

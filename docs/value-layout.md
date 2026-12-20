@@ -3338,8 +3338,13 @@ For a variadic `assoc` starting from an array map or nil, the runtime
 can apply several pairs to one fresh array. The first key may be any
 value. The next four must be strings, numbers or nil, whose searches
 cannot call application equality. This [five-pair cutoff](../benchmarks/persistent-edits/README.md#variadic-array-map-assoc-light-cljs-1266)
-keeps the dispatch checks off short calls. The three-argument entry point
-stays unchanged.
+keeps the batch dispatch checks off short calls.
+
+Three-argument `assoc` still dispatches each edit separately. An overwrite
+uses `slice()`. An insertion into an ordinary array map copies directly
+into an array with two extra slots, avoiding a second allocation to grow
+the slice. Insertion and batching share the same checks for a custom slice
+or array species and preserve any holes in the input.
 
 The first edit reads the receiver's method, its `.call`, the backing
 array and metadata in ordinary dispatch order. A public constructor's

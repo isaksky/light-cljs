@@ -7205,7 +7205,23 @@
     putCollectionEntry(self, updated, key, item);
     return updatedMap(self, updated);
   }
-  //@unit arrayMapAssoc requires: arrayIndex, ArrayMapCell, arrayMapPromote, hostExt,
+  //@unit arrayMapSlice
+  // A native slice with standard species can copy directly into fresh storage.
+  // Return its length, or box the actual slice (even a custom numeric result).
+  // A species constructor can publish its result. Let slice handle it, without
+  // repeating either observable read on the source.
+  function arrayMapSlice(arr) {
+    const slice = arr.slice;
+    if (slice !== Array.prototype.slice || !Array.isArray(arr))
+      return {copy: Reflect.apply(slice, arr, [])};
+    const n = +arr.length, ctor = arr.constructor;
+    if (ctor === Array && n === (n >>> 0) && n <= 16 && !(n & 1)) return n;
+    return {copy: Array.prototype.slice.call(new Proxy([], {
+      get(_, k) { return k === "length" ? n : k === "constructor" ? ctor : arr[k]; },
+      has(_, k) { return k in arr; }
+    }))};
+  }
+  //@unit arrayMapAssoc requires: arrayIndex, ArrayMapCell, arrayMapPromote, arrayMapSlice, hostExt,
   //@ mapAssocEntries, preserveMeta, slotFirst
   // `assoc` of an array map that stays one (a key it has, or fewer than
   // eight): one copy of its keys and values, the key it has kept; a ninth key
@@ -7216,8 +7232,23 @@
     if (self.slots$LKEY) return mapAssocEntries(self, key, item);
     const index = arrayIndex(arr, key);
     if (index < 0 && arr.length >= 16) return arrayMapPromote(self, arr, key, item);
-    const copy = arr.slice();
-    if (index >= 0) copy[index + 1] = item; else copy.push(key, item);
+    let copy;
+    if (index >= 0) {
+      copy = arr.slice();
+      copy[index + 1] = item;
+    } else {
+      // Leave space for the insertion instead of growing a just-copied slice.
+      const n = arrayMapSlice(arr);
+      if (typeof n === "number") {
+        copy = new Array(n + 2);
+        for (let j = 0; j < n; j++) if (j in arr) copy[j] = arr[j];
+        copy[n] = key;
+        copy[n + 1] = item;
+      } else {
+        copy = n.copy;
+        copy.push(key, item);
+      }
+    }
     const built = new ArrayMapCell(copy.length >> 1, copy);
     return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
   }
@@ -7389,22 +7420,14 @@
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
   //@unit PersistentArrayMapValue.assocBatch effect: PersistentArrayMapValue when: assocOf requires: arrayIndex,
-  //@ arrayIndexOf, arrayMapAssocSlot, ArrayMapCell, arrayMapPromote, arrayMapScalar, assoc,
-  //@ assocOf, batchMeta, batchSlot, fnCall, hostExt, kindHooks, mapAssocEntries, mapPrototype,
-  //@ preservedMeta, setMeta, slotFirst
+  //@ arrayIndexOf, arrayMapAssocSlot, ArrayMapCell, arrayMapPromote, arrayMapScalar, arrayMapSlice,
+  //@ assoc, assocOf, batchMeta, batchSlot, fnCall, hostExt, kindHooks, mapAssocEntries,
+  //@ mapPrototype, preservedMeta, setMeta, slotFirst
   // Only the first edit can call user code. Stop before the next equality
   // callback or promotion and dispatch that pair and the rest normally.
   kindHooks.assocArrayMapBatch = (p => {
     const plain = () => ArrayMapCell.prototype === p && Object.getPrototypeOf(p) === mapPrototype &&
       !("cnt$LKEY" in p || "arr$LKEY" in p || "slots$LKEY" in p || "meta$LKEY" in p);
-    // A custom species may publish the slice. Let slice handle it, without
-    // repeating either observable read on the source, and stop after one edit.
-    function speciesCopy(arr, length, ctor) {
-      return Array.prototype.slice.call(new Proxy([], {
-        get(_, k) { return k === "length" ? length : k === "constructor" ? ctor : arr[k]; },
-        has(_, k) { return k in arr; }
-      }));
-    }
     return function (self, key, item) {
       let built, i = 3;
       batch: {
@@ -7423,19 +7446,13 @@
           if (self.slots$LKEY) { built = mapAssocEntries(self, key, item); break batch; }
           const index = arrayIndex(arr, key);
           if (index < 0 && arr.length >= 16) { built = arrayMapPromote(self, arr, key, item); break batch; }
-          const slice = arr.slice;
-          if (slice !== Array.prototype.slice || !Array.isArray(arr)) {
-            fresh = false;
-            copy = Reflect.apply(slice, arr, []);
+          const n = arrayMapSlice(arr);
+          if (typeof n === "number") {
+            copy = [];
+            for (let j = 0; j < n; j++) if (j in arr) copy.push(arr[j]); else copy.length++;
           } else {
-            const n = +arr.length, ctor = arr.constructor;
-            if (ctor !== Array || n !== (n >>> 0) || n > 16 || n & 1) {
-              fresh = false;
-              copy = speciesCopy(arr, n, ctor);
-            } else {
-              copy = [];
-              for (let j = 0; j < n; j++) if (j in arr) copy.push(arr[j]); else copy.length++;
-            }
+            fresh = false;
+            copy = n.copy;
           }
           if (index < 0) copy.push(key, item); else copy[index + 1] = item;
         }
