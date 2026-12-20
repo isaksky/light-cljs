@@ -526,7 +526,7 @@ All 14 work-count tests passed, including doubled rejected inputs.
 
 ## Variadic array-map assoc (light-cljs-1266)
 
-Compare `9e638e032` with the insertion fix (rebased as `b10ad3d59`)
+Compare `9e638e032` with the insertion fix (rebased as `8565427df`)
 on the same virtual Apple M3 Ultra
 (24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1, V8 14.6, babashka 1.13.230).
 Build each with `cargo build --locked --release --bin light-cljs -j 8`.
@@ -539,14 +539,14 @@ JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=3 bb benchmarks/persistent-edits/run.
   --light "$BASE" --light-commit 9e638e032 --cases "$cases" --runs 3 --rounds 5 \
   --startup-runs 7 --out target/before
 cp -R benchmarks/persistent-edits/out/light benchmarks/persistent-edits/out/light-before
-bb benchmarks/persistent-edits/run.bb --light "$NEW" --light-commit b10ad3d59 \
+bb benchmarks/persistent-edits/run.bb --light "$NEW" --light-commit 8565427df \
   --cases "$cases" --runs 3 --rounds 5 --startup-runs 7 --skip-shadow \
   --baseline target/before.edn --out target/after
 ```
 
 ### Choosing the cutoff
 
-For the initial cutoff probe at `e541d12c7`, change `arity >= 10` to
+For the initial cutoff probe at `f89083392`, change `arity >= 10` to
 `arity >= 4` in the array-map branch of `assocOf`. Evaluate each runtime source in Node,
 both as written and with the lines starting `hostExt.p0 = hostExt.p1 = -1;`
 removed to model sliced programs without host extensions. Use a separate
@@ -616,7 +616,7 @@ PERSISTENT_EDITS_LIGHT_OUT="$dir" node run-light.mjs time 7 7 "$cases" 1
 | scalar-5-string | 164.2 (161.4–176.1) | 144.3 (142.4–150.6) | −12.1% | 172.2 |
 | promote-4-variadic | 470.9 (466.0–481.8) | 490.1 (474.3–497.8) | +4.1% | 703.1 |
 
-The first batch implementation (`22296c6c7` after rebase) slowed the five-call chain
+The first batch implementation (`6e6ac91bd` after rebase) slowed the five-call chain
 by 10.3%. Nine more mixed runs reproduced it at 110.7 (107.5–114.8)
 vs 122.5 (119.9–124.0) ns. In a separate `node --trace-gc-nvp` run,
 the base grew its young generation from 2 to 4 MiB in `scalar-6`. With
