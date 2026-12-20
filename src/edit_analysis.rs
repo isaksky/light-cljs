@@ -60,6 +60,8 @@ pub struct Uses {
     pub count: usize,
     pub captured: bool,
     pub stored: bool,
+    /// Some binding on this alias path has multiple direct uses.
+    pub multiple_reads: bool,
     pub crosses_boundary: bool,
     receiver: Option<ExprId>,
 }
@@ -68,13 +70,14 @@ impl Uses {
     /// Syntactic single use. A custom receiver method may itself observe it.
     pub fn sole_receiver(&self) -> Option<ExprId> {
         self.receiver
-            .filter(|_| self.count == 1 && !self.crosses_boundary)
+            .filter(|_| self.count == 1 && !self.multiple_reads && !self.crosses_boundary)
     }
 
     fn merge(&mut self, other: Self) {
         self.count = self.count.saturating_add(other.count);
         self.captured |= other.captured;
         self.stored |= other.stored;
+        self.multiple_reads |= other.multiple_reads;
         self.crosses_boundary |= other.crosses_boundary;
         self.receiver = self.receiver.or(other.receiver);
     }
@@ -152,9 +155,12 @@ impl EditAnalysis {
         };
         let order = index.index_uses(program, inference.facts());
         let mut epoch = 0;
-        for id in order {
+        for step in order {
             visit(1);
-            index.evaluate(program, inference, id, &mut epoch);
+            match step {
+                Some(id) => index.evaluate(program, inference, id, &mut epoch),
+                None => epoch += 1,
+            }
         }
         index
     }
@@ -192,7 +198,7 @@ impl EditAnalysis {
         }
     }
 
-    fn index_uses(&mut self, program: &Program, facts: &ProgramFacts) -> Vec<ExprId> {
+    fn index_uses(&mut self, program: &Program, facts: &ProgramFacts) -> Vec<Option<ExprId>> {
         enum Step {
             Enter(ExprId, Scope, Role),
             Exit(ExprId),
@@ -204,7 +210,7 @@ impl EditAnalysis {
         while let Some(step) = stack.pop() {
             let (id, scope, role) = match step {
                 Exit(id) => {
-                    order.push(id);
+                    order.push(Some(id));
                     continue;
                 }
                 Enter(id, scope, role) => (id, scope, role),
@@ -235,8 +241,10 @@ impl EditAnalysis {
             }
             if seen[id.0] != 0 {
                 // A shared subtree can execute under different parents.
-                // Mark descendants below in reverse topological order.
+                // Mark descendants below in reverse topological order. Keep
+                // a timing barrier here even though we skip the second walk.
                 seen[id.0] = 2;
+                order.push(None);
                 continue;
             }
             seen[id.0] = 1;
@@ -353,10 +361,10 @@ impl EditAnalysis {
         #[cfg(test)]
         {
             self.scratch_bytes = stack.capacity() * size_of::<Step>()
-                + order.capacity() * size_of::<ExprId>()
+                + order.capacity() * size_of::<Option<ExprId>>()
                 + seen.capacity() * size_of::<u8>();
         }
-        for &id in order.iter().rev() {
+        for &id in order.iter().rev().flatten() {
             visit(1);
             let kind = &program.exprs[id.0].kind;
             if seen[id.0] == 2 {
@@ -377,7 +385,7 @@ impl EditAnalysis {
                 binding.captured |= uses.captured;
                 let source = &mut self.exprs[init.0].uses;
                 source.merge(uses);
-                source.crosses_boundary |= binding.reads != 1;
+                source.multiple_reads |= binding.reads != 1;
             }
         }
         order
@@ -683,13 +691,17 @@ mod tests {
 
     fn analyze_source(source: &str) -> (Program, Inference) {
         let program = analyze(source, &parse(source).unwrap()).unwrap();
+        let inference = infer(&program);
+        (program, inference)
+    }
+
+    fn infer(program: &Program) -> Inference {
         let top = match &program.exprs[program.root.0].kind {
             ExprKind::Do(items) => items.as_slice(),
             _ => std::slice::from_ref(&program.root),
         };
-        let facts = ProgramFacts::new(&program, top);
-        let inference = Inference::new(&program, facts, &closed_functions(&program, &[]));
-        (program, inference)
+        let facts = ProgramFacts::new(program, top);
+        Inference::new(program, facts, &closed_functions(program, &[]))
     }
 
     fn rejected_chain(n: usize) -> String {
@@ -743,6 +755,45 @@ mod tests {
         let (program, inference) = analyze_source(source);
         let analysis = EditAnalysis::new(&program, &inference);
         *analysis.get(init(&program, name))
+    }
+
+    #[test]
+    fn repeated_edges_count_again_and_cannot_hide_intervening_effects() {
+        // Models sharing after an IR rewrite. Index the shared subtree only
+        // once but account for evaluation at both sites.
+        let source = "(let [before (js/f) m (assoc nil :a 1) between (js/f)
+                            r (assoc m :b 2) v [r r]] v)";
+        let mut program = analyze(source, &parse(source).unwrap()).unwrap();
+        let before = init(&program, "before");
+        let vector = init(&program, "v");
+        for expr in program.exprs.iter_mut() {
+            if let ExprKind::Let { bindings, .. } = &mut expr.kind {
+                bindings[2].1 = before;
+            }
+        }
+        let ExprKind::Vector(items) = &mut program.exprs[vector.0].kind else {
+            unreachable!()
+        };
+        items[1] = items[0];
+        let analysis = EditAnalysis::new(&program, &infer(&program));
+        assert_eq!(analysis.get(init(&program, "r")).uses.count, 2);
+        assert!(!analysis.get(init(&program, "m")).edit.unwrap().can_delay);
+    }
+
+    #[test]
+    fn prepared_program_and_emission_are_unchanged() {
+        use crate::{ApplicationOptions, OptimizationLevel, prepare_application};
+        let source = "(defn run [x] (assoc (assoc (array-map) :x x) :b 2))
+                      [(run (js/f)) (run (js/g))]";
+        let (program, _) = analyze_source(source);
+        let application = prepare_application(
+            &program,
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+        );
+        let before = application.emit_js();
+        let analysis = EditAnalysis::new(application.program(), application.inference().unwrap());
+        assert!(analysis.exprs.iter().any(|v| v.edit.is_some()));
+        assert_eq!(before, application.emit_js());
     }
 
     #[test]
