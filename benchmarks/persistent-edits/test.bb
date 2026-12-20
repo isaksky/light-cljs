@@ -8,9 +8,9 @@
   (try (selected-cases options) nil (catch clojure.lang.ExceptionInfo e (ex-message e))))
 
 (deftest case-selection-matches-harness
-  (testing "selects all 57 cases in harness order by default"
+  (testing "selects all 68 cases in harness order by default"
     (let [cs (selected-cases {})]
-      (is (= 57 (count cs)))
+      (is (= 68 (count cs)))
       (is (= ["amap-repeat-key-literal-chain" "amap-repeat-key-literal-variadic"
               "amap-repeat-key-literal-transient"]
              (selected-cases {:cases ["amap-repeat-key-literal"]})))
