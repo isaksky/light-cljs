@@ -87,6 +87,7 @@ pub struct LocalFacts {
     pub reads: usize,
     pub captured: bool,
     pub stored: bool,
+    pub loop_binding: bool,
     scope: Scope,
 }
 
@@ -225,6 +226,7 @@ impl EditAnalysis {
                 let binding = &mut self.locals[local.0];
                 binding.reads += 1;
                 binding.stored |= uses.stored;
+                uses.crosses_boundary |= binding.loop_binding;
                 if binding.init.is_some() {
                     uses.crosses_boundary |= binding.scope.region != scope.region;
                     uses.captured |= binding.scope.frame != scope.frame;
@@ -245,6 +247,14 @@ impl EditAnalysis {
                 ..scope
             };
             match kind {
+                ExprKind::Loop { bindings, .. } => {
+                    for &(local, _) in bindings {
+                        self.locals[local.0].loop_binding = true;
+                    }
+                    visit_children(kind, |child| {
+                        stack.push(Enter(child, boundary, Role::Observe))
+                    });
+                }
                 ExprKind::Let { bindings, body } => {
                     for &(local, init) in bindings {
                         self.locals[local.0].init = Some(init);
@@ -496,7 +506,11 @@ impl EditAnalysis {
         let input = *self.get(args[0]);
         let source = input.alias_of.unwrap_or(args[0]);
         let producer = *self.get(source);
-        let dispatch = dispatch(program, inference, core, source, args[0], input.origin);
+        let dispatch = if input.uses.crosses_boundary || producer.uses.crosses_boundary {
+            Dispatch::Unknown
+        } else {
+            dispatch(program, inference, core, source, args[0], input.origin)
+        };
         let mut edit = Edit {
             core,
             dispatch,
@@ -505,13 +519,6 @@ impl EditAnalysis {
             can_delay: false,
         };
         let native = dispatch == Dispatch::Native;
-        if producer.uses.sole_receiver() == Some(id)
-            && let Some(previous) = &mut self.exprs[source.0].edit
-        {
-            previous.unobserved = native && previous.dispatch == Dispatch::Native;
-            previous.can_delay =
-                previous.unobserved && !producer.may_have_effects && producer.effect_epoch == epoch;
-        }
         traversed(args.len());
         let operands_safe = args.iter().all(|&i| !self.get(i).may_have_effects);
         let result = &mut self.exprs[id.0];
@@ -557,6 +564,15 @@ impl EditAnalysis {
             }
         }
         result.edit = Some(edit);
+        if producer.uses.sole_receiver() == Some(id)
+            && let Some(previous) = &mut self.exprs[source.0].edit
+        {
+            // Returning the receiver unchanged could expose it via the result.
+            previous.unobserved =
+                native && !edit.may_alias_input && previous.dispatch == Dispatch::Native;
+            previous.can_delay =
+                previous.unobserved && !producer.may_have_effects && producer.effect_epoch == epoch;
+        }
     }
 }
 
@@ -721,5 +737,182 @@ mod tests {
                     .find_map(|&(l, id)| (program.locals[l.0].name == name).then_some(id))
             })
             .unwrap_or_else(|| panic!("no binding for {name}"))
+    }
+
+    fn binding(source: &str, name: &str) -> ExprFacts {
+        let (program, inference) = analyze_source(source);
+        let analysis = EditAnalysis::new(&program, &inference);
+        *analysis.get(init(&program, name))
+    }
+
+    #[test]
+    fn links_nested_edits_and_immutable_aliases_by_identity() {
+        let (program, inference) = analyze_source(
+            "(let [m (assoc nil :a 1) a m m 42 b a
+                   end (assoc (assoc b :b 2) :c 3)] [end m])",
+        );
+        let analysis = EditAnalysis::new(&program, &inference);
+        let first = init(&program, "m");
+        let alias = init(&program, "b");
+        assert_eq!(analysis.get(alias).alias_of, Some(first));
+        assert_eq!(analysis.get(alias).origin, Origin::ArrayMap);
+        let facts = analysis.get(first);
+        assert_eq!(facts.uses.count, 1);
+        assert!(facts.edit.unwrap().can_delay);
+        let nested = analysis.get(facts.uses.sole_receiver().unwrap());
+        assert_eq!(nested.uses.sole_receiver(), Some(init(&program, "end")));
+        assert!(nested.edit.unwrap().unobserved);
+        assert!(nested.edit.unwrap().can_delay);
+        let end = analysis.get(init(&program, "end"));
+        assert!(end.uses.stored);
+        assert!(!end.edit.unwrap().unobserved);
+    }
+
+    #[test]
+    fn distinguishes_native_dispatch_from_type_hints_and_unknown_receivers() {
+        use Dispatch::*;
+        for (receiver, expected) in [
+            ("nil", Native),
+            ("(array-map :seed 1)", Native),
+            ("{:a x :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9}", Native),
+            // The macro uses public .fromArrays or shared .-EMPTY.
+            ("(hash-map :seed 1)", Unknown),
+            ("(hash-map)", Unknown),
+            ("{:seed x}", Native),
+            ("{}", NeedsGuard),
+            ("{:pooled 1}", NeedsGuard),
+            ("(sorted-map)", Unknown),
+            ("(js/f)", Unknown),
+            ("(if x (array-map) (hash-map))", Unknown),
+            ("(new PersistentArrayMap nil 0 #js [] nil)", Unknown),
+        ] {
+            let source = format!("(fn [x] (let [r (assoc {receiver} :k 1)] r))");
+            let result = binding(&source, "r");
+            assert_eq!(result.edit.unwrap().dispatch, expected, "{receiver}");
+            if expected != Native {
+                assert_eq!(result.origin, Origin::Unknown);
+                assert!(result.may_have_effects);
+                assert!(result.edit.unwrap().may_alias_input);
+            }
+        }
+    }
+
+    #[test]
+    fn origins_and_aliasing_cover_more_than_one_representation() {
+        for (op, origin, aliases) in [
+            ("(assoc nil :a 1)", Origin::ArrayMap, false),
+            (
+                "(assoc {:a x :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9} :a 1)",
+                Origin::HashMap,
+                false,
+            ),
+            (
+                "(assoc (array-map :a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8) :i 9)",
+                Origin::Map,
+                false,
+            ),
+            ("(conj (vector 1) 2)", Origin::Vector, false),
+            ("(conj (vector 1))", Origin::Vector, true),
+            ("(disj (hash-set 1) 2)", Origin::Set, true),
+            ("(dissoc (array-map) :absent)", Origin::ArrayMap, true),
+        ] {
+            let facts = binding(&format!("(fn [x] (let [r {op}] r))"), "r");
+            let edit = facts.edit.unwrap();
+            assert_eq!(edit.dispatch, Dispatch::Native, "{op}");
+            assert_eq!(facts.origin, origin, "{op}");
+            assert_eq!(edit.may_alias_input, aliases, "{op}");
+        }
+        let result = binding("(let [m (assoc nil :x 1) same (dissoc m)] [same])", "m");
+        assert!(result.uses.sole_receiver().is_some());
+        assert!(!result.edit.unwrap().unobserved);
+    }
+
+    #[test]
+    fn sole_receiver_does_not_prove_safe_timing() {
+        for body in [
+            "(assoc m :b (js/f))",
+            "(assoc m (.-key js/obj) 2)",
+            "(do (js/f) (assoc m :b 2))",
+            "(let [x (throw (js/Error.))] (assoc m :b x))",
+        ] {
+            let source = format!("(let [m (assoc nil :a 1)] {body})");
+            let edit = binding(&source, "m").edit.unwrap();
+            assert!(edit.unobserved, "{body}");
+            assert!(!edit.can_delay, "{body}");
+        }
+        for op in [
+            "(assoc (array-map) k 1)",
+            "(assoc {:a k :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9} :a 2)",
+            "(update (array-map) :a k)",
+            "(assoc (array-map k 1) :a 2)",
+        ] {
+            let source = format!("(fn [k] (let [m {op}] (assoc m :b 2)))");
+            let result = binding(&source, "m");
+            let edit = result.edit.unwrap();
+            assert_eq!(edit.dispatch, Dispatch::Native, "{op}");
+            assert!(result.may_have_effects, "{op}");
+            assert!(!edit.can_delay, "{op}");
+        }
+    }
+
+    #[test]
+    fn stores_captures_and_observers_through_aliases_block_private_use() {
+        for (observer, stored, captured) in [
+            ("[a]", true, false),
+            ("(assoc nil :old a)", true, false),
+            ("(js/f a)", false, false),
+            ("(identical? a a)", false, false),
+            ("(fn [] a)", false, true),
+            // Capture-table only. The method has no reference to the local.
+            ("(reify IDeref (-deref [_] 0))", false, true),
+            (r#"(js* "~{} = null" a)"#, false, false),
+        ] {
+            let source = format!(
+                "(let [m (assoc nil :a 1) a m m 0 r (assoc a :b 2) seen {observer}] [m r seen])"
+            );
+            let result = binding(&source, "m");
+            assert_eq!(result.uses.stored, stored, "{observer}");
+            assert_eq!(result.uses.captured, captured, "{observer}");
+            assert!(result.uses.count >= 2, "{observer}");
+            assert_eq!(result.uses.sole_receiver(), None, "{observer}");
+            assert!(!result.edit.unwrap().unobserved, "{observer}");
+        }
+    }
+
+    #[test]
+    fn control_flow_and_repeated_loop_execution_break_links() {
+        for body in [
+            "(if js/test (assoc m :b 2) nil)",
+            "(try (assoc m :b 2) (catch :default e nil))",
+            "(loop [i 3] (if (pos? i) (do (assoc m :b i) (recur (dec i))) nil))",
+        ] {
+            let facts = binding(&format!("(let [m (assoc nil :a 1)] {body})"), "m");
+            assert!(facts.uses.crosses_boundary, "{body}");
+            assert!(!facts.edit.unwrap().unobserved);
+        }
+        let facts = binding(
+            "(loop [m (array-map)] (let [r (assoc m :k 1)] (if js/test (recur r) r)))",
+            "r",
+        );
+        assert_eq!(facts.edit.unwrap().dispatch, Dispatch::Unknown);
+    }
+
+    #[test]
+    fn shadowed_replaced_or_extended_operations_are_not_proven_native() {
+        for source in [
+            "(let [assoc (fn [m k v] m) r (assoc nil :a 1)] r)",
+            "(set! cljs.core/assoc (fn [m k v] m)) (let [r (assoc nil :a 1)] r)",
+            "(with-redefs [assoc (fn [m k v] m)] (let [r (assoc nil :a 1)] r))",
+        ] {
+            assert!(binding(source, "r").edit.is_none(), "{source}");
+        }
+        for source in [
+            "(set! cljs.core/get (fn [m k] nil)) (let [r (update (array-map) :a inc)] r)",
+            "(extend-type js/Object IMeta (-meta [x] nil)) (let [r (assoc (array-map) :a 1)] r)",
+            "(let [r (assoc-in nil [:a :b] 2)] r)",
+        ] {
+            let edit = binding(source, "r").edit.unwrap();
+            assert_eq!(edit.dispatch, Dispatch::Unknown, "{source}");
+        }
     }
 }
