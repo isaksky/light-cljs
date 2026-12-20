@@ -1083,6 +1083,39 @@ mod tests {
     }
 
     #[test]
+    fn scalar_set_literals_block_edit_delay_with_custom_equality() {
+        // At 1024 nodes including the set, construction can run on first read.
+        let mut members = String::new();
+        for i in 0..1023 {
+            write!(members, ":k{i} ").unwrap();
+        }
+        let extend = "(extend-type Keyword IEquiv (-equiv [_ _] false))";
+        let by_name = "(set! (.-cljs$core$IEquiv$_equiv$arity$2 :k0) (fn [_ _] false))";
+        for setup in [extend, by_name] {
+            let source = format!("{setup} (let [v (conj (vector) 1) s #{{{members}}}] (conj v s))");
+            let (program, inference) = analyze_source(&source);
+            if setup == extend {
+                assert!(!inference.facts().core_protocols_intact());
+            } else {
+                assert!(inference.facts().equiv_by_name());
+            }
+            let analysis = EditAnalysis::new(&program, &inference);
+            let first = analysis.get(init(&program, "v"));
+            let id = init(&program, "s");
+            let ExprKind::Set(items) = &program.exprs[id.0].kind else {
+                panic!("expected a set literal");
+            };
+            assert!(items.iter().all(|&i| !analysis.get(i).may_have_effects));
+            // Custom equality also disables native edits globally. Check
+            // the set's own effect independently of the dispatch decision.
+            let set = analysis.get(id);
+            assert!(set.may_have_effects, "{setup}");
+            assert!(set.effect_epoch > first.effect_epoch, "{setup}");
+            assert!(!first.edit.unwrap().can_delay, "{setup}");
+        }
+    }
+
+    #[test]
     fn replaced_reader_constructors_block_edit_delay() {
         for (name, core, literal) in [
             (
