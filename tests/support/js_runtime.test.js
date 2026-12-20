@@ -8675,6 +8675,29 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.equal(base[arr], before);
     assert.deepEqual(dup[arr], [1, 'a', 2, 'b', 2, 'c', 3, 'd', 4, 'e', 2, 'f']);
     for (const nil of [null, undefined]) assert.equal(c.dissoc(nil, 1, 2, 3, 4, 5, 6), nil);
+    const tagged = c.withMeta(c.arrayMap('x', 1, 'y', 2), undefined);
+    copies.clear();
+    const empty = c.dissoc(tagged, 'x', 'x', 'y');
+    assert.equal(copies.size, 1);
+    assert.equal(c.count(empty), 0);
+    assert.equal(c.meta(empty), undefined);
+    copies.clear();
+    c.dissoc(base, 'a', 'z');
+    assert.equal(copies.size, 2);
+  }
+
+  // An extension from another copy of the runtime reaches the same boxed
+  // primitive prototype without updating our host extension flags.
+  {
+    const vm = require('node:vm'), realm = vm.createContext({});
+    const {core: c} = vm.runInContext(sliced, realm), other = vm.runInContext(sliced, realm);
+    const m = c.arrayMap(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6);
+    other.extendType(vm.runInContext('Number', realm), [
+      ['IEquiv', 0, null], ['IEquiv/-equiv', 2, (x, y) => x === 2 && y === 6],
+    ]);
+    const result = c.dissoc(m, 0, 1, 2);
+    assert.deepEqual(result[arr], steps(c, m, [0, 1, 2])[arr]);
+    assert.equal(c.get(result, 6, 'removed'), 'removed');
   }
   // Compare dispatch and all exposed versions with separate calls. The
   // first search, the copy itself and metadata can each change the next call.
