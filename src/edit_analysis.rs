@@ -7,6 +7,7 @@
 //! use the same order for every representation. No suffix or alias walks.
 
 use crate::analyzer::{CoreFnId, ExprId, ExprKind, LocalId, Program};
+use crate::compiler_data::CompilerLiteralKind;
 use crate::core_operations::Type;
 use crate::edit_analysis_work::{
     record_edit_copied_or_traversed as traversed, record_edit_use_lookup as lookup,
@@ -59,6 +60,8 @@ pub struct Edit {
 pub struct Uses {
     pub count: usize,
     pub captured: bool,
+    /// A known store may retain the value. An opaque observer can still
+    /// escape it even when no direct store is visible.
     pub stored: bool,
     /// Some binding on this alias path has multiple direct uses.
     pub multiple_reads: bool,
@@ -289,25 +292,16 @@ impl EditAnalysis {
                     }
                     stack.push(Enter(*body, scope, Role::Observe));
                 }
-                ExprKind::Call { callee, args } => {
+                ExprKind::Call { callee, args } | ExprKind::Construct { callee, args } => {
                     let core = resolved_core(program, facts, *callee);
-                    let op = core.filter(|&op| valid_edit(op, args.len()));
+                    let call = matches!(kind, ExprKind::Call { .. });
+                    let scope = if call { scope } else { boundary };
+                    let edit = call && core.is_some_and(|op| valid_edit(op, args.len()));
                     stack.push(Enter(*callee, scope, Role::Observe));
                     for (i, &arg) in args.iter().enumerate() {
-                        let role = if i == 0 && op.is_some() {
+                        let role = if i == 0 && edit {
                             Role::Receiver(id)
-                        } else if matches!(
-                            core,
-                            Some(
-                                CoreFnId::Assoc
-                                    | CoreFnId::AssocIn
-                                    | CoreFnId::Conj
-                                    | CoreFnId::Vector
-                                    | CoreFnId::HashSet
-                                    | CoreFnId::ArrayMap
-                                    | CoreFnId::HashMap
-                            )
-                        ) {
+                        } else if core.is_some_and(|op| stores_argument(op, i, args.len())) {
                             Role::Store
                         } else {
                             Role::Observe
@@ -351,10 +345,25 @@ impl EditAnalysis {
                 }
                 _ => {
                     let role = match kind {
+                        // The js-obj macro emits an object template for
+                        // literal keys and unchecked-set for dynamic keys.
+                        ExprKind::JsTemplate { segments, .. }
+                            if segments.first().is_some_and(|s| s == "({")
+                                && segments.last().is_some_and(|s| s == "})") =>
+                        {
+                            Role::Store
+                        }
                         ExprKind::Map(_)
                         | ExprKind::Set(_)
                         | ExprKind::Vector(_)
                         | ExprKind::List(_)
+                        | ExprKind::ReaderLiteral {
+                            kind:
+                                CompilerLiteralKind::JsArray
+                                | CompilerLiteralKind::JsObject
+                                | CompilerLiteralKind::Queue,
+                            ..
+                        }
                         | ExprKind::LiteralMap(_)
                         | ExprKind::LiteralSet(_)
                         | ExprKind::Def { .. }
@@ -626,6 +635,24 @@ fn resolved_core(program: &Program, facts: &ProgramFacts, callee: ExprId) -> Opt
         return None;
     };
     (!facts.replaced(core)).then_some(core)
+}
+
+fn stores_argument(core: CoreFnId, index: usize, arity: usize) -> bool {
+    use CoreFnId::*;
+    match core {
+        Assoc | AssocIn | Conj => index != 0,
+        List | ListStar | Cons | Vector | HashSet | ArrayMap | HashMap | SortedMap
+        | SortedMapBy | SortedSet | SortedSetBy | Array | Iterate | ChunkCons => true,
+        // Public collection constructors can retain fields without giving
+        // the resulting instance a native dispatch proof.
+        ListType | ConsType | IndexedSeq | MapEntry | PersistentQueue | PersistentVector
+        | PersistentArrayMap | PersistentHashMap | PersistentHashSet | PersistentTreeMap
+        | PersistentTreeSet | PersistentTreeMapSeq | SubvecType | RepeatType | IterateType
+        | CycleType | LazySeq => true,
+        JsObj => index % 2 == 1,
+        Repeat => index + 1 == arity,
+        _ => false,
+    }
 }
 
 fn valid_edit(core: CoreFnId, arity: usize) -> bool {
@@ -947,6 +974,8 @@ mod tests {
     fn stores_captures_and_observers_through_aliases_block_private_use() {
         for (observer, stored, captured) in [
             ("[a]", true, false),
+            ("(list a)", true, false),
+            ("(let [list (fn [x] x)] (list a))", false, false),
             ("(assoc nil :old a)", true, false),
             ("(js/f a)", false, false),
             ("(identical? a a)", false, false),
@@ -964,6 +993,45 @@ mod tests {
             assert!(result.uses.count >= 2, "{observer}");
             assert_eq!(result.uses.sole_receiver(), None, "{observer}");
             assert!(!result.edit.unwrap().unobserved, "{observer}");
+        }
+    }
+
+    #[test]
+    fn collection_stores_reach_expression_and_local_facts() {
+        for store in [
+            "#js [m]",
+            "#js {:x m}",
+            "#queue [m]",
+            "(list m)",
+            "(cons m nil)",
+            "(list* m nil)",
+            "(array m)",
+            "(js-obj \"x\" m)",
+            "(sorted-map :x m)",
+            "(sorted-map-by compare :x m)",
+            "(sorted-set m)",
+            "(sorted-set-by compare m)",
+            "(repeat 2 m)",
+            "(new MapEntry :x m nil)",
+        ] {
+            let source = format!("(let [m (assoc nil :a 1)] {store})");
+            let (program, inference) = analyze_source(&source);
+            let facts = EditAnalysis::new(&program, &inference);
+            let init = init(&program, "m");
+            let (read, local) = program
+                .exprs
+                .iter()
+                .enumerate()
+                .find_map(|(id, expr)| {
+                    let ExprKind::Local(local) = expr.kind else {
+                        return None;
+                    };
+                    (facts.local(local).init == Some(init)).then_some((ExprId(id), local))
+                })
+                .unwrap();
+            assert!(facts.get(read).uses.stored, "{store}");
+            assert!(facts.local(local).stored, "{store}");
+            assert!(facts.get(init).uses.stored, "{store}");
         }
     }
 
