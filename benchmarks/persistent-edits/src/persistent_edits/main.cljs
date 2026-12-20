@@ -120,6 +120,109 @@
           (recur (inc i) (+ acc (count r) (:c r) (:h r))))
         acc))))
 
+;; Fixed arities keep apply and argument construction out of the cutoff sweep.
+(defn make-numeric-map [s]
+  {0 s 1 (inc s)})
+
+(defn b-amap-scalar-1 [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i)]
+          (recur (inc i) (+ acc (count r) (get r 0))))
+        acc))))
+
+(defn b-amap-scalar-2 [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i 1 (+ i 1))]
+          (recur (inc i) (+ acc (count r) (get r 1))))
+        acc))))
+
+(defn b-amap-scalar-3 [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i 1 (+ i 1) 2 (+ i 2))]
+          (recur (inc i) (+ acc (count r) (get r 2))))
+        acc))))
+
+(defn b-amap-scalar-4 [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i 1 (+ i 1) 2 (+ i 2) 3 (+ i 3))]
+          (recur (inc i) (+ acc (count r) (get r 3))))
+        acc))))
+
+(defn b-amap-scalar-5 [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i 1 (+ i 1) 2 (+ i 2) 3 (+ i 3) 4 (+ i 4))]
+          (recur (inc i) (+ acc (count r) (get r 4))))
+        acc))))
+
+(defn b-amap-scalar-6 [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i 1 (+ i 1) 2 (+ i 2) 3 (+ i 3) 4 (+ i 4) 5 (+ i 5))]
+          (recur (inc i) (+ acc (count r) (get r 5))))
+        acc))))
+
+(defn b-amap-scalar-8 [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i 1 (+ i 1) 2 (+ i 2) 3 (+ i 3) 4 (+ i 4) 5 (+ i 5) 6 (+ i 6) 7 (+ i 7))]
+          (recur (inc i) (+ acc (count r) (get r 7))))
+        acc))))
+
+(defn b-amap-scalar-5-chain [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (-> (aget ms (bit-and i 3))
+                    (assoc 0 i)
+                    (assoc 1 (+ i 1))
+                    (assoc 2 (+ i 2))
+                    (assoc 3 (+ i 3))
+                    (assoc 4 (+ i 4)))]
+          (recur (inc i) (+ acc (count r) (get r 4))))
+        acc))))
+
+(defn b-amap-scalar-5-transient [n s]
+  (let [ms (make-rot4 make-numeric-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (-> (transient (aget ms (bit-and i 3)))
+                    (assoc! 0 i)
+                    (assoc! 1 (+ i 1))
+                    (assoc! 2 (+ i 2))
+                    (assoc! 3 (+ i 3))
+                    (assoc! 4 (+ i 4))
+                    persistent!)]
+          (recur (inc i) (+ acc (count r) (get r 4))))
+        acc))))
+
+(defn b-amap-scalar-5-tagged [n s]
+  (let [ms (make-rot4 (fn [x] (with-meta (make-numeric-map x) :tag)) s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) 0 i 1 (+ i 1) 2 (+ i 2) 3 (+ i 3) 4 (+ i 4))]
+          (recur (inc i) (+ acc (count r) (get r 4))))
+        acc))))
+
+(defn b-amap-scalar-5-string [n s]
+  (let [ms (make-rot4 (fn [x] {"k0" x "k1" (inc x)}) s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (assoc (aget ms (bit-and i 3)) "k0" i "k1" (+ i 1) "k2" (+ i 2) "k3" (+ i 3) "k4" (+ i 4))]
+          (recur (inc i) (+ acc (count r) (get r "k4"))))
+        acc))))
+
 (defn b-amap-promote-4-chain [n s]
   (let [ms (make-rot4 make-amap-6 s)]
     (loop [i 0 acc 0]
@@ -592,6 +695,17 @@
    ["amap-assoc-6-chain"       b-amap-assoc-6-chain       150000]
    ["amap-assoc-6-variadic"    b-amap-assoc-6-variadic    150000]
    ["amap-assoc-6-transient"   b-amap-assoc-6-transient   150000]
+   ["amap-scalar-1"           b-amap-scalar-1             150000]
+   ["amap-scalar-2"           b-amap-scalar-2             150000]
+   ["amap-scalar-3"           b-amap-scalar-3             150000]
+   ["amap-scalar-4"           b-amap-scalar-4             150000]
+   ["amap-scalar-5"           b-amap-scalar-5             150000]
+   ["amap-scalar-6"           b-amap-scalar-6             150000]
+   ["amap-scalar-8"           b-amap-scalar-8             150000]
+   ["amap-scalar-5-chain"     b-amap-scalar-5-chain       150000]
+   ["amap-scalar-5-transient" b-amap-scalar-5-transient   150000]
+   ["amap-scalar-5-tagged"    b-amap-scalar-5-tagged      150000]
+   ["amap-scalar-5-string"    b-amap-scalar-5-string      150000]
    ["amap-promote-4-chain"     b-amap-promote-4-chain     100000]
    ["amap-promote-4-variadic"  b-amap-promote-4-variadic  100000]
    ["amap-promote-4-transient" b-amap-promote-4-transient 100000]
