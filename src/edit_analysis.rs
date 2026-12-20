@@ -770,11 +770,10 @@ impl EditAnalysis {
                 return None;
             }
             traversed(pairs.len());
-            for pair in pairs.chunks_exact(2) {
-                let key @ PathKey::Keyword(..) = extract_path_key(program, pair[0])? else {
+            for &[key, item] in pairs.as_chunks::<2>().0 {
+                let key @ PathKey::Keyword(..) = extract_path_key(program, key)? else {
                     return None;
                 };
-                let item = pair[1];
                 if !keys.insert(key)
                     || !simple_item(program, item)
                     || self.get(item).may_have_effects
