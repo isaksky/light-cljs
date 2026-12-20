@@ -4,8 +4,8 @@ light-cljs does not aim to compile unmodified shadow-cljs projects. It omits
 the Java Virtual Machine (JVM), the Google Closure Library (`goog.*`), and
 Node package resolution in favor of a single JavaScript runtime, lower peak
 memory, and faster builds. Opt-in `deps.edn` source library resolution (local
-paths, pinned Git commits, and exact Maven Central / Clojars releases) runs in
-Rust at the CLI boundary with no JVM, so libraries can be consumed and patched
+paths, pinned Git commits, and exact Maven Central / Clojars releases) runs
+in the CLI with no JVM, so libraries can be consumed and patched
 with `.lcljs` overrides without copying upstream trees (section 8). In
 particular:
 
@@ -553,7 +553,7 @@ light-cljs compile --entry demo.only-clj --source-paths src
 ## 7. Tooling: `clj-kondo` and editors
 
 The commands and snippets in this section were checked by hand on 2026-12-05
-and are not run by the automated Rust test suite.
+and are not run by the automated test suite.
 
 ### `clj-kondo`
 
@@ -640,7 +640,7 @@ highlighting, structural editing, and indentation work out of the box:
 
 ## 8. Publishing, consuming, and patching source libraries
 
-light-cljs resolves `deps.edn` source libraries in Rust at the CLI boundary
+The CLI resolves `deps.edn` source libraries
 into ordinary source roots—with no JVM, external Clojure resolver, Maven
 executable, dependency build hooks, or npm installation. Applications keep
 their build definitions in `light-cljs.edn` and opt into `deps.edn` explicitly;

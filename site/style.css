@@ -59,11 +59,11 @@ p, ul { margin: 14px 0; }
 ul { padding-left: 1.4rem; }
 li + li { margin-top: 8px; }
 strong { font-weight: 600; }
-section a:not(.anchor), main > p a, footer a {
+section a:not(.anchor), main > p a, figcaption a, footer a {
   color: var(--accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
   text-underline-offset: .2em; text-decoration-thickness: 1px;
 }
-section a:hover, main > p a:hover, footer a:hover { text-decoration-color: currentColor; }
+section a:hover, main > p a:hover, figcaption a:hover, footer a:hover { text-decoration-color: currentColor; }
 dl { margin: 24px 0; }
 dt { font-weight: 600; }
 dd { margin: 4px 0 19px; }
@@ -166,6 +166,65 @@ figcaption { font-weight: 600; }
 .bars div:not(:first-child) { font: 13px/1.5 var(--mono); margin: 3px 0; }
 .bars div:not(:first-child)::before { width: calc((100% - 55px) * var(--time) / 42); height: 15px; }
 
+/* Animated intro benchmark and comparisons */
+.live-bench { margin: 26px 0 6px; padding-top: 22px; border-top: 1px solid var(--line); }
+.live-bench .chooser { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; border-bottom: 1px solid var(--line); }
+.live-bench .chooser button { color: var(--muted); font-size: 13px; font-weight: 500; padding: 8px 0 10px; white-space: nowrap; }
+.live-bench .chooser button[aria-pressed="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--orange); }
+.live-bench .chooser button:hover { color: var(--ink); }
+.live-bench #playback { margin-left: auto; display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
+.live-bench #playback:hover { color: var(--accent); }
+.live-bench #playback svg { width: 13px; height: 13px; fill: currentColor; }
+.plot { --name: 103px; --time: 58px; --compare: #9199a5; padding: 20px 0 10px; }
+.plot .row { display: grid; grid-template-columns: var(--name) 1fr; font-size: 14px; font-weight: 500; align-items: center; color: var(--ink); }
+.plot .row > div {
+  display: flex; align-items: center; height: 42px; margin-right: var(--time);
+  background: linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / calc(100% / 3) 100%;
+  border-right: 1px solid var(--line);
+}
+.plot .row i {
+  flex: none; display: block; height: 21px; border-radius: 0 3px 3px 0; overflow: hidden;
+  background: color-mix(in srgb, var(--orange) 19%, transparent);
+}
+.plot .row + .row i { background: color-mix(in srgb, var(--compare) 24%, transparent); }
+.plot .row em { display: block; width: 100%; height: 100%; transform-origin: left; background: var(--orange); }
+.plot .row + .row em { background: var(--compare); }
+.plot .row b { margin-left: 9px; white-space: nowrap; font: 600 13px/1.65 var(--mono); font-variant-ligatures: none; }
+.plot .axis {
+  position: relative; display: flex; justify-content: space-between;
+  margin: 5px var(--time) 0 var(--name); border-right: 1px solid transparent;
+  color: var(--muted); font: 12px/1.65 var(--mono); font-variant-ligatures: none;
+}
+.plot .axis span { white-space: nowrap; width: 0; display: flex; justify-content: center; }
+.plot .axis time {
+  position: absolute; top: 0; transform: translateX(-50%); font-weight: 600;
+  white-space: nowrap; color: var(--ink); font-variant-numeric: tabular-nums;
+}
+.plot .axis time::before {
+  content: ""; position: absolute; top: -6px; left: 50%; transform: translateX(-50%);
+  border-inline: 4px solid transparent; border-bottom: 5px solid var(--ink);
+}
+.live-bench figcaption { font-weight: 400; font-size: 13px; line-height: 1.55; color: var(--muted); margin-top: 6px; text-wrap: pretty; }
+
+.sample { margin: 18px 0 22px; border: 1px solid var(--line); border-radius: 11px; background: var(--pale); overflow: hidden; }
+.sample .code { margin: 0; border: 0; border-radius: 0; }
+.sample .answer {
+  border-top: 1px solid var(--line); display: flex; align-items: baseline; gap: 4px 15px; flex-wrap: wrap;
+  padding: 12px 21px; background: var(--paper);
+}
+.sample .answer span { font-size: 13px; font-weight: 500; color: var(--muted); }
+.sample .answer samp { font: 14px/1.65 var(--mono); font-variant-ligatures: none; color: var(--ink); overflow-wrap: anywhere; }
+
+.compare-builds { font-size: 14px; line-height: 1.55; border-block: 1px solid var(--line); padding: 11px 0; margin: 18px 0; }
+.compare-builds summary { font-weight: 550; color: var(--accent); cursor: pointer; }
+.compare-builds .results > div {
+  display: grid; align-items: baseline; grid-template-columns: minmax(0, 1fr) 167px 55px;
+  gap: 8px; padding: 8px 0; border-top: 1px solid var(--line);
+}
+.compare-builds .results code { font-size: 13px; }
+.compare-builds .results b { color: var(--code-string); justify-self: end; font-weight: 550; }
+.compare-builds .results .fail { color: var(--accent); }
+
 /* Search */
 #finder {
   position: fixed; top: 11vh; margin: 0 auto; padding: 0; width: min(90vw, 570px);
@@ -237,6 +296,14 @@ figcaption { font-weight: 600; }
   pre, textarea { padding-inline: 15px; }
   .result { font-size: 13px; padding-inline: 15px; }
   .chart { padding: 16px; margin: 20px 0; }
+  .plot { --name: 85px; --time: 52px; }
+  .plot .row, .plot .row b { font-size: 12px; }
+  .plot .row b { margin-left: 6px; }
+  .plot .row > div { height: 36px; }
+  .plot .row i { height: 17px; }
+  .sample .answer { padding-inline: 15px; }
+  .compare-builds .results > div { grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .compare-builds .results > div > span { grid-column: 1 / -1; }
   .anchor { display: none; }
   table { font-size: 14px; }
   th, td { padding: 9px 12px; }

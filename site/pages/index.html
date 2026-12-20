@@ -1,4 +1,71 @@
-<p>Build, test, and run ClojureScript with one tool. Get fast feedback as you edit and ship compact JavaScript.</p>
+<p>A fast Clojure compiler for JavaScript.</p>
+
+<figure class="live-bench">
+  <div class="chooser" aria-label="Release build" role="group">
+    <button type="button" data-build="0" aria-pressed="true">Clean build</button>
+    <button type="button" data-build="1" aria-pressed="false">One file edited</button>
+    <button type="button" data-build="2" aria-pressed="false">No changes</button>
+    <button id="playback" type="button" hidden="hidden">Replay</button>
+  </div>
+  <div class="plot" aria-live="polite">
+    <div class="row"><span>light-cljs</span><div><i style="width:14.1111%"><em></em></i><b>6.35 s</b></div></div>
+    <div class="row"><span>shadow-cljs</span><div><i style="width:92.3111%"><em></em></i><b>41.54 s</b></div></div>
+    <div class="axis" aria-hidden="true"><time hidden="hidden"></time><span>0</span><span>15s</span><span>30s</span><span>45s</span></div>
+  </div>
+  <figcaption>The bars show release builds in real time for a generated 200,000-line project. Medians of five runs per compiler, each in a fresh process on a shared machine, November 2026. <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#five-round-baseline-at-627b9ed5-unreserved-machine-november-13-2026">How we measured</a></figcaption>
+</figure>
+
+<section id="performance">
+  <h2>Why do release builds take so long?</h2>
+  <p>Your browser can reload an edit in a fraction of a second. Push the same change and you may wait minutes for CI to build a release.</p>
+  <p>Would keeping the JVM running close the gap? We tried it. On this project, shadow-cljs took 28 to 33 seconds per release after the first. Peak memory on the clean build was 1.04 GB for light-cljs, compared with <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#shadow-cljss-maximum-heap-swept-unreserved-machine-november-14-2026">2.28 GB for shadow-cljs</a> at its smallest adequate heap (4.16 GB at its 8 GB default).</p>
+  <p>We want fast builds even with an empty cache. light-cljs starts as a single executable and expands common macros like <code>when</code> without calling the JavaScript engine. On repeat builds, it can <a href="performance/#cache">skip that work entirely</a> for unchanged namespaces.</p>
+</section>
+
+<section id="dependencies">
+  <h2>What does a dependency cost?</h2>
+  <p>ClojureScript builds on large pieces of software built by others: the JVM to run Clojure and macros, Google’s Closure Compiler to optimize JavaScript, and the Closure Library (<code>goog.*</code>) for utilities. You get a lot “for free.”</p>
+  <p>Free for whom? To compile a frontend, your team has to install and maintain a JDK, Clojure tooling, and Node on every laptop and CI server. Even when a JDK security advisory hits a component your build never touches, someone still has to explain why it doesn’t apply or roll out an update.</p>
+  <p>light-cljs builds your app as a single executable without Java, Closure Compiler, or the Closure Library. We maintain the optimizer ourselves. We do depend on V8 to run your macros, and we ship V8 updates with compiler releases.</p>
+</section>
+
+<section id="complexity">
+  <h2>How much do you need to know about the compiler?</h2>
+  <p>A <a href="https://clojureverse.org/t/shadow-cljs-error-only-on-release-version-using-promises/9604">Puppeteer user</a> could open a page in development. The same call failed in the release. We reproduced the failure with this function.</p>
+  <div class="sample">
+    <pre class="cljs">(defn open-page [browser]
+  (.newPage browser))</pre>
+    <div class="answer"><span>Release</span><samp>TypeError: browser.Sb is not a function</samp></div>
+  </div>
+  <p>Where did <code>Sb</code> come from? There’s no <code>Sb</code> in the source. With <code>:advanced</code>, Google’s Closure Compiler shortened <code>newPage</code> to <code>Sb</code> in the caller. The object still had a method named <code>newPage</code>.</p>
+  <p>The warning we got in development was about the <em>type</em> of <code>browser</code>. What does that have to do with the <em>name</em> of a method?</p>
+  <p>shadow-cljs uses type information to generate <a href="https://shadow-cljs.github.io/docs/UsersGuide.html#externs">externs</a> that tell Closure which names to preserve. Changing <code>[browser]</code> to <code>[^js browser]</code> fixed our release.</p>
+  <details class="compare-builds">
+    <summary>Compare the four builds</summary>
+    <p>We ran the function in Node with a JavaScript object that implements <code>newPage</code>. The example uses a stand-in for Puppeteer. The shortened name can change between builds.</p>
+    <div class="results">
+      <div><span>shadow-cljs 3.5.3, development</span><code>browser.newPage()</code><b>Passed</b></div>
+      <div><span>shadow-cljs, release</span><code>browser.Sb()</code><b class="fail">Failed</b></div>
+      <div><span>shadow-cljs, release with <code>^js</code></span><code>browser.newPage()</code><b>Passed</b></div>
+      <div><span>light-cljs, release</span><code>browser.newPage()</code><b>Passed</b></div>
+    </div>
+  </details>
+  <p>light-cljs optimizes while the code is still Clojure and leaves JavaScript method names alone. On large apps, skipping Closure does not mean shipping larger bundles: in our <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126">release size benchmarks</a>, the gzipped 200,000-line output was 11% smaller than shadow-cljs’s (while the small TodoMVC app was 13% larger).</p>
+  <p>The JVM adds its own split. Write a macro next to its caller in a <code>.cljs</code> file and <a href="https://clojureverse.org/t/why-cant-i-write-macros-in-clojurescript/4117">the standard compiler won’t load it</a>—it runs <a href="https://clojurescript.org/about/differences#_macros">macros on the JVM</a> from <code>.clj</code> or <code>.cljc</code> files, where <code>(/ 1 2)</code> evaluates to the exact ratio <code>1/2</code> instead of JavaScript’s <code>0.5</code>.</p>
+  <p>In light-cljs, the macro and its caller can share a <code>.cljs</code> file. Both run as JavaScript at different times, with the same rules for numbers and collections. If a macro calls Java or imports <code>goog.*</code>, you’ll need to <a href="porting/">port it</a>.</p>
+</section>
+
+<section id="included">
+  <h2>What’s included</h2>
+  <ul>
+    <li><strong>Fast clean and cached releases</strong> with Clojure-level dead-code elimination and <a href="libraries/#lazy">code splitting</a></li>
+    <li><strong><a href="development/">Watch and hot reload</a></strong> with a built-in dev server and connected browser REPL</li>
+    <li><strong>Single-language macros</strong> in <code>.cljs</code> files, plus an embedded V8 evaluator for scripts, REPL, and <a href="testing/"><code>cljs.test</code></a></li>
+    <li><strong><a href="packages/">npm packages</a></strong> via ES modules and optional esbuild bundling, plus opt-in <a href="dependencies/"><code>deps.edn</code> source libraries</a> without a JVM</li>
+    <li><strong>In-browser compiler</strong> via the <a href="playground/">WebAssembly playground</a></li>
+  </ul>
+  <p>light-cljs is pre-1.0 and intentionally omits the JVM and <code>goog.*</code>. Read <a href="https://github.com/isaksky/light-cljs/blob/master/docs/rationale.md">Why light-cljs exists</a> for the full rationale, and check <a href="differences/">Differences from ClojureScript</a> before porting an existing project.</p>
+</section>
 
 <section id="try-it">
   <h2>Try it in your browser</h2>
@@ -11,31 +78,8 @@
   `(when (not ~condition) ~form))
 
 (defn greet [name]
-	(str "Hello, " name "!"))
+  (str "Hello, " name "!"))
 
 (unless doomed?
   (greet "world"))</pre>
-</section>
-
-<section id="differences">
-  <h2>Differences from ClojureScript</h2>
-  <p>If you already use ClojureScript, check your macros first. In light-cljs, your macros run as JavaScript. The compiler never loads <code>.clj</code> files or the Google Closure Library.</p>
-  <p>See <a href="differences/">which code needs to change</a> and <a href="porting/">how to keep one library working with both compilers</a>.</p>
-</section>
-
-<section id="speed">
-  <h2>Why is light-cljs fast?</h2>
-  <p>A new build starts a native executable. A repeat build can reuse the JavaScript it wrote last time. While you edit, <code>watch</code> keeps the program in memory.</p>
-  <p>See <a href="performance/">what the compiler can skip</a> and where apps built with shadow-cljs still load faster.</p>
-</section>
-
-<section id="status">
-  <h2>Project status</h2>
-  <p>light-cljs is pre-1.0. The compiler tests compare results with ClojureScript, but some libraries need changes. Before you switch a project, check its <a href="dependencies/">source dependencies</a> and <a href="testing/">run its tests</a> in the environment you ship.</p>
-</section>
-
-<section id="documentation">
-  <h2>Language reference</h2>
-  <p>For syntax, functions, and collections, start with <a href="https://clojure.org/guides/learn/clojure">Learn Clojure</a>. Look up individual functions and examples on <a href="https://clojuredocs.org/">ClojureDocs</a>.</p>
-  <p>Examples that call Java classes need changes. Check the <a href="libraries/">bundled namespaces</a> for the libraries available in light-cljs.</p>
 </section>

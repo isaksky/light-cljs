@@ -65,7 +65,7 @@ In a release build, the compiler expands `half` and evaluates the
 second division at build time. The app logs two constants. It ships
 neither the macro nor the compiler.
 
-## Why build a native compiler?
+## Why build a faster compiler?
 
 Even if your [watch session](dev-workflow.md) recompiles an edit in 100
 milliseconds, you may still wait minutes for a release build in continuous
@@ -74,13 +74,12 @@ use than shadow-cljs.
 
 Compiling the existing compiler ahead of time may cut startup time.
 We also want to reduce the work each build does after startup. For
-example, light-cljs expands common macros such as `when` in Rust without
-a call into V8. On a [repeat build](compiler-cache.md), it can reuse a
+example, light-cljs expands common macros such as `when` without
+calling V8. On a [repeat build](compiler-cache.md), it can reuse a
 namespace's analysis and skip macro expansion altogether.
 
-We can also compile the Rust compiler to WebAssembly. The
-[playground](browser-macros.md) uses it to compile your code in the
-browser without installing a toolchain.
+The [playground](browser-macros.md) runs the same compiler as WebAssembly
+in your browser. You can try it without installing a toolchain.
 
 ## Why optimize before emitting JavaScript?
 
@@ -153,8 +152,7 @@ Suppose a change makes a runtime helper larger but saves a few bytes
 at each call. We ship the helper once. An app with ten calls can get
 larger while an app with ten thousand calls gets smaller.
 
-Writing the compiler in Rust doesn't make the JavaScript smaller.
-We have to compare what the two compilers emit. In the
+How much JavaScript does each compiler ship? In the
 [November 2026 benchmarks](../benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126),
 the light-cljs bundle was 4% smaller after gzip on the generated
 50,000-line project. The savings grew to 11% at 200,000 lines and
