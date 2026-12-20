@@ -289,6 +289,11 @@ impl EditAnalysis {
                 continue;
             }
             seen[id.0] = 1;
+            // Finish screening the whole program before proving any edit.
+            // A later form can install a setter before an earlier fn runs.
+            if self.standard_runtime && may_change_collection_runtime(program, kind) {
+                self.standard_runtime = false;
+            }
             stack.push(Exit(id));
             let start = stack.len();
             let boundary = Scope {
@@ -656,6 +661,71 @@ impl EditAnalysis {
             previous.can_delay =
                 previous.unobserved && !producer.may_have_effects && producer.effect_epoch == epoch;
         }
+    }
+}
+
+/// ProgramFacts checks named protocol writes and replacement of core vars.
+/// Interop can also install a setter on a collection prototype under a key
+/// discovered at runtime. Even construction from nil can then expose `this`.
+/// Reject opaque JS, computed member access, member writes through aliases
+/// and references to reflection APIs (which can themselves be aliased).
+fn may_change_collection_runtime(program: &Program, kind: &ExprKind) -> bool {
+    use CoreFnId::{
+        AGet, ASet, CheckedAGet, CheckedAGetStrict, CheckedASet, CheckedASetStrict, JsDelete,
+        JsInvoke, UncheckedGet, UncheckedSet,
+    };
+    let reflective = |name: &str| {
+        matches!(
+            name,
+            "prototype"
+                | "__proto__"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "getPrototypeOf"
+                | "setPrototypeOf"
+                | "defineProperty"
+                | "defineProperties"
+                | "getOwnPropertyDescriptor"
+                | "getOwnPropertyDescriptors"
+                | "assign"
+                | "Reflect"
+        )
+    };
+    let member = |target: ExprId| {
+        matches!(
+            program.exprs[target.0].kind,
+            ExprKind::Property { .. } | ExprKind::JsIndex { .. } | ExprKind::JsGlobal(_)
+        )
+    };
+    match kind {
+        ExprKind::JsTemplate { .. }
+        | ExprKind::JsDelete { .. }
+        | ExprKind::CoreFn(
+            AGet | CheckedAGet | CheckedAGetStrict | UncheckedGet | ASet | CheckedASet
+            | CheckedASetStrict | UncheckedSet | JsInvoke | JsDelete,
+        ) => true,
+        ExprKind::SetGlobal { target, .. } => member(*target),
+        ExprKind::Binding { bindings, .. } => {
+            traversed(bindings.len());
+            bindings.iter().any(|&(target, _)| member(target))
+        }
+        ExprKind::JsIndex { indices, .. } => {
+            traversed(indices.len());
+            indices
+                .iter()
+                .any(|i| !matches!(program.exprs[i.0].kind, ExprKind::Number(_)))
+        }
+        ExprKind::JsGlobal(global) => {
+            let path = &program.js_globals[global.0].path;
+            traversed(path.len());
+            path.iter().any(|name| reflective(name))
+        }
+        ExprKind::Property { property: name, .. }
+        | ExprKind::MethodCall { method: name, .. }
+        | ExprKind::QualifiedMethod {
+            method: Some(name), ..
+        } => reflective(name),
+        _ => false,
     }
 }
 
@@ -1058,6 +1128,41 @@ mod tests {
         ] {
             assert!(binding(&source, "m").edit.unwrap().can_delay, "{source}");
         }
+    }
+
+    #[test]
+    fn reflective_writes_invalidate_native_edits() {
+        for setup in [
+            // ArrayMapCell assigns the count before its backing array. A
+            // setter can retain the intermediate even when no IR use does.
+            r#"(let [sample (array-map)
+                     k (aget (js/Object.keys sample) 0)]
+                 (js/Object.defineProperty (js/Object.getPrototypeOf sample) k
+                   #js {:set (fn [_] (this-as self (set! js/saved self)))}))"#,
+            "(js/Reflect.defineProperty (.-prototype PersistentArrayMap) js/key js/descriptor)",
+            "(.defineProperty js/Object (.-__proto__ (array-map)) js/key js/descriptor)",
+            "(let [install js/Object.defineProperties] (install js/proto js/descriptors))",
+            "(let [install (aget js/Object js/method)] (install js/proto js/key js/desc))",
+            "(let [cls PersistentArrayMap] (set! (.-fromArray cls) js/f))",
+            "(aset js/proto js/key js/method)",
+            r#"(js* "Object.defineProperty(Object.getPrototypeOf(~{}), k, d)" (array-map))"#,
+        ] {
+            let source = format!("{setup} (let [m (assoc nil :a 1)] (assoc m :b 2))");
+            let first = binding(&source, "m");
+            assert!(first.uses.sole_receiver().is_some());
+            let edit = first.edit.unwrap();
+            assert!(!edit.unobserved && !edit.can_delay, "{setup}: {edit:?}");
+            assert_eq!(edit.dispatch, Dispatch::Unknown);
+            assert_eq!(first.origin, Origin::Unknown);
+            assert!(first.may_have_effects);
+        }
+        // The mutating code can run before an earlier function definition.
+        let source = "(defn f [] (let [m (conj (vector) 1)] (conj m 2)))
+                      (js/patch (js/Object.getPrototypeOf (vector))) (f)";
+        assert_eq!(
+            binding(source, "m").edit.unwrap().dispatch,
+            Dispatch::Unknown
+        );
     }
 
     #[test]
