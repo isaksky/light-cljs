@@ -681,6 +681,10 @@ fn assoc_args(program: &Program, id: ExprId) -> Option<&[ExprId]> {
     .then_some(args)
 }
 
+fn simple_item(program: &Program, item: ExprId) -> bool {
+    scalar(program, item) || matches!(program.exprs[item.0].kind, ExprKind::Local(_))
+}
+
 /// Start at the innermost call and follow the sole receiver edges outwards.
 /// Only a literal or a direct constructor can start a batch. In particular,
 /// never try the remaining suffix after a late rejection. Leave the IR intact
@@ -688,24 +692,26 @@ fn assoc_args(program: &Program, id: ExprId) -> Option<&[ExprId]> {
 pub(crate) fn keyword_assocs(program: &Program, inference: &Inference) -> KeywordAssocs {
     let facts = inference.facts();
     let mut batches = HashMap::new();
-    if !facts.has_multiple_assocs()
-        || !facts.core_slots_runtime_only()
-        || facts.replaced(CoreFnId::Assoc)
-    {
+    if !facts.core_slots_runtime_only() || facts.replaced(CoreFnId::Assoc) {
         return batches;
     }
     let mut analysis = None;
-    for (i, expr) in program.exprs.iter().enumerate() {
+    for &id in facts.nested_assocs() {
         visit(1);
-        if !matches!(expr.kind, ExprKind::Call { .. }) {
-            continue;
-        }
-        let Some(outer) = assoc_args(program, ExprId(i)) else {
+        // Recheck the IDs after the earlier rewrites. Cheap exclusions here
+        // avoid indexing a large program for e.g. (assoc (assoc ...) :k (f)).
+        let Some(outer) = assoc_args(program, id) else {
             continue;
         };
         let Some(inner) = assoc_args(program, outer[0]) else {
             continue;
         };
+        if [inner, outer].iter().any(|args| {
+            !matches!(program.exprs[args[1].0].kind, ExprKind::Keyword(_))
+                || !simple_item(program, args[2])
+        }) {
+            continue;
+        }
         let base = inner[0];
         let items = match &program.exprs[base.0].kind {
             ExprKind::Nil => &[][..],
@@ -770,8 +776,7 @@ impl EditAnalysis {
                 };
                 let item = pair[1];
                 if !keys.insert(key)
-                    || !(scalar(program, item)
-                        || matches!(program.exprs[item.0].kind, ExprKind::Local(_)))
+                    || !simple_item(program, item)
                     || self.get(item).may_have_effects
                 {
                     return None;
@@ -1022,6 +1027,15 @@ mod tests {
         let stored = if escape { "m1" } else { "nil" };
         write!(source, "] [(assoc m{n} :end {operand}) {stored}])").unwrap();
         source
+    }
+
+    #[test]
+    fn effectful_outer_operand_does_not_require_a_use_index() {
+        let (program, inference) = analyze_source("(fn [x] (assoc (assoc {:a x} :b 2) :c (js/f)))");
+        let (batches, report) = measure(|| keyword_assocs(&program, &inference));
+        assert!(batches.is_empty());
+        assert_eq!(report.edit_analysis.visits, 1);
+        assert_eq!(report.edit_analysis.use_lookups, 0);
     }
 
     #[test]

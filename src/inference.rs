@@ -968,6 +968,8 @@ pub struct ProgramFacts {
     has_dissoc_or_update: bool,
     /// An assoc-only chain needs at least two calls.
     has_multiple_assocs: bool,
+    /// Calls of assoc on a call result, to screen before building edit facts.
+    nested_assocs: Vec<ExprId>,
     /// Emitted code contains a conditional `if` branch applying `assoc`,
     /// `dissoc`, or `update` alongside a local pass-through (`cond->`).
     has_cond_map_edit: bool,
@@ -1134,6 +1136,7 @@ impl ProgramFacts {
         let mut has_assoc_in = false;
         let mut has_dissoc_or_update = false;
         let mut assoc_count = 0;
+        let mut nested_assocs = Vec::new();
         let mut has_cond_map_edit = false;
         let mut has_var = false;
         let mut var_ifn_extended = !full;
@@ -1592,6 +1595,21 @@ impl ProgramFacts {
                         }
                         ExprKind::CoreFn(CoreFnId::Assoc) if full && emitted[index] => {
                             assoc_count += 1;
+                        }
+                        ExprKind::Call { callee, args }
+                            if full
+                                && emitted[index]
+                                && args.len() >= 3
+                                && matches!(
+                                    program.exprs[callee.0].kind,
+                                    ExprKind::CoreFn(CoreFnId::Assoc)
+                                )
+                                && matches!(
+                                    program.exprs[args[0].0].kind,
+                                    ExprKind::Call { .. }
+                                ) =>
+                        {
+                            nested_assocs.push(ExprId(index));
                         }
                         ExprKind::CoreFn(CoreFnId::Dissoc | CoreFnId::Update)
                             if full && emitted[index] =>
@@ -2137,6 +2155,7 @@ impl ProgramFacts {
             has_assoc_in,
             has_dissoc_or_update,
             has_multiple_assocs: assoc_count >= 2,
+            nested_assocs,
             has_cond_map_edit,
             has_var,
             var_ifn_extended,
@@ -2302,8 +2321,8 @@ impl ProgramFacts {
         self.has_dissoc_or_update || self.has_multiple_assocs
     }
 
-    pub(crate) fn has_multiple_assocs(&self) -> bool {
-        self.has_multiple_assocs
+    pub(crate) fn nested_assocs(&self) -> &[ExprId] {
+        &self.nested_assocs
     }
 
     /// Whether any emitted expression contains a conditional `assoc`/`dissoc`/`update`
