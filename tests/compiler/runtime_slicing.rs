@@ -4903,3 +4903,52 @@ fn hamt_batch_assoc_slices_without_public_transients() {
         );
     }
 }
+
+#[test]
+fn array_map_batch_assoc_copies_once_without_transients() {
+    let program = r#"
+        (let [m (with-meta (array-map 0 0 1 1) :tag)
+              _ (js/startCounting)
+              r (assoc m 0 10 1 11 2 20 0 12 3)
+              copies (js/stopCounting)]
+          (js/console.log copies (get m 0) (count m) (get r 0) (count r)
+                         (nil? (get r 3 42)) (= :tag (meta r))))
+    "#;
+    let counter = r#"
+        const slice = Array.prototype.slice;
+        let copies = 0;
+        globalThis.startCounting = () => {
+          Array.prototype.slice = function (...args) { copies++; return slice.apply(this, args); };
+        };
+        globalThis.stopCounting = () => { Array.prototype.slice = slice; return copies; };
+    "#;
+    for level in [OptimizationLevel::None, OptimizationLevel::Advanced] {
+        let js = terse(program, level);
+        assert_eq!(
+            execute(&format!("{counter}\n{js}")),
+            "0 0 2 12 4 true true\n"
+        );
+    }
+    let unit = "PersistentArrayMapValue.assocBatch";
+    let advanced = prepared(program, OptimizationLevel::Advanced);
+    let units = &advanced.retention().units;
+    assert!(units.iter().any(|u| u.name == unit));
+    for u in units {
+        assert!(
+            !matches!(
+                u.name,
+                "TransientArrayMapCell"
+                    | "TransientHashMapCell"
+                    | "asTransient"
+                    | "editableTransient"
+                    | "assocTransient"
+                    | "persistTransient"
+                    | "hashNodeAssocTransient"
+            ),
+            "unexpected {}",
+            u.name
+        );
+    }
+    let lookup = prepared("(get (array-map 1 2) 1)", OptimizationLevel::Advanced);
+    assert!(!lookup.retention().units.iter().any(|u| u.name == unit));
+}
