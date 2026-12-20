@@ -898,3 +898,174 @@ bytes. Both generated checksums matched. The large builds used
 Combined growth was 0.05% gzip and 0.02% Brotli. Since `671a18633`
 the increases total 7,203 gzip bytes (0.22%) and 6,031 Brotli bytes
 (0.25%).
+
+## Nested keyword assoc (light-cljs-1270)
+
+On December 20, 2026 we compared `d789746bc` with `a544ed4fd` on a virtual
+Apple M3 Ultra (24 CPUs, 32 GiB, macOS 15.7.3, Rust 1.99.1, Node 26.12.1,
+shadow-cljs 3.5.3). Build with `cargo build --locked --release` and save the
+binaries as `$BASE` and `$NEW`. For the final compile measurements use
+`6537f99d6` for `$NEW`. Its earlier rejection of ineligible candidates
+kept the timing bundle byte-identical.
+
+The regular fixture uses rotating inputs, computed JS access and a raw
+JavaScript string splitter. Those programs keep the original dispatch.
+For a positive comparison we changed the same four sets of chain,
+variadic and transient cases in a disposable copy for both compilers.
+All use inline map literals and the same local value per pair. Leave
+`amap-promote-4-chain` on its rotating input to measure a miss. The
+compiler emits no guard on that path.
+
+```sh
+cp -R benchmarks/persistent-edits target/pe
+bb -e '
+(require (quote [clojure.string :as s]))
+(let [p "target/pe/src/persistent_edits/main.cljs"
+      edit (fn [[text shape n]]
+             (let [base (case shape
+                          "amap" (if (= n "3") "{:a s :b i :c 3}" "{:a s :b i}")
+                          "hamt" "{:a s :b i :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9}")]
+               (-> text (s/replace "(aget ms (bit-and i 3))" base)
+                   (s/replace #"\(\+ i [1-7]\)" "i"))))]
+  (spit p (-> (slurp p)
+    (s/replace #"(?s)\(defn b-(amap|hamt)-assoc-(3|6|8)-.*?acc\)\)\)\)" edit)
+    (s/replace "(aget " "(.at ")
+    (s/replace "(str/split only #\",\")" "(.split only \",\")")
+    (s/replace "(not (str/blank? only))" "(pos? (.-length only))")
+    (s/replace #"(?s)\(defn register-bench!.*?\(defn main"
+      "(defn register-bench! [] (doseq [[label f n] benches] (js/registerBench label f n)))\n(defn main"))))'
+cat >target/pe/register.cjs <<'JS'
+globalThis.__peBench = {names:[], byName:{}};
+globalThis.registerBench = (k,fn,baseN) => { __peBench.names.push(k); __peBench.byName[k] = {fn,baseN}; };
+JS
+export NODE_OPTIONS="--require=$PWD/target/pe/register.cjs" JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=3
+cases=amap-assoc-3,amap-assoc-6,hamt-assoc-3,hamt-assoc-8,amap-promote-4-chain
+bb target/pe/run.bb --cases "$cases" --runs 5 --rounds 5 --startup-runs 9 \
+  --light "$BASE" --light-commit d789746bc --out target/before
+bb target/pe/run.bb --cases "$cases" --runs 5 --rounds 5 --startup-runs 9 \
+  --light "$NEW" --light-commit a544ed4fd --skip-shadow --baseline target/before.edn --out target/after
+unset NODE_OPTIONS JAVA_TOOL_OPTIONS
+```
+
+The preload registers cases for instrumentation only. The readable
+candidate contained four calls to `rt$assocKeywords`. All checksums
+matched. Median ns/op (range across processes) follow. The variadic
+and transient columns use the candidate compiler.
+
+| Case | Base chain | Fused | Variadic | Transient | Shadow chain |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Array 3 | 116.9 (115–126) | 87.1 (86–88) | 107.5 | 91.8 | 109.9 |
+| Array 6 | 221.5 (219–242) | 127.6 (126–129) | 251.0 | 146.6 | 232.6 |
+| HAMT 3 | 698.9 (698–707) | 684.7 (672–692) | 721.8 | 715.3 | 516.3 |
+| HAMT 8 | 1,010 (991–1,018) | 876.0 (873–908) | 1,033 | 832.0 | 896.9 |
+| Rotating miss | 495.5 (494–503) | 495.9 (491–498) | | | 665.8 |
+
+For two calls, remove the middle `(assoc :d i)` and `(assoc :k19 i)`
+from the three-call functions. Rebuild each `bench` and alternate their
+output directories via `PERSISTENT_EDITS_LIGHT_OUT` for nine rounds of
+`node run-light.mjs time 7 7 amap-assoc-3-chain,hamt-assoc-3-chain 1`
+from `target/pe`, reversing order each round. The medians fell from
+69.4 to 61.7 ns/op on arrays (ranges 68–72 and 61–63) and from 691.6
+to 663.0 on HAMTs (670–707 and 631–679). Keep two-call fusion enabled.
+
+| Case | Map cells including input | Trie nodes | Allocation proxy B/op |
+| --- | ---: | ---: | ---: |
+| Array 3 | 4 → 2 | 0 | 624 → 521 |
+| Array 6 | 7 → 2 | 0 | 1,232 → 472 |
+| HAMT 3 | 4 → 2 | 3 → 1 | 3,905 → 3,241 |
+| HAMT 8 | 9 → 2 | 12 → 3 | 8,122 → 4,890 |
+| Rotating miss | 4 → 4 | 6 → 6 | 3,761 → 3,761 |
+
+An array insertion can copy directly without calling `slice`. Both fused
+array cases took one backing slice each. HAMT slices fell from 3 and 10
+to one each. None used a transient. Startup was 61.6 (58.5–114.4) versus
+60.6 (59.7–65.1) ms. The fixture grew by 201 gzip and 100 Brotli bytes.
+The no-edit canary stayed at 5,362 and 4,831 bytes respectively.
+
+### Compile costs and output size
+
+Repeat the [large project commands](#size-and-build-time) with one job.
+Penpot, generated 50k and generated 200k were byte-identical across
+revisions. The generated checksums were 183853 and 484264. Combined
+sizes stayed at 3,255,759 gzip and 2,415,088 Brotli bytes, up 5,694
+and 5,532 bytes cumulatively since `671a18633`. The full readable
+runtime grew by 1,284 bytes.
+
+On generated 200k the first version raised median cold preparation from
+822 to 862 ms and incremental wall time from 1,716 to 1,794 ms. It
+built the use index just to reject a program containing opaque JS.
+The compiler now screens calls in the existing program scan, discards
+candidates on raw JS and checks operand shapes before indexing uses.
+
+For cold builds run five rounds per binary (ABBA twice, then AB) with
+the same release command. For warm and incremental builds prime a
+separate cache per binary from the generated project directory.
+
+```sh
+"$NEW" compile --esm --entry workload.main --source-paths src --source-paths macros \
+  --export default=workload.main/main --macro-memory-limit 4000000000 --jobs 1 \
+  --optimize advanced --elide-asserts --cache-dir ../new-generated-cache --stats >../new.mjs
+```
+
+Alternate order over five rounds. In each round build warm, then
+increment the default input string after `(first args)` in
+`src/workload/main.cljs` before both incremental builds. All 569
+namespaces hit on warm builds. Each edit missed once. Each pair
+produced identical output.
+
+| Generated 200k, base → candidate | Wall ms (IQR) | Preparation ms (IQR) | Peak MiB |
+| --- | ---: | ---: | ---: |
+| Cold | 5502 (28) → 5514 (37) | 816.3 (9.1) → 816.6 (13.5) | 884.9 → 877.1 |
+| Warm | 631.6 (2.2) → 628.8 (2.9) | 0 → 0 | 346.6 → 349.5 |
+| Incremental | 1685.0 (9.0) → 1694.1 (10.6) | 665.6 (4.1) → 668.8 (6.3) | 699.4 → 700.2 |
+
+```sh
+bb benchmarks/edit-analysis/run.bb --baseline-bin "$BASE" --light "$NEW" \
+  --shapes nested-calls,large-no-match --sizes 2048,4096,8192 --runs 5 --jobs 1 \
+  --work-dir target/scale-fixtures --out target/scale
+```
+
+All 18 series were within noise. For 8,192 nested edits on unknown
+receivers the cold, warm and incremental time changes were +0.5%,
+−0.7% and −0.4%. For the no-match control they were +0.2%, +2.5% and
++0.3%. Peak RSS changed by at most 0.2% at that size. The unit test
+`keyword_batches_visit_each_chain_once_including_late_rejections`
+checks work counts as accepted and late-duplicate chains double from
+8 to 64 calls.
+
+For a 50,401-line positive case, generate 6,300 eligible functions.
+
+```sh
+mkdir -p target/eligible
+bb -e '(println "(ns eligible)")
+(doseq [i (range 6300)]
+  (println (str "(defn f" i " [x]\n  (-> {:a x :b " i "}"
+    (apply str (for [k ["c" "d" "e" "f" "g" "h"]] (str "\n      (assoc :" k " x)")))
+    ")) (js/consume f" i ")")))' >target/eligible/eligible.cljs
+echo '(ns runner (:require [eligible])) (js/console.log 0)' >target/eligible/runner.cljs
+"$NEW" compile --esm --entry runner --source-paths target/eligible --optimize advanced \
+  --elide-asserts --jobs 1 --stats --cache-dir target/cache-new >target/new.js
+```
+
+Use separate caches. Prime once, then run five rounds in alternating
+order. Compare cold (`--no-cache`), warm, then increment only the
+number in `runner.cljs` before both incremental builds. Each warm build
+hit twice and each edit missed once. Preparation took 7–9 ms longer
+on these matches. End-to-end times overlapped.
+
+| Median, base → candidate | Wall ms (IQR) | Preparation ms (IQR) | Peak MiB |
+| --- | ---: | ---: | ---: |
+| Cold | 2866 (63) → 2852 (71) | 81.5 (5.3) → 90.5 (3.5) | 345.9 → 347.3 |
+| Warm | 85.8 (1.0) → 85.0 (1.4) | 0 → 0 | 153.8 → 153.5 |
+| Incremental | 233.7 (2.2) → 229.4 (3.5) | 74.9 (2.6) → 82.3 (0.5) | 198.8 → 176.6 |
+
+Compress stdout with `gzip -9cn` and `brotli -q 11 -c`. Repeating the
+same six keys everywhere saved 93,983 raw bytes but grew from 67,547
+to 67,760 gzip and 37,943 to 38,881 Brotli bytes. To vary the keys,
+make a `java.util.ArrayList` of `(range 64)` and a `java.util.Random`
+seeded with 42 before the loop. Shuffle that list with
+`java.util.Collections/shuffle` and the same RNG before each function,
+using its first six numbers as `:fieldN` keywords. That case saved
+93,983 raw bytes, 3,671 gzip (131,459 → 127,788) and 1,988 Brotli
+(96,235 → 94,247). A Node `globalThis.consume` calling each function
+with 1 counted 6,300 calls for all four builds.

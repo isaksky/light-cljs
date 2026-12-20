@@ -405,6 +405,23 @@ For nested calls with the same unreplaced core updater and an existing
 literal key, a loop carries the latest value and stores it once in the new
 array. Other fused updates use ordered local bindings.
 
+At `Advanced`, nested calls such as
+`(-> {:a x} (assoc :b y) (assoc :c z))` can become one variadic
+`assocKeywords` call. The compiler starts at `nil`, a fresh map literal
+or a direct, ordinary map constructor. It follows single-use receiver
+links and checks the whole chain, up to 128 pairs. Keys must be distinct
+literal keywords and values must be scalar literals or effect-free local
+reads. Pooled maps, unknown dispatch, reflective writes and effectful
+operands keep the original calls at their original evaluation points.
+
+The runtime copies an array map once, promotes it on the ninth distinct
+insertion and uses the persistent trie insertion code with a fresh private
+edit token for hash maps. The compiler checks for observable key hashing
+and equality even when it knows the representation. A hash collision
+can also compare old and new *values*. When the chain could reach a
+hash map, the compiler requires scalar values throughout or keys absent
+from the input. It never assumes the input owns its trie nodes.
+
 Compiler machinery in the runtime (the compiler form bridge, declaration
 demand and transactions, the namespace registry, the macro reader context,
 `inspect` and the `eval` stub) is marked `compile-time` in the unit manifest,
