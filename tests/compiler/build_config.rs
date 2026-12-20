@@ -8,7 +8,7 @@ use crate::temp_dir::TempDir;
 use light_cljs::compiler::analyze_namespace_entry_with_dependencies;
 use light_cljs::dependency_manifest::{BroadView, DependencyManifest, ExternalInput, NamespaceId};
 use light_cljs::{BuildConfiguration, MacroHost, analyzer::AnalysisOptions};
-use std::{fs, process::Command};
+use std::fs;
 
 fn host() -> MacroHost {
     #[allow(unused_mut)]
@@ -55,9 +55,7 @@ fn configuration(entries: &[(&str, &str)]) -> BuildConfiguration {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", &format!("console.log({js});")])
-        .output()
+    let output = crate::node::eval(&format!("console.log({js});"))
         .expect("compiler integration requires Node");
     assert!(
         output.status.success(),
