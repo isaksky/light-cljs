@@ -3782,8 +3782,8 @@
     }
     return assocOf(value, key, item);
   }
-  //@unit assocOf requires: ArrayMapCell, assoc, fallbackMethod, kindHooks, methodKeys,
-  //@ protocolHooks, slotFirst, unsupported
+  //@unit assocOf requires: ArrayMapCell, arrayMapScalar, assoc, fallbackMethod, kindHooks,
+  //@ methodKeys, protocolHooks, slotFirst, unsupported
   // Upstream's `assoc`: each further key and value in turn (a trailing key
   // gets nil, as upstream's takes `(second kvs)`), nil an array map of the
   // key; a value of a runtime class whose instance slot holds nil or false
@@ -3815,6 +3815,7 @@
     if (own) return own.call(value, value, key, item);
     return unsupported("assoc");
   }
+  //@unit arrayMapScalar
   // The searches in arrayIndexOf that cannot invoke user equality.
   function arrayMapScalar(k) { return k == null || typeof k === "string" || typeof k === "number"; }
   //@unit assocPath requires: assoc, copyEntries, holdsVector, isArrayMap, isHashMap, isTreeMap,
@@ -4838,7 +4839,8 @@
     }
     return dissocOf(value, key);
   }
-  //@unit dissocOf requires: dissoc, fallbackMethod, protocolHooks, unsupported
+  //@unit dissocOf requires: arrayMapScalar, dissoc, fallbackMethod, hostExt, kindHooks,
+  //@ protocolHooks, slotFirst, unsupported
   // Upstream's `dissoc`: none or one argument, each key in turn, nil
   // itself; a value of a runtime class whose instance slot holds nil or
   // false takes its class's slot, as the old path answered by the class.
@@ -4846,6 +4848,10 @@
     const arity = arguments.length;
     if (arity !== 2) {
       if (arity === 0) return null;
+      if (arity >= 5 && arrayMapScalar(arguments[2]) && arrayMapScalar(arguments[3]) &&
+          arrayMapScalar(arguments[4]) && value != null && slotFirst.on &&
+          !(hostExt.p0 & 2097152) && kindHooks.dissocArrayMapBatch)
+        return kindHooks.dissocArrayMapBatch(arguments);
       let result = value;
       for (let i = 1; i < arity; i++) result = dissoc(result, arguments[i]);
       return result;
@@ -7324,11 +7330,14 @@
     const arr = self.arr$LKEY;
     if (self.slots$LKEY) return dissocEntries(self, arrayMapEntries(arr), [key]);
     const n = arr.length;
-    let index = arrayIndex(arr, key), retained;
-    if (index < 0) retained = arr.slice();
-    else if (n === 2) retained = [];
-    else {
-      retained = [];
+    const index = arrayIndex(arr, key);
+    const retained = index < 0 ? arr.slice() : arrayMapRetained(arr, n, key, index);
+    const built = new ArrayMapCell(retained.length >> 1, retained);
+    return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
+  }
+  function arrayMapRetained(arr, n, key, index) {
+    const retained = [];
+    if (n !== 2) {
       if (keywordOf(key) !== undefined && !keywordProgramEquiv(key)) {
         // The pairs before each equal key, which only a positional array
         // repeats, then the rest.
@@ -7338,8 +7347,7 @@
       } else for (let i = 0; i < n; i += 2) if (!equalPair(key, arr[i])) retained.push(arr[i], arr[i + 1]);
       while (retained.length < n - 2) retained.push(undefined, undefined);
     }
-    const built = new ArrayMapCell(retained.length >> 1, retained);
-    return slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? built : preserveMeta(self, built);
+    return retained;
   }
   //@unit hashMapDissoc requires: hash, HashMapCell, hashNodeRemove, hostExt, preserveMeta, slotFirst
   // `dissoc` of one key from a hash map: a hash map of its fields without
@@ -7419,15 +7427,17 @@
   PersistentArrayMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = arrayMapAssocSlot;
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
+  //@unit plainArrayMap requires: ArrayMapCell, mapPrototype
+  // A setter could publish the new cell. Inspect only the original prototype.
+  const plainArrayMap = p => ArrayMapCell.prototype === p && Object.getPrototypeOf(p) === mapPrototype &&
+    !("cnt$LKEY" in p || "arr$LKEY" in p || "slots$LKEY" in p || "meta$LKEY" in p);
   //@unit PersistentArrayMapValue.assocBatch effect: PersistentArrayMapValue when: assocOf requires: arrayIndex,
   //@ arrayIndexOf, arrayMapAssocSlot, ArrayMapCell, arrayMapPromote, arrayMapScalar, arrayMapSlice,
   //@ assoc, assocOf, batchMeta, batchSlot, fnCall, hostExt, kindHooks, mapAssocEntries,
-  //@ mapPrototype, preservedMeta, setMeta, slotFirst
+  //@ plainArrayMap, preservedMeta, setMeta, slotFirst
   // Only the first edit can call user code. Stop before the next equality
   // callback or promotion and dispatch that pair and the rest normally.
   kindHooks.assocArrayMapBatch = (p => {
-    const plain = () => ArrayMapCell.prototype === p && Object.getPrototypeOf(p) === mapPrototype &&
-      !("cnt$LKEY" in p || "arr$LKEY" in p || "slots$LKEY" in p || "meta$LKEY" in p);
     return function (self, key, item) {
       let built, i = 3;
       batch: {
@@ -7458,10 +7468,10 @@
         }
         // A setter could retain the cell. Construct it before reading metadata,
         // which can in turn change the prototype or the next dispatch.
-        const safe = fresh && plain();
+        const safe = fresh && plainArrayMap(p);
         built = new ArrayMapCell(copy.length >> 1, copy);
         const metadata = self == null || slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? null : preservedMeta(self);
-        if (safe && slotFirst.on && plain() && Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 28 &&
+        if (safe && slotFirst.on && plainArrayMap(p) && Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 28 &&
             batchSlot(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY", arrayMapAssocSlot) && batchMeta(p)) {
           for (; i < arguments.length; i += 2) {
             const k = arguments[i], v = i + 1 < arguments.length ? arguments[i + 1] : null;
@@ -7571,17 +7581,85 @@
   //@ treeMapAssoc, treeMapAssocSlot, treeMapConstructor
   treeMapConstructor.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = treeMapAssocSlot;
   kindHooks.assocTreeMap = treeMapAssoc;
+  //@unit arrayMapDissocSlot requires: arrayMapDissoc, builtinSlot
+  const arrayMapDissocSlot = builtinSlot(function (self, key) { return arrayMapDissoc(self, key); });
   //@unit PersistentArrayMapValue.dissocSlot effect: PersistentArrayMapValue when: dissoc, dissocOf,
-  //@ dissocSite requires: arrayMapDissoc, builtinSlot, kindHooks, PersistentArrayMapValue
-  PersistentArrayMapValue.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = builtinSlot(function (self, key) { return arrayMapDissoc(self, key); });
+  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: arrayMapDissoc, arrayMapDissocSlot, kindHooks, PersistentArrayMapValue
+  PersistentArrayMapValue.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = arrayMapDissocSlot;
   // The operation's own path of an array map (`dissoc`, light-cljs-1036).
   kindHooks.dissocArrayMap = arrayMapDissoc;
+  //@unit PersistentArrayMapValue.dissocBatch effect: PersistentArrayMapValue when: dissocOf
+  //@ requires: arrayIndex, arrayIndexOf, ArrayMapCell, arrayMapDissocSlot, arrayMapEntries,
+  //@ arrayMapRetained, arrayMapScalar, arrayMapSlice, batchMeta, batchSlot, dissoc, dissocEntries,
+  //@ dissocOf, fnCall, hostExt, kindHooks, plainArrayMap, preservedMeta, setMeta, slotFirst
+  // Dispatch the first key exactly as dissoc2 does. Only its private copy
+  // can be compacted. A custom slice or species can publish the first result.
+  kindHooks.dissocArrayMapBatch = (p => args => {
+    const self = args[0], key = args[1];
+    const method = self.cljs$lang$kind$$LKEY !== undefined && self.cljs$core$IMap$_dissoc$arity$2$LKEY;
+    let built, i = 2;
+    batch: {
+      if (!method) { built = dissocOf(self, key); break batch; }
+      const call = method.call;
+      if (method !== arrayMapDissocSlot || call !== fnCall) {
+        built = Reflect.apply(call, method, [self, self, key]);
+        break batch;
+      }
+      const arr = self.arr$LKEY;
+      if (self.slots$LKEY) { built = dissocEntries(self, arrayMapEntries(arr), [key]); break batch; }
+      const n = arr.length, index = arrayIndex(arr, key);
+      let copy, fresh = true;
+      if (index >= 0) copy = arrayMapRetained(arr, n, key, index);
+      else {
+        const length = arrayMapSlice(arr);
+        if (typeof length === "number") {
+          copy = new Array(length);
+          for (let j = 0; j < length; j++) if (j in arr) copy[j] = arr[j]; else fresh = false;
+        } else {
+          fresh = false;
+          copy = length.copy;
+        }
+      }
+      const safe = fresh && plainArrayMap(p);
+      built = new ArrayMapCell(copy.length >> 1, copy);
+      const metadata = slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? null : preservedMeta(self);
+      // Metadata can change dispatch. Scalar searches use identity (nil
+      // includes undefined), but copying also uses =, hence the IEquiv guard.
+      if (safe && copy.length <= 16 && slotFirst.on && !(hostExt.p0 & 2097152) && plainArrayMap(p) &&
+          Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 28 &&
+          batchSlot(p, "cljs$core$IMap$_dissoc$arity$2$LKEY", arrayMapDissocSlot) && batchMeta(p)) {
+        let end = copy.length;
+        for (; i < args.length; i++) {
+          const k = args[i];
+          if (i > 4 && !arrayMapScalar(k)) break;
+          let write = arrayIndexOf(copy, k, 0, end);
+          if (write < 0) continue;
+          // A positional map can repeat a key. Remove every match but
+          // shorten by only one pair, including for a later nil removal.
+          for (let j = write + 2; j < end; j += 2) {
+            if (k == null ? copy[j] == null : copy[j] === k) continue;
+            copy[write++] = copy[j];
+            copy[write++] = copy[j + 1];
+          }
+          end -= 2;
+          while (write < end) copy[write++] = undefined;
+        }
+        if (end !== copy.length) {
+          copy.length = end;
+          built = new ArrayMapCell(end >> 1, copy);
+        }
+      }
+      if (metadata !== null) setMeta(built, metadata);
+    }
+    for (; i < args.length; i++) built = dissoc(built, args[i]);
+    return built;
+  })(ArrayMapCell.prototype);
   //@unit PersistentHashMapValue.dissocSlot effect: PersistentHashMapValue when: dissoc, dissocOf,
-  //@ dissocSite requires: builtinSlot, hashMapDissoc, kindHooks, PersistentHashMapValue
+  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: builtinSlot, hashMapDissoc, kindHooks, PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = builtinSlot(function (self, key) { return hashMapDissoc(self, key); });
   kindHooks.dissocHashMap = hashMapDissoc;
   //@unit treeMapConstructor.dissocSlot effect: treeMapConstructor when: dissoc, dissocOf,
-  //@ dissocSite requires: builtinSlot, kindHooks, treeMapConstructor, treeMapDissoc
+  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: builtinSlot, kindHooks, treeMapConstructor, treeMapDissoc
   treeMapConstructor.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = builtinSlot(function (self, key) { return treeMapDissoc(self, key); });
   kindHooks.dissocTreeMap = treeMapDissoc;
   //@unit PersistentArrayMapValue.containsSlot effect: PersistentArrayMapValue when: contains,
