@@ -8684,6 +8684,13 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     copies.clear();
     c.dissoc(base, 'a', 'z');
     assert.equal(copies.size, 2);
+    for (const size of [3, 4]) {
+      const input = c.arrayMap(...[0, 0, 1, 1, 2, 2, 3, 3].slice(0, size * 2));
+      copies.clear();
+      const r = c.dissoc(input, 2, 0, 1);
+      assert.equal(copies.size, size === 3 ? 3 : 1);
+      assert.deepEqual(r[arr], size === 3 ? [] : [3, 3]);
+    }
   }
 
   // An extension from another copy of the runtime reaches the same boxed
