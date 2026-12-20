@@ -9,7 +9,7 @@ use light_cljs::dependency_manifest::{
     SourceOrigin,
 };
 use light_cljs::{MacroHost, analyzer::AnalysisOptions};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 
 struct Roots(Vec<TempDir>);
 
@@ -93,10 +93,7 @@ fn names(manifest: &DependencyManifest, ids: &[NamespaceId]) -> Vec<String> {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("compiler integration requires Node");
+    let output = crate::node::eval(js).expect("compiler integration requires Node");
     assert!(
         output.status.success(),
         "{}",

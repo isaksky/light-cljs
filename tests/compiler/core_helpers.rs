@@ -14,14 +14,11 @@ fn helper_arities_order_lazy_tails_and_collections_match_expected_values() {
         assert_eq!(fields.len(), 3);
         let javascript =
             compile(fields[1]).unwrap_or_else(|error| panic!("{}: {error}", fields[0]));
-        let output = Command::new("node")
-            .args([
-                "--max-old-space-size=96",
-                "-e",
-                &format!("console.log(JSON.stringify({javascript}));"),
-            ])
-            .output()
-            .unwrap();
+        let output = crate::node::run(
+            &["--max-old-space-size=96", "-"],
+            &format!("console.log(JSON.stringify({javascript}));"),
+        )
+        .unwrap();
         assert!(
             output.status.success(),
             "{}: {}",
@@ -91,13 +88,8 @@ fn applied_partial_and_juxt_constructors_preserve_lazy_tails_in_both_phases() {
                 let value = evaluator.evaluate(&program).unwrap();
                 assert_eq!(evaluator.print(value).unwrap(), expected, "embedded engine");
             }
-            let output = Command::new("node")
-                .args([
-                    "-e",
-                    &format!("console.log(String({}));", emit_js(&program)),
-                ])
-                .output()
-                .unwrap();
+            let output =
+                crate::node::eval(&format!("console.log(String({}));", emit_js(&program))).unwrap();
             assert!(
                 output.status.success(),
                 "{}",

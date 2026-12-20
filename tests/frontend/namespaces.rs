@@ -28,10 +28,7 @@ impl Sources {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("namespace tests require Node.js");
+    let output = crate::node::eval(js).expect("namespace tests require Node.js");
     assert!(
         output.status.success(),
         "{}",

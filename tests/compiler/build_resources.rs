@@ -16,7 +16,7 @@ use light_cljs::source_provider::{
     LoadError, LoadRequest, ResourceInput, ResourceProvider, SourceInput, SourceProvider,
 };
 use light_cljs::{MacroHost, analyzer::AnalysisOptions};
-use std::{fs, path::PathBuf, process::Command, rc::Rc};
+use std::{fs, path::PathBuf, rc::Rc};
 
 fn host() -> MacroHost {
     #[allow(unused_mut)]
@@ -75,9 +75,7 @@ impl Roots {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", &format!("console.log({js});")])
-        .output()
+    let output = crate::node::eval(&format!("console.log({js});"))
         .expect("compiler integration requires Node");
     assert!(
         output.status.success(),

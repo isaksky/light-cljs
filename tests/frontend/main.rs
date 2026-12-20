@@ -6,6 +6,10 @@
 #[allow(dead_code)]
 mod temp_dir;
 
+#[path = "../support/node.rs"]
+#[allow(dead_code)]
+mod node;
+
 // Runtime resolution of optional upstream checkouts under gitignored `research/`.
 #[path = "../support/research.rs"]
 #[allow(dead_code)]

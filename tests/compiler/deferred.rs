@@ -1,19 +1,15 @@
 //! Deferred runtime values checked independently of the shared result encoder.
 use crate::temp_dir::TempDir;
 use light_cljs::{compile, compile_namespace};
-use std::{fs, process::Command};
+use std::fs;
 
 fn node(source: &str) -> String {
     let javascript = compile(source).unwrap_or_else(|error| panic!("{source}: {error}"));
-    let output = Command::new("node")
-        .args([
-            "--expose-gc",
-            "--max-old-space-size=96",
-            "-e",
-            &format!("console.log(JSON.stringify({javascript}));"),
-        ])
-        .output()
-        .unwrap();
+    let output = crate::node::run(
+        &["--expose-gc", "--max-old-space-size=96", "-"],
+        &format!("console.log(JSON.stringify({javascript}));"),
+    )
+    .unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -83,10 +79,7 @@ fn namespace_aliases_compiled_macro_output_and_captured_bindings_are_deferred() 
     }
     let javascript = compile_namespace("main", std::slice::from_ref(root.path())).unwrap();
     crate::cache_contract::check_mixed(root.path(), "main");
-    let output = Command::new("node")
-        .args(["-e", &javascript])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&javascript).unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -114,10 +107,7 @@ fn macro_reads_reader_contexts_registered_as_they_change() {
     )
     .unwrap();
     let javascript = compile_namespace("b", std::slice::from_ref(root.path())).unwrap();
-    let output = Command::new("node")
-        .args(["-e", &javascript])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&javascript).unwrap();
     assert!(
         output.status.success(),
         "{}",

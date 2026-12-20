@@ -6,6 +6,10 @@
 #[allow(dead_code)]
 mod temp_dir;
 
+#[path = "../support/node.rs"]
+#[allow(dead_code)]
+mod node;
+
 mod aliases;
 mod cache_and_watch;
 mod cli_activation;
