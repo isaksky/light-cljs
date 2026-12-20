@@ -7215,16 +7215,15 @@
   }
   //@unit arrayMapSlice
   // A native slice with standard species can copy directly into fresh storage.
-  // Return its length, or box the actual slice (even a custom numeric result).
-  // A species constructor can publish its result. Let slice handle it, without
-  // repeating either observable read on the source.
+  // Return its length or box the actual slice (even a custom numeric result).
+  // Coercing length can revoke a proxy before slice checks IsArray.
+  // Replay cached reads for species constructors that may publish the copy.
   function arrayMapSlice(arr) {
     const slice = arr.slice;
-    if (slice !== Array.prototype.slice || !Array.isArray(arr))
-      return {copy: Reflect.apply(slice, arr, [])};
-    const n = +arr.length, ctor = arr.constructor;
+    if (slice !== Array.prototype.slice) return {copy: Reflect.apply(slice, arr, [])};
+    const n = +arr.length, ctor = Array.isArray(arr) ? arr.constructor : undefined;
     if (ctor === Array && n === (n >>> 0) && n <= 16 && !(n & 1)) return n;
-    return {copy: Array.prototype.slice.call(new Proxy([], {
+    return {copy: slice.call(new Proxy([], {
       get(_, k) { return k === "length" ? n : k === "constructor" ? ctor : arr[k]; },
       has(_, k) { return k in arr; }
     }))};
