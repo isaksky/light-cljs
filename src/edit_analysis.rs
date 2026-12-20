@@ -220,16 +220,34 @@ impl EditAnalysis {
     }
 
     fn index_uses(&mut self, program: &Program, facts: &ProgramFacts) -> Vec<Option<ExprId>> {
-        enum Step {
+        enum Step<'p> {
             Enter(ExprId, Scope, Role),
             Exit(ExprId),
+            EnterFields(&'p [LocalId]),
+            LeaveFields(&'p [LocalId]),
         }
         use Step::*;
         let mut stack = vec![Enter(program.root, Scope::default(), Role::Observe)];
         let mut order = Vec::new();
         let mut seen = vec![0u8; program.exprs.len()];
+        // Like Emitter::local_value, treat a reify capture as a member
+        // throughout its methods, including nested functions. Count active
+        // receivers because nested reifies can capture the same local.
+        let mut fields = vec![0usize; program.locals.len()];
         while let Some(step) = stack.pop() {
             let (id, scope, role) = match step {
+                EnterFields(captures) | LeaveFields(captures) => {
+                    traversed(captures.len());
+                    lookup(captures.len());
+                    for local in captures {
+                        if matches!(step, EnterFields(_)) {
+                            fields[local.0] += 1;
+                        } else {
+                            fields[local.0] -= 1;
+                        }
+                    }
+                    continue;
+                }
                 Exit(id) => {
                     order.push(Some(id));
                     continue;
@@ -249,7 +267,9 @@ impl EditAnalysis {
                 _ => {}
             }
             if let ExprKind::Local(local) = kind {
-                lookup(1);
+                lookup(2);
+                expr.may_have_effects =
+                    fields[local.0] != 0 || program.field_bindings.contains_key(local);
                 let binding = &mut self.locals[local.0];
                 binding.reads += 1;
                 binding.stored |= uses.stored;
@@ -323,12 +343,28 @@ impl EditAnalysis {
                         ));
                     }
                 }
-                ExprKind::Reify { methods, .. }
-                | ExprKind::ExtendType { methods, .. }
-                | ExprKind::DefType { methods, .. } => {
-                    if let ExprKind::Reify { captures, .. } = kind {
-                        self.capture(captures);
+                ExprKind::Reify {
+                    metadata,
+                    captures,
+                    methods,
+                } => {
+                    self.capture(captures);
+                    if let Some(meta) = metadata {
+                        stack.push(Enter(*meta, boundary, Role::Store));
                     }
+                    stack.push(EnterFields(captures));
+                    for (_, method) in methods {
+                        self.capture(&method.captures);
+                        let frame = method.body.0 + 1;
+                        stack.push(Enter(
+                            method.body,
+                            Scope { frame, ..boundary },
+                            Role::Observe,
+                        ));
+                    }
+                    stack.push(LeaveFields(captures));
+                }
+                ExprKind::ExtendType { methods, .. } | ExprKind::DefType { methods, .. } => {
                     for (_, method) in methods {
                         self.capture(&method.captures);
                     }
@@ -389,6 +425,7 @@ impl EditAnalysis {
         {
             self.scratch_bytes = stack.capacity() * size_of::<Step>()
                 + order.capacity() * size_of::<Option<ExprId>>()
+                + fields.capacity() * size_of::<usize>()
                 + seen.capacity() * size_of::<u8>();
         }
         for &id in order.iter().rev().flatten() {
@@ -396,6 +433,8 @@ impl EditAnalysis {
             let kind = &program.exprs[id.0].kind;
             if seen[id.0] == 2 {
                 self.exprs[id.0].uses.crosses_boundary = true;
+                // A shared local can be read with a different receiver.
+                self.exprs[id.0].may_have_effects = true;
                 visit_children(kind, |child| {
                     traversed(1);
                     seen[child.0] = 2;
@@ -442,8 +481,9 @@ impl EditAnalysis {
             }
             ExprKind::CoreFn(core) => value.may_have_effects = facts.replaced(*core),
             ExprKind::Local(local) => {
-                value.may_have_effects = program.field_bindings.contains_key(local);
-                if let Some(init) = self.local(*local).init {
+                if !value.may_have_effects
+                    && let Some(init) = self.local(*local).init
+                {
                     let bound = self.get(init);
                     if !value.uses.crosses_boundary && !bound.uses.crosses_boundary {
                         value.alias_of = Some(bound.alias_of.unwrap_or(init));
@@ -993,6 +1033,30 @@ mod tests {
             assert!(result.uses.count >= 2, "{observer}");
             assert_eq!(result.uses.sole_receiver(), None, "{observer}");
             assert!(!result.edit.unwrap().unobserved, "{observer}");
+        }
+    }
+
+    #[test]
+    fn reify_capture_reads_block_delay_in_methods_and_nested_closures() {
+        let chain = "(let [m (assoc nil :a 1)] (assoc m :b x))";
+        for body in [
+            chain.to_owned(),
+            format!("(fn [] {chain})"),
+            format!("(do (reify IDeref (-deref [_] x)) {chain})"),
+        ] {
+            let source = format!("(let [x 1] (reify IDeref (-deref [_] {body})))");
+            let edit = binding(&source, "m").edit.unwrap();
+            assert!(edit.unobserved);
+            assert!(!edit.can_delay, "{body}: {edit:?}");
+        }
+        let source = "(fn [x] (reify IDeref (-deref [_] (fn [] (let [read x] read)))))";
+        assert!(binding(source, "read").may_have_effects);
+        for source in [
+            format!("(let [x 1 r (reify IDeref (-deref [_] x))] {chain})"),
+            format!("(let [x 1] (reify IDeref (-deref [_] (let [x 2] {chain}))))"),
+            format!("(let [x 1] (fn [] {chain}))"),
+        ] {
+            assert!(binding(&source, "m").edit.unwrap().can_delay, "{source}");
         }
     }
 
