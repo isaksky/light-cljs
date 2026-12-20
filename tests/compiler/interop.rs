@@ -1,14 +1,11 @@
 //! Source-language JavaScript forms, diagnostics and direct host observations.
 use crate::temp_dir::TempDir;
 use light_cljs::{compile, compile_namespace};
-use std::{fs, process::Command};
+use std::fs;
 
 fn run(source: &str) -> String {
     let javascript = compile(source).unwrap_or_else(|error| panic!("{source}: {error}"));
-    let output = Command::new("node")
-        .args(["-e", &format!("console.log(JSON.stringify({javascript}));")])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&format!("console.log(JSON.stringify({javascript}));")).unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -92,10 +89,7 @@ fn referred_global_names_and_qualified_methods_survive_namespace_compilation() {
     let root = TempDir::new("cljs-interop");
     fs::write(root.join("main.cljs"), "(ns main (:refer-global :only [String Object] :rename {String Text})) (let [method (fn [] Text/.toUpperCase) ctor Object/new] (js/console.log ((method) \"foo\") (object? (ctor))))").unwrap();
     let javascript = compile_namespace("main", std::slice::from_ref(root.path())).unwrap();
-    let output = Command::new("node")
-        .args(["-e", &javascript])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&javascript).unwrap();
     assert!(
         output.status.success(),
         "{}",

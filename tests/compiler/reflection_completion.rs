@@ -60,10 +60,7 @@ fn complete_upstream_var_test_runs_metadata_callbacks_in_both_engines() {
         let value = evaluator.evaluate_js(&script).unwrap();
         assert_eq!(evaluator.print(value).unwrap(), "true");
     }
-    let out = Command::new("node")
-        .args(["-e", &format!("console.log({script});")])
-        .output()
-        .unwrap();
+    let out = crate::node::eval(&format!("console.log({script});")).unwrap();
     assert!(
         out.status.success(),
         "{}",

@@ -236,10 +236,7 @@ fn complete_source_bodies_retain_modules_and_file_isolation() {
                 "{name} embedded engine"
             );
         }
-        let out = Command::new("node")
-            .args(["-e", &format!("console.log({source});")])
-            .output()
-            .unwrap();
+        let out = crate::node::eval(&format!("console.log({source});")).unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -281,10 +278,7 @@ fn checked_options_reset_between_loaded_files_and_capture_definitions() {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(e.string(e.evaluate_js(&script).unwrap()).unwrap(), "true");
     }
-    let out = Command::new("node")
-        .args(["-e", &format!("console.log({script});")])
-        .output()
-        .unwrap();
+    let out = crate::node::eval(&format!("console.log({script});")).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -319,7 +313,7 @@ fn cli_array_check_modes_execute_the_compiled_program() {
             "console.log({});",
             String::from_utf8(compiled.stdout).unwrap()
         );
-        let out = Command::new("node").args(["-e", &script]).output().unwrap();
+        let out = crate::node::eval(&script).unwrap();
         assert!(
             out.status.success(),
             "{}",

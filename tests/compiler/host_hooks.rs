@@ -187,13 +187,8 @@ fn host_hooks_have_macro_application_phase_witnesses() {
         assert_eq!(evaluator.print(result).unwrap(), expected);
         evaluator.release(result).unwrap();
     }
-    let output = Command::new("node")
-        .args([
-            "-e",
-            &format!("console.log(String({}));", emit_js(&program)),
-        ])
-        .output()
-        .unwrap();
+    let output =
+        crate::node::eval(&format!("console.log(String({}));", emit_js(&program))).unwrap();
     assert!(
         output.status.success(),
         "{}",

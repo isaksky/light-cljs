@@ -77,10 +77,7 @@ fn run_node_module(file: &Path) -> String {
 }
 
 fn run_node_script(script: &str) -> String {
-    let output = Command::new("node")
-        .args(["-e", script])
-        .output()
-        .expect("run node on script");
+    let output = crate::node::eval(script).expect("run node on script");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(

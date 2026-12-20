@@ -250,11 +250,7 @@ fn warning_mode_macros_call_later_definitions_of_their_namespace() {
         let (js, diagnostics) = compile(warning_mode);
         let js = js.unwrap_or_else(|error| panic!("warning mode {warning_mode}: {error}"));
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
-        let output =
-            std::process::Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-                .args(["--eval", &js])
-                .output()
-                .unwrap();
+        let output = crate::node::eval(&js).unwrap();
         assert!(
             output.status.success(),
             "{}",

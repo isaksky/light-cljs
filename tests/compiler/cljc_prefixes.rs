@@ -5,7 +5,7 @@ use light_cljs::MacroHost;
 use light_cljs::source_provider::SourceInput;
 #[cfg(light_v8)]
 use light_cljs::{EvalOptions, EvalSession};
-use std::{fs, process::Command};
+use std::fs;
 struct Sources(TempDir);
 impl Sources {
     fn new() -> Self {
@@ -27,10 +27,7 @@ fn both(js: &str, expected: &str) {
         let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(e.string(e.evaluate_js(js).unwrap()).unwrap(), expected);
     }
-    let out = Command::new("node")
-        .args(["-e", &format!("console.log({js});")])
-        .output()
-        .unwrap();
+    let out = crate::node::eval(&format!("console.log({js});")).unwrap();
     assert!(
         out.status.success(),
         "{}",
