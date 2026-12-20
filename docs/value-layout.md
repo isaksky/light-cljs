@@ -3332,6 +3332,31 @@ If so, it copies the path, finishes that edit and dispatches the remaining
 pairs normally. Earlier calls are never replayed. Array maps keep their
 own dispatch and use no batch token.
 
+### Persistent array map edits
+
+For a variadic `assoc` starting from an array map or nil, the runtime
+can apply several pairs to one fresh array. The first key may be any
+value. The next four must be strings, numbers or nil, whose searches
+cannot call application equality. This [five-pair cutoff](../benchmarks/persistent-edits/README.md#variadic-array-map-assoc-light-cljs-1266)
+keeps the dispatch checks off short calls. The three-argument entry point
+stays unchanged.
+
+The first edit reads the receiver's method, its `.call`, the backing
+array and metadata in ordinary dispatch order. A public constructor's
+positional slots take their usual path. A custom `slice` or array species
+can retain its result, so only the first edit uses that result. For a
+standard slice the runtime copies the entries into a private array,
+preserving holes. It checks the original cell prototype before construction
+and again after metadata reads. A setter could expose the cell, or a
+getter could change the next dispatch.
+
+With ordinary slots, later scalar keys update the value beside the first
+matching key or append a new pair. If the count grows, a second cell
+wraps the same array to keep the count field constant. No transient,
+edit token or ownership check is involved. The first non-scalar key or
+ninth distinct insertion resumes ordinary `assoc` at that pair, so
+equality, hashing and promotion run in order.
+
 ### Equality and hashing
 
 `=` is identity, else the value's keyed `-equiv` slot (host values by
