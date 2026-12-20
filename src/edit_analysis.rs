@@ -1081,6 +1081,38 @@ mod tests {
     }
 
     #[test]
+    fn replaced_reader_constructors_block_edit_delay() {
+        for (name, core, literal) in [
+            (
+                "uuid",
+                CoreFnId::Uuid,
+                r#"#uuid "550e8400-e29b-41d4-a716-446655440000""#,
+            ),
+            ("re-pattern", CoreFnId::RePattern, r##"#"a+""##),
+        ] {
+            let replace = format!("(set! cljs.core/{name} (fn [s] (js/observe s)))");
+            for setup in [replace.as_str(), "(js/eval js/code)"] {
+                let source = format!("{setup} (let [v (conj (vector) 1) x {literal}] (conj v x))");
+                let (program, inference) = analyze_source(&source);
+                let analysis = EditAnalysis::new(&program, &inference);
+                let first = analysis.get(init(&program, "v"));
+                let reader = analysis.get(init(&program, "x"));
+                let edit = first.edit.unwrap();
+                if setup == replace {
+                    assert!(inference.facts().replaced(core), "{source}");
+                    assert!(edit.unobserved && !first.may_have_effects, "{source}");
+                } else {
+                    // Dynamic evaluation also disables native dispatch globally.
+                    assert!(inference.facts().has_dynamic_eval(), "{source}");
+                }
+                assert!(reader.may_have_effects, "{source}");
+                assert!(reader.effect_epoch > first.effect_epoch, "{source}");
+                assert!(!edit.can_delay, "{source}");
+            }
+        }
+    }
+
+    #[test]
     fn stores_captures_and_observers_through_aliases_block_private_use() {
         for (observer, stored, captured) in [
             ("[a]", true, false),
