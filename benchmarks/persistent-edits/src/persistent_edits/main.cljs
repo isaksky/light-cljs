@@ -256,6 +256,103 @@
           (recur (inc i) (+ acc (count r) (:g r) (:j r))))
         acc))))
 
+;; Scalar removals at fixed arities, with a chain, transient and misses
+;; on the same eight-entry inputs. Keep the keyword controls below.
+(defn make-removal-map [s]
+  {0 s 1 1 2 2 3 3 4 4 5 5 6 6 7 7})
+
+(defn b-amap-remove-1 [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 1)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-2 [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 1 3)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-3 [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 1 3 5)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-4 [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 1 3 5 2)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-5 [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 1 3 5 2 4)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-6 [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 1 3 5 2 4 6)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-6-chain [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (-> (aget ms (bit-and i 3))
+                    (dissoc 1) (dissoc 3) (dissoc 5)
+                    (dissoc 2) (dissoc 4) (dissoc 6))]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-6-transient [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (-> (transient (aget ms (bit-and i 3)))
+                    (dissoc! 1) (dissoc! 3) (dissoc! 5)
+                    (dissoc! 2) (dissoc! 4) (dissoc! 6) persistent!)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-6-misses [n s]
+  (let [ms (make-rot4 make-removal-map s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 10 11 12 13 14 15)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-6-tagged [n s]
+  (let [ms (make-rot4 #(with-meta (make-removal-map %) {:tag %}) s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) 1 3 5 2 4 6)]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
+(defn b-amap-remove-6-string [n s]
+  (let [ms (make-rot4 #(array-map 0 % "b" 1 "c" 2 "d" 3 "e" 4 "f" 5 "g" 6 7 7) s)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [r (dissoc (aget ms (bit-and i 3)) "b" "d" "f" "c" "e" "g")]
+          (recur (inc i) (+ acc (count r) (get r 0) (get r 7 0))))
+        acc))))
+
 (defn b-amap-dissoc-3-chain [n s]
   (let [ms (make-rot4 make-amap-7 s)]
     (loop [i 0 acc 0]
@@ -709,6 +806,17 @@
    ["amap-promote-4-chain"     b-amap-promote-4-chain     100000]
    ["amap-promote-4-variadic"  b-amap-promote-4-variadic  100000]
    ["amap-promote-4-transient" b-amap-promote-4-transient 100000]
+   ["amap-remove-1"            b-amap-remove-1            150000]
+   ["amap-remove-2"            b-amap-remove-2            150000]
+   ["amap-remove-3"            b-amap-remove-3            150000]
+   ["amap-remove-4"            b-amap-remove-4            150000]
+   ["amap-remove-5"            b-amap-remove-5            150000]
+   ["amap-remove-6"            b-amap-remove-6            150000]
+   ["amap-remove-6-chain"      b-amap-remove-6-chain      150000]
+   ["amap-remove-6-transient"  b-amap-remove-6-transient  150000]
+   ["amap-remove-6-misses"     b-amap-remove-6-misses     150000]
+   ["amap-remove-6-tagged"     b-amap-remove-6-tagged     150000]
+   ["amap-remove-6-string"     b-amap-remove-6-string     150000]
    ["amap-dissoc-3-chain"      b-amap-dissoc-3-chain      250000]
    ["amap-dissoc-3-variadic"   b-amap-dissoc-3-variadic   250000]
    ["amap-dissoc-3-transient"  b-amap-dissoc-3-transient  250000]
