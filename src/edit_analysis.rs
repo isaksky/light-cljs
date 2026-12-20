@@ -1,0 +1,725 @@
+//! Compile-time facts for collection edits. Build on demand for one immutable
+//! program and its inference, and discard after rewriting. No runtime tag or
+//! ownership of a collection's backing nodes follows from these facts.
+//!
+//! Index reachable edges once. Fold uses backwards through let aliases, then
+//! propagate origins and effects forwards in evaluation order. Both sweeps
+//! use the same order for every representation. No suffix or alias walks.
+
+use crate::analyzer::{CoreFnId, ExprId, ExprKind, LocalId, Program};
+use crate::core_operations::Type;
+use crate::edit_analysis_work::{
+    record_edit_copied_or_traversed as traversed, record_edit_use_lookup as lookup,
+    record_edit_visit as visit,
+};
+use crate::inference::{Inference, ProgramFacts};
+use crate::program_fragment::visit_children;
+
+/// Provenance of ordinary runtime values. Pooled constants, public class
+/// constructors, and values that may have escaped lose this proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    Unknown,
+    Nil,
+    ArrayMap,
+    HashMap,
+    /// An array map after a possible promotion.
+    Map,
+    Vector,
+    Set,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Receiver dispatch only. Hashing, equality and callbacks can still run.
+    Native,
+    /// A candidate requiring a safe runtime check at the original call.
+    /// No guarantee that such a check exists or remains valid across effects.
+    NeedsGuard,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Edit {
+    pub core: CoreFnId,
+    pub dispatch: Dispatch,
+    pub may_alias_input: bool,
+    /// Only consumed as the next native edit's receiver. Says nothing about
+    /// input aliases, storage sharing, or the timing of the edit itself.
+    pub unobserved: bool,
+    /// Safe to defer dispatch until just before that consumer's dispatch,
+    /// keeping evaluation of the original operands in place.
+    pub can_delay: bool,
+}
+
+/// Uses through immutable aliases. A local read that only forwards into a
+/// let counts in LocalFacts, with its eventual uses counted here instead.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Uses {
+    pub count: usize,
+    pub captured: bool,
+    pub stored: bool,
+    pub crosses_boundary: bool,
+    receiver: Option<ExprId>,
+}
+
+impl Uses {
+    /// Syntactic single use. A custom receiver method may itself observe it.
+    pub fn sole_receiver(&self) -> Option<ExprId> {
+        self.receiver
+            .filter(|_| self.count == 1 && !self.crosses_boundary)
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.captured |= other.captured;
+        self.stored |= other.stored;
+        self.crosses_boundary |= other.crosses_boundary;
+        self.receiver = self.receiver.or(other.receiver);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalFacts {
+    /// Only ordinary let bindings have an immutable initializer.
+    pub init: Option<ExprId>,
+    pub reads: usize,
+    pub captured: bool,
+    pub stored: bool,
+    scope: Scope,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExprFacts {
+    pub uses: Uses,
+    pub origin: Origin,
+    pub edit: Option<Edit>,
+    /// Includes possible exceptions, coercions and user dispatch in operands.
+    pub may_have_effects: bool,
+    /// The original producer through direct, same-region let aliases.
+    pub alias_of: Option<ExprId>,
+    // A collision in a HAMT may compare *values* with public equality.
+    scalar_keys: bool,
+    scalar_values: bool,
+    effect_epoch: usize,
+}
+
+impl Default for ExprFacts {
+    fn default() -> Self {
+        Self {
+            uses: Uses::default(),
+            origin: Origin::Unknown,
+            edit: None,
+            may_have_effects: true,
+            alias_of: None,
+            scalar_keys: false,
+            scalar_values: false,
+            effect_epoch: 0,
+        }
+    }
+}
+
+pub struct EditAnalysis {
+    exprs: Vec<ExprFacts>,
+    locals: Vec<LocalFacts>,
+    #[cfg(test)]
+    scratch_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Scope {
+    frame: usize,
+    region: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Bind,
+    Receiver(ExprId),
+    Store,
+    Observe,
+}
+
+impl EditAnalysis {
+    pub fn new(program: &Program, inference: &Inference) -> Self {
+        let mut index = Self {
+            exprs: vec![ExprFacts::default(); program.exprs.len()],
+            locals: vec![LocalFacts::default(); program.locals.len()],
+            #[cfg(test)]
+            scratch_bytes: 0,
+        };
+        let order = index.index_uses(program, inference.facts());
+        let mut epoch = 0;
+        for id in order {
+            visit(1);
+            index.evaluate(program, inference, id, &mut epoch);
+        }
+        index
+    }
+
+    pub fn get(&self, id: ExprId) -> &ExprFacts {
+        lookup(1);
+        &self.exprs[id.0]
+    }
+
+    pub fn local(&self, local: LocalId) -> &LocalFacts {
+        lookup(1);
+        &self.locals[local.0]
+    }
+
+    #[cfg(test)]
+    fn storage_bytes(&self) -> usize {
+        self.scratch_bytes
+            + self.exprs.capacity() * size_of::<ExprFacts>()
+            + self.locals.capacity() * size_of::<LocalFacts>()
+    }
+
+    fn capture(&mut self, captures: &[LocalId]) {
+        // The emitter reads capture tables even without a Local in the body.
+        lookup(captures.len());
+        traversed(captures.len());
+        for &local in captures {
+            let binding = &mut self.locals[local.0];
+            binding.captured = true;
+            binding.reads += 1;
+            if let Some(init) = binding.init {
+                let uses = &mut self.exprs[init.0].uses;
+                uses.captured = true;
+                uses.count += 1;
+            }
+        }
+    }
+
+    fn index_uses(&mut self, program: &Program, facts: &ProgramFacts) -> Vec<ExprId> {
+        enum Step {
+            Enter(ExprId, Scope, Role),
+            Exit(ExprId),
+        }
+        use Step::*;
+        let mut stack = vec![Enter(program.root, Scope::default(), Role::Observe)];
+        let mut order = Vec::new();
+        let mut seen = vec![0u8; program.exprs.len()];
+        while let Some(step) = stack.pop() {
+            let (id, scope, role) = match step {
+                Exit(id) => {
+                    order.push(id);
+                    continue;
+                }
+                Enter(id, scope, role) => (id, scope, role),
+            };
+            visit(1);
+            let expr = &mut self.exprs[id.0];
+            let kind = &program.exprs[id.0].kind;
+            let uses = &mut expr.uses;
+            if !matches!(role, Role::Bind) {
+                uses.count += 1;
+            }
+            match role {
+                Role::Receiver(call) => uses.receiver = Some(call),
+                Role::Store => uses.stored = true,
+                _ => {}
+            }
+            if let ExprKind::Local(local) = kind {
+                lookup(1);
+                let binding = &mut self.locals[local.0];
+                binding.reads += 1;
+                binding.stored |= uses.stored;
+                if binding.init.is_some() {
+                    uses.crosses_boundary |= binding.scope.region != scope.region;
+                    uses.captured |= binding.scope.frame != scope.frame;
+                    binding.captured |= uses.captured;
+                }
+            }
+            if seen[id.0] != 0 {
+                // A shared subtree can execute under different parents.
+                // Mark descendants below in reverse topological order.
+                seen[id.0] = 2;
+                continue;
+            }
+            seen[id.0] = 1;
+            stack.push(Exit(id));
+            let start = stack.len();
+            let boundary = Scope {
+                region: id.0 + 1,
+                ..scope
+            };
+            match kind {
+                ExprKind::Let { bindings, body } => {
+                    for &(local, init) in bindings {
+                        self.locals[local.0].init = Some(init);
+                        self.locals[local.0].scope = scope;
+                        stack.push(Enter(init, scope, Role::Bind));
+                    }
+                    stack.push(Enter(*body, scope, Role::Observe));
+                }
+                ExprKind::Call { callee, args } => {
+                    let core = resolved_core(program, facts, *callee);
+                    let op = core.filter(|&op| valid_edit(op, args.len()));
+                    stack.push(Enter(*callee, scope, Role::Observe));
+                    for (i, &arg) in args.iter().enumerate() {
+                        let role = if i == 0 && op.is_some() {
+                            Role::Receiver(id)
+                        } else if matches!(
+                            core,
+                            Some(
+                                CoreFnId::Assoc
+                                    | CoreFnId::AssocIn
+                                    | CoreFnId::Conj
+                                    | CoreFnId::Vector
+                                    | CoreFnId::HashSet
+                                    | CoreFnId::ArrayMap
+                                    | CoreFnId::HashMap
+                            )
+                        ) {
+                            Role::Store
+                        } else {
+                            Role::Observe
+                        };
+                        stack.push(Enter(arg, scope, role));
+                    }
+                }
+                ExprKind::Fn { methods, .. } => {
+                    for method in methods {
+                        self.capture(&method.captures);
+                        let frame = method.body.0 + 1;
+                        stack.push(Enter(
+                            method.body,
+                            Scope {
+                                frame,
+                                region: frame,
+                            },
+                            Role::Observe,
+                        ));
+                    }
+                }
+                ExprKind::Reify { methods, .. }
+                | ExprKind::ExtendType { methods, .. }
+                | ExprKind::DefType { methods, .. } => {
+                    if let ExprKind::Reify { captures, .. } = kind {
+                        self.capture(captures);
+                    }
+                    for (_, method) in methods {
+                        self.capture(&method.captures);
+                    }
+                    visit_children(kind, |child| {
+                        stack.push(Enter(
+                            child,
+                            Scope {
+                                frame: child.0 + 1,
+                                ..boundary
+                            },
+                            Role::Observe,
+                        ));
+                    });
+                }
+                _ => {
+                    let role = match kind {
+                        ExprKind::Map(_)
+                        | ExprKind::Set(_)
+                        | ExprKind::Vector(_)
+                        | ExprKind::List(_)
+                        | ExprKind::LiteralMap(_)
+                        | ExprKind::LiteralSet(_)
+                        | ExprKind::Def { .. }
+                        | ExprKind::SetGlobal { .. }
+                        | ExprKind::WithMeta { .. } => Role::Store,
+                        _ => Role::Observe,
+                    };
+                    // Never link uses through joins, loop/recur, exception
+                    // handlers, raw JS or other unsupported evaluation orders.
+                    let child_scope = if matches!(kind, ExprKind::Vector(_) | ExprKind::Do(_)) {
+                        scope
+                    } else {
+                        boundary
+                    };
+                    visit_children(kind, |child| stack.push(Enter(child, child_scope, role)));
+                }
+            }
+            traversed(stack.len() - start);
+            stack[start..].reverse();
+        }
+
+        #[cfg(test)]
+        {
+            self.scratch_bytes = stack.capacity() * size_of::<Step>()
+                + order.capacity() * size_of::<ExprId>()
+                + seen.capacity() * size_of::<u8>();
+        }
+        for &id in order.iter().rev() {
+            visit(1);
+            let kind = &program.exprs[id.0].kind;
+            if seen[id.0] == 2 {
+                self.exprs[id.0].uses.crosses_boundary = true;
+                visit_children(kind, |child| {
+                    traversed(1);
+                    seen[child.0] = 2;
+                });
+            }
+            let uses = self.exprs[id.0].uses;
+            if let ExprKind::Local(local) = kind
+                && let Some(init) = self.local(*local).init
+            {
+                // A second direct read, even a dead alias, prevents removing
+                // the binding. Never scan the rest of a let for later reads.
+                let binding = &mut self.locals[local.0];
+                binding.stored |= uses.stored;
+                binding.captured |= uses.captured;
+                let source = &mut self.exprs[init.0].uses;
+                source.merge(uses);
+                source.crosses_boundary |= binding.reads != 1;
+            }
+        }
+        order
+    }
+
+    fn evaluate(
+        &mut self,
+        program: &Program,
+        inference: &Inference,
+        id: ExprId,
+        epoch: &mut usize,
+    ) {
+        let facts = inference.facts();
+        let mut value = self.exprs[id.0];
+        match &program.exprs[id.0].kind {
+            ExprKind::Nil => {
+                value.origin = Origin::Nil;
+                value.scalar_keys = true;
+                value.scalar_values = true;
+                value.may_have_effects = false;
+            }
+            ExprKind::Bool(_)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Keyword(_) => {
+                value.may_have_effects = false;
+            }
+            ExprKind::CoreFn(core) => value.may_have_effects = facts.replaced(*core),
+            ExprKind::Local(local) => {
+                value.may_have_effects = program.field_bindings.contains_key(local);
+                if let Some(init) = self.local(*local).init {
+                    let bound = self.get(init);
+                    if !value.uses.crosses_boundary && !bound.uses.crosses_boundary {
+                        value.alias_of = Some(bound.alias_of.unwrap_or(init));
+                        if bound.uses.sole_receiver().is_some() {
+                            value.origin = bound.origin;
+                            value.scalar_keys = bound.scalar_keys;
+                            value.scalar_values = bound.scalar_values;
+                        }
+                    }
+                }
+            }
+            ExprKind::Map(items) | ExprKind::Vector(items) | ExprKind::Set(items) => {
+                // A constant literal (even a unique site inside a function)
+                // may be pooled and have escaped on a previous invocation.
+                traversed(items.len());
+                if items.iter().any(|i| {
+                    matches!(
+                        program.exprs[i.0].kind,
+                        ExprKind::Local(_) | ExprKind::Call { .. } | ExprKind::Global(_)
+                    )
+                }) {
+                    let origin = match program.exprs[id.0].kind {
+                        ExprKind::Map(_) if items.len() <= 16 => Origin::ArrayMap,
+                        ExprKind::Map(_) => Origin::HashMap,
+                        ExprKind::Vector(_) => Origin::Vector,
+                        _ => Origin::Set,
+                    };
+                    self.constructor(program, &mut value, origin, items);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if let Some(core) = resolved_core(program, facts, *callee) {
+                    match core {
+                        CoreFnId::ArrayMap | CoreFnId::HashMap if args.len().is_multiple_of(2) => {
+                            let origin = if core == CoreFnId::ArrayMap {
+                                Origin::ArrayMap
+                            } else {
+                                Origin::HashMap
+                            };
+                            self.constructor(program, &mut value, origin, args);
+                        }
+                        CoreFnId::Vector => {
+                            self.constructor(program, &mut value, Origin::Vector, args)
+                        }
+                        CoreFnId::HashSet => {
+                            self.constructor(program, &mut value, Origin::Set, args)
+                        }
+                        _ if valid_edit(core, args.len()) => {
+                            self.edit(program, inference, id, core, args, *epoch);
+                            value = self.exprs[id.0];
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // A control-flow boundary is a barrier even if inference knows
+            // the result type. In particular do not follow loop initializers.
+            _ => {}
+        }
+        if value.may_have_effects {
+            *epoch += 1;
+        }
+        value.effect_epoch = *epoch;
+        self.exprs[id.0] = value;
+    }
+
+    fn constructor(
+        &self,
+        program: &Program,
+        value: &mut ExprFacts,
+        origin: Origin,
+        items: &[ExprId],
+    ) {
+        traversed(items.len());
+        value.origin = origin;
+        value.scalar_keys = match origin {
+            Origin::Vector => true,
+            Origin::Set => items.iter().all(|&i| scalar(program, i)),
+            _ => items.iter().step_by(2).all(|&i| scalar(program, i)),
+        };
+        value.scalar_values = items.iter().skip(1).step_by(2).all(|&i| scalar(program, i));
+        value.may_have_effects =
+            !value.scalar_keys || items.iter().any(|&i| self.get(i).may_have_effects);
+    }
+
+    fn edit(
+        &mut self,
+        program: &Program,
+        inference: &Inference,
+        id: ExprId,
+        core: CoreFnId,
+        args: &[ExprId],
+        epoch: usize,
+    ) {
+        let input = *self.get(args[0]);
+        let source = input.alias_of.unwrap_or(args[0]);
+        let producer = *self.get(source);
+        let dispatch = dispatch(program, inference, core, source, args[0], input.origin);
+        let mut edit = Edit {
+            core,
+            dispatch,
+            may_alias_input: true,
+            unobserved: false,
+            can_delay: false,
+        };
+        let native = dispatch == Dispatch::Native;
+        if producer.uses.sole_receiver() == Some(id)
+            && let Some(previous) = &mut self.exprs[source.0].edit
+        {
+            previous.unobserved = native && previous.dispatch == Dispatch::Native;
+            previous.can_delay =
+                previous.unobserved && !producer.may_have_effects && producer.effect_epoch == epoch;
+        }
+        traversed(args.len());
+        let operands_safe = args.iter().all(|&i| !self.get(i).may_have_effects);
+        let result = &mut self.exprs[id.0];
+        if native {
+            // Keep no-op results conservative. Even a known fresh wrapper may
+            // share the entire underlying trie with a retained input.
+            result.origin = input.origin;
+            result.scalar_keys = input.scalar_keys;
+            result.scalar_values = input.scalar_values;
+            match core {
+                _ if args.len() == 1 => result.may_have_effects = !operands_safe,
+                CoreFnId::Assoc | CoreFnId::Update if input.origin != Origin::Vector => {
+                    result.origin = match input.origin {
+                        Origin::Nil if args.len() == 3 => Origin::ArrayMap,
+                        Origin::HashMap => Origin::HashMap,
+                        _ => Origin::Map,
+                    };
+                    result.scalar_keys &= args[1..].iter().step_by(2).all(|&k| scalar(program, k));
+                    result.scalar_values &= core == CoreFnId::Assoc
+                        && args[2..].iter().step_by(2).all(|&v| scalar(program, v));
+                    edit.may_alias_input = core != CoreFnId::Assoc;
+                    // Promotion can hash every existing key. A collision in
+                    // a HAMT can additionally invoke equality on an old value.
+                    result.may_have_effects = core != CoreFnId::Assoc
+                        || !operands_safe
+                        || !result.scalar_keys
+                        || !result.scalar_values;
+                }
+                CoreFnId::Dissoc | CoreFnId::Disj => {
+                    result.may_have_effects = !operands_safe
+                        || !input.scalar_keys
+                        || !args[1..].iter().all(|&k| scalar(program, k));
+                }
+                CoreFnId::Conj if input.origin == Origin::Vector => {
+                    edit.may_alias_input = false;
+                    result.may_have_effects = !operands_safe;
+                }
+                CoreFnId::Conj if input.origin == Origin::Set => {
+                    result.scalar_keys &= args[1..].iter().all(|&k| scalar(program, k));
+                    result.may_have_effects = !operands_safe || !result.scalar_keys;
+                }
+                _ => result.origin = Origin::Unknown,
+            }
+        }
+        result.edit = Some(edit);
+    }
+}
+
+fn scalar(program: &Program, id: ExprId) -> bool {
+    matches!(
+        program.exprs[id.0].kind,
+        ExprKind::Nil
+            | ExprKind::Bool(_)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Keyword(_)
+    )
+}
+
+fn resolved_core(program: &Program, facts: &ProgramFacts, callee: ExprId) -> Option<CoreFnId> {
+    let ExprKind::CoreFn(core) = program.exprs[callee.0].kind else {
+        return None;
+    };
+    (!facts.replaced(core)).then_some(core)
+}
+
+fn valid_edit(core: CoreFnId, arity: usize) -> bool {
+    match core {
+        CoreFnId::Assoc => arity >= 3 && arity % 2 == 1,
+        CoreFnId::Dissoc | CoreFnId::Conj | CoreFnId::Disj => arity >= 1,
+        CoreFnId::Update | CoreFnId::UpdateIn => arity >= 3,
+        CoreFnId::AssocIn => arity == 3,
+        _ => false,
+    }
+}
+
+fn dispatch(
+    program: &Program,
+    inference: &Inference,
+    core: CoreFnId,
+    source: ExprId,
+    receiver: ExprId,
+    origin: Origin,
+) -> Dispatch {
+    use CoreFnId::{
+        Assoc, AssocIn, Conj, Disj, Dissoc, Get, SortedMap, SortedMapBy, SortedSet, SortedSetBy,
+        Update, UpdateIn,
+    };
+    use Origin as O;
+    let facts = inference.facts();
+    if !facts.core_slots_runtime_only()
+        || facts.equiv_by_name()
+        || facts.has_dynamic_eval()
+        || matches!(core, AssocIn | UpdateIn)
+        || (core == Update && (facts.replaced(Get) || facts.replaced(Assoc)))
+    {
+        return Dispatch::Unknown;
+    }
+    let native = match core {
+        Assoc | Update => matches!(
+            origin,
+            O::Nil | O::Map | O::ArrayMap | O::HashMap | O::Vector
+        ),
+        Dissoc => matches!(origin, O::Nil | O::Map | O::ArrayMap | O::HashMap),
+        Conj => matches!(origin, O::Vector | O::Set),
+        Disj => matches!(origin, O::Set),
+        _ => false,
+    };
+    if native {
+        return Dispatch::Native;
+    }
+    // The inferred class can rule out a guard but cannot prove ordinary
+    // dispatch. Explicit public constructors and sorted collections fail shut.
+    match program.exprs[source.0].kind {
+        ExprKind::Construct { .. }
+        | ExprKind::Reify { .. }
+        | ExprKind::Loop { .. }
+        | ExprKind::If { .. }
+        | ExprKind::Try { .. }
+        | ExprKind::Case { .. } => return Dispatch::Unknown,
+        ExprKind::Call { callee, .. }
+            if matches!(
+                program.exprs[callee.0].kind,
+                ExprKind::CoreFn(SortedMap | SortedMapBy | SortedSet | SortedSetBy)
+            ) =>
+        {
+            return Dispatch::Unknown;
+        }
+        _ => {}
+    }
+    let supported = match core {
+        Assoc | Update => Type::MAP.union(Type::VECTOR),
+        Dissoc => Type::MAP,
+        Conj => Type::VECTOR.union(Type::SET),
+        Disj => Type::SET,
+        _ => Type::NEVER,
+    };
+    let ty = inference.ty(receiver);
+    if !ty.is_never() && supported.contains(ty) {
+        Dispatch::NeedsGuard
+    } else {
+        Dispatch::Unknown
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit_analysis_work::{
+        NearLinearBound, assert_near_linear_counts, check_near_linear, measure,
+    };
+    use crate::{analyze, call_shapes::closed_functions, parse};
+    use std::fmt::Write;
+
+    fn analyze_source(source: &str) -> (Program, Inference) {
+        let program = analyze(source, &parse(source).unwrap()).unwrap();
+        let top = match &program.exprs[program.root.0].kind {
+            ExprKind::Do(items) => items.as_slice(),
+            _ => std::slice::from_ref(&program.root),
+        };
+        let facts = ProgramFacts::new(&program, top);
+        let inference = Inference::new(&program, facts, &closed_functions(&program, &[]));
+        (program, inference)
+    }
+
+    fn rejected_chain(n: usize) -> String {
+        let mut source = String::from("(let [m0 (array-map)\n");
+        for i in 0..n {
+            writeln!(source, "a{i} m{i} m{} (assoc a{i} :k {i})", i + 1).unwrap();
+        }
+        // The early result escapes only at the end. The last use is also
+        // separated from its producer by a potentially throwing operand.
+        write!(source, "] [(assoc m{n} :end (js/f)) m1])").unwrap();
+        source
+    }
+
+    #[test]
+    fn late_rejection_has_linear_work_and_storage() {
+        let mut work = Vec::new();
+        let mut storage = Vec::new();
+        for n in [128, 256, 512, 1024, 2048] {
+            let (program, inference) = analyze_source(&rejected_chain(n));
+            let (facts, report) = measure(|| EditAnalysis::new(&program, &inference));
+            let first = facts.get(init(&program, "m1"));
+            assert!(first.uses.stored);
+            assert_eq!(first.uses.count, 2);
+            assert_eq!(first.uses.sole_receiver(), None);
+            let last = facts.get(init(&program, &format!("m{n}")));
+            assert!(last.uses.sole_receiver().is_some(), "{last:?}");
+            assert!(!last.edit.unwrap().can_delay);
+            work.push((n, report.edit_analysis));
+            storage.push((n, facts.storage_bytes() as u64));
+        }
+        assert_near_linear_counts("late escape", &work, NearLinearBound::default());
+        check_near_linear("index bytes", &storage, NearLinearBound::default()).unwrap();
+    }
+
+    fn init(program: &Program, name: &str) -> ExprId {
+        program
+            .exprs
+            .iter()
+            .find_map(|expr| {
+                let ExprKind::Let { bindings, .. } = &expr.kind else {
+                    return None;
+                };
+                bindings
+                    .iter()
+                    .find_map(|&(l, id)| (program.locals[l.0].name == name).then_some(id))
+            })
+            .unwrap_or_else(|| panic!("no binding for {name}"))
+    }
+}
