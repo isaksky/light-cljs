@@ -411,8 +411,11 @@ At `Advanced`, nested calls such as
 or a direct, ordinary map constructor. It follows single-use receiver
 links and checks the whole chain, up to 128 pairs. Keys must be distinct
 literal keywords and values must be scalar literals or effect-free local
-reads. Pooled maps, unknown dispatch, reflective writes and effectful
-operands keep the original calls at their original evaluation points.
+reads. Reads in later calls must also be stable. For example, coercing
+a cached keyword hash during promotion can change a parameter through
+`js-arguments` in non-module output. Such reads, pooled maps, unknown
+dispatch, reflective writes and effectful operands keep the original
+calls at their original evaluation points.
 
 The runtime copies an array map once, promotes it on the ninth distinct
 insertion and uses the persistent trie insertion code with a fresh private
