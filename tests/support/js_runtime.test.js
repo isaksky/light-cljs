@@ -8422,3 +8422,42 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   }
   console.log('variadic_vector_conj_single_tail_copy');
 }
+
+// A variadic array-map assoc may write only into its own fresh array (light-cljs-1266).
+{
+  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const arr = 'arr$LKEY', slot = 'cljs$core$IAssociative$_assoc$arity$3$LKEY';
+  const steps = (c, base, pairs) => {
+    for (let i = 0; i < pairs.length; i += 2)
+      base = c.assoc(base, pairs[i], i + 1 < pairs.length ? pairs[i + 1] : null);
+    return base;
+  };
+
+  // Count the actual backing arrays passed to cells, including a nil start.
+  // An accidental trip through a transient or the HAMT edit code fails here.
+  {
+    const copies = new Set();
+    const instrumented = source
+      .replace('function ArrayMapCell(cnt, arr) {', '$& copies.add(arr);')
+      .replace(/function (Transient(?:Array|Hash)MapCell|editableTransient|hashMapBatchStep|hashNodeAssoc)\([^)]*\) \{/g,
+        '$& throw Error("unexpected $1");');
+    const {core: c} = eval(instrumented);
+    const tag = {}, original = c.vector(1), equal = c.vector(1);
+    const base = c.withMeta(c.arrayMap(original, 0, 'a', 1), tag);
+    const before = Object.freeze(base[arr]);
+    const pairs = [equal, 1, 2, 3, 'a', 4, 2, 5, 'b'];
+    for (const input of [base, null]) {
+      copies.clear();
+      const result = c.assoc(input, ...pairs);
+      assert.equal(copies.size, 1);
+      assert.ok(copies.has(result[arr]));
+      assert.notEqual(result[arr], before);
+      assert.deepEqual(result[arr], input ? [original, 1, 'a', 4, 2, 5, 'b', null] : [equal, 1, 2, 5, 'a', 4, 'b', null]);
+      assert.equal(result[arr][0], input ? original : equal);
+      assert.equal(c.meta(result), input ? tag : null);
+      assert.deepEqual(before, [original, 0, 'a', 1]);
+      assert.equal(base[arr], before);
+    }
+  }
+  console.log('variadic_array_map_assoc_single_copy');
+}
