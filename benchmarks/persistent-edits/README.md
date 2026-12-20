@@ -701,8 +701,10 @@ Peak RSS changed by −1.2%, −0.2% and −0.1% respectively.
 
 ## Variadic array-map dissoc (light-cljs-1267)
 
-Compare `79b7919d9` with `e27a1c084` on a virtual Apple M3 Ultra
+The first comparison used `79b7919d9` and `e27a1c084` on a virtual Apple M3 Ultra
 (24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1, V8 14.6, babashka 1.13.230).
+The [first-miss follow-up](#short-runs-starting-with-a-miss) below
+measures the final cutoff and the cost of the changed dispatch.
 Build each with `cargo build --locked --release`, save the binaries as
 `$BASE` and `$NEW`, and run both against the newer 68-case fixture.
 
@@ -731,10 +733,10 @@ For the trial allow two keys by testing only the second key in
 `dissocOf` and drop the minimum remaining length check. All probes use
 numeric keys.
 
-Median ns/op for removing three keys, with ranges for the final build,
+Median ns/op for removing three keys, with ranges for `e27a1c084`,
 were as follows.
 
-| Entries | Base | Trial | Final |
+| Entries | Base | Trial | `e27a1c084` |
 | ---: | ---: | ---: | ---: |
 | 1 | 46.2 | 68.9 | 54.5 (54.3–54.5) |
 | 2 | 56.1 | 74.4 | 58.0 (57.3–58.5) |
@@ -841,3 +843,58 @@ The no-match benchmark found no systematic regressions in nine series.
 At 8,192 the cold, warm and incremental medians were 416.4, 24.6 and
 271.5 ms (IQR 6.3, 0.3 and 5.4 ms), changes of −0.3%, +0.4% and
 +0.9%. Peak RSS at that size changed by at most 0.3%.
+
+### Short runs starting with a miss
+
+On the same machine, repeat the removal sweep with `d789746bc` (base),
+`cdba0d0db` (first batch) and `3c28e9a0a` (revised). Read the result's
+`cnt$LKEY` directly. Run in that order, then reverse, then forward.
+Three misses on one entry took 48.5 (47.8–48.5), 58.7 (58.5–59.4)
+and 48.5 (48.4–48.6) ns respectively. Forwarding the arguments once
+and using the ordinary slice for short runs removed that penalty.
+Three hits on eight entries took 156.1, 129.9 and 125.7 ns. The
+two- and three-entry mixed cases still cost 4–5 ns more than the base.
+
+To find the first-miss cutoff, repeat on one and eight entries with
+prefixes of `9 10 11 12 13 14` (all misses). The table gives median
+nanoseconds per call on eight entries.
+
+| Keys | Base | First batch | Revised |
+| ---: | ---: | ---: | ---: |
+| 3 | 60.8 | 93.1 | 60.3 |
+| 4 | 75.6 | 100.0 | 73.6 |
+| 5 | 94.9 | 105.5 | 94.3 |
+| 6 | 113.2 | 107.2 | 103.7 |
+
+The runtime must choose how to copy before it reads metadata. A getter
+could observe the order. A first-key miss therefore uses separate edits
+below six keys even on tagged maps. With metadata `true` and 20,000
+calls per sample, three misses on one entry took 306.8, 160.0 and
+309.1 ns. Six took 602.3, 171.1 and 174.6 ns. A first-key hit still
+allows batching from three keys.
+
+Repeat the seven alternating release runs above with the base and
+revised versions. All 15 checksums matched. One, two, three and six
+numeric removals took 77.0, 140.1, 193.1 and 299.5 ns on the base
+and 76.9, 140.3, 138.9 and 159.3 ns after the change. Six misses fell
+from 117.0 to 111.5 ns. The HAMT control again slowed in the mix
+(319.0 to 340.0 ns), with overlapping ranges in isolation (303.2,
+300.4–304.8 vs 305.4, 301.3–311.2 ns).
+
+The revised release reproduced the timed JS byte for byte. Repeating
+the size commands above gave 4,356 bytes of readable runtime growth.
+The no-edits canary was still 5,362 gzip and 4,831 Brotli bytes using
+the benchmark runner's flags. Persistent edits grew by 498 and 403
+bytes. Both generated checksums matched. The large builds used
+`gzip -9cn` and `brotli -q 11 -c`.
+
+| Project | Revised gzip | Change | Revised Brotli | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Generated 50k | 267,461 | +473 | 200,026 | +342 |
+| Generated 200k | 875,397 | +491 | 609,409 | +516 |
+| Penpot port | 2,114,410 | +545 | 1,606,152 | −359 |
+| Three large apps | 3,257,268 | +1,509 | 2,415,587 | +499 |
+
+Combined growth was 0.05% gzip and 0.02% Brotli. Since `671a18633`
+the increases total 7,203 gzip bytes (0.22%) and 6,031 Brotli bytes
+(0.25%).
