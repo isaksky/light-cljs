@@ -4970,7 +4970,10 @@ fn array_map_batch_dissoc_keeps_order_without_transients() {
     "#;
     // The full runtime exposes the host equality dispatcher. Both misses
     // take a slice there. The advanced slice can reuse the first hit.
-    for (level, slices) in [(OptimizationLevel::None, 2), (OptimizationLevel::Advanced, 0)] {
+    for (level, slices) in [
+        (OptimizationLevel::None, 2),
+        (OptimizationLevel::Advanced, 0),
+    ] {
         let js = terse(program, level);
         assert_eq!(
             execute(&format!("{ARRAY_MAP_SLICE_COUNTER}\n{js}")),

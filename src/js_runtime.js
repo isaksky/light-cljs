@@ -4848,9 +4848,9 @@
     const arity = arguments.length;
     if (arity !== 2) {
       if (arity === 0) return null;
-      if (arity >= 5 && arrayMapScalar(arguments[2]) && arrayMapScalar(arguments[3]) &&
-          arrayMapScalar(arguments[4]) && value != null && slotFirst.on &&
-          !(hostExt.p0 & 2097152) && kindHooks.dissocArrayMapBatch)
+      // Three removals can amortize the slot checks on a larger array map.
+      if (arity >= 4 && arrayMapScalar(arguments[2]) && arrayMapScalar(arguments[3]) &&
+          value != null && slotFirst.on && !(hostExt.p0 & 2097152) && kindHooks.dissocArrayMapBatch)
         return kindHooks.dissocArrayMapBatch(arguments);
       let result = value;
       for (let i = 1; i < arity; i++) result = dissoc(result, arguments[i]);
@@ -7584,7 +7584,8 @@
   //@unit arrayMapDissocSlot requires: arrayMapDissoc, builtinSlot
   const arrayMapDissocSlot = builtinSlot(function (self, key) { return arrayMapDissoc(self, key); });
   //@unit PersistentArrayMapValue.dissocSlot effect: PersistentArrayMapValue when: dissoc, dissocOf,
-  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: arrayMapDissoc, arrayMapDissocSlot, kindHooks, PersistentArrayMapValue
+  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: arrayMapDissoc, arrayMapDissocSlot,
+  //@ kindHooks, PersistentArrayMapValue
   PersistentArrayMapValue.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = arrayMapDissocSlot;
   // The operation's own path of an array map (`dissoc`, light-cljs-1036).
   kindHooks.dissocArrayMap = arrayMapDissoc;
@@ -7613,8 +7614,11 @@
       else {
         const length = arrayMapSlice(arr);
         if (typeof length === "number") {
-          copy = new Array(length);
-          for (let j = 0; j < length; j++) if (j in arr) copy[j] = arr[j]; else fresh = false;
+          copy = [];
+          for (let j = 0; j < length; j++) {
+            if (j in arr) copy.push(arr[j]);
+            else { copy.length++; fresh = false; }
+          }
         } else {
           fresh = false;
           copy = length.copy;
@@ -7624,14 +7628,18 @@
       built = new ArrayMapCell(copy.length >> 1, copy);
       const metadata = slotFirst.on && !hostExt.imeta.on && self.meta$LKEY == null ? null : preservedMeta(self);
       // Metadata can change dispatch. Scalar searches use identity (nil
-      // includes undefined), but copying also uses =, hence the IEquiv guard.
-      if (safe && copy.length <= 16 && slotFirst.on && !(hostExt.p0 & 2097152) && plainArrayMap(p) &&
+      // includes undefined), but copying also uses =. Another runtime can
+      // extend a boxed primitive without updating this copy's host flags.
+      const equiv = "cljs$core$IEquiv$_equiv$arity$2$LKEY";
+      if (safe && (copy.length >= 10 || metadata !== null) && copy.length <= 16 && !(copy.length & 1) &&
+          slotFirst.on && !(hostExt.p0 & 2097152) && !(equiv in Number.prototype || equiv in String.prototype) &&
+          plainArrayMap(p) &&
           Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 28 &&
           batchSlot(p, "cljs$core$IMap$_dissoc$arity$2$LKEY", arrayMapDissocSlot) && batchMeta(p)) {
         let end = copy.length;
         for (; i < args.length; i++) {
           const k = args[i];
-          if (i > 4 && !arrayMapScalar(k)) break;
+          if (i > 3 && !arrayMapScalar(k)) break;
           let write = arrayIndexOf(copy, k, 0, end);
           if (write < 0) continue;
           // A positional map can repeat a key. Remove every match but
@@ -7645,7 +7653,7 @@
           while (write < end) copy[write++] = undefined;
         }
         if (end !== copy.length) {
-          copy.length = end;
+          while (copy.length > end) copy.pop();
           built = new ArrayMapCell(end >> 1, copy);
         }
       }
@@ -7655,11 +7663,13 @@
     return built;
   })(ArrayMapCell.prototype);
   //@unit PersistentHashMapValue.dissocSlot effect: PersistentHashMapValue when: dissoc, dissocOf,
-  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: builtinSlot, hashMapDissoc, kindHooks, PersistentHashMapValue
+  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: builtinSlot, hashMapDissoc,
+  //@ kindHooks, PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = builtinSlot(function (self, key) { return hashMapDissoc(self, key); });
   kindHooks.dissocHashMap = hashMapDissoc;
   //@unit treeMapConstructor.dissocSlot effect: treeMapConstructor when: dissoc, dissocOf,
-  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: builtinSlot, kindHooks, treeMapConstructor, treeMapDissoc
+  //@ dissocSite, PersistentArrayMapValue.dissocBatch requires: builtinSlot, kindHooks,
+  //@ treeMapConstructor, treeMapDissoc
   treeMapConstructor.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = builtinSlot(function (self, key) { return treeMapDissoc(self, key); });
   kindHooks.dissocTreeMap = treeMapDissoc;
   //@unit PersistentArrayMapValue.containsSlot effect: PersistentArrayMapValue when: contains,
@@ -10255,98 +10265,107 @@
     return a !== undefined && b !== undefined && a.str$LKEY === b.str$LKEY;
   }
   //@unit PersistentVectorValue.equivSlot effect: PersistentVectorValue when: equalPair,
-  //@ equalPairOf, keywordProgramEquiv, objectEquiv requires: builtinSlot, classEquiv,
-  //@ PersistentVectorValue
+  //@ equalPairOf, keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ classEquiv, PersistentVectorValue
   PersistentVectorValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit PersistentVectorValue.hashSlot effect: PersistentVectorValue when: hash, hashOf requires: builtinSlot,
   //@ PersistentVectorValue, vectorHash
   PersistentVectorValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = builtinSlot(vectorHash);
   //@unit SubvecValue.equivSlot effect: SubvecValue when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, classEquiv, SubvecValue
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ classEquiv, SubvecValue
   SubvecValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit SubvecValue.hashSlot effect: SubvecValue when: hash, hashOf requires: builtinSlot,
   //@ SubvecValue, vectorHash
   SubvecValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = builtinSlot(vectorHash);
   //@unit MapEntryType.equivSlot effect: MapEntryType when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, classEquiv, MapEntryType
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ classEquiv, MapEntryType
   MapEntryType.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit MapEntryType.hashSlot effect: MapEntryType when: hash, hashOf requires: builtinSlot,
   //@ MapEntryType, vectorHash
   MapEntryType.prototype.cljs$core$IHash$_hash$arity$1$LKEY = builtinSlot(vectorHash);
   //@unit PersistentArrayMapValue.equivSlot effect: PersistentArrayMapValue when: equalPair,
-  //@ equalPairOf, keywordProgramEquiv, objectEquiv requires: builtinSlot, mapEquiv,
-  //@ PersistentArrayMapValue
+  //@ equalPairOf, keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ mapEquiv, PersistentArrayMapValue
   PersistentArrayMapValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(mapEquiv);
   //@unit PersistentArrayMapValue.hashSlot effect: PersistentArrayMapValue when: hash, hashOf
   //@ requires: mapHash, PersistentArrayMapValue
   PersistentArrayMapValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = mapHash;
   //@unit PersistentHashMapValue.equivSlot effect: PersistentHashMapValue when: equalPair,
-  //@ equalPairOf, keywordProgramEquiv, objectEquiv requires: builtinSlot, mapEquiv,
-  //@ PersistentHashMapValue
+  //@ equalPairOf, keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ mapEquiv, PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(mapEquiv);
   //@unit PersistentHashMapValue.hashSlot effect: PersistentHashMapValue when: hash, hashOf
   //@ requires: mapHash, PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = mapHash;
   //@unit treeMapConstructor.equivSlot effect: treeMapConstructor when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, mapEquiv, treeMapConstructor
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ mapEquiv, treeMapConstructor
   treeMapConstructor.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(mapEquiv);
   //@unit treeMapConstructor.hashSlot effect: treeMapConstructor when: hash, hashOf requires: mapHash,
   //@ treeMapConstructor
   treeMapConstructor.prototype.cljs$core$IHash$_hash$arity$1$LKEY = mapHash;
   //@unit PersistentHashSetValue.equivSlot effect: PersistentHashSetValue when: equalPair,
-  //@ equalPairOf, keywordProgramEquiv, objectEquiv requires: builtinSlot, classEquiv,
-  //@ PersistentHashSetValue
+  //@ equalPairOf, keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ classEquiv, PersistentHashSetValue
   PersistentHashSetValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit PersistentHashSetValue.hashSlot effect: PersistentHashSetValue when: hash, hashOf
   //@ requires: PersistentHashSetValue, setHash
   PersistentHashSetValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = setHash;
   //@unit treeSetConstructor.equivSlot effect: treeSetConstructor when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, classEquiv, treeSetConstructor
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ classEquiv, treeSetConstructor
   treeSetConstructor.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit treeSetConstructor.hashSlot effect: treeSetConstructor when: hash, hashOf requires: setHash,
   //@ treeSetConstructor
   treeSetConstructor.prototype.cljs$core$IHash$_hash$arity$1$LKEY = setHash;
   //@unit KeywordValue.equivSlot effect: KeywordValue when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, keywordEquiv, KeywordValue
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ keywordEquiv, KeywordValue
   KeywordValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(keywordEquiv);
   //@unit KeywordValue.hashSlot effect: KeywordValue when: hash, hashOf requires: KeywordValue,
   //@ namedHash
   KeywordValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = namedHash;
   //@unit SymbolValue.equivSlot effect: SymbolValue when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, symbolEquiv, SymbolValue
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ symbolEquiv, SymbolValue
   SymbolValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(symbolEquiv);
   //@unit SymbolValue.hashSlot effect: SymbolValue when: hash, hashOf requires: namedHash,
   //@ SymbolValue
   SymbolValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = namedHash;
   //@unit ListValue.equivSlot effect: ListValue when: equalPair, equalPairOf, keywordProgramEquiv,
-  //@ objectEquiv requires: builtinSlot, classEquiv, ListValue
+  //@ objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot, classEquiv, ListValue
   ListValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit ListValue.hashSlot effect: ListValue when: hash, hashOf requires: ListValue, seqHash
   ListValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = seqHash;
-  //@unit Cons.equivSlot effect: Cons when: equalPair, equalPairOf, keywordProgramEquiv, objectEquiv
-  //@ requires: builtinSlot, classEquiv, Cons
+  //@unit Cons.equivSlot effect: Cons when: equalPair, equalPairOf, keywordProgramEquiv,
+  //@ objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot, classEquiv, Cons
   Cons.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit Cons.hashSlot effect: Cons when: hash, hashOf requires: Cons, seqHash
   Cons.prototype.cljs$core$IHash$_hash$arity$1$LKEY = seqHash;
   //@unit LazySeq.equivSlot effect: LazySeq when: equalPair, equalPairOf, keywordProgramEquiv,
-  //@ objectEquiv requires: builtinSlot, classEquiv, LazySeq
+  //@ objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot, classEquiv, LazySeq
   LazySeq.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit LazySeq.hashSlot effect: LazySeq when: hash, hashOf requires: LazySeq, seqHash
   LazySeq.prototype.cljs$core$IHash$_hash$arity$1$LKEY = seqHash;
   //@unit IndexedSeqValue.equivSlot effect: IndexedSeqValue when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, classEquiv, IndexedSeqValue
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ classEquiv, IndexedSeqValue
   IndexedSeqValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit IndexedSeqValue.hashSlot effect: IndexedSeqValue when: hash, hashOf requires: IndexedSeqValue,
   //@ seqHash
   IndexedSeqValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = seqHash;
   //@unit ChunkedSeqValue.equivSlot effect: ChunkedSeqValue when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, ChunkedSeqValue, classEquiv
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ ChunkedSeqValue, classEquiv
   ChunkedSeqValue.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit ChunkedSeqValue.hashSlot effect: ChunkedSeqValue when: hash, hashOf requires: ChunkedSeqValue,
   //@ seqHash
   ChunkedSeqValue.prototype.cljs$core$IHash$_hash$arity$1$LKEY = seqHash;
   //@unit ChunkedCons.equivSlot effect: ChunkedCons when: equalPair, equalPairOf,
-  //@ keywordProgramEquiv, objectEquiv requires: builtinSlot, ChunkedCons, classEquiv
+  //@ keywordProgramEquiv, objectEquiv, PersistentArrayMapValue.dissocBatch requires: builtinSlot,
+  //@ ChunkedCons, classEquiv
   ChunkedCons.prototype.cljs$core$IEquiv$_equiv$arity$2$LKEY = builtinSlot(classEquiv);
   //@unit ChunkedCons.hashSlot effect: ChunkedCons when: hash, hashOf requires: ChunkedCons, seqHash
   ChunkedCons.prototype.cljs$core$IHash$_hash$arity$1$LKEY = seqHash;
