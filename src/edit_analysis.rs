@@ -56,7 +56,7 @@ pub struct Edit {
 
 /// Uses through immutable aliases. A local read that only forwards into a
 /// let counts in LocalFacts, with its eventual uses counted here instead.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Uses {
     pub count: usize,
     pub captured: bool,
@@ -146,6 +146,8 @@ enum Role {
     Bind,
     Receiver(ExprId),
     Store,
+    /// Includes opaque calls that may return or retain an argument, such
+    /// as a lookup's default or a sequence's receiver.
     Observe,
 }
 
@@ -1109,6 +1111,48 @@ mod tests {
                 assert!(reader.effect_epoch > first.effect_epoch, "{source}");
                 assert!(!edit.can_delay, "{source}");
             }
+        }
+    }
+
+    #[test]
+    fn escaping_lookup_arguments_and_views_are_opaque_call_uses() {
+        let opaque = binding("(let [m (assoc nil :a 1)] (js/observe m))", "m").uses;
+        assert_eq!(opaque.count, 1);
+        assert_eq!(opaque.sole_receiver(), None);
+
+        let replace = "(set! cljs.core/get (fn [m k] (js/observe m k)))";
+        let eval = "(js/eval js/code)";
+        for (setup, call, index) in [
+            ("", "(get nil :missing a)", 2),
+            ("", "(get-in nil [:missing] a)", 2),
+            ("", "(nth [] 0 a)", 2),
+            ("", "(seq a)", 0),
+            ("", "(keys a)", 0),
+            ("", "(vals a)", 0),
+            ("", "(rest a)", 0),
+            ("", "(next a)", 0),
+            ("", "(find a :a)", 0),
+            (replace, "(get a :a)", 0),
+            (replace, "(get nil a)", 1),
+            (eval, "(get a :a)", 0),
+            (eval, "(get nil a)", 1),
+        ] {
+            let source = format!("{setup} (let [m (assoc nil :a 1) a m r {call}] r)");
+            let (program, inference) = analyze_source(&source);
+            if setup == replace {
+                assert!(inference.facts().replaced(CoreFnId::Get), "{source}");
+            } else if setup == eval {
+                assert!(inference.facts().has_dynamic_eval(), "{source}");
+            }
+            let analysis = EditAnalysis::new(&program, &inference);
+            let ExprKind::Call { args, .. } = &program.exprs[init(&program, "r").0].kind else {
+                panic!("expected a call in {source}");
+            };
+            for id in [args[index], init(&program, "a"), init(&program, "m")] {
+                assert_eq!(analysis.get(id).uses, opaque, "{source}");
+            }
+            let edit = analysis.get(init(&program, "m")).edit.unwrap();
+            assert!(!edit.unobserved && !edit.can_delay, "{source}");
         }
     }
 
