@@ -9135,28 +9135,25 @@
   // The compiler rules out callbacks and observable intermediate receivers.
   // The input's backing array and trie nodes may still be shared.
   function assocKeywords(m) {
-    let i = 1;
-    if (m == null || m.cljs$lang$kind$$LKEY === 28) {
-      const arr = m == null ? [] : m.arr$LKEY.slice();
-      for (; i < arguments.length; i += 2) {
-        const key = arguments[i], item = arguments[i + 1], index = arrayIndex(arr, key);
-        if (index >= 0) arr[index + 1] = item;
-        else if (arr.length < 16) arr.push(key, item);
-        else {
-          m = arrayMapPromote(new ArrayMapCell(arr.length >> 1, arr), arr, key, item);
-          i += 2;
-          break;
-        }
+    if (m != null && m.cljs$lang$kind$$LKEY === 29) return assocKeywordTrie(m, arguments, 1);
+    const arr = m == null ? [] : m.arr$LKEY.slice();
+    for (let i = 1; i < arguments.length; i += 2) {
+      const key = arguments[i], item = arguments[i + 1], index = arrayIndex(arr, key);
+      if (index >= 0) arr[index + 1] = item;
+      else if (arr.length < 16) arr.push(key, item);
+      else {
+        const promoted = arrayMapPromote(new ArrayMapCell(arr.length >> 1, arr), arr, key, item);
+        return i + 2 === arguments.length ? promoted : assocKeywordTrie(promoted, arguments, i + 2);
       }
-      if (i === arguments.length && m?.cljs$lang$kind$$LKEY !== 29)
-        return new ArrayMapCell(arr.length >> 1, arr);
-      if (i === arguments.length) return m;
     }
+    return new ArrayMapCell(arr.length >> 1, arr);
+  }
+  function assocKeywordTrie(m, args, i) {
     const edit = {persistent: true};
     let root = m.root$LKEY, n = m.cnt$LKEY;
-    for (; i < arguments.length; i += 2) {
+    for (; i < args.length; i += 2) {
       const result = {};
-      root = hashMapAssocRoot(root, arguments[i], arguments[i + 1], edit, result);
+      root = hashMapAssocRoot(root, args[i], args[i + 1], edit, result);
       n += !result.old;
     }
     return new HashMapCell(n, root, m.nil$LKEY, null);
