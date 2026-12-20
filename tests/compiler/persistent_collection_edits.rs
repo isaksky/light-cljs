@@ -5442,6 +5442,26 @@ fn keyword_assoc_keeps_original_calls_on_uncertain_receivers_and_operands() {
 }
 
 #[test]
+fn keyword_assoc_preserves_value_equality_in_a_hamt_collision() {
+    // Aa and BB have the same namespace hash. Replacing :Aa/x can ask
+    // the retained value for equality, even with ordinary keyword keys.
+    let source = r#"
+(def log (array))
+(deftype Old []
+  IEquiv (-equiv [_ _] (.push log "equiv") true))
+(defn edit [v]
+  (let [m (-> {:Aa/x v :BB/x 0 :a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7}
+              (assoc :Aa/x 42)
+              (assoc :j (do (.push log "next") 10)))]
+    (js/console.log (= (hash :Aa/x) (hash :BB/x)) (identical? v (:Aa/x m)) (.join log ","))))
+(edit (Old.))
+"#;
+    let js = keyword_assoc_js(source);
+    assert!(!js.contains("assocKeywords"));
+    assert_eq!(execute(&js).trim(), "true true equiv,next");
+}
+
+#[test]
 fn keyword_assoc_observable_dispatch_precedes_later_operands() {
     for (body, expected) in [
         (
