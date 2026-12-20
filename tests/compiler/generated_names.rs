@@ -7,7 +7,7 @@ use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, analyzer::AnalysisOptions,
     compiler::analyze_namespace_entry, prepare_application, source_map::SourceMapping,
 };
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 
 /// Every allocator: syntax-quote gensyms read in a macro namespace and in
 /// the entry, the compile-time runtime's `gensym` in a macro, a core macro
@@ -70,10 +70,7 @@ fn compile(entry: &str, root: &TempDir) -> (String, SourceMapping) {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--input-type=commonjs", "-e", js])
-        .output()
-        .unwrap();
+    let output = crate::node::run(&["--input-type=commonjs", "-"], js).unwrap();
     assert!(
         output.status.success(),
         "{}",
