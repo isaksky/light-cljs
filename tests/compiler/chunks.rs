@@ -3321,7 +3321,8 @@ fn terse_chunks_write_their_runtime_units_at_module_level() {
     // direct `seq`/`LazySeq` fast paths (150,385), and light-cljs-1122
     // own-field `first`/`rest`/`next` paths for `Cons`, `ChunkedCons`,
     // `LazySeq`, `IndexedSeq`, and `ChunkedSeq` (154,682), and light-cljs-1268
-    // guarded vector appends in the shared chunk (157,293 total).
+    // guarded vector appends in the shared chunk (157,293 total), and
+    // light-cljs-1266 array-map batch assoc (158,956 total).
     assert!(
         total + 1_000
             <= 73_207
@@ -3356,7 +3357,8 @@ fn terse_chunks_write_their_runtime_units_at_module_level() {
                 + 2_000
                 + 2_000
                 + 5_000
-                + 1_000,
+                + 1_000
+                + 1_663,
         "{total} bytes\n{listing}"
     );
     // Startup's `lazy$` is 242 bytes since light-cljs-353 (687 before).
