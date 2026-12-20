@@ -3,7 +3,6 @@ use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
 #[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
-use std::process::Command;
 
 fn both(source: &str, expected: &str, macro_phase: bool) {
     let root = TempDir::new("residual-completion");
@@ -39,10 +38,7 @@ fn both(source: &str, expected: &str, macro_phase: bool) {
             "embedded engine macro_phase={macro_phase}: {source}"
         );
     }
-    let output = Command::new("node")
-        .args(["-e", &format!("console.log({javascript});")])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&format!("console.log({javascript});")).unwrap();
     assert!(
         output.status.success(),
         "{}",

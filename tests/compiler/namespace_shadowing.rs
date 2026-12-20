@@ -3,7 +3,7 @@ use crate::temp_dir::TempDir;
 #[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, compile_namespace_with_macros};
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 struct Sources(TempDir);
 impl Sources {
@@ -35,10 +35,7 @@ fn both(js: &str, expected: &str) {
             expected
         );
     }
-    let output = Command::new("node")
-        .args(["-e", &format!("console.log({js});")])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&format!("console.log({js});")).unwrap();
     assert!(
         output.status.success(),
         "{}",

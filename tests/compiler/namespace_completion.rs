@@ -1,7 +1,7 @@
 //! Namespace operations execute source programs; reflection returns actual Vars.
 use crate::temp_dir::TempDir;
 use light_cljs::{MacroHost, compile_namespace, compile_namespace_with_macros};
-use std::{fs, process::Command};
+use std::fs;
 struct Sources(TempDir);
 impl Sources {
     fn new() -> Self {
@@ -18,10 +18,7 @@ impl Sources {
         Self::check(&js);
     }
     fn check(js: &str) {
-        let output = Command::new("node")
-            .args(["-e", &format!("console.log({js});")])
-            .output()
-            .unwrap();
+        let output = crate::node::eval(&format!("console.log({js});")).unwrap();
         assert!(
             output.status.success(),
             "{}",

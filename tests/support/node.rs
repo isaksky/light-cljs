@@ -16,7 +16,8 @@ pub fn print(program: &str) -> std::io::Result<Output> {
     )
 }
 
-fn run(args: &[&str], program: &str) -> std::io::Result<Output> {
+/// Pass `program` through stdin. Use `-` after any Node flags to execute it.
+pub fn run(args: &[&str], program: &str) -> std::io::Result<Output> {
     let mut child = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
         .args(args)
         .stdin(Stdio::piped())

@@ -41,6 +41,11 @@ mod reload_fixtures;
 #[allow(dead_code)]
 mod temp_dir;
 
+// Run Node on a program sent through stdin, avoiding argv/stack size limits.
+#[path = "../support/node.rs"]
+#[allow(dead_code)]
+mod node;
+
 // Runtime resolution of optional upstream checkouts under gitignored `research/`.
 #[path = "../support/research.rs"]
 #[allow(dead_code)]

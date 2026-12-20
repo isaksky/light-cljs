@@ -4,7 +4,6 @@ use light_cljs::evaluator::RUNTIME_SOURCE;
 #[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn program(source: &str) -> light_cljs::Program {
     let mut host = MacroHost::new();
@@ -25,7 +24,7 @@ fn both(source: &str, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let out = crate::node::eval(&script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -115,10 +114,7 @@ fn state_and_captures_survive_collection_and_failed_reentrant_completion() {
         );
     }
     let script = format!("const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr({js}));");
-    let out = Command::new("node")
-        .args(["--expose-gc", "-e", &script])
-        .output()
-        .unwrap();
+    let out = crate::node::run(&["--expose-gc", "-"], &script).unwrap();
     assert!(
         out.status.success(),
         "{}",
