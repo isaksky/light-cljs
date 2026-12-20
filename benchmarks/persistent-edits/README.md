@@ -4,7 +4,7 @@ Repeatable Node benchmarks for persistent collection edit chains (short and long
 against handwritten variadics, transients, and `shadow-cljs` (`light-cljs-1264`,
 `collection-edit-fusion` group).
 
-One portable ClojureScript source, `src/persistent_edits/main.cljs`, defines 57
+One portable ClojureScript source, `src/persistent_edits/main.cljs`, defines 68
 cases across:
 - **Array maps (`<= 8` entries):** 3-step and 6-step `assoc` chains, 6->10 key
   promotion, 3-key `dissoc`, mixed `assoc`/`dissoc`/`update` (rotating input
@@ -13,7 +13,8 @@ cases across:
   for the rotating input and four increments on a private literal alongside
   equivalent variadic and transient edits. Use `--cases amap-scalar` for
   one to eight numeric edits and the five-pair chain, transient, metadata
-  and string controls.
+  and string controls. Use `--cases amap-remove` for one to six numeric
+  removals, misses, metadata, strings, a chain and transients.
 - **Persistent HAMTs (64 keys):** 3-pair and 8-pair `assoc`, 4-key `dissoc`,
   and mixed `assoc`/`dissoc`/`update`.
 - **Nested maps:** sibling `assoc-in` paths on rotating inputs, an inline
@@ -697,3 +698,146 @@ The no-match benchmark found no systematic regression in nine series.
 At 8,192, cold, warm and incremental medians were 429.2, 25.7 and
 293.0 ms (IQR 4.5, 3.0 and 4.6 ms), changes of +0.5%, −0.4% and −1.2%.
 Peak RSS changed by −1.2%, −0.2% and −0.1% respectively.
+
+## Variadic array-map dissoc (light-cljs-1267)
+
+Compare `79b7919d9` with `e27a1c084` on a virtual Apple M3 Ultra
+(24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1, V8 14.6, babashka 1.13.230).
+Build each with `cargo build --locked --release`, save the binaries as
+`$BASE` and `$NEW`, and run both against the newer 68-case fixture.
+
+```sh
+cases=amap-remove,amap-dissoc-3,hamt-dissoc-4-variadic
+JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=3 bb benchmarks/persistent-edits/run.bb \
+  --light "$BASE" --light-commit 79b7919d9 --cases "$cases" --runs 3 --rounds 5 \
+  --startup-runs 7 --out target/before
+cp -R benchmarks/persistent-edits/out/light benchmarks/persistent-edits/out/light-base
+bb benchmarks/persistent-edits/run.bb --light "$NEW" --light-commit e27a1c084 \
+  --cases "$cases" --runs 3 --rounds 5 --startup-runs 7 --skip-shadow \
+  --baseline target/before.edn --out target/after
+```
+
+### Removal cutoff
+
+To probe smaller maps, evaluate each runtime in Node with the lines
+starting `hostExt.p0 = hostExt.p1 = -1;` removed, as in a slice without
+escaped protocol dispatchers. Rotate four array maps with integer keys
+from zero and values equal to key plus rotation index. In a fixed-arity
+call remove prefixes of `1 2 3 0 4 5`, summing result counts. Sweep one
+to six keys in that order on maps of one through six and eight entries.
+Use three warmups and seven samples of 50,000 calls per case. Alternate
+revisions over three processes each, reversing order on the second pass.
+For the trial allow two keys by testing only the second key in
+`dissocOf` and drop the minimum remaining length check. All probes use
+numeric keys.
+
+Median ns/op for removing three keys, with ranges for the final build,
+were as follows.
+
+| Entries | Base | Trial | Final |
+| ---: | ---: | ---: | ---: |
+| 1 | 46.2 | 68.9 | 54.5 (54.3–54.5) |
+| 2 | 56.1 | 74.4 | 58.0 (57.3–58.5) |
+| 3 | 72.8 | 82.1 | 74.3 (74.3–74.5) |
+| 4 | 93.3 | 92.5 | 94.4 (92.8–94.6) |
+| 5 | 107.9 | 98.5 | 100.5 (100.0–102.7) |
+| 6 | 125.2 | 108.3 | 109.5 (107.5–111.6) |
+| 8 | 152.7 | 125.2 | 125.0 (121.8–125.9) |
+
+Two keys still lost on eight entries (112.7 vs 111.1 ns), so batching
+starts at three keys. After the first removal the runtime checks for at
+least three remaining entries or metadata. Four-entry inputs broke even
+at three keys and improved from 118.7 to 107.7 ns at six keys. Smaller
+untagged maps still pay for entering the helper. The one-entry row is all
+misses, including the first key, which has to check for a custom slice.
+
+Repeat just three and six keys on one through four and eight entries
+with metadata `true` on each input. Even at one entry, preserving
+metadata once cut three removals from 307.9 (301.8–312.2) to 159.8
+(156.9–161.4) ns. At eight entries the same call fell from 427.7
+(427.0–461.4) to 220.8 (218.5–222.2) ns.
+
+The first implementation extracted the filter from the single-key
+operation. In five isolated processes per build the three-keyword chain
+slowed from 128.8 to 142.8 ns. Keeping the loop inline lets the batch
+request the retained pairs after reading the source array once.
+
+### Release results
+
+For the light-cljs columns, repeat `node run-light.mjs time 7 5 CASES 1`
+from the benchmark directory. Use the exact names in the table, joined
+with commas. Alternate `PERSISTENT_EDITS_LIGHT_OUT` between `out/light-base`
+and `out/light` for seven rounds, reversing order each round. Values
+are median ns/op (min–max). The shadow-cljs 3.5.3 column and allocation
+estimates come from the three-run commands above. B/op compares the
+two light-cljs builds in separate processes with a 64 MiB semi-space.
+
+| Case | Base | Batch | shadow-cljs | B/op |
+| --- | ---: | ---: | ---: | ---: |
+| amap-remove-1 | 79.2 (75.9–85.1) | 76.9 (76.8–80.8) | 145.2 | 253 → 248 |
+| amap-remove-2 | 140.1 (138.0–141.5) | 141.4 (140.3–142.7) | 273.3 | 768 → 768 |
+| amap-remove-3 | 193.0 (190.3–199.4) | 143.9 (141.3–147.6) | 388.1 | 824 → 648 |
+| amap-remove-4 | 225.0 (223.1–225.8) | 154.8 (150.8–156.3) | 516.0 | 1080 → 576 |
+| amap-remove-5 | 262.6 (261.0–266.2) | 161.5 (159.2–163.0) | 564.4 | 1240 → 584 |
+| amap-remove-6 | 297.1 (295.4–299.7) | 163.6 (161.1–166.5) | 633.1 | 1488 → 488 |
+| amap-remove-6-chain | 310.3 (294.2–311.8) | 297.4 (293.8–312.6) | 547.2 | 1488 → 1488 |
+| amap-remove-6-transient | 211.4 (204.9–213.2) | 211.6 (204.3–218.1) | 120.5 | 939 → 990 |
+| amap-remove-6-misses | 116.9 (116.0–120.7) | 114.5 (111.9–115.1) | 194.1 | 1344 → 424 |
+| amap-remove-6-tagged | 906.1 (896.2–918.5) | 253.4 (248.9–257.7) | 622.6 | 2430 → 642 |
+| amap-remove-6-string | 451.1 (443.5–453.2) | 250.6 (249.6–254.9) | 737.8 | 2046 → 590 |
+| amap-dissoc-3-chain | 182.1 (179.2–183.8) | 181.3 (179.3–184.8) | 263.7 | 696 → 696 |
+| amap-dissoc-3-variadic | 189.4 (187.0–191.9) | 183.0 (181.8–187.1) | 287.7 | 695 → 696 |
+| amap-dissoc-3-transient | 155.3 (154.3–157.8) | 155.8 (154.6–157.6) | 94.5 | 567 → 552 |
+| hamt-dissoc-4-variadic | 325.9 (316.6–334.0) | 345.1 (338.0–359.7) | 370.0 | 3681 → 3679 |
+
+All checksums agreed. Six numeric removals took 45% less time and the
+allocation proxy fell 67%. On these hits the instrumented profile counted
+two array-map cells, down from six. The first cell must exist before
+metadata access. When the count changes, a second cell wraps the same
+private array. The runtime test counts distinct backing arrays, freezes
+the original and checks that eligible calls use one fresh array. Six
+misses built one cell and took no slices, down from six of each.
+
+The HAMT control took 5.9% longer in the mix. Running only that case
+in seven alternating processes per build with `time 7 7
+hamt-dissoc-4-variadic 1` gave 304.7 (299.1–316.9) vs 301.9
+(300.2–305.2) ns. The slowdown did not repeat in isolation. Across
+seven fresh processes per build, median startup was 57.5 (56.2–171.0)
+vs 57.6 (55.5–59.1) ms. The baseline had one long startup.
+
+### Removal size and compile costs
+
+Repeat the [HAMT size commands](#size-and-build-time), including
+`--jobs 1 --no-cache --stats` and seed 42. Both generated projects
+printed the same checksums across builds, 183853 and 484264. The
+no-edits canary was byte-identical. Only two advanced size fixtures
+exceeded their ceilings. The readable runtime grew by 4,032 bytes.
+
+| Project | Base gzip | Change | Base Brotli | Change |
+| --- | ---: | ---: | ---: | ---: |
+| No edits | 5,362 | 0 | 4,831 | 0 |
+| Persistent edits | 36,642 | +470 | 31,981 | +424 |
+| Generated 50k | 266,988 | +430 | 199,684 | +513 |
+| Generated 200k | 874,906 | +440 | 608,893 | +919 |
+| Penpot port | 2,113,865 | +497 | 1,606,511 | −150 |
+| Three large apps | 3,255,759 | +1,367 | 2,415,088 | +1,282 |
+
+The three large apps grew by 0.04% gzip and 0.05% Brotli combined.
+Since the pre-HAMT baseline `671a18633` the increases total 7,061
+gzip bytes (0.22%) and 6,814 Brotli bytes (0.28%).
+
+Four more cold 200k builds per revision (ABBA twice) reproduced each
+bundle byte for byte. Median wall time was 5,440 (5,375–5,501) vs 5,395
+(5,381–5,411) ms. Application preparation took 775 (752–799) vs 776
+(760–829) ms, with peak RSS of 934 (908–943) vs 932 (917–936) MB.
+No compiler pass changed.
+
+```sh
+bb benchmarks/edit-analysis/run.bb --baseline-bin "$BASE" --light "$NEW" \
+  --shapes large-no-match --sizes 2048,4096,8192 --runs 5 --jobs 1 --out target/nomatch
+```
+
+The no-match benchmark found no systematic regressions in nine series.
+At 8,192 the cold, warm and incremental medians were 416.4, 24.6 and
+271.5 ms (IQR 6.3, 0.3 and 5.4 ms), changes of −0.3%, +0.4% and
++0.9%. Peak RSS at that size changed by at most 0.3%.
