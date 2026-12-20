@@ -3801,8 +3801,9 @@
         return kindHooks.assocHashMapBatch.run(arguments);
       // Four scalar keys after the first pair amortize the dispatch checks.
       if (arity >= 10 && (kind === 28 || value == null) && slotFirst.on &&
-          kindHooks.assocArrayMapBatch?.eligible(arguments[3], arguments[5], arguments[7], arguments[9]))
-        return kindHooks.assocArrayMapBatch.run.apply(null, arguments);
+          arrayMapScalar(arguments[3]) && arrayMapScalar(arguments[5]) &&
+          arrayMapScalar(arguments[7]) && arrayMapScalar(arguments[9]))
+        return kindHooks.assocArrayMapBatch.apply(null, arguments);
       if (kind <= 3 && !(value.v$LKEY !== undefined && value.slots$LKEY) && !protocolHooks.builtin?.(value, methodKeys[1], 3))
         return kindHooks.assocVector(value, value, key, item, Array.prototype.slice.call(arguments, 3));
       let result = assoc(value, key, item);
@@ -3814,6 +3815,8 @@
     if (own) return own.call(value, value, key, item);
     return unsupported("assoc");
   }
+  // The searches in arrayIndexOf that cannot invoke user equality.
+  function arrayMapScalar(k) { return k == null || typeof k === "string" || typeof k === "number"; }
   //@unit assocPath requires: assoc, copyEntries, holdsVector, isArrayMap, isHashMap, isTreeMap,
   //@ kindHooks, maps, methodKeys, missing, protocolHooks, putCollectionEntry, unsupported,
   //@ updatedMap, vectorStore
@@ -3857,7 +3860,8 @@
     return kindHooks.assocVector(value, original, key, item, pairs);
   }
   //@unit SubvecValue.assoc effect: SubvecValue when: assoc, assocOf, assocPath, assocSite,
-  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: assoc, kindHooks, meta, outOfBounds, SubvecValue
+  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: assoc,
+  //@ kindHooks, meta, outOfBounds, SubvecValue
   // See `SubvecValue.conj`.
   kindHooks.assocSubvec = (value, key, item, pairs) => {
     const slots = value?.slots$LKEY;
@@ -6735,8 +6739,8 @@
     return conjRest(new VectorCell(meta, cnt + 1, shift, root, a, null), args);
   })(VectorCell.prototype);
   //@unit PersistentVectorValue.assoc effect: PersistentVectorValue when: assoc, assocOf, assocSite,
-  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, makeVector, outOfBounds,
-  //@ PersistentVectorValue, vectorAssoc, vectorConj, preservedMeta
+  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: builtinSlot,
+  //@ makeVector, outOfBounds, PersistentVectorValue, preservedMeta, vectorAssoc, vectorConj
   PersistentVectorValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) {
     if (typeof key !== "number") throw new Error("Vector key must be a number");
     if (key >= 0 && key < self.cnt$LKEY) return makeVector(null, vectorAssoc(self, key, item, preservedMeta(self)));
@@ -6810,9 +6814,8 @@
     return makeVector(null, vectorPop(self, preservedMeta(self)));
   });
   //@unit SubvecValue.assocSlot effect: SubvecValue when: assoc, assocOf, assocSite,
-  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, kindHooks, makeVector, outOfBounds,
-  //@ SubvecValue, vectorAssoc,
-  //@ vectorConj, preservedMeta
+  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: builtinSlot,
+  //@ kindHooks, makeVector, outOfBounds, preservedMeta, SubvecValue, vectorAssoc, vectorConj
   SubvecValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) {
     if (self.slots$LKEY) return kindHooks.assocSubvec(self, key, item, []);
     if (typeof key !== "number") throw new Error("Vector key must be a number");
@@ -6886,8 +6889,8 @@
   //@ vectorPopSlot
   MapEntryType.prototype.cljs$core$IStack$_pop$arity$1$LKEY = vectorPopSlot;
   //@unit MapEntryType.assocSlot effect: MapEntryType when: assoc, assocOf, assocSite,
-  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: builtinSlot, makeVector, MapEntryType, outOfBounds,
-  //@ vectorAssoc, vectorConj, preservedMeta
+  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: builtinSlot,
+  //@ makeVector, MapEntryType, outOfBounds, preservedMeta, vectorAssoc, vectorConj
   MapEntryType.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = builtinSlot(function (self, key, item) {
     if (typeof key !== "number") throw new Error("Vector key must be a number");
     if (key >= 0 && key < 2) return makeVector(null, vectorAssoc(self, key, item, preservedMeta(self)));
@@ -7380,19 +7383,18 @@
   //@unit arrayMapAssocSlot requires: arrayMapAssoc, builtinSlot
   const arrayMapAssocSlot = builtinSlot(function (self, key, item) { return arrayMapAssoc(self, key, item); });
   //@unit PersistentArrayMapValue.assocSlot effect: PersistentArrayMapValue when: assoc, assocOf,
-  //@ assocSite, PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: arrayMapAssoc, arrayMapAssocSlot, kindHooks,
-  //@ PersistentArrayMapValue
+  //@ assocSite, PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: arrayMapAssoc,
+  //@ arrayMapAssocSlot, kindHooks, PersistentArrayMapValue
   PersistentArrayMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = arrayMapAssocSlot;
   // The operation's own path of an array map (`assoc`, light-cljs-1036).
   kindHooks.assocArrayMap = arrayMapAssoc;
-  //@unit PersistentArrayMapValue.assocBatch effect: PersistentArrayMapValue when: assocOf
-  //@ requires: arrayIndex, arrayIndexOf, arrayMapAssocSlot, ArrayMapCell, arrayMapPromote, assoc,
+  //@unit PersistentArrayMapValue.assocBatch effect: PersistentArrayMapValue when: assocOf requires: arrayIndex,
+  //@ arrayIndexOf, arrayMapAssocSlot, ArrayMapCell, arrayMapPromote, arrayMapScalar, assoc,
   //@ assocOf, batchMeta, batchSlot, fnCall, hostExt, kindHooks, mapAssocEntries, mapPrototype,
   //@ preservedMeta, setMeta, slotFirst
   // Only the first edit can call user code. Stop before the next equality
   // callback or promotion and dispatch that pair and the rest normally.
   kindHooks.assocArrayMapBatch = (p => {
-    const scalar = k => k == null || typeof k === "string" || typeof k === "number";
     const plain = () => ArrayMapCell.prototype === p && Object.getPrototypeOf(p) === mapPrototype &&
       !("cnt$LKEY" in p || "arr$LKEY" in p || "slots$LKEY" in p || "meta$LKEY" in p);
     // A custom species may publish the slice. Let slice handle it, without
@@ -7403,7 +7405,7 @@
         has(_, k) { return k in arr; }
       }));
     }
-    function run(self, key, item) {
+    return function (self, key, item) {
       let built, i = 3;
       batch: {
         let copy, fresh = true;
@@ -7446,7 +7448,7 @@
             batchSlot(p, "cljs$core$IAssociative$_assoc$arity$3$LKEY", arrayMapAssocSlot) && batchMeta(p)) {
           for (; i < arguments.length; i += 2) {
             const k = arguments[i], v = i + 1 < arguments.length ? arguments[i + 1] : null;
-            if (i > 9 && !scalar(k)) break;
+            if (i > 9 && !arrayMapScalar(k)) break;
             const index = arrayIndexOf(copy, k, 0, copy.length);
             if (index >= 0) copy[index + 1] = v;
             else if (copy.length >= 16) break;
@@ -7459,8 +7461,7 @@
       }
       for (; i < arguments.length; i += 2) built = assoc(built, arguments[i], i + 1 < arguments.length ? arguments[i + 1] : null);
       return built;
-    }
-    return {eligible: (a, b, c, d) => scalar(a) && scalar(b) && scalar(c) && scalar(d), run};
+    };
   })(ArrayMapCell.prototype);
   //@unit hashMapAssocBatch requires: assoc, assocOf, batchMeta, batchSlot, fnCall,
   //@ hashMapAssocRoot, hashMapAssocSlot, HashMapCell, hashMapNilEntry, hostExt, mapPrototype,
@@ -7536,8 +7537,8 @@
   //@unit hashMapAssocSlot requires: builtinSlot, hashMapAssoc
   const hashMapAssocSlot = builtinSlot(function (self, key, item) { return hashMapAssoc(self, key, item); });
   //@unit PersistentHashMapValue.assocSlot effect: PersistentHashMapValue when: assoc, assocOf,
-  //@ assocSite, PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: hashMapAssoc, hashMapAssocSlot,
-  //@ kindHooks, PersistentHashMapValue
+  //@ assocSite, PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: hashMapAssoc,
+  //@ hashMapAssocSlot, kindHooks, PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = hashMapAssocSlot;
   kindHooks.assocHashMap = hashMapAssoc;
   //@unit PersistentHashMapValue.assocBatch effect: PersistentHashMapValue when: assocOf requires: hashMapAssocBatch,
@@ -7549,8 +7550,8 @@
   // nor the map entry has an overridden slot.
   const treeMapAssocSlot = builtinSlot(function (self, key, item) { return treeMapAssoc(self, key, item); });
   //@unit treeMapConstructor.assocSlot effect: treeMapConstructor when: assoc, assocOf, assocSite,
-  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: kindHooks, treeMapAssoc, treeMapAssocSlot,
-  //@ treeMapConstructor
+  //@ PersistentArrayMapValue.assocBatch, hashMapAssocBatch, treeMapConjSlot requires: kindHooks,
+  //@ treeMapAssoc, treeMapAssocSlot, treeMapConstructor
   treeMapConstructor.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = treeMapAssocSlot;
   kindHooks.assocTreeMap = treeMapAssoc;
   //@unit PersistentArrayMapValue.dissocSlot effect: PersistentArrayMapValue when: dissoc, dissocOf,
