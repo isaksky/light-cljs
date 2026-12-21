@@ -159,3 +159,5 @@ jobs:
       - run: bb --version
       - run: bb playground/build.bb build
       - run: bb playground/build.bb check
+      - run: bb scripter/build.bb build
+      - run: bb scripter/build.bb check
