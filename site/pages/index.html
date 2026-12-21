@@ -15,22 +15,39 @@
   <figcaption>The bars show release builds in real time for a generated 200,000-line project. Medians of five runs per compiler, each in a fresh process on a shared machine, November 2026. <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#five-round-baseline-at-627b9ed5-unreserved-machine-november-13-2026">How we measured</a></figcaption>
 </figure>
 
+<section id="try-it">
+  <h2>Try it in your browser</h2>
+  <p class="interactive">Change <code>"world"</code> and select <strong>Run</strong>. The <strong>JavaScript</strong> tab shows the optimized output.</p>
+  <pre data-example="Hello, world!">(ns hello)
+
+(def doomed? false)
+
+(defmacro unless [condition form]
+  `(when (not ~condition) ~form))
+
+(defn greet [name]
+  (str "Hello, " name "!"))
+
+(unless doomed?
+  (greet "world"))</pre>
+</section>
+
 <section id="performance">
-  <h2>Why do release builds take so long?</h2>
+  <h2>The release build bottleneck</h2>
   <p>Your browser can reload an edit in a fraction of a second. Push the same change and you may wait minutes for CI to build a release.</p>
-  <p>Would keeping the JVM running close the gap? We tried it. On this project, shadow-cljs took 28 to 33 seconds per release after the first. Peak memory on the clean build was 1.04 GB for light-cljs, compared with <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#shadow-cljss-maximum-heap-swept-unreserved-machine-november-14-2026">2.28 GB for shadow-cljs</a> at its smallest adequate heap (4.16 GB at its 8 GB default).</p>
+  <p>Would keeping the JVM running close the gap? We tried it. On the 200,000-line benchmark, shadow-cljs took 28 to 33 seconds per release after the first. Peak memory on the clean build was 1.04 GB for light-cljs, compared with <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#shadow-cljss-maximum-heap-swept-unreserved-machine-november-14-2026">2.28 GB for shadow-cljs</a> at its smallest adequate heap (4.16 GB at its 8 GB default).</p>
   <p>We want fast builds even with an empty cache. light-cljs starts as a single executable and expands common macros like <code>when</code> without calling the JavaScript engine. On repeat builds, it can <a href="performance/#cache">skip that work entirely</a> for unchanged namespaces.</p>
 </section>
 
 <section id="dependencies">
-  <h2>What does a dependency cost?</h2>
+  <h2>The cost of the toolchain</h2>
   <p>ClojureScript builds on large pieces of software built by others: the JVM to run Clojure and macros, Google’s Closure Compiler to optimize JavaScript, and the Closure Library (<code>goog.*</code>) for utilities. You get a lot “for free.”</p>
   <p>Free for whom? To compile a frontend, your team has to install and maintain a JDK, Clojure tooling, and Node on every laptop and CI server. Even when a JDK security advisory hits a component your build never touches, someone still has to explain why it doesn’t apply or roll out an update.</p>
   <p>light-cljs builds your app as a single executable without Java, Closure Compiler, or the Closure Library. We maintain the optimizer ourselves. We do depend on V8 to run your macros, and we ship V8 updates with compiler releases.</p>
 </section>
 
 <section id="complexity">
-  <h2>How much do you need to know about the compiler?</h2>
+  <h2>Fewer release-only surprises</h2>
   <p>A <a href="https://clojureverse.org/t/shadow-cljs-error-only-on-release-version-using-promises/9604">Puppeteer user</a> could open a page in development. The same call failed in the release. We reproduced the failure with this function.</p>
   <div class="sample">
     <pre class="cljs">(defn open-page [browser]
@@ -65,21 +82,4 @@
     <li><strong>In-browser compiler</strong> via the <a href="playground/">WebAssembly playground</a></li>
   </ul>
   <p>light-cljs is pre-1.0 and intentionally omits the JVM and <code>goog.*</code>. Read <a href="https://github.com/isaksky/light-cljs/blob/master/docs/rationale.md">Why light-cljs exists</a> for the full rationale, and check <a href="differences/">Differences from ClojureScript</a> before porting an existing project.</p>
-</section>
-
-<section id="try-it">
-  <h2>Try it in your browser</h2>
-  <p class="interactive">Change <code>"world"</code> and select <strong>Run</strong>. The <strong>JavaScript</strong> tab shows the optimized output.</p>
-  <pre data-example="Hello, world!">(ns hello)
-
-(def doomed? false)
-
-(defmacro unless [condition form]
-  `(when (not ~condition) ~form))
-
-(defn greet [name]
-  (str "Hello, " name "!"))
-
-(unless doomed?
-  (greet "world"))</pre>
 </section>

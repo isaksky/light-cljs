@@ -1,29 +1,29 @@
 <p>A clean build starts a single executable. A repeat build can skip macro expansion, optimization, and even JavaScript generation. A running watch keeps the analyzed program in memory.</p>
 
 <section id="clean">
-  <h2>What happens on a clean build?</h2>
-  <p>The compiler can read your first source file without starting a JVM or loading compiler code from a classpath.</p>
+  <h2>Cold-start builds without a JVM</h2>
+  <p>On a cold build, shadow-cljs starts a JVM, loads the ClojureScript compiler, and hands the output to Google Closure Compiler. light-cljs starts as a single executable and reads your first source file directly.</p>
   <p>The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/lexer.md">tokenizer</a> records the start and end of each token in the source text. For a symbol such as <code>app.core/greet</code>, the parser keeps those offsets. It does not allocate another string for the name. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/parser.md">parser</a> reads one token ahead, so it never stores a list of all the tokens in the file.</p>
   <p>The compiler can expand common macros such as <code>when</code>, <code>cond</code>, and <code>-&gt;</code> without calling V8. That saves the work of converting each form to a JavaScript value and converting the result back. Your own macros run as JavaScript in V8.</p>
   <p>By default, a build uses one job. The experimental <a href="cli/#diagnostics"><code>--jobs</code> flag</a> trades memory for parallel work. A project with little independent work can take longer with extra jobs.</p>
 </section>
 
 <section id="cache">
-  <h2>What can a second build skip?</h2>
-  <p>Suppose <code>app.main</code> requires <code>app.clock</code>. The compiler saves the analysis of each namespace under <code>.light-cljs/cache</code>. It checks the source, dependencies, macro inputs, compiler version, and settings before it reuses that analysis.</p>
-  <p>If you edit only <code>app.main</code>, the compiler can reuse <code>app.clock</code> without running its macros again. Changing a resource read by a macro in <code>app.clock</code> can invalidate both namespaces.</p>
-  <p>If all namespaces and output settings still match, a release can copy the saved JavaScript directly. An external bundler still runs. The <a href="cli/#diagnostics">build statistics</a> show what the compiler reused.</p>
+  <h2>Binary IR and whole-release caching</h2>
+  <p>shadow-cljs caches per-namespace analyzer metadata and emitted JavaScript as Transit JSON. On a release build, it still has to parse that cache into the JVM and run Google Closure Compiler's <code>:advanced</code> pass over the whole program even when nothing changed (41.67 s on the 200,000-line benchmark below).</p>
+  <p>light-cljs stores each namespace in a compact, versioned binary artifact under <code>.light-cljs/cache</code>—with a separate header manifest so lookups can verify hashes and dependencies without decoding the IR, an interned string table, and dense indices for the analyzed IR. It also caches the finished release output.</p>
+  <p>If <code>app.main</code> requires <code>app.clock</code> and you edit only <code>app.main</code>, the compiler validates and loads <code>app.clock</code>'s binary IR without re-running its macros, then runs its own optimizer (5.19 s on the benchmark). Changing a resource read by a macro in <code>app.clock</code> invalidates both namespaces. If all namespaces and output settings still match, a release copies the saved JavaScript directly (1.26 s on the benchmark); an external bundler still runs. The <a href="cli/#diagnostics">build statistics</a> show what the compiler reused.</p>
   <p>A cache hit skips the macro itself. If one macro changes state that another reads, the second macro can see a different value on a repeat build. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/compiler-cache.md#cache-contract">cache contract</a> explains when to use <code>--cache-blocker</code>.</p>
 </section>
 
 <section id="watch">
-  <h2>What changes while you edit?</h2>
-  <p><code>watch</code> uses the disk cache at startup. After that, it updates the program in memory. A change to a function body can replace one namespace in the browser. A macro edit also requires the compiler to rebuild the code that used the macro.</p>
-  <p>The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/watch-vs-shadow.md#2026-11-14-later-watch-steps-after-light-cljs-1001">watch benchmark</a> measured 20 edits of each kind on a generated re-frame app. The median time between saving a view and running the new code was 83 ms. For a macro edit, the median was 255 ms. Both times include file detection and browser reload.</p>
+  <h2>Watch edits without cascading rebuilds</h2>
+  <p>Like shadow-cljs, <code>watch</code> keeps the analyzed program in memory and hot-reloads changes in the browser. Changing a function body in light-cljs recompiles and replaces only that namespace without recompiling every namespace that requires it. A macro edit rebuilds the namespaces that used the macro.</p>
+  <p>The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/watch-vs-shadow.md#2026-11-14-later-watch-steps-after-light-cljs-1001">watch benchmark</a> measured 20 edits of each kind on a generated re-frame app (with randomized save timing, including file detection and browser reload). Median time from saving to running the new code was 83 ms for a leaf view (2,388 ms in shadow-cljs), 77 ms for a widely required namespace (6,463 ms in shadow-cljs), and 255 ms for a macro edit (2,281 ms in shadow-cljs).</p>
 </section>
 
 <section id="benchmarks">
-  <h2>How fast are release builds?</h2>
+  <h2>Release build speed and memory</h2>
   <p>These measurements cover one generated project with 200,000 lines. Each bar shows the median elapsed time across five command-line builds. Shorter bars mean less time.</p>
   <figure class="chart">
     <figcaption>Release build time in seconds</figcaption>
@@ -50,7 +50,8 @@
 </section>
 
 <section id="runtime">
-  <h2>Does the JavaScript run faster?</h2>
-  <p>It depends on the workload. In a <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126">separate Chromium test</a>, the light-cljs release of TodoMVC took 23% longer to become interactive. Once loaded, it added 1,000 items in 753 ms. The shadow-cljs build took 935 ms. These are medians across ten runs per compiler.</p>
+  <h2>Runtime speed and bundle size tradeoffs</h2>
+  <p>Runtime performance depends on the workload. In a <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126">separate Chromium test</a>, the light-cljs release of TodoMVC took 23% longer to become interactive. Once loaded, it added 1,000 items in 753 ms. The shadow-cljs build took 935 ms. These are medians across ten runs per compiler.</p>
   <p>Output size also depends on the program. The optimizer includes the parts of the runtime that your code uses. A single <code>println</code> can keep the printer in a small bundle. The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/shadow-comparison.md">comparison report</a> includes small apps where shadow-cljs produces less JavaScript after gzip.</p>
+  <p>For how these pieces are built, see <a href="runtime/">Runtime &amp; data structures</a> and <a href="optimizations/">Compiler optimizations</a>.</p>
 </section>

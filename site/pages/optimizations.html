@@ -1,0 +1,66 @@
+<p>How <code>:advanced</code> optimizes Clojure directly in the compiler—replacing Google Closure Compiler with whole-program analysis, collection edit fusing, constant pooling, and runtime specialization.</p>
+
+<section id="edit-fusing">
+  <h2>Collection edit fusing</h2>
+  <p>Clojure code frequently threads several map updates together with <code>-&gt;</code>, <code>cond-&gt;</code>, <code>assoc-in</code>, or single-use <code>let</code> bindings. At <code>:advanced</code>, a compile-time provenance and escape analysis proves when a map is fresh and unshared, then rewrites the chain without emitting speculative runtime guards.</p>
+  <table>
+    <thead><tr><th>Pass</th><th>Pattern</th><th>Rewrite</th></tr></thead>
+    <tbody>
+      <tr><td>Mixed edit fusion</td><td><code>(-&gt; {:a x} (update :a f) (update :a g) (assoc :b y))</code> and single-use <code>let</code> chains</td><td>Tracks each literal scalar key in insertion order, runs updaters at their original points, and allocates the final array map once. Repeated runs of the same core updater on one key collapse into a loop.</td></tr>
+      <tr><td>Keyword <code>assoc</code> fusion</td><td><code>(-&gt; m (assoc :a x) (assoc :b y) (assoc :c z))</code> (up to 128 pairs)</td><td>Rewrites into one variadic <code>assocKeywords</code> call that copies an array map once, promotes cleanly at 9 keys, and edits a hash map with one private edit token.</td></tr>
+      <tr><td><code>assoc-in</code> prefix-trie fusion</td><td>Sibling <code>assoc-in</code> chains sharing literal key prefixes</td><td>Indexes paths into a compile-time prefix trie so shared ancestor maps are read and rebuilt once instead of once per leaf update.</td></tr>
+      <tr><td>Conditional edit fusion</td><td><code>(cond-&gt; {:a 1} p? (assoc :b 2) q? (update :a inc))</code></td><td>Keeps the original control flow and operands intact while switching private-map steps to dedicated own-storage entry points (<code>condAssocOwn</code>, <code>condDissocOwn</code>, <code>condUpdateOwn</code>).</td></tr>
+    </tbody>
+  </table>
+  <p>Every fusion pass is strictly guardless: shared constant-pool maps (including empty <code>{}</code>), escaped receivers, overridden core functions, or effectful operands that could observe intermediate state fall back to ordinary calls untouched.</p>
+</section>
+
+<section id="call-shapes">
+  <h2>Call shapes and direct arity dispatch</h2>
+  <p>Below <code>:advanced</code>, every function call goes through <code>.call(null, ...)</code>, and multi-arity or variadic functions allocate an <code>arguments.length</code> dispatcher with arity properties. At <code>:advanced</code>, call-shape analysis identifies functions defined once and never reassigned:</p>
+  <ul>
+    <li><strong>Single-arity functions:</strong> Called directly as plain JavaScript calls (<code>f(a, b)</code>) without <code>.call</code>.</li>
+    <li><strong>Multi-arity and variadic functions:</strong> Each arity is emitted as its own top-level entry (<code>f_0</code>, <code>f_1</code>, ...). Call sites select the matching entry at compile time—passing rest arguments as a direct owned array literal rather than copying <code>arguments</code>.</li>
+    <li><strong>Dead arity and dispatcher removal:</strong> If a function never escapes as a first-class value, its <code>arguments.length</code> dispatcher, arity properties, and any arity no call site invokes are omitted completely.</li>
+  </ul>
+</section>
+
+<section id="rta">
+  <h2>Rapid Type Analysis and protocol specialization</h2>
+  <p>Whole-program Rapid Type Analysis (RTA) tracks which <code>deftype</code>, <code>defrecord</code>, <code>reify</code>, and <code>extend-type</code> types the program can actually instantiate and which protocol methods it calls:</p>
+  <ul>
+    <li><strong>Dead protocol methods:</strong> Methods on a <code>defprotocol</code>, type, or <code>extend-type</code> that no reachable call invokes (and no <code>satisfies?</code> checks) are dropped.</li>
+    <li><strong>Direct built-in paths:</strong> When no program code extends a core protocol to an external type, built-in operations like <code>count</code>, <code>nth</code>, <code>get</code>, and <code>seq</code> skip protocol-table lookups and dispatch directly on built-in types.</li>
+    <li><strong>Program-only extensions:</strong> Extending only user-defined protocols emits a lightweight path that never pulls in core protocol patching or host extension tables.</li>
+  </ul>
+</section>
+
+<section id="folding-and-inlining">
+  <h2>Constant folding, inlining, and build defines</h2>
+  <p>The optimizer alternates constant folding, budgeted inlining, and unused-definition removal until it converges:</p>
+  <ul>
+    <li><strong>Constant propagation and dead branches:</strong> Values from <code>^:const</code>, <code>goog-define</code>, and single-assignment scalar globals propagate into expressions. Pure core operations on constants evaluate at compile time using the same IEEE-754 double semantics as the runtime, eliminating dead <code>if</code>, <code>when</code>, and <code>cond</code> branches along with definitions only those branches referenced.</li>
+    <li><strong>Constant collection folding:</strong> <code>count</code>, <code>nth</code>, <code>get</code>, keyword lookups, and destructuring against constant collections resolve at compile time, and unused bindings disappear.</li>
+    <li><strong>Budgeted inlining:</strong> Single-use functions that never escape are inlined so the definition disappears entirely. Small pure functions are inlined only when doing so reduces estimated output cost within a program-wide growth budget, preserving exact argument evaluation order.</li>
+  </ul>
+</section>
+
+<section id="constants">
+  <h2>Constant pooling and prebuilt map shapes</h2>
+  <p>Distinct keywords, quoted symbols, <code>#uuid</code> literals, and constant collection literals are hoisted into a shared constant table after the runtime:</p>
+  <ul>
+    <li><strong>Precomputed hashes:</strong> Constant vectors, lists, maps, and sets carry their Murmur3 hash computed at compile time (<code>rt$vectorFromArray</code>, <code>rt$hashed</code>) so runtime lookups and equality checks avoid hashing them on first use.</li>
+    <li><strong>Lazy large constants:</strong> Any constant collection with 1,024 or more nodes is emitted as a lazy thunk (<code>let c; const k = () =&gt; c ??= ...</code>) so startup pays nothing until the value is actually read.</li>
+    <li><strong>Prebuilt map and set shapes:</strong> A map literal with constant keys and dynamic values keeps a flat array of pooled keys up to 8 entries (<code>rt$arrayMapOfLiteral</code>) with zero runtime key lookup or hashing. Past 8 entries, the hash trie structure and key hashes live in a shared shape in the constant table (<code>rt$hashMapShape</code>), and each evaluation supplies only the runtime values (<code>rt$hashMapFromShape</code>).</li>
+  </ul>
+</section>
+
+<section id="macros-and-chunks">
+  <h2>Native core macros and chunk placement</h2>
+  <p>Two build-time optimizations reduce compile latency and initial download size:</p>
+  <ul>
+    <li><strong>Native core macro expansion:</strong> Common core macros such as <code>when</code>, <code>cond</code>, <code>-&gt;</code>, <code>-&gt;&gt;</code>, and <code>for</code> expand directly inside the compiler without serializing forms into V8 and back. Only user-defined macros cross the JavaScript bridge.</li>
+    <li><strong>Definition-level code splitting:</strong> In directory builds with <a href="libraries/#lazy"><code>light.lazy/loadable</code></a>, the compiler places every definition, constant, and runtime unit in the exact chunk where it is first needed—creating shared chunks only for code used by multiple lazy features.</li>
+  </ul>
+  <p>For measurements and design history, see <a href="performance/">Speed and caching</a> and the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/advanced-optimization.md">advanced optimization design doc</a>.</p>
+</section>

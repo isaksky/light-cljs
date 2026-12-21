@@ -1,0 +1,46 @@
+<p>How light-cljs represents Clojure values, stores persistent collections, dispatches protocols, and slices its JavaScript runtime for release builds.</p>
+
+<section id="value-layout">
+  <h2>Classes with per-build secret keys</h2>
+  <p>Every Clojure value is an instance of a JavaScript class defined in the embedded runtime. Data lives in own fields on the instance, while protocol methods, bitmasks, and type tags live on the class prototype. There are no per-value <code>WeakMap</code> side tables.</p>
+  <p>Every internal field and protocol slot name ends with a per-build secret key (shortened at <code>:advanced</code>). Because no host object carries or inherits those keyed property names, a plain JavaScript object or array can never accidentally pass a language type predicate or protocol check, and copying a value's own fields onto a plain object copies no type tag.</p>
+  <p>Core operations such as <code>seq</code>, <code>first</code>, <code>rest</code>, <code>next</code>, and <code>count</code> invoke the keyed slot directly on the value. When a value lacks that slot—for example a native string, array, or <code>nil</code>—the operation falls through to its host fast path and then to program protocol extensions. See the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/value-layout.md">value layout notes</a> for the full design.</p>
+</section>
+
+<section id="sorted-sets">
+  <h2>B+ tree sorted sets</h2>
+  <p>Where upstream ClojureScript backs <code>PersistentTreeSet</code> with a red-black <code>PersistentTreeMap</code>, built-in <code>sorted-set</code> and <code>sorted-set-by</code> in light-cljs use a persistent B+ tree directly. Sorted maps (<code>sorted-map</code> and <code>sorted-map-by</code>) keep persistent red-black trees.</p>
+  <table>
+    <thead><tr><th>Aspect</th><th>B+ tree sorted set</th><th>Red-black sorted map</th></tr></thead>
+    <tbody>
+      <tr><td>Page layout</td><td>Uniform-depth tree with 16–32 keys per non-root page (up to 32 keys per leaf); branch keys store child maxima.</td><td>Binary nodes with red/black color flag and left/right pointers.</td></tr>
+      <tr><td>Lookup and edits</td><td>O(log n) with shallow trees and fewer allocations; path-copied splits, merges, and redistributions.</td><td>O(log n) with rotations and color flips along the path.</td></tr>
+      <tr><td>Range walks (<code>subseq</code> / <code>rsubseq</code>)</td><td>O(log n) seek to the bound, then O(k) amortized scan across leaf arrays using a stack of pending siblings.</td><td>O(log n) seek, then O(k) in-order tree stack traversal.</td></tr>
+      <tr><td>Bulk construction</td><td>Stably sorts inputs, keeps the first key per comparator class, and packs leaves directly.</td><td>Inserts entries into the red-black tree.</td></tr>
+    </tbody>
+  </table>
+  <p>For numeric lookups with the default comparator, each page probes the lower-middle key first—testing the dividing key before the page maximum—and falls back to ordinary comparator search if it encounters a non-number or <code>NaN</code>. On monotone appends, splits leave 17 keys on the left page and 16 on the right so each completed page can absorb a deletion without immediate rebalancing.</p>
+  <p>Compatibility with <code>PersistentTreeSet</code> is preserved: sets constructed through the positional constructor keep their supplied map verbatim, and reading <code>.-tree-map</code> on a built-in B+ set lazily builds and caches an equivalent red-black map in O(n) without re-invoking the comparator. Note that bulk construction can call a custom comparator in a different order and fewer times than repeated <code>conj</code>.</p>
+</section>
+
+<section id="collections">
+  <h2>Vectors, hash maps, hash sets, and transients</h2>
+  <ul>
+    <li><strong>Persistent vectors:</strong> 32-way tries with a tail of up to 32 elements—O(1) <code>count</code>, amortized O(1) <code>conj</code>, and O(log<sub>32</sub> n) <code>nth</code>, <code>assoc</code>, and <code>pop</code>. <code>subvec</code> is an O(1) view over the root vector (nested <code>subvec</code>s point straight to the original vector) and materializes a private trie only when an operation requires one. Vectors longer than 32 items iterate through 32-element chunked seqs.</li>
+    <li><strong>Array maps and hash maps:</strong> Maps of up to 8 entries store a flat key/value array in keyed fields on the instance. At the ninth distinct key—or when built by <code>hash-map</code>, larger literals, or transients—they promote to a Hash Array Mapped Trie (HAMT) with bitmap nodes, array nodes past 16 children, and collision nodes for equal hashes.</li>
+    <li><strong>Hash sets:</strong> Follow the same 8-member array threshold before promoting to a HAMT-backed hash set, sharing the map trie structure and transient editing path.</li>
+    <li><strong>Transients:</strong> Transient vectors, hash maps, and hash sets start from the persistent trie in O(1) and carry a private edit token. The first edit through a shared node copies it once; subsequent edits mutate that copy in place, giving amortized O(1) node allocations per update.</li>
+    <li><strong>Lists and lazy seqs:</strong> Lists use cons cells with cached counts and an empty singleton. Lazy seqs, chunked conses, ranges, and indexed seq views are class instances with own keyed fields, so each pipeline step allocates one object with no wrapper table.</li>
+  </ul>
+</section>
+
+<section id="runtime-slicing">
+  <h2>Unit-based runtime slicing</h2>
+  <p>The runtime lives in a single self-contained source file partitioned by <code>//@unit</code> declarations that name each unit's dependencies. At <code>:advanced</code>, the compiler builds a reachability graph from the program's analyzed IR and emits only the units the program actually reaches.</p>
+  <ul>
+    <li><strong>Zero-runtime programs:</strong> Primitive code such as <code>(js/console.log (+ 1 2))</code> pulls in no runtime units at all and compiles to roughly 200 bytes.</li>
+    <li><strong>Feature-proportional cost:</strong> Printing (<code>pr-str</code>, <code>println</code>), compile-time reflection (<code>*ns*</code>, <code>read-string</code>, <code>eval</code>), protocol extension tables, B+ tree deletion repair, and range seeking are separate units. A program that never prints or extends core protocols pays nothing for them.</li>
+    <li><strong>Chunked builds:</strong> With <a href="libraries/#lazy"><code>light.lazy/loadable</code></a>, runtime slicing runs per chunk so a feature's runtime helpers (such as sorted collections or formatting) land in the chunk that first needs them rather than in the startup bundle.</li>
+  </ul>
+  <p>You can inspect which expressions retain each runtime unit with <code>--size-report</code> on the CLI or the <strong>Size report</strong> toggle in the <a href="playground/">playground</a>.</p>
+</section>

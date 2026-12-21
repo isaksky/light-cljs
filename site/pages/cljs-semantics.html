@@ -1,0 +1,71 @@
+<p>Deliberate semantic differences from upstream ClojureScript beyond the JVM and Closure Library split. For the high-level migration checklist, see <a href="differences/">Differences from ClojureScript</a>.</p>
+
+<section id="evaluation">
+  <h2>Evaluation order and destructuring</h2>
+  <p>Direct comparisons (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>==</code>) always evaluate every argument once in left-to-right order. Upstream's comparison macros can skip or repeat later operands.</p>
+  <pre class="cljs">(let [calls (atom 0)]
+  [(&lt; 3 2 (swap! calls inc)) @calls])
+;; light-cljs:         [false 1]
+;; ClojureScript 1.12: [false 0]</pre>
+  <p>Map destructuring supports the extended directives (<code>:keys!</code>, <code>:syms!</code>, <code>:strs!</code>, <code>:select</code>, <code>:all</code>, <code>:missing</code>, <code>:excess</code>, <code>:defaults</code>) and <code>selector</code>. Ordinary <code>:or</code> defaults follow the ClojureScript 1.12 evaluation order rather than reordering explicit-map defaults ahead of their initializer.</p>
+</section>
+
+<section id="chunks">
+  <h2>ArrayChunk reduction bounds</h2>
+  <p>In light-cljs, <code>reduce</code>, <code>vec</code>, and <code>into</code> over an <code>ArrayChunk</code> respect both <code>off</code> and <code>end</code>, matching Clojure's semantics. Upstream ClojureScript's <code>ArrayChunk.-reduce</code> walks the backing array past <code>end</code> to the end of the array.</p>
+  <pre class="cljs">(vec (array-chunk #js [1 2 3 4 5] 1 3))
+;; light-cljs:         [2 3]
+;; ClojureScript 1.12: [2 3 4 5]</pre>
+  <p>Reducing an empty <code>ArrayChunk</code> (<code>off &gt;= end</code>) with no initial value calls <code>(rf)</code>, and <code>(vec (chunk b))</code> over a partially filled 32-slot chunk buffer contains only the appended items instead of padding to 32 with <code>nil</code>.</p>
+</section>
+
+<section id="strings">
+  <h2>clojure.string contract</h2>
+  <p><code>clojure.string</code> implements the documented contracts without inheriting JavaScript <code>String.prototype.replace</code> quirks:</p>
+  <table>
+    <thead><tr><th>Operation</th><th>light-cljs</th><th>Upstream ClojureScript</th></tr></thead>
+    <tbody>
+      <tr><td><code>(replace s "cat" "$&amp;!")</code></td><td>Treats string replacements as literal text (<code>"$&amp;!"</code>).</td><td>Passes the string to JS <code>replace</code>, where <code>$&amp;</code> expands to the match.</td></tr>
+      <tr><td><code>replace-first</code> with a regex and function</td><td>Passes the match string, or <code>[match group1 ...]</code> when capturing.</td><td>Passes raw JavaScript callback arguments.</td></tr>
+      <tr><td><code>replace-first</code> with a global regex</td><td>Replaces at most one occurrence.</td><td>Can replace multiple occurrences.</td></tr>
+      <tr><td><code>split</code> with positive limit and capture groups</td><td>Splits using the match index and full match length.</td><td>Capture groups can shift split offsets.</td></tr>
+    </tbody>
+  </table>
+  <p>Regex flags such as dotAll (<code>s</code>) and Unicode (<code>u</code>) are preserved while global and sticky flags are normalized for each operation.</p>
+</section>
+
+<section id="functions">
+  <h2>Functions, letfn, and apply</h2>
+  <ul>
+    <li><strong>Distinct lexical slots in <code>letfn</code> and loops:</strong> Each lexical binding keeps its own identity across same-spelled nested <code>letfn</code> groups and loop iterations. Upstream can reuse JavaScript <code>var</code> slots, allowing an escaping closure to observe a later binding.</li>
+    <li><strong>Lazy tails in <code>apply</code>:</strong> <code>apply</code> through a <code>Var</code> reads the Var's root before realizing the tail sequence, so a <code>set!</code> during tail realization cannot redirect the in-flight call. <code>apply</code> on variadic <code>IFn</code> implementations and <code>MultiFn</code>s also preserves lazy tails rather than realizing them eagerly.</li>
+    <li><strong><code>-invoke</code> on <code>Var</code> and <code>MetaFn</code>:</strong> Calling protocol <code>-invoke</code> with 21 arguments passes all arguments literally through <code>.call</code>, matching a plain call rather than unpacking the 21st argument as a rest sequence. Direct <code>cljs$core$IFn$_invoke$arity$21</code> calls still unpack the 21st argument.</li>
+    <li><strong>Arity validation:</strong> Duplicate fixed arities, multiple variadic arities, and fixed arities wider than the variadic prefix are located compile errors. Upstream warns or can emit invalid JavaScript.</li>
+  </ul>
+</section>
+
+<section id="async">
+  <h2>Async functions and await</h2>
+  <p><code>^:async</code> metadata is recognized in three positions: on <code>fn</code> (<code>(^:async fn [x] ...)</code>), on a <code>fn</code> self-name (including <code>letfn</code>), and on a <code>defn</code> or <code>defn-</code> name. Unlike upstream, <code>(def ^:async f (fn ...))</code> does not make the function async.</p>
+  <p>When an expression such as <code>let</code>, <code>loop</code>, <code>try</code>, or <code>case</code> awaits inside an <code>^:async</code> function, the emitter wraps it in an awaited async IIFE whose return value is boxed: <code>(await (async function () { ... return [v]; })())[0]</code>. Because the result is boxed, returning a Promise from a <code>let</code> or <code>do</code> does not silently unwrap it—keeping behavior identical whether <code>:advanced</code> folds the wrapper away or leaves it in place.</p>
+</section>
+
+<section id="collections-and-keys">
+  <h2>Keys, collections, and namespace lookup</h2>
+  <ul>
+    <li><strong><code>nil</code> and <code>undefined</code> map keys:</strong> Both compare equal and hash alike, and light-cljs consistently retains whichever key was inserted first across array maps and hash maps. Upstream hash maps can canonicalize an <code>undefined</code> key to <code>nil</code> while array maps retain it. Stored <code>undefined</code> values remain observable in both.</li>
+    <li><strong>Strict <code>keyword</code> and <code>symbol</code> constructors:</strong> Two-argument <code>keyword</code> and <code>symbol</code> accept only strings or <code>nil</code> for the namespace and a string for the name, throwing an <code>Error</code> on arbitrary host values.</li>
+    <li><strong>Vector <code>rseq</code>:</strong> Copies items leaf by leaf in O(n), whereas upstream's <code>RSeq</code> is an O(1) view.</li>
+    <li><strong>Ambiguous namespace files:</strong> Two files with the winning extension (<code>.lcljs</code>, <code>.cljs</code>, or <code>.cljc</code>) in different source directories fail with an ambiguity error instead of silently taking the first directory on the classpath.</li>
+  </ul>
+</section>
+
+<section id="advanced-contract">
+  <h2>Release optimization contract</h2>
+  <p>Because light-cljs optimizes Clojure directly instead of running Google Closure Compiler, JavaScript property and method names are never mangled and <code>^js</code> externs annotations are unnecessary. In return, <code>:advanced</code> relies on two explicit guarantees:</p>
+  <ul>
+    <li><strong>Constant literal sharing:</strong> Equal constant collection literals at different sites may share one value in the constant pool, so <code>identical?</code> can return <code>true</code> for distinct literal sites.</li>
+    <li><strong>No implicit namespace reflection:</strong> Namespace registration tables and compile-time reader/macro bridges are omitted unless the program uses reflection (<code>*ns*</code>, <code>find-ns</code>, <code>all-ns</code>, <code>read-string</code>, <code>eval</code>, or quoting <code>#js</code>).</li>
+  </ul>
+  <p>For the full specification of individual forms, see the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/compiler.md">compiler reference</a>.</p>
+</section>
