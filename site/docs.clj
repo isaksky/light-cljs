@@ -11,7 +11,7 @@
     [["index" "Overview" "home"]
      ["getting-started" "Getting started" "rocket"]
      ["differences" "Differences from ClojureScript" "split"]
-     ["performance" "Why is light-cljs fast?" "bolt"]
+     ["performance" "Speed and caching" "bolt"]
      ["faq" "FAQ" "question"]]]
    ["Guides"
     [["development" "Watch and reload" "refresh"]
@@ -24,7 +24,11 @@
      ["configuration" "Build configuration" "sliders"]
      ["libraries" "Bundled namespaces" "book"]]]
    ["Project"
-    [["acknowledgements" "Acknowledgements" "heart"]]]])
+    [["acknowledgements" "Acknowledgements" "heart"]]]
+   ["Technical details"
+    [["cljs-semantics" "ClojureScript semantics" "split"]
+     ["runtime" "Runtime & data structures" "layers"]
+     ["optimizations" "Compiler optimizations" "bolt"]]]])
 
 (def github "https://github.com/isaksky/light-cljs")
 (defn url [slug] (if (= "index" slug) "./" (str slug "/")))

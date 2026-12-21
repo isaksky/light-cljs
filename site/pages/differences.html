@@ -14,7 +14,7 @@
 </section>
 
 <section id="files">
-  <h2>Which file defines a namespace?</h2>
+  <h2>Namespace lookup and file conflicts</h2>
   <p>For <code>app.clock</code>, the compiler checks every source directory for <code>app/clock.lcljs</code> before it looks for <code>app/clock.cljs</code>. A matching <code>.cljc</code> file has a separate role.</p>
   <table>
     <thead><tr><th>Available files</th><th>What light-cljs loads</th></tr></thead>
@@ -64,5 +64,5 @@
 <section id="builds">
   <h2>Moving a shadow-cljs build</h2>
   <p>The <a href="configuration/">light-cljs.edn file</a> shares key names with shadow-cljs. An application uses <code>:target :esm</code> and one startup module. Calls to <code>light.lazy/loadable</code> determine where a release splits into chunks.</p>
-  <p>The <code>:advanced</code> setting runs the light-cljs optimizer. It removes unused definitions and parts of the runtime. It does not invoke the Closure Compiler. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/compiler.md">compiler reference</a> covers individual forms and runtime behavior.</p>
+  <p>The <code>:advanced</code> setting runs the light-cljs optimizer. It removes unused definitions and parts of the runtime. It does not invoke the Closure Compiler. For subtler dialect differences—such as <code>ArrayChunk</code> bounds, <code>^:async</code> boxing, and <code>clojure.string</code> edge cases—see <a href="cljs-semantics/">ClojureScript semantics</a>, or the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/compiler.md">compiler reference</a> for individual forms.</p>
 </section>
