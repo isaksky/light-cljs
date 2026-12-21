@@ -112,6 +112,10 @@ pub struct EvalOptions {
     /// [`crate::MacroHost::opaque_packages`], as `compile --entry` and `watch`
     /// do. Off by default.
     pub opaque_packages: bool,
+    /// Optional embedder-supplied JavaScript host for compile-time macro
+    /// expansion in [`crate::dev_session::DevSession`] (used by WebAssembly
+    /// hosts without embedded V8).
+    pub script_host: Option<Rc<dyn crate::host_evaluator::ScriptHost>>,
 }
 /// The receiver of analysis warnings ([`EvalOptions::warnings`]); an error
 /// it returns is the error of the form.
@@ -157,6 +161,7 @@ impl Default for EvalOptions {
             warnings: None,
             configuration: crate::BuildConfiguration::default(),
             opaque_packages: false,
+            script_host: None,
         }
     }
 }

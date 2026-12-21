@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>light-cljs Scittle mode</title>
+  <link rel="stylesheet" href="demo.css" />
+  <script type="module" src="light-scittle.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>light-cljs in <code>&lt;script&gt;</code> tags</h1>
+      <p class="subtitle">
+        Zero-build ClojureScript compiled to JavaScript in a Web Worker (with browser-hosted macros) and executed directly on the page.
+      </p>
+      <p id="mount-status" class="status">Booting WebAssembly compiler…</p>
+    </header>
+
+    <section class="card">
+      <h2>1. External <code>.cljs</code> files + macros</h2>
+      <p>
+        Loaded via <code>&lt;script type="application/x-light-cljs" src="examples/macros.cljs"&gt;</code>
+        and <code>src="examples/counter.cljs"</code>.
+      </p>
+      <div id="counter-root"></div>
+    </section>
+
+    <section class="card">
+      <h2>2. Live <code>evalString</code> scratchpad</h2>
+      <p>Evaluate ClojureScript expressions incrementally against the same page runtime (try requiring <code>demo.counter</code> or defining a <code>defmacro</code>):</p>
+      <textarea id="repl-input" rows="5" spellcheck="false">(require '[clojure.string :as str]
+         '[demo.counter :as c])
+{:count (:count @c/state)
+ :squares (mapv #(* % %) (range 1 8))
+ :greeting (str/upper-case "compiled in the browser")}</textarea>
+      <div class="actions">
+        <button id="repl-run" class="btn">Evaluate (Ctrl/Cmd+Enter)</button>
+        <span id="repl-timing" class="muted"></span>
+      </div>
+      <pre id="repl-output" class="output"></pre>
+    </section>
+  </main>
+
+  <!-- 1. Macros defined in a normal .cljs file -->
+  <script type="application/x-light-cljs" src="examples/macros.cljs"></script>
+
+  <!-- 2. Counter component requiring the macro namespace -->
+  <script type="application/x-light-cljs" src="examples/counter.cljs"></script>
+
+  <!-- 3. Inline ClojureScript wiring up the page -->
+  <script type="application/x-light-cljs">
+    (ns demo.page
+      (:require [demo.counter :as counter]))
+
+    (counter/mount! "counter-root")
+
+    (let [input (.getElementById js/document "repl-input")
+          output (.getElementById js/document "repl-output")
+          timing (.getElementById js/document "repl-timing")
+          run-btn (.getElementById js/document "repl-run")
+          run! (fn []
+                 (let [start (js/performance.now)]
+                   (-> (.evalString js/lightCljs (.-value input) #js {:file "scratchpad.cljs"})
+                       (.then (fn [val]
+                                (set! (.-className output) "output")
+                                (set! (.-textContent output) (.prStr js/lightCljs val))
+                                (set! (.-textContent timing)
+                                      (str (.toFixed (- (js/performance.now) start) 1) " ms"))))
+                       (.catch (fn [err]
+                                 (set! (.-className output) "output error")
+                                 (set! (.-textContent output) (or (.-message err) (str err)))
+                                 (set! (.-textContent timing) ""))))))]
+      (.addEventListener run-btn "click" run!)
+      (.addEventListener input "keydown"
+                         (fn [e]
+                           (when (and (= (.-key e) "Enter")
+                                      (or (.-metaKey e) (.-ctrlKey e)))
+                             (.preventDefault e)
+                             (run!))))
+      (run!))
+  </script>
+</body>
+</html>

@@ -46,6 +46,39 @@ pub struct Unit {
     pub(crate) mapping: Option<SourceMapping>,
 }
 
+impl Unit {
+    /// Apply `unit_key` to this unit's JavaScript (stripping the default
+    /// `//# sourceURL=` trailer) and return the keyed JS alongside a remapped
+    /// source map JSON embedding `sourcesContent` for virtual/inline files.
+    pub fn apply_key_with_source_map(
+        &self,
+        unit_key: &crate::runtime_key::RuntimeKey,
+    ) -> (String, Option<String>) {
+        let trailer = format!(
+            "\n//# sourceURL={}\n",
+            crate::dev_build::unit_file(&self.namespace)
+        );
+        let raw_js = self.js.strip_suffix(&trailer).unwrap_or(&self.js);
+        match &self.mapping {
+            Some(mapping) => {
+                let mut mapping = mapping.clone();
+                let js = unit_key.apply_mapped(raw_js, &mut mapping);
+                let source = self.location.source();
+                let map_json = mapping.to_json(
+                    None,
+                    &[SourceFile {
+                        url: source.name(),
+                        text: source.text(),
+                    }],
+                    true,
+                );
+                (js, Some(map_json))
+            }
+            None => (unit_key.apply(raw_js), None),
+        }
+    }
+}
+
 /// What a runtime does with the result of compiling one input, in order.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -268,6 +301,14 @@ pub struct DevSession {
     /// The key of the dev build whose page runs the session's units
     /// ([`Self::page_key`]).
     page_key: RefCell<crate::runtime_key::RuntimeKey>,
+    /// When true, a top-level `ns` directive tracks its namespace and file-defined
+    /// Vars provisionally and commits them to `loaded` and `file_vars` once that
+    /// namespace section succeeds (either at a subsequent `ns` form or at the end
+    /// of a successful `run_source`), so inline `<script>` definitions can be
+    /// required or reloaded cleanly without leaking failed scripts into `loaded`.
+    mark_ns_loaded: Cell<bool>,
+    /// Active provisional inline `(namespace, defined_vars)` for `mark_ns_loaded`.
+    provisional_ns: RefCell<Option<(String, HashSet<String>)>>,
 }
 
 /// The build [`DevSession::compile_entry`] starts a session from.
@@ -575,6 +616,9 @@ impl DevSession {
         host.limits = options.compiler;
         host.evaluator_options = options.engine.clone();
         host.engine.interactive_control = Some(control.clone());
+        if let Some(script_host) = &options.script_host {
+            host.set_script_host(script_host.clone());
+        }
         host.set_build_configuration(options.configuration.clone());
         host.opaque_packages = options.opaque_packages;
         for (tag, source) in &options.data_readers {
@@ -616,6 +660,8 @@ impl DevSession {
             file_vars: RefCell::default(),
             unbound_vars: RefCell::default(),
             page_key: RefCell::new(crate::dev_build::dev_key(None, "")),
+            mark_ns_loaded: Cell::new(false),
+            provisional_ns: RefCell::default(),
         })
     }
     /// The key of the dev build whose page runs the units the session
@@ -639,6 +685,17 @@ impl DevSession {
     /// nothing unless it reloads.
     pub fn loaded(&self, namespace: &str) -> bool {
         self.loaded.borrow().contains(namespace)
+    }
+    /// Mark `namespace` as loaded so a subsequent `require` (without `:reload`)
+    /// binds against the definitions already compiled into this session rather
+    /// than fetching it from the source provider.
+    pub fn mark_loaded(&self, namespace: &str) {
+        self.loaded.borrow_mut().insert(namespace.to_owned());
+    }
+    /// When `on`, top-level `ns` directives outside a `require`-triggered load
+    /// mark their namespace loaded automatically.
+    pub fn set_mark_ns_loaded(&self, on: bool) {
+        self.mark_ns_loaded.set(on);
     }
     /// The namespaces `namespace` requires, in the order its directives
     /// named them, without repeats: what its `ns` form requires, with what
@@ -1331,6 +1388,7 @@ impl DevSession {
                 crate::generated_names::namespace_discriminator(&self.namespace(), &source.source),
             )
         });
+        let outer_provisional = self.provisional_ns.replace(None);
         let mut cursor = 0;
         let result = (|| {
             loop {
@@ -1366,6 +1424,12 @@ impl DevSession {
             }
             Ok(())
         })();
+        let pending_provisional = self.provisional_ns.replace(outer_provisional);
+        if result.is_ok()
+            && let Some((ns, vars)) = pending_provisional
+        {
+            self.commit_provisional_namespace(ns, vars);
+        }
         *self.ahead.borrow_mut() = outer;
         result
     }
@@ -1395,6 +1459,19 @@ impl DevSession {
         }
         result
     }
+    fn commit_provisional_namespace(&self, ns: String, vars: HashSet<String>) {
+        if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&ns) {
+            for var in &vars {
+                unbound.remove(var);
+            }
+        }
+        self.file_vars
+            .borrow_mut()
+            .entry(ns.clone())
+            .or_default()
+            .extend(vars);
+        self.loaded.borrow_mut().insert(ns);
+    }
     /// The body of [`Self::run_form`]: a directive's loads, or the form's
     /// unit with the namespaces it loads lazily first. The form's warnings
     /// come before what it loads, whose forms report their own.
@@ -1404,6 +1481,15 @@ impl DevSession {
         mode: Mode,
         to: &mut dyn Interpreter,
     ) -> Result<(), EvalDiagnostic> {
+        let top_level_ns = self.mark_ns_loaded.get()
+            && self.loading.borrow().is_empty()
+            && is_headed_by(form, &["ns"]);
+        if top_level_ns && let Some((prev_ns, prev_vars)) = self.provisional_ns.borrow_mut().take()
+        {
+            // All forms of the previous inline namespace in this source succeeded;
+            // commit it before resolving the new `ns` form's requires.
+            self.commit_provisional_namespace(prev_ns, prev_vars);
+        }
         let directive = self
             .compiler
             .borrow_mut()
@@ -1416,6 +1502,10 @@ impl DevSession {
                 .borrow_mut()
                 .finish_directive(staged)
                 .map_err(|message| located(message, form.span()))?;
+            if top_level_ns {
+                let ns = self.namespace();
+                *self.provisional_ns.borrow_mut() = Some((ns, HashSet::new()));
+            }
             return self.drain_lazy(to);
         }
         self.poll()?;
@@ -1426,6 +1516,15 @@ impl DevSession {
             defined,
             defined_macros,
         } = self.analyze_loaded(form)?;
+        if self.loading.borrow().is_empty()
+            && let Some((prov_ns, prov_vars)) = self.provisional_ns.borrow_mut().as_mut()
+        {
+            for (def_ns, def_name) in &defined {
+                if def_ns == prov_ns {
+                    prov_vars.insert(def_name.clone());
+                }
+            }
+        }
         self.flush_warnings(form, to)?;
         if !program.lazy_targets.is_empty() && !self.loaded.borrow().contains(LAZY_NAMESPACE) {
             // A loadable needs no require of `light.lazy`, but its type must

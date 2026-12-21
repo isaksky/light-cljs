@@ -1,0 +1,28 @@
+[package]
+name = "light-cljs-scittle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Scittle-style zero-build browser script runner for light-cljs (wasm32-unknown-unknown)"
+
+# Declare the workspace root explicitly so Cargo stops here in nested worktrees.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The browser's own JavaScript engine runs compile-time macros through ScriptHost.
+light-cljs = { path = "../..", default-features = false }
+# Pinned: the wasm-bindgen CLI that scittle/build.bb runs must match exactly.
+wasm-bindgen = "=0.2.129"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 3
