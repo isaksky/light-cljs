@@ -4,6 +4,8 @@
 .claude/
 /playground/dist
 /playground/crate/target
+/scripter/dist
+/scripter/crate/target
 /site/dist
 .light-cljs/
 /examples/dev/out/
