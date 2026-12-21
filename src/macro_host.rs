@@ -1445,12 +1445,19 @@ impl MacroHost {
             ));
         }
         self.engine.entered_engine.set(true);
-        if !data_reader
-            && !self.tables.interactive
-            && let Some(host) = &self.engine.script_host
-        {
-            let evaluator =
-                crate::host_evaluator::HostEvaluator::new(host.clone(), &self.evaluator_options)?;
+        if !data_reader && let Some(host) = &self.engine.script_host {
+            let evaluator = if self.tables.interactive {
+                let control = match &self.engine.interactive_control {
+                    Some(control) => control.clone(),
+                    None => crate::evaluator::ExecutionControl::new(&self.evaluator_options)?,
+                };
+                crate::host_evaluator::HostEvaluator::interactive_with_control(
+                    host.clone(),
+                    control,
+                )?
+            } else {
+                crate::host_evaluator::HostEvaluator::new(host.clone(), &self.evaluator_options)?
+            };
             self.prepare_compiler_evaluator(&evaluator)?;
             return Ok(std::rc::Rc::new(evaluator));
         }
@@ -1682,10 +1689,9 @@ impl MacroHost {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Run the macros of clean compilations in `host`'s engine instead of
-    /// the built-in one (light-cljs-307, a prototype for the browser
-    /// playground; docs/browser-macros.md). Interactive macros use the
-    /// embedded V8 engine, as do compiler data readers.
+    /// Run compiler macros in `host`'s engine instead of the built-in V8
+    /// engine (used by the browser playground and Scittle runner;
+    /// docs/browser-macros.md). Compiler data readers still require a V8 build.
     pub fn set_script_host(&mut self, host: std::rc::Rc<dyn crate::host_evaluator::ScriptHost>) {
         self.engine.script_host = Some(host);
     }
