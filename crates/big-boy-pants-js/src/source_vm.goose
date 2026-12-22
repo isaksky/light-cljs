@@ -5778,6 +5778,11 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                         ran += advanced; heap.work += charged;
                         if loops.inline_ready { settle(job, ran, used); job.frames[top].pc = pc; return used; }
                         left = min(left, heap.limits.work - heap.work);
+                        if advanced == 0 && job.inline_calls {
+                            settle(job, ran, used);
+                            left = fuel(job, allowance, used);
+                            ran = hot_fragment(backend, job, top, pc, left);
+                        }
                     }
                 },
                 JumpUnless j => { let v = job.operands.pop(); if !truthy(heap, v) { pc = j.to; } },
@@ -6057,6 +6062,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     else { let k = key(heap, v); set_property(job, value, k, false, s.strict || f.strict); }
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
+                    if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
                 },
                 DefineIndexed d => {
                     if key_converts(heap, job.operands[job.operands.len - 3], job.operands[job.operands.len - 2]) { settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.String, false, 1, 2); in_place(job, top, at); break; }

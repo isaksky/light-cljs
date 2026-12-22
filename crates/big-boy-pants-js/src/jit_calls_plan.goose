@@ -15,7 +15,7 @@ enum Type { Any, Literal, Number, Boolean, Constant }
 struct Row { value: source::Value, kind: Type = Type.Any }
 enum Action {
     Literal, Constant, CheckNumber, CheckWord, CheckObject, CheckReference, CheckClosure, FunctionParent, FunctionMember, CheckCall,
-    Capture, Cell, Field, Parent, DefaultParent, Absent, Element, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind,
+    Capture, Cell, Field, Parent, DefaultParent, Absent, Element, Indexed, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind,
 }
 struct Step {
     action: Action, out: i64 = -1, left: i64 = -1, right: i64 = -1,
@@ -146,9 +146,8 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
             plan.reads += 1;
             return emit(plan, source::number(source::node(h, receiver.id()).length), Type.Number, Action.Length, a);
         }
-        if !name.is_number() || name.num() < 0 || !(name.num() < 4096) { return -1; }
-        let offset = name.num() as i64;
-        if name.num() != offset { return -1; }
+        let offset = source::number_index(name);
+        if offset < 0 || offset >= 4096 { return -1; }
         let v = source::dense_slot(h, receiver, offset);
         if v.is_accessor() || v.is_hole() { return -1; }
         plan.reads += 1; return emit(plan, v, Type.Any, Action.Element, a, -1, offset);
@@ -268,7 +267,7 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
     return trace(plan, h, s, Trace.Whole);
 }
 
-enum Trace { Whole, Inline, Local }
+enum Trace { Whole, Inline }
 
 // Return control to the interpreter *before* this instruction. Never
 // publish a partially recorded callee, or resume in the middle of one.
@@ -279,8 +278,12 @@ fn stop_before(plan: Plan&, s: State&, root: bool) -> bool {
 }
 
 // Whole requires a complete return. Inline can cross a nested call.
-// Local retries a rejected fragment without crossing any calls.
-fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i64 = -1) -> bool {
+// A continuation can cross one backedge into an earlier prefix.
+// Stop before re-entering its origin. A matching exit PC alone cannot
+// distinguish a full trip from a zero-instruction verification.
+fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i64 = -1, exit_steps: i64 = -1) -> bool {
+    let origin = s.frames[0].pc;
+    var crossed = false;
     while plan.cost < max_steps && plan.rows.len + 3 < max_rows && plan.code.len + 4 < max_steps && s.stack.len < max_rows {
         let top = s.frames.len - 1;
         let frame = s.frames[top]; let f = frame.row; let pc = frame.pc;
@@ -289,7 +292,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
         if ins.depth != s.stack.len - frame.operands { return false; }
         let root = mode != Trace.Whole && top == 0;
         // During verification the original exit may now be inlineable.
-        if root && pc == exit_pc { return true; }
+        if root && (pc == exit_pc && (exit_steps < 0 || plan.cost == exit_steps) || crossed && pc >= origin) { return true; }
         s.frames[top].pc += 1; plan.cost += 1;
         match ins.code {
             opcode::Const => {
@@ -315,11 +318,15 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
             opcode::CurrentFunction => { s.stack.push(frame.callee); },
             opcode::GetRawThis => { s.stack.push(frame.receiver); },
             opcode::NewArguments => {
-                if root { return stop_before(plan, s, root); }
                 if !f.strict || pc != f.start || pc + 1 >= f.start + f.count { return false; }
                 let next = h.code.ops[pc + 1];
                 if next.code != opcode::SetLocal { return false; }
                 s.frames[top].arguments = next.arg;
+                if root {
+                    // Match the interpreter's deferred strict arguments
+                    // slot. Reads and reassignment remain unsupported.
+                    s.slots[next.arg] = emit(plan, source::js_hole(), Type.Literal, Action.Literal, -1, -1, 0, source::js_hole().word);
+                }
                 s.frames[top].pc += 1; plan.cost += 1;
             },
             opcode::GetLocal => {
@@ -362,17 +369,38 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
             },
             opcode::GetField, opcode::GetElem => {
                 var name = source::js_undefined();
+                var index: i64 = -1;
                 if ins.code == opcode::GetField { name = h.constants[f.constants + a]; }
                 else {
                     let slot = s.stack.pop(); let key = plan.rows[slot];
                     if key.value.is_number() {
-                        if key.kind != Type.Literal { plan.code.push(Step { action: Action.CheckWord, left: slot, word: key.value.word }); }
+                        if root && key.kind != Type.Literal { index = slot; }
+                        else if key.kind != Type.Literal { plan.code.push(Step { action: Action.CheckWord, left: slot, word: key.value.word }); }
                     } else if key.kind != Type.Constant || !key.value.is_string() { return false; }
                     name = key.value;
                 }
-                let id = field(plan, h, s.stack.pop(), name);
+                let object = s.stack.pop();
+                if index >= 0 {
+                    let v = plan.rows[object].value;
+                    let offset = source::number_index(name);
+                    if !v.is_object() || v.id() >= h.nodes.len || offset < 0 || offset > 2147483647 { return false; }
+                    let value = source::dense_slot(h, v, offset);
+                    if value.is_hole() || value.is_accessor() { return false; }
+                    plan.reads += 1;
+                    s.stack.push(emit(plan, value, Type.Any, Action.Indexed, object, index));
+                    continue;
+                }
+                let id = field(plan, h, object, name);
                 if id < 0 { return false; }
                 s.stack.push(id);
+            },
+            opcode::Inc, opcode::Dec => {
+                if !root { return false; }
+                let x = s.stack.pop();
+                let one = literal(plan, source::number(1));
+                let z = binary_step(plan, h, if ins.code == opcode::Inc { opcode::Add } else { opcode::Sub }, x, one);
+                if z < 0 { return false; }
+                s.stack.push(z);
             },
             opcode::ToNumberPair => {
                 if !numeric(plan, s.stack[s.stack.len - 1]) || !numeric(plan, s.stack[s.stack.len - 2]) { return false; }
@@ -402,9 +430,15 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                     s.frames[top].pc = a;
                 }
             },
-            opcode::Jump => { if a <= pc { return false; } s.frames[top].pc = a; },
+            opcode::Jump => {
+                if a <= pc {
+                    if !root || crossed || a >= origin { return stop_before(plan, s, root); }
+                    crossed = true;
+                }
+                s.frames[top].pc = a;
+            },
             opcode::Call, opcode::CallMethod => {
-                if root && mode == Trace.Local || ins.direct_eval || a > max_args { return stop_before(plan, s, root); }
+                if ins.direct_eval || a > max_args { return stop_before(plan, s, root); }
                 let first = s.stack.len - a; let method = ins.code == opcode::CallMethod;
                 let base = first - (if method { 2 } else { 1 });
                 if base < frame.operands { return false; }

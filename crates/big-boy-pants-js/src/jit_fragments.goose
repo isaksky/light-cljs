@@ -13,7 +13,8 @@ extern fn enter_fragment(address: u64, bank: u64&, nodes: const u8&, values: con
 
 let fragment_sites = 16384;
 let fragment_limit = 1280;
-let fragment_warmup = 480;
+// Allow room for second paths under the existing entry cap.
+let fragment_warmup = 640;
 let min_fragment_steps = 8;
 
 // Pack small leaves into a page. Keep a byte copy only of the last page.
@@ -46,7 +47,7 @@ fn publish_fragment(c: jit::Cache&, bytes: const u8[:], entry_bytes: i64) -> u64
 
 // Preserve the initial rows even if tracing fails. Verification uses them
 // to check that a guard miss left every live frame word intact.
-fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const Frame&, pc: i64, mode: calls::Trace, exit_pc: i64 = -1) -> bool {
+fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const Frame&, pc: i64, mode: calls::Trace, exit_pc: i64 = -1, exit_steps: i64 = -1) -> bool {
     let h .= job.heap; let f = h.code.functions[fr.function];
     let callee = calls::input(p, fr.callee);
     let receiver = calls::input(p, fr.receiver);
@@ -59,7 +60,7 @@ fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const
     if f.strict && f.count >= 2 && h.code.ops[f.start].code == opcode::NewArguments && h.code.ops[f.start + 1].code == opcode::SetLocal {
         s.frames[0].arguments = h.code.ops[f.start + 1].arg;
     }
-    return calls::trace(p, h, s, mode, exit_pc);
+    return calls::trace(p, h, s, mode, exit_pc, exit_steps);
 }
 
 fn compile_fragment(c: jit::Cache&, job: const Job&, fr: const Frame&, pc: i64) -> i64 {
@@ -70,8 +71,13 @@ fn compile_fragment(c: jit::Cache&, job: const Job&, fr: const Frame&, pc: i64) 
         fr.local_base + f.locals > job.locals.len || depth < 0 || calls::frame_start + f.locals + depth + 1 > calls::capture_base { return -1; }
     var p = calls::Plan {}; var s = calls::State {};
     if !record_fragment(p, s, job, fr, pc, calls::Trace.Inline) {
+        // The failed instruction may already have popped values or entered
+        // a callee. Rebuild from the original frame, stopping before
+        // the root instruction that started it. Never reuse partial IR.
+        let stop = s.frames[0].pc - 1;
+        if stop <= pc { return -1; }
         p = calls::Plan {}; s = calls::State {};
-        if !record_fragment(p, s, job, fr, pc, calls::Trace.Local) { return -1; }
+        if !record_fragment(p, s, job, fr, pc, calls::Trace.Inline, stop) || s.frames[0].pc != stop { return -1; }
     }
     if p.cost < min_fragment_steps || p.rows.len > calls::capture_base || s.stack.len + f.locals > calls::max_rows { return -1; }
     var e = calls::Emitter { arm: c.arm, locals: f.locals, depth: depth };
@@ -108,7 +114,7 @@ fn run_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::F
 
 fn verify_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::Fragment&) -> bool {
     var p = calls::Plan {}; var s = calls::State {};
-    let valid = record_fragment(p, s, job, fr, entry.pc, calls::Trace.Inline, entry.next);
+    let valid = record_fragment(p, s, job, fr, entry.pc, calls::Trace.Inline, entry.next, entry.steps);
     let hit = run_fragment(c, job, fr, entry);
     if hit && (!valid || s.frames.len != 1 || s.frames[0].pc != entry.next || s.slots.len != entry.locals ||
         s.stack.len != entry.end || p.work != entry.work || p.calls != entry.nested || p.cost != entry.steps) {
@@ -158,22 +164,46 @@ fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc: i64&, left: i6
         if id < 0 { c.sites[site] = call_disabled; c.fragment_rejected += 1; return 0; }
         c.sites[site] = (fragment_warmup + 1 + id) as u16;
     }
-    let entry .= c.fragments[id];
-    if entry.pc != pc || entry.function != fr.function || entry.steps > left || h.constants.len < entry.constants ||
-        h.constants.len == 0 || h.values.len == 0 || job.operands.len - fr.operand_base != entry.depth ||
-        fr.local_base + entry.locals > job.locals.len || n.count < h.code.functions[fr.function].captures { return 0; }
-    if entry.nested > 0 && (job.frames.len + calls::max_frames >= h.limits.frames ||
-        job.operands.len + job.locals.len + 2 * calls::max_rows + calls::max_args * calls::max_frames >= h.limits.stack ||
-        h.limits.work - h.work - left < entry.work) { return 0; }
-    c.arguments[calls::capture_base] = n.start;
-    c.arguments[0] = fr.callee.word; c.arguments[1] = fr.receiver.word;
-    let hit = if c.verify { verify_fragment(c, job, fr, entry) } else { run_fragment(c, job, fr, entry) };
-    if !hit {
-        entry.misses += 1; c.fragment_misses += 1;
-        if entry.misses >= 64 && entry.misses > entry.hits { c.sites[site] = call_disabled; }
-        return 0;
+    // Limit each site to two paths. The primary counts completed
+    // visits and misses of both paths combined. A negative alternate
+    // is untried (-1) or failed to compile (-2).
+    let primary = id;
+    loop {
+        let entry .= c.fragments[id];
+        if entry.pc != pc || entry.function != fr.function || entry.steps > left || h.constants.len < entry.constants ||
+            h.constants.len == 0 || h.values.len == 0 || job.operands.len - fr.operand_base != entry.depth ||
+            fr.local_base + entry.locals > job.locals.len || n.count < h.code.functions[fr.function].captures { return 0; }
+        if entry.nested > 0 && (job.frames.len + calls::max_frames >= h.limits.frames ||
+            job.operands.len + job.locals.len + 2 * calls::max_rows + calls::max_args * calls::max_frames >= h.limits.stack ||
+            h.limits.work - h.work - left < entry.work) { return 0; }
+        c.arguments[calls::capture_base] = n.start;
+        c.arguments[0] = fr.callee.word; c.arguments[1] = fr.receiver.word;
+        let hit = if c.verify { verify_fragment(c, job, fr, entry) } else { run_fragment(c, job, fr, entry) };
+        if !hit {
+            c.fragment_misses += 1;
+            // A failed guard leaves the entire frame available for another
+            // path. Link by index because publishing can relocate code.
+            if id == primary {
+                if entry.alternate >= 0 {
+                    id = entry.alternate;
+                    continue;
+                }
+                if entry.alternate == -1 && entry.misses >= 63 && entry.misses * 4 >= entry.hits {
+                    let other = compile_fragment(c, job, fr, pc);
+                    c.fragments[primary].alternate = if other >= 0 { other } else { -2 };
+                    if other >= 0 {
+                        id = other;
+                        continue;
+                    }
+                }
+            }
+            let site_entry .= c.fragments[primary];
+            site_entry.misses += 1;
+            if site_entry.misses >= 192 && site_entry.misses > site_entry.hits { c.sites[site] = call_disabled; }
+            return 0;
+        }
+        h.work += entry.work; c.fragment_nested += entry.nested;
+        c.fragments[primary].hits += 1; c.fragment_hits += 1; c.fragment_steps += entry.steps;
+        pc = entry.next; return entry.steps;
     }
-    h.work += entry.work; c.fragment_nested += entry.nested;
-    entry.hits += 1; c.fragment_hits += 1; c.fragment_steps += entry.steps;
-    pc = entry.next; return entry.steps;
 }
