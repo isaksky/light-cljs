@@ -17,11 +17,10 @@ namespace source;
 // vm/native/regexp.rs, QuickJS's js_regexp_constructor, js_regexp_get_flag,
 // js_regexp_get_flags, js_regexp_get_source and js_regexp_toString).
 //
-// bbp's Rust frontend compiles every pattern: a literal's in the image
-// (GSP version 7, program::Pattern, Code.patterns), a `new RegExp`'s at run
-// time (runtime_compile.goose compile_pattern), whose rows are job code
-// rows the worker's reset truncates. Goose parses no pattern and carries no
-// Unicode table. A RegExp is one node_kind::RegExp row: `function` its
+// regexp_compile.goose compiles literals into the image (GSP version 7,
+// program::Pattern, Code.patterns). At run time compile_pattern appends
+// constructor programs to job code, which the worker's reset truncates.
+// A RegExp is one node_kind::RegExp row: `function` its
 // program's row in Code.patterns (its flags are the program's), `value` its
 // pattern text (the source string, which `source` escapes), `proto` its
 // prototype, and, as an ordinary object, own properties, the first

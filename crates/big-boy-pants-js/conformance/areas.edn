@@ -110,6 +110,7 @@
   "bbp/regexp_last_index" {:area :date-regexp}
   "bbp/regexp_lookbehind" {:area :date-regexp}
   "bbp/regexp_unicode_matching" {:area :date-regexp}
+  "bbp/regexp_unicode_sets" {:area :date-regexp}
   "bbp/regexp_matcher_table" {:area :date-regexp}
   "bbp/strings_replace_string_patterns" {:area :core-builtins}
   "bbp/maps_and_sets" {:area :collections-weak}

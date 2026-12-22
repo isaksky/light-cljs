@@ -202,7 +202,7 @@ fn patterns(good: const u8[:]) {
         set_word(bad[..], first, kind); set_word(bad[..], first + 4, 1 << 31); assert(program::validate(bad) == program::Error.Operation);
         set_word(bad[..], first + 4, program::word(good, first + 4));
     }
-    set_word(bad[..], first, regexp_op::ReverseEnd + 1); assert(program::validate(bad) == program::Error.Operation); set_word(bad[..], first, program::word(good, first));
+    set_word(bad[..], first, regexp_op::SetComplement + 1); assert(program::validate(bad) == program::Error.Operation); set_word(bad[..], first, program::word(good, first));
     set_word(bad[..], first, program::word(good, first) | 65536); assert(program::validate(bad) == program::Error.Operation);
     set_word(bad[..], first, program::word(good, first) | (regexp_op_flag::Negative << 8)); assert(program::validate(bad) == program::Error.Operation); set_word(bad[..], first, program::word(good, first));
     let last = first + (n - 1) * 20;

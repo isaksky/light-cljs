@@ -452,6 +452,19 @@ let regexp_op::ReverseDot = 22;
 let regexp_op::ReverseClass = 23;
 let regexp_op::ReverseBackreference = 24;
 let regexp_op::ReverseEnd = 25;
+// A UnicodeSets instruction owns a postfix expression in the member run.
+// SetRanges and SetString are followed by a counted run of Range or
+// SetPoint rows. SetEmoji indexes the append-only EMOJI_NAMES table.
+let regexp_op::Set = 26;
+let regexp_op::ReverseSet = 27;
+let regexp_op::SetRanges = 28;
+let regexp_op::SetString = 29;
+let regexp_op::SetPoint = 30;
+let regexp_op::SetEmoji = 31;
+let regexp_op::SetUnion = 32;
+let regexp_op::SetIntersect = 33;
+let regexp_op::SetSubtract = 34;
+let regexp_op::SetComplement = 35;
 // An op row's flags (bits 8..15 of its first word).
 let regexp_op_flag::IgnoreCase = 1;
 let regexp_op_flag::Multiline = 2;

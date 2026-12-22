@@ -115,7 +115,7 @@
                                (fs/glob (fs/path root "corpus") "**" {:hidden true})))
       sha (fn [path] (format "%064x" (BigInteger. 1 (.digest (MessageDigest/getInstance "SHA-256") (fs/read-all-bytes path)))))
       inputs (mapv #(str "crates/big-boy-pants-js/src/" % ".goose")
-                   ["export_schema" "js_identifiers" "regexp_folds" "regexp_properties" "unicode_data"])
+                   ["export_schema" "js_identifiers" "regexp_emoji" "regexp_folds" "regexp_properties" "unicode_data"])
       manifest (array-map :version 3 :compiler-base-revision "49b178ecbf739b276eb93a9d350facad09e50505"
                           :historical-synthetic-revision "7ba4bd6fd5b08d37bc7c51d980632f004697ff6d" :regenerate "bb crates/big-boy-pants-js/scripts/regenerate.bb"
                           :source-sha256 (into (sorted-map) (for [path inputs] [path (sha (fs/path repository path))]))

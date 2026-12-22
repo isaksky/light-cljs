@@ -2,6 +2,7 @@ import std;
 import .program;
 import .export_schema;
 import .regexp_case;
+import .regexp_set_match;
 
 namespace source;
 
@@ -29,9 +30,10 @@ namespace source;
 //
 // Work: one step per instruction, candidate position, capture or repeat
 // write, undo, saved choice and choice popped, class member scanned and
-// backreference unit compared, plus the group and repeat slots at the
-// start and the groups (five more each with `d`) at a match, against an
-// allowance of at most max_match_steps() for the whole search
+// backreference unit compared. Set expressions also charge for each
+// payload read, binary search probe and width merge. Add the group
+// and repeat slots at the start and the groups (five more each with `d`)
+// at a match. A search gets at most max_match_steps()
 // (MAX_MATCH_STEPS). Running out is match_status::Limit: the caller's
 // RangeError "regular expression step limit exceeded" (QuickJS keeps
 // going: the oracles disagree, and Goose follows the Pants engine), or its
@@ -263,6 +265,11 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                         if result == match_status::Limit { return result; }
                         if result == match_status::Matched { pos += w; ok = true; }
                     }
+                },
+                regexp_op::Set, regexp_op::ReverseSet => {
+                    let result, next = set_match(m, ops, op, input, pos, pc);
+                    if result == match_status::Limit { return result; }
+                    ok = result == match_status::Matched; pos = next;
                 },
                 regexp_op::Assert => {
                     let a: i64 = op.a;

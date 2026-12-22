@@ -1,6 +1,7 @@
 import std;
 import .export_schema;
 import .regexp_properties;
+import .regexp_sets;
 import .js_lexer;
 
 namespace regexp;
@@ -8,7 +9,7 @@ namespace regexp;
 // A compilation owns its input, group names, member rows and syntax.
 // The list of alternatives and every concatenation are flat. Recursion
 // follows only syntactically nested groups, with a checked depth.
-enum Atom { Char, Dot, Assert, Class, Group, Look, Behind, Backreference, Alternative }
+enum Atom { Char, Dot, Assert, Class, Set, Group, Look, Behind, Backreference, Alternative }
 struct Term {
     kind:        Atom, a: i64 = 0, b: i64 = 0, flags: i64 = 0, next: i64 = 0,
     first_group: i64          = 0, last_group: i64 = 0,
@@ -21,7 +22,7 @@ root struct Parser {
     unicode:      bool      = false, failure: i64 = regexp_failure::None, message: u16[>..] = [],
     terms:        Term[>..] = [], groups: Name[>..] = [], names: u16[>..] = [],
     members:      Op[>..]   = [], ops: Op[>..] = [], repeats: i64 = 0, depth: i64 = 0,
-    total_groups: i64       = 0, named: bool = false,
+    total_groups: i64       = 0, named: bool = false, set_size: i64 = 0,
 }
 fn problem(p: Parser&, reason: const u8[:], kind: i64 = regexp_failure::Syntax) {
     if p.failure != regexp_failure::None { return; }
@@ -51,7 +52,7 @@ fn parse_flags(p: Parser&, flags: const u16[:]) {
             'm' => regexp_flag::Multiline, 's' => regexp_flag::DotAll, 'u' => regexp_flag::Unicode,
             'v' => regexp_flag::UnicodeSets, 'y' => regexp_flag::Sticky, _ => 0,
         };
-        if bit == 0 || p.flags & bit != 0 { problem(p, "Invalid regular expression flags"); return; }
+        if bit == 0 || p.flags & bit != 0 { p.flags = 0; problem(p, "Invalid regular expression flags"); return; }
         p.flags |= bit;
     }
     let both = regexp_flag::Unicode | regexp_flag::UnicodeSets;
@@ -93,9 +94,10 @@ fn hex(p: Parser&, length: i64) -> i64 {
     return code;
 }
 fn unicode_escape(p: Parser&) -> i64 {
+    let brace = peek(p) == '{';
     let c = hex(p, 4);
     if c < 0 { return 'u'; }
-    if p.unicode && c >= 0xd800 && c <= 0xdbff && peek(p) == '\\' && peek(p, 1) == 'u' {
+    if p.unicode && !brace && c >= 0xd800 && c <= 0xdbff && peek(p) == '\\' && peek(p, 1) == 'u' && peek(p, 2) != '{' {
         let saved = p.pos; p.pos += 2; let d = hex(p, 4);
         if d >= 0xdc00 && d <= 0xdfff { return 0x10000 + ((c - 0xd800) << 10) + d - 0xdc00; }
         p.pos = saved;
@@ -132,6 +134,8 @@ fn property(p: Parser&, invert: bool) {
         key.push(c as u8);
     }
     if !eat(p, '}') { problem(p, "Unterminated Unicode property escape"); return; }
+    let sets = p.flags & regexp_flag::UnicodeSets != 0;
+    if sets && string_property(p, key, invert) { return; }
     var group = Group.Binary; var start: i64 = 0;
     for c, i in key {
         if c != '=' { continue; }
@@ -145,14 +149,19 @@ fn property(p: Parser&, invert: bool) {
     for row in PROPERTIES {
         if row.group != group && !(start == 0 && row.group == Group.Category) { continue; }
         if !alias(row.aliases, key[start..]) { continue; }
+        if sets {
+            if !set_budget(p, row.count) { return; }
+            member(p, regexp_op::SetRanges, row.count / 2);
+        }
         var next: i64 = 0;
         for i in (row.count / 2) {
             let j = row.start + 2 * i; let a = RANGES[j]; let b = RANGES[j + 1];
-            if !invert { member(p, regexp_op::Range, a, b); }
+            if sets || !invert { member(p, regexp_op::Range, a, b); }
             else if next < a { member(p, regexp_op::Range, next, a - 1); }
             next = (b as i64) + 1;
         }
-        if invert && next <= 0x10ffff { member(p, regexp_op::Range, next, 0x10ffff); }
+        if sets && invert { member(p, regexp_op::SetComplement, 0); }
+        else if invert && next <= 0x10ffff { member(p, regexp_op::Range, next, 0x10ffff); }
         return;
     }
     problem(p, "Unknown Unicode property");
@@ -173,6 +182,12 @@ fn escape(p: Parser&, bracket: bool) -> i64 {
     if c == 'n' { return 10; } if c == 'r' { return 13; } if c == 'f' { return 12; }
     if c == 't' { return 9; } if c == 'v' { return 11; } if c == 'b' { return 8; }
     if c == 'c' && ((peek(p) >= 'a' && peek(p) <= 'z') || (peek(p) >= 'A' && peek(p) <= 'Z')) { return take(p) & 31; }
+    if c == 'c' && !p.unicode {
+        // Annex B permits digits and underscore only in a class. Otherwise
+        // the backslash is literal and the c starts the next character.
+        if bracket && (js::digit(peek(p)) < 10 || peek(p) == '_') { return take(p) & 31; }
+        p.pos -= 1; return '\\';
+    }
     if c == '0' && js::digit(peek(p)) >= 10 { return 0; }
     if !p.unicode && js::digit(c) <= 7 {
         var value = js::digit(c); let count: i64 = if value < 4 { 2 } else { 1 };
@@ -192,11 +207,9 @@ fn class_character(p: Parser&) -> i64 {
     return point(p);
 }
 fn character_class(p: Parser&) -> Term {
+    if p.flags & regexp_flag::UnicodeSets != 0 { return unicode_set(p); }
     let first = p.members.len; let inverted = eat(p, '^');
     while peek(p) >= 0 && peek(p) != ']' && p.failure == regexp_failure::None {
-        if p.flags & regexp_flag::UnicodeSets != 0 && (peek(p) == '[' || (peek(p) == '&' && peek(p, 1) == '&') || (peek(p) == '-' && peek(p, 1) == '-')) {
-            problem(p, "Nested Unicode set expression", regexp_failure::Unsupported); break;
-        }
         let a = class_character(p);
         if peek(p) == '-' && peek(p, 1) != ']' && peek(p, 1) >= 0 {
             p.pos += 1; let b = class_character(p);
@@ -284,7 +297,10 @@ recursive fn atom(p: Parser&) -> Term {
             let key = read_name(p); return Term { kind: Atom.Backreference, a: key.start, b: key.count, flags: fold };
         }
         let start = p.members.len; let literal = escape(p, false);
-        if literal < 0 { return Term { kind: Atom.Class, a: start, b: p.members.len - start, flags: fold }; }
+        if literal < 0 {
+            let kind = if p.flags & regexp_flag::UnicodeSets != 0 { Atom.Set } else { Atom.Class };
+            return Term { kind: kind, a: start, b: p.members.len - start, flags: fold };
+        }
         return Term { kind: Atom.Char, a: literal, flags: fold };
     }
     if c == '*' || c == '+' || c == '?' { problem(p, "Nothing to repeat"); }

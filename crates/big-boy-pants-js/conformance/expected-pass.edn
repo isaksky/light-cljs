@@ -255,6 +255,7 @@
  "bbp/regexp_symbol_replace"
  "bbp/regexp_symbol_split"
  "bbp/regexp_unicode_matching"
+ "bbp/regexp_unicode_sets"
  "bbp/run_time_error_messages"
  "bbp/run_time_error_messages_quickjs"
  "bbp/sloppy_duplicate_parameters"
