@@ -84,9 +84,8 @@ fn stored_count(job: Job&, v: Value) -> Value {
         field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
         field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.program) != k.sequences.extended { return js_hole(); }
-    let method = known_method(job, Intrinsic.Extended, [v, k.dispatch.count, number(1)]);
-    if !method.is_object() || (method != c.v_count && method != c.a_count && method != c.m_count) ||
-        !ordinary_call(h, method) { return js_hole(); }
+    let method = known_ordinary_method(job, Intrinsic.Extended, v, k.dispatch.count, 1);
+    if !method.is_object() || (method != c.v_count && method != c.a_count && method != c.m_count) { return js_hole(); }
     return data_slot(h, v, k.count);
 }
 
@@ -104,8 +103,7 @@ fn scalar_pair(job: Job&, left: Value, right: Value) -> Value {
         let method = if kind == runtime_class::Keyword { k.keyword_equiv } else { k.symbol_equiv };
         if !method.is_object() || runtime_value(h, Intrinsic.SlotWrites, left) != boolean(true) ||
             field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn ||
-            known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]) != method ||
-            !ordinary_call(h, method) { return js_hole(); }
+            known_ordinary_method(job, Intrinsic.Builtin, left, k.equiv_key, 2) != method { return js_hole(); }
         let op = if kind == runtime_class::Keyword { Intrinsic.KeywordOf } else { Intrinsic.SymbolOf };
         let a = runtime_value(h, op, left); let b = runtime_value(h, op, right);
         if a.is_hole() || b.is_hole() { return js_hole(); }
@@ -167,8 +165,7 @@ fn vector_pair(job: Job&, left: Value, right: Value) -> Value {
     if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, left) != boolean(true) ||
         field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn ||
-        !c.equiv.is_object() || known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]) != c.equiv ||
-        !ordinary_call(h, c.equiv) ||
+        !c.equiv.is_object() || known_ordinary_method(job, Intrinsic.Builtin, left, k.equiv_key, 2) != c.equiv ||
         data_slot(h, k.chunks.comparisons, k.on).is_hole() ||
         !c.sequences.is_object() || data_slot(h, k.atoms.hooks, c.seq_key) != c.sequences ||
         !c.satisfies_fn.is_object() || data_slot(h, k.sequences.hooks, c.satisfies) != c.satisfies_fn ||

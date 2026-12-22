@@ -334,6 +334,7 @@ fn append_entry(heap: Heap&, o: i64, k: Value, v: Value, h: u32) -> bool {
     index_entry(heap, start + capacity * stride, 2 * capacity, h, p);
     let size: f64 = collection_size(n) + 1;
     let m .= node_mut(heap, o); m.function = (p + 1) as u32; m.value = number(size); m.namespace_value = number(position + 1);
+    note_collection_write(heap, o);
     return true;
 }
 // Set entry k of collection o to v (a Set's or WeakSet's v is unused): its
@@ -345,7 +346,7 @@ fn put_entry(heap: Heap&, o: i64, k: Value, v: Value) -> bool {
     let p = find_entry(heap, o, key, h);
     if p < 0 { return append_entry(heap, o, key, v, h); }
     let n .= node(heap, o); let flavor: i64 = n.length;
-    if valued_flavor(flavor) { let at: i64 = n.start + p * entry_stride(flavor) + 1; set_slot(heap, at, v); }
+    if valued_flavor(flavor) { let at: i64 = n.start + p * entry_stride(flavor) + 1; set_slot(heap, at, v); note_collection_write(heap, o); }
     return true;
 }
 // Delete the entry at position p of collection o: a tombstone.
@@ -356,6 +357,7 @@ fn remove_entry(heap: Heap&, o: i64, p: i64) {
     if valued_flavor(flavor) { set_slot(heap, start + p * stride + 1, js_hole()); }
     let size: f64 = collection_size(n) - 1;
     node_mut(heap, o).value = number(size);
+    note_collection_write(heap, o);
 }
 // Clear a run no node owns any longer to undefined (element_room's rule).
 fn drop_run(heap: Heap&, start: i64, count: i64) { for at in start..(start + count) { set_slot(heap, at, js_undefined()); } }
@@ -365,6 +367,7 @@ fn clear_entries(heap: Heap&, o: i64) -> bool {
     if !charge(heap, count) { return false; }
     drop_run(heap, start, count);
     let m .= node_mut(heap, o); m.start = 0; m.count = 0; m.function = 0; m.value = number(0);
+    note_collection_write(heap, o);
     return true;
 }
 // A new, empty collection of `flavor` with prototype `proto`.

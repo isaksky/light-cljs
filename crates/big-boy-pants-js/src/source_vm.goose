@@ -98,6 +98,7 @@ fn append_descriptive(heap: const Heap&, v: Value, out: u16[>..]&) { for c in "S
 // root reference keeps its address. Otherwise Goose can expand a heap
 // or job into dozens of C arguments at each non-inlined call site.
 inline fn heap_view(h: const Heap&) -> const Heap& { return h; }
+inline fn job_view(job: Job&) -> Job& { return job; }
 inline fn owner_ref<T>(owner: T&) -> T& { return owner; }
 checkfree inline fn node(h: const Heap&, o: i64) -> const Node& { let heap .= heap_view(h); if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
 inline fn node_mut(heap: Heap&, o: i64) -> Node& { if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
@@ -755,9 +756,21 @@ struct Shape { parent: u32 = 0, key: Value = js_undefined(), attrs: u8 = 0, coun
 // Program rows in the application heap's immutable pattern table. A
 // nonempty cache entry stores row + 1 and an exact UTF-16 key.
 struct PatternSite { row: u32 = 0, flags: u32 = 0, offset: u32 = 0, length: u32 = 0 }
-fn clear_indexes(heap: Heap&) {
-    heap.demand_sites.clear(); heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
+fn clear_indexes(heap: Heap&, keep_bindings: bool = false) {
+    clear_lookup_indexes(heap);
     heap.pattern_cache.clear(); heap.pattern_chars.clear();
+    // A full application fork retains only the receiving worker's immutable
+    // bootstrap bindings. These refer to the common prefix below the GC floor.
+    if !keep_bindings { heap.intrinsics.clear(); heap.intrinsic_keys = IntrinsicKeys {}; }
+    heap.clean_object_shape = 0;
+}
+inline fn unlimited_application(heap: const Heap&) -> bool {
+    return heap.limits.work == 0x7fffffffffffffff && heap.limits.steps == 0x7fffffffffffffff;
+}
+fn clear_lookup_indexes(heap: Heap&) {
+    heap.demand_sites.clear(); heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
+    heap.field_cache.clear(); heap.dictionary_revision = 0; heap.resolution = ResolutionState {};
+    heap.proto_watch.clear(); heap.proto_sites.clear(); heap.method_sites.clear(); heap.lexical_misses.clear(); heap.root_sites.clear();
 }
 // Successful protocol-key resolutions. Invalidated with the shape cache.
 struct NameSite { text: u32 = 4294967295, row: u32 = 4294967295 }
@@ -769,10 +782,170 @@ struct DemandSite { set: u32 = 4294967295, protocol: u32 = 4294967295, position:
 // never the stored value. count is one-based, with zero for an absent key.
 // Compaction and worker resets invalidate them before any row can move.
 struct ShapeSite { key: i64 = -1, shape: u32 = 0, count: u32 = 0, attrs: u8 = 0 }
-let shape_sites = 8192;
+let shape_sites = 4096;
 inline fn shape_index(s: i64, w: i64) -> i64 {
     let mix = s * 1619 + w * 997;
     return (mix ^ (mix >> 11)) & (shape_sites - 1);
+}
+// Shared guarded property/prototype resolution plan (unmetered application only).
+// 24-byte entry: shape_meta packs (shape << 8) | (mode << 6) | (kind & 63);
+// aux holds slot (Own) or parent_tag (Inherited/Absent).
+let proto_mode::None: u8 = 0;
+let proto_mode::Own: u8 = 1;
+let proto_mode::Inherited: u8 = 2;
+let proto_mode::Absent: u8 = 3;
+struct ProtoSite {
+    value:      Value = js_hole(),
+    epoch:      u32   = 0,
+    shape_meta: u32   = 0,
+    key:        u32   = 4294967295,
+    aux:        u32   = 4294967295,
+}
+let proto_sites_len = 8192;
+checkfree inline fn proto_meta(shape: u32, mode: u8, kind: i8) -> u32 {
+    return (shape << 8) | ((mode as u32) << 6) | ((kind as u32) & 63);
+}
+checkfree inline fn proto_index(s: u32, p: u32, w: u32) -> i64 {
+    let mix = ((s as i64) * 1619 + (p as i64) * 257) ^ ((w as i64) * 997);
+    return (mix ^ (mix >> 11)) & (proto_sites_len - 1);
+}
+// Encode receiver's prototype edge without calling kind_prototype.
+// Returns no_row() for uncacheable links (e.g. generator/async closure with Empty).
+checkfree inline fn parent_tag(h: const Heap&, n: const Node&) -> u32 {
+    return match n.parent_link {
+        Object p => p.row,
+        Null => 4294967294,
+        Empty => {
+            if !h.global.is_object() { 4294967294 }
+            else if n.kind == node_kind::Closure {
+                let fid: i64 = n.function;
+                if fid < 0 || fid >= h.code.functions.len { no_row() }
+                else {
+                    let f .= h.code.functions[fid];
+                    if f.generator || f.asynchronous { no_row() } else { (4294967040 + (n.kind as i64)) as u32 }
+                }
+            } else { (4294967040 + (n.kind as i64)) as u32 }
+        },
+        _ => no_row(),
+    };
+}
+// Shared guarded protocol/method resolution plan for known_method and protocol_test.
+// Extended Set and all descriptor/prototype objects are watched via proto_watch,
+// so proto_epoch guards every prototype, descriptor, method, and demand-set write.
+let method_op::Extended: u8 = 1;
+let method_op::Builtin: u8 = 2;
+let method_op::KeyMethod: u8 = 3;
+let method_op::Implements: u8 = 4;
+let method_op::Satisfies: u8 = 5;
+let method_op::DirectLookup: u8 = 6;
+struct MethodSite {
+    result: Value = js_hole(),
+    epoch:  u32   = 0,
+    key:    u32   = 4294967295,
+    shape:  u32   = 0,
+    parent: u32   = 4294967295,
+    arity:  u8    = 0,
+    op:     u8    = 0,
+    kind:   i8    = 0,
+    flags:  u8    = 0, // bit 0: ordinary_call proved; bit 1: requires empty/non-Array lexicals
+}
+let method_sites_len = 2048;
+inline fn method_index(op: u8, key: i64, arity: i64, shape: u32, parent: u32) -> i64 {
+    let mix = ((op as i64) * 31 + key) * 1619 + (arity * 131 + shape) * 997 + (parent as i64) * 257;
+    return (mix ^ (mix >> 11)) & (method_sites_len - 1);
+}
+// Guarded root-proxy / ready-root resolution plan. Watches static registry tables
+// via root_epoch (isolated from proto_epoch so declaration installs do not flush
+// JS prototype caches) while rechecking mutable per-expansion view fields live.
+struct RootView {
+    shape: u32 = 0, overlay: i32 = -1, cursor: i32 = -1, frontier: i32 = -1, reads: i32 = -1, epoch: i32 = -1,
+}
+struct RootSite {
+    value:        Value = js_hole(),
+    synced:       f64   = -1.0,
+    frontier_min: f64   = -1e30,
+    epoch:        u32   = 0,
+    proxy:        u32   = 4294967295,
+    key:          u32   = 4294967295,
+    tables4:      u32   = 4294967295,
+    view:         u32   = 4294967295,
+    unit:         i32   = -1,
+}
+let root_sites_len = 512;
+// Negative cache for global lexical absence checks (job.lexicals only grows).
+struct LexicalMiss { obj: u32 = 4294967295, count: u32 = 0, key: u32 = 4294967295, epoch: u32 = 0 }
+let lexical_misses_len = 64;
+
+// A prototype or descriptor change also invalidates registry entries.
+// A registry-only collection write need not flush protocol methods.
+struct ResolutionState {
+    watch_words:       i64      = 0,
+    proto_epoch:       u32      = 1, cache_epoch: u32 = 1, root_epoch: u32 = 1,
+    spread_epoch_both: u32      = 0, spread_epoch_iter: u32 = 0,
+    demand_watch:      i64      = -1, external_watch: i64 = -1, names_watch: i64 = -1,
+    root_view:         RootView = RootView {},
+}
+
+checkfree fn mark_watch(bits: u64[>..]&, words: i64, o: i64) -> bool {
+    let word = o >> 6;
+    if word < 0 || word >= words { return false; }
+    if word >= bits.len { bits.resize(word + 1, 0); }
+    if word >= bits.len { return false; }
+    bits[word] |= (1 as u64) << (o & 63);
+    return true;
+}
+checkfree inline fn watch_proto(heap: Heap&, o: i64) -> bool {
+    return mark_watch(heap.proto_watch, heap.resolution.watch_words, o);
+}
+inline fn bump_root_epoch(heap: Heap&) {
+    heap.resolution.root_epoch += 1;
+    if heap.resolution.root_epoch == 0 {
+        heap.resolution.root_epoch = 1;
+        for i in heap.root_sites.len { heap.root_sites[i] = RootSite {}; }
+    }
+}
+fn bump_proto_epoch(heap: Heap&) {
+    heap.resolution.proto_epoch = heap_view(heap).resolution.proto_epoch + 1;
+    if heap.resolution.proto_epoch == 0 {
+        heap.resolution.proto_epoch = 1;
+        heap.resolution.spread_epoch_both = 0; heap.resolution.spread_epoch_iter = 0;
+        // A write can be holding a field site. Overwrite in place.
+        for i in heap.field_cache.len { heap.field_cache[i] = FieldSite {}; }
+        for i in heap.proto_sites.len { heap.proto_sites[i] = ProtoSite {}; }
+        for i in heap.method_sites.len { heap.method_sites[i] = MethodSite {}; }
+    }
+    bump_root_epoch(heap);
+}
+inline fn note_proto_write(heap: Heap&, o: i64) {
+    let word = o >> 6;
+    if word >= 0 && word < heap.proto_watch.len && (heap.proto_watch[word] & ((1 as u64) << (o & 63))) != 0 {
+        bump_proto_epoch(heap);
+    }
+}
+inline fn note_collection_write(heap: Heap&, o: i64) {
+    if o == heap.resolution.demand_watch || o == heap.resolution.external_watch || o == heap.resolution.names_watch { bump_proto_epoch(heap); return; }
+    let word = o >> 6;
+    if word >= 0 && word < heap.proto_watch.len && (heap.proto_watch[word] & ((1 as u64) << (o & 63))) != 0 {
+        bump_root_epoch(heap);
+    }
+}
+inline fn watch_collection(heap: Heap&, prior: i64&, o: i64) -> bool {
+    if !watch_proto(heap, o) { return false; }
+    if prior != -1 && prior != o { bump_proto_epoch(heap); }
+    prior = o;
+    return true;
+}
+fn invalidate_resolution_caches(heap: Heap&) {
+    heap.proto_watch.clear();
+    heap.resolution.spread_epoch_both = 0; heap.resolution.spread_epoch_iter = 0;
+    heap.resolution.demand_watch = -1; heap.resolution.external_watch = -1; heap.resolution.names_watch = -1; heap.resolution.root_view = RootView {};
+    bump_proto_epoch(heap);
+    heap.resolution.cache_epoch += 1;
+    if heap.resolution.cache_epoch == 0 {
+        heap.resolution.cache_epoch = 1;
+        for i in heap.proto_sites.len { heap.proto_sites[i] = ProtoSite {}; }
+        for i in heap.lexical_misses.len { heap.lexical_misses[i] = LexicalMiss {}; }
+    }
 }
 // An accessor property's getter and setter (Undefined when absent).
 struct Pair { get: Value = js_undefined(), set: Value = js_undefined() }
@@ -785,9 +958,10 @@ struct Tops { nodes: i64 = 0, values: i64 = 0, properties: i64 = 0, units: i64 =
 root struct Heap {
     // Shape proved to contain no indexed keys on Object.prototype.
     clean_object_shape: u32              = 0,
-    field_cache_bytes:  i64              = 0,
+    field_cache:        FieldSite[>..]   = [], resolution: ResolutionState = ResolutionState {},
     demand_sites:       DemandSite[>..]  = [],
     name_sites:         NameSite[>..]    = [], shape_sites_cache: ShapeSite[>..] = [], dictionary_sites: u32[>..] = [],
+    proto_watch:        u64[>..]         = [], proto_sites: ProtoSite[>..] = [], method_sites: MethodSite[>..] = [], lexical_misses: LexicalMiss[>..] = [], root_sites: RootSite[>..] = [],
     transition_cache:   u32[>..]         = [],
     initializers:       Initializer[>..] = [], dictionary_revision: i64 = 0,
     pattern_cache:      PatternSite[>..] = [], pattern_chars: u16[>..] = [],
@@ -1541,6 +1715,7 @@ fn intern(heap: Heap&, k: Value) -> Value {
 }
 fn initialize(heap: Heap&) -> bool {
     if !heap.code.valid || heap.identity != 0 || heap.nodes.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 { heap.fault = Fault.InvalidState; return false; }
+    clear_indexes(heap);
     heap.identity = reserve_identity();
     if heap.identity == 0 { return memory(heap); }
     var units: i64 = 0; for s in heap.code.strings { units += s.len; }
@@ -1781,7 +1956,7 @@ fn set_element(heap: Heap&, array: Value, i: i64, value: Value) -> bool {
         return true;
     }
     if !element_room(heap, array.id(), i) { return false; }
-    set_slot(heap, node(heap, array.id()).start + i, value);
+    store_element(heap, array.id(), i, value);
     if i >= node(heap, array.id()).length { node_mut(heap, array.id()).length = (i + 1) as u32; }
     return true;
 }
@@ -1802,7 +1977,7 @@ fn element_room(heap: Heap&, o: i64, i: i64) -> bool {
         let at = add_values(heap, [], extra, hole());
         if at < 0 { return false; }
         if count == 0 { node_mut(heap, o).start = at as u32; }
-        node_mut(heap, o).count = (i + 1) as u32; return true;
+        node_mut(heap, o).count = (i + 1) as u32; note_proto_write(heap, o); return true;
     }
     var capacity = max(i + 1, max(count * 2, 4));
     if !values_fit(heap, capacity) { capacity = i + 1; }
@@ -1812,6 +1987,7 @@ fn element_room(heap: Heap&, o: i64, i: i64) -> bool {
     // No node owns the old run now: holes may live only in element runs.
     for at in old..(old + count) { set_slot(heap, at, js_undefined()); }
     node_mut(heap, o).start = start as u32; node_mut(heap, o).count = capacity as u32;
+    note_proto_write(heap, o);
     return true;
 }
 // Ordinary objects' index keys (light-cljs-804; decision 2: "integer-index
@@ -1847,11 +2023,17 @@ checkfree fn object_element(heap: const Heap&, o: i64, i: i64) -> Value {
     let n .= node(heap, o);
     return if i >= 0 && i < n.count { slot(heap, n.start + i) } else { js_hole() };
 }
+// In-place writes and deletes must invalidate watches even when the
+// element run, shape and length stay unchanged.
+inline fn store_element(heap: Heap&, o: i64, i: i64, value: Value) {
+    set_slot(heap, node(heap, o).start + i, value);
+    note_proto_write(heap, o);
+}
 // Add or replace element i of ordinary object o. A rejection changes nothing.
 fn put_element(heap: Heap&, o: i64, i: i64, value: Value) -> bool {
     if i >= heap.limits.values { return memory(heap); }
     if !element_room(heap, o, i) { return false; }
-    set_slot(heap, node(heap, o).start + i, value); return true;
+    store_element(heap, o, i, value); return true;
 }
 // Whether a new data property with index i (-1: a name) of ordinary object o
 // becomes an element rather than a shape key.
@@ -1889,6 +2071,7 @@ fn array_to_dictionary(heap: Heap&, array: Value) -> bool {
     node_mut(heap, o).keys = run as u32; node_mut(heap, o).key_count = built.len as u32; node_mut(heap, o).key_capacity = capacity as u32; node_mut(heap, o).initialized = true; node_mut(heap, o).count = 0; node_mut(heap, o).shape = 0;
     if integrity != 0 { node_mut(heap, o).function = (node(heap, o).function & ~integrity) | array_flag::Attributed; }
     for p, i in built { set_dict_at(heap, o, i, p); }
+    note_proto_write(heap, o);
     return true;
 }
 
@@ -2055,10 +2238,11 @@ fn set_slot_value(heap: Heap&, o: i64, i: i64, v: Value) {
         if i == 0 && kind != node_kind::RegExp { node_mut(heap, o).value = v; }
         else { node_mut(heap, o).namespace_value = v; }
     } else { set_slot(heap, node(heap, o).keys + i - local, v); }
+    note_proto_write(heap, o);
 }
 // Record i of a dictionary-mode object.
 checkfree fn dict_at(heap: const Heap&, o: i64, i: i64) -> Property { return property_row(heap, node(heap, o).keys + i); }
-fn set_dict_at(heap: Heap&, o: i64, i: i64, p: Property) { set_property_row(heap, node(heap, o).keys + i, p); }
+fn set_dict_at(heap: Heap&, o: i64, i: i64, p: Property) { set_property_row(heap, node(heap, o).keys + i, p); note_proto_write(heap, o); }
 // An own property found by find_own or own_entry: its position, its value
 // (Accessor for an accessor property) and its attributes. `element`: an
 // ordinary object's element, whose position is its index (own_entry).
@@ -2183,6 +2367,7 @@ fn to_dictionary(heap: Heap&, o: i64) -> bool {
     while s != 0 { let e = shape_row(heap, s); set_property_row(heap, at + e.count - 1, Property { key: e.key, value: slot_value(heap, o, e.count - 1), attrs: e.attrs }); s = e.parent; }
     for i in count { set_slot_value(heap, o, i, js_undefined()); }
     node_mut(heap, o).initialized = true; node_mut(heap, o).shape = 0; node_mut(heap, o).keys = at as u32; node_mut(heap, o).key_capacity = capacity as u32;
+    note_proto_write(heap, o);
     return true;
 }
 // SetIntegrityLevel's attributes (light-cljs-882, integrity.goose): attrs
@@ -2208,6 +2393,7 @@ fn restrict_shape(heap: Heap&, o: i64, frozen: bool) -> bool {
         if at < 0 { return false; }
     }
     node_mut(heap, o).shape = at as u32;
+    note_proto_write(heap, o);
     return true;
 }
 // The record of own property i (find_own's position) once node o is in
@@ -2252,7 +2438,7 @@ fn define_own(heap: Heap&, o: i64, k: Value, value: Value, attrs: u8, half: i64 
     let data = (half == half::Data || half == half::Complete && !is_accessor(value)) && attrs == attrs_data();
     let merge = half == half::Getter || half == half::Setter;
     if i >= 0 && !object_element(heap, o, i).is_hole() {
-        if data { set_slot(heap, node(heap, o).start + i, value); return true; }
+        if data { store_element(heap, o, i, value); return true; }
         var v = value;
         if merge {
             let a = add_accessor(heap, if half == half::Getter { Pair { get: value } } else { Pair { set: value } });
@@ -2640,7 +2826,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
     // shape or records here.
     let i = if element_kind(kind) { element_key(heap, k) } else { -1 };
     if heap.fault != Fault.None { return js_undefined(), false; }
-    if !object_element(heap, o, i).is_hole() { set_slot(heap, node(heap, o).start + i, value); return js_undefined(), true; }
+    if !object_element(heap, o, i).is_hole() { store_element(heap, o, i, value); return js_undefined(), true; }
     let own = find_own(heap, o, k);
     if heap.fault != Fault.None { return js_undefined(), false; }
     if own.found {
@@ -2736,7 +2922,7 @@ fn define_property(heap: Heap&, object: Value, k: Value, value: Value, attrs: u8
         if !node(heap, o).initialized && !array_to_dictionary(heap, object) { return false; }
         if !define_own(heap, o, k, value, attrs, half) { return false; }
         if !plain { node_mut(heap, o).function = node(heap, o).function | array_flag::Attributed; }
-        if i >= node(heap, o).length { node_mut(heap, o).length = (i + 1) as u32; }
+        if i >= node(heap, o).length { node_mut(heap, o).length = (i + 1) as u32; note_proto_write(heap, o); }
         return true;
     }
     if kind == node_kind::Closure {
@@ -2769,7 +2955,7 @@ fn define_array_length(heap: Heap&, object: Value, length: i64, writable: bool) 
         ok = array_length(heap, object, number(length));
         if heap.fault != Fault.None { return false; }
     }
-    if !writable { node_mut(heap, o).function = node(heap, o).function | array_flag::ReadOnlyLength; }
+    if !writable && !read_only_length(heap, o) { node_mut(heap, o).function = node(heap, o).function | array_flag::ReadOnlyLength; note_proto_write(heap, o); }
     return ok;
 }
 // [[Delete]] by object kind: ordinary objects (delete_own); an array's
@@ -2798,7 +2984,7 @@ fn delete_property(heap: Heap&, object: Value, k: Value) -> bool {
             let before = if c >= 0 { mapped_value(heap, o, i, c) } else { js_undefined() };
             if heap.fault != Fault.None { return false; }
             var deleted = false;
-            if !object_element(heap, o, i).is_hole() { if !charge(heap) { return false; } set_slot(heap, node(heap, o).start + i, hole()); deleted = true; }
+            if !object_element(heap, o, i).is_hole() { if !charge(heap) { return false; } store_element(heap, o, i, hole()); deleted = true; }
             else { deleted = delete_own(heap, o, k); }
             if deleted && c >= 0 && heap.fault == Fault.None { unmap(heap, o, i, c, before); }
             return deleted;
@@ -2811,7 +2997,7 @@ fn delete_property(heap: Heap&, object: Value, k: Value) -> bool {
             // A sealed or frozen array's elements are not configurable (array_flag).
             if node(heap, o).function & array_flag::Sealed != 0 { let v, found = own_element(heap, object, i); return heap.fault == Fault.None && !found; }
             if !charge(heap) { return false; }
-            if i < node(heap, o).count && i < node(heap, o).length { set_slot(heap, node(heap, o).start + i, hole()); }
+            if i < node(heap, o).count && i < node(heap, o).length { store_element(heap, o, i, hole()); }
             return true;
         },
         node_kind::Closure => {
@@ -2956,6 +3142,7 @@ fn set_prototype(heap: Heap&, o: i64, proto: Value) -> bool {
 }
 inline fn store_prototype(heap: Heap&, o: i64, proto: Value) {
     node_mut(heap, o).parent_link = compact_link(if heap.global.is_object() && same_bits(kind_prototype(heap, o), proto) { js_hole() } else { proto });
+    bump_proto_epoch(heap);
 }
 // Why [[SetPrototypeOf]] of node o to another prototype is refused, or
 // refusal::None (also on a fault: the walk charges a work unit a link).
@@ -3103,7 +3290,7 @@ fn array_length(heap: Heap&, object: Value, value: Value) -> bool {
         if node(heap, object.id()).function & array_flag::Sealed != 0 { var last = end; while last > length && slot(heap, start + last - 1).is_hole() { last -= 1; } target = last; }
         for i in target..end { set_slot(heap, start + i, hole()); }
     }
-    node_mut(heap, object.id()).length = target as u32; return target == length;
+    node_mut(heap, object.id()).length = target as u32; note_proto_write(heap, object.id()); return target == length;
 }
 // Preflight the full walk before mutation so a work rejection is atomic.
 // A non-configurable element at or past the new length (light-cljs-881;
@@ -3130,7 +3317,7 @@ fn dictionary_length(heap: Heap&, object: Value, length: i64) -> bool {
         for r in kept..count { set_dict_at(heap, o, r, Property {}); }
         node_mut(heap, o).key_count = kept as u32;
     }
-    node_mut(heap, object.id()).length = target as u32; return target == length;
+    node_mut(heap, object.id()).length = target as u32; note_proto_write(heap, object.id()); return target == length;
 }
 // A closure of code row `function` with its captured values. `home`, an
 // object, is a method's [[HomeObject]] (light-cljs-888): the object below
@@ -5580,7 +5767,7 @@ inline fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend
     const if same<Backend, Portable> {
         return dispatch(job, allowance, loops, backend) { true };
     } else {
-        let unlimited = job.heap.limits.work == 0x7fffffffffffffff && job.heap.limits.steps == 0x7fffffffffffffff;
+        let unlimited = unlimited_application(job.heap);
         prepare_dispatch(backend, job, unlimited);
         if unlimited { return dispatch(job, allowance, loops, backend) { false }; }
         return dispatch(job, allowance, loops, backend) { true };
@@ -5671,8 +5858,9 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         if job.inline_calls && !checked && !memo.active && left - ran >= 3 && pc < f.start + f.count {
                             match program[pc] {
                                 GetNamed g => {
-                                    if metered { job.operands.push(v); continue; }
-                                    let value = read_field(heap, loops.fields, pc, v, heap.constants[f.constants + g.k]);
+                                    if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
+                                    let name = heap.constants[f.constants + g.k];
+                                    let value = read_named(job, pc, v, name);
                                     if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
                                     if !value.is_hole() {
                                         pc += 1; ran += 1;
@@ -5717,8 +5905,9 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count {
                         match program[pc] {
                             GetNamed g => {
-                                if metered { job.operands.push(v); continue; }
-                                let value = read_field(heap, loops.fields, pc, v, heap.constants[f.constants + g.k]);
+                                if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
+                                let name = heap.constants[f.constants + g.k];
+                                let value = read_named(job, pc, v, name);
                                 if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
                                 if !value.is_hole() {
                                     pc += 1; ran += 1;
@@ -6059,7 +6248,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     if job.inline_calls {
                         let last = job.operands.len - 1;
                         if metered { settle(job, ran, used); }
-                        let value = read_field(heap, loops.fields, at, job.operands[last], name);
+                        let value = read_named(job, at, job.operands[last], name);
                         if metered { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !value.is_hole() { job.operands[last] = value; continue; }
@@ -6073,7 +6262,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     let v = job.operands[last]; let object = job.operands[last - 1];
                     if job.inline_calls && v.is_string() {
                         if metered { settle(job, ran, used); }
-                        let result = read_field(heap, loops.fields, at, object, v, true);
+                        let result = read_field(heap, at, object, v, true);
                         if metered { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !result.is_hole() { job.operands.pop(); job.operands[last - 1] = result; continue; }
@@ -6103,13 +6292,23 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     }
                 },
                 SetNamed s => {
-                    settle(job, ran, used); job.frames[top].pc = pc; let value = job.operands.pop(); set_property(job, value, heap.constants[f.constants + s.k], false, s.strict || f.strict);
+                    let name = heap.constants[f.constants + s.k];
+                    if job.inline_calls && heap.field_cache.len != 0 && job.protected_nodes == 0 && !job.root_receiver.is_object() {
+                        let last = job.operands.len - 1;
+                        let value = job.operands[last]; let object = job.operands[last - 1];
+                        if write_field(job, at, object, name, value) {
+                            if heap.fault != Fault.None { break; }
+                            job.operands.pop(); job.operands[last - 1] = value; continue;
+                        }
+                        if heap.fault != Fault.None { break; }
+                    }
+                    settle(job, ran, used); job.frames[top].pc = pc; let value = job.operands.pop(); set_property(job, value, name, false, s.strict || f.strict);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
                 DefineNamed d => {
                     settle(job, ran, used); job.frames[top].pc = pc; let value = job.operands.pop(); let k = heap.constants[f.constants + d.k];
-                    if job.inline_calls && d.half == 0 { literal_field(job, loops.fields, at, k, value); }
+                    if job.inline_calls && d.half == 0 { literal_field(job, at, k, value); }
                     else { define_field(job, k, value, d.half); }
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
@@ -6119,7 +6318,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     settle(job, ran, used); job.frames[top].pc = pc;
                     let value = job.operands.pop(); let v = job.operands.pop(); let object = job.operands[job.operands.len - 1]; let i = number_index(v);
                     if i >= 0 && dense_access(job, object) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { set_element(heap, object, i, value); } job.operands.push(value); }
-                    else if object_hit(job, object, i) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { set_slot(heap, node(heap, object.id()).start + i, value); } job.operands.push(value); }
+                    else if object_hit(job, object, i) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { store_element(heap, object.id(), i, value); } job.operands.push(value); }
                     else if i >= 0 && value.is_number() && direct_number_view(job, object) && writable(job, object.id()) && writable(job, node(heap, object.id()).value.id()) {
                         view_store(heap, node(heap, object.id()), i, value);
                         job.operands[job.operands.len - 1] = value;
@@ -6256,7 +6455,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     let k = heap.constants[f.constants + g.k];
                     if job.inline_calls {
                         if metered { settle(job, ran, used); }
-                        let value = read_global(job, loops.fields, at, k);
+                        let value = read_global(job, at, k);
                         if metered { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !value.is_hole() { job.operands.push(value); continue; }
@@ -6907,8 +7106,8 @@ fn init_heritage(job: Job&) {
     let own = find_own(heap, class.id(), k);
     if heap.fault != Fault.None { return; }
     if !own.found || !own.value.is_object() || !writable(job, class.id()) || !writable(job, own.value.id()) { heap.fault = Fault.InvalidState; return; }
-    if parent.is_object() { node_mut(heap, class.id()).parent_link = compact_link(parent); }
-    node_mut(heap, own.value.id()).parent_link = compact_link(if proto.is_object() { proto } else { js_null() });
+    if parent.is_object() { node_mut(heap, class.id()).parent_link = compact_link(parent); note_proto_write(heap, class.id()); }
+    node_mut(heap, own.value.id()).parent_link = compact_link(if proto.is_object() { proto } else { js_null() }); note_proto_write(heap, own.value.id());
 }
 // GetPrototypeFromConstructor(newTarget) for construct, Empty (the kind's
 // realm default) when it is not an object. Making a closure's lazy
@@ -7276,7 +7475,7 @@ fn mapped_cell(job: Job&, op: i64, c: i64, value: Value) {
 // property, as mapped_value finds it.
 fn mapped_write(heap: Heap&, o: i64, i: i64, c: i64, value: Value) {
     let v = object_element(heap, o, i);
-    if !v.is_hole() { set_slot(heap, node(heap, o).start + i, value); return; }
+    if !v.is_hole() { store_element(heap, o, i, value); return; }
     let k = node(heap, c).namespace_value;
     if !k.is_string() { heap.fault = Fault.InvalidState; return; }
     let own = find_own(heap, o, k);
@@ -7552,7 +7751,20 @@ fn base_error(job: Job&, base: Value, k: Value, named: bool, write: bool) {
 // job keeps the row ID in its continuation (compiler_session.goose Saved).
 fn lexical_entry(job: Job&, key: Value) -> Own {
     if !job.lexicals.is_object() { return Own {}; }
-    return find_own(job.heap, job.lexicals.id(), key);
+    let heap .= job_view(job).heap; let lex = job.lexicals.id(); let count = node(heap, lex).key_count;
+    if count == 0 { return Own {}; }
+    if heap.lexical_misses.len == lexical_misses_len && heap.fault == Fault.None && key.is_string() {
+        let kw = key.sid();
+        let idx = (kw ^ (kw >> 6)) & (lexical_misses_len - 1);
+        let miss .= heap.lexical_misses[idx];
+        if miss.obj == lex && miss.count == count && miss.key == kw && miss.epoch == heap.resolution.cache_epoch { return Own {}; }
+        let own = find_own(heap, lex, key);
+        if !own.found && heap.fault == Fault.None {
+            miss = LexicalMiss { obj: lex, count: count, key: kw, epoch: heap.resolution.cache_epoch };
+        }
+        return own;
+    }
+    return find_own(heap, lex, key);
 }
 fn global_cell(heap: const Heap&, v: Value) -> bool { return v.is_object() && v.id() < heap.nodes.len && node(heap, v.id()).kind == node_kind::Binding; }
 // GetGlobal and GetGlobalOrUndefined (`typeof x`) where the job
@@ -8844,17 +9056,20 @@ fn run_claimed(job: Job&, budget: i64) -> tiny::Outcome {
 fn invalidate_loops(loops: LoopCache&) {
     loops.header = -1; loops.inline_ready = false;
     loops.active = false; loops.scratch.clear();
+    loops.base = -1; loops.visited = false;
+    loops.native_attempted = false; loops.native_page = -1;
 }
-fn invalidate(loops: LoopCache&) {
+// A new realm can have different code at the same PC.
+fn reset_loops(loops: LoopCache&) {
     invalidate_loops(loops);
-    loops.fields.clear();
+    loops.entries = [-1; 64];
+    loops.realm = -1; loops.reclaims = 0;
 }
 fn run_application<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
     if !claim(job) { return tiny::Outcome.Busy; }
-    // Identical site and shape numbers can mean different fields in
-    // another realm, even when neither heap has ever been collected.
+    // Suspended traces can refer to rows from another realm or before compaction.
     if loops.realm != job.heap.identity || loops.reclaims != job.heap.reclaims {
-        invalidate(loops);
+        if loops.realm != job.heap.identity { reset_loops(loops); } else { invalidate_loops(loops); }
         loops.realm = job.heap.identity; loops.reclaims = job.heap.reclaims;
     }
     let state = run_slice(job, budget, loops, backend);
@@ -8864,12 +9079,17 @@ fn run_application<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: 
 fn run_slice<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
     if !job.claimed { return tiny::Outcome.Busy; }
     defer { job.claimed = false; }
+    // A host changing budgets between slices must not inherit uncharged lookups.
+    if job.heap.proto_sites.len != 0 && !unlimited_application(job.heap) {
+        invalidate_loops(loops);
+        clear_lookup_indexes(job.heap);
+    }
     var used: i64 = 0;
     while job.status == tiny::Status.Ready && !job.effect_pending && (budget < 0 || used < budget) {
         // The safe point of reclamation inside a job (reclaim.goose): every
         // value the job holds is in its state or its rows here. Bytecode runs
         // in slices of at most reclaim_interval() instructions to reach it.
-        if job.heap.reclaim { invalidate(loops); reclaim(job); }
+        if job.heap.reclaim { invalidate_loops(loops); reclaim(job); }
         if loops.inline_ready {
             let n = resume_inline(job, loops, if budget < 0 { reclaim_interval() } else { budget - used });
             if n < 0 {

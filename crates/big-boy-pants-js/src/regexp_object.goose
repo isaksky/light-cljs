@@ -574,7 +574,7 @@ fn template_layout(heap: const Heap&, r: Value) -> bool {
 fn set_last_index(job: Job&, b: Builtin, r: Value, n: i64) -> bool {
     let heap .= job.heap;
     let k = last_index_key(heap);
-    if template_layout(heap, r) && writable(job, r.id()) { node_mut(heap, r.id()).namespace_value = number(n); record(job, r, k, number(n)); return heap.fault == Fault.None; }
+    if template_layout(heap, r) && writable(job, r.id()) { node_mut(heap, r.id()).namespace_value = number(n); note_proto_write(heap, r.id()); record(job, r, k, number(n)); return heap.fault == Fault.None; }
     // lastIndex is a non-configurable data property: never a setter.
     if set_or_throw(job, b, r, k, number(n)) { heap.fault = Fault.InvalidState; }
     return heap.fault == Fault.None;

@@ -575,6 +575,9 @@ fn rewrite_job(e: const Evacuation&, job: Job&) {
     for i in heap.name_sites.len { heap.name_sites[i] = NameSite {}; }
     for i in heap.demand_sites.len { heap.demand_sites[i] = DemandSite {}; }
     for i in heap.shape_sites_cache.len { heap.shape_sites_cache[i] = ShapeSite {}; }
+    for i in heap.field_cache.len { heap.field_cache[i] = FieldSite {}; }
+    for i in heap.dictionary_sites.len { heap.dictionary_sites[i] = 0; }
+    invalidate_resolution_caches(heap);
     for i in heap.initializers.len { heap.initializers[i] = Initializer {}; }
     for i in heap.transition_cache.len { heap.transition_cache[i] = 0; }
     for i in heap.constants.len { relink(e, heap.constants[i]); }

@@ -62,12 +62,21 @@ fn install_dispatch(h: Heap&, t: Value) -> DispatchKeys {
 // The spread of a freshly allocated rest array, or of its slice, uses both
 // @@iterator and IteratorPrototype.next. A program can replace either.
 fn plain_spread(h: Heap&, array: bool) -> bool {
+    if h.proto_sites.len == proto_sites_len && h.fault == Fault.None {
+        if (if array { h.resolution.spread_epoch_both } else { h.resolution.spread_epoch_iter }) == h.resolution.proto_epoch { return true; }
+    }
     if array {
         let iter = find_own(h, array_prototype_row(), symbol_value(well_known::Iterator));
         if !iter.found || !builtin_slot(h, iter.value, Builtin.ArrayPrototypeValues) { return false; }
     }
     let next = find_own(h, array_iterator_prototype_row(), h.intrinsic_keys.descriptors.next);
-    return next.found && builtin_slot(h, next.value, Builtin.ArrayIteratorPrototypeNext);
+    if !next.found || !builtin_slot(h, next.value, Builtin.ArrayIteratorPrototypeNext) { return false; }
+    if watch_proto(h, array_iterator_prototype_row()) {
+        if array {
+            if watch_proto(h, array_prototype_row()) { h.resolution.spread_epoch_both = h.resolution.proto_epoch; }
+        } else { h.resolution.spread_epoch_iter = h.resolution.proto_epoch; }
+    }
+    return true;
 }
 fn dispatch_key(job: Job&, wrapper: Value, argc: i64) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.dispatch;
@@ -117,7 +126,8 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
         } else { key = dispatch_key(job, callee, argc); }
     }
     if !key.is_object() { return false; }
-    let method = known_method(job, if direct { Intrinsic.Extended } else { Intrinsic.Builtin }, [receiver, key, number(argc)]);
+    var ordinary = false;
+    let method = known_method_plan(job, if direct { Intrinsic.Extended } else { Intrinsic.Builtin }, receiver, key, argc, ordinary);
     // A map entry normally has no IMapEntry implementation. Its stock
     // key and val dispatchers fall back to isEntryCell and then nth. Only
     // a proven miss may take that route, and nth still observes its own
@@ -133,7 +143,7 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
         }
     }
     if !method.is_object() || method.id() >= h.intrinsics.len || node(h, method.id()).kind != node_kind::Closure ||
-        !ordinary_call(h, method) || h.fault != Fault.None { return false; }
+        !(ordinary || ordinary_call(h, method)) || h.fault != Fault.None { return false; }
     if enter_closure(job, method, receiver, job.operands[first..], false, base) { job.operands.resize(base); }
     return true;
 }
@@ -151,18 +161,17 @@ fn append_one(job: Job&, v: Value, item: Value) -> Value {
         !plain_spread(h, false) || lexical_entry(job, k.registry.array).found ||
         field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) ||
         !builtin_slot(h, field_value(h, object(array_constructor_row()), k.fields.array_from), Builtin.ArrayFrom) ||
-        !p.conj_method.is_object() || known_method(job, Intrinsic.Builtin, [v, d.conj, number(2)]) != p.conj_method ||
-        !ordinary_call(h, p.conj_method) { return js_hole(); }
+        !p.conj_method.is_object() || known_ordinary_method(job, Intrinsic.Builtin, v, d.conj, 2) != p.conj_method { return js_hole(); }
     let meta = collection_meta(job, Intrinsic.PreservedMeta, v);
     if meta.is_hole() || h.fault != Fault.None { return js_hole(); }
     return append_vector(job, [v, item, meta]);
 }
 
 // builtin's negative lookup. Both the external method table and the
-// dispatcher's public type slots can change after any evaluation. Never
-// memoize this result or skip the first dispatchCell(key) installation.
+// dispatcher's public type slots can change after any evaluation. Only
+// reuse a watched miss after the first dispatchCell(key) installation.
 fn no_external_method(job: Job&, key: Value, receiver: Value) -> bool {
-    let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.dispatch;
+    let h .= job_view(job).heap; let k .= h.intrinsic_keys; let d .= k.dispatch;
     let methods = d.native;
     if !is_collection(h, methods, collection::Map) || collection_size(node(h, methods.id())) != 0 ||
         prototype(h, methods.id()) != object(map_prototype_row()) || find_own(h, methods.id(), d.size).found ||
@@ -190,6 +199,20 @@ fn no_external_method(job: Job&, key: Value, receiver: Value) -> bool {
     if method.is_hole() { return false; }
     let choice = if method.is_null() || method.is_undefined() { data_slot(h, fn_value, d.default_name) } else { method };
     return !choice.is_hole() && !truthy(h, choice);
+}
+
+fn watch_no_external(h: Heap&, key: Value) -> bool {
+    let k .= h.intrinsic_keys; let d .= k.dispatch;
+    let cell = data_slot(h, key, d.cell);
+    if !cell.is_object() || !d.native.is_object() || !h.global.is_object() { return false; }
+    let fn_value = data_slot(h, cell, d.dispatcher);
+    // A replacement Array may initially expose the original isArray.
+    // Watching the realm constructor would miss a later change to it.
+    if field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) { return false; }
+    if !watch_collection(h, h.resolution.external_watch, d.native.id()) || !watch_proto(h, map_prototype_row()) ||
+        !watch_proto(h, k.sequences.hooks.id()) || !watch_proto(h, cell.id()) ||
+        !watch_proto(h, h.global.id()) || !watch_proto(h, array_constructor_row()) { return false; }
+    return !fn_value.is_object() || watch_proto(h, fn_value.id());
 }
 
 // The compiler's callable map/vector slots are ordinary functions. Keep

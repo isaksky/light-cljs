@@ -1300,6 +1300,7 @@ fn proxy_revoke(job: Job&, f: Value) -> Value {
     if !is_proxy(heap, p) { heap.fault = Fault.InvalidState; return js_undefined(); }
     if !writable(job, f.id()) || !writable(job, p.id()) { image_write(job, js_undefined(), "a proxy's revocation"); return js_undefined(); }
     node_mut(heap, p.id()).initialized = true;
+    note_proto_write(heap, p.id());
     node_mut(heap, f.id()).value = js_null();
     return js_undefined();
 }

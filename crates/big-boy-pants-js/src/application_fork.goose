@@ -198,12 +198,11 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
     var identity = source::reserve_identity();
     while identity == header.base || identity == header.checkpoint { identity = source::reserve_identity(); }
     if identity == 0 { return false; }
-    snapshot::state(header, identity, h);
+    snapshot::state(header, identity, h, true);
     h.interned = snapshot::interned(h);
     h.pending = source::js_undefined(); h.proxy_method = -1;
     h.proxy_at = source::js_undefined(); h.proxy_key = source::js_undefined();
-    h.clean_object_shape = 0; h.field_cache_bytes = 0; h.dictionary_revision = 0;
-    source::clear_indexes(h);
+    h.reclaims = 0; h.rehashes = 0;
     var heights: u32[>..] = []; heights.append(c.heights[..c.cold.len]);
     c.heights.clear(); c.ins.clear(); c.decoded = 0;
     source::decode(c, heights);

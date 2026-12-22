@@ -55,9 +55,7 @@ fn vector_keys(h: Heap&, t: Value) -> VectorKeys {
 // Validate methods against their live protocol descriptors, including
 // extension demand, before omitting any temporary IndexedSeq allocations.
 fn seq_method(job: Job&, v: Value, key: Value, expected: Value) -> bool {
-    let h .= job.heap; let k .= h.intrinsic_keys;
-    return expected.is_object() && known_method(job, Intrinsic.Extended, [v, key, number(1)]) == expected &&
-        ordinary_call(h, expected);
+    return expected.is_object() && known_ordinary_method(job, Intrinsic.Extended, v, key, 1) == expected;
 }
 
 fn vector_walk(job: Job&) -> bool {
@@ -181,8 +179,8 @@ fn known_hash(job: Job&, value: Value, store: i64&, vector: bool&) -> Value {
     let cached = data_slot(h, value, p.stored);
     if (!cached.is_number() && !cached.is_null()) || field_value(h, hooks, k.fields.builtin) != p.builtin_fn ||
         protocol_test(job, Intrinsic.Implements, [p.hash_test, value]) != boolean(true) { return js_hole(); }
-    let method = known_method(job, Intrinsic.Builtin, [value, p.hash_method, number(1)]);
-    if !method.is_object() || !ordinary_call(h, method) { return js_hole(); }
+    let method = known_ordinary_method(job, Intrinsic.Builtin, value, p.hash_method, 1);
+    if !method.is_object() { return js_hole(); }
     if cached.is_null() {
         vector = method == p.vector_hash;
         return if method == p.named_hash { named_cache(job, value, store) } else { js_hole() };

@@ -34,10 +34,10 @@ struct NumericTrace {
     members: LoopMember[..16] = [],
 }
 root struct LoopCache {
-    header:         i64            = -1, base: i64 = -1, visited: bool = false,
-    inline_ready:   bool           = false, active: bool = false, scratch: LoopScratch[>..] = [],
-    fields:         FieldSite[>..] = [], realm: i64 = -1, reclaims: i64 = 0,
-    native_enabled: bool           = false, native_attempted: bool = false, native_page: i64 = -1,
+    header:         i64  = -1, base: i64 = -1, visited: bool = false,
+    inline_ready:   bool = false, active: bool = false, scratch: LoopScratch[>..] = [],
+    realm:          i64  = -1, reclaims: i64 = 0,
+    native_enabled: bool = false, native_attempted: bool = false, native_page: i64 = -1,
     // A successful trace is a hint about the *code* only. At a later
     // entry, including in another closure, record using the current
     // bindings and shapes before interpreting a warm-up iteration.

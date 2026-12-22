@@ -583,7 +583,7 @@ fn put_last_index(job: Job&, b: Builtin, rx: Value, n: f64) -> bool { return put
 fn put_last_index_value(job: Job&, b: Builtin, rx: Value, v: Value) -> bool {
     let heap .= job.heap;
     let k = last_index_key(heap);
-    if template_layout(heap, rx) && writable(job, rx.id()) { node_mut(heap, rx.id()).namespace_value = v; record(job, rx, k, v); return false; }
+    if template_layout(heap, rx) && writable(job, rx.id()) { node_mut(heap, rx.id()).namespace_value = v; note_proto_write(heap, rx.id()); record(job, rx, k, v); return false; }
     return set_or_throw(job, b, rx, k, v);
 }
 // AdvanceStringIndex(S, i, unicode).
