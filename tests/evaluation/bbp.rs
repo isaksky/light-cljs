@@ -988,3 +988,127 @@ fn form_export_reports_the_exact_entry_that_exceeds_a_limit() {
         "Unsupported macro result node limit at $.value[49][1],Unsupported macro result depth limit at $.value[0][0]",
     );
 }
+
+#[test]
+fn sequence_methods_receive_the_original_receiver_and_exactly_one_argument() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, log = [];
+        rt.setDeclarationDemand(() => {}, new Set());
+        const xs = c.mapSeq(x => {
+            log.push("realized" + x);
+            return x * 2;
+        }, rt.vector(1, 2, 3));
+        log.push(c.first(xs, 11), c.first(xs), c.first(c.next(xs)), c.first(c.rest(xs)));
+        const name = "cljs$core$ISeq$_first$arity$1$LKEY";
+        const original = xs[name];
+        xs[name] = function (v) {
+            log.push(this === xs, v === xs, arguments.length);
+            return 19;
+        };
+        log.push(c.first(xs, "extra"));
+        xs[name].call = function (a, b) {
+            log.push(a === xs, b === xs, "called");
+            return 23;
+        };
+        log.push(c.first(xs));
+        Object.defineProperty(xs, name, {get() { log.push("read"); return original; }});
+        log.push(c.first(xs));
+        let invocations = 0;
+        try {
+            c.first(c.mapSeq(x => {
+                ++invocations;
+                throw new Error("failure");
+            }, rt.vector(7)));
+        } catch (e) {
+            log.push(e.message, invocations);
+        }
+        return log.join();
+        "#,
+        "realized1,realized2,2,2,4,4,true,true,1,19,true,true,called,23,read,2,failure,1",
+    );
+}
+
+#[test]
+fn an_absent_protocol_is_rechecked_after_new_extensions() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, v = rt.vector(11, 22), log = [], keys = new Set();
+        rt.setDeclarationDemand((key, target) => log.push(key, target === v), keys);
+        const probe = () => { c.count(v); c.nth(v, 0); c.seq(v); };
+        for (let i = 0; i < 8; ++i) probe();
+        keys.add("ICounted");
+        probe();
+        keys.clear();
+        probe();
+        keys.add("IIndexed");
+        probe();
+        keys.delete("IIndexed");
+        probe();
+        keys.add("ISeqable");
+        probe();
+        keys.clear();
+        probe();
+        keys.has = key => key === "ICounted";
+        probe();
+        const fresh = new Set(["ISeqable"]);
+        rt.setDeclarationDemand(key => log.push("new-" + key), fresh);
+        probe();
+        return log.join();
+        "#,
+        "ICounted,true,IIndexed,true,ISeqable,true,ICounted,true,new-ISeqable",
+    );
+}
+
+#[test]
+fn sequence_construction_preserves_lazy_tails_and_inherited_setters() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, log = [];
+        rt.setDeclarationDemand(() => {}, new Set());
+        const tail = c.list(2, 3);
+        const x = c.cons(1, tail);
+        log.push(c.list() === c.list(), c.first(x), c.rest(x) === tail, c.count(c.list(4, 5, 6)));
+        let hits = 0;
+        const lazy = c.mapSeq(n => { ++hits; return n * 2; }, rt.vector(1, 2));
+        log.push(hits, c.first(c.cons(0, lazy)), hits, c.first(lazy), hits);
+        const mask = "cljs$lang$protocol_mask$partition0$$LKEY";
+        const n = tail[mask];
+        Object.defineProperty(tail, mask, {get() { log.push("mask"); return n; }});
+        log.push(c.rest(c.cons(8, tail)) === tail, c.first(c.rest(c.cons(9, rt.vector(7, 6)))));
+        const proto = Object.getPrototypeOf(x);
+        Object.defineProperty(proto, "first$LKEY", {set(value) { log.push("set", value); }});
+        const y = c.cons(11, c.list(5));
+        log.push(y.first$LKEY === undefined);
+        return log.join();
+        "#,
+        "true,1,true,3,0,0,0,2,1,mask,true,7,set,11,true",
+    );
+}
+
+#[test]
+fn string_assembly_preserves_unicode_and_uses_string_only_when_required() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, log = [];
+        log.push(c.str(), c.str(1, "😀", undefined, -0, null, 1.5, "z"), c.str(null), c.str(7.25));
+        log.push(c.str(Infinity, -Infinity, NaN), c.str("\uD83D", "\uDE03"));
+        const touched = {toString() { log.push("hook"); return "object"; }};
+        log.push(c.str(1, touched, 2));
+        const saved = globalThis.String;
+        globalThis.String = x => { log.push("String"); return saved(x); };
+        log.push(c.str(2, null, "k"), c.str(false));
+        globalThis.String = saved;
+        return log.join();
+        "#,
+        ",1😀01.5z,,7.25,Infinity-InfinityNaN,😃,hook,1object2,String,2k,false",
+    );
+}

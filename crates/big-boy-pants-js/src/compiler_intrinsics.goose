@@ -16,6 +16,8 @@ import .compiler_trie;
 import .compiler_atom;
 import .compiler_vector;
 import .compiler_comparison;
+import .construct_cache;
+import .regexp_replace;
 
 namespace source;
 
@@ -25,7 +27,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
     comparison:  ComparisonKeys = ComparisonKeys {},
     trie:        TrieKeys       = TrieKeys {}, routing_shape: u32 = 0,
@@ -99,6 +101,10 @@ fn install_intrinsics(h: Heap&, table: Value) {
     if !table.is_object() || node(h, table.id()).kind != node_kind::Object { return; }
     h.intrinsics.resize(h.nodes.len, Intrinsic.None);
     bind_intrinsic(h, table, "bbpDecode", Intrinsic.Decode);
+    bind_intrinsic(h, table, "lazySequence", Intrinsic.LazySequence);
+    bind_intrinsic(h, table, "cons", Intrinsic.Cons);
+    bind_intrinsic(h, table, "list", Intrinsic.List);
+    bind_intrinsic(h, table, "str", Intrinsic.Str);
     bind_intrinsic(h, table, "viewOf", Intrinsic.ViewOf);
     bind_intrinsic(h, table, "isView", Intrinsic.IsView);
     bind_intrinsic(h, table, "lazyOf", Intrinsic.LazyOf);
@@ -376,9 +382,20 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
 fn no_demand(job: Job&, name: Value, receiver: Value) -> bool {
     let h .= job.heap; let keys .= h.intrinsic_keys;
     let extended = data_slot(h, keys.table, keys.extended);
-    return name.is_string() && is_collection(h, extended, collection::Set) &&
-        builtin_slot(h, data_slot(h, extended, keys.has), Builtin.SetPrototypeHas) &&
-        (find_entry(h, extended.id(), name, entry_hash(h, name)) < 0 || known_selector(job, name, receiver));
+    if !name.is_string() || !is_collection(h, extended, collection::Set) ||
+        !builtin_slot(h, data_slot(h, extended, keys.has), Builtin.SetPrototypeHas) { return false; }
+    // Every insertion advances the Set's position, including insertion
+    // after clear. Deletion alone cannot make an absent protocol present.
+    // A positive lookup still consults the current declaration frontier.
+    let position = node(h, extended.id()).namespace_value.num();
+    let index = name.sid() & (h.demand_sites.len - 1);
+    if h.demand_sites.len > 0 {
+        let seen = h.demand_sites[index];
+        if seen.set == extended.id() && seen.protocol == name.sid() && seen.position == position { return true; }
+    }
+    if find_entry(h, extended.id(), name, entry_hash(h, name)) >= 0 { return known_selector(job, name, receiver); }
+    if h.demand_sites.len > 0 { h.demand_sites[index] = DemandSite { set: extended.id(), protocol: name.sid(), position: position }; }
+    return true;
 }
 fn protocol_key(h: Heap&, k: Value) -> Value {
     if !k.is_string() { return Value.Empty; }
@@ -497,6 +514,10 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let v = arg(args, 0);
     return match op {
         Decode => boolean(decode_descriptors(job, args)),
+        LazySequence => stamped_cell(h, h.intrinsic_keys.sequences.lazy_cell, [v, Value.Null, Value.Null]),
+        List => stamped_list(h, args),
+        Cons => cons_cell(job, args),
+        Str => string_parts(job, args),
         ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue => runtime_value(h, op, v),
         HashChars, HashNamed, HashInt, MixCollectionHash => compiler_hash(job, op, args),
         HashNodeFind => find_hash_entry(job, args),
@@ -521,7 +542,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         Encode, EncodePairs => encode_descriptors(job, args, op == Intrinsic.EncodePairs),
         Stamp, Stamped => stamp_value(job, v, op == Intrinsic.Stamped),
         Get => direct_lookup(job, args),
-        Seq, First, Rest, Next => sequence_result(job, op, v),
+        Seq, First, Rest, Next => Value.Empty,
         Keyword => existing_keyword(h, v, arg(args, 1)),
         KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, SlotWrites => runtime_value(h, op, v),
         OwnedKind => if v.is_number() { if class_index(v) < 0 { boolean(false) } else { dense_slot(h, h.intrinsic_keys.owned, class_index(v)) } } else { Value.Empty },
@@ -538,6 +559,9 @@ inline fn try_intrinsic(job: Job&, callee: Value, first: i64, base: i64) -> bool
     if op == Intrinsic.None || !job.inline_calls || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack ||
         job.operands.len - first > 9 { return false; }
+    if op == Intrinsic.Seq || op == Intrinsic.First || op == Intrinsic.Rest || op == Intrinsic.Next {
+        return invoke_sequence(job, op, first, base);
+    }
     if op == Intrinsic.SwapAtom { return forward_swap(job, first, base); }
     if op == Intrinsic.CoreMethod || op == Intrinsic.NthPath || op == Intrinsic.CountPath || op == Intrinsic.ConjPath {
         return forward_dispatch(job, op, callee, first, base);
@@ -654,6 +678,7 @@ fn absent_or_null(h: Heap&, obj: Value, key: Value) -> bool {
 // Forward data-field reads only for the actual implementations held in
 // this realm, after checking the same mask, demand gate and call method.
 struct SequenceKeys {
+    lazy_cell:  Value = Value.Empty, cons_cell: Value = Value.Empty, seq_protocol: Value = Value.Empty,
     seq_key:    Value = Value.Empty, first_key: Value = Value.Empty, rest_key: Value = Value.Empty, next_key: Value = Value.Empty,
     hooks:      Value = Value.Empty, program_method: Value = Value.Empty, extended: Value = Value.Empty,
     index:      Value = Value.Empty, empty: Value = Value.Empty, self_seq: Value = Value.Empty,
@@ -664,6 +689,7 @@ struct SequenceKeys {
 }
 fn sequence_keys(h: Heap&, table: Value) -> SequenceKeys {
     return SequenceKeys {
+        lazy_cell:  binding(h, table, "LazySeqCell"), cons_cell: binding(h, table, "ConsCell"), seq_protocol: binding(h, table, "seqProtocol"),
         seq_key:    binding(h, table, "seqKey"), first_key: binding(h, table, "firstKey"), rest_key: binding(h, table, "restKey"), next_key: binding(h, table, "nextKey"),
         hooks:      binding(h, table, "protocolHooks"), program_method: key_named(h, "programMethod"), extended: binding(h, table, "extendedMethod"),
         index:      key_named(h, "i$LKEY"), empty: binding(h, table, "emptyList"), self_seq: binding(h, table, "selfSeqSlot"),
@@ -673,7 +699,31 @@ fn sequence_keys(h: Heap&, table: Value) -> SequenceKeys {
         list_next:  binding(h, table, "listNextSlot"), empty_next: binding(h, table, "emptyNextSlot"),
     };
 }
+// Some sequence methods (notably lazy sequences) must run JavaScript.
+// Once the live protocol slot and .call have been proved, enter that
+// exact method once with the receiver as its sole argument. Its body
+// still owns realization, nested dispatch and any observable effects.
+fn invoke_sequence(job: Job&, op: Intrinsic, first: i64, base: i64) -> bool {
+    let v = arg(job.operands[first..], 0);
+    var method = Value.Empty;
+    let result = sequence_result(job, op, v, method);
+    if job.heap.fault != Fault.None { return false; }
+    if !result.is_hole() {
+        job.operands.resize(base);
+        job.operands.push(result);
+        return true;
+    }
+    if !method.is_object() || method.id() >= job.heap.intrinsics.len ||
+        node(job.heap, method.id()).kind != node_kind::Closure { return false; }
+    if enter_closure(job, method, v, [v], false, base) { job.operands.resize(base); }
+    return true;
+}
+// Non-calling probes used to recognize canonical runtime methods.
 fn sequence_result(job: Job&, op: Intrinsic, v: Value) -> Value {
+    var method = Value.Empty;
+    return sequence_result(job, op, v, method);
+}
+fn sequence_result(job: Job&, op: Intrinsic, v: Value, resolved: Value&) -> Value {
     let h .= job.heap;
     let k .= h.intrinsic_keys; let s .= k.sequences;
     if v.is_null() || v.is_undefined() { return if op == Intrinsic.Rest { s.empty } else { Value.Null }; }
@@ -682,6 +732,7 @@ fn sequence_result(job: Job&, op: Intrinsic, v: Value) -> Value {
     let key = match op { Seq => s.seq_key, First => s.first_key, Rest => s.rest_key, _ => s.next_key };
     let method = known_method(job, Intrinsic.Extended, [v, key, number(1)]);
     if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+    resolved = method;
     if method == s.empty_seq || method == s.empty_first || method == s.empty_next { return Value.Null; }
     if method == s.empty_rest { return s.empty; }
     if method == s.cell_seq || method == s.self_seq { return v; }
@@ -706,4 +757,39 @@ fn sequence_result(job: Job&, op: Intrinsic, v: Value) -> Value {
         return if method == s.view_seq { v } else { dense_slot(h, a, i) };
     }
     return Value.Empty;
+}
+
+// Only the ordinary Cons branch can skip conversion of the tail. A
+// nil tail makes a list, and a non-ISeq tail must go through JS seq.
+fn cons_cell(job: Job&, args: const Value[:]) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let s .= k.sequences;
+    let kind = arg(args, 2); let tail = arg(args, 1);
+    if !tail.is_object() || !kind.is_undefined() && (!kind.is_string() || !key_is(h, kind, "cons")) ||
+        data_slot(h, k.slot_first, k.on) != boolean(false) ||
+        !k.vectors.impl.is_object() || data_slot(h, s.hooks, k.vectors.implements_key) != k.vectors.impl ||
+        protocol_test(job, Intrinsic.Implements, [s.seq_protocol, tail, boolean(false)]) != boolean(true) { return Value.Empty; }
+    return stamped_cell(h, s.cons_cell, [arg(args, 0), tail]);
+}
+
+// strOne uses template conversion for a number. Other non-string values
+// can read String, consult a protocol or call user conversion hooks.
+fn string_part(h: Heap&, v: Value) -> Value {
+    if v.is_string() { return v; }
+    if v.is_number() { return to_string(h, v); }
+    if v.is_null() || v.is_undefined() { return key_named(h, ""); }
+    return Value.Empty;
+}
+fn string_parts(job: Job&, args: const Value[:]) -> Value {
+    if args.len == 1 { return string_part(job.heap, args[0]); }
+    if args.len > 9 { return Value.Empty; }
+    for v in args {
+        if !v.is_string() && !v.is_number() && !v.is_null() && !v.is_undefined() { return Value.Empty; }
+    }
+    var pieces: Value[..9] = [];
+    for v in args {
+        let s = string_part(job.heap, v);
+        if !s.is_string() { return Value.Empty; }
+        pieces.push(s);
+    }
+    return concat_pieces(job, pieces);
 }

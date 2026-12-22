@@ -154,6 +154,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     // charge each visited shape in the ordinary lookup loop.
     if grant - table_bytes(code, heap) >= 1048576 {
         heap.name_sites.resize(2048, source::NameSite {});
+        heap.demand_sites.resize(512, source::DemandSite {});
         heap.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
         heap.transition_cache.resize(source::shape_sites, 0);
         heap.dictionary_sites.resize(source::shape_sites, 0);
