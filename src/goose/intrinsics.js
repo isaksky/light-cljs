@@ -13,6 +13,7 @@
   function bbpDefaultAtom() { return false; }
   function bbpDecode() { return false; }
   function bbpEncode() { return undefined; }
+  function bbpEncodePairs() { return undefined; }
   function bbpReadyRoot() { return undefined; }
   function bbpDemanded() { return false; }
   const bbpIntrinsics = {
@@ -25,7 +26,7 @@
     sumStep: fixedFn2(add), differenceStep: fixedFn2(subtract),
     productStep: fixedFn2(multiply), quotientStep: fixedFn2(divide),
     ListCell, EmptyListCell, SymbolCell, VectorCell, vectorConj, generatedNames,
-    bbpEncode, bbpDecode, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
+    bbpEncode, bbpEncodePairs, bbpDecode, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
     stamp, stamped, witness, stampBrand, add: stampBrand.add, has: stampBrand.has,
     parent: Object.getPrototypeOf(stampBrand), instancePrototype: stampBrand.prototype,
     get, noBranch, slotFirst, operationPaths, getPath, methodNames: null,
@@ -46,7 +47,12 @@
     atomClass: Atom.prototype, ArrayMapCell, arrayMapClass: ArrayMapCell.prototype,
     emptyArrayMap: new ArrayMapCell(0, []), derefKey: methodKeys[12],
     atomDeref: Atom.prototype.cljs$core$IDeref$_deref$arity$1$LKEY,
-    bbpSameItems, hashOrderedColl, hashPath, hashableValue, hashKey: methodKeys[22], hashTest: methodKeys[23],
+    bbpSameItems, count, classEquiv, equivSequential: kindHooks.equivSequential,
+    sequentialTest: methodKeys[53], countedTest: methodKeys[11],
+    vectorCountMethod: PersistentVectorValue.prototype.cljs$core$ICounted$_count$arity$1$LKEY,
+    arrayCountMethod: PersistentArrayMapValue.prototype.cljs$core$ICounted$_count$arity$1$LKEY,
+    mapCountMethod: PersistentHashMapValue.prototype.cljs$core$ICounted$_count$arity$1$LKEY,
+    hashOrderedColl, hashPath, hashableValue, hashKey: methodKeys[22], hashTest: methodKeys[23],
     mapHash, namedHash, vectorHash, setHash, IndexedSeqValue,
     vectorSeq: PersistentVectorValue.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY,
     viewNext: IndexedSeqValue.prototype.cljs$core$INext$_next$arity$1$LKEY,

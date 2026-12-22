@@ -135,6 +135,17 @@ fn main() {
             "          if (encoded !== undefined) { remaining -= encoded[1] - 1; return encoded[0]; }\n",
             "        }\n",
         ));
+        // Hash-map traversal can initialize a visible cache, call user
+        // code, or throw. Run it exactly once and give both visitors the
+        // same iterable, including on a partial-plan miss.
+        let map = "            for (const e of mapTraversal(v)) { a.push(visit(e.key,";
+        assert_eq!(services.matches(map).count(), 1);
+        services = services.replace(map, concat!(
+            "            const entries = mapTraversal(v);\n",
+            "            const pairs = bbpEncodePairs(entries, remaining, depthLimit - depth, unseen, borrowed, primitives, negativeZero, active, literals);\n",
+            "            if (pairs !== undefined) { remaining -= pairs[1]; a = pairs[0]; }\n",
+            "            else for (const e of entries) { a.push(visit(e.key,",
+        ));
         // Both descriptor walks use the same private stack. Resume the
         // original loop at the first conversion that may execute JS.
         for (indent, table, input, reuse) in [

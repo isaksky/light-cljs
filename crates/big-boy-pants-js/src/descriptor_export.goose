@@ -2,6 +2,7 @@ import std;
 import .source_vm;
 import .compiler_intrinsics;
 import .compiler_chunks;
+import .compiler_dispatch;
 import .realm;
 import .export_schema;
 import .collections;
@@ -42,13 +43,12 @@ struct ExportItem {
     start: i64   = 0, count: i64 = -1, metadata: i64 = -1, output: Value = Value.Empty,
 }
 struct ExportPlan {
-    cost:    i64             = 0, arrays: i64 = 0,
+    cost:    i64             = 0, arrays: i64 = 0, bound: i64 = 2048,
     numbers: bool            = false, pairs: bool = false, lists: bool = false,
     items:   ExportItem[>..] = [],
 }
-let export_bound = 2048;
 fn add_item(plan: ExportPlan&, v: Value, depth: i64) -> bool {
-    if plan.cost >= export_bound || depth > 48 || v.is_hole() { return false; }
+    if plan.cost >= plan.bound || depth > 48 || v.is_hole() { return false; }
     plan.items.push(ExportItem { value: v, depth: depth });
     plan.cost += 1;
     return true;
@@ -142,7 +142,7 @@ fn plan_indexed(h: Heap&, view: Value, depth: i64, plan: ExportPlan&) -> bool {
             data_slot(h, view, c.cell) != c.indexed_seq || !ordinary_views(h)) { return false; }
     // The caller paid for the current step. A nonempty indexed sequence
     // takes one additional step per item, including its terminal null.
-    if n - i > (export_bound - plan.cost) / 2 { return false; }
+    if n - i > (plan.bound - plan.cost) / 2 { return false; }
     plan.cost += n - i;
     for j in i..n { if !add_item(plan, dense_slot(h, arr, j), depth) { return false; } }
     return true;
@@ -173,7 +173,7 @@ fn plan_list(job: Job&, p: ExportItem&, plan: ExportPlan&, literals: Value) -> b
     p.tag = d.list; p.start = plan.items.len;
     loop {
         plan.cost += 1;
-        if plan.cost > export_bound { return false; }
+        if plan.cost > plan.bound { return false; }
         if current.is_null() || current.is_undefined() { break; }
         if !export_object(h, current) { return false; }
         let kind = class_index(data_slot(h, current, k.kind));
@@ -262,7 +262,8 @@ fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value) -> Value {
             a = new_array(h, items);
             if h.fault != Fault.None { return Value.Undefined; }
         }
-        row.output = new_array(h, [row.tag, row.token, metadata, a, row.b]);
+        // The pair visitor already has a map parent on the JS stack.
+        row.output = if i == 0 && row.value.is_hole() { a } else { new_array(h, [row.tag, row.token, metadata, a, row.b]) };
         if h.fault != Fault.None { return Value.Undefined; }
     }
     let result = new_array(h, [plan.items[0].output, number(plan.cost)]);
@@ -276,12 +277,37 @@ fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value) -> Value {
     }
     return result;
 }
-fn encode_descriptors(job: Job&, args: const Value[:]) -> Value {
+// mapTraversal has run, including any effects and the traversal cache.
+// The original iterator's key/value pairs can be read in a block only
+// from a dense ordinary array. Build no output until all edges qualify.
+fn plan_pairs(h: Heap&, plan: ExportPlan&, entries: Value) -> bool {
+    let k .= h.intrinsic_keys;
+    let n .= node(h, entries.id());
+    if n.kind != node_kind::Array || n.initialized || !n.proto.is_hole() || n.length == 0 ||
+        n.length > n.count || n.length > 4096 ||
+        find_own(h, entries.id(), Value.Symbol { s: well_known::Iterator }).found || !plain_spread(h, true) { return false; }
+    // The synthetic first row carries no visit cost. Each key, value,
+    // literal, list step and metadata node pays its usual visit cost.
+    plan.bound = 8192;
+    plan.items.push(ExportItem { value: Value.Empty, depth: 0, start: 1, count: 2 * n.length });
+    plan.arrays += 1;
+    for i in n.length {
+        let e = dense_slot(h, entries, i);
+        if !e.is_object() || node(h, e.id()).kind != node_kind::Object ||
+           !add_item(plan, data_slot(h, e, k.key), 1) ||
+           !add_item(plan, data_slot(h, e, k.descriptors.item), 1) { return false; }
+    }
+    return true;
+}
+fn encode_descriptors(job: Job&, args: const Value[:], pairs: bool) -> Value {
     if args.len != 9 || !args[0].is_object() || !args[1].is_number() || !args[2].is_number() || !export_ready(job, args) { return Value.Undefined; }
     let h .= job.heap;
     var plan = ExportPlan {};
-    if !add_item(plan, args[0], 0) { return Value.Undefined; }
     var i: i64 = 0;
+    if pairs {
+        if !plan_pairs(h, plan, args[0]) { return Value.Undefined; }
+        i = 1;
+    } else if !add_item(plan, args[0], 0) { return Value.Undefined; }
     while i < plan.items.len {
         var p = plan.items[i];
         if p.depth > args[2].num() || !plan_item(job, plan, p, args) || plan.cost > args[1].num() ||

@@ -1,6 +1,7 @@
 import std;
 import .source_vm;
 import .compiler_intrinsics;
+import .compiler_comparison;
 import .realm;
 
 namespace source;
@@ -60,8 +61,9 @@ fn compiler_hash(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
 
 // Follow the same 5-bit path as hashNodeFind. An absent ordinary array
 // slot is a miss only when no indexed prototype can claim the hole. Any
-// non-identity comparison, including a collision bucket, remains in JS.
-fn find_hash_entry(h: Heap&, args: const Value[:]) -> Value {
+// comparison that may dispatch user code remains in JS.
+fn find_hash_entry(job: Job&, args: const Value[:]) -> Value {
+    let h .= job.heap;
     if args.len != 4 || !args[1].is_number() || !args[2].is_number() { return Value.Empty; }
     let k .= h.intrinsic_keys;
     var current = args[0]; var shift = to_uint32(args[1].num());
@@ -78,7 +80,7 @@ fn find_hash_entry(h: Heap&, args: const Value[:]) -> Value {
         if kind.is_hole() { return Value.Empty; }
         if kind.is_undefined() {
             let key = data_slot(h, entry, k.key);
-            return if !key.is_hole() && equal(h, key, args[3]) { entry } else { Value.Empty };
+            return if !key.is_hole() && known_equal(job, args[3], key) { entry } else { Value.Empty };
         }
         current = entry; shift += 5;
     }
