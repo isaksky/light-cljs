@@ -910,3 +910,81 @@ fn unsigned_conversion_truncates_before_reducing_modulo_32_bits() {
         "0,4294967294,4294967295,4294967295,0,4294967295,1,0,0,0,0",
     );
 }
+
+#[test]
+fn vector_keys_observe_method_overrides_even_after_a_hash_lookup() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, log = [], key = rt.vector(7, 8);
+        rt.setDeclarationDemand(() => {}, new Set());
+        let m = c.assoc(rt.mapFromArray([], "hash-map"), key, 11);
+        for (let i = 0; i < 100; ++i) {
+            const next = rt.vector(7, 8);
+            m = c.assoc(m, next, c.get(m, next) + 1);
+        }
+        const test = rt.vector(7,8), h = c.hash(test);
+        log.push(c.get(m, test), c.count(m), c.count(test));
+        test.cljs$core$IEquiv$_equiv$arity$2$LKEY = () => { log.push("E"); return false; };
+        log.push(c.get(m, test, "none"));
+        delete test.cljs$core$IEquiv$_equiv$arity$2$LKEY;
+        test.cljs$core$ICounted$_count$arity$1$LKEY = () => { log.push("C"); return 1; };
+        log.push(c.get(m, test, "none"), c.count(test));
+        delete test.cljs$core$ICounted$_count$arity$1$LKEY;
+        test.cljs$core$IHash$_hash$arity$1$LKEY = () => { log.push("H"); return h; };
+        test.cljs$core$ISeqable$_seq$arity$1$LKEY = () => { log.push("S"); return null; };
+        log.push(c.get(m, test, "none"));
+        return log.join();
+        "#,
+        "111,1,2,E,none,C,C,none,1,H,S,none",
+    );
+}
+
+#[test]
+fn form_export_visits_each_map_traversal_once_and_honors_custom_iterators() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const b = rt.compilerFormBridge(), log = [];
+        let m = rt.mapFromArray([], "hash-map");
+        for (let i = 0; i < 50; i++) m = rt.core.assoc(m, i, rt.vector(i, i + 2));
+        const encoded = b.encode(m, 201, 2);
+        const entries = m.traversal$LKEY;
+        log.push(encoded[0], encoded[3].length, entries.length, Object.isFrozen(entries));
+        log.push(encoded[3].every((d, i) => i % 2
+            ? d[3][1][3] === entries[i >>> 1].key + 2
+            : d[3] === entries[i >>> 1].key));
+        const records = [
+            {get key() { log.push("k"); return 11; }, get value() { log.push("v"); return 22; }}
+        ];
+        let calls = 0;
+        Object.defineProperty(m, "traversal$LKEY", {get() { calls++; return records; }});
+        log.push(b.encode(m, 3, 1)[3][1][3], calls);
+        records[Symbol.iterator] = () => [{key: 99, value: 88}][Symbol.iterator]();
+        log.push(b.encode(m, 3, 1)[3][0][3], calls);
+        return log.join();
+        "#,
+        "map,100,50,true,true,k,v,22,1,99,2",
+    );
+}
+
+#[test]
+fn form_export_reports_the_exact_entry_that_exceeds_a_limit() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        let m = rt.mapFromArray([], "hash-map");
+        for (let i = 0; i < 50; i++) m = rt.core.assoc(m, i, rt.vector(i, i + 2));
+        const errors = [];
+        for (let [n, d] of [[200, 2], [201, 1]]) {
+            try { rt.compilerFormBridge().encode(m, n, d); }
+            catch (e) { errors.push(e.message); }
+        }
+        return errors.join();
+        "#,
+        "Unsupported macro result node limit at $.value[49][1],Unsupported macro result depth limit at $.value[0][0]",
+    );
+}
