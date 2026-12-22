@@ -59,6 +59,7 @@ fn bind_name(p: Tree&, scope: i64, n: i64, what: BindingKind, definition: i64, s
         let prior = p.bindings[existing];
         let old_var = prior.kind == BindingKind.Var || prior.kind == BindingKind.Parameter || prior.kind == BindingKind.Function;
         if old_var && (what == BindingKind.Var || what == BindingKind.Function) {
+            if prior.kind == BindingKind.Parameter { p.bindings[existing].reassigned = true; }
             if what == BindingKind.Function { p.bindings[existing].node = definition; p.bindings[existing].kind = what; }
         } else if prior.kind == BindingKind.Parameter && what == BindingKind.Parameter && !f.strict && f.simple && !f.arrow {
             p.bindings[existing].slot = slot;
@@ -208,6 +209,10 @@ recursive fn walk(p: Tree&, n: i64, enclosing: i64) {
         // Super needs the home object imported from a direct eval site.
         Super => {},
         Break, Continue, Literal, Empty, Debugger, Hole => {},
+        ForEach => {
+            if p.nodes[x.a].kind != Kind.Declaration { mark_written(p, x.a); }
+            walk(p, x.a, scope); walk(p, x.b, scope); walk(p, x.c, scope);
+        },
         Assignment, Update => { mark_written(p, x.a); walk(p, x.a, scope); walk(p, x.b, scope); },
         _ => { walk(p, x.a, scope); walk(p, x.b, scope); walk(p, x.c, scope); walk(p, x.d, scope); },
     }
@@ -291,6 +296,7 @@ fn resolve_references(p: Tree&) {
         let index = lookup(p, i); p.nodes[i].binding = index;
         if index == 0 { continue; }
         let b = p.bindings[index]; p.bindings[index].referenced = true;
+        if x.flags & flag::Written != 0 { p.bindings[index].reassigned = true; }
         if b.global { continue; }
         // Mutated captured locals, hoisted references and bindings that
         // may be accessed in their TDZ need shared indirection. Ordinary
@@ -303,11 +309,19 @@ fn resolve_references(p: Tree&) {
                 var child = owner;
                 while p.functions[child].parent != b.owner && p.functions[child].parent >= 0 { child = p.functions[child].parent; }
                 let boundary = p.nodes[p.functions[child].node];
-                if !b.fixed || b.ready >= boundary.start || boundary.flags & flag::Declaration != 0 { p.bindings[index].cell = true; }
+                let parameter = b.kind == BindingKind.Parameter && p.functions[b.owner].simple;
+                if !parameter && (!b.fixed || b.ready >= boundary.start || boundary.flags & flag::Declaration != 0) { p.bindings[index].cell = true; }
             }
             let slot = capture(p, owner, index); p.nodes[i].ref_slot = slot;
         }
         if b.ready > x.start || (x.flags & flag::Written != 0 && b.fixed && b.kind != BindingKind.Self) { p.bindings[index].cell = true; }
+    }
+    // Simple parameters already have their values when a closure can
+    // first capture them. A later write anywhere in the tree, including
+    // a var redeclaration, requires every capture to share a cell.
+    // Mapped arguments and direct eval also force cells independently.
+    for c in p.captures {
+        if p.bindings[c.binding].reassigned && p.bindings[c.binding].kind == BindingKind.Parameter { p.bindings[c.binding].cell = true; }
     }
     for id in p.functions.len {
         let f = p.functions[id];

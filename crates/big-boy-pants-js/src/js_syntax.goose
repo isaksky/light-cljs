@@ -51,7 +51,7 @@ struct Binding {
     kind:        BindingKind, name: Token = Token {}, scope: i64, owner: i64, slot: i64 = -1,
     next:        i64                      = 0, node: i64 = 0, cell: bool = false, fixed: bool = false,
     global:      bool                     = false, referenced: bool = false, initialized: bool = false, ready: i64 = 0,
-    eval_target: i64                      = 0, lexical: bool = false,
+    eval_target: i64                      = 0, lexical: bool = false, reassigned: bool = false,
 }
 struct Scope { parent: i64, owner: i64, head: i64 = 0, tail: i64 = 0, environment: i64 = 0, variables: bool = false }
 struct Capture { binding: i64, slot: i64, next: i64 = 0 }

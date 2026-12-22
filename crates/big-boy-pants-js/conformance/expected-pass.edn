@@ -55,6 +55,7 @@
  "bbp/classes_private_elements_sloppy"
  "bbp/classes_quickjs_base_rows"
  "bbp/classes_source_text"
+ "bbp/captured_parameters"
  "bbp/closure_counter"
  "bbp/closures_and_cells"
  "bbp/completion_break_keeps_value"
