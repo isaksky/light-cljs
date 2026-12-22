@@ -28,7 +28,8 @@
    ["Technical details"
     [["cljs-semantics" "ClojureScript semantics" "split"]
      ["runtime" "Runtime & data structures" "layers"]
-     ["optimizations" "Compiler optimizations" "bolt"]]]])
+     ["optimizations" "Compiler optimizations" "bolt"]
+     ["benchmarks" "Benchmarks" "chart"]]]])
 
 (def github "https://github.com/isaksky/light-cljs")
 (defn url [slug] (if (= "index" slug) "./" (str slug "/")))

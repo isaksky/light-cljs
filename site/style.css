@@ -164,7 +164,7 @@ figcaption { font-weight: 600; }
 .legend span:last-child::before, .bars div:last-child::before { background: #9199a5; }
 .bars { margin-top: 18px; font-size: 14px; font-weight: 520; }
 .bars div:not(:first-child) { font: 13px/1.5 var(--mono); margin: 3px 0; }
-.bars div:not(:first-child)::before { width: calc((100% - 55px) * var(--time) / 42); height: 15px; }
+.bars div:not(:first-child)::before { width: calc((100% - 55px) * var(--time) / 56); height: 15px; }
 
 /* Animated intro benchmark and comparisons */
 .live-bench { margin: 26px 0 6px; padding-top: 22px; border-top: 1px solid var(--line); }
@@ -205,6 +205,22 @@ figcaption { font-weight: 600; }
   border-inline: 4px solid transparent; border-bottom: 5px solid var(--ink);
 }
 .live-bench figcaption { font-weight: 400; font-size: 13px; line-height: 1.55; color: var(--muted); margin-top: 6px; text-wrap: pretty; }
+
+.stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
+  margin: 18px 0 8px;
+}
+.stats div {
+  padding: 13px 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--pale); display: flex; flex-direction: column; gap: 3px;
+}
+.stats strong { font: 650 18px/1.2 var(--sans); letter-spacing: -.015em; color: var(--ink); }
+.stats span { font-size: 13px; line-height: 1.35; color: var(--body); }
+.stats small { font: 12px/1.4 var(--mono); color: var(--muted); margin-top: 2px; }
+
+.more-results { font-size: 14px; line-height: 1.55; border-block: 1px solid var(--line); padding: 11px 0; margin: 18px 0; }
+.more-results summary { font-weight: 550; color: var(--accent); cursor: pointer; }
+.more-results .table-wrap { margin: 12px 0 4px; }
 
 .sample { margin: 18px 0 22px; border: 1px solid var(--line); border-radius: 11px; background: var(--pale); overflow: hidden; }
 .sample .code { margin: 0; border: 0; border-radius: 0; }
@@ -301,6 +317,7 @@ figcaption { font-weight: 600; }
   .plot .row b { margin-left: 6px; }
   .plot .row > div { height: 36px; }
   .plot .row i { height: 17px; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sample .answer { padding-inline: 15px; }
   .compare-builds .results > div { grid-template-columns: 1fr auto; gap: 2px 8px; }
   .compare-builds .results > div > span { grid-column: 1 / -1; }

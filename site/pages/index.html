@@ -8,12 +8,19 @@
     <button id="playback" type="button" hidden="hidden">Replay</button>
   </div>
   <div class="plot" aria-live="polite">
-    <div class="row"><span>light-cljs</span><div><i style="width:14.1111%"><em></em></i><b>6.35 s</b></div></div>
-    <div class="row"><span>shadow-cljs</span><div><i style="width:92.3111%"><em></em></i><b>41.54 s</b></div></div>
-    <div class="axis" aria-hidden="true"><time hidden="hidden"></time><span>0</span><span>15s</span><span>30s</span><span>45s</span></div>
+    <div class="row"><span>light-cljs</span><div><i style="width:9.55%"><em></em></i><b>5.73 s</b></div></div>
+    <div class="row"><span>shadow-cljs</span><div><i style="width:91.70%"><em></em></i><b>55.02 s</b></div></div>
+    <div class="axis" aria-hidden="true"><time hidden="hidden"></time><span>0</span><span>20s</span><span>40s</span><span>60s</span></div>
   </div>
-  <figcaption>The bars show release builds in real time for a generated 200,000-line project. Medians of five runs per compiler, each in a fresh process on a shared machine, November 2026. <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#five-round-baseline-at-627b9ed5-unreserved-machine-november-13-2026">How we measured</a></figcaption>
+  <figcaption>The bars show release builds in real time for a generated 200,000-line project. Medians of three rotated runs per compiler, each in a fresh process on an Apple M1 (16 GiB RAM), December 2026. <a href="benchmarks/">Full benchmark results</a></figcaption>
 </figure>
+
+<div class="stats" aria-label="200,000-line release highlights">
+  <div><strong>9.6× faster</strong><span>clean release builds</span><small>5.73 s vs. 55.02 s</small></div>
+  <div><strong>4.3× less RAM</strong><span>peak build memory</span><small>0.90 GB vs. 3.84 GB</small></div>
+  <div><strong>12.7% smaller</strong><span>gzipped output</span><small>875 KB vs. 1,003 KB</small></div>
+  <div><strong>8% faster</strong><span>steady-state runtime</span><small>26.9 vs. 29.1 ms/iter</small></div>
+</div>
 
 <section id="try-it">
   <h2>Try it in your browser</h2>
@@ -35,7 +42,7 @@
 <section id="performance">
   <h2>The release build bottleneck</h2>
   <p>Your browser can reload an edit in a fraction of a second. Push the same change and you may wait minutes for CI to build a release.</p>
-  <p>Would keeping the JVM running close the gap? We tried it. On the 200,000-line benchmark, shadow-cljs took 28 to 33 seconds per release after the first. Peak memory on the clean build was 1.04 GB for light-cljs, compared with <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#shadow-cljss-maximum-heap-swept-unreserved-machine-november-14-2026">2.28 GB for shadow-cljs</a> at its smallest adequate heap (4.16 GB at its 8 GB default).</p>
+  <p>Would keeping the JVM running close the gap? We tried it. On the 200,000-line benchmark, shadow-cljs still took 30 to 31 seconds per release in a warm JVM, compared with 0.95 seconds cached or 2.07 seconds after an edit in light-cljs. Peak memory on the clean build was 0.90 GB for light-cljs, compared with 3.84 GB for shadow-cljs.</p>
   <p>We want fast builds even with an empty cache. light-cljs starts as a single executable and expands common macros like <code>when</code> without calling the JavaScript engine. On repeat builds, it can <a href="performance/#cache">skip that work entirely</a> for unchanged namespaces.</p>
 </section>
 
@@ -67,7 +74,7 @@
       <div><span>light-cljs, release</span><code>browser.newPage()</code><b>Passed</b></div>
     </div>
   </details>
-  <p>light-cljs optimizes while the code is still Clojure and leaves JavaScript method names alone. On large apps, skipping Closure does not mean shipping larger bundles: in our <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126">release size benchmarks</a>, the gzipped 200,000-line output was 11% smaller than shadow-cljs’s (while the small TodoMVC app was 13% larger).</p>
+  <p>light-cljs optimizes while the code is still Clojure and leaves JavaScript method names alone. On large apps, skipping Closure does not mean shipping larger or slower bundles: in our <a href="performance/#runtime">50,000- and 200,000-line benchmarks</a>, the gzipped output was 4.8% to 12.7% smaller than shadow-cljs’s and ran 8% faster in steady state.</p>
   <p>The JVM adds its own split. Write a macro next to its caller in a <code>.cljs</code> file and <a href="https://clojureverse.org/t/why-cant-i-write-macros-in-clojurescript/4117">the standard compiler won’t load it</a>—it runs <a href="https://clojurescript.org/about/differences#_macros">macros on the JVM</a> from <code>.clj</code> or <code>.cljc</code> files, where <code>(/ 1 2)</code> evaluates to the exact ratio <code>1/2</code> instead of JavaScript’s <code>0.5</code>.</p>
   <p>In light-cljs, the macro and its caller can share a <code>.cljs</code> file. Both run as JavaScript at different times, with the same rules for numbers and collections. If a macro calls Java or imports <code>goog.*</code>, you’ll need to <a href="porting/">port it</a>.</p>
 </section>

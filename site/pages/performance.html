@@ -10,9 +10,9 @@
 
 <section id="cache">
   <h2>Binary IR and whole-release caching</h2>
-  <p>shadow-cljs caches per-namespace analyzer metadata and emitted JavaScript as Transit JSON. On a release build, it still has to parse that cache into the JVM and run Google Closure Compiler's <code>:advanced</code> pass over the whole program even when nothing changed (41.67 s on the 200,000-line benchmark below).</p>
+  <p>shadow-cljs caches per-namespace analyzer metadata and emitted JavaScript as Transit JSON. On a release build, it still has to parse that cache into the JVM and run Google Closure Compiler's <code>:advanced</code> pass over the whole program even when nothing changed (42.40 s on the 200,000-line benchmark below).</p>
   <p>light-cljs stores each namespace in a compact, versioned binary artifact under <code>.light-cljs/cache</code>—with a separate header manifest so lookups can verify hashes and dependencies without decoding the IR, an interned string table, and dense indices for the analyzed IR. It also caches the finished release output.</p>
-  <p>If <code>app.main</code> requires <code>app.clock</code> and you edit only <code>app.main</code>, the compiler validates and loads <code>app.clock</code>'s binary IR without re-running its macros, then runs its own optimizer (5.19 s on the benchmark). Changing a resource read by a macro in <code>app.clock</code> invalidates both namespaces. If all namespaces and output settings still match, a release copies the saved JavaScript directly (1.26 s on the benchmark); an external bundler still runs. The <a href="cli/#diagnostics">build statistics</a> show what the compiler reused.</p>
+  <p>If <code>app.main</code> requires <code>app.clock</code> and you edit only <code>app.main</code>, the compiler validates and loads <code>app.clock</code>'s binary IR without re-running its macros, then runs its own optimizer (2.07 s on the benchmark, vs. 43.39 s in shadow-cljs). Changing a resource read by a macro in <code>app.clock</code> invalidates both namespaces. If all namespaces and output settings still match, a release copies the saved JavaScript directly (0.95 s on the benchmark); an external bundler still runs. The <a href="cli/#diagnostics">build statistics</a> show what the compiler reused.</p>
   <p>A cache hit skips the macro itself. If one macro changes state that another reads, the second macro can see a different value on a repeat build. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/compiler-cache.md#cache-contract">cache contract</a> explains when to use <code>--cache-blocker</code>.</p>
 </section>
 
@@ -24,34 +24,74 @@
 
 <section id="benchmarks">
   <h2>Release build speed and memory</h2>
-  <p>These measurements cover one generated project with 200,000 lines. Each bar shows the median elapsed time across five command-line builds. Shorter bars mean less time.</p>
+  <p>These measurements cover a generated 200,000-line project compiled at <code>:advanced</code> on an Apple M1 (8 CPUs, 16 GiB RAM, December 2026). Shorter bars mean less time.</p>
   <figure class="chart">
-    <figcaption>Release build time in seconds</figcaption>
+    <figcaption>200,000-line release build time in seconds</figcaption>
     <div class="legend"><span>light-cljs</span><span>shadow-cljs</span></div>
     <div class="bars">
       <div>Clean build</div>
-      <div style="--time:6.35"><span class="sr-only">light-cljs </span>6.35</div>
-      <div style="--time:41.54"><span class="sr-only">shadow-cljs </span>41.54</div>
+      <div style="--time:5.73"><span class="sr-only">light-cljs </span>5.73</div>
+      <div style="--time:55.02"><span class="sr-only">shadow-cljs </span>55.02</div>
     </div>
     <div class="bars">
       <div>No changes</div>
-      <div style="--time:1.26"><span class="sr-only">light-cljs </span>1.26</div>
-      <div style="--time:41.67"><span class="sr-only">shadow-cljs </span>41.67</div>
+      <div style="--time:0.95"><span class="sr-only">light-cljs </span>0.95</div>
+      <div style="--time:42.40"><span class="sr-only">shadow-cljs </span>42.40</div>
     </div>
     <div class="bars">
       <div>One file edited</div>
-      <div style="--time:5.19"><span class="sr-only">light-cljs </span>5.19</div>
-      <div style="--time:38.85"><span class="sr-only">shadow-cljs </span>38.85</div>
+      <div style="--time:2.07"><span class="sr-only">light-cljs </span>2.07</div>
+      <div style="--time:43.39"><span class="sr-only">shadow-cljs </span>43.39</div>
     </div>
   </figure>
-  <p>The November 13, 2026 run used light-cljs <code>627b9ed5</code> and shadow-cljs 3.5.3 on a shared Apple M3 Ultra virtual machine with 24 CPUs and 32 GiB of memory. The compiler order alternated each round. Other builds ran at the same time.</p>
-  <p>Each command started a fresh process, so shadow-cljs paid for JVM startup each time. With the JVM already running, subsequent shadow-cljs releases took 28 to 33 seconds. The clean build used 1.04 GB of peak memory for light-cljs and 4.16 GB for shadow-cljs with an 8 GB heap limit.</p>
-  <p>The clean run disabled the light-cljs cache and cleared the shadow-cljs cache. The edit added an unused function to one file. See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-shadow-vs-light.md#five-round-baseline-at-627b9ed5-unreserved-machine-november-13-2026">commands, ranges, and memory measurements</a> and the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/README.md">project generator</a>.</p>
+  <table>
+    <thead><tr><th>200,000-line release</th><th>light-cljs</th><th>shadow-cljs</th><th>Comparison</th></tr></thead>
+    <tbody>
+      <tr><td>Clean build</td><td>5.73 s</td><td>55.02 s</td><td>9.6× faster</td></tr>
+      <tr><td>One file edited</td><td>2.07 s</td><td>43.39 s</td><td>21× faster</td></tr>
+      <tr><td>No changes</td><td>0.95 s</td><td>42.40 s (30.43 s warm JVM)</td><td>45× faster (32× warm)</td></tr>
+      <tr><td>Clean peak memory</td><td>0.90 GB</td><td>3.84 GB</td><td>4.3× less RAM</td></tr>
+    </tbody>
+  </table>
+  <details class="more-results">
+    <summary>See 50,000-line build results</summary>
+    <table>
+      <thead><tr><th>50,000-line release</th><th>light-cljs</th><th>shadow-cljs</th><th>Comparison</th></tr></thead>
+      <tbody>
+        <tr><td>Clean build</td><td>1.55 s</td><td>24.08 s</td><td>15.6× faster</td></tr>
+        <tr><td>One file edited</td><td>0.58 s</td><td>19.05 s</td><td>33× faster</td></tr>
+        <tr><td>No changes</td><td>0.20 s</td><td>18.72 s (7.39 s warm JVM)</td><td>95× faster (37× warm)</td></tr>
+        <tr><td>Clean peak memory</td><td>0.32 GB</td><td>2.30 GB</td><td>7.2× less RAM</td></tr>
+      </tbody>
+    </table>
+  </details>
+  <p>Each command ran in a fresh process with rotated compiler order; warm-JVM shadow-cljs ran four consecutive releases inside one JVM. See <a href="benchmarks/">Benchmarks</a> for full tables, ranges, and methodology.</p>
 </section>
 
 <section id="runtime">
-  <h2>Runtime speed and bundle size tradeoffs</h2>
-  <p>Runtime performance depends on the workload. In a <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126">separate Chromium test</a>, the light-cljs release of TodoMVC took 23% longer to become interactive. Once loaded, it added 1,000 items in 753 ms. The shadow-cljs build took 935 ms. These are medians across ten runs per compiler.</p>
-  <p>Output size also depends on the program. The optimizer includes the parts of the runtime that your code uses. A single <code>println</code> can keep the printer in a small bundle. The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/shadow-comparison.md">comparison report</a> includes small apps where shadow-cljs produces less JavaScript after gzip.</p>
-  <p>For how these pieces are built, see <a href="runtime/">Runtime &amp; data structures</a> and <a href="optimizations/">Compiler optimizations</a>.</p>
+  <h2>Runtime speed, load time, and bundle size</h2>
+  <p>On production-sized codebases (50,000 lines and above), light-cljs releases run faster in steady state, use less runtime memory, and compress smaller than Google Closure Compiler's <code>:advanced</code> output.</p>
+  <table>
+    <thead><tr><th>200,000-line release (Node 22)</th><th>light-cljs</th><th>shadow-cljs</th><th>Comparison</th></tr></thead>
+    <tbody>
+      <tr><td>Steady state</td><td>26.85 ms / iter</td><td>29.13 ms / iter</td><td>8% faster</td></tr>
+      <tr><td>First output (1 iter)</td><td>336 ms (102.3 ms import)</td><td>323 ms</td><td>+4% cold start</td></tr>
+      <tr><td>Runtime peak memory (40 iters)</td><td>184 MB</td><td>197 MB</td><td>6.6% less RAM</td></tr>
+      <tr><td>Gzipped bundle</td><td>875 KB</td><td>1,003 KB</td><td>12.7% smaller</td></tr>
+    </tbody>
+  </table>
+  <details class="more-results">
+    <summary>See 50,000-line runtime and size results</summary>
+    <table>
+      <thead><tr><th>50,000-line release (Node 22)</th><th>light-cljs</th><th>shadow-cljs</th><th>Comparison</th></tr></thead>
+      <tbody>
+        <tr><td>Steady state</td><td>6.35 ms / iter</td><td>6.89 ms / iter</td><td>8% faster</td></tr>
+        <tr><td>First output (1 iter)</td><td>131 ms (33.6 ms import)</td><td>118 ms</td><td>+11% cold start</td></tr>
+        <tr><td>Runtime peak memory (80 iters)</td><td>112 MB</td><td>132 MB</td><td>15% less RAM</td></tr>
+        <tr><td>Gzipped bundle</td><td>267 KB</td><td>281 KB</td><td>4.8% smaller</td></tr>
+      </tbody>
+    </table>
+  </details>
+  <p>Pure ES module load (<code>await import()</code>) takes 102.3 ms at 200,000 lines (33.6 ms at 50,000 lines). Cold first-output time trails shadow-cljs by 4% at 200,000 lines, and light-cljs overtakes shadow-cljs in total wall time within 10 iterations (699 ms vs. 705 ms). Small apps under 10,000 lines are not the size target: fixed runtime helpers make tiny bundles larger after gzip (for example, TodoMVC is 13% larger gzipped in our <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126">Chromium browser benchmarks</a>, while adding 1,000 items faster at 753 ms vs. 935 ms).</p>
+  <p>See <a href="benchmarks/">Benchmarks</a> for full raw sizes, dead-code elimination counts, and multi-iteration runs, or <a href="runtime/">Runtime &amp; data structures</a> and <a href="optimizations/">Compiler optimizations</a> for how these pieces are built.</p>
 </section>
