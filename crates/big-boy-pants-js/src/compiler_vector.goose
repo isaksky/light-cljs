@@ -12,6 +12,7 @@ import .regexp_object;
 namespace source;
 
 struct VectorKeys {
+    conj_method:    Value = Value.Empty,
     hash_seq:       Value = Value.Empty, hash_seq_key: Value = Value.Empty,
     indexed:        Value = Value.Empty, flat_set: Value = Value.Empty, array_map: Value = Value.Empty, hash_map: Value = Value.Empty,
     view_rest:      Value = Value.Empty, sub: Value = Value.Empty, shift: Value = Value.Empty, root: Value = Value.Empty,
@@ -28,6 +29,7 @@ struct VectorKeys {
 }
 fn vector_keys(h: Heap&, t: Value) -> VectorKeys {
     return VectorKeys {
+        conj_method:  binding(h, t, "vectorAppend"),
         hash_seq:     binding(h, t, "hashSequential"), hash_seq_key: key_named(h, "hashSequential"),
         indexed:      key_named(h, "indexed"), flat_set: key_named(h, "set"), array_map: key_named(h, "array-map"), hash_map: key_named(h, "hash-map"),
         view_rest:    binding(h, t, "viewRest"), sub: key_named(h, "sub$LKEY"), shift: key_named(h, "shift$LKEY"), root: key_named(h, "root$LKEY"),

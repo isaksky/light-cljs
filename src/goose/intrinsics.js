@@ -44,7 +44,7 @@
     chunkNextMethod: consClass.cljs$core$INext$_next$arity$1$LKEY,
     sumStep: fixedFn2(add), differenceStep: fixedFn2(subtract),
     productStep: fixedFn2(multiply), quotientStep: fixedFn2(divide),
-    ListCell, EmptyListCell, SymbolCell, VectorCell, vectorConj, generatedNames,
+    ListCell, EmptyListCell, SymbolCell, VectorCell, vectorConj, conj, conj2, vectorAppend: kindHooks.vecConj, generatedNames,
     bbpEncode, bbpEncodePairs, bbpDecode, bbpVisitTrie, bbpBuildTrie,
     putHashEntry: kindHooks.putHashEntry, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
     stamp, stamped, witness, stampBrand, add: stampBrand.add, has: stampBrand.has,

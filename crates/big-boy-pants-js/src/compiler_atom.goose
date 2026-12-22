@@ -85,6 +85,18 @@ fn forward_swap(job: Job&, first: i64, base: i64) -> bool {
         runtime_value(h, Intrinsic.IsAtomCell, v) != boolean(true) ||
         !builtin_slot(h, data_slot(h, f, h.intrinsic_keys.call_key), Builtin.FunctionPrototypeCall) ||
         !plain_spread(h, true) || h.fault != Fault.None { return false; }
+    if argc == 3 && f.is_object() && f.id() < h.intrinsics.len && h.intrinsics[f.id()] == Intrinsic.AppendOne {
+        let k .= h.intrinsic_keys;
+        let state = find_own(h, v.id(), k.cells.atom_state);
+        if state.found && !state.value.is_accessor() && (state.attrs & attr_writable()) != 0 && writable(job, v.id()) &&
+            data_slot(h, v, k.atoms.validator).is_null() && data_slot(h, v, k.paths.watches).is_null() {
+            let next = append_one(job, state.value, job.operands[first + 2]);
+            if !next.is_hole() && h.fault == Fault.None {
+                write_own(h, v.id(), state.index, next);
+                job.operands.resize(base); job.operands.push(next); return true;
+            }
+        }
+    }
     if enter_closure(job, target, Value.Undefined, job.operands[first..], false, base) { job.operands.resize(base); }
     return true;
 }

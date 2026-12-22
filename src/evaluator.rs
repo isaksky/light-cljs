@@ -1005,6 +1005,40 @@ mod engine_tests {
     }
 
     #[test]
+    fn vector_conj_in_swap_observes_metadata_watches_and_validators() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, v = rt.vector(1), a = c.atom(v), log = [];
+                const first = c.swap(a, c.conj, 2);
+                Object.defineProperty(first, 'meta$LKEY', {
+                    get() { log.push('meta'); return 19; }
+                });
+                const child = c.swap(a, c.conj, 3);
+                log.push(c.meta(child), c.count(first), c.count(child));
+                c.addWatch(a, 'watch', (_, ref, old, value) =>
+                    log.push('watch', c.last(old), c.last(value)));
+                c.setValidator(a, state => c.count(state) < 5);
+                c.swap(a, c.conj, 4);
+                try { c.swap(a, c.conj, 5); } catch (e) { log.push('rejected'); }
+                const custom = rt.vector();
+                custom.cljs$core$ICollection$_conj$arity$2$LKEY =
+                    function (self, x) { return this === self ? x + 1 : -1; };
+                log.push(c.last(c.deref(a)), c.conj(custom, 7));
+                return log.join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "meta,19,2,3,watch,3,4,rejected,4,8"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn vector_hash_caches_only_after_live_sequence_and_hash_methods_run() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator
