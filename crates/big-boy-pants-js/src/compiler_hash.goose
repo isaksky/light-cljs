@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .compiler_intrinsics;
 import .compiler_comparison;
 import .realm;
@@ -115,7 +116,7 @@ fn plain_protocol(job: Job&, info: Value, v: Value) -> bool {
 fn protocol_test(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.hashing;
     let receiver = arg(args, 1);
-    let info = data_slot(h, arg(args, 0), k.info);
+    let info = field_value(h, arg(args, 0), h.intrinsic_keys.fields.info);
     if !receiver.is_object() {
         if op == Intrinsic.Implements && receiver.is_string() && p.named.is_object() &&
             data_slot(h, info, p.native) == p.named && data_slot(h, info, p.kinds).is_null() &&

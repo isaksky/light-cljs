@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .compiler_intrinsics;
 import .realm;
 import .descriptor_export;
@@ -42,13 +43,13 @@ fn chunk_keys(h: Heap&, t: Value) -> ChunkKeys {
 
 fn chunk_method(h: Heap&, obj: Value, key: Value, method: Value) -> bool {
     return method.is_object() && data_slot(h, obj, key) == method &&
-        builtin_slot(h, data_slot(h, method, h.intrinsic_keys.call_key), Builtin.FunctionPrototypeCall);
+        ordinary_call(h, method);
 }
 
 fn chunk_item(h: Heap&, args: const Value[:]) -> Value {
     let k .= h.intrinsic_keys; let c .= k.chunks;
     if args.len != 3 || !args[1].is_undefined() || !args[0].is_object() ||
-        data_slot(h, k.slot_first, k.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return js_hole(); }
+        field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return js_hole(); }
     let v = args[0]; let i = number_index(args[2]);
     if i < 0 || !export_object(h, v) || data_slot(h, v, k.kind) != number(runtime_class::Chunk) ||
         !chunk_method(h, v, c.nth_key, c.nth) { return js_hole(); }
@@ -89,7 +90,7 @@ fn reduce_chunk(h: Heap&, args: const Value[:]) -> Value {
     if (step != c.sum && step != c.difference && step != c.product && step != c.quotient) ||
         !export_object(h, current) || prototype(h, current.id()) != c.cons_class ||
         data_slot(h, current, k.kind) != number(runtime_class::ChunkedCons) ||
-        data_slot(h, k.slot_first, k.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return js_hole(); }
+        field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return js_hole(); }
     let chunk = data_slot(h, current, c.chunk);
     if !export_object(h, chunk) || prototype(h, chunk.id()) != c.chunk_class ||
         data_slot(h, chunk, k.kind) != number(runtime_class::Chunk) || !data_slot(h, chunk, c.step).is_null() { return js_hole(); }

@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .collections;
 import .realm;
 import .numeric_calls;
@@ -31,6 +32,7 @@ namespace source;
 // a getter, so a miss can enter the original closure with the same arguments.
 enum Intrinsic { None, EqualPair, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
+    fields:      CompilerFields = CompilerFields {},
     map_cell:    MapCellKeys    = MapCellKeys {},
     walk:        WalkKeys       = WalkKeys {},
     folds:       FoldKeys       = FoldKeys {},
@@ -235,6 +237,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     h.intrinsic_keys.dispatch = install_dispatch(h, table);
     h.intrinsic_keys.walk = install_walk(h, table);
     h.intrinsic_keys.routing_shape = trie_layout(h);
+    h.intrinsic_keys.fields = compiler_fields(h);
     h.intrinsic_keys.map_cell = map_cell_keys(h, table);
 }
 
@@ -298,7 +301,7 @@ fn mapped_row(h: Heap&, table: Value, key: Value) -> i64 {
 fn existing_keyword(h: Heap&, ns: Value, name: Value) -> Value {
     if (!ns.is_null() && !ns.is_undefined() && !ns.is_string()) || !name.is_string() || str_len(h, name) == 0 { return js_hole(); }
     let table = h.intrinsic_keys.keywords;
-    if !is_collection(h, table, collection::Map) || !builtin_slot(h, data_slot(h, table, h.intrinsic_keys.get), Builtin.MapPrototypeGet) { return js_hole(); }
+    if !is_collection(h, table, collection::Map) || !ordinary_map_get(h, table) { return js_hole(); }
     // Match keyword()'s disjoint keys, measured in UTF-16 code units.
     var key = name;
     if ns.is_string() || unit(h, name, 0) == '/' {
@@ -424,9 +427,9 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
 // change with every compiler frontier. Re-read the live Set on every hit.
 fn no_demand(job: Job&, name: Value, receiver: Value) -> bool {
     let h .= job.heap; let keys .= h.intrinsic_keys;
-    let extended = data_slot(h, keys.table, keys.extended);
+    let extended = field_value(h, keys.table, h.intrinsic_keys.fields.extended);
     if !name.is_string() || !is_collection(h, extended, collection::Set) ||
-        !builtin_slot(h, data_slot(h, extended, keys.has), Builtin.SetPrototypeHas) { return false; }
+        !ordinary_set_has(h, extended) { return false; }
     // Every insertion advances the Set's position, including insertion
     // after clear. Deletion alone cannot make an absent protocol present.
     // A positive lookup still consults the current declaration frontier.
@@ -464,14 +467,14 @@ fn known_method(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     if arity < 1 || !key.is_object() || op == Intrinsic.Extended && !receiver.is_object() { return js_hole(); }
     let keys .= h.intrinsic_keys;
     if op == Intrinsic.Extended {
-        let info = data_slot(h, key, keys.info);
+        let info = field_value(h, key, h.intrinsic_keys.fields.info);
         let mask = data_slot(h, info, keys.mask);
         let name = protocol_key(h, dense_slot(h, mask, 0)); let bit = dense_slot(h, mask, 1);
         let bits = data_slot(h, receiver, name);
         if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
     }
-    if !no_demand(job, data_slot(h, key, keys.demand), receiver) { return js_hole(); }
-    let slots = data_slot(h, key, keys.slots);
+    if !no_demand(job, field_value(h, key, h.intrinsic_keys.fields.demand), receiver) { return js_hole(); }
+    let slots = field_value(h, key, h.intrinsic_keys.fields.slots);
     if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
     let name = protocol_key(h, object_element(h, slots.id(), arity));
     let method = if receiver.is_object() { data_slot(h, receiver, name) }
@@ -511,11 +514,11 @@ fn named_position(job: Job&, items: const Value[:], key: Value, start: i64) -> V
         let other = items[i];
         if other == key { return number(i); }
         if !checked {
-            if data_slot(h, k.slot_first, k.on) != boolean(false) ||
+            if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
                 runtime_value(h, Intrinsic.SlotWrites, key) != boolean(true) ||
-                data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
+                field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn ||
                 !k.symbol_equiv.is_object() || known_method(job, Intrinsic.Builtin, [key, k.equiv_key, number(2)]) != k.symbol_equiv ||
-                !builtin_slot(h, data_slot(h, k.symbol_equiv, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+                !ordinary_call(h, k.symbol_equiv) { return js_hole(); }
             checked = true;
         }
         if data_slot(h, other, k.kind) != number(runtime_class::Symbol) { return js_hole(); }
@@ -539,7 +542,7 @@ fn keyword_position(job: Job&, items: const Value[:], key: Value, start: i64) ->
         if other.is_hole() { return js_hole(); }
         if other == key { return number(i); }
         if !checked {
-            let slots = data_slot(h, keys.equiv_key, keys.slots);
+            let slots = field_value(h, keys.equiv_key, h.intrinsic_keys.fields.slots);
             if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object ||
                 protocol_key(h, object_element(h, slots.id(), 2)) != keys.equiv ||
                 data_slot(h, key, keys.equiv) != keys.keyword_equiv || !no_demand(job, keys.iequiv, key) { return js_hole(); }
@@ -617,7 +620,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         Implements, Satisfies => protocol_test(job, op, args),
         DefaultAtom => new_atom(job, args),
         Deref => deref_atom(job, v),
-        AtomRead => if !data_slot(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.on).is_hole() { deref_atom(job, v) } else { js_hole() },
+        AtomRead => if !field_value(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.fields.on).is_hole() { deref_atom(job, v) } else { js_hole() },
         SameItems => boolean(compare_vectors(job, v, arg(args, 1)) == boolean(true)),
         EqualPair => compare_pair(job, v, arg(args, 1)),
         NotStructural => boolean(not_structural(h, v, arg(args, 1))),
@@ -716,7 +719,7 @@ fn same_template(h: const Heap&, a: Value, b: Value) -> bool {
 // in the source function before any read that could be observable.
 fn cached_mapping(h: Heap&, table: Value, key: Value) -> Value {
     if !is_collection(h, table, collection::Map) || key.is_hole() ||
-        !builtin_slot(h, data_slot(h, table, h.intrinsic_keys.get), Builtin.MapPrototypeGet) { return js_hole(); }
+        !ordinary_map_get(h, table) { return js_hole(); }
     let k = canonical_key(key); let row = mapped_row(h, table, k);
     return if row < 0 { js_hole() } else { slot(h, node(h, table.id()).start + row * entry_stride(collection::Map) + 1) };
 }
@@ -750,17 +753,17 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
     let k .= h.intrinsic_keys; let resolved = k.lookup_key;
     let kind = class_index(data_slot(h, obj, k.kind));
     if kind != runtime_class::ArrayMap && kind != runtime_class::Record { return js_hole(); }
-    if data_slot(h, k.slot_first, k.on) != boolean(false) || data_slot(h, k.op_paths, k.get) != k.get_path { return js_hole(); }
-    let bits = data_slot(h, obj, protocol_key(h, data_slot(h, resolved, k.mask)));
+    if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) || data_slot(h, k.op_paths, k.get) != k.get_path { return js_hole(); }
+    let bits = data_slot(h, obj, protocol_key(h, field_value(h, resolved, h.intrinsic_keys.fields.mask)));
     let bit = data_slot(h, resolved, k.bit);
     if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
-    let protocol = cached_mapping(h, data_slot(h, k.table, k.method_names), data_slot(h, resolved, k.key));
+    let protocol = cached_mapping(h, field_value(h, k.table, h.intrinsic_keys.fields.names), data_slot(h, resolved, k.key));
     if !no_demand(job, protocol, obj) { return js_hole(); }
-    let slots = data_slot(h, resolved, k.slots);
+    let slots = field_value(h, resolved, h.intrinsic_keys.fields.slots);
     if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
     let name = protocol_key(h, object_element(h, slots.id(), args.len));
     let method = data_slot(h, obj, name);
-    if !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+    if !ordinary_call(h, method) { return js_hole(); }
     var result = js_hole();
     if kind == runtime_class::ArrayMap {
         if method != (if args.len == 2 { k.array2 } else { k.array3 }) { return js_hole(); }
@@ -839,11 +842,11 @@ fn sequence_result(job: Job&, op: Intrinsic, v: Value, resolved: Value&) -> Valu
     let h .= job.heap;
     let k .= h.intrinsic_keys; let s .= k.sequences;
     if v.is_null() || v.is_undefined() { return if op == Intrinsic.Rest { s.empty } else { js_null() }; }
-    if !v.is_object() || node(h, v.id()).kind != node_kind::Object || data_slot(h, k.slot_first, k.on) != boolean(false) ||
-        runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) || data_slot(h, s.hooks, s.program_method) != s.extended { return js_hole(); }
+    if !v.is_object() || node(h, v.id()).kind != node_kind::Object || field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
+        runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) || field_value(h, s.hooks, h.intrinsic_keys.fields.program) != s.extended { return js_hole(); }
     let key = match op { Seq => s.seq_key, First => s.first_key, Rest => s.rest_key, _ => s.next_key };
     let method = known_method(job, Intrinsic.Extended, [v, key, number(1)]);
-    if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+    if !method.is_object() || !ordinary_call(h, method) { return js_hole(); }
     resolved = method;
     if method == s.empty_seq || method == s.empty_first || method == s.empty_next { return js_null(); }
     if method == s.empty_rest { return s.empty; }
@@ -877,7 +880,7 @@ fn cons_cell(job: Job&, args: const Value[:]) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let s .= k.sequences;
     let kind = arg(args, 2); let tail = arg(args, 1);
     if !tail.is_object() || !kind.is_undefined() && (!kind.is_string() || !key_is(h, kind, "cons")) ||
-        data_slot(h, k.slot_first, k.on) != boolean(false) ||
+        field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         !k.vectors.impl.is_object() || data_slot(h, s.hooks, k.vectors.implements_key) != k.vectors.impl ||
         protocol_test(job, Intrinsic.Implements, [s.seq_protocol, tail, boolean(false)]) != boolean(true) { return js_hole(); }
     return stamped_cell(h, s.cons_cell, [arg(args, 0), tail]);

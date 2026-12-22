@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .realm;
 import .compiler_intrinsics;
 import .compiler_dispatch;
@@ -39,12 +40,12 @@ fn indexed_item(job: Job&, args: const Value[:]) -> Value {
     if args.len < 2 || args.len > 3 || !args[0].is_object() || !args[1].is_number() { return js_hole(); }
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.walk;
     let v = args[0]; let index = args[1]; let slot = args.len - 2;
-    if data_slot(h, k.slot_first, k.on) != boolean(false) ||
+    if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
-        data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended ||
+        field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.program) != k.sequences.extended ||
         !plain_spread(h, false) { return js_hole(); }
     let method = known_method(job, Intrinsic.Extended, [v, k.dispatch.nth, number(args.len)]);
-    if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+    if !method.is_object() || !ordinary_call(h, method) { return js_hole(); }
     if method == d.vector[slot] { return indexed_vector(h, v, index); }
     if method == d.entry[slot] && (index.num() == 0 || index.num() == 1) {
         return dense_slot(h, data_slot(h, v, k.descriptors.tail), index.num() as i64);

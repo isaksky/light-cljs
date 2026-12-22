@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .compiler_intrinsics;
 import .compiler_hash;
 import .compiler_vector;
@@ -64,8 +65,8 @@ fn string_count(job: Job&, v: Value) -> Value {
     let info = data_slot(h, d.count, k.info);
     if !info.is_object() || !c.counted.is_object() || data_slot(h, info, k.hashing.native) != c.counted ||
         !c.count_path.is_object() || !d.maps_has.is_object() || !c.sets_has.is_object() || !c.queues_has.is_object() ||
-        data_slot(h, k.slot_first, k.on) != boolean(false) || data_slot(h, k.op_paths, c.count_key) != c.count_path ||
-        data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended ||
+        field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) || data_slot(h, k.op_paths, c.count_key) != c.count_path ||
+        field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.program) != k.sequences.extended ||
         !plain_protocol(job, info, v) || !primitive_lacks(h, v, k.walk.slots) ||
         data_slot(h, d.maps, k.has) != d.maps_has || data_slot(h, d.sets, k.has) != c.sets_has ||
         data_slot(h, c.queues, k.has) != c.queues_has || lexical_entry(job, k.registry.array).found ||
@@ -80,12 +81,12 @@ fn stored_count(job: Job&, v: Value) -> Value {
     if v.is_string() { return string_count(job, v); }
     let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.comparison;
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object ||
-        data_slot(h, k.slot_first, k.on) != boolean(false) ||
+        field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
-        data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended { return js_hole(); }
+        field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.program) != k.sequences.extended { return js_hole(); }
     let method = known_method(job, Intrinsic.Extended, [v, k.dispatch.count, number(1)]);
     if !method.is_object() || (method != c.v_count && method != c.a_count && method != c.m_count) ||
-        !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+        !ordinary_call(h, method) { return js_hole(); }
     return data_slot(h, v, k.count);
 }
 
@@ -96,15 +97,15 @@ fn stored_count(job: Job&, v: Value) -> Value {
 fn scalar_pair(job: Job&, left: Value, right: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.comparison;
     if equal(h, left, right) { return boolean(true); }
-    if data_slot(h, k.slot_first, k.on) != boolean(false) { return js_hole(); }
+    if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) { return js_hole(); }
     if left.is_object() {
         let kind = class_index(data_slot(h, left, k.kind));
         if kind != runtime_class::Keyword && kind != runtime_class::Symbol { return js_hole(); }
         let method = if kind == runtime_class::Keyword { k.keyword_equiv } else { k.symbol_equiv };
         if !method.is_object() || runtime_value(h, Intrinsic.SlotWrites, left) != boolean(true) ||
-            data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
+            field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn ||
             known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]) != method ||
-            !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+            !ordinary_call(h, method) { return js_hole(); }
         let op = if kind == runtime_class::Keyword { Intrinsic.KeywordOf } else { Intrinsic.SymbolOf };
         let a = runtime_value(h, op, left); let b = runtime_value(h, op, right);
         if a.is_hole() || b.is_hole() { return js_hole(); }
@@ -119,7 +120,7 @@ fn scalar_pair(job: Job&, left: Value, right: Value) -> Value {
     // unrecognized primitives. A replacement @@hasInstance can run JS
     // even for a number. The ordinary method always rejects primitives.
     if !left.is_number() && !left.is_string() && !left.is_bool() || right.is_object() ||
-        data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
+        field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn ||
         !known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]).is_undefined() ||
         !not_structural(h, left, right) || lexical_entry(job, c.date).found { return js_hole(); }
     let date = data_slot(h, h.global, c.date);
@@ -163,11 +164,11 @@ fn compare_pair(job: Job&, left: Value, right: Value) -> Value {
 // tail comparison only after ruling out every such call.
 fn vector_pair(job: Job&, left: Value, right: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.comparison;
-    if data_slot(h, k.slot_first, k.on) != boolean(false) ||
+    if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, left) != boolean(true) ||
-        data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
+        field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn ||
         !c.equiv.is_object() || known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]) != c.equiv ||
-        !builtin_slot(h, data_slot(h, c.equiv, k.call_key), Builtin.FunctionPrototypeCall) ||
+        !ordinary_call(h, c.equiv) ||
         data_slot(h, k.chunks.comparisons, k.on).is_hole() ||
         !c.sequences.is_object() || data_slot(h, k.atoms.hooks, c.seq_key) != c.sequences ||
         !c.satisfies_fn.is_object() || data_slot(h, k.sequences.hooks, c.satisfies) != c.satisfies_fn ||

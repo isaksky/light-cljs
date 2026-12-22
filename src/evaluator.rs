@@ -1582,6 +1582,46 @@ mod engine_tests {
     }
 
     #[test]
+    fn protocol_reads_observe_replaced_methods_and_their_restoration() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const v = rt.vectorFromArray([41, 42]), keys = new Set(), log = [];
+                rt.setDeclarationDemand(name => log.push(name), keys);
+                const count = () => log.push(rt.core.count(v));
+                const method = v.cljs$core$ICounted$_count$arity$1$LKEY;
+                count();
+                Object.defineProperty(method, "call", {configurable: true, get() {
+                    log.push("call");
+                    return (self, value) => self === v && value === v ? 91 : 0;
+                }});
+                try { count(); } finally { delete method.call; }
+                keys.has = name => name === "ICounted";
+                try { count(); } finally { delete keys.has; }
+                const has = Set.prototype.has;
+                Set.prototype.has = function(name) {
+                    return this === keys ? name === "ICounted" : has.call(this, name);
+                };
+                try { count(); } finally { Set.prototype.has = has; }
+                const get = Map.prototype.get;
+                const warm = rt.keyword(null, "warm"), cold = rt.keyword(null, "cold");
+                Map.prototype.get = function(key) { return key === "warm" ? cold : get.call(this, key); };
+                try { log.push(rt.keyword(null, "warm") === cold); } finally { Map.prototype.get = get; }
+                log.push(rt.keyword(null, "warm") === warm);
+                count();
+                return log.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "2,call,91,ICounted,2,ICounted,2,true,true,2"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn string_probes_observe_demand_and_prototype_changes() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

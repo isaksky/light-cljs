@@ -5564,6 +5564,11 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
         let fid = job.frames[top].function; let lb = job.frames[top].local_base; let ob = job.frames[top].operand_base;
         var pc = job.frames[top].pc;
         let f .= code.functions[fid];
+        // A running frame keeps its closure. Store the offset, never a
+        // pointer into the growable value run. Reclamation, suspension
+        // and frame changes all leave this loop and reload the offset.
+        let current_fn = job.frames[top].callee;
+        let captures = if f.captures != 0 && current_fn.is_object() { node(heap, current_fn.id()).start } else { 0 };
         if pc < f.start || pc >= f.start + f.count || pc >= program.len { let here = job.frames[top]; fail(job, Fault.InvalidState, here); return used + 1; }
         // Validated code keeps a frame's operand height at its pc's depth; a
         // frame entered at any other height takes the per-instruction checks.
@@ -5925,10 +5930,9 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
-                Callee => { job.operands.push(job.frames[top].callee); },
+                Callee => { job.operands.push(current_fn); },
                 Capture c => {
-                    let row .= node(heap, job.frames[top].callee.id());
-                    let v = slot(heap, row.start + c.slot);
+                    let v = slot(heap, captures + c.slot);
                     // Fold an initialized binding read into the capture. A
                     // pending exception, mapped binding, step boundary or
                     // stack check must still run at the CellGet itself.
@@ -5962,11 +5966,11 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     // own CellGet so it can take the path above.
                     if job.inline_calls && !checked && !memo.active && left - ran >= 2 && pc + 1 < f.start + f.count &&
                         code.ops[pc].code == opcode::GetCapture && code.ops[pc + 1].code != opcode::CellGet {
-                        let y = slot(heap, row.start + code.ops[pc].arg);
+                        let y = slot(heap, captures + code.ops[pc].arg);
                         job.operands.append([v, y]); pc += 1; ran += 1;
                         while ran < left && pc + 1 < f.start + f.count && code.ops[pc].code == opcode::GetCapture &&
                             code.ops[pc + 1].code != opcode::CellGet {
-                            job.operands.push(slot(heap, row.start + code.ops[pc].arg));
+                            job.operands.push(slot(heap, captures + code.ops[pc].arg));
                             pc += 1; ran += 1;
                         }
                         continue;
