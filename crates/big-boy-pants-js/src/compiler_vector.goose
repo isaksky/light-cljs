@@ -108,12 +108,21 @@ fn numeric_hash(job: Job&, value: Value) -> Value {
 
 // hashOf either redirects through slotWrites or reads operationPaths.hash.
 // In demand mode both lead to hashPath when the live table agrees.
-fn direct_hash(job: Job&, value: Value) -> Value {
+fn direct_hash(job: Job&, value: Value, path: bool) -> Value {
+    var store: i64 = -1;
+    let hash = plan_hash(job, value, path, store);
+    if store >= 0 && hash.is_number() && job.heap.fault == Fault.None {
+        write_own(job.heap, value.id(), store, hash);
+    }
+    return hash;
+}
+fn plan_hash(job: Job&, value: Value, path: bool, store: i64&) -> Value {
+    if path { return known_hash(job, value, store); }
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
     if data_slot(h, k.slot_first, k.on) == boolean(false) {
         if runtime_value(h, Intrinsic.SlotWrites, value).is_hole() ||
             data_slot(h, k.op_paths, p.hash) != p.hash_path { return Value.Empty; }
-        return known_hash(job, value);
+        return known_hash(job, value, store);
     }
     return immediate_hash(job, value);
 }
@@ -140,7 +149,22 @@ fn integer_hash(job: Job&, value: Value) -> Value {
     return number(signed32(number_hash(value.num())));
 }
 
-fn known_hash(job: Job&, value: Value) -> Value {
+// The first hash of a named value fills an existing cache field. Report
+// that write separately so a failed map plan never publishes part of it.
+fn named_cache(job: Job&, v: Value, store: i64&) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    let kind = class_index(data_slot(h, v, k.kind));
+    if kind != runtime_class::Keyword && kind != runtime_class::Symbol { return Value.Empty; }
+    let index = trie_field(job, v, k.vectors.stored);
+    if index < 0 || !original_imul(job) { return Value.Empty; }
+    let name = data_slot(h, v, k.name); let ns = data_slot(h, v, k.identifier);
+    if !original_chars(h, name) || (!ns.is_null() && !ns.is_undefined() && !original_chars(h, ns)) { return Value.Empty; }
+    var hash = hash_named(h, name, ns);
+    if kind == runtime_class::Keyword { hash += 2654435769; }
+    store = index;
+    return number(signed32(hash));
+}
+fn known_hash(job: Job&, value: Value, store: i64&) -> Value {
     if value.is_null() || value.is_undefined() { return number(0); }
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
     let hooks = k.sequences.hooks;
@@ -148,10 +172,13 @@ fn known_hash(job: Job&, value: Value) -> Value {
     if value.is_number() { return numeric_hash(job, value); }
     if !value.is_object() || node(h, value.id()).kind != node_kind::Object { return Value.Empty; }
     let cached = data_slot(h, value, p.stored);
-    if !cached.is_number() || data_slot(h, hooks, p.builtin) != p.builtin_fn ||
+    if (!cached.is_number() && !cached.is_null()) || data_slot(h, hooks, p.builtin) != p.builtin_fn ||
         protocol_test(job, Intrinsic.Implements, [p.hash_test, value]) != boolean(true) { return Value.Empty; }
     let method = known_method(job, Intrinsic.Builtin, [value, p.hash_method, number(1)]);
     if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+    if cached.is_null() {
+        return if method == p.named_hash { named_cache(job, value, store) } else { Value.Empty };
+    }
     if method == p.vector_hash {
         if data_slot(h, value, k.kind).is_hole() { return Value.Empty; }
     } else if method != p.map_hash && method != p.named_hash && method != p.set_hash { return Value.Empty; }
@@ -168,8 +195,9 @@ fn vector_items_hash(job: Job&, value: Value) -> Value {
     for i in n {
         let item = dense_slot(h, items, i);
         if item.is_hole() { return Value.Empty; }
-        let result = known_hash(job, item);
-        if !result.is_number() { return Value.Empty; }
+        var store: i64 = -1;
+        let result = known_hash(job, item, store);
+        if store >= 0 || !result.is_number() { return Value.Empty; }
         hash = hash * 31 + (to_uint32(result.num()) as u32);
     }
     return number(signed32(mix_collection_hash(hash, n)));

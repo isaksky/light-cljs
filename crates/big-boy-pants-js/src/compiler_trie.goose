@@ -298,8 +298,8 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
 }
 
 // While building a small map the JS edit owns every bitmap it creates.
-// A retained key can be rehashed on a split, so only use already cached
-// hashes whose live dispatch is pure. Leave collisions and promotion to
+// A retained key can be rehashed on a split. Defer hash cache writes
+// until dispatch is known pure. Leave collisions and promotion to
 // array nodes, including any associated callbacks, to hashNodeAssoc.
 enum Branch { Empty, Leaf { item: u8 }, Child { row: u8 } }
 struct Bitmap {
@@ -367,14 +367,17 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
         if !data_slot(h, edit, key).is_undefined() { return Value.Empty; }
     }
     let shape = leaf_layout(h); if shape == 0 { return Value.Empty; }
-    var hashes: i64[..16]   = [];
+    var hashes: i64[..16]   = []; var stores: i64[..16] = [];
     var routes: Bitmap[>..] = []; routes.push(Bitmap {});
     let items = length / 2;
     for i in items {
         let key = dense_slot(h, pairs, 2 * i);
-        if !key.is_object() || dense_slot(h, pairs, 2 * i + 1).is_hole() ||
-            runtime_value(h, Intrinsic.KeywordOf, key) != key { return Value.Empty; }
-        let hash = direct_hash(job, key);
+        if !key.is_object() || dense_slot(h, pairs, 2 * i + 1).is_hole() { return Value.Empty; }
+        let kind = class_index(data_slot(h, key, k.kind));
+        if kind != runtime_class::Keyword && kind != runtime_class::Symbol { return Value.Empty; }
+        var store: i64 = -1;
+        let hash = plan_hash(job, key, false, store);
+        stores.push(store);
         if !hash.is_number() { return Value.Empty; }
         let word = to_uint32(hash.num());
         // A leaf split compares the incoming key before rehashing the old
@@ -383,7 +386,7 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
             Empty => {},
             _ => {
                 let earlier = run(h, node(h, pairs.id()).start, 2 * i);
-                if keyword_position(job, earlier, key, 0) != number(-1) { return Value.Empty; }
+                if named_position(job, earlier, key, 0) != number(-1) { return Value.Empty; }
             },
         }
         hashes.push(word);
@@ -396,7 +399,9 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
     // insertion order and share its fresh entry objects with the trie.
     var leaves: Value[..16] = [];
     for i in items {
-        let start = add_values(h, [number(signed32(hashes[i]))]);
+        let hash = number(signed32(hashes[i]));
+        if stores[i] >= 0 { write_own(h, dense_slot(h, pairs, i * 2).id(), stores[i], hash); }
+        let start = add_values(h, [hash]);
         if start < 0 { return Value.Undefined; }
         let key = dense_slot(h, pairs, i * 2); let value = dense_slot(h, pairs, i * 2 + 1);
         leaves.push(allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 3, key_capacity: 1,

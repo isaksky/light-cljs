@@ -60,7 +60,7 @@ struct IntrinsicKeys {
     count:       Value          = Value.Empty, array: Value = Value.Empty, cell: Value = Value.Empty,
     get:         Value          = Value.Empty, has: Value = Value.Empty, extended: Value = Value.Empty,
     info:        Value          = Value.Empty, mask: Value = Value.Empty, demand: Value = Value.Empty,
-    slots:       Value          = Value.Empty, iequiv: Value = Value.Empty, equiv: Value = Value.Empty, keyword_equiv: Value = Value.Empty,
+    slots:       Value          = Value.Empty, iequiv: Value = Value.Empty, equiv: Value = Value.Empty, keyword_equiv: Value = Value.Empty, symbol_equiv: Value = Value.Empty,
 }
 // Class layout IDs from js_runtime.js (kinds). They are not VM node tags.
 let runtime_class::Vector = 1;
@@ -223,7 +223,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
         count:       key_named(h, "cnt$LKEY"), array: key_named(h, "arr$LKEY"), cell: key_named(h, "cell$LKEY"),
         get:         key_named(h, "get"), has: key_named(h, "has"), extended: key_named(h, "extended"),
         info:        key_named(h, "info"), mask: key_named(h, "mask"), demand: key_named(h, "demand"), slots: key_named(h, "slots"),
-        iequiv: key_named(h, "IEquiv"), equiv: key_named(h, "cljs$core$IEquiv$_equiv$arity$2$LKEY"), keyword_equiv: binding(h, table, "keywordEquiv") };
+        iequiv: key_named(h, "IEquiv"), equiv: key_named(h, "cljs$core$IEquiv$_equiv$arity$2$LKEY"), keyword_equiv: binding(h, table, "keywordEquiv"), symbol_equiv: binding(h, table, "symbolEquiv") };
     h.intrinsic_keys.dispatch = install_dispatch(h, table);
     h.intrinsic_keys.routing_shape = trie_layout(h);
 }
@@ -467,7 +467,37 @@ fn keyword_index(job: Job&, args: const Value[:]) -> Value {
         node(h, arr.id()).initialized || !key.is_object() { return Value.Empty; }
     let length: i64 = node(h, arr.id()).length;
     if length > 128 || length > node(h, arr.id()).count { return Value.Empty; }
-    return keyword_position(job, run(h, node(h, arr.id()).start, length), key, i);
+    return named_position(job, run(h, node(h, arr.id()).start, length), key, i);
+}
+
+// arrayIndexOf uses equalPair for symbols. On an ordinary symbol the
+// slotWrites wrapper selects equalPairPath. Verify the actual method on
+// the first nonidentical comparison, then compare the live spellings.
+fn named_position(job: Job&, items: const Value[:], key: Value, start: i64) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    if data_slot(h, key, k.kind) != number(runtime_class::Symbol) { return keyword_position(job, items, key, start); }
+    let spelling = data_slot(h, key, k.spelling);
+    if !spelling.is_string() { return Value.Empty; }
+    var checked = false;
+    var i = start;
+    while i < items.len {
+        let other = items[i];
+        if other == key { return number(i); }
+        if !checked {
+            if data_slot(h, k.slot_first, k.on) != boolean(false) ||
+                runtime_value(h, Intrinsic.SlotWrites, key) != boolean(true) ||
+                data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
+                !k.symbol_equiv.is_object() || known_method(job, Intrinsic.Builtin, [key, k.equiv_key, number(2)]) != k.symbol_equiv ||
+                !builtin_slot(h, data_slot(h, k.symbol_equiv, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+            checked = true;
+        }
+        if data_slot(h, other, k.kind) != number(runtime_class::Symbol) { return Value.Empty; }
+        let text = data_slot(h, other, k.spelling);
+        if !text.is_string() { return Value.Empty; }
+        if same_text(h, text, spelling) { return number(i); }
+        i += 2;
+    }
+    return number(-1);
 }
 
 fn keyword_position(job: Job&, items: const Value[:], key: Value, start: i64) -> Value {
@@ -564,8 +594,8 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         SameItems => boolean(same_vector_items(job, v, arg(args, 1))),
         NotStructural => boolean(not_structural(h, v, arg(args, 1))),
         HashOrdered => vector_items_hash(job, v),
-        HashPath => known_hash(job, v),
-        Hash => direct_hash(job, v),
+        HashPath => direct_hash(job, v, true),
+        Hash => direct_hash(job, v, false),
         ReduceVector => reduce_vector(job, args),
         FoldRange => fold_range(job, args),
         PushTail => push_tail(job, args),

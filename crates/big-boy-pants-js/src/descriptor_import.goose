@@ -140,7 +140,7 @@ fn stamped_list(h: Heap&, items: const Value[:]) -> Value {
     return list;
 }
 // An array map keeps the first equal key and the last value. Use the
-// interpreter's guarded keyword lookup, preserving extension demand and
+// interpreter's guarded name lookup, preserving extension demand and
 // custom IEquiv. All other objects need a full equality call.
 fn import_map(job: Job&, values: Value, payload: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
@@ -160,7 +160,7 @@ fn import_map(job: Job&, values: Value, payload: Value) -> Value {
                 if equal(h, key, other) || (key.is_null() || key.is_undefined()) && (other.is_null() || other.is_undefined()) { at = j * 2; break; }
             }
         } else if key.is_object() {
-            let index = keyword_position(job, pairs[..used], key, 0);
+            let index = named_position(job, pairs[..used], key, 0);
             if !index.is_number() { return Value.Empty; }
             at = index.num() as i64;
         } else { return Value.Empty; }

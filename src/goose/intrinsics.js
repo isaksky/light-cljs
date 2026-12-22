@@ -97,7 +97,7 @@
     queueHas: queues.has, recordTypeOf, isTypeValue,
     keyword, internedKeywords, keywordOf, symbolOf, vectorStore, holdsVector,
     mapOf, cellOf, isCell, runtimeKind, ownedKind, kindIn, slotWrites,
-    extendedMethod, builtin, keyMethod, keywordEquiv, arrayIndex,
+    extendedMethod, builtin, keyMethod, keywordEquiv, symbolEquiv, arrayIndex,
     extended: demandGate,
     owned: Array.from({length: 128}, (_, kind) => ownedKind(kind))
   };
