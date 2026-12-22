@@ -29,7 +29,7 @@
   }
   function dispatch(message, reason, handled) {
     if (arguments.length === 3) return api.trackRejection(message, reason, handled);
-    const value = execute(message[1], message[2]);
+    const value = execute(message[1], message[2], message[3]);
     api.checkBridge(message[3]);
     return value;
   }
@@ -38,8 +38,26 @@
   function installRegistry() {
     return (__LIGHT_COMPILER_REGISTRY__);
   }
-  function execute(name, args) {
+  function execute(name, args, frame) {
+    // Import and its canonical snapshot form one transaction. Retain
+    // the bridge check between the two operations, including nested
+    // compiler entries, before publishing the value ID to the host.
+    if (name === "importSnapshot") {
+      const id = args[1] ? api.importMacroForm(args[0]) : api.importForm(args[0]);
+      try {
+        api.checkBridge(frame);
+        return [id, api.exportForm(id, args[2], args[3])];
+      } catch (e) {
+        try { api.release(id); } finally { throw e; }
+      }
+    }
     if (name === "installRegistry") return installRegistry();
+    // A single host request retires the temporary handles in the same
+    // order they would have been retired by individual release calls.
+    if (name === "releaseExpansion") {
+      for (let i = 0; i < args.length; ++i) api.release(args[i]);
+      return null;
+    }
     if (name === "coreBindings") {
       const snapshots = [], settings = args[2];
       for (let i = 0; i < settings.length; i++) {

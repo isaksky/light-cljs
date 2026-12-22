@@ -873,6 +873,14 @@ pub trait MacroEvaluator {
         limits: ConversionLimits,
     ) -> Result<Form, EvalError>;
     fn release(&self, id: ValueId) -> Result<(), EvalError>;
+    /// Drop an expansion's temporary roots, even when the call or export
+    /// failed. The result precedes the form, environment and positional
+    /// arguments so nested provenance scopes unwind in the usual order.
+    fn release_expansion(&self, result: Option<ValueId>, arguments: &[ValueId]) {
+        for id in result.into_iter().chain(arguments.iter().copied()) {
+            let _ = self.release(id);
+        }
+    }
 }
 #[cfg(all(test, light_native))]
 mod engine_tests {
@@ -1089,6 +1097,45 @@ mod engine_tests {
                 evaluator.release(value).unwrap();
             }
         }
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn expansion_temporaries_are_released_after_a_throw_and_a_retry() {
+        use crate::compiler_data::{DataBuilder, Name, Source};
+        let evaluator = Evaluator::interactive(EvaluatorOptions::default()).unwrap();
+        let mut host = crate::MacroHost::new();
+        let form = host
+            .read_compiler_form(&Source::new("retry.cljs", "(pick :a :b :c)"))
+            .unwrap()
+            .unwrap();
+        let origin = ExpansionOrigin {
+            macro_name: Name::new(Some("cljs.user"), "pick"),
+            call: form.span(),
+            definition: None,
+            helpers: vec![],
+        };
+        let function = evaluator
+            .evaluate_js(
+                "(() => { let first = true; return (form, env, x, y, z) => {
+                    if (first) { first = false; throw Error('try again'); }
+                    return rt.core.nth(form, 2) === y && y !== x && y !== z;
+                }; })()",
+            )
+            .unwrap();
+        let keep = evaluator.value_roots().unwrap();
+        let env = DataBuilder.nil();
+        let error = host
+            .expand_javascript(&evaluator, function, &form, &env, origin.clone())
+            .unwrap_err();
+        assert!(error.contains("try again"), "{error}");
+        assert_eq!(evaluator.value_roots().unwrap(), keep);
+        let result = host
+            .expand_javascript(&evaluator, function, &form, &env, origin)
+            .unwrap();
+        assert!(matches!(result.data().kind(), DatumKind::Boolean(true)));
+        assert_eq!(evaluator.value_roots().unwrap(), keep);
+        evaluator.release(function).unwrap();
     }
 
     #[test]
