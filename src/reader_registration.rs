@@ -577,6 +577,70 @@ mod tests {
         assert_eq!(registered.callbacks, 1);
     }
 
+    #[cfg(light_bbp)]
+    #[test]
+    fn repeated_reader_rows_have_fresh_nested_arrays_even_after_collection() {
+        let evaluator = crate::evaluator::Evaluator::new(Default::default()).unwrap();
+        let observe = evaluator
+            .evaluate_unit(
+                r#"rt => {
+          const entries = [];
+          rt.core.registerReaderNamespace = (name, context) => {
+            entries.push([name, context.bindings[0], context.aliases[0].join("/"),
+                          context.refers[0][1], context.excludes[0]].join(":"));
+            context.bindings[0] = "mutated";
+            context.aliases[0][0] = "mutated";
+            context.refers[0].splice(0, 2);
+            context.excludes.shift();
+          };
+          return () => entries.join("|");
+        }"#,
+            )
+            .unwrap();
+        let mut tables = ReaderTables::default();
+        let names = (0..8).map(|i| format!("demo{i}")).collect::<Vec<_>>();
+        let mut plan = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            tables.globals.push(global(name, "x"));
+            tables.reader_contexts.insert(
+                name.clone(),
+                Shared::new(RuntimeReaderNamespace {
+                    aliases: vec![("d".into(), "démo".into())],
+                    refers: vec![("local".into(), "target".into(), "name".into())],
+                    excludes: vec!["omit".into()],
+                    macros: vec![],
+                }),
+            );
+            plan.push(Planned {
+                namespace: name,
+                full: true,
+                ids: vec![GlobalId(i)],
+            });
+        }
+        let mut expected = Vec::new();
+        for pass in 0..2 {
+            if pass == 1 {
+                evaluator.collect_garbage();
+                tables.globals.push(global(&names[3], "y"));
+                plan[3].ids[0] = GlobalId(8);
+            }
+            evaluator
+                .register_readers(Registration {
+                    tables: &tables,
+                    plan: &plan,
+                })
+                .unwrap();
+            for (i, name) in names.iter().enumerate() {
+                let x = if i == 3 && pass == 1 { "y" } else { "x" };
+                expected.push(format!("{name}:{x}:d/démo:target:omit"));
+            }
+        }
+        let value = evaluator.call(observe, &[]).unwrap();
+        assert_eq!(evaluator.string(value).unwrap(), expected.join("|"));
+        evaluator.release(value).unwrap();
+        evaluator.release(observe).unwrap();
+    }
+
     #[test]
     fn another_program_starts_over() {
         let mut tables = ReaderTables::default();

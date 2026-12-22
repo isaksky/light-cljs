@@ -38,7 +38,20 @@
   function installRegistry() {
     return (__LIGHT_COMPILER_REGISTRY__);
   }
+  // This private dictionary is append-only. Publish all additions before
+  // calling user code so a nested compiler entry can reference them too.
+  const readerRows = Object.setPrototypeOf([], null);
+  const readerCopy = host.intrinsics.bbpReaderCopy;
   function execute(name, args, frame) {
+    if (name === "registerReaderRows" && args.length === 3) {
+      const rows = args[0], start = args[1], fresh = args[2];
+      if (readerRows.length !== start) throw new Error("BBP reader table mismatch");
+      for (let i = 0; i < fresh.length; ++i) readerRows[start + i] = fresh[i];
+      for (let i = 0; i < rows.length; ++i) {
+        if (typeof rows[i] === "number") rows[i] = readerCopy(readerRows[rows[i]]);
+      }
+      return api.registerReaderRows(rows);
+    }
     // Import and its canonical snapshot form one transaction. Retain
     // the bridge check between the two operations, including nested
     // compiler entries, before publishing the value ID to the host.

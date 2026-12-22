@@ -66,6 +66,114 @@ pub(super) struct Bindings {
     bytes: Cell<i64>,
     pub(super) headroom: Cell<usize>,
     pub(super) builtin_registry: Cell<bool>,
+    readers: RefCell<ReaderDictionary>,
+}
+
+// Every row carries fresh arrays, including for repeated full registrations.
+// The service calls the current registerReaderNamespace in program order.
+// Two fields add bindings, three replace without a reader context, five
+// replace with aliases, refers, excludes and the namespace's macro names.
+fn reader_rows(
+    registration: &crate::reader_registration::Registration<'_>,
+    mut reference: impl FnMut(&str) -> Option<usize>,
+) -> String {
+    use crate::source_map::json_string;
+    fn list<T>(
+        out: &mut String,
+        items: impl IntoIterator<Item = T>,
+        mut item: impl FnMut(&mut String, T),
+    ) {
+        out.push('[');
+        for (i, value) in items.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            item(out, value);
+        }
+        out.push(']');
+    }
+    let tables = registration.tables;
+    let mut args = String::from("[");
+    list(&mut args, registration.plan, |out, row| {
+        let start = out.len();
+        let context = row
+            .full
+            .then(|| tables.reader_contexts.get(row.namespace))
+            .flatten();
+        out.push('[');
+        json_string(out, row.namespace);
+        out.push(',');
+        let names = row.ids.iter().map(|id| tables.globals[id.0].name.as_str());
+        let macros = context
+            .into_iter()
+            .flat_map(|ctx| &ctx.macros)
+            .map(String::as_str);
+        list(out, names.chain(macros), json_string);
+        if let Some(ctx) = context {
+            out.push(',');
+            list(out, &ctx.aliases, |out, (a, b)| {
+                list(out, [a.as_str(), b.as_str()], json_string)
+            });
+            out.push(',');
+            list(out, &ctx.refers, |out, (a, b, c)| {
+                list(out, [a.as_str(), b.as_str(), c.as_str()], json_string)
+            });
+            out.push(',');
+            list(out, ctx.excludes.iter().map(String::as_str), json_string);
+        } else if row.full {
+            out.push_str(",[]");
+        }
+        out.push(']');
+        if let Some(id) = reference(&out[start..]) {
+            out.truncate(start);
+            write!(out, "{id}").unwrap();
+        }
+    });
+    args.push(']');
+    args
+}
+
+// Nested compiler callbacks can require thousands of repeated, full
+// registrations. Share the encoded rows, never the mutable JS arguments.
+// Keys include every name and binding in order. No namespace version or
+// pointer equality can accidentally identify two different snapshots.
+#[derive(Default)]
+struct ReaderDictionary {
+    slots: HashMap<Box<str>, usize>,
+    bytes: usize,
+}
+impl Bindings {
+    pub(super) fn reader_arguments(
+        &self,
+        registration: &crate::reader_registration::Registration<'_>,
+        interactive: bool,
+    ) -> String {
+        if interactive || registration.plan.len() < 8 {
+            return reader_rows(registration, |_| None);
+        }
+        let mut dict = self.readers.borrow_mut();
+        let start = dict.slots.len();
+        let mut added = String::new();
+        let mut arguments = reader_rows(registration, |row| {
+            if let Some(&id) = dict.slots.get(row) {
+                return Some(id);
+            }
+            let id = dict.slots.len();
+            if id >= 2048 || dict.bytes + row.len() > 1024 * 1024 {
+                return None;
+            }
+            if !added.is_empty() {
+                added.push(',');
+            }
+            added.push_str(row);
+            dict.bytes += row.len();
+            dict.slots.insert(row.into(), id);
+            Some(id)
+        });
+        arguments.pop();
+        write!(arguments, ",{start},[{added}]]").unwrap();
+        arguments
+    }
 }
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;

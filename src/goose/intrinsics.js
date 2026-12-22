@@ -17,8 +17,20 @@
   function bbpEncodePairs() { return undefined; }
   function bbpReadyRoot() { return undefined; }
   function bbpDemanded() { return false; }
+  // Only compiler-supplied reader rows reach this closure. Near the
+  // interpreter stack limit it must still create fresh own array entries
+  // without consulting user-installed methods or inherited setters.
+  const defineReaderPart = Object.defineProperty;
+  function bbpReaderCopy(x) {
+    if (typeof x === "string") return x;
+    const copy = [];
+    for (let i = 0; i < x.length; ++i) {
+      defineReaderPart(copy, i, {__proto__: null, value: bbpReaderCopy(x[i]), writable: true, enumerable: true, configurable: true});
+    }
+    return copy;
+  }
   const bbpIntrinsics = {
-    bbpReadyRoot, bbpDemanded, typeNames, registry: null, demandHost: null, rootProxy: null,
+    bbpReaderCopy, bbpReadyRoot, bbpDemanded, typeNames, registry: null, demandHost: null, rootProxy: null,
     vectorReduce, vectorPushTail, editIntegerMap, hash, foldRangeSteps,
     mapSeq, filter, inc, dec, identity, isOdd, isEven, isZero, isPositive, isNegative,
     isInteger, isNumber,
