@@ -239,6 +239,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); }
             return;
         }
+        let reply_kind = session_wire::reply_kind(heap, source::dense_slot(heap, v, 1));
         if !source::start(job, entry, [v]) { message(job, reply); fail(reply); return; }
         job.floor = floor;
         // When a preceding call allocated a large backing store, recover
@@ -289,7 +290,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             if (!job.thrown && !source::catchable(job.fault)) || job.fault == source::Fault.StackLimit { fail(reply); return; }
             send("ERROR", reply, table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native)); continue;
         }
-        if !session_wire::encode(heap, job.result, reply) { fail("Unsupported BBP service result"); return; }
+        if !session_wire::encode(heap, job.result, reply, reply_kind) { fail("Unsupported BBP service result"); return; }
         let used = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
         if pending.requested && job.result.is_number() {
             // Publish this job before the next job can emit callbacks,

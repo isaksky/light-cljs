@@ -251,7 +251,10 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     let n .= node(heap, o);
     // A mapped cell's arguments object is a weak link (mark_cells).
     if n.kind == node_kind::MappedBinding && o >= e.floor.nodes { e.cells.push(o); } else { mark(e, heap, n.value); }
-    mark(e, heap, n.namespace_value); mark(e, heap, n.metadata()); mark(e, heap, n.proto());
+    // A private bridge token can remember a string for a shorter reply.
+    // Equal imports may already keep another copy alive as a map key.
+    if !weak_payload(n) { mark(e, heap, n.namespace_value); }
+    mark(e, heap, n.metadata()); mark(e, heap, n.proto());
     if n.kind == node_kind::Collection && weak_flavor(n.length) && weak_owner(e, o) { trace_weak(e, heap, o); }
     else if n.kind == node_kind::Collection {
         let used = n.function * entry_stride(n.length);
@@ -446,14 +449,19 @@ fn relink(e: const Evacuation&, v: Value&) -> bool {
     }
     return false;
 }
-// A weak link: undefined when only it named the row.
-fn relink_weak(e: const Evacuation&, v: Value&) {
+inline fn weak_payload(n: const Node&) -> bool {
+    return n.kind == node_kind::JsSymbol && n.function != 0;
+}
+// A weak link becomes undefined when only it named the row.
+fn relink_weak(e: const Evacuation&, v: Value&) -> bool {
     let dead = match v.parts() { Object x => !kept(e.nodes[..], e.floor.nodes, x.o), Symbol => symbol_node(v) >= 0 && !kept(e.nodes[..], e.floor.nodes, symbol_node(v)), String x => !kept(e.strings[..], e.floor.strings, x.s), BigInt x => !kept(e.strings[..], e.floor.strings, x.b), _ => false };
-    if dead { v = js_undefined(); } else { relink(e, v); }
+    if dead { v = js_undefined(); return true; }
+    return relink(e, v);
 }
 fn relink(e: const Evacuation&, n: Node&) -> bool {
     var changed = relink(e, n.value);
-    changed = relink(e, n.namespace_value) || changed; changed = relink(e, n.meta_link) || changed; changed = relink(e, n.parent_link) || changed;
+    let moved = if weak_payload(n) { relink_weak(e, n.namespace_value) } else { relink(e, n.namespace_value) };
+    changed = moved || changed; changed = relink(e, n.meta_link) || changed; changed = relink(e, n.parent_link) || changed;
     if snapshot::has_values(n.kind) { changed = reseat(n.start, moved_row(e.values[..], e.floor.values, n.start)) || changed; }
     if snapshot::shaped(n) { changed = reseat(n.keys, moved_row(e.values[..], e.floor.values, n.keys)) || changed; } else if snapshot::record_run(n) { changed = reseat(n.keys, moved_row(e.properties[..], e.floor.properties, n.keys)) || changed; }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { changed = reseat(n.function, cont_link(e, n.function)) || changed; }
