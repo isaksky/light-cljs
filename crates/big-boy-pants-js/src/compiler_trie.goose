@@ -2,6 +2,8 @@ import std;
 import .source_vm;
 import .compiler_intrinsics;
 import .compiler_dispatch;
+import .compiler_vector;
+import .collections;
 import .realm;
 import .array_callbacks;
 import .regexp_object;
@@ -9,6 +11,7 @@ import .regexp_object;
 namespace source;
 
 struct TrieKeys {
+    put:     Value = Value.Empty, writer: Value = Value.Empty,
     example: Value = Value.Empty, capacity: Value = Value.Empty, count: Value = Value.Empty,
     bitmap:  Value = Value.Empty, array: Value = Value.Empty, edit: Value = Value.Empty,
     dead:    Value = Value.Empty, persistent: Value = Value.Empty, old: Value = Value.Empty,
@@ -16,6 +19,7 @@ struct TrieKeys {
 }
 fn trie_keys(h: Heap&, t: Value) -> TrieKeys {
     return TrieKeys {
+        put:     key_named(h, "putHashEntry"), writer: binding(h, t, "putHashEntry"),
         example: binding(h, t, "bitmapExample"), capacity: key_named(h, "capacity"),
         count:   key_named(h, "count"), bitmap: key_named(h, "bitmap"),
         array:   key_named(h, "array"), edit: key_named(h, "edit"),
@@ -279,13 +283,7 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
         let size = trie_field(job, map, k.count); let cap = trie_field(job, current, t.capacity);
         let used = trie_field(job, current, t.count);
         if size < 0 || cap < 0 || used < 0 { return Value.Empty; }
-        let example .= node(h, t.example_entry.id());
-        if example.kind != node_kind::Object || example.initialized || example.key_count != 3 || example.shape == 0 { return Value.Empty; }
-        let shape = example.shape;
-        for field, i in [k.key, t.value, k.vectors.hash] {
-            let p = find_own(h, t.example_entry.id(), field);
-            if !p.found || p.index != i || p.attrs != attrs_data() { return Value.Empty; }
-        }
+        let shape = leaf_layout(h); if shape == 0 { return Value.Empty; }
         let start = add_values(h, [number(signed32(bits))]);
         if start < 0 { return Value.Undefined; }
         let entry = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 3, key_capacity: 1,
@@ -297,4 +295,136 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
         return map;
     }
     return Value.Empty;
+}
+
+// While building a small map the JS edit owns every bitmap it creates.
+// A retained key can be rehashed on a split, so only use already cached
+// hashes whose live dispatch is pure. Leave collisions and promotion to
+// array nodes, including any associated callbacks, to hashNodeAssoc.
+enum Branch { Empty, Leaf { item: u8 }, Child { row: u8 } }
+struct Bitmap {
+    slots: Branch[32] = [Branch.Empty; 32],
+    count: i64        = 0, length: i64 = 0, value: Value = Value.Empty,
+}
+
+fn insert_branch(routes: Bitmap[>..]&, hashes: const i64[:], item: i64) -> bool {
+    var row: i64 = 0;
+    for depth in 7 {
+        let i = (hashes[item] >> (depth * 5)) & 31;
+        match routes[row].slots[i] {
+            Empty => {
+                routes[row].slots[i] = Branch.Leaf { item: item as u8 };
+                routes[row].length = max(routes[row].length, i + 1);
+                routes[row].count += 1;
+                return true;
+            },
+            Child c => { row = c.row; },
+            Leaf l => {
+                if depth == 6 || hashes[l.item] == hashes[item] { return false; }
+                let child = routes.len;
+                routes[row].slots[i] = Branch.Child { row: child as u8 };
+                row = child;
+                let old = (hashes[l.item] >> ((depth + 1) * 5)) & 31;
+                routes.push(Bitmap { count: 1, length: old + 1 });
+                routes[row].slots[old] = Branch.Leaf { item: l.item };
+            },
+        }
+    }
+    return false;
+}
+
+fn leaf_layout(h: Heap&) -> u32 {
+    let k .= h.intrinsic_keys; let entry = k.trie.example_entry;
+    if !entry.is_object() { return 0; }
+    let n .= node(h, entry.id());
+    if n.kind != node_kind::Object || n.initialized || n.key_count != 3 || n.shape == 0 { return 0; }
+    for key, i in [k.key, k.trie.value, k.vectors.hash] {
+        let p = find_own(h, entry.id(), key);
+        if !p.found || p.index != i || p.attrs != attrs_data() || p.value.is_accessor() { return 0; }
+    }
+    return n.shape;
+}
+
+fn build_trie(job: Job&, args: const Value[:]) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let t .= k.trie;
+    if args.len != 4 || k.routing_shape == 0 || !dense_access(job, args[0]) { return Value.Empty; }
+    let pairs = args[0]; let entries = args[1]; let edit = args[2]; let roots = args[3];
+    let length: i64 = node(h, pairs.id()).length;
+    if length < 2 || length > 32 || length % 2 != 0 || length > node(h, pairs.id()).count ||
+        !dense_access(job, entries) || !writable(job, entries.id()) || node(h, entries.id()).length != 0 ||
+        !edit.is_object() || node(h, edit.id()).kind != node_kind::Object ||
+        !t.writer.is_object() || data_slot(h, k.atoms.hooks, t.put) != t.writer ||
+        !plain_spread(h, true) || !builtin_slot(h, data_slot(h, entries, k.descriptors.push), Builtin.ArrayPrototypePush) ||
+        lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
+        !builtin_slot(h, data_slot(h, object(array_constructor_row()), k.registry.is_array), Builtin.ArrayIsArray) ||
+        !is_collection(h, roots, collection::WeakMap) || !writable(job, roots.id()) ||
+        !builtin_slot(h, data_slot(h, roots, k.has), Builtin.WeakMapPrototypeHas) ||
+        !builtin_slot(h, data_slot(h, roots, k.get), Builtin.WeakMapPrototypeGet) ||
+        !builtin_slot(h, data_slot(h, roots, k.imports.set_method), Builtin.WeakMapPrototypeSet) { return Value.Empty; }
+    // edit, each result object, and the entry literals all have the same
+    // ordinary prototype. An inherited accessor on any of these is visible.
+    for key in [t.persistent, t.dead, t.old, k.hashing.entry_kind] {
+        if !data_slot(h, edit, key).is_undefined() { return Value.Empty; }
+    }
+    let shape = leaf_layout(h); if shape == 0 { return Value.Empty; }
+    var hashes: i64[..16]   = [];
+    var routes: Bitmap[>..] = []; routes.push(Bitmap {});
+    let items = length / 2;
+    for i in items {
+        let key = dense_slot(h, pairs, 2 * i);
+        if !key.is_object() || dense_slot(h, pairs, 2 * i + 1).is_hole() ||
+            runtime_value(h, Intrinsic.KeywordOf, key) != key { return Value.Empty; }
+        let hash = direct_hash(job, key);
+        if !hash.is_number() { return Value.Empty; }
+        let word = to_uint32(hash.num());
+        // A leaf split compares the incoming key before rehashing the old
+        // key. Check equality only when the first five bits share a slot.
+        match routes[0].slots[word & 31] {
+            Empty => {},
+            _ => {
+                let earlier = run(h, node(h, pairs.id()).start, 2 * i);
+                if keyword_position(job, earlier, key, 0) != number(-1) { return Value.Empty; }
+            },
+        }
+        hashes.push(word);
+        if !insert_branch(routes, hashes, i) { return Value.Empty; }
+    }
+    var needed = items * 2;
+    for route in routes { needed += 3 + route.length; }
+    if h.fault != Fault.None || !nodes_fit(h, items + routes.len * 2) || !values_fit(h, needed) { return Value.Empty; }
+    // No user code or speculative exits after this point. Keep lit in
+    // insertion order and share its fresh entry objects with the trie.
+    var leaves: Value[..16] = [];
+    for i in items {
+        let start = add_values(h, [number(signed32(hashes[i]))]);
+        if start < 0 { return Value.Undefined; }
+        let key = dense_slot(h, pairs, i * 2); let value = dense_slot(h, pairs, i * 2 + 1);
+        leaves.push(allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 3, key_capacity: 1,
+            value: key, namespace_value: value, shape: shape }));
+        if h.fault != Fault.None { return Value.Undefined; }
+    }
+    for j in routes.len {
+        let row .= routes[routes.len - 1 - j];
+        var fields: Value[32] = [Value.Empty; 32];
+        for i in row.length {
+            fields[i] = match row.slots[i] {
+                Empty => Value.Empty,
+                Leaf l => leaves[l.item],
+                Child c => routes[c.row].value,
+            };
+        }
+        let slots = new_array(h, fields[..row.length]);
+        if h.fault != Fault.None { return Value.Undefined; }
+        let capacity = ((row.count + 3) / 4) * 4;
+        let start = add_values(h, [edit, number(capacity), number(row.count)]);
+        if start < 0 { return Value.Undefined; }
+        row.value = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 5, key_capacity: 3,
+            value: t.bitmap, namespace_value: slots, shape: k.routing_shape });
+        if h.fault != Fault.None { return Value.Undefined; }
+    }
+    let start = add_values(h, leaves);
+    if start < 0 { return Value.Undefined; }
+    let output .= node_mut(h, entries.id());
+    output.start = start as u32; output.count = items as u32; output.length = items as u32;
+    return routes[0].value;
 }
