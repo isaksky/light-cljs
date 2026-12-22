@@ -160,6 +160,11 @@ Workers use private heaps. Immutable snapshots and flat messages cross worker
 boundaries. The compiler retains ownership of source locations and of forms
 that outlive a worker.
 
+**Snapshot version 17.** Rebuild the compiler services image with the updated
+engine. The loader rejects version 16 images. The new realm includes the
+`Promise[Symbol.species]` getter, and saved continuations now distinguish
+Promise method calls and reactions that use a custom constructor.
+
 Before a compile starts, [the compiler](../../src/bbp_forms.rs) checks whether
 all source macros and helpers can use BBP's immutable form graph. If they can,
 it sends JavaScript and form graphs to [the compiler session](src/compiler_session.goose).

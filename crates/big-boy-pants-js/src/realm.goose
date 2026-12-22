@@ -241,12 +241,12 @@ enum Builtin {
     ArrayBuffer, DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, BufferIsView, BufferSlice, BufferByteLength, DataBuffer, DataByteLength, DataByteOffset, TypedBuffer, TypedByteLength, TypedByteOffset, TypedLength, TypedSet, TypedSlice, TypedSubarray, DataGetInt8, DataSetInt8, DataGetUint8, DataSetUint8, DataGetInt16, DataSetInt16, DataGetUint16, DataSetUint16, DataGetInt32, DataSetInt32, DataGetUint32, DataSetUint32, DataGetFloat32, DataSetFloat32, DataGetFloat64, DataSetFloat64, DataGetBigInt64, DataSetBigInt64, DataGetBigUint64, DataSetBigUint64,
     EncodeURI, EncodeURIComponent, DecodeURI, DecodeURIComponent, Escape, Unescape, RegExpEscape,
     DateParse, DatePrototypeToString, DatePrototypeToDateString, DatePrototypeToTimeString, DatePrototypeToUTCString,
-    AsyncIteratorIdentity, AsyncGeneratorNext, AsyncGeneratorReturn, AsyncGeneratorThrow,
+    AsyncIteratorIdentity, AsyncGeneratorNext, AsyncGeneratorReturn, AsyncGeneratorThrow, PromiseSpecies, CaptureCapability,
 }
 // A built-in's code (its position here, a node's `function`), its `name`,
 // its `length` and its conversion plan (coerce.goose; plan::None for none).
 struct BuiltinInfo { which: Builtin, name: u8[..32], length: u8 = 0, plan: u8 = 0 }
-let BUILTINS: BuiltinInfo[465] = [
+let BUILTINS: BuiltinInfo[467] = [
     BuiltinInfo { which: Builtin.MacroReaderFunction, name: "macroReaderFunction", length: 1 }, BuiltinInfo { which: Builtin.Inc, name: "inc", length: 1 },
     BuiltinInfo { which: Builtin.Mapv, name: "mapv", length: 2 }, BuiltinInfo { which: Builtin.Vec, name: "vec", length: 1 }, BuiltinInfo { which: Builtin.Into, name: "into", length: 2 },
     BuiltinInfo { which: Builtin.Gensym, name: "gensym" }, BuiltinInfo { which: Builtin.SharedIncrement, name: "sharedIncrement" }, BuiltinInfo { which: Builtin.SharedRead, name: "sharedRead" },
@@ -584,6 +584,8 @@ let BUILTINS: BuiltinInfo[465] = [
     BuiltinInfo { which: Builtin.AsyncGeneratorNext, name: "next", length: 1 },
     BuiltinInfo { which: Builtin.AsyncGeneratorReturn, name: "return", length: 1 },
     BuiltinInfo { which: Builtin.AsyncGeneratorThrow, name: "throw", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseSpecies, name: "get [Symbol.species]" },
+    BuiltinInfo { which: Builtin.CaptureCapability, name: "", length: 2 },
 ];
 // The fixed rows (realm_row). The error types are indexed as ERROR_NAMES:
 // Error, its six native subclasses, and QuickJS's InternalError (the stack
@@ -715,7 +717,7 @@ let ERROR_BUILTINS: Builtin[8] = [Builtin.Error, Builtin.EvalError, Builtin.Rang
 // row function (symbol_row, proxy_row), so a fixed row added before them
 // moves it with them.
 struct Method { which: Builtin, holder: i64 }
-let REALM_FUNCTIONS: Method[393] = [
+let REALM_FUNCTIONS: Method[394] = [
     Method { which: Builtin.FunctionPrototypeCall, holder: 2 },
     Method { which: Builtin.ObjectGetPrototypeOf, holder: 12 }, Method { which: Builtin.ObjectIs, holder: 12 }, Method { which: Builtin.ObjectHasOwn, holder: 12 },
     Method { which: Builtin.ObjectPrototypeHasOwnProperty, holder: 1 }, Method { which: Builtin.ObjectPrototypeValueOf, holder: 1 }, Method { which: Builtin.ObjectPrototypeToString, holder: 1 },
@@ -1033,6 +1035,7 @@ let REALM_FUNCTIONS: Method[393] = [
     Method { which: Builtin.AsyncGeneratorNext, holder: async_generator_row() },
     Method { which: Builtin.AsyncGeneratorReturn, holder: async_generator_row() },
     Method { which: Builtin.AsyncGeneratorThrow, holder: async_generator_row() },
+    Method { which: Builtin.PromiseSpecies, holder: promise_row() },
 ];
 // cljs.core's ExceptionInfo.prototype (light-cljs-872), after the
 // REALM_FUNCTIONS: an ordinary object inheriting %Error.prototype%, the
@@ -1490,9 +1493,8 @@ fn build_realm(heap: Heap&) -> bool {
         // The size getters and Map[@@species] and Set[@@species]
         // (light-cljs-943; ECMAScript 24.1.3.10, 24.2.3.9, 24.1.2.2 and
         // 24.2.2.2): accessors with no setter, configurable.
-        // Array[@@species] (light-cljs-908; ECMAScript 23.1.2.5): an accessor
-        // with no setter, configurable.
-        if m.which == Builtin.ArraySpecies {
+        // Array and Promise have distinct configurable species getters.
+        if m.which == Builtin.ArraySpecies || m.which == Builtin.PromiseSpecies {
             let a = add_accessor(heap, Pair { get: object(fixed_rows() + j) });
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
             if !add_own(heap, m.holder, symbol_value(well_known::Species), accessor_value(a as u32), attr_configurable()) { return false; }
@@ -2744,8 +2746,8 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         ArrayPrototypeIndexOf, ArrayPrototypeLastIndexOf, ArrayPrototypeIncludes, ArrayPrototypeAt,
         ArrayPrototypePop, ArrayPrototypeShift, ArrayPrototypeUnshift, ArrayPrototypeSplice, ArrayPrototypeReverse, ArrayPrototypeFill, ArrayPrototypeCopyWithin, ArrayPrototypeToSpliced, ArrayPrototypeSort, ArrayPrototypeToSorted,
         ArrayPrototypeSlice, ArrayPrototypeConcat, ArrayPrototypeFlat, ArrayPrototypeToReversed, ArrayPrototypeWith, ArrayOf, ArrayFrom => { return unsupported_step(job, b, "called from a native frame"); },
-        // Array[@@species] (light-cljs-908) returns its receiver.
-        ArraySpecies => { return receiver; },
+        // Array and Promise species getters return their receiver.
+        ArraySpecies, PromiseSpecies => { return receiver; },
         // The built-in iterators that run no JavaScript (light-cljs-844; iterators.goose).
         ArrayPrototypeValues, ArrayPrototypeKeys, ArrayPrototypeEntries => { return array_iterator(job, b, receiver); },
         StringIteratorPrototypeNext => { return string_iterator_next(job, receiver); },
@@ -2869,7 +2871,7 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         // Date (light-cljs-940; date.goose): Date called, Date.now, the
         // getters and toISOString are plain; Date.UTC, the setters, toJSON
         // and @@toPrimitive run as Date native frames (native_start).
-        Promise, PromiseResolve, PromiseReject, PromiseThen, PromiseCatch, PromiseFinally, ResolveCapability, RejectCapability,
+        Promise, PromiseResolve, PromiseReject, PromiseThen, PromiseCatch, PromiseFinally, ResolveCapability, RejectCapability, CaptureCapability,
         PromiseAll, PromiseAllSettled, PromiseRace, PromiseAny, PromiseWithResolvers, PromiseTry,
         JsonParse, JsonStringify, DateUTC, DatePrototypeToPrimitive, DatePrototypeToJSON, DatePrototypeSetTime, DatePrototypeSetMilliseconds, DatePrototypeSetUTCMilliseconds, DatePrototypeSetSeconds, DatePrototypeSetUTCSeconds,
         DatePrototypeSetMinutes, DatePrototypeSetUTCMinutes, DatePrototypeSetHours, DatePrototypeSetUTCHours, DatePrototypeSetDate, DatePrototypeSetUTCDate,

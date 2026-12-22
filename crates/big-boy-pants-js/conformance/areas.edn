@@ -85,6 +85,9 @@
   "bbp/math_conversions" {:area :core-builtins}
   "bbp/math_sum_precise" {:area :core-builtins}
   "bbp/async_await_order" {:area :generators-async}
+  "bbp/async_promise_catch" {:area :generators-async}
+  "bbp/async_promise_resolve" {:area :generators-async}
+  "bbp/async_promise_species" {:area :generators-async}
   "bbp/async_thenable_generator" {:area :generators-async}
   "bbp/async_thenable_order" {:area :generators-async}
   "bbp/async_thenable_reactions" {:area :generators-async}
