@@ -8,7 +8,7 @@ namespace x64;
 
 // System V AMD64 leaf. rdi points to the number bank, rsi is the limit,
 // rax is the number of completed iterations. All XMM registers are volatile.
-// Only baseline SSE2 instructions. Each access is a scalar base+disp32.
+// Only baseline SSE2 instructions. Indexed reads add a checked, scaled index.
 let available:   i64   = 13;
 let temporary:   i64   = 13;
 let zero:        i64   = 14;
@@ -34,6 +34,9 @@ let above:       u8    = 0x87;
 let parity:      u8    = 0x8a;
 let endbr64:     u8[4] = [0xf3, 0x0f, 0x1e, 0xfa];
 let clear_count: u8[2] = [0x31, 0xc0];
+let r10:         i64   = 10;
+let inc_r10d:    u8[3] = [0x41, 0xff, 0xc2];
+let dec_r10d:    u8[3] = [0x41, 0xff, 0xca];
 let inc_count:   u8[3] = [0x48, 0xff, 0xc0];
 let cmp_limit:   u8[3] = [0x48, 0x39, 0xf0];
 let ret:         u8    = 0xc3;
@@ -108,12 +111,12 @@ let r8:          i64   = 8;
 let skip_retry:  u8[2] = [0xeb, 0x03];
 let retry_count: u8[3] = [0x48, 0xf7, 0xd0];
 
-fn truncate_word(out: u8[>..]&, retries: i64[..640]&, dst: i64, src: i64) {
+fn truncate_word(out: u8[>..]&, retries: i64[..642]&, dst: i64, src: i64) {
     register(out, scalar, cvttsd2si, dst, src, true);
     out.append([0x48, 0x83, (0xf8 | dst) as u8, 1]);
     retries.push(branch(out, overflow));
 }
-fn logical(out: u8[>..]&, retries: i64[..640]&, op: i64, dst: i64, a: i64, b: i64) -> bool {
+fn logical(out: u8[>..]&, retries: i64[..642]&, op: i64, dst: i64, a: i64, b: i64) -> bool {
     truncate_word(out, retries, rdx, a); truncate_word(out, retries, rcx, b);
     match op {
         opcode::BitAnd => { out.append([0x21, 0xca]); },
@@ -130,13 +133,13 @@ fn logical(out: u8[>..]&, retries: i64[..640]&, op: i64, dst: i64, a: i64, b: i6
     register(out, scalar, cvtsi2sd, dst, rdx, op == opcode::UShr);
     return true;
 }
-fn exact_word(out: u8[>..]&, retries: i64[..640]&, dst: i64, src: i64) {
+fn exact_word(out: u8[>..]&, retries: i64[..642]&, dst: i64, src: i64) {
     register(out, scalar, cvttsd2si, dst, src);
     register(out, scalar, cvtsi2sd, temporary, dst);
     register(out, packed, ucomisd, temporary, src);
     retries.push(branch(out, unequal)); retries.push(branch(out, parity));
 }
-fn remainder(out: u8[>..]&, retries: i64[..640]&, dst: i64, a: i64, b: i64) {
+fn remainder(out: u8[>..]&, retries: i64[..642]&, dst: i64, a: i64, b: i64) {
     exact_word(out, retries, r8, a); exact_word(out, retries, rcx, b);
     out.append([0x85, 0xc9]); retries.push(branch(out, equal));
     // Keep the count in r9 during IDIV. Sign-extend both int32 operands
@@ -151,7 +154,7 @@ fn remainder(out: u8[>..]&, retries: i64[..640]&, dst: i64, a: i64, b: i64) {
     copy(out, temporary, a); register(out, scalar, mulsd, temporary, zero);
     resolve(out, nonzero, out.len); copy(out, dst, temporary);
 }
-fn body_op(out: u8[>..]&, exits: i64[..256]&, retries: i64[..640]&, inst: jit::Operation) -> bool {
+fn body_op(out: u8[>..]&, exits: i64[..256]&, retries: i64[..642]&, inst: jit::Operation, counter: i64) -> bool {
     let a = xmm(inst.a); let b = xmm(inst.b); let dst = xmm(inst.result);
     match inst.op {
         Add => { arithmetic(out, addsd, dst, a, b); },
@@ -160,6 +163,25 @@ fn body_op(out: u8[>..]&, exits: i64[..256]&, retries: i64[..640]&, inst: jit::O
         Div => { arithmetic(out, divsd, dst, a, b); },
         Bitwise => { return logical(out, retries, inst.selector, dst, a, b); },
         Rem => { remainder(out, retries, dst, a, b); },
+        Element, Index => {
+            if inst.selector <= 0 || inst.offset < jit::table_base ||
+                inst.offset + inst.selector > 65535 { return false; }
+            if inst.a == counter { out.append([0x44, 0x89, 0xd1]); } // mov ecx, r10d
+            if inst.masked {
+                if inst.a != counter { truncate_word(out, retries, rcx, a); }
+                // and ecx, bound - 1
+                out.append([0x81, 0xe1]); binary::write_u32le(out, (inst.selector - 1) as u32);
+            } else {
+                if inst.a != counter { exact_word(out, retries, rcx, a); }
+                // cmp ecx, bound. Reject negatives as unsigned.
+                out.append([0x81, 0xf9]); binary::write_u32le(out, inst.selector as u32);
+                exits.push(branch(out, above_equal));
+            }
+            // movsd xmmN, [rdi + rcx*8 + displacement]
+            out.push(scalar); if dst >= 8 { out.push(0x44); }
+            out.append([0x0f, load, (0x84 | ((dst & 7) << 3)) as u8, 0xcf]);
+            binary::write_u32le(out, (inst.offset * 8) as u32);
+        },
         Inc => { arithmetic(out, addsd, dst, a, one); },
         Dec => { arithmetic(out, subsd, dst, a, one); },
         Not => { arithmetic(out, subsd, dst, one, a); },
@@ -184,11 +206,12 @@ fn body_op(out: u8[>..]&, exits: i64[..256]&, retries: i64[..640]&, inst: jit::O
 }
 fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
     var exits:   i64[..256] = [];
-    var retries: i64[..640] = [];
+    var retries: i64[..642] = [];
     out.append(endbr64); out.append(clear_count);
     register(out, packed, xorpd, zero, zero);
     access(out, load, one, jit::one_slot);
     for input in body.loads { access(out, load, xmm(input.reg), input.slot); }
+    if body.counter >= 0 { exact_word(out, retries, r10, xmm(body.counter)); }
     let header = out.len;
     var next: i64 = 0;
     for op, i in body.ops {
@@ -197,9 +220,12 @@ fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
             access(out, load, xmm(input.reg), input.slot);
             next += 1;
         }
-        if !body_op(out, exits, retries, op) { return false; }
+        if !body_op(out, exits, retries, op, body.counter) { return false; }
     }
     for move in body.moves { copy(out, xmm(move.dst), xmm(move.src)); }
+    if body.counter >= 0 {
+        if body.descending { out.append(dec_r10d); } else { out.append(inc_r10d); }
+    }
     out.append(inc_count); out.append(cmp_limit);
     let back = branch(out, below); resolve(out, back, header);
     if retries.len > 0 {

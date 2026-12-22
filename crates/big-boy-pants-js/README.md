@@ -61,11 +61,17 @@ or heap addresses.
 
 [The JIT](src/jit.goose) handles arithmetic, comparisons, conditional
 assignments, bitwise operations and integer remainder. Application sessions
-can also inline some JS calls and numeric property updates. A failed guard
-leaves the last complete iteration intact. The interpreter resumes at the
-loop header, including when a number exceeds a native conversion's range. Other
-paths, platforms without a backend and systems that deny executable memory
-keep using the Goose interpreter.
+can also inline some JS calls, numeric property updates and indexed reads
+of dense numeric arrays. Each activation copies up to 16,384 numbers into
+its private input buffer. It reloads them even when reusing a compiled
+loop. A hole, nonnumeric item or larger input keeps the loop in the
+interpreter. For an index that increases or decreases by one, the JIT can
+keep an integer copy after checking its starting value.
+
+A failed guard leaves the last complete iteration intact. The interpreter
+resumes at the loop header, including when a number exceeds a native
+conversion's range. Other paths, platforms without a backend and systems
+that deny executable memory keep using the Goose interpreter.
 
 Use `BBP_JIT=stats` for cumulative per-session counts on stderr,
 `BBP_JIT=off` to measure interpreter performance, or `BBP_JIT=verify` to

@@ -1,6 +1,7 @@
 import std;
 import .source_vm;
 import .numeric_loop;
+import .export_schema;
 
 namespace jit;
 
@@ -11,17 +12,24 @@ namespace jit;
 // Inputs and outputs use disjoint parts of a flat array of doubles.
 let output_base:    i64 = 128;
 let one_slot:       i64 = 272;
+let table_base:     i64 = one_slot + 2;
+let table_limit:    i64 = 16384;
 let scratch:        i64 = 21;
 let max_code_bytes: i64 = 4096;
 enum Use { Value, Require, Reject }
 struct Operation {
     op:       source::LoopOp, a: i64, b: i64 = 0, result: i64 = 0,
-    selector: i64                            = 0, use: Use = Use.Value,
+    selector: i64                            = 0, use: Use = Use.Value, offset: i64 = 0, masked: bool = false,
 }
 struct Access { reg: i64, slot: i64 }
 struct Reload { at: i64, reg: i64, slot: i64 }
 struct Copy { dst: i64, src: i64 }
+// Indexed operands name an interval in the numeric bank. A plan records
+// which input to copy, but the executable never holds a heap offset.
+struct Table { op: source::LoopOp, start: i64, count: i64, offset: i64 }
 struct Body {
+    counter: i64              = -1, descending: bool = false,
+    tables:  Table[..16]      = [], width: i64 = table_base,
     loads:   Access[..21]     = [], saves: Access[..21] = [],
     reloads: Reload[..128]    = [],
     ops:     Operation[..128] = [], moves: Copy[..42] = [],
@@ -45,6 +53,20 @@ fn is_guard(op: source::LoopOp) -> bool {
 fn binary_op(op: source::LoopOp) -> bool {
     return match op { Add, Sub, Mul, Div, Rem, Bitwise, Eq, Lt, Le, Gt, Ge, Select => true, _ => false };
 }
+inline fn table_read(op: source::LoopOp) -> bool {
+    return op == source::LoopOp.Element || op == source::LoopOp.Index;
+}
+fn locate_table(body: Body&, ins: source::LoopIns) -> i64 {
+    if ins.b < 0 || ins.bound <= 0 { return -1; }
+    for table in body.tables {
+        if table.op == ins.op && table.start == ins.b && table.count == ins.bound { return table.offset; }
+    }
+    let offset = body.width;
+    if body.tables.len == 16 || ins.bound > table_base + table_limit - offset { return -1; }
+    body.tables.push(Table { op: ins.op, start: ins.b, count: ins.bound, offset: offset });
+    body.width += ins.bound;
+    return offset;
+}
 fn record_use(a: Allocation&, reg: i64, count: i64, at: i64) -> bool {
     if reg < 0 || reg >= count { return false; }
     a.last[reg] = at;
@@ -59,7 +81,7 @@ fn lifetimes(t: const source::NumericTrace&, a: Allocation&) -> bool {
             if !record_use(a, ins.b, t.regs.len, i) { return false; }
             if ins.op == source::LoopOp.Select && !record_use(a, ins.bound, t.regs.len, i) { return false; }
         } else {
-            match ins.op { Inc, Dec, Neg, Not => {}, _ => { return false; } }
+            match ins.op { Inc, Dec, Neg, Not, Index, Element => {}, _ => { return false; } }
         }
         if ins.out < 0 || ins.out >= t.regs.len || a.defined[ins.out] || a.last[ins.out] >= 0 { return false; }
         a.defined[ins.out] = true;
@@ -116,16 +138,33 @@ fn require_input(a: Allocation&, body: Body&, slot: i64) -> bool {
     body.reloads.push(Reload { at: body.ops.len, reg: reg, slot: slot });
     return true;
 }
+// Fuse a[i & (size - 1)] when size is a power of two. The right
+// operand must be invariant throughout this activation, including across
+// parallel assignments and writes through a captured object. An index
+// used again elsewhere needs its ordinary numeric result.
+fn masked_read(t: const source::NumericTrace&, a: const Allocation&, at: i64) -> bool {
+    let ins = t.code[at]; let next = at + 1;
+    if ins.op != source::LoopOp.Bitwise || ins.bound != opcode::BitAnd || next >= t.code.len ||
+        a.last[ins.out] != next || a.defined[ins.b] { return false; }
+    let load = t.code[next];
+    if !table_read(load.op) || load.a != ins.out || load.bound < 2 || load.bound > table_limit ||
+        (load.bound & (load.bound - 1)) != 0 || t.regs[ins.b] != load.bound - 1 { return false; }
+    for cycle in t.cycles { if cycle.reg == ins.b { return false; } }
+    for member in t.members { if member.initial == ins.b { return false; } }
+    return true;
+}
 fn select_ops(t: const source::NumericTrace&, a: Allocation&, body: Body&) -> bool {
     var i: i64 = 0;
     while i < t.code.len {
-        let ins = t.code[i]; let at = i; i += 1;
+        var ins = t.code[i]; let at = i; i += 1;
+        let masked = masked_read(t, a, at);
         if !require_input(a, body, ins.a) ||
-            binary_op(ins.op) && !require_input(a, body, ins.b) ||
+            !masked && binary_op(ins.op) && !require_input(a, body, ins.b) ||
             ins.op == source::LoopOp.Select && !require_input(a, body, ins.bound) { return false; }
         let lhs = a.regs[ins.a];
         expire(a, ins.a, at);
-        var op = Operation { op: ins.op, a: lhs };
+        if masked { ins = t.code[i]; i += 1; }
+        var op = Operation { op: ins.op, a: lhs, masked: masked };
         if is_guard(ins.op) { body.ops.push(op); continue; }
         if binary_op(ins.op) {
             op.b = a.regs[ins.b];
@@ -136,7 +175,17 @@ fn select_ops(t: const source::NumericTrace&, a: Allocation&, body: Body&) -> bo
                 expire(a, ins.bound, at);
             }
         }
-        if a.last[ins.out] < 0 { continue; }
+        if table_read(ins.op) {
+            op.offset = locate_table(body, ins);
+            if op.offset < 0 { return false; }
+            op.selector = ins.bound;
+        }
+        if a.last[ins.out] < 0 {
+            // Even a discarded load must leave the trace at an invalid
+            // index. JS could observe an inherited property or getter.
+            if table_read(ins.op) { op.result = scratch; body.ops.push(op); }
+            continue;
+        }
         // A comparison used only by the immediately following guard can
         // branch on flags, without constructing a JS Boolean.
         if comparison(ins.op) && i < t.code.len && a.last[ins.out] == i &&
@@ -150,6 +199,32 @@ fn select_ops(t: const source::NumericTrace&, a: Allocation&, body: Body&) -> bo
         body.ops.push(op);
     }
     return true;
+}
+// Use an integer copy of a loop-carried index only when its sole
+// backedge assignment advances the same input by exactly one. Entry
+// checks for an exact signed word. A slice contains at most 131072
+// iterations, so every increment is exact in double precision, even
+// across the signed word boundary. Low bits remain valid for masking,
+// and a negative or out-of-range index still fails an unsigned bound.
+fn index_counter(t: const source::NumericTrace&, a: const Allocation&, body: Body&) {
+    for ins in t.code {
+        if ins.op != source::LoopOp.Inc && ins.op != source::LoopOp.Dec { continue; }
+        var advances = false;
+        for cycle in t.cycles {
+            if cycle.reg != ins.a { continue; }
+            for w in t.writes { if w.slot == cycle.slot && w.reg == ins.out { advances = true; } }
+        }
+        for m in t.members { if m.initial == ins.a && m.reg == ins.out { advances = true; } }
+        if !advances { continue; }
+        let reg = a.regs[ins.a];
+        for op in body.ops {
+            if table_read(op.op) && op.a == reg {
+                body.counter = reg;
+                body.descending = ins.op == source::LoopOp.Dec;
+                return;
+            }
+        }
+    }
 }
 fn allocate(t: const source::NumericTrace&, count: i64, body: Body&, delayed: bool) -> bool {
     var a = Allocation { available: (1 << count) - 1 };
@@ -173,6 +248,7 @@ fn allocate(t: const source::NumericTrace&, count: i64, body: Body&, delayed: bo
         let src = a.regs[value]; if src < 0 { return false; }
         if src != dest.reg { copies.push(Copy { src: src, dst: dest.reg }); }
     }
+    index_counter(t, a, body);
     parallel_copies(body, copies);
     return true;
 }

@@ -21,13 +21,12 @@ extern fn enter(address: u64, data: f64&, limit: i64) -> i64 = "bbp_jit_enter";
 extern fn drop_page(address: u64, capacity: i64) = "bbp_jit_drop";
 
 struct Page { address: u64, start: i64, size: i64 }
-struct Bank { data: f64[274] = [0; 274] }
 root struct Cache {
-    page_size:  i64       = 0, arm: bool = false, enabled: bool = false,
-    bank:       Bank[>..] = [], pages: Page[..8] = [],
-    keys:       u8[>..]   = [], buffer: u8[>..] = [],
-    verify:     bool      = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
-    iterations: i64       = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
+    page_size:  i64      = 0, arm: bool = false, enabled: bool = false,
+    bank:       f64[>..] = [], pages: Page[..8] = [],
+    keys:       u8[>..]  = [], buffer: u8[>..] = [],
+    verify:     bool     = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
+    iterations: i64      = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -57,24 +56,51 @@ fn close(c: Cache&) { report(c, true); discard(c); }
 fn memory(c: const Cache&) -> i64 {
     return c.page_size * c.pages.len + c.keys.len + c.buffer.len + bytes_of(c.bank).len;
 }
+// The trace disallows array writes. No JS, callback, or collection can
+// intervene between slices of one activation. Copy each distinct run just
+// once, including on a page cache hit. A hole or a variable-cost map lookup
+// leaves the whole activation with the portable interpreter.
+fn fill_bank(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, body: const Body&) -> bool {
+    c.bank.resize(body.width, 0);
+    c.bank[one_slot] = 1; c.bank[one_slot + 1] = -0.0;
+    for table in body.tables {
+        if table.op == source::LoopOp.Element {
+            if table.start > h.values.len - table.count { return false; }
+            for i in table.count {
+                let value = source::slot(h, table.start + i);
+                if !value.is_number() { return false; }
+                c.bank[table.offset + i] = value.num();
+            }
+        } else {
+            if table.start > t.data.len - table.count { return false; }
+            for i in table.count {
+                let cell = t.data[table.start + i];
+                if cell.cost != 0 { return false; }
+                c.bank[table.offset + i] = cell.value;
+            }
+        }
+    }
+    return true;
+}
 // Compare entire code sequences. Slots are offsets in the current bank,
 // never embedded JS values, program counters, shapes or heap addresses.
 // Every new path has already been recorded against the current realm.
-fn compile(c: Cache&, t: const source::NumericTrace&, spare: i64) -> i64 {
+fn compile(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, spare: i64) -> i64 {
     var body = Body {};
     if !plan(t, if c.arm { arm64::available } else { x64::available }, body) { return -1; }
     c.buffer.clear();
     let ok = if c.arm { arm64::encode(body, c.buffer) } else { x64::encode(body, c.buffer) };
     if !ok || c.buffer.len == 0 || c.buffer.len > c.page_size { return -1; }
+    let needed = memory(c) - bytes_of(c.bank).len + body.width * 8;
+    if needed > spare { discard(c); }
+    if body.width * 8 + c.buffer.len > spare { trim_cache(c); return -1; }
+    if !fill_bank(c, h, t, body) { c.bank.resize(table_base); return -1; }
     for page, i in c.pages {
         if c.buffer.len == page.size && c.buffer[..] == c.keys[page.start..(page.start + page.size)] {
             c.reused += 1; return i;
         }
     }
     if c.pages.len == 8 || memory(c) + c.page_size + c.buffer.len > spare { discard(c); }
-    if c.bank.len == 0 {
-        c.bank.push(Bank {}); c.bank[0].data[one_slot] = 1.0; c.bank[0].data[one_slot + 1] = -0.0;
-    }
     if memory(c) + c.page_size + c.buffer.len > spare { trim_cache(c); return -1; }
     let address = publish(c.buffer[0], c.buffer.len, c.page_size);
     if address == 0 { c.enabled = false; return -1; }
@@ -88,7 +114,7 @@ fn equal_value(actual: f64, expected: f64) -> bool {
 }
 fn invoke(c: Cache&, page: i64, job: source::Job&, t: source::NumericTrace&, limit: i64) -> i64, bool {
     if !source::load_loop(t, job) { return 0, false; }
-    let bank = c.bank[0].data[..];
+    let bank = c.bank[..];
     for n, i in t.regs { bank[i] = n; }
     let result = enter(c.pages[page].address, bank[0], limit);
     let retry = result < 0;
@@ -123,7 +149,11 @@ fn invoke(c: Cache&, page: i64, job: source::Job&, t: source::NumericTrace&, lim
 // A sustained path first completes thousands of bytecodes in the
 // portable trace interpreter.
 // Suspensions, collection, and a failed guard all invalidate that path.
-fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, allowance: i64, spare: i64) -> bool {
+fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, spare: i64) -> bool {
+    // These batches allocate nothing and cannot call out. Bound their
+    // size independently of the allocating interpreter's collection
+    // interval. This also bounds the distance walked by an index counter.
+    let allowance = 131072;
     if !c.enabled || !loops.inline_ready || job.heap.reclaim || (loops.native_attempted && loops.native_page < 0) { return false; }
     let t .= loops.scratch[0].trace;
     if t.committed < 4096 || t.steps <= 0 || allowance < t.steps { return false; }
@@ -133,7 +163,7 @@ fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, allowance: i
     defer { job.claimed = false; }
     if !loops.native_attempted {
         loops.native_attempted = true;
-        loops.native_page = compile(c, t, spare);
+        loops.native_page = compile(c, job.heap, t, spare);
         if loops.native_page < 0 { c.skipped += 1; loops.native_enabled = c.enabled; return false; }
     }
     let runs, retry = invoke(c, loops.native_page, job, t, limit);
@@ -160,7 +190,7 @@ fn evaluate(c: Cache&, job: source::Job&) -> tiny::Outcome {
     var loops = source::LoopCache { native_enabled: true };
     let allowance = 8192;
     loop {
-        if loops.inline_ready && advance(c, loops, job, allowance, 0x7fffffffffffffff) { continue; }
+        if loops.inline_ready && advance(c, loops, job, 0x7fffffffffffffff) { continue; }
         let result = source::run_application(job, allowance, loops);
         if result != tiny::Outcome.Yielded || job.effect_pending { return result; }
     }
