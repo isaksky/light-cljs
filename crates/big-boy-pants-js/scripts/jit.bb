@@ -22,6 +22,25 @@
        c=c^((i*3.9+549755813887)>>>i);
      }
      return a===-1571395889 && b===4152494875 && c===13633 ? 1 : 0;" 1]
+   ["signed integer recurrence"
+    "let s=0;
+     for(let i=0;i<8000;i++) s=((s<<5)-s+(i&255))|0;
+     return s===1195167648 ? 1 : 0;" 1]
+   ["unsigned shift by zero"
+    "let s=4200000000;
+     for(let i=0;i<6200;i++) s=(s-1234567890)>>>0;
+     return s===3510803472 ? 1 : 0;" 1]
+   ["fractional induction"
+    "let s=0;
+     for(let i=-4000.5;i<4410.5;i++) s=(s^i)|0;
+     return s;" 1]
+   ["integer guard exit"
+    "let a=-3,b=1,i=0;
+     for(;i<15555;i++){
+       let saved=a; a=(b^i)>>(32+i); b=saved;
+       if(i===9817) break;
+     }
+     return i===9817 && a===-1 && b===0 ? 1 : 0;" 1]
    ["unsigned conversion becomes nonfinite"
     "let a=1, x=0;
      for(let i=0;i<9400;i++){ x=a>>>i; a=a*1.125; }
@@ -60,6 +79,9 @@
                           (str label " interpreter " result " " (:err expected)))
                   (assert (= (select-keys checked [:exit :out]) (select-keys expected [:exit :out]))
                           (str label " " (:out checked) " " (:err checked)))
+                  (when (and flag (= label "signed integer recurrence"))
+                    (assert (re-find #"integer=[1-9]\d*" (:err checked))
+                            (str "Expected a native integer plan. " (:err checked))))
                   (or (some-> (re-find #"iterations=(\d+)" (:err checked)) second parse-long) 0))))
           total (reduce + iterations)]
       (when flag (assert (pos? total) "This runner executed no native loop iterations"))

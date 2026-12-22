@@ -60,9 +60,13 @@ Each session caches up to eight pages. Generated code contains no JS values
 or heap addresses.
 
 [The JIT](src/jit.goose) handles arithmetic, comparisons, conditional
-assignments, bitwise operations and integer remainder. Application sessions
-can also inline some JS calls, numeric property updates and indexed reads
-of dense numeric arrays. Each activation copies up to 16,384 numbers into
+assignments, bitwise operations and integer remainder. For bitwise loops
+it can keep integers in registers across iterations. The planner checks
+that each intermediate sum fits exactly in a JavaScript number, and the
+entry guard checks the current inputs, including the sign of zero.
+
+Application sessions can also inline some JS calls, numeric property
+updates and indexed reads of dense numeric arrays. Each activation copies up to 16,384 numbers into
 its private input buffer. It reloads them even when reusing a compiled
 loop. A hole, nonnumeric item or larger input keeps the loop in the
 interpreter. For an index that increases or decreases by one, the JIT can

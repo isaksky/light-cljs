@@ -79,12 +79,16 @@ fn truncate_word(out: u8[>..]&, exits: Fixup[..385]&, dst: i64, src: i64) {
     emit(out, exponent_x5); emit(out, cmp_exp63); retry_if(out, exits, hs);
     operation(out, fcvtzs_x, dst, src);
 }
-fn logical(out: u8[>..]&, exits: Fixup[..385]&, op: i64, dst: i64, a: i64, b: i64) -> bool {
-    let word = match op {
+fn logical_bits(op: i64) -> i64 {
+    return match op {
         opcode::BitAnd => 0x0a000000, opcode::BitOr => 0x2a000000, opcode::BitXor => 0x4a000000,
         opcode::Shl => 0x1ac02000, opcode::Sar => 0x1ac02800, opcode::UShr => 0x1ac02400,
-        _ => { return false; },
+        _ => 0,
     };
+}
+fn logical(out: u8[>..]&, exits: Fixup[..385]&, op: i64, dst: i64, a: i64, b: i64) -> bool {
+    let word = logical_bits(op);
+    if word == 0 { return false; }
     truncate_word(out, exits, 3, a);
     truncate_word(out, exits, 4, b);
     operation(out, word, 3, 3, 4);
@@ -172,22 +176,64 @@ fn body_op(out: u8[>..]&, exits: Fixup[..385]&, inst: jit::Operation, counter: i
     }
     return true;
 }
-fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
+// The integer leaf keeps x0, x1, x2 for the common ABI and uses
+// x3-x14 for values. x15 breaks cycles in the parallel assignment.
+let word_registers: i64 = 12;
+fn gp(r: i64) -> i64 {
+    assert(r >= 0 && (r < word_registers || r == jit::scratch));
+    return if r == jit::scratch { 15 } else { 3 + r };
+}
+fn input_load(out: u8[>..]&, r: i64, slot: i64, words: bool) {
+    if words {
+        if slot >= jit::output_base { return; }
+        emit(out, load | (slot << 10));
+        operation(out, fcvtzs_x, gp(r), 0);
+    } else { emit(out, load | (slot << 10) | fp(r)); }
+}
+fn word_op(out: u8[>..]&, exits: Fixup[..385]&, op: jit::Operation) -> bool {
+    let a = gp(op.a); let b = gp(op.b); let dst = gp(op.result);
+    match op.op {
+        Add => { operation(out, 0x8b000000, dst, a, b); },
+        Sub => { operation(out, 0xcb000000, dst, a, b); },
+        Inc => { operation(out, 0x91000400, dst, a); },
+        Dec => { operation(out, 0xd1000400, dst, a); },
+        Bitwise => {
+            let bits = logical_bits(op.selector);
+            if bits == 0 { return false; }
+            operation(out, bits, dst, a, b);
+            if op.selector != opcode::UShr { operation(out, 0x93407c00, dst, dst); } // sxtw
+        },
+        Eq, Lt, Le, Gt, Ge => {
+            let cond = match op.op { Eq => eq, Lt => ge ^ 1, Le => gt ^ 1, Gt => gt, _ => ge };
+            operation(out, 0xeb000000, 31, a, b); // cmp xA, xB
+            exits.push(Fixup { at: out.len, condition: if op.use == jit::Use.Require { cond ^ 1 } else { cond } });
+            emit(out, branch);
+        },
+        _ => { return false; },
+    }
+    return true;
+}
+fn encode(body: const jit::Body&, out: u8[>..]&, words: bool = false) -> bool {
     var exits: Fixup[..385] = [];
-    emit(out, bti_c); emit(out, clear_count); emit(out, load_zero); emit(out, load_one);
-    for input in body.loads { emit(out, load | (input.slot << 10) | fp(input.reg)); }
+    emit(out, bti_c); emit(out, clear_count);
+    if !words { emit(out, load_zero); emit(out, load_one); }
+    for input in body.loads { input_load(out, input.reg, input.slot, words); }
     if body.counter >= 0 { exact_word(out, exits, 6, fp(body.counter)); }
     let header = out.len;
     var next: i64 = 0;
     for op, i in body.ops {
         while next < body.reloads.len && body.reloads[next].at == i {
             let input = body.reloads[next];
-            emit(out, load | (input.slot << 10) | fp(input.reg));
+            input_load(out, input.reg, input.slot, words);
             next += 1;
         }
-        if !body_op(out, exits, op, body.counter) { return false; }
+        if words { if !word_op(out, exits, op) { return false; } }
+        else if !body_op(out, exits, op, body.counter) { return false; }
     }
-    for move in body.moves { operation(out, fmov, fp(move.dst), fp(move.src)); }
+    for move in body.moves {
+        if words { operation(out, 0xaa0003e0, gp(move.dst), 0, gp(move.src)); } // mov xD, xS
+        else { operation(out, fmov, fp(move.dst), fp(move.src)); }
+    }
     if body.counter >= 0 { emit(out, if body.descending { dec_w6 } else { inc_w6 }); }
     emit(out, inc_count); emit(out, cmp_limit); emit(out, jump(header - out.len, lo));
     for fix in exits {
@@ -198,7 +244,12 @@ fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
         let instruction = jump(target - fix.at, fix.condition);
         for i in 4 { out[fix.at + i] = (instruction >> (i * 8)) as! u8; }
     }
-    for save in body.saves { emit(out, store | (save.slot << 10) | fp(save.reg)); }
+    for save in body.saves {
+        if words {
+            operation(out, 0x9e620000, 0, gp(save.reg)); // scvtf d0, xN
+            emit(out, store | (save.slot << 10));
+        } else { emit(out, store | (save.slot << 10) | fp(save.reg)); }
+    }
     emit(out, return_count); emit(out, ret);
     return out.len <= jit::max_code_bytes;
 }

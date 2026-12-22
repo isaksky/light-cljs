@@ -22,11 +22,12 @@ extern fn drop_page(address: u64, capacity: i64) = "bbp_jit_drop";
 
 struct Page { address: u64, start: i64, size: i64 }
 root struct Cache {
-    page_size:  i64      = 0, arm: bool = false, enabled: bool = false,
-    bank:       f64[>..] = [], pages: Page[..8] = [],
-    keys:       u8[>..]  = [], buffer: u8[>..] = [],
-    verify:     bool     = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
-    iterations: i64      = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
+    word_inputs: i64[..128] = [], integer_plans: i64 = 0,
+    page_size:   i64        = 0, arm: bool = false, enabled: bool = false,
+    bank:        f64[>..]   = [], pages: Page[..8] = [],
+    keys:        u8[>..]    = [], buffer: u8[>..] = [],
+    verify:      bool       = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
+    iterations:  i64        = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -50,7 +51,7 @@ fn report(c: Cache&, last: bool = false) {
     if events == c.reported && (!last || events != 0) { return; }
     c.reported = events;
     write_stderr(str("BBP JIT compiled=", c.compiled, " reused=", c.reused, " iterations=", c.iterations,
-        " exits=", c.exits, " skipped=", c.skipped, " retries=", c.retries, "\n"));
+        " exits=", c.exits, " skipped=", c.skipped, " retries=", c.retries, " integer=", c.integer_plans, "\n"));
 }
 fn close(c: Cache&) { report(c, true); discard(c); }
 fn memory(c: const Cache&) -> i64 {
@@ -87,14 +88,20 @@ fn fill_bank(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, 
 // Every new path has already been recorded against the current realm.
 fn compile(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, spare: i64) -> i64 {
     var body = Body {};
-    if !plan(t, if c.arm { arm64::available } else { x64::available }, body) { return -1; }
+    c.word_inputs.clear();
+    let words = word_plan(t, if c.arm { arm64::word_registers } else { x64::word_registers }, body, c.word_inputs);
+    if !words {
+        body = Body {}; c.word_inputs.clear();
+        if !plan(t, if c.arm { arm64::available } else { x64::available }, body) { return -1; }
+    }
     c.buffer.clear();
-    let ok = if c.arm { arm64::encode(body, c.buffer) } else { x64::encode(body, c.buffer) };
+    let ok = if c.arm { arm64::encode(body, c.buffer, words) } else { x64::encode(body, c.buffer, words) };
     if !ok || c.buffer.len == 0 || c.buffer.len > c.page_size { return -1; }
     let needed = memory(c) - bytes_of(c.bank).len + body.width * 8;
     if needed > spare { discard(c); }
     if body.width * 8 + c.buffer.len > spare { trim_cache(c); return -1; }
     if !fill_bank(c, h, t, body) { c.bank.resize(table_base); return -1; }
+    if words { c.integer_plans += 1; }
     for page, i in c.pages {
         if c.buffer.len == page.size && c.buffer[..] == c.keys[page.start..(page.start + page.size)] {
             c.reused += 1; return i;
@@ -113,7 +120,8 @@ fn equal_value(actual: f64, expected: f64) -> bool {
     return (actual != actual && expected != expected) || number::bits(actual) == number::bits(expected);
 }
 fn invoke(c: Cache&, page: i64, job: source::Job&, t: source::NumericTrace&, limit: i64) -> i64, bool {
-    if !source::load_loop(t, job) { return 0, false; }
+    // Check the actual bank inputs at each batch, including a cache hit.
+    if c.word_inputs.len > 0 && !integer_inputs(t, c.word_inputs) { return 0, true; }
     let bank = c.bank[..];
     for n, i in t.regs { bank[i] = n; }
     let result = enter(c.pages[page].address, bank[0], limit);
@@ -153,7 +161,7 @@ fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, spare: i64) 
     // These batches allocate nothing and cannot call out. Bound their
     // size independently of the allocating interpreter's collection
     // interval. This also bounds the distance walked by an index counter.
-    let allowance = 131072;
+    let allowance = batch_steps;
     if !c.enabled || !loops.inline_ready || job.heap.reclaim || (loops.native_attempted && loops.native_page < 0) { return false; }
     let t .= loops.scratch[0].trace;
     if t.committed < 4096 || t.steps <= 0 || allowance < t.steps { return false; }
@@ -161,6 +169,7 @@ fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, spare: i64) 
     let limit = min(fuel / t.steps, (job.heap.limits.work - job.heap.work) / (t.steps + t.extra));
     if limit <= 0 || !source::claim(job) { return false; }
     defer { job.claimed = false; }
+    if !source::load_loop(t, job) { return false; }
     if !loops.native_attempted {
         loops.native_attempted = true;
         loops.native_page = compile(c, job.heap, t, spare);

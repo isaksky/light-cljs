@@ -1,4 +1,5 @@
 import std;
+import math;
 import .source_vm;
 import .numeric_loop;
 import .export_schema;
@@ -259,4 +260,72 @@ fn plan(t: const source::NumericTrace&, count: i64, body: Body&) -> bool {
     if allocate(t, count, body, false) { return true; }
     body = Body {};
     return allocate(t, count, body, true);
+}
+
+// Bitwise-heavy loops can stay in general-purpose registers. The leaf
+// computes additions and comparisons at full width and narrows to 32 bits
+// only at a JS bitwise operation. No negative zero can arise from these
+// operations on integer inputs other than negative zero itself.
+let batch_steps: i64 = 131072;
+let entry_bound: i64 = 1 << 32;
+let loop_bound:  i64 = 1 << 33;
+
+fn integer_inputs(t: const source::NumericTrace&, inputs: const i64[:]) -> bool {
+    for slot in inputs {
+        let n = t.regs[slot];
+        if !(n >= -entry_bound && n <= entry_bound) || n != trunc(n) ||
+            n == 0 && 1.0 / n < 0 { return false; }
+    }
+    return true;
+}
+fn word_path(t: const source::NumericTrace&) -> bool {
+    var bitwise = false;
+    for ins in t.code {
+        match ins.op {
+            Bitwise => { bitwise = true; },
+            Add, Sub, Inc, Dec, Eq, Lt, Le, Gt, Ge, GuardTrue, GuardFalse => {},
+            _ => { return false; },
+        }
+    }
+    return bitwise;
+}
+// Propagate absolute upper bounds over one iteration. Each backedge
+// assignment must reproduce the assumed bound, or increment/decrement
+// its own input by one. In the latter case the entire batch fits in the
+// distance between the entry and loop bounds. Intermediate sums must be
+// exactly representable by both a JS Number and a signed 64-bit register.
+fn word_ranges(t: const source::NumericTrace&) -> bool {
+    var bound: i64[128] = [loop_bound; 128];
+    var step:  i64[128] = [-1; 128];
+    for ins in t.code {
+        if is_guard(ins.op) { continue; }
+        match ins.op {
+            Bitwise => { bound[ins.out] = entry_bound; },
+            Add, Sub => { bound[ins.out] = bound[ins.a] + bound[ins.b]; },
+            Inc, Dec => {
+                bound[ins.out] = bound[ins.a] + 1;
+                step[ins.out] = ins.a;
+            },
+            _ => { bound[ins.out] = 1; },
+        }
+        if bound[ins.out] >= 1 << 53 { return false; }
+    }
+    for cycle in t.cycles {
+        for w in t.writes {
+            if w.slot == cycle.slot && bound[w.reg] > loop_bound && step[w.reg] != cycle.reg { return false; }
+        }
+    }
+    for m in t.members {
+        if bound[m.reg] > loop_bound && step[m.reg] != m.initial { return false; }
+    }
+    return true;
+}
+fn word_plan(t: const source::NumericTrace&, count: i64, body: Body&, inputs: i64[..128]&) -> bool {
+    if !word_path(t) || !plan(t, count, body) || !word_ranges(t) { return false; }
+    for op in body.ops {
+        if is_guard(op.op) || comparison(op.op) && op.use == Use.Value { return false; }
+    }
+    for load in body.loads { if load.slot < output_base { inputs.push(load.slot); } }
+    for load in body.reloads { inputs.push(load.slot); }
+    return inputs.len > 0 && integer_inputs(t, inputs);
 }
