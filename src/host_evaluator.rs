@@ -237,13 +237,23 @@ impl HostEvaluator {
             }
         }
     }
+    fn parse_reply(&self, name: &str, text: &str) -> Result<Json, EvalError> {
+        if matches!(
+            name,
+            "importSnapshot" | "importEnvironment" | "macroArguments" | "exportForm"
+        ) && self.0.bridge.borrow().managed_tokens
+        {
+            return Json::parse_reply(text, true);
+        }
+        Json::parse(text)
+    }
     fn invoke(&self, name: &str, arguments: &str) -> Result<Json, EvalError> {
         let state = &self.0;
         let answer = state
             .host
             .call(state.generation, name, arguments)
             .map_err(EvalError)?;
-        Json::parse(&answer)
+        self.parse_reply(name, &answer)
     }
     fn invoke_recoverable(&self, name: &str, arguments: &str) -> Result<Json, HostFailure> {
         let state = &self.0;
@@ -257,7 +267,7 @@ impl HostEvaluator {
                     HostFailure::Recoverable(EvalError(message))
                 }
             })?;
-        Json::parse(&answer).map_err(HostFailure::Fatal)
+        self.parse_reply(name, &answer).map_err(HostFailure::Fatal)
     }
     fn invoke_id(&self, name: &str, arguments: &str) -> Result<u64, EvalError> {
         self.invoke(name, arguments)?.id()
@@ -1061,6 +1071,41 @@ impl Bridge {
             return Err(error("compiler output conversion limit"));
         }
         *remaining -= 1;
+        // BBP sends this only after comparing the complete returned leaf
+        // to the immutable input. It says nothing about the most recent
+        // snapshot, which can change on a subsequent macro argument.
+        if let Json::Leaf(id) = descriptor {
+            let borrowed = self
+                .borrowed
+                .get_mut(id)
+                .filter(|b| {
+                    b.original.metadata().is_none()
+                        && match b.original.kind() {
+                            D::String(_) => true,
+                            D::Symbol(n) | D::Keyword(n) => n.namespace().is_none(),
+                            _ => false,
+                        }
+                })
+                .ok_or_else(|| error("invalid compiler provenance"))?;
+            let original = borrowed.original.clone();
+            if snapshot {
+                borrowed.canonical = Some(original.clone());
+            } else if borrowed
+                .canonical
+                .as_ref()
+                .is_some_and(|c| crate::form_bridge::exact(c, &original))
+            {
+                if let Some(form) = borrowed.form.clone() {
+                    self.retain(&form);
+                }
+            } else {
+                // Prevent span lookup by the input identity when a macro
+                // changed a leaf before snapshot and later changed it back.
+                let fresh = Datum::new(original.kind().clone());
+                return Ok((fresh.clone(), fresh));
+            }
+            return Ok((original.clone(), original));
+        }
         let Json::String(tag) = descriptor.at(0) else {
             return Err(error("invalid descriptor tag"));
         };
@@ -1266,9 +1311,11 @@ fn write_text(out: &mut String, units: impl IntoIterator<Item = u16>) {
 }
 
 /// A parsed JSON answer. Strings are UTF-16 code units, as the engine holds
-/// them; `{"$n": text}` is the number it names.
+/// them. `{"$n": text}` is the number it names. Only the private BBP host
+/// can send `{"$r": id}` for a verified unchanged input leaf.
 enum Json {
     Null,
+    Leaf(u32),
     Boolean(bool),
     Number(f64),
     String(Vec<u16>),
@@ -1279,9 +1326,13 @@ const NULL: Json = Json::Null;
 
 impl Json {
     fn parse(text: &str) -> Result<Self, EvalError> {
+        Self::parse_reply(text, false)
+    }
+    fn parse_reply(text: &str, references: bool) -> Result<Self, EvalError> {
         let mut parser = Parser {
             bytes: text.as_bytes(),
             at: 0,
+            references,
         };
         let value = parser.value()?;
         parser.space();
@@ -1321,6 +1372,7 @@ impl Json {
 struct Parser<'a> {
     bytes: &'a [u8],
     at: usize,
+    references: bool,
 }
 
 impl Parser<'_> {
@@ -1352,7 +1404,13 @@ impl Parser<'_> {
             Some(b'"') => Ok(Json::String(self.string()?)),
             Some(b'[') => {
                 self.at += 1;
-                let mut items = Vec::new();
+                // Most arrays beginning with a string are five-field ABI
+                // descriptors. Avoid a second allocation for the last field.
+                let mut items = if self.references && self.bytes.get(self.at) == Some(&b'"') {
+                    Vec::with_capacity(5)
+                } else {
+                    Vec::new()
+                };
                 self.space();
                 if self.bytes.get(self.at) == Some(&b']') {
                     self.at += 1;
@@ -1372,7 +1430,23 @@ impl Parser<'_> {
                 }
             }
             Some(b'{') => {
-                // Only the special numbers travel as objects.
+                // Only the private BBP transport can originate a leaf
+                // reference. JS objects never cross this wire directly.
+                if self.references && self.bytes[self.at..].starts_with(b"{\"$r\":") {
+                    self.at += 6;
+                    let start = self.at;
+                    while matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+                        self.at += 1;
+                    }
+                    let Some(id) = std::str::from_utf8(&self.bytes[start..self.at])
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                    else {
+                        return self.fail();
+                    };
+                    self.expect(b'}')?;
+                    return Ok(Json::Leaf(id));
+                }
                 self.at += 1;
                 self.space();
                 if self.string()? != "$n".encode_utf16().collect::<Vec<_>>() {

@@ -3,6 +3,7 @@ import .program;
 import .source_vm;
 import .form_bridge;
 import .heap_program;
+import .session_wire;
 
 fn code_init(code: source::Code&) {
     var image = program::Image {}; assert(program::install(image, embed_file("../corpus/closure-captured.pants.gsp")) == program::Error.None); assert(source::load(code, image));
@@ -687,8 +688,29 @@ fn direct_update_boundaries() {
     heap_program::join(thread_spawn(replaced_child));
     print("direct persistent updates: exact work/node/value limits, final allocation charge, stale children, duplicate keys, aliases and metadata passed");
 }
+// An equal import may replace a token without replacing the old map key.
+// Only the payload still present elsewhere can be used after compaction.
+thread_fn token_payloads() {
+    defer { heap_program::finish(); }
+    var code = source::Code {}; code_init(code); var heap = source::Heap { code: code }; assert(source::initialize(heap));
+    let entry = source::closure(heap, 0, []);
+    var run = source::Job { heap: heap }; assert(source::start(run, entry, []));
+    var args: source::Value[>..] = [];
+    assert(session_wire::arguments(heap, "[[\"keyword\",{\"$p\":1},null,null,\"same\"],[\"keyword\",{\"$p\":2},null,null,\"same\"]]", args));
+    let token, ok = source::own_element(heap, args[0], 1); assert(ok);
+    run.operands.push(token); run.operands.push(args[1]);
+    heap.reclaim = true; source::reclaim(run);
+    assert(heap.reclaims == 1 && heap.fault == source::Fault.None);
+    let kept = run.operands.pop(); let alias = run.operands.pop();
+    assert(source::node(heap, source::symbol_node(alias)).namespace_value.is_undefined());
+    var result: u8[>..] = [];
+    assert(session_wire::encode(heap, kept, result, session_wire::Reply.Form));
+    assert(result == "{\"$r\":2}");
+    source::retire(run);
+}
 // main builds no heap; each heap-building test is its own thread program.
 fn main() {
+    heap_program::join(thread_spawn(token_payloads));
     heap_program::join(thread_spawn(assembly)); heap_program::join(thread_spawn(plain_form_operations)); heap_program::join(thread_spawn(seal_operations)); heap_program::join(thread_spawn(struct_hash_budget)); heap_program::join(thread_spawn(adversarial_forms)); heap_program::join(thread_spawn(roundtrip)); heap_program::join(thread_spawn(positional_map_equality)); heap_program::join(thread_spawn(traversal_order)); heap_program::join(thread_spawn(realm_empties)); heap_program::join(thread_spawn(merged_keys));
     direct_update_boundaries(); heap_program::join(thread_spawn(number_bits)); heap_program::join(thread_spawn(unsupported_values)); heap_program::join(thread_spawn(regex_literals)); heap_program::join(thread_spawn(instant_literals)); heap_program::join(thread_spawn(hash_routes)); heap_program::join(thread_spawn(primitive_fallback)); heap_program::join(thread_spawn(budgets)); heap_program::join(thread_spawn(shared_text_work)); heap_program::join(thread_spawn(spanless_export)); heap_program::join(thread_spawn(identity_sources)); heap_program::join(thread_spawn(omission));
     print("compiler form bridge: owned graphs/metadata/aliases/UTF16/Number/order, exhaustive cancellation/truncation and transactional limits passed"); }

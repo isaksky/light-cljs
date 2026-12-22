@@ -2,6 +2,7 @@ import std;
 import .source_vm;
 import .number_text;
 import .js_lexer;
+import .form_bridge;
 import .regexp_object;
 
 namespace session_wire;
@@ -15,6 +16,79 @@ fn word(s: const u8[:], at: i64&, w: const u8[:]) -> bool {
     if at + w.len > s.len || s[at..(at + w.len)] != w { return false; }
     at += w.len; return true;
 }
+
+// Keep references out of arbitrary result arrays (including a malformed
+// snapshot list produced by an overridden map). Only a position that the
+// compiler decodes as a descriptor accepts this private representation.
+enum Reply { Plain, Single, Batch, Forms, Form }
+fn reply_kind(h: source::Heap&, service: source::Value) -> Reply {
+    if source::key_is(h, service, "importSnapshot") { return Reply.Single; }
+    if source::key_is(h, service, "macroArguments") || source::key_is(h, service, "importEnvironment") { return Reply.Batch; }
+    if source::key_is(h, service, "exportForm") { return Reply.Form; }
+    return Reply.Plain;
+}
+fn child_kind(h: source::Heap&, kind: Reply, row: const source::Node&, i: i64) -> Reply {
+    if kind == Reply.Forms || kind == Reply.Single && i == 1 { return Reply.Form; }
+    if kind == Reply.Batch && i == 1 { return Reply.Forms; }
+    if kind == Reply.Form {
+        if i == 2 { return Reply.Form; }
+        if i == 3 && !row.initialized && row.count > 0 {
+            let tag = source::slot(h, row.start);
+            if source::key_is(h, tag, "list") || source::key_is(h, tag, "vector") ||
+                source::key_is(h, tag, "map") || source::key_is(h, tag, "set") { return Reply.Forms; }
+        }
+    }
+    return Reply.Plain;
+}
+// Private, unregistered provenance symbols have no Symbol.for link.
+// Keep a weak hint to the original UTF-16 payload there. Unlike an
+// array, a string cannot be changed by a JS callback. If the payload
+// dies, reclamation clears the hint and we send the full descriptor.
+// The description and all JavaScript-visible fields stay unchanged.
+fn remember_leaf(heap: source::Heap&, fields: const source::Value[:]) {
+    if fields.len < 4 || !fields[1].is_symbol() || !fields[2].is_null() { return; }
+    let o = source::symbol_node(fields[1]);
+    if o < 0 || source::node(heap, o).function == 0 { return; }
+    let tag = fields[0];
+    let token .= source::node_mut(heap, o);
+    if fields[3].is_string() && source::key_is(heap, tag, "string") {
+        token.length = form_tag::String;
+        token.namespace_value = fields[3];
+    } else if fields.len >= 5 && fields[3].is_null() && fields[4].is_string() {
+        if source::key_is(heap, tag, "symbol") { token.length = form_tag::Symbol; }
+        else if source::key_is(heap, tag, "keyword") { token.length = form_tag::Keyword; }
+        else { return; }
+        token.namespace_value = fields[4];
+    }
+}
+
+// Compare the *final* descriptor after all callbacks, including any
+// mutations of earlier snapshots. Only a dense exact leaf may travel by
+// reference. No assumptions about the value's class or identity survive
+// the JS call. The enclosing reply is still charged its full ABI size.
+fn leaf_reference(heap: source::Heap&, start: i64, out: u8[>..]&, saved: i64&) -> bool {
+    let o = source::symbol_node(source::slot(heap, start + 1));
+    if o < 0 || !source::slot(heap, start + 2).is_null() { return false; }
+    let token .= source::node(heap, o);
+    if token.function == 0 || !token.namespace_value.is_string() { return false; }
+    let tag = source::slot(heap, start);
+    let a = source::slot(heap, start + 3); let b = source::slot(heap, start + 4);
+    let string = token.length == form_tag::String;
+    if string {
+        if !b.is_undefined() || !source::key_is(heap, tag, "string") { return false; }
+    } else if !a.is_null() || !source::key_is(heap, tag, if token.length == form_tag::Symbol { "symbol" } else { "keyword" }) { return false; }
+    let payload = if string { a } else { b };
+    if !payload.is_string() || !source::same_text(heap, payload, token.namespace_value) { return false; }
+    let prefix = "{\"$r\":";
+    out.append(prefix); format(out, token.function); out.push('}');
+    saved += "[\"\",,null,null,\"\"]".len + source::str_len(heap, tag) - prefix.len - 1;
+    for i in source::str_len(heap, payload) {
+        let c = source::unit(heap, payload, i);
+        saved += if c < 32 || c >= 127 { 6 } else if c == '"' || c == '\\' { 2 } else { 1 };
+    }
+    return true;
+}
+
 recursive fn read_value(heap: source::Heap&, s: const u8[:], at: i64&, elements: source::Value[>..]&, level: i64) -> source::Value, bool {
     let bad = source::js_undefined();
     if at >= s.len || level > max_depth || heap.fault != source::Fault.None { return bad, false; }
@@ -29,6 +103,7 @@ recursive fn read_value(heap: source::Heap&, s: const u8[:], at: i64&, elements:
                 if !word(s, at, ",") { return bad, false; }
             }
         }
+        remember_leaf(heap, elements[start..]);
         let v = source::new_array(heap, elements[start..]); elements.resize(start); return v, heap.fault == source::Fault.None;
     }
     if s[at] == '"' {
@@ -44,6 +119,12 @@ recursive fn read_value(heap: source::Heap&, s: const u8[:], at: i64&, elements:
         // Copy them straight to the VM's Latin-1 store. Escapes and UTF-8
         // still go through the exact same UTF-16 decoder as source literals.
         if simple {
+            // Compiler tags and common names already have immutable key strings.
+            let found = if at - first <= 32 { source::find_key(heap, s[first..at]) } else { source::js_undefined() };
+            if found.is_string() {
+                let ok = source::charge(heap, at - first);
+                at += 1; return found, ok;
+            }
             let v = source::text(heap, s[first..at]); at += 1; return v, heap.fault == source::Fault.None;
         }
         var units: u16[>..] = []; let valid = js::decode(units, s[first..at]); at += 1;
@@ -104,8 +185,12 @@ fn quoted(heap: const source::Heap&, value: source::Value, out: u8[>..]&) -> boo
     }
     out.push('"'); return true;
 }
-recursive fn encode(heap: source::Heap&, v: source::Value, out: u8[>..]&, level: i64 = 0) -> bool {
-    if out.len >= max_bytes || level > max_depth || heap.fault != source::Fault.None { return false; }
+fn encode(heap: source::Heap&, v: source::Value, out: u8[>..]&, kind: Reply = Reply.Plain) -> bool {
+    var saved: i64 = 0;
+    return encode_value(heap, v, out, 0, kind, saved) && out.len + saved <= max_bytes;
+}
+recursive fn encode_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, level: i64, kind: Reply, saved: i64&) -> bool {
+    if out.len + saved >= max_bytes || level > max_depth || heap.fault != source::Fault.None { return false; }
     match v.parts() {
         Undefined, Null => { out.append("null"); },
         Bool => { out.append(if v.flag() { "true" } else { "false" }); },
@@ -124,13 +209,16 @@ recursive fn encode(heap: source::Heap&, v: source::Value, out: u8[>..]&, level:
             else { number::append_decimal(out, n); }
         },
         Object => {
-            let row = source::node(heap, v.id());
+            let row .= source::node(heap, v.id());
             if row.kind != node_kind::Array { return false; }
+            if kind == Reply.Form && row.length == 5 && !row.initialized && row.count >= 5 && level < max_depth &&
+                leaf_reference(heap, row.start, out, saved) { return out.len + saved <= max_bytes; }
             out.push('[');
             for i in row.length {
                 if i > 0 { out.push(','); }
                 let element, found = source::own_element(heap, v, i);
-                if !found || !encode(heap, element, out, level + 1) { return false; }
+                let child = if element.is_object() { child_kind(heap, kind, row, i) } else { Reply.Plain };
+                if !found || !encode_value(heap, element, out, level + 1, child, saved) { return false; }
             }
             out.push(']');
         },
