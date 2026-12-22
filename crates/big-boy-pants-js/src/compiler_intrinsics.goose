@@ -28,7 +28,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
     folds:       FoldKeys       = FoldKeys {},
     comparison:  ComparisonKeys = ComparisonKeys {},
@@ -143,6 +143,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "deref", Intrinsic.AtomRead);
     bind_intrinsic(h, table, "swap", Intrinsic.SwapAtom);
     bind_intrinsic(h, table, "bbpSameItems", Intrinsic.SameItems);
+    bind_intrinsic(h, table, "bbpNotStructural", Intrinsic.NotStructural);
     bind_intrinsic(h, table, "hashOrderedColl", Intrinsic.HashOrdered);
     bind_intrinsic(h, table, "hashPath", Intrinsic.HashPath);
     bind_intrinsic(h, table, "count", Intrinsic.DirectCount);
@@ -539,6 +540,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         Deref => deref_atom(job, v),
         AtomRead => if !data_slot(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.on).is_hole() { deref_atom(job, v) } else { Value.Empty },
         SameItems => boolean(same_vector_items(job, v, arg(args, 1))),
+        NotStructural => boolean(not_structural(h, v, arg(args, 1))),
         HashOrdered => vector_items_hash(job, v),
         HashPath => known_hash(job, v),
         Hash => immediate_hash(job, v),

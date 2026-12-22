@@ -12,6 +12,10 @@ struct ComparisonKeys {
     counted_test: Value = Value.Empty, satisfies_fn: Value = Value.Empty, v_count: Value = Value.Empty,
     a_count:      Value = Value.Empty, m_count: Value = Value.Empty, seq_key: Value = Value.Empty,
     satisfies:    Value = Value.Empty,
+    sets_has:     Value = Value.Empty, uuids: Value = Value.Empty, uuids_has: Value = Value.Empty,
+    vars:         Value = Value.Empty, vars_has: Value = Value.Empty, queues: Value = Value.Empty,
+    queues_has:   Value = Value.Empty, compared: Value = Value.Empty, compared_key: Value = Value.Empty,
+    named:        Value = Value.Empty, named_key: Value = Value.Empty,
 }
 fn comparison_keys(h: Heap&, t: Value) -> ComparisonKeys {
     return ComparisonKeys {
@@ -20,7 +24,31 @@ fn comparison_keys(h: Heap&, t: Value) -> ComparisonKeys {
         satisfies_fn:    binding(h, t, "satisfiesHook"), v_count: binding(h, t, "vectorCountMethod"),
         a_count:         binding(h, t, "arrayCountMethod"), m_count: binding(h, t, "mapCountMethod"),
         seq_key:         key_named(h, "equivSequential"), satisfies: key_named(h, "satisfies"),
+        sets_has:        binding(h, t, "setsHas"), uuids: binding(h, t, "uuids"), uuids_has: binding(h, t, "uuidHas"),
+        vars:            binding(h, t, "vars"), vars_has: binding(h, t, "varHas"), queues: binding(h, t, "queues"),
+        queues_has:      binding(h, t, "queueHas"), compared: binding(h, t, "comparedSeq"), compared_key: key_named(h, "comparedSeq"),
+        named:           binding(h, t, "equivNamed"), named_key: key_named(h, "equivNamed"),
     };
+}
+
+// Called only after the live IEquiv, symbol and Date paths. A value
+// with no runtime kind cannot be a keyword, a record, a collection or a
+// named value. Check the right record read and all mutable hooks before
+// dropping the remaining structural tests.
+fn no_kind(h: Heap&, v: Value) -> bool {
+    if v.is_null() || v.is_undefined() { return true; }
+    let key = h.intrinsic_keys.kind;
+    return if v.is_object() { data_slot(h, v, key).is_undefined() } else { primitive_lacks(h, v, key) };
+}
+fn not_structural(h: Heap&, left: Value, right: Value) -> bool {
+    if !no_kind(h, left) || !no_kind(h, right) { return false; }
+    let k .= h.intrinsic_keys; let c .= k.comparison; let d .= k.dispatch;
+    return d.maps_has.is_object() && c.sets_has.is_object() && c.uuids_has.is_object() && c.vars_has.is_object() &&
+        c.queues_has.is_object() && c.compared.is_object() && c.named.is_object() &&
+        data_slot(h, d.maps, k.has) == d.maps_has && data_slot(h, d.sets, k.has) == c.sets_has &&
+        data_slot(h, k.atoms.hooks, c.compared_key) == c.compared && data_slot(h, c.queues, k.has) == c.queues_has &&
+        data_slot(h, k.atoms.hooks, c.named_key) == c.named && data_slot(h, c.uuids, k.has) == c.uuids_has &&
+        data_slot(h, c.vars, k.has) == c.vars_has;
 }
 
 // count's slotWrites branch on a built-in class reaches countPath,

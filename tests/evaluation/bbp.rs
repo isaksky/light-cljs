@@ -1280,3 +1280,36 @@ fn range_folds_preserve_order_empty_input_and_user_callbacks() {
         "-150,88,0,120,-Infinity,Infinity,-2446,8,2",
     );
 }
+
+#[test]
+fn structural_inequality_still_runs_protocol_methods_and_record_getters() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core, log = [];
+        rt.setDeclarationDemand(() => {}, new Set());
+        log.push(c.equal(null, 0), c.equal(1, 2), c.equal("a", "b"),
+                 c.equal(NaN, NaN), c.equal({}, {}));
+        let reads = 0, calls = 0;
+        const other = {
+            get cljs$lang$kind$$LKEY() { reads++; return 65; },
+            get cljs$lang$record$$LKEY() { reads++; return "r"; }
+        };
+        log.push(c.equal({}, other), reads);
+        const value = {
+            cljs$core$IEquiv$_equiv$arity$2$LKEY(self, x) { calls++; return x === 1; }
+        };
+        log.push(c.equal(value, 1), calls, c.equal(new Date(8), new Date(8)));
+        const original = Date;
+        try {
+            globalThis.Date = class extends original {
+                static [Symbol.hasInstance](x) { calls++; return null; }
+            };
+            log.push(c.equal({}, 3), calls);
+        } finally { globalThis.Date = original; }
+        return log.join();
+        "#,
+        "false,false,false,false,false,false,2,true,1,true,false,2",
+    );
+}
