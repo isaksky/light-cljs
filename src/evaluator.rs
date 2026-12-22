@@ -1134,6 +1134,45 @@ mod engine_tests {
     }
 
     #[test]
+    #[cfg(light_native)]
+    fn sparse_collections_preserve_live_entries_and_iterators_across_gc() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        evaluator.install_gc_callback("testCollect").unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const m = new Map(), s = new Set(), w = new WeakMap(), ws = new WeakSet();
+                const keys = [];
+                for (let i = 0; i < 384; i++) {
+                    const key = {id: i};
+                    keys.push(key);
+                    m.set(key, [i, {key}]);
+                    s.add(key);
+                    w.set(key, {key, i});
+                    ws.add(key);
+                }
+                const cursor = m.entries(), first = cursor.next().value[0];
+                for (let i = 0; i < keys.length; i += 3) {
+                    m.delete(keys[i]);
+                    s.delete(keys[i]);
+                    keys[i] = null;
+                }
+                globalThis.testCollect();
+                let sum = 0;
+                for (const [k, v] of cursor) {
+                    if (!s.has(k) || k !== v[1].key || w.get(k).key !== k ||
+                        !ws.has(k) || w.get(k).i !== v[0]) throw Error("lost entry");
+                    sum += v[0];
+                }
+                return [sum, m.size, s.size, w.get(first).i].join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "49152,256,256,0");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn large_literal_maps_preserve_promoted_branches_and_array_hooks() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator
