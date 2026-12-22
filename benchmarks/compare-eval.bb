@@ -21,6 +21,20 @@
    [:assoc "(loop [i 0 m {}] (if (< i 1000) (recur (inc i) (assoc m i i)) (count m)))" 1000]
    [:atom "(let [a (atom 0)] (dotimes [i 1000] (swap! a + i)) @a)" 499500]])
 
+;; Increase input sizes without changing the timed boundary. Also exercise
+;; persistent map reads and non-tail-recursive functions.
+(def large-expressions
+  [[:large-map "(defn f [x] (inc x)) (reduce + (map f (range 100000)))" 5000050000]
+   [:large-filter "(reduce + (filter odd? (range 100000)))" 2500000000]
+   [:large-pipeline "(reduce + (map inc (filter odd? (range 100000))))" 2500050000]
+   [:large-mapv "(reduce + (mapv inc (range 100000)))" 5000050000]
+   [:large-assoc "(loop [i 0 m {}] (if (< i 10000) (recur (inc i) (assoc m i i)) (count m)))" 10000]
+   [:large-numeric "(loop [i 0 a 0] (if (< i 1000000) (recur (inc i) (+ a i)) a))" 499999500000]
+   [:large-transduce "(transduce (map inc) + 0 (range 500000))" 125000250000]
+   [:large-atom "(let [a (atom 0)] (dotimes [i 10000] (swap! a + i)) @a)" 49995000]
+   [:large-map-lookup "(let [a (zipmap (range 5000) (range 5000))] (reduce + (map #(get a %) (range 5000))))" 12497500]
+   [:large-fib "(defn f [n] (if (< n 2) n (+ (f (- n 1)) (f (- n 2))))) (f 22)" 17711]])
+
 (defn eval-once [dir bin engine [label form answer] stats? legacy?]
   ;; Older V8 binaries lack --stats for -e. They have no engine child.
   (let [time? (and stats? legacy? (= engine :v8))
@@ -61,17 +75,26 @@
     {:workload label :expression form :answer answer :memory-runs stats
      :samples-ms samples :median-ms medians}))
 
-(defn main [[v8 bbp output pairs legacy & extra]]
-  (let [rounds (parse-long (or pairs "10"))]
-    (when (or (not output) (seq extra) (and legacy (not= legacy "--legacy-v8"))
-              (not (pos-int? rounds)))
-      (throw (ex-info "Usage: bb compare-eval.bb V8-BINARY BBP-BINARY OUT.edn [PAIRS=10] [--legacy-v8]" {})))
+(defn main [[v8 bbp output & args]]
+  (let [[count-arg flags] (if (and (seq args) (not (str/starts-with? (first args) "--")))
+                            [(first args) (next args)] ["10" args])
+        rounds (parse-long count-arg)
+        options (set flags)
+        legacy? (contains? options "--legacy-v8")
+        group (cond (options "--all") :all (options "--large") :large :else :standard)
+        cases (case group :all (into expressions large-expressions) :large large-expressions expressions)]
+    (when (or (not output) (not (pos-int? rounds))
+              (not= (count flags) (count options))
+              (not-every? #{"--legacy-v8" "--all" "--large"} flags)
+              (and (options "--all") (options "--large")))
+      (throw (ex-info "Usage: bb compare-eval.bb V8-BINARY BBP-BINARY OUT.edn [PAIRS=10] [--large|--all] [--legacy-v8]" {})))
     (let [bins (update-vals {:v8 v8 :bbp bbp} #(str (fs/absolutize %)))]
       (fs/with-temp-dir [tmp {:prefix "bbp-eval-"}]
         (let [report {:binary-sha256 (update-vals bins pair/sha256)
                       :platform (pair/run tmp "uname" "-sm")
-                      :v8-rss (if legacy :time :stats)
-                      :measurements (mapv #(measure tmp bins rounds (boolean legacy) %) expressions)}]
+                      :group group :pairs rounds
+                      :v8-rss (if legacy? :time :stats)
+                      :measurements (mapv #(measure tmp bins rounds legacy? %) cases)}]
           (spit output (with-out-str (pp/pprint report))))))))
 
 (when (= (fs/absolutize *file*) (some-> (System/getProperty "babashka.file") fs/absolutize))
