@@ -8,6 +8,7 @@ import .realm;
 namespace source;
 
 struct ComparisonKeys {
+    count_key:    Value = Value.Empty, count_path: Value = Value.Empty, counted: Value = Value.Empty,
     equiv:        Value = Value.Empty, sequences: Value = Value.Empty, sequential_test: Value = Value.Empty,
     counted_test: Value = Value.Empty, satisfies_fn: Value = Value.Empty, v_count: Value = Value.Empty,
     a_count:      Value = Value.Empty, m_count: Value = Value.Empty, seq_key: Value = Value.Empty,
@@ -19,6 +20,7 @@ struct ComparisonKeys {
 }
 fn comparison_keys(h: Heap&, t: Value) -> ComparisonKeys {
     return ComparisonKeys {
+        count_key:       key_named(h, "count"), count_path: binding(h, t, "countPath"), counted: binding(h, t, "countedValue"),
         equiv:           binding(h, t, "classEquiv"), sequences: binding(h, t, "equivSequential"),
         sequential_test: binding(h, t, "sequentialTest"), counted_test: binding(h, t, "countedTest"),
         satisfies_fn:    binding(h, t, "satisfiesHook"), v_count: binding(h, t, "vectorCountMethod"),
@@ -51,10 +53,28 @@ fn not_structural(h: Heap&, left: Value, right: Value) -> bool {
         data_slot(h, c.vars, k.has) == c.vars_has;
 }
 
+// The ordinary string path reaches value.length only after demanding
+// ICounted. The mask, marker, kind and slots are still prototype reads,
+// even on a primitive, and the store predicates and Array can change.
+fn string_count(job: Job&, v: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.comparison; let d .= k.dispatch;
+    let info = data_slot(h, d.count, k.info);
+    if !info.is_object() || !c.counted.is_object() || data_slot(h, info, k.hashing.native) != c.counted ||
+        !c.count_path.is_object() || !d.maps_has.is_object() || !c.sets_has.is_object() || !c.queues_has.is_object() ||
+        data_slot(h, k.slot_first, k.on) != boolean(false) || data_slot(h, k.op_paths, c.count_key) != c.count_path ||
+        data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended ||
+        !plain_protocol(job, info, v) || !primitive_lacks(h, v, k.walk.slots) ||
+        data_slot(h, d.maps, k.has) != d.maps_has || data_slot(h, d.sets, k.has) != c.sets_has ||
+        data_slot(h, c.queues, k.has) != c.queues_has || lexical_entry(job, k.registry.array).found ||
+        !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.registry.array), k.registry.is_array), Builtin.ArrayIsArray) { return Value.Empty; }
+    return number(str_len(h, v));
+}
+
 // count's slotWrites branch on a built-in class reaches countPath,
 // which asks for the live program method before consulting the count.
 // These three particular methods just return their receiver's cnt.
 fn stored_count(job: Job&, v: Value) -> Value {
+    if v.is_string() { return string_count(job, v); }
     let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.comparison;
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object ||
         data_slot(h, k.slot_first, k.on) != boolean(false) ||

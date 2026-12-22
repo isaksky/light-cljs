@@ -1303,6 +1303,45 @@ mod engine_tests {
     }
 
     #[test]
+    fn string_probes_observe_demand_and_prototype_changes() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const calls = [], changes = new Set();
+                rt.setDeclarationDemand(k => calls.push(k), changes);
+                const c = rt.core, v = rt.vector(1, 2);
+                const result = [c.count('😀a'), c.name('a'), c.isMapEntry(v)];
+                changes.add('INamed');
+                changes.add('ICounted');
+                changes.add('IMapEntry');
+                result.push(c.name('b'), c.count('xyz'), c.isMapEntry(v), calls.join('/'));
+                changes.clear();
+                let reads = 0;
+                try {
+                    Object.defineProperty(String.prototype, 'slots$LKEY', {
+                        configurable: true, get() { ++reads; return {cnt: 82}; }
+                    });
+                    Object.defineProperty(String.prototype, 'cljs$core$INamed$$LKEY', {
+                        configurable: true, get() { ++reads; return undefined; }
+                    });
+                    result.push(c.count('x'), c.name('word'), reads);
+                } finally {
+                    delete String.prototype.slots$LKEY;
+                    delete String.prototype.cljs$core$INamed$$LKEY;
+                }
+                return result.join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "3,a,false,b,3,false,INamed/ICounted/IMapEntry,82,word,2"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn runtime_reduction_observes_replaced_steps_and_entry_slots() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator
