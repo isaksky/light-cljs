@@ -1,5 +1,6 @@
 import std;
 import .export_schema;
+import .regexp_emoji;
 
 namespace program;
 
@@ -64,10 +65,52 @@ fn literal_pattern(bytes: const u8[:], p: PatternLayout, op: i64) -> i64 {
     }
     return if lo < word(bytes, p.counts) && word(bytes, p.rows + lo * pattern_row::Words * 4) == op { lo } else { -1 };
 }
+// Validate the postfix stack, operand runs and MayContainStrings before
+// either an image or a restored snapshot can reach the matcher. Mark the
+// run once, including payloads, so overlapping slices cannot hide bad rows
+// or multiply validation work.
+fn valid_set(rows: const PatternOp[:], owned: bool[:]) -> bool {
+    for &flag in owned { if flag { return false; } flag = true; }
+    var strings: bool[>..<] = [];
+    var i:       i64        = 0;
+    while i < rows.len {
+        let x = rows[i]; i += 1;
+        let k: i64 = x.kind; let a: i64 = x.a;
+        if x.flags != 0 || x.c != 0 || x.d != 0 || k != regexp_op::Range && x.b != 0 { return false; }
+        match k {
+            regexp_op::Range => { if a > x.b || x.b > 0x10ffff { return false; } strings.push(false); },
+            regexp_op::Escape => { if a > regexp_escape::NotSpace { return false; } strings.push(false); },
+            regexp_op::SetEmoji => { if a >= regexp::EMOJI_NAMES.len { return false; } strings.push(true); },
+            regexp_op::SetString, regexp_op::SetRanges => {
+                if a > rows.len - i { return false; }
+                var last: i64 = -1;
+                for row in rows[i..(i + a)] {
+                    if row.flags != 0 || row.c != 0 || row.d != 0 { return false; }
+                    if k == regexp_op::SetString {
+                        if row.kind != regexp_op::SetPoint || row.a > 0x10ffff || row.b != 0 { return false; }
+                    } else {
+                        if row.kind != regexp_op::Range || row.a <= last || row.a > row.b || row.b > 0x10ffff { return false; }
+                        last = row.b;
+                    }
+                }
+                strings.push(k == regexp_op::SetString && a != 1);
+                i += a;
+            },
+            regexp_op::SetComplement => { if a != 0 || strings.len == 0 || strings[strings.len - 1] { return false; } },
+            regexp_op::SetUnion, regexp_op::SetSubtract, regexp_op::SetIntersect => {
+                if a != 0 || strings.len < 2 { return false; }
+                let right = strings.pop(); let left = strings.pop();
+                strings.push(if k == regexp_op::SetUnion { left || right } else if k == regexp_op::SetIntersect { left && right } else { left });
+            },
+            _ => { return false; },
+        }
+    }
+    return strings.len == 1;
+}
 // The regexp_op_flag:: bits an op kind may carry.
 fn op_flags(kind: i64) -> i64 {
     return match kind {
-        regexp_op::Char, regexp_op::Backreference => regexp_op_flag::IgnoreCase,
+        regexp_op::Char, regexp_op::Backreference, regexp_op::Set => regexp_op_flag::IgnoreCase,
         regexp_op::Dot => regexp_op_flag::DotAll,
         regexp_op::Class => regexp_op_flag::IgnoreCase | regexp_op_flag::Inverted,
         regexp_op::Assert => regexp_op_flag::IgnoreCase | regexp_op_flag::Multiline,
@@ -92,6 +135,7 @@ fn pattern_valid(p: Pattern, ops: const PatternOp[:], units: const u16[:]) -> bo
     let n: i64 = p.instructions; let members: i64 = p.members; let captures: i64 = p.captures; let repeats: i64 = p.repeats;
     if n == 0 || captures == 0 || p.names != captures - 1 || ops.len != n + members + captures - 1 || units.len != p.unit_count || captures > 1048576 || repeats > 1048576 { return false; }
     if ops[n - 1].kind as i64 != regexp_op::Accept { return false; }
+    var set_rows: bool[>..] = [];
     for x, i in ops {
         let raw: i64 = x.kind; let a: i64 = x.a; let b: i64 = x.b; let c: i64 = x.c; let d: i64 = x.d;
         if i < n {
@@ -99,13 +143,19 @@ fn pattern_valid(p: Pattern, ops: const PatternOp[:], units: const u16[:]) -> bo
                 regexp_op::ReverseChar => regexp_op::Char,
                 regexp_op::ReverseDot => regexp_op::Dot,
                 regexp_op::ReverseClass => regexp_op::Class,
+                regexp_op::ReverseSet => regexp_op::Set,
                 regexp_op::ReverseBackreference => regexp_op::Backreference,
                 regexp_op::ReverseEnd => regexp_op::End,
                 _ => raw,
             };
-            if kind > regexp_op::Accept || x.flags & ~op_flags(kind) != 0 { return false; }
+            if kind > regexp_op::Accept && kind != regexp_op::Set || x.flags & ~op_flags(kind) != 0 { return false; }
             let ok = match kind {
                 regexp_op::Char => a <= 1114111 && b == 0 && c == 0 && d == 0,
+                regexp_op::Set => {
+                    if p.flags & regexp_flag::UnicodeSets == 0 || a < n || b == 0 || b > n + members - a || c != 0 || d != 0 { return false; }
+                    if set_rows.len == 0 { set_rows.resize(members, false); }
+                    valid_set(ops[a..(a + b)], set_rows[(a - n)..(a + b - n)])
+                },
                 regexp_op::Class, regexp_op::Backreference => {
                     var fits = a >= n && b <= n + members - a && c == 0 && d == 0 && (kind == regexp_op::Class || b > 0);
                     if fits { for m in ops[a..(a + b)] { let mk: i64 = m.kind; if (if kind == regexp_op::Class { mk != regexp_op::Range && mk != regexp_op::Escape } else { mk != regexp_op::Capture }) { fits = false; } } }
@@ -122,6 +172,7 @@ fn pattern_valid(p: Pattern, ops: const PatternOp[:], units: const u16[:]) -> bo
             };
             if !ok { return false; }
         } else if i < n + members {
+            if set_rows.len != 0 && set_rows[i - n] { continue; }
             if x.flags != 0 || c != 0 || d != 0 { return false; }
             let ok = match raw {
                 regexp_op::Range => a <= b && b <= 1114111,

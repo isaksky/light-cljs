@@ -29,6 +29,7 @@ recursive fn emit_atom(p: Parser&, t: Term, reverse: bool) {
     match t.kind {
         Char => { instruction(p, if reverse { regexp_op::ReverseChar } else { regexp_op::Char }, t.a, 0, 0, 0, t.flags); },
         Class => { instruction(p, if reverse { regexp_op::ReverseClass } else { regexp_op::Class }, t.a, t.b, 0, 0, t.flags); },
+        Set => { instruction(p, if reverse { regexp_op::ReverseSet } else { regexp_op::Set }, t.a, t.b, 0, 0, t.flags); },
         Assert => { instruction(p, regexp_op::Assert, t.a, 0, 0, 0, t.flags); },
         Dot => { instruction(p, if reverse { regexp_op::ReverseDot } else { regexp_op::Dot }, 0, 0, 0, 0, t.flags); },
         Backreference => { reference(p, t, reverse); },
@@ -83,7 +84,7 @@ recursive fn emit_branches(p: Parser&, first: i64, reverse: bool) {
 }
 fn write_op(out: js::Output&, op: Op, instructions: i64) {
     let a = match op.kind {
-        regexp_op::Class, regexp_op::Backreference, regexp_op::ReverseClass, regexp_op::ReverseBackreference => op.a + instructions,
+        regexp_op::Class, regexp_op::Backreference, regexp_op::ReverseClass, regexp_op::ReverseBackreference, regexp_op::Set, regexp_op::ReverseSet => op.a + instructions,
         _ => op.a,
     };
     for v in [op.kind | (op.flags << 8), a, op.b, op.c, op.d] { out.pattern_ops.push(v as u32); }

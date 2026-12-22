@@ -5,9 +5,11 @@
  :regenerate "bb crates/big-boy-pants-js/scripts/regenerate.bb",
  :source-sha256
  {"crates/big-boy-pants-js/src/export_schema.goose"
-  "f1101f67c677353c0460e0c171695957159233ae4d925e567565c9efd65173b3",
+  "9e2fc3459662da1e61db66071839f838ae93b713c6a1f4dc2825f0b012431cf2",
   "crates/big-boy-pants-js/src/js_identifiers.goose"
   "88b360d45b4fe87fc58e3dfdb6c0119a2e3ebd967b74c43d2b1cad1cb40e9fac",
+  "crates/big-boy-pants-js/src/regexp_emoji.goose"
+  "00d551db856ed98a4ea045e408fb9e9fc7d431d37973c3f6ad6adcc482277c2e",
   "crates/big-boy-pants-js/src/regexp_folds.goose"
   "89c7941213efefafaa17fb5a66086fa906e698f95bf19e938dda56ed4ec13745",
   "crates/big-boy-pants-js/src/regexp_properties.goose"
