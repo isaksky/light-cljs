@@ -16,7 +16,7 @@ light-cljs release --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [F
 light-cljs watch --entry NAMESPACE --source-paths DIR [...] --out-dir DIR [WATCH_FLAGS]
 light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]
 
-# Running code (embedded V8 engine)
+# Running code (bundled JavaScript engine)
 light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]
 light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
 light-cljs [OPTIONS] FILE [ARG ...]
@@ -157,7 +157,7 @@ light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 808
 
 ---
 
-## Script evaluation and REPL (embedded V8)
+## Script evaluation and REPL
 
 ```sh
 light-cljs -e '(/ 1 2)'
@@ -176,10 +176,10 @@ printf '(+ 20\n 22)\n(* *1 2)\n' | light-cljs repl
 - **Script arguments:** all `light-cljs` options must come before the input (`-e`, `-m`, `FILE`, `-`). Once the input has been seen, every remaining argument becomes a string of `*command-line-args*` (dropping only the first `--`): `light-cljs run.cljs --verbose` passes `["--verbose"]`, `light-cljs -e '(vec *command-line-args*)' --print-length 3` passes `["--print-length" "3"]` without setting `--print-length`, and `light-cljs -e '(vec *command-line-args*)' a -- --b` passes `["a" "--b"]`.
 - **`repl`** preserves definitions, namespaces, and `*1`/`*2`/`*3`/`*e`, supports multiline input, recovers from reader and language errors, and prints prompts to stderr.
 - **Namespaces:** when `light-cljs.edn` is found walking up from the current directory and `--source-paths` is not given, its `:source-paths` (and `:deps`, if enabled) are used (resolved against the file's directory); an invalid `light-cljs.edn` fails with an error naming the file. Passing `--source-paths DIR` replaces `:source-paths` and skips reading `light-cljs.edn`. Passing `--deps`, `--deps-file PATH`, `--deps-alias ALIAS`, or `--no-deps` before the input controls `deps.edn` resolution (resolved against `light-cljs.edn`'s directory when configured, or the current directory otherwise). Lookup follows the standard source resolution rules (runtime half `.lcljs` preferred over `.cljs`, paired with `.cljc` loaded first as the compile-time half when present, or `.cljc` alone as the whole namespace; `.clj` files are rejected; `.lcljs` and `.cljc` files select the first matching `:lcljs`, `:cljs`, or `:default` reader-conditional branch in source order). The script's own directory is not added implicitly.
-- **Resource & print limits:** `--memory-limit`, `--stack-limit`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. The V8 heap requires at least 16 MiB (`16777216` bytes) at startup. Neither a script nor a `repl` form has a deadline, and nothing counts its macro expansions: it runs to its end, to its heap limit, or until you interrupt it. Scripts (`-e`, `-m`, `FILE`, `-`) have no output limit by default and a 4 GiB heap limit. `repl` keeps a 64 MiB heap and a 1 MiB output limit per form. The removed flags `--timeout-ms`, `--poll-budget`, `--macro-expansions` and `--macro-nodes` are errors that say the limit was removed.
+- **Resource & print limits:** `--memory-limit`, `--stack-limit`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. In V8 builds, the heap requires at least 16 MiB (`16777216` bytes) at startup. Neither a script nor a `repl` form has a deadline, and nothing counts its macro expansions: it runs to its end, to its heap limit, or until you interrupt it. Scripts (`-e`, `-m`, `FILE`, `-`) have no output limit by default and a 4 GiB heap limit. `repl` keeps a 64 MiB heap and a 1 MiB output limit per form. The removed flags `--timeout-ms`, `--poll-budget`, `--macro-expansions` and `--macro-nodes` are errors that say the limit was removed.
 - **`--warnings`** prints undeclared Vars and arity conflicts to stderr instead of rejecting the form, allowing `(require 'app.view :reload)` when a file references a Var defined later.
 - **`--elide-asserts`** strips `assert` and `fn` `:pre`/`:post` checks in scripts and `repl` too.
-- **`--engine`** accepts only `v8` (legacy `--engine quickjs` reports that QuickJS was removed).
+- **`--engine`** checks the engine compiled into the executable. The default accepts `bbp` or `big-boy-pants-js`. A `--no-default-features --features v8-macros` build accepts `v8`. Use `light-cljs --stats -e '(+ 1 2)'` to report the active engine, elapsed time and peak memory on stderr.
 
 See [docs/evaluation.md](evaluation.md#script-and-repl-commands) for details.
 
@@ -187,7 +187,7 @@ See [docs/evaluation.md](evaluation.md#script-and-repl-commands) for details.
 
 ## Running `cljs.test` suites (`light-cljs test`)
 
-`light-cljs test` discovers the test namespaces of the source roots, compiles a runner for them, and runs it in an embedded V8 isolate. No runner namespace, Node, or JVM is needed:
+`light-cljs test` discovers the test namespaces of the source roots, compiles a runner for them, and runs it with the bundled JavaScript engine. No runner namespace, Node, or JVM is needed:
 
 ```sh
 light-cljs test --source-paths src --source-paths test  # every namespace ending in -test
@@ -385,7 +385,7 @@ light-cljs watch --init-fn app.main/start --source-paths examples/dev --out-dir 
 ```
 
 - **`watch [--poll-ms N]`** writes a reloadable dev build and polls sources (default `100` ms). Recompiles changed namespaces incrementally against the live program, adds newly required units, recompiles dependents of modified macro namespaces or `light.build`-read files, recompiles `^:dev/always` namespaces and their dependents on every step, and preserves the previous unit on compile errors. Prints one status line per step to stderr.
-  - Starts from the persistent cache (`.light-cljs/cache` or `--cache-dir DIR`) in a single V8 macro host; with `--no-cache`, writes the startup build before loading the watch session. Only startup reads or writes the cache; deleting the cache directory leaves a running watch intact.
+  - Starts from the persistent cache (`.light-cljs/cache` or `--cache-dir DIR`) in a single macro host; with `--no-cache`, writes the startup build before loading the watch session. Only startup reads or writes the cache; deleting the cache directory leaves a running watch intact.
   - Accepts `--cache-blocker NS` (repeatable) and `--macro-memory-limit N`. A step has no deadline: a macro that never returns holds the watch until you stop it. Macros see stub JS packages.
 - **`--serve PORT [--serve-host HOST] [--reload-dependents]`** serves the build at `http://127.0.0.1:PORT/` (default fallback console page at `/` if no `index.html` exists), serves source-mapped files, and pushes reload events over SSE. `client.js` runs `^:dev/before-load` and `^:dev/after-load` hooks, preserves `defonce` state, skips `^:dev/once` namespaces on reload, displays an error/warning overlay with locations, catches up late connections, and reconnects across restarts. `--reload-dependents` reloads all downstream namespaces (shadow-cljs `:full` strategy). Note: connected pages execute pushed code, so bind non-loopback hosts only on trusted networks.
 - **`cljs-repl [ID] --connect HOST:PORT`** connects a terminal REPL to a running dev server without reading `light-cljs.edn`: compiles forms in the watch's program, evaluates them in the most recently connected browser or Node runtime, maps runtime stack traces to source locations, preserves `*1`/`*2`/`*3`/`*e`, and returns non-finite values as numbered references (`;; ref 1` on stderr) inspectable with `(light.dev/ref 1)` and `(light.dev/inspect 1)`. With no `ID`, binds to the watch's only build (requiring an `ID` if the watch runs several builds).
@@ -473,7 +473,7 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
   - `memory.queued-ir.peak-bytes` / `-units` — estimated peak analyzed deferred-unit IR queued waiting to merge.
   - `memory.live.artifacts`, `memory.live.engines`, `memory.live.engine-handles`, `memory.live.bridge-payloads` — live counts at report time (all `0` after `compile`/`release` drops its macro host; also readable via `light_cljs::compile_stats::live_counts`). In `watch --stats`, each step prints a `live ... value-roots=N` line after a full GC of session engines.
 - **`cache.*` counters:** `cache.hits`, `cache.misses` (broken down by `cache.miss.KIND`), `cache.bypasses` (by `cache.bypass.REASON`), bytes read/written, validation/decode/write timings, `cache.output.reused` / `cache.output.stored`, and a `[cache-misses-and-bypasses]` table (up to 20 rows).
-- **`pool.*` counters (with `--jobs`):** worker count, workers with V8 engines, engine-less units analyzed, pool time/utilization, jobs, claims, steals, parks, peak queue depth, and lock contention.
+- **`pool.*` counters (with `--jobs`):** worker count, workers with JavaScript engines, engine-less units analyzed, pool time/utilization, jobs, claims, steals, parks, peak queue depth, and lock contention.
 - **`--stats-file PATH`** (implies `--stats`) writes the exclusive trace as TSV (`stage`, `namespace`, `unit`, `execute`, `read` rows) for `benchmarks/concurrency/dag.bb` ([docs/compiler-concurrency.md](compiler-concurrency.md)).
 
 ---

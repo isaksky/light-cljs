@@ -441,8 +441,11 @@ pub(crate) fn record_bbp(mut bytes: &[u8]) -> Result<(), &'static str> {
             .split_at_checked(units.checked_mul(2).ok_or(BAD)?)
             .ok_or(BAD)?;
         log(|| {
-            name.chunks_exact(2)
-                .map(|u| u16::from_le_bytes([u[0], u[1]]))
+            name.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect()
         });
         bytes = remaining;

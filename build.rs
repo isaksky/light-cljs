@@ -362,7 +362,7 @@ fn build_bbp() -> Option<[u8; 32]> {
     let version = std::process::Command::new(&goose)
         .arg("version")
         .output()
-        .expect("BBP requires the Goose compiler on PATH or GOOSE pointing to it");
+        .expect("BBP requires the Goose compiler on PATH or in GOOSE. Run bb crates/big-boy-pants-js/scripts/build-goose.bb and add target/bbp-tools/bin to PATH");
     assert!(version.status.success(), "goose version failed");
     fingerprint.bytes(&version.stdout).bytes(&version.stderr);
     fingerprint.flag(link_bbp());

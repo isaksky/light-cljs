@@ -1548,7 +1548,7 @@ impl MacroHost {
         {
             if data_reader {
                 return Err(crate::evaluator::EvalError(
-                    "compiler data readers require a V8 build of light-cljs".into(),
+                    "compiler data readers require a native JavaScript engine".into(),
                 ));
             }
             Ok(std::rc::Rc::new(self.new_evaluator()?))
@@ -1742,9 +1742,9 @@ impl MacroHost {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Run compiler macros in `host`'s engine instead of the built-in V8
-    /// engine (used by the browser playground and Scittle runner;
-    /// docs/browser-macros.md). Compiler data readers still require a V8 build.
+    /// Run compiler macros in `host`'s engine instead of the built-in
+    /// JavaScript engine (used by the browser playground and Scittle runner;
+    /// docs/browser-macros.md). Compiler data readers require a native engine.
     pub fn set_script_host(&mut self, host: std::rc::Rc<dyn crate::host_evaluator::ScriptHost>) {
         self.engine.script_host = Some(host);
     }

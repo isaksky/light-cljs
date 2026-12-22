@@ -2,10 +2,12 @@
 name = "light-cljs"
 version = "0.1.0"
 edition = "2024"
-description = "ClojureScript-to-JavaScript compiler and V8 runner written in Rust"
+description = "ClojureScript compiler with a built-in JavaScript engine written in Goose"
 authors = ["Isak Sky"]
 repository = "https://github.com/isaksky/light-cljs"
 readme = "README.md"
+# Archived benchmark logs include names that Cargo cannot package.
+exclude = ["/benchmarks/results/", "/crates/big-boy-pants-js/evidence/**", "!/crates/big-boy-pants-js/evidence/generated-200k-manifest.edn"]
 # MIT for original work; files adapted from ClojureScript and SCI stay EPL-1.0.
 # See LICENSE, epl-v10.html and THIRD_PARTY_NOTICES.md.
 license = "MIT AND EPL-1.0"
@@ -39,14 +41,15 @@ v8 = { version = "=152.2.0", optional = true }
 cc = "=1.7.0"
 
 [features]
-default = ["v8-macros"]
+default = ["bbp-macros"]
+# Native builds compile the Goose engine in crates/big-boy-pants-js.
 bbp-macros = ["goose-macros"]
 goose-macros = []
 # Test-only scheduler perturbation in optimized builds of large projects.
 # Ordinary release builds omit it; no engine or production default changes.
 scheduling-stress = []
-# Use V8 for clean compilations, interactive sessions and the public Evaluator.
-# WebAssembly embeds no engine (light-cljs-357).
+# Select V8 explicitly for a comparison build. It takes precedence if
+# both features are enabled. WebAssembly embeds no engine.
 v8-macros = ["dep:v8"]
 # Benchmark-only allocation instrumentation, absent from normal timing runs.
 count-allocations = []

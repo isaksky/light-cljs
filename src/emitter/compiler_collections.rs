@@ -19,11 +19,15 @@ impl Emitter<'_, '_> {
             match &self.program.exprs[id.0].kind {
                 ExprKind::Do(items) => id = *items.last()?,
                 ExprKind::Let { body, .. } | ExprKind::LetFn { body, .. } => id = *body,
-                ExprKind::Fn { methods, .. } if !self.program.macro_functions.contains(&id) => break methods,
+                ExprKind::Fn { methods, .. } if !self.program.macro_functions.contains(&id) => {
+                    break methods;
+                }
                 _ => return None,
             }
         };
-        let [method] = methods.as_slice() else { return None };
+        let [method] = methods.as_slice() else {
+            return None;
+        };
         if !(1..=2).contains(&method.params.len())
             || method.rest.is_some()
             || method.asynchronous
@@ -58,14 +62,21 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn numeric_values(&self, params: &[LocalId], mut todo: Vec<ExprId>) -> Option<Vec<&'static str>> {
+    fn numeric_values(
+        &self,
+        params: &[LocalId],
+        mut todo: Vec<ExprId>,
+    ) -> Option<Vec<&'static str>> {
         let mut dependencies = Vec::new();
         // A small proof budget also bounds work on deeply nested forms.
         for _ in 0..64 {
-            let Some(id) = todo.pop() else { return Some(dependencies) };
+            let Some(id) = todo.pop() else {
+                return Some(dependencies);
+            };
             match &self.program.exprs[id.0].kind {
                 ExprKind::Number(_) => {}
-                ExprKind::Local(id) if params.contains(id) && !self.program.field_bindings.contains_key(id) => {}
+                ExprKind::Local(id)
+                    if params.contains(id) && !self.program.field_bindings.contains_key(id) => {}
                 ExprKind::Do(items) if items.len() == 1 => todo.push(items[0]),
                 ExprKind::Call { callee, args } => {
                     let ExprKind::CoreFn(op) = self.program.exprs[callee.0].kind else {
@@ -73,7 +84,10 @@ impl Emitter<'_, '_> {
                     };
                     match op {
                         CoreFnId::Inc | CoreFnId::Dec | CoreFnId::Identity if args.len() == 1 => {}
-                        CoreFnId::Add | CoreFnId::Multiply | CoreFnId::Subtract | CoreFnId::Divide
+                        CoreFnId::Add
+                        | CoreFnId::Multiply
+                        | CoreFnId::Subtract
+                        | CoreFnId::Divide
                             if (1..=2).contains(&args.len()) => {}
                         CoreFnId::Mod if args.len() == 2 => {}
                         _ => return None,
@@ -127,7 +141,9 @@ impl Emitter<'_, '_> {
                 return false;
             };
             match self.compiler_callee(*callee) {
-                Some(CoreFnId::MapSeq | CoreFnId::Filter) if args.len() == 2 && stages.len() < 32 => {
+                Some(CoreFnId::MapSeq | CoreFnId::Filter)
+                    if args.len() == 2 && stages.len() < 32 =>
+                {
                     stages.push((*callee, args[0]));
                     source = args[1];
                 }
@@ -174,13 +190,15 @@ impl Emitter<'_, '_> {
         bindings: &[(LocalId, ExprId)],
         body: ExprId,
     ) -> Option<(ExprId, RecurTargetId)> {
-        let ExprKind::If { test, yes, no } = self.program.exprs[self.single_expr(body).0].kind else {
+        let ExprKind::If { test, yes, no } = self.program.exprs[self.single_expr(body).0].kind
+        else {
             return None;
         };
         let mut arms = [yes, no].into_iter();
         let (args, exit) = loop {
             let arm = arms.next()?;
-            if let ExprKind::Recur { target: id, args } = &self.program.exprs[self.single_expr(arm).0].kind
+            if let ExprKind::Recur { target: id, args } =
+                &self.program.exprs[self.single_expr(arm).0].kind
                 && *id == target
             {
                 break (args, if arm == yes { no } else { yes });
@@ -200,21 +218,31 @@ impl Emitter<'_, '_> {
         let ExprKind::Call { args: update, .. } = &self.program.exprs[site.0].kind else {
             return None;
         };
-        if update.len() != 3 ||
-            !matches!(self.program.exprs[update[0].0].kind, ExprKind::Local(id) if id == map)
+        if update.len() != 3
+            || !matches!(self.program.exprs[update[0].0].kind, ExprKind::Local(id) if id == map)
         {
             return None;
         }
-        let ExprKind::Call {callee, args: operands} = &self.program.exprs[self.single_expr(test).0].kind else {
+        let ExprKind::Call {
+            callee,
+            args: operands,
+        } = &self.program.exprs[self.single_expr(test).0].kind
+        else {
             return None;
         };
         let comparison = self.compiler_callee(*callee)?;
-        if !matches!(comparison, CoreFnId::Less | CoreFnId::LessEqual | CoreFnId::Greater | CoreFnId::GreaterEqual)
-            || operands.len() != 2
+        if !matches!(
+            comparison,
+            CoreFnId::Less | CoreFnId::LessEqual | CoreFnId::Greater | CoreFnId::GreaterEqual
+        ) || operands.len() != 2
         {
             return None;
         }
-        let inputs: Vec<_> = bindings.iter().map(|&(id, _)| id).filter(|&id| id != map).collect();
+        let inputs: Vec<_> = bindings
+            .iter()
+            .map(|&(id, _)| id)
+            .filter(|&id| id != map)
+            .collect();
         let mut values = args.clone();
         values.swap_remove(index);
         values.extend(&update[1..]);
@@ -229,7 +257,9 @@ impl Emitter<'_, '_> {
         self.local(map);
         self.output.push_str(", [");
         for (i, local) in inputs.into_iter().enumerate() {
-            if i != 0 { self.output.push_str(", "); }
+            if i != 0 {
+                self.output.push_str(", ");
+            }
             self.local(local);
         }
         writeln!(self.output, "], {deps:?});").unwrap();
@@ -250,7 +280,9 @@ impl Emitter<'_, '_> {
         self.value(callee);
         self.output.push(')');
         for id in args {
-            let ExprKind::Call { callee, args } = &self.program.exprs[id.0].kind else { unreachable!() };
+            let ExprKind::Call { callee, args } = &self.program.exprs[id.0].kind else {
+                unreachable!()
+            };
             self.output.push_str(", ");
             self.rt(RuntimeName::export("compiledRange"));
             self.output.push('(');
@@ -261,13 +293,22 @@ impl Emitter<'_, '_> {
         true
     }
 
-    pub(super) fn compiler_collection(&mut self, id: ExprId, callee: ExprId, args: &[ExprId]) -> bool {
+    pub(super) fn compiler_collection(
+        &mut self,
+        id: ExprId,
+        callee: ExprId,
+        args: &[ExprId],
+    ) -> bool {
         match self.compiler_callee(callee) {
             Some(CoreFnId::Reduce) => self.compiled_fold(callee, args),
             Some(CoreFnId::Zipmap) => self.compiled_zipmap(callee, args),
             Some(CoreFnId::Assoc) => {
-                let Some((site, target)) = self.compiler_edit else { return false };
-                if site != id { return false; }
+                let Some((site, target)) = self.compiler_edit else {
+                    return false;
+                };
+                if site != id {
+                    return false;
+                }
                 write!(self.output, "(edit{} || ", target.0).unwrap();
                 self.value(callee);
                 self.output.push_str(").call(null, ");
