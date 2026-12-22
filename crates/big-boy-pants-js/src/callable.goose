@@ -15,7 +15,7 @@ fn same(a: source::Value, b: source::Value) -> bool { return source::same_bits(a
 // Field by field: an enum's unused payload bytes are not part of its value.
 fn same(a: source::Node, b: source::Node) -> bool {
     return a.kind == b.kind && a.function == b.function && a.start == b.start && a.count == b.count && a.keys == b.keys && a.key_count == b.key_count && a.key_capacity == b.key_capacity && a.length == b.length && a.initialized == b.initialized && a.immutable == b.immutable && a.non_extensible == b.non_extensible
-        && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata(), b.metadata()) && a.origin == b.origin && a.location == b.location
+        && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata(), b.metadata())
         && a.shape == b.shape && same(a.proto(), b.proto());
 }
 fn code_prefix(p: const Publication&, bytes: const u8[:], functions: const source::Function[:], constants: const source::Value[:], children: const u32[:], ops: const source::Op[:], units: const u16[:], strings: const source::Str[:], sites: const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:], patterns: const program::Pattern[:], pattern_ops: const program::PatternOp[:], c: snapshot::Control&) -> bool {
@@ -151,7 +151,7 @@ fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, i
             } else {
                 // A cell reference (18) is shareable; an atom was made one
                 // before the publication (source::publish_cells).
-                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto().is_hole() || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) { return fail(c); }
+                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || !source::bare_node(n) || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) { return fail(c); }
                 ids[id] = heap.nodes.len + slots.len; slots.push(id);
             }
         }
@@ -216,7 +216,7 @@ fn encode_cell(heap: const source::Heap&, base: snapshot::Header, root: source::
     // occurrence another call could take for one of its own.
     for id in slots {
         let k = p.image.nodes[id].kind;
-        if k >= node_kind::List && k <= node_kind::Concat || k == node_kind::RegExp { p.image.nodes[id].origin = -1; p.image.nodes[id].location = source::no_row(); }
+        if k >= node_kind::List && k <= node_kind::Concat || k == node_kind::RegExp { p.image.nodes[id] = source::sourced(p.image.nodes[id], -1); }
     }
     installed.clear(); installed.append(slots);
     var bytes: u8[>..] = []; to_bytes([p], bytes);
@@ -280,7 +280,7 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
         // A shareable regex value's program (light-cljs-935), a suffix row.
         if n.kind == node_kind::RegExp { n.function = shifted(n.function, e[24], patterns) as u32; }
         if snapshot::has_values(n.kind) { n.start = heap.values.len as u32; for v in s.values[s.nodes[id].start..(s.nodes[id].start + n.count)] { source::add_values(heap, [relocated(v, ids, expected.ends[15], strings)]); } }
-        if n.location != source::no_row() { n.location += locations as u32; } source::add_nodes(heap, [n]);
+        if n.site_row() != source::no_row() { n.set_site_row(n.site_row() + locations as u32); } source::add_nodes(heap, [n]);
     }
     c.copied_bytes += snapshot::payload_bytes(s); return relocated(s.bindings[0].value, ids, expected.ends[15], strings);
 }

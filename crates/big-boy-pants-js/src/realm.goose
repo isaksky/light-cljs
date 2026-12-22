@@ -1363,7 +1363,7 @@ fn realm_valid(nodes: const Node[:], values: const Value[:], accessors: const Pa
     // properties or provenance, insertion-ordered.
     for k in node_kind::List..(node_kind::Set + 1) {
         let n .= nodes[empty_form_row(k)];
-        if n.kind != k || n.count != 0 || n.length != map_order::Insertion || !n.metadata().is_undefined() || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.initialized || n.origin != -1 || n.location != no_row() { return false; }
+        if n.kind != k || n.count != 0 || n.length != map_order::Insertion || !n.metadata().is_undefined() || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.initialized || n.form_origin() != -1 || n.site_row() != no_row() { return false; }
     }
     return true;
 }
