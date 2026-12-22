@@ -756,9 +756,10 @@ fn clear_indexes(heap: Heap&) {
     heap.pattern_cache.clear(); heap.pattern_chars.clear();
 }
 // Derived lookup state for long-lived unmetered applications only. The
-// shape parent chain is immutable. Entries cache row numbers, never values.
+// shape parent chain is immutable. Cache the field position and attributes,
+// never the stored value. count is one-based, with zero for an absent key.
 // Compaction and worker resets invalidate them before any row can move.
-struct ShapeSite { key: i64 = -1, shape: u32 = 0, row: u32 = 0 }
+struct ShapeSite { key: i64 = -1, shape: u32 = 0, count: u32 = 0, attrs: u8 = 0 }
 let shape_sites = 8192;
 inline fn shape_index(s: i64, w: i64) -> i64 {
     let mix = s * 1619 + w * 997;
@@ -1987,14 +1988,15 @@ checkfree fn shape_find(heap: Heap&, s: i64, k: Value) -> i64, u8 {
     if index >= 0 && index < heap.shape_sites_cache.len && heap.fault == Fault.None {
         let hit = heap.shape_sites_cache[index];
         if hit.shape == s && hit.key == w {
-            if hit.row == 0 { return -1, 0; }
-            let e .= shape_row(heap, hit.row);
-            return e.count - 1, e.attrs;
+            return (hit.count as i64) - 1, hit.attrs;
         }
         while at != 0 && key_word(shape_row(heap, at).key) != w { at = shape_row(heap, at).parent; }
-        heap.shape_sites_cache[index] = ShapeSite { key: w, shape: s as u32, row: at as u32 };
-        if at == 0 { return -1, 0; }
+        if at == 0 {
+            heap.shape_sites_cache[index] = ShapeSite { key: w, shape: s as u32 };
+            return -1, 0;
+        }
         let e .= shape_row(heap, at);
+        heap.shape_sites_cache[index] = ShapeSite { key: w, shape: s as u32, count: e.count, attrs: e.attrs };
         return e.count - 1, e.attrs;
     }
     while at != 0 {

@@ -1393,6 +1393,46 @@ mod engine_tests {
     }
 
     #[test]
+    fn environment_import_publishes_nested_collections_after_snapshotting() {
+        use crate::compiler_data::{DataBuilder, Name};
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let c = DataBuilder;
+        let key = c.keyword(Name::new(None, "values"));
+        let child = c.vector(&[c.integer(7), c.integer(9)]).unwrap();
+        // Distinct enclosing rows require a second import. The nested vector
+        // must still name the slot installed by the first completed import.
+        let environment = |n| {
+            c.map(&[(
+                key.clone(),
+                c.vector(&[child.clone(), c.integer(n)]).unwrap(),
+            )])
+            .unwrap()
+        };
+        let limits = ConversionLimits::default();
+        let a = evaluator
+            .import_environment(&environment(1), limits)
+            .unwrap();
+        let b = evaluator
+            .import_environment(&environment(2), limits)
+            .unwrap();
+        let compare = evaluator
+            .evaluate_js(
+                r#"(a, b) => {
+            const get = env => rt.core.get(env, rt.core.keyword(null, "values"));
+            const x = get(a), y = get(b);
+            return [x !== y, rt.core.nth(x, 0) === rt.core.nth(y, 0),
+                    rt.core.nth(x, 1), rt.core.nth(y, 1)].join();
+        }"#,
+            )
+            .unwrap();
+        let result = evaluator.call(compare, &[a, b]).unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "true,true,1,2");
+        for value in [a, b, compare, result] {
+            evaluator.release(value).unwrap();
+        }
+    }
+
+    #[test]
     fn reused_environment_children_still_count_against_node_and_depth_limits() {
         use crate::compiler_data::{DataBuilder, Name};
         let c = DataBuilder;

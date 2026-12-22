@@ -99,15 +99,20 @@ fn plan_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool
     return true;
 }
 
-fn initialize_fields(owner: Job&, callee: Value, proto: Value, base: i64, id: i64) -> bool {
-    let job .= owner_ref(owner); let h .= job.heap;
-    if h.initializers.len == 0 { return false; }
-    let site .= h.initializers[id & (initializer_sites - 1)];
+fn ready_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool {
     // A change to an unrelated dictionary can invalidate the absence
     // check. Re-read the chain once instead of disabling a hot site.
     if site.function != id || site.shape != 0 && !same_layout(h, site, proto) {
         if !plan_initializer(h, site, id, proto) { return false; }
     } else if site.shape == 0 { return false; }
+    return true;
+}
+
+fn initialize_fields(owner: Job&, callee: Value, proto: Value, base: i64, id: i64) -> bool {
+    let job .= owner_ref(owner); let h .= job.heap;
+    if h.initializers.len == 0 { return false; }
+    let site .= h.initializers[id & (initializer_sites - 1)];
+    if !ready_initializer(h, site, id, proto) { return false; }
     if site.initializer >= 0 {
         let fn_value = trace_cell(h, slot(h, node(h, callee.id()).start + site.initializer));
         if !fn_value.is_object() || node(h, fn_value.id()).kind != node_kind::Closure { return false; }
@@ -125,22 +130,46 @@ fn initialize_fields(owner: Job&, callee: Value, proto: Value, base: i64, id: i6
         brand = h.intrinsic_keys.brand_id;
     }
     if h.fault != Fault.None { return false; }
+    let result = initialized_object(h, site, proto, job.operands[(base + 1)..], brand);
+    if result.is_hole() || h.fault != Fault.None { return false; }
+    job.operands.resize(base + 1);
+    job.operands[base] = result;
+    return true;
+}
+
+// The descriptor decoder constructs the very same stamped cells as the
+// interpreter. Use a checked, materialized constructor plan for both. A
+// cold, edited or effectful prototype falls back to real JS construction.
+fn stamped_cell(h: Heap&, callee: Value, args: const Value[:]) -> Value {
+    if h.initializers.len == 0 || !callee.is_object() || node(h, callee.id()).kind != node_kind::Closure { return Value.Empty; }
+    let id = node(h, callee.id()).function;
+    let code .= h.code; let f .= code.functions[id];
+    if !f.strict || f.kind != constructor::Ordinary || f.generator || f.asynchronous ||
+        f.count < 6 || f.count > 44 || id < code.cold.len && code.cold[id] != 0 { return Value.Empty; }
+    let p = find_own(h, callee.id(), h.intrinsic_keys.prototype_name);
+    if !p.found || !p.value.is_object() { return Value.Empty; }
+    let site .= h.initializers[id & (initializer_sites - 1)];
+    if !ready_initializer(h, site, id, p.value) || site.stamp < 0 || site.initializer >= 0 { return Value.Empty; }
+    let stamp = trace_cell(h, slot(h, node(h, callee.id()).start + site.stamp));
+    if !stamp.is_object() || stamp.id() >= h.intrinsics.len || h.intrinsics[stamp.id()] != Intrinsic.Stamp ||
+        !can_stamp(h) || h.fault != Fault.None { return Value.Empty; }
+    return initialized_object(h, site, p.value, args, h.intrinsic_keys.brand_id);
+}
+
+fn initialized_object(h: Heap&, site: const Initializer&, proto: Value, args: const Value[:], brand: Value) -> Value {
+    let id = site.function;
     let count = site.fields.len;
     var items: Value[8] = [Value.Undefined; 8];
     for input, i in site.fields {
         items[i] = match input {
-            Argument a => if base + 1 + a.i < job.operands.len { job.operands[base + 1 + a.i] } else { Value.Undefined },
+            Argument a => arg(args, a.i),
             Constant k => h.constants[h.code.functions[id].constants + k.i],
         };
     }
     let tail = max(0, count - inline_slots());
-    if !nodes_fit(h, 1) || !values_fit(h, tail) { return false; }
+    if !nodes_fit(h, 1) || !values_fit(h, tail) { return Value.Empty; }
     var start: i64 = 0;
-    if tail > 0 { start = add_values(h, items[inline_slots()..count]); if start < 0 { return false; } }
-    let result = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: count as u32, key_capacity: tail as u32,
+    if tail > 0 { start = add_values(h, items[inline_slots()..count]); if start < 0 { return Value.Empty; } }
+    return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: count as u32, key_capacity: tail as u32,
          metadata: brand, shape: site.shape, proto: proto, slots: [items[0], items[1]] });
-    if h.fault != Fault.None { return false; }
-    job.operands.resize(base + 1);
-    job.operands[base] = result;
-    return true;
 }

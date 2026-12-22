@@ -4,10 +4,14 @@ import .compiler_intrinsics;
 import .compiler_hash;
 import .descriptor_export;
 import .realm;
+import .construct_cache;
+import .regexp_object;
 
 namespace source;
 
 struct VectorKeys {
+    indexed:        Value = Value.Empty, flat_set: Value = Value.Empty, array_map: Value = Value.Empty, hash_map: Value = Value.Empty,
+    view_rest:      Value = Value.Empty, sub: Value = Value.Empty, shift: Value = Value.Empty, root: Value = Value.Empty,
     vector_seq:     Value = Value.Empty, view_next: Value = Value.Empty, hash_method: Value = Value.Empty,
     hash_test:      Value = Value.Empty, hash_path: Value = Value.Empty, map_hash: Value = Value.Empty,
     named_hash:     Value = Value.Empty, vector_hash: Value = Value.Empty, set_hash: Value = Value.Empty,
@@ -19,6 +23,8 @@ struct VectorKeys {
 }
 fn vector_keys(h: Heap&, t: Value) -> VectorKeys {
     return VectorKeys {
+        indexed:      key_named(h, "indexed"), flat_set: key_named(h, "set"), array_map: key_named(h, "array-map"), hash_map: key_named(h, "hash-map"),
+        view_rest:    binding(h, t, "viewRest"), sub: key_named(h, "sub$LKEY"), shift: key_named(h, "shift$LKEY"), root: key_named(h, "root$LKEY"),
         vector_seq:   binding(h, t, "vectorSeq"), view_next: binding(h, t, "viewNext"),
         hash_method:  binding(h, t, "hashKey"), hash_test: binding(h, t, "hashTest"),
         hash_path:    binding(h, t, "hashPath"), map_hash: binding(h, t, "mapHash"),
@@ -132,4 +138,60 @@ fn vector_items_hash(job: Job&, value: Value) -> Value {
         hash = hash * 31 + (to_uint32(result.num()) as u32);
     }
     return number(signed32(mix_collection_hash(hash, n)));
+}
+
+// A non-full tail appends at most 32 values. new Array(length + 1)
+// and the element assignments must be ordinary. A source getter, inherited
+// index, subvector, or changed constructor resumes the canonical JS loop.
+fn append_vector(job: Job&, args: const Value[:]) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
+    let v = arg(args, 0);
+    if !v.is_object() || node(h, v.id()).kind != node_kind::Object { return Value.Empty; }
+    let sub = data_slot(h, v, p.sub);
+    if sub.is_hole() || truthy(h, sub) { return Value.Empty; }
+    let count = number_index(data_slot(h, v, k.count));
+    if count < 0 || count >= 2147483647 || count != 0 && (count & 31) == 0 { return Value.Empty; }
+    let shift = data_slot(h, v, p.shift); let root = data_slot(h, v, p.root);
+    let tail = data_slot(h, v, k.descriptors.tail);
+    if shift.is_hole() || root.is_hole() || !tail.is_object() || node(h, tail.id()).kind != node_kind::Array ||
+        node(h, tail.id()).initialized || node(h, tail.id()).length != (count & 31) || !clean_indices(h) ||
+        lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) { return Value.Empty; }
+    let n = count & 31;
+    if !nodes_fit(h, 2) || !values_fit(h, n + 5) { return Value.Empty; }
+    var items: Value[32] = [Value.Undefined; 32];
+    for i in n {
+        items[i] = dense_slot(h, tail, i);
+        if items[i].is_hole() { return Value.Empty; }
+    }
+    items[n] = arg(args, 1);
+    let result = new_array(h, items[..(n + 1)]);
+    return stamped_cell(h, k.imports.vector, [arg(args, 2), number(count + 1), shift, root, result, Value.Null]);
+}
+
+// These methods were read from the actual receiver after extension demand.
+// Keep aliasing of caller-owned arrays and the live view kind. A chunked
+// tail or a view whose next step invokes a method stays in JS.
+fn vector_view(h: Heap&, v: Value, method: Value) -> Value {
+    let k .= h.intrinsic_keys; let p .= k.vectors; let c .= k.cells;
+    if method == p.vector_seq {
+        let count = number_index(data_slot(h, v, k.count));
+        if count == 0 { return Value.Null; }
+        if count < 0 || count > 32 { return Value.Empty; }
+        let a = data_slot(h, v, k.descriptors.tail);
+        let caller = data_slot(h, v, p.caller);
+        if !a.is_object() || node(h, a.id()).kind != node_kind::Array || caller.is_hole() { return Value.Empty; }
+        let indexed = if truthy(h, caller) { boolean(true) } else { number(2) };
+        return stamped_cell(h, c.indexed_seq, [a, number(0), indexed, p.indexed]);
+    }
+    if method != p.view_next && method != p.view_rest { return Value.Empty; }
+    let arr = data_slot(h, v, k.array); let kind = data_slot(h, v, c.view);
+    if !arr.is_object() || node(h, arr.id()).kind != node_kind::Array || !kind.is_string() { return Value.Empty; }
+    if !same_text(h, kind, p.indexed) && (method == p.view_rest || !same_text(h, kind, p.flat_set) &&
+          !same_text(h, kind, p.hash_map) && !same_text(h, kind, p.array_map)) { return Value.Empty; }
+    let i = number_index(data_slot(h, v, c.i));
+    if i < 0 { return Value.Empty; }
+    if i + 1 >= node(h, arr.id()).length { return if method == p.view_next { Value.Null } else { k.sequences.empty }; }
+    let indexed = data_slot(h, v, c.indexed);
+    if indexed.is_hole() { return Value.Empty; }
+    return stamped_cell(h, c.indexed_seq, [arr, number(i + 1), indexed, kind]);
 }

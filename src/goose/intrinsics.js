@@ -16,7 +16,7 @@
   function bbpReadyRoot() { return undefined; }
   function bbpDemanded() { return false; }
   const bbpIntrinsics = {
-    bbpReadyRoot, bbpDemanded, typeNames, registry: null, demandHost: null,
+    bbpReadyRoot, bbpDemanded, typeNames, registry: null, demandHost: null, rootProxy: null,
     bbpReduceChunk, chunkItem, chunkClass, consClass, fieldComparisons,
     ArrayChunkCell, ChunkedConsCell, arrayChunkCountSlot, arrayChunkNth2Slot, arrayChunkDropFirstSlot,
     chunkFirstMethod: consClass.cljs$core$ISeq$_first$arity$1$LKEY,
@@ -24,6 +24,7 @@
     chunkNextMethod: consClass.cljs$core$INext$_next$arity$1$LKEY,
     sumStep: fixedFn2(add), differenceStep: fixedFn2(subtract),
     productStep: fixedFn2(multiply), quotientStep: fixedFn2(divide),
+    ListCell, EmptyListCell, SymbolCell, VectorCell, vectorConj, generatedNames,
     bbpEncode, bbpDecode, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
     stamp, stamped, witness, stampBrand, add: stampBrand.add, has: stampBrand.has,
     parent: Object.getPrototypeOf(stampBrand), instancePrototype: stampBrand.prototype,
@@ -44,6 +45,7 @@
     mapHash, namedHash, vectorHash, setHash, IndexedSeqValue,
     vectorSeq: PersistentVectorValue.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY,
     viewNext: IndexedSeqValue.prototype.cljs$core$INext$_next$arity$1$LKEY,
+    viewRest: IndexedSeqValue.prototype.cljs$core$ISeq$_rest$arity$1$LKEY,
     hashChars, hashNamed, hashInt, mixCollectionHash, hashNodeFind,
     implementsHook: protocolHooks.implements, satisfiesHook: protocolHooks.satisfies, protocolSentinel,
     IndexedSeqCell, indexedClass: IndexedSeqCell.prototype,

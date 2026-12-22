@@ -10,13 +10,12 @@
   // roots, :test units and bundles materialize lazily on first lookup instead of
   // being replayed eagerly on every registration or worker isolate.
   const rootService = typeof globalThis.__lightRootService === 'function' ? globalThis.__lightRootService : null;
-  let catalogCursor = 0;
   const nameSynced = new Map(), extSynced = new Map(), bundleByOrder = new Map();
   const extendedProtocols = new Set();
   // Temporary per-namespace overlay window on a worker isolate (Stage C):
   // when active, lookups see registrations up to `overlayCursor` without
   // polluting persistent `catalogCursor` / `nameSynced` / `extSynced`.
-  let overlayMode = false, overlayPrefix = 0, overlayPrefixBundles = 0, overlayCursor = 0, overlayBundles = 0;
+  let overlayPrefix = 0, overlayPrefixBundles = 0, overlayCursor = 0, overlayBundles = 0;
   let overlaySavedFrontier = null;
   const overlayNameSynced = new Map(), overlayExtSynced = new Map(), overlayAddedProtocols = [];
   let demandInstalled = false;
@@ -33,33 +32,35 @@
   // it ran in, and only (frame, unit) pairs new since that unit's last read
   // go to Rust, in one call. An entry Rust makes inside __lightCompileUnit
   // may run in a unit's frame, so the caller's notes wait for its own check.
-  let reads = null, readEpoch = 0, readService = null;
+  let readService = null;
+  // Both lookup paths observe the same cursor, overlay and read tracking.
+  const view = {catalogCursor: 0, overlayMode: false, reads: null, readEpoch: 0};
   const readMarks = [], readFrames = [];
   // This state belongs to one registry. Only the statically linked BBP
   // service supplies an accelerator. Positions are checked at every read.
   const rootTables = accelerator && [slots, overlays, installing, nameSynced, readMarks];
   function noteRead(unit) {
-    if (unit >= 0 && readMarks[unit] !== readEpoch) { readMarks[unit] = readEpoch; reads.push(unit); }
+    if (unit >= 0 && readMarks[unit] !== view.readEpoch) { readMarks[unit] = view.readEpoch; view.reads.push(unit); }
   }
-  globalThis.__lightTraceRootReads = () => { readService = globalThis.__lightRootReadService; reads = []; return null; };
+  globalThis.__lightTraceRootReads = () => { readService = globalThis.__lightRootReadService; view.reads = []; return null; };
   globalThis.__lightRootReadsChecked = frame => {
-    if (reads === null || reads.length === 0) return;
+    if (view.reads === null || view.reads.length === 0) return;
     let units = '';
-    for (const unit of reads) {
+    for (const unit of view.reads) {
       if (readFrames[unit] !== frame) { readFrames[unit] = frame; units += (units ? ',' : '') + unit; }
     }
-    reads.length = 0; readEpoch++;
+    view.reads.length = 0; view.readEpoch++;
     if (units) readService(frame + ':' + units);
   };
   const compileService = globalThis.__lightCompileUnit;
   if (typeof compileService === 'function') {
     globalThis.__lightCompileUnit = unit => {
       compiling++;
-      const outer = reads;
-      if (outer !== null) { reads = []; readEpoch++; }
+      const outer = view.reads;
+      if (outer !== null) { view.reads = []; view.readEpoch++; }
       try { return compileService(unit); } finally {
         compiling--;
-        if (outer !== null) { for (const read of reads) outer.push(read); reads = outer; readEpoch++; }
+        if (outer !== null) { for (const read of view.reads) outer.push(read); view.reads = outer; view.readEpoch++; }
       }
     };
   }
@@ -92,7 +93,7 @@
     return index < readyExtensions.length && readyExtensions[index].order <= high;
   }
   function snapshotExtensions() {
-    const saved = [], limit = overlayMode ? overlayBundles : bundleCount;
+    const saved = [], limit = view.overlayMode ? overlayBundles : bundleCount;
     for (let order = 0;;) {
       const bundle = readyExtensions[readyAfter(order)];
       if (!bundle || bundle.order > limit) break;
@@ -135,7 +136,7 @@
   }
 
   function currentNameSynced(name) {
-    if (overlayMode) {
+    if (view.overlayMode) {
       const ov = overlayNameSynced.get(name);
       if (ov !== undefined) return ov;
       return Math.min(nameSynced.get(name) ?? 0, overlayPrefix);
@@ -144,7 +145,7 @@
   }
 
   function advanceNameSynced(name, pos) {
-    if (overlayMode) {
+    if (view.overlayMode) {
       if (pos > (overlayNameSynced.get(name) ?? 0)) overlayNameSynced.set(name, pos);
       const clamped = Math.min(pos, overlayPrefix);
       if (clamped > (nameSynced.get(name) ?? 0)) nameSynced.set(name, clamped);
@@ -154,7 +155,7 @@
   }
 
   function materializeBundle(pos, order, unit, names, indices, location, once, group) {
-    const isOverlayLocal = overlayMode && pos >= overlayPrefix;
+    const isOverlayLocal = view.overlayMode && pos >= overlayPrefix;
     if (!isOverlayLocal) {
       const existing = bundleByOrder.get(order);
       if (existing !== undefined) return existing;
@@ -190,7 +191,7 @@
 
   function ensureName(name, limit = -1) {
     if (rootService === null) return;
-    const curCursor = overlayMode ? overlayCursor : catalogCursor;
+    const curCursor = view.overlayMode ? overlayCursor : view.catalogCursor;
     const prev = currentNameSynced(name);
     if (limit >= 0) {
       if (prev >= limit) return;
@@ -224,13 +225,13 @@
 
   function ensureProtocol(protocol) {
     if (rootService === null) return;
-    const curCursor = overlayMode ? overlayCursor : catalogCursor;
-    const prev = overlayMode
+    const curCursor = view.overlayMode ? overlayCursor : view.catalogCursor;
+    const prev = view.overlayMode
       ? (overlayExtSynced.get(protocol) ?? Math.min(extSynced.get(protocol) ?? 0, overlayPrefix))
       : (extSynced.get(protocol) ?? 0);
     if (prev >= curCursor) return;
     const raw = rootService('p\u0000' + protocol + '\u0000' + prev + '\u0000' + curCursor);
-    if (overlayMode) {
+    if (view.overlayMode) {
       overlayExtSynced.set(protocol, curCursor);
       if (overlayPrefix > (extSynced.get(protocol) ?? 0)) extSynced.set(protocol, overlayPrefix);
     } else {
@@ -277,8 +278,8 @@
           .sort((left, right) => left.bundle.order - right.bundle.order)
       : extensions.get(protocol) ?? [];
     for (const {bundle, selector, superseded} of entries) {
-      if (overlayMode && !bundle.overlay && bundle.order > overlayPrefixBundles) continue;
-      const effSuperseded = superseded && !(overlayMode && superseded > overlayPrefixBundles) ? superseded : 0;
+      if (view.overlayMode && !bundle.overlay && bundle.order > overlayPrefixBundles) continue;
+      const effSuperseded = superseded && !(view.overlayMode && superseded > overlayPrefixBundles) ? superseded : 0;
       if (bundle.order > frontier || effSuperseded && frontier >= effSuperseded) continue;
       if (selector === null || selector === '_' || selector === native || selector === '@' + typeName) forceBundle(bundle);
     }
@@ -306,7 +307,7 @@
     if (newProtocols && newProtocols.length) {
       const tag = newProtocols[0];
       if (tag === '\u0000clear') {
-        overlayMode = false;
+        view.overlayMode = false;
         overlayNameSynced.clear();
         overlayExtSynced.clear();
         for (const p of overlayAddedProtocols) extendedProtocols.delete(p);
@@ -321,9 +322,9 @@
         return;
       }
       if (tag === '\u0000overlay') {
-        const nextPrefix = newProtocols.length > 1 ? Number(newProtocols[1]) : catalogCursor;
+        const nextPrefix = newProtocols.length > 1 ? Number(newProtocols[1]) : view.catalogCursor;
         const nextPrefixBundles = newProtocols.length > 2 ? Number(newProtocols[2]) : bundleCount;
-        if (!overlayMode) {
+        if (!view.overlayMode) {
           const changesView = changesFrontier(nextPrefixBundles);
           const saved = changesView ? snapshotExtensions() : null;
           overlaySavedFrontier = {previous: frontier, saved};
@@ -331,7 +332,7 @@
         }
         overlayPrefix = nextPrefix;
         overlayPrefixBundles = nextPrefixBundles;
-        overlayMode = true;
+        view.overlayMode = true;
         overlayCursor = nextCursor;
         overlayBundles = nextBundles;
         if (nextBundles > frontier && frontiers.length === 0) {
@@ -351,7 +352,7 @@
         return;
       }
     }
-    if (nextCursor > catalogCursor) catalogCursor = nextCursor;
+    if (nextCursor > view.catalogCursor) view.catalogCursor = nextCursor;
     if (nextBundles > bundleCount) {
       bundleCount = nextBundles;
       invalidateDemands();
@@ -372,8 +373,8 @@
     return slot;
   }
   function force(name) {
-    if (accelerator && !overlayMode) {
-      const ready = accelerator.bbpReadyRoot(rootTables, name, catalogCursor, reads, readEpoch);
+    if (accelerator && !view.overlayMode) {
+      const ready = accelerator.bbpReadyRoot(rootTables, name, view.catalogCursor, view.reads, view.readEpoch);
       if (ready !== undefined) return ready.value;
     }
     if (overlays.has(name)) return overlays.get(name);
@@ -382,10 +383,10 @@
     // Reading an already materialized, ordinary Var is the common case.
     // Check the same catalog frontier as ensureName. A bundle still needs
     // the declaration frontier and once may have a previous definition.
-    if (rootService === null || !overlayMode && (nameSynced.get(name) ?? 0) >= catalogCursor) {
+    if (rootService === null || !view.overlayMode && (nameSynced.get(name) ?? 0) >= view.catalogCursor) {
       const slot = slots.get(name);
       if (slot && slot.unit !== null && !slot.bundle && !slot.oncePrevious && slot.state === 'ready') {
-        if (reads !== null && slot.unit >= 0 && readMarks[slot.unit] !== readEpoch) noteRead(slot.unit);
+        if (view.reads !== null && slot.unit >= 0 && readMarks[slot.unit] !== view.readEpoch) noteRead(slot.unit);
         return slot.value;
       }
     }
@@ -393,7 +394,7 @@
   }
   function forceSlot(name, slot) {
     if (!slot || slot.unit === null) throw new Error((slot?.location ? slot.location + ': ' : '') + 'unavailable definition: ' + name);
-    if (reads !== null) noteRead(slot.unit);
+    if (view.reads !== null) noteRead(slot.unit);
     if (slot.bundle) {
       const bundle = slot.bundle;
       // Earlier products in the same executing group are already installed.
@@ -447,7 +448,7 @@
     return bundle.products.has(name) || definitionAvailable(name, bundle.previous.get(name));
   }
   function forceBundle(bundle) {
-    if (reads !== null) noteRead(bundle.unit);
+    if (view.reads !== null) noteRead(bundle.unit);
     if (bundle.state === 'ready') return;
     if (bundle.state === 'failed') throw bundle.error;
     if (bundle.state === 'initializing') throw new Error('bundle initialization cycle: ' + [...path, bundle.name].join(' -> '));
@@ -482,7 +483,7 @@
       else {
         ensureName(name);
         slots.set(name, {unit: -1, state: 'ready', value});
-        if (rootService !== null) advanceNameSynced(name, catalogCursor);
+        if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
       }
       return true;
     }
@@ -496,7 +497,7 @@
     if (once && names.length && names.every(name => slots.has(name) && slots.get(name).unit !== null)) return;
     for (const name of names) {
       slots.set(name, {unit: -1, bundle});
-      if (rootService !== null) advanceNameSynced(name, catalogCursor);
+      if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
     }
     for (const [protocol, selector, identity] of indices) {
       if (rootService !== null) ensureProtocol(protocol);
@@ -528,7 +529,7 @@
       const bundle = readyExtensions[readyAfter(order)];
       if (!bundle) break;
       order = bundle.order;
-      if (bundle.order <= frontier && !(overlayMode && !bundle.overlay && bundle.order > overlayPrefixBundles)) {
+      if (bundle.order <= frontier && !(view.overlayMode && !bundle.overlay && bundle.order > overlayPrefixBundles)) {
         __lightRuntimeForCompiler.applyDeclarationPatches(bundle.patches, true);
       }
     }
@@ -543,7 +544,7 @@
     if (saved) __lightRuntimeForCompiler.restoreDeclarationPatches(saved);
     return null;
   };
-  globalThis.__lightCompilerRoots = new Proxy(Object.create(null), {
+  const rootHandler = {
     get(_, name) { return force(name); },
     set(_, name, value) {
       if (overlays.has(name)) overlays.set(name, value);
@@ -553,12 +554,16 @@
         if (owner?.group && owner.names.includes(name)) owner.products.set(name, value);
         else {
           slots.set(name, {unit: -1, state: 'ready', value});
-          if (rootService !== null) advanceNameSynced(name, catalogCursor);
+          if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
         }
       }
       return true;
     }
-  });
+  };
+  const rootGet = rootHandler.get;
+  const roots = new Proxy(Object.create(null), rootHandler);
+  if (accelerator) accelerator.rootProxy = [roots, rootGet, rootTables, view];
+  globalThis.__lightCompilerRoots = roots;
   globalThis.__lightHasCompilerRoot = name => {
     if (overlays.has(name)) return true;
     ensureName(name);
@@ -588,11 +593,11 @@
   globalThis.__lightRegisterUnit = (name, unit, once, location, test) => {
     ensureName(name);
     applyRoot(name, unit, once, location, test, bundleCount);
-    if (rootService !== null) advanceNameSynced(name, catalogCursor);
+    if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
   };
   globalThis.__lightUnbindCompilerRoot = name => {
     slots.delete(name);
-    if (rootService !== null) advanceNameSynced(name, catalogCursor);
+    if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
   };
   globalThis.__lightStashCompilerRoots = names => {
     const frame = new Map();
@@ -602,7 +607,7 @@
         frame.set(name, slots.get(name));
         slots.delete(name);
       }
-      if (rootService !== null) advanceNameSynced(name, catalogCursor);
+      if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
     }
     stashStack.push(frame);
   };
@@ -679,7 +684,7 @@
     if (initialize === null) {
       if (!old) {
         slots.set(name, {unit: null, state: 'pending'});
-        if (rootService !== null) advanceNameSynced(name, catalogCursor);
+        if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
       }
       return undefined;
     }
@@ -687,7 +692,7 @@
     if (overlays.has(name)) overlays.set(name, value);
     else {
       slots.set(name, {unit: -1, state: 'ready', value});
-      if (rootService !== null) advanceNameSynced(name, catalogCursor);
+      if (rootService !== null) advanceNameSynced(name, view.catalogCursor);
     }
     return value;
   };
