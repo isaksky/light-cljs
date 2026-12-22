@@ -60,17 +60,18 @@ Each session caches up to eight pages. Generated code contains no JS values
 or heap addresses.
 
 [The JIT](src/jit.goose) handles arithmetic, comparisons, conditional
-assignments, bitwise operations and integer remainder. For bitwise loops
-it can keep integers in registers across iterations. The planner checks
-that each intermediate sum fits exactly in a JavaScript number, and the
-entry guard checks the current inputs, including the sign of zero.
+assignments, bitwise operations and integer remainder. It can keep loop
+counters, array indices and sums in integer registers across iterations.
+The planner checks that each intermediate sum fits exactly in a
+JavaScript number. The entry guard checks current inputs, including the
+sign of zero. When a sum outgrows the planned range, the next batch
+continues in floating point.
 
 Application sessions can also inline some JS calls, numeric property
-updates and indexed reads of dense numeric arrays. Each activation copies up to 16,384 numbers into
-its private input buffer. It reloads them even when reusing a compiled
-loop. A hole, nonnumeric item or larger input keeps the loop in the
-interpreter. For an index that increases or decreases by one, the JIT can
-keep an integer copy after checking its starting value.
+updates and indexed reads of dense numeric arrays. Each activation
+copies up to 16,384 numbers into its private input buffer. It reloads
+them even when reusing a compiled loop. A hole, nonnumeric item or
+larger input keeps the loop in the interpreter.
 
 A failed guard leaves the last complete iteration intact. The interpreter
 resumes at the loop header, including when a number exceeds a native
@@ -157,6 +158,10 @@ bb crates/big-boy-pants-js/scripts/conformance.bb --check
 The [generated project](../../benchmarks/generated-project/) measures
 full compilations. [compare-eval.bb](../../benchmarks/compare-eval.bb) times
 a fresh CLI for each expression, including compilation, startup and shutdown.
+Pass `--jit` for five ClojureScript loops of ten million iterations each or
+`--all` to include them alongside the ordinary and larger expressions. Each
+invocation checks its answer. Separate runs measure compiler and worker
+peak memory.
 
 The [implementation history](docs/implementation-history.md) and
 [earlier measurements](evidence/) describe previous versions, including the

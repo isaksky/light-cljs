@@ -30,6 +30,10 @@
     "let s=4200000000;
      for(let i=0;i<6200;i++) s=(s-1234567890)>>>0;
      return s===3510803472 ? 1 : 0;" 1]
+   ["widening sum"
+    "let i=0, s=562949952421312;
+     for (; !(i>=15000); i++) s+=i;
+     return i===15000 && s===562950064913812 ? 1 : 0;" 1]
    ["fractional induction"
     "let s=0;
      for(let i=-4000.5;i<4410.5;i++) s=(s^i)|0;
