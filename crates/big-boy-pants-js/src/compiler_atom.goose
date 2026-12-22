@@ -7,11 +7,12 @@ import .compiler_chunks;
 namespace source;
 
 struct AtomKeys {
-    array_map:     Value = Value.Empty, map_proto: Value = Value.Empty, empty_map: Value = Value.Empty,
-    loadable:      Value = Value.Empty, hooks: Value = Value.Empty, is_loadable: Value = Value.Empty,
-    atom_proto:    Value = Value.Empty, key: Value = Value.Empty, method: Value = Value.Empty,
-    builtin_fn:    Value = Value.Empty, meta: Value = Value.Empty, validator: Value = Value.Empty,
-    instance_test: Value = Value.Empty, builtin: Value = Value.Empty, slot: Value = Value.Empty,
+    array_map:     Value    = Value.Empty, map_proto: Value = Value.Empty, empty_map: Value = Value.Empty,
+    loadable:      Value    = Value.Empty, hooks: Value = Value.Empty, is_loadable: Value = Value.Empty,
+    atom_proto:    Value    = Value.Empty, key: Value = Value.Empty, method: Value = Value.Empty,
+    builtin_fn:    Value    = Value.Empty, meta: Value = Value.Empty, validator: Value = Value.Empty,
+    instance_test: Value    = Value.Empty, builtin: Value = Value.Empty, slot: Value = Value.Empty,
+    update:        Value[3] = [Value.Empty; 3],
 }
 fn atom_keys(h: Heap&, t: Value) -> AtomKeys {
     return AtomKeys {
@@ -23,6 +24,7 @@ fn atom_keys(h: Heap&, t: Value) -> AtomKeys {
         meta:          key_named(h, "meta"), validator: key_named(h, "validator"),
         instance_test: key_named(h, "isLoadable"), builtin: key_named(h, "builtin"),
         slot:          key_named(h, "cljs$core$IDeref$_deref$arity$1$LKEY"),
+        update:        [binding(h, t, "swap0"), binding(h, t, "swap1"), binding(h, t, "swap2")],
     };
 }
 
@@ -68,4 +70,21 @@ fn deref_atom(job: Job&, v: Value) -> Value {
         !data_slot(h, object(object_prototype_row()), a.slot).is_undefined() { return Value.Empty; }
     let state = find_own(h, v.id(), k.cells.atom_state);
     return if state.found && !state.value.is_accessor() { state.value } else { Value.Empty };
+}
+
+// The fixed arities of swap allocate a rest array just to spread it.
+// Keep a real JS continuation so effects, throws, recursion, suspension,
+// and validation after the callback all follow the ordinary VM path.
+fn forward_swap(job: Job&, first: i64, base: i64) -> bool {
+    let argc = job.operands.len - first;
+    if argc < 2 || argc > 4 { return false; }
+    let h .= job.heap;
+    let target = h.intrinsic_keys.atoms.update[argc - 2];
+    let v = job.operands[first]; let f = job.operands[first + 1];
+    if !target.is_object() || node(h, target.id()).kind != node_kind::Closure ||
+        runtime_value(h, Intrinsic.IsAtomCell, v) != boolean(true) ||
+        !builtin_slot(h, data_slot(h, f, h.intrinsic_keys.call_key), Builtin.FunctionPrototypeCall) ||
+        !plain_spread(h, true) || h.fault != Fault.None { return false; }
+    if enter_closure(job, target, Value.Undefined, job.operands[first..], false, base) { job.operands.resize(base); }
+    return true;
 }

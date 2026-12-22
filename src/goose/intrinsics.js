@@ -37,7 +37,12 @@
     lookupKey: methodKeys[30], exampleType, record2: recordSlots[0][2], record3: recordSlots[1][2],
     arrayMap2: PersistentArrayMapValue.prototype.cljs$core$ILookup$_lookup$arity$2$LKEY,
     arrayMap3: PersistentArrayMapValue.prototype.cljs$core$ILookup$_lookup$arity$3$LKEY,
-    bbpDefaultAtom, derefProtocol, Loadable, kindHooks, isLoadable: kindHooks.isLoadable,
+    bbpDefaultAtom, deref, derefProtocol, swap, Loadable, kindHooks, isLoadable: kindHooks.isLoadable,
+    // Enter only after validating the atom, .call and spread in Goose.
+    // The callback may change validation or watches before resetAtom.
+    swap0: (v, fn) => resetAtom(v, fn.call(null, v.state), false),
+    swap1: (v, fn, x) => resetAtom(v, fn.call(null, v.state, x), false),
+    swap2: (v, fn, x, y) => resetAtom(v, fn.call(null, v.state, x, y), false),
     atomClass: Atom.prototype, ArrayMapCell, arrayMapClass: ArrayMapCell.prototype,
     emptyArrayMap: new ArrayMapCell(0, []), derefKey: methodKeys[12],
     atomDeref: Atom.prototype.cljs$core$IDeref$_deref$arity$1$LKEY,

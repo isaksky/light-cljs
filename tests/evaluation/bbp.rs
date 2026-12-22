@@ -725,6 +725,39 @@ fn reset_validates_before_replacing_state_and_notifying_watches() {
 }
 
 #[test]
+fn swap_observes_callback_effects_iterator_overrides_and_call_accessors() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, a = c.atom(1), log = [];
+        const update = (x, y = 1, z = 2) => x + y + z;
+        for (let i = 0; i < 30; i++) c.swap(a, update);
+        log.push(c.swap(a, update, 3), c.swap(a, update, 4, 5));
+        log.push(c.swap(a, v => {
+            c.reset(a, 10);
+            c.addWatch(a, "w", (_, self, old, next) => log.push(old + ">" + next));
+            return v + 1;
+        }));
+        try {
+            c.swap(a, () => { throw new Error("stop"); });
+        } catch (e) { log.push(e.message); }
+        c.removeWatch(a, "w");
+        const iter = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function () { return iter.call([7, 8]); };
+        try { c.swap(a, update, 11, 12); } finally { Array.prototype[Symbol.iterator] = iter; }
+        log.push(c.deref(a));
+        Object.defineProperty(update, "call", {
+            get() { log.push("call"); return (self, x) => x - 1; }
+        });
+        log.push(c.swap(a, update));
+        return log.join();
+        "#,
+        "96,105,10>106,106,stop,121,call,120",
+    );
+}
+
+#[test]
 fn vector_reads_truncate_fractional_indices_and_honor_metadata_methods() {
     let evaluator = Evaluator::new(Default::default()).unwrap();
     check(
