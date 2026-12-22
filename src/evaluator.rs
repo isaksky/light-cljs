@@ -1177,6 +1177,51 @@ mod engine_tests {
     }
 
     #[test]
+    fn numeric_view_loops_guard_offsets_aliases_and_length_accessors() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+            function sum(a) {
+                let s = 0;
+                for (let i = 0; i < a.length; ++i) s += a[i];
+                return s;
+            }
+            const a = new Uint16Array(2050);
+            const part = a.subarray(1, 2049);
+            a[0] = 90;
+            a[1] = 13;
+            a[2048] = 29;
+            a[2049] = 91;
+            const first = sum(part);
+            a[1] = 2;
+            const second = sum(part);
+            let reads = 0;
+            Object.defineProperty(part, "length", {get() { reads++; return 1024; }});
+            const short = sum(part);
+            const b = new Float64Array([0.25, -2.5, -0, 4]);
+            let v = 0;
+            for (let i = 0; i < 8192; ++i) v += b[i & 3];
+            const c = new Uint8ClampedArray(2);
+            c[-0] = 2.5;
+            c[1] = 3.5;
+            const value = c[2] = {valueOf(){ reads++; return 5; }};
+            const proto = Object.create(Object.getPrototypeOf(c));
+            Object.defineProperty(proto, 2, {get() { reads++; return 7; }});
+            Object.setPrototypeOf(c, proto);
+            return [first, second, short, reads, v, 1/b[2], c[0], c[1], c[2] === undefined,
+                    reads, typeof value].join(",");
+        }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "42,31,2,1026,3584,-Infinity,2,4,true,1026,object"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn numeric_array_loops_reread_inputs_and_retry_observable_loads() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

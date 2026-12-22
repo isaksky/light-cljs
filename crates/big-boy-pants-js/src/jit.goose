@@ -3,6 +3,7 @@ import os;
 import .vm;
 import .number_text;
 import .source_vm;
+import .buffers;
 import .numeric_loop;
 import .numeric_calls;
 import .jit_plan;
@@ -72,6 +73,11 @@ fn fill_bank(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, 
                 if !value.is_number() { return false; }
                 c.bank[table.offset + i] = value.num();
             }
+        } else if table.op == source::LoopOp.ViewRead {
+            if table.start >= h.nodes.len { return false; }
+            let view .= source::node(h, table.start);
+            if !source::typed(view) || source::big_view(view.function) || source::view_count(view) != table.count { return false; }
+            for i in table.count { c.bank[table.offset + i] = source::view_number(h, view, i); }
         } else {
             if table.start > t.data.len - table.count { return false; }
             for i in table.count {

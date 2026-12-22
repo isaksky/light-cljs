@@ -56,7 +56,7 @@ fn binary_op(op: source::LoopOp) -> bool {
     return match op { Add, Sub, Mul, Div, Rem, Bitwise, Eq, Lt, Le, Gt, Ge, Select => true, _ => false };
 }
 inline fn table_read(op: source::LoopOp) -> bool {
-    return op == source::LoopOp.Element || op == source::LoopOp.Index;
+    return op == source::LoopOp.Element || op == source::LoopOp.Index || op == source::LoopOp.ViewRead;
 }
 fn locate_table(body: Body&, ins: source::LoopIns) -> i64 {
     if ins.b < 0 || ins.bound <= 0 { return -1; }
@@ -83,7 +83,7 @@ fn lifetimes(t: const source::NumericTrace&, a: Allocation&) -> bool {
             if !record_use(a, ins.b, t.regs.len, i) { return false; }
             if ins.op == source::LoopOp.Select && !record_use(a, ins.bound, t.regs.len, i) { return false; }
         } else {
-            match ins.op { Inc, Dec, Neg, Not, Index, Element => {}, _ => { return false; } }
+            match ins.op { Inc, Dec, Neg, Not, Index, Element, ViewRead => {}, _ => { return false; } }
         }
         if ins.out < 0 || ins.out >= t.regs.len || a.defined[ins.out] || a.last[ins.out] >= 0 { return false; }
         a.defined[ins.out] = true;
@@ -188,6 +188,9 @@ fn select_ops(t: const source::NumericTrace&, a: Allocation&, body: Body&) -> bo
             }
         }
         if table_read(ins.op) {
+            // At native entry a view has already been decoded into
+            // the same bank of doubles as a dense array.
+            if ins.op == source::LoopOp.ViewRead { op.op = source::LoopOp.Element; }
             op.offset = locate_table(body, ins);
             if op.offset < 0 { return false; }
             op.selector = ins.bound;
@@ -310,7 +313,7 @@ fn word_path(t: const source::NumericTrace&) -> bool {
     var candidate = false;
     for ins in t.code {
         match ins.op {
-            Bitwise, Add, Sub, Element, Index => { candidate = true; },
+            Bitwise, Add, Sub, Element, Index, ViewRead => { candidate = true; },
             Inc, Dec, Not, Eq, Lt, Le, Gt, Ge, GuardTrue, GuardFalse => {},
             _ => { return false; },
         }
@@ -355,7 +358,7 @@ fn word_ranges(t: const source::NumericTrace&, inputs: WordInput[..128]&) -> boo
     for ins in t.code {
         if is_guard(ins.op) { continue; }
         match ins.op {
-            Bitwise, Element, Index => { bound[ins.out] = entry_bound; },
+            Bitwise, Element, Index, ViewRead => { bound[ins.out] = entry_bound; },
             Add, Sub => {
                 bound[ins.out] = bound[ins.a] + bound[ins.b];
                 if bound[ins.b] <= 1 || bound[ins.a] == sum_bound && bound[ins.b] <= loop_bound { step[ins.out] = ins.a; }

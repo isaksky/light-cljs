@@ -130,20 +130,30 @@ fn write_bytes(h: Heap&, position: i64, count: i64, little: bool, bits: u64) {
 fn binary_read(h: Heap&, t: i64, at: i64, little: bool) -> Value {
     let width = view_width(t);
     let bits = read_bytes(h, at, width, little);
-    if t == element_type::Float64 { return number(bits_f64(bits)); }
-    if t == element_type::Float32 {
-        let raw: u32[1] = [bits as u32]; let x, ok = binary::read_f32le(bytes_of(raw), 0); assert(ok); return number(x);
-    }
     if big_view(t) {
         var x = integer::Int {}; var v = bits;
         for i in 4 { x.d.push((v & 65535) as u16); v >>= 16; }
         if t == element_type::BigInt64 { integer::signed(x); } else { integer::trim(x); }
         return big_write(h, x);
     }
+    return number(unpack_number(t, width, bits));
+}
+// Both the interpreter and traces read the view's bytes through this
+// conversion. A BigInt load allocates and must stay in the interpreter.
+fn unpack_number(t: i64, width: i64, bits: u64) -> f64 {
+    if t == element_type::Float64 { return bits_f64(bits); }
+    if t == element_type::Float32 {
+        let raw: u32[1] = [bits as u32]; let x, ok = binary::read_f32le(bytes_of(raw), 0); assert(ok); return x;
+    }
     let v = bits as i64;
     let sign = t == element_type::Int8 || t == element_type::Int16 || t == element_type::Int32;
     let modulus: i64 = 1 << (8 * width);
-    return number(if sign && v >= modulus / 2 { v - modulus } else { v });
+    return (if sign && v >= modulus / 2 { v - modulus } else { v }) as f64;
+}
+fn view_number(h: const Heap&, n: const Node&, i: i64) -> f64 {
+    let width = view_width(n.function);
+    let at = view_at(h, n, i * width);
+    return unpack_number(n.function, width, read_bytes(h, at, width, true));
 }
 fn binary_bits(h: Heap&, t: i64, v: Value) -> u64 {
     if big_view(t) {

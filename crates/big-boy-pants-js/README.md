@@ -68,10 +68,12 @@ sign of zero. When a sum outgrows the planned range, the next batch
 continues in floating point.
 
 Application sessions can also inline some JS calls, numeric property
-updates and indexed reads of dense numeric arrays. Each activation
-copies up to 16,384 numbers into its private input buffer. It reloads
-them even when reusing a compiled loop. A hole, nonnumeric item or
-larger input keeps the loop in the interpreter.
+updates and indexed reads of dense numeric arrays and numeric typed
+arrays. Each activation copies up to 16,384 numbers into its private
+input buffer. For a typed array it reads from the current byte offset
+and respects the view length. It reloads the values even when reusing
+a compiled loop. A hole, a BigInt view, a nonnumeric item or a larger
+input keeps the loop in the interpreter.
 
 A failed guard leaves the last complete iteration intact. The interpreter
 resumes at the loop header, including when a number exceeds a native

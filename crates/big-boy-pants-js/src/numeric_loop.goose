@@ -2,6 +2,7 @@ import std;
 import math;
 import .source_vm;
 import .numeric_calls;
+import .buffers;
 import .property_cache;
 import .export_schema;
 
@@ -13,7 +14,7 @@ namespace source;
 // ends are eligible. Recording reads the heap but never executes a helper.
 // A guard failure discards the entire unfinished iteration. The VM then
 // resumes at the header, with even the locations of faults unchanged.
-enum LoopOp { Add, Sub, Mul, Div, Rem, Eq, Lt, Le, Gt, Ge, GuardTrue, GuardFalse, Index, Element, Not, Inc, Dec, Neg,
+enum LoopOp { Add, Sub, Mul, Div, Rem, Eq, Lt, Le, Gt, Ge, GuardTrue, GuardFalse, Index, Element, ViewRead, Not, Inc, Dec, Neg,
     Bitwise, NaN, Finite, Integer, SafeInteger, Decimal, ParseDecimal, Select }
 enum LoopType { Number, Bool, Box, Collection, Constant, Arguments }
 struct LoopIns { op: LoopOp, a: i64, b: i64 = 0, out: i64 = 0, bound: i64 = 0 }
@@ -313,6 +314,10 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
                 Select => { regs[op.out] = if regs[op.bound] != 0 { x } else { regs[op.b] }; },
                 GuardTrue => { if x == 0 { return ran, extra; } },
                 GuardFalse => { if x != 0 { return ran, extra; } },
+                ViewRead => {
+                    if !(x >= 0 && x < op.bound) || x != trunc(x) { return ran, extra; }
+                    regs[op.out] = view_number(job.heap, node(job.heap, op.b), x as i64);
+                },
                 Element => {
                     if !(x >= 0 && x < op.bound) || x != trunc(x) { return ran, extra; }
                     let v = slot(job.heap, op.b + (x as i64));
