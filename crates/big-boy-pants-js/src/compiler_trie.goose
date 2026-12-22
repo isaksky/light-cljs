@@ -91,7 +91,7 @@ fn copied_level(h: Heap&, p: const TrieLevel&, shape: u32, edit: Value, item: Va
 fn ordinary_routing_slots(h: Heap&, a: Value) -> bool {
     if !a.is_object() { return false; }
     let n .= node(h, a.id()); let k .= h.intrinsic_keys;
-    return n.kind == node_kind::Array && !n.initialized && n.proto.is_hole() && n.length <= 32 &&
+    return n.kind == node_kind::Array && !n.initialized && n.proto().is_hole() && n.length <= 32 &&
         data_slot(h, a, k.registry.ctor) == object(array_constructor_row()) &&
         builtin_slot(h, data_slot(h, a, k.imports.slice), Builtin.ArrayPrototypeSlice);
 }
@@ -196,7 +196,7 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
         let slots = data_slot(h, current, k.slots);
         if !slots.is_object() { return Value.Empty; }
         let a .= node(h, slots.id());
-        if a.kind != node_kind::Array || a.initialized || !a.proto.is_hole() || a.length > 32 { return Value.Empty; }
+        if a.kind != node_kind::Array || a.initialized || !a.proto().is_hole() || a.length > 32 { return Value.Empty; }
         let index = (bits >> (depth * 5)) & 31;
         let old = dense_slot(h, slots, index);
         if !old.is_hole() { current = old; continue; }

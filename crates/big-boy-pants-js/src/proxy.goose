@@ -280,7 +280,7 @@ fn extensible(heap: Heap&, target: Value) -> bool { return target.is_object() &&
 fn construct_proxy(job: Job&, args: const Value[:]) -> Value {
     let target = arg(args, 0); let handler = arg(args, 1);
     if !target.is_object() || !handler.is_object() { return type_error(job, "Proxy: target and handler must be objects"); }
-    return allocate(job.heap, Node { kind: node_kind::Proxy, value: target, namespace_value: handler, proto: Value.Null });
+    return allocate(job.heap, Node { kind: node_kind::Proxy, value: target, namespace_value: handler, parent_link: NodeLink.Null });
 }
 
 // ---- Descriptors

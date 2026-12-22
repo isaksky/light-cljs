@@ -21,7 +21,8 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 6 stores callbacks and rejection tracking with promise reactions.
 // Version 10 moves compiler source spans to the location table, end 27.
 // Version 11 shares ordinary property slots with the node payload.
-let VERSION: i64 = 11;
+// Version 12 uses narrow links for prototypes and metadata.
+let VERSION: i64 = 12;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -82,7 +83,7 @@ fn map_row<S>(s: const S&, v: source::Value) -> bool { return v.is_object() && v
 fn shared_regexp_layout<S>(s: const S&, n: source::Node) -> bool {
     let t = source::regexp_template_row();
     if n.kind != node_kind::RegExp || !n.immutable || !n.non_extensible || n.initialized || t >= s.nodes.len || n.function >= s.patterns.len { return false; }
-    return n.shape == s.nodes[t].shape && n.key_count == 1 && n.keys == 0 && n.key_capacity == 0 && source::same_bits(n.proto, source::object(source::regexp_prototype_row())) && source::same_bits(n.namespace_value, source::number(0)) && n.metadata.is_undefined() && !source::stateful_pattern(s.patterns[n.function]);
+    return n.shape == s.nodes[t].shape && n.key_count == 1 && n.keys == 0 && n.key_capacity == 0 && source::same_bits(n.proto(), source::object(source::regexp_prototype_row())) && source::same_bits(n.namespace_value, source::number(0)) && n.metadata().is_undefined() && !source::stateful_pattern(s.patterns[n.function]);
 }
 // Whether struct row n (light-cljs-920) has a struct type of as many fields,
 // is immutable unless that type is Mutable, and has an extension map or
@@ -92,8 +93,8 @@ fn struct_row<S>(s: const S&, n: source::Node) -> bool {
     let t = s.nodes[n.value.id()];
     if t.kind != node_kind::StructType || n.count != t.count / 2 || n.immutable == (t.length == type_flavor::Mutable) { return false; }
     let record = t.length == type_flavor::Record;
-    if !n.namespace_value.is_null() && !(record && map_row(s, n.namespace_value)) || !n.metadata.is_undefined() && !(record && map_row(s, n.metadata)) { return false; }
-    return n.proto.is_hole() && n.keys == 0 && n.key_count == 0 && n.key_capacity == 0 && n.shape == 0 && n.function == 0 && n.length == 0 && !n.initialized && !n.non_extensible;
+    if !n.namespace_value.is_null() && !(record && map_row(s, n.namespace_value)) || !n.metadata().is_undefined() && !(record && map_row(s, n.metadata())) { return false; }
+    return n.proto().is_hole() && n.keys == 0 && n.key_count == 0 && n.key_capacity == 0 && n.shape == 0 && n.function == 0 && n.length == 0 && !n.initialized && !n.non_extensible;
 }
 // Whether map or set row n has no routes or a hash-ordered one's
 // (light-cljs-965, source_vm.goose "Routes"): a vector whose run holds an
@@ -127,9 +128,9 @@ fn private_owners<T>(s: const T&, c: Control&, owners: i64, rows: i64) -> bool {
     var owned: u8[>..] = []; owned.resize(s.nodes.len, 0);
     for n in s.nodes {
         if !poll(c) { return false; }
-        if !n.metadata.is_object() || s.nodes[n.metadata.id()].kind != node_kind::PrivateElements { continue; }
-        if owned[n.metadata.id()] != 0 { return reject(c, Error.Link); }
-        owned[n.metadata.id()] = 1;
+        if !n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::PrivateElements { continue; }
+        if owned[n.metadata().id()] != 0 { return reject(c, Error.Link); }
+        owned[n.metadata().id()] = 1;
     }
     return true;
 }
@@ -313,7 +314,7 @@ fn property_model<T>(s: const T&, c: Control&) -> bool {
         var at: i64 = i; path.clear();
         while state[at] == 0 {
             state[at] = 1; path.push(at);
-            let p = s.nodes[at].proto;
+            let p = s.nodes[at].proto();
             if !p.is_object() { break; }
             at = p.id();
             if state[at] == 1 { return reject(c, Error.Link); }
@@ -1231,24 +1232,24 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         // and is immutable unless its type is Mutable; an initializer slot
         // has a state, 0 to 3, its defined flag, its unit and name, and its
         // value as a run of one.
-        if n.kind == node_kind::StructType && (!n.value.is_string() || n.count % 2 != 0 || n.length > type_flavor::Mutable || n.function > n.count / 2 || n.function != 0 && n.length == type_flavor::Mutable || !n.namespace_value.is_null() || !n.metadata.is_undefined() || !n.proto.is_hole() || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::StructType && (!n.value.is_string() || n.count % 2 != 0 || n.length > type_flavor::Mutable || n.function > n.count / 2 || n.function != 0 && n.length == type_flavor::Mutable || !n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.immutable || n.non_extensible) { return reject(c, Error.Link); }
         if n.kind == node_kind::Struct && !struct_row(s, n) { return reject(c, Error.Link); }
-        if n.kind == node_kind::InitializerSlot && (n.length > 3 || n.count != 1 || !n.metadata.is_undefined() || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || !n.proto.is_hole() || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::InitializerSlot && (n.length > 3 || n.count != 1 || !n.metadata().is_undefined() || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || !n.proto().is_hole() || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
         // A reduced marker (light-cljs-918) holds its value and nothing else.
-        if n.kind == node_kind::Reduced && (!n.namespace_value.is_null() || !n.metadata.is_undefined() || !n.proto.is_hole() || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || n.initialized || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Reduced && (!n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || n.initialized || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
         // An object's private elements (light-cljs-889) are records
         // (record_run, key_runs) and nothing else; their one owner is
         // checked with its metadata below.
-        if n.kind == node_kind::PrivateElements && (!n.value.is_undefined() || !n.namespace_value.is_null() || !n.metadata.is_undefined() || !n.proto.is_hole() || n.count != 0 || n.start != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || n.initialized || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::PrivateElements && (!n.value.is_undefined() || !n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.count != 0 || n.start != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || n.initialized || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
         // A symbol row (light-cljs-885) has a description, a string or (not
         // registered) undefined, and nothing else but, registered, a link to
         // the symbol registered before it, an earlier row.
-        if n.kind == node_kind::JsSymbol && (!n.value.is_string() && (n.initialized || !n.value.is_undefined()) || !n.namespace_value.is_null() && (!n.initialized || !registered(s, n.namespace_value) || source::symbol_node(n.namespace_value) >= row) || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || !n.proto.is_hole() || !n.metadata.is_undefined() || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::JsSymbol && (!n.value.is_string() && (n.initialized || !n.value.is_undefined()) || !n.namespace_value.is_null() && (!n.initialized || !registered(s, n.namespace_value) || source::symbol_node(n.namespace_value) >= row) || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || !n.proto().is_hole() || !n.metadata().is_undefined() || n.non_extensible) { return reject(c, Error.Link); }
         if n.kind == node_kind::JsSymbol && n.initialized { registrations += 1; }
         // A proxy (light-cljs-845, proxy.goose) holds an object target, an
         // earlier row, and an object handler, and nothing else but its
         // revoked flag (`initialized`, light-cljs-891).
-        if n.kind == node_kind::Proxy && (!n.value.is_object() || n.value.id() >= row || !n.namespace_value.is_object() || n.count != 0 || n.start != 0 || !n.proto.is_null()) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Proxy && (!n.value.is_object() || n.value.id() >= row || !n.namespace_value.is_object() || n.count != 0 || n.start != 0 || !n.proto().is_null()) { return reject(c, Error.Link); }
         // A revoke function (Proxy.revocable, light-cljs-891) names its
         // proxy, an earlier row, until it revokes it (null).
         if n.kind == node_kind::Builtin && source::builtin_code_is(n.function, source::Builtin.ProxyRevoke) && !n.value.is_null() && !(n.value.is_object() && n.value.id() < row && s.nodes[n.value.id()].kind == node_kind::Proxy) { return reject(c, Error.Link); }
@@ -1292,7 +1293,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         let first = local > 0 && n.kind != node_kind::RegExp;
         let second = local > 1 || local > 0 && n.kind == node_kind::RegExp;
         if !(if first { slot_value(s, n.value) } else { value(s, n.value) }) ||
-            !(if second { slot_value(s, n.namespace_value) } else { value(s, n.namespace_value) }) || !value(s, n.metadata) || n.location != source::no_row() && n.location >= s.locations.len || n.origin < -1 || !n.proto.is_hole() && !n.proto.is_null() && (!n.proto.is_object() || !value(s, n.proto)) { return reject(c, Error.Link); }
+            !(if second { slot_value(s, n.namespace_value) } else { value(s, n.namespace_value) }) || !value(s, n.metadata()) || n.location != source::no_row() && n.location >= s.locations.len || n.origin < -1 || !n.proto().is_hole() && !n.proto().is_null() && (!n.proto().is_object() || !value(s, n.proto())) { return reject(c, Error.Link); }
         has_memo = has_memo || shaped(n) && n.key_capacity > 0 || n.kind == node_kind::ArgumentMap && n.count > 0 || n.kind == node_kind::Collection && n.count > 0;
         if !argument_links(s, n, row, c) { return reject(c, Error.Link); }
         // A closure's value is its home object (light-cljs-888), if any.
@@ -1341,8 +1342,8 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         // Metadata is a form's map or, on an object that can hold them, its
         // private elements, a later row no other object names
         // (light-cljs-889, source::private_holder).
-        if !n.metadata.is_undefined() && !n.metadata.is_null() && (!n.metadata.is_object() || s.nodes[n.metadata.id()].kind != node_kind::Map) {
-            if !n.metadata.is_object() || s.nodes[n.metadata.id()].kind != node_kind::PrivateElements || !source::private_holder(n.kind) || n.metadata.id() <= row { return reject(c, Error.Link); }
+        if !n.metadata().is_undefined() && !n.metadata().is_null() && (!n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::Map) {
+            if !n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::PrivateElements || !source::private_holder(n.kind) || n.metadata().id() <= row { return reject(c, Error.Link); }
             owners += 1;
         }
         if n.kind == node_kind::PrivateElements { private_rows += 1; }

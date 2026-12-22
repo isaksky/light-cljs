@@ -58,7 +58,7 @@ fn import_field(h: Heap&, a: Value, i: i64) -> Value {
     let row .= node(h, a.id());
     if row.kind != node_kind::Array || row.initialized { return Value.Empty; }
     if i < row.length { return dense_slot(h, a, i); }
-    return if row.proto.is_hole() { Value.Undefined } else { Value.Empty };
+    return if row.proto().is_hole() { Value.Undefined } else { Value.Empty };
 }
 
 fn expand_descriptor(h: Heap&, stack: i64, top: i64, tag: Value, meta: Value, payload: Value) -> bool {

@@ -2306,7 +2306,7 @@ thread_fn realm_model(bytes: u8[]) {
     // A String object's `length` and indices are exotic own properties: read
     // from its string, listed first, refused to writes, definitions that
     // change them and deletes; its other keys are ordinary.
-    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::text(heap, "ab"), proto: source::object(source::wrapper_prototype_row(1)) });
+    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::text(heap, "ab"), parent_link: source::object_link(source::wrapper_prototype_row(1)) });
     let length = source::own_entry(heap, s, key(heap, "length")); let second = source::own_entry(heap, s, key(heap, "1"));
     assert(length.found && length.attrs == 0 && length.value.num() == 2 && second.found && second.attrs == source::attr_enumerable() && source::key_is(heap, second.value, "b"));
     assert(!source::own_entry(heap, s, key(heap, "2")).found && source::has_property(heap, s, key(heap, "0")) && heap.fault == source::Fault.None);
@@ -2455,7 +2455,7 @@ thread_fn property_model() {
     assert(source::put(heap, c1, source::text(heap, "deep"), source::number(1)) && source::put(heap, c1, source::text(heap, "s"), source::number(1)) && source::put(heap, c2, source::text(heap, "s"), source::number(2)));
     assert(source::get(heap, c3, source::text(heap, "deep")).num() == 1 && source::get(heap, c3, source::text(heap, "s")).num() == 2 && source::has_property(heap, c3, key(heap, "deep")));
     assert(source::get(heap, c3, source::text(heap, "nothing")).is_undefined() && heap.fault == source::Fault.None);
-    assert(!source::set_prototype(heap, c1.id(), c3) && source::node(heap, c1.id()).proto.is_hole());
+    assert(!source::set_prototype(heap, c1.id(), c3) && source::node(heap, c1.id()).proto().is_hole());
     // The chain ends at the realm's Object.prototype (light-cljs-788): its
     // built-in toString is found, and a name it defines but this VM does not
     // implement (a pending property) fails by name; under a null prototype
@@ -2937,7 +2937,7 @@ thread_fn failed_job_isolation(bytes: u8[]) {
     assert(bad.fault == source::Fault.StaleID && !bad.claimed);
     // So does one through a callable proxy (light-cljs-891), before any
     // argument array is made.
-    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: entry, namespace_value: entry, proto: source::Value.Null });
+    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: entry, namespace_value: entry, parent_link: source::NodeLink.Null });
     let rows = heap.nodes.len;
     var proxied = source::Job { heap: heap };
     assert(!source::start(proxied, p, [source::object(heap.nodes.len + 1)]));

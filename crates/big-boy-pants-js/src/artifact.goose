@@ -49,7 +49,7 @@ fn origin(heap: const source::Heap&, base: const snapshot::Snapshot&, imports: c
 fn has_values(n: source::Node) -> bool { return n.kind == node_kind::Closure || n.kind >= node_kind::List && n.kind <= node_kind::Set || n.kind == node_kind::Concat; }
 fn edge_count(n: source::Node) -> i64 { return 3 + (if has_values(n) { n.count } else { 0 }); }
 fn edge<T>(a: const T&, n: source::Node, i: i64) -> source::Value {
-    return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.metadata, _ => a.values[n.start + i - 3] };
+    return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.metadata(), _ => a.values[n.start + i - 3] };
 }
 fn valid_value(a: const Artifact&, v: source::Value) -> bool {
     return match v { Empty, Symbol, BigInt, Accessor => false, String x => snapshot::range(x.s, 1, a.strings.len) && snapshot::range(a.strings[x.s].start, a.strings[x.s].len, a.units.len), Object o => snapshot::range(o.o, 1, a.nodes.len), _ => true };
@@ -60,11 +60,11 @@ fn shape(a: const Artifact&, n: source::Node, base: const snapshot::Snapshot&, c
     // and an arguments object (light-cljs-854) with a mapped parameter's
     // cell and its map (light-cljs-860).
     if n.kind == node_kind::MappedBinding || n.kind == node_kind::ArgumentMap || n.kind == node_kind::Object || n.kind == node_kind::Arguments || n.kind == node_kind::Array || n.kind == node_kind::Closure && (n.key_count != 0 || n.initialized) || n.kind == node_kind::BoundFunction || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) { return reject(c, Error.Mutable); }
-    if n.kind < node_kind::Closure || n.kind > node_kind::Concat || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto.is_hole() { return reject(c, Error.Link); }
+    if n.kind < node_kind::Closure || n.kind > node_kind::Concat || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto().is_hole() { return reject(c, Error.Link); }
     if has_values(n) && !snapshot::range(n.start, n.count, a.values.len) || n.kind == node_kind::Map && n.count % 2 != 0 || (n.kind == node_kind::Map || n.kind == node_kind::Set) && n.length > map_order::Hash || n.kind == node_kind::Concat && n.length > seq_flavor::IntegerRange || n.kind == node_kind::Vector && n.length > vector_flavor::MapEntry || n.kind == node_kind::List && n.length > list_flavor::Cons { return reject(c, Error.Link); }
     if n.kind == node_kind::Closure && (!snapshot::range(n.function, 1, base.functions.len) || n.count != base.functions[n.function].captures) || n.kind == node_kind::Builtin && (n.function > 13 || n.function == 9) { return reject(c, Error.Link); }
-    if !valid_value(a, n.value) || !valid_value(a, n.namespace_value) || !valid_value(a, n.metadata) { return reject(c, Error.Link); }
-    if n.metadata.tag() > value_tag::Null && (!n.metadata.is_object() || a.nodes[n.metadata.id()].kind != node_kind::Map) { return reject(c, Error.Link); }
+    if !valid_value(a, n.value) || !valid_value(a, n.namespace_value) || !valid_value(a, n.metadata()) { return reject(c, Error.Link); }
+    if n.metadata().tag() > value_tag::Null && (!n.metadata().is_object() || a.nodes[n.metadata().id()].kind != node_kind::Map) { return reject(c, Error.Link); }
     if (n.kind == node_kind::Symbol || n.kind == node_kind::Keyword) && (!n.value.is_string() || !n.namespace_value.is_null() && !n.namespace_value.is_string()) || n.kind == node_kind::Scalar && n.value.tag() > value_tag::String { return reject(c, Error.Link); }
     if n.location != source::no_row() && n.location >= a.locations.len || n.origin < -1 { return reject(c, Error.Link); }
     return true;
@@ -175,7 +175,7 @@ fn export_graph(heap: const source::Heap&, base: const snapshot::Snapshot&, impo
         if !poll(c) { break; } let slot = slots[cursor]; var n = source::node(heap, slot);
         // Never read private property graphs; shape() rejects their owners.
         keys.push(origin(heap, base, imports, slot, c));
-        n.value = export_value(heap, n.value, ids, slots, units, strings, c); n.namespace_value = export_value(heap, n.namespace_value, ids, slots, units, strings, c); n.metadata = export_value(heap, n.metadata, ids, slots, units, strings, c);
+        n.value = export_value(heap, n.value, ids, slots, units, strings, c); n.namespace_value = export_value(heap, n.namespace_value, ids, slots, units, strings, c); n.meta_link = source::compact_link(export_value(heap, n.metadata(), ids, slots, units, strings, c));
         if has_values(n) {
             if !snapshot::range(n.start, n.count, heap.values.len) || !poll(c, n.count) { reject(c, Error.Link); break; }
             let old = n.start; n.start = values.len as u32;
@@ -327,7 +327,7 @@ fn import_graph(a: const Artifact&, base: const snapshot::Snapshot&, heap: sourc
     for site in a.locations { var rebased = site; rebased.source += source_start as u32; source::add_location(heap, rebased); }
     for n, i in a.nodes {
         if mapping[i] < heap.nodes.len { continue; } assert(mapping[i] == heap.nodes.len);
-        var out = n; out.value = relocated(n.value, mapping, string_start); out.namespace_value = relocated(n.namespace_value, mapping, string_start); out.metadata = relocated(n.metadata, mapping, string_start);
+        var out = n; out.value = relocated(n.value, mapping, string_start); out.namespace_value = relocated(n.namespace_value, mapping, string_start); out.meta_link = source::compact_link(relocated(n.metadata(), mapping, string_start));
         if has_values(n) { out.start += value_start as u32; } if n.location != source::no_row() { out.location += location_start as u32; } source::add_nodes(heap, [out]);
     }
     imports.signatures.append(signatures); imports.entries.append(added);

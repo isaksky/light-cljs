@@ -360,7 +360,7 @@ fn start_iteration(job: Job&, b: Builtin, args: const Value[:], base: i64) {
     if items.tag() <= value_tag::Null { type_error(job, "cannot convert to object"); return; }
     if b == Builtin.ObjectGroupBy && !is_callable(heap, callback) { type_error(job, "not a function"); return; }
     // groupBy's result has a null prototype (OrdinaryObjectCreate(null)).
-    let result = allocate(heap, if b == Builtin.ObjectGroupBy { Node { kind: node_kind::Object, proto: Value.Null } } else { Node { kind: node_kind::Object } });
+    let result = allocate(heap, if b == Builtin.ObjectGroupBy { Node { kind: node_kind::Object, parent_link: NodeLink.Null } } else { Node { kind: node_kind::Object } });
     if heap.fault != Fault.None { return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     let at = statics_frame(job, b, base, statics_pc::Iterable, Value.Undefined, result);

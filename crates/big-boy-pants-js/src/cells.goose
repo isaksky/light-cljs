@@ -205,7 +205,7 @@ fn form_unshareable(heap: Heap&, roots: const Value[:], atoms: i64[>..]&, functi
         if !v.is_object() || marks[v.id()] { continue; }
         marks[v.id()] = true; let n = node(heap, v.id());
         if !charge(heap) { return "a value past the work limit"; }
-        if n.metadata.is_object() { work.push(n.metadata); }
+        if n.metadata().is_object() { work.push(n.metadata()); }
         if n.kind >= node_kind::List && n.kind <= node_kind::Set || n.kind == node_kind::Concat { for i in n.count { work.push(slot(heap, n.start + i)); } }
         else if n.kind == node_kind::Atom { atoms.push(v.id()); work.push(n.value); }
         else if n.kind == node_kind::Closure || n.kind == node_kind::Builtin || n.kind == node_kind::Delay || n.kind == node_kind::Cell && n.length == cell_flavor::Delay && n.value.is_object() { functions = true; return ""; }
@@ -255,10 +255,10 @@ fn callable_unshareable(heap: Heap&, roots: const Value[:], atoms: i64[>..]&, cl
         // its prototype and shape are the realm's.
         if shared_regexp_node(n) { work.push(n.value); continue; }
         if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Atom && n.kind != node_kind::Cell && n.kind != node_kind::Delay && !source::shared_struct(n) { return "a mutable JavaScript object"; }
-        if n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto.is_hole() { return if n.kind == node_kind::Closure { "a function with properties (a mutable JavaScript object)" } else { "a mutable JavaScript object" }; }
+        if n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto().is_hole() { return if n.kind == node_kind::Closure { "a function with properties (a mutable JavaScript object)" } else { "a mutable JavaScript object" }; }
         if n.kind == node_kind::Atom || n.kind == node_kind::Delay { atoms.push(v.id()); }
         if n.kind == node_kind::Closure { closures.push(v.id()); }
-        work.push(n.value); work.push(n.namespace_value); work.push(n.metadata);
+        work.push(n.value); work.push(n.namespace_value); work.push(n.metadata());
         if snapshot::has_values(n.kind) { for i in n.count { work.push(slot(heap, n.start + i)); } }
     }
     return "";
@@ -409,7 +409,7 @@ fn decode_callable(job: Job&, b: Builtin, f: const cells::Flat&) -> Value {
 fn error_flat(heap: Heap&, rows: const CellRow[:], e: Value) -> cells::Flat, bool {
     if !e.is_object() || node(heap, e.id()).kind != node_kind::Error { return cells::Flat {}, false; }
     let n = node(heap, e.id()); var t: i64 = -1;
-    for i in ERROR_NAMES.len { if n.proto == object(error_prototype_row(i)) { t = i; } }
+    for i in ERROR_NAMES.len { if n.proto() == object(error_prototype_row(i)) { t = i; } }
     if t < 0 { return cells::Flat {}, false; }
     let message, found = own_property(heap, e, key_named(heap, "message"));
     if heap.fault != Fault.None { heap.fault = Fault.None; return cells::Flat {}, false; }
@@ -506,7 +506,7 @@ fn mapped(v: Value, base: i64, prior: const i64[:]) -> Value {
 fn relink(heap: Heap&, base: i64, prior: const i64[:], values: i64, constants: i64) {
     for i in prior.len {
         var n = node(heap, base + i);
-        n.value = mapped(n.value, base, prior); n.namespace_value = mapped(n.namespace_value, base, prior); n.metadata = mapped(n.metadata, base, prior);
+        n.value = mapped(n.value, base, prior); n.namespace_value = mapped(n.namespace_value, base, prior); n.meta_link = compact_link(mapped(n.metadata(), base, prior));
         set_node(heap, base + i, n);
     }
     for k in values..heap.values.len { heap.values[k] = mapped(heap.values[k], base, prior); }
@@ -624,7 +624,7 @@ fn publish_cells(heap: Heap&, root: Value, floor: i64, thunks: bool&, initial: I
         // A struct type or struct, and a shareable regex value with its
         // program (light-cljs-935), go by the callable transport only.
         if n.kind == node_kind::StructType || n.kind == node_kind::Struct || shared_regexp_node(n) { thunks = true; }
-        var edges: Value[>..] = [n.value, n.namespace_value, n.metadata, n.proto];
+        var edges: Value[>..] = [n.value, n.namespace_value, n.metadata(), n.proto()];
         if snapshot::has_values(n.kind) { for i in n.count { edges.push(slot(heap, n.start + i)); } }
         if snapshot::shaped(n) {
             for row in n.keys..(n.keys + overflow(n)) { edges.push(slot(heap, row)); }

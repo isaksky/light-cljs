@@ -214,7 +214,7 @@ fn plain_bytes(v: Value, out: u8[>..]&) { out.append(bytes_of([plain(v)])); }
 fn same_bits(a: Value, b: Value) -> bool { return bytes_of([plain(a)]) == bytes_of([plain(b)]); }
 fn plain_bytes(n: Node, out: u8[>..]&) {
     out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, n.origin, n.location, n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
-    plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata, out); plain_bytes(n.proto, out);
+    plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata(), out); plain_bytes(n.proto(), out);
 }
 let native_code_base::CollectionForEach = -15001;
 let native_code_base::Date = -16001;
@@ -704,7 +704,29 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // array and a closure in shape mode (their `start` and `count` are the
 // elements or the captures), a dictionary array's names among its index
 // records. Other kinds keep no own properties.
-struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, metadata: Value = Value.Undefined, origin: i32 = -1, location: u32 = 4294967295, shape: u32 = 0, proto: Value = Value.Empty }
+// These two edges cannot hold a number, string, accessor, or BigInt.
+// A prototype is implicit, null or an object. Metadata is an optional
+// form map, a private element table or a private name. Keep the variants
+// typed without reserving room for a double on every object.
+enum NodeLink { Empty, Undefined, Null, Object { row: u32 }, Symbol { row: u32 } }
+inline fn object_link(row: i64) -> NodeLink { return NodeLink.Object { row: row as u32 }; }
+inline fn compact_link(v: Value) -> NodeLink {
+    return match v {
+        Empty => NodeLink.Empty, Undefined => NodeLink.Undefined, Null => NodeLink.Null,
+        Object x => NodeLink.Object { row: x.o }, Symbol x => NodeLink.Symbol { row: x.s },
+        _ => { abort("invalid node link"); return NodeLink.Empty; },
+    };
+}
+checkfree inline fn unpack_link(link: NodeLink) -> Value {
+    return match link {
+        Empty => Value.Empty, Undefined => Value.Undefined, Null => Value.Null,
+        Object x => Value.Object { o: x.row }, Symbol x => Value.Symbol { s: x.row },
+    };
+}
+checkfree inline fn proto(n: const Node&) -> Value { return unpack_link(n.parent_link); }
+checkfree inline fn metadata(n: const Node&) -> Value { return unpack_link(n.meta_link); }
+
+struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, meta_link: NodeLink = NodeLink.Undefined, origin: i32 = -1, location: u32 = 4294967295, shape: u32 = 0, parent_link: NodeLink = NodeLink.Empty }
 // Imported forms alone need source spans. The immutable location table
 // shares the source table's lifetime and moves with its owner at publication.
 // JS objects, closures, bindings and arrays reserve just a row reference.
@@ -1787,6 +1809,17 @@ fn element_room(heap: Heap&, o: i64, i: i64) -> bool {
     let count = node(heap, o).count;
     if i < count { return charge(heap); }
     let old = node(heap, o).start;
+    // In an application realm, adjacent literal elements usually arrive
+    // back to back. Extend the current run in place until another owner
+    // appends to the value table. Metered jobs keep their fixed charges.
+    if heap.shape_sites_cache.len == shape_sites && (count == 0 || old + count == heap.values.len) {
+        let extra = i + 1 - count;
+        if !charge(heap, extra) { return false; }
+        let at = add_values(heap, [], extra, hole());
+        if at < 0 { return false; }
+        if count == 0 { node_mut(heap, o).start = at as u32; }
+        node_mut(heap, o).count = (i + 1) as u32; return true;
+    }
     var capacity = max(i + 1, max(count * 2, 4));
     if !values_fit(heap, capacity) { capacity = i + 1; }
     if !values_fit(heap, capacity) { return memory(heap); }
@@ -2120,12 +2153,21 @@ fn append_field(heap: Heap&, o: i64, s: i64, v: Value) -> bool {
     let count: i64 = node(heap, o).key_count;
     let spilled = count - inline_slots(node(heap, o).kind);
     if spilled >= 0 && spilled == node(heap, o).key_capacity {
-        let start = node(heap, o).keys; let capacity = max(4, spilled * 2);
-        if !values_fit(heap, capacity) { return memory(heap); }
-        let at = add_values(heap, run(heap, start, spilled), capacity - spilled);
-        if at < 0 { return false; }
-        for r in start..(start + spilled) { set_slot(heap, r, Value.Undefined); }
-        node_mut(heap, o).keys = at as u32; node_mut(heap, o).key_capacity = capacity as u32;
+        let start = node(heap, o).keys;
+        // A short object literal can grow its last run without a copy.
+        if heap.shape_sites_cache.len == shape_sites && (spilled == 0 || start + spilled == heap.values.len) {
+            let next = add_values(heap, [], 1);
+            if next < 0 { return false; }
+            if spilled == 0 { node_mut(heap, o).keys = next as u32; }
+            node_mut(heap, o).key_capacity = (spilled + 1) as u32;
+        } else {
+            let capacity = max(4, spilled * 2);
+            if !values_fit(heap, capacity) { return memory(heap); }
+            let at = add_values(heap, run(heap, start, spilled), capacity - spilled);
+            if at < 0 { return false; }
+            for r in start..(start + spilled) { set_slot(heap, r, Value.Undefined); }
+            node_mut(heap, o).keys = at as u32; node_mut(heap, o).key_capacity = capacity as u32;
+        }
     }
     node_mut(heap, o).shape = s as u32; node_mut(heap, o).key_count = (count + 1) as u32; set_slot_value(heap, o, count, v);
     return true;
@@ -2384,7 +2426,7 @@ fn materialize_named(heap: Heap&, o: i64, n: Value) -> bool {
     if heap.fault != Fault.None { return false; }
     // An ordinary function's or a class's; otherwise a generator's.
     let kind = constructor_kind(heap, o); let ordinary = kind != constructor::None;
-    let p = allocate(heap, if ordinary { Node { kind: node_kind::Object } } else { Node { kind: node_kind::Object, proto: object(if heap.code.functions[node(heap, o).function].asynchronous { async_generator_row() } else { generator_prototype_row() }) } });
+    let p = allocate(heap, if ordinary { Node { kind: node_kind::Object } } else { Node { kind: node_kind::Object, parent_link: object_link(if heap.code.functions[node(heap, o).function].asynchronous { async_generator_row() } else { generator_prototype_row() }) } });
     if heap.fault != Fault.None || ordinary && !add_own(heap, p.id(), constructor, object(o), attr_writable() | attr_configurable()) { return false; }
     return add_own(heap, o, prototype, p, if kind >= constructor::BaseClass { 0 } else { attr_writable() });
 }
@@ -2555,7 +2597,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
             if key_is(heap, k, "length") { return Value.Undefined, !read_only_length(heap, o) && array_length(heap, object, value); }
             let i = index(heap, k);
             if heap.fault != Fault.None { return Value.Undefined, false; }
-            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible && !node(heap, o).initialized && node(heap, o).proto.is_hole() && clean_indices(heap) { return Value.Undefined, set_element(heap, object, i, value); }
+            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible && !node(heap, o).initialized && node(heap, o).proto().is_hole() && clean_indices(heap) { return Value.Undefined, set_element(heap, object, i, value); }
             // An array a definition or an integrity level changed
             // (array_flag) or made non-extensible (light-cljs-882): its
             // element record or flags decide as an own property does, a
@@ -2577,7 +2619,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
                         write_own(heap, o, own.index, value); return Value.Undefined, true;
                     }
                 }
-                if !node(heap, o).proto.is_hole() || !clean_indices(heap) {
+                if !node(heap, o).proto().is_hole() || !clean_indices(heap) {
                     let decided, f, ok = inherited_assign(heap, o, k);
                     if decided { return f, ok; }
                 }
@@ -2917,7 +2959,7 @@ fn set_prototype(heap: Heap&, o: i64, proto: Value) -> bool {
     store_prototype(heap, o, proto); return true;
 }
 inline fn store_prototype(heap: Heap&, o: i64, proto: Value) {
-    node_mut(heap, o).proto = if heap.global.is_object() && same_bits(kind_prototype(heap, o), proto) { Value.Empty } else { proto };
+    node_mut(heap, o).parent_link = compact_link(if heap.global.is_object() && same_bits(kind_prototype(heap, o), proto) { Value.Empty } else { proto });
 }
 // Why [[SetPrototypeOf]] of node o to another prototype is refused, or
 // refusal::None (also on a fault: the walk charges a work unit a link).
@@ -4723,10 +4765,10 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::Equals => { return boolean(form_equal(heap, a, args[1])); },
         // A JavaScript object's `metadata` is its private elements
         // (light-cljs-889), not metadata.
-        form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata.is_undefined() && !has_private(heap, a) { node(heap, a.id()).metadata } else { nil() }; },
+        form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata().is_undefined() && !has_private(heap, a) { node(heap, a.id()).metadata() } else { nil() }; },
         form_op::WithMeta, form_op::CljWithMeta => {
             if record_value(heap, a) { return record_with_meta(heap, form_value(heap, a), args[1]); }
-            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return Value.Undefined; } var n = node(heap, a.id()); n.metadata = if meta.tag() <= value_tag::Null { Value.Undefined } else { args[1] }; if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } } n.origin = -1; if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
+            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return Value.Undefined; } var n = node(heap, a.id()); n.meta_link = compact_link(if meta.tag() <= value_tag::Null { Value.Undefined } else { args[1] }); if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } } n.origin = -1; if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
         form_op::Value => { return form_value(heap, a); },
         form_op::CljTruth => { let v = form_value(heap, a); return boolean(v.tag() > value_tag::Null && !(v.is_bool() && !v.flag())); },
         form_op::CljSeq, form_op::CljRest, form_op::CljNext => {
@@ -5720,7 +5762,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                 // (rust/src/vm/dispatch.rs, light-cljs-855); NewObjectLiteral an
                 // ordinary one.
                 NewObject n => {
-                    settle(job, ran, used); job.frames[top].pc = pc; let v = allocate(heap, if n.bare { Node { kind: node_kind::Object, proto: Value.Null } } else { Node { kind: node_kind::Object } }); job.operands.push(v);
+                    settle(job, ran, used); job.frames[top].pc = pc; let v = allocate(heap, if n.bare { Node { kind: node_kind::Object, parent_link: NodeLink.Null } } else { Node { kind: node_kind::Object } }); job.operands.push(v);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
@@ -6547,7 +6589,7 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
         // the argument.
         Object => {
             if same_value(heap, nt, f) { value = call_builtin(job, node(heap, f.id()).function, Value.Undefined, job.operands[(base + 1)..]); }
-            else { value = allocate(heap, Node { kind: node_kind::Object, proto: proto }); }
+            else { value = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(proto) }); }
         },
         // The Function constructor's DynamicFunction frame (light-cljs-857;
         // runtime_compile.goose) delivers the function at `base` and applies
@@ -6580,7 +6622,7 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
         _ => { unsupported_step(job, b, "construct"); return; },
     }
     if heap.fault != Fault.None { return; }
-    if proto.is_object() && b != Builtin.ExceptionInfo && b != Builtin.Object && value.is_object() { node_mut(heap, value.id()).proto = proto; }
+    if proto.is_object() && b != Builtin.ExceptionInfo && b != Builtin.Object && value.is_object() { node_mut(heap, value.id()).parent_link = compact_link(proto); }
     job.operands.resize(base); job.operands.push(value);
 }
 // GetPrototypeFromConstructor(nt) for construct: the prototype (Empty, the
@@ -6626,7 +6668,7 @@ fn enter_constructor(job: Job&, f: Value, nt: Value, proto: Value, base: i64) {
             }
         }
     }
-    let o = allocate(heap, Node { kind: node_kind::Object, proto: proto });
+    let o = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(proto) });
     if heap.fault != Fault.None { return; }
     if push_frame(job, f, o, job.operands[(base + 1)..], false, base, nt) { job.operands.resize(base); }
 }
@@ -6708,8 +6750,8 @@ fn init_heritage(job: Job&) {
     let own = find_own(heap, class.id(), k);
     if heap.fault != Fault.None { return; }
     if !own.found || !own.value.is_object() || !writable(job, class.id()) || !writable(job, own.value.id()) { heap.fault = Fault.InvalidState; return; }
-    if parent.is_object() { node_mut(heap, class.id()).proto = parent; }
-    node_mut(heap, own.value.id()).proto = if proto.is_object() { proto } else { Value.Null };
+    if parent.is_object() { node_mut(heap, class.id()).parent_link = compact_link(parent); }
+    node_mut(heap, own.value.id()).parent_link = compact_link(if proto.is_object() { proto } else { Value.Null });
 }
 // GetPrototypeFromConstructor(newTarget) for construct, Empty (the kind's
 // realm default) when it is not an object. Making a closure's lazy
@@ -7389,7 +7431,7 @@ fn declare_lexical(job: Job&, key: Value, cell: Value, mutable: bool) {
     if heap.fault != Fault.None { return; }
     if prior.found { named_error(job, Fault.SyntaxError, "global lexical '", key, "' is already declared"); return; }
     if !job.lexicals.is_object() {
-        let record = allocate(heap, Node { kind: node_kind::Object, initialized: true, proto: Value.Null });
+        let record = allocate(heap, Node { kind: node_kind::Object, initialized: true, parent_link: NodeLink.Null });
         if heap.fault != Fault.None { return; }
         job.lexicals = record;
     }
@@ -7610,9 +7652,9 @@ fn install_foreign(job: Job&, start: i64) {
 fn clean_indices(h: Heap&) -> bool {
     if !h.global.is_object() { return true; }
     let arrays .= node(h, array_prototype_row());
-    if arrays.length != 0 || arrays.proto != object(object_prototype_row()) { return false; }
+    if arrays.length != 0 || arrays.proto() != object(object_prototype_row()) { return false; }
     let obj .= node(h, object_prototype_row());
-    if obj.count != 0 || obj.initialized || !obj.proto.is_null() { return false; }
+    if obj.count != 0 || obj.initialized || !obj.proto().is_null() { return false; }
     if obj.shape != h.clean_object_shape {
         var i = obj.shape;
         while i != 0 {
@@ -7639,7 +7681,7 @@ fn dense_access(job: Job&, value: Value) -> bool {
 // Defining an own array literal element never consults the prototype.
 fn dense(job: Job&, object: Value) -> bool {
     let heap .= job.heap;
-    if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible || node(heap, object.id()).function != 0 || !node(heap, object.id()).proto.is_hole() { return false; }
+    if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible || node(heap, object.id()).function != 0 || !node(heap, object.id()).proto().is_hole() { return false; }
     return !(job.root_receiver.is_object() && object == job.root_receiver);
 }
 // An unprotected ordinary object other than the compiler roots object with

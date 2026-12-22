@@ -244,7 +244,7 @@ fn inline_index(t: NumericTrace&, r: Recorder&, h: const Heap&) -> bool {
 }
 fn inline_array_member(t: NumericTrace&, r: Recorder&, h: const Heap&, value: Value, key: Value) -> bool {
     let row .= node(h, value.id());
-    if !row.proto.is_hole() || row.initialized { return false; }
+    if !row.proto().is_hole() || row.initialized { return false; }
     let name = trace_key(h, key);
     if !name.is_string() { return false; }
     if name == find_key(h, "length") {

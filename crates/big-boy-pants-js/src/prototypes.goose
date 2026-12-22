@@ -176,7 +176,7 @@ fn start_create(job: Job&, args: const Value[:], base: i64) {
     if !valid(heap, proto) || !valid(heap, properties) { return; }
     // Object.prototype is an ordinary object's Empty (prototype).
     let default = heap.global.is_object() && proto.is_object() && proto.id() == object_prototype_row();
-    let o = allocate(heap, Node { kind: node_kind::Object, proto: if default { Value.Empty } else { proto } });
+    let o = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(if default { Value.Empty } else { proto }) });
     if heap.fault != Fault.None { return; }
     if properties.is_undefined() { job.operands.resize(base); job.operands.push(o); return; }
     let forwarded: Value[2] = [o, properties];
