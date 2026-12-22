@@ -108,12 +108,55 @@ fn disarm(job: Job&) {
     job.reclaimable = false; job.heap.slack = Slack {}; job.heap.reclaim = false;
 }
 
-// The pass's scratch, local to one collection. Per table, one entry a row at
-// or above the floor and one more: 1 for a row a root reaches, then (number)
-// the count of reached rows before it, the extra entry their total.
+// Values dominate the temporary relocation maps, especially when sparse
+// arrays or dead closures leave long runs empty. A bit records reachability.
+// Each block later gets the count of live values strictly before it. One
+// extra bit covers a pointer to the end of the table, even on a word boundary.
+struct ValueBlock { live: u64 = 0, before: u32 = 0 }
+inline fn retain_value(blocks: ValueBlock[:], index: i64) -> bool {
+    let word .= blocks[index >> 6];
+    let mask = (1 as u64) << (index & 63);
+    let seen = word.live & mask;
+    word.live |= mask;
+    return seen == 0;
+}
+fn number(blocks: ValueBlock[>..]&) {
+    var before: u32 = 0;
+    for i in blocks.len {
+        blocks[i].before = before;
+        before += popcount(blocks[i].live) as u32;
+    }
+}
+inline fn moved_row(blocks: const ValueBlock[:], floor: i64, r: i64) -> i64 {
+    if r < floor { return r; }
+    let index = r - floor;
+    let word .= blocks[index >> 6];
+    let mask = ((1 as u64) << (index & 63)) - 1;
+    return floor + word.before + popcount(word.live & mask);
+}
+fn slide_values(e: const Evacuation&, rows: Value[>..]&) {
+    let floor = e.floor.values;
+    for r in floor { relink(e, rows[r]); }
+    var dest = floor;
+    for word, i in e.values {
+        var mask = word.live;
+        while mask != 0 {
+            let r = floor + (i << 6) + ctz(mask);
+            if r != dest { rows[dest] = rows[r]; }
+            relink(e, rows[dest]);
+            dest += 1;
+            mask &= mask - 1;
+        }
+    }
+    rows.resize(dest);
+}
+
+// Except for value blocks each table gets an entry per row at or above
+// the floor, plus a sentinel. Each 1 marks a reachable row. After number()
+// each entry counts the preceding live rows and the sentinel holds the total.
 root struct Evacuation {
     floor: Tops      = Tops {},
-    nodes: u32[>..]  = [], values: u32[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
+    nodes: u32[>..]  = [], values: ValueBlock[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
     units: u32[>..]  = [], latin1: u32[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
     work:  i64[>..<] = [], pending: i64[>..<] = [],
     // Mapped parameter cells above the floor (weak links, mark_cells) and
@@ -163,7 +206,7 @@ fn mark_object(e: Evacuation&, row: i64) {
 fn mark_values(e: Evacuation&, heap: const Heap&, start: i64, count: i64) {
     for r in max(start, e.floor.values)..(start + count) {
         let i = r - e.floor.values;
-        if e.values[i] == 0 { e.values[i] = 1; mark(e, heap, slot(heap, r)); }
+        if retain_value(e.values[..], i) { mark(e, heap, slot(heap, r)); }
     }
 }
 fn mark_properties(e: Evacuation&, heap: const Heap&, start: i64, count: i64) {
@@ -209,7 +252,7 @@ fn trace_cont(e: Evacuation&, heap: const Heap&, r: i64) {
 // rewritten or charged; e is the caller's scratch.
 fn reach(e: Evacuation&, heap: const Heap&, v: Value) {
     let lengths = tops(heap);
-    e.nodes.resize(lengths.nodes + 1, 0); e.values.resize(lengths.values + 1, 0); e.properties.resize(lengths.properties + 1, 0);
+    e.nodes.resize(lengths.nodes + 1, 0); e.values.resize(lengths.values / 64 + 1, ValueBlock {}); e.properties.resize(lengths.properties + 1, 0);
     e.strings.resize(lengths.strings + 1, 0); e.units.resize(lengths.units + 1, 0); e.latin1.resize(lengths.latin1 + 1, 0);
     e.accessors.resize(lengths.accessors + 1, 0); e.conts.resize(lengths.conts + 1, 0);
     mark(e, heap, v);
@@ -528,7 +571,7 @@ fn reclaim(job: Job&) {
     e.floor.nodes = max(e.floor.nodes, max(job.owned_nodes, job.protected_nodes));
     let lengths = tops(heap);
     e.floor = Tops { nodes: min(e.floor.nodes, lengths.nodes), values: min(e.floor.values, lengths.values), properties: min(e.floor.properties, lengths.properties), units: min(e.floor.units, lengths.units), strings: min(e.floor.strings, lengths.strings), latin1: min(e.floor.latin1, lengths.latin1), shapes: lengths.shapes, accessors: min(e.floor.accessors, lengths.accessors), conts: min(e.floor.conts, lengths.conts) };
-    e.nodes.resize(lengths.nodes - e.floor.nodes + 1, 0); e.values.resize(lengths.values - e.floor.values + 1, 0); e.properties.resize(lengths.properties - e.floor.properties + 1, 0);
+    e.nodes.resize(lengths.nodes - e.floor.nodes + 1, 0); e.values.resize((lengths.values - e.floor.values) / 64 + 1, ValueBlock {}); e.properties.resize(lengths.properties - e.floor.properties + 1, 0);
     e.strings.resize(lengths.strings - e.floor.strings + 1, 0); e.units.resize(lengths.units - e.floor.units + 1, 0); e.latin1.resize(lengths.latin1 - e.floor.latin1 + 1, 0);
     e.accessors.resize(lengths.accessors - e.floor.accessors + 1, 0); e.conts.resize(lengths.conts - e.floor.conts + 1, 0);
     mark_roots(e, job);
@@ -559,7 +602,7 @@ fn reclaim(job: Job&) {
     // stays a run and an earlier row stays earlier.
     slide(e, heap.nodes, e.nodes[..], e.floor.nodes, 0);
     if heap.buffer_end > 0 { compact_buffers(heap); }
-    slide(e, heap.values, e.values[..], e.floor.values, 0);
+    slide_values(e, heap.values);
     heap.property_rows -= slide(e, heap.properties, e.properties[..], e.floor.properties, 0);
     slide(e, heap.accessors, e.accessors[..], e.floor.accessors, 0);
     slide(e, heap.conts, e.conts[..], e.floor.conts, 0);

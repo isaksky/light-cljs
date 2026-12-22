@@ -208,7 +208,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
                 // Large, mostly live program tables should not buy an
                 // unbounded amount of nursery space in every worker.
                 let interval = max(growth_interval, (needed - initial) * 3 / 4);
-                next_collection = needed + min(40 * 1024 * 1024, interval);
+                next_collection = needed + min(25 * 1024 * 1024, interval);
                 if needed > grant && needed <= limit {
                     send("GROW", "", needed);
                     if !input(share) { return; }
