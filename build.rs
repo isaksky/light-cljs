@@ -141,6 +141,19 @@ fn main() {
             "          if (encoded !== undefined) { remaining -= encoded[1] - 1; return encoded[0]; }\n",
             "        }\n",
         ));
+        // Only the private hash-map walker can pass a fresh accumulator.
+        // Keep the two reads of root, the nil entry, and the cache in JS.
+        let walk = "      if (map.root$LKEY) visit(map.root$LKEY);";
+        assert_eq!(services.matches(walk).count(), 1);
+        services = services.replace(
+            walk,
+            concat!(
+                "      if (map.root$LKEY) {\n",
+                "        const root = map.root$LKEY;\n",
+                "        if (!bbpVisitTrie(root, ordered)) visit(root);\n",
+                "      }",
+            ),
+        );
         // Hash-map traversal can initialize a visible cache, call user
         // code, or throw. Run it exactly once and give both visitors the
         // same iterable, including on a partial-plan miss.
