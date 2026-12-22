@@ -855,13 +855,50 @@ fn value_relocation() {
     for i, dest in [0, 1, 2, 3, 4, 66, 67, 68, 130, 194] { assert(rows[dest].num() == i); }
 }
 
+// A Latin-1 slice and a UTF-16 slice can share units with shorter
+// substrings or meet at a word boundary. Compare both relocation and
+// copying to the union of the ranges, including an empty trailing header.
+fn text_relocation() {
+    let floor = 3;
+    let size = 384;
+    var blocks: source::ValueBlock[>..] = [];
+    blocks.resize(size / 64 + 1, source::ValueBlock {});
+    var retained: bool[>..] = [];
+    retained.resize(size, false);
+    for span in [[3, 5], [63, 65], [65, 70], [76, 192], [89, 252], [128, 129], [256, 320], [366, 384], [384, 384]] {
+        source::mark_text(blocks[..], span[0], span[1]);
+        for i in span[0]..span[1] { retained[i] = true; }
+    }
+    source::number_units(blocks);
+    var narrow:   u8[>..]  = [];
+    var wide:     u16[>..] = [];
+    var position: i64      = 0;
+    for i in floor + size {
+        narrow.push((i & 255) as u8);
+        wide.push((0xd800 + i) as u16);
+        assert(source::moved_row(blocks[..], floor, i) == position);
+        if i < floor || retained[i - floor] { position += 1; }
+    }
+    wide[floor + 63] = 0xd83d; wide[floor + 64] = 0xde00;
+    assert(source::moved_row(blocks[..], floor, floor + size) == position);
+    assert(source::slide_text(narrow[..], blocks[..], floor) == position);
+    assert(source::slide_text(wide[..], blocks[..], floor) == position);
+    var next: i64 = 0;
+    for i in floor + size {
+        if i >= floor && !retained[i - floor] { continue; }
+        let unit = if i == floor + 63 { 0xd83d } else if i == floor + 64 { 0xde00 } else { 0xd800 + i };
+        assert(narrow[next] == (i & 255) && wide[next] == unit);
+        next += 1;
+    }
+}
+
 fn main() {
     let arguments = args();
     if arguments.len == 2 && arguments[1] == "--collections" { collection_iteration_snapshots(); return; }
     if arguments.len == 2 && arguments[1] == "--array-runs" { array_run_validation(); return; }
     if arguments.len == 2 && arguments[1] == "--callable-direct-eval" { callable_direct_eval_relocation(); return; }
     assert(arguments.len == 1);
-    value_relocation();
+    value_relocation(); text_relocation();
     array_run_validation();
     callable_direct_eval_relocation();
     dormant_constants(); callable_publication(); heap_program::join(thread_spawn(traversal_flags)); heap_program::join(thread_spawn(form_flavors)); heap_program::join(thread_spawn(binding_modes)); heap_program::join(thread_spawn(struct_kinds)); finite_map_ownership(); assembly_ownership(); source_spans(); argument_ownership(); isolation(); wrappers_roundtrip(); bound_roundtrip(); integrity_roundtrip(); malformed(); stale_classification(); reused_destination(); truncated_image(); reused_layouts(); suspended_continuations(); collection_iteration_snapshots(); runtime_code(); runtime_eval_callable_publication(); regexp_saved_frames(); regexp_code_transport(); heap_program::join(thread_spawn(live_boundary));
