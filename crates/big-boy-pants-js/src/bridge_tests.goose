@@ -75,17 +75,17 @@ thread_fn realm_empties() {
     var code = source::Code {}; code_init(code); var heap = source::Heap { code: code }; assert(source::initialize(heap));
     let v = source::empty_literal(heap, node_kind::Vector); let m = source::empty_literal(heap, node_kind::Map);
     assert(source::empty_form(v.id()) && source::empty_form(m.id()) && source::node(heap, m.id()).kind == node_kind::Map);
-    let tagged = source::form_collection(heap, node_kind::Vector, [source::number(1)]); source::node_mut(heap, tagged.id()).metadata = m;
-    let marked = source::form_collection(heap, node_kind::Vector, []); source::node_mut(heap, marked.id()).metadata = m;
+    let tagged = source::form_collection(heap, node_kind::Vector, [source::number(1)]); source::node_mut(heap, tagged.id()).meta_link = source::compact_link(m);
+    let marked = source::form_collection(heap, node_kind::Vector, []); source::node_mut(heap, marked.id()).meta_link = source::compact_link(m);
     let outer = source::form_collection(heap, node_kind::List, [v, m, tagged, marked]);
     var kept: source::Value[>..] = []; transported(heap, [outer, v], true, kept);
     let k = source::node(heap, kept[0].id());
     assert(source::slot(heap, k.start) == v && source::slot(heap, k.start + 1) == m && kept[1] == v);
     let kt = source::slot(heap, k.start + 2); let km = source::slot(heap, k.start + 3);
-    assert(source::node(heap, kt.id()).metadata == m && !source::empty_form(km.id()) && source::node(heap, km.id()).metadata == m);
+    assert(source::node(heap, kt.id()).metadata() == m && !source::empty_form(km.id()) && source::node(heap, km.id()).metadata() == m);
     var fresh: source::Value[>..] = []; transported(heap, [outer, v], false, fresh);
     let f = source::node(heap, fresh[0].id());
-    assert(!source::empty_form(source::slot(heap, f.start).id()) && !source::empty_form(fresh[1].id()) && !source::empty_form(source::node(heap, source::slot(heap, f.start + 2).id()).metadata.id()));
+    assert(!source::empty_form(source::slot(heap, f.start).id()) && !source::empty_form(fresh[1].id()) && !source::empty_form(source::node(heap, source::slot(heap, f.start + 2).id()).metadata().id()));
     var g = bridge::Graph {}; var c = bridge::Control { cells: true, spans: false }; assert(bridge::export_graph(heap, [v, marked], g, c));
     assert(g.nodes[g.roots[0]].number == 2 && g.nodes[g.roots[1]].number == 0);
     var bytes: u8[>..] = []; g.nodes[g.roots[1]].number = 2; var cells = bridge::Control { cells: true }; assert(!bridge::encode(g, bytes, cells) && cells.error == bridge::Error.Malformed);
@@ -332,13 +332,13 @@ thread_fn instant_literals() {
     var programs: i64[>..] = []; var c = bridge::Control {}; var roots: source::Value[>..] = [];
     assert(bridge::compile_literals(job, g, programs, c) && programs.len == 0 && bridge::import_graph(heap, g, roots, c));
     let v = source::node(heap, roots[0].id()); let a = source::slot(heap, v.start); let z = source::slot(heap, v.start + 1); let nan = source::slot(heap, v.start + 2);
-    assert(time_of(heap, a) == 1577836800000 && source::node(heap, a.id()).origin == 4 && source::same_bits(source::node(heap, a.id()).proto, source::object(source::date_prototype_row())));
+    assert(time_of(heap, a) == 1577836800000 && source::node(heap, a.id()).origin == 4 && source::same_bits(source::node(heap, a.id()).proto(), source::object(source::date_prototype_row())));
     assert(time_of(heap, z) == 0 && 1.0 / time_of(heap, z) > 0 && time_of(heap, nan) != time_of(heap, nan) && source::intrinsic_date(source::node(heap, a.id())));
     // Back to the compiler: the time value; a fresh Date has no occurrence,
     // and a Date with an own property and another prototype still goes by
     // its time value, as the V8 build's intrinsic getTime reads it.
-    let fresh = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(86400000), proto: source::object(source::date_prototype_row()) });
-    let odd = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(-1000), proto: source::object(source::regexp_prototype_row()) });
+    let fresh = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(86400000), parent_link: source::object_link(source::date_prototype_row()) });
+    let odd = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(-1000), parent_link: source::object_link(source::regexp_prototype_row()) });
     assert(source::define_own(heap, odd.id(), source::key_named(heap, "x"), source::number(1), source::attr_writable() | source::attr_configurable()) && !source::intrinsic_date(source::node(heap, odd.id())));
     var made = bridge::Graph {}; var m = bridge::Control { spans: false }; assert(bridge::export_graph(heap, [a, fresh, odd, a], made, m));
     var bytes: u8[>..] = []; assert(bridge::encode(made, bytes, m)); var decoded = bridge::Graph {}; assert(bridge::decode(decoded, bytes, m));
@@ -385,9 +385,9 @@ thread_fn instant_literals() {
     held.nodes.push(bridge::Form { tag: form_tag::Vector, start: held.children.len, metadata: meta, origin: 24 }); held.roots.push(held.nodes.len - 1);
     let h3 = instant(held, 3000, 29); held.children.push(h3); held.nodes.push(bridge::Form { tag: form_tag::Vector, start: held.children.len - 1, count: 1, origin: 28 }); held.roots.push(held.nodes.len - 1);
     var hc = bridge::Control {}; var hr: source::Value[>..] = []; assert(bridge::import_graph(heap, held, hr, hc));
-    let first = source::slot(heap, source::node(heap, hr[0].id()).start); let tagged = source::slot(heap, source::node(heap, source::node(heap, hr[1].id()).metadata.id()).start + 1);
+    let first = source::slot(heap, source::node(heap, hr[0].id()).start); let tagged = source::slot(heap, source::node(heap, source::node(heap, hr[1].id()).metadata().id()).start + 1);
     assert(source::set_date_value(job, first, 0.0) && source::set_date_value(job, tagged, 0.0));
-    let made_date = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(5.0), proto: source::object(source::date_prototype_row()) });
+    let made_date = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(5.0), parent_link: source::object_link(source::date_prototype_row()) });
     let fresh_vector = source::allocate(heap, source::Node { kind: node_kind::Vector, start: source::add_values(heap, [made_date, hr[2]]) as u32, count: 2 });
     var back = bridge::Graph {}; var bc = bridge::Control { spans: false }; assert(bridge::export_graph(heap, [hr[0], hr[1], fresh_vector], back, bc));
     let b0 = back.nodes[back.roots[0]]; let b1 = back.nodes[back.roots[1]]; let b2 = back.nodes[back.roots[2]];
@@ -450,7 +450,7 @@ thread_fn instant_literals() {
 // with-meta keep them in step; an imported collection's Dates walk at the
 // time values they came with; snapshots validate and restore routes, and a
 // collection inside the job relinks them.
-fn date_at(heap: source::Heap&, time: f64) -> source::Value { return source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(time), proto: source::object(source::date_prototype_row()) }); }
+fn date_at(heap: source::Heap&, time: f64) -> source::Value { return source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(time), parent_link: source::object_link(source::date_prototype_row()) }); }
 // The place in its traversal order of the entry at run position `entry`.
 fn position(heap: source::Heap&, v: source::Value, entry: i64) -> i64 {
     var order: i64[>..] = []; assert(source::traversal_order(heap, source::node(heap, v.id()), order));
@@ -561,7 +561,7 @@ thread_fn primitive_fallback() {
     let argument = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, location: first });
     let annotation = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, location: second });
     let metadata = source::form_collection(heap, node_kind::Map, [source::number(1), annotation]);
-    let call = source::form_collection(heap, node_kind::List, [source::nil(), argument]); source::node_mut(heap, call.id()).metadata = metadata;
+    let call = source::form_collection(heap, node_kind::List, [source::nil(), argument]); source::node_mut(heap, call.id()).meta_link = source::compact_link(metadata);
     var c = bridge::Control {}; var out = bridge::Graph {}; assert(bridge::export_graph(heap, [text], out, c, call));
     // Bare primitive compatibility starts from arguments, not &form metadata.
     assert(out.nodes[out.roots[0]].span_start == 0 && out.nodes[out.roots[0]].origin == 0);
@@ -606,10 +606,10 @@ thread_fn budgets() {
     g.nodes[1].metadata = 6; var bad = bridge::Control {}; assert(!bridge::validate(g, bad) && bad.error == bridge::Error.Malformed); g.nodes[1].metadata = -1;
     g.nodes[4].ns_count = -2; var bad_ns = bridge::Control {}; assert(!bridge::validate(g, bad_ns)); g.nodes[4].ns_count = 3;
     g.children[0] = g.nodes.len; var bad_id = bridge::Control {}; assert(!bridge::validate(g, bad_id));
-    let saved = source::node(heap, roots[0].id()).metadata; source::node_mut(heap, roots[0].id()).metadata = roots[0];
+    let saved = source::node(heap, roots[0].id()).metadata(); source::node_mut(heap, roots[0].id()).meta_link = source::compact_link(roots[0]);
     var cycle_control = bridge::Control {}; var cycle_out = bridge::Graph {};
     assert(!bridge::export_graph(heap, roots, cycle_out, cycle_control, roots[0]) && cycle_control.error == bridge::Error.Depth && cycle_out.nodes.len == 0);
-    source::node_mut(heap, roots[0].id()).metadata = saved;
+    source::node_mut(heap, roots[0].id()).meta_link = source::compact_link(saved);
 }
 fn update_case(heap: source::Heap&, operation: i64, old: source::Value, key: source::Value, value: source::Value) -> source::Value {
     if operation <= 3 { return source::form_assoc(heap, old, if operation == 0 { source::number(0) } else if operation == 1 { source::number(2) } else if operation == 2 { key } else { source::number(8) }, value); }
@@ -628,7 +628,7 @@ thread_fn update_boundary(operation: i64, mode: i64, cost: i64) {
             let equal_key = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(7) });
             let metadata = source::form_collection(heap, node_kind::Map, []);
             let old = if operation == 2 || operation == 3 { source::form_collection(heap, node_kind::Map, [key, source::number(1), equal_key, source::number(2)]) } else { source::form_collection(heap, if operation == 4 { node_kind::List } else { node_kind::Vector }, [key, equal_key]) };
-            source::node_mut(heap, old.id()).metadata = metadata; source::node_mut(heap, old.id()).origin = 17; let at = source::add_location(heap, source::Location { source: 3, start: 11, end: 22 }); source::node_mut(heap, old.id()).location = at;
+            source::node_mut(heap, old.id()).meta_link = source::compact_link(metadata); source::node_mut(heap, old.id()).origin = 17; let at = source::add_location(heap, source::Location { source: 3, start: 11, end: 22 }); source::node_mut(heap, old.id()).location = at;
             let n = source::node(heap, old.id()); let nodes = heap.nodes.len; let values = heap.values.len; let work = heap.work;
             let count: i64 = if operation == 0 { 2 } else if operation == 1 { 3 } else if operation == 2 { 4 } else if operation == 3 { 6 } else if operation == 6 { 1 } else { 3 };
             if mode == 1 { heap.limits.work = work + cost; heap.limits.nodes = nodes + 1; heap.limits.values = values + count; }
@@ -646,7 +646,7 @@ thread_fn update_boundary(operation: i64, mode: i64, cost: i64) {
                 assert(heap.fault == source::Fault.None && heap.nodes.len == nodes + 1 && heap.values.len == values + count);
                 if mode == 0 { assert(qput(Cost { work: heap.work - work })); }
                 let updated = source::node(heap, result.id()); assert(updated.start == values && updated.count == count && updated.origin == -1);
-                if operation != 6 { assert(updated.metadata.id() == metadata.id() && updated.location == at); }
+                if operation != 6 { assert(updated.metadata().id() == metadata.id() && updated.location == at); }
                 assert(source::node(heap, old.id()).start == n.start && source::node(heap, old.id()).origin == 17 && source::slot(heap, n.start).id() == key.id());
                 if operation == 0 { assert(source::slot(heap, updated.start).id() == key.id() && source::slot(heap, updated.start + 1).id() == equal_key.id()); }
                 if operation == 1 || operation == 5 { assert(source::slot(heap, updated.start + 2).id() == key.id() && source::slot(heap, updated.start + 1).id() == equal_key.id()); }

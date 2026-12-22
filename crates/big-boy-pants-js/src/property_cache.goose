@@ -42,7 +42,7 @@ fn resolve_field(h: Heap&, site: FieldSite&, pc: i64, receiver: i64, name: Value
         if !found.found {
             // Absence is stable only up to a checked end of the chain.
             // A shape excludes insertions. A dictionary does not.
-            if p.kind != node_kind::Object || p.initialized || !p.proto.is_null() { return Value.Empty; }
+            if p.kind != node_kind::Object || p.initialized || !p.proto().is_null() { return Value.Empty; }
             site = FieldSite { site: pc, shape: shape, requested: name.sid(), inherited: true, owner_shape: p.shape, absent: true };
             return Value.Undefined;
         }
@@ -92,7 +92,7 @@ inline fn read_field(h: Heap&, sites: FieldSite[>..]&, pc: i64, value: Value, na
             let parent .= node(h, owner);
             if (parent.kind != node_kind::Object && parent.kind != node_kind::Builtin && parent.kind != node_kind::Array) || parent.count != 0 { return Value.Empty; }
             if cache.absent {
-                if parent.kind == node_kind::Object && !parent.initialized && parent.proto.is_null() &&
+                if parent.kind == node_kind::Object && !parent.initialized && parent.proto().is_null() &&
                     parent.shape == cache.owner_shape { return Value.Undefined; }
                 return resolve_field(h, cache, pc, o, name);
             }

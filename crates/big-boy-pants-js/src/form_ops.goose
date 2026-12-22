@@ -371,9 +371,9 @@ fn exported_meta(heap: Heap&, v: Value, m: Value) -> Value {
     let n = node(heap, x.id());
     let none = meta.tag() <= value_tag::Null;
     let entry = kind == node_kind::Vector && n.length == vector_flavor::MapEntry;
-    let same = if none { n.metadata.tag() <= value_tag::Null } else { n.metadata.is_object() && n.metadata.id() == meta.id() };
+    let same = if none { n.metadata().tag() <= value_tag::Null } else { n.metadata().is_object() && n.metadata().id() == meta.id() };
     if same && kind != node_kind::Symbol && !entry { return v; }
-    var made = n; made.metadata = if none { Value.Undefined } else { m };
+    var made = n; made.meta_link = compact_link(if none { Value.Undefined } else { m });
     if kind == node_kind::Map || kind == node_kind::Set { made.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } }
     made.origin = -1;
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
@@ -783,7 +783,7 @@ fn make_struct(heap: Heap&, ty: Value, fields: const Value[:], meta: Value, ext:
     if !values_fit(heap, fields.len) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
     if !charge(heap, fields.len) { return Value.Undefined; }
     for v in fields { if !valid(heap, v) { return Value.Undefined; } }
-    let s = allocate(heap, Node { kind: node_kind::Struct, start: heap.values.len as u32, count: fields.len as u32, immutable: t.length != type_flavor::Mutable, value: ty, namespace_value: extension, metadata: meta });
+    let s = allocate(heap, Node { kind: node_kind::Struct, start: heap.values.len as u32, count: fields.len as u32, immutable: t.length != type_flavor::Mutable, value: ty, namespace_value: extension, meta_link: compact_link(meta) });
     if heap.fault != Fault.None { return Value.Undefined; }
     add_values(heap, fields);
     return s;
@@ -986,7 +986,7 @@ fn record_like(heap: Heap&, x: Value, i: i64, v: Value, ext: Value) -> Value {
     let n = node(heap, x.id());
     var fields: Value[>..] = []; fields.append(run(heap, n.start, n.count));
     if i >= 0 { fields[i] = v; }
-    return record_copy(heap, x, fields, n.metadata, ext);
+    return record_copy(heap, x, fields, n.metadata(), ext);
 }
 // `(assoc r k v)` (the runtime's IAssociative/-assoc): a new record with
 // that field, or with that extension entry.
@@ -1007,7 +1007,7 @@ fn record_dissoc(heap: Heap&, x: Value, k: Value) -> Value {
     if i >= 0 {
         var m = record_as_map(heap, x);
         if heap.fault != Fault.None { return Value.Undefined; }
-        if n.metadata.is_object() { var made = node(heap, m.id()); made.metadata = n.metadata; made.origin = -1; m = allocate(heap, made); }
+        if n.metadata().is_object() { var made = node(heap, m.id()); made.meta_link = n.meta_link; made.origin = -1; m = allocate(heap, made); }
         if heap.fault != Fault.None { return Value.Undefined; }
         return form_remove(heap, m, k, false);
     }
@@ -1099,7 +1099,7 @@ fn struct_member(heap: Heap&, o: i64, k: Value) -> Own {
     let n = node(heap, o); let t = node(heap, n.value.id()); let fields = type_fields(t);
     let attrs: u8 = if n.immutable { attr_enumerable() } else { attr_writable() | attr_enumerable() };
     if t.length == type_flavor::Record {
-        if key_is(heap, k, "__meta") { return Own { found: true, value: if n.metadata.is_object() { n.metadata } else { nil() }, attrs: attrs }; }
+        if key_is(heap, k, "__meta") { return Own { found: true, value: if n.metadata().is_object() { n.metadata() } else { nil() }, attrs: attrs }; }
         if key_is(heap, k, "__extmap") { return Own { found: true, value: n.namespace_value, attrs: attrs }; }
         if key_is(heap, k, "__hash") { return Own { found: true, value: nil(), attrs: attrs }; }
     }

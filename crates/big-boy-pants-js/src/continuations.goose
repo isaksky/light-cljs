@@ -313,7 +313,7 @@ fn initial_yield(job: Job&, top: i64, at: i64) {
     if heap.fault != Fault.None { return; }
     let queue = if heap.code.functions[job.frames[top].function].asynchronous { new_array(heap, [Value.Undefined, Value.Undefined]) } else { Value.Undefined };
     if heap.fault != Fault.None { return; }
-    let g = allocate(heap, Node { kind: node_kind::Generator, function: no_row(), value: queue, proto: proto });
+    let g = allocate(heap, Node { kind: node_kind::Generator, function: no_row(), value: queue, parent_link: compact_link(proto) });
     if heap.fault != Fault.None { return; }
     let row = detach(job, top, -1);
     if row < 0 { return; }
@@ -392,7 +392,7 @@ fn new_promise(heap: Heap&) -> Value {
     if !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
     let row = add_conts(heap, Cont.Promise { p: PromiseState {} }, 1);
     if row < 0 { return Value.Undefined; }
-    return allocate(heap, Node { kind: node_kind::Promise, function: row as u32, proto: object(promise_prototype_row()) });
+    return allocate(heap, Node { kind: node_kind::Promise, function: row as u32, parent_link: object_link(promise_prototype_row()) });
 }
 fn queue_task(job: Job&, t: Task) {
     if job.queue.len - job.queue_head >= job.heap.limits.conts { memory(job.heap); return; }

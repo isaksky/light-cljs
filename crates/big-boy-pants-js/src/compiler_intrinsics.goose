@@ -190,7 +190,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     let two = binding(h, table, "record2"); let three = binding(h, table, "record3");
     let witness = binding(h, table, "witness"); let storage = private_row(h, witness);
     let identity = if storage >= 0 && node(h, storage).key_count == 1 { dict_at(h, storage, 0).key }
-        else if witness.is_object() { node(h, witness.id()).metadata } else { Value.Empty };
+        else if witness.is_object() { node(h, witness.id()).metadata() } else { Value.Empty };
     h.intrinsic_keys = IntrinsicKeys {
         folds:       fold_keys(h, table),
         comparison:  comparison_keys(h, table),
@@ -253,7 +253,7 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
             let p = find_own(h, o, key);
             if p.found { return if p.value.is_accessor() { Value.Empty } else { p.value }; }
         }
-        v = if n.proto.is_hole() { kind_prototype(h, o) } else { n.proto };
+        v = if n.proto().is_hole() { kind_prototype(h, o) } else { n.proto() };
         if !v.is_object() { return if v.is_null() { Value.Undefined } else { Value.Empty }; }
     }
     return Value.Empty;
@@ -518,9 +518,9 @@ fn stamp_value(job: Job&, v: Value, test: bool) -> Value {
         let i, _ = private_find(h, v, k.brand_id);
         return boolean(i >= 0);
     }
-    if !v.is_object() || node(h, v.id()).kind != node_kind::Object || !node(h, v.id()).metadata.is_undefined() ||
+    if !v.is_object() || node(h, v.id()).kind != node_kind::Object || !node(h, v.id()).metadata().is_undefined() ||
         !writable(job, v.id()) || !can_stamp(h) { return Value.Empty; }
-    node_mut(h, v.id()).metadata = k.brand_id;
+    node_mut(h, v.id()).meta_link = compact_link(k.brand_id);
     return Value.Undefined;
 }
 // Reader templates are private to the transport. Their only leaves are

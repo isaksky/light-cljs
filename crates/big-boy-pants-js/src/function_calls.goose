@@ -163,7 +163,7 @@ fn forward_step(job: Job&, frame: Frame, constructs: bool) {
             let k = frame.index;
             if k >= frame.argument_count { job.frames[at].pc = 3; return; }
             let o = frame.input;
-            if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized && node(heap, o.id()).proto.is_hole() {
+            if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized && node(heap, o.id()).proto().is_hole() {
                 let v, _ = own_element(heap, o, k);
                 if heap.fault != Fault.None { return; }
                 if push_operand(job, v) { job.frames[at].index += 1; }
@@ -277,7 +277,7 @@ fn forward_run(job: Job&, at: i64, constructs: bool) {
 fn begin_list(job: Job&, at: i64, list: Value) -> bool {
     let heap .= job.heap;
     let n = node(heap, list.id());
-    if n.kind == node_kind::Array && !n.initialized && n.proto.is_hole() {
+    if n.kind == node_kind::Array && !n.initialized && n.proto().is_hole() {
         let count: i64 = n.length;
         if count > max_list_arguments() { job.detail.clear(); for c in "too many arguments" { job.detail.push(c); } heap.fault = Fault.RangeError; return false; }
         if count > heap.limits.stack - job.locals.len - job.operands.len { heap.fault = Fault.StackLimit; return false; }
@@ -332,7 +332,7 @@ inline fn is_bound(heap: const Heap&, f: Value) -> bool { return f.is_object() &
 // for a default one in a realm, the kind's default (a generator or async
 // closure's is not %Function.prototype%, light-cljs-857).
 fn bound_prototype(heap: const Heap&, target: Value) -> Value {
-    let p = node(heap, target.id()).proto;
+    let p = node(heap, target.id()).proto();
     return if p.is_hole() && heap.global.is_object() && node(heap, target.id()).kind == node_kind::Closure { prototype(heap, target.id()) } else { p };
 }
 // bind called with `target` as its this value and `args` (thisArg, then the
@@ -347,7 +347,7 @@ fn start_bind(job: Job&, target: Value, args: const Value[:], base: i64) {
     if !charge(heap, count) { return; }
     let at = add_values(heap, args[first..]);
     if at < 0 { if heap.fault == Fault.None { memory(heap); } return; }
-    let f = allocate(heap, Node { kind: node_kind::BoundFunction, start: at as u32, count: count as u32, value: target, namespace_value: arg(args, 0), proto: bound_prototype(heap, target) });
+    let f = allocate(heap, Node { kind: node_kind::BoundFunction, start: at as u32, count: count as u32, value: target, namespace_value: arg(args, 0), parent_link: compact_link(bound_prototype(heap, target)) });
     if heap.fault != Fault.None { return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     job.operands.resize(base);

@@ -73,7 +73,7 @@ fn find_hash_entry(job: Job&, args: const Value[:]) -> Value {
         if !slots.is_object() || node(h, slots.id()).kind != node_kind::Array || node(h, slots.id()).initialized { return Value.Empty; }
         let entry = dense_slot(h, slots, (code >> (shift & 31)) & 31);
         if entry.is_hole() {
-            return if node(h, slots.id()).proto.is_hole() && clean_indices(h) { Value.Null } else { Value.Empty };
+            return if node(h, slots.id()).proto().is_hole() && clean_indices(h) { Value.Null } else { Value.Empty };
         }
         if entry.is_null() || entry.is_undefined() { return Value.Null; }
         let kind = data_slot(h, entry, k.hashing.entry_kind);

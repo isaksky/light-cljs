@@ -94,7 +94,7 @@ fn link_buffers(h: Heap&) -> bool {
 fn new_buffer(h: Heap&, length: i64) -> Value {
     if length < 0 || length > 4294967295 { h.fault = Fault.RangeError; return Value.Undefined; }
     if length > min(4294967295, h.limits.buffer_bytes) - h.buffer_end { memory(h); return Value.Undefined; }
-    let v = allocate(h, Node { kind: node_kind::ArrayBuffer, start: h.buffer_end as u32, length: length as u32, proto: object(buffer_prototype_row()) });
+    let v = allocate(h, Node { kind: node_kind::ArrayBuffer, start: h.buffer_end as u32, length: length as u32, parent_link: object_link(buffer_prototype_row()) });
     if h.fault == Fault.None { h.buffer_end += length; }
     return v;
 }
@@ -104,7 +104,7 @@ fn new_view(h: Heap&, t: i64, buf: Value, offset: i64, size: i64) -> Value {
     if offset < 0 || size < 0 || offset % width != 0 || size % width != 0 || size + offset > node(h, buf.id()).length {
         h.fault = Fault.RangeError; return Value.Undefined;
     }
-    return allocate(h, Node { kind: node_kind::BinaryView, function: t as u32, start: offset as u32, length: size as u32, value: buf, proto: object(view_prototype_row(t)) });
+    return allocate(h, Node { kind: node_kind::BinaryView, function: t as u32, start: offset as u32, length: size as u32, value: buf, parent_link: object_link(view_prototype_row(t)) });
 }
 fn view_at(h: const Heap&, n: const Node&, offset: i64) -> i64 {
     return (node(h, n.value.id()).start as i64) + n.start + offset;
@@ -245,7 +245,7 @@ fn construct_binary(job: Job&, b: Builtin, base: i64, proto: Value) {
         result = new_view(h, t, buf, 0, bytes);
     }
     if h.fault != Fault.None { return; }
-    if proto.is_object() { node_mut(h, result.id()).proto = proto; }
+    if proto.is_object() { node_mut(h, result.id()).parent_link = compact_link(proto); }
     job.operands.resize(base); job.operands.push(result);
 }
 fn copy_bytes(h: Heap&, dst: i64, src: i64, len: i64) {
@@ -337,7 +337,7 @@ fn start_view_copy(job: Job&, b: Builtin, receiver: Value, args: const Value[:],
             if !store {
                 let buf = new_buffer(h, from.length);
                 out = new_view(h, t, buf, 0, from.length); if h.fault != Fault.None { return; }
-                if receiver.is_object() { node_mut(h, out.id()).proto = receiver; }
+                if receiver.is_object() { node_mut(h, out.id()).parent_link = compact_link(receiver); }
             }
             copy_bytes(h, view_at(h, node(h, out.id()), offset * view_width(t)), view_at(h, from, 0), from.length);
             if h.fault != Fault.None { return; }
@@ -365,7 +365,7 @@ fn binary_step(job: Job&, f: Frame, b: Builtin) {
         } else {
             let t = binary_kind(b); let size = length * view_width(t);
             let buf = new_buffer(h, size); out = new_view(h, t, buf, 0, size); if h.fault != Fault.None { return; }
-            if f.receiver.is_object() { node_mut(h, out.id()).proto = f.receiver; }
+            if f.receiver.is_object() { node_mut(h, out.id()).parent_link = compact_link(f.receiver); }
         }
         job.frames[at].input = src; job.frames[at].output = out; job.frames[at].pc = view_pc::Element;
         return;
