@@ -30,7 +30,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // js_hole() is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, Equal, TestCounted, TestSequential, TestSeq, TestMap, TestSet, TestVector, TestList, TestColl, TestMapEntry, TestChunkedSeq, EqualPair, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, Equal, TestCounted, TestSequential, TestSeq, TestMap, TestSet, TestVector, TestList, TestColl, TestMapEntry, TestChunkedSeq, EqualPair, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex, EnvironmentSnapshots }
 struct IntrinsicKeys {
     fields:      CompilerFields = CompilerFields {},
     map_cell:    MapCellKeys    = MapCellKeys {},
@@ -125,6 +125,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "editIntegerMap", Intrinsic.EditIntegerMap);
     bind_intrinsic(h, table, "hash", Intrinsic.Hash);
     bind_intrinsic(h, table, "bbpDecode", Intrinsic.Decode);
+    bind_intrinsic(h, table, "bbpEnvironmentSnapshots", Intrinsic.EnvironmentSnapshots);
     bind_intrinsic(h, table, "bbpReaderCopy", Intrinsic.ReaderCopy);
     bind_intrinsic(h, table, "mapCall", Intrinsic.MapCall);
     bind_intrinsic(h, table, "vectorCall", Intrinsic.VectorCall);
@@ -629,6 +630,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     return match op {
         ReaderCopy => copy_reader_row(h, v, 3),
         Decode => boolean(decode_descriptors(job, args)),
+        EnvironmentSnapshots => environment_snapshots(job, args),
         LazySequence => stamped_cell(h, h.intrinsic_keys.sequences.lazy_cell, [v, js_null(), js_null()]),
         List => stamped_list(h, args),
         Cons => cons_cell(job, args),

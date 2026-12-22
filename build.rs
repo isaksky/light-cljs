@@ -179,6 +179,18 @@ fn main() {
             "            if (pairs !== undefined) { remaining -= pairs[1]; a = pairs[0]; }\n",
             "            else for (const e of entries) { a.push(visit(e.key,",
         ));
+        // Keep update construction and publication in decode. An observable
+        // filter, spread, or visitor resumes before filtering any input.
+        let inputs = "      const inputs = root[0]";
+        let snapshots = "      const snapshots = inputs.map(d => encode(values.get(d), ...snapshotLimits, unseen));";
+        assert_eq!(services.matches(inputs).count(), 1);
+        assert_eq!(services.matches(snapshots).count(), 1);
+        let start = services.find(inputs).unwrap();
+        let end = services.find(snapshots).unwrap() + snapshots.len();
+        let original = services[start..end].replace("const snapshots =", "snapshots =");
+        services.replace_range(start..end, &format!(
+            "      let snapshots = bbpEnvironmentSnapshots(root, values, snapshotLimits, unseen, borrowed, primitives, negativeZero, literals, encode);\n      if (snapshots === undefined) {{\n{original}\n      }}"
+        ));
         // Both descriptor walks use the same private stack. Resume the
         // original loop at the first conversion that may execute JS.
         for (indent, table, input, reuse, root) in [

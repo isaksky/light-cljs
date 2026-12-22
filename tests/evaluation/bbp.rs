@@ -942,6 +942,38 @@ fn vector_keys_observe_method_overrides_even_after_a_hash_lookup() {
 }
 
 #[test]
+fn environment_snapshots_keep_independent_budgets_and_observe_late_changes() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const b = rt.compilerFormBridge(), log = [];
+        const kw = name => ["keyword", null, null, null, name];
+        const num = n => ["number", null, null, n];
+        const pair = (a, z) => ["map", null, null, [kw("a"), a, kw("z"), z], null, null, []];
+        b.encode(0, 1, 0);
+        b.takeEncodePeak();
+        const same = ["vector", null, kw("m"), [num(1)]];
+        const [, [x, y], published] = b.decode(pair(same, same), [3, 1]);
+        log.push(published, x !== y, x[2] !== y[2], x[3][0] !== y[3][0], b.takeEncodePeak());
+        const first = rt.keyword(null, "first"), last = rt.keyword(null, "last");
+        Object.defineProperty(first, "name$LKEY", {get() {
+            log.push("first");
+            Object.defineProperty(last, "name$LKEY", {get() {
+                log.push(b.takeEncodePeak());
+                throw Error("late");
+            }});
+            return "first";
+        }});
+        try { b.decode(pair(kw("first"), kw("last")), [1, 0]); }
+        catch (e) { log.push(e.message); }
+        return log.join();
+        "#,
+        "true,true,true,true,3,first,1,late",
+    );
+}
+
+#[test]
 fn form_export_visits_each_map_traversal_once_and_honors_custom_iterators() {
     let evaluator = Evaluator::new(Default::default()).unwrap();
     check(
