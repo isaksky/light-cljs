@@ -83,7 +83,12 @@ fn find_hash_entry(job: Job&, args: const Value[:]) -> Value {
         if kind.is_hole() { return js_hole(); }
         if kind.is_undefined() {
             let key = data_slot(h, entry, k.key);
-            return if !key.is_hole() && known_equal(job, args[3], key) { entry } else { js_hole() };
+            if key.is_hole() { return js_hole(); }
+            if equal(h, args[3], key) { return entry; }
+            if !runtime_value(h, Intrinsic.KeywordOf, args[3]).is_undefined() { return js_hole(); }
+            let same = compare_pair(job, args[3], key);
+            if same.is_hole() { return js_hole(); }
+            return if same == boolean(true) { entry } else { js_null() };
         }
         current = entry; shift += 5;
     }

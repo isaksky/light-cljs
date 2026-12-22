@@ -3,6 +3,7 @@ import .source_vm;
 import .export_schema;
 import .realm;
 import .compiler_intrinsics;
+import .compiler_trie;
 import .numeric_calls;
 
 namespace source;
@@ -111,6 +112,12 @@ fn ready_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> boo
 fn initialize_fields(owner: Job&, callee: Value, proto: Value, base: i64, id: i64) -> bool {
     let job .= owner_ref(owner); let h .= job.heap;
     if h.initializers.len == 0 { return false; }
+    if callee == h.intrinsic_keys.map_cell.ctor && can_make_hash_cell(job, proto) {
+        let result = new_hash_cell(h, job.operands[(base + 1)..]);
+        job.operands.resize(base + 1);
+        job.operands[base] = result;
+        return true;
+    }
     let site .= h.initializers[id & (initializer_sites - 1)];
     if !ready_initializer(h, site, id, proto) { return false; }
     let result = construct_fields(job, site, callee, proto, job.operands[(base + 1)..]);

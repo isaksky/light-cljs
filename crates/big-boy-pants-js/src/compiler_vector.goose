@@ -78,20 +78,6 @@ fn vector_tail(job: Job&, value: Value) -> Value {
     return tail;
 }
 
-// Called after the ordinary ISequential and count checks. Only answer
-// true: the first nonidentical pair may need user-defined equivalence.
-fn same_vector_items(job: Job&, left: Value, right: Value) -> bool {
-    let h .= job.heap;
-    let a = vector_tail(job, left); if !a.is_object() { return false; }
-    let b = vector_tail(job, right);
-    if !b.is_object() || node(h, a.id()).length != node(h, b.id()).length { return false; }
-    for i in node(h, a.id()).length {
-        let x = dense_slot(h, a, i);
-        if x.is_hole() || !equal(h, x, dense_slot(h, b, i)) { return false; }
-    }
-    return vector_walk(job);
-}
-
 // For unextended primitive receivers the native hashableValue test
 // returns false. Verify its includes call as well as every observable read
 // in primitiveHash. Keep long string walks interruptible in JavaScript.

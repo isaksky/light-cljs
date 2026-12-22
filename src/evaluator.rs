@@ -1246,6 +1246,75 @@ mod engine_tests {
     }
 
     #[test]
+    fn vector_equality_stops_at_the_first_difference_and_observes_live_methods() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const eq = rt.core.equal, vec = rt.vectorFromArray;
+                const a = vec([1, 3]), b = vec([2, 3]);
+                const out = [eq(a, b), eq(vec([null]), vec([undefined])), eq(0, -0), eq(NaN, NaN)];
+                const method = "cljs$core$IEquiv$_equiv$arity$2$LKEY";
+                let reads = 0;
+                Object.defineProperty(Number.prototype, method, {
+                    configurable: true, get() { reads++; return (x, y) => x + 1 === y; }
+                });
+                try { out.push(eq(a, b), reads); } finally { delete Number.prototype[method]; }
+                Object.defineProperty(Date, Symbol.hasInstance, {
+                    configurable: true, value() { reads++; return false; }
+                });
+                try { out.push(eq(a, b), reads); } finally { delete Date[Symbol.hasInstance]; }
+                Object.defineProperty(a.tail$LKEY, 1, {get() { throw new Error("read past mismatch"); }});
+                out.push(eq(a, b));
+                Object.defineProperty(a, method, {
+                    get() { reads++; return function(self, other) { return this === a && self === a && other === b; }; }
+                });
+                out.push(eq(a, b), reads);
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "false,true,true,false,true,1,false,2,false,true,3"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hash_map_construction_rechecks_the_prototype_between_calls() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const pairs = [], key = i => rt.keyword(null, "K" + i);
+                for (let i = 0; i < 12; i++) pairs.push(key(i), i);
+                const make = () => rt.mapFromArray(pairs, "hash-map");
+                const m = make(), proto = Object.getPrototypeOf(m), out = [rt.get(m, key(8))];
+                Object.defineProperty(proto, "nil$LKEY", {
+                    configurable: true, get() { return 76; }, set(x) { out.push(x === null); }
+                });
+                try {
+                    const altered = make();
+                    out.push(altered.nil$LKEY, Object.hasOwn(altered, "nil$LKEY"));
+                } finally { delete proto.nil$LKEY; }
+                Object.defineProperty(proto, "root$LKEY", {value: null, writable: false, configurable: true});
+                try { make(); } catch (e) { out.push(e.name); } finally { delete proto.root$LKEY; }
+                out.push(rt.get(make(), key(6)));
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "8,true,76,false,TypeError,6"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn large_literal_maps_preserve_promoted_branches_and_array_hooks() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

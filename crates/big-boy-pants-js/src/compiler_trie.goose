@@ -2,6 +2,8 @@ import std;
 import .source_vm;
 import .compiler_intrinsics;
 import .compiler_dispatch;
+import .compiler_chunks;
+import .private;
 import .compiler_vector;
 import .collections;
 import .realm;
@@ -9,6 +11,58 @@ import .array_callbacks;
 import .regexp_object;
 
 namespace source;
+
+// HashMapCell's constructor creates both the hash-map brand and the
+// common stamp. Keep their private names and the field layout from the
+// initial realm. Ordinary calls of the constructor still run in JS.
+struct MapCellKeys {
+    ctor:     Value = js_hole(), proto: Value = js_hole(),
+    brand:    Value = js_hole(), parent: Value = js_hole(), instance: Value = js_hole(),
+    identity: Value = js_hole(), shape: u32 = 0, nil_key: Value = js_hole(),
+}
+fn map_cell_keys(h: Heap&, t: Value) -> MapCellKeys {
+    let k .= h.intrinsic_keys;
+    let witness = binding(h, t, "hashBrandExample");
+    let example = binding(h, t, "hashMapExample");
+    if !witness.is_object() || !example.is_object() { return MapCellKeys {}; }
+    let row .= node(h, example.id());
+    if row.kind != node_kind::Object || row.key_count != 4 || row.initialized || row.shape == 0 { return MapCellKeys {}; }
+    let shape = row.shape;
+    let nil_key = key_named(h, "nil$LKEY");
+    for key, i in [k.count, k.vectors.root, nil_key, k.trie.literal] {
+        let p = find_own(h, example.id(), key);
+        if !p.found || p.index != i || p.attrs != attrs_data() || p.value.is_accessor() { return MapCellKeys {}; }
+    }
+    let storage = private_row(h, witness);
+    let identity = if storage >= 0 && node(h, storage).key_count == 1 { dict_at(h, storage, 0).key } else { node(h, witness.id()).metadata() };
+    return MapCellKeys {
+        ctor:     binding(h, t, "HashMapCell"), proto: prototype(h, example.id()),
+        brand:    binding(h, t, "hashMapBrand"), parent: binding(h, t, "hashBrandParent"), instance: binding(h, t, "hashBrandProto"),
+        identity: identity, shape: shape, nil_key: nil_key,
+    };
+}
+
+fn can_make_hash_cell(job: Job&, proto: Value) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys; let m .= k.map_cell;
+    return m.shape != 0 && m.proto == proto && m.identity.is_symbol() && m.brand.is_object() &&
+        job.frames.len + 10 < h.limits.frames && job.locals.len + job.operands.len + 256 < h.limits.stack &&
+        prototype(h, m.brand.id()) == m.parent && data_slot(h, m.brand, k.prototype_name) == m.instance &&
+        chunk_prototype(h, m.ctor, proto, [k.count, k.vectors.root, m.nil_key, k.trie.literal]) &&
+        can_stamp(h) && nodes_fit(h, 2) && values_fit(h, 2) &&
+        h.properties.len - h.image.properties + 4 <= h.limits.properties && h.fault == Fault.None;
+}
+
+fn new_hash_cell(h: Heap&, args: const Value[:]) -> Value {
+    let k .= h.intrinsic_keys; let m .= k.map_cell;
+    let start = add_values(h, [arg(args, 2), arg(args, 3)]);
+    if start < 0 { return js_undefined(); }
+    let v = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 4, key_capacity: 2,
+         value: arg(args, 0), namespace_value: arg(args, 1), meta_link: compact_link(m.identity), shape: m.shape, parent_link: compact_link(m.proto) });
+    if !v.is_object() { return js_undefined(); }
+    let storage = private_storage(h, v);
+    if storage < 0 || !dict_append(h, storage, Property { key: k.brand_id, value: js_undefined(), attrs: attr_writable() }) { return js_undefined(); }
+    return v;
+}
 
 struct TrieKeys {
     put:     Value = js_hole(), writer: Value = js_hole(),

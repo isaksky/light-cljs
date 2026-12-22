@@ -4,10 +4,12 @@ import .compiler_intrinsics;
 import .compiler_hash;
 import .compiler_vector;
 import .realm;
+import .export_schema;
 
 namespace source;
 
 struct ComparisonKeys {
+    pair_name:    Value = js_hole(), path: Value = js_hole(), date: Value = js_hole(),
     count_key:    Value = js_hole(), count_path: Value = js_hole(), counted: Value = js_hole(),
     equiv:        Value = js_hole(), sequences: Value = js_hole(), sequential_test: Value = js_hole(),
     counted_test: Value = js_hole(), satisfies_fn: Value = js_hole(), v_count: Value = js_hole(),
@@ -20,6 +22,7 @@ struct ComparisonKeys {
 }
 fn comparison_keys(h: Heap&, t: Value) -> ComparisonKeys {
     return ComparisonKeys {
+        pair_name:       key_named(h, "equalPair"), path: binding(h, t, "equalPairPath"), date: key_named(h, "Date"),
         count_key:       key_named(h, "count"), count_path: binding(h, t, "countPath"), counted: binding(h, t, "countedValue"),
         equiv:           binding(h, t, "classEquiv"), sequences: binding(h, t, "equivSequential"),
         sequential_test: binding(h, t, "sequentialTest"), counted_test: binding(h, t, "countedTest"),
@@ -86,18 +89,81 @@ fn stored_count(job: Job&, v: Value) -> Value {
     return data_slot(h, v, k.count);
 }
 
-// hashKeyTest and equalPair share the strict-identity case. A vector is
-// never a keyword. Only handle the nonidentical case if the class, demand
-// gates, live IEquiv, ISequential and ICounted methods and the actual
-// traversal are all ordinary. A single differing item resumes JS, which
-// may call an arbitrary user-defined equality function.
-fn known_equal(job: Job&, left: Value, right: Value) -> bool {
+// equalPair first accepts strict identity. Otherwise, follow only the
+// private compiler demand path, including the live protocol method.
+// Nothing here calls JavaScript. A changed method or an observable read
+// leaves both arguments intact for the ordinary comparison.
+fn scalar_pair(job: Job&, left: Value, right: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.comparison;
-    if equal(h, left, right) { return true; }
-    if !left.is_object() || !right.is_object() ||
-        data_slot(h, left, k.kind) != number(runtime_class::Vector) ||
-        data_slot(h, right, k.kind) != number(runtime_class::Vector) ||
-        data_slot(h, k.slot_first, k.on) != boolean(false) ||
+    if equal(h, left, right) { return boolean(true); }
+    if data_slot(h, k.slot_first, k.on) != boolean(false) { return js_hole(); }
+    if left.is_object() {
+        let kind = class_index(data_slot(h, left, k.kind));
+        if kind != runtime_class::Keyword && kind != runtime_class::Symbol { return js_hole(); }
+        let method = if kind == runtime_class::Keyword { k.keyword_equiv } else { k.symbol_equiv };
+        if !method.is_object() || runtime_value(h, Intrinsic.SlotWrites, left) != boolean(true) ||
+            data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
+            known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]) != method ||
+            !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+        let op = if kind == runtime_class::Keyword { Intrinsic.KeywordOf } else { Intrinsic.SymbolOf };
+        let a = runtime_value(h, op, left); let b = runtime_value(h, op, right);
+        if a.is_hole() || b.is_hole() { return js_hole(); }
+        if a.is_undefined() || b.is_undefined() { return boolean(false); }
+        let name = if kind == runtime_class::Keyword { k.fqn } else { k.spelling };
+        let x = data_slot(h, left, name); let y = data_slot(h, right, name);
+        return if x.is_string() && y.is_string() { boolean(equal(h, x, y)) } else { js_hole() };
+    }
+    if !c.path.is_object() || data_slot(h, k.op_paths, c.pair_name) != c.path { return js_hole(); }
+    if left.is_null() || left.is_undefined() { return boolean(right.is_null() || right.is_undefined()); }
+    // structuralEqualPair tests instanceof Date before rejecting
+    // unrecognized primitives. A replacement @@hasInstance can run JS
+    // even for a number. The ordinary method always rejects primitives.
+    if !left.is_number() && !left.is_string() && !left.is_bool() || right.is_object() ||
+        data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
+        !known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]).is_undefined() ||
+        !not_structural(h, left, right) || lexical_entry(job, c.date).found { return js_hole(); }
+    let date = data_slot(h, h.global, c.date);
+    if !builtin_slot(h, date, Builtin.Date) || prototype(h, date.id()) != object(function_prototype_row()) { return js_hole(); }
+    let key = symbol_value(well_known::HasInstance);
+    let method = find_own(h, function_prototype_row(), key);
+    if find_own(h, date.id(), key).found || !method.found || !builtin_slot(h, method.value, Builtin.FunctionPrototypeHasInstance) { return js_hole(); }
+    return boolean(false);
+}
+
+// Compare dense tails in order. Never skip a nonidentical element that
+// could invoke user-defined equality. Validate seq, first and next on
+// both success and early return without materializing the view cells.
+fn compare_vectors(job: Job&, left: Value, right: Value) -> Value {
+    let h .= job.heap;
+    let a = vector_tail(job, left); if !a.is_object() { return js_hole(); }
+    let b = vector_tail(job, right);
+    if !b.is_object() || node(h, a.id()).length != node(h, b.id()).length { return js_hole(); }
+    for i in node(h, a.id()).length {
+        let x = dense_slot(h, a, i); let y = dense_slot(h, b, i);
+        if x.is_hole() || y.is_hole() { return js_hole(); }
+        let same = scalar_pair(job, x, y);
+        if same.is_hole() { return js_hole(); }
+        if same == boolean(false) { return if vector_walk(job) { same } else { js_hole() }; }
+    }
+    return if vector_walk(job) { boolean(true) } else { js_hole() };
+}
+
+fn compare_pair(job: Job&, left: Value, right: Value) -> Value {
+    let h .= job.heap;
+    if left != right && left.is_object() && right.is_object() &&
+        data_slot(h, left, h.intrinsic_keys.kind) == number(runtime_class::Vector) &&
+        data_slot(h, right, h.intrinsic_keys.kind) == number(runtime_class::Vector) {
+        return vector_pair(job, left, right);
+    }
+    return scalar_pair(job, left, right);
+}
+
+// A vector may have a replacement IEquiv method, and even the
+// ISequential and ICounted tests may demand a declaration. Enter the
+// tail comparison only after ruling out every such call.
+fn vector_pair(job: Job&, left: Value, right: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.comparison;
+    if data_slot(h, k.slot_first, k.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, left) != boolean(true) ||
         data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
         !c.equiv.is_object() || known_method(job, Intrinsic.Builtin, [left, k.equiv_key, number(2)]) != c.equiv ||
@@ -107,7 +173,9 @@ fn known_equal(job: Job&, left: Value, right: Value) -> bool {
         !c.satisfies_fn.is_object() || data_slot(h, k.sequences.hooks, c.satisfies) != c.satisfies_fn ||
         protocol_test(job, Intrinsic.Satisfies, [c.sequential_test, right]) != boolean(true) ||
         protocol_test(job, Intrinsic.Satisfies, [c.counted_test, left]) != boolean(true) ||
-        protocol_test(job, Intrinsic.Satisfies, [c.counted_test, right]) != boolean(true) { return false; }
-    let count = stored_count(job, left);
-    return count.is_number() && count == stored_count(job, right) && same_vector_items(job, left, right);
+        protocol_test(job, Intrinsic.Satisfies, [c.counted_test, right]) != boolean(true) { return js_hole(); }
+    let count = stored_count(job, left); let other = stored_count(job, right);
+    if !count.is_number() || !other.is_number() { return js_hole(); }
+    if count.num() != other.num() { return boolean(false); }
+    return compare_vectors(job, left, right);
 }

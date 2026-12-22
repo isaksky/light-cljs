@@ -29,8 +29,9 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // js_hole() is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, EqualPair, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
+    map_cell:    MapCellKeys    = MapCellKeys {},
     walk:        WalkKeys       = WalkKeys {},
     folds:       FoldKeys       = FoldKeys {},
     comparison:  ComparisonKeys = ComparisonKeys {},
@@ -147,6 +148,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "deref", Intrinsic.AtomRead);
     bind_intrinsic(h, table, "swap", Intrinsic.SwapAtom);
     bind_intrinsic(h, table, "bbpSameItems", Intrinsic.SameItems);
+    bind_intrinsic(h, table, "equalPair", Intrinsic.EqualPair);
     bind_intrinsic(h, table, "bbpNotStructural", Intrinsic.NotStructural);
     bind_intrinsic(h, table, "hashOrderedColl", Intrinsic.HashOrdered);
     bind_intrinsic(h, table, "hashPath", Intrinsic.HashPath);
@@ -233,6 +235,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     h.intrinsic_keys.dispatch = install_dispatch(h, table);
     h.intrinsic_keys.walk = install_walk(h, table);
     h.intrinsic_keys.routing_shape = trie_layout(h);
+    h.intrinsic_keys.map_cell = map_cell_keys(h, table);
 }
 
 // Only non-indexed public names used by the compiler. No proxy, exotic
@@ -615,7 +618,8 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         DefaultAtom => new_atom(job, args),
         Deref => deref_atom(job, v),
         AtomRead => if !data_slot(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.on).is_hole() { deref_atom(job, v) } else { js_hole() },
-        SameItems => boolean(same_vector_items(job, v, arg(args, 1))),
+        SameItems => boolean(compare_vectors(job, v, arg(args, 1)) == boolean(true)),
+        EqualPair => compare_pair(job, v, arg(args, 1)),
         NotStructural => boolean(not_structural(h, v, arg(args, 1))),
         HashOrdered => vector_items_hash(job, v),
         HashPath => direct_hash(job, v, true),
