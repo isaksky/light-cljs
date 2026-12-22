@@ -1173,3 +1173,82 @@ fn callable_vectors_copy_the_tail_and_observe_custom_array_operations() {
         "1,2,8,3,type,bounds,slice,91,read,19,species,8,tail,1",
     );
 }
+
+#[test]
+fn numeric_vector_reductions_respect_getters_and_fixed_arity_changes() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core, out = [];
+        for (const n of [31, 32, 33, 1057]) {
+            const a = c.mapv(c.inc, c.range(n));
+            out.push(c.reduce(c.add, a), c.reduce(c.subtract, 0, a));
+        }
+        const x = c.mapv(c.inc, c.range(65)), t = x.tail$LKEY, min = Math.min;
+        const slot = "cljs$core$IFn$_invoke$arity$2", old = c.add[slot];
+        let reads = 0, mins = 0;
+        try {
+            Math.min = function(a, b) { mins++; return min(a, b); };
+            out.push(c.reduce(c.add, x), mins);
+            Math.min = min;
+            Object.defineProperty(t, 0, {get() { reads++; return 7; }});
+            out.push(c.reduce(c.add, x), reads);
+            c.add[slot] = (a, b) => a + b + 1;
+            out.push(c.reduce(c.add, x), reads);
+            return out.join();
+        } finally { Math.min = min; c.add[slot] = old; }
+        "#,
+        "496,-496,528,-528,561,-561,559153,-559153,2145,3,2087,1,2151,2",
+    );
+}
+
+#[test]
+fn integer_hash_reads_the_current_prototype_and_number_functions() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core, out = [], floor = Math.floor, proto = Number.prototype;
+        const marker = "cljs$core$IHash$$LKEY", kind = "cljs$lang$kind$$LKEY";
+        for (const n of [0, -3, 2147483647, -2147483648, 9007199254740991]) out.push(c.hash(n));
+        let reads = 0;
+        try {
+            Math.floor = x => { out.push("floor"); return x + 1; };
+            out.push(c.hash(4));
+            Math.floor = floor;
+            Object.defineProperty(proto, marker, {get() { reads++; return null; }, configurable: true});
+            out.push(c.hash(27), reads);
+            delete proto[marker];
+            Object.defineProperty(proto, kind, {get() { reads++; }, configurable: true});
+            out.push(c.hash(9), reads);
+            return out.join();
+        } finally { Math.floor = floor; delete proto[marker]; delete proto[kind]; }
+        "#,
+        "0,-3,0,-1,4194303,floor,5,27,1,9,4",
+    );
+}
+
+#[test]
+fn integer_edits_keep_the_persistent_trie_layout_across_branch_changes() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core, out = [];
+        for (const step of [1, -7, 32, -1024]) {
+            let a = rt.mapFromArray([]), b = rt.mapFromArray([]);
+            const edit = rt.compiledMapStep(a, [0], ["assoc", "inc", "less"]);
+            for (let i = 0; i < 98; ++i) {
+                const key = (i % 94) * step;
+                a = edit(a, key, i);
+                b = c.assoc(b, key, i);
+            }
+            out.push(c.count(a), c.get(a, 2 * step), c.hash(a) === c.hash(b),
+                     JSON.stringify(a.root$LKEY) === JSON.stringify(b.root$LKEY));
+        }
+        return out.join();
+        "#,
+        "94,96,true,true,94,96,true,true,94,96,true,true,94,96,true,true",
+    );
+}

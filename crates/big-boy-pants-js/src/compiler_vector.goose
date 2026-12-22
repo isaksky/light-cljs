@@ -22,6 +22,8 @@ struct VectorKeys {
     implements_key: Value = Value.Empty, builtin: Value = Value.Empty, number_ctor: Value = Value.Empty,
     floor:          Value = Value.Empty, finite: Value = Value.Empty, safe_integer: Value = Value.Empty,
     includes:       Value = Value.Empty, hash_name: Value = Value.Empty,
+    mask_name:      Value = Value.Empty, marker_name: Value = Value.Empty, arity_two: Value = Value.Empty,
+    minimum:        Value = Value.Empty, editor: Value = Value.Empty,
 }
 fn vector_keys(h: Heap&, t: Value) -> VectorKeys {
     return VectorKeys {
@@ -38,7 +40,9 @@ fn vector_keys(h: Heap&, t: Value) -> VectorKeys {
         builtin:      key_named(h, "builtin"), number_ctor: key_named(h, "Number"),
         floor:        key_named(h, "floor"), finite: key_named(h, "isFinite"),
         safe_integer: key_named(h, "isSafeInteger"), includes: key_named(h, "includes"),
-        hash_name:    key_named(h, "IHash"),
+        hash_name:    key_named(h, "IHash"), mask_name: key_named(h, "cljs$lang$protocol_mask$partition0$$LKEY"),
+        marker_name:  key_named(h, "cljs$core$IHash$$LKEY"), arity_two: key_named(h, "cljs$core$IFn$_invoke$arity$2"),
+        minimum:      key_named(h, "min"), editor: key_named(h, "edit$LKEY"),
     };
 }
 
@@ -98,8 +102,25 @@ fn numeric_hash(job: Job&, value: Value) -> Value {
         !dense_slot(h, mask, 1).is_number() || !primitive_lacks(h, value, protocol_key(h, dense_slot(h, mask, 0))) ||
         !primitive_lacks(h, value, protocol_key(h, data_slot(h, info, b.marker))) ||
         !no_demand(job, p.hash_name, value) ||
-        !builtin_slot(h, data_slot(h, object(array_prototype_row()), p.includes), Builtin.ArrayPrototypeIncludes) ||
-        lexical_entry(job, p.number_ctor).found || lexical_entry(job, b.math).found { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, object(array_prototype_row()), p.includes), Builtin.ArrayPrototypeIncludes) { return Value.Empty; }
+    return integer_hash(job, value);
+}
+
+// The ordinary (non-demand) Number path in hash and hashOf. Check
+// both prototype reads before omitting protocol dispatch or its getter.
+fn immediate_hash(job: Job&, value: Value) -> Value {
+    if !value.is_number() || !(value.num() >= -9007199254740991.0 && value.num() <= 9007199254740991.0) ||
+        value.num() != trunc(value.num()) { return Value.Empty; }
+    let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
+    if data_slot(h, k.slot_first, k.on) != boolean(true) || !data_slot(h, k.op_paths, p.hash).is_undefined() ||
+        !primitive_lacks(h, value, k.kind) || !primitive_lacks(h, value, p.mask_name) ||
+        !primitive_lacks(h, value, p.marker_name) { return Value.Empty; }
+    return integer_hash(job, value);
+}
+
+fn integer_hash(job: Job&, value: Value) -> Value {
+    let h .= job.heap; let p .= h.intrinsic_keys.vectors; let b .= h.intrinsic_keys.hashing;
+    if lexical_entry(job, p.number_ctor).found || lexical_entry(job, b.math).found { return Value.Empty; }
     let num = data_slot(h, h.global, p.number_ctor);
     if !builtin_slot(h, data_slot(h, num, p.safe_integer), Builtin.NumberIsSafeInteger) ||
         !builtin_slot(h, data_slot(h, num, p.finite), Builtin.NumberIsFinite) ||
@@ -216,4 +237,81 @@ fn vector_from_items(job: Job&, items: Value, hash: Value) -> Value {
     let tail = new_array(h, elements);
     let root = new_array(h, []);
     return stamped_cell(h, k.imports.vector, [Value.Null, number(n), number(5), root, tail, if hash.is_undefined() { Value.Null } else { hash }]);
+}
+
+// vectorReduce has already received the real reducer, initial value and
+// store selected by protocol dispatch. Only skip calls to the four
+// original fixed arithmetic steps. All reads are speculative data reads.
+// A hole, an accessor or a non-number resumes JS at the original index.
+fn reduce_vector(job: Job&, args: const Value[:]) -> Value {
+    if args.len != 5 || !args[1].is_object() || (args[4] != number(2) && args[4] != number(3)) { return Value.Empty; }
+    let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors; let c .= k.chunks;
+    let store = args[0]; let rf = args[1];
+    var i = number_index(args[3]); let n = number_index(data_slot(h, store, k.count));
+    if i < 0 || i >= n || n > 2147483647 || n - i > 1048576 || !data_slot(h, store, p.sub).is_undefined() ||
+        node(h, rf.id()).kind != node_kind::Closure || !builtin_slot(h, data_slot(h, rf, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+    let step = data_slot(h, rf, p.arity_two);
+    if !step.is_object() || (step != c.sum && step != c.difference && step != c.product && step != c.quotient) { return Value.Empty; }
+    var first = args[4] == number(2);
+    if !first && !args[2].is_number() { return Value.Empty; }
+    var result = if first { 0.0 } else { args[2].num() };
+    let tail = data_slot(h, store, k.descriptors.tail);
+    let boundary = (n - 1) & -32;
+    var height: i64 = 0; var root = Value.Empty;
+    if n > 32 {
+        let math = k.hashing.math;
+        if lexical_entry(job, math).found || !builtin_slot(h, data_slot(h, data_slot(h, h.global, math), p.minimum), Builtin.MathMin) { return Value.Empty; }
+        if i < boundary {
+            height = number_index(data_slot(h, store, p.shift)); root = data_slot(h, store, p.root);
+            if height < 5 || height > 30 || height % 5 != 0 || tail.is_hole() || tail.is_undefined() { return Value.Empty; }
+        }
+    }
+    while i < n {
+        var leaf = tail;
+        if i < boundary {
+            leaf = root;
+            var shift = height;
+            while shift > 0 {
+                leaf = dense_slot(h, leaf, (i >> shift) & 31);
+                shift -= 5;
+            }
+        }
+        let stop = min(n, (i | 31) + 1);
+        while i < stop {
+            let item = dense_slot(h, leaf, i & 31);
+            if !item.is_number() { return Value.Empty; }
+            if first { result = item.num(); first = false; }
+            else if step == c.sum { result += item.num(); }
+            else if step == c.difference { result -= item.num(); }
+            else if step == c.product { result *= item.num(); }
+            else { result /= item.num(); }
+            i += 1;
+        }
+    }
+    return number(result);
+}
+
+// vectorPushTail on a transient follows an existing owned path. On a
+// missing path or a different edit token, JS must allocate or copy it.
+// No parent is changed until all its writes have been proved ordinary.
+fn push_tail(job: Job&, args: const Value[:]) -> Value {
+    if args.len != 5 || !args[4].is_object() || !args[3].is_object() { return Value.Empty; }
+    let h .= job.heap; let key = h.intrinsic_keys.vectors.editor;
+    let count = number_index(args[0]); var shift = number_index(args[1]);
+    if count < 32 || shift < 5 || shift > 30 || shift % 5 != 0 || !clean_indices(h) { return Value.Empty; }
+    var array = args[2];
+    while shift > 0 {
+        if !array.is_object() || !writable(job, array.id()) { return Value.Empty; }
+        let a .= node(h, array.id());
+        if a.kind != node_kind::Array || a.initialized || !a.proto.is_hole() || a.function != 0 || a.non_extensible ||
+            data_slot(h, array, key) != args[4] { return Value.Empty; }
+        let index = ((count - 1) >> shift) & 31;
+        if shift == 5 {
+            if !set_element(h, array, index, args[3]) { return Value.Undefined; }
+            return args[2];
+        }
+        array = dense_slot(h, array, index);
+        shift -= 5;
+    }
+    return Value.Empty;
 }

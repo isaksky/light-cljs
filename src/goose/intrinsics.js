@@ -18,6 +18,8 @@
   function bbpDemanded() { return false; }
   const bbpIntrinsics = {
     bbpReadyRoot, bbpDemanded, typeNames, registry: null, demandHost: null, rootProxy: null,
+    vectorReduce, vectorPushTail, editIntegerMap, hash,
+    trieEntry: {key: 0, value: 0, hash: 0},
     bbpReduceChunk, chunkItem, chunkClass, consClass, fieldComparisons,
     ArrayChunkCell, ChunkedConsCell, arrayChunkCountSlot, arrayChunkNth2Slot, arrayChunkDropFirstSlot,
     chunkFirstMethod: consClass.cljs$core$ISeq$_first$arity$1$LKEY,

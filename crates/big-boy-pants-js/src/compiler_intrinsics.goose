@@ -27,7 +27,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
     comparison:  ComparisonKeys = ComparisonKeys {},
     trie:        TrieKeys       = TrieKeys {}, routing_shape: u32 = 0,
@@ -100,6 +100,10 @@ fn bind_intrinsic(h: Heap&, table: Value, name: const u8[:], op: Intrinsic) {
 fn install_intrinsics(h: Heap&, table: Value) {
     if !table.is_object() || node(h, table.id()).kind != node_kind::Object { return; }
     h.intrinsics.resize(h.nodes.len, Intrinsic.None);
+    bind_intrinsic(h, table, "vectorReduce", Intrinsic.ReduceVector);
+    bind_intrinsic(h, table, "vectorPushTail", Intrinsic.PushTail);
+    bind_intrinsic(h, table, "editIntegerMap", Intrinsic.EditIntegerMap);
+    bind_intrinsic(h, table, "hash", Intrinsic.Hash);
     bind_intrinsic(h, table, "bbpDecode", Intrinsic.Decode);
     bind_intrinsic(h, table, "mapCall", Intrinsic.MapCall);
     bind_intrinsic(h, table, "vectorCall", Intrinsic.VectorCall);
@@ -533,6 +537,10 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         SameItems => boolean(same_vector_items(job, v, arg(args, 1))),
         HashOrdered => vector_items_hash(job, v),
         HashPath => known_hash(job, v),
+        Hash => immediate_hash(job, v),
+        ReduceVector => reduce_vector(job, args),
+        PushTail => push_tail(job, args),
+        EditIntegerMap => edit_integer_map(job, args),
         VectorConj => append_vector(job, args),
         Meta, MetaSlot, MetaOf, PreservedMeta => collection_meta(job, op, v),
         ResetAtom => simple_reset(job, args),
