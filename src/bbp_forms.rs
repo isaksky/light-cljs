@@ -18,14 +18,20 @@ pub(super) fn eligible(files: &[NamespaceSource]) -> bool {
                 continue;
             }
             let (_, source) = file.half_path_source(half);
+            let unit = Unit { file, half };
             // Lazy dependencies haven't been read and may define any macro.
             if source.contains("light.lazy/loadable") && file.spells_loadable_in(half).is_some() {
+                return false;
+            }
+            // Environment conversion can demand a core extension even for
+            // a macro with no &env reads. Check files without macros too.
+            if (source.contains("extend-") || source.contains("specify")) && unit.may_extend_core()
+            {
                 return false;
             }
             if !source.contains("defmacro") {
                 continue;
             }
-            let unit = Unit { file, half };
             let Some(count) = unit.check() else {
                 return false;
             };
@@ -48,12 +54,81 @@ struct Unit<'a> {
     half: SourceHalf,
 }
 
+fn member(name: &str) -> &str {
+    name.rsplit('/').next().unwrap()
+}
+
 impl<'a> Unit<'a> {
     fn kind(&self, node: NodeId) -> &'a N {
         &self.file.half_syntax(self.half).nodes[node.0].kind
     }
     fn symbol(&self, node: NodeId) -> Option<&'a str> {
         self.file.symbol_in(self.half, node)
+    }
+    // A quoted name can acquire its qualifier's meaning in the caller.
+    fn symbol_members(&self) -> impl Iterator<Item = &'a str> {
+        let source = self.file.half_path_source(self.half).1;
+        self.file
+            .half_syntax(self.half)
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, N::Symbol))
+            .map(move |node| member(&source[node.span.clone()]))
+    }
+    fn may_be_core_protocol(&self, name: &str) -> bool {
+        // Both halves share the namespace's renames. Leave renamed
+        // protocol bindings to ordinary resolution.
+        member(name) == "Object"
+            || crate::runtime_manifest::RuntimeManifest::embedded().is_core_protocol(member(name))
+            || self
+                .file
+                .resolution
+                .refers
+                .iter()
+                .any(|(local, _, _)| local == name)
+            || self
+                .file
+                .runtime_specs
+                .iter()
+                .any(|spec| spec.renames.iter().any(|(_, local)| local == name))
+    }
+    // Account for each operator with a direct top-level declaration. Even
+    // a complete list inside a macro may be taken apart and reused as data.
+    fn may_extend_core(&self) -> bool {
+        let mut direct = 0usize;
+        for &root in &self.file.half_syntax(self.half).roots {
+            let Some([head, first, rest @ ..]) = self.file.collection_in(self.half, root, C::List)
+            else {
+                continue;
+            };
+            let protocols = match self.symbol(*head).map(member) {
+                Some("extend-type") => rest,
+                Some("extend-protocol") => std::slice::from_ref(first),
+                _ => continue,
+            };
+            if protocols.first().and_then(|id| self.symbol(*id)).is_none() {
+                return true;
+            }
+            direct += 1;
+            for &id in protocols {
+                if let Some(name) = self.symbol(id) {
+                    if self.may_be_core_protocol(name) {
+                        return true;
+                    }
+                } else if !matches!(self.kind(id), N::Collection { kind: C::List, .. }) {
+                    return true;
+                }
+            }
+        }
+        let mut operators = 0;
+        for name in self.symbol_members() {
+            match name {
+                "specify" | "specify!" => return true,
+                "extend-type" | "extend-protocol" => operators += 1,
+                _ => {}
+            }
+        }
+        operators != direct
     }
     fn check(&self) -> Option<usize> {
         let tree = self.file.half_syntax(self.half);
@@ -83,20 +158,13 @@ impl<'a> Unit<'a> {
                 _ => {}
             }
         }
-        // A macro behind another macro, a do or a reader conditional
-        // needs ordinary analysis. Don't guess at the hidden declaration.
+        // Only the direct declarations above have checked bodies. Include
+        // aliases in the count to catch macros generated in another namespace.
         let count = pending.len();
         if count == 0
-            || tree
-                .nodes
-                .iter()
-                .filter(|n| {
-                    matches!(n.kind, N::Symbol)
-                        && matches!(
-                            &self.file.half_path_source(self.half).1[n.span.clone()],
-                            "defmacro" | "cljs.core/defmacro" | "clojure.core/defmacro"
-                        )
-                })
+            || self
+                .symbol_members()
+                .filter(|&name| name == "defmacro")
                 .count()
                 != count
         {
@@ -400,17 +468,64 @@ fn core_call(name: &str, n: usize) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    fn accepts(source: &str) -> bool {
-        let file = super::super::parse_source("sample", false, &mut |_| {
-            Ok(Some((
-                "sample.cljs".into(),
-                format!("(ns sample) {source}"),
-                None,
-            )))
+    fn file(name: &str, source: &str) -> super::NamespaceSource {
+        super::super::parse_source(name, false, &mut |_| {
+            Ok(Some((format!("{name}.cljc").into(), source.into(), None)))
         })
         .unwrap()
-        .file;
-        super::eligible(&[file])
+        .file
+    }
+    fn accepts(source: &str) -> bool {
+        super::eligible(&[file("sample", &format!("(ns sample) {source}"))])
+    }
+    #[test]
+    fn environment_conversion_can_demand_core_extensions_for_a_blind_macro() {
+        for extension in [
+            r#"(extend-type Symbol IEquiv (-equiv [a b] (throw (js/Error. "local conversion observed"))))"#,
+            "(extend-protocol cljs.core/IHash Symbol (-hash [s] 1))",
+            "(extend-type X p/P (f [s] s) IEquiv (-equiv [a b] true))",
+            "(extend-type X ^:private IEquiv (-equiv [a b] true))",
+            "(specify! obj ICounted (-count [s] 1))",
+            "(list 'extend-type 'Symbol 'IEquiv)",
+            "(defmacro install []
+               (list (first '(extend-type X P)) 'Symbol 'IEquiv '(-equiv [a b] true)))
+             (install)",
+        ] {
+            assert!(
+                !accepts(&format!(
+                    "(defmacro blind [] 1) {extension} (defn f [a b c] (blind))"
+                )),
+                "{extension}"
+            );
+        }
+        assert!(accepts(
+            "(defmacro blind [] 1) (defprotocol P (f [s])) (extend-type string P (f [s] s)) (extend-protocol P number (f [s] s))"
+        ));
+    }
+    #[test]
+    fn declarations_can_take_effect_in_a_different_namespace() {
+        let macros = file("macros", "(ns macros) (defmacro blind [] 1)");
+        for source in [
+            "(ns app (:require [cljs.core :as c] [macros :refer [blind]]))
+             (c/extend-type Symbol #?@(:cljs [c/IEquiv (-equiv [a b] true)]))
+             (defn f [a b c] (blind))",
+            "(ns app (:refer-clojure :rename {IEquiv Eq}))
+             (extend-type Symbol Eq (-equiv [a b] true))",
+        ] {
+            assert!(
+                !super::eligible(&[macros.clone(), file("app", source)]),
+                "{source}"
+            );
+        }
+        let maker = file(
+            "maker",
+            "(ns maker) (defmacro install [] '(c/defmacro m [] (js/alert 1)))",
+        );
+        let caller = file(
+            "app",
+            "(ns app (:require [cljs.core :as c] [maker :as mk])) (mk/install) (m)",
+        );
+        assert!(!super::eligible(&[maker, caller]));
     }
     #[test]
     fn requires_closed_code_and_matching_call_shapes() {

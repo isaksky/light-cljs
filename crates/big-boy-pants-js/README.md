@@ -154,6 +154,12 @@ Otherwise BBP runs the emitted JavaScript with the canonical light-cljs runtime
 in [application sessions](src/application.goose). This decision applies to
 the whole catalog. Retrying a macro could repeat user-visible effects.
 
+Converting a macro's local bindings can call user implementations of core
+protocols even when the macro never reads `&env`. The compiler checks both
+source halves of every namespace for possible extensions before choosing
+the form graph. Simple top-level extensions of application protocols can
+still use the graph.
+
 BBP has fast paths for common runtime operations. They check assumptions
 such as the receiver type and the current protocol implementation before
 using a more direct operation. A failed guard takes the ordinary JavaScript
