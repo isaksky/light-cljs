@@ -9,21 +9,26 @@ namespace services;
 // framing and type checks of Goose's flat codec. Limit transient storage
 // to a single block even for the largest program and property tables.
 fn pack<T>(out: u8[>..]&, rows: const T[:]) {
-    if rows.len == 0 { return; }
+    assert(pack_bounded(out, rows, 0x7fffffffffffffff));
+}
+fn pack_bounded<T>(out: u8[>..]&, rows: const T[:], cap: i64) -> bool {
+    if rows.len == 0 { return true; }
     let batch = max(1, 65536 / (bytes_of(rows).len / rows.len));
     var i: i64 = 0;
     while i < rows.len {
         let next = min(i + batch, rows.len);
         var data = to_bytes(rows[i..next]);
+        if data.len + 4 > cap - out.len { return false; }
         binary::write_u32le(out, data.len as u32);
         out.append(data); i = next;
     }
+    return true;
 }
-fn read<T>(data: const u8[:], at: i64&, n: i64, rows: T[>..]&) -> bool {
-    if n < 0 || n > 8388608 || rows.len != 0 { return false; }
+fn read<T>(data: const u8[:], at: i64&, n: i64, rows: T[>..]&, prefix: i64 = 0) -> bool {
+    if n < prefix || n > 8388608 || rows.len != prefix { return false; }
     while rows.len < n {
         let size, ok = binary::read_u32le(data, at);
-        if !ok || size > data.len - at - 4 { return false; }
+        if !ok || size > 65536 + 10 || size > data.len - at - 4 { return false; }
         at += 4;
         var part, valid = from_bytes<T[>..]>(data[at..(at + size)]);
         if !valid || part.len == 0 || part.len > n - rows.len { return false; }

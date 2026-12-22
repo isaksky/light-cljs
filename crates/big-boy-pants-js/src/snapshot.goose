@@ -1128,7 +1128,7 @@ fn value<T>(s: const T&, v: source::Value, code: bool = false, constant: bool = 
         _ => true,
     };
 }
-fn code_valid<T>(s: const T&, c: Control&) -> bool {
+fn code_valid<T>(s: const T&, c: Control&, cold: const u32[:]) -> bool {
     if s.functions.len == 0 || s.functions.len > 65536 || s.code_bytes.len > 8388608 { return reject(c, Error.Code); }
     for r in s.code_strings { if !poll(c) { return false; } if !range(r.start, r.len, s.code_units.len) { return reject(c, Error.Code); } }
     for v in s.code_constants { if !poll(c) { return false; } if !value(s, v, true) { return reject(c, Error.Code); } }
@@ -1138,8 +1138,11 @@ fn code_valid<T>(s: const T&, c: Control&) -> bool {
     c.validation_peak = max(c.validation_peak, s.ops.len);
     var used: bool[>..] = []; used.resize(s.ops.len, false);
     var next: i64       = 0;
-    for f in s.functions {
+    for f, id in s.functions {
         if !poll(c) { return false; }
+        // Only application forks supply cold offsets. These functions and their
+        // packed bodies are still the receiver's validated embedded originals.
+        if id < cold.len && cold[id] != 0 { continue; }
         if f.count <= 0 || !range(f.start, f.count, s.ops.len) || !range(f.constants, 0, s.code_constants.len) || !range(f.children, 0, s.children.len) || f.params < 0 || f.params > f.locals || f.locals > 65535 || f.captures < 0 || f.captures > 65535 || f.kind < 0 || f.kind > constructor::DefaultDerivedClass || !range(f.name_start, f.name_len, s.code_units.len) || f.length > 65535 { return reject(c, Error.Code); }
         // Source text (light-cljs-853): a non-empty range of the code bytes on
         // UTF-8 boundaries, or none.
@@ -1175,18 +1178,18 @@ fn code_valid<T>(s: const T&, c: Control&) -> bool {
         next += f.count;
     }
     if next != s.ops.len { return reject(c, Error.Code); }
-    return sites_valid(s, c) && patterns_valid(s, c);
+    return sites_valid(s, c, cold) && patterns_valid(s, c);
 }
 // Direct-eval sites (light-cljs-858), as program::validate checks an image's:
 // one per marked call in ascending op order, source and record ranges tiling
 // their tables, sources in capture order with one receiver, and local and
 // capture indices within the calling function's.
-fn sites_valid<T>(s: const T&, c: Control&) -> bool {
+fn sites_valid<T>(s: const T&, c: Control&, cold: const u32[:]) -> bool {
     var marked: i64 = 0; for op in s.ops { if op.direct_eval { marked += 1; } }
     if marked != s.sites.len || !poll(c, s.sites.len + s.site_sources.len) { return reject(c, Error.Code); }
     if s.sites.len == 0 { return if s.site_sources.len == 0 && s.site_records.len == 0 { true } else { reject(c, Error.Code) }; }
     var owner: u32[>..] = []; owner.resize(s.ops.len, 0);
-    for f, id in s.functions { for pc in f.start..(f.start + f.count) { owner[pc] = id as u32; } }
+    for f, id in s.functions { if id < cold.len && cold[id] != 0 { continue; } for pc in f.start..(f.start + f.count) { owner[pc] = id as u32; } }
     var sources: i64 = 0; var records: i64 = 0; var previous: i64 = -1;
     for site in s.sites {
         if site.op as i64 <= previous || site.op >= s.ops.len || !s.ops[site.op].direct_eval || site.sources != sources || site.record != records || site.length == 0 || site.count > 65535 || !range(sources, site.count, s.site_sources.len) || !range(records, site.length, s.site_records.len) { return reject(c, Error.Code); }
@@ -1249,7 +1252,7 @@ fn effect<T>(s: const T&, f: source::Function, op: source::Op) -> i64, i64 {
     let captures = if e >= 0 && ((e >> 24) & 15) == count::Captures { s.functions[s.children[f.children + op.arg]].captures } else { 0 };
     return source::effect_word(e, op, captures);
 }
-fn validate<T>(s: const T&, c: Control&) -> bool {
+fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: bool = false) -> bool {
     if !poll(c) { return false; }
     if s.header.version != VERSION { return reject(c, Error.Version); }
     if s.header.allocator != 1 { return reject(c, Error.Allocator); }
@@ -1263,7 +1266,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
     let l = s.header.limits;
     if s.header.buffer_end < s.buffer_data.len || s.header.buffer_end > min(4294967295, l.buffer_bytes) { return reject(c, Error.Length); }
     if l.nodes < 0 || l.values < 0 || l.units < 0 || l.properties < 0 || l.shapes < 0 || l.work < 0 || l.steps < 0 || l.frames < 0 || l.stack < 0 || s.header.work < 0 || s.header.work > l.work || s.header.property_rows < 0 || s.header.property_rows > s.properties.len || s.header.boot < 0 || s.header.boot > 1 || s.header.initializers < 0 || s.header.producers < 0 { return reject(c, Error.Allocator); }
-    if !code_valid(s, c) { return false; }
+    if !code_valid(s, c, cold) { return false; }
     if !value(s, s.header.global) || !s.header.global.is_object() || s.nodes[s.header.global.id()].kind != node_kind::Object { return reject(c, Error.Link); }
     if !value(s, s.header.call_method) || !s.header.call_method.is_object() || s.nodes[s.header.call_method.id()].kind != node_kind::Builtin || s.nodes[s.header.call_method.id()].function != 14 { return reject(c, Error.Link); }
     if !source::realm_valid(s.nodes, s.values, s.accessors, s.header.global, s.header.call_method) { return reject(c, Error.Link); }
@@ -1452,7 +1455,13 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         // Metadata is a form's map or, on an object that can hold them, its
         // private elements, a later row no other object names
         // (light-cljs-889, source::private_holder).
-        if !n.metadata().is_undefined() && !n.metadata().is_null() && (!n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::Map) {
+        // Inline application calls can store a single undefined private
+        // field as its unregistered symbol (private.goose). The value
+        // and its symbol row have already been range checked.
+        if application && n.metadata().is_symbol() {
+            let brand = source::symbol_node(n.metadata());
+            if !source::private_holder(n.kind) || brand < 0 || s.nodes[brand].initialized { return reject(c, Error.Link); }
+        } else if !n.metadata().is_undefined() && !n.metadata().is_null() && (!n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::Map) {
             if !n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::PrivateElements || !source::private_holder(n.kind) || n.metadata().id() <= row { return reject(c, Error.Link); }
             owners += 1;
         }
