@@ -945,6 +945,10 @@ pub(crate) struct SharedCatalog {
     /// the coordinator can skip locking the catalog mutex when nothing new was
     /// registered since their last sync.
     journal_len: std::sync::atomic::AtomicUsize,
+    /// Last registration that touched a previously indexed name. Published
+    /// before journal_len, so a reader can only overestimate the change.
+    #[cfg(light_bbp)]
+    redefinition_cursor: std::sync::atomic::AtomicUsize,
     bundle_count: std::sync::atomic::AtomicUsize,
     ext_protocol_count: std::sync::atomic::AtomicUsize,
     /// The build's test-only perturbation ([`crate::scheduler::Perturbation`]):
@@ -1016,6 +1020,44 @@ const DEPTH_LIMIT: &str = "compiler macro expansion depth limit exceeded in defe
 /// Why a wait for a pooled unit after a failed one ends ([`SharedCatalog::claim`]).
 const SKIPPED_AFTER_FAILURE: &str = "an earlier unit in unit order failed";
 impl SharedCatalog {
+    fn publish_registration(&self, effect: RecordEffect) {
+        use std::sync::atomic::Ordering::Release;
+        #[cfg(light_bbp)]
+        if effect.redefined {
+            self.redefinition_cursor.store(effect.journal_len, Release);
+        }
+        self.bundle_count.store(effect.bundle_count, Release);
+        self.ext_protocol_count
+            .store(effect.ext_protocol_count, Release);
+        self.journal_len.store(effect.journal_len, Release);
+    }
+
+    /// For ordinary shared views, the registry can retain already indexed
+    /// positive lookups across a suffix of first definitions. Overlays have
+    /// a separate index and always follow their original protocol.
+    fn sync_shared(
+        &self,
+        engine: &dyn MacroEvaluator,
+        cursor: usize,
+        bundles: usize,
+        protocols: Vec<String>,
+    ) -> Result<(), String> {
+        #[cfg(light_bbp)]
+        let protocols = {
+            let changed = self
+                .redefinition_cursor
+                .load(std::sync::atomic::Ordering::Acquire);
+            let mut tagged = Vec::with_capacity(protocols.len() + 2);
+            tagged.push("\0shared".to_owned());
+            tagged.push(changed.min(cursor).to_string());
+            tagged.extend(protocols);
+            tagged
+        };
+        engine
+            .sync_catalog(cursor, bundles, &protocols)
+            .map_err(|e| e.to_string())
+    }
+
     #[cfg(all(test, light_bbp))]
     pub(crate) fn attach_bbp_fixture(&self, fixture: Arc<crate::goose_evaluator::GooseSession>) {
         self.set_goose_workers(1);
@@ -2606,9 +2648,8 @@ impl CompilationSession {
             (None, Some(bootstrap)) => bootstrap.evaluator.as_ref(),
             (None, None) => return Ok(()),
         };
-        evaluator
-            .sync_catalog(total, bundles, &new_protocols)
-            .map_err(|e| e.to_string())
+        self.shared
+            .sync_shared(evaluator, total, bundles, new_protocols)
     }
     fn with_journal<T>(&self, read: impl FnOnce(&RegistrationJournal) -> T) -> T {
         read(&self.shared.lock().journal)
@@ -2618,15 +2659,10 @@ impl CompilationSession {
         catalog: &mut Catalog,
         registration: Registration,
     ) -> RecordEffect {
-        use std::sync::atomic::Ordering::Release;
         let position = catalog.journal.registrations.len();
         let effect = catalog.roots.record(position, &registration);
         catalog.journal.push(registration);
-        self.shared.journal_len.store(effect.journal_len, Release);
-        self.shared.bundle_count.store(effect.bundle_count, Release);
-        self.shared
-            .ext_protocol_count
-            .store(effect.ext_protocol_count, Release);
+        self.shared.publish_registration(effect);
         effect
     }
     /// Keep the compile-time runtime's `gensym` from returning any of
@@ -3630,7 +3666,6 @@ impl CompilationSession {
             }
         };
         let (base, pooled_pairs, needs_sync, unit_count) = {
-            use std::sync::atomic::Ordering::Release;
             let mut c = self.shared.lock();
             let c = &mut *c;
             let base = c.units.len();
@@ -3718,11 +3753,7 @@ impl CompilationSession {
                 let position = c.journal.registrations.len();
                 let effect = c.roots.record(position, &canonical_reg);
                 c.journal.push(canonical_reg);
-                self.shared.journal_len.store(effect.journal_len, Release);
-                self.shared.bundle_count.store(effect.bundle_count, Release);
-                self.shared
-                    .ext_protocol_count
-                    .store(effect.ext_protocol_count, Release);
+                self.shared.publish_registration(effect);
                 if effect.redefined || effect.has_extensions {
                     needs_sync = true;
                 }
@@ -5963,10 +5994,8 @@ impl WorkerView {
         };
         self.installed.set(limit);
         self.synced_bundles.set(bundles);
-        bootstrap
-            .evaluator
-            .sync_catalog(limit, bundles, &new_protocols)
-            .map_err(|e| e.to_string())?;
+        self.shared
+            .sync_shared(bootstrap.evaluator.as_ref(), limit, bundles, new_protocols)?;
         Ok(Some(false))
     }
     /// Advance this thread's engine to the catalog's current registration
@@ -5998,9 +6027,8 @@ impl WorkerView {
         };
         self.installed.set(total);
         self.synced_bundles.set(bundles);
-        engine
-            .sync_catalog(total, bundles, &new_protocols)
-            .map_err(|e| e.to_string())
+        self.shared
+            .sync_shared(engine, total, bundles, new_protocols)
     }
     /// Whether the view's macro isolate took more headroom from the build's
     /// memory budget than a worker keeps between jobs
@@ -8148,6 +8176,7 @@ mod root_index_tests {
     }
 
     struct LazyRecorder {
+        lookups: Cell<usize>,
         inner: Recorder,
         shared: Arc<SharedCatalog>,
     }
@@ -8165,8 +8194,60 @@ mod root_index_tests {
             true
         }
         fn root_service(&self, request: &str) -> String {
+            if request.starts_with("n\0") {
+                self.lookups.set(self.lookups.get() + 1);
+            }
             self.shared.serve_root_request(request, None)
         }
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn indexed_names_survive_only_unrelated_first_registrations() {
+        let session = CompilationSession::default();
+        let evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
+            Rc::new(crate::evaluator::Evaluator::new(Default::default()).unwrap());
+        let view = Rc::new(LazyRecorder {
+            lookups: Cell::new(0),
+            inner: Recorder {
+                asked: RefCell::new(vec![]),
+                bundles: HashMap::new(),
+            },
+            shared: session.shared.clone(),
+        });
+        let weak = Rc::downgrade(&view) as std::rc::Weak<LazyRecorder>;
+        prepare_engine(&evaluator, weak, &MacroHost::new().engine).unwrap();
+        let append = |registration: Registration| {
+            record(&session, &[registration]);
+            let cursor = session.shared.lock().journal.registrations.len();
+            session
+                .shared
+                .sync_shared(evaluator.as_ref(), cursor, 0, vec![])
+                .unwrap();
+        };
+        let read = |name: &str| {
+            let id = evaluator.evaluate_js(&format!(
+                "globalThis.__lightHasCompilerRoot({name:?}) ? globalThis.__lightCompilerRoots[{name:?}] : -1"
+            )).unwrap();
+            let result = evaluator.number(id).unwrap();
+            evaluator.release(id).unwrap();
+            result
+        };
+        append(root("t/a", Some(1), false));
+        assert_eq!(read("t/a"), 1.0);
+        assert_eq!(read("t/b"), -1.0);
+        let before = view.lookups.get();
+        append(root("t/b", Some(2), false));
+        assert_eq!(read("t/a"), 1.0);
+        assert_eq!(view.lookups.get(), before);
+        assert_eq!(read("t/b"), 2.0);
+        append(root("t/a", Some(3), false));
+        append(root("t/c", Some(4), false));
+        assert_eq!(read("t/a"), 3.0);
+        append(Registration::Unbind("t/a".into()));
+        assert_eq!(read("t/a"), -1.0);
+        append(root("t/a", Some(5), true));
+        assert_eq!(read("t/a"), 5.0);
     }
 
     fn lazy_v8_reads(
@@ -8184,6 +8265,7 @@ mod root_index_tests {
             })
             .collect();
         let view = Rc::new(LazyRecorder {
+            lookups: Cell::new(0),
             inner: Recorder {
                 asked: RefCell::new(Vec::new()),
                 bundles,
@@ -8203,8 +8285,9 @@ mod root_index_tests {
                 protocols,
             )
         };
-        evaluator
-            .sync_catalog(total, bundle_count, &protocols)
+        session
+            .shared
+            .sync_shared(evaluator.as_ref(), total, bundle_count, protocols)
             .unwrap();
         names
             .iter()

@@ -12,6 +12,10 @@
   const rootService = typeof globalThis.__lightRootService === 'function' ? globalThis.__lightRootService : null;
   const nameSynced = new Map(), extSynced = new Map(), bundleByOrder = new Map();
   const extendedProtocols = new Set();
+  // Only names seen in a shared journal entry qualify. Synthetic slots,
+  // local overlays and negative lookups can still have a first registration.
+  const indexed = accelerator && Object.create(null);
+  let changedThrough = 0;
   // Temporary per-namespace overlay window on a worker isolate (Stage C):
   // when active, lookups see registrations up to `overlayCursor` without
   // polluting persistent `catalogCursor` / `nameSynced` / `extSynced`.
@@ -185,7 +189,10 @@
     } else {
       for (const n of names) slots.set(n, {unit: -1, bundle});
     }
-    for (const n of names) advanceNameSynced(n, pos + 1);
+    for (const n of names) {
+      if (indexed && !isOverlayLocal) indexed[n] = true;
+      advanceNameSynced(n, pos + 1);
+    }
     return bundle;
   }
 
@@ -195,8 +202,12 @@
     const prev = currentNameSynced(name);
     if (limit >= 0) {
       if (prev >= limit) return;
-    } else if (slots.has(name) && prev >= curCursor) {
-      return;
+    } else if (slots.has(name)) {
+      if (prev >= curCursor) return;
+      if (indexed && !view.overlayMode && prev >= changedThrough && typeof name === 'string' && indexed[name]) {
+        advanceNameSynced(name, curCursor);
+        return;
+      }
     }
     const raw = rootService('n\u0000' + name + '\u0000' + prev + '\u0000' + limit);
     if (!raw) {
@@ -212,6 +223,7 @@
       if (entry[0] === 0) {
         advanceNameSynced(name, pos + 1);
         applyRoot(name, entry[2], entry[4], entry[5], entry[3], entry[6]);
+        if (indexed && !view.overlayMode && typeof name === 'string') indexed[name] = true;
       } else if (entry[0] === 2) {
         advanceNameSynced(name, pos + 1);
         slots.delete(name);
@@ -352,13 +364,18 @@
         return;
       }
     }
-    if (nextCursor > view.catalogCursor) view.catalogCursor = nextCursor;
+    const shared = newProtocols && newProtocols.length >= 2 && newProtocols[0] === '\u0000shared';
+    if (nextCursor > view.catalogCursor) {
+      changedThrough = shared ? +newProtocols[1] : nextCursor;
+      view.catalogCursor = nextCursor;
+    }
     if (nextBundles > bundleCount) {
       bundleCount = nextBundles;
       invalidateDemands();
     }
-    if (newProtocols && newProtocols.length) {
-      for (const protocol of newProtocols) extendedProtocols.add(protocol);
+    const first = shared ? 2 : 0;
+    if (newProtocols && newProtocols.length > first) {
+      for (let i = first; i < newProtocols.length; i++) extendedProtocols.add(newProtocols[i]);
       ensureDemandInstalled();
     }
   };
