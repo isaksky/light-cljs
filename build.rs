@@ -141,6 +141,18 @@ fn main() {
             "          if (encoded !== undefined) { remaining -= encoded[1] - 1; return encoded[0]; }\n",
             "        }\n",
         ));
+        // A miss leaves both new objects empty for the canonical loop.
+        // Publish the weak cache entry and construct the map in JS.
+        let fill = "    for (let i = 0; i < pairs.length; i += 2) putEntry(entries, pairs[i], pairs[i + 1], kind, edit);";
+        assert_eq!(services.matches(fill).count(), 1);
+        services = services.replace(
+            fill,
+            concat!(
+                "    const built = edit && bbpBuildTrie(pairs, entries, edit, hashRoots);\n",
+                "    if (built) hashRoots.set(entries, built);\n",
+                "    else for (let i = 0; i < pairs.length; i += 2) putEntry(entries, pairs[i], pairs[i + 1], kind, edit);",
+            ),
+        );
         // Only the private hash-map walker can pass a fresh accumulator.
         // Keep the two reads of root, the nil entry, and the cache in JS.
         let walk = "      if (map.root$LKEY) visit(map.root$LKEY);";
