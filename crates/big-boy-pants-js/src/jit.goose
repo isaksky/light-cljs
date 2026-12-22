@@ -27,7 +27,7 @@ root struct Cache {
     bank:       Bank[>..] = [], pages: Page[..8] = [],
     keys:       u8[>..]   = [], buffer: u8[>..] = [],
     verify:     bool      = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
-    iterations: i64       = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0,
+    iterations: i64       = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -51,7 +51,7 @@ fn report(c: Cache&, last: bool = false) {
     if events == c.reported && (!last || events != 0) { return; }
     c.reported = events;
     write_stderr(str("BBP JIT compiled=", c.compiled, " reused=", c.reused, " iterations=", c.iterations,
-        " exits=", c.exits, " skipped=", c.skipped, "\n"));
+        " exits=", c.exits, " skipped=", c.skipped, " retries=", c.retries, "\n"));
 }
 fn close(c: Cache&) { report(c, true); discard(c); }
 fn memory(c: const Cache&) -> i64 {
@@ -86,33 +86,39 @@ fn compile(c: Cache&, t: const source::NumericTrace&, spare: i64) -> i64 {
 fn equal_value(actual: f64, expected: f64) -> bool {
     return (actual != actual && expected != expected) || number::bits(actual) == number::bits(expected);
 }
-fn invoke(c: Cache&, page: i64, job: source::Job&, t: source::NumericTrace&, limit: i64) -> i64 {
-    if !source::load_loop(t, job) { return 0; }
+fn invoke(c: Cache&, page: i64, job: source::Job&, t: source::NumericTrace&, limit: i64) -> i64, bool {
+    if !source::load_loop(t, job) { return 0, false; }
     let bank = c.bank[0].data[..];
     for n, i in t.regs { bank[i] = n; }
-    let runs = enter(c.pages[page].address, bank[0], limit);
+    let result = enter(c.pages[page].address, bank[0], limit);
+    let retry = result < 0;
+    let runs = if retry { -1 - result } else { result };
     assert(runs >= 0 && runs <= limit);
     // In verification mode the leaf has only touched our scratch bank.
     // Execute the same slice in Goose and compare every visible write,
     // including the sign of zero. Keep the interpreter's state.
     if c.verify {
-        let n, cost = source::run_numeric_loop(t, job, limit * t.steps, limit * (t.steps + t.extra));
+        // A native range check can reject inputs accepted by the more
+        // general numeric interpreter. Verify only the committed prefix
+        // on that exit. Ordinary guards must still agree on the trip count.
+        let bound = if retry { runs } else { limit };
+        let n, cost = source::run_numeric_loop(t, job, bound * t.steps, bound * (t.steps + t.extra));
         assert(n == runs * t.steps && cost == runs * t.extra);
         if runs > 0 {
             for w, i in t.writes { assert(equal_value(bank[output_base + i], job.locals[w.slot].num())); }
             for f, i in t.members { assert(equal_value(bank[output_base + t.writes.len + i],
                 source::slot_value(job.heap, f.owner, f.slot).num())); }
         }
-        return runs;
+        return runs, retry;
     }
-    if runs == 0 { return 0; }
+    if runs == 0 { return 0, retry; }
     for dst, i in t.writes { job.locals[dst.slot] = source::number(bank[output_base + i]); }
     for field, i in t.members {
         let value = bank[output_base + t.writes.len + i];
         source::set_slot_value(job.heap, field.owner, field.slot, source::number(value));
         t.regs[field.initial] = value;
     }
-    return runs;
+    return runs, retry;
 }
 // A sustained path first completes thousands of bytecodes in the
 // portable trace interpreter.
@@ -130,8 +136,18 @@ fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, allowance: i
         loops.native_page = compile(c, t, spare);
         if loops.native_page < 0 { c.skipped += 1; loops.native_enabled = c.enabled; return false; }
     }
-    let runs = invoke(c, loops.native_page, job, t, limit);
+    let runs, retry = invoke(c, loops.native_page, job, t, limit);
     c.iterations += runs;
+    if retry {
+        // The portable plan handles the remaining operands at the same
+        // loop header. Don't respecialize it again on every short slice.
+        assert(runs < limit);
+        c.retries += 1;
+        loops.native_page = -1;
+        if runs == 0 { return false; }
+        source::finish_inline(job, loops, runs * t.steps, runs * t.steps, runs * t.extra);
+        return true;
+    }
     if runs < limit { c.exits += 1; }
     source::finish_inline(job, loops, allowance, runs * t.steps, runs * t.extra);
     return true;

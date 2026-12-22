@@ -2,6 +2,7 @@ import std;
 import binary;
 import .numeric_loop;
 import .jit_plan;
+import .export_schema;
 
 namespace arm64;
 
@@ -50,14 +51,73 @@ fn jump(delta: i64, condition: i64) -> i64 {
     assert(delta % 4 == 0 && delta >= -1048576 && delta < 1048576);
     return branch | (((delta >> 2) & 0x7ffff) << 5) | condition;
 }
-struct Fixup { at: i64, condition: i64 }
-fn body_op(out: u8[>..]&, exits: Fixup[..128]&, inst: jit::Operation) -> bool {
+// A local conversion miss leaves the completed count complemented.
+// The normal path jumps past the MVN to the shared output stores.
+let skip_retry:  i64 = 0x14000002;
+let retry_count: i64 = 0xaa2203e2;
+let fmov_to_x:   i64 = 0x9e660000;
+let exponent_x5: i64 = 0xd374f8a5; // ubfx x5, x5, #52, #11
+let cmp_exp63:   i64 = 0xf110f8bf; // cmp x5, #1086
+let fcvtzs_x:    i64 = 0x9e780000;
+let fcvtzs_w:    i64 = 0x1e780000;
+let scvtf_w:     i64 = 0x1e620000;
+let ucvtf_w:     i64 = 0x1e630000;
+let cmp_zero_w:  i64 = 0x7100001f;
+let sdiv_w:      i64 = 0x1ac00c00;
+let msub_w:      i64 = 0x1b008000;
+let hs:          i64 = 2;
+
+struct Fixup { at: i64, condition: i64, retry: bool = false }
+fn retry_if(out: u8[>..]&, exits: Fixup[..384]&, condition: i64) {
+    exits.push(Fixup { at: out.len, condition: condition, retry: true });
+    emit(out, branch);
+}
+// Truncate in 64 bits before using the low word. FCVTZS saturates at
+// the boundary, so check the biased exponent before trusting the result.
+fn truncate_word(out: u8[>..]&, exits: Fixup[..384]&, dst: i64, src: i64) {
+    operation(out, fmov_to_x, 5, src);
+    emit(out, exponent_x5); emit(out, cmp_exp63); retry_if(out, exits, hs);
+    operation(out, fcvtzs_x, dst, src);
+}
+fn logical(out: u8[>..]&, exits: Fixup[..384]&, op: i64, dst: i64, a: i64, b: i64) -> bool {
+    let word = match op {
+        opcode::BitAnd => 0x0a000000, opcode::BitOr => 0x2a000000, opcode::BitXor => 0x4a000000,
+        opcode::Shl => 0x1ac02000, opcode::Sar => 0x1ac02800, opcode::UShr => 0x1ac02400,
+        _ => { return false; },
+    };
+    truncate_word(out, exits, 3, a);
+    truncate_word(out, exits, 4, b);
+    operation(out, word, 3, 3, 4);
+    operation(out, if op == opcode::UShr { ucvtf_w } else { scvtf_w }, dst, 3);
+    return true;
+}
+fn exact_word(out: u8[>..]&, exits: Fixup[..384]&, dst: i64, src: i64) {
+    operation(out, fcvtzs_w, dst, src);
+    operation(out, scvtf_w, fp(jit::scratch), dst);
+    operation(out, fcmp, 0, fp(jit::scratch), src);
+    retry_if(out, exits, ne); // includes unordered
+}
+fn remainder(out: u8[>..]&, exits: Fixup[..384]&, dst: i64, a: i64, b: i64) {
+    exact_word(out, exits, 3, a); exact_word(out, exits, 4, b);
+    operation(out, cmp_zero_w, 0, 4); retry_if(out, exits, eq);
+    // w3 - (w3 / w4) * w4. The low word is also zero for INT_MIN % -1.
+    operation(out, sdiv_w, 5, 3, 4);
+    operation(out, msub_w | (3 << 10), 3, 5, 4);
+    operation(out, cmp_zero_w, 0, 3);
+    // Remainder zero inherits the dividend's sign, even when a == dst.
+    operation(out, fmul, fp(jit::scratch), a, zero);
+    operation(out, scvtf_w, dst, 3);
+    operation(out, fcsel | (eq << 12), dst, fp(jit::scratch), dst);
+}
+fn body_op(out: u8[>..]&, exits: Fixup[..384]&, inst: jit::Operation) -> bool {
     let a = fp(inst.a); let b = fp(inst.b); let dst = fp(inst.result);
     match inst.op {
         Add => { operation(out, fadd, dst, a, b); },
         Sub => { operation(out, fsub, dst, a, b); },
         Mul => { operation(out, fmul, dst, a, b); },
         Div => { operation(out, fdiv, dst, a, b); },
+        Bitwise => { return logical(out, exits, inst.selector, dst, a, b); },
+        Rem => { remainder(out, exits, dst, a, b); },
         Inc => { operation(out, fadd, dst, a, one); },
         Dec => { operation(out, fsub, dst, a, one); },
         Neg => { operation(out, fneg, dst, a); },
@@ -87,15 +147,27 @@ fn body_op(out: u8[>..]&, exits: Fixup[..128]&, inst: jit::Operation) -> bool {
     return true;
 }
 fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
-    var exits: Fixup[..128] = [];
+    var exits: Fixup[..384] = [];
     emit(out, bti_c); emit(out, clear_count); emit(out, load_zero); emit(out, load_one);
     for input in body.loads { emit(out, load | (input.slot << 10) | fp(input.reg)); }
     let header = out.len;
-    for op in body.ops { if !body_op(out, exits, op) { return false; } }
+    var next: i64 = 0;
+    for op, i in body.ops {
+        while next < body.reloads.len && body.reloads[next].at == i {
+            let input = body.reloads[next];
+            emit(out, load | (input.slot << 10) | fp(input.reg));
+            next += 1;
+        }
+        if !body_op(out, exits, op) { return false; }
+    }
     for move in body.moves { operation(out, fmov, fp(move.dst), fp(move.src)); }
     emit(out, inc_count); emit(out, cmp_limit); emit(out, jump(header - out.len, lo));
     for fix in exits {
-        let instruction = jump(out.len - fix.at, fix.condition);
+        if fix.retry { emit(out, skip_retry); emit(out, retry_count); break; }
+    }
+    for fix in exits {
+        let target = if fix.retry { out.len - 4 } else { out.len };
+        let instruction = jump(target - fix.at, fix.condition);
         for i in 4 { out[fix.at + i] = (instruction >> (i * 8)) as! u8; }
     }
     for save in body.saves { emit(out, store | (save.slot << 10) | fp(save.reg)); }

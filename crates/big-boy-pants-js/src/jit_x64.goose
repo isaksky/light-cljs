@@ -2,6 +2,7 @@ import std;
 import binary;
 import .numeric_loop;
 import .jit_plan;
+import .export_schema;
 
 namespace x64;
 
@@ -40,9 +41,9 @@ fn xmm(r: i64) -> i64 {
     assert(r >= 0 && (r < available || r == jit::scratch));
     return if r == jit::scratch { temporary } else { r };
 }
-fn register(out: u8[>..]&, prefix: u8, opcode: u8, dst: i64, src: i64) {
+fn register(out: u8[>..]&, prefix: u8, opcode: u8, dst: i64, src: i64, wide: bool = false) {
     out.push(prefix);
-    if dst >= 8 || src >= 8 { out.push((0x40 | ((dst >> 3) << 2) | (src >> 3)) as u8); }
+    if wide || dst >= 8 || src >= 8 { out.push(((if wide { 0x48 } else { 0x40 }) | ((dst >> 3) << 2) | (src >> 3)) as u8); }
     out.push(0x0f); out.push(opcode);
     out.push((0xc0 | ((dst & 7) << 3) | (src & 7)) as u8);
 }
@@ -94,13 +95,71 @@ fn compare(out: u8[>..]&, exits: i64[..256]&, inst: jit::Operation) {
     exits.push(branch(out, if inst.use == jit::Use.Require { cond ^ 1 } else { cond }));
     if skip >= 0 { resolve(out, skip, out.len); }
 }
-fn body_op(out: u8[>..]&, exits: i64[..256]&, inst: jit::Operation) -> bool {
+// The two integer operands use edx and ecx. A signed 64-bit conversion
+// allows fractions and values outside int32. CVTTSD2SI returns INT64_MIN
+// for out-of-range or nonfinite inputs. Subtracting one overflows only
+// for that sentinel (and for the valid -2^63, which can retry as well).
+let cvttsd2si:   u8    = 0x2c;
+let cvtsi2sd:    u8    = 0x2a;
+let overflow:    u8    = 0x80;
+let rcx:         i64   = 1;
+let rdx:         i64   = 2;
+let r8:          i64   = 8;
+let skip_retry:  u8[2] = [0xeb, 0x03];
+let retry_count: u8[3] = [0x48, 0xf7, 0xd0];
+
+fn truncate_word(out: u8[>..]&, retries: i64[..640]&, dst: i64, src: i64) {
+    register(out, scalar, cvttsd2si, dst, src, true);
+    out.append([0x48, 0x83, (0xf8 | dst) as u8, 1]);
+    retries.push(branch(out, overflow));
+}
+fn logical(out: u8[>..]&, retries: i64[..640]&, op: i64, dst: i64, a: i64, b: i64) -> bool {
+    truncate_word(out, retries, rdx, a); truncate_word(out, retries, rcx, b);
+    match op {
+        opcode::BitAnd => { out.append([0x21, 0xca]); },
+        opcode::BitOr => { out.append([0x09, 0xca]); },
+        opcode::BitXor => { out.append([0x31, 0xca]); },
+        opcode::Shl => { out.append([0xd3, 0xe2]); },
+        opcode::Sar => { out.append([0xd3, 0xfa]); },
+        opcode::UShr => {
+            // Zero-extend even for a zero shift, then convert as int64.
+            out.append([0x89, 0xd2, 0xd3, 0xea]);
+        },
+        _ => { return false; },
+    }
+    register(out, scalar, cvtsi2sd, dst, rdx, op == opcode::UShr);
+    return true;
+}
+fn exact_word(out: u8[>..]&, retries: i64[..640]&, dst: i64, src: i64) {
+    register(out, scalar, cvttsd2si, dst, src);
+    register(out, scalar, cvtsi2sd, temporary, dst);
+    register(out, packed, ucomisd, temporary, src);
+    retries.push(branch(out, unequal)); retries.push(branch(out, parity));
+}
+fn remainder(out: u8[>..]&, retries: i64[..640]&, dst: i64, a: i64, b: i64) {
+    exact_word(out, retries, r8, a); exact_word(out, retries, rcx, b);
+    out.append([0x85, 0xc9]); retries.push(branch(out, equal));
+    // Keep the count in r9 during IDIV. Sign-extend both int32 operands
+    // before division, so INT_MIN / -1 is representable and cannot trap.
+    out.append([0x49, 0x89, 0xc1, 0x49, 0x63, 0xc0, 0x48, 0x63, 0xc9]);
+    out.append([0x48, 0x99, 0x48, 0xf7, 0xf9, 0x4c, 0x89, 0xc8]);
+    // Select dividend * 0 for a zero remainder to preserve negative zero.
+    // Keep the converted value separate until after the last read of a.
+    register(out, scalar, cvtsi2sd, temporary, rdx);
+    out.append([0x85, 0xd2]);
+    let nonzero = branch(out, unequal);
+    copy(out, temporary, a); register(out, scalar, mulsd, temporary, zero);
+    resolve(out, nonzero, out.len); copy(out, dst, temporary);
+}
+fn body_op(out: u8[>..]&, exits: i64[..256]&, retries: i64[..640]&, inst: jit::Operation) -> bool {
     let a = xmm(inst.a); let b = xmm(inst.b); let dst = xmm(inst.result);
     match inst.op {
         Add => { arithmetic(out, addsd, dst, a, b); },
         Sub => { arithmetic(out, subsd, dst, a, b); },
         Mul => { arithmetic(out, mulsd, dst, a, b); },
         Div => { arithmetic(out, divsd, dst, a, b); },
+        Bitwise => { return logical(out, retries, inst.selector, dst, a, b); },
+        Rem => { remainder(out, retries, dst, a, b); },
         Inc => { arithmetic(out, addsd, dst, a, one); },
         Dec => { arithmetic(out, subsd, dst, a, one); },
         Not => { arithmetic(out, subsd, dst, one, a); },
@@ -124,16 +183,30 @@ fn body_op(out: u8[>..]&, exits: i64[..256]&, inst: jit::Operation) -> bool {
     return true;
 }
 fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
-    var exits: i64[..256] = [];
+    var exits:   i64[..256] = [];
+    var retries: i64[..640] = [];
     out.append(endbr64); out.append(clear_count);
     register(out, packed, xorpd, zero, zero);
     access(out, load, one, jit::one_slot);
     for input in body.loads { access(out, load, xmm(input.reg), input.slot); }
     let header = out.len;
-    for op in body.ops { if !body_op(out, exits, op) { return false; } }
+    var next: i64 = 0;
+    for op, i in body.ops {
+        while next < body.reloads.len && body.reloads[next].at == i {
+            let input = body.reloads[next];
+            access(out, load, xmm(input.reg), input.slot);
+            next += 1;
+        }
+        if !body_op(out, exits, retries, op) { return false; }
+    }
     for move in body.moves { copy(out, xmm(move.dst), xmm(move.src)); }
     out.append(inc_count); out.append(cmp_limit);
     let back = branch(out, below); resolve(out, back, header);
+    if retries.len > 0 {
+        out.append(skip_retry);
+        for pos in retries { resolve(out, pos, out.len); }
+        out.append(retry_count);
+    }
     for pos in exits { resolve(out, pos, out.len); }
     for save in body.saves { access(out, store, xmm(save.reg), save.slot); }
     out.push(ret);

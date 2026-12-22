@@ -39,16 +39,18 @@ non-strict script. Use `execute FILE --outcome` for a typed result.
 On ARM64 and x86-64 macOS and Linux, BBP can compile a hot numeric loop
 to machine code at run time. It first records a path through the bytecode.
 [The planner](src/jit_plan.goose) assigns registers and combines comparisons
-with branches. [The ARM64](src/jit_arm64.goose) and [x86-64](src/jit_x64.goose)
+with branches. If loop inputs exceed the register budget, it retries with
+loads at first use for values that stay constant across iterations. [The ARM64](src/jit_arm64.goose) and [x86-64](src/jit_x64.goose)
 backends emit code in Goose. A [small OS adapter](../../src/goose/jit.h)
 publishes read-only executable pages and calls the compiled function.
 Each session caches up to eight pages. Generated code contains no JS values
 or heap addresses.
 
-[The JIT](src/jit.goose) handles straight-line arithmetic, comparisons and
-conditional assignments. Application sessions can also inline some JS calls
-and numeric property updates. A failed guard leaves the last complete
-iteration intact, then the interpreter resumes at the loop header. Other
+[The JIT](src/jit.goose) handles arithmetic, comparisons, conditional
+assignments, bitwise operations and integer remainder. Application sessions
+can also inline some JS calls and numeric property updates. A failed guard
+leaves the last complete iteration intact. The interpreter resumes at the
+loop header, including when a number exceeds a native conversion's range. Other
 paths, platforms without a backend and systems that deny executable memory
 keep using the Goose interpreter.
 
