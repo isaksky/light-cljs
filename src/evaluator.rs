@@ -1005,6 +1005,37 @@ mod engine_tests {
     }
 
     #[test]
+    fn vector_hash_caches_only_after_live_sequence_and_hash_methods_run() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, vector = () => rt.vector(2, 3, 4);
+                const a = vector(), b = vector(), d = vector(), e = vector();
+                const initial = c.hash(a);
+                let reads = 0;
+                Object.defineProperty(b.tail$LKEY, '0', {get() {
+                    if (b.hash$LKEY !== null) throw Error('early cache write');
+                    ++reads;
+                    return 7;
+                }});
+                d.cljs$core$IHash$_hash$arity$1$LKEY = () => { ++reads; return 811; };
+                e.cljs$core$ISeqable$_seq$arity$1$LKEY = () => { ++reads; return null; };
+                return [initial === a.hash$LKEY, c.hash(b) === c.hash(rt.vector(7, 3, 4)),
+                        c.hash(b) === b.hash$LKEY, c.hash(d), c.hash(e) === c.hash(rt.vector()),
+                        reads].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "true,true,true,811,true,3"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn runtime_hash_maps_keep_entry_identity_and_observable_hash_order() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator
