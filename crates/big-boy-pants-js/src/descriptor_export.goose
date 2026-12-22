@@ -4,6 +4,7 @@ import .compiler_intrinsics;
 import .compiler_chunks;
 import .compiler_dispatch;
 import .realm;
+import .array_callbacks;
 import .export_schema;
 import .collections;
 import .private;
@@ -23,7 +24,8 @@ struct DescriptorKeys {
     tail:       Value = js_hole(), first: Value = js_hole(), rest: Value = js_hole(),
     length:     Value = js_hole(), push: Value = js_hole(), remove: Value = js_hole(),
     next:       Value = js_hole(), object_ctor: Value = js_hole(), same: Value = js_hole(),
-    weak_set:   Value = js_hole(), entry: Value = js_hole(), item: Value = js_hole(), hash: Value = js_hole(),
+    active:     Value = js_hole(), peak: Value = js_hole(), maximum: Value = js_hole(),
+    filter:     Value = js_hole(), weak_set: Value = js_hole(), entry: Value = js_hole(), item: Value = js_hole(), hash: Value = js_hole(),
 }
 fn descriptor_keys(h: Heap&, t: Value) -> DescriptorKeys {
     return DescriptorKeys {
@@ -33,7 +35,8 @@ fn descriptor_keys(h: Heap&, t: Value) -> DescriptorKeys {
         tail:       key_named(h, "tail$LKEY"), first: key_named(h, "first$LKEY"), rest: key_named(h, "rest$LKEY"),
         length:     key_named(h, "count$LKEY"), push: key_named(h, "push"), remove: key_named(h, "delete"),
         next:       key_named(h, "next"), object_ctor: key_named(h, "Object"), same: key_named(h, "is"),
-        weak_set:   key_named(h, "WeakSet"), entry: binding(h, t, "entryPrototype"), item: key_named(h, "value"), hash: key_named(h, "h"),
+        active:     key_named(h, "active"), peak: key_named(h, "peak"), maximum: key_named(h, "max"),
+        filter:     key_named(h, "filter"), weak_set: key_named(h, "WeakSet"), entry: binding(h, t, "entryPrototype"), item: key_named(h, "value"), hash: key_named(h, "h"),
     };
 }
 
@@ -77,11 +80,11 @@ fn clean_entries(h: Heap&) -> bool {
     }
     return true;
 }
-fn export_ready(job: Job&, args: const Value[:]) -> bool {
+fn export_ready(job: Job&, args: const Value[:], fresh: bool = false) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
     let unseen = args[3]; let borrowed = args[4]; let primitives = args[5]; let active = args[7];
     if !k.brand_id.is_symbol() || field_value(h, k.brand, k.fields.brand_has) != k.brand_has ||
-        !is_collection(h, active, collection::WeakSet) ||
+        (!fresh && !is_collection(h, active, collection::WeakSet)) ||
         !builtin_slot(h, data_slot(h, active, k.add), Builtin.WeakSetPrototypeAdd) ||
         !builtin_slot(h, data_slot(h, active, k.has), Builtin.WeakSetPrototypeHas) ||
         !builtin_slot(h, data_slot(h, active, d.remove), Builtin.WeakSetPrototypeDelete) ||
@@ -196,7 +199,7 @@ fn plan_list(job: Job&, p: ExportItem&, plan: ExportPlan&, literals: Value) -> b
     return true;
 }
 
-fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:]) -> bool {
+fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:], fresh: bool = false) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
     let v = p.value;
     var key = v; var table = args[5];
@@ -215,7 +218,7 @@ fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:])
     } else if export_object(h, v) {
         let kind = class_index(data_slot(h, v, k.kind));
         let code = entry_hash(h, v);
-        if find_entry(h, k.callable_values.id(), v, code) >= 0 || find_entry(h, args[7].id(), v, code) >= 0 { return false; }
+        if find_entry(h, k.callable_values.id(), v, code) >= 0 || (!fresh && find_entry(h, args[7].id(), v, code) >= 0) { return false; }
         if kind != runtime_class::Keyword { table = args[4]; }
         if kind == runtime_class::Keyword || kind == runtime_class::Symbol {
             let keyword = kind == runtime_class::Keyword;
@@ -224,9 +227,10 @@ fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:])
             p.a = data_slot(h, v, k.identifier); p.b = data_slot(h, v, k.name);
             if !text.is_string() || (!p.a.is_string() && !p.a.is_null()) || !p.b.is_string() { return false; }
         } else if kind == runtime_class::Vector || kind == runtime_class::ArrayMap {
+            if fresh && data_slot(h, v, if kind == runtime_class::Vector { d.tail } else { k.array }) == args[0] { return false; }
             if !plan_array(h, p, plan, kind) { return false; }
         } else if kind == runtime_class::IndexedSeq || kind >= runtime_class::List && kind <= runtime_class::Cons {
-            if !plan_list(job, p, plan, args[8]) { return false; }
+            if fresh || !plan_list(job, p, plan, args[8]) { return false; }
         } else { return false; }
         let meta = data_slot(h, v, k.meta);
         if meta.is_hole() { return false; }
@@ -248,7 +252,7 @@ fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:])
 // Publish only after every edge and guard succeeded. Children have higher
 // indices, so reverse order constructs arrays without JS recursion. There
 // is no need to deduplicate objects or expose aliases to the descriptor user.
-fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value) -> Value {
+fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value, roots: const i64[:]) -> Value {
     var i = plan.items.len;
     var items: Value[>..] = [];
     while i > 0 {
@@ -266,7 +270,13 @@ fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value) -> Value {
         row.output = if i == 0 && row.value.is_hole() { a } else { new_array(h, [row.tag, row.token, metadata, a, row.b]) };
         if h.fault != Fault.None { return js_undefined(); }
     }
-    let result = new_array(h, [plan.items[0].output, number(plan.cost)]);
+    var result = js_undefined();
+    if roots.len == 0 { result = new_array(h, [plan.items[0].output, number(plan.cost)]); }
+    else {
+        items.clear();
+        for index in roots { items.push(plan.items[index].output); }
+        result = new_array(h, items);
+    }
     if h.fault == Fault.None && unseen.is_object() {
         for row in plan.items {
             let v = row.value;
@@ -317,5 +327,77 @@ fn encode_descriptors(job: Job&, args: const Value[:], pairs: bool) -> Value {
         i += 1;
     }
     if h.fault != Fault.None || !nodes_fit(h, plan.items.len + plan.arrays + 1) || !values_fit(h, 6 * plan.items.len + 2) { return js_undefined(); }
-    return emit_descriptors(h, plan, args[3]);
+    return emit_descriptors(h, plan, args[3], []);
+}
+// The JavaScript bridge has decoded the entire map and populated unseen.
+// Only replace the filter and map over fresh components. Every output has
+// its own node/depth budget, even when two slots hold the same value.
+// Never commit an unseen deletion if a later snapshot needs JavaScript.
+fn environment_snapshots(job: Job&, args: const Value[:]) -> Value {
+    if args.len != 9 { return js_undefined(); }
+    let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
+    let root = args[0]; let values = args[1]; let limits = args[2];
+    let tag = dense_slot(h, root, 0); let pairs = dense_slot(h, root, 3);
+    let limit = dense_slot(h, limits, 0); let depth = dense_slot(h, limits, 1);
+    if !tag.is_string() || !same_text(h, tag, d.map) || !dense_slot(h, root, 1).is_null() || !dense_slot(h, root, 2).is_null() ||
+        !dense_access(job, pairs) || node(h, pairs.id()).length > 64 ||
+        !dense_access(job, limits) || node(h, limits.id()).length != 2 || !limit.is_number() || !depth.is_number() ||
+        number_index(limit) < 1 || number_index(depth) < 0 || !is_collection(h, values, collection::Map) || !ordinary_map_get(h, values) { return js_undefined(); }
+    let proto = object(array_prototype_row());
+    if !builtin_slot(h, data_slot(h, pairs, d.filter), Builtin.ArrayPrototypeFilter) ||
+        data_slot(h, pairs, k.registry.ctor) != object(array_constructor_row()) ||
+        !builtin_slot(h, data_slot(h, proto, d.map), Builtin.ArrayPrototypeMap) ||
+        data_slot(h, proto, k.registry.ctor) != object(array_constructor_row()) || !intrinsic_species(h) ||
+        find_own(h, limits.id(), symbol_value(well_known::Iterator)).found || !plain_spread(h, true) ||
+        lexical_entry(job, d.weak_set).found || data_slot(h, h.global, d.weak_set) != object(weak_set_row()) { return js_undefined(); }
+    // encode creates a private empty WeakSet for each component. Check
+    // its original methods without constructing or exposing any set.
+    // encode.active temporarily holds a cost callback. Only elide the
+    // balanced push/pop on an idle, ordinary stack. Decline if a payload
+    // could observe that stack as its own backing array.
+    let encode = args[8];
+    if !encode.is_object() || node(h, encode.id()).kind != node_kind::Closure || !writable(job, encode.id()) { return js_undefined(); }
+    let peak = find_own(h, encode.id(), d.peak);
+    let field = find_own(h, encode.id(), d.active);
+    let active = field.value;
+    if !peak.found || peak.attrs & attr_writable() == 0 || number_index(peak.value) < 0 ||
+        !field.found || !dense_access(job, active) || !writable(job, active.id()) || node(h, active.id()).length != 0 ||
+        !builtin_slot(h, data_slot(h, active, d.push), Builtin.ArrayPrototypePush) ||
+        !builtin_slot(h, data_slot(h, active, k.imports.pop), Builtin.ArrayPrototypePop) ||
+        lexical_entry(job, k.hashing.math).found || !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.hashing.math), d.maximum), Builtin.MathMax) { return js_undefined(); }
+    var highest = number_index(peak.value);
+    let visitor = [active, limit, depth, args[3], args[4], args[5], args[6], object(weak_set_prototype_row()), args[7]];
+    if !export_ready(job, visitor, true) { return js_undefined(); }
+    var plan = ExportPlan {};
+    var roots: i64[..32] = [];
+    for i in node(h, pairs.id()).length {
+        let child = dense_slot(h, pairs, i);
+        if child.is_hole() { return js_undefined(); }
+        if i % 2 == 0 { continue; }
+        let kind = dense_slot(h, child, 0);
+        if !kind.is_string() { return js_undefined(); }
+        if same_text(h, kind, k.imports.environment) { continue; }
+        let pos = mapped_row(h, values, child);
+        if pos < 0 { return js_undefined(); }
+        let v = slot(h, node(h, values.id()).start + pos * entry_stride(collection::Map) + 1);
+        var at = plan.items.len;
+        roots.push(at);
+        plan.cost = 0;
+        if !add_item(plan, v, 0) { return js_undefined(); }
+        while at < plan.items.len {
+            var p = plan.items[at];
+            if p.depth > depth.num() || !plan_item(job, plan, p, visitor, true) || plan.cost > limit.num() ||
+                job.frames.len + 4 * p.depth + 24 >= h.limits.frames ||
+                job.locals.len + job.operands.len + 128 * p.depth + 1536 >= h.limits.stack { return js_undefined(); }
+            plan.items[at] = p;
+            at += 1;
+        }
+        highest = max(highest, plan.cost);
+        if plan.items.len > 2048 { return js_undefined(); }
+    }
+    if h.fault != Fault.None || !nodes_fit(h, plan.items.len + plan.arrays + 1) || !values_fit(h, 6 * plan.items.len) { return js_undefined(); }
+    if roots.len == 0 { return new_array(h, []); }
+    let output = emit_descriptors(h, plan, args[3], roots);
+    if h.fault == Fault.None { write_own(h, encode.id(), peak.index, number(highest)); }
+    return output;
 }

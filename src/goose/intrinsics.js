@@ -12,6 +12,7 @@
   function bbpSameItems() { return false; }
   function bbpNotStructural() { return false; }
   function bbpDecode() { return false; }
+  function bbpEnvironmentSnapshots() { return undefined; }
   function bbpVisitTrie() { return false; }
   function bbpBuildTrie() { return undefined; }
   function bbpEncode() { return undefined; }
@@ -44,7 +45,7 @@
     sumStep: fixedFn2(add), differenceStep: fixedFn2(subtract),
     productStep: fixedFn2(multiply), quotientStep: fixedFn2(divide),
     ListCell, EmptyListCell, SymbolCell, VectorCell, vectorConj, conj, conj2, vectorAppend: kindHooks.vecConj, generatedNames,
-    bbpEncode, bbpEncodePairs, bbpDecode, bbpVisitTrie, bbpBuildTrie,
+    bbpEncode, bbpEncodePairs, bbpDecode, bbpEnvironmentSnapshots, bbpVisitTrie, bbpBuildTrie,
     putHashEntry: kindHooks.putHashEntry, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
     stamp, stamped, witness, stampBrand, add: stampBrand.add, has: stampBrand.has,
     parent: Object.getPrototypeOf(stampBrand), instancePrototype: stampBrand.prototype,
