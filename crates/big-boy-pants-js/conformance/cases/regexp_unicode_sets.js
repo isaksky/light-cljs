@@ -1,4 +1,6 @@
-// BBP-authored. A failing check returns its negative row number.
+// bbp-authored conformance case for Unicode sets.
+// Derives from: none (set operations, class strings and properties of strings).
+// A failing check returns its negative row number.
 var rows = 0, failed = 0;
 function row(ok) { rows++; if (!ok && !failed) failed = rows; }
 function syntax(source, flags) {

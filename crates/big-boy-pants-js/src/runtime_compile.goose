@@ -126,12 +126,19 @@ fn compile_units(job: Job&, units: u16[>..]&, flag_units: i64) -> i64 {
     if cache >= 0 && heap.pattern_cache[cache].row != 0 {
         return heap.pattern_cache[cache].row - 1;
     }
+    // Cache misses pay for compilation as well as key lookup and installed rows.
+    // As for search, only exhaustion of the smaller job allowance is uncatchable.
+    let allowance = min(regexp::max_compile_steps(), heap.limits.work - heap.work);
     var out: u8[>..] = [];
-    regexp::compile_runtime(out, units[flag_units..], units[..flag_units]);
+    let spent = regexp::compile_runtime_budgeted(out, units[flag_units..], units[..flag_units], allowance);
     let pl = program::pattern_layout(out, 0);
     let failure = program::validate_patterns(out, pl, 0, false);
     if failure != program::Error.None { var why: u8[>..] = []; format(why, "the run-time compiler's pattern fails validation (", failure, ")"); return runtime_unsupported(job, "RegExp", why); }
     var p = program::pattern_at(out, pl, 0);
+    if p.failure == regexp_failure::Limit && spent > allowance && allowance < regexp::max_compile_steps() {
+        heap.fault = Fault.WorkLimit; return -1;
+    }
+    if !charge(heap, min(spent, allowance)) { return -1; }
     let rows: i64 = p.instructions + p.members + p.names;
     if p.failure != regexp_failure::None {
         job.detail.clear();
