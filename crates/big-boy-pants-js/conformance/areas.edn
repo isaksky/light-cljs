@@ -133,6 +133,7 @@
   "bbp/proxy_revocable" {:area :objects-classes :pants-gap "the Pants engine has no Proxy.revocable"}
   "bbp/proxy_integrity_levels" {:area :objects-classes}
   "bbp/proxy_integrity_traps" {:area :objects-classes :pants-gap "the Pants engine refuses the defineProperty, preventExtensions and isExtensible traps (\"unsupported Proxy trap: defineProperty\", rust/src/vm/proxy.rs) and has no Proxy.revocable"}
+  "bbp/captured_parameters" {:area :functions-scope :mode :sloppy}
   "bbp/closure_counter" {:area :functions-scope}
   "bbp/completion_declarations_only" {:area :statements-loops}
   "bbp/completion_break_keeps_value" {:area :statements-loops}
