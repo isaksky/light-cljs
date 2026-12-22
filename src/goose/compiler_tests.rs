@@ -244,7 +244,7 @@ fn goose_compiler_generated_assembly() {
             let exports = std::fs::read_dir(&s.directory)
                 .unwrap()
                 .map(|e| e.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|e| e == "gsp"))
+                .filter(|p| p.extension().is_some_and(|e| e == "js"))
                 .map(|p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned())
                 .collect::<Vec<_>>();
             assert!(
@@ -1484,7 +1484,7 @@ fn goose_compiler_input_credit_lifetimes_stay_bounded() {
     assert!(raw.bytes.len() >= 300 << 10, "{}", raw.bytes.len());
     session
         .export(
-            &session.directory.join("definition-1.gsp"),
+            &session.directory.join("definition-1.js"),
             // Each body runs long enough for the backlog to persist.
             "rt => (form, env) => { let x = 0; for (let i = 0; i < 50000; i++) x = x + 1; return x - 49993; }",
         )
@@ -4016,7 +4016,7 @@ fn goose_compiler_injected_worker_abort_cleans_entire_session() {
         let (function, args, _) = inputs(&e, "rt => (form, env) => 42");
         session
             .export(
-                &session.directory.join("definition-2.gsp"),
+                &session.directory.join("definition-2.js"),
                 "rt => (form, env) => 1",
             )
             .unwrap();
@@ -4090,7 +4090,7 @@ fn goose_compiler_cleanup_abort_cancels_a_started_replacement() {
             .unwrap();
         session
             .export(
-                &session.directory.join("definition-1.gsp"),
+                &session.directory.join("definition-1.js"),
                 "rt => (form, env) => 42",
             )
             .unwrap();
@@ -4149,15 +4149,15 @@ fn goose_compiler_cleanup_abort_cancels_a_started_replacement() {
     }
 }
 
-/// The session directory got no file but the base image and one export per
-/// prepared definition, in that order, from the compiler or the runner. Both
+/// The session directory got only one source export per definition, in
+/// admission order, from the compiler or the runner. Both
 /// count every file as they create it (light-cljs-822), so a per-call file
 /// removed again at once still fails this. After close: the runner reports
 /// its count as it closes.
 fn assert_only_definition_files(session: &GooseSession, definitions: u64, context: &str) {
     let files = session.files();
-    let expected = std::iter::once("base.gsp".to_owned())
-        .chain((1..=definitions).map(|n| format!("definition-{n}.gsp")))
+    let expected = (1..=definitions)
+        .map(|n| format!("definition-{n}.js"))
         .collect::<Vec<_>>();
     assert_eq!(
         files.compiler, expected,
@@ -4167,17 +4167,18 @@ fn assert_only_definition_files(session: &GooseSession, definitions: u64, contex
 }
 
 /// The counts above see every file only while each side has one way to
-/// create one: the adapter writes base.gsp at start and every other file
-/// through `export`, and the runner writes through `create_file` alone
-/// (light-cljs-822). A new write elsewhere must be routed through them.
+/// create a session data file. The Goose runner builds its base in memory.
+/// `install_runner` may create the private executable for library callers.
+/// Definitions go through `export`, runner data through `create_file`.
 #[test]
 fn goose_session_files_have_one_counted_writer_on_each_side() {
     let adapter = include_str!("../goose_evaluator.rs");
     let adapter = &adapter[..adapter.find("#[cfg(test)]\nmod ").unwrap()];
-    assert_eq!(adapter.matches("fs::write(").count(), 2);
+    assert_eq!(adapter.matches("fs::write(").count(), 1);
+    assert_eq!(adapter.matches("OpenOptions").count(), 1);
+    assert!(adapter.contains("create_new(true)"));
     for other in [
         "File::create",
-        "OpenOptions",
         "fs::copy",
         "fs::rename",
         "hard_link",
@@ -4199,8 +4200,8 @@ fn goose_session_files_have_one_counted_writer_on_each_side() {
 /// Source-macro calls, their results and their helper answers travel in the
 /// runner's pipes (light-cljs-816): a build of many calls at 1 and 4 workers,
 /// some reading a data root, some calling a function root, and some reading
-/// neither, creates no file in the session directory but the base image and
-/// the definition exports, counted as they are created (light-cljs-822).
+/// neither, creates only definition exports in the session directory. Count
+/// the files as they are created (light-cljs-822).
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_calls_create_no_per_call_files() {
@@ -4529,7 +4530,7 @@ fn reuse_session(
     for (key, source) in definitions {
         session
             .export(
-                &session.directory.join(format!("definition-{key}.gsp")),
+                &session.directory.join(format!("definition-{key}.js")),
                 source,
             )
             .unwrap();
@@ -4551,7 +4552,7 @@ fn reuse_session(
                 .export(
                     &session
                         .directory
-                        .join(format!("definition-{definition}.gsp")),
+                        .join(format!("definition-{definition}.js")),
                     helper,
                 )
                 .unwrap();
@@ -4805,7 +4806,7 @@ fn goose_compiler_blocked_waits_release_worker_and_retention() {
             .unwrap()
             .encode()
             .unwrap();
-        session.export(&session.directory.join("definition-1.gsp"), "rt => (form, env) => __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/value')").unwrap();
+        session.export(&session.directory.join("definition-1.js"), "rt => (form, env) => __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/value')").unwrap();
         (session, bytes)
     };
     // Cancellation: a blocked worker leaves when the session closes.
@@ -4929,7 +4930,7 @@ fn goose_compiler_cancel_reaches_a_queued_resume() {
         .unwrap()
         .encode()
         .unwrap();
-    session.export(&session.directory.join("definition-1.gsp"), "rt => (form, env) => { const rec = {}; try { try { __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/missing'); } catch (e) { rec.caught = 1; } } finally { rec.resumed = 1; } return 0; }").unwrap();
+    session.export(&session.directory.join("definition-1.js"), "rt => (form, env) => { const rec = {}; try { try { __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/missing'); } catch (e) { rec.caught = 1; } } finally { rec.resumed = 1; } return 0; }").unwrap();
     let rx = submit(&session, &bytes, 4);
     await_need(&rx);
     // A missing dependency: the coordinator queues the resume (mode 3).
@@ -4995,7 +4996,7 @@ fn goose_compiler_drains_ready_batches_without_progress_backoff() {
             } else {
                 "value"
             };
-            session.export(&session.directory.join("definition-1.gsp"),
+            session.export(&session.directory.join("definition-1.js"),
             &format!("rt => {{ return (form, env) => {{ let state = {{n: 0}}; state.n = state.n + 1; let value = __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/value'); return state.n + {result}; }}; }}")).unwrap();
             let mut replies = Vec::new();
             for id in 1..=8 {
@@ -5006,7 +5007,7 @@ fn goose_compiler_drains_ready_batches_without_progress_backoff() {
                     .export(
                         &session
                             .directory
-                            .join(format!("definition-{definition}.gsp")),
+                            .join(format!("definition-{definition}.js")),
                         if callable {
                             "rt => {const result=41; return function(){return result;};}"
                         } else {
@@ -5324,7 +5325,7 @@ fn goose_compiler_active_waiter_limit_stays_bounded() {
         .unwrap()
         .encode()
         .unwrap();
-    session.export(&session.directory.join("definition-1.gsp"), "rt => (form, env) => __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/value')").unwrap();
+    session.export(&session.directory.join("definition-1.js"), "rt => (form, env) => __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/value')").unwrap();
     let mut replies = Vec::new();
     for id in 1..=129 {
         replies.push(send_call(&session, id, 1, &bytes));
@@ -5395,7 +5396,7 @@ fn goose_compiler_close_waits_for_slow_cancellation_cleanup() {
         .encode()
         .unwrap();
     // Each job's finally block spins before it records its write.
-    session.export(&session.directory.join("definition-1.gsp"), "rt => (form, env) => { const rec = {}; try { __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/value'); } finally { let n = 0; for (let i = 0; i < 40000; i++) { n = n + i; } rec.slow = n; } return 0; }").unwrap();
+    session.export(&session.directory.join("definition-1.js"), "rt => (form, env) => { const rec = {}; try { __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/value'); } finally { let n = 0; for (let i = 0; i < 40000; i++) { n = n + i; } rec.slow = n; } return 0; }").unwrap();
     for id in 1..=JOBS {
         await_need(&submit(&session, &bytes, id));
     }
@@ -6522,7 +6523,7 @@ fn raw_job(session: &GooseSession, raw: &RawInputs, id: u64, body: &str) -> mpsc
     let key = 100 + id;
     session
         .export(
-            &session.directory.join(format!("definition-{key}.gsp")),
+            &session.directory.join(format!("definition-{key}.js")),
             &format!(
                 "rt => (form, env) => {{ const a = __rt.cljReadRoot(globalThis.__lightCompilerRoots, null, 'fixture/counter'); {body} }}"
             ),
@@ -6539,7 +6540,7 @@ fn raw_helper(session: &GooseSession, id: u64, sequence: u64, unit: u64, source:
         .export(
             &session
                 .directory
-                .join(format!("definition-{definition}.gsp")),
+                .join(format!("definition-{definition}.js")),
             source,
         )
         .unwrap();
@@ -6885,7 +6886,7 @@ fn goose_compiler_prepared_definitions_charge_their_rows_over_the_image() {
     let mut call = |key: u64, source: &str| {
         session
             .export(
-                &session.directory.join(format!("definition-{key}.gsp")),
+                &session.directory.join(format!("definition-{key}.js")),
                 source,
             )
             .unwrap();
@@ -7284,7 +7285,7 @@ fn goose_compiler_cells_preserve_published_alias_identity() {
         for id in 1..=2u64 {
             session
                 .export(
-                    &session.directory.join("definition-101.gsp"),
+                    &session.directory.join("definition-101.js"),
                     "rt => { const t = rt.vectorFromArray([1]); const c = rt.core.atom(t); return (form, env) => rt.core.deref(c) === t ? 1 : 0; }",
                 )
                 .unwrap();
@@ -7482,7 +7483,7 @@ fn goose_compiler_cells_hold_functions() {
         for id in 1..=2u64 {
             session
                 .export(
-                    &session.directory.join("definition-101.gsp"),
+                    &session.directory.join("definition-101.js"),
                     "rt => { const k = 7; const g = () => k; const c = rt.core.atom(g); return (form, env) => (rt.core.deref(c) === g ? 10 : 0) + rt.core.deref(c)(); }",
                 )
                 .unwrap();
