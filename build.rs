@@ -110,6 +110,14 @@ fn main() {
             services.find(anchor).unwrap(),
             include_str!("src/goose/intrinsics.js"),
         );
+        // Bind the reducer below its live protocol-dispatch wrapper.
+        let wrapper =
+            "  reducePath = (operation => Object.defineProperty(function (rf, init, collection) {";
+        assert_eq!(services.matches(wrapper).count(), 1);
+        services.insert_str(
+            services.find(wrapper).unwrap(),
+            "  const bbpReducePath = reducePath;\n",
+        );
         let reduce = "  function seqReduceFrom(current, rf, init) {";
         assert_eq!(services.matches(reduce).count(), 1);
         let start = services.find(reduce).unwrap();
