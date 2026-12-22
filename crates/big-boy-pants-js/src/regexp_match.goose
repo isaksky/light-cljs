@@ -49,8 +49,8 @@ let match_status::Limit = 2;
 // checks operands only, so a malformed program ends here, never in a
 // wrong answer.
 let match_status::Invalid = 4;
-// A backtrack entry's kind: an ordinary choice, or the boundary a
-// lookahead's Look saved (positive or negative).
+// A backtrack entry's kind: an ordinary choice, or the boundary an
+// assertion's Look saved (positive or negative).
 let choice_kind::Choice: u8 = 0;
 let choice_kind::Positive: u8 = 1;
 let choice_kind::Negative: u8 = 2;
@@ -109,6 +109,15 @@ inline fn character<T>(input: const T[:], i: i64, unicode: bool) -> i64, i64 {
     }
     return c, 1;
 }
+// The code point ending at i (> 0), or a single code unit in legacy mode.
+inline fn previous_character<T>(input: const T[:], i: i64, unicode: bool) -> i64, i64 {
+    let c: i64 = input[i - 1];
+    if unicode && trail_surrogate(c) && i >= 2 {
+        let d: i64 = input[i - 2];
+        if lead_surrogate(d) { return 65536 + ((d - 55296) << 10) + c - 56320, 2; }
+    }
+    return c, 1;
+}
 // AdvanceStringIndex: one character, or one unit at the end.
 fn advance_index<T>(input: const T[:], i: i64, unicode: bool) -> i64 {
     if i >= input.len { return i + 1; }
@@ -131,6 +140,76 @@ fn class_escape(escape: i64, c: i64, folded: bool = false) -> bool {
         regexp_escape::Space => space_char(c),
         _ => !space_char(c),
     };
+}
+
+inline fn class_match(m: Matcher&, ops: const program::PatternOp[:], op: program::PatternOp, c: i64, unicode: bool) -> i64 {
+    let ignore_case = op.flags & regexp_op_flag::IgnoreCase != 0;
+    let first: i64 = op.a; let count: i64 = op.b;
+    var found = false;
+    for member in ops[first..(first + count)] {
+        if !spend(m, 1) { return match_status::Limit; }
+        let mk: i64 = member.kind;
+        found = if mk == regexp_op::Range {
+            if ignore_case { regexp::in_range(c, member.a, member.b, unicode) } else { c >= member.a && c <= member.b }
+        } else { class_escape(member.a, c, ignore_case && unicode) };
+        if found { break; }
+    }
+    return if found != (op.flags & regexp_op_flag::Inverted != 0) { match_status::Matched } else { match_status::None };
+}
+
+// Keep reverse reads out of the forward instruction dispatch. Their only
+// successful position change is a retreat in UTF-16 units.
+fn reverse_read<T>(m: Matcher&, ops: const program::PatternOp[:], op: program::PatternOp, input: const T[:], pos: i64, unicode: bool) -> i64, i64 {
+    let kind: i64 = op.kind;
+    var ok = true; var here = pos;
+    match kind {
+        regexp_op::ReverseChar, regexp_op::ReverseDot, regexp_op::ReverseClass => {
+            ok = false;
+            if here > 0 {
+                let c, w = previous_character(input, here, unicode);
+                if kind == regexp_op::ReverseChar {
+                    ok = c == op.a || op.flags & regexp_op_flag::IgnoreCase != 0 && regexp::canonical(c, unicode) == regexp::canonical(op.a, unicode);
+                } else if kind == regexp_op::ReverseDot {
+                    ok = op.flags & regexp_op_flag::DotAll != 0 || !line_terminator(c);
+                } else {
+                    let result = class_match(m, ops, op, c, unicode);
+                    if result == match_status::Limit { return result, pos; }
+                    ok = result == match_status::Matched;
+                }
+                if ok { here -= w; }
+            }
+        },
+        regexp_op::ReverseEnd => {
+            // Start saved the right edge. Expose offsets in input order
+            // to both backreferences and JS, including indices.
+            let g: i64 = op.a;
+            let end = m.caps[2 * g];
+            if end < here { return match_status::Invalid, pos; }
+            if !set_group(m, g, here, end) { return match_status::Limit, pos; }
+        },
+        regexp_op::ReverseBackreference => {
+            let ignore_case = op.flags & regexp_op_flag::IgnoreCase != 0;
+            let first: i64 = op.a; let count: i64 = op.b;
+            var start: i64 = -1; var end: i64 = -1;
+            for member in ops[first..(first + count)] {
+                if !spend(m, 1) { return match_status::Limit, pos; }
+                let g: i64 = member.a;
+                if m.caps[2 * g] >= 0 { start = m.caps[2 * g]; end = m.caps[2 * g + 1]; break; }
+            }
+
+            var i = end;
+            while i > start {
+                if !spend(m, 1) { return match_status::Limit, pos; }
+                if here == 0 { ok = false; break; }
+                let expected, width = previous_character(input, i, unicode);
+                let actual, actual_width = previous_character(input, here, unicode);
+                if actual != expected && (!ignore_case || regexp::canonical(actual, unicode) != regexp::canonical(expected, unicode)) { ok = false; break; }
+                here -= actual_width; i -= width;
+            }
+        },
+        _ => { return match_status::Invalid, pos; },
+    }
+    return if ok { match_status::Matched } else { match_status::None }, here;
 }
 
 // Search `input` with program p (its run `ops`: instructions, then member
@@ -177,21 +256,12 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                     }
                 },
                 regexp_op::Class => {
-                    let ignore_case = op.flags & regexp_op_flag::IgnoreCase != 0;
                     ok = false;
                     if pos < len {
                         let c, w = character(input, pos, unicode);
-                        let first: i64 = op.a; let count: i64 = op.b;
-                        var found = false;
-                        for member in ops[first..(first + count)] {
-                            if !spend(m, 1) { return match_status::Limit; }
-                            let mk: i64 = member.kind;
-                            found = if mk == regexp_op::Range {
-                                if ignore_case { regexp::in_range(c, member.a, member.b, unicode) } else { c >= member.a && c <= member.b }
-                            } else { class_escape(member.a, c, ignore_case && unicode) };
-                            if found { break; }
-                        }
-                        if found != (op.flags & regexp_op_flag::Inverted != 0) { pos += w; ok = true; }
+                        let result = class_match(m, ops, op, c, unicode);
+                        if result == match_status::Limit { return result; }
+                        if result == match_status::Matched { pos += w; ok = true; }
                     }
                 },
                 regexp_op::Assert => {
@@ -229,7 +299,7 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                 regexp_op::Start => { if !set_group(m, op.a, pos, pos) { return match_status::Limit; } },
                 regexp_op::End => {
                     let g: i64 = op.a;
-                    if m.caps[2 * g] < 0 { return match_status::Invalid; }
+                    if m.caps[2 * g] < 0 || m.caps[2 * g] > pos { return match_status::Invalid; }
                     if !set_group(m, g, m.caps[2 * g], pos) { return match_status::Limit; }
                 },
                 regexp_op::Clear => {
@@ -266,7 +336,7 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                 },
                 regexp_op::Look => { if !save(m, op.a, pos, if op.flags & regexp_op_flag::Negative != 0 { choice_kind::Negative } else { choice_kind::Positive }) { return match_status::Limit; } },
                 regexp_op::LookEnd => {
-                    // The lookahead's body matched: drop its choices (it is
+                    // The assertion's body matched: drop its choices (it is
                     // atomic) down to its boundary, then continue after it
                     // at the position before it, keeping its captures; a
                     // negative one undoes them and fails.
@@ -280,15 +350,19 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                         break;
                     }
                 },
-                regexp_op::Accept => { matched = true; },
-                _ => { return match_status::Invalid; },
+                regexp_op::Accept => { if pos < index { return match_status::Invalid; } matched = true; },
+                _ => {
+                    let result, next = reverse_read(m, ops, op, input, pos, unicode);
+                    if result == match_status::Limit || result == match_status::Invalid { return result; }
+                    ok = result == match_status::Matched; pos = next;
+                },
             }
             if matched { break; }
             if ok { continue; }
             // Backtrack: the newest choice resumes; a positive
-            // lookahead's boundary means its body failed, so the failure
+            // assertion's boundary means its body failed, so the failure
             // goes on below it; a negative one's that its body failed,
-            // so the lookahead holds and matching resumes after it.
+            // so the assertion holds and matching resumes after it.
             var resumed = false;
             while m.stack.len > 0 {
                 if !spend(m, 1) { return match_status::Limit; }

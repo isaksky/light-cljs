@@ -1,5 +1,6 @@
 import std;
 import .snapshot;
+import .buffers;
 import .snapshot_fixture;
 import .source_vm;
 import .form_bridge;
@@ -935,14 +936,51 @@ fn text_relocation() {
     }
 }
 
+// Capture partway through an overlapping transfer. The saved source is
+// the private copy, and the destination still has an unwritten suffix.
+struct Transfer { image: snapshot::Snapshot, stack: i64 }
+fn typed_set_roundtrip() {
+    heap_program::join(thread_spawn(transfer_parent)); let t = qget<Transfer>();
+    heap_program::join(thread_spawn(transfer_restored, copy(t)));
+}
+thread_fn transfer_parent() {
+    defer { heap_program::finish(); }
+    var code = source::Code {}; snapshot_test::append(code, embed_file("../corpus/churn-churn.pants.gsp"));
+    var heap = source::Heap { code: code }; assert(source::initialize(heap));
+    let buffer = source::new_buffer(heap, 8);
+    let src = source::new_view(heap, element_type::Uint8, buffer, 0, 3);
+    let dest = source::new_view(heap, element_type::Uint16, buffer, 0, 8);
+    for v, i in [4, 5, 6] { assert(source::view_store(heap, source::node(heap, src.id()), i, source::number(v))); }
+    var job = source::Job { heap: heap };
+    source::start_view_copy(job, source::Builtin.TypedSet, dest, [src], 0);
+    source::native_step(job);
+    assert(job.frames.len == 1 && job.frames[0].index == 1 && job.frames[0].input != src);
+    let stack = source::suspend_stack(job, -1); assert(stack >= 0);
+    var c = snapshot::Control {}; let saved = snapshot::capture(heap, [], c); assert(c.error == snapshot::Error.None);
+    assert(qput(Transfer { image: copy(saved), stack: stack }));
+}
+thread_fn transfer_restored(t: Transfer) {
+    defer { heap_program::finish(); }
+    var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; var r = snapshot::Control {};
+    assert(snapshot::restore(t.image, code, heap, roots, source::reserve_identity(), r));
+    assert(heap.buffer_end == t.image.header.buffer_end);
+    var job = source::Job { heap: heap }; assert(source::resume_stack(job, t.stack));
+    let dest = job.frames[0].receiver;
+    assert(source::run(job, -1) == tiny::Outcome.Complete && job.result.is_undefined());
+    for v, i in [4, 5, 6, 0] { assert(source::view_number(heap, source::node(heap, dest.id()), i) == v); }
+    assert(source::retire(job));
+}
+
 fn main() {
     let arguments = args();
+    if arguments.len == 2 && arguments[1] == "--typed-set" { typed_set_roundtrip(); return; }
     if arguments.len == 2 && arguments[1] == "--collections" { collection_iteration_snapshots(); return; }
     if arguments.len == 2 && arguments[1] == "--array-runs" { array_run_validation(); return; }
     if arguments.len == 2 && arguments[1] == "--callable-direct-eval" { callable_direct_eval_relocation(); return; }
     assert(arguments.len == 1);
     value_relocation(); text_relocation(); heap_program::join(thread_spawn(mixed_relocation));
     array_run_validation();
+    typed_set_roundtrip();
     callable_direct_eval_relocation();
     dormant_constants(); callable_publication(); heap_program::join(thread_spawn(traversal_flags)); heap_program::join(thread_spawn(form_flavors)); heap_program::join(thread_spawn(binding_modes)); heap_program::join(thread_spawn(struct_kinds)); finite_map_ownership(); assembly_ownership(); source_spans(); argument_ownership(); isolation(); wrappers_roundtrip(); bound_roundtrip(); integrity_roundtrip(); malformed(); stale_classification(); reused_destination(); truncated_image(); reused_layouts(); suspended_continuations(); collection_iteration_snapshots(); runtime_code(); runtime_eval_callable_publication(); regexp_saved_frames(); regexp_code_transport(); heap_program::join(thread_spawn(live_boundary));
 }

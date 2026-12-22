@@ -4,6 +4,7 @@ import .source_vm;
 import .realm;
 import .array_callbacks;
 import .proxy;
+import .buffers;
 
 namespace source;
 
@@ -214,6 +215,8 @@ fn coerces(heap: const Heap&, f: Value, receiver: Value, args: const Value[:], c
     if !f.is_object() || f.id() >= heap.nodes.len || node(heap, f.id()).kind != node_kind::Builtin { return false; }
     let p = plan_of(heap, f);
     if p == plan::None { return false; }
+    // TypedArray.prototype.set checks the receiver before coercing the offset.
+    if p == plan::TypedSet && (!receiver.is_object() || !typed(node(heap, receiver.id()))) { return false; }
     if p == plan::BinaryView && (!constructing || args.len == 0 || !args[0].is_object() || node(heap, args[0].id()).kind != node_kind::ArrayBuffer) { return false; }
     let plan .= PLANS[p];
     if p == plan::BigRadix && !receiver.is_bigint() && !(receiver.is_object() && node(heap, receiver.id()).kind == node_kind::Wrapper && node(heap, receiver.id()).value.is_bigint()) { return false; }
