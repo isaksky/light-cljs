@@ -141,3 +141,24 @@
                          :measurements (mapv #(measure params out %) jobs)})]
       (spit (str output) (with-out-str (pp/pprint report)))
       report)))
+
+;; Run a cold comparison on a local source tree with the same command
+;; line on both sides. The fixtures that load this file add their own
+;; independent semantic oracles.
+(defn main [[project v8 bbp output jobs pairs & flags]]
+  (when (or (not= "--" (first flags)) (nil? (second flags))
+            (some #{"--jobs" "--stats" "--stats-file" "--out-dir" "--output-to" "--cache-dir"} flags))
+    (throw (ex-info "Usage: bb benchmarks/compare-compilers.bb PROJECT V8-BINARY BBP-BINARY OUT.edn JOBS PAIRS -- COMPILE-FLAGS..." {})))
+  (let [bins (update-vals {:v8 v8 :bbp bbp} #(str (fs/absolutize %)))
+        options (into ["compile" "--no-cache"] (remove #{"--no-cache"} (rest flags)))]
+    (compare! {:bins bins :project (fs/absolutize project)
+               :flags options :output output :sample-tree-ms 20
+               :jobs (mapv parse-long (str/split jobs #","))
+               :rounds (parse-long pairs)
+               :verify (fn [out engine]
+                         (when (zero? (fs/size out))
+                           (throw (ex-info "Expected JavaScript on stdout" {:engine engine})))
+                         (run (fs/parent out) "node" "--check" "main.mjs"))})))
+
+(when (= (fs/absolutize *file*) (some-> (System/getProperty "babashka.file") fs/absolutize))
+  (main *command-line-args*))
