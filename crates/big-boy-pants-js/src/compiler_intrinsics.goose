@@ -11,6 +11,7 @@ import .compiler_chunks;
 import .compiler_folds;
 import .compiler_registry;
 import .compiler_dispatch;
+import .compiler_reduce;
 import .compiler_hash;
 import .compiler_values;
 import .compiler_trie;
@@ -28,8 +29,9 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
+    walk:        WalkKeys       = WalkKeys {},
     folds:       FoldKeys       = FoldKeys {},
     comparison:  ComparisonKeys = ComparisonKeys {},
     trie:        TrieKeys       = TrieKeys {}, routing_shape: u32 = 0,
@@ -84,6 +86,7 @@ let runtime_class::TransientArrayMap = 31;
 let runtime_class::TransientHashMap = 32;
 let runtime_class::Set = 33;
 let runtime_class::TransientSet = 34;
+let runtime_class::Reduced = 35;
 let runtime_class::Queue = 36;
 let runtime_class::Atom = 38;
 let runtime_class::Program = 64;
@@ -225,6 +228,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
         info:        key_named(h, "info"), mask: key_named(h, "mask"), demand: key_named(h, "demand"), slots: key_named(h, "slots"),
         iequiv: key_named(h, "IEquiv"), equiv: key_named(h, "cljs$core$IEquiv$_equiv$arity$2$LKEY"), keyword_equiv: binding(h, table, "keywordEquiv"), symbol_equiv: binding(h, table, "symbolEquiv") };
     h.intrinsic_keys.dispatch = install_dispatch(h, table);
+    h.intrinsic_keys.walk = install_walk(h, table);
     h.intrinsic_keys.routing_shape = trie_layout(h);
 }
 
@@ -609,6 +613,10 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         HashNodeAssoc => trie_assoc(job, args),
         VisitTrie => boolean(visit_trie(job, v, arg(args, 1))),
         BuildTrie => build_trie(job, args),
+        Nth => indexed_item(job, args),
+        FixedOne, FixedTwo => fixed_callback(h, v, if op == Intrinsic.FixedOne { 0 } else { 1 }),
+        IsReduced => reduced_test(h, v),
+        CallOne, CallTwo, ReducePath => Value.Empty,
         ReadyRoot => ready_root(h, args),
         Demanded => boolean(args.len == 4 && completed_demand(h, args[0], args[1], args[2], args[3])),
         ReduceChunk => reduce_chunk(h, args),
@@ -640,6 +648,8 @@ inline fn try_intrinsic(job: Job&, callee: Value, receiver: Value, first: i64, b
         return callable_lookup(job, op, receiver, first, base);
     }
     if op == Intrinsic.SwapAtom { return forward_swap(job, first, base); }
+    if op == Intrinsic.CallOne || op == Intrinsic.CallTwo { return forward_callback(job, op, first, base); }
+    if op == Intrinsic.ReducePath { return forward_walk(job, first, base); }
     if op == Intrinsic.CoreMethod || op == Intrinsic.NthPath || op == Intrinsic.CountPath || op == Intrinsic.ConjPath {
         return forward_dispatch(job, op, callee, first, base);
     }

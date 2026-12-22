@@ -1005,6 +1005,83 @@ mod engine_tests {
     }
 
     #[test]
+    fn runtime_hash_maps_keep_entry_identity_and_observable_hash_order() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, pairs = [];
+                for (let i = 0; i < 16; ++i) pairs.push(rt.keyword(null, 'blaze' + i), i);
+                const a = rt.mapFromArray(pairs), b = rt.mapFromArray(pairs);
+                let count = 0;
+                function visit(node) {
+                    if (node.edit !== b.root$LKEY.edit) throw Error('lost edit');
+                    for (const x of node.slots) if (x) {
+                        if (x.kind) visit(x);
+                        else if (x !== b.lit$LKEY[x.value]) throw Error('unshared literal');
+                        else count++;
+                    }
+                }
+                visit(b.root$LKEY);
+                if (a.root$LKEY.edit === b.root$LKEY.edit || a.lit$LKEY === b.lit$LKEY)
+                    throw Error('shared mutable state');
+                const newer = c.assoc(b, pairs[4], 77);
+                const left = rt.symbol('🪿', 'left'), right = rt.symbol(null, 'right');
+                let reads = 0;
+                Object.defineProperty(right, 'hash$LKEY', {get() {
+                    ++reads;
+                    if (left.hash$LKEY == null) throw Error('wrong order');
+                    throw Error('stop');
+                }});
+                try { rt.mapFromArray([left, 1, right, 2, ...pairs]); }
+                catch (e) { if (e.message !== 'stop') throw e; }
+                const duplicate = rt.symbol('🪿', 'left');
+                const small = rt.mapFromArray([left, 1, duplicate, 2]);
+                return [count, c.get(b, pairs[4]), c.get(newer, pairs[4]), reads,
+                        c.count(small), small.arr$LKEY[0] === left, c.get(small, left)].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "16,2,77,1,1,true,2");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn runtime_reduction_observes_replaced_steps_and_entry_slots() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(r#"rt => {
+                'use strict';
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, v = rt.vector(1, 2, 3);
+                const slot = 'cljs$core$IFn$_invoke$arity$2';
+                function f(a, b) { if (this !== null) throw Error('receiver'); return a + b; }
+                const sum = c.reduce(f, 0, v);
+                f[slot] = function(a, b) {
+                    if (this !== undefined) throw Error('step receiver');
+                    f[slot] = (x, y) => x - y;
+                    return a + b;
+                };
+                const changed = c.reduce(f, 1, v);
+                const m = rt.mapFromArray(['a', 81, 'b', 12, 'c', 77]);
+                const total = c.reduce((a, b) => a + c.nth(b, 1, null), 0, m);
+                const e = c.first(m);
+                let reads = 0;
+                Object.defineProperty(e, 'cljs$core$IIndexed$_nth$arity$3$LKEY', {get() {
+                    ++reads;
+                    return function(self, n, otherwise) { return (this === self ? 1 : 0) + otherwise; };
+                }});
+                const item = c.nth(e, 1, 87);
+                const early = c.reduce((a, b) => b === 2 ? c.reduced(a) : a + b, 0, v);
+                return [sum, changed, total, item, reads, early].join(',');
+            }"#)
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "6,-3,170,88,1,1");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn engine_maps_preserve_key_semantics_across_growth_and_deletion() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator.evaluate_js(r#"(() => {
