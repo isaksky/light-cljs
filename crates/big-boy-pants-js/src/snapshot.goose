@@ -1526,7 +1526,8 @@ fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> b
     if !(heap.code .== code) || heap.live_jobs != 0 { return false; }
     bindings.clear();
     heap.buffer_data.clear(); heap.buffer_end = 0; heap.nodes.clear(); heap.values.clear(); heap.properties.clear(); heap.units.clear(); heap.latin1.clear(); heap.latin1_spare = 0; heap.strings.clear(); heap.constants.clear(); heap.source_bytes.clear(); heap.source_ranges.clear(); heap.locations.clear();
-    source::clear_indexes(heap); heap.clean_object_shape = 0; heap.shapes.clear(); heap.accessors.clear(); heap.keys.clear(); heap.interned = 0; heap.image_written = false; heap.conts.clear();
+    source::clear_indexes(heap); heap.tokens.clear(); heap.released.clear(); heap.shapes.clear(); heap.accessors.clear(); heap.keys.clear(); heap.interned = 0; heap.image_written = false; heap.conts.clear();
+    code.image.clear(); code.cold.clear();
     code.source_bytes.clear(); code.functions.clear(); code.constants.clear(); code.children.clear(); code.ops.clear(); code.units.clear(); code.strings.clear(); code.ins.clear(); code.heights.clear(); code.decoded = 0;
     code.sites.clear(); code.site_sources.clear(); code.site_records.clear(); code.patterns.clear(); code.pattern_ops.clear();
     code.valid = false; code.error = tiny::LoadError.None; code.error_pc = -1;
@@ -1576,7 +1577,7 @@ fn truncate(twin: const Snapshot&, service: const i64[:], identity: i64, code: s
     heap.nodes.resize(twin.nodes.len); heap.values.resize(twin.values.len); heap.properties.resize(twin.properties.len);
     heap.buffer_data.resize(twin.buffer_data.len); heap.units.resize(twin.units.len); heap.latin1.resize(twin.latin1.len); heap.latin1_spare = 0; heap.strings.resize(twin.strings.len); heap.constants.resize(twin.constants.len);
     heap.source_bytes.resize(twin.bytes.len); heap.source_ranges.resize(twin.sources.len); heap.locations.resize(twin.locations.len);
-    source::clear_indexes(heap); heap.clean_object_shape = 0; heap.shapes.resize(twin.shapes.len); heap.accessors.resize(twin.accessors.len); heap.conts.resize(twin.conts.len);
+    heap.shapes.resize(twin.shapes.len); heap.accessors.resize(twin.accessors.len); heap.conts.resize(twin.conts.len);
     for r in service { service_row(heap, twin, twin, r); }
     // A job's transitions from image shapes and its interned keys wrote the
     // image's shape rows and key index (source::Heap.image_written): both
@@ -1596,7 +1597,9 @@ fn service_row(heap: source::Heap&, from: const Snapshot&, twin: const Snapshot&
     if n.kind == node_kind::Object { for k in n.start..(n.start + n.count) { heap.values[k] = from.values[k]; } }
 }
 // The heap's state fields, as a restore of this header sets them.
-fn state(h: const Header&, identity: i64, heap: source::Heap&) {
+fn state(h: const Header&, identity: i64, heap: source::Heap&, keep_bindings: bool = false) {
+    // Every successful image install starts cold, including definition deltas.
+    source::clear_indexes(heap, keep_bindings);
     heap.buffer_end = h.buffer_end; heap.identity = identity; heap.limits = h.limits; heap.work = h.work; heap.global = h.global; heap.call_method = h.call_method; heap.registry = h.registry; heap.random = h.random; heap.fault = source::Fault.None;
     heap.boot_count = h.boot; heap.initializer_count = h.initializers; heap.producer_count = h.producers; heap.property_rows = h.property_rows;
 }
@@ -1656,7 +1659,7 @@ fn extend(s: const Snapshot&, twin: const Snapshot&, service: const i64[:], code
     heap.accessors.append(s.accessors[twin.accessors.len..]); heap.conts.append(s.conts[twin.conts.len..]);
     // The job's shapes and key index replace the image's whole (truncate
     // restores the image's).
-    source::clear_indexes(heap); heap.clean_object_shape = 0; heap.shapes.clear(); heap.shapes.append(s.shapes); heap.keys.clear(); heap.keys.append(s.keys); heap.interned = interned(s); heap.image_written = true;
+    heap.shapes.clear(); heap.shapes.append(s.shapes); heap.keys.clear(); heap.keys.append(s.keys); heap.interned = interned(s); heap.image_written = true;
     for r in service { service_row(heap, s, twin, r); }
     heap.image = source::tops(heap);
     bindings.clear(); bindings.append(s.bindings);

@@ -1,0 +1,293 @@
+import std;
+import .application;
+import .application_fork;
+import .session_common;
+import .service_image;
+import .snapshot;
+import .source_vm;
+import .property_cache;
+import .compiler_intrinsics;
+import .reclaim;
+import .vm;
+
+let spare = 1048576;
+fn cold(h: const source::Heap&) {
+    assert(h.proto_watch.len == 0 && h.resolution.watch_words == 0 && h.field_cache.len == 0);
+    assert(h.proto_sites.len == 0 && h.method_sites.len == 0 && h.root_sites.len == 0 && h.lexical_misses.len == 0);
+    assert(h.shape_sites_cache.len == 0 && h.dictionary_sites.len == 0 && h.transition_cache.len == 0 && h.initializers.len == 0);
+    assert(h.name_sites.len == 0 && h.demand_sites.len == 0 && h.pattern_cache.len == 0 && h.pattern_chars.len == 0);
+    assert(h.resolution.proto_epoch == 1 && h.resolution.cache_epoch == 1 && h.resolution.root_epoch == 1);
+    assert(h.resolution.spread_epoch_both == 0 && h.resolution.spread_epoch_iter == 0 && h.resolution.root_view.shape == 0);
+    assert(h.resolution.names_watch == -1 && h.resolution.external_watch == -1 && h.resolution.demand_watch == -1);
+}
+fn admission(h: source::Heap&) {
+    let before = retained(h);
+    application::enable_caches(h, spare - 1);
+    cold(h);
+    let a = source::Node { kind: node_kind::Array };
+    let array = source::allocate(h, a);
+    let key = source::key_named(h, "length");
+    let bytes = retained(h);
+    for _ in 2 {
+        let work = h.work;
+        assert(source::read_field(h, 7, array, key) == source::number(0));
+        assert(h.work == work + 6 && retained(h) == bytes);
+    }
+    cold(h);
+    application::enable_caches(h, spare);
+    let fixed = retained(h) - bytes;
+    let last = 64 * h.resolution.watch_words - 1;
+    assert(last >= 0 && !source::watch_proto(h, -1) && source::watch_proto(h, last));
+    assert(!source::watch_proto(h, last + 1) && retained(h) - bytes <= spare);
+    print("fixed=", fixed, " watch=", bytes_of(h.proto_watch).len, " last=", last);
+    source::clear_lookup_indexes(h);
+    assert(retained(h) == bytes && bytes > before);
+    let nodes = h.limits.nodes;
+    h.limits.nodes = 8388608;
+    application::enable_caches(h, spare);
+    cold(h);
+    application::enable_caches(h, 2 * spare);
+    assert(source::watch_proto(h, 8388607) && !source::watch_proto(h, 8388608));
+    assert(retained(h) - bytes == fixed + spare);
+    source::clear_lookup_indexes(h);
+    h.limits.nodes = nodes;
+}
+fn wrapping(h: source::Heap&, value: i64) {
+    application::enable_caches(h, spare);
+    let p = source::allocate(h, source::Node { kind: node_kind::Object });
+    let o = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::compact_link(p) });
+    assert(source::install_field(h, p, "alpha", source::number(value)));
+    let k = source::key_named(h, "alpha");
+    assert(source::read_field(h, 12, o, k) == source::number(value));
+    assert(h.resolution.proto_epoch == 1 && h.proto_watch.len != 0);
+    h.resolution.spread_epoch_both = 1; h.resolution.spread_epoch_iter = 1;
+    h.method_sites[0].epoch = 1; h.root_sites[0].epoch = 1; h.proto_sites[0].epoch = 1;
+    h.resolution.proto_epoch = 4294967295; h.resolution.root_epoch = 4294967295;
+    assert(source::put(h, p, k, source::number(value + 1)));
+    assert(h.resolution.proto_epoch == 1 && h.resolution.root_epoch == 1 && h.resolution.spread_epoch_both == 0 && h.resolution.spread_epoch_iter == 0);
+    assert(h.method_sites[0].epoch == 0 && h.root_sites[0].epoch == 0 && h.proto_sites[0].epoch == 0);
+    assert(source::read_field(h, 12, o, k) == source::number(value + 1));
+    print("realm=", h.identity, " after wrap=", value + 1);
+}
+fn relocate(h: source::Heap&) {
+    var job = source::Job { heap: h };
+    assert(source::start(job, source::closure(h, 0, []), []));
+    let gone = source::allocate(h, source::Node { kind: node_kind::Object });
+    let live = source::allocate(h, source::Node { kind: node_kind::Object });
+    job.result = live;
+    h.resolution.cache_epoch = 4294967295;
+    h.lexical_misses[0].epoch = 1; h.proto_sites[0].epoch = 1;
+    h.root_sites[0] = source::RootSite { epoch: h.resolution.root_epoch, value: gone };
+    h.method_sites[0] = source::MethodSite { epoch: h.resolution.proto_epoch, result: gone };
+    assert(source::watch_collection(h, h.resolution.names_watch, gone.id()));
+    h.resolution.root_view.shape = 2; h.dictionary_sites[0] = 7;
+    let work = h.work;
+    source::reclaim(job);
+    assert(job.result == gone && h.nodes.len == live.id() && h.work == work);
+    assert(h.proto_watch.len == 0 && h.resolution.root_view.shape == 0 && h.resolution.names_watch == -1 && h.dictionary_sites[0] == 0);
+    assert(h.resolution.cache_epoch == 1 && h.lexical_misses[0].epoch == 0 && h.proto_sites[0].epoch == 0);
+    assert(h.method_sites[0].epoch != h.resolution.proto_epoch && h.root_sites[0].epoch != h.resolution.root_epoch);
+    for site in h.field_cache { assert(site.mode == field_mode::None); }
+    assert(source::retire(job));
+    print("relocated ", live.id(), " to ", gone.id());
+}
+fn images(code: source::Code&) {
+    var h = source::Heap { code: code, limits: application::limits(67108864, 1048576) };
+    var bindings: snapshot::Binding[>..] = [];
+    assert(source::initialize(h));
+    var ctl = snapshot::Control {};
+    let base = snapshot::capture(h, bindings, ctl);
+    assert(ctl.error == snapshot::Error.None);
+    var packed: u8[>..] = [];
+    services::encode(base, code.heights, packed);
+    let initial = table_bytes(code, h);
+    admission(h); wrapping(h, 11); relocate(h);
+    assert(snapshot::reset(code, h, bindings));
+    cold(h); assert(table_bytes(code, h) == 0);
+    application::enable_caches(h, spare); cold(h);
+    assert(snapshot::restore(base, code, h, bindings, source::reserve_identity(), ctl));
+    cold(h); assert(table_bytes(code, h) == initial);
+    wrapping(h, 99);
+    assert(snapshot::truncate(base, [], source::reserve_identity(), code, h, bindings));
+    assert(snapshot::pristine(base, h.identity, code, h, bindings));
+    cold(h);
+    application::enable_caches(h, spare);
+    assert(snapshot::extend(base, base, [], code, h, bindings, source::reserve_identity(), ctl));
+    cold(h);
+    let delta, ok = snapshot::delta(base, base);
+    application::enable_caches(h, spare);
+    assert(ok && snapshot::install_definition(delta, base, code, h, bindings, source::reserve_identity(), ctl));
+    cold(h);
+    assert(snapshot::reset(code, h, bindings));
+    assert(services::install(packed, code, h, bindings));
+    cold(h); assert(code.cold.len != 0);
+    application::enable_caches(h, spare);
+    assert(snapshot::reset(code, h, bindings));
+    cold(h); assert(table_bytes(code, h) == 0);
+    assert(snapshot::restore(base, code, h, bindings, source::reserve_identity(), ctl));
+    cold(h); assert(table_bytes(code, h) == initial);
+    print("snapshot and service image reset passed");
+}
+fn compiler_guards(code: source::Code&) {
+    var h = source::Heap { code: code, limits: application::limits(67108864, 1048576) };
+    assert(source::initialize(h));
+    application::enable_caches(h, spare);
+    var j = source::Job { heap: h };
+    // The native and numeric plans include the cold key probes. A field
+    // hit must still charge them and fetch the current length.
+    let a = source::allocate(h, source::Node { kind: node_kind::Array });
+    let length = source::key_named(h, "length");
+    let f = source::closure(h, 0, []);
+    let call_key = source::key_named(h, "call");
+    assert(source::lazy_function(h, f.id()));
+    assert(source::read_field(h, 20, f, call_key).is_object());
+    assert(source::read_field(h, 21, a, length) == source::number(0));
+    assert(source::set_element(h, a, 0, source::number(3)));
+    let before = h.work;
+    assert(source::read_field(h, 20, f, call_key).is_object() && h.work == before + 4);
+    assert(source::read_field(h, 21, a, length) == source::number(1) && h.work == before + 10);
+
+    let key = source::key_named(h, "cljs$proof");
+    let n = source::number(5);
+    assert(source::primitive_lacks(h, n, key));
+    assert(source::data_slot(h, source::primitive_prototype(n), key).is_hole());
+    let arr = source::allocate(h, source::Node { kind: node_kind::Array });
+    let child = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::compact_link(arr) });
+    assert(source::data_slot(h, child, key).is_undefined());
+    assert(!source::absent_or_null(h, child, key));
+
+    let name = source::key_named(h, "Array");
+    h.intrinsic_keys.registry.array = name;
+    let binding = source::allocate(h, source::Node { kind: node_kind::Binding });
+    source::declare_lexical(j, key, binding, true);
+    assert(!source::lexical_entry(j, name).found);
+    let receiver = source::allocate(h, source::Node { kind: node_kind::Object });
+    let desc = source::allocate(h, source::Node { kind: node_kind::Object });
+    let parent = source::parent_tag(h, source::node(h, receiver.id()));
+    let slot = source::method_index(method_op::Builtin, desc.id(), 1, 0, parent);
+    h.method_sites[slot] = source::MethodSite { result: source::js_undefined(), epoch: h.resolution.proto_epoch,
+        key: desc.id(), parent: parent, arity: 1, op: method_op::Builtin, kind: node_kind::Object, flags: 2 };
+    let call = [receiver, desc, source::number(1)];
+    assert(source::known_method(j, source::Intrinsic.Builtin, call).is_undefined());
+    // Independent lexical records can have the same number of declarations.
+    assert(source::read_global(j, 37, name).is_object());
+    var sibling = source::Job { heap: h };
+    source::declare_lexical(sibling, name, binding, true);
+    assert(source::read_global(sibling, 37, name).is_hole());
+    let other = source::allocate(h, source::Node { kind: node_kind::Binding });
+    source::declare_lexical(j, name, other, true);
+    assert(source::lexical_entry(j, name).found);
+    assert(source::known_method(j, source::Intrinsic.Builtin, call).is_hole());
+    assert(h.fault == source::Fault.None);
+    print("wrapper, mixed chain and lexical override passed");
+}
+fn budget(code: source::Code&, limit: i64, complete: bool) -> i64 {
+    var h = source::Heap { code: code, limits: application::limits(67108864, 1048576) };
+    assert(source::initialize(h));
+    application::enable_caches(h, spare);
+    var job = source::Job { heap: h, inline_calls: true };
+    assert(source::start(job, source::closure(h, 0, []), []));
+    h.work = 0; h.limits.work = limit;
+    var loops = source::LoopCache {}; var backend = source::Portable {};
+    let outcome = source::run_application(job, 512, loops, backend);
+    cold(h);
+    assert(h.work <= limit);
+    if complete { assert(outcome == tiny::Outcome.Complete && job.result == source::number(42)); }
+    else { assert(outcome == tiny::Outcome.Failed && job.fault == source::Fault.WorkLimit); }
+    assert(source::retire(job));
+    return h.work;
+}
+// Restore over a dirty receiver with identical row numbers but a different
+// cached result. Its bootstrap bindings stay local and its plans start cold.
+fn fork_cache(code: source::Code&) {
+    let limit = 67108864;
+    var h = source::Heap { code: code, limits: application::limits(limit, spare) };
+    assert(source::initialize(h));
+    let entry = source::closure(h, 0, []);
+    var lex = source::js_undefined();
+    var sites: source::TemplateSite[>..] = [];
+    let roots = forks::bindings(entry, lex);
+    let base = snapshot::borrow(h, roots, 0).header.ends;
+    let floor = source::tops(h);
+    h.intrinsics.resize(h.nodes.len, source::Intrinsic.None);
+    h.intrinsic_keys.table = h.global;
+    application::enable_caches(h, spare);
+    let p = source::allocate(h, source::Node { kind: node_kind::Object });
+    let o = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::compact_link(p) });
+    assert(source::install_field(h, p, "alpha", source::number(41)));
+    assert(source::install_field(h, h.global, "child", o));
+    assert(source::read_field(h, 12, o, source::key_named(h, "alpha")) == source::number(41));
+    h.resolution.proto_epoch = 4294967295; h.resolution.cache_epoch = 4294967295;
+    h.resolution.root_epoch = 4294967295;
+    forks::collect(h, floor, entry, lex, sites);
+    assert(h.resolution.proto_epoch == 1 && h.resolution.cache_epoch == 1 && h.resolution.root_epoch == 1);
+    var image: u8[>..] = [];
+    assert(forks::encode(h, entry, lex, sites, base, limit, limit, image));
+    let child = source::get(h, h.global, source::key_named(h, "child"));
+    let parent = source::node(h, child.id()).proto();
+    let key = source::key_named(h, "alpha");
+    assert(source::put(h, parent, key, source::number(77)));
+    assert(source::read_field(h, 12, child, key) == source::number(77));
+    assert(h.proto_watch.len > 0);
+    let prior = h.identity;
+    var loops = source::LoopCache { realm: prior, reclaims: h.reclaims, native_page: 3, active: true, inline_ready: true };
+    loops.entries[0] = 0; loops.scratch.push(source::LoopScratch {});
+    source::reset_loops(loops);
+    assert(loops.realm == -1 && loops.entries[0] == -1 && loops.scratch.len == 0);
+    assert(!loops.inline_ready && !loops.active && loops.native_page == -1);
+    assert(forks::install(image, code, h, entry, lex, sites, base, limit));
+    cold(h);
+    assert(h.identity != prior && h.reclaims == 0 && h.intrinsics.len == floor.nodes && h.intrinsic_keys.table == h.global);
+    let required = table_bytes(code, h);
+    application::enable_caches(h, spare);
+    assert(table_bytes(code, h) > required && h.proto_watch.len == 0);
+    let restored = source::get(h, h.global, source::key_named(h, "child"));
+    let name = source::key_named(h, "alpha");
+    assert(source::read_field(h, 12, restored, name) == source::number(41));
+    assert(h.proto_watch.len > 0);
+    h.resolution.proto_epoch = 4294967295;
+    assert(source::put(h, source::node(h, restored.id()).proto(), name, source::number(42)));
+    assert(h.resolution.proto_epoch == 1 && source::read_field(h, 12, restored, name) == source::number(42));
+    source::clear_lookup_indexes(h);
+    assert(table_bytes(code, h) == required);
+    print("fork restore, cold sites, local bindings and watched mutation passed");
+}
+fn main() {
+    var code = source::Code {}; var reason: u8[>..] = [];
+    assert(compile_source(code, "(()=>{const o={}; o.x=42; return 42;})()", reason) == 0);
+    images(code);
+    fork_cache(code);
+    compiler_guards(code);
+    let total = budget(code, 1000, true);
+    for cut in total { budget(code, cut, false); }
+    assert(budget(code, total, true) == total);
+    print("write work cuts through ", total, " passed");
+    var other = source::Code {};
+    assert(compile_source(other, "(()=>{const a=[1,2]; const o={}; o.x=a.length; return o.x+40;})()", reason) == 0);
+    let reads = budget(other, 1000, true);
+    assert(budget(other, reads, true) == reads);
+    for cut in reads { budget(other, cut, false); }
+    var h = source::Heap { code: other, limits: application::limits(67108864, 1048576) };
+    assert(source::initialize(h));
+    application::enable_caches(h, spare);
+    var loops = source::LoopCache {}; var backend = source::Portable {};
+    for _ in 2 {
+        var job = source::Job { heap: h, inline_calls: true };
+        assert(source::start(job, source::closure(h, 0, []), []));
+        assert(source::run_application(job, 512, loops, backend) == tiny::Outcome.Complete);
+        assert(job.result == source::number(42) && source::retire(job));
+    }
+    assert(h.field_cache.len == source::field_sites);
+    // A step limit alone retires the application tables before even a
+    // one-instruction slice. This job reuses the two warmed read sites.
+    var resumed = source::Job { heap: h, inline_calls: true };
+    assert(source::start(resumed, source::closure(h, 0, []), []));
+    assert(source::run_application(resumed, 1, loops, backend) == tiny::Outcome.Yielded);
+    h.limits.steps = resumed.steps + 1;
+    assert(source::run_application(resumed, 1, loops, backend) == tiny::Outcome.Yielded);
+    cold(h);
+    assert(source::run_application(resumed, 512, loops, backend) == tiny::Outcome.Failed);
+    assert(resumed.fault == source::Fault.InstructionLimit && resumed.steps == h.limits.steps);
+    assert(source::retire(resumed));
+    print("finite read work=", reads, " and warm application reads passed");
+}

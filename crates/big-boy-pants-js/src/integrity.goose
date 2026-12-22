@@ -104,6 +104,7 @@ fn prevent_extensions(job: Job&, b: Builtin, object: Value) -> bool {
     prepare_function(job, object, js_undefined(), true);
     if heap.fault != Fault.None { return false; }
     node_mut(heap, o).non_extensible = true;
+    note_proto_write(heap, o);
     return true;
 }
 // TestIntegrityLevel(object, sealed or frozen).
@@ -169,6 +170,7 @@ fn set_integrity(job: Job&, b: Builtin, object: Value, frozen: bool) -> bool {
         if kind == node_kind::Array { node_mut(heap, o).function = node(heap, o).function | array_flag::Sealed | (if frozen { array_flag::Frozen } else { 0 }); }
     }
     if kind == node_kind::Array && frozen { node_mut(heap, o).function = node(heap, o).function | array_flag::ReadOnlyLength; }
+    if kind == node_kind::Array { note_proto_write(heap, o); }
     return true;
 }
 // The number of indices arguments object o's map lists (0 for an object

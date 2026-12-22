@@ -7,9 +7,9 @@ import .compiler_intrinsics;
 
 namespace source;
 
-// Only the boot image can install this registry. Consult the current JS
-// tables on every read, including after a registration, redefinition,
-// effect, GC or overlay. Never retain a unit, selector or lookup result.
+// Only the boot image can install this registry. Guard cached entries
+// against registry and prototype writes, and recheck the dynamic view
+// and trace marks on every read.
 struct RegistryKeys {
     names:       Value = js_hole(), reg: Value = js_hole(), demand: Value = js_hole(),
     ctor:        Value = js_hole(), array: Value = js_hole(), is_array: Value = js_hole(),
@@ -33,13 +33,45 @@ fn registry_keys(h: Heap&, t: Value) -> RegistryKeys {
     };
 }
 
+fn cache_root_view(h: Heap&, view: Value) {
+    if !view.is_object() { return; }
+    let n .= node(h, view.id());
+    if n.kind != node_kind::Object || n.initialized || n.shape == 0 || n.shape == h.resolution.root_view.shape { return; }
+    let r .= h.intrinsic_keys.registry;
+    let f_ov = find_own(h, view.id(), r.overlay); let f_cu = find_own(h, view.id(), r.cursor);
+    let f_fr = find_own(h, view.id(), r.frontier); let f_rd = find_own(h, view.id(), r.reads);
+    let f_ep = find_own(h, view.id(), r.epoch);
+    if f_ov.found && f_cu.found && f_fr.found && f_rd.found && f_ep.found {
+        h.resolution.root_view = RootView { shape: n.shape, overlay: f_ov.index as i32, cursor: f_cu.index as i32,
+            frontier: f_fr.index as i32, reads: f_rd.index as i32, epoch: f_ep.index as i32 };
+    }
+}
+inline fn view_slot(h: Heap&, view: Value, slot_idx: i32, fallback: Value) -> Value {
+    let n .= node(h, view.id());
+    if slot_idx >= 0 && !n.initialized && n.shape == h.resolution.root_view.shape {
+        let v = shaped_value(h, n, slot_idx);
+        return if v.is_accessor() { js_hole() } else { v };
+    }
+    return data_slot(h, view, fallback);
+}
+
 // If the JS wrapper asked, return its slot. From the registry proxy, an
 // already initialized declaration product or a dynamic binding can also
 // answer directly. A missing product may force a previous definition.
-fn ready_root(h: Heap&, args: const Value[:], view: Value = js_hole()) -> Value {
+fn ready_root(h: Heap&, args: const Value[:], view: Value = js_hole(), proxy_row: u32 = 4294967295) -> Value {
     let k .= h.intrinsic_keys; let r .= k.registry;
     if args.len != 5 || !args[1].is_string() || !args[2].is_number() { return js_hole(); }
     let tables = args[0]; let name = args[1];
+    let kw = name.sid();
+    let idx = (kw ^ (kw >> 9)) & (root_sites_len - 1);
+    if !view.is_object() && h.root_sites.len == root_sites_len && h.fault == Fault.None && tables.is_object() {
+        let site .= h.root_sites[idx];
+        if site.epoch == h.resolution.root_epoch && site.key == kw && site.proxy == no_row() && site.view == tables.id() &&
+            site.synced >= args[2].num() &&
+            (args[3].is_null() || site.unit < 0 || (args[4].is_number() && dense_slot(h, object(site.tables4), site.unit) == args[4])) {
+            return site.value;
+        }
+    }
     let overlays = dense_slot(h, tables, 1);
     let installing = dense_slot(h, tables, 2);
     if !is_collection(h, overlays, collection::Map) ||
@@ -49,21 +81,32 @@ fn ready_root(h: Heap&, args: const Value[:], view: Value = js_hole()) -> Value 
     }
     if !installing.is_object() || node(h, installing.id()).kind != node_kind::Array || node(h, installing.id()).length != 0 ||
         !builtin_slot(h, data_slot(h, installing, r.at), Builtin.ArrayPrototypeAt) { return js_hole(); }
-    let synced = cached_mapping(h, dense_slot(h, tables, 3), name);
+    let synced_map = dense_slot(h, tables, 3);
+    let synced = cached_mapping(h, synced_map, name);
     if !synced.is_number() || !(synced.num() >= args[2].num()) { return js_hole(); }
-    let row = cached_mapping(h, dense_slot(h, tables, 0), name);
+    let rows_map = dense_slot(h, tables, 0);
+    let row = cached_mapping(h, rows_map, name);
     if !row.is_object() || node(h, row.id()).kind != node_kind::Object { return js_hole(); }
     let bundle = data_slot(h, row, r.bundle);
     if bundle.is_hole() { return js_hole(); }
     var owner = row;
+    var frontier_min: f64 = -1.0;
     if truthy(h, bundle) {
         if !view.is_object() || !bundle.is_object() || data_slot(h, row, r.unit) != number(-1) { return js_hole(); }
+        // Bundles go through declarationSlot and ensureName, which
+        // calls slots.has even when the name is already synchronized.
+        if !builtin_slot(h, data_slot(h, rows_map, k.has), Builtin.MapPrototypeHas) { return js_hole(); }
         // Group bindings do not wind back across a declaration frontier.
         // For all others the initializer may need an earlier declaration.
-        if data_slot(h, bundle, r.group) != boolean(true) {
+        let group = data_slot(h, bundle, r.group);
+        if group.is_hole() { return js_hole(); }
+        if group != boolean(true) {
             let order = data_slot(h, bundle, r.order);
             let frontier = data_slot(h, view, r.frontier);
             if !order.is_number() || !frontier.is_number() || !(order.num() <= frontier.num()) { return js_hole(); }
+            // Reserve the negative sentinel for entries without a frontier.
+            if order.num() < 0 { return js_hole(); }
+            frontier_min = order.num();
         }
         owner = bundle;
     } else {
@@ -74,17 +117,46 @@ fn ready_root(h: Heap&, args: const Value[:], view: Value = js_hole()) -> Value 
     if !unit.is_number() { return js_hole(); }
     let state = data_slot(h, owner, r.state);
     if !state.is_string() || !same_text(h, state, r.ready) { return js_hole(); }
+    let tables4 = dense_slot(h, tables, 4);
+    var unit_i: i32 = -1;
+    var cacheable_unit = true;
     // The first traced read must execute noteRead, including its write.
-    if !args[3].is_null() && unit.num() >= 0 {
-        let index = number_index(unit);
-        if index < 0 || !args[4].is_number() || dense_slot(h, dense_slot(h, tables, 4), index) != args[4] { return js_hole(); }
+    if unit.num() >= 0 {
+        let u = number_index(unit);
+        if !args[3].is_null() {
+            if u < 0 || !args[4].is_number() || dense_slot(h, tables4, u) != args[4] { return js_hole(); }
+        }
+        if u >= 0 && u < 2147483647 { unit_i = u as i32; } else { cacheable_unit = false; }
     }
-    if !view.is_object() { return row; }
-    if owner == row { return data_slot(h, row, r.result); }
-    let products = data_slot(h, bundle, r.products);
-    if !is_collection(h, products, collection::Map) ||
-        !builtin_slot(h, data_slot(h, products, k.has), Builtin.MapPrototypeHas) { return js_hole(); }
-    return cached_mapping(h, products, name);
+    var result = row;
+    var products = js_hole();
+    if view.is_object() {
+        if owner == row { result = data_slot(h, row, r.result); }
+        else {
+            products = data_slot(h, bundle, r.products);
+            if !is_collection(h, products, collection::Map) ||
+                !builtin_slot(h, data_slot(h, products, k.has), Builtin.MapPrototypeHas) { return js_hole(); }
+            result = cached_mapping(h, products, name);
+        }
+        if result.is_hole() { return js_hole(); }
+    }
+    if cacheable_unit && h.root_sites.len == root_sites_len && compiler_watches_fit(h) && h.fault == Fault.None && tables4.is_object() &&
+        watch_proto(h, tables.id()) && watch_proto(h, overlays.id()) && watch_proto(h, installing.id()) &&
+        watch_proto(h, synced_map.id()) && watch_proto(h, rows_map.id()) && watch_proto(h, row.id()) &&
+        watch_proto(h, owner.id()) && watch_proto(h, map_prototype_row()) && watch_proto(h, array_prototype_row()) &&
+        (!products.is_object() || watch_proto(h, products.id())) {
+        if view.is_object() && proxy_row != no_row() {
+            cache_root_view(h, view);
+            h.root_sites[idx] = RootSite {
+                value: result, synced: synced.num(), frontier_min: frontier_min, epoch: h.resolution.root_epoch,
+                proxy: proxy_row, key: kw, tables4: tables4.id(), view: view.id(), unit: unit_i };
+        } else if !view.is_object() {
+            h.root_sites[idx] = RootSite {
+                value: result, synced: synced.num(), frontier_min: -1.0, epoch: h.resolution.root_epoch,
+                proxy: no_row(), key: kw, tables4: tables4.id(), view: tables.id(), unit: unit_i };
+        }
+    }
+    return result;
 }
 
 // A read of the registry's own demand proxy may avoid the trap frame and
@@ -92,9 +164,34 @@ fn ready_root(h: Heap&, args: const Value[:], view: Value = js_hole()) -> Value 
 // a proxy invariant. A substituted handler, missing field, changed view,
 // first traced read or accessor always runs ordinary [[Get]].
 fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
-    let h .= job.heap; let k .= h.intrinsic_keys; let r .= k.registry;
+    let h .= job_view(job).heap; let k .= h.intrinsic_keys; let r .= k.registry;
     if !name.is_string() || !k.table.is_object() || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack { return js_hole(); }
+    if h.root_sites.len == root_sites_len && !node(h, proxy.id()).initialized {
+        let kw = name.sid();
+        let site .= h.root_sites[(kw ^ (kw >> 9)) & (root_sites_len - 1)];
+        if site.epoch == h.resolution.root_epoch && site.key == kw && site.proxy == proxy.id() {
+            let view = object(site.view);
+            let rv .= h.resolution.root_view;
+            if view_slot(h, view, rv.overlay, r.overlay) == boolean(false) {
+                let cursor = view_slot(h, view, rv.cursor, r.cursor);
+                if cursor.is_number() && site.synced >= cursor.num() {
+                    var ok = true;
+                    if site.frontier_min >= 0 {
+                        let frontier = view_slot(h, view, rv.frontier, r.frontier);
+                        if !frontier.is_number() || !(site.frontier_min <= frontier.num()) { ok = false; }
+                    }
+                    // force reads both arguments even for an untraced unit.
+                    let reads = view_slot(h, view, rv.reads, r.reads);
+                    let epoch = view_slot(h, view, rv.epoch, r.epoch);
+                    if reads.is_hole() || epoch.is_hole() { ok = false; }
+                    if site.unit >= 0 && !reads.is_null() &&
+                        (!epoch.is_number() || dense_slot(h, object(site.tables4), site.unit) != epoch) { ok = false; }
+                    if ok { return site.value; }
+                }
+            }
+        }
+    }
     let roots = field_value(h, k.table, k.fields.root_proxy);
     if dense_slot(h, roots, 0) != proxy { return js_hole(); }
     let target = node(h, proxy.id()).value;
@@ -104,10 +201,13 @@ fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
     if !handler.is_object() || node(h, handler.id()).kind != node_kind::Object ||
         data_slot(h, handler, k.get) != dense_slot(h, roots, 1) { return js_hole(); }
     let view = dense_slot(h, roots, 3);
-    if data_slot(h, view, r.overlay) != boolean(false) { return js_hole(); }
+    if !view.is_object() || data_slot(h, view, r.overlay) != boolean(false) { return js_hole(); }
+    let watched_proxy = watch_proto(h, k.table.id()) && watch_proto(h, roots.id()) &&
+        watch_proto(h, proxy.id()) && watch_proto(h, target.id()) && watch_proto(h, handler.id());
     let args = [dense_slot(h, roots, 2), name, data_slot(h, view, r.cursor),
         data_slot(h, view, r.reads), data_slot(h, view, r.epoch)];
-    return ready_root(h, args, view);
+    if args[3].is_hole() || args[4].is_hole() { return js_hole(); }
+    return ready_root(h, args, view, if watched_proxy { proxy.id() } else { no_row() });
 }
 
 // Exactly the JS selector cache hit: demanded.get(protocol)?.get(native)

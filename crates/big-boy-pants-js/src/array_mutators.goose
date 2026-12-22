@@ -559,6 +559,7 @@ fn reverse_unit(job: Job&, m: Micro&) {
         if fast {
             let start: i64 = node(heap, o.id()).start;
             for i in len / 2 { let low = slot(heap, start + i); set_slot(heap, start + i, slot(heap, start + len - 1 - i)); set_slot(heap, start + len - 1 - i, low); }
+            if len > 1 { note_proto_write(heap, o.id()); }
             micro_finish(job, m, o);
             return;
         }
@@ -652,6 +653,7 @@ fn copy_within_unit(job: Job&, m: Micro&) {
             var moved: Value[>..] = [];
             for i in n { moved.push(slot(heap, run_start + from + i)); }
             for i in n { set_slot(heap, run_start + to + i, moved[i]); }
+            note_proto_write(heap, o.id());
             micro_finish(job, m, o);
             return;
         }

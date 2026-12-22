@@ -199,7 +199,7 @@ fn visit_trie(job: Job&, root: Value, ordered: Value) -> bool {
     if !element_room(h, ordered.id(), n + leaves.len - 1) { return false; }
     let start = node(h, ordered.id()).start + n;
     for leaf, i in leaves { set_slot(h, start + i, leaf); }
-    node_mut(h, ordered.id()).length = (n + leaves.len) as u32;
+    node_mut(h, ordered.id()).length = (n + leaves.len) as u32; note_proto_write(h, ordered.id());
     return true;
 }
 

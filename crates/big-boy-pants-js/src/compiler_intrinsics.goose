@@ -253,12 +253,51 @@ fn install_intrinsics(h: Heap&, table: Value) {
     h.intrinsic_keys.map_cell = map_cell_keys(h, table);
 }
 
+// Method and registry entries combine several data_slot reads. Require the
+// entire heap to fit the admitted bitmap so none of their inherited
+// dependencies can fall outside the watch bitmap. Individual ProtoSites
+// still check each watch independently.
+inline fn compiler_watches_fit(h: const Heap&) -> bool {
+    return h.nodes.len <= h.resolution.watch_words * 64;
+}
+
 // Only non-indexed public names used by the compiler. No proxy, exotic
 // element, primitive boxing, lazy function property or accessor can pass.
 checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
+    if key.is_string() && receiver.is_object() && h.proto_sites.len == proto_sites_len && h.fault == Fault.None {
+        let o = receiver.id(); let n .= node(h, o);
+        // Wrapper absences belong to primitive_lacks, which starts at the
+        // primitive prototype. They cannot authorize an object data read.
+        if !n.initialized && n.kind != node_kind::Wrapper && n.shape < 16777216 {
+            let kw = key.sid(); let ptag = parent_tag(h, n);
+            let site .= h.proto_sites[proto_index(n.shape, ptag, kw)];
+            if site.key == kw {
+                if site.shape_meta == proto_meta(n.shape, proto_mode::Own, n.kind) && site.epoch == h.resolution.cache_epoch {
+                    let v = shaped_value(h, n, site.aux);
+                    return if v.is_accessor() { js_hole() } else { v };
+                }
+                if site.epoch == h.resolution.proto_epoch && site.aux == ptag &&
+                    (site.shape_meta == proto_meta(n.shape, proto_mode::Inherited, n.kind) ||
+                     site.shape_meta == proto_meta(n.shape, proto_mode::Absent, n.kind)) {
+                        return site.value;
+                    }
+            }
+        }
+    }
+    return data_slot_slow(h, receiver, key);
+}
+checkfree fn store_proto_site(h: Heap&, idx: i64, entry: ProtoSite) {
+    if idx >= 0 && idx < h.proto_sites.len { h.proto_sites[idx] = entry; }
+}
+checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
     if !key.is_string() || !receiver.is_object() { return js_hole(); }
+    let ro = receiver.id(); let rnode = node(h, ro);
+    let cacheable = !rnode.initialized && rnode.shape < 16777216 && h.proto_sites.len == proto_sites_len && h.fault == Fault.None;
+    let kw = key.sid();
+    let ptag = if cacheable { parent_tag(h, rnode) } else { no_row() };
     var v = receiver;
-    for _ in 4 {
+    var watched = true;
+    for hop in 4 {
         let o = v.id(); let n .= node(h, o); let kind = n.kind;
         if kind != node_kind::Object && kind != node_kind::Array && kind != node_kind::Collection &&
             kind != node_kind::Closure && kind != node_kind::Builtin { return js_hole(); }
@@ -266,23 +305,46 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
         // chain. Let the ordinary JS lookup materialize it if needed.
         if kind == node_kind::Closure && lazy_function(h, o) &&
             (key == h.intrinsic_keys.hashing.protocol_name || key == h.intrinsic_keys.prototype_name) { return js_hole(); }
+        // A MethodSite or RootSite may depend on this read even when
+        // its receiver (e.g. a dictionary-mode Set) has no ProtoSite.
+        if hop > 0 && !watch_proto(h, o) { watched = false; }
         // A data read needs just the current field value. Only the
         // unmetered application cache can bypass a full descriptor lookup.
         if !n.initialized && h.shape_sites_cache.len == shape_sites && h.fault == Fault.None {
             if n.shape != 0 {
-                let w: i64 = key.sid();
+                let w: i64 = kw;
                 let site .= h.shape_sites_cache[shape_index(n.shape, w)];
                 var position: i64 = -1;
                 if site.shape == n.shape && site.key == w { position = (site.count as i64) - 1; }
                 else { let row, _ = shape_find(h, n.shape, key); position = row; }
                 if position >= 0 {
                     let value = shaped_value(h, n, position);
-                    return if value.is_accessor() { js_hole() } else { value };
+                    if value.is_accessor() { return js_hole(); }
+                    if cacheable {
+                        if hop == 0 {
+                            store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
+                                epoch: h.resolution.cache_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Own, rnode.kind),
+                                key: kw, aux: position as u32 });
+                        } else if watched && ptag != no_row() {
+                            store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
+                                value: value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Inherited, rnode.kind),
+                                key: kw, aux: ptag });
+                        }
+                    }
+                    return value;
                 }
             }
         } else {
             let p = find_own(h, o, key);
-            if p.found { return if p.value.is_accessor() { js_hole() } else { p.value }; }
+            if p.found {
+                if p.value.is_accessor() { return js_hole(); }
+                if cacheable && hop > 0 && watched && ptag != no_row() {
+                    store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
+                        value: p.value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Inherited, rnode.kind),
+                        key: kw, aux: ptag });
+                }
+                return p.value;
+            }
         }
         v = match n.parent_link {
             Object p => object(p.row),
@@ -290,7 +352,17 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
             Null => js_null(),
             _ => js_hole(),
         };
-        if !v.is_object() { return if v.is_null() { js_undefined() } else { js_hole() }; }
+        if !v.is_object() {
+            if v.is_null() {
+                if cacheable && watched && ptag != no_row() {
+                    store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
+                        value: js_undefined(), epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Absent, rnode.kind),
+                        key: kw, aux: ptag });
+                }
+                return js_undefined();
+            }
+            return js_hole();
+        }
     }
     return js_hole();
 }
@@ -383,8 +455,28 @@ fn cell_keys(h: Heap&, t: Value) -> CellKeys {
 fn primitive_lacks(h: Heap&, value: Value, key: Value) -> bool {
     if !key.is_string() { return false; }
     let p = primitive_prototype(value);
-    return p.is_object() && prototype(h, p.id()) == object(object_prototype_row()) &&
-        prototype(h, object_prototype_row()).is_null() && !find_own(h, p.id(), key).found && !find_own(h, object_prototype_row(), key).found;
+    if !p.is_object() { return false; }
+    let po = p.id();
+    let pn .= node(h, po);
+    let kw = key.sid();
+    if h.proto_sites.len == proto_sites_len && h.fault == Fault.None && pn.kind == node_kind::Wrapper && !pn.initialized && pn.shape < 16777216 {
+        let ptag = parent_tag(h, pn);
+        let idx = proto_index(pn.shape, ptag, kw);
+        let site .= h.proto_sites[idx];
+        let meta = proto_meta(pn.shape, proto_mode::Absent, node_kind::Wrapper);
+        if site.key == kw && site.shape_meta == meta && site.epoch == h.resolution.proto_epoch && site.aux == ptag {
+            return true;
+        }
+        let absent = prototype(h, po) == object(object_prototype_row()) &&
+            prototype(h, object_prototype_row()).is_null() && !find_own(h, po, key).found && !find_own(h, object_prototype_row(), key).found;
+        if absent && ptag != no_row() && watch_proto(h, po) && watch_proto(h, object_prototype_row()) {
+            h.proto_sites[idx] = ProtoSite { value: js_undefined(), epoch: h.resolution.proto_epoch, shape_meta: meta,
+                key: kw, aux: ptag };
+        }
+        return absent;
+    }
+    return prototype(h, po) == object(object_prototype_row()) &&
+        prototype(h, object_prototype_row()).is_null() && !find_own(h, po, key).found && !find_own(h, object_prototype_row(), key).found;
 }
 fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
     let keys .= h.intrinsic_keys;
@@ -444,10 +536,12 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
     };
 }
 
-// Protocol descriptors and keyword caches are private but demand can
-// change with every compiler frontier. Re-read the live Set on every hit.
-fn no_demand(job: Job&, name: Value, receiver: Value) -> bool {
-    let h .= job.heap; let keys .= h.intrinsic_keys;
+// Only absence in the current Set can be reused across receivers. A
+// completed selector applies to this receiver and frontier alone, so
+// leave set_row unset in that case.
+fn demand_absent(job: Job&, name: Value, receiver: Value, set_row: u32&) -> bool {
+    set_row = no_row();
+    let h .= job_view(job).heap; let keys .= h.intrinsic_keys;
     let extended = field_value(h, keys.table, h.intrinsic_keys.fields.extended);
     if !name.is_string() || !is_collection(h, extended, collection::Set) ||
         !ordinary_set_has(h, extended) { return false; }
@@ -458,11 +552,19 @@ fn no_demand(job: Job&, name: Value, receiver: Value) -> bool {
     let index = name.sid() & (h.demand_sites.len - 1);
     if h.demand_sites.len > 0 {
         let seen = h.demand_sites[index];
-        if seen.set == extended.id() && seen.protocol == name.sid() && seen.position == position { return true; }
+        if seen.set == extended.id() && seen.protocol == name.sid() && seen.position == position {
+            set_row = extended.id();
+            return true;
+        }
     }
     if find_entry(h, extended.id(), name, entry_hash(h, name)) >= 0 { return known_selector(job, name, receiver); }
     if h.demand_sites.len > 0 { h.demand_sites[index] = DemandSite { set: extended.id(), protocol: name.sid(), position: position }; }
+    set_row = extended.id();
     return true;
+}
+fn no_demand(job: Job&, name: Value, receiver: Value) -> bool {
+    var set_row: u32 = no_row();
+    return demand_absent(job, name, receiver, set_row);
 }
 fn protocol_key(h: Heap&, k: Value) -> Value {
     if !k.is_string() { return js_hole(); }
@@ -483,27 +585,92 @@ fn protocol_key(h: Heap&, k: Value) -> Value {
 // resolved slots include runtime methods. The browser dispatcher's filter
 // for builtinSlots is absent from this service.
 fn known_method(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
-    let h .= job.heap;
-    let receiver = arg(args, 0); let key = arg(args, 1); let arity = number_index(arg(args, 2));
+    var unused = false;
+    return known_method_plan(job, op, arg(args, 0), arg(args, 1), number_index(arg(args, 2)), unused);
+}
+inline fn known_ordinary_method(job: Job&, op: Intrinsic, receiver: Value, key: Value, arity: i64) -> Value {
+    var ordinary = false;
+    let method = known_method_plan(job, op, receiver, key, arity, ordinary);
+    if !method.is_object() { return js_hole(); }
+    return if ordinary || ordinary_call(job.heap, method) { method } else { js_hole() };
+}
+fn known_method_plan(job: Job&, op: Intrinsic, receiver: Value, key: Value, arity: i64, ordinary: bool&) -> Value {
+    ordinary = false;
+    let h .= job_view(job).heap;
     if arity < 1 || !key.is_object() || op == Intrinsic.Extended && !receiver.is_object() { return js_hole(); }
+    let mop = if op == Intrinsic.Extended { method_op::Extended } else if op == Intrinsic.Builtin { method_op::Builtin } else { method_op::KeyMethod };
+    var cache_idx: i64 = -1;
+    var rshape:    u32 = 0; var rkind: i8 = 0; var ptag: u32 = no_row();
+    if h.method_sites.len == method_sites_len && compiler_watches_fit(h) && h.fault == Fault.None && receiver.is_object() && arity < 16 {
+        let n .= node(h, receiver.id());
+        if !n.initialized {
+            ptag = parent_tag(h, n);
+            if ptag != no_row() {
+                rshape = n.shape; rkind = n.kind;
+                cache_idx = method_index(mop, key.id(), arity, rshape, ptag);
+                let site .= h.method_sites[cache_idx];
+                if site.epoch == h.resolution.proto_epoch && site.op == mop && site.key == key.id() &&
+                    site.arity == arity && site.shape == rshape && site.kind == rkind && site.parent == ptag {
+                    if (site.flags & 2) == 0 || !lexical_entry(job, h.intrinsic_keys.registry.array).found {
+                        ordinary = (site.flags & 1) != 0;
+                        return site.result;
+                    }
+                }
+            }
+        }
+    }
     let keys .= h.intrinsic_keys;
+    var info = js_hole(); var mask = js_hole(); var mask_name = js_hole();
     if op == Intrinsic.Extended {
-        let info = field_value(h, key, h.intrinsic_keys.fields.info);
-        let mask = data_slot(h, info, keys.mask);
-        let name = protocol_key(h, dense_slot(h, mask, 0)); let bit = dense_slot(h, mask, 1);
-        let bits = data_slot(h, receiver, name);
+        info = field_value(h, key, h.intrinsic_keys.fields.info);
+        mask = data_slot(h, info, keys.mask);
+        mask_name = protocol_key(h, dense_slot(h, mask, 0)); let bit = dense_slot(h, mask, 1);
+        let bits = data_slot(h, receiver, mask_name);
         if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
     }
-    if !no_demand(job, field_value(h, key, h.intrinsic_keys.fields.demand), receiver) { return js_hole(); }
+    var dset: u32 = no_row();
+    if !demand_absent(job, field_value(h, key, h.intrinsic_keys.fields.demand), receiver, dset) { return js_hole(); }
     let slots = field_value(h, key, h.intrinsic_keys.fields.slots);
     if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
     let name = protocol_key(h, object_element(h, slots.id(), arity));
     let method = if receiver.is_object() { data_slot(h, receiver, name) }
         else if receiver.is_null() || receiver.is_undefined() || primitive_lacks(h, receiver, name) { js_undefined() }
         else { js_hole() };
-    if method.is_object() || op == Intrinsic.KeyMethod { return method; }
+    if method.is_object() {
+        if cache_idx >= 0 && dset != no_row() && h.fault == Fault.None &&
+            !find_own(h, receiver.id(), name).found &&
+            (op != Intrinsic.Extended || !find_own(h, receiver.id(), mask_name).found) {
+            var ok = watch_proto(h, key.id()) && watch_proto(h, slots.id()) &&
+                watch_proto(h, keys.table.id()) && watch_collection(h, h.resolution.demand_watch, dset) && watch_proto(h, set_prototype_row());
+            if ok && op == Intrinsic.Extended {
+                ok = info.is_object() && mask.is_object() && watch_proto(h, info.id()) && watch_proto(h, mask.id());
+            }
+            if ok {
+                let ord = ordinary_call(h, method) && watch_proto(h, method.id()) && watch_proto(h, function_prototype_row());
+                ordinary = ord;
+                h.method_sites[cache_idx] = MethodSite {
+                    result: method, epoch: h.resolution.proto_epoch, key: key.id(),
+                    shape:  rshape, parent: ptag, arity: arity as u8,
+                    op: mop, kind: rkind, flags: if ord { 1 } else { 0 } };
+            }
+        }
+        return method;
+    }
+    if op == Intrinsic.KeyMethod { return method; }
     if op == Intrinsic.Builtin && (method.is_null() || method.is_undefined()) &&
-        no_external_method(job, key, receiver) { return js_undefined(); }
+        no_external_method(job, key, receiver) {
+        if cache_idx >= 0 && dset != no_row() && h.fault == Fault.None &&
+            !find_own(h, receiver.id(), name).found &&
+            watch_proto(h, key.id()) && watch_proto(h, slots.id()) &&
+            watch_proto(h, keys.table.id()) && watch_collection(h, h.resolution.demand_watch, dset) && watch_proto(h, set_prototype_row()) &&
+            watch_no_external(h, key) {
+            h.method_sites[cache_idx] = MethodSite {
+                result: js_undefined(), epoch: h.resolution.proto_epoch, key: key.id(),
+                shape:  rshape, parent: ptag, arity: arity as u8,
+                op: mop, kind: rkind, flags: 2 };
+        }
+        return js_undefined();
+    }
     return js_hole();
 }
 
@@ -770,7 +937,7 @@ fn record_field(h: Heap&, method: Value, obj: Value, key: Value, arity: i64) -> 
 // Retain the dynamic method, protocol, method.call, element and descriptor
 // checks. In particular a non-built-in Map.get or Set.has is observable.
 fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
-    let h .= job.heap;
+    let h .= job_view(job).heap;
     if args.len != 2 && args.len != 3 { return js_hole(); }
     let obj = args[0]; let key = args[1];
     if !obj.is_object() || node(h, obj.id()).kind != node_kind::Object { return js_hole(); }
@@ -778,16 +945,48 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
     let kind = class_index(data_slot(h, obj, k.kind));
     if kind != runtime_class::ArrayMap && kind != runtime_class::Record { return js_hole(); }
     if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) || data_slot(h, k.op_paths, k.get) != k.get_path { return js_hole(); }
-    let bits = data_slot(h, obj, protocol_key(h, field_value(h, resolved, h.intrinsic_keys.fields.mask)));
-    let bit = field_value(h, resolved, k.fields.bit);
-    if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
-    let protocol = cached_mapping(h, field_value(h, k.table, k.fields.names), field_value(h, resolved, k.fields.key));
-    if !no_demand(job, protocol, obj) { return js_hole(); }
-    let slots = field_value(h, resolved, h.intrinsic_keys.fields.slots);
-    if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
-    let name = protocol_key(h, object_element(h, slots.id(), args.len));
-    let method = data_slot(h, obj, name);
-    if !ordinary_call(h, method) { return js_hole(); }
+    var method = js_hole();
+    var cache_idx: i64 = -1;
+    var rshape:    u32 = 0; var ptag: u32 = no_row();
+    let onode .= node(h, obj.id());
+    if h.method_sites.len == method_sites_len && compiler_watches_fit(h) && h.fault == Fault.None && !onode.initialized && resolved.is_object() {
+        ptag = parent_tag(h, onode);
+        if ptag != no_row() {
+            rshape = onode.shape;
+            cache_idx = method_index(method_op::DirectLookup, resolved.id(), args.len, rshape, ptag);
+            let site .= h.method_sites[cache_idx];
+            if site.epoch == h.resolution.proto_epoch && site.op == method_op::DirectLookup && site.key == resolved.id() &&
+                site.arity == args.len && site.shape == rshape && site.kind == node_kind::Object && site.parent == ptag {
+                method = site.result;
+            }
+        }
+    }
+    if method.is_hole() {
+        let mask_name = protocol_key(h, field_value(h, resolved, h.intrinsic_keys.fields.mask));
+        let bits = data_slot(h, obj, mask_name);
+        let bit = field_value(h, resolved, k.fields.bit);
+        if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
+        let names_map = field_value(h, k.table, k.fields.names);
+        let protocol = cached_mapping(h, names_map, field_value(h, resolved, k.fields.key));
+        var dset: u32 = no_row();
+        if !demand_absent(job, protocol, obj, dset) { return js_hole(); }
+        let slots = field_value(h, resolved, h.intrinsic_keys.fields.slots);
+        if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
+        let name = protocol_key(h, object_element(h, slots.id(), args.len));
+        method = data_slot(h, obj, name);
+        if !ordinary_call(h, method) { return js_hole(); }
+        if cache_idx >= 0 && dset != no_row() && method.is_object() && h.fault == Fault.None &&
+            !find_own(h, obj.id(), mask_name).found && !find_own(h, obj.id(), name).found &&
+            names_map.is_object() && watch_proto(h, resolved.id()) && watch_proto(h, slots.id()) &&
+            watch_proto(h, k.table.id()) && watch_collection(h, h.resolution.demand_watch, dset) && watch_proto(h, set_prototype_row()) &&
+            watch_proto(h, method.id()) && watch_proto(h, function_prototype_row()) &&
+            watch_collection(h, h.resolution.names_watch, names_map.id()) && watch_proto(h, map_prototype_row()) {
+            h.method_sites[cache_idx] = MethodSite {
+                result: method, epoch: h.resolution.proto_epoch, key: resolved.id(),
+                shape:  rshape, parent: ptag, arity: args.len as u8,
+                op: method_op::DirectLookup, kind: node_kind::Object, flags: 1 };
+        }
+    }
     var result = js_hole();
     if kind == runtime_class::ArrayMap {
         if method != (if args.len == 2 { k.array2 } else { k.array3 }) { return js_hole(); }
@@ -803,6 +1002,8 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
 // latter must still be visited, including its error. Inherited fields and
 // accessors are checked before taking the ordinary keyword/symbol path.
 fn absent_or_null(h: Heap&, obj: Value, key: Value) -> bool {
+    // data_slot also accepts chains through arrays, functions and
+    // collections. Its negative result cannot prove this object-only walk.
     var v = obj;
     for _ in 4 {
         if !v.is_object() || node(h, v.id()).kind != node_kind::Object { return false; }
@@ -869,8 +1070,8 @@ fn sequence_result(job: Job&, op: Intrinsic, v: Value, resolved: Value&) -> Valu
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object || field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) || field_value(h, s.hooks, h.intrinsic_keys.fields.program) != s.extended { return js_hole(); }
     let key = match op { Seq => s.seq_key, First => s.first_key, Rest => s.rest_key, _ => s.next_key };
-    let method = known_method(job, Intrinsic.Extended, [v, key, number(1)]);
-    if !method.is_object() || !ordinary_call(h, method) { return js_hole(); }
+    let method = known_ordinary_method(job, Intrinsic.Extended, v, key, 1);
+    if !method.is_object() { return js_hole(); }
     resolved = method;
     if method == s.empty_seq || method == s.empty_first || method == s.empty_next { return js_null(); }
     if method == s.empty_rest { return s.empty; }
