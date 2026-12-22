@@ -1032,6 +1032,36 @@ fn sequence_methods_receive_the_original_receiver_and_exactly_one_argument() {
 }
 
 #[test]
+fn warmed_predicates_still_observe_declarations_and_payload_getters() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, changes = new Set(), log = [], v = rt.vector(1, 2);
+        rt.setDeclarationDemand(name => log.push(name), changes);
+        const s = c.seq([1]), lazy = c.mapSeq(x => x, v);
+        for (let i = 0; i < 20; ++i) {
+            c.isCounted(lazy); c.isCounted(s); c.isVector(v); c.equal(1, 2); c.drop(1, lazy);
+        }
+        changes.add("IDrop"); c.drop(1, lazy); changes.clear();
+        log.push(c.isCounted(), c.isCounted(lazy), c.isCounted(s), c.isVector(v, 0));
+        Object.defineProperty(lazy, "cell$LKEY", {get() { log.push("cell"); return "list"; }});
+        log.push(c.isCounted(lazy));
+        Object.defineProperty(s, "view$LKEY", {get() { throw Error("view"); }});
+        try { c.isCounted(s); } catch (e) { log.push(e.message); }
+        changes.add("IVector");
+        log.push(c.isVector(v));
+        changes.clear();
+        Object.defineProperty(v, "cljs$lang$protocol_mask$partition0$$LKEY",
+                              {get() { log.push("mask"); return 2; }});
+        log.push(c.isVector(v), c.equal(), c.equal(2), c.equal(2, 2, 3));
+        return log.join();
+        "#,
+        "IDrop,true,false,true,true,cell,cell,true,view,IVector,true,mask,mask,false,true,true,false",
+    );
+}
+
+#[test]
 fn an_absent_protocol_is_rechecked_after_new_extensions() {
     let evaluator = Evaluator::new(Default::default()).unwrap();
     check(

@@ -30,7 +30,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // js_hole() is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, EqualPair, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, Equal, TestCounted, TestSequential, TestSeq, TestMap, TestSet, TestVector, TestList, TestColl, TestMapEntry, TestChunkedSeq, EqualPair, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
     fields:      CompilerFields = CompilerFields {},
     map_cell:    MapCellKeys    = MapCellKeys {},
@@ -108,6 +108,17 @@ fn bind_intrinsic(h: Heap&, table: Value, name: const u8[:], op: Intrinsic) {
 fn install_intrinsics(h: Heap&, table: Value) {
     if !table.is_object() || node(h, table.id()).kind != node_kind::Object { return; }
     h.intrinsics.resize(h.nodes.len, Intrinsic.None);
+    bind_intrinsic(h, table, "isCounted", Intrinsic.TestCounted);
+    bind_intrinsic(h, table, "isSequential", Intrinsic.TestSequential);
+    bind_intrinsic(h, table, "isSeq", Intrinsic.TestSeq);
+    bind_intrinsic(h, table, "isMap", Intrinsic.TestMap);
+    bind_intrinsic(h, table, "isSet", Intrinsic.TestSet);
+    bind_intrinsic(h, table, "isVector", Intrinsic.TestVector);
+    bind_intrinsic(h, table, "isList", Intrinsic.TestList);
+    bind_intrinsic(h, table, "isColl", Intrinsic.TestColl);
+    bind_intrinsic(h, table, "isMapEntry", Intrinsic.TestMapEntry);
+    bind_intrinsic(h, table, "isChunkedSeq", Intrinsic.TestChunkedSeq);
+    bind_intrinsic(h, table, "equal", Intrinsic.Equal);
     bind_intrinsic(h, table, "foldRangeSteps", Intrinsic.FoldRange);
     bind_intrinsic(h, table, "vectorReduce", Intrinsic.ReduceVector);
     bind_intrinsic(h, table, "vectorPushTail", Intrinsic.PushTail);
@@ -626,11 +637,13 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         HashChars, HashNamed, HashInt, MixCollectionHash => compiler_hash(job, op, args),
         HashNodeFind => find_hash_entry(job, args),
         DirectCount => stored_count(job, v),
+        TestCounted, TestSequential, TestSeq, TestMap, TestSet, TestVector, TestList, TestColl, TestMapEntry, TestChunkedSeq => predicate(job, op, v),
         Implements, Satisfies => protocol_test(job, op, args),
         DefaultAtom => new_atom(job, args),
         Deref => deref_atom(job, v),
         AtomRead => if !field_value(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.fields.on).is_hole() { deref_atom(job, v) } else { js_hole() },
         SameItems => boolean(compare_vectors(job, v, arg(args, 1)) == boolean(true)),
+        Equal => if args.len < 2 { boolean(true) } else if args.len == 2 { compare_pair(job, v, args[1]) } else { js_hole() },
         EqualPair => compare_pair(job, v, arg(args, 1)),
         NotStructural => boolean(not_structural(h, v, arg(args, 1))),
         HashOrdered => vector_items_hash(job, v),

@@ -11,6 +11,9 @@ namespace source;
 // bypass JavaScript when all its operands and observable method reads have
 // their ordinary meanings in this realm.
 struct HashKeys {
+    pred:         Value = js_hole(), slot: Value = js_hole(), drop: Value = js_hole(),
+    map_test:     Value = js_hole(), set_test: Value = js_hole(), vector_test: Value = js_hole(), list_test: Value = js_hole(),
+    coll_test:    Value = js_hole(), entry_test: Value = js_hole(), chunked_test: Value = js_hole(),
     entry:        Value = js_hole(), named: Value = js_hole(), multi_fns: Value = js_hole(), multi_has: Value = js_hole(),
     sentinel:     Value = js_hole(), math: Value = js_hole(), imul: Value = js_hole(),
     char_code_at: Value = js_hole(), entry_kind: Value = js_hole(), protocol_name: Value = js_hole(),
@@ -18,6 +21,9 @@ struct HashKeys {
 }
 fn hash_keys(h: Heap&, t: Value) -> HashKeys {
     return HashKeys {
+        pred:       key_named(h, "pred"), slot: key_named(h, "slot"), drop: binding(h, t, "dropValue"),
+        map_test:   binding(h, t, "mapTest"), set_test: binding(h, t, "setTest"), vector_test: binding(h, t, "vectorTest"), list_test: binding(h, t, "listTest"),
+        coll_test:  binding(h, t, "collTest"), entry_test: binding(h, t, "entryTest"), chunked_test: binding(h, t, "chunkedTest"),
         entry:      binding(h, t, "mapEntryValue"), named: binding(h, t, "namedValue"),
         multi_fns:  binding(h, t, "multiFns"), multi_has: binding(h, t, "multiHas"),
         sentinel:   binding(h, t, "protocolSentinel"), math: key_named(h, "Math"),
@@ -144,6 +150,52 @@ fn protocol_test(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     if present == p.sentinel { return boolean(true); }
     if entry { return runtime_value(h, Intrinsic.IsEntry, receiver); }
     let kind = data_slot(h, receiver, k.kind);
+    // Lazy seqs can also present a cell. Drop and counted must then read
+    // the cell's fields. An indexed view is counted by its current view.
+    if kinds.is_null() && (kind == number(runtime_class::Lazy) || kind == number(runtime_class::IndexedSeq)) {
+        let native = data_slot(h, info, p.native);
+        if !native.is_object() { return js_hole(); }
+        if kind == number(runtime_class::Lazy) && (native == p.drop || native == k.comparison.counted) &&
+            data_slot(h, receiver, k.cell).is_undefined() && runtime_value(h, Intrinsic.IsLazy, receiver) == boolean(true) {
+            return boolean(false);
+        }
+        if native == k.comparison.counted && runtime_value(h, Intrinsic.IsView, receiver) == boolean(true) {
+            let view = data_slot(h, receiver, k.cells.view);
+            if view.is_string() && same_text(h, view, k.vectors.indexed) { return boolean(true); }
+        }
+    }
     if kind.is_number() && kind.num() < runtime_class::Program && truthy(h, kinds) && truthy(h, bits) { return boolean(false); }
     return js_hole();
+}
+
+// These public predicates ignore extra arguments. Only skip the wrapper
+// when its live hook is the one protocol_test implements. The key may still
+// need initialization or declaration demand, in which case JS runs as usual.
+fn predicate(job: Job&, op: Intrinsic, v: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.hashing;
+    if v.is_null() || v.is_undefined() {
+        if op == Intrinsic.TestCounted { return boolean(true); }
+        if op == Intrinsic.TestMap || op == Intrinsic.TestSet || op == Intrinsic.TestColl || op == Intrinsic.TestSeq { return boolean(false); }
+        return js_hole();
+    }
+    let hooks = k.sequences.hooks;
+    if data_slot(h, data_slot(h, hooks, p.pred), p.slot) != k.slot_first ||
+        field_value(h, k.slot_first, k.fields.on) != boolean(false) { return js_hole(); }
+    let direct = op == Intrinsic.TestChunkedSeq || op == Intrinsic.TestMapEntry;
+    let method = if direct { k.vectors.impl } else { k.comparison.satisfies_fn };
+    if !method.is_object() || data_slot(h, hooks, if direct { k.vectors.implements_key } else { k.comparison.satisfies }) != method { return js_hole(); }
+    let key = match op {
+        TestCounted => k.comparison.counted_test,
+        TestSequential => k.comparison.sequential_test,
+        TestSeq => k.sequences.seq_protocol,
+        TestMap => p.map_test,
+        TestSet => p.set_test,
+        TestVector => p.vector_test,
+        TestList => p.list_test,
+        TestColl => p.coll_test,
+        TestMapEntry => p.entry_test,
+        TestChunkedSeq => p.chunked_test,
+        _ => js_hole(),
+    };
+    return protocol_test(job, if direct { Intrinsic.Implements } else { Intrinsic.Satisfies }, [key, v]);
 }
