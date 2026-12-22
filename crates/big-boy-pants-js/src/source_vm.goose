@@ -752,9 +752,11 @@ struct Shape { parent: u32 = 0, key: Value = Value.Undefined, attrs: u8 = 0, cou
 // nonempty cache entry stores row + 1 and an exact UTF-16 key.
 struct PatternSite { row: u32 = 0, flags: u32 = 0, offset: u32 = 0, length: u32 = 0 }
 fn clear_indexes(heap: Heap&) {
-    heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
+    heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
     heap.pattern_cache.clear(); heap.pattern_chars.clear();
 }
+// Successful protocol-key resolutions. Invalidated with the shape cache.
+struct NameSite { text: u32 = 4294967295, row: u32 = 4294967295 }
 // Derived lookup state for long-lived unmetered applications only. The
 // shape parent chain is immutable. Cache the field position and attributes,
 // never the stored value. count is one-based, with zero for an absent key.
@@ -777,7 +779,7 @@ root struct Heap {
     // Shape proved to contain no indexed keys on Object.prototype.
     clean_object_shape: u32              = 0,
     field_cache_bytes:  i64              = 0,
-    shape_sites_cache:  ShapeSite[>..]   = [], dictionary_sites: u32[>..] = [],
+    name_sites:         NameSite[>..]    = [], shape_sites_cache: ShapeSite[>..] = [], dictionary_sites: u32[>..] = [],
     transition_cache:   u32[>..]         = [],
     initializers:       Initializer[>..] = [], dictionary_revision: i64 = 0,
     pattern_cache:      PatternSite[>..] = [], pattern_chars: u16[>..] = [],
@@ -5448,10 +5450,11 @@ inline fn in_place(owner: Job&, top: i64, at: i64) -> bool {
     if job.heap.fault != Fault.None { fail(job, job.heap.fault, frame_at(job, top, at)); return false; }
     return job.frames.len == top + 1 && job.status == tiny::Status.Ready && !job.effect_pending;
 }
-// ToUint32 of a Number (ECMAScript 7.1.7; the Pants engine's
-// vm/dispatch.rs to_int32 reads the same bits signed): NaN and the
+// ToUint32 of a Number (ECMAScript 7.1.7). NaN and the
 // infinities are 0, anything else truncates toward zero, modulo 2^32.
 inline fn to_uint32(x: f64) -> i64 {
+    // Truncation and the low bits suffice across the exact integer range.
+    if x >= -9007199254740991.0 && x <= 9007199254740991.0 { return (x as i64) & 4294967295; }
     if !(x - x == 0) { return 0; }
     var m = trunc(x) % 4294967296.0; if m < 0 { m += 4294967296.0; }
     return m as i64;
@@ -6705,7 +6708,7 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
     if callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Closure {
         job.frames[top].pc = at + 1;
         let receiver = if method { job.operands[base] } else { Value.Undefined };
-        if try_intrinsic(job, callee, job.operands.len - argc, base) { return true; }
+        if try_intrinsic(job, callee, job.operands.len - argc, base) { return in_place(job, top, at); }
         if enter_closure(job, callee, receiver, job.operands[(job.operands.len - argc)..], false, base) { job.operands.resize(base); }
         return in_place(job, top, at);
     }
@@ -6718,7 +6721,7 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
             job.frames[top].pc = at + 1;
             let this = if argc > 0 { job.operands[base + 2] } else { Value.Undefined };
             let first = min(base + 3, job.operands.len);
-            if try_intrinsic(job, target, first, base) { return true; }
+            if try_intrinsic(job, target, first, base) { return in_place(job, top, at); }
             if enter_closure(job, target, this, job.operands[first..], false, base) { job.operands.resize(base); }
             return in_place(job, top, at);
         }

@@ -9,6 +9,7 @@ import .descriptor_export;
 import .descriptor_import;
 import .compiler_chunks;
 import .compiler_registry;
+import .compiler_dispatch;
 import .compiler_hash;
 import .compiler_atom;
 import .compiler_vector;
@@ -21,8 +22,9 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
+    dispatch:    DispatchKeys   = DispatchKeys {},
     vectors:     VectorKeys     = VectorKeys {},
     atoms:       AtomKeys       = AtomKeys {},
     hashing:     HashKeys       = HashKeys {},
@@ -178,6 +180,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
         get:         key_named(h, "get"), has: key_named(h, "has"), extended: key_named(h, "extended"),
         info:        key_named(h, "info"), mask: key_named(h, "mask"), demand: key_named(h, "demand"), slots: key_named(h, "slots"),
         iequiv: key_named(h, "IEquiv"), equiv: key_named(h, "cljs$core$IEquiv$_equiv$arity$2$LKEY"), keyword_equiv: binding(h, table, "keywordEquiv") };
+    h.intrinsic_keys.dispatch = install_dispatch(h, table);
 }
 
 // Only non-indexed public names used by the compiler. No proxy, exotic
@@ -355,17 +358,28 @@ fn no_demand(job: Job&, name: Value, receiver: Value) -> bool {
         builtin_slot(h, data_slot(h, extended, keys.has), Builtin.SetPrototypeHas) &&
         (find_entry(h, extended.id(), name, entry_hash(h, name)) < 0 || known_selector(job, name, receiver));
 }
-fn protocol_key(h: const Heap&, k: Value) -> Value {
-    if !k.is_string() || str_len(h, k) < 5 || unit(h, k, 0) != 'c' { return Value.Empty; }
+fn protocol_key(h: Heap&, k: Value) -> Value {
+    if !k.is_string() { return Value.Empty; }
+    // Only successful resolutions. A missing name can be installed by JS.
+    // Text and interned header rows are immutable until compaction or reset.
+    let cached = h.name_sites.len > 0;
+    let index = k.sid() & (h.name_sites.len - 1);
+    if cached && h.name_sites[index].text == k.sid() { return Value.String { s: h.name_sites[index].row }; }
+    if str_len(h, k) < 5 || unit(h, k, 0) != 'c' { return Value.Empty; }
     // All compiler slots start with cljs$. In particular these cannot be
     // length, name, prototype, or a numeric element.
     if unit(h, k, 1) != 'l' || unit(h, k, 2) != 'j' || unit(h, k, 3) != 's' || unit(h, k, 4) != '$' { return Value.Empty; }
-    return trace_key(h, k);
+    let name = trace_key(h, k);
+    if cached && name.is_string() { h.name_sites[index] = NameSite { text: k.sid(), row: name.sid() }; }
+    return name;
 }
+// Implements the compiler service's interpreterDispatch in build.rs. Its
+// resolved slots include runtime methods. The browser dispatcher's filter
+// for builtinSlots is absent from this service.
 fn known_method(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let h .= job.heap;
     let receiver = arg(args, 0); let key = arg(args, 1); let arity = number_index(arg(args, 2));
-    if arity < 1 || !receiver.is_object() || !key.is_object() { return Value.Empty; }
+    if arity < 1 || !key.is_object() || op == Intrinsic.Extended && !receiver.is_object() { return Value.Empty; }
     let keys .= h.intrinsic_keys;
     if op == Intrinsic.Extended {
         let info = data_slot(h, key, keys.info);
@@ -378,10 +392,13 @@ fn known_method(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let slots = data_slot(h, key, keys.slots);
     if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return Value.Empty; }
     let name = protocol_key(h, object_element(h, slots.id(), arity));
-    let method = data_slot(h, receiver, name);
-    // Forward only the actual instance or prototype method. Let JS handle
-    // absent slots, external implementations and missing-method errors.
-    return if method.is_object() { method } else { Value.Empty };
+    let method = if receiver.is_object() { data_slot(h, receiver, name) }
+        else if receiver.is_null() || receiver.is_undefined() || primitive_lacks(h, receiver, name) { Value.Undefined }
+        else { Value.Empty };
+    if method.is_object() || op == Intrinsic.KeyMethod { return method; }
+    if op == Intrinsic.Builtin && (method.is_null() || method.is_undefined()) &&
+        no_external_method(job, key, receiver) { return Value.Undefined; }
+    return Value.Empty;
 }
 
 // An array map compares an interned keyword by identity first and fqn
@@ -482,7 +499,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         KindIn => kind_bits(args),
         Extended, Builtin, KeyMethod => known_method(job, op, args),
         ArrayIndex => keyword_index(job, args),
-        None => Value.Empty,
+        CoreMethod, NthPath, CountPath, ConjPath, None => Value.Empty,
     };
 }
 inline fn try_intrinsic(job: Job&, callee: Value, first: i64, base: i64) -> bool {
@@ -492,6 +509,9 @@ inline fn try_intrinsic(job: Job&, callee: Value, first: i64, base: i64) -> bool
     if op == Intrinsic.None || !job.inline_calls || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack ||
         job.operands.len - first > 9 { return false; }
+    if op == Intrinsic.CoreMethod || op == Intrinsic.NthPath || op == Intrinsic.CountPath || op == Intrinsic.ConjPath {
+        return forward_dispatch(job, op, callee, first, base);
+    }
     let result = intrinsic_result(job, op, job.operands[first..]);
     if result.is_hole() || h.fault != Fault.None { return false; }
     job.operands.resize(base);
