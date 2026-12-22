@@ -1139,6 +1139,66 @@ mod engine_tests {
     }
 
     #[test]
+    fn numeric_array_loops_reread_inputs_and_retry_observable_loads() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+            function sum(a, b) {
+                let s = 0;
+                for (let i = 0; i < 8000; i++) s += a[i & 3] + b[i & 1];
+                return s;
+            }
+            const a = [0, 1, 2, 3], b = [1, 2];
+            const before = sum(a, b);
+            b[1] = 5;
+            const after = sum(a, b);
+            const source = {mask: 3};
+            let mask = 3, rotating = 0;
+            for (let i = 0; i < 8000; i++) {
+                rotating += a[i & mask] + a[i & source.mask];
+                mask = 4 - mask;
+                source.mask = 4 - source.mask;
+            }
+
+            let seen = 0;
+            const proto = Object.create(Array.prototype);
+            for (const key of ["-1", "2048", "1.0000000000000002", "1730"])
+                Object.defineProperty(proto, key, {get() { seen++; return 100; }});
+            const values = Array(2048).fill(1);
+            Object.setPrototypeOf(values, proto);
+            let s = 0;
+            for (let i = -1; i <= 2048; i++) s += values[i];
+            for (let i = 2047; i >= -1; i--) s += values[i];
+
+            // The index first rounds to 1. Its last value is fractional
+            // and must trigger the inherited getter even for a dead result.
+            let x = 2 ** -1052;
+            for (let i = 0; i <= 1000; i++) { values[1 + x]; x *= 2; }
+            delete values[1730];
+            for (let i = 0; i < values.length; i++) s += values[i];
+            // Each integer counter crosses a signed-word boundary. The
+            // fractional counter must still use JavaScript's ToInt32.
+            function cross(i, end) {
+                let sum = 0;
+                for (; i < end; i++) sum += a[i & 3];
+                return [sum, i];
+            }
+            let down = 0, i = -2147481600;
+            for (; i > -2147485696; i--) down += a[i & 3];
+            return [before, after, rotating, s, seen, cross(2147481600, 2147485696),
+                    cross(-2000.5, 1999), down, i].join(",");
+        }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "24000,36000,16000,6543,5,6144,2147485696,5997,1999.5,6144,-2147485696"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn runtime_reduction_observes_replaced_steps_and_entry_slots() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

@@ -395,7 +395,10 @@ fn loop_backedge(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, head
     let ran, extra = run_numeric_loop(trace, job, fuel, work);
     // A sustained arithmetic loop can use the same safe point as an
     // inlined trace. Metered sessions still check both budgets.
-    if cache.native_enabled && ran >= 1024 && fuel - ran < trace.steps && trace.data.len == 0 {
+    if cache.native_enabled && ran >= 1024 && fuel - ran < trace.steps {
+        // An Index into a map has a different lookup charge at each
+        // position. Keep that data-dependent budget in run_numeric_loop.
+        for cell in trace.data { if cell.cost != 0 { return ran, extra; } }
         cache.inline_ready = true; cache.active = false;
         trace.committed = ran;
     }
