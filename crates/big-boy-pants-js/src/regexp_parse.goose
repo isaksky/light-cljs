@@ -7,8 +7,8 @@ import .js_lexer;
 namespace regexp;
 
 // A compilation owns its input, group names, member rows and syntax.
-// The list of alternatives and every concatenation are flat. Recursion
-// follows only syntactically nested groups, with a checked depth.
+// The list of alternatives, every concatenation and nested group parsing
+// are iterative, bounded by the compilation work allowance and size caps.
 enum Atom { Char, Dot, Assert, Class, Set, Group, Look, Behind, Backreference, Alternative }
 struct Term {
     kind:        Atom, a: i64 = 0, b: i64 = 0, flags: i64 = 0, next: i64 = 0,
@@ -17,11 +17,13 @@ struct Term {
 }
 struct Op { kind: i64, flags: i64 = 0, a: i64 = 0, b: i64 = 0, c: i64 = 0, d: i64 = 0 }
 struct Name { start: i64 = 0, count: i64 = 0 }
+inline fn max_compile_steps() -> i64 { return 1000000; }
 root struct Parser {
     input:        u16[>..]  = [], pos: i64 = 0, flags: i64 = 0, modifiers: i64 = 0,
     unicode:      bool      = false, failure: i64 = regexp_failure::None, message: u16[>..] = [],
     terms:        Term[>..] = [], groups: Name[>..] = [], names: u16[>..] = [],
-    members:      Op[>..]   = [], ops: Op[>..] = [], repeats: i64 = 0, depth: i64 = 0,
+    members:      Op[>..]   = [], ops: Op[>..] = [], repeats: i64 = 0,
+    work:         i64       = 0, allowance: i64 = max_compile_steps(),
     total_groups: i64       = 0, named: bool = false, set_size: i64 = 0,
 }
 fn problem(p: Parser&, reason: const u8[:], kind: i64 = regexp_failure::Syntax) {
@@ -123,6 +125,7 @@ fn alias(list: const u8[:], key: const u8[:]) -> bool {
     return false;
 }
 fn member(p: Parser&, kind: i64, a: i64, b: i64 = 0) {
+    if !spend(p) { return; }
     if p.members.len >= 1048576 { problem(p, "Regular expression member limit exceeded", regexp_failure::Limit); return; }
     p.members.push(Op { kind: kind, a: a, b: b });
 }
@@ -158,6 +161,7 @@ fn property(p: Parser&, invert: bool) {
             let j = row.start + 2 * i; let a = RANGES[j]; let b = RANGES[j + 1];
             if sets || !invert { member(p, regexp_op::Range, a, b); }
             else if next < a { member(p, regexp_op::Range, next, a - 1); }
+            if p.failure != regexp_failure::None { return; }
             next = (b as i64) + 1;
         }
         if sets && invert { member(p, regexp_op::SetComplement, 0); }
@@ -226,6 +230,15 @@ fn character_class(p: Parser&) -> Term {
     return Term { kind: Atom.Class, a: first, b: p.members.len - first, flags: if inverted { flags | regexp_op_flag::Inverted } else { flags } };
 }
 
+// Caller consumed '{'. In legacy mode an incomplete quantifier is
+// literal text, but a complete one always needs a preceding atom.
+fn repeat_bounds(p: Parser&) -> i64, i64 {
+    let low = number(p);
+    var high = low;
+    if eat(p, ',') { high = number(p); if high < 0 { high = regexp_repeat::Unbounded; } }
+    if low < 0 || !eat(p, '}') { return -1, -1; }
+    return low, high;
+}
 fn quantifier(p: Parser&, term: Term&) {
     var low: i64 = 0; var high: i64 = regexp_repeat::Unbounded;
     let saved = p.pos;
@@ -233,9 +246,8 @@ fn quantifier(p: Parser&, term: Term&) {
     else if eat(p, '+') { low = 1; }
     else if eat(p, '*') {}
     else if eat(p, '{') {
-        low = number(p);
-        if eat(p, ',') { let n = number(p); if n >= 0 { high = n; } } else { high = low; }
-        if low < 0 || !eat(p, '}') {
+        low, high = repeat_bounds(p);
+        if low < 0 {
             p.pos = saved; if p.unicode { problem(p, "Incomplete quantifier"); } return;
         }
         if high < low { problem(p, "Numbers out of order in quantifier"); return; }
@@ -255,7 +267,37 @@ fn group_modifiers(p: Parser&) {
     if !eat(p, ':') || (removing && disable == 0) { problem(p, "Invalid modifier group"); return; }
     p.modifiers = (p.modifiers | enable) & ~disable;
 }
-recursive fn group(p: Parser&) -> Term {
+// Precharge the source scan, then charge expansion and traversal as
+// they happen. Work beyond the allowance signals which limit was hit.
+inline fn spend(p: Parser&, n: i64 = 1) -> bool {
+    if p.failure != regexp_failure::None { return false; }
+    p.work += n;
+    if p.work <= p.allowance { return true; }
+    problem(p, "regular expression step limit exceeded", regexp_failure::Limit);
+    return false;
+}
+struct ParseFrame {
+    first:         i64 = 0, last: i64 = 0, tail: i64 = 0,
+    old_modifiers: i64 = 0, before_group: i64 = 0,
+    id:            i64 = 0, flags: i64 = 0, kind: Atom = Atom.Alternative,
+}
+fn put_term(p: Parser&, t: Term) -> i64 {
+    if !spend(p, 1) { return 0; }
+    let n = p.terms.len;
+    if n >= 1048576 { problem(p, "Regular expression size limit exceeded", regexp_failure::Limit); return 0; }
+    p.terms.push(t); return n;
+}
+fn append_term(p: Parser&, frames: ParseFrame[>..<]&, t: Term) {
+    let item = put_term(p, t);
+    if p.failure != regexp_failure::None { return; }
+    let top = frames.len - 1;
+    if frames[top].tail == 0 { p.terms[frames[top].last].a = item; }
+    else { p.terms[frames[top].tail].next = item; }
+    frames[top].tail = item;
+}
+fn open_group(p: Parser&, frames: ParseFrame[>..<]&) {
+    if !spend(p, 1) { return; }
+    let before_group = p.groups.len;
     let old = p.modifiers;
     var capture = true; var kind = Atom.Group; var negative = false; var name = Name {};
     if eat(p, '?') {
@@ -266,18 +308,25 @@ recursive fn group(p: Parser&) -> Term {
         } else if peek(p) == '=' || peek(p) == '!' { kind = Atom.Look; negative = take(p) == '!'; }
         else if !eat(p, ':') { group_modifiers(p); }
     }
+    if p.failure != regexp_failure::None { return; }
     var id: i64 = 0;
     if capture { id = p.groups.len; p.groups.push(name); }
-    let body = alternatives(p);
-    if !eat(p, ')') { problem(p, "Unterminated group"); }
-    p.modifiers = old;
-    if kind != Atom.Group { return Term { kind: kind, a: body, flags: if negative { regexp_op_flag::Negative } else { 0 } }; }
-    return Term { kind: Atom.Group, a: body, b: id };
+    let branch = put_term(p, Term { kind: Atom.Alternative });
+    if p.failure != regexp_failure::None { return; }
+    let flags = if kind != Atom.Group && negative { regexp_op_flag::Negative } else { 0 };
+    frames.push(ParseFrame { first: branch, last: branch, old_modifiers: old, before_group: before_group, id: id, flags: flags, kind: kind });
 }
-recursive fn atom(p: Parser&) -> Term {
+fn close_group(p: Parser&, frames: ParseFrame[>..<]&) {
+    let f = frames.pop();
+    p.modifiers = f.old_modifiers;
+    var t = Term { kind: f.kind, a: f.first, b: f.id, flags: f.flags, first_group: f.before_group, last_group: p.groups.len - 1 };
+    quantifier(p, t);
+    if p.failure != regexp_failure::None { return; }
+    append_term(p, frames, t);
+}
+fn atom(p: Parser&) -> Term {
     let c = point(p); let fold = p.modifiers & regexp_op_flag::IgnoreCase;
     let boundary = fold | (p.modifiers & regexp_op_flag::Multiline);
-    if c == '(' { return group(p); }
     if c == '[' { return character_class(p); }
     if c == '.' { return Term { kind: Atom.Dot, flags: p.modifiers & regexp_op_flag::DotAll }; }
     if c == '^' || c == '$' { return Term { kind: Atom.Assert, a: if c == '^' { regexp_assertion::Start } else { regexp_assertion::End }, flags: boundary }; }
@@ -303,37 +352,62 @@ recursive fn atom(p: Parser&) -> Term {
         }
         return Term { kind: Atom.Char, a: literal, flags: fold };
     }
+    if c == '{' && !p.unicode {
+        let saved = p.pos;
+        let low, _ = repeat_bounds(p);
+        p.pos = saved;
+        if low >= 0 { problem(p, "Nothing to repeat"); }
+    }
     if c == '*' || c == '+' || c == '?' { problem(p, "Nothing to repeat"); }
     if p.unicode && (c == '{' || c == '}' || c == ']') { problem(p, "Invalid regular expression character"); }
     return Term { kind: Atom.Char, a: c, flags: fold };
 }
-fn put_term(p: Parser&, t: Term) -> i64 {
-    let n = p.terms.len;
-    if n >= 1048576 { problem(p, "Regular expression size limit exceeded", regexp_failure::Limit); return 0; }
-    p.terms.push(t); return n;
-}
-recursive fn alternatives(p: Parser&) -> i64 {
-    if p.depth >= 256 { problem(p, "Regular expression nesting limit exceeded", regexp_failure::Limit); return 0; }
-    p.depth += 1; var first: i64 = 0; var last: i64 = 0;
-    loop {
-        let branch = put_term(p, Term { kind: Atom.Alternative });
-        if last == 0 { first = branch; } else { p.terms[last].next = branch; } last = branch;
-        var tail: i64 = 0;
-        while p.failure == regexp_failure::None && peek(p) >= 0 && peek(p) != '|' && peek(p) != ')' {
-            let before = p.groups.len; var t = atom(p); t.first_group = before; t.last_group = p.groups.len - 1;
-            quantifier(p, t); let item = put_term(p, t);
-            if tail == 0 { p.terms[branch].a = item; } else { p.terms[tail].next = item; }
-            tail = item;
+fn alternatives(p: Parser&) -> i64 {
+    let root = put_term(p, Term { kind: Atom.Alternative });
+    if p.failure != regexp_failure::None { return 0; }
+    var frames: ParseFrame[>..<] = [ParseFrame { first: root, last: root, old_modifiers: p.modifiers }];
+    while p.failure == regexp_failure::None {
+        let c = peek(p);
+        if c < 0 {
+            if frames.len > 1 { problem(p, "Unterminated group"); }
+            break;
         }
-        if p.failure != regexp_failure::None || !eat(p, '|') { break; }
+        if c == '|' {
+            p.pos += 1;
+            let branch = put_term(p, Term { kind: Atom.Alternative });
+            if p.failure != regexp_failure::None { break; }
+            let top = frames.len - 1;
+            p.terms[frames[top].last].next = branch;
+            frames[top].last = branch;
+            frames[top].tail = 0;
+            continue;
+        }
+        if c == ')' {
+            if frames.len == 1 { break; }
+            p.pos += 1;
+            close_group(p, frames);
+            continue;
+        }
+        if c == '(' {
+            p.pos += 1;
+            open_group(p, frames);
+            continue;
+        }
+        let before = p.groups.len; var t = atom(p);
+        if p.failure != regexp_failure::None { break; }
+        t.first_group = before; t.last_group = p.groups.len - 1;
+        quantifier(p, t);
+        if p.failure != regexp_failure::None { break; }
+        append_term(p, frames, t);
     }
-    p.depth -= 1; return first;
+    return root;
 }
 fn parse(p: Parser&, pattern: const u16[:], flags: const u16[:]) -> i64 {
     parse_flags(p, flags); if p.failure != regexp_failure::None { return 0; }
     if pattern.len > 1048576 { problem(p, "Regular expression size limit exceeded", regexp_failure::Limit); return 0; }
+    if !spend(p, pattern.len + 1) { return 0; }
     p.input.append(pattern); p.groups.push(Name {}); p.terms.push(Term { kind: Atom.Alternative });
     count_groups(p); let root = alternatives(p);
-    if p.pos < p.input.len { problem(p, "Unmatched ')'"); }
+    if p.failure == regexp_failure::None && p.pos < p.input.len { problem(p, "Unmatched ')'"); }
     return root;
 }

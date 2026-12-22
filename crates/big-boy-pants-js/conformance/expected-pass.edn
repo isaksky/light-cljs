@@ -247,6 +247,7 @@
  "bbp/regexp_construction"
  "bbp/regexp_exec_results"
  "bbp/regexp_flags_and_source"
+ "bbp/regexp_group_stacks"
  "bbp/regexp_last_index"
  "bbp/regexp_lookbehind"
  "bbp/regexp_match_all"

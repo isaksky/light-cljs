@@ -47,7 +47,28 @@ fn reject(pattern: const u8[:]) {
     var out = js::Output {};
     assert(regexp::compile(out, units, ['v'], pattern_row::Runtime) == regexp_failure::Syntax);
 }
+// Every truncated compile must leave a valid failure row, even midway
+// through a set, a reversed branch, a repeat or a named reference.
+fn compile_limits() {
+    var units: u16[>..] = [];
+    js::decode(units, "(?<=^(?<x>[\\q{ab|c}]|d)+)\\k<x>", false);
+    var full: u8[>..] = [];
+    let used = regexp::compile_runtime_budgeted(full, units, ['v'], regexp::max_compile_steps());
+    for budget in (used + 1) {
+        var bytes: u8[>..] = [];
+        let spent = regexp::compile_runtime_budgeted(bytes, units, ['v'], budget);
+        let layout = program::pattern_layout(bytes, 0);
+        assert(program::validate_patterns(bytes, layout, 0, false) == program::Error.None);
+        let p = program::pattern_at(bytes, layout, 0);
+        if budget < used {
+            assert(spent > budget && p.failure == regexp_failure::Limit);
+            assert(p.instructions == 0 && p.members == 0 && p.names == 0);
+        } else { assert(spent == used && p.failure == regexp_failure::None && bytes == full); }
+    }
+}
 fn main() {
+    expect("(?<=^((?=ab)[\\q{ab|xy}]))x", "abx", 0, 2);
+    compile_limits();
     expect("(?<=([\\q{c|bc|abc}]))x", "abcx", 0, 3);
     expect("(?<=^ab([\\q{c|bc|abc}]))x", "abcx", 2, 3);
     expect("(?<=(\\p{RGI_Emoji}))x", "!👩🏽‍🚀x", 1, 8);
