@@ -18,7 +18,9 @@
   function bbpDemanded() { return false; }
   const bbpIntrinsics = {
     bbpReadyRoot, bbpDemanded, typeNames, registry: null, demandHost: null, rootProxy: null,
-    vectorReduce, vectorPushTail, editIntegerMap, hash,
+    vectorReduce, vectorPushTail, editIntegerMap, hash, foldRangeSteps,
+    mapSeq, filter, inc, dec, identity, isOdd, isEven, isZero, isPositive, isNegative,
+    isInteger, isNumber,
     trieEntry: {key: 0, value: 0, hash: 0},
     bbpReduceChunk, chunkItem, chunkClass, consClass, fieldComparisons,
     ArrayChunkCell, ChunkedConsCell, arrayChunkCountSlot, arrayChunkNth2Slot, arrayChunkDropFirstSlot,

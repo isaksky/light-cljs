@@ -8,6 +8,7 @@ import .regexp_object;
 import .descriptor_export;
 import .descriptor_import;
 import .compiler_chunks;
+import .compiler_folds;
 import .compiler_registry;
 import .compiler_dispatch;
 import .compiler_hash;
@@ -27,8 +28,9 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
+    folds:       FoldKeys       = FoldKeys {},
     comparison:  ComparisonKeys = ComparisonKeys {},
     trie:        TrieKeys       = TrieKeys {}, routing_shape: u32 = 0,
     paths:       ValuePathKeys  = ValuePathKeys {},
@@ -100,6 +102,7 @@ fn bind_intrinsic(h: Heap&, table: Value, name: const u8[:], op: Intrinsic) {
 fn install_intrinsics(h: Heap&, table: Value) {
     if !table.is_object() || node(h, table.id()).kind != node_kind::Object { return; }
     h.intrinsics.resize(h.nodes.len, Intrinsic.None);
+    bind_intrinsic(h, table, "foldRangeSteps", Intrinsic.FoldRange);
     bind_intrinsic(h, table, "vectorReduce", Intrinsic.ReduceVector);
     bind_intrinsic(h, table, "vectorPushTail", Intrinsic.PushTail);
     bind_intrinsic(h, table, "editIntegerMap", Intrinsic.EditIntegerMap);
@@ -187,6 +190,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     let identity = if storage >= 0 && node(h, storage).key_count == 1 { dict_at(h, storage, 0).key }
         else if witness.is_object() { node(h, witness.id()).metadata } else { Value.Empty };
     h.intrinsic_keys = IntrinsicKeys {
+        folds:       fold_keys(h, table),
         comparison:  comparison_keys(h, table),
         trie:        trie_keys(h, table),
         paths:       valuepath_keys(h, table),
@@ -539,6 +543,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         HashPath => known_hash(job, v),
         Hash => immediate_hash(job, v),
         ReduceVector => reduce_vector(job, args),
+        FoldRange => fold_range(job, args),
         PushTail => push_tail(job, args),
         EditIntegerMap => edit_integer_map(job, args),
         VectorConj => append_vector(job, args),
