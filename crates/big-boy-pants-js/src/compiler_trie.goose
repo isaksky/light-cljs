@@ -11,7 +11,7 @@ struct TrieKeys {
     example: Value = Value.Empty, capacity: Value = Value.Empty, count: Value = Value.Empty,
     bitmap:  Value = Value.Empty, array: Value = Value.Empty, edit: Value = Value.Empty,
     dead:    Value = Value.Empty, persistent: Value = Value.Empty, old: Value = Value.Empty,
-    entry:   Value = Value.Empty,
+    entry:   Value = Value.Empty, literal: Value = Value.Empty, example_entry: Value = Value.Empty, value: Value = Value.Empty,
 }
 fn trie_keys(h: Heap&, t: Value) -> TrieKeys {
     return TrieKeys {
@@ -20,6 +20,7 @@ fn trie_keys(h: Heap&, t: Value) -> TrieKeys {
         array:   key_named(h, "array"), edit: key_named(h, "edit"),
         dead:    key_named(h, "dead"), persistent: key_named(h, "persistent"),
         old:     key_named(h, "old"), entry: key_named(h, "entry"),
+        literal: key_named(h, "lit$LKEY"), example_entry: binding(h, t, "trieEntry"), value: key_named(h, "value"),
     };
 }
 
@@ -175,4 +176,53 @@ fn trie_assoc(job: Job&, args: const Value[:]) -> Value {
         write_own(h, result.id(), leaf.result, entry);
     }
     return value;
+}
+
+// The JS compiler runtime creates a fresh, unaliased map for this loop.
+// It only calls editIntegerMap for direct integer hashes. Handle a single
+// insertion into a bitmap with room. Splitting a leaf, changing node kind,
+// replacing a value, or invalidating a literal index is still done in JS.
+fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
+    if args.len != 3 || !args[1].is_number() || !args[2].is_number() { return Value.Empty; }
+    let map = args[0]; let key = args[1].num();
+    if !(key > -2147483647.0 && key < 2147483647.0) || key != trunc(key) { return Value.Empty; }
+    let h .= job.heap; let k .= h.intrinsic_keys; let t .= k.trie;
+    let n = number_index(data_slot(h, map, k.count));
+    if n < 9 || !data_slot(h, map, t.literal).is_null() || !t.example_entry.is_object() || !clean_indices(h) { return Value.Empty; }
+    let bits = to_uint32(key);
+    var current = data_slot(h, map, k.vectors.root);
+    for depth in 7 {
+        if !data_slot(h, current, t.edit).is_null() || trie_field(job, current, t.edit) < 0 { return Value.Empty; }
+        let slots = data_slot(h, current, k.slots);
+        if !slots.is_object() { return Value.Empty; }
+        let a .= node(h, slots.id());
+        if a.kind != node_kind::Array || a.initialized || !a.proto.is_hole() || a.length > 32 { return Value.Empty; }
+        let index = (bits >> (depth * 5)) & 31;
+        let old = dense_slot(h, slots, index);
+        if !old.is_hole() { current = old; continue; }
+        let kind = data_slot(h, current, k.hashing.entry_kind);
+        let count = number_index(data_slot(h, current, t.count));
+        if count < 1 || count >= 16 || !kind.is_string() || !same_text(h, kind, t.bitmap) ||
+            a.non_extensible || a.function != 0 || !writable(job, slots.id()) { return Value.Empty; }
+        let size = trie_field(job, map, k.count); let cap = trie_field(job, current, t.capacity);
+        let used = trie_field(job, current, t.count);
+        if size < 0 || cap < 0 || used < 0 { return Value.Empty; }
+        let example .= node(h, t.example_entry.id());
+        if example.kind != node_kind::Object || example.initialized || example.key_count != 3 || example.shape == 0 { return Value.Empty; }
+        let shape = example.shape;
+        for field, i in [k.key, t.value, k.vectors.hash] {
+            let p = find_own(h, t.example_entry.id(), field);
+            if !p.found || p.index != i || p.attrs != attrs_data() { return Value.Empty; }
+        }
+        let start = add_values(h, [number(signed32(bits))]);
+        if start < 0 { return Value.Undefined; }
+        let entry = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 3, key_capacity: 1,
+            shape: shape, slots: [args[1], args[2]] });
+        if h.fault != Fault.None || !set_element(h, slots, index, entry) { return Value.Undefined; }
+        write_own(h, current.id(), cap, number(count + 1));
+        write_own(h, current.id(), used, number(count + 1));
+        write_own(h, map.id(), size, number(n + 1));
+        return map;
+    }
+    return Value.Empty;
 }
