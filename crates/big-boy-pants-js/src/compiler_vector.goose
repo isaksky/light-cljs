@@ -106,6 +106,18 @@ fn numeric_hash(job: Job&, value: Value) -> Value {
     return integer_hash(job, value);
 }
 
+// hashOf either redirects through slotWrites or reads operationPaths.hash.
+// In demand mode both lead to hashPath when the live table agrees.
+fn direct_hash(job: Job&, value: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
+    if data_slot(h, k.slot_first, k.on) == boolean(false) {
+        if runtime_value(h, Intrinsic.SlotWrites, value).is_hole() ||
+            data_slot(h, k.op_paths, p.hash) != p.hash_path { return Value.Empty; }
+        return known_hash(job, value);
+    }
+    return immediate_hash(job, value);
+}
+
 // The ordinary (non-demand) Number path in hash and hashOf. Check
 // both prototype reads before omitting protocol dispatch or its getter.
 fn immediate_hash(job: Job&, value: Value) -> Value {
