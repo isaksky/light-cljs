@@ -14,7 +14,12 @@
       catch (error) { failedJobs.push(error); }
     }]);
   }});
+  // The coordinator owns this queue on its calling thread. A callback
+  // can publish new namespaces, even during conversion of a service
+  // argument. Invalidate the hint before handing control to the host.
+  let emptyNamespaces = -1;
   function request(message) {
+    emptyNamespaces = -1;
     let reply = host(message);
     // A callback can run more compiler units before returning. Process
     // these on the suspended call's own stack, preserving exception order.
@@ -63,6 +68,11 @@
       } catch (e) {
         try { api.release(id); } finally { throw e; }
       }
+    }
+    if (name === "call" && args.length === 3) {
+      emptyNamespaces = args[2];
+      try { return api.call(args[0], args[1]); }
+      finally { emptyNamespaces = -1; }
     }
     if (name === "installRegistry") return installRegistry();
     // A single host request retires the temporary handles in the same
@@ -118,7 +128,11 @@
       const fn = value => {
         if (strings ? typeof value !== "string" : !Number.isSafeInteger(value) || value < 0)
           throw new TypeError("Invalid light-cljs service argument");
-        return request([strings ? "string" : "unit", index, String(value)]);
+        const text = String(value);
+        if (strings && index === emptyNamespaces && typeof text === "string" &&
+            text.length >= 2 && text.length <= 4096 && text[1] === "\0" &&
+            (text[0] === "c" || text[0] === "r")) return "";
+        return request([strings ? "string" : "unit", index, text]);
       };
       Object.defineProperty(globalThis, key, {value: fn, configurable: true, writable: true});
       return null;

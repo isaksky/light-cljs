@@ -5678,13 +5678,20 @@ fn prepare_engine(
         .upgrade()
         .is_some_and(|view| view.uses_root_index())
     {
+        #[cfg(light_bbp)]
+        let namespaces = roots_view.clone();
         evaluator
-            .install_string_service(
-                "__lightRootService",
+            .install_root_service(
                 Rc::new(move |request| {
                     roots_view
                         .upgrade()
                         .map_or_else(String::new, |view| view.root_service(request))
+                }),
+                #[cfg(light_bbp)]
+                Rc::new(move || {
+                    namespaces
+                        .upgrade()
+                        .is_some_and(|v| v.empty_namespace_queue())
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -5755,6 +5762,12 @@ pub(crate) trait CatalogView {
     /// Whether this view backs `compiler_roots.js` with the catalog's
     /// Rust-owned [`RootIndex`] (`__lightRootService`) instead of eager replay.
     fn uses_root_index(&self) -> bool {
+        false
+    }
+    /// Only the coordinator can know that both namespace queries have
+    /// an empty answer and no side effects. Workers may record a creation.
+    #[cfg(light_bbp)]
+    fn empty_namespace_queue(&self) -> bool {
         false
     }
     /// Answer a `__lightRootService` lookup against this view's visibility
@@ -5836,6 +5849,12 @@ impl CatalogView for CompilationSession {
     }
     fn uses_root_index(&self) -> bool {
         true
+    }
+    #[cfg(light_bbp)]
+    fn empty_namespace_queue(&self) -> bool {
+        self.deferred_engine_namespaces
+            .try_borrow()
+            .is_ok_and(|q| q.is_empty())
     }
     fn root_service(&self, request: &str) -> String {
         if request.starts_with("r\0") || request.starts_with("c\0") {

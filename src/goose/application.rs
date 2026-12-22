@@ -66,6 +66,7 @@ pub(super) struct Bindings {
     bytes: Cell<i64>,
     pub(super) headroom: Cell<usize>,
     pub(super) builtin_registry: Cell<bool>,
+    pub(super) namespace_probe: RefCell<Option<(usize, crate::compiler_evaluator::NamespaceProbe)>>,
     readers: RefCell<ReaderDictionary>,
 }
 
