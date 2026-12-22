@@ -2036,7 +2036,7 @@ impl Builder {
             for (index, name) in loadables.iter().enumerate().rev() {
                 body = format!("(.then (lazy/load {name}) (fn [f{index}] {body}))");
             }
-            self.statement(namespace, format!("(fn [] {body})"));
+            self.statement(namespace, format!("(defn run-lazy [] {body})"));
         }
     }
 

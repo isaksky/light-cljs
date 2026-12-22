@@ -6,5 +6,3 @@
 (def bundle (lazy/loadable npm.bundle/line))
 
 (defn start [] (lazy/load bundle))
-
-start

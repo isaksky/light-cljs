@@ -21,8 +21,9 @@
 //! front-end key with its component digests, the emission key, the
 //! compiler's core-operation table, the namespace's requires and referenced
 //! namespaces, its dependency edges, the dependencies its front-end key
-//! covers with their keys, its `light.build` inputs and its policy flags.
-//! Manifest text is inline UTF-8.
+//! covers with their keys, its `light.build` inputs, its policy flags and
+//! what a later source macro can see of it (its declaration view, a tag
+//! byte and one or two SHA-256s). Manifest text is inline UTF-8.
 //!
 //! The sections are [`Section::ALL`]: the artifact's one interned UTF-16
 //! string table, then declarations (with the references and patches), the
@@ -60,16 +61,18 @@
 use crate::analyzer::CoreFnId;
 use crate::namespace_artifact::*;
 use crate::sha256::{Sha256, digest};
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 
 pub const MAGIC: [u8; 8] = *b"LCLJSART";
 /// The encoding's version. Bump it with any change to the bytes written.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 16;
 const BYTE_ORDER: u32 = 0x0102_0304;
 const PREFIX: usize = 20;
 const MANIFEST_START: usize = PREFIX + 32;
+/// The bytes an artifact starts with that give its manifest's length
+/// ([`manifest_end`]).
+pub const HEADER_LENGTH: usize = MANIFEST_START;
 const SECTION_ENTRY: usize = 1 + 4 + 4 + 32;
 
 /// A section of an encoded artifact, in file order.
@@ -134,14 +137,21 @@ pub struct ManifestFields {
     /// With its components, so that a lookup names the first that differs.
     pub front_end_key: crate::cache_key::FrontEndKey,
     pub emission_key: [u8; 32],
+    /// Every edge with its kinds but the coarse fallback's, which `coarse`
+    /// stands for ([`crate::dependency_manifest::EdgeKinds::stored`]).
     pub dependencies: Vec<Dependency>,
     /// The namespace's `light.build` inputs
     /// ([`crate::dependency_manifest::NamespaceRecord::external_inputs`]),
     /// which a lookup checks without decoding a section.
     pub inputs: Vec<crate::dependency_manifest::ExternalInput>,
     /// The namespace depends on every earlier one
-    /// ([`crate::dependency_manifest::EdgeKinds::COARSE`]).
+    /// ([`crate::dependency_manifest::EdgeKinds::COARSE`]), whose edges
+    /// `dependencies` leaves out.
     pub coarse: bool,
+    /// What a later source macro can see of the namespace
+    /// ([`crate::dependency_manifest::NamespaceRecord::declarations`]),
+    /// which the coarse view of every later namespace covers.
+    pub declarations: Option<crate::dependency_manifest::DeclarationView>,
     /// The names analysis looked for among the loaded namespaces and did
     /// not find ([`crate::dependency_manifest::NamespaceRecord::absent`]),
     /// which the key's view covers: a lookup recomputes it from them.
@@ -165,6 +175,7 @@ impl ManifestFields {
             emission_key,
             dependencies: manifest
                 .dependencies(id)
+                .filter_map(|(target, kinds)| Some((target, kinds.stored()?)))
                 .map(|(target, kinds)| Dependency {
                     namespace: manifest.record(target).name.clone(),
                     kinds: kinds.0,
@@ -172,6 +183,7 @@ impl ManifestFields {
                 .collect(),
             inputs: manifest.external_inputs(id).cloned().collect(),
             coarse: manifest.record(id).coarse,
+            declarations: manifest.record(id).declarations.clone(),
             absent: manifest.record(id).absent.clone(),
             no_cache: metadata.no_cache,
             always: metadata.always,
@@ -185,7 +197,9 @@ pub struct Manifest {
     pub namespace: String,
     pub path: String,
     pub source_length: u32,
-    pub cljc: bool,
+    pub extension: SourceExtension,
+    pub reader_conditionals: bool,
+    pub compile_half: Option<Box<CompileHalfHeader>>,
     pub entry: bool,
     /// The digest of the compiler's core-operation table, which gives
     /// `CoreFnId` tags their meaning.
@@ -323,6 +337,26 @@ pub fn core_table() -> [u8; 32] {
 // ---------------------------------------------------------------------------
 // Encoding
 
+fn extension_bits(extension: SourceExtension) -> u8 {
+    match extension {
+        SourceExtension::Cljs => 0,
+        SourceExtension::Cljc => 1,
+        SourceExtension::Lcljs => 2,
+    }
+}
+
+fn decode_extension(bits: u8, what: &'static str) -> Result<SourceExtension, DecodeError> {
+    match bits {
+        0 => Ok(SourceExtension::Cljs),
+        1 => Ok(SourceExtension::Cljc),
+        2 => Ok(SourceExtension::Lcljs),
+        tag => Err(DecodeError::Tag {
+            what,
+            tag: tag.into(),
+        }),
+    }
+}
+
 /// Encode `artifact` with `fields` in its manifest. Fails only for reader
 /// data nested deeper than the default [`DecodeLimits::max_depth`], which no
 /// decoder would accept.
@@ -337,6 +371,7 @@ pub fn encode(artifact: &NamespaceArtifact, fields: &ManifestFields) -> Result<V
         references,
         names,
         accounting,
+        registry,
         bodies,
         live: _,
     } = artifact;
@@ -344,7 +379,9 @@ pub fn encode(artifact: &NamespaceArtifact, fields: &ManifestFields) -> Result<V
         namespace,
         path,
         source_length,
-        cljc,
+        extension,
+        reader_conditionals,
+        compile_half,
         source_name,
         entry,
         root,
@@ -446,6 +483,9 @@ pub fn encode(artifact: &NamespaceArtifact, fields: &ManifestFields) -> Result<V
                         },
                     );
                 }
+                // What the analysis added to the compile-time registry
+                // (light-cljs-1004).
+                out.registry(registry);
             }
         }
         if out.too_deep {
@@ -465,7 +505,17 @@ pub fn encode(artifact: &NamespaceArtifact, fields: &ManifestFields) -> Result<V
     put_str(&mut manifest, namespace);
     put_str(&mut manifest, path);
     varint(&mut manifest, u64::from(*source_length));
-    manifest.push(u8::from(*cljc) | u8::from(*entry) << 1);
+    let mut identity = u8::from(*reader_conditionals)
+        | (u8::from(*entry) << 1)
+        | (extension_bits(*extension) << 2);
+    if let Some(half) = compile_half.as_deref() {
+        identity |= (1 << 4) | (extension_bits(half.extension) << 5);
+    }
+    manifest.push(identity);
+    if let Some(half) = compile_half.as_deref() {
+        put_str(&mut manifest, &half.path);
+        varint(&mut manifest, u64::from(half.source_length));
+    }
     manifest.extend_from_slice(&fields.front_end_key.digest);
     for component in &fields.front_end_key.components {
         manifest.extend_from_slice(component);
@@ -502,6 +552,18 @@ pub fn encode(artifact: &NamespaceArtifact, fields: &ManifestFields) -> Result<V
     manifest.push(
         u8::from(fields.coarse) | u8::from(fields.no_cache) << 1 | u8::from(fields.always) << 2,
     );
+    // What a later source macro can see of the namespace (light-cljs-347):
+    // 0 unknown, 1 an interface, 2 an interface and a declaration prefix.
+    match &fields.declarations {
+        None => manifest.push(0),
+        Some(view) => {
+            manifest.push(if view.prefix.is_some() { 2 } else { 1 });
+            manifest.extend_from_slice(&view.interface);
+            if let Some(prefix) = &view.prefix {
+                manifest.extend_from_slice(prefix);
+            }
+        }
+    }
 
     let body: usize = sections.iter().map(Vec::len).sum();
     let mut bytes = Vec::with_capacity(MANIFEST_START + manifest.len() + body);
@@ -613,7 +675,7 @@ fn external_inputs(
 
 fn read_external_inputs(
     input: &mut Input<'_>,
-    budget: &Budget,
+    budget: &Budget<'_>,
 ) -> Result<Vec<crate::dependency_manifest::ExternalInput>, DecodeError> {
     use crate::dependency_manifest::{
         BroadView, Candidate, ExternalInput, ResolvedResource, ResourceDependency,
@@ -755,26 +817,147 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
 }
 
 /// The artifact's string table: each distinct text once, by first use.
+///
+/// Stores all interned UTF-16 code units in a single contiguous `pool` and
+/// indexes them with a flat open-addressed table so misses perform zero
+/// per-string heap allocations and ASCII `&str` lookups avoid copying into
+/// `scratch`.
 #[derive(Default)]
 struct Interner {
-    ids: HashMap<Box<[u16]>, u32>,
-    order: Vec<Box<[u16]>>,
+    pool: Vec<u16>,
+    /// `(start, len, hash)` into `pool` for each interned string id.
+    spans: Vec<(usize, usize, u64)>,
+    /// Open-addressed hash table storing string ids (`EMPTY` when unoccupied).
+    buckets: Vec<u32>,
     scratch: Vec<u16>,
 }
 
+const INTERNER_EMPTY: u32 = u32::MAX;
+
+#[inline]
+fn interner_hash_step(h: u64, unit: u16) -> u64 {
+    (h.rotate_left(5) ^ u64::from(unit)).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+#[inline]
+fn interner_hash_finish(mut h: u64, len: usize) -> u64 {
+    h ^= len as u64;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn hash_u16_slice(units: &[u16]) -> u64 {
+    let mut h = 0u64;
+    for &unit in units {
+        h = interner_hash_step(h, unit);
+    }
+    interner_hash_finish(h, units.len())
+}
+
+#[inline]
+fn hash_ascii_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0u64;
+    for &byte in bytes {
+        h = interner_hash_step(h, u16::from(byte));
+    }
+    interner_hash_finish(h, bytes.len())
+}
+
 impl Interner {
-    fn units(&mut self, units: &[u16]) -> u32 {
-        if let Some(&id) = self.ids.get(units) {
-            return id;
+    fn maybe_grow(&mut self) {
+        let needed = self.spans.len() + 1;
+        if needed * 10 < self.buckets.len() * 7 {
+            return;
         }
-        let id = self.order.len() as u32;
-        let text: Box<[u16]> = units.into();
-        self.ids.insert(text.clone(), id);
-        self.order.push(text);
+        let new_cap = (self.buckets.len() * 2).max(256);
+        let mask = new_cap - 1;
+        let mut buckets = vec![INTERNER_EMPTY; new_cap];
+        for (id, &(_, _, hash)) in self.spans.iter().enumerate() {
+            let mut slot = (hash as usize) & mask;
+            while buckets[slot] != INTERNER_EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = id as u32;
+        }
+        self.buckets = buckets;
+    }
+
+    fn units(&mut self, units: &[u16]) -> u32 {
+        let hash = hash_u16_slice(units);
+        if !self.buckets.is_empty() {
+            let mask = self.buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let id = self.buckets[slot];
+                if id == INTERNER_EMPTY {
+                    break;
+                }
+                let (start, len, stored_hash) = self.spans[id as usize];
+                if stored_hash == hash
+                    && len == units.len()
+                    && &self.pool[start..start + len] == units
+                {
+                    return id;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        self.maybe_grow();
+        let id = self.spans.len() as u32;
+        let start = self.pool.len();
+        self.pool.extend_from_slice(units);
+        self.spans.push((start, units.len(), hash));
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.buckets[slot] != INTERNER_EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        self.buckets[slot] = id;
         id
     }
 
     fn str(&mut self, text: &str) -> u32 {
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            let hash = hash_ascii_bytes(bytes);
+            if !self.buckets.is_empty() {
+                let mask = self.buckets.len() - 1;
+                let mut slot = (hash as usize) & mask;
+                loop {
+                    let id = self.buckets[slot];
+                    if id == INTERNER_EMPTY {
+                        break;
+                    }
+                    let (start, len, stored_hash) = self.spans[id as usize];
+                    if stored_hash == hash
+                        && len == bytes.len()
+                        && self.pool[start..start + len]
+                            .iter()
+                            .zip(bytes)
+                            .all(|(&unit, &byte)| unit == u16::from(byte))
+                    {
+                        return id;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            self.maybe_grow();
+            let id = self.spans.len() as u32;
+            let start = self.pool.len();
+            self.pool.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            self.spans.push((start, bytes.len(), hash));
+            let mask = self.buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            while self.buckets[slot] != INTERNER_EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = id;
+            return id;
+        }
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
         scratch.extend(text.encode_utf16());
@@ -784,12 +967,11 @@ impl Interner {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let units: usize = self.order.iter().map(|text| text.len()).sum();
-        let mut out = Vec::with_capacity(units * 2 + self.order.len() * 2 + 5);
-        varint(&mut out, self.order.len() as u64);
-        for text in &self.order {
-            varint(&mut out, text.len() as u64);
-            for unit in text.iter() {
+        let mut out = Vec::with_capacity(self.pool.len() * 2 + self.spans.len() * 2 + 5);
+        varint(&mut out, self.spans.len() as u64);
+        for &(start, len, _) in &self.spans {
+            varint(&mut out, len as u64);
+            for &unit in &self.pool[start..start + len] {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
         }
@@ -868,6 +1050,28 @@ impl Writer<'_> {
     fn strs(&mut self, items: &[String]) {
         self.list(items, |out, text| out.str(text));
     }
+    fn registry(&mut self, items: &[RegistryEntry]) {
+        self.list(
+            items,
+            |out,
+             RegistryEntry {
+                 namespace,
+                 registered,
+                 unit,
+             }| {
+                out.str(namespace);
+                out.bool(*registered);
+                // 0 for the namespace's own analysis, then the unit's
+                // dispatch (light-cljs-1005).
+                out.u8(match unit {
+                    None => 0,
+                    Some(UnitDispatch::Definition) => 1,
+                    Some(UnitDispatch::Bundle) => 2,
+                    Some(UnitDispatch::Coordinator) => 3,
+                });
+            },
+        );
+    }
     fn pairs(&mut self, items: &[(String, String)]) {
         self.list(items, |out, (a, b)| {
             out.str(a);
@@ -931,11 +1135,13 @@ impl Writer<'_> {
                 name,
                 declared,
                 private,
+                function,
             } = global;
             out.str(namespace);
             out.str(name);
             out.bool(*declared);
             out.option_bool(*private);
+            out.bool(*function);
         });
     }
     fn flags(&mut self, flags: GlobalFlags) {
@@ -1115,6 +1321,7 @@ impl Writer<'_> {
                 span,
                 source,
                 private,
+                function,
                 binding,
             } = global;
             out.str(namespace);
@@ -1124,6 +1331,7 @@ impl Writer<'_> {
             out.bytes_range(*span);
             out.source(*source);
             out.option_bool(*private);
+            out.bool(*function);
             out.u8(match binding {
                 None => 0,
                 Some(BindingKind::Value) => 1,
@@ -1244,12 +1452,14 @@ impl Writer<'_> {
                 span,
                 context,
                 source,
+                compile_half,
             } = expr;
-            out.u8(match context {
+            let context_tag = match context {
                 ExprContext::Value => 0,
                 ExprContext::Discard => 1,
                 ExprContext::Return => 2,
-            });
+            };
+            out.u8(context_tag | (u8::from(*compile_half) << 2));
             out.bytes_range(*span);
             out.source(*source);
             out.kind(kind);
@@ -1695,7 +1905,6 @@ impl Writer<'_> {
                 code,
                 view,
                 extension_frontier,
-                names,
             } = unit;
             match name {
                 UnitName::Var(name) => {
@@ -1714,7 +1923,6 @@ impl Writer<'_> {
             out.code(code);
             out.view(view);
             out.index(*extension_frontier);
-            out.option_str(names.as_deref());
         });
         self.list(registrations, |out, registration| match registration {
             Registration::Root {
@@ -1779,11 +1987,16 @@ impl Writer<'_> {
                 message,
                 span,
                 source,
+                compile_half,
             } = warning;
             out.str(kind);
             out.str(message);
             out.bytes_range(*span);
-            out.source(*source);
+            let base = match *source {
+                SourceRef::Own => 0u64,
+                SourceRef::Namespace(index) => u64::from(index) + 1,
+            };
+            out.uint((base << 1) | u64::from(*compile_half));
         });
         self.list(expansions, |out, expansion| {
             let MacroExpansion {
@@ -1869,24 +2082,46 @@ fn literal_tag(kind: CompilerLiteralKind) -> u8 {
 /// Read the manifest of encoded bytes, checking the header, the manifest's
 /// integrity and the section table's layout, without decoding a section.
 pub fn read_manifest(bytes: &[u8], limits: &DecodeLimits) -> Result<Manifest, DecodeError> {
+    read_manifest_prefix(bytes, bytes.len() as u64, limits)
+}
+
+/// Where the manifest of the artifact that starts with `header` ends: the
+/// prefix of the file [`read_manifest_prefix`] needs. None when `header` is
+/// shorter than [`HEADER_LENGTH`].
+pub fn manifest_end(header: &[u8]) -> Option<u64> {
+    (header.len() >= MANIFEST_START).then(|| MANIFEST_START as u64 + u64::from(le32(&header[16..])))
+}
+
+/// [`read_manifest`] of an artifact of `length` bytes of which only
+/// `prefix`, up to [`manifest_end`], was read: the same checks, the
+/// sections' layout against `length`, without reading or hashing the
+/// sections. A lookup reads this much of a candidate to compare its key.
+pub fn read_manifest_prefix(
+    prefix: &[u8],
+    length: u64,
+    limits: &DecodeLimits,
+) -> Result<Manifest, DecodeError> {
     read_manifest_charged(
-        bytes,
+        prefix,
+        length,
         limits,
-        &Budget(std::cell::Cell::new(limits.max_decoded_bytes)),
+        &Budget::local(limits.max_decoded_bytes),
     )
 }
 
-/// [`read_manifest`], charging every variable-sized field it allocates to
-/// `budget`, which the sections' decoding then shares.
+/// [`read_manifest_prefix`], charging every variable-sized field it
+/// allocates to `budget`, which the sections' decoding then shares.
 fn read_manifest_charged(
     bytes: &[u8],
+    length: u64,
     limits: &DecodeLimits,
-    budget: &Budget,
+    budget: &Budget<'_>,
 ) -> Result<Manifest, DecodeError> {
-    if bytes.len() as u64 > limits.max_bytes {
+    assert!(bytes.len() as u64 <= length, "a prefix of the artifact");
+    if length > limits.max_bytes {
         return Err(DecodeError::Limit {
             what: "bytes",
-            value: bytes.len() as u64,
+            value: length,
             limit: limits.max_bytes,
         });
     }
@@ -1938,22 +2173,46 @@ fn read_manifest_charged(
             sha256: entry[9..41].try_into().unwrap(),
         });
     }
-    if expected > bytes.len() as u64 {
+    if expected > length {
         return Err(DecodeError::Truncated("sections"));
     }
-    if expected < bytes.len() as u64 {
+    if expected < length {
         return Err(DecodeError::Trailing("sections"));
     }
     let namespace = input.utf8_charged(budget)?;
     let path = input.utf8_charged(budget)?;
     let source_length = input.u32()?;
     let identity = input.byte()?;
-    if identity > 3 {
+    if identity & 0x80 != 0 {
         return Err(DecodeError::Tag {
             what: "identity flags",
             tag: identity.into(),
         });
     }
+    let reader_conditionals = identity & 1 != 0;
+    let entry = identity & 2 != 0;
+    let extension = decode_extension((identity >> 2) & 0b11, "source extension")?;
+    let has_compile_half = identity & (1 << 4) != 0;
+    let compile_half_ext_bits = (identity >> 5) & 0b11;
+    let compile_half = if has_compile_half {
+        let compile_extension = decode_extension(compile_half_ext_bits, "compile-half extension")?;
+        let compile_path = input.utf8_charged(budget)?;
+        let compile_length = input.u32()?;
+        budget.charge(std::mem::size_of::<CompileHalfHeader>() as u64)?;
+        Some(Box::new(CompileHalfHeader {
+            path: compile_path,
+            source_length: compile_length,
+            extension: compile_extension,
+        }))
+    } else {
+        if compile_half_ext_bits != 0 {
+            return Err(DecodeError::Tag {
+                what: "identity flags",
+                tag: identity.into(),
+            });
+        }
+        None
+    };
     let front_end_digest = input.hash()?;
     let mut components = [[0; 32]; crate::cache_key::Component::ALL.len()];
     for component in &mut components {
@@ -2001,13 +2260,28 @@ fn read_manifest_charged(
             tag: policy.into(),
         });
     }
+    let declarations = match input.byte()? {
+        0 => None,
+        tag @ (1 | 2) => Some(crate::dependency_manifest::DeclarationView {
+            interface: input.hash()?,
+            prefix: if tag == 2 { Some(input.hash()?) } else { None },
+        }),
+        tag => {
+            return Err(DecodeError::Tag {
+                what: "declaration view",
+                tag: tag.into(),
+            });
+        }
+    };
     input.end()?;
     Ok(Manifest {
         namespace,
         path,
         source_length,
-        cljc: identity & 1 != 0,
-        entry: identity & 2 != 0,
+        extension,
+        reader_conditionals,
+        compile_half,
+        entry,
         core_table,
         requires,
         references,
@@ -2021,28 +2295,142 @@ fn read_manifest_charged(
             dependencies,
             inputs,
             coarse: policy & 1 != 0,
+            declarations,
             absent,
             no_cache: policy & 2 != 0,
             always: policy & 4 != 0,
         },
         sections,
-        length: bytes.len() as u64,
+        length,
     })
 }
 
 /// Decode encoded bytes into an owned artifact: the manifest, each
 /// section's integrity, then the sections, polling `cancelled` through long
-/// tables, and finally [`NamespaceArtifact::validate`].
+/// tables, and finally [`NamespaceArtifact::validate_with_depth`].
 pub fn decode(
     bytes: &[u8],
     limits: &DecodeLimits,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Manifest, NamespaceArtifact), DecodeError> {
+    decode_inner(bytes, limits, cancelled, true, None).map_err(|err| match err {
+        VerifiedDecodeError::Decode(e) => e,
+        VerifiedDecodeError::BatchBudget => unreachable!("no shared batch budget"),
+    })
+}
+
+/// [`decode`] for callers that have already verified the full-file content
+/// address (`sha256(bytes) == entry.artifact`), skipping the redundant
+/// per-section SHA-256 pass while keeping manifest parsing, budget checks,
+/// cancellation polling, and structural/depth validation intact.
+pub(crate) fn decode_verified(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Manifest, NamespaceArtifact), DecodeError> {
+    decode_inner(bytes, limits, cancelled, false, None).map_err(|err| match err {
+        VerifiedDecodeError::Decode(e) => e,
+        VerifiedDecodeError::BatchBudget => unreachable!("no shared batch budget"),
+    })
+}
+
+/// Shared decoded-byte budget enforced across a parallel batch of Stage C
+/// artifact decodes so in-flight allocations plus retained decoded artifacts
+/// stay bounded.
+pub(crate) struct SharedDecodeBudget {
+    remaining: std::sync::atomic::AtomicU64,
+}
+
+impl SharedDecodeBudget {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicU64::new(limit),
+        }
+    }
+
+    fn try_reserve(&self, min_bytes: u64, want_bytes: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.remaining.load(Ordering::Acquire);
+        loop {
+            if cur < min_bytes {
+                return None;
+            }
+            let take = cur.min(want_bytes);
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(take),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        if bytes > 0 {
+            self.remaining
+                .fetch_add(bytes, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Outcome error of [`decode_verified_with_budget`], distinguishing a shared
+/// batch-budget deferment from a genuine per-artifact [`DecodeError`].
+pub(crate) enum VerifiedDecodeError {
+    Decode(DecodeError),
+    BatchBudget,
+}
+
+/// [`decode_verified`], additionally charging decoded allocations (and the
+/// retained decoded artifact on success) against `shared_budget` when present.
+/// Returns [`VerifiedDecodeError::BatchBudget`] if the shared batch budget is
+/// exhausted before the per-artifact limit, allowing the caller to defer
+/// decoding this artifact alone under its full per-artifact [`DecodeLimits`].
+pub(crate) fn decode_verified_with_budget(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    cancelled: &dyn Fn() -> bool,
+    shared_budget: Option<&SharedDecodeBudget>,
+) -> Result<(Manifest, NamespaceArtifact), VerifiedDecodeError> {
+    decode_inner(bytes, limits, cancelled, false, shared_budget)
+}
+
+fn decode_inner(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    cancelled: &dyn Fn() -> bool,
+    verify_sections: bool,
+    shared_budget: Option<&SharedDecodeBudget>,
+) -> Result<(Manifest, NamespaceArtifact), VerifiedDecodeError> {
+    let budget = Budget::with_shared(limits.max_decoded_bytes, shared_budget);
+    match decode_inner_with_budget(bytes, limits, cancelled, verify_sections, &budget) {
+        Ok(result) => {
+            budget.commit();
+            Ok(result)
+        }
+        Err(error) => {
+            if budget.shared_exhausted.get() {
+                Err(VerifiedDecodeError::BatchBudget)
+            } else {
+                Err(VerifiedDecodeError::Decode(error))
+            }
+        }
+    }
+}
+
+fn decode_inner_with_budget(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    cancelled: &dyn Fn() -> bool,
+    verify_sections: bool,
+    budget: &Budget<'_>,
+) -> Result<(Manifest, NamespaceArtifact), DecodeError> {
     if cancelled() {
         return Err(DecodeError::Cancelled);
     }
-    let budget = Budget(std::cell::Cell::new(limits.max_decoded_bytes));
-    let manifest = read_manifest_charged(bytes, limits, &budget)?;
+    let manifest = read_manifest_charged(bytes, bytes.len() as u64, limits, budget)?;
     if manifest.core_table != core_table() {
         return Err(DecodeError::CoreTable);
     }
@@ -2050,7 +2438,7 @@ pub fn decode(
         let bounds = &manifest.sections[index];
         let start = bounds.offset as usize;
         let content = &bytes[start..start + bounds.length as usize];
-        if polled_digest(content, cancelled)? != bounds.sha256 {
+        if verify_sections && polled_digest(content, cancelled)? != bounds.sha256 {
             return Err(DecodeError::Integrity(bounds.section.name()));
         }
         Ok(content)
@@ -2061,7 +2449,7 @@ pub fn decode(
         part: "strings",
         limits,
     };
-    let strings = strings_input.string_table(cancelled, &budget)?;
+    let strings = strings_input.string_table(cancelled, budget)?;
     let reader = |index: usize| -> Result<Reader<'_>, DecodeError> {
         Ok(Reader {
             input: Input {
@@ -2074,7 +2462,7 @@ pub fn decode(
             cancelled,
             polled: 0,
             polled_at: 0,
-            budget: &budget,
+            budget,
         })
     };
 
@@ -2158,14 +2546,28 @@ pub fn decode(
             })
         })?;
     }
+    let registry = r.registry()?;
     r.input.end()?;
 
+    let compile_half = match &manifest.compile_half {
+        Some(half) => {
+            budget.charge(std::mem::size_of::<CompileHalfHeader>() as u64)?;
+            Some(Box::new(CompileHalfHeader {
+                path: budget.copy_str(&half.path)?,
+                source_length: half.source_length,
+                extension: half.extension,
+            }))
+        }
+        None => None,
+    };
     let artifact = NamespaceArtifact {
         header: Header {
             namespace: budget.copy_str(&manifest.namespace)?,
             path: budget.copy_str(&manifest.path)?,
             source_length: manifest.source_length,
-            cljc: manifest.cljc,
+            extension: manifest.extension,
+            reader_conditionals: manifest.reader_conditionals,
+            compile_half,
             source_name,
             entry: manifest.entry,
             root,
@@ -2182,14 +2584,16 @@ pub fn decode(
         },
         names,
         accounting,
+        registry,
         bodies,
         live: Default::default(),
     };
     if cancelled() {
         return Err(DecodeError::Cancelled);
     }
-    artifact.validate().map_err(DecodeError::Invalid)?;
-    let depth = artifact.ir_depth().map_err(DecodeError::Invalid)?;
+    let depth = artifact
+        .validate_with_depth()
+        .map_err(DecodeError::Invalid)?;
     if depth > limits.max_ir_depth {
         return Err(DecodeError::Limit {
             what: "expression nesting",
@@ -2216,22 +2620,80 @@ fn polled_digest(content: &[u8], cancelled: &dyn Fn() -> bool) -> Result<[u8; 32
     Ok(hash.finish())
 }
 
-/// What decoding may still allocate ([`DecodeLimits::max_decoded_bytes`]).
-struct Budget(std::cell::Cell<u64>);
+/// Chunk size reserved per atomic step from [`SharedDecodeBudget`] so
+/// parallel Stage C workers avoid atomic contention on every small charge.
+const SHARED_BUDGET_CHUNK: u64 = 64 * 1024;
 
-impl Budget {
-    fn charge(&self, bytes: u64) -> Result<(), DecodeError> {
-        match self.0.get().checked_sub(bytes) {
-            Some(left) => {
-                self.0.set(left);
-                Ok(())
-            }
-            None => Err(DecodeError::Limit {
-                what: "decoded bytes",
-                value: bytes,
-                limit: self.0.get(),
-            }),
+/// What decoding may still allocate ([`DecodeLimits::max_decoded_bytes`]),
+/// optionally coupled to a [`SharedDecodeBudget`] across a parallel batch.
+struct Budget<'a> {
+    remaining: std::cell::Cell<u64>,
+    shared: Option<&'a SharedDecodeBudget>,
+    shared_stash: std::cell::Cell<u64>,
+    shared_claimed: std::cell::Cell<u64>,
+    shared_exhausted: std::cell::Cell<bool>,
+    committed: std::cell::Cell<bool>,
+}
+
+impl<'a> Budget<'a> {
+    fn local(limit: u64) -> Self {
+        Self::with_shared(limit, None)
+    }
+
+    fn with_shared(limit: u64, shared: Option<&'a SharedDecodeBudget>) -> Self {
+        Self {
+            remaining: std::cell::Cell::new(limit),
+            shared,
+            shared_stash: std::cell::Cell::new(0),
+            shared_claimed: std::cell::Cell::new(0),
+            shared_exhausted: std::cell::Cell::new(false),
+            committed: std::cell::Cell::new(false),
         }
+    }
+
+    /// Commit spent bytes to the shared batch budget (leaving them charged
+    /// while the decoded artifact is retained), returning only unused stash.
+    fn commit(&self) {
+        self.committed.set(true);
+    }
+
+    fn charge(&self, bytes: u64) -> Result<(), DecodeError> {
+        let left = match self.remaining.get().checked_sub(bytes) {
+            Some(left) => left,
+            None => {
+                return Err(DecodeError::Limit {
+                    what: "decoded bytes",
+                    value: bytes,
+                    limit: self.remaining.get(),
+                });
+            }
+        };
+        if let Some(shared) = self.shared {
+            let stash = self.shared_stash.get();
+            if bytes <= stash {
+                self.shared_stash.set(stash - bytes);
+            } else {
+                let need = bytes - stash;
+                let want = need.max(SHARED_BUDGET_CHUNK);
+                match shared.try_reserve(need, want) {
+                    Some(taken) => {
+                        self.shared_claimed
+                            .set(self.shared_claimed.get().saturating_add(taken));
+                        self.shared_stash.set(stash + taken - bytes);
+                    }
+                    None => {
+                        self.shared_exhausted.set(true);
+                        return Err(DecodeError::Limit {
+                            what: "batch decoded bytes",
+                            value: bytes,
+                            limit: 0,
+                        });
+                    }
+                }
+            }
+        }
+        self.remaining.set(left);
+        Ok(())
     }
 
     /// A copy of `text`, charged first.
@@ -2258,9 +2720,21 @@ impl Budget {
             .map_err(|_| DecodeError::Limit {
                 what: "decoded bytes",
                 value: count as u64,
-                limit: self.0.get(),
+                limit: self.remaining.get(),
             })?;
         Ok(items)
+    }
+}
+
+impl Drop for Budget<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared {
+            if self.committed.get() {
+                shared.release(self.shared_stash.get());
+            } else {
+                shared.release(self.shared_claimed.get());
+            }
+        }
     }
 }
 
@@ -2326,7 +2800,7 @@ impl<'a> Input<'a> {
         Ok(self.take(32)?.try_into().unwrap())
     }
     /// [`Self::utf8`], its bytes charged to `budget` before they are copied.
-    fn utf8_charged(&mut self, budget: &Budget) -> Result<String, DecodeError> {
+    fn utf8_charged(&mut self, budget: &Budget<'_>) -> Result<String, DecodeError> {
         let start = self.position;
         let length = self.uint()?;
         if length > self.remaining() as u64 {
@@ -2354,7 +2828,7 @@ impl<'a> Input<'a> {
     fn string_table(
         &mut self,
         cancelled: &dyn Fn() -> bool,
-        budget: &Budget,
+        budget: &Budget<'_>,
     ) -> Result<Vec<Vec<u16>>, DecodeError> {
         let count = self.count()?;
         let mut table = budget.vec(count)?;
@@ -2403,7 +2877,7 @@ struct Reader<'a> {
     polled: usize,
     /// The input position at the last poll.
     polled_at: usize,
-    budget: &'a Budget,
+    budget: &'a Budget<'a>,
 }
 
 impl<'a> Reader<'a> {
@@ -2532,6 +3006,21 @@ impl<'a> Reader<'a> {
     fn strings(&mut self) -> Result<Vec<String>, DecodeError> {
         self.list(Self::string)
     }
+    fn registry(&mut self) -> Result<Vec<RegistryEntry>, DecodeError> {
+        self.list(|r| {
+            Ok(RegistryEntry {
+                namespace: r.string()?,
+                registered: r.bool()?,
+                unit: match r.byte()? {
+                    0 => None,
+                    1 => Some(UnitDispatch::Definition),
+                    2 => Some(UnitDispatch::Bundle),
+                    3 => Some(UnitDispatch::Coordinator),
+                    tag => return Err(r.tag("registry unit", tag)),
+                },
+            })
+        })
+    }
     fn pairs(&mut self) -> Result<Vec<(String, String)>, DecodeError> {
         self.list(|r| Ok((r.string()?, r.string()?)))
     }
@@ -2592,6 +3081,7 @@ impl<'a> Reader<'a> {
                 name: r.string()?,
                 declared: r.bool()?,
                 private: r.option_bool()?,
+                function: r.bool()?,
             })
         })
     }
@@ -2734,6 +3224,7 @@ impl<'a> Reader<'a> {
                 span: r.bytes_range()?,
                 source: r.source()?,
                 private: r.option_bool()?,
+                function: r.bool()?,
                 binding: match r.byte()? {
                     0 => None,
                     1 => Some(BindingKind::Value),
@@ -2843,17 +3334,20 @@ impl<'a> Reader<'a> {
             })
         })?;
         let exprs = self.list(|r| {
-            let context = match r.byte()? {
+            let flags = r.byte()?;
+            let compile_half = flags & 4 != 0;
+            let context = match flags & !4 {
                 0 => ExprContext::Value,
                 1 => ExprContext::Discard,
                 2 => ExprContext::Return,
-                tag => return Err(r.tag("expression context", tag)),
+                _ => return Err(r.tag("expression context", flags)),
             };
             Ok(Expr {
                 span: r.bytes_range()?,
                 source: r.source()?,
                 kind: r.kind()?,
                 context,
+                compile_half,
             })
         })?;
         Ok(SemanticIr {
@@ -3127,7 +3621,6 @@ impl<'a> Reader<'a> {
                 code: r.code()?,
                 view: r.view()?,
                 extension_frontier: r.index()?,
-                names: r.option_string()?,
             })
         })?;
         let registrations = self.list(|r| {
@@ -3169,11 +3662,24 @@ impl<'a> Reader<'a> {
     fn diagnostics(&mut self) -> Result<Diagnostics, DecodeError> {
         Ok(Diagnostics {
             warnings: self.list(|r| {
+                let kind = r.string()?;
+                let message = r.string()?;
+                let span = r.bytes_range()?;
+                let raw = r.uint()?;
+                let compile_half = raw & 1 != 0;
+                let source = match raw >> 1 {
+                    0 => SourceRef::Own,
+                    index => SourceRef::Namespace(
+                        u32::try_from(index - 1)
+                            .map_err(|_| DecodeError::Overflow(r.input.part))?,
+                    ),
+                };
                 Ok(Warning {
-                    kind: r.string()?,
-                    message: r.string()?,
-                    span: r.bytes_range()?,
-                    source: r.source()?,
+                    kind,
+                    message,
+                    span,
+                    source,
+                    compile_half,
                 })
             })?,
             expansions: self.list(|r| {
@@ -3528,6 +4034,7 @@ mod tests {
                     } else {
                         SourceRef::Own
                     },
+                    compile_half: false,
                 })
                 .collect(),
             locals: vec![
@@ -3588,7 +4095,9 @@ mod tests {
                 namespace: "app.core".into(),
                 path: "/src/app/core.cljs".into(),
                 source_length: 1234,
-                cljc: true,
+                extension: SourceExtension::Cljc,
+                reader_conditionals: true,
+                compile_half: None,
                 source_name: Some("app/core.cljs".into()),
                 entry: true,
                 root: ExprRef(count - 1),
@@ -3613,6 +4122,7 @@ mod tests {
                     span: (5, 9),
                     source: SourceRef::Own,
                     private: Some(true),
+                    function: true,
                     binding: Some(BindingKind::Macro),
                 }],
                 protocols: vec![(
@@ -3686,7 +4196,6 @@ mod tests {
                         code: code.clone(),
                         view: view.clone(),
                         extension_frontier: 2,
-                        names: Some("17_3".into()),
                     },
                     Unit {
                         name: UnitName::Declaration,
@@ -3696,7 +4205,6 @@ mod tests {
                         code: RelocatableCode::default(),
                         view: RegistrationView::default(),
                         extension_frontier: 0,
-                        names: None,
                     },
                     Unit {
                         name: UnitName::Test("app.core/f".into()),
@@ -3706,7 +4214,6 @@ mod tests {
                         code,
                         view,
                         extension_frontier: 1,
-                        names: None,
                     },
                 ],
                 registrations: vec![
@@ -3751,6 +4258,7 @@ mod tests {
                     message: "Use of undeclared Var app.core/q".into(),
                     span: (20, 21),
                     source: SourceRef::Own,
+                    compile_half: false,
                 }],
                 expansions: vec![MacroExpansion {
                     macro_namespace: "lib.a".into(),
@@ -3768,6 +4276,7 @@ mod tests {
                     name: "x".into(),
                     declared: true,
                     private: Some(false),
+                    function: false,
                 }],
             },
             names: GeneratedNames {
@@ -3795,6 +4304,28 @@ mod tests {
                 unit_depth: u32::MAX,
                 conversion_peak: 41,
             }),
+            registry: vec![
+                RegistryEntry {
+                    namespace: "app.util".into(),
+                    registered: true,
+                    unit: None,
+                },
+                RegistryEntry {
+                    namespace: "app.core".into(),
+                    registered: false,
+                    unit: Some(UnitDispatch::Definition),
+                },
+                RegistryEntry {
+                    namespace: "app.views".into(),
+                    registered: true,
+                    unit: Some(UnitDispatch::Bundle),
+                },
+                RegistryEntry {
+                    namespace: "app.test".into(),
+                    registered: false,
+                    unit: Some(UnitDispatch::Coordinator),
+                },
+            ],
             bodies: Some(Box::new(Bodies {
                 ir: SemanticIr {
                     exprs: vec![
@@ -3803,12 +4334,14 @@ mod tests {
                             span: (5, 9),
                             context: ExprContext::Value,
                             source: SourceRef::Namespace(0),
+                            compile_half: false,
                         },
                         Expr {
                             kind: ExprKind::Do(vec![ExprRef(0)]),
                             span: (1, 9),
                             context: ExprContext::Return,
                             source: SourceRef::Own,
+                            compile_half: false,
                         },
                     ],
                     strings: vec![units("body")],
@@ -3826,6 +4359,7 @@ mod tests {
                         span: (2, 3),
                         source: SourceRef::Own,
                         private: Some(false),
+                        function: false,
                         binding: None,
                     }],
                     reader_context: reader_context(),
@@ -3843,6 +4377,7 @@ mod tests {
                         name: "top".into(),
                         declared: true,
                         private: None,
+                        function: false,
                     }],
                 },
                 placeholders: vec![(ExprRef(0), ExprRef(1))],
@@ -3930,6 +4465,10 @@ mod tests {
                 ExternalInput::View(BroadView::Config),
             ],
             coarse: true,
+            declarations: Some(crate::dependency_manifest::DeclarationView {
+                interface: [0x17; 32],
+                prefix: Some([0x29; 32]),
+            }),
             absent: vec!["app.missing".into(), "Math".into()],
             no_cache: false,
             always: true,
@@ -3951,7 +4490,7 @@ mod tests {
             limits: &DecodeLimits::default(),
         };
         input
-            .string_table(&|| false, &Budget(std::cell::Cell::new(u64::MAX)))
+            .string_table(&|| false, &Budget::local(u64::MAX))
             .unwrap()
     }
 
@@ -4003,7 +4542,9 @@ mod tests {
         assert_eq!(manifest.source_length, 1234);
         assert_eq!(manifest.requires, ["lib.a", "lib.b"]);
         assert_eq!(manifest.references, ["lib.a"]);
-        assert!(manifest.cljc && manifest.entry);
+        assert_eq!(manifest.extension, SourceExtension::Cljc);
+        assert!(manifest.reader_conditionals && manifest.entry);
+        assert!(manifest.compile_half.is_none());
         assert_eq!(manifest.core_table, core_table());
         assert_eq!(manifest.length, bytes.len() as u64);
         // Interned: each text once.
@@ -4015,10 +4556,159 @@ mod tests {
         let mut artifact = artifact;
         artifact.accounting = None;
         artifact.header.source_name = None;
-        artifact.header.cljc = false;
+        artifact.header.extension = SourceExtension::Cljs;
+        artifact.header.reader_conditionals = false;
         assert_eq!(
             decoded(&encode(&artifact, &ManifestFields::default()).unwrap()).unwrap(),
             artifact
+        );
+        // `.lcljs` and two-file headers, plus `Expr::compile_half` and `Warning::compile_half`.
+        artifact.header.extension = SourceExtension::Lcljs;
+        artifact.header.reader_conditionals = true;
+        artifact.header.compile_half = Some(Box::new(CompileHalfHeader {
+            path: "/src/app/core.cljc".into(),
+            source_length: 456,
+            extension: SourceExtension::Cljc,
+        }));
+        artifact.ir.exprs[1].compile_half = true;
+        artifact.bodies.as_mut().unwrap().ir.exprs[1].compile_half = true;
+        artifact.diagnostics.warnings[0].compile_half = true;
+        let two_file_bytes = encode(&artifact, &fields()).unwrap();
+        let (two_file_manifest, two_file_back) =
+            decode(&two_file_bytes, &DecodeLimits::default(), &|| false).unwrap();
+        assert_eq!(two_file_back, artifact);
+        assert_eq!(two_file_manifest.extension, SourceExtension::Lcljs);
+        assert!(two_file_manifest.reader_conditionals);
+        assert_eq!(
+            two_file_manifest.compile_half.as_deref(),
+            Some(&CompileHalfHeader {
+                path: "/src/app/core.cljc".into(),
+                source_length: 456,
+                extension: SourceExtension::Cljc,
+            })
+        );
+    }
+
+    #[test]
+    fn identity_flags_round_trip_every_combination_and_reject_invalid_bits() {
+        let extensions = [
+            SourceExtension::Cljs,
+            SourceExtension::Cljc,
+            SourceExtension::Lcljs,
+        ];
+        let compile_halves = [
+            None,
+            Some(SourceExtension::Cljs),
+            Some(SourceExtension::Cljc),
+            Some(SourceExtension::Lcljs),
+        ];
+        for ext in extensions {
+            for reader_conditionals in [false, true] {
+                for entry in [false, true] {
+                    for half_ext in compile_halves {
+                        let mut artifact = sample(0);
+                        artifact.header.extension = ext;
+                        artifact.header.reader_conditionals = reader_conditionals;
+                        artifact.header.entry = entry;
+                        artifact.header.compile_half = half_ext.map(|extension| {
+                            Box::new(CompileHalfHeader {
+                                path: "/src/app/core.cljc".into(),
+                                source_length: 456,
+                                extension,
+                            })
+                        });
+                        if half_ext.is_some() {
+                            artifact.ir.exprs[1].compile_half = true;
+                            artifact.bodies.as_mut().unwrap().ir.exprs[1].compile_half = true;
+                            artifact.diagnostics.warnings[0].compile_half = true;
+                        }
+                        let encoded = encode(&artifact, &fields()).unwrap();
+                        let (manifest, back) =
+                            decode(&encoded, &DecodeLimits::default(), &|| false).unwrap();
+                        assert_eq!(back, artifact);
+                        assert_eq!(manifest.extension, ext);
+                        assert_eq!(manifest.reader_conditionals, reader_conditionals);
+                        assert_eq!(manifest.entry, entry);
+                        assert_eq!(manifest.compile_half, artifact.header.compile_half);
+                    }
+                }
+            }
+        }
+
+        // Decode rejections on malformed manifest identity bytes.
+        let mut base = sample(0);
+        base.header.extension = SourceExtension::Cljs;
+        base.header.reader_conditionals = false;
+        base.header.entry = false;
+        base.header.compile_half = None;
+        let encoded = encode(&base, &fields()).unwrap();
+        let mut prefix = Vec::new();
+        for text in [&base.header.namespace, &base.header.path] {
+            varint(&mut prefix, text.len() as u64);
+            prefix.extend_from_slice(text.as_bytes());
+        }
+        varint(&mut prefix, u64::from(base.header.source_length));
+        let identity_offset =
+            MANIFEST_START + 1 + Section::ALL.len() * SECTION_ENTRY + prefix.len();
+        assert_eq!(encoded[identity_offset], 0);
+
+        let with_identity = |byte: u8| {
+            let mut mutated = encoded.clone();
+            mutated[identity_offset] = byte;
+            seal(&mut mutated).unwrap();
+            read_manifest(&mutated, &DecodeLimits::default()).unwrap_err()
+        };
+
+        // Primary extension value 3 (bits 2..=3 == 0b11).
+        let err = with_identity(0b11 << 2);
+        assert!(
+            matches!(
+                err,
+                DecodeError::Tag {
+                    what: "source extension",
+                    tag: 3
+                }
+            ),
+            "{err:?}"
+        );
+        // Reserved identity bit 7 set.
+        let err = with_identity(0x80);
+        assert!(
+            matches!(
+                err,
+                DecodeError::Tag {
+                    what: "identity flags",
+                    tag: 0x80
+                }
+            ),
+            "{err:?}"
+        );
+        // Compile-half extension bits non-zero without bit 4 (has_compile_half).
+        for half_bits in 1u8..=3 {
+            let byte = half_bits << 5;
+            let err = with_identity(byte);
+            assert!(
+                matches!(
+                    err,
+                    DecodeError::Tag {
+                        what: "identity flags",
+                        tag
+                    } if tag == u64::from(byte)
+                ),
+                "half_bits={half_bits}: {err:?}"
+            );
+        }
+        // Compile-half extension value 3 with bit 4 set.
+        let err = with_identity((1 << 4) | (0b11 << 5));
+        assert!(
+            matches!(
+                err,
+                DecodeError::Tag {
+                    what: "compile-half extension",
+                    tag: 3
+                }
+            ),
+            "{err:?}"
         );
     }
 
@@ -4073,6 +4763,7 @@ mod tests {
                 span: (0, 0),
                 context: ExprContext::Value,
                 source: SourceRef::Own,
+                compile_half: false,
             })
             .collect();
         exprs.append(&mut artifact.ir.exprs);
@@ -4479,6 +5170,7 @@ mod tests {
                 span: (0, 0),
                 context: ExprContext::Value,
                 source: SourceRef::Own,
+                compile_half: false,
             });
         }
         artifact.header.root = ExprRef(start + 99);
@@ -4512,6 +5204,7 @@ mod tests {
                 span: (0, 0),
                 context: ExprContext::Value,
                 source: SourceRef::Own,
+                compile_half: false,
             });
         }
         bodies.placeholders.push((ExprRef(0), ExprRef(start + 99)));
@@ -4562,5 +5255,192 @@ mod tests {
             .unwrap_err();
             assert_eq!(error, DecodeError::Cancelled, "after {after} polls");
         }
+    }
+
+    #[test]
+    fn interner_matches_reference_encoding_byte_for_byte() {
+        #[derive(Default)]
+        struct RefInterner {
+            ids: std::collections::HashMap<Box<[u16]>, u32>,
+            order: Vec<Box<[u16]>>,
+        }
+        impl RefInterner {
+            fn units(&mut self, units: &[u16]) -> u32 {
+                if let Some(&id) = self.ids.get(units) {
+                    return id;
+                }
+                let id = self.order.len() as u32;
+                let text: Box<[u16]> = units.into();
+                self.ids.insert(text.clone(), id);
+                self.order.push(text);
+                id
+            }
+            fn str(&mut self, text: &str) -> u32 {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                self.units(&units)
+            }
+            fn encode(&self) -> Vec<u8> {
+                let units: usize = self.order.iter().map(|t| t.len()).sum();
+                let mut out = Vec::with_capacity(units * 2 + self.order.len() * 2 + 5);
+                varint(&mut out, self.order.len() as u64);
+                for text in &self.order {
+                    varint(&mut out, text.len() as u64);
+                    for unit in text.iter() {
+                        out.extend_from_slice(&unit.to_le_bytes());
+                    }
+                }
+                out
+            }
+        }
+
+        let mut fast = Interner::default();
+        let mut reference = RefInterner::default();
+
+        // Exercise empty, ASCII, non-ASCII BMP, supplementary plane, lone
+        // surrogates, cross-API duplicates (`str` vs `units`), and rehashing
+        // past several table doublings.
+        let fixed_strs = [
+            "",
+            "cljs.core",
+            "foo",
+            "cljs.core",
+            "app.ünï",
+            "emoji-\u{1F600}-tail",
+            "a",
+            "ab",
+            "abc",
+            "",
+        ];
+        for s in fixed_strs {
+            assert_eq!(fast.str(s), reference.str(s), "str {s:?}");
+        }
+        let fixed_units: &[&[u16]] = &[
+            &[],
+            &[b'f' as u16, b'o' as u16, b'o' as u16],
+            &[0xD800],
+            &[0xD800, 0x0041],
+            &[0xD83D, 0xDE00],
+            &"emoji-\u{1F600}-tail".encode_utf16().collect::<Vec<_>>(),
+            &[0xD800],
+        ];
+        for units in fixed_units {
+            assert_eq!(fast.units(units), reference.units(units), "units {units:?}");
+        }
+        for i in 0..600u32 {
+            let s = format!("sym_{}", i % 350);
+            assert_eq!(fast.str(&s), reference.str(&s));
+            if i % 7 == 0 {
+                let u: Vec<u16> = s.encode_utf16().collect();
+                assert_eq!(fast.units(&u), reference.units(&u));
+            }
+            if i % 19 == 0 {
+                let uni = format!("ns.λ_{}", i % 100);
+                assert_eq!(fast.str(&uni), reference.str(&uni));
+            }
+        }
+        assert_eq!(fast.encode(), reference.encode());
+
+        // Also confirm full artifact encoding round-trips deterministically
+        // and matches across repeated encodes.
+        let artifact = sample(0);
+        let f = fields();
+        let first = encode(&artifact, &f).unwrap();
+        let second = encode(&artifact, &f).unwrap();
+        assert_eq!(first, second);
+        let (_, round_tripped) = decode(&first, &DecodeLimits::default(), &|| false).unwrap();
+        assert_eq!(round_tripped, artifact);
+    }
+
+    #[test]
+    fn full_artifact_matches_pre_interner_encoding() {
+        // Fixed artifact mixing ASCII, non-ASCII BMP, supplementary-plane
+        // Unicode, lone surrogates, and repeated string references.
+        let mut artifact = sample(0);
+        artifact.ir.strings.push("app.ünï".encode_utf16().collect());
+        artifact
+            .ir
+            .strings
+            .push("emoji-\u{1F600}-tail".encode_utf16().collect());
+        artifact.ir.strings.push(vec![0xD800, b'x' as u16]);
+        artifact.ir.strings.push("app.ünï".encode_utf16().collect());
+        let f = fields();
+        let encoded = encode(&artifact, &f).unwrap();
+        let manifest = read_manifest(&encoded, &DecodeLimits::default()).unwrap();
+        let strings_bounds = manifest.sections[0];
+        assert_eq!(strings_bounds.section, Section::Strings);
+
+        // Decode the string table entries and re-encode them with the exact
+        // pre-optimization HashMap<Box<[u16]>, u32> Interner to verify
+        // Section::Strings and the sealed full artifact are byte-for-byte
+        // identical.
+        let start = strings_bounds.offset as usize;
+        let end = start + strings_bounds.length as usize;
+        let string_section = &encoded[start..end];
+        let mut input = Input {
+            bytes: string_section,
+            position: 0,
+            part: "strings",
+            limits: &DecodeLimits::default(),
+        };
+        let count = input.count().unwrap();
+        let mut ref_ids: std::collections::HashMap<Box<[u16]>, u32> = Default::default();
+        let mut ref_order: Vec<Box<[u16]>> = Vec::with_capacity(count);
+        for expected_id in 0..count as u32 {
+            let len = input.count().unwrap();
+            let raw = input.take(len * 2).unwrap();
+            let units: Box<[u16]> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            // Every string in the encoded table must be distinct and ordered by first use.
+            assert!(ref_ids.insert(units.clone(), expected_id).is_none());
+            ref_order.push(units);
+        }
+        assert_eq!(input.position, input.bytes.len());
+
+        let mut ref_section = Vec::new();
+        varint(&mut ref_section, ref_order.len() as u64);
+        for text in &ref_order {
+            varint(&mut ref_section, text.len() as u64);
+            for unit in text.iter() {
+                ref_section.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        assert_eq!(string_section, ref_section.as_slice());
+
+        // Rebuild the full artifact bytes with the reference string section and
+        // re-seal: the complete artifact digest must be bit-exact.
+        let mut rebuilt = encoded.clone();
+        rebuilt[start..end].copy_from_slice(&ref_section);
+        seal(&mut rebuilt).unwrap();
+        assert_eq!(digest(&encoded), digest(&rebuilt));
+        assert_eq!(encoded, rebuilt);
+    }
+
+    #[test]
+    fn decode_verified_matches_decode_and_enforces_depth_limit() {
+        let artifact = sample(0);
+        let f = fields();
+        let encoded = encode(&artifact, &f).unwrap();
+        let limits = DecodeLimits::default();
+        let strict = decode(&encoded, &limits, &|| false).unwrap();
+        let verified = decode_verified(&encoded, &limits, &|| false).unwrap();
+        assert_eq!(verified, strict);
+
+        let depth = artifact.validate_with_depth().unwrap();
+        assert_eq!(Ok(depth), artifact.ir_depth());
+        let tight = DecodeLimits {
+            max_ir_depth: depth.saturating_sub(1),
+            ..limits
+        };
+        assert!(matches!(
+            decode_verified(&encoded, &tight, &|| false),
+            Err(DecodeError::Limit {
+                what: "expression nesting",
+                ..
+            })
+        ));
     }
 }

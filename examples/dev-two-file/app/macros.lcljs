@@ -1,0 +1,8 @@
+(ns app.macros
+  "Runtime half of `app.macros`, written as `.lcljs` with reader conditionals.")
+
+(defn bracket
+  "Wrap `text` in brackets."
+  [text]
+  #?(:lcljs (str "[" text "]")
+     :cljs (str "(" text ")")))

@@ -3,19 +3,16 @@
 //! the whole configuration that every namespace depends on, and the coarse
 //! broad views, each recorded in the dependency manifest of every namespace
 //! whose compilation used it (docs/compiler.md, "Compile-time services:
-//! light.build"). This suite runs on the V8 build, QuickJS reference and,
-//! through `bbp_macros`, the Pants build.
+//! light.build").
 use crate::temp_dir::TempDir;
 use light_cljs::compiler::analyze_namespace_entry_with_dependencies;
 use light_cljs::dependency_manifest::{BroadView, DependencyManifest, ExternalInput, NamespaceId};
 use light_cljs::{BuildConfiguration, MacroHost, analyzer::AnalysisOptions};
-use std::{fs, process::Command};
+use std::fs;
 
 fn host() -> MacroHost {
     #[allow(unused_mut)]
     let mut host = MacroHost::new();
-    #[cfg(feature = "bbp-macros")]
-    host.use_native_macros();
     host
 }
 
@@ -58,9 +55,7 @@ fn configuration(entries: &[(&str, &str)]) -> BuildConfiguration {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", &format!("console.log({js});")])
-        .output()
+    let output = crate::node::eval(&format!("console.log({js});"))
         .expect("compiler integration requires Node");
     assert!(
         output.status.success(),

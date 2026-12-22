@@ -16,12 +16,12 @@ mod artifact_capture;
 pub mod artifact_codec;
 mod artifact_install;
 pub mod artifact_store;
-#[cfg(feature = "bbp-macros")]
-pub mod bbp_evaluator;
+pub(crate) mod assoc_in_fusion;
 mod build_services;
 pub mod cache_key;
 pub mod cache_policy;
 pub mod call_shapes;
+pub mod canonical_path;
 mod char_classes;
 pub mod chunks;
 mod compilation_session;
@@ -34,32 +34,37 @@ pub mod compiler_data;
 mod compiler_destructuring;
 mod compiler_libraries;
 pub mod compiler_names;
-#[cfg(feature = "goose-macros")]
-#[path = "goose/compiler_probe.rs"]
-pub mod compiler_probe;
 pub mod compiler_reader;
+pub(crate) mod cond_edit_fusion;
 pub mod config_file;
 pub mod core_operations;
 pub mod defines;
+pub mod dependency_graph;
 pub mod dependency_manifest;
+pub mod deps_tree;
 pub mod dev_build;
 pub mod dev_nrepl;
 pub mod dev_repl;
 pub mod dev_server;
 pub mod dev_session;
-pub mod effect_lanes;
-pub mod engine_census;
+pub mod edit_analysis;
+#[cfg(any(test, feature = "edit-analysis-accounting"))]
+pub mod edit_analysis_work;
+#[cfg(not(any(test, feature = "edit-analysis-accounting")))]
+pub(crate) mod edit_analysis_work;
 pub mod emitter;
 pub mod eval_session;
 pub mod evaluator;
 pub mod folding;
 pub mod generated_names;
-#[cfg(feature = "goose-macros")]
-pub mod goose_evaluator;
+pub mod git_resolver;
 pub mod inference;
 pub mod inlining;
+pub mod jar_extractor;
 mod js_syntax;
 mod layered;
+pub mod library_manifest;
+pub mod local_resolver;
 mod name_index;
 mod program_fragment;
 mod rta;
@@ -82,15 +87,23 @@ pub mod host_evaluator;
 mod literals;
 pub mod macro_host;
 pub mod manifest_prefix;
+pub mod maven_pom;
+pub mod maven_resolver;
+pub(crate) mod mixed_edit_fusion;
+pub mod module;
 pub mod namespace_artifact;
 pub mod parser;
 mod reader_literals;
 mod reader_registration;
+mod resolution_cache;
+pub mod runtime_key;
 pub mod runtime_manifest;
 pub mod runtime_slice;
+pub mod source_deps;
 pub mod source_map;
 pub mod source_provider;
 mod terse;
+pub mod test_runner;
 pub mod value_hash;
 
 pub use analyzer::{
@@ -101,7 +114,7 @@ pub use analyzer::{
 };
 pub use application::{
     ApplicationOptions, ApplicationStats, OptimizationLevel, PreparedApplication,
-    prepare_application, prepare_owned_application,
+    prepare_application, prepare_owned_application, prepare_owned_application_with_slots,
 };
 pub use build_services::BuildConfiguration;
 pub use chunks::{ChunkFile, ChunkedOutput, LoadableSite};

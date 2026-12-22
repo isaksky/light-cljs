@@ -1,7 +1,7 @@
 //! The session compiler as an action producer (docs/dev-workflow.md,
 //! "Actions" and "Phase 1"): a `DevSession` compiles forms, requires and
 //! loaded files into actions without a heap, and the units of those actions
-//! run in any heap: a fresh QuickJS evaluator here, and a Node process running
+//! run in any heap: a fresh V8 evaluator here, and a Node process running
 //! the Phase 0 dev build of examples/dev through its driver.
 use crate::dev_execution::run_dev;
 use crate::temp_dir::TempDir;
@@ -143,7 +143,7 @@ fn a_require_loads_each_namespace_once_in_dependency_order() {
     let engine = Evaluator::new(Default::default()).unwrap();
     let actions = dev.source(&input("(require 'b) b/z"));
     // The session analyzes in warning mode, which warns of single-segment
-    // namespaces, as `--compile --warnings` does.
+    // namespaces, as `compile --warnings` does.
     assert_eq!(
         shape(&actions),
         [
@@ -282,7 +282,7 @@ fn a_failing_form_after_a_successful_one_ends_with_its_error() {
     dev.set_warning_mode(false);
     let engine = Evaluator::new(Default::default()).unwrap();
     let actions = dev.source(&input("(def ok 1)\n(undeclared ok)\n(def never 2)"));
-    // Strict analysis warns of the undeclared Var, as `--compile` does,
+    // Strict analysis warns of the undeclared Var, as `compile --entry` does,
     // before it fails.
     assert_eq!(
         shape(&actions),
@@ -333,14 +333,13 @@ fn units_without_a_heap_reload_a_running_dev_build_in_node() {
     let out = dir.join("dev");
     let status = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             EXAMPLE,
         ])
-        .arg("--reloadable")
         .arg("--out-dir")
         .arg(&out)
         .status()
@@ -390,8 +389,29 @@ fn units_without_a_heap_reload_a_running_dev_build_in_node() {
             "invoke cljs.user"
         ]
     );
+    // The script names the dev build's globals and keyed names with the
+    // build's key (docs/value-layout.md, section 1): `compile --entry
+    // app.main` of no build of light-cljs.edn.
+    let key = light_cljs::dev_build::dev_key(None, "app.main").units();
+    let load_script = script(&actions);
+    let defines = load_script
+        .lines()
+        .filter(|line| line.starts_with("globalThis.__lightDev$LKEY.define("))
+        .collect::<Vec<_>>();
+    assert_eq!(defines.len(), 4, "{load_script}");
+    assert!(
+        defines
+            .iter()
+            .all(|line| line.ends_with(", [], ((__lightInteractiveRuntime) => {")),
+        "{defines:?}"
+    );
+    assert_eq!(
+        load_script.lines().filter(|line| *line == "}));").count(),
+        4,
+        "{load_script}"
+    );
     let file = dir.join("actions.js");
-    fs::write(&file, script(&actions)).unwrap();
+    fs::write(&file, key.apply(&load_script)).unwrap();
     assert_eq!(
         run_dev(&out, true, &[file]).unwrap(),
         r#"{"id":"program","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":"start\nclicks: [1]\nreloading\nprobe app.probe\nafter cljs.user\nrender: clicks: [2]\n"}"#
@@ -516,7 +536,7 @@ fn a_unit_that_throws_while_a_namespace_loads_stops_the_load_until_a_retry() {
     assert_eq!(printed(s, "[other/after (str *ns*)]"), "[2 \"app\"]");
 }
 
-/// A namespace whose `ns` form uses every clause `--compile` accepts: name
+/// A namespace whose `ns` form uses every clause `compile --entry` accepts: name
 /// metadata, a docstring, an attribute map, `:refer-clojure` with `:exclude`
 /// and `:rename`, `:require` with `:as`, `:refer`, `:rename`, `:as-alias`
 /// and package strings (with `:as`, `:refer`, `:rename`, `:default`, and one
@@ -546,7 +566,7 @@ const PACKAGES: &str = "globalThis.lightCljsPackages = {pkg: {tag: 'pkg', pkgFn:
                         default: () => 'dflt'}}";
 
 /// The units of an `ns` with every clause, compiled by a `DevSession`, print
-/// what `--compile` output of the same namespace prints, and so does an
+/// what `compile --entry` output of the same namespace prints, and so does an
 /// `EvalSession`; the only warning is the package that binds nothing.
 #[test]
 fn an_ns_form_with_every_clause_behaves_as_in_compile() {
@@ -612,7 +632,7 @@ const GOOG_HOST: &str = "globalThis.goog = {string: {format: (f, x) => f.replace
 
 /// A `goog.*` library that the source provider does not provide is a
 /// JavaScript host namespace in an `ns`, an `ns*` and a `require`, as in
-/// `--compile`: the session asks the provider for it once and loads
+/// `compile --entry`: the session asks the provider for it once and loads
 /// nothing, and the units read the host's functions through the alias, the
 /// renamed refer, a refer and the namespace's own name, as the compiled
 /// namespace does.
@@ -711,7 +731,7 @@ fn goog_source_resolution_preserves_request_metadata() {
 /// An `ns` form declares all of its namespace's requires, as upstream's
 /// does, so evaluating it again (a reloaded file whose `ns` changed) may
 /// point an alias at another namespace; its clauses are checked as
-/// `--compile` checks them, reader conditionals of a `.cljc` source
+/// `compile --entry` checks them, reader conditionals of a `.cljc` source
 /// selected, and a name need not be ASCII, as `in-ns` takes it.
 #[test]
 fn an_ns_form_replaces_its_namespace_requires() {
@@ -753,7 +773,7 @@ fn an_ns_form_replaces_its_namespace_requires() {
         (
             "(ns app.bad (:require-macros [app.one]))",
             ":require-macros is retired; import macros and functions with ordinary :require \
-             from .cljs/.cljc sources",
+             from .lcljs/.cljs/.cljc sources",
             (1, 13),
         ),
         (
@@ -1033,7 +1053,7 @@ fn units_carry_source_maps_of_their_forms() {
 }
 
 /// The name metadata, docstring and attribute map of an `ns` form reach the
-/// macro environment, as under `--compile`
+/// macro environment, as under `compile --entry`
 /// (`namespace_metadata_and_docstrings_reach_the_macro_environment_and_refresh_on_reuse`
 /// in tests/compiler/macros.rs), and an `ns` form without them forgets them;
 /// metadata on the `ns` form itself is not a clause.
@@ -1108,7 +1128,7 @@ fn supplied_ns_forms_use_their_data() {
 }
 
 /// Warning mode applies to `ns*` as to `ns`: `[lib :as js]` is the warning
-/// `--compile --warnings` gives, where strict analysis rejects it.
+/// `compile --warnings` gives, where strict analysis rejects it.
 #[test]
 fn nsstar_honors_warning_mode_for_a_reserved_alias() {
     let dev = dev_session(&[], Rc::default());
@@ -1477,4 +1497,451 @@ fn defining_ahead_keeps_macro_generations_expansions_and_reads_in_order() {
             "{warning_mode}"
         );
     }
+}
+
+/// REPL `:reload` and `:reload-all` unbind Vars deleted or renamed in a source
+/// file (including when all defs are deleted), emit `undeclared-var` again,
+/// roll back on compile error, and keep Vars defined only at the REPL.
+#[test]
+fn require_reload_unbinds_deleted_vars_and_keeps_repl_defined_vars() {
+    let files = Rc::new(RefCell::new(vec![
+        (
+            "app.dep".to_owned(),
+            "(ns app.dep)\n(defn dep-old [] \"d1\")\n(defn dep-keep [] \"dk\")\n".to_owned(),
+        ),
+        (
+            "app.lib".to_owned(),
+            "(ns app.lib (:require [app.dep :as dep]))\n\
+             (defn old-fn [] \"old\")\n\
+             (defn rename-me [] \"before\")\n\
+             (defn keep-fn [] (dep/dep-keep))\n\
+             (defonce sticky (atom 1))\n"
+                .to_owned(),
+        ),
+    ]));
+    let provider_files = files.clone();
+    let warnings = Rc::new(RefCell::new(Vec::new()));
+    let received = warnings.clone();
+    let options = EvalOptions {
+        warning_mode: true,
+        warnings: Some(Rc::new(move |warning| {
+            received.borrow_mut().push(warning.to_string());
+            Ok(())
+        })),
+        source_provider: Some(Rc::new(move |request: &LoadRequest| {
+            let name = String::from_utf16_lossy(request.namespace.name());
+            Ok(provider_files
+                .borrow()
+                .iter()
+                .find(|(ns, _)| *ns == name)
+                .map(|(_, text)| SourceInput::new(format!("{name}.cljs"), text.clone())))
+        })),
+        ..Default::default()
+    };
+    let mut session = EvalSession::new(options.clone()).unwrap();
+    let eval_print = |session: &mut EvalSession, code: &str| {
+        let value = session.eval_source(&input(code)).unwrap().value;
+        session.print(value).unwrap()
+    };
+
+    // Initial load and a caller that closes over `app.lib/old-fn`.
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "(require '[app.lib :as lib] '[app.dep :as dep])\n\
+             (defn call-old [] (lib/old-fn))\n\
+             [(call-old) (lib/rename-me) (lib/keep-fn) @lib/sticky (dep/dep-old)]"
+        ),
+        r#"["old" "before" "dk" 1 "d1"]"#
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+
+    // Define a Var at the REPL inside `app.lib` (not in `app.lib.cljs`).
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "(in-ns 'app.lib) (def repl-only 42) (defn repl-fn [] (+ repl-only 1)) (in-ns 'cljs.user) (app.lib/repl-fn)"
+        ),
+        "43"
+    );
+
+    // Delete `old-fn`, rename `rename-me` -> `new-name`, keep `keep-fn` and `sticky`.
+    files.borrow_mut()[1].1 = "(ns app.lib (:require [app.dep :as dep]))\n\
+        (defn new-name [] \"after\")\n\
+        (defn keep-fn [] (dep/dep-keep))\n\
+        (defonce sticky (atom 999))\n"
+        .to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload)"),
+        "nil"
+    );
+
+    // Existing caller fails with the exact same error as calling an undefined
+    // Var on a fresh start.
+    let err_after_reload = session.eval_string("(call-old)").unwrap_err().message;
+    let mut fresh = EvalSession::new(EvalOptions {
+        warning_mode: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let err_fresh = fresh.eval_string("(never-defined-fn)").unwrap_err().message;
+    assert_eq!(err_after_reload, err_fresh);
+
+    // `exists?`, renamed Var, `defonce`, and REPL-only Var all behave as expected.
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.lib/old-fn) (exists? app.lib/rename-me) (exists? app.lib/new-name) \
+              (app.lib/new-name) @app.lib/sticky app.lib/repl-only (app.lib/repl-fn)]"
+        ),
+        r#"[false false true "after" 1 42 43]"#
+    );
+    // Calling the deleted Var directly now emits `undeclared-var`.
+    warnings.borrow_mut().clear();
+    assert!(session.eval_string("(app.lib/old-fn)").is_err());
+    assert!(
+        warnings
+            .borrow()
+            .iter()
+            .any(|w| w.contains("Use of undeclared Var app.lib/old-fn [undeclared-var]")),
+        "{:#?}",
+        warnings.borrow()
+    );
+
+    // Failed reload rolls back and keeps `app.lib/new-name` and `app.lib/keep-fn`.
+    files.borrow_mut()[1].1 = "(ns app.lib)\n(defn broken [\n".to_owned();
+    assert!(
+        session
+            .eval_string("(require '[app.lib :as lib] :reload)")
+            .is_err()
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(&mut session, "[(app.lib/new-name) app.lib/repl-only]"),
+        r#"["after" 42]"#
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+
+    // Delete ALL defs from `app.lib` (only `(ns app.lib)` left) and `:reload`:
+    // file Vars are gone, REPL-only Var is still kept!
+    files.borrow_mut()[1].1 = "(ns app.lib (:require [app.dep :as dep]))\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.lib/new-name) (exists? app.lib/keep-fn) app.lib/repl-only]"
+        ),
+        "[false false 42]"
+    );
+
+    // `:reload-all` unbinds Vars deleted from transitive dependency `app.dep`.
+    files.borrow_mut()[0].1 = "(ns app.dep)\n(defn dep-keep [] \"dk2\")\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload-all)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.dep/dep-old) (app.dep/dep-keep)]"
+        ),
+        r#"[false "dk2"]"#
+    );
+
+    // Re-adding a previously deleted Var works cleanly with no stale warning.
+    files.borrow_mut()[1].1 = "(ns app.lib)\n(defn old-fn [] \"back\")\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.lib :as lib] :reload)"),
+        "nil"
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(&mut session, "[(app.lib/old-fn) app.lib/repl-only]"),
+        r#"["back" 42]"#
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+}
+
+/// Mid-file analysis and runtime errors during `:reload` must never leave the
+/// compiler's Var/arity state disagreeing with the running heap, and
+/// `:reload-all` must traverse nested requires (`top` -> `mid` -> `leaf`).
+#[test]
+fn require_reload_mid_file_errors_and_nested_reload_all() {
+    let files = Rc::new(RefCell::new(vec![
+        (
+            "app.leaf".to_owned(),
+            "(ns app.leaf)\n(defn leaf-gone [] :lg)\n(defn leaf-keep [] :lk)\n".to_owned(),
+        ),
+        (
+            "app.mid".to_owned(),
+            "(ns app.mid (:require [app.leaf :as leaf]))\n(defn mid-gone [] (leaf/leaf-gone))\n(defn mid-keep [] (leaf/leaf-keep))\n".to_owned(),
+        ),
+        (
+            "app.top".to_owned(),
+            "(ns app.top (:require [app.mid :as mid]))\n\
+             (defmacro before-m [] :old-before-m)\n\
+             (defmacro after-m [] :old-after-m)\n\
+             (defmacro deleted-m [] :old-deleted-m)\n\
+             (defn f [x] (+ x 1))\n\
+             (defn kept [] (mid/mid-keep))\n"
+                .to_owned(),
+        ),
+    ]));
+    let provider_files = files.clone();
+    let warnings = Rc::new(RefCell::new(Vec::<String>::new()));
+    let capture = warnings.clone();
+    let mut session = EvalSession::new(EvalOptions {
+        warning_mode: true,
+        warnings: Some(Rc::new(move |w| {
+            capture.borrow_mut().push(w.message.clone());
+            Ok(())
+        })),
+        source_provider: Some(Rc::new(move |request: &LoadRequest| {
+            let name = String::from_utf16_lossy(request.namespace.name());
+            Ok(provider_files
+                .borrow()
+                .iter()
+                .find(|(ns, _)| *ns == name)
+                .map(|(_, src)| SourceInput::new(format!("{name}.cljs"), src.clone())))
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    fn eval_print(session: &mut EvalSession, code: &str) -> String {
+        let value = session.eval_string(code).unwrap().value;
+        session.print(value).unwrap()
+    }
+
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.top :as top])"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(&mut session, "[(top/f 10) (top/kept)]"),
+        "[11 :lk]"
+    );
+
+    // 1. Mid-file ANALYSIS error after `(defn f [x y] ...)` and `(def partial-new 99)`
+    //    have already been analyzed: neither compiler nor runtime should apply
+    //    the partial reload, so 1-arg `f` still runs with no arity warning and
+    //    `partial-new` does not exist.
+    files.borrow_mut()[2].1 = "(ns app.top (:require [app.mid :as mid]))\n\
+         (defn f [x y] (+ x y))\n\
+         (def partial-new 99)\n\
+         (defn broken [x] (recur))\n"
+        .to_owned();
+    assert!(
+        session
+            .eval_string("(require '[app.top :as top] :reload)")
+            .is_err()
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(&mut session, "[(top/f 10) (top/kept)]"),
+        "[11 :lk]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    warnings.borrow_mut().clear();
+    let _ = session.eval_string("(top/f 10 20)");
+    assert!(
+        warnings.borrow().iter().any(|w| w.contains("[fn-arity]")),
+        "compiler must keep restored 1-arg arity after failed reload: {:#?}",
+        warnings.borrow()
+    );
+    assert_eq!(
+        eval_print(&mut session, "(exists? app.top/partial-new)"),
+        "false"
+    );
+    warnings.borrow_mut().clear();
+    let _ = session.eval_string("app.top/partial-new");
+    assert!(
+        warnings
+            .borrow()
+            .iter()
+            .any(|w| w.contains("Use of undeclared Var app.top/partial-new [undeclared-var]")),
+        "{:#?}",
+        warnings.borrow()
+    );
+
+    // 2. Mid-file RUNTIME error after `before-m`, `(defn f [x y] ...)` and `(def ran-new 20)`
+    //    already executed in V8 before `(throw ...)`, while `after-m`, `new-after-m`,
+    //    and `(def after-boom 30)` never ran: compiler must agree with V8 for
+    //    both Vars and macros (`before-m` is new, `after-m` and `deleted-m` keep
+    //    their old definitions, `new-after-m` is discarded).
+    files.borrow_mut()[2].1 = "(ns app.top (:require [app.mid :as mid]))\n\
+         (defmacro before-m [] :new-before-m)\n\
+         (defn f [x y] (+ x y))\n\
+         (def ran-new 20)\n\
+         (throw (ex-info \"boom\" {}))\n\
+         (defmacro after-m [] :new-after-m)\n\
+         (defmacro new-after-m [] :never-ran)\n\
+         (def after-boom 30)\n"
+        .to_owned();
+    assert!(
+        session
+            .eval_string("(require '[app.top :as top] :reload)")
+            .is_err()
+    );
+    warnings.borrow_mut().clear();
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(top/f 3 4) app.top/ran-new (top/kept) (top/before-m) (top/after-m) (top/deleted-m)]"
+        ),
+        "[7 20 :lk :new-before-m :old-after-m :old-deleted-m]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    warnings.borrow_mut().clear();
+    assert!(session.eval_string("(top/new-after-m)").is_err());
+    assert!(
+        warnings
+            .borrow()
+            .iter()
+            .any(|w| w.contains("Use of undeclared Var app.top/new-after-m [undeclared-var]")),
+        "macro defined after runtime throw must be discarded: {:#?}",
+        warnings.borrow()
+    );
+    warnings.borrow_mut().clear();
+    let _ = session.eval_string("(top/f 10)");
+    assert!(
+        warnings.borrow().iter().any(|w| w.contains("[fn-arity]")),
+        "compiler must keep executed 2-arg arity after mid-file runtime throw: {:#?}",
+        warnings.borrow()
+    );
+    assert_eq!(
+        eval_print(&mut session, "(exists? app.top/after-boom)"),
+        "false"
+    );
+
+    // 3. `:reload-all` through a nested require chain (`app.top` -> `app.mid` -> `app.leaf`)
+    //    unbinds deleted Vars in both `app.leaf` and `app.mid` (and `ran-new` in `app.top`).
+    files.borrow_mut()[0].1 = "(ns app.leaf)\n(defn leaf-keep [] :lk2)\n".to_owned();
+    files.borrow_mut()[1].1 =
+        "(ns app.mid (:require [app.leaf :as leaf]))\n(defn mid-keep [] (leaf/leaf-keep))\n"
+            .to_owned();
+    files.borrow_mut()[2].1 =
+        "(ns app.top (:require [app.mid :as mid]))\n(defn kept [] (mid/mid-keep))\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[app.top :as top] :reload-all)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(exists? app.leaf/leaf-gone) (exists? app.mid/mid-gone) (exists? app.top/ran-new) (top/kept)]"
+        ),
+        "[false false false :lk2]"
+    );
+}
+
+#[test]
+fn exists_before_defrecord_resolves_and_unbinds_on_reload() {
+    let source = Rc::new(RefCell::new(
+        "(ns demo.core)\n\
+         (def before (array))\n\
+         (.push before (exists? demo.core/->Foo))\n\
+         (.push before (exists? demo.core/map->Foo))\n\
+         (defrecord Foo [x])\n\
+         (def made (->Foo 1))\n\
+         (def made-map (map->Foo {:x 2}))\n"
+            .to_owned(),
+    ));
+    let warnings = Rc::new(RefCell::new(Vec::<String>::new()));
+    let provider_source = Rc::clone(&source);
+    let warning_sink = Rc::clone(&warnings);
+    let mut session = EvalSession::new(EvalOptions {
+        warning_mode: true,
+        warnings: Some(Rc::new(move |warning| {
+            warning_sink.borrow_mut().push(warning.message.clone());
+            Ok(())
+        })),
+        source_provider: Some(Rc::new(move |request: &LoadRequest| {
+            let name = String::from_utf16_lossy(request.namespace.name());
+            if name == "demo.core" {
+                Ok(Some(SourceInput::new(
+                    "demo/core.cljs",
+                    provider_source.borrow().clone(),
+                )))
+            } else {
+                Ok(None)
+            }
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    fn eval_print(session: &mut EvalSession, code: &str) -> String {
+        let value = session.eval_string(code).unwrap().value;
+        session.print(value).unwrap()
+    }
+
+    assert_eq!(
+        eval_print(&mut session, "(require '[demo.core :as d])"),
+        "nil"
+    );
+    // `exists?` probes suppress `undeclared-var`, and the later `(->Foo 1)`
+    // and `(map->Foo {:x 2})` calls resolve cleanly without warnings.
+    assert!(
+        warnings.borrow().is_empty(),
+        "expected no warnings on pre-defrecord exists? probes or factory calls: {:#?}",
+        warnings.borrow()
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(vec d/before) (exists? demo.core/->Foo) (exists? demo.core/map->Foo) (instance? d/Foo d/made) (:x d/made) (instance? d/Foo d/made-map) (:x d/made-map) (:x (d/->Foo 3)) (:x (d/map->Foo {:x 4}))]"
+        ),
+        "[[false false] true true true 1 true 2 3 4]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+
+    // Reloading without `defrecord Foo` must unbind `->Foo` and `map->Foo`.
+    // Probing the unbound names with `exists?` stays quiet, while calling one
+    // directly still warns `undeclared-var` and fails.
+    *source.borrow_mut() = "(ns demo.core)\n(def kept :ok)\n".to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[demo.core :as d] :reload)"),
+        "nil"
+    );
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[d/kept (exists? demo.core/->Foo) (exists? demo.core/map->Foo)]"
+        ),
+        "[:ok false false]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    assert!(session.eval_string("(d/->Foo 1)").is_err());
+    assert_eq!(
+        *warnings.borrow(),
+        ["Use of undeclared Var demo.core/->Foo [undeclared-var]"]
+    );
+    warnings.borrow_mut().clear();
+
+    // Reloading with `exists?` before `defrecord Foo` again must rebind cleanly
+    // with no warnings.
+    *source.borrow_mut() = "(ns demo.core)\n\
+         (def before (array))\n\
+         (.push before (exists? demo.core/->Foo))\n\
+         (.push before (exists? demo.core/map->Foo))\n\
+         (defrecord Foo [x])\n\
+         (def made (->Foo 9))\n\
+         (def made-map (map->Foo {:x 10}))\n"
+        .to_owned();
+    assert_eq!(
+        eval_print(&mut session, "(require '[demo.core :as d] :reload)"),
+        "nil"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
+    assert_eq!(
+        eval_print(
+            &mut session,
+            "[(vec d/before) (instance? d/Foo d/made) (:x d/made) (instance? d/Foo d/made-map) (:x d/made-map)]"
+        ),
+        "[[false false] true 9 true 10]"
+    );
+    assert!(warnings.borrow().is_empty(), "{:#?}", warnings.borrow());
 }

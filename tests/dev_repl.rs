@@ -1,15 +1,14 @@
-//! `--repl --connect` (docs/dev-workflow.md, "The connected REPL" and
-//! "Phase 4: connected REPL and nREPL"), run as subprocesses: a `--watch
+//! `cljs-repl --connect` (docs/dev-workflow.md, "The connected REPL" and
+//! "Phase 4: connected REPL and nREPL"), run as subprocesses: a `watch
 //! --serve 0` process on a copy of examples/dev bound to 127.0.0.1, Node
 //! runtimes (the Phase 0 driver, tests/support/dev_execution.mjs, with
 //! `--connect`), and the terminal client reading forms from its stdin. The
 //! server compiles each form with the watch's session and runs it in a
 //! runtime, which prints the value.
 
-// The Pants build compiles out the tests that need QuickJS, which leaves
-// some of their helpers and imports unused there.
+// Some helpers and imports are used only by tests that require V8.
 #![cfg_attr(
-    not(feature = "quickjs"),
+    not(light_v8),
     allow(unused_imports, unused_variables, unused_mut, unused_macros, dead_code)
 )]
 
@@ -89,14 +88,14 @@ impl Drop for Process {
     }
 }
 
-/// A `--watch --serve 0` process on a copy of examples/dev.
+/// A `watch --serve 0` process on a copy of examples/dev.
 struct Watch {
     dir: TempDir,
     process: Process,
     lines: Receiver<String>,
     /// `127.0.0.1:PORT`.
     address: String,
-    /// The further `--watch` options it runs with.
+    /// The further `watch` options it runs with.
     args: Vec<String>,
 }
 
@@ -133,8 +132,9 @@ impl Watch {
     /// Watch `dir`'s `src` into its `dev` and serve it on `port`: the
     /// process, its stderr lines after the build, and its address.
     fn spawn(dir: &Path, port: &str, args: &[String]) -> (Process, Receiver<String>, String) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--watch", "--entry", "app.main", "--source-root"])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        let mut child = command
+            .args(["watch", "--entry", "app.main", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -148,14 +148,14 @@ impl Watch {
             .unwrap();
         let lines = lines(child.stderr.take().unwrap());
         let process = Process(child);
-        let (_, serving) = until(&lines, "light-cljs: serving ", "--watch");
+        let (_, serving) = until(&lines, "light-cljs: serving ", "watch");
         let address = serving
             .rsplit_once(" at http://")
             .and_then(|(_, url)| url.strip_suffix('/'))
             .unwrap_or_else(|| panic!("no address in {serving:?}"))
             .to_owned();
         assert!(address.starts_with("127.0.0.1:"), "{serving}");
-        until(&lines, "light-cljs: built ", "--watch");
+        until(&lines, "light-cljs: built ", "watch");
         (process, lines, address)
     }
 
@@ -176,7 +176,7 @@ impl Watch {
         let temporary = path.with_file_name(".saving");
         fs::write(&temporary, text).unwrap();
         fs::rename(&temporary, &path).unwrap();
-        until(&self.lines, "light-cljs: recompiled ", "--watch")
+        until(&self.lines, "light-cljs: recompiled ", "watch")
     }
 
     /// Append `text` to the source file `file` and save it; the line the
@@ -227,7 +227,7 @@ impl Watch {
 
 /// A terminal client connected to the server at `address`, with `flags`.
 fn connect(address: &str, flags: &[&str]) -> Repl {
-    let mut args = vec!["--repl", "--connect", address];
+    let mut args = vec!["cljs-repl", "--connect", address];
     args.extend(flags);
     client(&args, |_| {})
 }
@@ -274,7 +274,7 @@ struct Runtime {
     _lines: Receiver<String>,
 }
 
-/// A `--repl --connect` client.
+/// A `cljs-repl` client.
 struct Repl {
     _process: Process,
     stdin: ChildStdin,
@@ -315,8 +315,7 @@ impl Repl {
     }
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// `(+ 1 2)` goes from the terminal to the server, which compiles it, to the
 /// runtime, which runs and prints it, and back; the runtime keeps `*1`,
 /// `*2`, `*3` and the application's state; a value that is not finite data
@@ -353,6 +352,15 @@ fn a_form_round_trips_through_a_node_runtime() {
     );
     assert_eq!(repl.value("(str *ns*)"), "\"app.main\"");
     assert_eq!(repl.eval("(def x 5) (inc x)"), ["5", "6"]);
+    // A form's keyed names have the key the page's runtime loaded with
+    // (docs/value-layout.md, section 1).
+    assert_eq!(
+        repl.value(
+            "(let [o (js-obj)] (set! (.-cljs$core$ICounted$ o) true) \
+             (set! (.-cljs$core$ICounted$_count$arity$1 o) (fn [_] 4)) (count o))"
+        ),
+        "4"
+    );
     // Data comes back as text alone; anything else with a reference.
     assert_eq!(
         repl.value("[1 :a \"b\" {:c #{2}} nil]"),
@@ -399,8 +407,7 @@ fn a_form_round_trips_through_a_node_runtime() {
     assert_eq!(short.value("*2"), "nil");
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A watch started warm from `--cache-dir` compiles REPL forms in an
 /// installed namespace as a cold one does: with the aliases, refers and
 /// records the namespace's `ns` form and definitions gave it, the macro it
@@ -451,8 +458,7 @@ fn repl_forms_compile_in_installed_namespaces() {
     assert_eq!(printed[0], printed[1]);
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A cached namespace whose file adds requires after its `ns` form, with
 /// `ns*` and a top-level `require`, keeps their aliases in a warm-started
 /// watch's session, as a cold one has them.
@@ -493,8 +499,7 @@ fn repl_forms_keep_the_later_directives_of_installed_namespaces() {
     assert_eq!(printed[0], printed[1]);
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A definition made at the REPL is seen by a namespace a save reloads, and
 /// a definition the reload makes is seen at the REPL: they share the
 /// watch's program and the runtime's registry.
@@ -525,8 +530,7 @@ fn definitions_cross_between_the_repl_and_reloads() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// An error thrown in the runtime comes back with its stack mapped to the
 /// sources, of the REPL form and of a reloaded namespace, and is `*e` there;
 /// an analysis error comes from the server, located, and runs nothing.
@@ -547,7 +551,9 @@ fn errors_come_back_located() {
     let source = watch.dir.join("src/app/view.cljs");
     let frame = format!(
         "{}:{}:",
-        fs::canonicalize(&source).unwrap().display(),
+        light_cljs::canonical_path::canonicalize(&source)
+            .unwrap()
+            .display(),
         line + 1
     );
     assert!(error[1].contains(&frame), "{frame} in {error:#?}");
@@ -585,8 +591,7 @@ fn errors_come_back_located() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// Forms go to the most recently connected runtime unless
 /// `light.dev/select!` chose another; a save's load and what a REPL form
 /// loads reach every runtime; each REPL connection has its own namespace.
@@ -676,8 +681,7 @@ fn two_runtimes_and_selection() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A session that closes takes its history out of the runtimes, and a
 /// session belongs to one server: after a restart, a client of the old
 /// server opens a new session rather than take another's, and a new session
@@ -717,8 +721,7 @@ fn sessions_belong_to_one_server() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A page cannot use the REPL endpoint: a request with an `Origin`, or
 /// without a JSON content type, which a page could send to another site, is
 /// refused.
@@ -755,7 +758,7 @@ fn pages_cannot_evaluate() {
 
 /// `light-cljs watch features` on a temporary copy of examples/features
 /// (docs/build-configuration.md, "Several builds in one process"): a
-/// `--repl --connect` session starts bound to `:features`, in its entry,
+/// `cljs-repl --connect` session starts bound to `:features`, in its entry,
 /// `(light.dev/repl :features)` binds it there again, and an id the watch
 /// does not run, or an argument that is not one keyword, is an exact error
 /// that leaves the session as it was. A runtime of the build is listed with
@@ -818,9 +821,8 @@ fn watch_features_binds_its_sessions_with_light_dev_repl() {
     assert_eq!(repl.value("(str *ns*)"), "\"app.main\"");
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
-/// A flag-only `--watch` runs one unnamed build: `(light.dev/repl ...)` is
+#[cfg(light_v8)]
+/// A flag-only `watch` runs one unnamed build: `(light.dev/repl ...)` is
 /// an exact error saying so, and `light.dev/runtimes` names no build.
 #[test]
 fn a_flag_only_watch_runs_no_named_builds() {
@@ -854,10 +856,9 @@ const MULTI: &str = concat!(
     "/tests/fixtures/build-configuration/multi"
 );
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// `light-cljs watch app worker` on a temporary copy of the multi fixture:
-/// a `--repl --connect` session evaluates in the app's runtime, then after
+/// a `cljs-repl app --connect` session evaluates in the app's runtime, then after
 /// `(light.dev/repl :worker)` in the worker's, in its entry namespace, then
 /// back in the app's, with a form after the command in the same input,
 /// each reading a Var only its build defines and its runtime's process ID.
@@ -883,7 +884,7 @@ fn connected_repl_switches_between_app_and_worker() {
     };
     let (app, worker) = (runtime("app"), runtime("worker"));
     let (app_pid, worker_pid) = (app.child.id(), worker.child.id());
-    let mut repl = connect(&address, &[]);
+    let mut repl = connect(&address, &["app"]);
     assert_eq!(
         repl.value("[app.build-info/built-by (.-pid js/process)]"),
         format!("[\"light-cljs\" {app_pid}]")
@@ -937,8 +938,7 @@ fn run_in(
     )
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// `light-cljs cljs-repl worker` (docs/build-configuration.md, "Commands")
 /// against a running `watch app worker` of a temporary copy of the multi
 /// fixture: it finds the watch by `.light-cljs/http.port`, and its session
@@ -1079,8 +1079,7 @@ fn cljs_repl_reads_the_cache_root_and_takes_the_print_flags() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A `cljs-repl` session the server forgot, because the watch was started
 /// again on its port, is opened again bound to the same build: the next
 /// form runs in the new watch's worker.
@@ -1181,9 +1180,9 @@ fn cljs_repl_errors() {
             "light-cljs cljs-repl features features: takes one build id, the build the session is bound to; (light.dev/repl :ID) binds it to another\n".to_owned(),
         ),
         (
-            &["cljs-repl", "features", "--engine", "quickjs"],
+            &["cljs-repl", "features", "--engine", "v8"],
             None,
-            "light-cljs cljs-repl features: --engine is not a flag of cljs-repl, which connects to a running watch; it takes --print-length and --print-level\n".to_owned(),
+            "light-cljs cljs-repl features: --engine is not a flag of cljs-repl, which connects to a running watch; it takes --connect, --print-length and --print-level\n".to_owned(),
         ),
         (
             &["cljs-repl", "features", "--print-level", "x"],
@@ -1206,4 +1205,985 @@ fn cljs_repl_errors() {
         );
         assert_eq!(file_watch::tree(&project), before, "{args:?}");
     }
+}
+
+#[cfg(light_v8)]
+/// In a watch's REPL, a `clojure.X` require that no source provides loads
+/// `cljs.X`, a source root's or a bundled library's, which both qualifiers
+/// name, as `compile --entry` resolves it.
+#[test]
+fn repl_requires_fall_back_from_clojure_to_cljs_namespaces() {
+    let watch = Watch::start("dev-repl-clojure-fallback");
+    fs::create_dir_all(watch.dir.join("src/cljs")).unwrap();
+    fs::write(
+        watch.dir.join("src/cljs/foo.cljs"),
+        "(ns cljs.foo) (def v 41)",
+    )
+    .unwrap();
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+    assert_eq!(
+        repl.value("(require '[clojure.reader :as r] '[clojure.foo :refer [v]])"),
+        "nil"
+    );
+    assert_eq!(
+        repl.value("[(r/read-string \"{:a 1}\") (clojure.reader/read-string \"2\") (cljs.reader/read-string \"3\") v clojure.foo/v cljs.foo/v]"),
+        "[{:a 1} 2 3 41 41 41]"
+    );
+    // A `clojure.reader` source that appears later wins from then on.
+    fs::create_dir_all(watch.dir.join("src/clojure")).unwrap();
+    fs::write(
+        watch.dir.join("src/clojure/reader.cljs"),
+        "(ns clojure.reader) (defn read-string [s] (str \"own \" s))",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[clojure.reader :as own])"), "nil");
+    assert_eq!(
+        repl.value("[(own/read-string \"1\") (clojure.reader/read-string \"2\") (cljs.reader/read-string \"3\")]"),
+        "[\"own 1\" \"own 2\" 3]"
+    );
+}
+
+#[cfg(light_v8)]
+/// In a watch's REPL, `clojure.test` and `cljs.test` both load the bundled
+/// library, whose assertions and tests run in the connected runtime.
+#[test]
+fn repl_defines_and_runs_cljs_tests() {
+    let watch = Watch::start("dev-repl-cljs-test");
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+    assert_eq!(
+        repl.value("(require '[clojure.test :as t :refer [deftest is]] '[cljs.test :as ct])"),
+        "nil"
+    );
+    assert_eq!(
+        repl.value("(do (deftest sums (is (= 4 (+ 2 2))) (is (= 5 (+ 2 2)))) :defined)"),
+        ":defined"
+    );
+    assert_eq!(
+        repl.value(
+            "[(is (= 1 1)) (ct/is (thrown? :default (throw :x))) (some? (:test (meta #'sums)))]"
+        ),
+        "[true :x true]"
+    );
+    assert_eq!(
+        repl.value(
+            "(binding [*print-fn* (fn [& _])] (t/clear-env!) (t/test-var #'sums) (:report-counters (t/get-and-clear-env!)))"
+        ),
+        "{:test 1, :pass 1, :fail 1, :error 0}"
+    );
+}
+
+#[cfg(light_v8)]
+/// In a watch's REPL, `clojure.pprint` and `cljs.pprint` both load the bundled
+/// library, `cl-format` runs in the connected runtime, and `(pp)` pretty-prints
+/// `*1`.
+#[test]
+fn repl_requires_cljs_pprint_and_pp_prints_star_1() {
+    let watch = Watch::start("dev-repl-cljs-pprint");
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+    assert_eq!(
+        repl.value(
+            "(require '[clojure.pprint :as pp :refer [pp cl-format]] '[cljs.pprint :as cp])"
+        ),
+        "nil"
+    );
+    assert_eq!(
+        repl.value("[(cl-format nil \"~a is ~:r\" \"Bob\" 3) (cp/cl-format nil \"~@r\" 14)]"),
+        "[\"Bob is third\" \"XIV\"]"
+    );
+    assert_eq!(
+        repl.value("(sorted-map :alpha [1 2 3] :beta [4 5 6])"),
+        "{:alpha [1 2 3], :beta [4 5 6]}"
+    );
+    assert_eq!(
+        repl.value("(with-out-str (binding [pp/*print-right-margin* 20] (pp)))"),
+        "\"{:alpha [1 2 3],\\n :beta [4 5 6]}\\n\""
+    );
+}
+
+#[cfg(light_v8)]
+/// A flag-defined `watch` started on a port (no `light-cljs.edn`) can be
+/// reached with `cljs-repl --connect 127.0.0.1:PORT` and evaluates forms in
+/// its runtime, accepting `--print-length` and `--print-level`. Passing a
+/// build id against an unnamed watch reports that the watch runs no named
+/// builds.
+#[test]
+fn cljs_repl_connect_reaches_flag_defined_watch() {
+    let dir = TempDir::new("dev-repl-connect-flag-watch");
+    fs::create_dir_all(dir.join("src/app")).unwrap();
+    fs::write(
+        dir.join("src/app/main.cljs"),
+        "(ns app.main)\n(defn greet [] \"from-flag-watch\")\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["watch", "--entry", "app.main", "--source-paths"])
+        .arg(dir.join("src"))
+        .arg("--out-dir")
+        .arg(dir.join("dev"))
+        .args(["--poll-ms", "20", "--serve", "0", "--no-cache"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let watch_lines = lines(child.stderr.take().unwrap());
+    let _watch = Process(child);
+    let (_, serving) = until(&watch_lines, "light-cljs: serving ", "watch");
+    let address = serving
+        .rsplit_once(" at http://")
+        .and_then(|(_, url)| url.strip_suffix('/'))
+        .unwrap_or_else(|| panic!("no address in {serving:?}"))
+        .to_owned();
+    assert!(address.starts_with("127.0.0.1:"), "{serving}");
+    until(&watch_lines, "light-cljs: built ", "watch");
+
+    let mut runtime = file_watch::node_runtime(
+        &dir.join("dev"),
+        &format!("http://{address}/events"),
+        1_000_000,
+    );
+    runtime.until("message hello ");
+
+    assert_eq!(
+        run_in(
+            &dir,
+            &[
+                "cljs-repl",
+                "--connect",
+                &address,
+                "--print-length",
+                "2",
+                "--print-level",
+                "2",
+            ],
+            None,
+            "(+ 1 2)\n(greet)\n(vec (range 5))\n",
+        ),
+        (
+            Some(0),
+            "3\n\"from-flag-watch\"\n[0 1 ...]\n".to_owned(),
+            ";; ref 1\n".to_owned(),
+        )
+    );
+    assert_eq!(
+        run_in(
+            &dir,
+            &["cljs-repl", "app", "--connect", &address],
+            None,
+            "(+ 1 2)\n",
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl app: the watch runs no named builds: light.dev/repl switches between the builds of light-cljs watch ID ...\n".to_owned(),
+        )
+    );
+}
+
+#[cfg(light_v8)]
+/// Against a watch running several builds, `cljs-repl --connect HOST:PORT`
+/// without a build id refuses and lists the builds the watch runs; with a
+/// build id (before or after `--connect`, with or without its colon) it binds
+/// directly to that build without reading `light-cljs.edn`.
+#[test]
+fn cljs_repl_connect_multi_build_requires_id_and_binds_by_address() {
+    let (_dir, project) = file_watch::project("dev-repl-connect-multi", Path::new(MULTI));
+    let mut watch = file_watch::Light::spawn(
+        &project,
+        &["watch", "app", "worker"],
+        Some("{:http {:port 0} :nrepl false}"),
+    );
+    let (address, _, _) = watch.serving();
+    watch.until("[:app] built ");
+    watch.until("[:worker] built ");
+    let mut worker = file_watch::node_runtime(
+        &project.join("out/worker"),
+        &format!("http://{address}/worker/events"),
+        1_000_000,
+    );
+    worker.until("message load replay ");
+
+    // Run from an unrelated directory containing an invalid light-cljs.edn to
+    // prove --connect never reads the file.
+    let outside = TempDir::new("dev-repl-connect-outside");
+    fs::write(outside.join("light-cljs.edn"), "{:broken").unwrap();
+
+    assert_eq!(
+        run_in(
+            &outside,
+            &["cljs-repl", "--connect", &address],
+            None,
+            "(+ 1 2)\n"
+        ),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "light-cljs cljs-repl: the watch at {address} runs several builds (:app, :worker); pass a build id\n"
+            ),
+        )
+    );
+    for args in [
+        vec!["cljs-repl", "worker", "--connect", &address],
+        vec!["cljs-repl", "--connect", &address, ":worker"],
+    ] {
+        assert_eq!(
+            run_in(&outside, &args, None, "[(str *ns*) (jobs/run 2)]\n"),
+            (Some(0), "[\"app.worker\" 42]\n".to_owned(), String::new()),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        run_in(&outside, &["cljs-repl", "--connect"], None, ""),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl: --connect requires HOST:PORT\n".to_owned(),
+        )
+    );
+    assert_eq!(
+        run_in(
+            &outside,
+            &["cljs-repl", ":", "--connect", &address],
+            None,
+            ""
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl :: build id cannot be empty\n".to_owned(),
+        )
+    );
+    assert_eq!(
+        run_in(
+            &outside,
+            &["cljs-repl", "app", "worker", "--connect", &address],
+            None,
+            ""
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl app worker: takes one build id, the build the session is bound to; (light.dev/repl :ID) binds it to another\n".to_owned(),
+        )
+    );
+    let (code, stdout, stderr) = run_in(&outside, &["repl", "--connect", &address], None, "");
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("cljs-repl --connect HOST:PORT"),
+        "expected migration hint in stderr, got: {stderr:?}"
+    );
+    let (code, stdout, stderr) = run_in(&outside, &["--repl", "--connect", &address], None, "");
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("unknown flag: --repl"),
+        "expected unknown flag in stderr, got: {stderr:?}"
+    );
+}
+
+/// `cljs-repl --connect` bounds its open request so connecting to a listener
+/// that accepts and never replies (such as an nREPL port) fails with a clear
+/// timeout error instead of hanging forever.
+#[test]
+fn cljs_repl_connect_times_out_when_server_never_replies() {
+    let dir = TempDir::new("dev-repl-connect-timeout");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (done_tx, done_rx) = channel();
+    let accept = std::thread::spawn(move || {
+        let _accepted = listener.accept();
+        let _ = done_rx.recv();
+    });
+    let result = run_in(&dir, &["cljs-repl", "--connect", &address], None, "");
+    let _ = done_tx.send(());
+    let _ = accept.join();
+    assert_eq!(
+        result,
+        (
+            Some(1),
+            String::new(),
+            format!("light-cljs cljs-repl: no light-cljs dev server answered at {address}\n"),
+        )
+    );
+}
+
+/// `cljs-repl --connect` rejects a repeated `--connect` flag, a missing port,
+/// and an unresolvable host with clear errors.
+#[test]
+fn cljs_repl_connect_address_and_flag_errors() {
+    let dir = TempDir::new("dev-repl-connect-errors");
+    assert_eq!(
+        run_in(
+            &dir,
+            &[
+                "cljs-repl",
+                "--connect",
+                "127.0.0.1:1",
+                "--connect",
+                "127.0.0.1:2",
+            ],
+            None,
+            "",
+        ),
+        (
+            Some(1),
+            String::new(),
+            "light-cljs cljs-repl: --connect may only be given once\n".to_owned(),
+        )
+    );
+    let (code, stdout, stderr) = run_in(&dir, &["cljs-repl", "--connect", "127.0.0.1"], None, "");
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with("light-cljs cljs-repl: cannot open a REPL session at 127.0.0.1: "),
+        "unexpected missing-port error: {stderr:?}"
+    );
+    let (code, stdout, stderr) = run_in(
+        &dir,
+        &["cljs-repl", "--connect", "nonexistent.invalid:9630"],
+        None,
+        "",
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with(
+            "light-cljs cljs-repl: cannot open a REPL session at nonexistent.invalid:9630: "
+        ),
+        "unexpected unknown-host error: {stderr:?}"
+    );
+}
+
+#[cfg(light_v8)]
+/// A REPL command form (`light.dev/*`) containing an unreachable `:lcljs`
+/// reader branch reports its `unreachable-reader-branch` warning on that
+/// command's response (for both valid and invalid command forms) and does not
+/// carry it onto the following form.
+#[test]
+fn repl_command_form_reports_unreachable_reader_branch_without_leaking() {
+    let watch = Watch::start("dev-repl-cmd-warning");
+    let runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    let warned = repl.eval("#?(:cljs (light.dev/runtimes) :lcljs nil)");
+    assert_eq!(warned.len(), 2, "{warned:#?}");
+    assert_eq!(
+        warned[0],
+        "WARNING: <stdin>.cljc:1:31: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch]"
+    );
+    assert_eq!(
+        warned[1],
+        format!("[{{:id {}, :agent \"node\", :selected true}}]", runtime.id)
+    );
+    assert_eq!(repl.eval("(+ 1 2)"), ["3"]);
+
+    let bad = repl.eval("#?(:default (light.dev/select! :bad) :lcljs nil)");
+    assert_eq!(bad.len(), 2, "{bad:#?}");
+    assert!(
+        bad[0].contains("[unreachable-reader-branch]")
+            && bad[0].contains("after :default is never read"),
+        "{bad:#?}"
+    );
+    assert!(bad[1].starts_with("light-cljs: <stdin>.cljc:"), "{bad:#?}");
+    assert_eq!(repl.eval("(+ 3 4)"), ["7"]);
+}
+
+#[cfg(light_v8)]
+/// In a watch's connected REPL, requiring `clojure.core.protocols`,
+/// `clojure.datafy`, `clojure.data`, `clojure.zip`, `cljs.math`, and
+/// `clojure.math` after startup loads each bundled namespace and runs its
+/// functions in the connected runtime.
+#[test]
+fn repl_requires_and_calls_bundled_standard_namespaces_after_startup() {
+    let watch = Watch::start("dev-repl-standard-namespaces");
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+    // Evaluate a plain form first so the requires below run after startup.
+    assert_eq!(repl.value("(+ 1 2)"), "3");
+    assert_eq!(
+        repl.value(
+            "(require '[clojure.core.protocols :as p] \
+                      '[clojure.datafy :as d] \
+                      '[clojure.data :as data] \
+                      '[clojure.zip :as z] \
+                      '[cljs.math :as cm] \
+                      '[clojure.math :as m])"
+        ),
+        "nil"
+    );
+    assert_eq!(
+        repl.eval(
+            "(defrecord Box [x] \
+               p/Datafiable (datafy [_] {:x x}) \
+               p/Navigable (nav [_ k v] [:nav k v]))"
+        ),
+        ["app.main/Box", ";; ref 1"]
+    );
+    assert_eq!(
+        repl.value(
+            "(let [b (->Box 5) df (d/datafy b)] \
+               [df (identical? b (:clojure.datafy/obj (meta df))) (d/nav b :x 5) (d/datafy (atom :ok))])"
+        ),
+        "[{:x 5} true [:nav :x 5] [:ok]]"
+    );
+    assert_eq!(
+        repl.value("(data/diff {:a 1 :b [1 2 3]} {:a 1 :b [1 5]})"),
+        "({:b [nil 2 3]} {:b [nil 5]} {:b [1], :a 1})"
+    );
+    assert_eq!(
+        repl.value("(-> (z/vector-zip [1 [2 3]]) z/down z/right z/down (z/edit * 10) z/root)"),
+        "[1 [20 3]]"
+    );
+    assert_eq!(
+        repl.value("[(cm/sqrt 16) (m/floor-div 7 2) (= #'clojure.math/E #'cljs.math/E)]"),
+        "[4 3 true]"
+    );
+}
+
+#[cfg(light_v8)]
+/// Connected REPL with `.lcljs` and two-file namespaces (warm-cached startup):
+/// - `(in-ns 'app.two)` sees definitions, macros, and aliases from BOTH halves;
+/// - Var `:file` metadata names the right half;
+/// - Runtime error stack traces map frames from each half to its own file & line;
+/// - `(require '[app.late :as late])` and `:reload` load/reload both halves;
+/// - Errors in either half during require/reload report against the right file.
+#[test]
+fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
+    let dir = TempDir::new("dev-repl-two-file");
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(
+        src.join("app/helper.cljs"),
+        "(ns app.helper)\n(def h-val \"from-helper\")\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/other.lcljs"),
+        "(ns app.other)\n(def o-val #?(:lcljs \"from-other\" :cljs \"wrong\"))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.cljc"),
+        "(ns app.two (:require [app.helper :as h]))\n\
+         (defmacro wrap-pair [x] `(vector \"macro\" ~x))\n\
+         (defn cljc-fn [] h/h-val)\n\
+         (defn cljc-throw []\n\
+           (throw (js/Error. \"cljc-boom\")))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.lcljs"),
+        "(ns app.two (:require [app.other :as o]))\n\
+         (defn rt-fn [] (wrap-pair #?(:lcljs o/o-val :cljs \"wrong\")))\n\
+         (defn rt-throw []\n\
+           (throw (js/Error. \"rt-boom\")))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/main.lcljs"),
+        "(ns app.main (:require [app.two :as two]))\n\
+         (defn start [] (js/console.log (two/cljc-fn)))\n\
+         start\n",
+    )
+    .unwrap();
+
+    // Start with a persistent cache and restart warm so `DevSession::install`
+    // must merge both halves' `ns` forms (aliases `h` and `o`).
+    let cache = dir.join("cache").to_str().unwrap().to_owned();
+    let args = vec!["--cache-dir".to_owned(), cache];
+    let (process, lines, address) = Watch::spawn(&dir, "0", &args);
+    let mut watch = Watch {
+        dir,
+        process,
+        lines,
+        address,
+        args,
+    };
+    watch.restart();
+
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    // 1. `(in-ns 'app.two)` sees defs, macros, and aliases from BOTH halves.
+    assert_eq!(repl.value("(in-ns 'app.two)"), "nil");
+    assert_eq!(repl.value("(cljc-fn)"), "\"from-helper\"");
+    assert_eq!(repl.value("(rt-fn)"), "[\"macro\" \"from-other\"]");
+    assert_eq!(
+        repl.value("(wrap-pair h/h-val)"),
+        "[\"macro\" \"from-helper\"]"
+    );
+    assert_eq!(
+        repl.value("[h/h-val o/o-val]"),
+        "[\"from-helper\" \"from-other\"]"
+    );
+
+    // 2. Var `:file` metadata names the right half.
+    let cljc_file = repl.value("(:file (meta #'cljc-fn))");
+    assert!(cljc_file.contains("app/two.cljc"), "{cljc_file}");
+    let rt_file = repl.value("(:file (meta #'rt-fn))");
+    assert!(rt_file.contains("app/two.lcljs"), "{rt_file}");
+
+    // 3. Mapped error stack traces name `app/two.cljc:5` and `app/two.lcljs:4`.
+    let cljc_err = repl.eval("(cljc-throw)");
+    assert!(
+        cljc_err.iter().any(|l| l.contains("app/two.cljc:5:")),
+        "expected mapped stack naming app/two.cljc:5, got {cljc_err:#?}"
+    );
+    let rt_err = repl.eval("(rt-throw)");
+    assert!(
+        rt_err.iter().any(|l| l.contains("app/two.lcljs:4:")),
+        "expected mapped stack naming app/two.lcljs:4, got {rt_err:#?}"
+    );
+
+    // 4. Require and reload an unrequired two-file namespace `app.late`.
+    let late_cljc = watch.dir.join("src/app/late.cljc");
+    let late_lcljs = watch.dir.join("src/app/late.lcljs");
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro tag-late [x] `(str \"v1:\" ~x))\n(def cljc-v 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        &late_lcljs,
+        "(ns app.late)\n(defn show [] (tag-late #?(:lcljs cljc-v :cljs 0)))\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late])"), "nil");
+    assert_eq!(repl.value("(late/show)"), "\"v1:1\"");
+
+    // Edit `app/late.cljc` and reload via REPL `(require '[app.late :as late] :reload)`.
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro tag-late [x] `(str \"v2:\" ~x))\n(def cljc-v 2)\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late] :reload)"), "nil");
+    assert_eq!(repl.value("(late/show)"), "\"v2:2\"");
+
+    // 5. Errors during reload report against the failing half's file.
+    fs::write(&late_cljc, "(ns app.late)\n(defn broken [\n").unwrap();
+    let bad_cljc = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        bad_cljc.iter().any(|l| l.contains("app/late.cljc")),
+        "expected error naming app/late.cljc, got {bad_cljc:#?}"
+    );
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro tag-late [x] `(str \"v3:\" ~x))\n(def cljc-v 3)\n",
+    )
+    .unwrap();
+    fs::write(&late_lcljs, "(ns app.late)\n(defn show [\n").unwrap();
+    let bad_lcljs = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        bad_lcljs.iter().any(|l| l.contains("app/late.lcljs")),
+        "expected error naming app/late.lcljs, got {bad_lcljs:#?}"
+    );
+}
+
+#[cfg(light_v8)]
+/// Requiring and `:reload`ing a two-file namespace in the connected REPL with
+/// `--warnings` reports each `unreachable-reader-branch` (in `ns` or either
+/// half's body) and each `undeclared-var` from `.cljc` exactly once.
+#[test]
+fn repl_reload_two_file_namespace_reports_each_warning_once() {
+    let dir = TempDir::new("dev-repl-two-file-warnings");
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(src.join("app/dep.cljs"), "(ns app.dep)\n(def d 1)\n").unwrap();
+    fs::write(
+        src.join("app/main.lcljs"),
+        "(ns app.main)\n(defn start [] :ok)\nstart\n",
+    )
+    .unwrap();
+
+    let args = vec!["--no-cache".to_owned(), "--warnings".to_owned()];
+    let (process, lines, address) = Watch::spawn(&dir, "0", &args);
+    let watch = Watch {
+        dir,
+        process,
+        lines,
+        address,
+        args,
+    };
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    let warned_cljc = watch.dir.join("src/app/warned.cljc");
+    let warned_lcljs = watch.dir.join("src/app/warned.lcljs");
+    fs::write(
+        &warned_cljc,
+        "(ns app.warned #?(:cljs (:require [app.dep :as d]) :lcljs (:require [app.dep :as d])))\n\
+         (defn half-c [] #?(:cljs \"cc\" :lcljs \"ll\"))\n\
+         (defn bad-c [] missing-cljc-var)\n",
+    )
+    .unwrap();
+    fs::write(
+        &warned_lcljs,
+        "(ns app.warned)\n\
+         (defn half-r [] #?(:cljs \"rr\" :lcljs \"ll\"))\n",
+    )
+    .unwrap();
+
+    let check_warnings = |lines: &[String]| {
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("WARNING:"))
+            .cloned()
+            .collect();
+        assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.cljc:1:")
+                    && l.contains("[unreachable-reader-branch]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.cljc:2:")
+                    && l.contains("[unreachable-reader-branch]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.cljc:3:") && l.contains("[undeclared-var]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|l| l.contains("app/warned.lcljs:2:")
+                    && l.contains("[unreachable-reader-branch]"))
+                .count(),
+            1,
+            "{warnings:#?}"
+        );
+    };
+
+    let first = repl.eval("(require '[app.warned :as w])");
+    check_warnings(&first);
+    assert_eq!(repl.value("[(w/half-c) (w/half-r)]"), "[\"cc\" \"rr\"]");
+
+    let cljc_orig = fs::read_to_string(&warned_cljc).unwrap();
+    fs::write(&warned_cljc, cljc_orig.replace("\"cc\"", "\"cc2\"")).unwrap();
+    let reloaded = repl.eval("(require '[app.warned :as w] :reload)");
+    check_warnings(&reloaded);
+    assert_eq!(repl.value("[(w/half-c) (w/half-r)]"), "[\"cc2\" \"rr\"]");
+}
+
+#[cfg(light_v8)]
+/// Connected REPL `:reload` and `watch` reload unbind Vars deleted or renamed
+/// in one-file and two-file namespaces, fail callers as on a fresh start,
+/// emit `undeclared-var` again, and keep Vars defined only at the REPL.
+#[test]
+fn repl_reload_and_watch_unbind_deleted_vars_and_keep_repl_defs() {
+    let watch = Watch::start("dev-repl-unbind-vars");
+    let _runtime = watch.runtime();
+    let mut repl = watch.repl(&[]);
+
+    // 1. One-file REPL `:reload` on `app.late` (not in watch's build graph).
+    let late_path = watch.dir.join("src/app/late.cljs");
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn gone [] \"old\")\n\
+         (defn rename-me [] \"v1\")\n\
+         (defn keep-me [] \"kept\")\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late])"), "nil");
+    assert_eq!(
+        repl.value("[(late/gone) (late/rename-me) (late/keep-me)]"),
+        "[\"old\" \"v1\" \"kept\"]"
+    );
+    // Define a Var at the REPL in `app.late` (not in `app/late.cljs`).
+    assert_eq!(repl.value("(in-ns 'app.late)"), "nil");
+    assert_eq!(repl.value("(def repl-only 123)"), "123");
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    // Capture a caller before reload.
+    repl.eval("(defn call-late-gone [] (late/gone))");
+    assert_eq!(repl.value("(call-late-gone)"), "\"old\"");
+
+    // Delete `gone` and rename `rename-me` -> `renamed`, then `:reload`.
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn renamed [] \"v2\")\n\
+         (defn keep-me [] \"kept\")\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late] :reload)"), "nil");
+    // Caller fails with TypeError, just like calling an undefined Var on a fresh start.
+    let err = repl.eval("(call-late-gone)");
+    assert!(
+        err.iter().any(|l| l.contains("TypeError:")),
+        "expected TypeError calling deleted Var, got {err:#?}"
+    );
+    let fresh_err = repl.eval("(never-defined-repl-fn)");
+    assert!(
+        fresh_err.iter().any(|l| l.contains("TypeError:")),
+        "expected TypeError on fresh undefined Var, got {fresh_err:#?}"
+    );
+    // Direct call emits `undeclared-var` warning and fails.
+    let direct_gone = repl.eval("(late/gone)");
+    assert!(
+        direct_gone
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.late/gone [undeclared-var]"))
+            && direct_gone.iter().any(|l| l.contains("TypeError:")),
+        "expected undeclared-var + TypeError for late/gone, got {direct_gone:#?}"
+    );
+    let direct_renamed = repl.eval("(late/rename-me)");
+    assert!(
+        direct_renamed
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.late/rename-me [undeclared-var]"))
+            && direct_renamed.iter().any(|l| l.contains("TypeError:")),
+        "expected undeclared-var + TypeError for late/rename-me, got {direct_renamed:#?}"
+    );
+    // Renamed Var, kept Var, and REPL-only Var all work with no warnings.
+    assert_eq!(
+        repl.eval("[(exists? late/gone) (exists? late/rename-me)]")
+            .last()
+            .map(String::as_str),
+        Some("[false false]")
+    );
+    assert_eq!(
+        repl.value("[(late/renamed) (late/keep-me) late/repl-only]"),
+        "[\"v2\" \"kept\" 123]"
+    );
+
+    // Mid-file analysis error during REPL `:reload`: changing `keep-me` from
+    // 0-arg to 2-arg and defining `partial-new` before a later failing form
+    // must leave both the compiler and running page on the previous 0-arg
+    // `keep-me`, with `partial-new` absent.
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn keep-me [x y] (+ x y))\n\
+         (def partial-new 99)\n\
+         (defn broken [x] (recur))\n",
+    )
+    .unwrap();
+    let mid_err = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        mid_err.iter().any(|l| l.contains("recur")),
+        "expected mid-file analysis error, got {mid_err:#?}"
+    );
+    assert_eq!(
+        repl.value("[(late/keep-me) (late/renamed)]"),
+        "[\"kept\" \"v2\"]"
+    );
+    let bad_arity = repl.eval("(late/keep-me 1 2)");
+    assert!(
+        bad_arity.iter().any(|l| l.contains("[fn-arity]")),
+        "compiler must keep restored 0-arg arity after failed reload: {bad_arity:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? late/partial-new)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    let partial_use = repl.eval("late/partial-new");
+    assert!(
+        partial_use
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.late/partial-new [undeclared-var]")),
+        "{partial_use:#?}"
+    );
+
+    // Mid-file runtime throw during connected page REPL `:reload`: forms before
+    // the throw run in the page while forms after the throw do not; calling
+    // Vars afterwards observes the executed definition and previous untouched
+    // definitions, and a clean `:reload` recovers.
+    fs::write(
+        &late_path,
+        "(ns app.late)\n\
+         (defn renamed [] \"before-throw\")\n\
+         (throw (ex-info \"reload-runtime-boom\" {}))\n\
+         (defn keep-me [] \"after-throw\")\n",
+    )
+    .unwrap();
+    let rt_throw = repl.eval("(require '[app.late :as late] :reload)");
+    assert!(
+        rt_throw.iter().any(|l| l.contains("reload-runtime-boom")),
+        "expected mid-file runtime throw from page, got {rt_throw:#?}"
+    );
+    assert_eq!(
+        repl.value("[(late/renamed) (late/keep-me) late/repl-only]"),
+        "[\"before-throw\" \"kept\" 123]"
+    );
+
+    // Delete ALL defs from `app/late.cljs` (only `(ns app.late)` remains):
+    // file Vars are gone, REPL-only Var is still kept.
+    fs::write(&late_path, "(ns app.late)\n").unwrap();
+    assert_eq!(repl.value("(require '[app.late :as late] :reload)"), "nil");
+    assert_eq!(
+        repl.eval("[(exists? late/renamed) (exists? late/keep-me)]")
+            .last()
+            .map(String::as_str),
+        Some("[false false]")
+    );
+    assert_eq!(repl.value("late/repl-only"), "123");
+
+    // 2. Two-file REPL `:reload` on `app.two` (`.cljc` + `.lcljs`).
+    let two_cljc = watch.dir.join("src/app/two.cljc");
+    let two_lcljs = watch.dir.join("src/app/two.lcljs");
+    fs::write(
+        &two_cljc,
+        "(ns app.two)\n\
+         (defn cljc-gone [] \"cg\")\n\
+         (defn cljc-kept [] \"ck\")\n",
+    )
+    .unwrap();
+    fs::write(
+        &two_lcljs,
+        "(ns app.two)\n\
+         (defn rt-gone [] #?(:lcljs \"rg\" :cljs \"wrong\"))\n\
+         (defn rt-kept [] #?(:lcljs \"rk\" :cljs \"wrong\"))\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.two :as two])"), "nil");
+    assert_eq!(repl.value("(in-ns 'app.two)"), "nil");
+    assert_eq!(repl.value("(def two-repl-only :kept)"), ":kept");
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    assert_eq!(
+        repl.value(
+            "[(two/cljc-gone) (two/cljc-kept) (two/rt-gone) (two/rt-kept) two/two-repl-only]"
+        ),
+        "[\"cg\" \"ck\" \"rg\" \"rk\" :kept]"
+    );
+    // Delete `cljc-gone` from the compile-time half.
+    fs::write(&two_cljc, "(ns app.two)\n(defn cljc-kept [] \"ck\")\n").unwrap();
+    assert_eq!(repl.value("(require '[app.two :as two] :reload)"), "nil");
+    let gone_cljc = repl.eval("(two/cljc-gone)");
+    assert!(
+        gone_cljc
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.two/cljc-gone [undeclared-var]"))
+            && gone_cljc.iter().any(|l| l.contains("TypeError:")),
+        "{gone_cljc:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? two/cljc-gone)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        repl.value("[(two/cljc-kept) (two/rt-gone) (two/rt-kept) two/two-repl-only]"),
+        "[\"ck\" \"rg\" \"rk\" :kept]"
+    );
+    // Delete `rt-gone` from the runtime half.
+    fs::write(
+        &two_lcljs,
+        "(ns app.two)\n(defn rt-kept [] #?(:lcljs \"rk\" :cljs \"wrong\"))\n",
+    )
+    .unwrap();
+    assert_eq!(repl.value("(require '[app.two :as two] :reload)"), "nil");
+    let gone_rt = repl.eval("(two/rt-gone)");
+    assert!(
+        gone_rt
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.two/rt-gone [undeclared-var]"))
+            && gone_rt.iter().any(|l| l.contains("TypeError:")),
+        "{gone_rt:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? two/rt-gone)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        repl.value("[(two/cljc-kept) (two/rt-kept) two/two-repl-only]"),
+        "[\"ck\" \"rk\" :kept]"
+    );
+
+    // 3. Watch reload keeps a REPL-defined Var in `app.state` while unbinding a
+    //    deleted file-defined Var from `app/state.cljs`, and rolls back a
+    //    mid-file analysis error without desynchronizing compiler and runtime.
+    let state_orig = fs::read_to_string(watch.dir.join("src/app/state.cljs")).unwrap();
+    watch.append("app/state.cljs", "(defn temp-file-fn [] \"temp\")\n");
+    assert_eq!(repl.value("(app.state/temp-file-fn)"), "\"temp\"");
+    assert_eq!(repl.value("(in-ns 'app.state)"), "nil");
+    assert_eq!(repl.value("(def repl-bonus 77)"), "77");
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    // Mid-file analysis error in watch reload: change `temp-file-fn` from 0-arg
+    // to 2-arg and define `partial-watch-var` before a failing `recur`.
+    let state_broken = format!(
+        "{state_orig}\n(defn temp-file-fn [x y] (+ x y))\n(def partial-watch-var 99)\n(defn broken [x] (recur))\n"
+    );
+    let (_, broken_step) = watch.save("app/state.cljs", &state_broken);
+    assert!(broken_step.contains("app.state failed"), "{broken_step}");
+    assert_eq!(repl.value("(app.state/temp-file-fn)"), "\"temp\"");
+    let watch_bad_arity = repl.eval("(app.state/temp-file-fn 1 2)");
+    assert!(
+        watch_bad_arity.iter().any(|l| l.contains("[fn-arity]")),
+        "watch rollback must restore 0-arg arity in compiler: {watch_bad_arity:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? app.state/partial-watch-var)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    let watch_partial = repl.eval("app.state/partial-watch-var");
+    assert!(
+        watch_partial
+            .iter()
+            .any(|l| l
+                .contains("Use of undeclared Var app.state/partial-watch-var [undeclared-var]")),
+        "{watch_partial:#?}"
+    );
+    // Delete `temp-file-fn` by restoring original `app/state.cljs` and wait for watch reload.
+    file_watch::save(&watch.dir.join("src/app/state.cljs"), &state_orig);
+    until(&watch.lines, "light-cljs: recompiled app.state", "watch");
+    let deleted_state = repl.eval("(app.state/temp-file-fn)");
+    assert!(
+        deleted_state
+            .iter()
+            .any(|l| l.contains("Use of undeclared Var app.state/temp-file-fn [undeclared-var]"))
+            && deleted_state.iter().any(|l| l.contains("TypeError:")),
+        "{deleted_state:#?}"
+    );
+    assert_eq!(
+        repl.eval("(exists? app.state/temp-file-fn)")
+            .last()
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(repl.value("app.state/repl-bonus"), "77");
+    // Defining `temp-file-fn` at the REPL after it was deleted from the file is
+    // kept across a subsequent watch save of `app/state.cljs`.
+    assert_eq!(repl.value("(in-ns 'app.state)"), "nil");
+    assert_eq!(
+        repl.value("(def temp-file-fn \"from-repl\")"),
+        "\"from-repl\""
+    );
+    assert_eq!(repl.value("(in-ns 'app.main)"), "nil");
+    file_watch::save(
+        &watch.dir.join("src/app/state.cljs"),
+        &format!("{state_orig}\n;; touch\n"),
+    );
+    until(&watch.lines, "light-cljs: recompiled app.state", "watch");
+    assert_eq!(
+        repl.value("[app.state/temp-file-fn app.state/repl-bonus]"),
+        "[\"from-repl\" 77]"
+    );
 }

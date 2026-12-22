@@ -15,7 +15,7 @@
 use light_cljs::compile_cache::CacheOptions;
 use light_cljs::compiler::analyze_namespace_entry_cached;
 use light_cljs::{CompileStats, MacroHost, analyzer::AnalysisOptions, scheduler::Slots};
-use std::{path::PathBuf, process::Command, time::Duration, time::Instant};
+use std::{path::PathBuf, process::Command, time::Instant};
 
 /// The physical footprint of this process as `vmmap` prints it, or `-`.
 fn footprint() -> String {
@@ -77,11 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for build in 1..=builds {
         let mut host = MacroHost::new();
         host.opaque_packages = true;
-        host.limits.expansions = 100_000_000;
-        host.limits.generated_nodes = 4_000_000_000;
-        host.evaluator_options.timeout = Duration::from_secs(3600);
         host.evaluator_options.memory_limit = 4_000_000_000;
-        host.evaluator_options.poll_budget = 1_000_000_000_000;
         let mut stats = CompileStats::new();
         let mut warnings = Vec::new();
         let started = Instant::now();

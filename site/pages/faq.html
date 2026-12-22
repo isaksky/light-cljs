@@ -1,0 +1,44 @@
+<p>For help evaluating a project, see <a href="differences/">Differences from ClojureScript</a> and <a href="performance/">Why is light-cljs fast?</a></p>
+
+<section id="requirements">
+  <h2>Do I need Java or Node.js?</h2>
+  <p>No. The default executable includes V8. You can run a script, start a REPL, or <a href="testing/">run tests</a> with that executable alone.</p>
+  <p>You need Node.js to run a Node test build. The <a href="packages/">React example</a> also uses npm to install packages and esbuild. The <a href="playground/">playground</a> runs the compiler and your program in browser workers.</p>
+</section>
+
+<section id="scope">
+  <h2>Why leave out the JVM and Closure Library?</h2>
+  <p>The project aims to keep startup time and memory use low. Running macros in JavaScript also gives macro authors the same number and collection behavior as their applications. Supporting JVM-only macros would require a JVM or an implementation of the Java APIs they call.</p>
+  <p>Leaving out the Google Closure Library means the compiler has fewer library APIs to support. The cost falls on projects that use <code>goog.*</code>. For example, a library that formats a clock with <code>goog.string/format</code> needs a <a href="porting/#replace">different way to pad the digits</a>.</p>
+</section>
+
+<section id="production">
+  <h2>Can I use it in production?</h2>
+  <p>light-cljs is pre-1.0. The project checks <a href="https://github.com/isaksky/light-cljs/blob/master/tests/reference/README.md">selected programs against ClojureScript</a>. Those comparisons cannot tell you whether your dependencies work or how a release performs on your users' devices.</p>
+  <p>light-cljs does not support <code>goog.*</code> imports or JVM-only macros. If your app or its dependencies use either, <a href="porting/">port that code</a> before switching.</p>
+  <p>Test the release build on the devices you support. By default, the release compiler removes assertions and unused definitions.</p>
+</section>
+
+<section id="nothing-happens">
+  <h2>Why does my build do nothing?</h2>
+  <p>Evaluating a file in the playground shows the value of the last expression. Loading a module runs its top-level effects. A function definition alone has no visible effect, even if the function is named <code>-main</code>.</p>
+  <p>In <a href="configuration/#startup">a project build</a>, <code>:init-fn hello.core/init</code> calls <code>init</code> once. In a script, <code>light-cljs -m hello.core</code> calls <code>-main</code> with the command-line arguments.</p>
+</section>
+
+<section id="timers">
+  <h2>Why is setTimeout undefined?</h2>
+  <p>Browsers and Node.js provide timers. The embedded V8 environment has promises and a console, but no timers, DOM, network, or Node.js APIs. A promise can resolve there. A call to <code>js/setTimeout</code> fails.</p>
+  <p>The <a href="development/#repl">connected REPL</a> evaluates code in the open page. Tests that need a timer can use a <a href="testing/#node">Node test build</a>.</p>
+</section>
+
+<section id="printing">
+  <h2>Why does printing change bundle size?</h2>
+  <p><code>js/console.log</code> passes a value to the host console. <code>println</code> needs code to print Clojure data structures. If your app never prints those values, the release optimizer can remove that code.</p>
+  <p>In the playground, call <code>(enable-console-print!)</code> before <code>println</code>. The <strong>size report</strong> option shows which expressions keep each part of the runtime.</p>
+</section>
+
+<section id="cache">
+  <h2>Can I delete the cache?</h2>
+  <p>Yes. The compiler can regenerate <code>.light-cljs/cache</code>. A running watch keeps its own state in memory, so clearing the disk cache has no effect on that session.</p>
+  <p>The <a href="dependencies/#offline">downloaded library cache</a> is separate. Deleting that cache can require network access on the next build.</p>
+</section>

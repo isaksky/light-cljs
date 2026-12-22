@@ -50,19 +50,31 @@ use crate::runtime_manifest::{CORE_CELLS, RootUse, RuntimeManifest, UnitId};
 /// binds one reaches reflection.
 pub const REGISTRY_CELLS: &[&str] = &["currentNs"];
 
-/// The runtime units that read a type instance's brand (`TypeBrand.type`):
-/// every unit that requires `TypeBrand` except `makeType`, which writes one.
-/// The `runtime_manifest` suite checks the list against the manifest.
-pub const BRAND_READERS: &[&str] = &[
-    "typeFields.brands",
-    "recordTypes.brands",
-    "ClassBrand.types",
+/// The effects installing a record's shared `-equiv`, `-hash`, `-lookup` and
+/// `-assoc`, which a record type defined at `Advanced` replaces with its own
+/// ([`RuntimeRoots::record_kits`], light-cljs-267, light-cljs-1082).
+pub const RECORD_KIT_UNITS: [&str; 4] = [
+    "recordMethods.equiv",
+    "recordMethods.hash",
+    "recordMethods.lookup",
+    "recordMethods.assoc",
 ];
 
-/// The effects installing a record's shared `-equiv` and `-hash`, which a
-/// record type defined at `Advanced` replaces with its own
-/// ([`RuntimeRoots::record_kits`], light-cljs-267).
-pub const RECORD_KIT_UNITS: [&str; 2] = ["recordMethods.equiv", "recordMethods.hash"];
+/// Which per-type record methods are spliced into `defineType` at `Advanced`
+/// ([`RuntimeRoots::record_kits`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecordKits {
+    pub(crate) equiv: bool,
+    pub(crate) hash: bool,
+    pub(crate) lookup: bool,
+    pub(crate) assoc: bool,
+}
+
+impl RecordKits {
+    pub(crate) fn any(self) -> bool {
+        self.equiv || self.hash || self.lookup || self.assoc
+    }
+}
 
 /// The operations through which a program compares values it did not
 /// build as constants: `=` and `not=`, a key's lookup in an array map or set
@@ -71,6 +83,32 @@ pub const RECORD_KIT_UNITS: [&str; 2] = ["recordMethods.equiv", "recordMethods.h
 /// presence alone says nothing.
 pub const RECORD_EQUIV_USES: &[&str] = &["equal", "entryIndex", "hashNodeFind", "equivProtocol"];
 
+/// The operations through which a program looks up keys in values
+/// ([`RuntimeRoots::record_kits`], light-cljs-1082). Every record program
+/// with `seq` or `reduce` keeps `recordEntries` -> `keyword` ->
+/// `keywordPrototype` -> `get`, so `recordMethods.lookup`'s presence alone
+/// says nothing.
+pub const RECORD_LOOKUP_USES: &[&str] = &[
+    "getSite",
+    "getSite3",
+    "lookupProtocol",
+    "getIn",
+    "assocIn",
+    "updatePath",
+    "update",
+    "find",
+    "selectKeys",
+    "mergeMaps",
+    "requiredGet",
+    "groupBy",
+    "frequencies",
+    "recordFromMap",
+    "haltWhen",
+    "isaIn",
+    "keywordCore",
+    "symbolCore",
+];
+
 /// The upstream fields and methods of the runtime's types, munged: `first` of
 /// a `Cons`, `cnt` of a vector, `sval` of a `LazySeq`, ..., which the types'
 /// `.fields` effects add. Upstream they are compiler-owned names, which
@@ -78,7 +116,10 @@ pub const RECORD_EQUIV_USES: &[&str] = &["equal", "entryIndex", "hashNodeFind", 
 /// keeps them likewise only where reachable code names one of them as a
 /// property, method, component of a `js/` path or string or in `js*` text
 /// ([`crate::rta`]): its slice
-/// then roots [`UPSTREAM_MEMBERS_UNIT`], whose `when:` the effects wait for.
+/// then roots the flag of each one it names ([`member_unit`]), which the
+/// effects defining that member wait for: a
+/// program that names `meta` keeps the `meta` field of each type it keeps,
+/// not their other fields (light-cljs-1077).
 /// The `builtin_types` suite checks the list against the runtime's prototypes.
 pub const UPSTREAM_MEMBERS: &[&str] = &[
     "__hash",
@@ -108,6 +149,8 @@ pub const UPSTREAM_MEMBERS: &[&str] = &[
     "has_nil_QMARK_",
     "hash_map",
     "i",
+    "key",
+    "left",
     "meta",
     "more",
     "name",
@@ -120,6 +163,7 @@ pub const UPSTREAM_MEMBERS: &[&str] = &[
     "prev_seed",
     "rear",
     "rest",
+    "right",
     "root",
     "s",
     "seed",
@@ -139,10 +183,49 @@ pub const UPSTREAM_MEMBERS: &[&str] = &[
     "xform",
 ];
 
-/// The runtime unit that the `.fields` effects of the runtime's types wait
-/// for, which an `Advanced` slice keeps only where the program names one of
-/// [`UPSTREAM_MEMBERS`].
-pub const UPSTREAM_MEMBERS_UNIT: &str = "upstreamMembers";
+/// The flag unit an `Advanced` slice roots where reachable code names the
+/// upstream member or static `name` ([`UPSTREAM_MEMBERS`], [`TYPE_STATICS`]):
+/// `member_<name>`, which the effects defining that member or static wait for
+/// (`when:`), or [`TYPE_STATICS_UNIT`] for `EMPTY`, which an empty literal
+/// reads too. `None` for any other name.
+pub fn member_unit(name: &str) -> Option<&'static str> {
+    struct MemberUnits {
+        max_len: usize,
+        first_bytes: [u64; 4],
+        map: HashMap<&'static str, String>,
+    }
+    static UNITS: std::sync::LazyLock<MemberUnits> = std::sync::LazyLock::new(|| {
+        let mut map = HashMap::with_capacity(UPSTREAM_MEMBERS.len() + TYPE_STATICS.len());
+        let mut max_len = 0usize;
+        let mut first_bytes = [0u64; 4];
+        for &member in UPSTREAM_MEMBERS.iter().chain(TYPE_STATICS) {
+            if member == "EMPTY" {
+                continue;
+            }
+            max_len = max_len.max(member.len());
+            if let Some(&first) = member.as_bytes().first() {
+                first_bytes[(first >> 6) as usize] |= 1u64 << (first & 63);
+            }
+            map.insert(member, format!("member_{member}"));
+        }
+        MemberUnits {
+            max_len,
+            first_bytes,
+            map,
+        }
+    });
+    if name == "EMPTY" {
+        return Some(TYPE_STATICS_UNIT);
+    }
+    let first = *name.as_bytes().first()?;
+    let units = &*UNITS;
+    if name.len() > units.max_len
+        || (units.first_bytes[(first >> 6) as usize] & (1u64 << (first & 63))) == 0
+    {
+        return None;
+    }
+    units.map.get(name).map(String::as_str)
+}
 
 /// The statics of the runtime's types (`EMPTY` of the collection types,
 /// `HASHMAP_THRESHOLD` of `PersistentArrayMap`, `fromArray` and `fromArrays`
@@ -152,12 +235,13 @@ pub const UPSTREAM_MEMBERS_UNIT: &str = "upstreamMembers";
 /// reachable code names one of them as [`UPSTREAM_MEMBERS`] are named
 /// ([`crate::rta`]) or reads an empty literal, which reads its type's
 /// `EMPTY`: its slice then roots [`TYPE_STATICS_UNIT`], whose `when:` the
-/// effects wait for (light-cljs-247).
+/// `EMPTY` effects wait for (light-cljs-247), and the flag of each other
+/// static it names ([`member_unit`], light-cljs-1077).
 pub const TYPE_STATICS: &[&str] = &["EMPTY", "HASHMAP_THRESHOLD", "fromArray", "fromArrays"];
 
 /// The runtime unit that the `.statics` effects of the runtime's types wait
-/// for, which an `Advanced` slice keeps only where the program names one of
-/// [`TYPE_STATICS`] or reads an empty literal.
+/// for, which an `Advanced` slice keeps only where the program names `EMPTY`
+/// or reads an empty literal.
 pub const TYPE_STATICS_UNIT: &str = "typeStatics";
 
 /// Core protocols whose implementations reach branches of the runtime's own
@@ -172,7 +256,7 @@ pub const TYPE_STATICS_UNIT: &str = "typeStatics";
 /// `installMethods` are targets themselves. Records, which implement
 /// `ISeqable`, count through their own `ICounted` method first. The
 /// `runtime_manifest` suite checks the list against those targets.
-pub const PROTOCOL_ROOTS: &[&str] = &["ISeqable", "ISequential"];
+pub const PROTOCOL_ROOTS: &[&str] = &["IChunkedSeq", "ISeqable", "ISequential"];
 
 /// The core protocol methods the runtime gives every record, each with the
 /// arities of its slots (receiver included) and a unit of the `when:` list
@@ -186,20 +270,20 @@ pub const PROTOCOL_ROOTS: &[&str] = &["ISeqable", "ISequential"];
 /// suite checks the table against those effects.
 pub const RECORD_METHODS: &[(&str, &[usize], &str)] = &[
     ("ICloneable/-clone", &[1], "clone"),
-    ("IHash/-hash", &[1], "hash"),
-    ("IEquiv/-equiv", &[2], "equalPair"),
+    ("IHash/-hash", &[1], "hashOf"),
+    ("IEquiv/-equiv", &[2], "equalPairOf"),
     ("IMeta/-meta", &[1], "metaSupported"),
     ("IWithMeta/-with-meta", &[2], "withMetaSupported"),
-    ("ILookup/-lookup", &[2, 3], "get"),
-    ("ICounted/-count", &[1], "count"),
-    ("ICollection/-conj", &[2], "conj"),
-    ("IAssociative/-contains-key?", &[2], "contains"),
-    ("IAssociative/-assoc", &[3], "assoc"),
-    ("IMap/-dissoc", &[2], "dissoc"),
-    ("ISeqable/-seq", &[1], "seq"),
+    ("ILookup/-lookup", &[2, 3], "getOf"),
+    ("ICounted/-count", &[1], "countOf"),
+    ("ICollection/-conj", &[2], "conjOf"),
+    ("IAssociative/-contains-key?", &[2], "containsOf"),
+    ("IAssociative/-assoc", &[3], "assocOf"),
+    ("IMap/-dissoc", &[2], "dissocOf"),
+    ("ISeqable/-seq", &[1], "seqOf"),
     ("IIterable/-iterator", &[1], "iterator"),
     ("IPrintWithWriter/-pr-writer", &[3], "printWriterImpl"),
-    ("IKVReduce/-kv-reduce", &[3], "reduceKv"),
+    ("IKVReduce/-kv-reduce", &[3], "reduceKvOf"),
 ];
 
 /// What a program can read by name on light.lazy's `Loadable`, the type the
@@ -320,6 +404,11 @@ pub enum NameUse {
     /// a core protocol method keeps its dispatcher, which `extendType` looks up
     /// in `coreDispatchers` and patches (Advanced).
     Keep,
+    /// Read only as the type an `extend-type` extends, a runtime class
+    /// (`PersistentTreeSet`), which makes no value of it (Advanced): where
+    /// nothing else keeps the class whole, the slice keeps only its prototype
+    /// ([`RootUse::Extend`]).
+    Extend,
 }
 
 impl NameUse {
@@ -331,12 +420,14 @@ impl NameUse {
 }
 
 /// How the slice treats a root's unit: only a binding the output calls and
-/// never reads otherwise is a call; a member read uses its binding as a value.
+/// never reads otherwise is a call, and only one it extends and never reads
+/// otherwise an extension; a member read uses its binding as a value.
 fn root_use(name: &RuntimeName, used: NameUse) -> RootUse {
-    if used == NameUse::Call && name.member.is_none() {
-        RootUse::Call
-    } else {
-        RootUse::Value
+    match used {
+        _ if name.member.is_some() => RootUse::Value,
+        NameUse::Call => RootUse::Call,
+        NameUse::Extend => RootUse::Extend,
+        NameUse::Value | NameUse::Keep => RootUse::Value,
     }
 }
 
@@ -426,14 +517,14 @@ impl RuntimeRoots {
             .any(|(first, unit)| first.is_some() && unit.compile_time)
     }
 
-    /// Whether a record type defined at `Advanced` writes its own `-equiv`
-    /// and its own `-hash` (`Emitter::record_kit` in `src/emitter.rs`,
-    /// light-cljs-267): where an `Advanced` slice of these roots installs the
-    /// shared one ([`RECORD_KIT_UNITS`]), and for `-equiv` also keeps one of
-    /// [`RECORD_EQUIV_USES`], so that a program that never compares values
-    /// keeps its size. Both are only faster: the shared methods give the same
-    /// answers wherever these are not written.
-    pub(crate) fn record_kits(&self) -> [bool; 2] {
+    /// Whether a record type defined at `Advanced` writes its own `-equiv`,
+    /// `-hash`, `-lookup` and `-assoc` (`Emitter::splice_record_kits` in
+    /// `src/emitter.rs`, light-cljs-267, light-cljs-1082): where an `Advanced`
+    /// slice of these roots installs the shared one ([`RECORD_KIT_UNITS`]), and
+    /// for `-equiv` also keeps one of [`RECORD_EQUIV_USES`], so that a program
+    /// that never compares values keeps its size. These are only faster: the
+    /// shared methods give the same answers wherever these are not written.
+    pub(crate) fn record_kits(&self) -> RecordKits {
         let manifest = RuntimeManifest::embedded();
         let first = manifest.reached_by_uses(&self.units(manifest));
         let kept = |name: &str| {
@@ -441,25 +532,18 @@ impl RuntimeRoots {
                 .unit_named(name)
                 .is_some_and(|unit| first[unit.0].is_some())
         };
-        let [equiv, hash] = RECORD_KIT_UNITS.map(kept);
-        [
-            equiv && RECORD_EQUIV_USES.iter().any(|name| kept(name)),
+        let [equiv, hash, lookup, assoc] = RECORD_KIT_UNITS.map(kept);
+        let lookup_used = RECORD_LOOKUP_USES.iter().any(|name| kept(name))
+            || self
+                .names
+                .iter()
+                .any(|(name, ..)| matches!(name.binding, "get" | "getOf"));
+        RecordKits {
+            equiv: equiv && RECORD_EQUIV_USES.iter().any(|name| kept(name)),
             hash,
-        ]
-    }
-
-    /// Whether an `Advanced` slice of these roots keeps a unit that reads the
-    /// brand `TypeBrand` gives a type's instance, one of [`BRAND_READERS`].
-    /// Otherwise nothing in the output can observe a brand, so a constructor
-    /// the emitter writes does not add one (light-cljs-262).
-    pub(crate) fn reads_type_brands(&self) -> bool {
-        let manifest = RuntimeManifest::embedded();
-        let first = manifest.reached_by_uses(&self.units(manifest));
-        BRAND_READERS.iter().any(|name| {
-            manifest
-                .unit_named(name)
-                .is_some_and(|unit| first[unit.0].is_some())
-        })
+            lookup: lookup && lookup_used,
+            assoc,
+        }
     }
 
     /// The unit declaring each root's binding with its use, in root order. A
@@ -484,6 +568,46 @@ impl RuntimeRoots {
             })
             .collect()
     }
+}
+
+/// `bytes`, a terse slice's bytes by unit ([`crate::terse::terse_slice`]),
+/// as the output writer writes them ([`crate::runtime_key::written_len`]).
+pub(crate) fn written_unit_bytes(mut bytes: Vec<usize>) -> Vec<usize> {
+    for (unit, bytes) in crate::terse::TERSE_UNITS.iter().zip(&mut bytes) {
+        if *bytes > 0 {
+            *bytes += crate::runtime_key::growth(unit.text);
+        }
+    }
+    bytes
+}
+
+/// `runtime`'s bytes, counted with keyed names whole ([`written_unit_bytes`]),
+/// recounted as `key` writes them, which gives them short names
+/// ([`crate::runtime_key::RuntimeKey::shortened`]): what each kept terse unit
+/// and the whole factory take in the output.
+pub(crate) fn shortened_bytes(
+    whole: &mut usize,
+    unit_bytes: &mut Option<Vec<usize>>,
+    key: &crate::runtime_key::RuntimeKey,
+) {
+    let Some(bytes) = unit_bytes else {
+        return;
+    };
+    let mut total = 0isize;
+    for (unit, bytes) in crate::terse::TERSE_UNITS.iter().zip(bytes.iter_mut()) {
+        if *bytes > 0 && unit.text.contains("$L") {
+            let change =
+                key.written_growth(unit.text) - crate::runtime_key::growth(unit.text) as isize;
+            *bytes = bytes.saturating_add_signed(change);
+            total += change;
+        }
+    }
+    *whole = whole.saturating_add_signed(total);
+}
+
+/// The bytes of a readable unit's body as the output writer writes them.
+fn written_body(body: &std::ops::Range<usize>) -> usize {
+    crate::runtime_key::written_len(&crate::runtime_manifest::ANNOTATED_RUNTIME[body.clone()])
 }
 
 /// How an application's output embeds the runtime.
@@ -544,11 +668,7 @@ pub(crate) fn sliced_runtime(
         "Advanced output reads every runtime name directly"
     );
     let manifest = RuntimeManifest::embedded();
-    let kept = manifest
-        .reached_by_uses(&roots.units(manifest))
-        .iter()
-        .map(Option::is_some)
-        .collect::<Vec<_>>();
+    let kept = sliced_units(roots);
     let bindings = roots.direct_bindings();
     if terse {
         let (text, bytes) = crate::terse::terse_slice(&kept, &bindings);
@@ -560,6 +680,17 @@ pub(crate) fn sliced_runtime(
             None,
         )
     }
+}
+
+/// The units of `roots`' `Advanced` slice, by [`UnitId`]: those
+/// [`sliced_runtime`] writes.
+pub(crate) fn sliced_units(roots: &RuntimeRoots) -> Vec<bool> {
+    let manifest = RuntimeManifest::embedded();
+    manifest
+        .reached_by_uses(&roots.units(manifest))
+        .iter()
+        .map(Option::is_some)
+        .collect()
 }
 
 /// The roots of a chunked build that need each runtime unit
@@ -719,8 +850,8 @@ pub struct RuntimeRoot {
 
 impl RuntimeRoot {
     /// The use of the root's unit for [`RuntimeManifest::reached_by_uses`]: a
-    /// call for a binding only called, else a value (a member read uses its
-    /// binding as a value).
+    /// call for a binding only called, an extension for a class only extended,
+    /// else a value (a member read uses its binding as a value).
     pub fn root_use(&self) -> RootUse {
         root_use(&self.name, self.used)
     }
@@ -732,12 +863,14 @@ impl RuntimeRoot {
     }
 
     /// The root column of the report: the emitted spelling, with `(...)` for a
-    /// name only called and in parentheses for a name kept but not read.
+    /// name only called, in parentheses for a name kept but not read and with
+    /// `(extended)` for a class only extended.
     fn label(&self) -> String {
         match self.used {
             NameUse::Value => self.name.to_string(),
             NameUse::Call => format!("{}(...)", self.name),
             NameUse::Keep => format!("({})", self.name),
+            NameUse::Extend => format!("{} (extended)", self.name),
         }
     }
 }
@@ -808,7 +941,7 @@ impl RetentionReport {
                 bytes: emitted
                     .unit_bytes
                     .as_ref()
-                    .map_or(unit.body_range.len(), |bytes| bytes[index]),
+                    .map_or_else(|| written_body(&unit.body_range), |bytes| bytes[index]),
                 root: first[index],
             })
             .collect();
@@ -848,7 +981,7 @@ fn report_roots(
                 let expr_data = &program.exprs[expr.0];
                 Demand::Expression {
                     expr,
-                    source_index: expr_data.source_index,
+                    source_index: program.expr_source_index(expr_data),
                     span: expr_data.span.clone(),
                 }
             }),
@@ -966,7 +1099,7 @@ fn expression_demand(program: &Program, expr: ExprId) -> Demand {
     let data = &program.exprs[expr.0];
     Demand::Expression {
         expr,
-        source_index: data.source_index,
+        source_index: program.expr_source_index(data),
         span: data.span.clone(),
     }
 }
@@ -1036,8 +1169,13 @@ impl ChunkedRetention {
             ) {
                 return None;
             }
-            let defined = crate::application::globals(kind);
-            let global = &program.globals[defined[0].0];
+            let mut primary = None;
+            crate::application::visit_globals(kind, |global| {
+                if primary.is_none() {
+                    primary = Some(global);
+                }
+            });
+            let global = &program.globals[primary.expect("a definition defines a global").0];
             let (root, demand) = match item.reached {
                 Some((root, reader, _)) => {
                     let reader = &plan.items[reader];
@@ -1048,14 +1186,21 @@ impl ChunkedRetention {
                     // defines (a protocol and its dispatchers). A method key
                     // naming a protocol's dispatcher reads it without a
                     // reference: the form demands it.
-                    let at = defined
-                        .iter()
-                        .filter_map(|defined| first.get(defined).copied())
-                        .min_by_key(|&id| {
+                    let mut at: Option<ExprId> = None;
+                    crate::application::visit_globals(kind, |defined| {
+                        if let Some(&id) = first.get(&defined) {
                             let data = &program.exprs[id.0];
-                            (data.source_index, data.span.start)
-                        })
-                        .unwrap_or(reader.expr);
+                            let key = (data.source_index, data.span.start);
+                            let replace = at.is_none_or(|best| {
+                                let best = &program.exprs[best.0];
+                                key < (best.source_index, best.span.start)
+                            });
+                            if replace {
+                                at = Some(id);
+                            }
+                        }
+                    });
+                    let at = at.unwrap_or(reader.expr);
                     (root, (reader.chunk.0, expression_demand(program, at)))
                 }
                 None => {
@@ -1120,7 +1265,7 @@ impl ChunkedRetention {
                         bytes: runtime
                             .unit_bytes
                             .as_ref()
-                            .map_or(unit.body_range.len(), |bytes| bytes[index]),
+                            .map_or_else(|| written_body(&unit.body_range), |bytes| bytes[index]),
                         root: first[index].map(|root| positions[root]),
                     })
                     .collect(),
@@ -1501,5 +1646,31 @@ mod tests {
         assert!(!roots.contains_direct("countProtocol"));
         assert_eq!(thousands(334_504), "334,504");
         assert_eq!(thousands(999), "999");
+    }
+
+    #[test]
+    fn member_unit_matches_every_upstream_member_and_type_static() {
+        assert_eq!(member_unit("EMPTY"), Some(TYPE_STATICS_UNIT));
+        for &name in UPSTREAM_MEMBERS {
+            assert_eq!(member_unit(name), Some(format!("member_{name}").as_str()));
+        }
+        for &name in TYPE_STATICS {
+            let expected = if name == "EMPTY" {
+                TYPE_STATICS_UNIT.to_owned()
+            } else {
+                format!("member_{name}")
+            };
+            assert_eq!(member_unit(name), Some(expected.as_str()));
+        }
+        for absent in [
+            "",
+            "empty",
+            "member_first",
+            "not_a_member_at_all_way_too_long",
+            "__proto__",
+            "αβγ",
+        ] {
+            assert_eq!(member_unit(absent), None, "unexpected match for {absent:?}");
+        }
     }
 }

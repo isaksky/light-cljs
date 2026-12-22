@@ -8,9 +8,8 @@ use std::{
     process::{Command, Stdio},
 };
 const ID: &str = "cljs-original-configured-custom-reader-context";
-const ORIGINAL: &str =
-    include_str!("../../research/clojurescript/src/test/cljs/data_readers_test/core.cljc");
-const CONFIG: &str = include_str!("../../research/clojurescript/src/test/cljs/data_readers.cljc");
+const ORIGINAL_PATH: &str = "clojurescript/src/test/cljs/data_readers_test/core.cljc";
+const CONFIG_PATH: &str = "clojurescript/src/test/cljs/data_readers.cljc";
 const RESULT_CHECK: &str = "(assert (and (array? result) (= [\"foo\"] (vec result))))";
 const COMPILE_FORM_READER: &str = "(fn [x] `(js/Array.of ~x))";
 const WARMUP: &str = "(defmacro phase-ready [] true) (phase-ready)";
@@ -39,6 +38,8 @@ use crate::canonical_json::canonical;
 #[test]
 #[ignore = "Explicit exact original source and current both-pin provenance helper"]
 fn complete_custom_reader_source_executes_in_both_phases_and_lifecycles() {
+    let original = crate::research::require_read_to_string(ORIGINAL_PATH);
+    let config = crate::research::require_read_to_string(CONFIG_PATH);
     let input =
         fs::read_to_string(std::env::var("LIGHT_CONFIGURED_CUSTOM_SOURCE_INPUT").unwrap()).unwrap();
     let rows: Vec<_> = input.lines().collect();
@@ -46,8 +47,8 @@ fn complete_custom_reader_source_executes_in_both_phases_and_lifecycles() {
     let fields: Vec<_> = rows[0].split('\t').collect();
     assert_eq!(fields.len(), 4);
     assert_eq!(fields[0], ID);
-    assert_eq!(unhex(fields[1]), ORIGINAL);
-    assert_eq!(unhex(fields[2]), CONFIG);
+    assert_eq!(unhex(fields[1]), original);
+    assert_eq!(unhex(fields[2]), config);
     let expected = unhex(fields[3]);
     let root = PathBuf::from(std::env::var("LIGHT_CONFIGURED_CUSTOM_SOURCE_ROOT").unwrap());
     assert!(!root.exists());
@@ -63,12 +64,12 @@ fn complete_custom_reader_source_executes_in_both_phases_and_lifecycles() {
     ] {
         let variant = format!("{phase}-{}", if reuse { "reused" } else { "fresh" });
         let source = if phase == "macro" {
-            let (prefix, body) = ORIGINAL.split_once("(ns data-readers-test.core)").unwrap();
+            let (prefix, body) = original.split_once("(ns data-readers-test.core)").unwrap();
             format!(
                 "{prefix}(ns data-readers-test.core)\n(defmacro upstream [] (do {body} {RESULT_CHECK} true))\n(defn run [] (upstream))\n"
             )
         } else {
-            format!("{ORIGINAL}\n(defn run [] (do {RESULT_CHECK} true))\n")
+            format!("{original}\n(defn run [] (do {RESULT_CHECK} true))\n")
         };
         let variantroot = root.join(&variant);
         fs::create_dir_all(variantroot.join("data_readers_test")).unwrap();
@@ -99,21 +100,15 @@ fn complete_custom_reader_source_executes_in_both_phases_and_lifecycles() {
             "(() => {{ const run = {captured}; return ({}) (globalThis.lightRuntime)('{ID}',observe=>run(observe)); }})()",
             include_str!("../support/sci_execution_observation.js")
         );
-        #[cfg(feature = "quickjs")]
-        let runtime = rquickjs::Runtime::new().unwrap();
-        #[cfg(feature = "quickjs")]
-        runtime.set_memory_limit(128 * 1024 * 1024);
-        #[cfg(feature = "quickjs")]
-        runtime.set_max_stack_size(4 * 1024 * 1024);
-        #[cfg(feature = "quickjs")]
-        let context = rquickjs::Context::full(&runtime).unwrap();
-        #[cfg(feature = "quickjs")]
-        let quickjs = context.with(|ctx| ctx.eval::<String, _>(script.as_bytes()).unwrap());
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
+        let context = crate::embedded_js::EmbeddedJs::new();
+        #[cfg(light_v8)]
+        let embedded = context.string(&script).unwrap();
+        #[cfg(light_v8)]
         assert_eq!(
-            canonical(&quickjs),
+            canonical(&embedded),
             canonical(&expected),
-            "{variant} QuickJS"
+            "{variant} embedded engine"
         );
         let mut node = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
             .arg("-")
@@ -132,9 +127,11 @@ fn complete_custom_reader_source_executes_in_both_phases_and_lifecycles() {
         assert!(result.stderr.is_empty());
         let node = String::from_utf8(result.stdout).unwrap();
         assert_eq!(canonical(&node), canonical(&expected), "{variant} Node");
-        let mut observed = vec![("Node", node)];
-        #[cfg(feature = "quickjs")]
-        observed.insert(0, ("QuickJS", quickjs));
+        let observed = [
+            #[cfg(light_v8)]
+            ("embedded engine", embedded),
+            ("Node", node),
+        ];
         for (engine, raw) in observed {
             writeln!(
                 output,

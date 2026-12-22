@@ -1,5 +1,7 @@
 //! Complete retained core adapters and literal contracts in both JS phases.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::{
     io::Write,
@@ -49,17 +51,16 @@ fn both(source: &str, expected: &str, identity: &str) {
     let parsed = parse(source).unwrap_or_else(|error| panic!("{identity}: {error}"));
     let program = analyze_with_macros(source, &parsed, &mut MacroHost::new())
         .unwrap_or_else(|error| panic!("{identity}: {error}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let value = evaluator
             .evaluate(&program)
-            .unwrap_or_else(|error| panic!("QuickJS {identity}: {error}"));
+            .unwrap_or_else(|error| panic!("embedded engine {identity}: {error}"));
         assert_eq!(
             evaluator.print(value).unwrap(),
             expected,
-            "QuickJS {identity}"
+            "embedded engine {identity}"
         );
     }
     let script = format!(

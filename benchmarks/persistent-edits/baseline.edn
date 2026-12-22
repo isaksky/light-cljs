@@ -1,0 +1,1163 @@
+{:environment
+ {:light-cljs
+  {:binary
+   "/Users/admin/.t3/worktrees/light-cljs/t3-552ae762-aec564bcd88ca509/target/release/light-cljs",
+   :sha256
+   "bf4393d18bc2cf107b6e3e01014687e4c7f26259e8d2e5ea8cb6f0915d0290bf",
+   :commit "c24906a7"},
+  :shadow-cljs "3.5.3",
+  :date "2026-12-13",
+  :babashka "1.13.230",
+  :jdk "openjdk 25.0.2",
+  :node "v26.12.1",
+  :machine
+  {:model "VirtualMac2,1",
+   :cpu "Apple M3 Ultra (Virtual)",
+   :cpus 24,
+   :memory-gib 32},
+  :os "macOS 15.7.3",
+  :clojure-cli "Clojure CLI version 1.12.7.1681"},
+ :options
+ {:scale 1.0,
+  :light-commit "c24906a7",
+  :startup-runs 9,
+  :seed 7,
+  :out
+  "/Users/admin/.t3/worktrees/light-cljs/t3-552ae762-aec564bcd88ca509/benchmarks/persistent-edits/baseline",
+  :runs 5,
+  :skip-instrumentation false,
+  :rounds 5,
+  :skip-shadow false},
+ :cases
+ ["amap-assoc-3-chain"
+  "amap-assoc-3-variadic"
+  "amap-assoc-3-transient"
+  "amap-assoc-6-chain"
+  "amap-assoc-6-variadic"
+  "amap-assoc-6-transient"
+  "amap-promote-4-chain"
+  "amap-promote-4-variadic"
+  "amap-promote-4-transient"
+  "amap-dissoc-3-chain"
+  "amap-dissoc-3-variadic"
+  "amap-dissoc-3-transient"
+  "amap-mixed-chain"
+  "amap-let-4-chain"
+  "amap-cond-4-chain"
+  "amap-repeat-key-chain"
+  "hamt-assoc-3-chain"
+  "hamt-assoc-3-variadic"
+  "hamt-assoc-3-transient"
+  "hamt-assoc-8-chain"
+  "hamt-assoc-8-variadic"
+  "hamt-assoc-8-transient"
+  "hamt-dissoc-4-chain"
+  "hamt-dissoc-4-variadic"
+  "hamt-dissoc-4-transient"
+  "hamt-mixed-chain"
+  "assoc-in-sibling-3-chain"
+  "vec-conj-3-chain"
+  "vec-conj-3-variadic"
+  "vec-conj-3-transient"
+  "vec-conj-8-chain"
+  "vec-conj-8-variadic"
+  "vec-conj-8-transient"
+  "vec-assoc-4-chain"
+  "vec-assoc-4-variadic"
+  "vec-assoc-4-transient"],
+ :sizes
+ {:light
+  {:bench {:raw 133251, :gzip 34394, :brotli 30090},
+   :no-edits {:raw 18692, :gzip 5244, :brotli 4723}},
+  :shadow
+  {:bench {:raw 124074, :gzip 26664, :brotli 22485},
+   :no-edits {:raw 89792, :gzip 19169, :brotli 16322}}},
+ :startup
+ {:checksum "382",
+  :light {:median 61.240875, :min 56.312292, :max 69.728625},
+  :shadow {:median 62.612625, :min 55.173042, :max 85.406625},
+  :ratio 0.9780914791545635},
+ :runs
+ [{:tool :light,
+   :load [6.22 3.91 3.81],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 254.71, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 220.31, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 510.94, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 567.21, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 170.59, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 56.79, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 87.25, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 471.94, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 224.95, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 115.63, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 165.9, :checksum "22501800000"},
+    "vec-conj-3-transient" {:ns-per-op 48.76, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 219.28, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 251.99, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 280.24, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 154.57, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 140.47, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 221.99, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 436.29, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 381.16, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 1915.04, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 131.1, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 1747.31, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 178.45, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 138.04, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 137.15, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 113.28, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 713.23, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 263.63, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 547.51, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 1787.12, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 206.58, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 300.62, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 339.52, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 142.84, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 54.38, :checksum "45004350000"}}}
+  {:tool :shadow,
+   :load [8.55 4.5 4.02],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 306.41, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 239.61, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 528.38, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 1048.4, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 173.98, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 62.5, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 116.2, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 900.39, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 207.25, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 117.38, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 263.88, :checksum "22501800000"},
+    "vec-conj-3-transient"
+    {:ns-per-op 228.05, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 234.66, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 303.27, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 416.92, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 151.27, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 107.52, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 264.53, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 397.74, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 268.35, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 510.11, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 139.49, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 234.09, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 91.43, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 245.22, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 122.44, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 302.64, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 750.93, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 308.25, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 634.12, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 273.61, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 189.15, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 232.13, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 558.56, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 234.76, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 70.56, :checksum "45004350000"}}}
+  {:tool :shadow,
+   :load [8.36 4.6 4.06],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 325.92, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 231.97, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 523.08, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 714.55, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 175.49, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 63.15, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 117.22, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 668.98, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 220.89, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 115.47, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 178.46, :checksum "22501800000"},
+    "vec-conj-3-transient"
+    {:ns-per-op 168.72, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 261.7, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 299.99, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 419.49, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 146.65, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 100.88, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 262.3, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 388.8, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 265.76, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 533.72, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 135.18, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 229.95, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 89.95, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 198.35, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 113.9, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 311.64, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 507.41, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 306.68, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 619.73, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 280.51, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 187.67, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 224.09, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 302.88, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 217.79, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 78.77, :checksum "45004350000"}}}
+  {:tool :light,
+   :load [8.07 4.66 4.09],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 258.95, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 239.25, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 547.15, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 434.21, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 146.2, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 54.35, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 83.92, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 456.56, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 226.34, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 116.92, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 155.38, :checksum "22501800000"},
+    "vec-conj-3-transient" {:ns-per-op 48.6, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 219.25, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 259.59, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 283.89, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 149.79, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 77.96, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 226.55, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 463.72, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 385.03, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 1905.8, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 119.16, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 1762.59, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 158.5, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 144.47, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 135.08, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 112.45, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 344.45, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 266.37, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 581.51, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 1787.8, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 231.01, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 259.02, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 259.52, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 123.08, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 53.36, :checksum "45004350000"}}}
+  {:tool :light,
+   :load [7.83 4.72 4.12],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 253.8, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 211.98, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 508.59, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 414.92, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 135.72, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 55.03, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 79.22, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 421.7, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 219.46, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 108.59, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 121.7, :checksum "22501800000"},
+    "vec-conj-3-transient" {:ns-per-op 50.24, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 214.16, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 245.61, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 278.62, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 140.42, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 73.4, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 215.38, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 435.59, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 377.72, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 1882.84, :checksum "22500300000"},
+    "amap-assoc-3-variadic" {:ns-per-op 99.5, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 1746.49, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 149.75, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 124.93, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 113.1, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 110.01, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 327.28, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 258.96, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 536.64, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 1763.69, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 202.78, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 238.74, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 237.72, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 117.59, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 50.58, :checksum "45004350000"}}}
+  {:tool :shadow,
+   :load [7.76 4.76 4.14],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 294.84, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 220.81, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 516.61, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 649.15, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 162.2, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 60.43, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 105.25, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 661.26, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 206.38, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 109.23, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 171.18, :checksum "22501800000"},
+    "vec-conj-3-transient"
+    {:ns-per-op 163.34, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 246.71, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 293.61, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 405.29, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 143.97, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 99.34, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 252.21, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 367.64, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 261.09, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 521.02, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 127.79, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 227.4, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 89.82, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 194.7, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 112.38, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 295.99, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 480.44, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 302.06, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 608.96, :checksum "6405840000"},
+    "vec-assoc-4-variadic" {:ns-per-op 269.2, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 183.57, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 222.46, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 285.63, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 212.24, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 73.77, :checksum "45004350000"}}}
+  {:tool :shadow,
+   :load [7.12 4.72 4.13],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 298.92, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 223.03, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 524.63, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 646.37, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 160.11, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 59.58, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 106.7, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 662.3, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 203.9, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 109.38, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 170.36, :checksum "22501800000"},
+    "vec-conj-3-transient"
+    {:ns-per-op 162.39, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 229.47, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 301.09, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 408.84, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 143.97, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 98.75, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 259.2, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 380.23, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 262.01, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 512.1, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 128.15, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 224.52, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 87.66, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 190.77, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 110.53, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 293.99, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 480.16, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 308.04, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 619.52, :checksum "6405840000"},
+    "vec-assoc-4-variadic" {:ns-per-op 267.2, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 186.1, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 222.7, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 284.12, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 209.32, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 70.89, :checksum "45004350000"}}}
+  {:tool :light,
+   :load [6.79 4.69 4.12],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 256.62, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 213.68, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 529.76, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 429.72, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 137.69, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 55.09, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 82.21, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 424.07, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 231.9, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 106.61, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 128.42, :checksum "22501800000"},
+    "vec-conj-3-transient" {:ns-per-op 50.8, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 242.34, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 258.54, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 277.88, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 141.15, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 77.18, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 215.56, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 453.04, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 396.82, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 1897.8, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 102.28, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 1803.47, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 150.51, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 125.22, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 113.52, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 114.93, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 325.35, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 278.06, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 564.74, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 1825.95, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 210.45, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 252.01, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 253.49, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 119.13, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 54.33, :checksum "45004350000"}}}
+  {:tool :light,
+   :load [6.29 4.65 4.11],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 254.67, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 209.07, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 524.48, :checksum "6405840000"},
+    "amap-promote-4-chain"
+    {:ns-per-op 412.33, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 136.61, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 52.77, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 78.93, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 415.68, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 222.68, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 105.85, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 121.2, :checksum "22501800000"},
+    "vec-conj-3-transient" {:ns-per-op 46.32, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 217.44, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 252.97, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 280.73, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 143.05, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 72.32, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 218.58, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 441.52, :checksum "6405840000"},
+    "hamt-dissoc-4-transient" {:ns-per-op 377.3, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 1898.72, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 98.17, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 1773.02, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 147.97, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 122.14, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 109.64, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 109.17, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 323.75, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 262.5, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 553.18, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 1792.6, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 206.74, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 236.25, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 239.7, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 118.52, :checksum "6750000"},
+    "vec-conj-3-variadic" {:ns-per-op 50.2, :checksum "45004350000"}}}
+  {:tool :shadow,
+   :load [6.26 4.69 4.14],
+   :rows
+   {"hamt-mixed-chain" {:ns-per-op 315.45, :checksum "14408700000"},
+    "hamt-assoc-3-chain" {:ns-per-op 225.05, :checksum "22509750000"},
+    "hamt-assoc-8-chain" {:ns-per-op 529.9, :checksum "6405840000"},
+    "amap-promote-4-chain" {:ns-per-op 649.7, :checksum "10001200000"},
+    "amap-mixed-chain" {:ns-per-op 160.64, :checksum "40002700000"},
+    "vec-conj-3-chain" {:ns-per-op 62.44, :checksum "45004350000"},
+    "amap-repeat-key-chain"
+    {:ns-per-op 105.08, :checksum "40001400000"},
+    "amap-promote-4-variadic"
+    {:ns-per-op 666.42, :checksum "10001200000"},
+    "vec-conj-8-chain" {:ns-per-op 206.23, :checksum "11256375000"},
+    "amap-cond-4-chain" {:ns-per-op 109.83, :checksum "40001000000"},
+    "amap-assoc-6-transient"
+    {:ns-per-op 173.0, :checksum "22501800000"},
+    "vec-conj-3-transient"
+    {:ns-per-op 164.82, :checksum "45004350000"},
+    "vec-conj-8-variadic" {:ns-per-op 233.54, :checksum "11256375000"},
+    "hamt-dissoc-4-chain" {:ns-per-op 319.54, :checksum "16800000"},
+    "assoc-in-sibling-3-chain"
+    {:ns-per-op 436.39, :checksum "22500150000"},
+    "amap-let-4-chain" {:ns-per-op 143.81, :checksum "40001600000"},
+    "amap-assoc-3-transient"
+    {:ns-per-op 98.87, :checksum "62501500000"},
+    "hamt-assoc-3-variadic"
+    {:ns-per-op 254.87, :checksum "22509750000"},
+    "hamt-assoc-8-transient"
+    {:ns-per-op 393.59, :checksum "6405840000"},
+    "hamt-dissoc-4-transient"
+    {:ns-per-op 265.06, :checksum "16800000"},
+    "vec-assoc-4-transient"
+    {:ns-per-op 521.78, :checksum "22500300000"},
+    "amap-assoc-3-variadic"
+    {:ns-per-op 133.87, :checksum "62501500000"},
+    "vec-assoc-4-chain" {:ns-per-op 225.46, :checksum "22500300000"},
+    "amap-dissoc-3-transient" {:ns-per-op 89.41, :checksum "6750000"},
+    "amap-dissoc-3-chain" {:ns-per-op 192.86, :checksum "6750000"},
+    "amap-assoc-3-chain" {:ns-per-op 111.36, :checksum "62501500000"},
+    "vec-conj-8-transient"
+    {:ns-per-op 295.31, :checksum "11256375000"},
+    "amap-promote-4-transient"
+    {:ns-per-op 492.34, :checksum "10001200000"},
+    "hamt-dissoc-4-variadic" {:ns-per-op 310.15, :checksum "16800000"},
+    "hamt-assoc-8-variadic"
+    {:ns-per-op 649.21, :checksum "6405840000"},
+    "vec-assoc-4-variadic"
+    {:ns-per-op 268.38, :checksum "22500300000"},
+    "hamt-assoc-3-transient"
+    {:ns-per-op 187.26, :checksum "22509750000"},
+    "amap-assoc-6-chain" {:ns-per-op 227.92, :checksum "22501800000"},
+    "amap-assoc-6-variadic"
+    {:ns-per-op 287.92, :checksum "22501800000"},
+    "amap-dissoc-3-variadic" {:ns-per-op 208.55, :checksum "6750000"},
+    "vec-conj-3-variadic"
+    {:ns-per-op 75.87, :checksum "45004350000"}}}],
+ :summary
+ {"hamt-mixed-chain"
+  {:light {:median 254.71, :min 253.8, :max 258.95},
+   :shadow {:median 306.41, :min 294.84, :max 325.92},
+   :ratio 0.8312718253320713,
+   :checksum "14408700000"},
+  "hamt-assoc-3-chain"
+  {:light {:median 213.68, :min 209.07, :max 239.25},
+   :shadow {:median 225.05, :min 220.81, :max 239.61},
+   :ratio 0.9494778938013775,
+   :checksum "22509750000"},
+  "hamt-assoc-8-chain"
+  {:light {:median 524.48, :min 508.59, :max 547.15},
+   :shadow {:median 524.63, :min 516.61, :max 529.9},
+   :ratio 0.9997140842117302,
+   :checksum "6405840000"},
+  "amap-promote-4-chain"
+  {:light {:median 429.72, :min 412.33, :max 567.21},
+   :shadow {:median 649.7, :min 646.37, :max 1048.4},
+   :ratio 0.6614129598276127,
+   :checksum "10001200000"},
+  "amap-mixed-chain"
+  {:light {:median 137.69, :min 135.72, :max 170.59},
+   :shadow {:median 162.2, :min 160.11, :max 175.49},
+   :ratio 0.8488902589395808,
+   :checksum "40002700000"},
+  "vec-conj-3-chain"
+  {:light {:median 55.03, :min 52.77, :max 56.79},
+   :shadow {:median 62.44, :min 59.58, :max 63.15},
+   :ratio 0.8813260730301089,
+   :checksum "45004350000"},
+  "amap-repeat-key-chain"
+  {:light {:median 82.21, :min 78.93, :max 87.25},
+   :shadow {:median 106.7, :min 105.08, :max 117.22},
+   :ratio 0.7704779756326148,
+   :checksum "40001400000"},
+  "amap-promote-4-variadic"
+  {:light {:median 424.07, :min 415.68, :max 471.94},
+   :shadow {:median 666.42, :min 661.26, :max 900.39},
+   :ratio 0.636340445965007,
+   :checksum "10001200000"},
+  "vec-conj-8-chain"
+  {:light {:median 224.95, :min 219.46, :max 231.9},
+   :shadow {:median 206.38, :min 203.9, :max 220.89},
+   :ratio 1.0899796491908131,
+   :checksum "11256375000"},
+  "amap-cond-4-chain"
+  {:light {:median 108.59, :min 105.85, :max 116.92},
+   :shadow {:median 109.83, :min 109.23, :max 117.38},
+   :ratio 0.9887098242738779,
+   :checksum "40001000000"},
+  "amap-assoc-6-transient"
+  {:light {:median 128.42, :min 121.2, :max 165.9},
+   :shadow {:median 173.0, :min 170.36, :max 263.88},
+   :ratio 0.7423121387283236,
+   :checksum "22501800000"},
+  "vec-conj-3-transient"
+  {:light {:median 48.76, :min 46.32, :max 50.8},
+   :shadow {:median 164.82, :min 162.39, :max 228.05},
+   :ratio 0.29583788375197184,
+   :checksum "45004350000"},
+  "vec-conj-8-variadic"
+  {:light {:median 219.25, :min 214.16, :max 242.34},
+   :shadow {:median 234.66, :min 229.47, :max 261.7},
+   :ratio 0.9343305207534305,
+   :checksum "11256375000"},
+  "hamt-dissoc-4-chain"
+  {:light {:median 252.97, :min 245.61, :max 259.59},
+   :shadow {:median 301.09, :min 293.61, :max 319.54},
+   :ratio 0.8401806768740244,
+   :checksum "16800000"},
+  "assoc-in-sibling-3-chain"
+  {:light {:median 280.24, :min 277.88, :max 283.89},
+   :shadow {:median 416.92, :min 405.29, :max 436.39},
+   :ratio 0.672167322268061,
+   :checksum "22500150000"},
+  "amap-let-4-chain"
+  {:light {:median 143.05, :min 140.42, :max 154.57},
+   :shadow {:median 143.97, :min 143.81, :max 151.27},
+   :ratio 0.9936097798152393,
+   :checksum "40001600000"},
+  "amap-assoc-3-transient"
+  {:light {:median 77.18, :min 72.32, :max 140.47},
+   :shadow {:median 99.34, :min 98.75, :max 107.52},
+   :ratio 0.7769277229716127,
+   :checksum "62501500000"},
+  "hamt-assoc-3-variadic"
+  {:light {:median 218.58, :min 215.38, :max 226.55},
+   :shadow {:median 259.2, :min 252.21, :max 264.53},
+   :ratio 0.8432870370370371,
+   :checksum "22509750000"},
+  "hamt-assoc-8-transient"
+  {:light {:median 441.52, :min 435.59, :max 463.72},
+   :shadow {:median 388.8, :min 367.64, :max 397.74},
+   :ratio 1.13559670781893,
+   :checksum "6405840000"},
+  "hamt-dissoc-4-transient"
+  {:light {:median 381.16, :min 377.3, :max 396.82},
+   :shadow {:median 265.06, :min 261.09, :max 268.35},
+   :ratio 1.4380140345582133,
+   :checksum "16800000"},
+  "vec-assoc-4-transient"
+  {:light {:median 1898.72, :min 1882.84, :max 1915.04},
+   :shadow {:median 521.02, :min 510.11, :max 533.72},
+   :ratio 3.6442363057080343,
+   :checksum "22500300000"},
+  "amap-assoc-3-variadic"
+  {:light {:median 102.28, :min 98.17, :max 131.1},
+   :shadow {:median 133.87, :min 127.79, :max 139.49},
+   :ratio 0.7640248001792784,
+   :checksum "62501500000"},
+  "vec-assoc-4-chain"
+  {:light {:median 1762.59, :min 1746.49, :max 1803.47},
+   :shadow {:median 227.4, :min 224.52, :max 234.09},
+   :ratio 7.751055408970975,
+   :checksum "22500300000"},
+  "amap-dissoc-3-transient"
+  {:light {:median 150.51, :min 147.97, :max 178.45},
+   :shadow {:median 89.82, :min 87.66, :max 91.43},
+   :ratio 1.6756847027388109,
+   :checksum "6750000"},
+  "amap-dissoc-3-chain"
+  {:light {:median 125.22, :min 122.14, :max 144.47},
+   :shadow {:median 194.7, :min 190.77, :max 245.22},
+   :ratio 0.6431432973805855,
+   :checksum "6750000"},
+  "amap-assoc-3-chain"
+  {:light {:median 113.52, :min 109.64, :max 137.15},
+   :shadow {:median 112.38, :min 110.53, :max 122.44},
+   :ratio 1.010144153764015,
+   :checksum "62501500000"},
+  "vec-conj-8-transient"
+  {:light {:median 112.45, :min 109.17, :max 114.93},
+   :shadow {:median 295.99, :min 293.99, :max 311.64},
+   :ratio 0.3799114834960641,
+   :checksum "11256375000"},
+  "amap-promote-4-transient"
+  {:light {:median 327.28, :min 323.75, :max 713.23},
+   :shadow {:median 492.34, :min 480.16, :max 750.93},
+   :ratio 0.6647438761831255,
+   :checksum "10001200000"},
+  "hamt-dissoc-4-variadic"
+  {:light {:median 263.63, :min 258.96, :max 278.06},
+   :shadow {:median 308.04, :min 302.06, :max 310.15},
+   :ratio 0.8558304116348525,
+   :checksum "16800000"},
+  "hamt-assoc-8-variadic"
+  {:light {:median 553.18, :min 536.64, :max 581.51},
+   :shadow {:median 619.73, :min 608.96, :max 649.21},
+   :ratio 0.8926145256805382,
+   :checksum "6405840000"},
+  "vec-assoc-4-variadic"
+  {:light {:median 1787.8, :min 1763.69, :max 1825.95},
+   :shadow {:median 269.2, :min 267.2, :max 280.51},
+   :ratio 6.641158989598812,
+   :checksum "22500300000"},
+  "hamt-assoc-3-transient"
+  {:light {:median 206.74, :min 202.78, :max 231.01},
+   :shadow {:median 187.26, :min 183.57, :max 189.15},
+   :ratio 1.1040264872369967,
+   :checksum "22509750000"},
+  "amap-assoc-6-chain"
+  {:light {:median 252.01, :min 236.25, :max 300.62},
+   :shadow {:median 224.09, :min 222.46, :max 232.13},
+   :ratio 1.124592797536704,
+   :checksum "22501800000"},
+  "amap-assoc-6-variadic"
+  {:light {:median 253.49, :min 237.72, :max 339.52},
+   :shadow {:median 287.92, :min 284.12, :max 558.56},
+   :ratio 0.8804181717143651,
+   :checksum "22501800000"},
+  "amap-dissoc-3-variadic"
+  {:light {:median 119.13, :min 117.59, :max 142.84},
+   :shadow {:median 212.24, :min 208.55, :max 234.76},
+   :ratio 0.5612985299660761,
+   :checksum "6750000"},
+  "vec-conj-3-variadic"
+  {:light {:median 53.36, :min 50.2, :max 54.38},
+   :shadow {:median 73.77, :min 70.56, :max 78.77},
+   :ratio 0.7233292666395554,
+   :checksum "45004350000"}},
+ :instrumentation
+ {:alloc
+  {"hamt-mixed-chain" {:light 3594.9, :shadow 2515.2, :batch 1000},
+   "hamt-assoc-3-chain" {:light 2947.3, :shadow 1957.2, :batch 1000},
+   "hamt-assoc-8-chain" {:light 8477.3, :shadow 5272.4, :batch 1000},
+   "amap-promote-4-chain" {:light 4377.9, :shadow 3477.9, :batch 1000},
+   "amap-mixed-chain" {:light 1520.2, :shadow 768.1, :batch 1000},
+   "vec-conj-3-chain" {:light 648.0, :shadow 696.1, :batch 1000},
+   "amap-repeat-key-chain" {:light 712.1, :shadow 736.0, :batch 1000},
+   "amap-promote-4-variadic"
+   {:light 4905.2, :shadow 4153.3, :batch 1000},
+   "vec-conj-8-chain" {:light 2504.4, :shadow 2528.6, :batch 1000},
+   "amap-cond-4-chain" {:light 1057.0, :shadow 536.0, :batch 1000},
+   "amap-assoc-6-transient" {:light 816.0, :shadow 472.3, :batch 125},
+   "vec-conj-3-transient" {:light 735.5, :shadow 1014.4, :batch 1000},
+   "vec-conj-8-variadic" {:light 2624.5, :shadow 3101.8, :batch 1000},
+   "hamt-dissoc-4-chain" {:light 3215.9, :shadow 2564.9, :batch 1000},
+   "assoc-in-sibling-3-chain"
+   {:light 2213.5, :shadow 3225.8, :batch 1000},
+   "amap-let-4-chain" {:light 1616.5, :shadow 768.1, :batch 1000},
+   "amap-assoc-3-transient" {:light 642.2, :shadow 512.1, :batch 1000},
+   "hamt-assoc-3-variadic"
+   {:light 2767.3, :shadow 2436.2, :batch 1000},
+   "hamt-assoc-8-transient"
+   {:light 5169.3, :shadow 2591.5, :batch 1000},
+   "hamt-dissoc-4-transient"
+   {:light 2089.0, :shadow 1432.2, :batch 1000},
+   "vec-assoc-4-transient"
+   {:light 1709.7, :shadow 2210.0, :batch 1000},
+   "amap-assoc-3-variadic"
+   {:light 1376.2, :shadow 1040.0, :batch 1000},
+   "vec-assoc-4-chain" {:light 1649.9, :shadow 2337.0, :batch 1000},
+   "amap-dissoc-3-transient"
+   {:light 638.8, :shadow 357.1, :batch 1000},
+   "amap-dissoc-3-chain" {:light 696.1, :shadow 600.1, :batch 1000},
+   "amap-assoc-3-chain" {:light 952.4, :shadow 552.1, :batch 1000},
+   "vec-conj-8-transient" {:light 1926.9, :shadow 1293.7, :batch 1000},
+   "amap-promote-4-transient"
+   {:light 2764.5, :shadow 2340.5, :batch 1000},
+   "hamt-dissoc-4-variadic"
+   {:light 3649.0, :shadow 2848.4, :batch 1000},
+   "hamt-assoc-8-variadic"
+   {:light 8490.1, :shadow 6737.3, :batch 1000},
+   "vec-assoc-4-variadic" {:light 1970.9, :shadow 3024.5, :batch 1000},
+   "hamt-assoc-3-transient"
+   {:light 2361.5, :shadow 1231.1, :batch 1000},
+   "amap-assoc-6-chain" {:light 2665.6, :shadow 1248.2, :batch 1000},
+   "amap-assoc-6-variadic"
+   {:light 2818.6, :shadow 2351.8, :batch 1000},
+   "amap-dissoc-3-variadic"
+   {:light 1048.5, :shadow 809.9, :batch 1000},
+   "vec-conj-3-variadic" {:light 1000.1, :shadow 905.9, :batch 1000}},
+  :copies
+  {"hamt-mixed-chain"
+   {:slices 7.0,
+    :amap-cells 0.0,
+    :hmap-cells 4.0,
+    :trie-nodes 8.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1072500"},
+   "hamt-assoc-3-chain"
+   {:slices 6.0,
+    :amap-cells 0.0,
+    :hmap-cells 3.0,
+    :trie-nodes 6.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1065000"},
+   "hamt-assoc-8-chain"
+   {:slices 16.0,
+    :amap-cells 0.0,
+    :hmap-cells 8.0,
+    :trie-nodes 16.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1073000"},
+   "amap-promote-4-chain"
+   {:slices 4.0,
+    :amap-cells 2.0,
+    :hmap-cells 2.0,
+    :trie-nodes 6.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1012000"},
+   "amap-mixed-chain"
+   {:slices 3.0,
+    :amap-cells 4.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1013500"},
+   "vec-conj-3-chain"
+   {:slices 0.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 3.0,
+    :transients 0.0,
+    :checksum "514500"},
+   "amap-repeat-key-chain"
+   {:slices 4.0,
+    :amap-cells 4.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1007000"},
+   "amap-promote-4-variadic"
+   {:slices 4.0,
+    :amap-cells 2.0,
+    :hmap-cells 2.0,
+    :trie-nodes 6.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1012000"},
+   "vec-conj-8-chain"
+   {:slices 2.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 8.0,
+    :transients 0.0,
+    :checksum "542500"},
+   "amap-cond-4-chain"
+   {:slices 2.5,
+    :amap-cells 3.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1005000"},
+   "amap-assoc-6-transient"
+   {:slices 1.0,
+    :amap-cells 1.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 1.0,
+    :checksum "1012000"},
+   "vec-conj-3-transient"
+   {:slices 1.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 1.0,
+    :transients 1.0,
+    :checksum "514500"},
+   "vec-conj-8-variadic"
+   {:slices 2.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 8.0,
+    :transients 0.0,
+    :checksum "542500"},
+   "hamt-dissoc-4-chain"
+   {:slices 9.0,
+    :amap-cells 0.0,
+    :hmap-cells 4.0,
+    :trie-nodes 9.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "140000"},
+   "assoc-in-sibling-3-chain"
+   {:slices 9.0,
+    :amap-cells 9.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1001000"},
+   "amap-let-4-chain"
+   {:slices 4.0,
+    :amap-cells 4.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1008000"},
+   "amap-assoc-3-transient"
+   {:slices 1.0,
+    :amap-cells 1.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 1.0,
+    :checksum "1006000"},
+   "hamt-assoc-3-variadic"
+   {:slices 6.0,
+    :amap-cells 0.0,
+    :hmap-cells 3.0,
+    :trie-nodes 6.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1065000"},
+   "hamt-assoc-8-transient"
+   {:slices 8.0,
+    :amap-cells 0.0,
+    :hmap-cells 1.0,
+    :trie-nodes 8.0,
+    :vec-cells 0.0,
+    :transients 1.0,
+    :checksum "1073000"},
+   "hamt-dissoc-4-transient"
+   {:slices 9.0,
+    :amap-cells 0.0,
+    :hmap-cells 1.0,
+    :trie-nodes 5.0,
+    :vec-cells 0.0,
+    :transients 1.0,
+    :checksum "140000"},
+   "vec-assoc-4-transient"
+   {:slices 4.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 1.0,
+    :transients 1.0,
+    :checksum "1002000"},
+   "amap-assoc-3-variadic"
+   {:slices 3.0,
+    :amap-cells 3.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1006000"},
+   "vec-assoc-4-chain"
+   {:slices 6.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 4.0,
+    :transients 0.0,
+    :checksum "1002000"},
+   "amap-dissoc-3-transient"
+   {:slices 4.0,
+    :amap-cells 1.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 1.0,
+    :checksum "27000"},
+   "amap-dissoc-3-chain"
+   {:slices 0.0,
+    :amap-cells 3.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "27000"},
+   "amap-assoc-3-chain"
+   {:slices 3.0,
+    :amap-cells 3.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1006000"},
+   "vec-conj-8-transient"
+   {:slices 2.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 1.0,
+    :transients 1.0,
+    :checksum "542500"},
+   "amap-promote-4-transient"
+   {:slices 1.0,
+    :amap-cells 0.0,
+    :hmap-cells 1.0,
+    :trie-nodes 4.0,
+    :vec-cells 0.0,
+    :transients 2.0,
+    :checksum "1012000"},
+   "hamt-dissoc-4-variadic"
+   {:slices 9.0,
+    :amap-cells 0.0,
+    :hmap-cells 4.0,
+    :trie-nodes 9.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "140000"},
+   "hamt-assoc-8-variadic"
+   {:slices 16.0,
+    :amap-cells 0.0,
+    :hmap-cells 8.0,
+    :trie-nodes 16.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1073000"},
+   "vec-assoc-4-variadic"
+   {:slices 7.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 4.0,
+    :transients 0.0,
+    :checksum "1002000"},
+   "hamt-assoc-3-transient"
+   {:slices 4.0,
+    :amap-cells 0.0,
+    :hmap-cells 1.0,
+    :trie-nodes 4.0,
+    :vec-cells 0.0,
+    :transients 1.0,
+    :checksum "1065000"},
+   "amap-assoc-6-chain"
+   {:slices 6.0,
+    :amap-cells 6.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1012000"},
+   "amap-assoc-6-variadic"
+   {:slices 6.0,
+    :amap-cells 6.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "1012000"},
+   "amap-dissoc-3-variadic"
+   {:slices 0.0,
+    :amap-cells 3.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 0.0,
+    :transients 0.0,
+    :checksum "27000"},
+   "vec-conj-3-variadic"
+   {:slices 0.0,
+    :amap-cells 0.0,
+    :hmap-cells 0.0,
+    :trie-nodes 0.0,
+    :vec-cells 3.0,
+    :transients 0.0,
+    :checksum "514500"}}}}

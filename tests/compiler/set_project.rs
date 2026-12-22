@@ -1,9 +1,8 @@
 //! Canonical project metadata and complete SCI source in fresh/reused phases.
 use crate::temp_dir::TempDir;
-use light_cljs::{
-    MacroHost,
-    evaluator::{Evaluator, EvaluatorOptions},
-};
+use light_cljs::MacroHost;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::{fs, process::Command};
 
 fn compile(
@@ -22,8 +21,7 @@ fn compile(
 
 fn both(host: &mut MacroHost, source: &str, expected: &str) {
     let js = compile(host, source).unwrap_or_else(|e| panic!("{e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -33,10 +31,22 @@ fn both(host: &mut MacroHost, source: &str, expected: &str) {
             expected
         );
     }
-    let output = Command::new("node")
-        .args(["-e", &format!("console.log({js});")])
-        .output()
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let script = format!("console.log({js});");
+    let mut child = Command::new("node")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -46,7 +56,7 @@ fn both(host: &mut MacroHost, source: &str, expected: &str) {
         String::from_utf8(output.stdout).unwrap(),
         format!("{expected}\n")
     );
-    eprintln!("Node/QuickJS literal: {expected}");
+    eprintln!("Node/embedded engine literal: {expected}");
     assert!(output.stderr.is_empty());
 }
 

@@ -9,7 +9,7 @@ use light_cljs::dependency_manifest::{
     SourceOrigin,
 };
 use light_cljs::{MacroHost, analyzer::AnalysisOptions};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 
 struct Roots(Vec<TempDir>);
 
@@ -24,7 +24,9 @@ impl Roots {
     }
     /// The canonical path of `path` under `root`, as candidates name it.
     fn path(&self, root: usize, path: &str) -> PathBuf {
-        fs::canonicalize(self.0[root].path()).unwrap().join(path)
+        light_cljs::canonical_path::canonicalize(self.0[root].path())
+            .unwrap()
+            .join(path)
     }
     fn paths(&self) -> Vec<PathBuf> {
         self.0.iter().map(|root| root.path().clone()).collect()
@@ -91,10 +93,7 @@ fn names(manifest: &DependencyManifest, ids: &[NamespaceId]) -> Vec<String> {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("compiler integration requires Node");
+    let output = crate::node::eval(js).expect("compiler integration requires Node");
     assert!(
         output.status.success(),
         "{}",
@@ -188,6 +187,7 @@ fn a_revision_derives_the_edges_again() {
         "m".to_owned(),
         Revision {
             file: manifest.record(id(&manifest, "m")).source.file.clone(),
+            compile_half: None,
             requires: Vec::new(),
             observations: Observations::default(),
         },
@@ -219,6 +219,7 @@ fn a_revision_derives_the_edges_again() {
             "extra".to_owned(),
             Revision {
                 file: "extra.cljs".into(),
+                compile_half: None,
                 requires: vec!["h".into()],
                 observations: Observations::default(),
             },
@@ -227,6 +228,7 @@ fn a_revision_derives_the_edges_again() {
             "app".to_owned(),
             Revision {
                 file: manifest.record(id(&manifest, "app")).source.file.clone(),
+                compile_half: None,
                 requires: vec!["m".into(), "r".into(), "extra".into()],
                 observations: Observations {
                     named: Vec::new(),
@@ -288,28 +290,60 @@ fn reverse_closure_of_a_macro_namespace_reaches_every_consumer() {
 }
 
 #[test]
-fn cljs_takes_precedence_over_cljc_and_only_the_cljs_candidates_are_tried() {
+fn lcljs_and_cljs_take_precedence_in_order_and_stop_at_the_matching_extension() {
     let roots = Roots::new(1);
+    roots.write(0, "a/b.lcljs", "(ns a.b) (def v 0)");
+    roots.write(0, "a/b.cljs", "(ns a.b) (def v 1)");
     roots.write(0, "x/y.cljs", "(ns x.y) (def v 1)");
-    roots.write(0, "x/y.cljc", "(ns x.y) (def v 2)");
+    roots.write(0, "x/y.cljc", "(ns x.y) (def c 2)");
     roots.write(0, "z/w.cljc", "(ns z.w) (def v #?(:cljs 3 :clj 4))");
-    roots.write(0, "app.cljs", "(ns app (:require [x.y] [z.w]))");
+    roots.write(0, "app.cljs", "(ns app (:require [a.b] [x.y] [z.w]))");
     let (_, manifest) = roots.manifest("app");
+    let lcljs = manifest.record(id(&manifest, "a.b"));
+    assert_eq!(lcljs.source.kind, SourceKind::Lcljs);
+    assert_eq!(lcljs.source.origin, SourceOrigin::Provider);
+    assert_eq!(
+        manifest.lookup(lcljs.source.lookup).candidates,
+        [
+            Candidate {
+                path: roots.path(0, "a/b.lcljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(0, "a/b.cljc"),
+                present: false
+            },
+        ]
+    );
     let both = manifest.record(id(&manifest, "x.y"));
     assert_eq!(both.source.kind, SourceKind::Cljs);
     assert_eq!(both.source.origin, SourceOrigin::Provider);
     assert_eq!(
         manifest.lookup(both.source.lookup).candidates,
-        [Candidate {
-            path: roots.path(0, "x/y.cljs"),
-            present: true
-        }]
+        [
+            Candidate {
+                path: roots.path(0, "x/y.lcljs"),
+                present: false
+            },
+            Candidate {
+                path: roots.path(0, "x/y.cljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(0, "x/y.cljc"),
+                present: true
+            },
+        ]
     );
     let cljc = manifest.record(id(&manifest, "z.w"));
     assert_eq!(cljc.source.kind, SourceKind::Cljc);
     assert_eq!(
         manifest.lookup(cljc.source.lookup).candidates,
         [
+            Candidate {
+                path: roots.path(0, "z/w.lcljs"),
+                present: false
+            },
             Candidate {
                 path: roots.path(0, "z/w.cljs"),
                 present: false
@@ -329,7 +363,7 @@ fn cljs_takes_precedence_over_cljc_and_only_the_cljs_candidates_are_tried() {
 #[test]
 fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
     let roots = Roots::new(2);
-    roots.write(1, "x/y.cljc", "(ns x.y) (def v 1)");
+    roots.write(1, "x/y.cljs", "(ns x.y) (def v 1)");
     roots.write(0, "app.cljs", "(ns app (:require [x.y]))");
     let (_, before) = roots.manifest("app");
     let record = before.record(id(&before, "x.y"));
@@ -339,11 +373,49 @@ fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
         lookup.candidates,
         [
             Candidate {
+                path: roots.path(0, "x/y.lcljs"),
+                present: false
+            },
+            Candidate {
+                path: roots.path(1, "x/y.lcljs"),
+                present: false
+            },
+            Candidate {
                 path: roots.path(0, "x/y.cljs"),
                 present: false
             },
             Candidate {
                 path: roots.path(1, "x/y.cljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(0, "x/y.cljc"),
+                present: false
+            },
+            Candidate {
+                path: roots.path(1, "x/y.cljc"),
+                present: false
+            },
+        ]
+    );
+    // The file the record listed as absent appears and wins.
+    roots.write(0, "x/y.lcljs", "(ns x.y) (def v 2)");
+    let (_, after) = roots.manifest("app");
+    let shadowing = after.record(id(&after, "x.y"));
+    assert_eq!(shadowing.source.kind, SourceKind::Lcljs);
+    assert_eq!(
+        shadowing.source.file,
+        roots.path(0, "x/y.lcljs").to_string_lossy()
+    );
+    assert_eq!(
+        after.lookup(shadowing.source.lookup).candidates,
+        [
+            Candidate {
+                path: roots.path(0, "x/y.lcljs"),
+                present: true
+            },
+            Candidate {
+                path: roots.path(1, "x/y.lcljs"),
                 present: false
             },
             Candidate {
@@ -352,28 +424,6 @@ fn an_absent_candidate_that_appears_shadows_and_changes_the_record() {
             },
             Candidate {
                 path: roots.path(1, "x/y.cljc"),
-                present: true
-            },
-        ]
-    );
-    // The file the record listed as absent appears and wins.
-    roots.write(0, "x/y.cljs", "(ns x.y) (def v 2)");
-    let (_, after) = roots.manifest("app");
-    let shadowing = after.record(id(&after, "x.y"));
-    assert_eq!(shadowing.source.kind, SourceKind::Cljs);
-    assert_eq!(
-        shadowing.source.file,
-        roots.path(0, "x/y.cljs").to_string_lossy()
-    );
-    assert_eq!(
-        after.lookup(shadowing.source.lookup).candidates,
-        [
-            Candidate {
-                path: roots.path(0, "x/y.cljs"),
-                present: true
-            },
-            Candidate {
-                path: roots.path(1, "x/y.cljs"),
                 present: false
             },
         ]
@@ -398,6 +448,10 @@ fn bundled_fallback_records_the_absent_lookup_a_source_would_shadow() {
     assert_eq!(
         lookup.candidates,
         [
+            Candidate {
+                path: roots.path(0, "clojure/string.lcljs"),
+                present: false
+            },
             Candidate {
                 path: roots.path(0, "clojure/string.cljs"),
                 present: false
@@ -427,7 +481,8 @@ fn bundled_fallback_records_the_absent_lookup_a_source_would_shadow() {
     let (_, shadowed) = roots.manifest("app");
     let provided = shadowed.record(id(&shadowed, "clojure.string"));
     assert_eq!(provided.source.origin, SourceOrigin::Provider);
-    assert!(shadowed.lookup(provided.source.lookup).candidates[0].present);
+    assert!(!shadowed.lookup(provided.source.lookup).candidates[0].present);
+    assert!(shadowed.lookup(provided.source.lookup).candidates[1].present);
 }
 
 #[test]
@@ -551,25 +606,6 @@ fn source_macros_see_extensions_from_namespaces_outside_the_require_closure() {
         "main.cljs",
         "(ns main (:require [x] [c])) (js/console.log c/greeting)",
     );
-    if cfg!(all(
-        feature = "bbp-macros",
-        not(any(feature = "quickjs", feature = "v8-macros"))
-    )) {
-        let error = light_cljs::compile_namespace("main", &roots.paths())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("No protocol method p/shout"), "{error}");
-        // Requiring the defining namespace admits the same extension.
-        roots.write(
-            0,
-            "c.cljs",
-            "(ns c (:require [x] [m :refer [loud]])) (def greeting (loud \"hi\"))",
-        );
-        let (js, manifest) = roots.manifest("main");
-        assert_eq!(execute(&js), "hi!\n");
-        assert_eq!(edge(&manifest, "c", "x"), Some(EdgeKinds::RUNTIME));
-        return;
-    }
     let (js, manifest) = roots.manifest("main");
     // The expansion used `x`'s extension.
     assert_eq!(execute(&js), "hi!\n");
@@ -626,6 +662,25 @@ fn a_source_macro_consumer_depends_on_earlier_namespaces_without_declarations() 
         assert!(!manifest.record(id(&manifest, name)).coarse, "{name}");
     }
     assert!(!coarse_edge(&manifest, "d", "x"));
+    // An artifact's manifest stores the coarse flag, not the coarse edges:
+    // `c`'s coarse-only edge to `x` is left out and its other edges keep
+    // every kind but the coarse one (light-cljs-1000).
+    let fields = light_cljs::artifact_codec::ManifestFields::of(
+        &manifest,
+        c,
+        Default::default(),
+        Default::default(),
+        [0; 32],
+    );
+    assert!(fields.coarse);
+    let stored: Vec<(&str, EdgeKinds)> = fields
+        .dependencies
+        .iter()
+        .map(|dependency| (dependency.namespace.as_str(), EdgeKinds(dependency.kinds)))
+        .collect();
+    let exact = |to: &str| edge(&manifest, "c", to).expect("an exact edge");
+    assert!(coarse_edge(&manifest, "c", "m") && coarse_edge(&manifest, "c", "p"));
+    assert_eq!(stored, [("p", exact("p")), ("m", exact("m"))]);
 }
 
 #[test]
@@ -638,27 +693,6 @@ fn a_fully_qualified_macro_of_a_loaded_namespace_is_a_macro_provider() {
         "main2.cljs",
         "(ns main2 (:require [m] [q])) (js/console.log q/value)",
     );
-    if cfg!(all(
-        feature = "bbp-macros",
-        not(any(feature = "quickjs", feature = "v8-macros"))
-    )) {
-        let error = light_cljs::compile_namespace("main2", &roots.paths())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("outside require closure: m/twice (add a require of m)"),
-            "{error}"
-        );
-        roots.write(0, "q.cljs", "(ns q (:require [m])) (def value (m/twice 4))");
-        let (js, manifest) = roots.manifest("main2");
-        assert_eq!(execute(&js), "8\n");
-        assert_eq!(
-            edge(&manifest, "q", "m"),
-            Some(EdgeKinds::RUNTIME | EdgeKinds::MACRO_PROVIDER)
-        );
-        assert_eq!(edge(&manifest, "q", "h"), Some(EdgeKinds::HELPER));
-        return;
-    }
     let (js, manifest) = roots.manifest("main2");
     assert_eq!(execute(&js), "8\n");
     assert_eq!(
@@ -744,4 +778,215 @@ fn implicit_lazy_require_and_forward_lazy_target_stay_out_of_compilation_closure
         manifest.lookup(manifest.record(page).source.lookup).found,
         Some(roots.path(0, "page.cljs").to_string_lossy().into_owned())
     );
+}
+
+#[test]
+fn a_revision_switching_source_files_updates_file_kind_and_lookup() {
+    use light_cljs::dependency_manifest::{Observations, Revision};
+    use std::collections::{HashMap, HashSet};
+    let roots = macro_fixture();
+    let (_, manifest) = roots.manifest("main");
+    let order: Vec<&str> = manifest
+        .namespaces
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    let macros: HashSet<&str> = ["m"].into();
+    let old_r = manifest.record(id(&manifest, "r"));
+    let old_file = old_r.source.file.clone();
+    assert_eq!(old_r.source.kind, SourceKind::Cljs);
+    assert_eq!(
+        manifest.lookup(old_r.source.lookup).found.as_deref(),
+        Some(old_file.as_str())
+    );
+
+    // Switch `r` from `r.cljs` to `r.lcljs`: file, kind and lookup all update.
+    let lcljs_file = old_file.strip_suffix(".cljs").unwrap().to_owned() + ".lcljs";
+    let revised: HashMap<String, Revision> = [(
+        "r".to_owned(),
+        Revision {
+            file: lcljs_file.clone(),
+            compile_half: None,
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let switched = manifest.revise(&order, &revised, |name| macros.contains(name));
+    let new_r = switched.record(id(&switched, "r"));
+    assert_eq!(new_r.source.file, lcljs_file);
+    assert_eq!(new_r.source.kind, SourceKind::Lcljs);
+    assert_eq!(new_r.source.origin, SourceOrigin::Provider);
+    let new_lookup = switched.lookup(new_r.source.lookup);
+    assert_eq!(new_lookup.namespace, "r");
+    assert_eq!(new_lookup.found.as_deref(), Some(lcljs_file.as_str()));
+    assert!(new_lookup.candidates.is_empty());
+
+    // Switch `r` back to `r.cljs`: file, kind and lookup update back.
+    let revised_back: HashMap<String, Revision> = [(
+        "r".to_owned(),
+        Revision {
+            file: old_file.clone(),
+            compile_half: None,
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let reverted = switched.revise(&order, &revised_back, |name| macros.contains(name));
+    let back_r = reverted.record(id(&reverted, "r"));
+    assert_eq!(back_r.source.file, old_file);
+    assert_eq!(back_r.source.kind, SourceKind::Cljs);
+    assert_eq!(
+        reverted.lookup(back_r.source.lookup).found.as_deref(),
+        Some(old_file.as_str())
+    );
+}
+
+/// Watch revisions (`DependencyManifest::revise`) keep `source.compile_half`
+/// and `lookup.compile_half_found` consistent across every two-file transition:
+/// adding a `.cljc` half beside `.cljs`, swapping `.cljs` for `.lcljs` while
+/// keeping `.cljc`, deleting `.cljc`, deleting `.cljs` leaving `.cljc` alone,
+/// and adding a new two-file namespace (light-cljs-1190).
+#[test]
+fn revise_tracks_two_file_compile_half_transitions() {
+    use light_cljs::dependency_manifest::{Observations, Revision};
+    use std::collections::HashMap;
+    let roots = Roots::new(1);
+    roots.write(0, "a.cljs", "(ns a) (def x 1)");
+    roots.write(0, "main.cljs", "(ns main (:require [a])) a/x");
+    let (_, manifest) = roots.manifest("main");
+    let order = ["a", "main"];
+    let no_macros = |_: &str| false;
+
+    let a_cljs = manifest.record(id(&manifest, "a")).source.file.clone();
+    let a_cljc = a_cljs.strip_suffix(".cljs").unwrap().to_owned() + ".cljc";
+    let a_lcljs = a_cljs.strip_suffix(".cljs").unwrap().to_owned() + ".lcljs";
+    assert_eq!(
+        manifest.record(id(&manifest, "a")).source.compile_half,
+        None
+    );
+
+    // 1. Add `a.cljc` beside `a.cljs`: becomes a two-file namespace.
+    let add_cljc: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_cljs.clone(),
+            compile_half: Some(a_cljc.clone()),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let two_file = manifest.revise(&order, &add_cljc, no_macros);
+    let rec = two_file.record(id(&two_file, "a"));
+    assert_eq!(rec.source.file, a_cljs);
+    assert_eq!(rec.source.kind, SourceKind::Cljs);
+    assert_eq!(
+        rec.source
+            .compile_half
+            .as_deref()
+            .map(|h| (h.file.as_str(), h.kind)),
+        Some((a_cljc.as_str(), SourceKind::Cljc))
+    );
+    let lookup = two_file.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_cljs.as_str()));
+    assert_eq!(lookup.compile_half_found.as_deref(), Some(a_cljc.as_str()));
+    // Revising with the same files is idempotent.
+    assert_eq!(two_file.revise(&order, &add_cljc, no_macros), two_file);
+
+    // 2. Swap `a.cljs` for `a.lcljs` while keeping `a.cljc`: compile half is
+    //    carried rather than reset to None.
+    let swap_lcljs: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_lcljs.clone(),
+            compile_half: Some(a_cljc.clone()),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let lcljs_two_file = two_file.revise(&order, &swap_lcljs, no_macros);
+    let rec = lcljs_two_file.record(id(&lcljs_two_file, "a"));
+    assert_eq!(rec.source.file, a_lcljs);
+    assert_eq!(rec.source.kind, SourceKind::Lcljs);
+    assert_eq!(
+        rec.source
+            .compile_half
+            .as_deref()
+            .map(|h| (h.file.as_str(), h.kind)),
+        Some((a_cljc.as_str(), SourceKind::Cljc))
+    );
+    let lookup = lcljs_two_file.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_lcljs.as_str()));
+    assert_eq!(lookup.compile_half_found.as_deref(), Some(a_cljc.as_str()));
+
+    // 3. Delete `a.cljc` leaving `a.lcljs` alone: compile half clears.
+    let drop_cljc: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_lcljs.clone(),
+            compile_half: None,
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let lcljs_only = lcljs_two_file.revise(&order, &drop_cljc, no_macros);
+    let rec = lcljs_only.record(id(&lcljs_only, "a"));
+    assert_eq!(rec.source.file, a_lcljs);
+    assert_eq!(rec.source.kind, SourceKind::Lcljs);
+    assert_eq!(rec.source.compile_half, None);
+    let lookup = lcljs_only.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_lcljs.as_str()));
+    assert_eq!(lookup.compile_half_found, None);
+
+    // 4. Delete runtime half from two-file namespace leaving `a.cljc` alone:
+    //    becomes single-file Cljc with no compile_half.
+    let cljc_only_rev: HashMap<String, Revision> = [(
+        "a".to_owned(),
+        Revision {
+            file: a_cljc.clone(),
+            compile_half: None,
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let cljc_only = lcljs_two_file.revise(&order, &cljc_only_rev, no_macros);
+    let rec = cljc_only.record(id(&cljc_only, "a"));
+    assert_eq!(rec.source.file, a_cljc);
+    assert_eq!(rec.source.kind, SourceKind::Cljc);
+    assert_eq!(rec.source.compile_half, None);
+    let lookup = cljc_only.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some(a_cljc.as_str()));
+    assert_eq!(lookup.compile_half_found, None);
+
+    // 5. Add a brand-new two-file namespace `extra` in a watch revision.
+    let extra_order = ["a", "extra", "main"];
+    let add_extra: HashMap<String, Revision> = [(
+        "extra".to_owned(),
+        Revision {
+            file: "extra.lcljs".into(),
+            compile_half: Some("extra.cljc".into()),
+            requires: Vec::new(),
+            observations: Observations::default(),
+        },
+    )]
+    .into();
+    let with_extra = two_file.revise(&extra_order, &add_extra, no_macros);
+    let rec = with_extra.record(id(&with_extra, "extra"));
+    assert_eq!(rec.source.file, "extra.lcljs");
+    assert_eq!(rec.source.kind, SourceKind::Lcljs);
+    assert_eq!(
+        rec.source
+            .compile_half
+            .as_deref()
+            .map(|h| (h.file.as_str(), h.kind)),
+        Some(("extra.cljc", SourceKind::Cljc))
+    );
+    let lookup = with_extra.lookup(rec.source.lookup);
+    assert_eq!(lookup.found.as_deref(), Some("extra.lcljs"));
+    assert_eq!(lookup.compile_half_found.as_deref(), Some("extra.cljc"));
 }

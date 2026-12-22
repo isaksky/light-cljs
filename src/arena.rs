@@ -13,29 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const LEAF_SIZE: usize = 64;
 
-#[cfg(all(test, feature = "bbp-macros"))]
-thread_local! {
-    static READS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-/// Count actual entry reads, including indexed and iterator access, on this
-/// thread. Used by preparation regressions to detect repeated catalog scans.
-#[cfg(all(test, feature = "bbp-macros"))]
-pub(crate) fn count_reads<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    assert!(READS.replace(Some(0)).is_none());
-    let result = f();
-    (result, READS.take().unwrap())
-}
-
-#[cfg(all(test, feature = "bbp-macros"))]
-fn note_read() {
-    READS.with(|reads| {
-        if let Some(count) = reads.get() {
-            reads.set(Some(count + 1));
-        }
-    });
-}
-
 #[derive(Clone)]
 enum Chunk<T> {
     Leaf(Vec<T>),
@@ -132,6 +109,10 @@ impl<T: Clone> Chunk<T> {
     }
 }
 
+/// A balanced slice of frozen chunks detached from an [`Arena`] for parallel
+/// unfreezing into an owned per-bucket `Vec<T>`.
+pub(crate) struct FrozenBucket<T>(Vec<Arc<Chunk<T>>>);
+
 pub struct Arena<T> {
     /// Frozen entries, shared with every table snapshotted from this one.
     chunks: Vec<Arc<Chunk<T>>>,
@@ -145,6 +126,10 @@ pub struct Arena<T> {
     /// Relaxed: a stale or racing value is only a missed hint, never a wrong
     /// lookup, and on the targets we build it costs what a `Cell` does.
     hint: AtomicUsize,
+    /// When non-empty, `chunks` holds only `Chunk::Leaf`s and `buckets[id >> 6]`
+    /// is the chunk index holding `id & !63`, giving O(1) frozen lookups
+    /// without copying entries into `tail` ([`Self::flatten_leaves`]).
+    buckets: Vec<u32>,
 }
 
 impl<T> Default for Arena<T> {
@@ -155,6 +140,7 @@ impl<T> Default for Arena<T> {
             frozen: 0,
             tail: Vec::new(),
             hint: AtomicUsize::new(0),
+            buckets: Vec::new(),
         }
     }
 }
@@ -170,6 +156,7 @@ where
             frozen: self.frozen,
             tail: self.tail.clone(),
             hint: AtomicUsize::new(self.hint.load(Relaxed)),
+            buckets: self.buckets.clone(),
         }
     }
 }
@@ -249,14 +236,119 @@ impl<T> Arena<T> {
         self.chunks.shrink_to_fit();
         self.starts.shrink_to_fit();
         self.tail.shrink_to_fit();
+        self.buckets.shrink_to_fit();
+    }
+
+    /// Whether frozen lookups avoid binary-tree descents (either nothing is
+    /// frozen, or [`Self::flatten_leaves`] has indexed the leaves).
+    pub fn is_flat(&self) -> bool {
+        self.frozen == 0 || !self.buckets.is_empty()
+    }
+
+    /// Flatten frozen `Chunk::Branch` trees into their `Chunk::Leaf` slices
+    /// and build a coarse `id >> 6` directory. Entries remain in their
+    /// existing leaf allocations (zero copies or moves and no peak-RSS spike),
+    /// while frozen lookups become direct leaf reads instead of ~14-level tree
+    /// descents (light-cljs-1095).
+    pub fn flatten_leaves(&mut self) {
+        if self.chunks.is_empty() || !self.buckets.is_empty() {
+            return;
+        }
+        fn collect_leaves<T>(chunk: Arc<Chunk<T>>, out: &mut Vec<Arc<Chunk<T>>>) {
+            if matches!(&*chunk, Chunk::Leaf(_)) {
+                out.push(chunk);
+                return;
+            }
+            match Arc::try_unwrap(chunk) {
+                Ok(Chunk::Branch { left, right, .. }) => {
+                    collect_leaves(left, out);
+                    collect_leaves(right, out);
+                }
+                Ok(Chunk::Leaf(_)) => unreachable!(),
+                Err(shared) => {
+                    let Chunk::Branch { left, right, .. } = &*shared else {
+                        unreachable!()
+                    };
+                    let left = Arc::clone(left);
+                    let right = Arc::clone(right);
+                    drop(shared);
+                    collect_leaves(left, out);
+                    collect_leaves(right, out);
+                }
+            }
+        }
+        let mut leaves = Vec::with_capacity(self.frozen.div_ceil(LEAF_SIZE) + self.chunks.len());
+        for chunk in self.chunks.drain(..) {
+            collect_leaves(chunk, &mut leaves);
+        }
+        let mut starts = Vec::with_capacity(leaves.len());
+        let mut buckets = if leaves.len() <= u32::MAX as usize {
+            Vec::with_capacity(self.frozen.div_ceil(LEAF_SIZE))
+        } else {
+            Vec::new()
+        };
+        let track_buckets = leaves.len() <= u32::MAX as usize;
+        let mut offset = 0usize;
+        for (index, leaf) in leaves.iter().enumerate() {
+            let end = offset + leaf.len();
+            if track_buckets {
+                while (buckets.len() << 6) < end {
+                    buckets.push(index as u32);
+                }
+            }
+            starts.push(offset);
+            offset = end;
+        }
+        debug_assert_eq!(offset, self.frozen);
+        self.chunks = leaves;
+        self.starts = starts;
+        self.buckets = buckets;
+        *self.hint.get_mut() = 0;
     }
 
     pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         self.tail.extend(iter);
     }
 
+    /// Spill full `LEAF_SIZE` chunks from a large unfrozen `tail` into flat
+    /// O(1)-indexed `Chunk::Leaf`s when the arena is empty or already flat,
+    /// avoiding multi-hundred-megabyte `Vec` doubling reallocations and
+    /// `memmove` copies on large warm cache installs.
+    pub(crate) fn spill_flat_tail(&mut self) {
+        const SPILL_THRESHOLD: usize = 8192;
+        if self.tail.len() < SPILL_THRESHOLD {
+            return;
+        }
+        if !self.chunks.is_empty()
+            && (self.buckets.is_empty() || (self.buckets.len() << 6) != self.frozen)
+        {
+            return;
+        }
+        let full_leaves = self.tail.len() / LEAF_SIZE;
+        if full_leaves == 0 || self.chunks.len() + full_leaves > u32::MAX as usize {
+            return;
+        }
+        let old_tail = std::mem::replace(&mut self.tail, Vec::with_capacity(SPILL_THRESHOLD));
+        let mut iter = old_tail.into_iter();
+        self.chunks.reserve(full_leaves);
+        self.starts.reserve(full_leaves);
+        self.buckets.reserve(full_leaves);
+        for _ in 0..full_leaves {
+            let chunk_index = self.chunks.len() as u32;
+            let mut leaf = Vec::with_capacity(LEAF_SIZE);
+            leaf.extend(iter.by_ref().take(LEAF_SIZE));
+            self.starts.push(self.frozen);
+            self.chunks.push(Arc::new(Chunk::Leaf(leaf)));
+            self.buckets.push(chunk_index);
+            self.frozen += LEAF_SIZE;
+        }
+        self.tail.extend(iter);
+        *self.hint.get_mut() = 0;
+    }
+
     /// Whether the first `len` entries of both tables are the same shared
-    /// chunks, so they are equal without comparing entries.
+    /// chunks (including when later freezes joined them into larger branch
+    /// trees), so they are equal without comparing entries.
     pub fn shares_prefix(&self, other: &Self, len: usize) -> bool {
         if len == 0 {
             return true;
@@ -265,12 +357,42 @@ impl<T> Arena<T> {
             return false;
         }
         let chunks = self.starts.partition_point(|&start| start < len);
-        chunks == other.starts.partition_point(|&start| start < len)
+        if chunks == other.starts.partition_point(|&start| start < len)
             && self.starts[chunks - 1] + self.chunks[chunks - 1].len() >= len
             && self.chunks[..chunks]
                 .iter()
                 .zip(&other.chunks[..chunks])
                 .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return true;
+        }
+        let mut id = 0;
+        let mut max = usize::MAX;
+        while id < len {
+            let (Some((start, a)), Some((other_start, b))) =
+                (self.subtree(id, max, len), other.subtree(id, max, len))
+            else {
+                return false;
+            };
+            if start == other_start && std::ptr::eq(a, b) {
+                id = (start + a.len()).min(len);
+                max = usize::MAX;
+                continue;
+            }
+            let next_max = match (a, b) {
+                (Chunk::Branch { .. }, Chunk::Branch { .. }) if a.len() != b.len() => {
+                    a.len().min(b.len())
+                }
+                (Chunk::Branch { .. }, _) => a.len().saturating_sub(1),
+                (_, Chunk::Branch { .. }) => b.len().saturating_sub(1),
+                _ => return false,
+            };
+            if next_max == 0 {
+                return false;
+            }
+            max = next_max;
+        }
+        true
     }
 
     /// The largest frozen subtree that starts at `id`, holds at most `max`
@@ -352,7 +474,44 @@ impl<T> Arena<T> {
         changed
     }
 
+    #[inline(always)]
+    fn flat_chunk(&self, id: usize) -> (usize, usize) {
+        let bucket = id >> 6;
+        let index = self.buckets[bucket] as usize;
+        let start = self.starts[index];
+        let offset = id - start;
+        if offset < self.chunks[index].len() {
+            return (index, offset);
+        }
+        self.flat_chunk_slow(id, bucket, index + 1)
+    }
+
+    #[inline(never)]
+    fn flat_chunk_slow(&self, id: usize, bucket: usize, start_index: usize) -> (usize, usize) {
+        let end_index = self
+            .buckets
+            .get(bucket + 1)
+            .map_or(self.chunks.len(), |&next| {
+                (next as usize + 1).min(self.chunks.len())
+            });
+        let slice = &self.starts[start_index..end_index];
+        let index = start_index + slice.partition_point(|&s| s <= id) - 1;
+        (index, id - self.starts[index])
+    }
+
+    #[inline(never)]
+    fn flat_leaf_slow(&self, id: usize, bucket: usize, start_index: usize) -> (usize, &[T]) {
+        let (index, _) = self.flat_chunk_slow(id, bucket, start_index);
+        let Chunk::Leaf(entries) = &*self.chunks[index] else {
+            unreachable!("flattened arena holds only leaves")
+        };
+        (self.starts[index], entries)
+    }
+
     fn chunk(&self, id: usize) -> (usize, usize) {
+        if !self.buckets.is_empty() {
+            return self.flat_chunk(id);
+        }
         let hint = self.hint.load(Relaxed);
         if let Some(&start) = self.starts.get(hint)
             && start <= id
@@ -366,12 +525,21 @@ impl<T> Arena<T> {
     }
 
     pub fn get(&self, id: usize) -> Option<&T> {
-        #[cfg(all(test, feature = "bbp-macros"))]
-        if id < self.len() {
-            note_read();
-        }
         if id >= self.frozen {
             return self.tail.get(id - self.frozen);
+        }
+        if !self.buckets.is_empty() {
+            let bucket = id >> 6;
+            let index = self.buckets[bucket] as usize;
+            let start = self.starts[index];
+            if let Chunk::Leaf(entries) = &*self.chunks[index] {
+                let offset = id - start;
+                if offset < entries.len() {
+                    return Some(&entries[offset]);
+                }
+            }
+            let (start, leaf) = self.flat_leaf_slow(id, bucket, index + 1);
+            return leaf.get(id - start);
         }
         let (chunk, index) = self.chunk(id);
         let (start, leaf) = self.chunks[chunk].leaf(index);
@@ -432,10 +600,38 @@ impl<T> Arena<T> {
         if id >= self.frozen {
             return (self.frozen, &self.tail);
         }
+        if !self.buckets.is_empty() {
+            let (chunk, _) = self.flat_chunk(id);
+            let Chunk::Leaf(entries) = &*self.chunks[chunk] else {
+                unreachable!("flattened arena holds only leaves")
+            };
+            return (self.starts[chunk], entries);
+        }
         let (chunk, index) = self.chunk(id);
         let (start, leaf) = self.chunks[chunk].leaf(index);
         (self.starts[chunk] + start, leaf)
     }
+}
+
+/// Pairwise bottom-up join of existing frozen chunks into one balanced tree
+/// without copying entries, preserving logarithmic lookup depth and copy-on-write
+/// leaf sharing when [`Arena::freeze`] follows [`Arena::spill_flat_tail`] or
+/// [`Arena::flatten_leaves`].
+fn build_balanced_chunk<T>(mut nodes: Vec<Arc<Chunk<T>>>) -> Arc<Chunk<T>> {
+    debug_assert!(!nodes.is_empty());
+    while nodes.len() > 1 {
+        let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
+        let mut iter = nodes.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(Arc::new(Chunk::join(left, right)));
+            } else {
+                next.push(left);
+            }
+        }
+        nodes = next;
+    }
+    nodes.pop().expect("non-empty")
 }
 
 impl<T: Clone> Arena<T> {
@@ -455,6 +651,15 @@ impl<T: Clone> Arena<T> {
     pub fn freeze(&mut self) {
         if self.tail.is_empty() {
             return;
+        }
+        if !self.buckets.is_empty() {
+            self.buckets.clear();
+            if self.chunks.len() > 1 {
+                let balanced = build_balanced_chunk(std::mem::take(&mut self.chunks));
+                self.chunks.push(balanced);
+                self.starts.clear();
+                self.starts.push(0);
+            }
         }
         self.starts.push(self.frozen);
         self.frozen += self.tail.len();
@@ -514,6 +719,96 @@ impl<T: Clone> Arena<T> {
         }
         entries.append(&mut self.tail);
         self.starts.clear();
+        self.buckets.clear();
+        self.frozen = 0;
+        self.tail = entries;
+    }
+
+    /// Detach all frozen chunks as balanced, order-preserving buckets targeting
+    /// roughly `parts` pieces. Callers must unfreeze every bucket with
+    /// [`Self::unfreeze_bucket`] and install the result with
+    /// [`Self::finish_unfreeze`].
+    pub(crate) fn take_frozen_buckets(&mut self, parts: usize) -> Vec<(usize, FrozenBucket<T>)> {
+        if self.chunks.is_empty() {
+            return Vec::new();
+        }
+        fn split_chunk<T>(chunk: Arc<Chunk<T>>, target: usize, out: &mut Vec<Arc<Chunk<T>>>) {
+            if chunk.len() <= target || matches!(&*chunk, Chunk::Leaf(_)) {
+                out.push(chunk);
+                return;
+            }
+            match Arc::try_unwrap(chunk) {
+                Ok(Chunk::Branch { left, right, .. }) => {
+                    split_chunk(left, target, out);
+                    split_chunk(right, target, out);
+                }
+                Ok(Chunk::Leaf(_)) => unreachable!(),
+                Err(shared) => {
+                    let Chunk::Branch { left, right, .. } = &*shared else {
+                        unreachable!()
+                    };
+                    let left = Arc::clone(left);
+                    let right = Arc::clone(right);
+                    drop(shared);
+                    split_chunk(left, target, out);
+                    split_chunk(right, target, out);
+                }
+            }
+        }
+        let target = self.frozen.div_ceil(parts.max(1)).max(LEAF_SIZE);
+        let mut pieces = Vec::new();
+        for chunk in self.chunks.drain(..) {
+            split_chunk(chunk, target, &mut pieces);
+        }
+        let mut buckets: Vec<(usize, FrozenBucket<T>)> = Vec::new();
+        for piece in pieces {
+            let len = piece.len();
+            if let Some((cur_len, cur_bucket)) = buckets.last_mut()
+                && *cur_len + len <= target
+            {
+                *cur_len += len;
+                cur_bucket.0.push(piece);
+            } else {
+                buckets.push((len, FrozenBucket(vec![piece])));
+            }
+        }
+        debug_assert_eq!(
+            buckets.iter().map(|(len, _)| *len).sum::<usize>(),
+            self.frozen
+        );
+        buckets
+    }
+
+    /// Unfreeze a bucket detached by [`Self::take_frozen_buckets`] into its own
+    /// owned `Vec<T>`, moving unshared leaves and copying shared ones so source
+    /// chunks can be released incrementally before concatenation.
+    pub(crate) fn unfreeze_bucket(bucket: FrozenBucket<T>, expected_len: usize) -> Vec<T> {
+        let mut out = Vec::with_capacity(expected_len);
+        for chunk in bucket.0 {
+            Chunk::append_entries(chunk, &mut out);
+        }
+        debug_assert_eq!(out.len(), expected_len);
+        out
+    }
+
+    /// Complete an unfreeze begun by [`Self::take_frozen_buckets`] by
+    /// concatenating the unfrozen bucket vectors in order ahead of any tail.
+    pub(crate) fn finish_unfreeze_buckets(&mut self, buckets: Vec<Vec<T>>) {
+        let mut iter = buckets.into_iter();
+        let mut entries = if let Some(mut first) = iter.next() {
+            let extra = self.len().saturating_sub(first.len());
+            first.reserve_exact(extra);
+            first
+        } else {
+            Vec::with_capacity(self.len())
+        };
+        for mut part in iter {
+            entries.append(&mut part);
+        }
+        debug_assert_eq!(entries.len(), self.frozen);
+        entries.append(&mut self.tail);
+        self.starts.clear();
+        self.buckets.clear();
         self.frozen = 0;
         self.tail = entries;
     }
@@ -530,10 +825,21 @@ impl<T> Index<usize> for Arena<T> {
     type Output = T;
     #[inline(always)]
     fn index(&self, id: usize) -> &T {
-        #[cfg(all(test, feature = "bbp-macros"))]
-        note_read();
         if id >= self.frozen {
             return &self.tail[id - self.frozen];
+        }
+        if !self.buckets.is_empty() {
+            let bucket = id >> 6;
+            let index = self.buckets[bucket] as usize;
+            let start = self.starts[index];
+            if let Chunk::Leaf(entries) = &*self.chunks[index] {
+                let offset = id - start;
+                if offset < entries.len() {
+                    return &entries[offset];
+                }
+            }
+            let (start, leaf) = self.flat_leaf_slow(id, bucket, index + 1);
+            return &leaf[id - start];
         }
         let (start, leaf) = self.leaf(id);
         &leaf[id - start]
@@ -603,8 +909,6 @@ impl<'a, T> Iterator for Iter<'a, T> {
         if self.front >= self.back {
             return None;
         }
-        #[cfg(all(test, feature = "bbp-macros"))]
-        note_read();
         let (start, leaf) = self.front_leaf;
         if self.front < start || self.front - start >= leaf.len() {
             self.front_leaf = self.arena.leaf(self.front);
@@ -634,8 +938,6 @@ impl<T> DoubleEndedIterator for Iter<'_, T> {
         if self.front >= self.back {
             return None;
         }
-        #[cfg(all(test, feature = "bbp-macros"))]
-        note_read();
         self.back -= 1;
         let (start, leaf) = self.back_leaf;
         if self.back < start || self.back - start >= leaf.len() {
@@ -846,5 +1148,264 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn flatten_leaves_indexes_frozen_entries_without_copying() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(PartialEq, Eq, Debug)]
+        struct Counted(usize, Rc<Cell<usize>>);
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                self.1.set(self.1.get() + 1);
+                Self(self.0, self.1.clone())
+            }
+        }
+
+        let copies = Rc::new(Cell::new(0));
+        let mut arena = Arena::new();
+        // Mix large chunks, sub-leaf chunks, and >64 consecutive 1-entry chunks
+        // to exercise both fast-path and slow-path bucket lookups.
+        let mut next = 0usize;
+        for count in [900, 17, 1, 1, 64, 33, 250] {
+            for _ in 0..count {
+                arena.push(Counted(next, copies.clone()));
+                next += 1;
+            }
+            arena.freeze();
+        }
+        for _ in 0..80 {
+            arena.push(Counted(next, copies.clone()));
+            next += 1;
+            arena.freeze();
+        }
+        // Leave a non-empty unfrozen tail.
+        for _ in 0..19 {
+            arena.push(Counted(next, copies.clone()));
+            next += 1;
+        }
+        let snapshot = arena.clone();
+        copies.set(0);
+        assert!(!arena.is_flat());
+        arena.flatten_leaves();
+        assert!(arena.is_flat());
+        assert!(arena.frozen() > 0);
+        assert_eq!(copies.get(), 0, "flatten_leaves must not copy entries");
+        assert_eq!(arena.len(), next);
+        for i in 0..next {
+            assert_eq!(arena[i].0, i);
+            assert_eq!(arena.get(i).unwrap().0, i);
+        }
+        assert_eq!(arena.get(next), None);
+        assert_eq!(
+            arena.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            (0..next).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            arena.iter().rev().map(|entry| entry.0).collect::<Vec<_>>(),
+            (0..next).rev().collect::<Vec<_>>()
+        );
+        // Mutations on a flattened arena isolate snapshots and preserve index.
+        arena[42] = Counted(9999, copies.clone());
+        assert_eq!(arena[42].0, 9999);
+        assert_eq!(snapshot[42].0, 42);
+        assert_eq!(arena.changed_entries(&snapshot, next), vec![42]);
+        // Freezing again invalidates the flat directory cleanly.
+        arena.freeze();
+        assert!(!arena.is_flat());
+        assert_eq!(arena[next - 1].0, next - 1);
+    }
+
+    #[test]
+    fn parallel_frozen_buckets_preserve_order_and_isolate_snapshots() {
+        let mut arena: Arena<String> = Arena::new();
+        let mut next = 0usize;
+        for count in [3_000, 1_500, 512, 65, 17, 1, 2_048, 300] {
+            for _ in 0..count {
+                arena.push(format!("v{next}"));
+                next += 1;
+            }
+            arena.freeze();
+        }
+        // Leave an unfrozen tail as well.
+        for _ in 0..73 {
+            arena.push(format!("v{next}"));
+            next += 1;
+        }
+        let expected: Vec<String> = (0..next).map(|i| format!("v{i}")).collect();
+
+        // Unshared path (moves out of Leaf Vecs via Arc::try_unwrap without
+        // pre-initializing a destination slice).
+        let mut unshared = arena.clone();
+        drop(arena);
+        let buckets = unshared.take_frozen_buckets(8);
+        assert!(buckets.len() >= 2);
+        let parts: Vec<Vec<String>> = buckets
+            .into_iter()
+            .map(|(len, bucket)| Arena::unfreeze_bucket(bucket, len))
+            .collect();
+        unshared.finish_unfreeze_buckets(parts);
+        assert_eq!(unshared.frozen(), 0);
+        assert_eq!(unshared.to_vec(), expected);
+
+        // Shared path (clones via copy_entries, leaving snapshot intact).
+        let mut shared: Arena<String> = Arena::new();
+        for chunk in 0..10 {
+            for i in 0..500 {
+                shared.push(format!("s{chunk}-{i}"));
+            }
+            shared.freeze();
+        }
+        shared.push("tail".to_owned());
+        let snapshot = shared.clone();
+        let buckets = shared.take_frozen_buckets(6);
+        let parts: Vec<Vec<String>> = buckets
+            .into_iter()
+            .map(|(len, bucket)| Arena::unfreeze_bucket(bucket, len))
+            .collect();
+        shared.finish_unfreeze_buckets(parts);
+        assert_eq!(shared.frozen(), 0);
+        assert_eq!(shared.to_vec(), snapshot.to_vec());
+        shared[42] = "mutated".to_owned();
+        assert_eq!(snapshot[42], "s0-42");
+
+        // Large uniquely owned arena: ensure bucket-returning unfreeze releases
+        // source leaves incrementally (each entry has an Arc drop tracker so we
+        // verify no extra clones are created on the uniquely owned path).
+        use std::sync::Arc;
+        let mut tracked: Arena<Arc<usize>> = Arena::new();
+        for i in 0..16_384 {
+            tracked.push(Arc::new(i));
+            if (i + 1) % 2_048 == 0 {
+                tracked.freeze();
+            }
+        }
+        let buckets = tracked.take_frozen_buckets(8);
+        assert!(buckets.len() >= 4);
+        let parts: Vec<Vec<Arc<usize>>> = buckets
+            .into_iter()
+            .map(|(len, bucket)| {
+                let part = Arena::unfreeze_bucket(bucket, len);
+                for item in &part {
+                    assert_eq!(Arc::strong_count(item), 1);
+                }
+                part
+            })
+            .collect();
+        tracked.finish_unfreeze_buckets(parts);
+        assert_eq!(tracked.frozen(), 0);
+        assert_eq!(tracked.len(), 16_384);
+        for i in 0..16_384 {
+            assert_eq!(*tracked[i], i);
+            assert_eq!(Arc::strong_count(&tracked[i]), 1);
+        }
+    }
+
+    #[test]
+    fn freeze_after_spill_keeps_logarithmic_depth() {
+        use super::{Chunk, LEAF_SIZE};
+
+        fn chunk_depth<T>(chunk: &Chunk<T>) -> usize {
+            match chunk {
+                Chunk::Leaf(_) => 1,
+                Chunk::Branch { left, right, .. } => 1 + chunk_depth(left).max(chunk_depth(right)),
+            }
+        }
+
+        let mut arena: Arena<usize> = Arena::new();
+        for i in 0..32_768 {
+            arena.push(i);
+            if arena.tail.len() == 8_192 {
+                arena.spill_flat_tail();
+            }
+        }
+        arena.spill_flat_tail();
+        assert!(arena.is_flat());
+        assert_eq!(arena.frozen(), 32_768);
+        assert_eq!(arena.chunks.len(), 32_768 / LEAF_SIZE);
+
+        // Push >= LEAF_SIZE / 2 entries into tail so freeze triggers its merge
+        // loop; without balancing spilled leaves first, this degenerates into
+        // a linear chain of depth 513.
+        for i in 32_768..32_832 {
+            arena.push(i);
+        }
+        let snapshot_before_freeze = arena.clone();
+        arena.freeze();
+
+        assert_eq!(arena.len(), 32_832);
+        assert_eq!(arena.frozen(), 32_832);
+        let max_depth = arena
+            .chunks
+            .iter()
+            .map(|c| chunk_depth(c))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_depth <= 16,
+            "expected logarithmic depth after spilling and freezing 512 leaves, got {max_depth}"
+        );
+        assert!(
+            arena.chunks.len() <= 4,
+            "expected logarithmic chunk count after freeze, got {}",
+            arena.chunks.len()
+        );
+        for i in [0, 1, 63, 64, 8_191, 8_192, 16_384, 32_767, 32_768, 32_831] {
+            assert_eq!(arena[i], i);
+        }
+        assert!(arena.iter().copied().eq(0..32_832));
+
+        let snapshot_after_freeze = arena.clone();
+        arena[12_345] = 999_999;
+        arena[32_800] = 888_888;
+        assert_eq!(snapshot_before_freeze[12_345], 12_345);
+        assert_eq!(snapshot_after_freeze[12_345], 12_345);
+        assert_eq!(snapshot_after_freeze[32_800], 32_800);
+        assert_eq!(arena[12_345], 999_999);
+        assert_eq!(arena[32_800], 888_888);
+    }
+
+    #[test]
+    fn shares_prefix_survives_later_freezes_joining_chunks() {
+        let mut live = Arena::new();
+        let mut snapshots = Vec::new();
+        for batch in 0..40 {
+            for i in 0..7 {
+                live.push(batch * 100 + i);
+            }
+            live.freeze();
+            snapshots.push((live.len(), live.clone()));
+        }
+        for (len, snap) in &snapshots {
+            assert!(
+                snap.shares_prefix(&live, *len),
+                "snapshot of len {len} should still share prefix after later freezes joined chunks"
+            );
+        }
+        // Mutating an entry inside the shared prefix breaks sharing for every
+        // snapshot covering that entry, while earlier prefixes still share.
+        live[50] = usize::MAX;
+        for (len, snap) in &snapshots {
+            assert_eq!(snap.shares_prefix(&live, *len), *len <= 50, "len={len}");
+        }
+
+        // Disjoint arenas with asymmetric chunk shapes (a larger Leaf vs a
+        // smaller Branch) must terminate and return false.
+        let mut single_leaf = Arena::new();
+        for i in 0..48 {
+            single_leaf.push(i);
+        }
+        single_leaf.freeze();
+        let mut small_branch = Arena::new();
+        for batch in 0..3 {
+            for i in 0..16 {
+                small_branch.push(batch * 16 + i);
+            }
+            small_branch.freeze();
+        }
+        assert!(!single_leaf.shares_prefix(&small_branch, 48));
+        assert!(!small_branch.shares_prefix(&single_leaf, 48));
     }
 }

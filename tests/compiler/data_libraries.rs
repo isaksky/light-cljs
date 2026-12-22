@@ -1,9 +1,8 @@
 //! Canonical library values run in both engines; macros demand the same sources.
 use crate::temp_dir::TempDir;
-use light_cljs::{
-    compile_namespace,
-    evaluator::{Evaluator, EvaluatorOptions},
-};
+use light_cljs::compile_namespace;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::{fs, path::PathBuf, process::Command};
 struct Sources(TempDir);
 impl Sources {
@@ -27,26 +26,20 @@ impl Sources {
 fn both(body: &str, expected: &str) {
     let sources = Sources::new();
     let js = sources.compile(body);
-    // The Pants build embeds no QuickJS; Node still runs the program below.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(Default::default()).unwrap();
         let value = evaluator
             .evaluate_js(&format!("JSON.stringify({js})"))
             .unwrap();
-        assert_eq!(evaluator.string(value).unwrap(), expected, "QuickJS {body}");
+        assert_eq!(
+            evaluator.string(value).unwrap(),
+            expected,
+            "embedded engine {body}"
+        );
     }
-    let out = Command::new("node")
-        .args(["--eval", &format!("console.log(JSON.stringify({js}));")])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
+        crate::canonical_json::node_stdout(&format!("console.log(JSON.stringify({js}));")).trim(),
         expected,
         "Node {body}"
     );
@@ -126,8 +119,7 @@ fn macros_use_libraries_without_native_registration() {
         "true\n",
         "Node"
     );
-    // The Pants build embeds no QuickJS; Node ran the program above.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -159,11 +151,12 @@ fn traversal_limits_and_session_recovery() {
                  (= (finite 4) 0)]))"#,
         "[true,true,true,true,true,true,true,true,true]",
     );
-    let sources = Sources::new();
-    let bad = sources.compile("(try (w/prewalk (fn [x] [x]) 1) (catch js/Error e (.-message e)))");
-    // The limits and recovery checked below are QuickJS evaluator limits.
-    #[cfg(feature = "quickjs")]
+    // Exercise the embedded evaluator's limits and recovery.
+    #[cfg(light_v8)]
     {
+        let sources = Sources::new();
+        let bad =
+            sources.compile("(try (w/prewalk (fn [x] [x]) 1) (catch js/Error e (.-message e)))");
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert!(
             e.string(e.evaluate_js(&bad).unwrap())
@@ -173,7 +166,7 @@ fn traversal_limits_and_session_recovery() {
         assert_eq!(e.number(e.evaluate_js("40+2").unwrap()).unwrap(), 42.0);
         let infinite = sources.compile("(w/postwalk identity (range))");
         let e = Evaluator::new(EvaluatorOptions {
-            poll_budget: 1000,
+            timeout: std::time::Duration::from_millis(1500),
             ..Default::default()
         })
         .unwrap();
@@ -277,14 +270,13 @@ fn all_supported_native_set_and_walk_fixtures_migrate_with_values_and_effects() 
     body.push(']');
     sources.write("probe/main.cljs", &format!("(ns probe.main (:require [clojure.set :as s :refer [union]] [clojure.walk :as w :refer [postwalk]])) {body}"));
     let js = compile_namespace("probe.main", std::slice::from_ref(sources.0.path())).unwrap();
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     let observations = {
         let e = Evaluator::new(Default::default()).unwrap();
         e.string(e.evaluate_js(&format!("JSON.stringify({js})")).unwrap())
             .unwrap()
     };
-    // The Pants build embeds no QuickJS; Node's observations are checked instead.
-    #[cfg(not(feature = "quickjs"))]
+    #[cfg(not(light_v8))]
     let observations =
         crate::canonical_json::node_stdout(&format!("console.log(JSON.stringify({js}));"))
             .trim()
@@ -328,6 +320,124 @@ fn all_supported_native_set_and_walk_fixtures_migrate_with_values_and_effects() 
     assert_eq!(ids.len(), 117);
 }
 
+#[cfg(light_v8)]
+#[test]
+fn registering_readers_preserves_the_serial_macro_memory_limit() {
+    use light_cljs::{MacroHost, compile_with_macros, compiler_data::Name};
+
+    let mut host = MacroHost::new();
+    host.register_compiler_data_reader(Name::new(None, "named"), "(fn [x] (inc x))")
+        .unwrap();
+    let js = compile_with_macros(
+        "(defmacro allocate [] (.-byteLength (js/ArrayBuffer. (* 40 1024 1024))))
+         (str (allocate))",
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(crate::canonical_json::node(&js), "41943040");
+
+    host.evaluator_options.memory_limit = 24 << 20;
+    let js = compile_with_macros(
+        "(defmacro answer [] 42) (pr-str [(answer) #named 7])",
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(crate::canonical_json::node(&js), "[42 8]");
+}
+
+#[cfg(light_v8)]
+#[test]
+fn compiler_data_readers_run_in_v8() {
+    use light_cljs::{
+        EvalOptions, EvalSession, MacroHost, compile_with_macros,
+        compiler::{EntryRecorders, analyze_namespace_entry_recorded},
+        compiler_data::Name,
+        scheduler::Slots,
+    };
+
+    let tag = Name::new(None, "named");
+    let named = "(fn [x] (inc x))";
+    let default = "(fn [tag x] [(str tag) x])";
+    let source = "(when true [#named 7 #demo/missing 9])";
+    let mut host = MacroHost::new();
+    host.register_compiler_data_reader(tag.clone(), named)
+        .unwrap();
+    host.register_compiler_default_data_reader(default).unwrap();
+    let js = compile_with_macros(&format!("(pr-str {source})"), &mut host).unwrap();
+    let expected = r#"[8 ["demo/missing" 9]]"#;
+    assert_eq!(crate::canonical_json::node(&js), expected);
+
+    let sources = Sources::new();
+    sources.write("probe/a.cljs", "(ns probe.a) (def value #named 7)");
+    sources.write("probe/b.cljs", "(ns probe.b) (def value #demo/missing 9)");
+    sources.write(
+        "probe/main.cljs",
+        "(ns probe.main (:require [probe.a :as a] [probe.b :as b]))
+         (pr-str (when true [a/value b/value]))",
+    );
+    host.evaluator_options.memory_limit = 192 << 20;
+    let (program, _) = analyze_namespace_entry_recorded(
+        "probe.main",
+        std::slice::from_ref(sources.0.path()),
+        &mut host,
+        Default::default(),
+        &mut Vec::new(),
+        EntryRecorders {
+            slots: Slots::new(3).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        crate::canonical_json::node(&light_cljs::emit_js(&program)),
+        expected
+    );
+
+    let mut session = EvalSession::new(EvalOptions {
+        data_readers: vec![(tag, named.into())],
+        default_data_reader: Some(default.into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let result = session.eval_string(source).unwrap();
+    assert_eq!(session.print(result.value).unwrap(), expected);
+    session.release(result.value).unwrap();
+}
+
+#[cfg(light_v8)]
+#[test]
+fn interactive_data_readers_have_an_allowance_as_large_as_the_memory_limit() {
+    use light_cljs::{EvalOptions, EvalSession, compiler_data::Name};
+
+    let mut options = EvalOptions::default();
+    options.engine.memory_limit = 192 << 20;
+    options.data_readers.push((
+        Name::new(None, "size"),
+        "(fn [mib] (.-byteLength (js/ArrayBuffer. (* mib 1024 1024))))".into(),
+    ));
+    let mut session = EvalSession::new(options).unwrap();
+    let result = session.eval_string("#size 40").unwrap();
+    assert_eq!(session.print(result.value).unwrap(), "41943040");
+    session.release(result.value).unwrap();
+
+    let error = session.eval_string("#size 193").unwrap_err();
+    assert!(error.message.contains("while reading #size"), "{error}");
+
+    let result = session.eval_string("(+ 2 3)").unwrap();
+    assert_eq!(session.print(result.value).unwrap(), "5");
+    session.release(result.value).unwrap();
+    let result = session.eval_string("#size 40").unwrap();
+    assert_eq!(session.print(result.value).unwrap(), "41943040");
+    session.release(result.value).unwrap();
+    assert!(
+        error
+            .message
+            .contains("data reader exceeded its own 192 MiB memory allowance"),
+        "{error}"
+    );
+}
+
+#[cfg(light_v8)]
 #[test]
 fn compiler_owned_data_readers_keep_source_order_origins_and_typed_results() {
     use light_cljs::{
@@ -342,11 +452,8 @@ fn compiler_owned_data_readers_keep_source_order_origins_and_typed_results() {
     .unwrap();
     let source = "#_ #test/tag 1 (let [x #test/tag 2] (if false #test/tag 3 x)) #_ #test/tag 4";
     let js = compile_with_macros(&format!("(pr-str (do {source}))"), &mut host).unwrap();
-    // The Pants build embeds no QuickJS to run the programs; it still compiles them.
-    #[cfg(feature = "quickjs")]
     let e = Evaluator::new(Default::default()).unwrap();
     // Every read occurs, including a discarded form and an untaken branch.
-    #[cfg(feature = "quickjs")]
     assert_eq!(e.string(e.evaluate_js(&js).unwrap()).unwrap(), "[2 [1 2]]");
     let source = Source::new("owned.cljs", "#test/tag 5");
     let form = host.read_compiler_form(&source).unwrap().unwrap();
@@ -356,7 +463,6 @@ fn compiler_owned_data_readers_keep_source_order_origins_and_typed_results() {
     host.register_compiler_data_reader(Name::new(None, "inst"), "(fn [x] (+ x 10))")
         .unwrap();
     let inst = compile_with_macros("#inst 5", &mut host).unwrap();
-    #[cfg(feature = "quickjs")]
     assert_eq!(e.number(e.evaluate_js(&inst).unwrap()).unwrap(), 15.0);
     for handler in [
         "(fn [x] (atom x))",
@@ -393,26 +499,46 @@ fn compiler_owned_data_readers_keep_source_order_origins_and_typed_results() {
     assert!(
         matches!(form.data().inspect(), light_cljs::compiler_data::DatumView::Double(n) if n == 2.0)
     );
-    let mut bounded = MacroHost::new();
-    bounded.limits.generated_nodes = 5;
-    bounded
-        .register_compiler_data_reader(Name::new(None, "size"), "(fn [x] [x x x])")
-        .unwrap();
-    let input = Source::new("bounded-reader.cljs", "#size 1");
-    assert!(bounded.read_compiler_form(&input).unwrap().is_some());
-    let error = bounded.read_compiler_form(&input).unwrap_err();
-    assert!(error.message.contains("generated-node limit"));
-    assert_eq!(error.span.text(), "#size 1");
-    // A fresh compilation resets cumulative output and failed reader state.
-    assert!(compile_with_macros("#size 1", &mut bounded).is_ok());
+}
+
+#[cfg(light_v8)]
+#[test]
+fn compiler_data_readers_report_conversion_and_execution_limits() {
+    use light_cljs::{
+        MacroHost,
+        compiler_data::{Name, Source},
+    };
+    use std::time::Duration;
+
+    let mut host = MacroHost::new();
+    host.evaluator_options.timeout = Duration::from_secs(2);
+    host.register_compiler_data_reader(
+        Name::new(None, "bounded"),
+        "(fn [x] (case x
+                   0 :ok
+                   2 (reduce (fn [nested _] [nested]) x (range 129))
+                   (loop [] (recur))))",
+    )
+    .unwrap();
+
+    let read = |host: &mut MacroHost, text: &str| {
+        host.read_compiler_form(&Source::new("reader-limits.cljs", text))
+    };
+    assert!(read(&mut host, "#bounded 0").unwrap().is_some());
+    let error = read(&mut host, "#bounded 2").unwrap_err();
+    assert!(error.message.contains("depth limit at "), "{error}");
+    assert_eq!(error.span.text(), "#bounded 2");
+    assert!(read(&mut host, "#bounded 0").unwrap().is_some());
+    let error = read(&mut host, "#bounded 3").unwrap_err();
+    assert!(error.message.contains("deadline exceeded"), "{error}");
+    assert_eq!(error.span.text(), "#bounded 3");
 }
 
 #[test]
 fn upstream_set_and_walk_witnesses_execute_with_full_setup() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiler-libraries");
     let js = compile_namespace("library.upstream", &[root]).unwrap();
-    // The Pants build embeds no QuickJS; Node still runs the program below.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -442,4 +568,65 @@ fn upstream_set_and_walk_witnesses_execute_with_full_setup() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "true");
+}
+
+/// At `Advanced` a program keeps only the bundled clojure.set arities it calls
+/// and drops a required clojure.walk it never calls, while wrong counts,
+/// `apply` and saved values still get the arity errors (light-cljs-986).
+#[test]
+fn advanced_keeps_only_called_library_arities_and_their_errors() {
+    use super::optimization::{execute, readable};
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compiler::analyze_namespace_entry;
+    use light_cljs::{MacroHost, OptimizationLevel, prepare_application};
+    let sources = Sources::new();
+    let advanced = |body: &str| {
+        sources.write(
+            "probe/main.cljs",
+            &format!("(ns probe.main (:require [clojure.set :as s] [clojure.walk :as w])) {body}"),
+        );
+        let program = analyze_namespace_entry(
+            "probe.main",
+            std::slice::from_ref(sources.0.path()),
+            &mut MacroHost::new(),
+            AnalysisOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let js = prepare_application(&program, readable(OptimizationLevel::Advanced)).emit_js();
+        let value = execute(&format!("console.log(JSON.stringify({js}));"));
+        (value.trim().to_owned(), js)
+    };
+    let (value, js) = advanced("(pr-str (s/difference #{1 2 3} #{2}))");
+    assert_eq!(value, r##""#{1 3}""##);
+    // No dispatcher, no other method of any public function (the throwing
+    // ones included), no other clojure.set function, no walk engine.
+    for absent in [
+        "maxFixedArity",
+        "Invalid arity: 0",
+        "expected map or nil",
+        "walk depth limit",
+    ] {
+        assert!(!js.contains(absent), "{absent}\n{js}");
+    }
+    // The engine, made at the first walk, keeps no core function that was
+    // redefined during that walk.
+    let first_walk_redefs = "(pr-str [(with-redefs [cljs.core/next (constantly nil)] \
+         (w/prewalk identity [1 2])) (w/prewalk identity [3 4])])";
+    assert_eq!(advanced(first_walk_redefs).0, r#""[[1] [3 4]]""#);
+    both(first_walk_redefs, r#""[[1] [3 4]]""#);
+    let (value, _) = advanced(
+        r#"(let [caught (fn [f] (try (f) "none" (catch js/Error e (.-message e))))
+                 saved [s/select w/prewalk]]
+      #js [(caught #(s/difference)) (caught #(s/select odd?)) (caught #(s/select odd? #{} 1))
+           (caught #(s/join #{} #{} {} 1)) (caught #(apply s/intersection []))
+           (caught #((first saved) odd?)) (caught #(w/walk identity identity))
+           (caught #((second saved) identity [1] 2)) (caught #(w/keywordize-keys {} {}))
+           (pr-str (s/difference #{1 2 3} #{2} #{3}))
+           (pr-str (w/postwalk-replace {1 2} [1 [1]]))])"#,
+    );
+    assert_eq!(
+        value,
+        r##"["Invalid arity: 0","Invalid arity: 1","Invalid arity: 3","Invalid arity: 4","Invalid arity: 0","Invalid arity: 1","Invalid arity: 2","Invalid arity: 3","Invalid arity: 2","#{1}","[2 [2]]"]"##
+    );
 }

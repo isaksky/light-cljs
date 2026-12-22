@@ -42,6 +42,7 @@ ReplThree	*3	any	-	any	any	effect	invoke	coreCells
 ReplError	*e	any	-	any	any	effect	invoke	coreCells
 SourceFile	*file*	any	-	any	any	effect	invoke	coreCells
 ReaderCurrentInputValue	*in*	any	-	any	any	effect	invoke	coreCells
+Out	*out*	any	-	any	any	effect	invoke	out
 PrintFn	*print-fn*	any	-	any	any	effect	invoke	coreCells
 UncheckedArrays	*unchecked-arrays*	any	-	any	any	effect	invoke	coreCells
 PrintNewline	*print-newline*	any	-	any	any	effect	invoke	coreCells
@@ -113,6 +114,31 @@ VarClass	Var	fn	-	any	any	effect	invoke	Var
 RangeClass	Range	fn	-	any	any	effect	invoke	RangeValue
 IntegerRangeClass	IntegerRange	fn	-	any	any	effect	invoke	IntegerRangeValue
 NodeSeqClass	NodeSeq	fn	-	any	any	effect	invoke	NodeSeqType
+PersistentArrayMapSeqClass	PersistentArrayMapSeq	fn	-	any	any	effect	invoke	PersistentArrayMapSeqType
+ArrayNodeSeqClass	ArrayNodeSeq	fn	-	any	any	effect	invoke	ArrayNodeSeqType
+RSeqClass	RSeq	fn	-	any	any	effect	invoke	RSeqType
+BlackNodeClass	BlackNode	fn	-	any	any	effect	invoke	MapEntryType
+RedNodeClass	RedNode	fn	-	any	any	effect	invoke	MapEntryType
+TransientVectorClass	TransientVector	fn	-	any	any	effect	invoke	TransientVectorType
+TransientArrayMapClass	TransientArrayMap	fn	-	any	any	effect	invoke	TransientArrayMapType
+TransientHashMapClass	TransientHashMap	fn	-	any	any	effect	invoke	TransientHashMapType
+TransientHashSetClass	TransientHashSet	fn	-	any	any	effect	invoke	TransientHashSetType
+ArrayListClass	ArrayList	fn	-	any	any	effect	invoke	ArrayList
+ArrayNodeClass	ArrayNode	fn	-	any	any	effect	invoke	ArrayNode
+ArrayNodeIteratorClass	ArrayNodeIterator	fn	-	any	any	effect	invoke	ArrayNodeIterator
+BitmapIndexedNodeClass	BitmapIndexedNode	fn	-	any	any	effect	invoke	BitmapIndexedNode
+BoxClass	Box	fn	-	any	any	effect	invoke	Box
+HashCollisionNodeClass	HashCollisionNode	fn	-	any	any	effect	invoke	HashCollisionNode
+HashMapIterClass	HashMapIter	fn	-	any	any	effect	invoke	HashMapIter
+HashMapLiteClass	HashMapLite	fn	-	any	any	effect	invoke	HashMapLite
+HashSetIterClass	HashSetIter	fn	-	any	any	effect	invoke	HashSetIter
+NeverEquivClass	NeverEquiv	fn	-	any	any	effect	invoke	NeverEquiv
+ObjMapClass	ObjMap	fn	-	any	any	effect	invoke	ObjMap
+ObjMapIteratorClass	ObjMapIterator	fn	-	any	any	effect	invoke	ObjMapIterator
+SetLiteClass	SetLite	fn	-	any	any	effect	invoke	SetLite
+VectorLiteClass	VectorLite	fn	-	any	any	effect	invoke	VectorLite
+VectorLiteIteratorClass	VectorLiteIterator	fn	-	any	any	effect	invoke	VectorLiteIterator
+VectorNodeClass	VectorNode	fn	-	any	any	effect	invoke	VectorNode
 ExceptionInfo	ExceptionInfo	fn	-	any	any	effect	invoke	ExceptionInfo
 ;;
 ;; Protocols
@@ -290,6 +316,9 @@ SetPrintErrFn	set-print-err-fn!	fn	-	any	any	effect	invoke	setPrintErrFn
 StringPrint	string-print	fn	-	any	any	effect	invoke	stringPrint
 PrSequentialWriter	pr-sequential-writer	fn	-	any	any	effect	invoke	prSequentialWriter
 PrSeqWriter	pr-seq-writer	fn	-	any	any	effect	invoke	prSeqWriter
+PrWriterFn	pr-writer	fn	-	any	any	effect	invoke	prWriterFn
+PrintMap	print-map	fn	-	any	any	effect	invoke	printMap
+PrintPrefixMap	print-prefix-map	fn	-	any	any	effect	invoke	printPrefixMap
 SystemTime	system-time	fn	[]	number	any	effect	-	systemTime
 ;;
 ;; Hierarchies and multimethods (global and per-multimethod mutable state)
@@ -330,10 +359,10 @@ ReaderDeregisterDefaultTagParser	compiler-reader-deregister-default-tag-parser	f
 ReaderCurrentInput	compiler-reader-current-input	fn	-	any	any	effect	invoke	reader
 ReaderWithInput	compiler-reader-with-input	fn	-	any	any	effect	invoke	reader
 ReaderClose	compiler-reader-close	fn	-	any	any	effect	invoke	reader
-Read	read	fn	-	any	any	effect	invoke	reader
+Read	read	fn	-	any	any	effect	invoke	codeReader
 ReadLine	read-line	fn	-	any	any	effect	invoke	reader
 Gensym	gensym	fn	[] [string]	symbol	any	effect	-	gensym
-ReadString	read-string	fn	[string] [any string]	any	any	effect	-	reader
+ReadString	read-string	fn	[string] [any string]	any	any	effect	-	codeReader
 Eval	eval	fn	[any]	any	any	effect	invoke	evalCore
 Macroexpand	macroexpand	fn	[any]	any	any	effect	invoke	macroexpand
 Macroexpand1	macroexpand-1	fn	[any]	any	any	effect	invoke	macroexpand1
@@ -389,6 +418,7 @@ DissocBang	dissoc!	fn	[object & any]	object	any	effect	dispatch	dissocBang
 DisjBang	disj!	fn	[object & any]	object	any	effect	dispatch	disjBang
 PopBang	pop!	fn	[object]	object	any	effect	-	popBang
 Array	array	fn	[& any]	host	host	allocates	-	array
+ArrayList	array-list	fn	[]	object	object	allocates	-	arrayList
 MakeArray	make-array	fn	[number] [any number]	host	any	throws	-	makeArray
 ToArray	to-array	fn	[seqable]	host	any	allocates	dispatch	toArray
 IntoArray	into-array	fn	[seqable] [any seqable]	host	any	allocates	dispatch	intoArray
@@ -536,6 +566,8 @@ KeywordIdentical	keyword-identical?	fn	[any any]	boolean	boolean	pure	-	keywordI
 SymbolIdentical	symbol-identical?	fn	[any any]	boolean	boolean	pure	-	symbolIdentical
 Compare	compare	fn	[any any]	number	any	throws	dispatch	compareKeys
 Hash	hash	fn	[any]	number	any	pure	dispatch	hash
+HashCombine	hash-combine	fn	[number number]	number	any	pure	-	hashCombine
+MixCollectionHash	mix-collection-hash	fn	[number number]	number	any	pure	-	mixCollectionHash
 HashOrderedColl	hash-ordered-coll	fn	[seqable]	number	any	pure	dispatch	hashOrderedColl
 HashUnorderedColl	hash-unordered-coll	fn	[seqable]	number	any	pure	dispatch	hashUnorderedColl
 HashDouble	hash-double	fn	[number]	number	any	pure	-	hashDouble

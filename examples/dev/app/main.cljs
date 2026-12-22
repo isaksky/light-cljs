@@ -1,6 +1,5 @@
 (ns app.main
-  "Startup of the dev-workflow example: the host calls `start`, the
-  program's value. A reload runs `stop` before and `reload` after the new
+  "Startup of the dev-workflow example: `:init-fn app.main/start` runs once. A reload runs `stop` before and `reload` after the new
   code is defined."
   (:require [app.state :as state]
             [app.view :as view]))
@@ -22,5 +21,3 @@
   (js/console.log "start")
   (state/click!)
   (view/render))
-
-start

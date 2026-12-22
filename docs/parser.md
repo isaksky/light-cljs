@@ -44,8 +44,12 @@ implement per-form arena recycling.
   nodes; metadata as a metadata/target pair; tagged literals as tag/form pairs.
 - Namespaced maps with the namespace/alias span and a map child. Auto-resolved
   namespaces remain marked for later resolution.
-- Reader conditionals retain all feature/form pairs. Features must be ordinary
-  keywords, with `:else` and `:none` rejected as reserved. `#?@` requires collection
+- Reader conditionals retain all feature/form pairs. Features reached before
+  the first selected branch (`:lcljs`, `:cljs`, or `:default`) must be ordinary
+  keywords, with `:else` and `:none` rejected as reserved (suggesting
+  `:default`). Remaining pairs after the selected branch — and conditionals
+  nested inside unselected branches — are still read as even feature/form pairs
+  without validating their feature keys. `#?@` requires collection
   context. Ordinary maps must have even arity; maps containing direct conditional
   children defer arity validation until selection and splicing determine members.
 - Anonymous-function argument nodes, including splitting `%&rest` and `%1:kw`
@@ -87,8 +91,15 @@ namespace map keys; invoke tags/constructors; compile regex patterns; detect
 duplicate map keys/set members; or materialize/reduce numeric values. Numeric
 overflow and target-specific restrictions belong to value construction. `if`,
 `let`, and `defn` are ordinary symbols. Tagged literals and patterns can therefore
-be structurally valid but semantically invalid. `#=` returns `ReadEvalDisabled`;
-it is never evaluated, even in discarded or preserved conditional branches.
+be structurally valid but semantically invalid. `#=` is preserved structurally
+as `NodeKind::ReadEval` everywhere so suppressed or unselected `#=` forms
+(under `#_` or in unselected `#?` / `#?@` branches) are skipped, while the
+compiler reader folds a fixed subset of selected `#=` integer arithmetic forms
+— `+`, `-`, `*`, `inc` and `dec` (unqualified or `cljs.core`-qualified, matched
+by spelling without resolving aliases or bindings) over ordinary integer
+literals and nested `#=` forms whose operands, intermediates and result all lie
+in the safe integer range `[-9007199254740991, 9007199254740991]` — and rejects
+all other selected `#=` forms. General reader evaluation is never performed.
 
 Preserving syntax is deliberately distinct from tools.reader's behavior: for
 example, metadata is a node rather than merged properties, and this parser

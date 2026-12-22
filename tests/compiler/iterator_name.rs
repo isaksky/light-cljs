@@ -22,17 +22,15 @@ fn unhex(s: &str) -> String {
 }
 fn observe(script: &str, artifact: &std::path::Path) -> Vec<(String, String)> {
     let mut observed = Vec::new();
-    // The Pants build embeds no QuickJS; Node still runs the script below.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
-        let runtime = rquickjs::Runtime::new().unwrap();
-        let context = rquickjs::Context::full(&runtime).unwrap();
-        let quickjs = context.with(|ctx| match ctx.eval::<String, _>(script.as_bytes()) {
+        let context = crate::embedded_js::EmbeddedJs::new();
+        let embedded = match context.string(script) {
             Ok(value) => value,
-            Err(error) => format!("HARNESS_ERROR:{error:?}: {:?}", ctx.catch()),
-        });
-        fs::write(artifact.join("quickjs.raw"), &quickjs).unwrap();
-        observed.push(("QuickJS".into(), quickjs));
+            Err(error) => format!("HARNESS_ERROR:{error:?}"),
+        };
+        fs::write(artifact.join("embedded.raw"), &embedded).unwrap();
+        observed.push(("embedded engine".into(), embedded));
     }
     let mut child = Command::new(std::env::var("NODE").unwrap())
         .arg("-")
@@ -179,10 +177,8 @@ fn canonical_iterator_name_preserves_rejection_and_same_host_recovery() {
                 valid.clone()
             };
             let js = light_cljs::compile_with_macros(&source, host).unwrap();
-            #[cfg(feature = "quickjs")]
-            let runtime = rquickjs::Runtime::new().unwrap();
-            #[cfg(feature = "quickjs")]
-            let context = rquickjs::Context::full(&runtime).unwrap();
+            #[cfg(light_v8)]
+            let context = crate::embedded_js::EmbeddedJs::new();
             let captured = js.replacen(
                 " = // Original bounded runtime",
                 " = globalThis.lightRuntime = // Original bounded runtime",
@@ -191,10 +187,10 @@ fn canonical_iterator_name_preserves_rejection_and_same_host_recovery() {
             let script = format!(
                 "(() => {{const value={captured};return globalThis.lightRuntime.core.prStr(value);}})()"
             );
-            #[cfg(feature = "quickjs")]
-            let quickjs = context.with(|ctx| ctx.eval::<String, _>(script.as_bytes()).unwrap());
-            #[cfg(feature = "quickjs")]
-            assert_eq!(quickjs, expected);
+            #[cfg(light_v8)]
+            let embedded = context.string(&script).unwrap();
+            #[cfg(light_v8)]
+            assert_eq!(embedded, expected);
             let mut child = Command::new("node")
                 .arg("-")
                 .stdin(Stdio::piped())

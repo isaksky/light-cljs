@@ -193,24 +193,24 @@ fn layered(layers: [&str; 5], count: usize) -> (ConfigFile, Vec<ConfigMerge>, Bu
 #[test]
 fn each_layer_overrides_the_one_below_for_a_scalar() {
     let layers = [
-        ":compiler-options {:macro-timeout-ms 20000}",
-        "{:builds {:app {:compiler-options {:macro-timeout-ms 30000}}}}",
-        ":compiler-options {:macro-timeout-ms 40000}",
-        "{:compiler-options {:macro-timeout-ms 50000}}",
-        "{:compiler-options {:macro-timeout-ms 60000}}",
+        ":compiler-options {:macro-memory-limit 20000}",
+        "{:builds {:app {:compiler-options {:macro-memory-limit 30000}}}}",
+        ":compiler-options {:macro-memory-limit 40000}",
+        "{:compiler-options {:macro-memory-limit 50000}}",
+        "{:compiler-options {:macro-memory-limit 60000}}",
     ];
     let expected = [
-        ("10000", "default"),
-        ("20000", "light-cljs.edn:7:41"),
-        ("30000", "LIGHT_CLJS:1:54"),
-        ("40000", "light-cljs.edn:8:51 (:release)"),
-        ("50000", "--config-merge 1:1:39"),
-        ("60000", "--config-merge 2:1:39"),
+        ("67108864", "default"),
+        ("20000", "light-cljs.edn:7:43"),
+        ("30000", "LIGHT_CLJS:1:56"),
+        ("40000", "light-cljs.edn:8:53 (:release)"),
+        ("50000", "--config-merge 1:1:41"),
+        ("60000", "--config-merge 2:1:41"),
     ];
     for (count, (value, origin)) in expected.into_iter().enumerate() {
         let (_, _, settings) = layered(layers, count);
         assert_eq!(
-            shown(&settings, Setting::MacroTimeoutMs),
+            shown(&settings, Setting::MacroMemoryLimit),
             pair(value, origin),
             "{count} layers"
         );
@@ -367,13 +367,9 @@ fn defaults_are_todays_flag_defaults_with_releases_advanced() {
         (Setting::FsWatchLoopWait, "100", "100"),
         (Setting::Optimizations, ":none", ":advanced"),
         (Setting::PseudoNames, "false", "false"),
-        (Setting::ElideAsserts, "false", "false"),
+        (Setting::ElideAsserts, "false", "true"),
         (Setting::CljsWarnings, "true", "false"),
-        (Setting::MacroExpansions, "1024", "1024"),
-        (Setting::MacroNodes, "100000", "100000"),
-        (Setting::MacroTimeoutMs, "10000", "10000"),
         (Setting::MacroMemoryLimit, "67108864", "67108864"),
-        (Setting::MacroPollBudget, "1000000", "1000000"),
         (Setting::CacheLevel, ":all", ":all"),
         (Setting::BuildCacheBlockers, "#{}", "#{}"),
     ];
@@ -733,16 +729,13 @@ fn config_merge_errors_have_exact_messages() {
         ),
         (
             "{:target :browser}".into(),
-            "--config-merge 1:1:10: :target of the merged build must be :esm: light-cljs writes \
+            "--config-merge 1:1:10: :target of the merged build must be :esm, :node-test or :browser-test: light-cljs writes \
              ES modules, which run in browsers, Node and bundlers"
                 .into(),
         ),
         (
             "{:modules {:main {:entries [a b]}}}".into(),
-            format!(
-                "--config-merge 1:1:31: module :main of the merged build has two entries; give \
-                 one namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             "{:output-dir \"a\"} {}".into(),
@@ -797,10 +790,7 @@ fn merged_settings_are_validated_again() {
         (
             RELEASE,
             "{:modules {:main {:entries [app.other]}}}",
-            format!(
-                "--config-merge 2:1:29: module :main of build :app (release) has two entries; \
-                 give one namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             DEV,
@@ -1119,10 +1109,7 @@ fn modules_are_checked_in_every_build_and_mode_as_the_file_is_read() {
         (
             worker.to_owned(),
             "{:builds {:worker {:modules {:main {:entries [worker.other]}}}}}",
-            format!(
-                "LIGHT_CLJS:1:47: module :main of build :worker (dev) has two entries; give one \
-                 namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             line(
@@ -1130,10 +1117,7 @@ fn modules_are_checked_in_every_build_and_mode_as_the_file_is_read() {
                 ":output-dir \"out\" :release {:modules {:main {:entries [app.other]}}}",
             ),
             "",
-            format!(
-                "light-cljs.edn:1:146: module :main of build :app (release) has two entries; \
-                 give one namespace: {CODE_SPLITTING}"
-            ),
+            "no error".into(),
         ),
         (
             line(

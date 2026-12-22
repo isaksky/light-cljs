@@ -55,7 +55,9 @@ fn illustration() -> String {
 /// the child process's current directory names it.
 fn project(label: &str, files: &[(&str, &str)]) -> (TempDir, PathBuf) {
     let dir = TempDir::new(label);
-    let project = fs::canonicalize(&*dir).unwrap().join("project");
+    let project = light_cljs::canonical_path::canonicalize(&*dir)
+        .unwrap()
+        .join("project");
     fs::create_dir_all(&project).unwrap();
     for (name, text) in files {
         fs::write(project.join(name), text).unwrap();
@@ -152,7 +154,7 @@ const FEATURES_RELEASE: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/release\"                         ; light-cljs.edn:11:16
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :compiler-options {:optimizations :advanced}      ; default
    :build-options {:cache-level :all}}}}             ; default
 ";
@@ -167,7 +169,7 @@ const FEATURES_DEV: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/dev\"                             ; light-cljs.edn:13:22 (:dev)
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :build-options {:cache-level :all}}}}             ; default
 ";
 
@@ -256,7 +258,7 @@ fn two_ids_print_a_block_each() {
 
 const COMMANDS_FLAGS: &str = "\
 ;; build :app, release mode, from PROJECT/light-cljs.edn
-{:source-paths [\"src\" \"alt\"]                         ; --source-root src --source-root alt, over [\"src\"] at light-cljs.edn:3:16
+{:source-paths [\"src\" \"alt\"]                         ; --source-paths src --source-paths alt, over [\"src\"] at light-cljs.edn:3:16
  :cache-root \"tmp\"                                   ; --cache-dir tmp/cache, over the default \".light-cljs\"
  :cache-blockers #{app.macros}                       ; light-cljs.edn:4:18
  :compile-threads 2                                  ; --jobs 2, over the default 1
@@ -270,10 +272,10 @@ const COMMANDS_FLAGS: &str = "\
             :app/size 1}                             ; light-cljs.edn:9:46
    :compiler-options {:optimizations :prepare        ; --optimize prepare, over the release default :advanced
                       :pseudo-names true             ; --pseudo-names, over the default false
-                      :elide-asserts true            ; --elide-asserts, over the default false
+                      :runtime-key \"k 1\"             ; --runtime-key k 1
+                      :elide-asserts true            ; --elide-asserts, over the release default true
                       :cljs-warnings true            ; --warnings, over the release default false
-                      :macro-nodes 5                 ; --macro-nodes 5, over the default 100000
-                      :macro-poll-budget 7}          ; --macro-poll-budget 7, over the default 1000000
+                      :macro-memory-limit 7}         ; --macro-memory-limit 7, over the default 67108864
    :build-options {:cache-level :all                 ; default
                    :cache-blockers #{app.util}}      ; --cache-blocker app.util, added to #{app.macros} at light-cljs.edn:4:18
    :release {:compiler-options {:checked-arrays :warn} ; --checked-arrays-warn
@@ -322,18 +324,18 @@ fn flags_print_as_the_origin_of_their_settings() {
             "out/x",
             "--entry",
             "app.other",
-            "--source-root",
+            "--source-paths",
             "src",
-            "--source-root",
+            "--source-paths",
             "alt",
-            "--macro-nodes",
-            "5",
-            "--macro-poll-budget",
+            "--macro-memory-limit",
             "7",
             "--elide-asserts",
             "--warnings",
             "--checked-arrays-warn",
             "--pseudo-names",
+            "--runtime-key",
+            "k 1",
             "--optimize",
             "prepare",
             "--define",
@@ -539,7 +541,7 @@ fn the_printed_configuration_reads_back_as_the_same_settings() {
                 "--elide-asserts",
                 "--jobs",
                 "3",
-                "--source-root",
+                "--source-paths",
                 "alt",
             ],
             &[],
@@ -551,8 +553,8 @@ fn the_printed_configuration_reads_back_as_the_same_settings() {
                 "compile",
                 "app",
                 "--elide-asserts",
-                "--macro-expansions",
-                "9",
+                "--macro-memory-limit",
+                "67108865",
                 "--no-cache",
             ],
             &[],
@@ -612,6 +614,8 @@ fn the_printed_configuration_builds_what_its_flags_build() {
             "--cache-blocker",
             "app.util",
             "--pseudo-names",
+            "--runtime-key",
+            "k",
         ],
     ];
     for args in cases {
@@ -673,7 +677,7 @@ fn a_watch_build_prints_the_dev_server_and_reloading_settings() {
    :output-dir \"out/app\"                             ; light-cljs.edn:8:16
    :modules {:main {:entries [app.main]}}            ; light-cljs.edn:9:13
    :config {:app/api-origin \"http://127.0.0.1:8080\"} ; light-cljs.edn:13:35 (:dev)
-   :compiler-options {:macro-timeout-ms 30000}       ; light-cljs.edn:11:41
+   :compiler-options {:macro-memory-limit 134217728} ; light-cljs.edn:11:43
    :build-options {:cache-level :all}                ; default
    :devtools {:reload-strategy :full}}}}             ; light-cljs.edn:12:32
 "
@@ -693,7 +697,7 @@ const FEATURES_WATCH: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/dev\"                             ; light-cljs.edn:13:22 (:dev)
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :build-options {:cache-level :all}}}}             ; default
 ";
 
@@ -712,7 +716,7 @@ const FEATURES_WATCH_FLAGS: &str = "\
  {:features
   {:target :esm                                      ; light-cljs.edn:10:12
    :output-dir \"out/dev\"                             ; light-cljs.edn:13:22 (:dev)
-   :modules {:main {:entries [app.main]}}            ; light-cljs.edn:12:13
+   :modules {:main {:exports {start app.main/start}}} ; light-cljs.edn:12:13
    :build-options {:cache-level :all}                ; default
    :devtools {:reload-strategy :full}}}}             ; --reload-dependents
 ";
@@ -953,31 +957,4 @@ fn a_watch_of_two_builds_prints_each_block_in_the_order_named() {
     );
     assert!(alone("app").starts_with(";; build :app, dev mode, from "));
     assert_eq!(both, format!("{}\n{}", alone("app"), alone("worker")));
-}
-
-/// `:compiler-options :macro-core` and `--macro-core` (light-cljs-648), the
-/// Pants build's cljs.core, enter the same setting: printed with the file's
-/// place, or with the flag over the file.
-#[test]
-fn macro_core_prints_from_the_file_and_the_flag() {
-    if !light_cljs::evaluator::MacroCore::AVAILABLE {
-        return;
-    }
-    let file = "{:source-paths [\"src\"]\n :builds {:app {:target :esm :output-dir \"out\"\n  :modules {:main {:entries [app.main]}}\n  :compiler-options {:macro-core :real}}}}\n";
-    let (_dir, project) = project("print-config-macro-core", &[(FILE_NAME, file)]);
-    let from_file = prints(
-        &project,
-        &project,
-        &["compile", "app", "--print-config"],
-        &[],
-    );
-    assert!(from_file.contains(":macro-core :real"), "{from_file}");
-    let flag = prints(
-        &project,
-        &project,
-        &["compile", "app", "--macro-core", "port", "--print-config"],
-        &[],
-    );
-    assert!(flag.contains(":macro-core :port"), "{flag}");
-    assert!(flag.contains("--macro-core port"), "{flag}");
 }

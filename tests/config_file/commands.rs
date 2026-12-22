@@ -24,7 +24,9 @@ const FIXTURE: &str = concat!(
 /// child process's current directory names it.
 pub(crate) fn copy(label: &str, source: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new(label);
-    let project = fs::canonicalize(&*dir).unwrap().join("project");
+    let project = light_cljs::canonical_path::canonicalize(&*dir)
+        .unwrap()
+        .join("project");
     copy_tree(Path::new(source), &project);
     (dir, project)
 }
@@ -180,6 +182,58 @@ fn the_features_example_builds_from_its_directory_and_below_it() {
     }
 }
 
+/// `:compiler-options {:runtime-key "KEY"}` and `--runtime-key KEY`
+/// (docs/value-layout.md, section 1, "Derivation"; light-cljs-1018) change
+/// the release output's runtime key and nothing else, the flag over the
+/// file's; the compiler cache, which the build keeps, never writes one key's
+/// output for another; dev mode ignores the key, as it ignores
+/// `:pseudo-names`.
+#[test]
+fn runtime_key_changes_only_the_release_outputs_key() {
+    use light_cljs::runtime_key::RuntimeKey;
+    let (_dir, project) = copy("config-commands-runtime-key", FEATURES);
+    let merge = "{:compiler-options {:runtime-key \"x\"}}";
+    // The chunks the build writes and the key they share, with the key and
+    // the hash written back as their placeholders.
+    let release = |args: &[&str]| {
+        let mut command = vec!["release", "features"];
+        command.extend(args);
+        succeeds(&project, &command);
+        let files = tree(&project.join("out/release"));
+        let startup = files
+            .iter()
+            .find(|(path, _)| path == Path::new("app.main.js"))
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+            .expect("the startup chunk");
+        let key = RuntimeKey::written(&startup).expect("a registered key");
+        let unkeyed = files
+            .into_iter()
+            .map(|(path, bytes)| (path, key.unapply(&String::from_utf8(bytes).unwrap())))
+            .collect::<Vec<_>>();
+        (key, unkeyed)
+    };
+    let (plain, unkeyed) = release(&[]);
+    assert!(unkeyed.len() > 2, "{unkeyed:?}");
+    let (flagged, flagged_files) = release(&["--runtime-key", "x"]);
+    let (merged, merged_files) = release(&["--config-merge", merge]);
+    let (replaced, replaced_files) = release(&["--config-merge", merge, "--runtime-key", "y"]);
+    assert_ne!(flagged.key(), plain.key());
+    assert_ne!(flagged.hash(), plain.hash());
+    assert_eq!(merged, flagged);
+    assert_ne!(replaced.key(), flagged.key());
+    for files in [&flagged_files, &merged_files, &replaced_files] {
+        assert_eq!(files, &unkeyed);
+    }
+    assert_eq!(release(&[]).0, plain);
+    succeeds(&project, &["compile", "features", "--config-merge", merge]);
+    let bad = "{:compiler-options {:runtime-key \"\"}}";
+    let message = fails(&project, &["release", "features", "--config-merge", bad]);
+    assert!(
+        message.contains(":runtime-key of the merged build must be a nonempty string, got \"\""),
+        "{message}"
+    );
+}
+
 /// The release build of examples/features is what the equivalent flags
 /// write, and `--optimize none` after the command replaces the release
 /// default `:advanced`.
@@ -192,12 +246,14 @@ fn optimize_after_release_replaces_the_advanced_default() {
         succeeds(
             &project,
             &[
-                "--compile",
+                "release",
                 "--optimize",
                 level,
-                "--entry",
-                "app.main",
-                "--source-root",
+                "--no-elide-asserts",
+                "--load-tests",
+                "--export",
+                "start=app.main/start",
+                "--source-paths",
                 root,
                 "--out-dir",
                 out.to_str().unwrap(),
@@ -254,7 +310,7 @@ fn config_after_the_command_replaces_a_config_key() {
     );
 }
 
-/// `--source-root` replaces `:source-paths`, resolved against the project
+/// `--source-paths` replaces `:source-paths`, resolved against the project
 /// directory, and `--out-dir` with one build id replaces `:output-dir`.
 #[test]
 fn source_root_and_out_dir_replace_the_files_values() {
@@ -274,7 +330,7 @@ fn source_root_and_out_dir_replace_the_files_values() {
             "app",
             "--optimize",
             "none",
-            "--source-root",
+            "--source-paths",
             "alt",
         ],
     );
@@ -416,21 +472,21 @@ fn command_errors_have_exact_messages() {
     let file = file.display();
     let writes_release = "release writes a chunked build into :output-dir, as --out-dir does: \
                           ES modules without source maps";
-    let writes_dev = "compile writes the dev build into :output-dir, as --reloadable does, with \
-                      a source map per namespace";
+    let writes_dev = "compile writes the dev build into :output-dir with a source map per \
+                      namespace";
     let rows: Vec<(&[&str], String)> = vec![
         (
             &["release"],
             format!(
-                "light-cljs release: requires one or more build ids; {file} defines :app, \
-                 :broken, :other"
+                "light-cljs release: requires one or more build ids (or --entry NAMESPACE); \
+                 {file} defines :app, :broken, :other"
             ),
         ),
         (
             &["release", "--optimize", "none"],
             format!(
-                "light-cljs release: requires one or more build ids; {file} defines :app, \
-                 :broken, :other"
+                "light-cljs release: requires one or more build ids (or --entry NAMESPACE); \
+                 {file} defines :app, :broken, :other"
             ),
         ),
         (
@@ -503,21 +559,25 @@ fn command_errors_have_exact_messages() {
         (
             &["compile", "app", "--optimize", "advanced"],
             "light-cljs compile app --optimize advanced: --optimize applies to release builds; \
-             compile writes the dev build at none semantics, as --compile --reloadable does"
+             compile writes the dev build at none semantics"
+                .into(),
+        ),
+        (
+            &["watch", "app", "--runtime-key", "x"],
+            "light-cljs watch app --runtime-key x: --runtime-key applies to release builds; \
+             watch writes the dev build at none semantics"
                 .into(),
         ),
         (
             &["compile", "app", "--checked-arrays-warn"],
             "light-cljs compile app --checked-arrays-warn: --checked-arrays-warn applies to \
-             release builds; compile writes the dev build at none semantics, as --compile \
-             --reloadable does"
+             release builds; compile writes the dev build at none semantics"
                 .into(),
         ),
         (
             &["release", "app", "--reloadable"],
             "light-cljs release app --reloadable: the command chooses the build: compile writes \
-             the dev build, as --reloadable does, and release the optimized chunks; give no \
-             --reloadable"
+             the dev build and release the optimized chunks; give no --reloadable"
                 .into(),
         ),
         (
@@ -544,13 +604,24 @@ fn command_errors_have_exact_messages() {
     assert!(!project.join("out").exists() && !project.join(".light-cljs").exists());
 
     // Not found: no light-cljs.edn in the directory or above it.
-    let empty = fs::canonicalize(&*dir).unwrap().join("empty");
+    let empty = light_cljs::canonical_path::canonicalize(&*dir)
+        .unwrap()
+        .join("empty");
     fs::create_dir(&empty).unwrap();
     assert_eq!(
         fails(&empty, &["release", "app"]),
         format!(
             "light-cljs release app: no light-cljs.edn in {} or any parent directory; create \
              one (docs/build-configuration.md)\n",
+            empty.display()
+        )
+    );
+    assert_eq!(
+        fails(&empty, &["release"]),
+        format!(
+            "light-cljs release: no light-cljs.edn in {} or any parent directory; create \
+             one (docs/build-configuration.md); or pass --entry NAMESPACE for a flag-defined \
+             build\n",
             empty.display()
         )
     );
@@ -571,7 +642,7 @@ fn command_errors_have_exact_messages() {
     );
 }
 
-/// `release app --serve 0` fails as `--compile --serve` does: refused,
+/// `release app --serve 0` fails as `compile --serve` does: refused,
 /// before anything compiles.
 #[test]
 fn a_watch_flag_after_release_is_refused_as_after_compile() {
@@ -579,10 +650,10 @@ fn a_watch_flag_after_release_is_refused_as_after_compile() {
     let flags = light(
         &project,
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             "src",
             "--out-dir",
             "out/app",
@@ -643,6 +714,196 @@ fn release_other(project: &Path, args: &[&str]) -> Vec<(PathBuf, Vec<u8>)> {
     tree(&project.join("out/other"))
 }
 
+/// Whether the files in `files` hold build `other`'s assertion message.
+fn holds_assert(files: Vec<(PathBuf, Vec<u8>)>) -> bool {
+    let text: Vec<u8> = files.into_iter().flat_map(|(_, bytes)| bytes).collect();
+    String::from_utf8_lossy(&text).contains("x must be positive")
+}
+
+/// `release` elides asserts by default, as shadow-cljs's release mode does,
+/// at every `:optimizations`; `:compiler-options {:elide-asserts false}`
+/// (shadow-cljs's name) keeps them, and `--elide-asserts` and
+/// `{:elide-asserts true}` change nothing. `compile`'s dev build keeps them.
+#[test]
+fn release_elides_asserts_unless_elide_asserts_is_false() {
+    let (_dir, project) = copy("config-commands-asserts", FIXTURE);
+    let keep = [
+        "--config-merge",
+        "{:compiler-options {:elide-asserts false}}",
+    ];
+    for base in [&[][..], &["--optimize", "none"]] {
+        let plain = release_other(&project, base);
+        assert!(!holds_assert(plain.clone()), "{base:?}");
+        let kept = release_other(&project, &[base, &keep].concat());
+        assert!(holds_assert(kept), "{base:?}");
+        for args in [
+            &["--elide-asserts"][..],
+            &[
+                "--config-merge",
+                "{:compiler-options {:elide-asserts true}}",
+            ],
+        ] {
+            let elided = release_other(&project, &[base, args].concat());
+            assert_eq!(elided, plain, "{base:?} {args:?}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(project.join("out"));
+    succeeds(&project, &["compile", "other"]);
+    assert!(holds_assert(tree(&project.join("out/other"))));
+}
+
+/// A project whose application namespace holds a `deftest` next to its
+/// code and runs its tests, so that every optimization level keeps a test
+/// that is defined: build `app` of light-cljs.edn, and `app.core` under
+/// `src` for the flag-only command.
+fn load_tests_project() -> (TempDir, PathBuf) {
+    let dir = TempDir::new("config-commands-load-tests");
+    let project = light_cljs::canonical_path::canonicalize(&*dir)
+        .unwrap()
+        .join("project");
+    fs::create_dir_all(project.join("src/app")).unwrap();
+    fs::write(
+        project.join("light-cljs.edn"),
+        "{:source-paths [\"src\"]\n :builds {:app {:target :esm :output-dir \"out/app\"\n \
+         :modules {:main {:entries [app.core]}}}}}\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("src/app/core.cljs"),
+        "(ns app.core (:require [cljs.test :refer [deftest is run-tests]]))\n\
+         (defn double-it [x] (* 2 x))\n\
+         (deftest colocated-test (is (= 4 (double-it 2)) \"colocated-test-marker\"))\n\
+         (run-tests)\n\
+         (def tests-defined (exists? app.core/colocated-test))\n",
+    )
+    .unwrap();
+    (dir, project)
+}
+
+/// Whether the files of `dir` hold the co-located test.
+fn holds_test(dir: &Path) -> bool {
+    let text: Vec<u8> = tree(dir).into_iter().flat_map(|(_, bytes)| bytes).collect();
+    String::from_utf8_lossy(&text).contains("colocated-test-marker")
+}
+
+/// `release` omits `deftest` forms by default, as shadow-cljs's release mode
+/// (`:load-tests false`) does, at every `:optimizations`, and keeps them with
+/// `:compiler-options {:load-tests true}` or `--load-tests`; `compile` keeps
+/// them unless `{:load-tests false}` or `--no-load-tests`. The builds share
+/// the default persistent cache, so toggling the option in either direction
+/// recompiles rather than installing the other setting's artifacts.
+#[test]
+fn release_omits_deftests_unless_load_tests_is_true() {
+    let (_dir, project) = load_tests_project();
+    let out = project.join("out/app");
+    let built = |args: &[&str]| {
+        let _ = fs::remove_dir_all(&out);
+        succeeds(&project, args);
+        holds_test(&out)
+    };
+    let load = ["--config-merge", "{:compiler-options {:load-tests true}}"];
+    let skip = ["--config-merge", "{:compiler-options {:load-tests false}}"];
+    for base in [
+        &["release", "app"][..],
+        &["release", "app", "--optimize", "none"],
+    ] {
+        assert!(!built(base), "{base:?}");
+        assert!(built(&[base, &load].concat()), "{base:?}");
+        assert!(built(&[base, &["--load-tests"]].concat()), "{base:?}");
+        assert!(!built(base), "{base:?} after loading tests");
+        assert!(
+            !built(&[base, &load, &["--no-load-tests"]].concat()),
+            "{base:?}"
+        );
+    }
+    let base = ["compile", "app"];
+    assert!(built(&base));
+    assert!(!built(&[&base[..], &skip].concat()));
+    assert!(!built(&[&base[..], &["--no-load-tests"]].concat()));
+    assert!(built(&base), "compile after omitting tests");
+    assert!(built(&[&base[..], &skip, &["--load-tests"]].concat()));
+
+    // `--print-config` attributes the setting; a watch is a dev build.
+    let printed = |args: &[&str]| {
+        let output = light(&project, &[args, &["--print-config"]].concat());
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (args, line) in [
+        (
+            &["release", "app", "--load-tests"][..],
+            ":load-tests true}              ; --load-tests, over the release default false",
+        ),
+        (
+            &["watch", "app", "--no-load-tests"],
+            ":load-tests false}             ; --no-load-tests, over the dev default true",
+        ),
+        (
+            &["compile", "app", skip[0], skip[1]],
+            ":load-tests false}             ; --config-merge 1:1:33",
+        ),
+    ] {
+        let text = printed(args);
+        assert!(text.contains(line), "{args:?}: {text}");
+    }
+    for args in [&["release", "app"][..], &["watch", "app"]] {
+        assert!(!printed(args).contains(":load-tests"), "{args:?}");
+    }
+
+    // In the file itself: the build's `:release` map keeps tests, and dev's
+    // default leaves a `:config` that names the key as it is.
+    fs::write(
+        project.join("light-cljs.edn"),
+        "{:source-paths [\"src\"]\n :builds {:app {:target :esm :output-dir \"out/app\"\n \
+         :modules {:main {:entries [app.core]}}\n \
+         :config {:light-cljs/load-tests false}\n \
+         :release {:compiler-options {:load-tests true}}}}}\n",
+    )
+    .unwrap();
+    assert!(built(&["release", "app"]));
+    assert!(!built(&["compile", "app"]));
+    assert!(built(&["compile", "app", "--load-tests"]));
+
+    // Flag-only commands, without the file, load tests unless told not to,
+    // with the cache on and toggled both ways.
+    let flagged = |extra: &[&str]| {
+        let output = light(
+            &project,
+            &[
+                &[
+                    "compile",
+                    "--entry",
+                    "app.core",
+                    "--source-paths",
+                    "src",
+                    "--optimize",
+                    "advanced",
+                    "--cache-dir",
+                    "flag-cache",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        );
+        assert!(output.status.success(), "{extra:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("colocated-test-marker")
+    };
+    assert!(flagged(&[]));
+    assert!(!flagged(&["--no-load-tests"]));
+    assert!(flagged(&[]));
+    assert!(flagged(&["--load-tests"]));
+    assert!(!flagged(&["--load-tests", "--no-load-tests"]));
+    assert!(!flagged(&["--config", "light-cljs/load-tests=false"]));
+    assert!(flagged(&[
+        "--config",
+        "light-cljs/load-tests=false",
+        "--load-tests"
+    ]));
+}
+
 /// The compiler options of a build, given here by `--config-merge` (or
 /// `LIGHT_CLJS` for the top-level `:compile-threads`), reach the build
 /// exactly as their flags do, and a flag after the command wins.
@@ -652,11 +913,6 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     for (base, merge, flag) in [
         (
             &["--optimize", "none"][..],
-            "{:elide-asserts true}",
-            "--elide-asserts",
-        ),
-        (
-            &["--optimize", "none"],
             "{:checked-arrays :warn}",
             "--checked-arrays-warn",
         ),
@@ -671,8 +927,11 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     }
 
     // :cljs-warnings makes the undeclared Var a warning, as --warnings does.
-    let warning = "WARNING: Use of undeclared Var app.broken/no-such-function [undeclared-var] \
-                   (source 0, bytes 18..34)";
+    let warning = format!(
+        "WARNING: {}:3:2: Use of undeclared Var app.broken/no-such-function [undeclared-var] \
+         (bytes 18..34)",
+        project.join("src/app/broken.cljs").display()
+    );
     fails(&project, &["release", "broken"]);
     for args in [
         &[
@@ -686,10 +945,10 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     }
 
     // A macro limit: a merge's, then the flag over it.
-    let limit = "{:compiler-options {:macro-expansions 1}}";
+    let limit = "{:compiler-options {:macro-memory-limit 1000}}";
     let stderr = fails(&project, &["compile", "app", "--config-merge", limit]);
     assert!(
-        stderr.contains("compiler macro expansion limit exceeded"),
+        stderr.contains("JavaScript memory limit must be at least"),
         "{stderr}"
     );
     succeeds(
@@ -699,8 +958,8 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
             "app",
             "--config-merge",
             limit,
-            "--macro-expansions",
-            "100000",
+            "--macro-memory-limit",
+            "67108864",
         ],
     );
 
@@ -770,9 +1029,9 @@ fn command_flags_are_applied_before_output_validation() {
              mode (:other's from --out-dir, :app's from light-cljs.edn:7:21)",
         ),
         (
-            &["release", "app", "--source-root", "out/app"],
+            &["release", "app", "--source-paths", "out/app"],
             "light-cljs release app: build :app writes out/app in release mode \
-             (light-cljs.edn:7:21), the source path \"out/app\" (--source-root); give it a \
+             (light-cljs.edn:7:21), the source path \"out/app\" (--source-paths); give it a \
              directory of its own",
         ),
         (
@@ -839,22 +1098,22 @@ fn build_configuration_set_replaces_a_value() {
 }
 
 /// `watch`'s errors, each exact and before anything compiles: two ids refuse
-/// `--entry` and `--out-dir`, and the flags `--watch` does not take, as
-/// `compile` refuses them, while the watch's own flags are read as `--watch`
+/// `--entry` and `--out-dir`, and the flags `watch` does not take, as
+/// `compile` refuses them, while the watch's own flags are read as `watch`
 /// reads them; `compile` and `release` refuse `--no-nrepl` as a watch flag.
 #[test]
 fn watch_errors_have_exact_messages() {
     let (_dir, project) = copy("config-commands-watch-errors", FIXTURE);
     let file = project.join("light-cljs.edn");
     let file = file.display();
-    let writes_watch = "watch writes the dev build into :output-dir, as --watch does, with a \
-                        source map per namespace";
+    let writes_watch = "watch writes the dev build into :output-dir with a source map per \
+                        namespace";
     let rows: Vec<(&[&str], String)> = vec![
         (
             &["watch"],
             format!(
-                "light-cljs watch: requires one or more build ids; {file} defines :app, \
-                 :broken, :other"
+                "light-cljs watch: requires one or more build ids (or --entry NAMESPACE); \
+                 {file} defines :app, :broken, :other"
             ),
         ),
         (
@@ -879,13 +1138,13 @@ fn watch_errors_have_exact_messages() {
         (
             &["watch", "app", "--optimize", "advanced"],
             "light-cljs watch app --optimize advanced: --optimize applies to release builds; \
-             watch writes the dev build at none semantics, as --watch does"
+             watch writes the dev build at none semantics"
                 .into(),
         ),
         (
             &["watch", "app", "--define", "app.other/label=x"],
             "light-cljs watch app --define app.other/label=x: --define applies to release \
-             builds; watch writes the dev build at none semantics, as --watch does"
+             builds; watch writes the dev build at none semantics"
                 .into(),
         ),
         (
@@ -895,8 +1154,7 @@ fn watch_errors_have_exact_messages() {
         (
             &["watch", "app", "--reloadable"],
             "light-cljs watch app --reloadable: the command chooses the build: compile writes \
-             the dev build, as --reloadable does, and release the optimized chunks; give no \
-             --reloadable"
+             the dev build and release the optimized chunks; give no --reloadable"
                 .into(),
         ),
         (
@@ -947,58 +1205,63 @@ fn watch_errors_have_exact_messages() {
     assert!(!project.join("out").exists() && !project.join(".light-cljs").exists());
 }
 
-/// `:compiler-options {:macro-core :real}` in light-cljs.edn reaches the
-/// compilation (light-cljs-648): on the Pants build a macro that calls
-/// `reductions`, which only the real cljs.core has, expands and the build
-/// runs; `--macro-core port` after the command selects the port, which
-/// reports the operation unsupported. Every other build refuses the key.
 #[test]
-fn macro_core_selects_the_build_runtime() {
-    let dir = TempDir::new("config-commands-macro-core");
-    let project = fs::canonicalize(&*dir).unwrap().join("project");
-    fs::create_dir_all(project.join("src/app")).unwrap();
-    for (name, text) in [
-        (
-            "light-cljs.edn",
-            "{:source-paths [\"src\"]\n :builds {:app {:target :esm :output-dir \"out/app\"\n  \
-             :modules {:main {:entries [app.main]}}\n  :compiler-options {:macro-core :real}}}}\n",
-        ),
-        (
-            "src/app/macros.cljs",
-            "(ns app.macros) (defmacro steps [] (list 'quote (vec (reductions + [1 2 3]))))",
-        ),
-        (
-            "src/app/main.cljs",
-            "(ns app.main (:require [app.macros :refer [steps]])) (js/console.log (pr-str (steps)))",
-        ),
-    ] {
-        fs::write(project.join(name), text).unwrap();
-    }
-    if !light_cljs::evaluator::MacroCore::AVAILABLE {
-        let stderr = fails(&project, &["release", "app", "--no-cache"]);
-        assert!(
-            stderr.contains(":macro-core applies to the Pants build only"),
-            "{stderr}"
+fn bundler_flag_selects_a_browser_bundler_for_directory_builds() {
+    let (_dir, project) = copy(
+        "config-bundler",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/examples/testing"),
+    );
+    for command in ["compile", "release", "watch"] {
+        let output = light(
+            &project,
+            &[
+                command,
+                "browser-test",
+                "--bundler",
+                "esbuild",
+                "--print-config",
+            ],
         );
-        return;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            printed.contains(":bundler :esbuild") && printed.contains("--bundler esbuild"),
+            "{printed}"
+        );
+        assert!(
+            fails(
+                &project,
+                &[
+                    command,
+                    "node-test",
+                    "--bundler",
+                    "esbuild",
+                    "--print-config"
+                ]
+            )
+            .contains("omit :bundler")
+        );
+        assert!(
+            fails(
+                &project,
+                &[command, "--entry", "app.main", "--bundler", "unknown"]
+            )
+            .contains("unknown bundler")
+        );
     }
-    succeeds(&project, &["release", "app", "--no-cache"]);
-    let output = Command::new(std::env::var("NODE").unwrap_or_else(|_| "node".into()))
-        .arg(project.join("out/app/app.main.js"))
-        .output()
-        .unwrap();
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "[1 3 6]\n");
-    let stderr = fails(
-        &project,
-        &["release", "app", "--no-cache", "--macro-core", "port"],
+        fails(
+            &project,
+            &["release", "--entry", "app.main", "--bundler", "esbuild"]
+        )
+        .contains("--bundler requires --out-dir")
     );
     assert!(
-        stderr.contains("unsupported operation: native macro runtime core.reductions"),
-        "{stderr}"
+        fails(&project, &["compile", "browser-test", "--bundler"])
+            .contains("--bundler requires a value")
     );
 }

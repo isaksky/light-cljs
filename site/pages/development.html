@@ -1,0 +1,39 @@
+<p>Update the greeting after each save and keep a count of reloads. Start in the <a href="getting-started/#browser">hello project</a>.</p>
+
+<section id="reload">
+  <h2>Run code after a reload</h2>
+  <p>Replace the contents of <code>src/hello/core.cljs</code>. Keep the <code>:init-fn</code> setting in <code>light-cljs.edn</code>.</p>
+  <pre class="cljs" data-file="src/hello/core.cljs">(ns hello.core)
+
+(defonce visits (atom 0))
+
+(defn greet [name]
+	(str "Hello, " name "!"))
+
+(defn ^:dev/after-load show []
+	(js/console.log (greet "Ada") (swap! visits inc)))
+
+(defn init []
+	(show))</pre>
+  <p>Start a new watch and open the URL it prints.</p>
+  <pre class="sh">light-cljs watch app</pre>
+  <p>Check for <code>Hello, Ada! 1</code> on the page. Change <code>"Ada"</code> to <code>"Lin"</code> and save. The next line reads <code>Hello, Lin! 2</code>.</p>
+  <p>Use <code>defonce</code> for state that should survive a reload. Put cleanup work in a zero-argument function marked <code>^:dev/before-load</code>. Use <code>^:dev/after-load</code> to render the updated state. A full page refresh resets the count.</p>
+</section>
+
+<section id="repl">
+  <h2>Evaluate code in the page</h2>
+  <p>Leave the page open. In a second terminal, connect to the same build from the project directory.</p>
+  <pre class="sh">light-cljs cljs-repl app</pre>
+  <p>At the prompt, read the atom and call <code>show</code>.</p>
+  <pre class="cljs">@visits
+(show)
+@visits</pre>
+  <p>The last value is one higher than the first. If you have several tabs open, use <code>(light.dev/runtimes)</code> to list them. Select the tab with <code>(light.dev/select! ID)</code>, replacing <code>ID</code> with its runtime ID.</p>
+</section>
+
+<section id="errors">
+  <h2>Recover from a failed build</h2>
+  <p>Check the location in the terminal or the browser error message. Fix the form and save the file. The last working code stays in the page until the next successful build.</p>
+  <p>If a change affects other namespaces, restart with <code>light-cljs watch app --reload-dependents</code>. After a change to <code>:http</code>, <code>:nrepl</code>, or <code>:fs-watch</code>, restart the watch to apply the new settings.</p>
+</section>

@@ -10,18 +10,19 @@
 //!
 //! - **compiler**: [`compiler_identity`], the hash `build.rs` computes of the
 //!   crate's sources (the embedded runtime, bootstrap, core macros and
-//!   bundled first-party libraries are among them), its vendored engines,
+//!   bundled first-party libraries are among them), the vendored V8 headers,
 //!   `Cargo.lock`, features, profile, target and `rustc` version, with the
 //!   artifact schema version, the core operation table and the macro engine
-//!   that runs this compilation's macros (V8 with its version, or QuickJS).
-//!   A key from one engine never matches a key from the other.
+//!   available to the compilation (V8 with its version, a script host with
+//!   its engine identifier, or no engine). Interactive compilations have a
+//!   separate identity because they can observe retained session state.
 //! - **options**: the analysis and macro options of [`KeyEnvironment::new`].
 //! - **config**: the fingerprint of the `--config` map
 //!   ([`crate::BuildConfiguration::fingerprint`]), the host's
 //!   ([`KeyEnvironment::new`]), which is also the `:config` broad view.
 //! - **source**: the namespace's name, whether it is the entry, its resolved
-//!   file (which diagnostics name), `.cljs` or `.cljc`, provider or bundled,
-//!   and the SHA-256 of its text.
+//!   file (which diagnostics name), `.lcljs`, `.cljs` or `.cljc`, provider or
+//!   bundled, and the SHA-256 of its text.
 //! - **resolution**: the lookup of its own name, every candidate tried
 //!   included, and each require as written with what it became and the
 //!   lookups that decided it.
@@ -35,14 +36,15 @@
 //!   the SHA-256 and length of the text, or absence), declared namespaces,
 //!   provider fingerprints, the configuration's fingerprint and the broad
 //!   views it depends on.
-//! - **view**: the incoming view the dependency manifest observed: for a
-//!   coarse namespace or one with the `:declarations` broad view, the chain
-//!   of every earlier namespace's name and key in source order
-//!   ([`NamespaceKeys`]); for one with the `:namespaces` view, the build's
-//!   inventory, every namespace's name and source identity (file, `.cljs` or
-//!   `.cljc`, provider or bundled), later ones too, which an edit to a
-//!   namespace's text leaves alone;
-//!   and for each name it looked for and did not find loaded, whether an
+//! - **view**: the incoming view the dependency manifest observed: for one
+//!   with the `:declarations` broad view, the chain of every earlier
+//!   namespace's name and key in source order ([`NamespaceKeys`]); for any
+//!   other coarse namespace, the chain of every earlier namespace's
+//!   declaration view ([`NamespaceKeys::append`], light-cljs-347); for one
+//!   with the `:namespaces` view, the build's inventory, every namespace's
+//!   name and source identity (file, `.lcljs`, `.cljs` or `.cljc`, provider or
+//!   bundled), later ones too, which an edit to a namespace's text leaves
+//!   alone; and for each name it looked for and did not find loaded, whether an
 //!   earlier namespace has that name now. The `:config` view is the config
 //!   component.
 //!
@@ -52,8 +54,9 @@
 use crate::analyzer::AnalysisOptions;
 use crate::application::{ApplicationOptions, OptimizationLevel};
 use crate::dependency_manifest::{
-    BroadView, DependencyManifest, EdgeKinds, ExternalInput, LookupId, NamespaceId, RequireForm,
-    RequireTarget, ResolvedResource, ResourceDependency, SourceKind, SourceOrigin,
+    BroadView, DependencyManifest, EdgeKinds, ExternalInput, LookupId, NamespaceId,
+    NamespaceRecord, RequireForm, RequireTarget, ResolvedResource, ResourceDependency, SourceKind,
+    SourceOrigin,
 };
 use crate::macro_host::MacroHost;
 use crate::manifest_prefix::NamespaceRecords;
@@ -242,47 +245,26 @@ pub fn build_identity() -> Digest {
 
 /// The compiler component of every key `host` analyzes with: the
 /// [`build_identity`], the artifact schema version, the core operation
-/// table and the macro engine with its version.
+/// table, compilation mode and the macro engine with its version.
 pub fn compiler_identity(host: &MacroHost) -> Digest {
     let mut fingerprint = Fingerprint::new("light-cljs compiler");
     fingerprint
         .digest(&build_identity())
         .number(u64::from(crate::artifact_codec::SCHEMA_VERSION))
         .digest(&crate::artifact_codec::core_table());
+    if host.tables.interactive {
+        fingerprint.text("interactive");
+    }
     if let Some(script) = &host.engine.script_host
         && !host.tables.interactive
     {
         fingerprint.text("host").text(&script.engine());
         return fingerprint.finish();
     }
-    #[cfg(feature = "bbp-macros")]
-    if host.native_macro_backend() {
-        // The native form ABI (sets since light-cljs-477, lazy and cons
-        // sequences since light-cljs-479) and the compile-time emission
-        // mode the backend selects: core operations and literals lowered to
-        // the engine's `__rt` intrinsics.
-        fingerprint
-            .text("big-boy-pants-js")
-            .text("native-forms-4")
-            .text("native-core-intrinsics-2");
-        for (name, source) in host.tables.native_helpers.iter() {
-            fingerprint.text(name).text(source);
-        }
-        // `--macro-core real` runs macros on another cljs.core
-        // (light-cljs-648): never serve the port's artifacts to it, nor
-        // its to the port. The port's identity is unchanged.
-        if host.evaluator_options.macro_core == crate::evaluator::MacroCore::Real {
-            fingerprint.text("macro-core-real");
-        }
-        return fingerprint.finish();
-    }
     #[cfg(light_v8)]
-    if !host.tables.interactive {
-        fingerprint.text("v8").text(v8::V8::get_version());
-        return fingerprint.finish();
-    }
-    let _ = host;
-    fingerprint.text("quickjs");
+    fingerprint.text("v8").text(v8::V8::get_version());
+    #[cfg(not(light_v8))]
+    fingerprint.text("no-embedded-engine");
     fingerprint.finish()
 }
 
@@ -297,30 +279,25 @@ impl KeyEnvironment {
     ///
     /// - every [`AnalysisOptions`] field, the warning mode among them;
     /// - whether assertions are on (`--elide-asserts`);
-    /// - [`MacroHost::opaque_packages`], true for `--compile` and false in
+    /// - [`MacroHost::opaque_packages`], true for `compile --entry` and false in
     ///   watch;
     /// - the reader features, which are `:cljs` alone;
     /// - the source of each compiler data reader and of the default one: a
     ///   registered reader is always its source, so it has a stable
     ///   identity;
     /// - an interactive host's name policy;
-    /// - the logical macro limits (`--macro-expansions`, `--macro-nodes` and
-    ///   the expansion depth) and the evaluator stack and memory limits,
-    ///   which a macro can observe by catching the error (a caught
-    ///   `RangeError` returns normally). The deadline and poll budget are
-    ///   not: they terminate the work, which is never stored, and when they
-    ///   do depends on the machine.
+    /// - the expansion depth limit and the evaluator stack and memory
+    ///   limits, which a macro can observe by catching the error (a caught
+    ///   `RangeError` returns normally). A deadline is not: it terminates
+    ///   the work, which is never stored, and when it does depends on the
+    ///   machine.
     pub fn new(host: &MacroHost, options: AnalysisOptions) -> Self {
         let AnalysisOptions {
             warning_mode,
             checked_arrays,
             array_checks,
         } = options;
-        let crate::macro_host::MacroLimits {
-            expansions,
-            generated_nodes,
-            expansion_depth,
-        } = host.limits;
+        let crate::macro_host::MacroLimits { expansion_depth } = host.limits;
         let mut fingerprint = Fingerprint::new("light-cljs analysis options");
         fingerprint
             .flag(warning_mode)
@@ -333,8 +310,6 @@ impl KeyEnvironment {
         host.fingerprint_data_readers(&mut fingerprint);
         host.fingerprint_name_policy(&mut fingerprint);
         fingerprint
-            .number(expansions as u64)
-            .number(generated_nodes as u64)
             .number(expansion_depth as u64)
             .number(host.evaluator_options.stack_limit as u64)
             .number(host.evaluator_options.memory_limit as u64);
@@ -354,6 +329,8 @@ pub struct NamespaceKeys {
     keys: Vec<FrontEndKey>,
     /// `chain[i]` covers namespaces `0..i`.
     chain: Vec<Digest>,
+    /// `declared[i]` covers the declaration views of namespaces `0..i`.
+    declared: Vec<Digest>,
     /// The `:namespaces` broad view, every namespace's name and source
     /// identity, once a namespace with that view needs it.
     inventory: std::cell::OnceCell<Digest>,
@@ -361,25 +338,41 @@ pub struct NamespaceKeys {
 
 impl NamespaceKeys {
     /// The key of every namespace of `manifest`, whose sources are `files`
-    /// by source index, `entry` being the entry namespace.
+    /// by source index (followed by one compile-time `.cljc` half entry per
+    /// two-file namespace, in source order), `entry` being the entry namespace.
     pub fn compute(
         environment: &KeyEnvironment,
         manifest: &DependencyManifest,
         files: &[(PathBuf, String)],
         entry: &str,
     ) -> Self {
+        let count = manifest.namespaces.len();
+        let two_file_count = manifest
+            .namespaces
+            .iter()
+            .filter(|record| record.source.compile_half.is_some())
+            .count();
         assert_eq!(
             files.len(),
-            manifest.namespaces.len(),
-            "a source per namespace"
+            count + two_file_count,
+            "a source per namespace (plus one compile-time half per two-file namespace)"
         );
         let mut keys = Self::default();
-        for (index, (_, text)) in files.iter().enumerate() {
-            keys.push(
+        let mut next_compile_half = count;
+        for (index, record) in manifest.namespaces.iter().enumerate() {
+            let compile_half_text = if record.source.compile_half.is_some() {
+                let text = files[next_compile_half].1.as_str();
+                next_compile_half += 1;
+                Some(text)
+            } else {
+                None
+            };
+            keys.push_with_compile_half(
                 environment,
                 manifest,
                 NamespaceId(index as u32),
-                text,
+                &files[index].1,
+                compile_half_text,
                 entry,
             );
         }
@@ -407,6 +400,15 @@ impl NamespaceKeys {
             .unwrap_or_else(|| Fingerprint::new("light-cljs earlier namespaces").finish())
     }
 
+    /// The declaration view of the namespaces before `id`, in source order,
+    /// which a coarse namespace's view covers ([`Self::append`]).
+    fn declared(&self, id: NamespaceId) -> Digest {
+        self.declared
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or_else(|| Fingerprint::new("light-cljs earlier declarations").finish())
+    }
+
     /// Compute the key of namespace `id`, the next in source order, whose
     /// source is `text`, from the keys of the namespaces before it.
     pub fn push(
@@ -417,31 +419,290 @@ impl NamespaceKeys {
         text: &str,
         entry: &str,
     ) -> &FrontEndKey {
-        let key = self.next(environment, manifest, id, text, entry);
-        self.append(&manifest.record(id).name, key)
+        self.push_with_compile_half(environment, manifest, id, text, None, entry)
     }
 
-    /// Append `key`, the key of the next namespace, `name`
-    /// ([`Self::next`]).
-    pub fn append(&mut self, name: &str, key: FrontEndKey) -> &FrontEndKey {
+    /// [`Self::push`] with the optional compile-time `.cljc` half text for a
+    /// two-file namespace.
+    pub fn push_with_compile_half(
+        &mut self,
+        environment: &KeyEnvironment,
+        manifest: &(impl NamespaceRecords + ?Sized),
+        id: NamespaceId,
+        text: &str,
+        compile_half_text: Option<&str>,
+        entry: &str,
+    ) -> &FrontEndKey {
+        let key =
+            self.next_with_compile_half(environment, manifest, id, text, compile_half_text, entry);
+        self.append(manifest.record(id), key)
+    }
+
+    /// Append `key`, the key of the next namespace, whose record is
+    /// `record` ([`Self::next`]).
+    ///
+    /// It extends two chains. The earlier-namespace chain takes its name
+    /// and key, for the `:declarations` broad view. The declaration chain,
+    /// a coarse namespace's view, takes only what a source macro of a later
+    /// namespace can see of it that its compilation edges do not key
+    /// (docs/compiler-cache.md, "Conservative keys and invalidation"): its
+    /// place in the namespace inventory (name and source identity), its
+    /// [`crate::dependency_manifest::DeclarationView`] interface, whether it ran a source macro (which
+    /// decides what it adds to the compile-time namespace registry), and,
+    /// when it registered declaration bundles or declared macros, its
+    /// declaration key ([`declaration_key`]). A namespace whose
+    /// declarations are unknown adds its whole key, as the
+    /// earlier-namespace chain does. So an edit after the last form that
+    /// registers anything, or to a namespace that registers nothing, leaves
+    /// the declaration chain alone, unless it changes the reader context,
+    /// adds a Var shadowing a core name or a refer, or starts or stops
+    /// running source macros.
+    pub fn append(&mut self, record: &NamespaceRecord, key: FrontEndKey) -> &FrontEndKey {
         let id = NamespaceId(self.keys.len() as u32);
         if self.chain.is_empty() {
             self.chain.push(self.earlier(id));
+            self.declared.push(self.declared(id));
         }
         let mut chain = Fingerprint::new("light-cljs earlier namespaces");
         chain
             .digest(&self.earlier(id))
-            .text(name)
+            .text(&record.name)
             .digest(&key.digest);
         self.chain.push(chain.finish());
+        let mut declared = Fingerprint::new("light-cljs earlier declarations");
+        declared
+            .digest(&self.declared(id))
+            .text(&record.name)
+            .text(&record.source.file)
+            .flag(record.source.kind.allows_reader_conditionals())
+            .flag(record.source.origin == SourceOrigin::Bundled)
+            .flag(record.coarse);
+        if let Some(compile_half) = &record.source.compile_half {
+            declared
+                .present()
+                .text(&compile_half.file)
+                .number(compile_half.kind.tag());
+        }
+        match &record.declarations {
+            None => declared.absent().digest(&key.digest),
+            Some(view) => {
+                declared.present().digest(&view.interface);
+                match &view.prefix {
+                    None => declared.absent(),
+                    Some(prefix) => declared
+                        .present()
+                        .digest(&declaration_key(record, &key, prefix)),
+                }
+            }
+        };
+        self.declared.push(declared.finish());
         self.keys.push(key);
         &self.keys[id.0 as usize]
+    }
+
+    /// Append `key` for a speculative Stage B hit directly from `src` and
+    /// `fields`, matching [`Self::append`] identically without constructing a
+    /// temporary [`NamespaceRecord`] or coarse-edge row in [`ManifestPrefix`].
+    pub(crate) fn append_stored(
+        &mut self,
+        src: &crate::dependency_manifest::LoadedSource,
+        fields: &crate::artifact_codec::ManifestFields,
+        key: FrontEndKey,
+    ) -> &FrontEndKey {
+        let id = NamespaceId(self.keys.len() as u32);
+        if self.chain.is_empty() {
+            self.chain.push(self.earlier(id));
+            self.declared.push(self.declared(id));
+        }
+        let mut chain = Fingerprint::new("light-cljs earlier namespaces");
+        chain
+            .digest(&self.earlier(id))
+            .text(&src.name)
+            .digest(&key.digest);
+        self.chain.push(chain.finish());
+        let mut declared = Fingerprint::new("light-cljs earlier declarations");
+        declared
+            .digest(&self.declared(id))
+            .text(&src.name)
+            .text(&src.file)
+            .flag(src.kind.allows_reader_conditionals())
+            .flag(src.origin == SourceOrigin::Bundled)
+            .flag(fields.coarse);
+        if let Some(compile_half) = &src.compile_half {
+            declared
+                .present()
+                .text(&compile_half.file)
+                .number(compile_half.kind.tag());
+        }
+        match &fields.declarations {
+            None => declared.absent().digest(&key.digest),
+            Some(view) => {
+                declared.present().digest(&view.interface);
+                match &view.prefix {
+                    None => declared.absent(),
+                    Some(prefix) => {
+                        let mut decl_key = Fingerprint::new("light-cljs declaration key");
+                        decl_key
+                            .text(&src.name)
+                            .text(&src.file)
+                            .flag(src.kind.allows_reader_conditionals())
+                            .flag(src.origin == SourceOrigin::Bundled)
+                            .digest(prefix);
+                        if let Some(compile_half) = &src.compile_half {
+                            decl_key
+                                .present()
+                                .text(&compile_half.file)
+                                .number(compile_half.kind.tag());
+                        }
+                        for component in Component::ALL {
+                            if component != Component::Source {
+                                decl_key.digest(&key.components[component as usize]);
+                            }
+                        }
+                        declared.present().digest(&decl_key.finish())
+                    }
+                }
+            }
+        };
+        self.declared.push(declared.finish());
+        self.keys.push(key);
+        &self.keys[id.0 as usize]
+    }
+
+    /// Compute the [`FrontEndKey`] of a candidate in Stage B directly from
+    /// `loader`, `fields`, `ns_positions`, and precomputed `source_digest` /
+    /// `resolution_digest` without mutating [`ManifestPrefix`].
+    pub(crate) fn next_stored(
+        &self,
+        environment: &KeyEnvironment,
+        loader: &crate::dependency_manifest::LoaderRecord,
+        fields: &crate::artifact_codec::ManifestFields,
+        ns_positions: &std::collections::HashMap<String, usize>,
+        id: NamespaceId,
+        (source_digest, resolution_digest): (Digest, Digest),
+    ) -> FrontEndKey {
+        assert_eq!(
+            id.0 as usize,
+            self.keys.len(),
+            "keys are computed in source order"
+        );
+        let mut components = [[0; 32]; Component::ALL.len()];
+        components[Component::Compiler as usize] = environment.compiler;
+        components[Component::Options as usize] = environment.options;
+        components[Component::Config as usize] = environment.config;
+        components[Component::Source as usize] = source_digest;
+        components[Component::Resolution as usize] = resolution_digest;
+
+        let exact = EdgeKinds(EdgeKinds::COMPILATION.0 & !EdgeKinds::COARSE.0);
+        let mut edges: Vec<(NamespaceId, EdgeKinds)> =
+            Vec::with_capacity(fields.dependencies.len());
+        for dependency in &fields.dependencies {
+            let kinds = EdgeKinds(dependency.kinds & !EdgeKinds::LAZY.0);
+            if kinds == EdgeKinds::default() {
+                continue;
+            }
+            if let Some(&pos) = ns_positions.get(dependency.namespace.as_str())
+                && pos < id.0 as usize
+            {
+                edges.push((NamespaceId(pos as u32), kinds));
+            }
+        }
+        edges.sort_by_key(|&(target, _)| target.0);
+        let mut merged: Vec<(NamespaceId, EdgeKinds)> = Vec::with_capacity(edges.len());
+        for (target, kinds) in edges {
+            if let Some(last) = merged.last_mut()
+                && last.0 == target
+            {
+                last.1 |= kinds;
+            } else {
+                merged.push((target, kinds));
+            }
+        }
+        let dependencies: Vec<DependencyKey> = merged
+            .into_iter()
+            .filter(|(_, kinds)| kinds.intersects(exact))
+            .map(|(target, mut kinds)| {
+                if fields.coarse {
+                    kinds |= EdgeKinds::COARSE;
+                }
+                DependencyKey {
+                    namespace: loader.sources[target.0 as usize].name.clone(),
+                    kinds: kinds.0,
+                    key: self.key(target).digest,
+                }
+            })
+            .collect();
+        let mut fingerprint = Fingerprint::new("light-cljs dependencies");
+        fingerprint.count(dependencies.len());
+        for dependency in &dependencies {
+            fingerprint
+                .text(&dependency.namespace)
+                .number(u64::from(dependency.kinds))
+                .digest(&dependency.key);
+        }
+        components[Component::Dependencies as usize] = fingerprint.finish();
+
+        let mut inputs = Fingerprint::new("light-cljs inputs");
+        inputs.count(fields.inputs.len());
+        let (mut namespaces, mut declarations) = (false, false);
+        for input in &fields.inputs {
+            external_input(&mut inputs, input);
+            match input {
+                ExternalInput::View(BroadView::Namespaces) => namespaces = true,
+                ExternalInput::View(BroadView::Declarations) => declarations = true,
+                _ => {}
+            }
+        }
+        components[Component::Inputs as usize] = inputs.finish();
+
+        let mut view = Fingerprint::new("light-cljs view");
+        view.flag(fields.coarse).flag(declarations).flag(namespaces);
+        if declarations {
+            view.digest(&self.earlier(id));
+        } else if fields.coarse {
+            view.digest(&self.declared(id));
+        }
+        if namespaces {
+            let mut inv = Fingerprint::new("light-cljs namespace inventory");
+            let count = id.0 as usize + 1;
+            inv.count(count);
+            for src in &loader.sources[..count] {
+                inv.text(&src.name)
+                    .text(&src.file)
+                    .flag(src.kind.allows_reader_conditionals())
+                    .flag(src.origin == SourceOrigin::Bundled);
+                if let Some(compile_half) = &src.compile_half {
+                    inv.present()
+                        .text(&compile_half.file)
+                        .number(compile_half.kind.tag());
+                }
+            }
+            view.digest(&inv.finish());
+        }
+        view.count(fields.absent.len());
+        for name in &fields.absent {
+            view.text(name);
+            match ns_positions
+                .get(name.as_str())
+                .copied()
+                .filter(|&pos| pos < id.0 as usize)
+            {
+                Some(pos) => view
+                    .present()
+                    .digest(&self.key(NamespaceId(pos as u32)).digest),
+                None => view.absent(),
+            };
+        }
+        components[Component::View as usize] = view.finish();
+
+        FrontEndKey::new(components, dependencies)
     }
 
     /// Remove the last key [`Self::append`] appended.
     pub fn pop(&mut self) {
         if self.keys.pop().is_some() {
             self.chain.pop();
+            self.declared.pop();
         }
     }
 
@@ -457,26 +718,46 @@ impl NamespaceKeys {
         text: &str,
         entry: &str,
     ) -> FrontEndKey {
+        self.next_with_compile_half(environment, manifest, id, text, None, entry)
+    }
+
+    /// [`Self::next`] with the optional compile-time `.cljc` half text for a
+    /// two-file namespace.
+    pub fn next_with_compile_half(
+        &self,
+        environment: &KeyEnvironment,
+        manifest: &(impl NamespaceRecords + ?Sized),
+        id: NamespaceId,
+        text: &str,
+        compile_half_text: Option<&str>,
+        entry: &str,
+    ) -> FrontEndKey {
         assert_eq!(
             id.0 as usize,
             self.keys.len(),
             "keys are computed in source order"
         );
         let record = manifest.record(id);
-        let mut components = [[0; 32]; Component::ALL.len()];
-        components[Component::Compiler as usize] = environment.compiler;
-        components[Component::Options as usize] = environment.options;
-        components[Component::Config as usize] = environment.config;
-
-        let mut source = Fingerprint::new("light-cljs source");
-        source
-            .text(&record.name)
-            .flag(record.name == entry)
-            .text(&record.source.file)
-            .flag(record.source.kind == SourceKind::Cljc)
-            .flag(record.source.origin == SourceOrigin::Bundled)
-            .digest(&digest(text.as_bytes()));
-        components[Component::Source as usize] = source.finish();
+        debug_assert_eq!(
+            record.source.compile_half.is_some(),
+            compile_half_text.is_some(),
+            "two-file namespace key must supply compile-time half text"
+        );
+        let compile_half = record
+            .source
+            .compile_half
+            .as_deref()
+            .zip(compile_half_text)
+            .map(|(half, text)| (half.file.as_str(), half.kind, text));
+        let source_digest = source_digest_parts(
+            &record.name,
+            &record.source.file,
+            record.source.kind,
+            record.source.origin,
+            text,
+            compile_half,
+            entry,
+        );
 
         let mut resolution = Fingerprint::new("light-cljs resolution");
         lookup(&mut resolution, manifest, record.source.lookup);
@@ -500,7 +781,33 @@ impl NamespaceKeys {
                 lookup(&mut resolution, manifest, id);
             }
         }
-        components[Component::Resolution as usize] = resolution.finish();
+        let resolution_digest = resolution.finish();
+        self.next_with_digests(environment, manifest, id, source_digest, resolution_digest)
+    }
+
+    /// [`Self::next`] using precomputed [`Component::Source`] and
+    /// [`Component::Resolution`] digests (computed in parallel during
+    /// sliding-window cache lookup).
+    pub(crate) fn next_with_digests(
+        &self,
+        environment: &KeyEnvironment,
+        manifest: &(impl NamespaceRecords + ?Sized),
+        id: NamespaceId,
+        source_digest: Digest,
+        resolution_digest: Digest,
+    ) -> FrontEndKey {
+        assert_eq!(
+            id.0 as usize,
+            self.keys.len(),
+            "keys are computed in source order"
+        );
+        let record = manifest.record(id);
+        let mut components = [[0; 32]; Component::ALL.len()];
+        components[Component::Compiler as usize] = environment.compiler;
+        components[Component::Options as usize] = environment.options;
+        components[Component::Config as usize] = environment.config;
+        components[Component::Source as usize] = source_digest;
+        components[Component::Resolution as usize] = resolution_digest;
 
         // The coarse fallback's edges are the view's chain; a lazy target is
         // not a compilation dependency and may come later.
@@ -540,14 +847,18 @@ impl NamespaceKeys {
         components[Component::Inputs as usize] = inputs.finish();
 
         // The broad views carry no fingerprint of their own. `:declarations`
-        // is the coarse fallback's view, every earlier namespace's key;
-        // `:namespaces` is the build's inventory, every name and source
-        // identity, later namespaces' too, which a content edit leaves alone;
-        // `:config` is the config component.
+        // is every earlier namespace's key; the coarse fallback's view is
+        // the declaration chain, what a source macro can see of the earlier
+        // namespaces beyond the edges (light-cljs-347); `:namespaces` is the
+        // build's inventory, every name and source identity, later
+        // namespaces' too, which a content edit leaves alone; `:config` is
+        // the config component.
         let mut view = Fingerprint::new("light-cljs view");
         view.flag(record.coarse).flag(declarations).flag(namespaces);
-        if record.coarse || declarations {
+        if declarations {
             view.digest(&self.earlier(id));
+        } else if record.coarse {
+            view.digest(&self.declared(id));
         }
         if namespaces {
             let inventory = *self.inventory.get_or_init(|| manifest.inventory());
@@ -567,9 +878,84 @@ impl NamespaceKeys {
     }
 }
 
+/// Precompute [`Component::Source`] for `source_rec` (matching
+/// [`NamespaceKeys::next`]) without touching [`ManifestPrefix`].
+pub(crate) fn source_digest_parts(
+    name: &str,
+    file: &str,
+    kind: SourceKind,
+    origin: SourceOrigin,
+    text: &str,
+    compile_half: Option<(&str, SourceKind, &str)>,
+    entry: &str,
+) -> Digest {
+    let mut source = Fingerprint::new("light-cljs source");
+    source
+        .text(name)
+        .flag(name == entry)
+        .text(file)
+        .flag(kind.allows_reader_conditionals())
+        .flag(origin == SourceOrigin::Bundled)
+        .digest(&digest(text.as_bytes()));
+    if let Some((compile_file, compile_kind, compile_text)) = compile_half {
+        source
+            .present()
+            .text(compile_file)
+            .number(compile_kind.tag())
+            .digest(&digest(compile_text.as_bytes()));
+    }
+    source.finish()
+}
+
+/// Precompute [`Component::Resolution`] for `loader.sources[id]` (matching
+/// [`NamespaceKeys::next`] and [`crate::manifest_prefix::ManifestPrefix::push_stored`])
+/// without touching [`ManifestPrefix`].
+pub(crate) fn resolution_digest_from_loader(
+    loader: &crate::dependency_manifest::LoaderRecord,
+    id: usize,
+    ns_positions: &std::collections::HashMap<String, usize>,
+) -> Digest {
+    let source_rec = &loader.sources[id];
+    let mut resolution = Fingerprint::new("light-cljs resolution");
+    let hash_lookup = |fingerprint: &mut Fingerprint, lookup_id: LookupId| {
+        let lookup = &loader.lookups[lookup_id.0 as usize];
+        fingerprint.text(&lookup.namespace).text(&lookup.requester);
+        candidates(fingerprint, &lookup.candidates);
+        fingerprint.optional_text(lookup.found.as_deref());
+        if let Some(compile_half) = &lookup.compile_half_found {
+            fingerprint.present().text(compile_half);
+        }
+    };
+    hash_lookup(&mut resolution, source_rec.lookup);
+    resolution.count(source_rec.requires.len());
+    for (written, target, form, lookups) in &source_rec.requires {
+        resolution.text(written);
+        if matches!(target.as_str(), "cljs.core" | "clojure.core") {
+            resolution.number(1);
+        } else if ns_positions
+            .get(target.as_str())
+            .is_some_and(|&pos| pos < id)
+        {
+            resolution.number(0).text(target);
+        } else {
+            resolution.number(2);
+        }
+        resolution.number(match form {
+            RequireForm::Declared => 0,
+            RequireForm::ClojureRewrite => 1,
+            RequireForm::ImplicitLazy => 2,
+        });
+        resolution.count(lookups.len());
+        for &lookup_id in lookups {
+            hash_lookup(&mut resolution, lookup_id);
+        }
+    }
+    resolution.finish()
+}
+
 /// The `:namespaces` broad view of `namespaces`: every namespace's name and
-/// source identity (file, `.cljs` or `.cljc`, provider or bundled), in source
-/// order.
+/// source identity (file, `.lcljs`, `.cljs` or `.cljc`, provider or bundled),
+/// in source order.
 pub(crate) fn inventory(namespaces: &[crate::dependency_manifest::NamespaceRecord]) -> Digest {
     let mut inventory = Fingerprint::new("light-cljs namespace inventory");
     inventory.count(namespaces.len());
@@ -577,10 +963,53 @@ pub(crate) fn inventory(namespaces: &[crate::dependency_manifest::NamespaceRecor
         inventory
             .text(&record.name)
             .text(&record.source.file)
-            .flag(record.source.kind == SourceKind::Cljc)
+            .flag(record.source.kind.allows_reader_conditionals())
             .flag(record.source.origin == SourceOrigin::Bundled);
+        if let Some(compile_half) = &record.source.compile_half {
+            inventory
+                .present()
+                .text(&compile_half.file)
+                .number(compile_half.kind.tag());
+        }
     }
     inventory.finish()
+}
+
+/// The declaration key of the namespace `record` keyed `key`, which
+/// registered declaration bundles or declared macros, given `prefix`, the
+/// SHA-256 of its source up to the end of the last top-level form that did
+/// ([`crate::dependency_manifest::DeclarationView::prefix`]): its key with the source text replaced by
+/// that prefix. Every component but the source decides how the prefix
+/// compiles: the dependencies' keys cover the code its bundles and macros
+/// can call in other namespaces, the inputs and view what its own macro
+/// calls read. A form after the prefix can neither register a bundle nor
+/// change one, since a bundle's code sees only the Vars defined before it
+/// and the prefix ends at a whole form; [`crate::dependency_manifest::DeclarationView::prefix`] is the
+/// whole text where a later form would redefine one of them.
+pub(crate) fn declaration_key(
+    record: &NamespaceRecord,
+    key: &FrontEndKey,
+    prefix: &Digest,
+) -> Digest {
+    let mut fingerprint = Fingerprint::new("light-cljs declaration key");
+    fingerprint
+        .text(&record.name)
+        .text(&record.source.file)
+        .flag(record.source.kind.allows_reader_conditionals())
+        .flag(record.source.origin == SourceOrigin::Bundled)
+        .digest(prefix);
+    if let Some(compile_half) = &record.source.compile_half {
+        fingerprint
+            .present()
+            .text(&compile_half.file)
+            .number(compile_half.kind.tag());
+    }
+    for component in Component::ALL {
+        if component != Component::Source {
+            fingerprint.digest(&key.components[component as usize]);
+        }
+    }
+    fingerprint.finish()
 }
 
 fn lookup(
@@ -592,6 +1021,9 @@ fn lookup(
     fingerprint.text(&lookup.namespace).text(&lookup.requester);
     candidates(fingerprint, &lookup.candidates);
     fingerprint.optional_text(lookup.found.as_deref());
+    if let Some(compile_half) = &lookup.compile_half_found {
+        fingerprint.present().text(compile_half);
+    }
 }
 
 fn candidates(fingerprint: &mut Fingerprint, candidates: &[crate::dependency_manifest::Candidate]) {
@@ -652,13 +1084,13 @@ fn external_input(fingerprint: &mut Fingerprint, input: &ExternalInput) {
 /// How the output is laid out, beside the [`ApplicationOptions`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OutputLayout {
-    /// One script (the default `--compile` output).
+    /// One script (the default `compile --entry` output).
     Script,
     /// One ES module (`--esm`).
     Module,
-    /// Chunked ES modules (`--out-dir`).
+    /// Chunked ES modules (`release --entry ... --out-dir`).
     Chunks,
-    /// A dev build (`--reloadable --out-dir`).
+    /// A dev build (`compile --entry ... --out-dir`).
     Reloadable,
 }
 
@@ -690,10 +1122,10 @@ pub struct EmissionOptions<'a> {
 
 /// The emission key of output built from the namespace whose front-end
 /// key is `front_end`: that key, the compiler, and every emission option
-/// (`--optimize`, defines, exports, `--pseudo-names` and the inlining and
-/// folding switches, the output layout, the module plan and the source
-/// map). The artifacts hold pre-optimization IR, so until they hold emitted
-/// sections nothing is reused by this key.
+/// (`--optimize`, defines, exports, `--pseudo-names`, `--runtime-key` and
+/// the inlining and folding switches, the output layout, the module plan
+/// and the source map). The artifacts hold pre-optimization IR, so until
+/// they hold emitted sections nothing is reused by this key.
 pub fn emission_key(
     environment: &KeyEnvironment,
     front_end: &FrontEndKey,
@@ -733,6 +1165,7 @@ fn emission_fields(fingerprint: &mut Fingerprint, options: &EmissionOptions<'_>)
         no_inlining,
         no_folding,
         pseudo_names,
+        runtime_key,
     } = options.application;
     fingerprint
         .number(match optimize {
@@ -759,6 +1192,7 @@ fn emission_fields(fingerprint: &mut Fingerprint, options: &EmissionOptions<'_>)
         .flag(*no_inlining)
         .flag(*no_folding)
         .flag(*pseudo_names)
+        .optional_text(runtime_key.as_deref())
         .number(match options.layout {
             OutputLayout::Script => 0,
             OutputLayout::Module => 1,
@@ -777,6 +1211,100 @@ fn emission_fields(fingerprint: &mut Fingerprint, options: &EmissionOptions<'_>)
     };
 }
 
+/// Owned snapshot of the inputs [`revalidate`] needs for one namespace, so
+/// background cache publishing workers can revalidate without borrowing
+/// [`crate::manifest_prefix::ManifestPrefix`].
+#[derive(Clone, Debug)]
+pub(crate) struct RevalidateInputs {
+    pub origin: SourceOrigin,
+    pub own: crate::dependency_manifest::Lookup,
+    pub require_lookups: Vec<crate::dependency_manifest::Lookup>,
+    pub external_inputs: Vec<ExternalInput>,
+}
+
+impl RevalidateInputs {
+    pub(crate) fn from_manifest(
+        manifest: &(impl NamespaceRecords + ?Sized),
+        id: NamespaceId,
+        external_inputs: Vec<ExternalInput>,
+    ) -> Self {
+        let record = manifest.record(id);
+        let own = manifest.lookup(record.source.lookup).clone();
+        let mut require_lookups = Vec::new();
+        for require in &record.requires {
+            for &lookup in &require.lookups {
+                require_lookups.push(manifest.lookup(lookup).clone());
+            }
+        }
+        Self {
+            origin: record.source.origin,
+            own,
+            require_lookups,
+            external_inputs,
+        }
+    }
+}
+
+fn revalidate_parts<'a>(
+    origin: SourceOrigin,
+    own: &crate::dependency_manifest::Lookup,
+    require_lookups: impl IntoIterator<Item = &'a crate::dependency_manifest::Lookup>,
+    external_inputs: impl IntoIterator<Item = &'a ExternalInput>,
+    text: &str,
+    compile_half_text: Option<&str>,
+    sources: &dyn SourceProvider,
+) -> Result<(), Mismatch> {
+    let request_for = |lookup: &crate::dependency_manifest::Lookup| LoadRequest {
+        namespace: crate::compiler_data::Name::new(None, &lookup.namespace),
+        requesting_namespace: crate::compiler_data::Name::new(None, &lookup.requester),
+        requesting_file: None,
+        reload: Reload::None,
+    };
+    let locate_unchanged = |lookup: &crate::dependency_manifest::Lookup| {
+        let request = request_for(lookup);
+        let mut tried = Vec::new();
+        let found = sources
+            .revalidate_locate_traced(&request, &mut tried)
+            .ok()
+            .flatten();
+        tried == lookup.candidates && found.as_deref() == lookup.found.as_deref()
+    };
+    if origin == SourceOrigin::Provider {
+        let request = request_for(own);
+        let mut tried = Vec::new();
+        let loaded = sources.load_traced(&request, &mut tried).ok().flatten();
+        let loaded_compile_half_file = loaded
+            .as_ref()
+            .and_then(|input| input.compile_half.as_deref().map(|(file, _)| file.as_str()));
+        let unchanged = tried == own.candidates
+            && loaded.as_ref().map(|input| input.file.as_str()) == own.found.as_deref()
+            && loaded_compile_half_file == own.compile_half_found.as_deref();
+        if !unchanged {
+            return Err(Mismatch::Resolution);
+        }
+        let Some(input) = loaded else {
+            return Err(Mismatch::Source);
+        };
+        if input.source.as_bytes() != text.as_bytes()
+            || input
+                .compile_half
+                .as_deref()
+                .map(|(_, source)| source.as_bytes())
+                != compile_half_text.map(str::as_bytes)
+        {
+            return Err(Mismatch::Source);
+        }
+    } else if !locate_unchanged(own) {
+        return Err(Mismatch::Resolution);
+    }
+    for lookup in require_lookups {
+        if !locate_unchanged(lookup) {
+            return Err(Mismatch::Resolution);
+        }
+    }
+    inputs_unchanged(external_inputs, sources)
+}
+
 /// Re-read the inputs of namespace `id` from `sources` after it compiled,
 /// and report the first that no longer matches what the compilation read:
 /// its source file and text (`text`, by source index), each lookup of its
@@ -792,42 +1320,53 @@ pub fn revalidate(
     text: &str,
     sources: &dyn SourceProvider,
 ) -> Result<(), Mismatch> {
+    revalidate_with_compile_half(manifest, id, text, None, sources)
+}
+
+/// [`revalidate`] with the optional compile-time `.cljc` half text for a
+/// two-file namespace.
+pub fn revalidate_with_compile_half(
+    manifest: &(impl NamespaceRecords + ?Sized),
+    id: NamespaceId,
+    text: &str,
+    compile_half_text: Option<&str>,
+    sources: &dyn SourceProvider,
+) -> Result<(), Mismatch> {
     let record = manifest.record(id);
-    let reload = |lookup: &crate::dependency_manifest::Lookup| {
-        let request = LoadRequest {
-            namespace: crate::compiler_data::Name::new(None, &lookup.namespace),
-            requesting_namespace: crate::compiler_data::Name::new(None, &lookup.requester),
-            requesting_file: None,
-            reload: Reload::None,
-        };
-        let mut tried = Vec::new();
-        let loaded = sources.load_traced(&request, &mut tried).ok().flatten();
-        let unchanged = tried == lookup.candidates
-            && loaded.as_ref().map(|input| input.file.as_str()) == lookup.found.as_deref();
-        (unchanged, loaded)
-    };
     let own = manifest.lookup(record.source.lookup);
-    let (unchanged, loaded) = reload(own);
-    if !unchanged {
-        return Err(Mismatch::Resolution);
-    }
-    if record.source.origin == SourceOrigin::Provider
-        && loaded.is_none_or(|input| digest(input.source.as_bytes()) != digest(text.as_bytes()))
-    {
-        return Err(Mismatch::Source);
-    }
-    for require in &record.requires {
-        for &lookup in &require.lookups {
-            if !reload(manifest.lookup(lookup)).0 {
-                return Err(Mismatch::Resolution);
-            }
-        }
-    }
-    inputs_unchanged(
+    revalidate_parts(
+        record.source.origin,
+        own,
+        record.requires.iter().flat_map(|require| {
+            require
+                .lookups
+                .iter()
+                .map(|&lookup| manifest.lookup(lookup))
+        }),
         record
             .external_inputs
             .iter()
             .map(|&input| manifest.input(input)),
+        text,
+        compile_half_text,
+        sources,
+    )
+}
+
+/// Owned counterpart of [`revalidate`] for background cache publish workers.
+pub(crate) fn revalidate_owned(
+    inputs: &RevalidateInputs,
+    text: &str,
+    compile_half_text: Option<&str>,
+    sources: &dyn SourceProvider,
+) -> Result<(), Mismatch> {
+    revalidate_parts(
+        inputs.origin,
+        &inputs.own,
+        inputs.require_lookups.iter(),
+        inputs.external_inputs.iter(),
+        text,
+        compile_half_text,
         sources,
     )
 }
@@ -878,62 +1417,37 @@ pub fn inputs_unchanged<'a>(
 mod tests {
     use super::*;
 
-    #[cfg(feature = "bbp-macros")]
+    #[cfg(light_v8)]
     #[test]
-    fn native_helpers_change_the_compiler_identity() {
-        let mut host = MacroHost::new();
-        host.use_native_macros();
-        let empty = compiler_identity(&host);
-        host.preload_native_helper("cljs.user/helper", "(fn [x] x)")
-            .unwrap();
-        let first = compiler_identity(&host);
-        assert_ne!(empty, first);
-        host.preload_native_helper("cljs.user/helper", "(fn [x] (list '+ x 1))")
-            .unwrap();
-        assert_ne!(first, compiler_identity(&host));
-    }
-
-    /// `--macro-core` is part of the Pants build's compiler identity
-    /// (light-cljs-648); the port's is what it was before the option.
-    #[cfg(feature = "bbp-macros")]
-    #[test]
-    fn the_macro_core_changes_the_compiler_identity() {
-        use crate::evaluator::MacroCore;
-        let mut host = MacroHost::new();
-        host.use_native_macros();
-        host.evaluator_options.macro_core = MacroCore::Port;
-        let port = compiler_identity(&host);
-        host.evaluator_options.macro_core = MacroCore::Real;
-        assert_ne!(port, compiler_identity(&host));
-        let mut fingerprint = Fingerprint::new("light-cljs compiler");
-        fingerprint
+    fn clean_compilations_keep_the_pre_interactive_cache_key() {
+        // The clean compiler identity from f3ce9409, with the same build
+        // inputs on both sides. The build fingerprint itself covers source
+        // changes independently of the key format.
+        let mut legacy = Fingerprint::new("light-cljs compiler");
+        legacy
             .digest(&build_identity())
             .number(u64::from(crate::artifact_codec::SCHEMA_VERSION))
-            .digest(&crate::artifact_codec::core_table())
-            .text("big-boy-pants-js")
-            .text("native-forms-4")
-            .text("native-core-intrinsics-2");
-        assert_eq!(port, fingerprint.finish());
+            .digest(&crate::artifact_codec::core_table());
+        legacy.text("v8").text(v8::V8::get_version());
+
+        let clean = KeyEnvironment::new(&MacroHost::new(), AnalysisOptions::default());
+        assert_eq!(clean.compiler, legacy.finish());
     }
 
     #[test]
-    fn the_macro_engine_is_part_of_the_compiler_identity() {
+    fn clean_and_interactive_compilations_have_distinct_compiler_identities() {
         let clean = MacroHost::new();
         let mut interactive = MacroHost::new();
         interactive.tables.interactive = true;
-        let (v8, quickjs) = (compiler_identity(&clean), compiler_identity(&interactive));
-        if cfg!(light_v8) || clean.native_macro_backend() {
-            assert_ne!(v8, quickjs);
-        } else {
-            assert_eq!(v8, quickjs);
-        }
+        let clean_identity = compiler_identity(&clean);
+        assert_ne!(clean_identity, compiler_identity(&interactive));
         assert_eq!(
             crate::sha256::hex(&build_identity()),
             env!("LIGHT_CLJS_COMPILER_IDENTITY")
         );
         assert_eq!(
             KeyEnvironment::new(&clean, AnalysisOptions::default()).compiler,
-            v8
+            clean_identity
         );
     }
 }

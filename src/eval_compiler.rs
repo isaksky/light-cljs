@@ -11,6 +11,60 @@ type NamespaceDirective = (
     Option<crate::compiler::SessionNamespaceDirective>,
 );
 
+struct SavedCompilerVar {
+    id: crate::analyzer::GlobalId,
+    name: String,
+    declared: bool,
+    unbound: bool,
+    type_descriptor: bool,
+    constant: bool,
+    define: bool,
+    boolean_tag: bool,
+    metadata: Option<crate::ExprId>,
+    arity: Option<Vec<(usize, bool)>>,
+    record_fields: Option<usize>,
+    protocol_methods: Option<Vec<crate::analyzer::ProtocolMethod>>,
+    record_constructor: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SavedNamespaceVars {
+    vars: Vec<SavedCompilerVar>,
+    host: crate::macro_host::SavedNamespaceVars,
+}
+
+fn collect_defined_globals(program: &Program, from: usize, out: &mut Vec<(String, String)>) {
+    let mut push = |id: crate::analyzer::GlobalId| {
+        let g = &program.globals[id.0];
+        if g.declared && !g.name.contains('.') && g.name != crate::analyzer::ENTRY_VALUE {
+            out.push((g.namespace.clone(), g.name.clone()));
+        }
+    };
+    for expr in program.exprs.tail_from(from) {
+        match &expr.kind {
+            crate::ExprKind::Def { global, .. } => push(*global),
+            crate::ExprKind::DefType { global, layout, .. } => {
+                push(*global);
+                if let Some(ctor) = layout.constructor {
+                    push(ctor);
+                }
+                if let Some(map_ctor) = layout.map_constructor {
+                    push(map_ctor);
+                }
+            }
+            crate::ExprKind::DefProtocol {
+                global, methods, ..
+            } => {
+                push(*global);
+                for method in methods {
+                    push(method.global);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) struct InteractiveCompiler {
     pub(crate) host: MacroHost,
     program: Option<Program>,
@@ -36,25 +90,49 @@ pub(crate) struct InteractiveCompiler {
     /// [`Self::clear_touched`]: those a form was analyzed in or defined in
     /// ([`crate::dev_session`]).
     touched: std::collections::HashSet<String>,
+    /// Monotonic counter per namespace bumped whenever an existing `GlobalId`
+    /// flips `declared` (unbind or in-place re-declaration), so incremental
+    /// registration knows to emit a full replacement.
+    declaration_versions: std::collections::HashMap<String, u64>,
+    /// Stack of active file loads `(namespace, defined_var_names)` for tracking
+    /// which Vars a file load defines (including macro-expanded definitions).
+    defined_in_load: Vec<(String, std::collections::HashSet<String>)>,
+    /// `(namespace, name)` pairs defined by the most recent [`Self::analyze_form`].
+    last_defined: Vec<(String, String)>,
+    /// `(namespace, name)` source macros defined by the most recent
+    /// [`Self::analyze_form`] during a file load.
+    last_defined_macros: Vec<(String, String)>,
     namespaces: crate::analyzer::SessionNamespaces,
     indexed: usize,
     /// The arities the retained program's definitions declare.
     arities: crate::analyzer::DiagnosticArities,
+    /// The retained program's record layouts, which each form's analysis
+    /// starts from instead of scanning every retained expression again.
+    record_layouts: crate::analyzer::RecordLayouts,
     /// How many retained expressions no metadata may reach any more, which
     /// a full compaction drops once they are half of them.
     released: usize,
+    /// The retained program's dev hook definitions, by global ID
+    /// ([`crate::dev_build::hook_definition`]), as of the last
+    /// [`Self::dev_hooks`]; and the globals whose metadata forms have set or
+    /// replaced since, or `None` when every global must be looked at again:
+    /// a program adopted or compacted, or expressions changed in place.
+    hook_definitions: std::collections::BTreeMap<usize, crate::dev_build::HookDefinition>,
+    hook_changes: Option<Vec<usize>>,
     /// The names of the current namespace that the forms of a file read ahead
     /// of their turn define before the form being read
     /// ([`crate::dev_session`]): a syntax quote qualifies them as its own, as
     /// when the file is read form by form ([`Self::resolve_binding`]).
     pub(crate) defined_ahead: std::collections::HashSet<String>,
+    /// Two-file compile/runtime half state while loading a two-file namespace.
+    pub(crate) two_file: Option<crate::analyzer::TwoFileState>,
     /// `light.build` serves the compiler for its whole life: every form it
     /// reads, analyzes or expands is compile time, with its current
     /// namespace as the expansion site ([`Self::build_site`]).
     build: crate::build_services::BuildGuard,
 }
 impl InteractiveCompiler {
-    #[cfg(all(test, light_quickjs))]
+    #[cfg(all(test, light_v8))]
     pub(crate) fn new() -> Self {
         Self::with_host(MacroHost::new())
     }
@@ -84,11 +162,19 @@ impl InteractiveCompiler {
             program_namespaces: Default::default(),
             indexed_namespaces: 0,
             touched: Default::default(),
+            declaration_versions: Default::default(),
+            defined_in_load: Vec::new(),
+            last_defined: Vec::new(),
+            last_defined_macros: Vec::new(),
             namespaces: Default::default(),
             indexed: 0,
             arities: Default::default(),
+            record_layouts: Default::default(),
             released: 0,
+            hook_definitions: Default::default(),
+            hook_changes: None,
             defined_ahead: Default::default(),
+            two_file: None,
         }
     }
     pub(crate) fn namespace(&self) -> &str {
@@ -138,6 +224,15 @@ impl InteractiveCompiler {
                 .get(namespace)
                 .map(|(_, requires, _)| requires.clone())
                 .unwrap_or_default()
+        }
+    }
+    pub(crate) fn namespace_packages(&self, namespace: &str) -> &[crate::analyzer::PackageRequire] {
+        if namespace == self.namespace {
+            &self.resolution.packages
+        } else {
+            self.contexts
+                .get(namespace)
+                .map_or(&[], |(_, _, r)| r.packages.as_slice())
         }
     }
     pub(crate) fn set_alias(&mut self, alias: &str, namespace: &str) {
@@ -193,6 +288,54 @@ impl InteractiveCompiler {
     pub(crate) fn program(&self) -> Option<&Program> {
         self.program.as_ref()
     }
+    /// The dev hooks of the retained program, with its namespaces ordered as
+    /// `namespaces` ([`crate::dev_build::program_hooks`]): only the globals
+    /// whose metadata changed since the last call are looked at again.
+    pub(crate) fn dev_hooks(
+        &mut self,
+        namespaces: &[String],
+    ) -> [Vec<crate::dev_build::DevHook>; 2] {
+        let Some(program) = &self.program else {
+            return Default::default();
+        };
+        let definitions = &mut self.hook_definitions;
+        match self.hook_changes.replace(Vec::new()) {
+            Some(changes) => {
+                definitions.split_off(&program.globals.len());
+                for id in changes {
+                    match program
+                        .globals
+                        .get(id)
+                        .and_then(|global| crate::dev_build::hook_definition(program, global))
+                    {
+                        Some(definition) => definitions.insert(id, definition),
+                        None => definitions.remove(&id),
+                    };
+                }
+            }
+            None => {
+                definitions.clear();
+                definitions.extend(program.globals.iter().enumerate().filter_map(
+                    |(id, global)| {
+                        crate::dev_build::hook_definition(program, global).map(|hook| (id, hook))
+                    },
+                ));
+            }
+        }
+        let hooks = crate::dev_build::ordered_hooks(
+            program,
+            definitions
+                .iter()
+                .map(|(&id, &definition)| (id, definition)),
+            namespaces,
+        );
+        debug_assert_eq!(
+            hooks,
+            crate::dev_build::program_hooks(program, namespaces),
+            "the hooks kept between forms are not the program's"
+        );
+        hooks
+    }
     /// Retain `program`, a whole-program build this compiler's host made,
     /// as the program later forms compile against.
     pub(crate) fn adopt_program(&mut self, program: &Program) {
@@ -208,15 +351,19 @@ impl InteractiveCompiler {
         }
         self.program = Some(retained);
         self.released = 0;
+        self.hook_changes = None;
         self.names = Default::default();
         self.namespace_globals.clear();
+        self.declaration_versions.clear();
         self.program_namespaces.clear();
         self.indexed_namespaces = 0;
         self.indexed = 0;
         self.index_globals();
         self.arities.clear();
+        self.record_layouts = Default::default();
         if let Some(program) = &self.program {
             crate::analyzer::extend_declared_arities(program, 0, &mut self.arities);
+            self.record_layouts.extend(&program.exprs);
         }
     }
     /// Index the retained program's globals added since the last call.
@@ -242,11 +389,13 @@ impl InteractiveCompiler {
                     .insert(global.namespace.clone(), Default::default());
                 self.namespaces.insert(&global.namespace);
             }
-            self.namespace_globals
-                .get_mut(&global.namespace)
-                .expect("namespace")
-                .push(id);
-            touched.insert(&global.namespace);
+            if !global.unbound {
+                self.namespace_globals
+                    .get_mut(&global.namespace)
+                    .expect("namespace")
+                    .push(id);
+                touched.insert(&global.namespace);
+            }
         }
         self.touched
             .extend(touched.iter().map(|namespace| (*namespace).clone()));
@@ -279,19 +428,28 @@ impl InteractiveCompiler {
         input: &SourceInput,
         cursor: &mut usize,
     ) -> Result<Option<Form>, crate::compiler_data::ReadError> {
-        let source = Source::new(&input.file, &input.source);
-        self.next_form_in_source(input, cursor, source)
+        self.next_form_with_warnings(input, cursor, None)
     }
-    pub(crate) fn next_form_in_source(
+    pub(crate) fn next_form_with_warnings(
+        &self,
+        input: &SourceInput,
+        cursor: &mut usize,
+        warnings: Option<&mut Vec<AnalysisWarning>>,
+    ) -> Result<Option<Form>, crate::compiler_data::ReadError> {
+        let source = Source::new(&input.file, &input.source);
+        self.next_form_in_source_with_warnings(input, cursor, source, warnings)
+    }
+    pub(crate) fn next_form_in_source_with_warnings(
         &self,
         input: &SourceInput,
         cursor: &mut usize,
         source: Source,
+        warnings: Option<&mut Vec<AnalysisWarning>>,
     ) -> Result<Option<Form>, crate::compiler_data::ReadError> {
         loop {
             let mut parser = crate::Parser::at_offset(&input.source, *cursor).retaining_discards();
             let root = parser.read_form().map_err(|e| {
-                let mut message = format!("{} (bytes {}..{})", e, e.span.start, e.span.end);
+                let mut message = e.to_string();
                 if let Some(open) = &e.related {
                     let (line, column) = source.line_column(open.start).unwrap();
                     message.push_str(&format!("; opened at {}:{line}:{column}", source.name()));
@@ -304,7 +462,7 @@ impl InteractiveCompiler {
             })?;
             let Some(root) = root else {
                 *cursor = parser.position();
-                if input.file.ends_with(".cljc") {
+                if crate::compiler::allows_reader_conditionals(&input.file) {
                     let mut discards = parser.discarded().to_vec();
                     let mut syntax = crate::SyntaxTree {
                         nodes: parser.into_nodes(),
@@ -319,60 +477,63 @@ impl InteractiveCompiler {
                 }
                 return Ok(None);
             };
-            let (syntax, discards, next_cursor) = if input.file.ends_with(".cljc") {
-                let mut roots = vec![root];
-                loop {
-                    let mut discards = parser.discarded().to_vec();
-                    let mut syntax = crate::SyntaxTree {
-                        nodes: parser.nodes().to_vec(),
-                        roots: roots.clone(),
-                    };
-                    if let Err(e) = crate::compiler_reader::select_cljs(
-                        &input.source,
-                        &mut syntax,
-                        &mut discards,
-                    ) {
-                        // An inactive top-level conditional under a prefix may
-                        // require the next syntactic root. Do not cross a closed
-                        // collection boundary or eagerly read later source forms.
-                        if matches!(
-                            e.kind,
-                            crate::AnalysisErrorKind::InvalidForm(
-                                "reader prefix requires one selected form"
-                            )
-                        ) && e.span.end == parser.nodes()[roots.last().unwrap().0].span.end
-                            && let Some(next) =
-                                parser
-                                    .read_form()
-                                    .map_err(|e| crate::compiler_data::ReadError {
+            let (syntax, discards, next_cursor, reader_warnings) =
+                if crate::compiler::allows_reader_conditionals(&input.file) {
+                    let mut roots = vec![root];
+                    loop {
+                        let mut discards = parser.discarded().to_vec();
+                        let mut syntax = crate::SyntaxTree {
+                            nodes: parser.nodes().to_vec(),
+                            roots: roots.clone(),
+                        };
+                        let mut form_warnings = Vec::new();
+                        if let Err(e) = crate::compiler_reader::select_cljs_with_warnings(
+                            &input.source,
+                            &mut syntax,
+                            &mut discards,
+                            warnings.is_some().then_some(&mut form_warnings),
+                        ) {
+                            // An inactive top-level conditional under a prefix may
+                            // require the next syntactic root. Do not cross a closed
+                            // collection boundary or eagerly read later source forms.
+                            if matches!(
+                                e.kind,
+                                crate::AnalysisErrorKind::InvalidForm(
+                                    "reader prefix requires one selected form"
+                                )
+                            ) && e.span.end == parser.nodes()[roots.last().unwrap().0].span.end
+                                && let Some(next) = parser.read_form().map_err(|e| {
+                                    crate::compiler_data::ReadError {
                                         message: e.to_string(),
                                         span: source.span(e.span).unwrap(),
                                         related: e.related.and_then(|span| source.span(span)),
-                                    })?
-                        {
-                            roots.push(next);
-                            continue;
+                                    }
+                                })?
+                            {
+                                roots.push(next);
+                                continue;
+                            }
+                            return Err(crate::compiler_data::ReadError {
+                                message: e.to_string(),
+                                span: source.span(e.span).unwrap(),
+                                related: None,
+                            });
                         }
-                        return Err(crate::compiler_data::ReadError {
-                            message: e.to_string(),
-                            span: source.span(e.span).unwrap(),
-                            related: None,
-                        });
+                        break (syntax, discards, parser.position(), form_warnings);
                     }
-                    break (syntax, discards, parser.position());
-                }
-            } else {
-                let position = parser.position();
-                let discards = parser.discarded().to_vec();
-                (
-                    crate::SyntaxTree {
-                        nodes: parser.into_nodes(),
-                        roots: vec![root],
-                    },
-                    discards,
-                    position,
-                )
-            };
+                } else {
+                    let position = parser.position();
+                    let discards = parser.discarded().to_vec();
+                    (
+                        crate::SyntaxTree {
+                            nodes: parser.into_nodes(),
+                            roots: vec![root],
+                        },
+                        discards,
+                        position,
+                        Vec::new(),
+                    )
+                };
             *cursor = next_cursor;
             let Some(root) = syntax.roots.first().copied() else {
                 continue;
@@ -392,10 +553,26 @@ impl InteractiveCompiler {
                 view.excludes.insert(Name::new(None, name));
             }
             let resolve = |name: &Name| self.resolve_binding(name, &view.refers);
-            return self
-                .host
-                .lower_form_in_view(&source, &syntax, root, &view, &discards, Some(&resolve))
-                .map(Some);
+            let form = self.host.lower_form_in_view(
+                &source,
+                &syntax,
+                root,
+                &view,
+                &discards,
+                Some(&resolve),
+            )?;
+            if let Some(out) = warnings {
+                out.extend(reader_warnings.into_iter().map(|warning| AnalysisWarning {
+                    kind: warning.kind,
+                    message: warning.message,
+                    span: warning.span,
+                    source_index: 0,
+                    file: None,
+                    line_column: None,
+                    compile_half: false,
+                }));
+            }
+            return Ok(Some(form));
         }
     }
     /// What a syntax quote in a form read in the current namespace qualifies
@@ -475,6 +652,244 @@ impl InteractiveCompiler {
     pub(crate) fn clear_touched(&mut self) {
         self.touched.clear();
     }
+    /// Monotonic declaration version for `namespace`, bumped when an existing
+    /// `GlobalId` in `namespace` flips `declared`.
+    pub(crate) fn declaration_version(&self, namespace: &str) -> u64 {
+        self.declaration_versions
+            .get(namespace)
+            .copied()
+            .unwrap_or(0)
+    }
+    fn bump_declaration_version(&mut self, namespace: &str) {
+        let entry = self
+            .declaration_versions
+            .entry(namespace.to_owned())
+            .or_insert(0);
+        *entry += 1;
+    }
+    /// Push a file-load recording frame for `namespace` so every Var defined in
+    /// `namespace` during the load (including macro-expanded definitions) is
+    /// recorded.
+    pub(crate) fn begin_file_load(&mut self, namespace: &str) {
+        self.defined_in_load
+            .push((namespace.to_owned(), std::collections::HashSet::new()));
+    }
+    /// Pop the active file-load recording frame and return the Var names
+    /// defined in its namespace during the load.
+    pub(crate) fn end_file_load(&mut self) -> std::collections::HashSet<String> {
+        self.defined_in_load
+            .pop()
+            .map(|(_, defined)| defined)
+            .unwrap_or_default()
+    }
+    /// Whether a file load recording frame is currently active.
+    pub(crate) fn in_file_load(&self) -> bool {
+        !self.defined_in_load.is_empty()
+    }
+    /// Take the `(namespace, name)` pairs defined by the most recent
+    /// [`Self::analyze_form`].
+    pub(crate) fn take_last_defined(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.last_defined)
+    }
+    /// Take the `(namespace, name)` source macros defined by the most recent
+    /// [`Self::analyze_form`].
+    pub(crate) fn take_last_defined_macros(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.last_defined_macros)
+    }
+    fn insert_namespace_global(&mut self, namespace: &str, id: crate::analyzer::GlobalId) {
+        let ids = self
+            .namespace_globals
+            .entry(namespace.to_owned())
+            .or_default();
+        let mut list: Vec<crate::analyzer::GlobalId> = ids.iter().copied().collect();
+        match list.binary_search_by_key(&id.0, |existing| existing.0) {
+            Ok(_) => return,
+            Err(at) => list.insert(at, id),
+        }
+        let mut rebuilt = crate::arena::Arena::new();
+        rebuilt.extend(list);
+        rebuilt.freeze();
+        *ids = rebuilt;
+    }
+    /// Temporarily un-declare the file-defined Vars `names` of `namespace` in
+    /// the retained program, indexes and macro host before reloading
+    /// `namespace` from source, returning them for rollback on compile error.
+    pub(crate) fn take_namespace_vars(
+        &mut self,
+        namespace: &str,
+        names: &std::collections::HashSet<String>,
+    ) -> SavedNamespaceVars {
+        if names.is_empty() {
+            return SavedNamespaceVars::default();
+        }
+        let host = self.host.take_namespace_vars(namespace, names);
+        let mut vars = Vec::new();
+        if let Some(program) = self.program.as_mut() {
+            for name in names {
+                let Some(&id) = self.names.get(&(namespace.to_owned(), name.clone())) else {
+                    continue;
+                };
+                let Some(global) = program.globals.get_mut(id.0) else {
+                    continue;
+                };
+                if !global.declared {
+                    continue;
+                }
+                let entry = SavedCompilerVar {
+                    id,
+                    name: name.clone(),
+                    declared: global.declared,
+                    unbound: global.unbound,
+                    type_descriptor: global.type_descriptor,
+                    constant: global.constant,
+                    define: global.define,
+                    boolean_tag: global.boolean_tag,
+                    metadata: global.metadata,
+                    arity: self.arities.remove(&id),
+                    record_fields: self.record_layouts.remove(id),
+                    protocol_methods: if program.protocols.contains_key(&id) {
+                        program.protocols.remove(&id)
+                    } else {
+                        None
+                    },
+                    record_constructor: if program.record_constructors.contains(&id) {
+                        program.record_constructors.remove(&id)
+                    } else {
+                        false
+                    },
+                };
+                global.declared = false;
+                global.unbound = true;
+                global.type_descriptor = false;
+                global.constant = false;
+                global.define = false;
+                global.boolean_tag = false;
+                global.metadata = None;
+                vars.push(entry);
+            }
+            if !vars.is_empty() {
+                program.globals.freeze();
+                if let Some(ids) = self.namespace_globals.get_mut(namespace) {
+                    let mut rebuilt = crate::arena::Arena::new();
+                    rebuilt.extend(
+                        ids.iter()
+                            .copied()
+                            .filter(|id| !program.globals[id.0].unbound),
+                    );
+                    rebuilt.freeze();
+                    *ids = rebuilt;
+                }
+                self.hook_changes = None;
+                self.bump_declaration_version(namespace);
+                self.touched.insert(namespace.to_owned());
+            }
+        }
+        SavedNamespaceVars { vars, host }
+    }
+    /// Commit a successful reload: drop the saved snapshot and unbind `deleted`
+    /// compile-time roots.
+    pub(crate) fn commit_namespace_vars(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        deleted: &[String],
+    ) {
+        self.host
+            .commit_namespace_vars(namespace, saved.host, deleted);
+    }
+    /// Restore Vars previously taken by [`Self::take_namespace_vars`],
+    /// discarding any Vars in `discard` that were defined in `namespace` during
+    /// a failed reload while leaving any Vars in `keep` (from forms that
+    /// already executed at runtime) at their new compiler state.
+    pub(crate) fn restore_namespace_vars(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        discard: &std::collections::HashSet<String>,
+        keep: &std::collections::HashSet<String>,
+    ) {
+        self.host
+            .restore_namespace_vars(namespace, saved.host, discard, keep);
+        if saved.vars.is_empty() && discard.is_empty() {
+            return;
+        }
+        if let Some(program) = self.program.as_mut() {
+            for name in discard {
+                if keep.contains(name) {
+                    continue;
+                }
+                if let Some(&id) = self.names.get(&(namespace.to_owned(), name.clone()))
+                    && let Some(global) = program.globals.get_mut(id.0)
+                {
+                    global.declared = false;
+                    global.unbound = true;
+                    global.type_descriptor = false;
+                    global.constant = false;
+                    global.define = false;
+                    global.boolean_tag = false;
+                    global.metadata = None;
+                    self.arities.remove(&id);
+                    self.record_layouts.remove(id);
+                    if program.protocols.contains_key(&id) {
+                        program.protocols.remove(&id);
+                    }
+                    if program.record_constructors.contains(&id) {
+                        program.record_constructors.remove(&id);
+                    }
+                }
+            }
+            let mut restored_ids = Vec::with_capacity(saved.vars.len());
+            for entry in saved.vars {
+                if keep.contains(&entry.name) {
+                    continue;
+                }
+                if let Some(global) = program.globals.get_mut(entry.id.0) {
+                    global.declared = entry.declared;
+                    global.unbound = entry.unbound;
+                    global.type_descriptor = entry.type_descriptor;
+                    global.constant = entry.constant;
+                    global.define = entry.define;
+                    global.boolean_tag = entry.boolean_tag;
+                    global.metadata = entry.metadata;
+                }
+                if let Some(arity) = entry.arity {
+                    self.arities.insert(entry.id, arity);
+                }
+                if let Some(fields) = entry.record_fields {
+                    self.record_layouts.insert(entry.id, fields);
+                }
+                if let Some(methods) = entry.protocol_methods {
+                    program.protocols.insert(entry.id, methods);
+                }
+                if entry.record_constructor {
+                    program.record_constructors.insert(entry.id);
+                }
+                if !entry.unbound {
+                    restored_ids.push(entry.id);
+                }
+            }
+            program.globals.freeze();
+            let ids = self
+                .namespace_globals
+                .entry(namespace.to_owned())
+                .or_default();
+            let mut merged: Vec<crate::analyzer::GlobalId> = ids
+                .iter()
+                .copied()
+                .chain(restored_ids)
+                .filter(|id| !program.globals[id.0].unbound)
+                .collect();
+            merged.sort_unstable_by_key(|id| id.0);
+            merged.dedup();
+            let mut rebuilt = crate::arena::Arena::new();
+            rebuilt.extend(merged);
+            rebuilt.freeze();
+            *ids = rebuilt;
+            self.hook_changes = None;
+            self.bump_declaration_version(namespace);
+            self.touched.insert(namespace.to_owned());
+        }
+    }
     fn globals_at(&self, id: crate::analyzer::GlobalId) -> Option<&crate::GlobalBinding> {
         self.program.as_ref()?.globals.get(id.0)
     }
@@ -484,7 +899,7 @@ impl InteractiveCompiler {
     /// of the file before its first form expands, so a macro can call a
     /// function the file defines after the macro's use (`(declare f)`, a
     /// macro calling `f`, a use, then `(defn f ...)`, as in cuerdas.core).
-    /// Their top-level forms are analyzed as one program, as `--compile`
+    /// Their top-level forms are analyzed as one program, as `compile --entry`
     /// analyzes a namespace before completing its units, and the units they
     /// register stay in the compile-time catalog unanalyzed: a unit is
     /// analyzed only if a macro calls its definition, as upstream's Clojure
@@ -501,8 +916,36 @@ impl InteractiveCompiler {
     pub(crate) fn source_macros(&self, namespace: &str) -> Vec<String> {
         self.host.source_macro_names(namespace)
     }
+    /// Refresh the retained program's reader context macro list for `namespace`
+    /// from the macro host (for example after a watch recompile removes every
+    /// macro of a namespace with no remaining body forms).
+    pub(crate) fn sync_reader_macros(&mut self, namespace: &str) {
+        let Some(program) = self.program.as_mut() else {
+            return;
+        };
+        let macros = self.host.source_macro_names(namespace);
+        if let Some(context) = program.reader_contexts.get(namespace)
+            && context.macros != macros
+        {
+            let mut updated = (**context).clone();
+            updated.macros = macros;
+            program
+                .reader_contexts
+                .insert(namespace.to_owned(), crate::shared::Shared::new(updated));
+        }
+    }
     pub(crate) fn analyze_form(&mut self, form: &Form) -> Result<Program, AnalysisError> {
-        let program = self.analyze_forms(std::slice::from_ref(form), false)?;
+        let record_macros = self.in_file_load();
+        if record_macros {
+            self.host.begin_recording_macros();
+        }
+        let analyzed = self.analyze_forms(std::slice::from_ref(form), false);
+        self.last_defined_macros = if record_macros {
+            self.host.take_recorded_macros()
+        } else {
+            Vec::new()
+        };
+        let program = analyzed?;
         self.extend_retained(program)
     }
     /// Analyze `forms`, top-level forms of one source, in turn as one program
@@ -535,6 +978,7 @@ impl InteractiveCompiler {
                     .unwrap_or(&empty),
                 namespaces: &self.namespaces,
                 arities: &self.arities,
+                record_layouts: &self.record_layouts,
                 namespace_positions: &self.program_namespaces,
             },
             crate::analyzer::NamespaceAnalysisView {
@@ -546,39 +990,99 @@ impl InteractiveCompiler {
             self.options,
             warnings,
             ahead,
+            (!ahead).then_some(&mut self.two_file),
         )
     }
     /// Retain the program of a form [`Self::analyze_form`] analyzed.
     fn extend_retained(&mut self, program: Program) -> Result<Program, AnalysisError> {
-        self.check_policy(&program, self.program.as_ref().map_or(0, |p| p.exprs.len()))?;
+        let old_exprs = self.program.as_ref().map_or(0, |p| p.exprs.len());
+        self.check_policy(&program, old_exprs)?;
+        self.last_defined.clear();
+        collect_defined_globals(&program, old_exprs, &mut self.last_defined);
+        if let Some((target_ns, defined)) = self.defined_in_load.last_mut() {
+            for (ns, name) in &self.last_defined {
+                if ns == target_ns {
+                    defined.insert(name.clone());
+                }
+            }
+        }
         // The arities of the retained expressions from `rescan` on are new.
-        let (retained, mut rescan) = match &self.program {
+        let (retained, mut rescan, changed_globals) = match &self.program {
             Some(previous) => {
-                let (retained, released, changed) =
+                let (retained, released, changed, changed_globals) =
                     crate::program_fragment::extend_interactive_snapshot(previous, &program);
                 self.released += released;
-                (retained, (!changed).then_some(previous.exprs.len()))
+                let added = previous.globals.len()..retained.globals.len();
+                (
+                    retained,
+                    (!changed).then_some(previous.exprs.len()),
+                    Some(changed_globals.into_iter().chain(added)),
+                )
             }
             None => (
                 crate::program_fragment::interactive_resolution_snapshot(&program),
                 None,
+                None,
             ),
         };
-        // Compacting once what no metadata reaches is half of the retained
-        // expressions keeps the cost of extending linear overall.
-        let retained = if self.released * 2 > retained.exprs.len() {
-            self.released = 0;
-            rescan = None;
-            crate::program_fragment::interactive_resolution_snapshot(&retained)
-        } else {
-            retained
+        let redeclared = match &self.program {
+            Some(previous) => retained
+                .globals
+                .changed_entries(&previous.globals, previous.globals.len())
+                .into_iter()
+                .filter(|&i| previous.globals[i].unbound && !retained.globals[i].unbound)
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
         };
+        // Compacting once what no metadata reaches is half of the retained
+        // expressions keeps the cost of extending linear overall. Skip
+        // compaction while a file reload holds saved metadata ExprIds for
+        // potential rollback.
+        let retained =
+            if self.defined_in_load.is_empty() && self.released * 2 > retained.exprs.len() {
+                self.released = 0;
+                rescan = None;
+                crate::program_fragment::interactive_resolution_snapshot(&retained)
+            } else {
+                retained
+            };
         if rescan.is_none() {
-            self.arities.clear();
+            self.record_layouts = Default::default();
         }
-        crate::analyzer::extend_declared_arities(&retained, rescan.unwrap_or(0), &mut self.arities);
+        // A hook is a global's metadata: only the globals the form set or
+        // replaced the metadata of can have become one or stopped being one,
+        // unless expressions changed in place or were renumbered.
+        match (rescan, changed_globals, &mut self.hook_changes) {
+            (Some(_), Some(globals), Some(changes)) => {
+                changes.extend(globals);
+                // A session that never asks for its hooks looks at every
+                // global again rather than keep more changes than globals.
+                if changes.len() > retained.globals.len() {
+                    self.hook_changes = None;
+                }
+            }
+            _ => self.hook_changes = None,
+        }
+        crate::analyzer::update_declared_arities(&program, old_exprs, &mut self.arities);
+        self.record_layouts.extend(&retained.exprs);
         self.program = Some(retained);
         self.index_globals();
+        if !redeclared.is_empty() {
+            let mut changed_namespaces = std::collections::HashSet::new();
+            for index in redeclared {
+                let id = crate::analyzer::GlobalId(index);
+                let namespace = self.program.as_ref().unwrap().globals[index]
+                    .namespace
+                    .clone();
+                self.insert_namespace_global(&namespace, id);
+                changed_namespaces.insert(namespace);
+            }
+            for namespace in changed_namespaces {
+                self.bump_declaration_version(&namespace);
+                self.touched.insert(namespace);
+            }
+            self.host.invalidate_reader_declarations();
+        }
         self.touched.insert(self.namespace.clone());
         Ok(program)
     }
@@ -706,7 +1210,7 @@ impl InteractiveCompiler {
 
 /// The symbol an `ns` form declares, with the metadata of its name, its
 /// docstring and its attribute map, and its docstring, which macros read in
-/// `&env` as `--compile` gives them (`prepare_source`); `None` when the form
+/// `&env` as `compile --entry` gives them (`prepare_source`); `None` when the form
 /// has none of the three.
 fn namespace_symbol(form: &Form) -> Result<Option<(Datum, Option<Datum>)>, String> {
     let children = form.children();
@@ -896,13 +1400,16 @@ impl InteractiveCompiler {
     ///
     /// `ns` and `ns*` go through the compiler's namespace analysis, as a
     /// namespace source's header and its top-level `ns*` forms do under
-    /// `--compile`, and are staged until their loads finish. `ns` enters its
+    /// `compile --entry`, and are staged until their loads finish. `ns` enters its
     /// namespace and replaces the namespace's requires; `ns*` adds to them.
     ///
     /// A require of a `goog.*` namespace for which `hosted` says that no
     /// source provides it, given the request the directive would make,
     /// binds a JavaScript host namespace and requests nothing, as
-    /// `--compile` binds it.
+    /// `compile --entry` binds it. A require of a `clojure.X` namespace that `hosted`
+    /// says no source provides requests `cljs.X` instead when `hosted` says
+    /// a source provides that, or it is bundled and `clojure.X` is not
+    /// (`crate::compiler::clojure_fallback`).
     pub(crate) fn directive(
         &mut self,
         form: &Form,
@@ -1138,12 +1645,34 @@ impl InteractiveCompiler {
                 index += 1;
             }
         }
+        // A `clojure.X` library no source provides loads `cljs.X`, which
+        // both qualifiers name, as in an `ns` form.
+        for (request, import) in requests.iter_mut().zip(&mut imports) {
+            let mut probe = |namespace: &str| {
+                !hosted(&LoadRequest {
+                    namespace: Name::new(None, namespace),
+                    ..request.clone()
+                })
+            };
+            if let Some(rewritten) =
+                crate::compiler::clojure_fallback(&import.namespace, &mut probe)
+            {
+                self.set_alias(&import.namespace, &rewritten);
+                request.namespace = Name::new(None, &rewritten);
+                import.namespace = rewritten;
+            } else if let Some(suffix) = import.namespace.strip_prefix("clojure.") {
+                // A source that appeared since an earlier fallback wins.
+                let rewritten = format!("cljs.{suffix}");
+                self.aliases
+                    .retain(|pair| *pair != (import.namespace.clone(), rewritten.clone()));
+            }
+        }
         self.set_imports(imports)?;
         Ok(Some((requests, None)))
     }
     /// Bind `import`, a `require` of a `goog.*` namespace that no source
     /// provides, as a JavaScript host namespace, as an `ns` form binds one
-    /// (`NamespaceSource::bind_host_namespace` in `--compile`): `goog`, the
+    /// (`NamespaceSource::bind_host_namespace` in `compile --entry`): `goog`, the
     /// namespace, its alias and its refers name host paths. As with the
     /// other interactive bindings, a later binding of the same name wins.
     fn bind_host_namespace(&mut self, import: crate::MacroImport) {
@@ -1242,6 +1771,15 @@ impl InteractiveCompiler {
             let member = crate::analyzer::munge_js_member(&original);
             bindings.push((local, JsRefer::Package(package.clone(), Some(member))));
         }
+        // A top-level require in a watched file also contributes to its
+        // package entry, just like the corresponding ns clause.
+        let declaration = crate::analyzer::PackageRequire {
+            name: package.clone(),
+            side_effect: bindings.is_empty(),
+        };
+        if !self.resolution.packages.contains(&declaration) {
+            self.resolution.packages.push(declaration);
+        }
         if bindings.is_empty() {
             self.warnings.push(AnalysisWarning {
                 kind: "package-require-no-effect",
@@ -1250,6 +1788,9 @@ impl InteractiveCompiler {
                 ),
                 span: spec.span().bytes(),
                 source_index: 0,
+                file: None,
+                line_column: None,
+                compile_half: false,
             });
         }
         for (local, target) in bindings {
@@ -1261,7 +1802,7 @@ impl InteractiveCompiler {
     }
 }
 
-#[cfg(all(test, light_quickjs))]
+#[cfg(all(test, light_v8))]
 mod tests {
     use super::*;
     fn run(
@@ -1367,6 +1908,31 @@ mod tests {
         let program = compiler.program.as_ref().unwrap();
         assert!(program.locals.is_empty());
         assert_eq!(run(&mut compiler, &engine, "(f63)"), "63");
+    }
+    #[test]
+    fn a_form_scans_only_new_expressions_for_record_layouts() {
+        let mut compiler = InteractiveCompiler::new();
+        let engine = crate::evaluator::Evaluator::new(Default::default()).unwrap();
+        run(&mut compiler, &engine, "(defrecord R [a b])");
+        for i in 0..64 {
+            run(
+                &mut compiler,
+                &engine,
+                &format!("(defn f{i} [x] [x (R. x {i})])"),
+            );
+        }
+        let retained = compiler.program.as_ref().unwrap().exprs.len();
+        crate::analyzer::RECORD_LAYOUT_SCANS.with(|scans| scans.set(0));
+        // A later form's constructor call still finds the record's fields
+        // from the retained program's layouts.
+        assert_eq!(run(&mut compiler, &engine, "(:b (R. 1 2))"), "2");
+        assert_eq!(run(&mut compiler, &engine, "(:a (->R 3 4))"), "3");
+        let scanned = crate::analyzer::RECORD_LAYOUT_SCANS.with(|scans| scans.get());
+        // Before, each form's analysis scanned every retained expression.
+        assert!(
+            scanned < retained / 4,
+            "scanned {scanned} of {retained} retained expressions"
+        );
     }
     #[test]
     fn namespaces_entered_before_the_first_form_are_addressable() {

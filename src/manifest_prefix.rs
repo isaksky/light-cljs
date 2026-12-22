@@ -76,16 +76,6 @@ impl NamespaceRecords for DependencyManifest {
     }
 }
 
-/// How far into each list of the observation log the prefix has read.
-#[derive(Clone, Copy, Debug, Default)]
-struct Cursors {
-    loaded: usize,
-    named: usize,
-    absent: usize,
-    executes: usize,
-    inputs: usize,
-}
-
 /// The records of a compilation's namespaces `0..len()`, by
 /// [`NamespaceId`].
 #[derive(Debug, Default)]
@@ -105,7 +95,6 @@ pub struct ManifestPrefix {
     /// The inputs recorded while helper units or data readers ran, with
     /// those units' sources, in the order recorded.
     helper_inputs: Vec<(Vec<u32>, InputId)>,
-    cursors: Cursors,
 }
 
 impl NamespaceRecords for ManifestPrefix {
@@ -122,7 +111,14 @@ impl NamespaceRecords for ManifestPrefix {
         self.ids.get(name).map(|&id| NamespaceId(id))
     }
     fn dependency_row(&self, id: NamespaceId) -> Vec<(NamespaceId, EdgeKinds)> {
-        self.rows[id.0 as usize].clone()
+        let row = &self.rows[id.0 as usize];
+        if self.namespaces[id.0 as usize].coarse {
+            row.iter()
+                .map(|&(target, kinds)| (target, kinds | EdgeKinds::COARSE))
+                .collect()
+        } else {
+            row.clone()
+        }
     }
     fn inventory(&self) -> crate::cache_key::Digest {
         crate::cache_key::inventory(&self.namespaces)
@@ -199,10 +195,12 @@ impl ManifestPrefix {
                 kind: source.kind,
                 origin: source.origin,
                 lookup: source.lookup,
+                compile_half: source.compile_half.clone(),
             },
             requires,
             absent: Vec::new(),
             coarse: false,
+            declarations: None,
             external_inputs: Vec::new(),
         };
         (record, rows)
@@ -227,9 +225,11 @@ impl ManifestPrefix {
     /// describes it: the loader's resolution with the stored edges, inputs,
     /// absent names and coarse flag. A stored edge to a namespace that is
     /// not an earlier one of this compilation is dropped, so the key the
-    /// lookup computes then differs from the stored one in its dependencies
-    /// or, for a coarse edge, its view, after any earlier component that
-    /// differs too.
+    /// lookup computes then differs from the stored one in its dependencies,
+    /// after any earlier component that differs too. A coarse namespace gets
+    /// its coarse edges to every earlier namespace of this compilation, which
+    /// the manifest does not list ([`EdgeKinds::stored`]): when the earlier
+    /// namespaces differ from the publishing compilation's, its view differs.
     pub(crate) fn push_stored(
         &mut self,
         loader: &LoaderRecord,
@@ -247,7 +247,10 @@ impl ManifestPrefix {
                 rows.push((NamespaceId(target), kinds));
             }
         }
+        // Keep coarse edges implicit via `record.coarse` instead of expanding
+        // `0..earlier` into `self.rows` (expanded lazily in `to_manifest`).
         record.coarse = fields.coarse;
+        record.declarations = fields.declarations.clone();
         record.absent = fields.absent.clone();
         record.external_inputs = fields
             .inputs
@@ -259,25 +262,58 @@ impl ManifestPrefix {
 
     /// The whole compilation's [`DependencyManifest`] from these records,
     /// once every namespace is in, with the `lazy` references its loader
-    /// followed as `(source, target)`: the manifest `--watch` revises when
+    /// followed as `(source, target)`: the manifest `watch` revises when
     /// its startup build used the persistent cache, where installed
     /// namespaces observe nothing and their stored records stand in.
     pub fn to_manifest(&self, lazy: &[(u32, String)]) -> DependencyManifest {
+        let rows = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(id, row)| {
+                if !self.namespaces[id].coarse {
+                    return row
+                        .iter()
+                        .map(|&(target, kinds)| (target.0, kinds))
+                        .collect();
+                }
+                let earlier = id as u32;
+                let mut merged = Vec::with_capacity(earlier as usize);
+                let mut explicit = row.iter().peekable();
+                for at in 0..earlier {
+                    let mut kinds = EdgeKinds::COARSE;
+                    if let Some(&&(target, extra)) = explicit.peek()
+                        && target.0 == at
+                    {
+                        kinds |= extra;
+                        explicit.next();
+                    }
+                    merged.push((at, kinds));
+                }
+                for &(target, kinds) in explicit {
+                    merged.push((target.0, kinds));
+                }
+                merged
+            })
+            .collect();
         crate::dependency_manifest::from_rows(
             self.namespaces.clone(),
             self.lookups.clone(),
             self.inputs.clone(),
-            self.rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|&(target, kinds)| (target.0, kinds))
-                        .collect()
-                })
-                .collect(),
+            rows,
             lazy,
             &self.helper_inputs,
         )
+    }
+
+    /// Record what a later source macro can see of namespace `id`, once it
+    /// is analyzed ([`NamespaceRecord::declarations`]).
+    pub fn set_declarations(
+        &mut self,
+        id: NamespaceId,
+        declarations: Option<crate::dependency_manifest::DeclarationView>,
+    ) {
+        self.namespaces[id.0 as usize].declarations = declarations;
     }
 
     /// Record whether namespace `id` declares macros, once it is installed.
@@ -296,23 +332,21 @@ impl ManifestPrefix {
     }
 
     /// Skip what the observation log recorded while an installed namespace
-    /// was current: nothing, since installing observes nothing.
-    pub(crate) fn skip_observations(&mut self, log: &ObservationLog) {
-        self.cursors = Cursors {
-            loaded: log.loaded.len(),
-            named: log.named.len(),
-            absent: log.absent.len(),
-            executes: log.executes.len(),
-            inputs: self.cursors.inputs,
-        };
-        self.read_inputs(log, None);
-    }
+    /// was current: nothing, since installing observes nothing and analyzed
+    /// namespaces drain their own entries via
+    /// [`ObservationLog::take_observations_for`].
+    pub(crate) fn skip_observations(&mut self, _log: &ObservationLog) {}
 
-    /// Intern the inputs the log recorded since the last read, returning
-    /// those recorded with `own` as the source being analyzed.
+    /// Intern the inputs in `log`, returning those recorded with `own` as the
+    /// source being analyzed.
     fn read_inputs(&mut self, log: &ObservationLog, own: Option<u32>) -> Vec<InputId> {
         let mut owned = Vec::new();
-        for record in &log.inputs[self.cursors.inputs..] {
+        for record in &log.inputs {
+            if let Some(target) = own
+                && record.own != target
+            {
+                continue;
+            }
             let id = {
                 let next = self.inputs.len() as u32;
                 *self
@@ -339,7 +373,6 @@ impl ManifestPrefix {
                 self.helper_inputs.push((helpers, InputId(id)));
             }
         }
-        self.cursors.inputs = log.inputs.len();
         owned
     }
 
@@ -357,7 +390,7 @@ impl ManifestPrefix {
         let (mut record, mut rows) = self.loaded(loader);
         let id = self.namespaces.len() as u32;
         let mut absent = Vec::new();
-        for &(observer, position) in &log.loaded[self.cursors.loaded..] {
+        for &(observer, position) in &log.loaded {
             if observer != id {
                 continue;
             }
@@ -370,7 +403,7 @@ impl ManifestPrefix {
                 rows.push((NamespaceId(observed), EdgeKinds::OBSERVED));
             }
         }
-        for (observer, observed, kinds) in &log.named[self.cursors.named..] {
+        for (observer, observed, kinds) in &log.named {
             if *observer != id {
                 continue;
             }
@@ -382,16 +415,12 @@ impl ManifestPrefix {
                 None => absent.push(observed.clone()),
             }
         }
-        for (observer, name) in &log.absent[self.cursors.absent..] {
+        for (observer, name) in &log.absent {
             if *observer == id {
                 absent.push(name.clone());
             }
         }
-        let coarse = log.executes[self.cursors.executes..].contains(&id);
-        self.cursors.loaded = log.loaded.len();
-        self.cursors.named = log.named.len();
-        self.cursors.absent = log.absent.len();
-        self.cursors.executes = log.executes.len();
+        let coarse = log.executes.contains(&id);
         merge(&mut rows);
         // Helpers: what each macro provider depends on directly through its
         // requires and observations.
@@ -410,7 +439,6 @@ impl ManifestPrefix {
         rows.append(&mut helpers);
         if coarse {
             record.coarse = true;
-            rows.extend((0..id).map(|earlier| (NamespaceId(earlier), EdgeKinds::COARSE)));
         }
         merge(&mut rows);
         absent.sort_unstable();

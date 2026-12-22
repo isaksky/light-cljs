@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
 ;; Model parallel namespace compilation from NSPROBE lines, or from the trace
-;; `light-cljs --compile --stats-file PATH` writes (light-cljs-331).
+;; `light-cljs compile --entry ... --stats-file PATH` writes (light-cljs-331).
 ;;
 ;; Usage: bb benchmarks/concurrency/dag.bb FILE [--workers P,P...] [--inflation F]
 ;;

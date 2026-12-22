@@ -1,8 +1,8 @@
 //! Complete remaining assertion-free upstream bodies; preserve actual oracles.
 use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
-use std::process::Command;
 
 fn both(source: &str, expected: &str, macro_phase: bool) {
     let root = TempDir::new("residual-completion");
@@ -27,8 +27,7 @@ fn both(source: &str, expected: &str, macro_phase: bool) {
         &mut MacroHost::new(),
     )
     .unwrap_or_else(|error| panic!("macro_phase={macro_phase}: {source}: {error}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -36,13 +35,10 @@ fn both(source: &str, expected: &str, macro_phase: bool) {
                 .string(evaluator.evaluate_js(&javascript).unwrap())
                 .unwrap(),
             expected,
-            "QuickJS macro_phase={macro_phase}: {source}"
+            "embedded engine macro_phase={macro_phase}: {source}"
         );
     }
-    let output = Command::new("node")
-        .args(["-e", &format!("console.log({javascript});")])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&format!("console.log({javascript});")).unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -72,7 +68,7 @@ fn remaining_complete_residual_bodies_execute_in_both_phases() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

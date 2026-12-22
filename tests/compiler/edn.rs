@@ -1,13 +1,18 @@
 //! Strict EDN, compiled tag handlers and explicit synchronous reader capabilities.
 use crate::sci_protocol as protocol;
 use crate::temp_dir::TempDir;
-use light_cljs::{
-    MacroHost, analyze_with_macros,
-    evaluator::{EvalError, Evaluator, EvaluatorOptions},
-    parse,
-};
-use std::{cell::RefCell, process::Command, rc::Rc};
+#[cfg(light_v8)]
+use light_cljs::analyze_with_macros;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{EvalError, Evaluator, EvaluatorOptions};
+use light_cljs::{MacroHost, parse};
+#[cfg(light_v8)]
+use std::cell::RefCell;
+use std::process::Command;
+#[cfg(light_v8)]
+use std::rc::Rc;
 
+#[cfg(light_v8)]
 fn program(source: &str) -> light_cljs::Program {
     let mut host = MacroHost::new();
     analyze_with_macros(source, &parse(source).unwrap(), &mut host)
@@ -33,14 +38,9 @@ fn both(source: &str, expected: &str) {
         &mut host,
     )
     .unwrap_or_else(|e| panic!("{source}: {e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
-        let e = Evaluator::new(EvaluatorOptions {
-            timeout: std::time::Duration::from_secs(60),
-            ..EvaluatorOptions::default()
-        })
-        .unwrap();
+        let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
         e.string(
             e.evaluate_js(&format!(
@@ -50,7 +50,7 @@ fn both(source: &str, expected: &str) {
         )
         .unwrap(),
         expected,
-        "QuickJS: {source}"
+        "embedded engine: {source}"
     );
     }
     let mut child = Command::new("node")
@@ -212,6 +212,72 @@ fn compiled_reader_registration_builtins_metadata_unicode_and_macros() {
 }
 
 #[test]
+fn cljs_reader_preserves_typed_handler_results_at_each_optimization_level() {
+    use light_cljs::{ApplicationOptions, OptimizationLevel, prepare_application};
+
+    let dir = TempDir::new("reader-typed-results");
+    std::fs::write(
+        dir.join("reader_typed_results.cljs"),
+        include_str!("../fixtures/compiler-reader-typed-results.cljs"),
+    )
+    .unwrap();
+    let program = light_cljs::compiler::analyze_namespace_entry(
+        "reader-typed-results",
+        std::slice::from_ref(dir.path()),
+        &mut MacroHost::new(),
+        Default::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let expected = concat!(
+        "[true true true true true true true true true true ",
+        "[\"reader\" \"<edn-read-string>\" 1 14] [\"reader\" \"strict.edn\" 2 15] ",
+        "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
+        "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
+        "[\"reader\" \"<read-string>\" 1 14] [\"reader\" \"<read-string>\" 1 14] ",
+        "[\"limit\" \"<read-string>\" 1 14] true ",
+        "[[:iterate [\"limit\" \"<read-string>\" 1 14] 0 [\"limit\" \"unbounded.edn\" 2 14] 0] ",
+        "[:cycle [\"limit\" \"<read-string>\" 1 14] 0 [\"limit\" \"unbounded.edn\" 2 14] 0]] []]"
+    );
+    for level in OptimizationLevel::ALL {
+        let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
+        assert_eq!(crate::canonical_json::node(&js), expected, "at {level}");
+    }
+}
+
+#[cfg(light_v8)]
+#[test]
+fn typed_reader_results_cannot_cross_compiler_form_boundaries() {
+    use light_cljs::compiler_data::{Name, Source};
+
+    let expected = "Unsupported macro result protocol/type instance";
+    let mut host = MacroHost::new();
+    host.register_compiler_data_reader(Name::new(None, "typed"), "(deftype T [value]) ->T")
+        .unwrap();
+    let error = host
+        .read_compiler_form(&Source::new("typed.cljs", "#typed 1"))
+        .unwrap_err();
+    assert!(error.message.contains(expected), "{error}");
+
+    let dir = TempDir::new("typed-macro-result");
+    std::fs::write(
+        dir.join("typed_macro_result.cljs"),
+        r##"(ns typed-macro-result (:require [cljs.reader :as reader]))
+            (deftype T [value])
+            (defmacro read-typed [] (reader/read-string {:readers {'typed ->T}} "#typed 1"))
+            (read-typed)"##,
+    )
+    .unwrap();
+    let error = light_cljs::compile_namespace_with_macros(
+        "typed-macro-result",
+        std::slice::from_ref(dir.path()),
+        &mut host,
+    )
+    .unwrap_err();
+    assert!(error.message.contains(expected), "{error}");
+}
+
+#[test]
 fn streams_share_cursor_reentry_is_located_and_nested_inputs_restore() {
     both(
         r##"(require '[cljs.reader :as r] '[clojure.edn :as edn])
@@ -246,8 +312,8 @@ fn typed_results_reject_host_objects_cycles_and_deferred_values_without_effects(
     );
 }
 
-// Input providers and limits of the QuickJS evaluator are the subject.
-#[cfg(feature = "quickjs")]
+// Input providers and limits of the embedded evaluator are the subject.
+#[cfg(light_v8)]
 #[test]
 fn rust_providers_supply_chunks_only_and_errors_remain_bounded_and_located() {
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
@@ -310,8 +376,8 @@ fn cljs_builtin_js_literals_empty_input_timestamps_and_duplicate_errors() {
     );
 }
 
-// Input providers and limits of the QuickJS evaluator are the subject.
-#[cfg(feature = "quickjs")]
+// Input providers and limits of the embedded evaluator are the subject.
+#[cfg(light_v8)]
 #[test]
 fn reader_limits_and_cancelled_providers_share_sticky_session_control() {
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
@@ -323,7 +389,7 @@ fn reader_limits_and_cancelled_providers_share_sticky_session_control() {
     }"#).unwrap();
     assert_eq!(e.print(value).unwrap(), "true");
     let e = Evaluator::new(EvaluatorOptions {
-        poll_budget: 1000,
+        timeout: std::time::Duration::from_millis(1500),
         ..Default::default()
     })
     .unwrap();
@@ -331,7 +397,7 @@ fn reader_limits_and_cancelled_providers_share_sticky_session_control() {
       try { rt.core.ednReadString(rt.core.hashMap(rt.keyword(null,'readers'),rt.core.hashMap(rt.symbol(null,'tag'),() => {while(true) {}})), '#tag 1'); }
       catch (_) {} return 42;
     }"#).unwrap_err();
-    assert!(error.0.contains("budget"), "{error}");
+    assert!(error.0.contains("deadline exceeded"), "{error}");
     assert!(e.evaluate_js("42").is_err());
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let stream = e

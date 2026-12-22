@@ -1,5 +1,10 @@
 # Development workflow design
 
+The development workflow uses a V8 macro isolate to compile forms for the
+embedded session or a connected browser or Node runtime. Embedded sessions
+execute those forms in a separate V8 isolate. For current command-line options
+and the embedding API, see the evaluation reference. [Evaluation](evaluation.md)
+
 Give light-cljs the edit-save-reload loop and the connected REPL that
 ClojureScript developers expect from shadow-cljs and figwheel: a watch
 command that recompiles a changed namespace in milliseconds and replaces its
@@ -8,19 +13,19 @@ and a REPL whose forms evaluate in that same application, from the terminal
 and from an editor. No bundler, no JVM, no new crate dependency.
 
 The design builds on two things the project already has. The embedded
-session (`--repl`, `--eval`, `EvalSession`) compiles one form at a time
+session (`repl`, `-e`/`-m`/`FILE`, `EvalSession`) compiles one form at a time
 against a retained program and stores every definition in a registry that
 later code reads at each use, which is exactly the storage model reloading
 needs. And the compiler is fast enough that a watch loop can start by
 recompiling whole namespaces rather than caching anything. What is missing
 is packaging (compiled applications seal their definitions inside one
-closure), a transport (the session evaluates synchronously inside QuickJS),
+closure), a transport (the embedded session evaluates synchronously),
 and the policy layer (what to reload after a change, and when to run
 lifecycle hooks).
 
 The plan is incremental: Phase 0 produces a reloadable build that can be
 exercised by hand and from Node, Phase 1 separates the incremental compiler
-from the QuickJS heap, Phase 2 adds the watch loop, Phase 3 the server,
+from the application heap, Phase 2 adds the watch loop, Phase 3 the server,
 client and reload policy, and Phase 4 the connected REPL and the editor
 protocol. Each phase has a measurable exit criterion.
 
@@ -29,14 +34,14 @@ protocol. Each phase has a measurable exit criterion.
 A developer runs
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630
 ```
 
 opens `http://localhost:9630/`, edits `src/app/view.cljs`, saves, and sees
 the page update with its application state intact. In another terminal,
 
 ```sh
-light-cljs --repl --connect localhost:9630
+light-cljs cljs-repl --connect localhost:9630
 app.main=> (swap! state assoc :count 0)
 ```
 
@@ -132,13 +137,13 @@ Citations are into `research/shadow-cljs/src/main/shadow/`.
   covered by the SCI reference rows (`tests/fixtures/sci-outcomes.tsv:2030`,
   `:2428-2429`, `:2460`). No Rust test exercises `:reload` itself; the
   fixture rows that did are retired or marked as gaps (`:1463-1487`).
-- **The session is bound to the QuickJS heap.** `EvalSession`
+- **The embedded session owns its application heap.** `EvalSession`
   (`src/eval_session.rs:197`) evaluates each unit synchronously
   (`evaluate`, `:450`), keeps the current namespace in sync through a JS
   function (`namespace_update`, `:198`), returns value handles, and serves
   runtime `require`, `load-file` and `eval` by calling back into the
-  compiler during execution (`callback_source`, `:964`). Nothing in the
-  crate speaks to another process: the only dependency is `rquickjs`.
+  compiler during execution (`callback_source`, `:964`). These callbacks run
+  in the same process as the compiler.
 - **The session's `ns` is narrower than the compiler's.** `directive_inner`
   (`src/eval_compiler.rs:584`) accepts `:require` with `:as` and `:refer`
   and `:refer-clojure :exclude`; other clauses are rejected (`:665`, `:716`).
@@ -172,7 +177,7 @@ code-splitting.md:
 15. **The compiler produces actions; runtimes interpret them.** Compiling a
     form or a file yields a list of actions (invoke this unit, load these
     units, the current namespace is now X, these warnings, this error).
-    QuickJS, a browser tab and a Node process are interchangeable
+    An embedded V8 session, a browser tab and a Node process are
     interpreters. The compiler never waits on a runtime.
 16. **Recompile, do not cache.** A watch step recompiles the changed
     namespace's forms against the retained program. There is no on-disk
@@ -187,19 +192,19 @@ code-splitting.md:
     server-sent events, and replies are plain POSTs. A WebSocket or a
     watcher crate is a decision to take later with a reason, not a default.
 19. **Warn in dev, refuse in builds.** Dev compilation uses warning mode so
-    the order in which files are saved never blocks a reload; `--compile`
+    the order in which files are saved never blocks a reload; `compile`
     keeps its strict contract.
 
 ## The model
 
 ### The dev build
 
-`--compile --entry NS --source-root DIR --out-dir DIR --reloadable` writes a
+`compile --entry NS --source-paths DIR --out-dir DIR` writes a
 directory instead of one expression:
 
 ```text
 dev/
-  runtime.js        the whole runtime, once: globalThis.__lightRuntime = (factory)();
+  runtime.js        the whole runtime, once: globalThis.__lightRuntime$KEY = (factory)();
   client.js         the dev client (Phase 3; a stub that only defined `define` before)
   app.main.js       one unit per namespace, in dependency order
   app.view.js
@@ -211,20 +216,29 @@ dev/
 A unit file is the interactive unit wrapped in a registration call:
 
 ```js
-globalThis.__lightDev.define("app.view", ["app.macros", "app.state"],
-  (__lightInteractiveRuntime) => { globalThis.__lightApplicationRoots ??= Object.create(null); /* forms */ return value; });
+globalThis.__lightDev$KEY.define("app.view", ["app.macros", "app.state"],
+  ((__lightInteractiveRuntime) => { globalThis.__lightApplicationRoots$KEY ??= Object.create(null); /* forms */ return value; }));
 //# sourceMappingURL=app.view.js.map
 ```
 
+`KEY` is the build's runtime key, derived from the runtime and the build's
+identity (docs/value-layout.md, section 1; one per build since
+light-cljs-1045), so two dev builds on one page keep apart; the session
+keeps it for every unit it writes for the page.
+
 The requires are the namespace's source requires; `cljs.core` is the
 runtime, which every unit reads. `define` records the unit by namespace and
-runs it against `globalThis.__lightRuntime` immediately, keeping its value.
+runs it against `globalThis.__lightRuntime$KEY` immediately.
 The same text serves the first load (as a script file) and every reload
 (evaluated by the client with a `sourceURL`), so there is one unit writer.
-`index.js` is a few lines that insert script elements in manifest order and
-resolve a promise of the entry namespace's value when the last has run; in
-Node it requires the files in that order, and the test driver runs them
-itself. The manifest also lists the `^:dev/before-load` and
+`index.js` is a few lines that insert script elements in manifest order, all
+at once with `async = false` so the browser fetches them in parallel and runs
+them in that order, call the configured `:init-fn` once and resolve a
+readiness promise with `undefined` (after a file throws or fails to load, `define` skips the
+later units and the promise rejects once all have settled); in
+Node it requires the files in that order. Reload replaces units and runs
+hooks without replaying the loader. The optional `index.mjs` exposes the
+configured JavaScript bindings and refreshes them on reload. The manifest also lists the `^:dev/before-load` and
 `^:dev/after-load` functions (and their `-async` variants) in definition
 order, which a client needs for the hook protocol. The format is in
 [Dev builds](compiler.md#dev-builds).
@@ -243,7 +257,7 @@ the session's units in order sees every namespace as the session knows it;
 a unit that a watch step rewrites registers its namespace once, with the
 definitions of all its forms, as the build's unit does (light-cljs-301).
 
-Definitions live in `globalThis.__lightApplicationRoots` keyed by
+Definitions live in `globalThis.__lightApplicationRoots$KEY` keyed by
 `"ns/name"`. This is the session's registry today; keeping it means the
 session's tests cover the dev build's storage. Nested namespace objects
 were considered and rejected (see "Settled questions").
@@ -262,12 +276,10 @@ and return actions:
 | `Warnings` | located warnings | Analysis warnings for the input. |
 | `Error` | located diagnostic | The input did not compile; nothing was emitted for it. |
 
-`EvalSession` becomes one interpreter: it evaluates `Invoke` and `Load`
-units in its QuickJS heap, applies `Namespace` to `*ns*`, and keeps its
-public API, value handles and `*1`/`*2`/`*3`/`*e` exactly as today. The
-runtime callbacks for `require` and `load-file` inside QuickJS keep working
-through the same `DevSession` because the heap is in-process; a browser
-runtime does not get runtime `eval` or `load-file` (see the contract).
+`EvalSession` interprets `Invoke` and `Load` in its V8 application heap and
+applies `Namespace` to `*ns*`. It owns value handles and `*1`/`*2`/`*3`/`*e`.
+In-process callbacks for `require` and `load-file` go through the same
+`DevSession`, which compiles with its own V8 macro isolate.
 
 As built (light-cljs-283; the API is in
 [evaluation.md](evaluation.md#actions)), a unit is one top-level form:
@@ -289,9 +301,12 @@ another process never makes the compiler wait.
 
 ### The watch loop
 
-`--watch` holds the `DevSession` after the initial dev build and polls the
+`watch` holds the `DevSession` after the initial dev build and polls the
 source roots' files (the manifest's file-per-namespace map plus a directory
-scan for new files) for modification time changes. Debounced by one poll
+scan for new files) for modification time changes. Each poll stamps every
+file, but lists a directory again only when its own stamp changed since a
+listing taken more than two seconds after its last change, so new and
+removed files are still found at the next poll. Debounced by one poll
 interval, a change to `src/app/view.cljs`:
 
 1. Reads the file, reads its forms, and compiles them in order against the
@@ -303,10 +318,51 @@ interval, a change to `src/app/view.cljs`:
 3. Computes the reload set (below) and pushes a `Load` action to connected
    runtimes, or just writes the files when there is no server.
 
-A change to the `ns` form (a new require) is a change like any other: the
+A two-file namespace (`.cljc` compile-time half plus `.lcljs` or `.cljs`
+runtime half; `examples/dev-two-file`) is still one unit (`NAMESPACE.js`
+and `NAMESPACE.js.map`), and both halves are tracked together
+(light-cljs-1190):
+
+- Editing either half recompiles the namespace once (including when both
+  halves are saved in the same poll) and reloads it and its reload set; an
+  edit to the compile-time half that changes a macro recompiles its
+  consumers in topological order, as a single-file macro edit does.
+- Adding a `.cljc` half beside a runtime half, adding or removing a `.lcljs`
+  beside a `.cljs`, removing the `.cljc` half (dropping any macros it
+  declared), or removing the runtime half so `.cljc` becomes the whole
+  namespace takes effect on the next poll without restarting `watch`; edits
+  to a `.cljs` shadowed by `.lcljs` are ignored.
+- The unit's source map lists both halves in `"sources"` and maps generated
+  positions from each half to its own file and line (including in Node
+  `--enable-source-maps` and REPL error stacks). The dev server serves
+  `.lcljs` and `.cljc` sources as `text/plain; charset=utf-8`.
+- Warnings, compile errors, overlays, Var `:file` metadata, and `cljs.test`
+  reports name the half the form came from.
+- `^:dev/before-load`, `^:dev/after-load`, and `defonce` work in either
+  half; a hook in the compile-time half is registered once and runs once
+  per reload.
+- In the connected REPL and nREPL, `(in-ns 'foo)` sees definitions, macros,
+  and merged `ns` aliases/refers from both halves (both uncached and warm-
+  cached startup); `require` / `:reload` loads both halves; `load-file` of
+  one half loads that file only into the namespace its `ns` form names.
+
+A change to the `ns` form (a new require, in either half of a two-file
+namespace) is a change like any other: the
 directive loads the new dependency through the source provider, which
 appends its unit to the manifest ahead of the requiring namespace. A new
 file is picked up when a namespace requires it, as in the session.
+
+Test builds (`:node-test`, `:browser-test`; [build-configuration.md,
+"Test builds"](build-configuration.md#test-builds)) use this loop
+unchanged, with two additions (light-cljs-1164). A step that sees a source
+change discovers the build's test namespaces again (`.lcljs`, `.cljs`, and
+`.cljc`, deduplicated for two-file test namespaces) and rewrites its
+generated runner when they changed, so the next poll recompiles the runner
+and loads a new test namespace. A `:node-test` build with `:autorun true`
+runs `node <out>/index.js` after the startup build and after each step that
+compiled something, without stopping the watch when the tests fail. A
+`:browser-test` runner reruns its tests from its own `^:dev/after-load`
+function, so the client's hook protocol reruns them after every reload.
 
 ### The reload set
 
@@ -340,7 +396,7 @@ resolved at run time through the registry. A failing unit stops the load,
 reports the error with its location, and leaves later units unloaded.
 
 As built (light-cljs-287; the load is in [Serve](evaluation.md#serve)): a
-`--watch` step computes the set from what it wrote (the changed namespaces,
+`watch` step computes the set from what it wrote (the changed namespaces,
 the requirers of a changed macro namespace, which it recompiled, and the
 namespaces a changed `ns` form loaded), in the manifest's load order, which
 puts each namespace after those it requires. `^:dev/once` and `^:dev/always`
@@ -348,9 +404,17 @@ are read from the metadata of each namespace's last `ns` form in the
 session's macro host, and the hooks from the retained program after the
 build and after each step that succeeds (`DevSession::hooks`,
 `dev_build::program_hooks`), ordered by namespace in load order, then by
-definition. A redefinition replaces a global's metadata, so a definition
-that loses its flag stops being a hook; one deleted from the source keeps
-its last metadata and stays a hook, as it stays defined. A `^:dev/once`
+definition. A watch or REPL `:reload` / `:reload-all` removes a namespace's
+deleted macros and file-defined Vars (for one-file and two-file namespaces
+alike, across both halves): a redefinition replaces a global's metadata, so a
+definition that loses its flag stops being a hook, and one deleted from the
+source is unbound from the retained program, compile-time catalog, and running
+application registry (emitting `undeclared-var` on recompile, failing existing
+callers the same way an undefined Var fails on a fresh start, and dropping its
+hook). Vars defined only at the REPL (not in a source file) are kept across
+reloads; a file-defined Var that was later redefined at the REPL is still
+tracked as file-defined and is removed if the source file deletes it. A
+`^:dev/once`
 namespace loads once: with the build, or with the step that adds it to the
 build; after that a step rewrites its unit (a page loaded later runs it) and
 loads nothing of it, and under `--reload-dependents` it passes no change on
@@ -416,7 +480,7 @@ order:
   again, so the consumers it gains compile in the same step.
 
 A disk bypass does not invalidate memory: `^:light-cljs/no-cache` and
-`--watch --cache-blocker NS` (repeatable, given to the policy evaluator and
+`watch --cache-blocker NS` (repeatable, given to the policy evaluator and
 to the startup build's cache) only keep a namespace out of the persistent
 cache, so they add nothing to a step. Runtime-only requirers are reloaded, not recompiled, only with
 `--reload-dependents`, as before.
@@ -457,7 +521,9 @@ client runs in a page and in Node, where the test driver connects it.
 
 ### The connected REPL
 
-`--repl --connect HOST:PORT` is a thin client: it reads forms as today,
+`light-cljs cljs-repl [ID] --connect HOST:PORT` (and `light-cljs cljs-repl ID`,
+which reads the port from `<:cache-root>/http.port`) is a thin client: it reads
+forms as today,
 posts their text to the server, and prints what comes back. The server
 compiles with its `DevSession`, so REPL definitions and watch recompiles
 share one program and one current namespace per connection. Printing
@@ -511,19 +577,21 @@ finishes the form it was sent. A `load-file` evaluates the file's text as
 
 As built (light-cljs-407; [build-configuration.md](build-configuration.md),
 "Several builds in one process"): a watch of several builds, `light-cljs
-watch app worker`, has one REPL for all of them. A session, of nREPL on
-either port or of `--repl --connect`, starts bound to the first build named;
+watch app worker`, has one REPL for all of them. An nREPL session on
+either port starts bound to the first build named, and `cljs-repl ID`
+(or `cljs-repl ID --connect HOST:PORT`, required when the watch runs several
+builds) starts bound to `:ID`;
 `(light.dev/repl :worker)`, as shadow-cljs's `(shadow.cljs.devtools.api/repl
 :worker)`, binds it to the worker: its forms, completions and lookups go to
 the worker's thread as `ReplRequest`s, its units to the worker's runtimes,
 and it starts again in the worker's entry namespace, on the most recently
 connected runtime, answering `[:selected :worker]`. Forms after the command
 in the same evaluation run in the worker. `light.dev/runtimes` lists every
-build's runtimes by ID, each with its `:build` (without one in a flag-only
-`--watch`, whose one build is unnamed); `light.dev/select!` chooses among the
+build's runtimes by ID, each with its `:build` (without one in a flag-defined
+`watch`, whose one build is unnamed); `light.dev/select!` chooses among the
 bound build's, and names the build of another's runtime in its error. An id
 the watch does not run is an error naming the ids it runs (`the watch runs
-no build :nope; its builds are :app, :worker`); in a flag-only `--watch`,
+no build :nope; its builds are :app, :worker`); in a flag-defined `watch`,
 `the watch runs no named builds: light.dev/repl switches between the builds
 of light-cljs watch ID ...`. The sessions are the server's, not a build's: a
 session belongs to the endpoint that opened it (nREPL and `/repl` the first
@@ -532,28 +600,23 @@ build it ran in goes when it closes.
 
 ### JavaScript packages in dev
 
-The compiler never resolves packages. A dev page provides them before
-`runtime.js` runs, for example from a vendor module the developer builds
-once with any tool:
+The compiler writes the build's package declarations into `packages.mjs`.
+Bindings import the package namespace so a connected REPL can use any
+export. A bare require imports a module for its side effects. In both
+cases the CLI leaves package resolution to the host or an external tool.
 
-```html
-<script type="module">
-  import * as react from "./vendor/react.js";
-  globalThis.lightCljsPackages = { react };
-</script>
-<script src="dev/index.js"></script>
-```
+With [`:bundler :esbuild`](cli.md#javascript-packages-and---esm), the browser
+loader waits for the vendor module before running the first namespace.
+Watch compares the generated imports after a successful compile. A changed
+entry triggers a new bundle and a page reload so all namespaces share the
+same package instances. A bundler error keeps the previous entry and
+bundle and appears in the overlay. Fix the import or install the package
+and save the source again to retry.
 
-Package references read the registry at each use, so replacing a package
-object is seen by code compiled earlier. The dev server serves whatever
-directories it is given; it does not look for `node_modules`.
-
-As built (light-cljs-286): a module script runs after the page's classic
-scripts, so the page above can run a unit before the packages are set. The
-documented page ([JavaScript packages in
-dev](evaluation.md#javascript-packages-in-dev)) adds `index.js` from the
-module once they are, which headless Chrome ran with a stub package read by
-a top-level `def`.
+A [custom page](evaluation.md#javascript-packages-in-dev) can supply the
+registry itself. Package references read it at each use, so replacing a
+package object is visible to code compiled earlier. The dev server serves
+the configured directories and does not resolve packages.
 
 ## Phases
 
@@ -572,8 +635,8 @@ by hand, with no watch loop and no server.
 - **Loader.** Return the require graph from `analyze_namespace_entry_with_provider`
   (`namespace_requires` by source index, which code-splitting Phase 1 also
   wants) and which namespaces declare macros.
-- **CLI.** `--reloadable --out-dir DIR` after `--compile --entry`.
-- **Example.** `examples/dev`: `app.state` (a `defonce` atom), `app.macros`
+- **CLI.** `compile --entry ... --out-dir DIR`.
+- **Example.** `cd examples/dev && light-cljs watch app` starts `app.main/start` once. The example contains `app.state` (a `defonce` atom), `app.macros`
   (a macro and a helper), `app.view` (a record, a protocol extended to it,
   a function using the macro, a function that renders state to a string
   through `console.log`), `app.main` (`^:dev/after-load` and
@@ -627,7 +690,7 @@ CLI's `--repl` and `--eval` rebuilt on it, and the session gaps closed.
   `--repl --warnings` and `--eval --warnings` expose it; warnings are an
   action, printed to stderr by the CLI.
 - **Source maps.** Every `Invoke` and `Load` unit carries a source map;
-  the QuickJS session ignores it.
+  the embedded session ignores it.
 - **Tests.** `tests/evaluation/dev_session.rs`: action sequences for a
   form, a `require`, a `require :reload` whose source changed between
   loads, a `load-file`, an `ns` with every clause, and a failing form after
@@ -644,7 +707,7 @@ loaded/loading sets; `EvalSession` and its runtime `load-file` callback are
 interpreters of the actions, and the two copies of the loading code they
 had are one. `tests/evaluation/dev_session.rs` covers a form, a `require`,
 a `require :reload` whose source changed, a `load-file` and a failing form
-after a successful one by applying the units in a fresh QuickJS heap, a
+after a successful one by applying the units in a fresh embedded session, a
 unit that throws while a namespace loads (in the session and through the
 runtime `load-file`), and a standalone `DevSession` idle past its deadline;
 and it applies the actions of a `require` of an edited `app.view`, compiled
@@ -666,7 +729,8 @@ match (`portable`). A `DevSession` is in warning mode by default
 (`set_warning_mode`); an `EvalSession` takes `EvalOptions::warning_mode` and
 hands warnings to `EvalOptions::warnings`, and `--repl --warnings` and
 `--eval --warnings` print them to stderr. Every unit carries a source map
-(`emit_js_mode`'s mapped path), which the QuickJS session ignores; loading a
+(`emit_js_mode`'s mapped path), which the embedded session ignores. At the
+time of the change, loading a
 500-definition namespace through `--eval` took the same time with and without
 the maps (5.5 s and 5.7 s, debug build). `tests/evaluation/dev_session.rs`
 adds an `ns` with every clause (its units print what `--compile` output of
@@ -754,15 +818,20 @@ unit on disk in under 20 ms after the poll detects it, measured in the test
 and recorded in the Goal table.
 
 Status (light-cljs-285, October 15, 2026): done. `--watch --entry NS
---source-root DIR --out-dir DIR [--poll-ms N]` ([Watch](evaluation.md#watch))
+--source-paths DIR --out-dir DIR [--poll-ms N]` ([Watch](evaluation.md#watch))
 writes the dev build, then a `DevSession` loads the same program through the
 source roots (a `require` of the entry: startup compiles twice, 279-290 ms for
 the example with the release CLI), and the poll compares the modification
-time and size of every `.cljs` and `.cljc` file under the roots, so a new file
-is seen too. A step compiles each changed namespace of the build in load
-order with `DevSession::load_namespace_file`, from its source as the provider
-finds it then, read from the first form in the namespace as `--compile`
-reads it; the units of each namespace whose forms
+time and size of every `.lcljs`, `.cljs` and `.cljc` file under the roots, so a
+new file is seen too. A step compiles each changed namespace of the build in
+load order with `DevSession::load_namespace_file`, from its source as the
+provider finds it then (adding a `.lcljs` file beside an existing `.cljs`
+switches the namespace to it, adding or removing a `.cljc` compile-time half
+beside a runtime half pairs or unpairs it, and deleting a file when a
+lower-precedence source such as `.cljs` or `.cljc` remains recompiles from
+that remaining source rather than keeping the old unit), read from the first
+form in the namespace as
+`--compile` reads it; the units of each namespace whose forms
 ran, and of each namespace the step loaded, are put together by
 `dev_build::namespace_unit` (the build's `define` call around a function that
 registers the namespace, makes it current, then runs each form's statements
@@ -1006,7 +1075,7 @@ form, `(app.view/explode)` added by a save to `src/app/view.cljs:25:10`, a
 ## Dev-mode contract
 
 The deliberate differences between a dev build (and the session) and a
-`--compile` build of the same program:
+`compile` build of the same program:
 
 - Definitions are registry properties read at each use, so a redefinition
   is seen by every caller the next time it runs; functions saved in data
@@ -1014,11 +1083,17 @@ The deliberate differences between a dev build (and the session) and a
   `with-redefs` are unchanged.
 - Reloading a namespace re-runs all of its top-level forms. `def` values
   are reinitialized, `defonce` values are kept (nil and false included),
-  top-level effects run again. A definition removed from the source stays
-  defined until the page is reloaded, as upstream; a removed hook function
-  stays a hook too (shadow-cljs, which forgets a namespace's definitions
-  before it recompiles it, drops it), while one whose definition loses its
-  `^:dev/...` flag stops being one.
+  top-level effects run again. A file-defined Var removed from the source
+  (in either half of a two-file namespace) is unbound on watch or REPL
+  `:reload` / `:reload-all` from both the compiler and the running registry,
+  so callers fail as on a fresh start, `undeclared-var` warnings return, and
+  a removed hook function stops being one (as does one whose definition loses
+  its `^:dev/...` flag). Vars defined only at the REPL are kept across
+  reloads, whereas a file-defined Var redefined at the REPL is still removed
+  when the source file deletes it. If a reloaded file compiles cleanly but
+  throws at run time on a connected page (under `watch` or a page REPL
+  `:reload`), the compiler has already committed the file while the page ran
+  only the forms before the throw.
 - Redefining a record or type creates a new constructor; old instances
   keep their methods and saved factories follow the new Var. Redefining a
   protocol keeps existing extensions usable. `defmulti` keeps its existing
@@ -1035,10 +1110,13 @@ The deliberate differences between a dev build (and the session) and a
   later.
 - Analysis uses warning mode: undeclared Vars and arity conflicts are
   warnings, and the code runs as upstream's would.
+- A watch step has no deadline and no limit on macro expansions or the forms
+  they generate, only the macro memory limit. A step that never ends holds
+  the watch until you stop it.
 - Reflection is always available: namespaces register themselves as below
   `advanced`.
-- Runtime `eval` and `load-file` work only where the compiler is in
-  process (QuickJS); in a browser or Node runtime they throw with a message
+- Runtime `eval` and `load-file` work in the embedded V8 session, where the
+  compiler is in process. In a browser or Node runtime they throw with a message
   naming the REPL as the alternative. `read-string` works everywhere.
 - Output is never terse or sliced; dev builds are larger and slower than
   `prepare`, and the runtime is served as one file.
@@ -1058,7 +1136,7 @@ The deliberate differences between a dev build (and the session) and a
   so all three paths agree (light-cljs-287: tests/support/reload_fixtures.rs;
   the server test applies the step's rewritten units with the driver too,
   which is the watch path).
-- Subprocess tests for `--watch`, `--serve` and `--repl --connect` with
+- Subprocess tests for `watch`, `--serve` and `cljs-repl --connect` with
   Node runtimes and clients, no browser; browser checks by hand on the
   example before closing a phase, recorded in the pellet.
 - Timing rows of the Goal table measured in the subprocess tests and
@@ -1073,7 +1151,7 @@ Decided on 2026-10-15, before any phase started. A pellet does not reopen
 these; a finding that contradicts one goes under "Open questions".
 
 - **Flag names.** Mode flags consistent with the existing CLI:
-  `--reloadable` and `--out-dir` on `--compile --entry`, `--watch`,
+  `--out-dir` on `compile --entry`, `watch`,
   `--serve PORT` with `--serve-host`, `--reload-dependents`, `--repl
   --connect HOST:PORT` and `--nrepl PORT`. No `dev` subcommand and no
   configuration file; flags are the only configuration until a second
@@ -1114,7 +1192,7 @@ these; a finding that contradicts one goes under "Open questions".
   and session loading only, by Phase 4 of the cache design
   ([compiler-cache.md](compiler-cache.md)). A watch step still recompiles
   against the retained program; the cache does not replace retained
-  in-memory state. As built (light-cljs-327): `--watch --cache-dir DIR`
+  in-memory state. As built (light-cljs-327): `watch --cache-dir DIR`
   compiles its startup build once, in the session's engine, with the cache,
   and the session starts from that build (`DevSession::compile_entry`);
   steps neither read nor write the cache. Since light-cljs-328 the cache is

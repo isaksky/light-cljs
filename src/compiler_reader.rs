@@ -3,20 +3,21 @@ use crate::{AnalysisError, AnalysisErrorKind, CollectionKind, NodeId, NodeKind, 
 
 /// Whether a reader conditional's branch with this feature keyword is the
 /// one [`select_cljs`] reads, when no earlier branch was.
+///
+/// `:lcljs` is light-cljs's own feature, beside ClojureScript's `:cljs`, as
+/// babashka reads `:bb` beside `:clj`: the first branch in source order whose
+/// feature is one of these is read, so a `:lcljs` branch must precede the
+/// `:cljs` branch it replaces.
 pub(crate) fn selects(feature: &str) -> bool {
-    matches!(feature, ":cljs" | ":default")
+    matches!(feature, ":lcljs" | ":cljs" | ":default")
 }
 
-/// The form of the branch [`select_cljs`] reads from the reader
-/// conditional whose branch list is `branches`, if any.
-#[cfg(feature = "bbp-macros")]
-pub(crate) fn selected_branch(source: &str, tree: &SyntaxTree, branches: NodeId) -> Option<NodeId> {
-    let NodeKind::Collection { children, .. } = &tree.nodes[branches.0].kind else {
-        return None;
-    };
-    (children.as_chunks::<2>().0.iter())
-        .find(|pair| selects(&source[tree.nodes[pair[0].0].span.clone()]))
-        .map(|pair| pair[1])
+/// A reader warning collected while selecting `.lcljs`/`.cljc` reader conditionals.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReaderWarning {
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
+    pub(crate) span: std::ops::Range<usize>,
 }
 
 pub(crate) fn select_cljs(
@@ -24,12 +25,23 @@ pub(crate) fn select_cljs(
     tree: &mut SyntaxTree,
     discards: &mut Vec<NodeId>,
 ) -> Result<(), AnalysisError> {
+    select_cljs_with_warnings(source, tree, discards, None)
+}
+
+pub(crate) fn select_cljs_with_warnings(
+    source: &str,
+    tree: &mut SyntaxTree,
+    discards: &mut Vec<NodeId>,
+    warnings: Option<&mut Vec<ReaderWarning>>,
+) -> Result<(), AnalysisError> {
     struct Selection<'a> {
         source: &'a str,
         tree: &'a mut SyntaxTree,
         suppressed: Vec<std::ops::Range<usize>>,
         discards: std::collections::VecDeque<NodeId>,
         selected_discards: Vec<NodeId>,
+        discard_depth: usize,
+        warnings: Option<&'a mut Vec<ReaderWarning>>,
     }
     impl Selection<'_> {
         fn error(&self, id: NodeId, message: &'static str) -> AnalysisError {
@@ -56,8 +68,13 @@ pub(crate) fn select_cljs(
                 let NodeKind::Discard { form } = self.tree.nodes[id.0].kind else {
                     unreachable!("parser retains discard prefix frames")
                 };
-                let selected = self.one(form, input, collection)?;
-                self.selected_discards.push(selected);
+                self.discard_depth += 1;
+                let selected = self.one(form, input, collection);
+                self.discard_depth -= 1;
+                let selected = selected?;
+                self.tree.nodes[id.0].span.end = self.tree.nodes[selected.0].span.end;
+                self.tree.nodes[id.0].kind = NodeKind::Discard { form: selected };
+                self.selected_discards.push(id);
             }
             Ok(())
         }
@@ -125,23 +142,55 @@ pub(crate) fn select_cljs(
                     else {
                         unreachable!()
                     };
-                    let mut selected = None;
+                    let mut selected: Option<(&str, NodeId)> = None;
                     for pair in children.as_chunks::<2>().0.iter() {
+                        let is_keyword = matches!(
+                            self.tree.nodes[pair[0].0].kind,
+                            NodeKind::Keyword {
+                                auto_resolve: false
+                            }
+                        );
                         let feature = &self.source[self.tree.nodes[pair[0].0].span.clone()];
-                        if selected.is_none() && selects(feature) {
-                            selected = Some(pair[1]);
+                        if selected.is_none() && is_keyword && selects(feature) {
+                            selected = Some((feature, pair[1]));
                         } else {
-                            // A branch's leading discards are read under the
+                            if let Some((earlier, _)) = selected
+                                && is_keyword
+                                && feature == ":lcljs"
+                                && self.discard_depth == 0
+                                && let Some(warnings) = self.warnings.as_deref_mut()
+                            {
+                                let message = if earlier == ":lcljs" {
+                                    ":lcljs reader conditional branch after :lcljs is never read"
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        ":lcljs reader conditional branch after {earlier} is never read; place :lcljs before {earlier}"
+                                    )
+                                };
+                                warnings.push(ReaderWarning {
+                                    kind: "unreachable-reader-branch",
+                                    message,
+                                    span: self.tree.nodes[pair[0].0].span.clone(),
+                                });
+                            }
+                            // A branch's leading discards (and any discards inside
+                            // a skipped post-match feature form) are read under the
                             // same suppression as its retained value.
                             self.suppressed.push(
-                                self.tree.nodes[pair[0].0].span.end
+                                self.tree.nodes[pair[0].0].span.start
                                     ..self.tree.nodes[pair[1].0].span.end,
                             );
                         }
                     }
-                    let Some(selected) = selected else {
+                    let Some((_, selected)) = selected else {
                         return Ok(vec![]);
                     };
+                    // Everything after the selected branch value (including discards
+                    // between remaining pairs or before `)`) is read suppressed.
+                    self.suppressed.push(
+                        self.tree.nodes[selected.0].span.end..self.tree.nodes[branches.0].span.end,
+                    );
                     let selected = self.one(selected, &mut Default::default(), collection)?;
                     if !splicing {
                         return Ok(vec![selected]);
@@ -194,6 +243,11 @@ pub(crate) fn select_cljs(
                     namespace,
                     map: self.one(map, &mut Default::default(), collection)?,
                 },
+                NodeKind::ReadEval { form } => {
+                    let form = self.one(form, input, collection)?;
+                    self.tree.nodes[id.0].span.end = self.tree.nodes[form.0].span.end;
+                    NodeKind::ReadEval { form }
+                }
                 kind => kind,
             };
             self.tree.nodes[id.0].kind = kind;
@@ -201,6 +255,7 @@ pub(crate) fn select_cljs(
         }
     }
     let roots = tree.roots.clone();
+    let warnings_start = warnings.as_ref().map_or(0, |w| w.len());
     discards.sort_by_key(|id| tree.nodes[id.0].span.start);
     let mut selection = Selection {
         source,
@@ -208,8 +263,16 @@ pub(crate) fn select_cljs(
         suppressed: vec![],
         discards: discards.iter().copied().collect(),
         selected_discards: vec![],
+        discard_depth: 0,
+        warnings,
     };
     selection.tree.roots = selection.forms(&roots, false, source.len())?;
+    selection
+        .selected_discards
+        .sort_by_key(|id| selection.tree.nodes[id.0].span.start);
+    if let Some(warnings) = selection.warnings {
+        warnings[warnings_start..].sort_by_key(|w| w.span.start);
+    }
     *discards = selection.selected_discards;
     Ok(())
 }
@@ -286,6 +349,7 @@ struct Lowerer<'a> {
     splices: HashSet<FormId>,
     discarded: Vec<NodeId>,
     next_discard: usize,
+    discard_depth: usize,
     suppress_arguments: usize,
     anonymous: Option<Anonymous>,
     gensyms: HashMap<Name, Datum>,
@@ -295,10 +359,37 @@ struct Lowerer<'a> {
     spans: Vec<SourceSpan>,
 }
 impl Lowerer<'_> {
+    fn non_integral_ratio_text(&self, id: FormId) -> Option<&str> {
+        let bytes = self.spans[id.0].bytes();
+        let text = self.spans[id.0].text();
+        self.syntax.nodes().iter().find_map(|node| {
+            if node.span == bytes
+                && matches!(node.kind, NodeKind::Number(NumberKind::Ratio))
+                && crate::reader_literals::number_key(text, NumberKind::Ratio).is_none()
+            {
+                Some(text)
+            } else {
+                None
+            }
+        })
+    }
     fn reader_equal(&self, a: FormId, b: FormId) -> bool {
+        match (
+            self.non_integral_ratio_text(a),
+            self.non_integral_ratio_text(b),
+        ) {
+            (Some(a), Some(b)) => return crate::reader_literals::ratio_equal(a, b),
+            (Some(_), None) | (None, Some(_)) => return false,
+            (None, None) => {}
+        }
         // Source spelling carries reader numeric categories; Datum equality is
         // the canonical JS data model and may already equate distinct categories.
         let number = |id: FormId| {
+            if self.nodes[id.0].origin == Origin::ReadEval
+                && let DatumView::Integer(n) = self.values[id.0].inspect()
+            {
+                return Some((0, n.to_string()));
+            }
             self.syntax.nodes().iter().find_map(|node| {
                 if node.span == self.spans[id.0].bytes()
                     && let NodeKind::Number(kind) = node.kind
@@ -481,7 +572,12 @@ impl Lowerer<'_> {
             let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
             let step = 2;
             for i in (0..values.len()).step_by(step) {
-                let bucket = seen.entry(values[i].value_hash()).or_default();
+                let hash = if self.non_integral_ratio_text(children[i]).is_some() {
+                    0
+                } else {
+                    values[i].value_hash()
+                };
+                let bucket = seen.entry(hash).or_default();
                 if let Some(&first) = bucket
                     .iter()
                     .find(|&&j| self.reader_equal(children[i], children[j]))
@@ -539,8 +635,10 @@ impl Lowerer<'_> {
             // Discards are read/validated, but Edamame does not include discarded
             // argument placeholders in the surrounding shorthand's parameter set.
             let mark = self.nodes.len();
+            self.discard_depth += 1;
             input.pending.push_front(InputForm::Syntax(id));
             let result = self.required(input, depth, self.syntax.nodes()[id.0].span.clone());
+            self.discard_depth -= 1;
             result?;
             self.nodes.truncate(mark);
             self.values.truncate(mark);
@@ -701,8 +799,21 @@ impl Lowerer<'_> {
                 map,
             } => self.namespaced_map(*auto_resolve, namespace.clone(), *map, span, depth),
             NodeKind::Discard { form } => {
+                self.discard_depth += 1;
                 input.pending.push_front(InputForm::Syntax(*form));
-                self.required(input, depth + 1, span)
+                let result = self.required(input, depth + 1, span);
+                self.discard_depth -= 1;
+                result
+            }
+            NodeKind::ReadEval { form } => {
+                if self.discard_depth > 0 {
+                    input.pending.push_front(InputForm::Syntax(*form));
+                    self.required(input, depth + 1, span)
+                } else {
+                    let value = self.fold_read_eval(id, depth)?;
+                    self.discard_before(span.end, depth + 1)?;
+                    Ok(self.scalar(self.builder.integer(value), span, Origin::ReadEval))
+                }
             }
             NodeKind::Tagged { tag, form } => self.tagged(*tag, *form, span, depth, input),
             NodeKind::Argument { rest, index } => self.argument(*rest, *index, span),
@@ -714,6 +825,222 @@ impl Lowerer<'_> {
                 Err(self.error(LowerErrorKind::Unsupported(feature), span))
             }
         }
+    }
+    fn read_eval_error(&self, span: Range<usize>, reason: impl std::fmt::Display) -> ReadError {
+        ReadError {
+            message: format!("unsupported reader evaluation (#=): {reason}; {READ_EVAL_SUPPORTED}"),
+            span: self
+                .source
+                .span(span)
+                .unwrap_or_else(|| self.source.span(0..0).unwrap()),
+            related: None,
+        }
+    }
+    fn fold_read_eval(&self, id: NodeId, depth: usize) -> Result<i64, ReadError> {
+        let Some(node) = self.syntax.nodes().get(id.0) else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, 0..0));
+        };
+        let span = node.span.clone();
+        if depth >= 128 || self.source.text().get(span.clone()).is_none() {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        }
+        let NodeKind::ReadEval { form } = node.kind else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        };
+        let Some(form_node) = self.syntax.nodes().get(form.0) else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        };
+        let NodeKind::Collection {
+            kind: CollectionKind::List,
+            children,
+        } = &form_node.kind
+        else {
+            let text = self
+                .source
+                .text()
+                .get(form_node.span.clone())
+                .unwrap_or("form");
+            return Err(self.read_eval_error(span, format!("expected a list call, got `{text}`")));
+        };
+        let Some((&head, args)) = children.split_first() else {
+            return Err(self.read_eval_error(span, "empty list has no operator"));
+        };
+        let Some(head_node) = self.syntax.nodes().get(head.0) else {
+            return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+        };
+        if head_node.kind != NodeKind::Symbol {
+            return Err(self.read_eval_error(span, "call head must be a symbol"));
+        }
+        let head_text = self
+            .source
+            .text()
+            .get(head_node.span.clone())
+            .ok_or_else(|| self.error(LowerErrorKind::InvalidSyntax, span.clone()))?;
+        let op = match head_text {
+            "+" | "cljs.core/+" => ReadEvalOp::Add,
+            "-" | "cljs.core/-" => ReadEvalOp::Sub,
+            "*" | "cljs.core/*" => ReadEvalOp::Mul,
+            "inc" | "cljs.core/inc" => ReadEvalOp::Inc,
+            "dec" | "cljs.core/dec" => ReadEvalOp::Dec,
+            _ => {
+                return Err(
+                    self.read_eval_error(span, format!("operator `{head_text}` is not supported"))
+                );
+            }
+        };
+        match op {
+            ReadEvalOp::Add | ReadEvalOp::Mul => {}
+            ReadEvalOp::Sub if args.is_empty() => {
+                return Err(self.read_eval_error(
+                    span,
+                    format!("operator `{head_text}` requires at least 1 argument, got 0"),
+                ));
+            }
+            ReadEvalOp::Sub => {}
+            ReadEvalOp::Inc | ReadEvalOp::Dec if args.len() != 1 => {
+                return Err(self.read_eval_error(
+                    span,
+                    format!(
+                        "operator `{head_text}` requires exactly 1 argument, got {}",
+                        args.len()
+                    ),
+                ));
+            }
+            ReadEvalOp::Inc | ReadEvalOp::Dec => {}
+        }
+        let mut operands = Vec::with_capacity(args.len());
+        for &arg in args {
+            let Some(arg_node) = self.syntax.nodes().get(arg.0) else {
+                return Err(self.error(LowerErrorKind::InvalidSyntax, span));
+            };
+            let arg_text = self
+                .source
+                .text()
+                .get(arg_node.span.clone())
+                .ok_or_else(|| self.error(LowerErrorKind::InvalidSyntax, span.clone()))?;
+            let value = match arg_node.kind {
+                NodeKind::Number(NumberKind::Integer) => integer(arg_text)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .and_then(check_safe_integer)
+                    .ok_or_else(|| {
+                        self.read_eval_error(
+                            span.clone(),
+                            format!(
+                                "integer literal `{arg_text}` is outside the safe integer range [{READ_EVAL_MIN_SAFE_INTEGER}, {READ_EVAL_MAX_SAFE_INTEGER}]"
+                            ),
+                        )
+                    })?,
+                NodeKind::ReadEval { .. } => self.fold_read_eval(arg, depth + 2)?,
+                NodeKind::Number(NumberKind::Float) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!(
+                            "floating-point literal `{arg_text}` is not a safe integer literal"
+                        ),
+                    ));
+                }
+                NodeKind::Number(NumberKind::Decimal) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("decimal literal `{arg_text}` is not a safe integer literal"),
+                    ));
+                }
+                NodeKind::Number(NumberKind::BigInteger) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("big-integer literal `{arg_text}` is not a safe integer literal"),
+                    ));
+                }
+                NodeKind::Number(NumberKind::Ratio) => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("ratio literal `{arg_text}` is not a safe integer literal"),
+                    ));
+                }
+                NodeKind::Collection {
+                    kind: CollectionKind::List,
+                    ..
+                } => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!(
+                            "nested call `{arg_text}` is not a safe integer literal or #= form"
+                        ),
+                    ));
+                }
+                NodeKind::Tagged { .. } => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!(
+                            "tagged literal `{arg_text}` is not a safe integer literal or #= form"
+                        ),
+                    ));
+                }
+                _ => {
+                    return Err(self.read_eval_error(
+                        span,
+                        format!("argument `{arg_text}` is not a safe integer literal or #= form"),
+                    ));
+                }
+            };
+            operands.push(value);
+        }
+        let overflow = || {
+            self.read_eval_error(
+                span.clone(),
+                format!(
+                    "arithmetic overflow in `{head_text}` outside the safe integer range [{READ_EVAL_MIN_SAFE_INTEGER}, {READ_EVAL_MAX_SAFE_INTEGER}]"
+                ),
+            )
+        };
+        let result = match op {
+            ReadEvalOp::Add => {
+                let mut acc = 0i64;
+                for operand in operands {
+                    acc = acc
+                        .checked_add(operand)
+                        .and_then(check_safe_integer)
+                        .ok_or_else(overflow)?;
+                }
+                acc
+            }
+            ReadEvalOp::Mul => {
+                let mut acc = 1i64;
+                for operand in operands {
+                    acc = acc
+                        .checked_mul(operand)
+                        .and_then(check_safe_integer)
+                        .ok_or_else(overflow)?;
+                }
+                acc
+            }
+            ReadEvalOp::Sub => {
+                if operands.len() == 1 {
+                    operands[0]
+                        .checked_neg()
+                        .and_then(check_safe_integer)
+                        .ok_or_else(overflow)?
+                } else {
+                    let mut acc = operands[0];
+                    for &operand in &operands[1..] {
+                        acc = acc
+                            .checked_sub(operand)
+                            .and_then(check_safe_integer)
+                            .ok_or_else(overflow)?;
+                    }
+                    acc
+                }
+            }
+            ReadEvalOp::Inc => operands[0]
+                .checked_add(1)
+                .and_then(check_safe_integer)
+                .ok_or_else(overflow)?,
+            ReadEvalOp::Dec => operands[0]
+                .checked_sub(1)
+                .and_then(check_safe_integer)
+                .ok_or_else(overflow)?,
+        };
+        check_safe_integer(result).ok_or_else(overflow)
     }
     fn namespaced_map(
         &mut self,
@@ -820,7 +1147,7 @@ impl Lowerer<'_> {
             let location = self.source.span(span.clone()).unwrap();
             if let Some(value) =
                 reader(&tag, &self.values[data.0], &location).map_err(|message| ReadError {
-                    message,
+                    message: format!("while reading #{tag_text}: {message}"),
                     span: location.clone(),
                     related: None,
                 })?
@@ -1158,10 +1485,42 @@ impl Lowerer<'_> {
         }
         Ok(result)
     }
+    fn discarded_ratio(&self, n: &str, d: &str) -> Datum {
+        fn gcd(mut a: u128, mut b: u128) -> u128 {
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            a
+        }
+        if let (Ok(num), Ok(den)) = (n.parse::<i128>(), d.parse::<i128>())
+            && den > 0
+        {
+            let g = gcd(num.unsigned_abs(), den as u128) as i128;
+            if let (Ok(numerator), Ok(denominator)) =
+                (i64::try_from(num / g), i64::try_from(den / g))
+            {
+                return self.builder.ratio(numerator, denominator);
+            }
+        }
+        self.builder.double(crate::reader_literals::ratio_f64(n, d))
+    }
     fn number(&self, text: &str, kind: NumberKind, span: Range<usize>) -> Result<Datum, ReadError> {
-        let overflow = || self.error(LowerErrorKind::NumericOverflow, span.clone());
+        let invalid_number = |message: String| ReadError {
+            message,
+            span: self
+                .source
+                .span(span.clone())
+                .unwrap_or_else(|| self.source.span(0..0).unwrap()),
+            related: None,
+        };
         if kind == NumberKind::Ratio {
-            let (n, d) = text.split_once('/').ok_or_else(overflow)?;
+            let (n, d) = text.split_once('/').ok_or_else(|| {
+                invalid_number(format!(
+                    "non-integral ratio literal {text} is not a valid ClojureScript constant"
+                ))
+            })?;
             if let Some(exact) = crate::reader_literals::integral_ratio_text(n, d) {
                 return Ok(if let Ok(n) = exact.parse::<i64>() {
                     self.builder.integer(n)
@@ -1174,39 +1533,44 @@ impl Lowerer<'_> {
                     )
                 });
             }
+            if self.discard_depth > 0 {
+                return Ok(self.discarded_ratio(n, d));
+            }
+            return Err(invalid_number(format!(
+                "non-integral ratio literal {text} is not a valid ClojureScript constant"
+            )));
         }
-        if kind != NumberKind::Ratio {
-            if matches!(kind, NumberKind::Integer | NumberKind::BigInteger)
-                && let Some(n) = integer(if kind == NumberKind::BigInteger {
-                    text.strip_suffix('N').unwrap()
-                } else {
-                    text
-                })
-                .and_then(|n| i64::try_from(n).ok())
-            {
-                return Ok(self.builder.integer(n));
-            }
-            if matches!(kind, NumberKind::Integer | NumberKind::BigInteger) {
-                let text = if kind == NumberKind::BigInteger {
-                    text.strip_suffix('N').unwrap()
-                } else {
-                    text
-                };
-                let exact = crate::reader_literals::integer_key(text);
-                return Ok(self.builder.compiler_literal(
-                    crate::compiler_data::CompilerLiteralKind::BigInteger,
-                    &self
-                        .builder
-                        .string(exact.encode_utf16().collect::<Vec<_>>()),
-                ));
-            }
-            return crate::analyzer::number(text, kind)
-                .map(|v| self.builder.double(v))
-                .ok_or_else(overflow);
+        if matches!(kind, NumberKind::Integer | NumberKind::BigInteger)
+            && let Some(n) = integer(if kind == NumberKind::BigInteger {
+                text.strip_suffix('N').unwrap()
+            } else {
+                text
+            })
+            .and_then(|n| i64::try_from(n).ok())
+        {
+            return Ok(self.builder.integer(n));
+        }
+        if matches!(kind, NumberKind::Integer | NumberKind::BigInteger) {
+            let text = if kind == NumberKind::BigInteger {
+                text.strip_suffix('N').unwrap()
+            } else {
+                text
+            };
+            let exact = crate::reader_literals::integer_key(text);
+            return Ok(self.builder.compiler_literal(
+                crate::compiler_data::CompilerLiteralKind::BigInteger,
+                &self
+                    .builder
+                    .string(exact.encode_utf16().collect::<Vec<_>>()),
+            ));
         }
         crate::analyzer::number(text, kind)
             .map(|v| self.builder.double(v))
-            .ok_or_else(overflow)
+            .ok_or_else(|| {
+                invalid_number(format!(
+                    "number literal {text} is not a valid ClojureScript constant"
+                ))
+            })
     }
 
     fn metadata(
@@ -1422,6 +1786,25 @@ impl Lowerer<'_> {
         Ok(self.scalar(value, span, Origin::AnonymousArgument))
     }
 }
+const READ_EVAL_MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
+const READ_EVAL_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const READ_EVAL_SUPPORTED: &str = "only +, -, *, inc and dec (unqualified or cljs.core-qualified) over safe integer literals and nested #= integer forms in [-9007199254740991, 9007199254740991] are supported; write the value as a literal or compute it in a macro or def";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadEvalOp {
+    Add,
+    Sub,
+    Mul,
+    Inc,
+    Dec,
+}
+
+fn check_safe_integer(value: i64) -> Option<i64> {
+    (READ_EVAL_MIN_SAFE_INTEGER..=READ_EVAL_MAX_SAFE_INTEGER)
+        .contains(&value)
+        .then_some(value)
+}
+
 fn name(text: &str) -> Name {
     if text == "/" {
         return Name::new(None, text);
@@ -1485,6 +1868,11 @@ pub struct NamespaceView {
     pub refers: HashMap<Name, Name>,
     pub excludes: HashSet<Name>,
     pub bindings: HashMap<Name, ResolvedBinding>,
+    /// Every macro of the compilation by its qualified name: a snapshot of
+    /// the macro host's table, shared with it and with other views
+    /// ([`crate::macro_host::MacroHost::register_macro_view`]). Its names
+    /// are all qualified; `bindings` holds the view's own local names.
+    pub(crate) macro_bindings: crate::layered::Layered<Name, ResolvedBinding>,
     pub declaration_frontier: usize,
     pub source: crate::compiler_data::SourceId,
     core_bindings: std::sync::Arc<HashMap<Name, ResolvedBinding>>,
@@ -1537,6 +1925,7 @@ impl NamespaceView {
             refers: HashMap::new(),
             excludes: HashSet::new(),
             bindings: HashMap::new(),
+            macro_bindings: Default::default(),
             core_bindings,
             declaration_frontier: 0,
             source: source.id(),
@@ -1544,10 +1933,15 @@ impl NamespaceView {
     }
     /// Inspect binding identity/kind without demanding a value or initializer.
     pub fn binding(&self, name: &Name) -> Option<&ResolvedBinding> {
+        self.own_binding(name)
+            .or_else(|| self.own_binding(&self.qualify(name)))
+            .or_else(|| self.core_bindings.get(&self.qualify(name)))
+    }
+    /// A binding the view was given: one of its own or a shared macro's.
+    fn own_binding(&self, name: &Name) -> Option<&ResolvedBinding> {
         self.bindings
             .get(name)
-            .or_else(|| self.bindings.get(&self.qualify(name)))
-            .or_else(|| self.core_bindings.get(&self.qualify(name)))
+            .or_else(|| self.macro_bindings.get(name))
     }
     pub fn qualify(&self, name: &Name) -> Name {
         self.qualify_with(name, None)
@@ -1556,7 +1950,7 @@ impl NamespaceView {
         if let Some(resolved) = bindings.and_then(|lookup| lookup(name)) {
             return resolved;
         }
-        if let Some(binding) = self.bindings.get(name) {
+        if let Some(binding) = self.own_binding(name) {
             return binding.name.clone();
         }
         if let Some(resolved) = self.refers.get(name) {
@@ -1673,6 +2067,7 @@ pub(crate) fn lower_form_with_reader(
         splices: HashSet::new(),
         discarded,
         next_discard: 0,
+        discard_depth: 0,
         suppress_arguments: 0,
         anonymous: None,
         gensyms: HashMap::new(),

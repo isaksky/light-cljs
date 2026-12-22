@@ -6,6 +6,22 @@ fn run(source: &str) -> String {
     super::optimization::json_at_every_level(source)
 }
 
+/// A runtime type the program assigns a host type's name to still extends
+/// that host type by key (the Sol review of light-cljs-1058, whose entries
+/// name slots in place of keys only for a type nothing assigns).
+#[test]
+fn reassigned_core_constructor_keeps_native_dispatch() {
+    assert_eq!(
+        run(r#"
+      (defprotocol P (f [x]))
+      (set! cljs.core/PersistentVector "number")
+      (extend-type PersistentVector P (f [_] 42))
+      (array (apply f (list 1)) (f 2))
+    "#),
+        "[42,42]\n"
+    );
+}
+
 #[test]
 fn native_selectors_default_and_saved_dispatch() {
     assert_eq!(
@@ -74,6 +90,22 @@ fn builtin_class_extensions_and_nonmutating_specify() {
     );
 }
 
+/// `Var`'s prototype was the runtime's frozen base, so extending it threw
+/// "object is not extensible" (rewrite-clj's NodeCoerceable, light-cljs-973).
+#[test]
+fn var_extension_reaches_vars_made_before_and_after() {
+    assert_eq!(
+        run(r#"
+      (defprotocol P (f [x]))
+      (def a 1) (def b 2)
+      (let [old (var a)]
+        (extend-type Var P (f [v] (str "var " (.-sym v))))
+        (array (f old) (f (var b)) (instance? Var old) (satisfies? P (var b)) @(var b)))
+    "#),
+        "[\"var cljs.user/a\",\"var cljs.user/b\",true,true,2]\n"
+    );
+}
+
 #[test]
 fn native_extension_preserves_core_fast_paths_and_raw_protocol_dispatch() {
     assert_eq!(
@@ -89,7 +121,7 @@ fn native_extension_preserves_core_fast_paths_and_raw_protocol_dispatch() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

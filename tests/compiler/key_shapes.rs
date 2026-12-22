@@ -2,29 +2,32 @@
 //! "Constant collection literals", tier 4).
 //!
 //! At `Advanced` a map literal whose keys are distinct constants and whose
-//! values are not all constants reads its keys from a pooled shape,
-//! `const k3 = rt$mapShape([k0, k1, k2], [<hashes>]);`, and its site passes only
-//! the values, `rt$mapFromShape(k3, [k4, l3, l4])`: no key is looked up, compared
-//! or hashed per evaluation. Past 8 entries the shape also holds the hash trie
-//! `mapFromArray` builds (`rt$hashMapShape`, `rt$hashMapFromShape`). A set
+//! values are not all constants builds its array map of one new array of its
+//! constant keys and values in turn, which the map keeps,
+//! `rt$arrayMapOfLiteral([k0, k3, k1, l3, k2, l4])` (light-cljs-1080; before it a
+//! pooled `rt$mapShape` and `rt$mapFromShape(k3, [k4, l3, l4])`): no key is
+//! looked up, compared or hashed per evaluation. Past 8 entries the keys are
+//! read from a pooled shape, `const k3 = rt$hashMapShape([k0, k1, ...],
+//! [<hashes>]);`, which also holds the hash trie `mapFromArray` builds, and the
+//! site passes only the values, `rt$hashMapFromShape(k3, [...])`. A set
 //! literal whose first members are distinct scalar, keyword or symbol constants
 //! adds its other members to a pooled shape of the first ones
 //! (`rt$setShape`, `rt$setFromShape`), checking them as `literalSetFromArray`
 //! does. Below `Advanced` nothing changes, and every observation of a shaped
 //! literal (printing, order, equality, hashes, lookups, updates, transients,
 //! duplicate errors) is the one a literal built at its site gives, which these
-//! tests check at every level in Node and QuickJS, down to the runtime's
+//! tests check at every level in Node and embedded engine, down to the runtime's
 //! internal entries and trie nodes.
 use super::constant_hashes::agrees;
 use super::constant_pool::calls;
 use super::generated::{SEEDS, namespace_program};
 use super::generated_optimization::analyze as analyze_generated;
 use super::optimization::{execute, readable};
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{
     ApplicationOptions, OptimizationLevel, Program, analyze, parse, prepare_application,
 };
-use std::time::Duration;
 
 fn program(source: &str) -> Program {
     analyze(source, &parse(source).unwrap()).unwrap_or_else(|error| panic!("{source}\n{error}"))
@@ -42,13 +45,11 @@ fn emit(program: &Program, level: OptimizationLevel) -> String {
 }
 
 /// The value of the JavaScript string expression `expression` in a fresh
-/// QuickJS evaluator.
-#[cfg(feature = "quickjs")]
-fn quickjs(expression: &str) -> String {
+/// embedded evaluator.
+#[cfg(light_v8)]
+fn embedded(expression: &str) -> String {
     let evaluator = Evaluator::new(EvaluatorOptions {
         memory_limit: 1 << 30,
-        poll_budget: u64::MAX,
-        timeout: Duration::from_secs(300),
         ..EvaluatorOptions::default()
     })
     .unwrap();
@@ -58,12 +59,11 @@ fn quickjs(expression: &str) -> String {
     evaluator.string(value).unwrap()
 }
 
-/// `expression`'s string value in QuickJS, or in Node in the Pants build,
-/// which embeds no QuickJS.
+/// `expression`'s string value in the embedded engine when available, otherwise in Node.
 fn summary_of(expression: &str) -> String {
-    #[cfg(feature = "quickjs")]
-    return quickjs(expression);
-    #[cfg(not(feature = "quickjs"))]
+    #[cfg(light_v8)]
+    return embedded(expression);
+    #[cfg(not(light_v8))]
     {
         let printed = execute(&format!("console.log({expression});"));
         printed.strip_suffix('\n').unwrap_or(&printed).to_owned()
@@ -71,13 +71,17 @@ fn summary_of(expression: &str) -> String {
 }
 
 /// What the program, whose value is a string, gives at every level, in Node
-/// and in QuickJS: the same string, which is returned. `None` is the oracle.
+/// and in the embedded engine: the same string, which is returned. `None` is the oracle.
 fn every_level(program: &Program) -> String {
     let outputs = OptimizationLevel::ALL.map(|level| {
         let js = emit_terse(program, level);
         let node = execute(&format!("console.log({js});"));
         let printed = summary_of(&js);
-        assert_eq!(node, format!("{printed}\n"), "Node and QuickJS at {level}");
+        assert_eq!(
+            node,
+            format!("{printed}\n"),
+            "Node and embedded engine at {level}"
+        );
         printed
     });
     for (level, output) in OptimizationLevel::ALL.into_iter().zip(&outputs) {
@@ -198,7 +202,10 @@ fn shaped_maps_behave_as_maps_built_at_their_site() {
         "{printed}"
     );
     let advanced = emit(&program, OptimizationLevel::Advanced);
-    assert!(advanced.contains("rt$mapFromShape(k"), "{advanced}");
+    // A map of at most 8 constant keys is built of its keys and values in
+    // turn (light-cljs-1080).
+    assert!(advanced.contains("rt$arrayMapOfLiteral(["), "{advanced}");
+    assert!(!advanced.contains("rt$mapFromShape("), "{advanced}");
     assert!(advanced.contains("rt$hashMapFromShape(k"));
     // The built maps' first key is not a constant.
     assert!(advanced.contains("rt$arrayMapFromArray([rt$identity("));
@@ -291,9 +298,9 @@ fn set_literals_add_their_other_members_to_a_shape_of_their_first_members() {
 
 /// Runtime internals the structural test compares, exposed on `globalThis`
 /// by [`exposed`].
-const INTERNALS: &str = "maps, mapKinds, sets, setKinds, hashRoots, hash, keyword, symbol, \
-     vectorFromArray, listFromArray, setFromArray, mapFromArray, mapShape, mapFromShape, \
-     hashMapShape, hashMapFromShape, setShape, setFromShape, literalSetFromArray, transients, core";
+const INTERNALS: &str = "maps, mapKinds, arrayMapEntries, sets, setKinds, hashRoots, hash, keyword, symbol, \
+     vectorFromArray, listFromArray, setFromArray, mapFromArray, arrayMapOfLiteral, \
+     hashMapShape, hashMapFromShape, setShape, setFromShape, literalSetFromArray, transientState, core";
 
 /// `None` output of a program whose runtime exposes [`INTERNALS`] as
 /// `globalThis.lightInternals` when it loads.
@@ -340,7 +347,11 @@ const sameEntries = (ex, ey) => {
   ex.forEach((x, i) => {
     const y = ey[i];
     sameKeys(x, y, "entry");
-    if (!Object.isFrozen(x) || !Object.isFrozen(y)) fail("entry not frozen", i);
+    // An array map's entry keeps its key's hash, so it is not frozen
+    // (`ArrayMapEntry`, light-cljs-989), and since light-cljs-1034 nor is
+    // a trie's entry: no reader writes them.
+    if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) fail("entry type", i);
+    if (Object.getPrototypeOf(x) === Object.prototype && (Object.isFrozen(x) || Object.isFrozen(y))) fail("entry frozen", i);
     if (x.key !== y.key || x.value !== y.value || x.hash !== y.hash) fail("entry", i, x.key, y.key, x.value, y.value, x.hash, y.hash);
   });
 };
@@ -369,8 +380,16 @@ const sameNode = (x, y, ex, ey, path) => {
 // and its count, with a builder's entries at their indexes.
 const entriesOf = e => Array.isArray(e) ? e : Array.from({length: e.length}, (_, i) => e[i]);
 const rootOf = e => Array.isArray(e) ? I.hashRoots.get(e) : e.root;
+// A map's fields as the payload these checks compare (light-cljs-1036): an
+// array map's pairs as entries, a hash map's fields as its trie with the
+// builder's entries at their indexes, as `maps` read them until then.
+// A value's own keyed field `name`: its keyed fields enumerate
+// (docs/value-layout.md, question 3), under the build's key.
+const field = (v, name) => { const k = Object.keys(v).find(k => k.startsWith(name + "$")); return k === undefined ? undefined : v[k]; };
+const payloadOf = m => field(m, "arr") !== undefined ? I.arrayMapEntries(field(m, "arr"))
+  : Object.assign({root: field(m, "root"), nil: field(m, "nil"), length: field(m, "cnt")}, field(m, "lit"));
 const sameMap = (a, b) => {
-  const ea = I.maps.get(a), eb = I.maps.get(b);
+  const ea = payloadOf(a), eb = payloadOf(b);
   if (I.mapKinds.get(a) !== I.mapKinds.get(b)) fail("map kind", I.mapKinds.get(a), I.mapKinds.get(b));
   if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) fail("map type");
   if (Array.isArray(ea) !== Array.isArray(eb) || Object.isFrozen(ea) !== Object.isFrozen(eb)) fail("payload");
@@ -409,13 +428,21 @@ for (let trial = 0; trial < 600; trial++) {
   const big = trial % 2 === 1, count = big ? 9 + random(110) : 1 + random(8);
   const keys = keysOf(count), values = keys.map(valueOf), hashes = keys.map(key => key == null ? 0 : I.hash(key));
   const built = I.mapFromArray(keys.flatMap((key, i) => [key, values[i]]), big ? "hash-map" : "array-map");
-  const shape = big ? I.hashMapShape(keys.slice(), hashes.slice()) : I.mapShape(keys.slice(), hashes.slice());
-  const fromShape = big ? I.hashMapFromShape : I.mapFromShape;
+  // At most 8 keys, an `Advanced` site builds its map of one array of
+  // the keys and values in turn, which the map keeps (light-cljs-1080).
+  const shape = big ? I.hashMapShape(keys.slice(), hashes.slice()) : null;
+  const fromShape = big ? I.hashMapFromShape : (_, values) => I.arrayMapOfLiteral(keys.flatMap((key, i) => [key, values[i]]));
   sameMap(built, fromShape(shape, values));
   // A shape builds any number of maps, which share no entries or nodes.
   const other = fromShape(shape, values.map(valueOf));
   sameMap(built, fromShape(shape, values));
-  if (I.maps.get(other)[0] === I.maps.get(built)[0] || (big && rootOf(I.maps.get(other)) === rootOf(I.maps.get(built)))) fail("shared");
+  if (payloadOf(other)[0] === payloadOf(built)[0] || (big && rootOf(payloadOf(other)) === rootOf(payloadOf(built)))) fail("shared");
+  // The array map keeps the very array its site built, with no copy
+  // (light-cljs-1080).
+  if (!big) {
+    const pairs = keys.flatMap((key, i) => [key, values[i]]);
+    if (field(I.arrayMapOfLiteral(pairs), "arr") !== pairs) fail("literal pairs copied");
+  }
   if (big) hashMaps++; else maps++;
 }
 for (let trial = 0; trial < 600; trial++) {
@@ -491,11 +518,14 @@ const unchanged = (nodes, what) => {
     if (now.length !== held.length || now.some((slot, i) => slot !== held[i])) fail(what, "node changed");
   }
 };
-const original = snapshot(I.maps.get(m).root);
-const rootOf = t => I.transients.get(t).entries.root;
+// A hash map and a transient hash map hold their root in their own keyed
+// field (light-cljs-1036), which enumerates (docs/value-layout.md, question 3).
+const field = (v, name) => { const k = Object.keys(v).find(k => k.startsWith(name + "$")); return k === undefined ? undefined : v[k]; };
+const original = snapshot(field(m, "root"));
+const rootOf = t => field(t, "root");
 let t = c.assocBang(c.transient(m), 0, "a");
 const owned = rootOf(t);
-if (owned === I.maps.get(m).root) fail("the first edit shares the persistent root");
+if (owned === field(m, "root")) fail("the first edit shares the persistent root");
 for (let i = 0; i < n; i += 3) t = c.assocBang(t, i, "x" + i);
 for (let i = 1; i < n; i += 3) t = c.dissocBang(t, i);
 t = c.assocBang(t, n, "new");
@@ -509,7 +539,7 @@ for (let i = 0; i < n; i++) if (i % 3 !== 1) expected.push(i, i % 3 === 0 ? "x" 
 expected.push(n, "new");
 if (!c.equal(edited, I.mapFromArray(expected, "hash-map"))) fail("edited map");
 // A later transient over the edited map copies its nodes again.
-const kept = snapshot(I.maps.get(edited).root);
+const kept = snapshot(field(edited, "root"));
 let again = c.transient(edited);
 for (let i = 0; i < n; i += 2) again = c.dissocBang(again, i);
 unchanged(kept, "edited");
@@ -562,7 +592,7 @@ const unchanged = (nodes, what) => {
   }
 };
 const original = snapshot(I.sets.get(s).root);
-const rootOf = t => I.transients.get(t).entries.root;
+const rootOf = t => I.transientState(t).entries.root;
 let t = c.disjBang(c.transient(s), 0);
 const owned = rootOf(t);
 if (owned === I.sets.get(s).root) fail("the first edit shares the persistent root");
@@ -605,10 +635,12 @@ fn transient_hash_sets_edit_the_nodes_they_own_in_place() {
 fn shape_key_hashes_are_the_runtime_hashes() {
     // Each shape embeds its keys' hashes from `src/value_hash.rs`; the
     // constant hash check of light-cljs-219 also compares those with the
-    // runtime's, in Node and QuickJS (see `constant_hashes::agrees`).
+    // runtime's, in Node and embedded engine (see `constant_hashes::agrees`).
     let advanced = emit(&program(&edge_cases()), OptimizationLevel::Advanced);
     let checked = agrees(&advanced, "edge cases");
-    assert!(checked > 100, "{checked}");
+    // 94 since light-cljs-1080, whose map literals of at most 8 keys have no
+    // shape and so no hashes.
+    assert!(checked > 80, "{checked}");
 }
 
 #[test]
@@ -619,9 +651,13 @@ fn event_map_allocations_per_evaluation_are_pinned() {
     // evaluation interns its keywords and puts each key, comparing it with
     // the keys before it; at `Advanced` the keys and the trie are built once,
     // with their shapes, and each evaluation only makes the entries and copies
-    // the trie, and puts only the set's other member. The literals pass
+    // the trie, and puts only the set's other member. Since light-cljs-1080
+    // the event map has no shape: its site builds one array of its pooled
+    // keys and its values, which the map keeps (`arrayMapOfLiteral`). The literals pass
     // through `identity`: read directly, the map literals' lookups and counts
-    // fold, and the hash map is not built at all (light-cljs-221).
+    // fold, and the hash map is not built at all (light-cljs-221). Since
+    // light-cljs-1034 an array map's builder searches its flat key, value
+    // array itself (`arrayIndex`), without `putEntry` or `entryIndex`.
     let source = r#"
       (defn event [i] {:type :click :x i :y (inc i) :target "button"})
       (defn wide [i] {:a i :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9 :j i})
@@ -637,6 +673,7 @@ fn event_map_allocations_per_evaluation_are_pinned() {
         "keyword",
         "mapFromArray",
         "mapFromShape",
+        "arrayMapOfLiteral",
         "hashMapFromShape",
         "literalSetFromArray",
         "setFromShape",
@@ -647,9 +684,9 @@ fn event_map_allocations_per_evaluation_are_pinned() {
     ];
     let program = program(source);
     let expected = [
-        r#"{"keyword":16000,"mapFromArray":2000,"mapFromShape":0,"hashMapFromShape":0,"literalSetFromArray":1000,"setFromShape":0,"putEntry":16000,"putMember":2000,"entryIndex":7000,"hashNodeAssoc":16000}"#,
-        r#"{"keyword":16000,"mapFromArray":2000,"mapFromShape":0,"hashMapFromShape":0,"literalSetFromArray":1000,"setFromShape":0,"putEntry":16000,"putMember":2000,"entryIndex":7000,"hashNodeAssoc":16000}"#,
-        r#"{"keyword":15,"mapFromArray":0,"mapFromShape":1000,"hashMapFromShape":1000,"literalSetFromArray":1000,"setFromShape":1000,"putEntry":1001,"putMember":1001,"entryIndex":2001,"hashNodeAssoc":16}"#,
+        r#"{"keyword":16000,"mapFromArray":2000,"mapFromShape":0,"arrayMapOfLiteral":0,"hashMapFromShape":0,"literalSetFromArray":1000,"setFromShape":0,"putEntry":12000,"putMember":2000,"entryIndex":2000,"hashNodeAssoc":16000}"#,
+        r#"{"keyword":16000,"mapFromArray":2000,"mapFromShape":0,"arrayMapOfLiteral":0,"hashMapFromShape":0,"literalSetFromArray":1000,"setFromShape":0,"putEntry":12000,"putMember":2000,"entryIndex":2000,"hashNodeAssoc":16000}"#,
+        r#"{"keyword":15,"mapFromArray":0,"mapFromShape":0,"arrayMapOfLiteral":1000,"hashMapFromShape":1000,"literalSetFromArray":1000,"setFromShape":1000,"putEntry":1001,"putMember":1001,"entryIndex":1001,"hashNodeAssoc":16}"#,
     ];
     for (level, expected) in OptimizationLevel::ALL.into_iter().zip(expected) {
         assert_eq!(
@@ -659,10 +696,11 @@ fn event_map_allocations_per_evaluation_are_pinned() {
         );
     }
     // The shapes, with the keys' hashes, and the sites, which pass the values
-    // and the set's other member in their operand order. Each builder is
+    // and the set's other member in their operand order; the event map's
+    // site passes its pooled keys too, each before its value (light-cljs-1080). Each builder is
     // called once, so its site is inlined into the loop (light-cljs-214), where
-    // `(:x m)` is `rt$get(m, :x)` (light-cljs-370), so `:x` is read after the
-    // map's first key.
+    // `(:x m)` is `rt$getSite(m, :x)` (light-cljs-370, light-cljs-1016), so
+    // `:x` is read after the map's first key.
     let advanced = emit(&program, OptimizationLevel::Advanced);
     let shaped: Vec<_> = advanced
         .lines()
@@ -672,14 +710,13 @@ fn event_map_allocations_per_evaluation_are_pinned() {
     assert_eq!(
         shaped,
         [
-            "const k4 = rt$mapShape([k0, k1, k2, k3], [1174270348, 2099068185, -1757859776, 253001721]);",
-            "const k16 = rt$hashMapShape([k6, k7, k8, k9, k10, k11, k12, k13, k14, k15], \
+            "const k15 = rt$hashMapShape([k5, k6, k7, k8, k9, k10, k11, k12, k13, k14], \
              [1381269198, 1738089905, -1763192079, -1397974765, 1109658740, 1482224470, \
              1972142424, -1597136552, -1386841315, -2123407586]);",
-            "const k17 = rt$setShape([null]);",
-            "const next1 = (l5 + rt$get(rt$identity(rt$mapFromShape(k4, [k5, l4, (l4 + 1), \"button\"])), k1) \
-             + rt$count(rt$identity(rt$hashMapFromShape(k16, [5, 7, 3, l4, 8, 2, 4, 6, 9, l4]))) \
-             + rt$count(rt$identity(rt$setFromShape(k17, [l4]))));",
+            "const k16 = rt$setShape([null]);",
+            "const next1 = (l5 + rt$getSite(rt$identity(rt$arrayMapOfLiteral([k0, k4, k1, l4, k2, (l4 + 1), k3, \"button\"])), k1) \
+             + rt$countSite(rt$identity(rt$hashMapFromShape(k15, [5, 7, 3, l4, 8, 2, 4, 6, 9, l4]))) \
+             + rt$countSite(rt$identity(rt$setFromShape(k16, [l4]))));",
         ]
     );
 }
@@ -689,8 +726,9 @@ fn generated_programs_build_shaped_maps_and_sets() {
     // The generator's shape reads (`Builder::shape_read` in
     // tests/support/generated.rs) compare each shaped literal with one built at
     // its site, and `generated_optimization` compares the levels; this pins
-    // that the fixed seeds do build shaped maps of both kinds and shaped sets
-    // at `Advanced`.
+    // that the fixed seeds do build both kinds of maps of constant keys (an
+    // array map of its keys and values in turn since light-cljs-1080, a
+    // shaped hash map) and shaped sets at `Advanced`.
     let mut sites = [0; 3];
     for seed in SEEDS {
         let program = namespace_program(seed);
@@ -699,7 +737,7 @@ fn generated_programs_build_shaped_maps_and_sets() {
             OptimizationLevel::Advanced,
         );
         for (count, site) in sites.iter_mut().zip([
-            "rt$mapFromShape(k",
+            "rt$arrayMapOfLiteral([",
             "rt$hashMapFromShape(k",
             "rt$setFromShape(k",
         ]) {

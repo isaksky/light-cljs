@@ -20,9 +20,10 @@ fn category(kind: &AnalysisErrorKind) -> &'static str {
         AnalysisErrorKind::DuplicateParameter(_) => "duplicate-parameter",
         AnalysisErrorKind::UnresolvedSymbol(_) => "unresolved",
         AnalysisErrorKind::Unsupported(_) => "unsupported",
-        AnalysisErrorKind::NumberOutOfRange => "number-range",
+        AnalysisErrorKind::NumberOutOfRange(_) => "number-range",
         AnalysisErrorKind::MacroExpansion(_) => "macro-expansion",
         AnalysisErrorKind::LazyTarget(_) => "lazy-target",
+        AnalysisErrorKind::DuplicateDefinition(_) => "duplicate-definition",
     }
 }
 
@@ -60,13 +61,16 @@ fn expression_boundaries_retain_exact_diagnostics_in_unselected_branches() {
             );
             assert!(error.to_string().contains(message), "{id}: {error}");
             assert_eq!(compile(&source), Err(CompileError::Analysis(error)), "{id}");
-            for flag in ["--compile", "--analyze"] {
+            for subcommand in ["compile", "analyze"] {
                 let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-                    .args([flag, "--text", &source])
+                    .args(["debug", subcommand, "-e", &source])
                     .output()
                     .unwrap();
-                assert!(!output.status.success(), "{id}: {flag}");
-                assert!(output.stdout.is_empty(), "{id}: partial output from {flag}");
+                assert!(!output.status.success(), "{id}: debug {subcommand}");
+                assert!(
+                    output.stdout.is_empty(),
+                    "{id}: partial output from debug {subcommand}"
+                );
                 let diagnostic = String::from_utf8(output.stderr).unwrap();
                 assert!(
                     diagnostic.contains(&format!("2:{column}: ")),
@@ -148,15 +152,19 @@ fn namespace_boundaries_retain_file_spans_and_emit_no_partial_javascript() {
             compile_namespace("boundary", std::slice::from_ref(sources.path())).unwrap_err();
         assert_eq!(error.span, Some(span.clone()), "{id}: {error}");
         assert_eq!(error.line_column, Some((2, column)), "{id}: {error}");
-        assert_eq!(error.path, Some(fs::canonicalize(&file).unwrap()), "{id}");
+        assert_eq!(
+            error.path,
+            Some(light_cljs::canonical_path::canonicalize(&file).unwrap()),
+            "{id}"
+        );
         assert!(error.message.contains(message), "{id}: {error}");
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args([
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--entry",
                 "boundary",
-                "--source-root",
+                "--source-paths",
             ])
             .arg(sources.path())
             .output()

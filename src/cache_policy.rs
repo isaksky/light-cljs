@@ -478,6 +478,7 @@ mod tests {
                     kind: SourceKind::Cljs,
                     origin: SourceOrigin::Provider,
                     lookup: LookupId(0),
+                    compile_half: None,
                     requires: requires
                         .iter()
                         .map(|target| {
@@ -830,6 +831,7 @@ mod tests {
                 kind: SourceKind::Cljs,
                 origin: SourceOrigin::Provider,
                 lookup: LookupId(0),
+                compile_half: None,
                 requires: requires
                     .into_iter()
                     .map(|target: &str| {

@@ -67,10 +67,9 @@ pub type FileProvider = Rc<dyn Fn(&FileLoadRequest) -> Result<Option<SourceInput
 pub struct EvalOptions {
     pub namespace: String,
     pub aliases: Vec<(String, String)>,
-    /// The runtime heap's limits.
+    /// Limits for the runtime and macro heaps. A V8 heap needs at least 16 MiB.
     pub engine: EvaluatorOptions,
-    /// The JavaScript engine the forms run in: V8 by default where the build
-    /// has it, else QuickJS. The compiler's macros run in QuickJS either way.
+    /// The session's JavaScript engine. Both evaluation and macros require V8.
     pub backend: EvalEngine,
     pub compiler: crate::MacroLimits,
     pub max_source_bytes: usize,
@@ -85,6 +84,10 @@ pub struct EvalOptions {
     pub file_provider: Option<FileProvider>,
     pub clock: Option<NumberSource>,
     pub random: Option<NumberSource>,
+    /// Where `println` writes. With it or [`EvalOptions::error_output`] the
+    /// application heap also gets a `console`: `log` and `info` write a line
+    /// here, `error` and `warn` to the error output. Without either the heap
+    /// keeps the engine's own `console`, which prints nothing.
     pub output: Option<Output>,
     pub error_output: Option<Output>,
     pub input: Option<Input>,
@@ -92,7 +95,7 @@ pub struct EvalOptions {
     pub assertions: bool,
     pub policy: NamePolicy,
     pub unhandled_rejections: UnhandledRejections,
-    /// Analyze in warning mode, as `--compile --warnings` does: undeclared
+    /// Analyze in warning mode, as `compile --warnings` does: undeclared
     /// Vars and conflicting arities are warnings, and the code runs as
     /// upstream's would. Off by default, so the session's analysis is strict;
     /// a [`DevSession`] analyzes in warning mode whatever this says
@@ -106,9 +109,13 @@ pub struct EvalOptions {
     /// compile ([`crate::BuildConfiguration`]), as `--config` gives a build.
     pub configuration: crate::BuildConfiguration,
     /// Give the compile-time heaps the opaque package registry of
-    /// [`crate::MacroHost::opaque_packages`], as `--compile` and `--watch`
+    /// [`crate::MacroHost::opaque_packages`], as `compile --entry` and `watch`
     /// do. Off by default.
     pub opaque_packages: bool,
+    /// Optional embedder-supplied JavaScript host for compile-time macro
+    /// expansion in [`crate::dev_session::DevSession`] (used by WebAssembly
+    /// hosts without embedded V8).
+    pub script_host: Option<Rc<dyn crate::host_evaluator::ScriptHost>>,
 }
 /// The receiver of analysis warnings ([`EvalOptions::warnings`]); an error
 /// it returns is the error of the form.
@@ -118,10 +125,10 @@ pub type WarningOutput = Rc<dyn Fn(&EvalDiagnostic) -> Result<(), EvalError>>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnhandledRejections {
     /// Keep a report of it for [`EvalSession::take_unhandled_rejections`],
-    /// as a browser logs "Uncaught (in promise)" and goes on (`--repl`).
+    /// as a browser logs "Uncaught (in promise)" and goes on (`repl`).
     #[default]
     Report,
-    /// Fail the form with it, as Node fails a script (`--eval`).
+    /// Fail the form with it, as Node fails a script (`-e`, `-m`, `FILE`, `-`).
     Fail,
 }
 impl Default for EvalOptions {
@@ -154,6 +161,7 @@ impl Default for EvalOptions {
             warnings: None,
             configuration: crate::BuildConfiguration::default(),
             opaque_packages: false,
+            script_host: None,
         }
     }
 }
@@ -243,7 +251,7 @@ impl Drop for FileLoadGuard {
     }
 }
 
-/// The session: a [`DevSession`], which compiles, and a QuickJS heap, which
+/// The session: a [`DevSession`], which compiles, and a JavaScript heap, which
 /// interprets the compiler's actions as they come (docs/evaluation.md,
 /// "Actions"). The runtime's `load-file`, `eval` and `macroexpand` call the
 /// same compiler while a unit runs.
@@ -261,6 +269,8 @@ pub struct EvalSession {
 }
 impl EvalSession {
     pub fn new(options: EvalOptions) -> Result<Self, EvalDiagnostic> {
+        #[cfg(light_v8)]
+        crate::v8_evaluator::V8Evaluator::validate_memory_limit(options.engine.memory_limit)?;
         let engine = crate::evaluator::session_evaluator(options.backend, options.engine.clone())?;
         let namespace_update = engine
             .evaluate_js("name => { rt.core.currentNs = rt.core.createNs(name); return null; }")?;
@@ -320,6 +330,7 @@ impl EvalSession {
     fn begin(&self) -> Result<OperationGuard, EvalDiagnostic> {
         if self.operation_depth.get() == 0 {
             self.engine.begin_operation(&self.options.engine)?;
+            self.dev.reset_expansion_budget();
             *self.output_bytes.borrow_mut() = 0;
         }
         self.operation_depth.set(self.operation_depth.get() + 1);
@@ -383,7 +394,7 @@ impl EvalSession {
     /// top-level form, as an event loop runs them after a script, and never
     /// between the forms of a namespace the session loads; an embedder that
     /// drives `evaluate` or `invoke` itself calls this. Jobs run under the
-    /// operation's deadline, poll budget and memory limit. The first exception
+    /// operation's deadline and memory limit. The first exception
     /// that leaves a job is the error, and `last_exception` holds it. Then
     /// each promise still rejected with no handler attached is reported (see
     /// [`UnhandledRejections`]).
@@ -594,12 +605,19 @@ impl EvalSession {
                 _ => {}
             }
             let mut cursor = offset;
-            let result =
-                self.dev
-                    .compiler()
-                    .next_form_in_source(&input, &mut cursor, source.clone());
+            let mut reader_warnings = Vec::new();
+            let warning_mode = self.dev.warning_mode();
+            let result = self.dev.compiler().next_form_in_source_with_warnings(
+                &input,
+                &mut cursor,
+                source.clone(),
+                warning_mode.then_some(&mut reader_warnings),
+            );
             match result {
                 Ok(form) => {
+                    if form.is_some() && !reader_warnings.is_empty() {
+                        self.dev.compiler_mut().warnings.extend(reader_warnings);
+                    }
                     self.engine.input_action(
                         "inputConsume",
                         text[offset..cursor].encode_utf16().count(),
@@ -815,10 +833,14 @@ impl EvalSession {
             self.release(value)?;
         }
 
-        for (name, output) in [
+        let mut sinks = [None, None];
+        for (sink, (name, output)) in [
             ("printFn", self.options.output.clone()),
             ("printErrFn", self.options.error_output.clone()),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if let Some(output) = output {
                 let used = self.output_bytes.clone();
                 let limit = self.options.max_output_bytes;
@@ -838,7 +860,26 @@ impl EvalSession {
                     self.engine
                         .install_host_function(name, HostArity::Exact(1), callback)?;
                 self.engine.bind(name, value, true)?;
-                self.engine.release(value)?;
+                sinks[sink] = Some(value);
+            }
+        }
+        if sinks.iter().any(Option::is_some) {
+            // A heap whose host takes its output has a console that writes
+            // there: `log` and `info` where `println` goes, `error` and
+            // `warn` where `*print-err-fn*` does, through the same functions,
+            // so its lines count toward the output limit too. A sink the
+            // host did not give drops its lines.
+            let install = self.engine.evaluate_js(crate::evaluator::CONSOLE_INSTALL)?;
+            let mut held = vec![install];
+            for sink in sinks {
+                held.push(match sink {
+                    Some(value) => value,
+                    None => self.engine.evaluate_js("() => {}")?,
+                });
+            }
+            held.push(self.engine.call(install, &held[1..])?);
+            for id in held {
+                self.engine.release(id)?;
             }
         }
         if let Some(input) = self.options.input.clone() {

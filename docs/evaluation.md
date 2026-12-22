@@ -2,8 +2,7 @@
 
 `EvalSession` is the supported interactive embedding API. Rust reads and resolves
 each form, expands macros in a separate compilation heap, emits canonical JavaScript,
-and executes only that form in the application's heap: a V8 isolate where the
-build has V8, else QuickJS (see [Engines](#engines)). Definitions,
+and executes only that form in the application's heap: a V8 isolate. Definitions,
 closures, atoms and protocol tables persist in this explicit session. Later forms
 see earlier effects even when a later read, analysis or runtime operation fails.
 Ordinary exceptions restore language `binding`/`with-redefs` scopes; they do not
@@ -19,10 +18,11 @@ session.release(result.value)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`eval_source` takes compiler-owned `SourceInput` (`.cljs` or `.cljc`); `eval_form`
-takes a compiler-owned `Form`. `read_forms`, `analyze`, `evaluate` and `macroexpand`
-expose their corresponding stages. An `AnalyzedForm` can execute only in its
-originating session. `EvalResult` reports the last value ID and final namespace.
+`eval_source` takes compiler-owned `SourceInput` (`.lcljs`, `.cljs` or `.cljc`);
+`eval_form` takes a compiler-owned `Form`. `read_forms`, `analyze`, `evaluate`
+and `macroexpand` expose their corresponding stages. An `AnalyzedForm` can
+execute only in its originating session. `EvalResult` reports the last value ID
+and final namespace.
 `EvalDiagnostic` owns its message, supported finite exception data and optional source span and remains useful
 after session teardown. Runtime `eval` and macroexpand calls return to these Rust
 compiler services; there is no separate language interpreter.
@@ -38,9 +38,11 @@ Release retained IDs when finished. The entire heap and its root registry are
 reclaimed on drop, including cycles.
 
 Evaluated definitions live in the heap's application registry,
-`globalThis.__lightApplicationRoots["ns/name"]`, which later code reads at each
-use, so a redefinition is seen by every caller the next time it runs. A dev
-build (`--compile --entry NS --source-root DIR --reloadable --out-dir DIR`,
+`globalThis.__lightApplicationRoots$LKEY["ns/name"]`, which later code reads at
+each use, so a redefinition is seen by every caller the next time it runs; a
+page's writer puts its dev build's key for the placeholder `$LKEY`
+(docs/value-layout.md, section 1), which the session's own heap keeps. A dev
+build (`compile --entry NS --source-paths DIR --out-dir DIR`,
 [Dev builds](compiler.md#dev-builds)) emits a program's namespaces as units of
 the same shape over the same registry, so reloading a namespace there
 redefines as the session does.
@@ -49,10 +51,11 @@ redefines as the session does.
 
 The session is two parts: a `DevSession` (`light_cljs::dev_session`), the
 incremental compiler with its macro host and the namespaces the session has
-loaded, and the QuickJS heap, which interprets what the compiler produces
+loaded, and the V8 isolate, which executes the emitted JavaScript
 (light-cljs-283; the design is "Actions" in
-[dev-workflow.md](dev-workflow.md#actions)). A `DevSession` also works with no
-heap at all, for a runtime in another process:
+[dev-workflow.md](dev-workflow.md#actions)). A `DevSession` can compile forms
+with its V8 macro heap and hand the resulting actions to a runtime in another
+process:
 
 ```rust
 use light_cljs::dev_session::{Action, DevSession};
@@ -69,13 +72,13 @@ assert!(matches!(&actions[..], [Action::Invoke(_), Action::Invoke(_)]));
 `policy`. `form` and `source` compile as a REPL evaluates: each top-level form
 in turn, the next read after the previous one compiled. `load_file` compiles
 a file's text as a loaded file, and `load_namespace_file` the file of a given
-namespace, read from its first form in that namespace, as `--compile` reads a
+namespace, read from its first form in that namespace, as `compile` reads a
 namespace source, so a `::` keyword in its `ns` form names it (a watch step).
 `namespace` is the current namespace and `read_forms` reads in it; `loaded`,
 `requires` and `declares_macros` say whether the session has loaded a
 namespace, which namespaces its directives require and whether it declares
-macros. Each call runs under a new deadline and poll budget
-of `engine`, which the macro heap shares, so a long-lived `DevSession` (a
+macros. Each call runs under the limits of `engine`, which the macro heap
+shares, and starts a new deadline when `engine` sets one, so a long-lived `DevSession` (a
 watch loop) can sit idle between calls; one that runs out, or a cancelled
 `DevSession::control`, leaves it terminal. A `DevSession` analyzes in warning
 mode, as dev compilation does (light-cljs-284): an undeclared Var (a use of
@@ -83,7 +86,7 @@ one defined later, as a file saved before the one defining it has) and
 conflicting arities are a `Warnings` action, and the code runs as upstream's
 would, reading the Var at each use, where strict analysis rejects the form
 and the reload with it. Warning mode also warns of a single-segment `ns`
-name and allows `[lib :as js]`, as `--compile --warnings` does.
+name and allows `[lib :as js]`, as `compile --warnings` does.
 `DevSession::set_warning_mode(false)` gives the strict analysis an
 `EvalSession` has unless `EvalOptions::warning_mode` turns warning mode on.
 Each returns the actions in order:
@@ -98,7 +101,7 @@ Each returns the actions in order:
 
 A `Unit` is one top-level form: its `namespace`, its `js` (the function
 expression `(__lightInteractiveRuntime) => ...` that a runtime calls with the
-runtime, writing definitions to `globalThis.__lightApplicationRoots`, ending
+runtime, writing definitions to `globalThis.__lightApplicationRoots$LKEY`, ending
 with a `//# sourceURL=` comment), its `source_map` and the `location` of the
 form, where an error it throws is located. Before the form runs, the unit
 registers with the runtime each namespace whose reader context or
@@ -142,9 +145,11 @@ last form is a definition has that definition's value.
 `dev_session::script` writes actions as a script that applies them to a
 running [dev build](compiler.md#dev-builds) as the session's heap does: a
 `Namespace` sets the runtime's current namespace, the units of a `Load` are a
-`globalThis.__lightDev.define` call per namespace, an `Invoke` runs its unit
-and an `Error` throws. So a `DevSession` can replace the namespaces of a
-running dev build (`tests/evaluation/dev_session.rs` does so in Node).
+`globalThis.__lightDev$LKEY.define` call per namespace, an `Invoke` runs its
+unit and an `Error` throws; its sender writes the dev build's key for the
+placeholder (`DevSession::page_key`, which a watch sets to its build's). So
+a `DevSession` can replace the namespaces of a running dev build
+(`tests/evaluation/dev_session.rs` does so in Node).
 
 `EvalSession` is the interpreter of these actions over its heap: a unit runs
 in the heap, and a `Namespace` sets the runtime's `*ns*`. It interprets each
@@ -183,19 +188,20 @@ make the active session terminal. Returned errors are located at the source call
 and ordinary host errors leave the session usable.
 
 Sources load only through the explicit provider. `ns` and `require` use ordinary
-`.cljs`/`.cljc` compilation, aliases/refers and dependency-once loading; standard
-`clojure.string`, `clojure.set`, `clojure.walk`, `clojure.edn` and `cljs.reader`
-sources are bundled. No ambient filesystem, npm, Node, DOM or JVM is introduced.
+`.lcljs`/`.cljs`/`.cljc` compilation, aliases/refers and dependency-once
+loading; standard `clojure.string`, `clojure.set`, `clojure.walk`,
+`clojure.template`, `clojure.edn`, `cljs.reader` and `cljs.test` sources are
+bundled. No ambient filesystem, npm, Node, DOM or JVM is introduced.
 
 An `ns` form goes through the compiler's namespace analysis, as `ns*` does
-and as a source file's header does under `--compile` (light-cljs-284), so
-every clause `--compile` accepts behaves the same in the session: name
+and as a source file's header does under `compile` (light-cljs-284), so
+every clause `compile` accepts behaves the same in the session: name
 metadata, a docstring and an attribute map; `:require` with `:as`,
 `:as-alias`, `:refer`, `:rename` and package strings; `:use` with `:only` and
 `:rename`; `:import`; `:refer-clojure` with `:exclude` and `:rename`;
 `:require-global` and `:refer-global`. Each clause kind appears once, reader
-conditionals of a `.cljc` source are selected first, and a clause `--compile`
-rejects is the same located error. One difference: the name may be any
+conditionals of a `.lcljs` or `.cljc` source are selected first, and a clause
+`compile` rejects is the same located error. One difference: the name may be any
 symbol without a namespace (`js` excepted), as `in-ns` takes it, where a
 source file's must be ASCII. An `ns` form declares all of its namespace's
 requires, as upstream's does: evaluating it again, as a reloaded file does,
@@ -204,11 +210,11 @@ replaces the namespace's aliases, refers and exclusions with its own (the
 now name another namespace and one it drops is gone. `ns*` and `require` add
 to them. A `goog.*` library that the source provider does not provide (or
 any, without a provider) is a JavaScript host namespace, in an `ns`, `ns*`
-or `require` as in `--compile`: nothing loads, and `goog`, the namespace,
+or `require` as in `compile`: nothing loads, and `goog`, the namespace,
 its alias and its refers name host paths, so `(gstr/format ...)` after
 `[goog.string :as gstr]` reads `goog.string.format` from the global object
 (light-cljs-361). A missing `clojure.x` falls back to `cljs.x` in
-`--compile` alone; the session asks its source provider for it. A `require` reloads with the flag `:reload` or
+`compile` alone; the session asks its source provider for it. A `require` reloads with the flag `:reload` or
 `:reload-all` anywhere among its arguments (`(require :reload 'lib)` too),
 for every library it names, or with the libspec option `[lib :reload true]`
 or `[lib :reload-all true]` for that library. A reload compiles the text the
@@ -238,8 +244,11 @@ and `Math.random`; a clock returns finite milliseconds and random returns
 default, with a maximum of 1024 accepted events per drain. Emitted programs can
 inject `rt.core.configureHostHooks({clock, random, tapSchedule, maxPendingTaps})`;
 the scheduler owns admission and delivery timing. Dynamic `*exec-tap-fn*` can
-also supply scheduling. Console printing requires a supplied host console;
-process arguments remain explicit `EvalOptions.arguments`. Clock and random options
+also supply scheduling. A session given `EvalOptions.output` or
+`error_output` has a `console` that writes a line per call, `log` and `info`
+to the output and `error` and `warn` to the error output, as the CLI's does
+to stdout and stderr; without either the engine's own `console` prints
+nothing. Process arguments remain explicit `EvalOptions.arguments`. Clock and random options
 configure the application heap; the macro-expansion heap has its own host
 environment.
 
@@ -255,17 +264,20 @@ host controls which packages exist by what it puts in the registry.
 
 ## Limits and failure
 
-`engine` specifies JS memory bytes, stack bytes, deadline and cooperative poll
-budget. A public evaluation/invocation begins a new deadline/poll budget, shared
+`engine` specifies JS memory bytes, stack bytes and an optional deadline
+(`timeout`). The default is no deadline, and no command sets one: `timeout`
+is for an embedder that wants a bound of its own. When one is set, a public
+evaluation/invocation begins a new deadline, shared
 by nested compiler and application work, and by the promise jobs that run
 after each top-level form (see [Script and REPL
 commands](#script-and-repl-commands)). Nested `eval`, callbacks, macro
-expansion and promise jobs cannot replenish it. Cancellation, memory exhaustion, interrupts and
+expansion and promise jobs cannot extend it. Cancellation, memory exhaustion, interrupts and
 host panic are sticky, even when JavaScript catches an exception; call `reset`
 before using that session again. A separate clean compilation/session remains
 usable. Long host callbacks must poll `HostCall::control()` cooperatively.
 
-`compiler` bounds macro expansions, generated nodes and expansion depth.
+`compiler` bounds macro expansion depth. Nothing limits how many macro
+expansions run or how many forms they generate.
 `max_source_bytes` and `max_output_bytes` bound input and emitted/returned print
 text. Conversion also has finite node/depth bounds. Rust compiler allocation
 is not measured by the JS heap limit. Input providers return a nonempty chunk,
@@ -288,46 +300,18 @@ no-op stub; `newline` invokes it when newline flushing is enabled.
 
 ## Engines
 
-`EvalOptions::backend` (`--engine v8|quickjs` on the command line) chooses the
-engine the forms run in. V8 is the default where the build has it (the default
-features); `--no-default-features --features quickjs` builds have only QuickJS, and WebAssembly builds have
-no engine for sessions (light-cljs-357).
-The compiler's own heap, where the session's macros run, is QuickJS for either
-engine. Both engines implement one interactive contract
-(`SessionEvaluator` in `src/evaluator.rs`; V8's is `src/v8_session.rs`):
-definitions persist, values print the same, host functions take and return the
-session's values and reenter the compiler, the language reads the host input,
-and a language exception is an ordinary error after which the session goes on,
-while cancellation, the deadline, the poll budget and the memory limit are
-terminal. Promise jobs run after each top-level form on both: each job costs a
-poll (V8 counts them with a promise hook), an exception that leaves a
-`queueMicrotask` callback is reported as QuickJS reports it, and promises
-rejected with no handler are tracked. What differs is the wording of the
-engines' own exceptions (`TypeError: x.call is not a function` from V8,
-`Error: not a function` from QuickJS, whose diagnostics drop the error's
-name), V8's 16 MB minimum memory limit, and V8 charging its watchdog's
-interrupts, about one per 100 µs of running JavaScript, against the poll budget
-where QuickJS charges its own interrupt counter.
+Evaluation and the session's compiler macros run in separate V8 isolates.
+`EvalOptions::backend` selects `EvalEngine::V8`. The command line's `--engine`
+flag accepts only `v8`. Interactive sessions require a V8 build.
 
-The suites run the session contract on both engines:
-`tests/evaluation/eval_sessions.rs` runs once per engine
-(`eval_sessions_quickjs`), and `eval_cli::both_engines_keep_the_repl_and_eval_contract`
-runs one REPL transcript and one script under each `--engine`. The historical
-SCI corpus (`tests/support/sci_evaluator.rs`) stays on QuickJS: it records
-QuickJS's diagnostics.
+Definitions persist, host functions can reenter the compiler, and language
+exceptions leave the session usable. Cancellation, deadline and
+memory failures are terminal. Promise jobs run after each top-level form. The V8 heap requires at least 16 MiB.
 
-As built (light-cljs-305), V8 is the default with no measurement gate (the
-user's decision); the numbers are in
-[benchmarks/compiler.md](../benchmarks/compiler.md#engines-of---eval-and---repl--october-18-2026).
-V8 starts in half the time (15.9 ms against 34.9 ms for `--eval --text 1`),
-loads the bundled libraries slightly faster and computes about 14 times
-faster, at a larger resident set (22.5 MB against 13.2 MB at startup). Two
-V8 fixes came with it: the isolate compiles on-stack-replacement code on its
-own thread (`--no-concurrent-osr`), since code installed from a background
-compile ignored termination, so a loop that calls builtins outlived the
-deadline and the heap limit, for macros too; and a session empties V8's
-compilation caches at the start of an operation once its heap holds half the
-limit, since the eval cache kept every form's source.
+The isolate compiles on-stack-replacement code on its own thread
+(`--no-concurrent-osr`) so the engine can interrupt loops that call builtins.
+The session empties V8's compilation caches at the start of an operation
+once its heap holds half the limit.
 
 ## Numbers
 
@@ -338,17 +322,22 @@ arbitrary-precision integers. See the runnable
 
 ## Script and REPL commands
 
-`light-cljs --eval [OPTIONS] [FILE|-]`, `--eval --text SOURCE`, and
-`--repl [OPTIONS]` compile each form with Rust and execute emitted JavaScript in
-embedded V8, or QuickJS with `--engine quickjs` (see [Engines](#engines)). No
-Node/JVM is needed. `.clj` files receive a migration
-error; use `.cljs` or `.cljc`, ordinary `:require` for helpers/macros, and `:cljs`
-conditionals. Stdin and text use the portable CLJS dialect with conditionals.
+`light-cljs [OPTIONS] FILE|-`, `light-cljs [OPTIONS] -e EXPR`,
+`light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION]`, and `light-cljs repl [OPTIONS]`
+compile each form with Rust and execute emitted JavaScript in
+embedded V8. No
+Node/JVM is needed. `.clj` files receive a migration error; use `.lcljs`,
+`.cljs` or `.cljc`, ordinary `:require` for helpers/macros, and `:lcljs`/`:cljs`
+conditionals. Stdin and `-e` use the portable CLJS dialect with conditionals.
 
-Explicit source roots search `.cljs` before `.cljc`, reject ambiguous candidates
-of the selected extension and never discover the script/current directory.
+When `light-cljs.edn` is found walking up from the current directory and
+`--source-paths` is not given, its `:source-paths` are used (resolved against
+the file's directory); `--source-paths` replaces them. Source roots resolve the runtime half from `.lcljs`, then `.cljs`, pairing it
+with `.cljc` loaded first as the compile-time half when present (or `.cljc`
+alone as the whole namespace), reject ambiguous candidates of a selected
+extension and never implicitly add the script's own directory.
 Bundled libraries need no root; a root's own file for a bundled namespace
-(`clojure/string.cljs`, say) wins over it, as under `--compile`
+(`clojure/string.cljs`, say) wins over it, as under `compile`
 (light-cljs-285). Missing external sources report the namespace
 and the requesting form. ECMAScript Math, strings, objects and RegExp are available;
 Node/DOM/JVM/filesystem/network/process capabilities are not supplied implicitly.
@@ -378,7 +367,7 @@ available source location. Success preserves `*e`. Definitions return their CLJS
 initializer value.
 
 Promise jobs run after each top-level form (light-cljs-295), as an event
-loop runs them after a script. Once a form of `--eval`, `--repl`,
+loop runs them after a script. Once a form of `-e`/`-m`/`FILE`/`-`, `repl`,
 `eval_string`, `eval_source` or `eval_form` has run, whether or not it threw,
 the session runs the pending jobs of its heap until none is left: `.then`
 callbacks, `js/queueMicrotask` callbacks and the rest of an `^:async` function
@@ -393,11 +382,11 @@ session loads or of a `load_file` file, each of which runs as one script, so
 its jobs run after the form that loaded it (`load_file`'s after its last
 form). **Difference:** compiled output runs a whole file as one script, so
 there a form does not see the reactions of an earlier form of the same file;
-under `--eval` it does. Jobs run in the operation of the form that queued
-them, under its deadline, poll budget and memory limit, and each job costs a
-poll: a job that loops, an endless chain of jobs or unbounded allocation
-ends the operation like any loop, and the session needs `reset` (the CLI
-exits). An embedder that drives `evaluate` or `invoke` itself calls
+under `-e`/`FILE`/`-` it does. Jobs run in the operation of the form that queued
+them, under its memory limit and any deadline an embedder set: a job that
+loops or an endless chain of jobs runs until interrupted, like any loop, and
+unbounded allocation ends the operation, after which the session needs
+`reset` (the CLI exits). An embedder that drives `evaluate` or `invoke` itself calls
 `EvalSession::run_jobs`. A `.then` reaction's throw rejects its promise (see
 unhandled rejections below). An
 exception that leaves a job, as a `js/queueMicrotask` callback's does, is
@@ -413,22 +402,21 @@ A promise still rejected with no handler attached once the jobs after a form
 have run out is an unhandled rejection (light-cljs-297), reported once with
 its printed reason: `unhandled promise rejection: #error {:message "boom",
 :data {}}` (`<unprintable reason>` when printing it throws; printing keeps
-`*e`). The session's engine tracks rejections (rquickjs
-`set_host_promise_rejection_tracker`; the record lives in the heap, never in
-Rust) and forgets one when a handler is attached first, so a rejection that a
+`*e`). The session tracks rejections in the V8 heap and forgets one when
+a handler is attached first, so a rejection that a
 `.catch`, an `await` or a job of the same drain handles is not reported, while
-a handler that a later form attaches comes too late. Under `--repl` each is a
+a handler that a later form attaches comes too late. Under `repl` each is a
 warning on stderr after the form's printed result or error, `light-cljs:
 WARNING: unhandled promise rejection: ...`, leaving `*1` and `*e` as they are,
 and the REPL goes on, as Node's REPL prints `Uncaught` and a browser logs
-`Uncaught (in promise)`. Under `--eval` the first is the script's error, as
+`Uncaught (in promise)`. In scripts (`-e`, `-m`, `FILE`, `-`) the first is the script's error, as
 an unhandled rejection ends a Node script: its reason becomes the last
 exception, the forms after it do not run, and the CLI exits nonzero.
 **Difference:** Node checks for unhandled rejections once the whole script
 and its jobs have run, so there a handler that a later form of the script
-attaches still counts; under `--eval` the check follows each form's jobs. A
-form's own error and an exception that leaves a job come first; under
-`--eval` the form's rejections are then dropped. An embedder chooses with
+attaches still counts; in light-cljs scripts the check follows each form's jobs. A
+form's own error and an exception that leaves a job come first; in scripts
+the form's rejections are then dropped. An embedder chooses with
 `EvalOptions::unhandled_rejections`: `UnhandledRejections::Report`, the
 default, keeps the reports of the latest `eval_string`, `eval_source`,
 `eval_form`, `load_file` or `run_jobs` for
@@ -438,23 +426,57 @@ makes the first one the error of the form, or of `run_jobs`, with its
 
 | Flag | Default | Unit/behavior |
 | --- | ---: | --- |
-| `--poll-budget N` | 1000000 | Cooperative engine/compiler polls per operation |
-| `--memory-limit N` | 67108864 | JS heap bytes; minimum 1048576 for startup |
+| `--memory-limit N` | `repl` 67108864, scripts 4294967296 | JavaScript heap and backing store bytes, minimum 16777216 for V8 startup |
 | `--stack-limit N` | 1048576 | JS engine stack bytes |
-| `--timeout-ms N` | 10000 | Deadline per operation in milliseconds |
 | `--source-limit N` | 4194304 | UTF-8 bytes per source/input window |
-| `--output-limit N` | 1048576 | UTF-8 emitted/rendered bytes per operation |
+| `--output-limit N` | `repl` 1048576, scripts unlimited | UTF-8 emitted/rendered bytes per operation |
 | `--print-length N` | 100 | Result collection item bound |
 | `--print-level N` | 20 | Result collection depth bound |
 | `--elide-asserts` | off | Compile without `assert` and `fn` `:pre`/`:post` checks |
 | `--warnings` | off | Warning mode; warnings go to stderr |
 
-`--warnings` analyzes in warning mode, as `--compile --warnings` does
+Scripts (`-e`, `-m`, `FILE`, `-`) run to their end, as `node FILE` does: they have
+no deadline and, without a flag, no output limit to run out
+of, only their heap limit, so a large program needs no flags. A `repl` form has no
+deadline either: a runaway form ends at the heap limit or when you interrupt the
+command. `repl` keeps a smaller heap and an output limit per form; raise them with the
+flags to load a large program there. The removed flags `--timeout-ms`,
+`--poll-budget`, `--macro-expansions` and `--macro-nodes` are errors that say
+the limit was removed. `EvalOptions::default()`, which an
+embedder starts from, is unchanged.
+
+All `light-cljs` options must come before the input (`-e EXPR`, `-m NAME`,
+`FILE`, `-`). `-e` may be repeated before any other input to evaluate
+expressions in order as one program. Once the input has been seen, every
+remaining argument is a string of `*command-line-args*` (dropping only the
+first `--`), as `EvalOptions::arguments` gives an embedder:
+
+```sh
+light-cljs --source-paths src run.cljs 42 3
+light-cljs -e '(vec *command-line-args*)' a -- --b
+# ["a" "--b"]
+light-cljs run.cljs --verbose
+# ["--verbose"]
+```
+
+`-m NAMESPACE` takes the place of the input: it requires the
+namespace from the source paths and applies its `-main` to the arguments, as
+`cljs.main -m` does, and `-m NAMESPACE/FUNCTION` applies that function,
+as a shadow-cljs `:node-script` build's `:main` names one. The arguments are
+`*command-line-args*` too. The function's value is not printed; a promise it
+returns is run to its end, and a rejection nothing handles fails the command.
+
+```sh
+light-cljs --source-paths src -m app.main 42 3
+light-cljs --source-paths src -m app.tool/run -- --verbose
+```
+
+`--warnings` analyzes in warning mode, as `compile --warnings` does
 (light-cljs-284): undeclared Vars and conflicting arities are warnings and
 the code runs as upstream's would, so a namespace that uses a Var another
 file defines later still loads and reloads. Each warning goes to stderr as
-the compiler produces it, before its form runs, one line as `--compile
---warnings` prints it but located in its file: `WARNING: <stdin>.cljc:1:13:
+the compiler produces it, before its form runs, one line in the same format
+`compile --warnings` prints: `WARNING: <stdin>.cljc:1:13:
 Use of undeclared Var cljs.user/g [undeclared-var] (bytes 12..13)`. Package
 requires that bind nothing, single-segment `ns` names and `[lib :as js]`
 warn too. Without it the analysis is strict, as before, and nothing is
@@ -463,31 +485,30 @@ printed.
 Numbers are nonnegative integers; zero is a real bound. Startup rejects a heap
 limit below its supported minimum. The obsolete `--fuel`, `--allocation-limit`,
 `--call-depth` and `--evaluation-depth` flags are rejected with a pointer to the
-replacement control. Engine poll/deadline/memory failures, uncaught stack failures or cancellation
+replacement control. Engine memory failures, uncaught stack failures or cancellation
 terminate the command nonzero; a fresh invocation allocates a fresh session.
 Language errors remain recoverable in the REPL. Source input/host stream failures
 are fatal. Read, evaluation and result rendering are separate operations; nested
-macros/callbacks share their enclosing budget. Blocking host IO is cooperative,
-not preempted by an engine deadline.
+macros/callbacks share their enclosing operation's limits. Blocking host IO is
+not preempted.
 
 The CLI is tested by `tests/evaluation/eval_cli.rs` (subprocess runs, Rust only) and
 `tests/evaluation/eval_examples.rs`, which runs the scripts in `examples/native`.
 
 ## Watch
 
-`light-cljs --watch --entry NS --source-root DIR [--source-root DIR ...]
+`light-cljs watch --entry NS --source-paths DIR [--source-paths DIR ...]
 --out-dir DIR` (light-cljs-285; the design is "The watch loop" in
 [dev-workflow.md](dev-workflow.md#the-watch-loop)) writes the
-[dev build](compiler.md#dev-builds) of `--compile --entry NS --reloadable
---out-dir DIR` and keeps it current as the sources change. After the build, a
-`DevSession` loads the same program (a `require` of the entry through the
-source roots), and the watch polls the `.cljs` and `.cljc` files under the
-roots, comparing each one's modification time and size; hidden files are
+[dev build](compiler.md#dev-builds) of `compile --entry NS --out-dir DIR`
+and keeps it current as the sources change. After the build, a
+`DevSession` loads the same program by requiring all the module roots, and the watch polls the `.lcljs`, `.cljs` and `.cljc` files under
+the roots, comparing each one's modification time and size; hidden files are
 left out. One poll is one step: every file saved since the last poll is in
 it.
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 # light-cljs: recompiled app.view in 4.1 ms
 ```
@@ -518,32 +539,48 @@ a reader sees the old text or the new. Namespaces are compiled in load order, so
   will not load it again;
 - a require that closes a cycle through namespaces already loaded, which the
   session would not notice, fails the step as `namespace dependency cycle:
-  app.macros -> app.view -> app.macros`, as `--compile` refuses it.
+  app.macros -> app.view -> app.macros`, as `compile` refuses it.
 
-A rewritten namespace's value is its last form's, or nil when that is a
-directive, as in the first build.
+The loader ignores unit results. A reload runs the configured lifecycle hooks
+and evaluates the changed units. It never calls the initializer again.
 
-A file outside the build changes nothing until a namespace requires it, and
-a deleted file is reported and otherwise ignored: its namespace keeps its
-unit. Each step prints one line to stderr, `light-cljs: recompiled
-app.macros, app.view in 9.8 ms`, the time from the poll that noticed the
-change to the files written; a failed one ends `; app.view failed and keeps
-its previous unit`, after the error. Warnings print before it as
-`--warnings` prints them (`WARNING: <file>:22:22: Use of undeclared Var
-app.view/later [undeclared-var] (bytes 653..658)`). A step changes the
-manifest's namespaces and requires, and one that succeeds finds the hooks
-again in the program it compiled (light-cljs-287): a definition that gains
-`^:dev/after-load` is listed, one that loses its flag is not, and a hook
-whose definition was deleted from the source stays listed, as the
-definition stays defined. Without `--serve`,
-nothing is pushed to a running page, and a client applies the rewritten
-units itself, as `tests/support/dev_execution.mjs` does; with it, the
-[server](#serve) pushes them.
+A watch step has no deadline and no limit on macro expansions or the forms
+they generate. A step that never ends holds the watch until you stop it.
+
+A file outside the build changes nothing until a namespace requires it. For a
+two-file namespace (`.cljc` compile-time half plus `.lcljs`/`.cljs` runtime
+half), editing either half—or adding a `.cljc` half beside a runtime half—
+recompiles the namespace once into its single unit and source map (listing both
+files), and removing the `.cljc` half recompiles the runtime half alone and
+drops any macros the removed half declared. When a runtime source file is
+deleted and a lower-precedence source for the same namespace remains (`.cljs`
+after `.lcljs` is removed, or `.cljc` after `.cljs` is removed), the watch
+recompiles the namespace from that remaining source; only when no source
+remains is the deletion reported and the namespace keeps its unit. Each step
+prints one line to stderr, `light-cljs: recompiled app.macros, app.view in 9.8
+ms`, the time from the poll that noticed the change to the files written; a
+failed one ends `; app.view failed and keeps its previous unit`, after the
+error. Warnings print before it as `--warnings` prints them (`WARNING:
+<file>:22:22: Use of undeclared Var app.view/later [undeclared-var] (bytes
+653..658)`). A step changes the manifest's namespaces and requires, and one
+that succeeds finds the hooks again in the program it compiled
+(light-cljs-287, light-cljs-1221): a watch or REPL `:reload` / `:reload-all`
+removes a namespace's deleted macros and file-defined Vars (for one-file and
+two-file namespaces alike, across both halves), while keeping Vars defined
+only at the REPL (a file-defined Var redefined at the REPL is still removed
+when the file deletes it). A definition that gains `^:dev/after-load` is
+listed, and one that loses its flag or is deleted from the source is dropped;
+calling a deleted Var emits `undeclared-var` on recompile and fails at run
+time as an undefined Var fails on a fresh start. Without `--serve`, nothing is pushed to a running page, and a client
+applies the rewritten units itself, as `tests/support/dev_execution.mjs` does;
+with it, the [server](#serve) pushes them.
 
 | Flag | Default | Meaning |
 | --- | ---: | --- |
-| `--entry NS` | required | The entry namespace, as `--compile --entry` |
-| `--source-root DIR` | required | A source root, as `--compile`; repeatable |
+| `--entry NS` | none | Load this namespace for its effects. Repeatable. |
+| `--init-fn NS/FN` | none | Include the namespace and call the initializer once on page load. |
+| `--export NAME=NS/VAR` | none | Include the namespace and export the binding from `index.mjs`. Repeatable. |
+| `--source-paths DIR` | required | A source root, as `compile`; repeatable |
 | `--out-dir DIR` | required | The dev build directory, created when missing |
 | `--poll-ms N` | 100 | Milliseconds between polls, at least 1 |
 | `--elide-asserts` | off | Compile without `assert` and `fn` `:pre`/`:post` checks |
@@ -556,19 +593,19 @@ build fails or a file of the build cannot be written. Startup compiles the progr
 once for the build and once in the session, which is what the steps compile
 against. A save that keeps both a file's size and its modification time,
 possible only on a file system with coarse timestamps, is not seen.
-`tests/dev_watch.rs` runs `--watch` on a copy of `examples/dev` and applies
+`tests/dev_watch.rs` runs `watch` on a copy of `examples/dev` and applies
 the rewritten units to the running first build through the Node driver.
 
 ## Serve
 
-`--watch ... --serve PORT [--serve-host HOST] [--reload-dependents]`
+`watch ... --serve PORT [--serve-host HOST] [--reload-dependents]`
 (light-cljs-286 and 287; the design is
 "The server and the client" in
 [dev-workflow.md](dev-workflow.md#the-server-and-the-client)) also serves the
 dev build over HTTP and pushes each step to the pages running it:
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: built app.main (4 namespaces) into dev in 281 ms; watching every 100 ms
 ```
@@ -590,9 +627,8 @@ The server (`light_cljs::dev_server::DevServer`) is a subset of HTTP/1.1 on
   (`If-None-Match` gets `304 Not Modified`) and `Cache-Control: no-cache`.
   A path with a `.` or `..` segment or an encoded `/` names nothing.
 - `GET /` serves the build directory's `index.html`, or when it has none a
-  built-in page that shows console output, loads `index.js`, and calls the
-  program's value when it is a function, as a host calls an application's
-  start function (examples/dev's `start`).
+  built-in page that shows console output and loads `index.js`. The loader
+  calls the configured initializer, such as `app.main/start` in `examples/dev`.
 - `GET /events` is a stream of server-sent events, one JSON object with an
   `op` field per event: `hello` with the runtime ID the server gives the
   connection; then the build as of the last step that succeeded (a `load`
@@ -654,7 +690,9 @@ its own load run.
 `client.js` of every dev build (src/dev_client.js) is the client. In a page
 loaded over HTTP it connects to the server it came from once the build has
 loaded; elsewhere `globalThis.__lightDev.connect(url, {log, onHandled})`
-connects it, which is how Node runs it (the driver's `--connect`). It reads
+connects it, which is how Node runs it (the driver's `--connect`); with two
+dev builds loaded, `globalThis.__lightDev` is the one that loaded last, and
+each is also `globalThis.__lightDev$KEY`, by its build's key. It reads
 the stream with `fetch`, so the same code runs in a page and in Node, and
 
 - applies a `load` with the hook protocol: the before-load functions in
@@ -696,8 +734,9 @@ headers, so the page must come from the server itself.
 ### JavaScript packages in dev
 
 The compiler never resolves packages ([JavaScript
-packages](compiler.md#javascript-packages)), and a dev build reads them where
-every build does, from `globalThis.lightCljsPackages`, at each use. A dev page
+packages](compiler.md#javascript-packages)). A dev build reads them from
+`globalThis.lightCljsPackages` at each use. [Optional esbuild integration](cli.md#javascript-packages-and---esm)
+loads the generated `packages.mjs` entry for the page. A custom dev page
 provides them before `index.js` runs, for example from a vendor module the
 developer builds once with any tool and keeps in the build directory, which
 the server serves:
@@ -708,7 +747,6 @@ the server serves:
   import * as react from "./vendor/react.js";
   globalThis.lightCljsPackages = { react };
   const index = Object.assign(document.createElement("script"), { src: "index.js" });
-  index.onload = () => globalThis.__lightDevLoaded.then(start => start());
   document.head.append(index);
 </script>
 ```
@@ -720,7 +758,7 @@ once they are. Replacing a package object later is seen by code compiled
 earlier. The server serves the directories it is given and does not look in
 `node_modules`.
 
-`tests/dev_server.rs` runs `--watch --serve 0` on a copy of `examples/dev`
+`tests/dev_server.rs` runs `watch --serve 0` on a copy of `examples/dev`
 with Node runtimes: the driver with `--connect`, whose build's `client.js`
 reads the stream. It also runs the reload fixtures
 (tests/support/reload_fixtures.rs: functions, `defonce`, records, protocols,
@@ -731,20 +769,24 @@ edited sources (tests/compiler/dev_build.rs).
 
 ## Connected REPL
 
-`light-cljs --repl --connect HOST:PORT [--print-length N] [--print-level N]`
-(light-cljs-288; the design is "The connected REPL" in
+`light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]`
+(light-cljs-288, light-cljs-1183; the design is "The connected REPL" in
 [dev-workflow.md](dev-workflow.md#the-connected-repl)) is a REPL whose forms
-run in the pages and Node runtimes of a `--watch --serve` dev server:
+run in the pages and Node runtimes of a running watch's dev server (without
+reading `light-cljs.edn`; `light-cljs cljs-repl ID` connects via
+`<:cache-root>/http.port` instead). With `--connect` and no `ID`, it binds to
+the watch's only build; if the server runs several builds, an `ID` is required
+and the error lists them:
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630
 # in another terminal, with the page open:
-light-cljs --repl --connect localhost:9630
+light-cljs cljs-repl --connect localhost:9630
 app.main=> (swap! app.state/state update :clicks inc)
 {:clicks 2, :card #app.view.Card{:label "clicks", :clicks 1}}
 ```
 
-The client reads forms from stdin as `--repl` does (prompts and `...=>`
+The client reads forms from stdin as `repl` does (prompts and `...=>`
 continuation prompts on stderr at a terminal, several forms on a line, EOF
 ends it) and posts the text it has read up to the end of its last complete
 form, with its line and column, to the server. The server reads the forms
@@ -755,10 +797,10 @@ steps share one program: a definition made at the
 REPL is seen by a namespace a save reloads, and a definition a reload makes
 is seen at the REPL. Each connection has its own current namespace, the
 entry namespace to begin with, which the prompt shows; `in-ns`, `ns` and
-`require` work as under `--repl`. The runtime runs the form's unit in that
+`require` work as under `repl`. The runtime runs the form's unit in that
 namespace and prints the value with `pr-str` under the print options the
 client sends (`--print-length` 100 and `--print-level` 20 unless given, as
-`--repl`), and the client prints that text on stdout. `--repl --connect`
+`repl`), and the client prints that text on stdout. `cljs-repl`
 takes no other evaluation option, since nothing runs in the client.
 
 - **History.** The runtime keeps each session's `*1`, `*2`, `*3` and `*e`:
@@ -776,7 +818,7 @@ takes no other evaluation option, since nothing runs in the client.
   `light.dev` functions in every runtime, and the watch declares them, so
   they need no `require`.
 - **Errors.** A form that does not read is reported by the client, which
-  discards the rest of the text it has read, as `--repl` does: `light-cljs:
+  discards the rest of the text it has read, as `repl` does: `light-cljs:
   <stdin>.cljc:4:1: unexpected closing delimiter )`. Analysis errors and
   warnings come from the server, located in the input: `WARNING:
   <stdin>.cljc:5:2: Use of undeclared Var app.main/f [undeclared-var]`,
@@ -808,10 +850,10 @@ takes no other evaluation option, since nothing runs in the client.
   the runtime's console, not to the terminal.
 
 The protocol is `POST /repl` with a JSON object, sent as
-`application/json`: `{"op": "open"}` answers `{"session", "namespace"}`;
+`application/json`: `{"op": "open"}` answers `{"session", "namespace", "builds"}`;
 `{"op": "eval", "session", "code", "file", "line", "column", "print"}`
 answers `{"namespace", "results"}`, a result per form of `code` (a form that
-fails to compile or to run leaves the next to run, as under `--repl`; one
+fails to compile or to run leaves the next to run, as under `repl`; one
 that does not read ends them), each `{"warnings", "value", "ref"}` or `{"warnings",
 "error": {"phase", "diagnostic", "stack", "data"}}` with `phase` one of
 `compile`, `command` and `runtime`; `{"op": "close", "session"}` forgets the
@@ -828,7 +870,7 @@ well as, on loopback, a request for a non-loopback `Host`.
 `(+ 1 2)` takes 0.7-1.0 ms from the line typed to the value printed (median
 0.8 ms over 50, release CLI, headless Chrome running examples/dev, load 2.5),
 and 1.1-3.3 ms (median 1.4 ms over 20) in `tests/dev_repl.rs`, debug CLI with
-a Node runtime. `tests/dev_repl.rs` runs `--watch --serve 0` on a copy of
+a Node runtime. `tests/dev_repl.rs` runs `watch --serve 0` on a copy of
 `examples/dev`, Node runtimes (the driver with `--connect`) and the client:
 round trips, history and the application's state; references; a REPL
 definition seen by a reloaded namespace and a reloaded definition seen at
@@ -839,13 +881,13 @@ could send.
 
 ## nREPL
 
-`light-cljs --watch ... --serve PORT [--nrepl PORT]` (light-cljs-289; the
+`light-cljs watch ... --serve PORT [--nrepl PORT]` (light-cljs-289; the
 design is "The connected REPL" in
 [dev-workflow.md](dev-workflow.md#the-connected-repl)) also serves nREPL, the
-protocol editors speak, to the same runtimes as `--repl --connect`:
+protocol editors speak, to the same runtimes as `cljs-repl`:
 
 ```sh
-light-cljs --watch --entry app.main --source-root src --out-dir dev --serve 9630 --nrepl 0
+light-cljs watch --init-fn app.main/start --source-paths src --out-dir dev --serve 9630 --nrepl 0
 # light-cljs: serving dev at http://127.0.0.1:9630/
 # light-cljs: nREPL at 127.0.0.1:52411, its port in /work/.nrepl-port
 ```
@@ -867,7 +909,7 @@ An nREPL session is a connected REPL's session: its forms compile with the
 watch's session in its namespace, run in its runtime (the most recently
 connected one, until `(light.dev/select! ID)`), which prints the value under
 the default print options and keeps `*1`, `*2`, `*3` and `*e`, exactly as
-under `--repl --connect`. The operations, each answered with the request's
+under `cljs-repl`. The operations, each answered with the request's
 `id` and `session` and a last response whose `status` has `done`:
 
 - **`clone`** opens a session, in the namespace and with the runtime choice
@@ -882,7 +924,7 @@ under `--repl --connect`. The operations, each answered with the request's
   `file` (`<nrepl>` by default), after making `ns` the session's namespace
   when given. Each form answers `value`, the printed value, and `ns`, the
   namespace after it; a form that fails answers `err` with the text
-  `--repl --connect` prints for it (located, a runtime error with its mapped
+  `cljs-repl` prints for it (located, a runtime error with its mapped
   stack and an `ex-info`'s data) and then `ex` and `root-ex`
   (`light-cljs/compile-error`, `light-cljs/runtime-error` or
   `light-cljs/command-error`) with `status` `eval-error`, and the next form
@@ -927,7 +969,7 @@ runtimes read no input, so there is no `stdin`.
 
 `(+ 1 2)` takes 0.9-3.7 ms from the message sent to its `done` (median 1.3
 ms over 20) in `tests/dev_nrepl.rs`, debug CLI with a Node runtime.
-`tests/dev_nrepl.rs` runs `--watch --serve 0 --nrepl 0` on a copy of
+`tests/dev_nrepl.rs` runs `watch --serve 0 --nrepl 0` on a copy of
 `examples/dev` with a Node runtime and a Node bencode client
 (tests/support/nrepl_client.mjs): every operation above; `eval` with `ns`,
 history, errors, warnings and a reader error; completions and lookups of

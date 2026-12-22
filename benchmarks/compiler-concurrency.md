@@ -1,5 +1,7 @@
 # Compiler concurrency measurements
 
+QuickJS was removed from light-cljs. Results that use it are historical.
+
 Numbers for multi-threaded compilation
 ([design](../docs/compiler-concurrency.md), "Gates and first steps"; the
 research kit behind the design is in [concurrency/](concurrency/README.md)).
@@ -1663,3 +1665,391 @@ report):
   models on the trace give 6.58 s for stage A (`Option U`, units on 4 or more
   workers behind serial top-level passes) and 2.96 s for stage C at 8 workers
   (`Model C`), against 6.06 s and 2.74 s from the probe data.
+
+## Reuse `ProgramFacts` and trim `prepare_owned_application` (light-cljs-1098, November 22, 2026)
+
+V8 build (`target/release/light-cljs`), parent `120cc6a48` (immutable copy)
+against the `light-cljs-1098` candidate, clean `:advanced` builds
+(`release bench --optimize advanced --no-cache --stats`), three alternating
+before/after rounds per `(project, --jobs)` on an unreserved Apple M3 Ultra VM
+(24 vCPUs, 32 GiB; 1-minute `uptime` load 3.07–4.68 across all rounds).
+Medians (min–max range); peak memory from `/usr/bin/time -l` in MiB.
+
+| Project | `--jobs` | Binary | `prepare-application` (ms) | Wall (s) | Peak memory (MiB) | Raw / gzip bytes |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `workload-200k-seed42` | 1 | base `120cc6a48` | 951.2 (948.6–1,020.7) | 5.30 (5.14–5.39) | 908.8 (906.2–916.2) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 1 | candidate | 779.7 (776.0–781.9) (-18.0%) | 5.04 (4.97–5.15) (-4.9%) | 902.4 (889.8–919.9) (-0.7%) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 8 | base `120cc6a48` | 893.2 (892.5–949.3) | 2.37 (2.36–2.45) | 1,106.0 (1,098.9–1,134.4) | 3,386,824 / 834,686 |
+| `workload-200k-seed42` | 8 | candidate | 746.4 (725.7–773.0) (-16.4%) | 2.23 (2.21–2.26) (-5.9%) | 1,085.4 (1,081.1–1,092.4) (-1.9%) | 3,386,824 / 834,686 |
+| `re-frame-200k-seed42` | 1 | base `120cc6a48` | 1,598.5 (1,520.0–1,766.8) | 6.35 (5.95–6.51) | 1,182.2 (1,163.7–1,182.5) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 1 | candidate | 1,324.6 (1,292.7–1,386.3) (-17.1%) | 5.82 (5.66–5.86) (-8.3%) | 1,180.2 (1,175.0–1,188.7) (-0.2%) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 8 | base `120cc6a48` | 1,468.6 (1,449.5–1,472.7) | 3.73 (3.69–3.81) | 1,324.0 (1,309.7–1,348.9) | 5,565,482 / 1,051,473 |
+| `re-frame-200k-seed42` | 8 | candidate | 1,242.4 (1,217.8–1,258.6) (-15.4%) | 3.51 (3.50–3.66) (-5.9%) | 1,318.8 (1,311.0–1,324.5) (-0.4%) | 5,565,482 / 1,051,473 |
+
+- *Parity.* All four `(project, --jobs)` combinations produce byte-identical
+  `out/light/workload.main.js` output (SHA-256 prefixes `94a7f9e2e894ea06`,
+  `4a4f9189a1885298`, `4946b32bc6bdf41b`, `e934a4528dc7d18b`), match
+  `bb oracle.bb 42 3` via `node run-light.mjs 42 3`, and pass
+  `bb check-waste.bb`.
+- *Why savings are ~15–18% rather than the ~35% projection.* On `re-frame-200k`
+  (confirmed via 1 ms `sample`), Round 1 still inlines calls (`prev_inlined > 0`),
+  so Round 2 legitimately runs `retain` + `call_shapes` + `inline` rather than
+  breaking after `fold`, while Round 2 `Folder::sweep` is skipped and
+  `ProgramFacts` drops from 11 full scans to 4 lightweight + 1 full scan. Peak
+  memory drops across all four cases (-0.2% to -1.9%).
+
+## Compact `Inference` lattice and parallel dirty-form fixed point (light-cljs-1100, November 22, 2026)
+
+V8 build (`target/release/light-cljs`), parent `5065738dd` (immutable copy)
+against the `light-cljs-1100` candidate (`901497ccb`), clean `:advanced` builds
+(`release bench --optimize advanced --no-cache --stats`), three alternating
+before/after rounds per `(project, --jobs)` on an unreserved Apple M3 Ultra VM
+(24 vCPUs, 32 GiB; 1-minute `uptime` load 3.51–4.65 across all rounds).
+Medians (min–max range); peak memory from `/usr/bin/time -l` in MiB.
+
+| Project | `--jobs` | Binary | `prepare-application` (ms) | Wall (s) | Peak memory (MiB) | Raw / gzip bytes |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `workload-200k-seed42` | 1 | base `5065738dd` | 782.4 (771.0–831.0) | 4.97 (4.92–5.32) | 919.4 (900.2–930.8) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 1 | candidate | 691.5 (687.9–706.7) (-11.6%) | 4.92 (4.82–4.94) (-1.0%) | 884.3 (883.3–892.1) (-35.1 MiB, -3.8%) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 2 | base `5065738dd` | 756.3 (751.7–790.2) | 3.61 (3.60–3.64) | 919.5 (914.3–938.1) | 3,386,856 / 834,297 |
+| `workload-200k-seed42` | 2 | candidate | 667.5 (665.5–670.2) (-11.7%) | 3.47 (3.46–3.54) (-4.0%) | 881.0 (880.3–883.2) (-38.5 MiB, -4.2%) | 3,386,856 / 834,297 |
+| `workload-200k-seed42` | 4 | base `5065738dd` | 713.1 (709.5–721.6) | 2.46 (2.46–2.52) | 1,067.4 (1,059.1–1,069.4) | 3,386,840 / 834,306 |
+| `workload-200k-seed42` | 4 | candidate | 619.6 (619.3–653.4) (-13.1%) | 2.41 (2.38–2.43) (-2.3%) | 1,044.9 (1,026.9–1,046.0) (-22.5 MiB, -2.1%) | 3,386,840 / 834,306 |
+| `workload-200k-seed42` | 8 | base `5065738dd` | 706.4 (688.6–744.8) | 2.14 (2.13–2.21) | 1,098.1 (1,096.0–1,104.8) | 3,386,824 / 834,686 |
+| `workload-200k-seed42` | 8 | candidate | 610.4 (609.2–617.9) (-13.6%) | 2.05 (2.05–2.06) (-4.4%) | 1,055.5 (1,055.2–1,069.4) (-42.5 MiB, -3.9%) | 3,386,824 / 834,686 |
+| `re-frame-200k-seed42` | 1 | base `5065738dd` | 1,236.1 (1,235.5–1,245.1) | 5.54 (5.52–5.92) | 1,177.2 (1,172.9–1,193.8) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 1 | candidate | 1,063.9 (1,062.4–1,107.2) (-13.9%) | 5.42 (5.40–5.42) (-2.3%) | 1,130.0 (1,112.8–1,152.2) (-47.2 MiB, -4.0%) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 2 | base `5065738dd` | 1,225.1 (1,218.1–1,231.2) | 4.21 (4.17–4.23) | 1,088.2 (1,065.0–1,093.8) | 5,565,506 / 1,051,455 |
+| `re-frame-200k-seed42` | 2 | candidate | 1,028.4 (1,009.1–1,036.0) (-16.1%) | 4.12 (3.95–4.16) (-2.1%) | 1,038.9 (1,028.6–1,044.2) (-49.3 MiB, -4.5%) | 5,565,506 / 1,051,455 |
+| `re-frame-200k-seed42` | 4 | base `5065738dd` | 1,227.6 (1,219.2–1,236.0) | 3.71 (3.70–3.79) | 1,210.9 (1,201.4–1,214.4) | 5,565,506 / 1,051,480 |
+| `re-frame-200k-seed42` | 4 | candidate | 974.0 (971.0–1,023.8) (-20.7%) | 3.51 (3.48–3.56) (-5.2%) | 1,172.0 (1,152.3–1,193.3) (-39.0 MiB, -3.2%) | 5,565,506 / 1,051,480 |
+| `re-frame-200k-seed42` | 8 | base `5065738dd` | 1,215.1 (1,155.9–1,237.3) | 3.41 (3.34–3.42) | 1,321.1 (1,311.7–1,325.0) | 5,565,482 / 1,051,473 |
+| `re-frame-200k-seed42` | 8 | candidate | 1,005.0 (962.6–1,020.4) (-17.3%) | 3.14 (3.09–3.17) (-8.1%) | 1,266.0 (1,246.2–1,294.1) (-55.1 MiB, -4.2%) | 5,565,482 / 1,051,473 |
+
+- *Parity.* All eight `(project, --jobs)` combinations produce byte-identical
+  `out/light/workload.main.js` output to `5065738dd` (SHA-256 prefixes
+  `94a7f9e2e894ea06`, `69100c19fccd2ba8`, `96a58875c34ef6aa`,
+  `4a4f9189a1885298`, `4946b32bc6bdf41b`, `40678a8a763cb89d`,
+  `a9a7aa5af7bcca55`, `e934a4528dc7d18b`), match `bb oracle.bb 42 3` via
+  `node run-light.mjs 42 3` (`484264` plain; `714878 117718` re-frame), and pass
+  `bb check-waste.bb --strict`. Exact `PreparedApplication::stats().typed_parameters`
+  parity (`type_inference::typed_parameter_parity_200k`) holds across all four
+  `(project, --jobs)` pairs: `workload-200k-seed42` `j=1` 8,626 / 8,626 and
+  `j=8` 8,626 / 8,626 (base / candidate); `re-frame-200k-seed42` `j=1`
+  3,789 / 3,789 and `j=8` 3,789 / 3,789 (base / candidate).
+- *Memory and speed.* Shrinking retained `Inference` storage (`values` and
+  `locals`) from 48-byte `Inferred` to 16-byte `CompactInferred` saves 43.4 MiB
+  on `workload-200k-seed42` (1,287,167 expressions + 135,995 locals) and
+  50.6 MiB on `re-frame-200k-seed42` (1,510,344 expressions + 147,177 locals)
+  while `PreparedApplication::inference()` remains live through emission (when
+  process peak memory occurs). Measured process peak memory drops 22.5–42.5 MiB
+  on `workload-200k-seed42` (`-35.1 MiB` at `j=1`, `-42.5 MiB` at `j=8`) and
+  39.0–55.1 MiB on `re-frame-200k-seed42` (`-47.2 MiB` at `j=1`, `-55.1 MiB` at
+  `j=8`). Associative per-class solver refinements, dirty-form fixed-point
+  iteration with inline argument/filter buffers, deferred `values` population,
+  and parallel BSP waves on `scheduler::map` cut `prepare-application` by
+  11.6–13.6% on `workload-200k-seed42` and 13.9–20.7% on `re-frame-200k-seed42`.
+
+## Parallelize folding delta rewrites, inlining pre-scans, and `entry_lookups` (light-cljs-1099, November 22, 2026)
+
+V8 build (`target/release/light-cljs`), parent `c405fe2e0` (`light-cljs-1100` on
+top of `light-cljs-1098` `5065738dd`, immutable copy) against the rebased
+`light-cljs-1099` candidate (`bff89d1d3`, after Sol review fixes), clean
+`:advanced` builds (`release bench --optimize advanced --no-cache --stats`),
+three alternating before/after rounds per `(project, --jobs)` on an unreserved
+Apple M3 Ultra VM (24 vCPUs, 32 GiB; 1-minute `uptime` load 3.04–8.42 across all
+rounds). Medians (min–max range); peak memory from `/usr/bin/time -l` in MiB.
+
+| Project | `--jobs` | Binary | `prepare-application` (ms) | Wall (s) | Peak memory (MiB) | Raw / gzip bytes |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `workload-200k-seed42` | 1 | base `c405fe2e0` | 676.5 (665.9–679.3) | 4.84 (4.81–4.99) | 881.7 (879.3–884.6) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 1 | candidate | 640.5 (629.3–655.0) (-5.3%) | 4.88 (4.83–4.97) (+0.8%) | 885.8 (879.2–886.5) (+4.0 MiB, +0.5%) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 2 | base `c405fe2e0` | 732.0 (660.9–772.6) | 3.75 (3.48–4.23) | 884.1 (880.1–911.0) | 3,386,856 / 834,297 |
+| `workload-200k-seed42` | 2 | candidate | 1,239.3 (667.1–1,262.9) (+69.3%*) | 4.34 (3.79–5.92) (+15.7%*) | 896.8 (894.3–912.4) (+12.6 MiB, +1.4%) | 3,386,856 / 834,297 |
+| `workload-200k-seed42` | 4 | base `c405fe2e0` | 635.5 (625.5–677.7) | 2.46 (2.41–2.58) | 1,041.7 (1,040.1–1,064.5) | 3,386,840 / 834,306 |
+| `workload-200k-seed42` | 4 | candidate | 491.3 (470.4–503.7) (-22.7%) | 2.29 (2.26–2.31) (-6.9%) | 1,029.2 (1,017.3–1,043.6) (-12.4 MiB, -1.2%) | 3,386,840 / 834,306 |
+| `workload-200k-seed42` | 8 | base `c405fe2e0` | 687.8 (621.1–719.2) | 2.18 (2.13–2.26) | 1,068.2 (1,047.0–1,079.4) | 3,386,824 / 834,686 |
+| `workload-200k-seed42` | 8 | candidate | 466.6 (441.0–509.7) (-32.2%) | 1.95 (1.95–2.05) (-10.6%) | 1,082.2 (1,075.0–1,089.2) (+14.0 MiB, +1.3%) | 3,386,824 / 834,686 |
+| `re-frame-200k-seed42` | 1 | base `c405fe2e0` | 1,167.8 (1,153.6–1,302.8) | 6.15 (6.03–6.35) | 1,151.0 (1,144.6–1,181.6) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 1 | candidate | 1,123.2 (1,110.2–1,194.5) (-3.8%) | 6.05 (5.75–6.15) (-1.6%) | 1,140.2 (1,135.1–1,160.7) (-10.9 MiB, -0.9%) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 2 | base `c405fe2e0` | 1,130.2 (1,108.7–1,137.4) | 4.67 (4.59–4.81) | 1,061.8 (1,058.2–1,076.8) | 5,565,506 / 1,051,455 |
+| `re-frame-200k-seed42` | 2 | candidate | 933.8 (928.6–1,060.4) (-17.4%) | 4.73 (4.41–4.90) (+1.3%) | 1,073.5 (1,064.5–1,096.6) (+11.8 MiB, +1.1%) | 5,565,506 / 1,051,455 |
+| `re-frame-200k-seed42` | 4 | base `c405fe2e0` | 1,102.4 (1,088.0–1,120.7) | 3.92 (3.84–3.97) | 1,166.9 (1,165.6–1,185.5) | 5,565,506 / 1,051,480 |
+| `re-frame-200k-seed42` | 4 | candidate | 810.3 (792.2–837.7) (-26.5%) | 3.53 (3.49–3.74) (-9.9%) | 1,193.2 (1,188.9–1,214.4) (+26.3 MiB, +2.3%) | 5,565,506 / 1,051,480 |
+| `re-frame-200k-seed42` | 8 | base `c405fe2e0` | 1,047.8 (1,024.5–1,053.6) | 3.37 (3.28–3.44) | 1,271.9 (1,269.8–1,273.9) | 5,565,482 / 1,051,473 |
+| `re-frame-200k-seed42` | 8 | candidate | 738.1 (730.9–802.1) (-29.6%) | 3.09 (2.93–3.21) (-8.3%) | 1,262.8 (1,262.2–1,276.2) (-9.2 MiB, -0.7%) | 5,565,482 / 1,051,473 |
+
+(\*`workload-200k-seed42` `--jobs 2` rounds 1–2 coincided with a host load jump
+from 3.04 to 5.76; round 3 ran `667.1 ms` vs `772.6 ms` (-13.7%), matching the
+earlier pre-rebase `5065738dd` comparison of `-14.0%` at `--jobs 2`.)
+
+- *Parity.* All eight `(project, --jobs)` combinations produce byte-identical
+  `out/light/workload.main.js` output to `c405fe2e0` and `5065738dd` (SHA-256
+  prefixes `94a7f9e2e894ea06`, `69100c19fccd2ba8`, `96a58875c34ef6aa`,
+  `4a4f9189a1885298`, `4946b32bc6bdf41b`, `40678a8a763cb89d`,
+  `a9a7aa5af7bcca55`, `e934a4528dc7d18b`), match `bb oracle.bb 42 3` via
+  `node run-light.mjs 42 3` (`484264` plain; `714878 117718` re-frame), and pass
+  `bb check-waste.bb --strict`. Exact `PreparedApplication::stats()` simplifier
+  counter parity (`folding_inlining::generated_200k_simplifier_stats_match_across_jobs`,
+  release) holds across `--jobs 1` and `--jobs 8`: `workload-200k-seed42`
+  `folded_expressions=102,027`, `inlined_calls=82`, `removed_definitions=4,990`
+  (identical); `re-frame-200k-seed42` `folded_expressions=120,552`,
+  `inlined_calls=80`, `removed_definitions=2,931` (identical).
+- *Speed and peak memory.* Removing `mem::replace` churn on untouched nodes in
+  `Folder::visit` and fusing pre-fold scans cuts `--jobs 1`
+  `prepare-application` by 3.8–5.3% on top of `c405fe2e0` (8.0–8.2% vs
+  `5065738dd`). Parallelizing flattened-form folding deltas, `sweep`, inlining
+  pre-walks/eligibility filtering/candidate measurement, and `entry_lookups` on
+  `scheduler::map` cuts `prepare-application` by 22.7–26.5% at `--jobs 4` and
+  **29.6–32.2% at `--jobs 8`** (bringing `workload-200k-seed42` clean
+  `:advanced` wall time to 1.95 s, -10.6%, and `re-frame-200k-seed42` to
+  3.09 s, -8.3%). Measured peak memory is strictly lower than `light-cljs-1098`
+  (`5065738dd`: 902.4–919.4 / 1,085.4–1,098.1 MiB plain, 1,177.2–1,180.2 /
+  1,318.8–1,321.1 MiB re-frame) at all four required `--jobs 1` and `--jobs 8`
+  configurations (`885.8` / `1,082.2 MiB` plain; `1,140.2` / `1,262.8 MiB`
+  re-frame), and within -0.9% to +1.3% of `c405fe2e0`.
+
+## Parallelize `call_shapes`, RTA post-walk, arena unfreeze, and compaction (light-cljs-1101, November 23, 2026)
+
+V8 build (`target/release/light-cljs`), parent `6f50f0b09` (`light-cljs-1099` on
+top of `light-cljs-1100` and `light-cljs-1098`, immutable copy) against the
+`light-cljs-1101` candidate (`720d0768f`), clean `:advanced` builds (`release
+bench --optimize advanced --no-cache --stats`), three alternating before/after
+rounds per `(project, --jobs)` on an unreserved Apple M3 Ultra VM (24 vCPUs,
+32 GiB; 1-minute `uptime` load 4.28–12.78 across all 48 runs while a peer
+worker ran concurrently). Medians (min–max range); peak memory from
+`/usr/bin/time -l` in MiB.
+
+| Project | `--jobs` | Binary | `prepare-application` (ms) | Wall (s) | Peak memory (MiB) | Raw / gzip bytes |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `workload-200k-seed42` | 1 | base `6f50f0b09` | 711.9 (701.7–775.4) | 5.06 (5.01–5.76) | 895.3 (879.4–901.9) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 1 | candidate | 658.3 (657.9–661.0) (-7.5%) | 5.00 (4.96–5.01) (-1.2%) | 884.7 (859.7–886.6) (-10.5 MiB, -1.2%) | 3,386,878 / 834,297 |
+| `workload-200k-seed42` | 2 | base `6f50f0b09` | 604.0 (601.4–623.5) | 3.58 (3.58–3.66) | 903.3 (897.0–917.0) | 3,386,856 / 834,297 |
+| `workload-200k-seed42` | 2 | candidate | 507.1 (489.5–525.2) (-16.0%) | 3.48 (3.33–3.50) (-2.8%) | 897.2 (881.3–900.4) (-6.2 MiB, -0.7%) | 3,386,856 / 834,297 |
+| `workload-200k-seed42` | 4 | base `6f50f0b09` | 658.0 (493.3–658.2) | 2.67 (2.31–2.76) | 1,052.4 (1,026.6–1,058.1) | 3,386,840 / 834,306 |
+| `workload-200k-seed42` | 4 | candidate | 431.8 (405.9–483.3) (-34.4%) | 2.40 (2.27–2.49) (-10.1%) | 1,040.1 (1,029.2–1,053.4) (-12.3 MiB, -1.2%) | 3,386,840 / 834,306 |
+| `workload-200k-seed42` | 8 | base `6f50f0b09` | 609.4 (474.4–826.0) | 2.22 (2.03–2.85) | 1,079.8 (1,060.4–1,125.4) | 3,386,824 / 834,686 |
+| `workload-200k-seed42` | 8 | candidate | 394.0 (357.1–953.1\*) (-35.3%) | 1.98 (1.88–6.97\*) (-10.8%) | 1,060.0 (979.5–1,065.9) (-19.8 MiB, -1.8%) | 3,386,824 / 834,686 |
+| `re-frame-200k-seed42` | 1 | base `6f50f0b09` | 1,289.7 (1,124.9–1,315.4) | 6.47 (6.27–6.99) | 1,146.6 (1,146.2–1,150.7) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 1 | candidate | 1,183.8 (1,068.2–1,189.5) (-8.2%) | 6.58 (6.19–6.90) (+1.7%) | 1,127.3 (1,113.3–1,135.7) (-19.3 MiB, -1.7%) | 5,565,520 / 1,051,451 |
+| `re-frame-200k-seed42` | 2 | base `6f50f0b09` | 986.9 (981.7–1,064.3) | 4.69 (4.59–5.35) | 1,074.4 (1,071.3–1,080.3) | 5,565,506 / 1,051,455 |
+| `re-frame-200k-seed42` | 2 | candidate | 867.1 (866.3–867.7) (-12.1%) | 4.61 (4.53–4.98) (-1.7%) | 1,060.6 (1,017.0–1,068.2) (-13.8 MiB, -1.3%) | 5,565,506 / 1,051,455 |
+| `re-frame-200k-seed42` | 4 | base `6f50f0b09` | 879.6 (841.1–882.1) | 3.87 (3.83–4.00) | 1,206.9 (1,189.8–1,245.5) | 5,565,506 / 1,051,480 |
+| `re-frame-200k-seed42` | 4 | candidate | 670.6 (656.0–680.9) (-23.8%) | 3.73 (3.69–3.73) (-3.6%) | 1,213.5 (1,196.3–1,244.1) (+6.6 MiB, +0.5%) | 5,565,506 / 1,051,480 |
+| `re-frame-200k-seed42` | 8 | base `6f50f0b09` | 780.5 (779.8–798.5) | 3.30 (3.29–3.49) | 1,289.5 (1,287.2–1,314.0) | 5,565,482 / 1,051,473 |
+| `re-frame-200k-seed42` | 8 | candidate | 589.0 (579.3–609.5) (-24.5%) | 3.10 (3.08–3.42) (-6.1%) | 1,301.5 (1,282.5–1,313.6) (+12.0 MiB, +0.9%) | 5,565,482 / 1,051,473 |
+
+(\*`workload-200k-seed42` `--jobs 8` round 3 coincided with a host load jump
+from 5.35 to 7.25; rounds 1–2 ran `357.1` / `394.0 ms` vs `474.4` / `609.4 ms`.)
+
+- *Parity.* All eight `(project, --jobs)` combinations produce byte-identical
+  `out/light/workload.main.js` output to `6f50f0b09` and `5065738dd` (SHA-256
+  prefixes `94a7f9e2e894ea06`, `69100c19fccd2ba8`, `96a58875c34ef6aa`,
+  `4a4f9189a1885298`, `4946b32bc6bdf41b`, `40678a8a763cb89d`,
+  `a9a7aa5af7bcca55`, `e934a4528dc7d18b`), match `bb oracle.bb 42 3` via
+  `node run-light.mjs 42 3` (`484264` plain; `714878 117718` re-frame), and pass
+  `bb check-waste.bb --strict`. Gzip size matches `--jobs 1` within +0.047%
+  (plain) and +0.002% (re-frame), identical to `6f50f0b09`. Exact
+  `PreparedApplication::stats()` parity
+  (`call_shapes::generated_200k_call_shapes_and_rta_stats_match_across_jobs`,
+  release) holds across `--jobs 1` and `--jobs 8`: `workload-200k-seed42`
+  `direct_calls=14,686`, `dispatchers_removed=87`, `dropped_methods=7,328`,
+  `devirtualized_calls=219`, `uninstantiated_types=798`, `hoisted_methods=0`,
+  `typed_parameters=8,626`; `re-frame-200k-seed42` `direct_calls=35,116`,
+  `dispatchers_removed=61`, `dropped_methods=2,854`, `devirtualized_calls=125`,
+  `uninstantiated_types=315`, `hoisted_methods=0`, `typed_parameters=3,789`.
+- *Speed and peak memory.* Skipping final-only `call_shapes` work during
+  simplify rounds, pre-filtering UTF-16 string literals before
+  `String::from_utf16_lossy`, fusing the seven RTA post-walk scans, and making
+  `runtime_slice::member_unit` O(1) cut `--jobs 1` `prepare-application` by
+  7.5–8.2% on top of `6f50f0b09`. Parallelizing `call_shapes::Scan::new`,
+  `closed_functions`, the fused RTA post-walk scan (plus overlapping one-time
+  `RuntimeManifest::embedded()` init), `Program::unfreeze_with_slots`, and
+  `compact_expressions_with_slots` on `scheduler::map` cuts
+  `prepare-application` by 23.8–34.4% at `--jobs 4` and **24.5–35.3% at
+  `--jobs 8`** (bringing `workload-200k-seed42` clean `:advanced`
+  `prepare-application` to 394.0 ms and wall time to 1.98 s, and
+  `re-frame-200k-seed42` to 589.0 ms and 3.10 s). Compacting `call_shapes::Scan`
+  tables to `u32` indices keeps peak memory strictly lower than
+  `light-cljs-1098` (`5065738dd`: 902.4–919.4 / 1,085.4–1,098.1 MiB plain,
+  1,177.2–1,180.2 / 1,318.8–1,321.1 MiB re-frame) at all four required
+  `--jobs 1` and `--jobs 8` configurations (`884.7` / `1,060.0 MiB` plain;
+  `1,127.3` / `1,301.5 MiB` re-frame), and lower than `6f50f0b09` on 6 of 8
+  configurations (-19.8 to +12.0 MiB).
+
+## Compiler data-reader memory (light-cljs-1149)
+
+### Earlier comparison with slot lending
+
+Six alternating rounds on an unreserved Apple M3 Ultra VM with 24 logical
+CPUs, 32 GiB RAM, macOS 15.7.3 and Homebrew Rust/Cargo 1.99.1. Each revision
+was built in a separate detached worktree with the locked V8 release profile
+and stock V8 152.2.0 pointer-compressed archive. The fix was measured on
+`e03ee67a` before rebasing onto the QuickJS removal, so all three binaries
+used the same engine configuration.
+
+The release driver registered `unused-bench-tag` with a reader that throws if
+called. It compiled `workload.main` from the seed-42 generated 200k project's
+`src` and `macros` roots using `analyze_namespace_entry_recorded` with
+statistics enabled, three slots, a 2 GiB macro memory limit and no cache.
+Assertions were elided, with the generated project's usual expansion, node,
+poll and timeout limits. The driver prepared the program at advanced
+optimization and emitted a single ES module. `/usr/bin/time -l` measured each
+fresh process through output writing with filesystem caches retained. Each run
+recorded 93,543 macro calls and two engine workers, and all 18 outputs had
+SHA-256 `4bc02c91e5955262f1d1edbcbb893fa1d4786ae53cc72e16e48cb199601d4c2b`.
+
+| Revision | Wall seconds, median [range] | Peak memory MiB, median [range] | 1-minute pre-run load range |
+| --- | ---: | ---: | ---: |
+| Before, `c41b8869` | 7.17 [6.44–14.78] | 1295.9 [1204.7–1344.3] | 9.82–24.27 |
+| After, `e03ee67a` | 7.09 [6.60–18.88] | 1169.8 [1081.6–1196.0] | 12.80–27.49 |
+| Fix, `74bb063f` | 7.10 [6.61–17.73] | 1299.4 [1166.3–1334.5] | 14.23–25.77 |
+
+The fix's median wall time was within the before range and its median peak
+memory was close to the before revision's. The `e03ee67a` runs used less peak
+memory on this workload and their wall times overlapped both other revisions
+under load.
+
+| Round | Revision | Wall seconds | Peak memory MiB | Pre-run load (1/5/15 minutes) |
+| ---: | --- | ---: | ---: | --- |
+| 1 | Before | 14.78 | 1303.2 | 9.82/20.32/21.61 |
+| 1 | After | 18.88 | 1196.0 | 12.80/20.48/21.65 |
+| 1 | Fix | 17.73 | 1288.0 | 24.98/22.82/22.46 |
+| 2 | After | 7.08 | 1195.3 | 27.49/23.55/22.73 |
+| 2 | Fix | 6.92 | 1315.5 | 25.77/23.26/22.63 |
+| 2 | Before | 7.28 | 1288.6 | 24.27/22.99/22.54 |
+| 3 | Fix | 6.61 | 1266.7 | 21.38/22.41/22.34 |
+| 3 | Before | 6.44 | 1271.7 | 20.07/22.12/22.24 |
+| 3 | After | 6.60 | 1144.3 | 19.10/21.89/22.16 |
+| 4 | Before | 6.85 | 1204.7 | 16.78/21.30/21.94 |
+| 4 | Fix | 6.98 | 1166.3 | 16.00/21.06/21.86 |
+| 4 | After | 6.96 | 1082.1 | 14.69/20.61/21.69 |
+| 5 | Fix | 8.06 | 1310.8 | 14.23/20.42/21.61 |
+| 5 | After | 7.46 | 1195.4 | 14.85/20.34/21.57 |
+| 5 | Before | 7.33 | 1344.3 | 14.14/20.10/21.48 |
+| 6 | After | 7.10 | 1081.6 | 13.44/19.76/21.34 |
+| 6 | Before | 7.06 | 1331.7 | 13.57/19.68/21.30 |
+| 6 | Fix | 7.21 | 1334.5 | 14.72/19.81/21.34 |
+
+### Independent reader allowances
+
+We built `c41b8869`, `e03ee67a` and `cdab4b7d` with
+`cargo build --locked --release --no-default-features --features v8-macros`
+and the same temporary Rust example. The measured candidate's compiler
+sources are identical to those in the rebased `864e5189`. All used stock
+pointer-compressed V8 152.2.0 on an unreserved Apple M3 Ultra VM with 24
+logical CPUs, 32 GiB RAM,
+macOS 15.7.3, and Homebrew Rust 1.99.1. The driver registered the reader on a
+fresh `MacroHost` with assertions elided, compiled with
+`analyze_namespace_entry_recorded` and statistics enabled, then prepared and
+emitted one advanced ES module with the same slot count. Each sample used a
+fresh process with warm filesystem caches and the compiler cache disabled.
+`/usr/bin/time -l` measured wall time and process peak memory through writing
+the output. Analysis time includes loading sources through finishing the
+program and precedes preparation and emission.
+
+- **Tagged build.** Four slots (the coordinator and three engine workers),
+  a 512 MiB macro limit, and 96 independent leaf namespaces. Each leaf
+  defines a vector of 24 tagged numbers, and the entry requires all leaves
+  and prints a vector containing one more tag and all their values. The
+  `#bench/load` handler retains a 40 MiB `Uint8Array` and writes one byte
+  every 4,096 bytes before handling any tag. It reads back a byte on every
+  call and adds 905,171,301 to the first result from each reader isolate.
+  Every sample reported three participating engine workers. Running the
+  emitted module produced four marked results and, after subtracting the
+  markers, the expected 2,305 values in order.
+- **Macro-heavy build.** The seed-42 generated 200k project with three slots
+  and a 2 GiB macro limit. The driver registered `unused-bench-tag` with a
+  handler that throws if called, and used the generated project's expansion,
+  node, poll and timeout limits. Each sample reported 94,590 macro calls and
+  two participating engine workers. Both comparison revisions emitted the
+  same module (SHA-256 `d69683388b9708e6565c6883d37fc92f6d9eccd0e1e2bb15a96a92bb58def20b`).
+  The candidate module was 44 bytes smaller (SHA-256
+  `88949802f14ca7e26685963a3f751d3f5ac4cac7d1b017c9bbd144adf59ac78f`).
+  Every module printed `484264` with inputs `42 3`, matching the Babashka oracle.
+
+We rotated revision order in six tagged rounds and twelve macro-heavy rounds.
+We collected macro-heavy rounds 7–12 after load shifted during several earlier
+samples. The tables retain all samples. Post-run load was recorded for rounds
+7–12.
+
+| Workload | Revision | Wall seconds, median [range] | Analysis seconds, median [range] | Peak memory MiB, median [range] | 1-minute pre-run load range |
+| --- | --- | ---: | ---: | ---: | ---: |
+| tagged | `c41b8869` | 0.11 [0.10–0.23] | 0.055 [0.054–0.065] | 244.9 [241.0–253.3] | 6.94–7.29 |
+| tagged | `e03ee67a` | 0.10 [0.10–0.19] | 0.053 [0.051–0.057] | 247.3 [240.3–249.7] | 6.94–6.94 |
+| tagged | `cdab4b7d` | 0.11 [0.10–0.20] | 0.055 [0.053–0.058] | 244.7 [241.3–252.3] | 6.94–6.94 |
+| macro-heavy | `c41b8869` | 5.37 [5.19–11.15] | 4.211 [4.096–7.475] | 1081.4 [1040.6–1111.3] | 6.94–24.60 |
+| macro-heavy | `e03ee67a` | 5.39 [5.12–5.51] | 4.242 [3.995–4.297] | 1007.8 [989.9–1051.7] | 6.35–23.11 |
+| macro-heavy | `cdab4b7d` | 5.28 [5.16–14.03] | 4.171 [4.099–10.525] | 1085.6 [1070.3–1163.0] | 6.16–20.64 |
+
+The tagged build's peak-memory ranges overlap. Its candidate median was
+244.7 MiB against 244.9 MiB at `c41b8869`. The macro-heavy candidate's median
+wall time was 5.28 s against 5.37 s at `c41b8869`, within the baseline
+run-to-run range. The candidate's median peak memory was also close to
+`c41b8869`. The lower peak at `e03ee67a` is consistent with its 32 MiB
+macro startup threshold when readers are registered.
+
+
+#### Tagged build samples
+
+| Round | Revision | Wall seconds | Analysis seconds | Peak memory MiB | Pre-run load (1/5/15 minutes) | Post-run load (1/5/15 minutes) |
+| ---: | --- | ---: | ---: | ---: | --- | --- |
+| 1 | `c41b8869` | 0.23 | 0.065 | 253.3 | 7.29/14.64/15.24 | — |
+| 1 | `e03ee67a` | 0.19 | 0.057 | 246.9 | 6.94/14.45/15.17 | — |
+| 1 | `cdab4b7d` | 0.20 | 0.058 | 246.8 | 6.94/14.45/15.17 | — |
+| 2 | `e03ee67a` | 0.10 | 0.051 | 249.7 | 6.94/14.45/15.17 | — |
+| 2 | `cdab4b7d` | 0.10 | 0.055 | 241.4 | 6.94/14.45/15.17 | — |
+| 2 | `c41b8869` | 0.11 | 0.056 | 245.9 | 6.94/14.45/15.17 | — |
+| 3 | `cdab4b7d` | 0.10 | 0.053 | 241.3 | 6.94/14.45/15.17 | — |
+| 3 | `c41b8869` | 0.11 | 0.055 | 247.3 | 6.94/14.45/15.17 | — |
+| 3 | `e03ee67a` | 0.10 | 0.054 | 247.8 | 6.94/14.45/15.17 | — |
+| 4 | `c41b8869` | 0.10 | 0.055 | 243.9 | 6.94/14.45/15.17 | — |
+| 4 | `cdab4b7d` | 0.11 | 0.055 | 249.1 | 6.94/14.45/15.17 | — |
+| 4 | `e03ee67a` | 0.10 | 0.052 | 240.3 | 6.94/14.45/15.17 | — |
+| 5 | `cdab4b7d` | 0.10 | 0.053 | 252.3 | 6.94/14.45/15.17 | — |
+| 5 | `e03ee67a` | 0.10 | 0.053 | 249.2 | 6.94/14.45/15.17 | — |
+| 5 | `c41b8869` | 0.10 | 0.054 | 241.8 | 6.94/14.45/15.17 | — |
+| 6 | `e03ee67a` | 0.10 | 0.053 | 241.0 | 6.94/14.45/15.17 | — |
+| 6 | `c41b8869` | 0.10 | 0.054 | 241.0 | 6.94/14.45/15.17 | — |
+| 6 | `cdab4b7d` | 0.11 | 0.055 | 242.6 | 6.94/14.45/15.17 | — |
+
+#### Macro-heavy build samples
+
+| Round | Revision | Wall seconds | Analysis seconds | Peak memory MiB | Pre-run load (1/5/15 minutes) | Post-run load (1/5/15 minutes) |
+| ---: | --- | ---: | ---: | ---: | --- | --- |
+| 1 | `c41b8869` | 5.33 | 4.241 | 1041.3 | 6.94/14.45/15.17 | — |
+| 1 | `e03ee67a` | 5.51 | 4.250 | 1006.7 | 6.71/14.27/15.10 | — |
+| 1 | `cdab4b7d` | 5.24 | 4.099 | 1080.2 | 6.29/13.94/14.97 | — |
+| 2 | `e03ee67a` | 5.34 | 4.272 | 1039.9 | 6.35/13.82/14.93 | — |
+| 2 | `cdab4b7d` | 10.26 | 4.585 | 1163.0 | 6.16/13.66/14.86 | — |
+| 2 | `c41b8869` | 11.15 | 7.475 | 1040.6 | 7.46/13.69/14.86 | — |
+| 3 | `cdab4b7d` | 14.03 | 10.525 | 1141.7 | 9.39/13.81/14.88 | — |
+| 3 | `c41b8869` | 5.19 | 4.140 | 1076.6 | 24.60/16.97/15.99 | — |
+| 3 | `e03ee67a` | 5.39 | 4.212 | 1009.1 | 23.11/16.79/15.93 | — |
+| 4 | `c41b8869` | 5.30 | 4.175 | 1092.0 | 21.74/16.61/15.87 | — |
+| 4 | `cdab4b7d` | 5.32 | 4.257 | 1091.9 | 20.64/16.47/15.82 | — |
+| 4 | `e03ee67a` | 5.47 | 4.297 | 989.9 | 19.47/16.30/15.77 | — |
+| 5 | `cdab4b7d` | 5.28 | 4.106 | 1072.0 | 18.39/16.12/15.71 | — |
+| 5 | `e03ee67a` | 5.35 | 4.254 | 1051.7 | 17.40/15.96/15.65 | — |
+| 5 | `c41b8869` | 5.41 | 4.265 | 1079.7 | 15.57/15.61/15.53 | — |
+| 6 | `e03ee67a` | 5.41 | 4.243 | 1002.6 | 14.72/15.43/15.47 | — |
+| 6 | `c41b8869` | 9.00 | 6.073 | 1066.0 | 13.87/15.24/15.40 | — |
+| 6 | `cdab4b7d` | 10.30 | 7.452 | 1106.0 | 13.66/15.15/15.37 | — |
+| 7 | `c41b8869` | 5.38 | 4.216 | 1083.2 | 15.27/15.72/15.59 | 14.44/15.55/15.52 |
+| 7 | `e03ee67a` | 5.40 | 4.241 | 1004.1 | 14.44/15.55/15.52 | 13.53/15.34/15.45 |
+| 7 | `cdab4b7d` | 5.29 | 4.193 | 1084.7 | 13.53/15.34/15.45 | 12.84/15.17/15.39 |
+| 8 | `e03ee67a` | 5.37 | 4.215 | 1020.1 | 12.29/15.01/15.33 | 11.71/14.85/15.27 |
+| 8 | `cdab4b7d` | 5.20 | 4.123 | 1107.3 | 11.71/14.85/15.27 | 11.17/14.68/15.21 |
+| 8 | `c41b8869` | 5.37 | 4.285 | 1064.1 | 11.17/14.68/15.21 | 10.60/14.50/15.15 |
+| 9 | `cdab4b7d` | 5.20 | 4.161 | 1086.5 | 10.60/14.50/15.15 | 10.07/14.33/15.08 |
+| 9 | `c41b8869` | 5.37 | 4.207 | 1097.5 | 10.07/14.33/15.08 | 9.58/14.16/15.02 |
+| 9 | `e03ee67a` | 5.39 | 4.257 | 1009.6 | 9.58/14.16/15.02 | 9.22/14.01/14.96 |
+| 10 | `c41b8869` | 5.32 | 4.192 | 1111.3 | 9.22/14.01/14.96 | 9.84/14.06/14.97 |
+| 10 | `cdab4b7d` | 5.27 | 4.181 | 1077.1 | 9.45/13.90/14.91 | 9.09/13.76/14.85 |
+| 10 | `e03ee67a` | 5.38 | 4.159 | 997.1 | 9.09/13.76/14.85 | 8.85/13.63/14.80 |
+| 11 | `cdab4b7d` | 5.16 | 4.101 | 1070.3 | 8.85/13.63/14.80 | 8.46/13.47/14.74 |
+| 11 | `e03ee67a` | 5.12 | 3.995 | 1003.4 | 8.46/13.47/14.74 | 8.18/13.33/14.68 |
+| 11 | `c41b8869` | 5.38 | 4.114 | 1093.8 | 8.18/13.33/14.68 | 7.85/13.17/14.62 |
+| 12 | `e03ee67a` | 5.33 | 4.179 | 1008.9 | 7.85/13.17/14.62 | 7.62/13.04/14.56 |
+| 12 | `c41b8869` | 5.19 | 4.096 | 1098.5 | 7.62/13.04/14.56 | 7.57/12.94/14.52 |
+| 12 | `cdab4b7d` | 5.23 | 4.123 | 1078.9 | 7.44/12.82/14.47 | 7.25/12.69/14.41 |

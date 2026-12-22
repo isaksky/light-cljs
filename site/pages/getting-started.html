@@ -1,0 +1,42 @@
+<p>Create a project with <code>light-cljs init</code>, run it in a browser, and build a JavaScript module for release.</p>
+
+<section id="install">
+  <h2>Install light-cljs</h2>
+  <p>Install Rust 1.91 or later, <a href="https://babashka.org/">Babashka</a>, Git, and a C++ toolchain. Cargo downloads a prebuilt copy of V8 on the first build.</p>
+  <pre class="sh">git clone https://github.com/isaksky/light-cljs.git
+cd light-cljs
+cargo install --locked --path .
+light-cljs -e '(mapv inc [1 2 3])'</pre>
+  <p>The last command prints <code>[2 3 4]</code>. If your shell cannot find <code>light-cljs</code>, add Cargo's binary directory to <code>PATH</code>. On macOS and Linux, the default is <code>$HOME/.cargo/bin</code>.</p>
+</section>
+
+<section id="program">
+  <h2>Create a project</h2>
+  <p>Start in the compiler checkout. Create a directory next to it for your app.</p>
+  <pre class="sh">cd ..
+mkdir hello
+cd hello
+light-cljs init</pre>
+  <p><code>light-cljs init</code> creates two files.</p>
+  <ul>
+    <li><a href="configuration/"><code>light-cljs.edn</code></a> defines the <code>:app</code> build. It tells the compiler to look in <code>src</code> and call <code>hello.core/init</code> when the app starts.</li>
+    <li><code>src/hello/core.cljs</code> defines <code>greet</code> and <code>init</code>. The <code>init</code> function logs <code>Hello, world!</code>.</li>
+  </ul>
+</section>
+
+<section id="browser">
+  <h2>Open the app in a browser</h2>
+  <pre class="sh">light-cljs watch app</pre>
+  <p>Open the URL that <code>watch</code> prints. The page shows <code>Hello, world!</code>.</p>
+  <p>In <code>src/hello/core.cljs</code>, change <code>"world"</code> to <code>"Ada"</code> and save the file. Refresh the page to see <code>Hello, Ada!</code>. The <a href="development/">reload guide</a> shows how to update the page after each save.</p>
+</section>
+
+<section id="release">
+  <h2>Build a release</h2>
+  <p>Stop the server with Ctrl+C. Run the release build in the same directory.</p>
+  <pre class="sh">light-cljs release app</pre>
+  <p>The compiler writes <code>out/release/hello.core.js</code> and <code>out/release/chunks.json</code>. The first file starts the program. The second lists the modules in the build.</p>
+  <p>If you have Node.js, run the startup file to check the result.</p>
+  <pre class="sh">node out/release/hello.core.js</pre>
+  <p>The terminal prints <code>Hello, Ada!</code>. To load the same file on a web page, use <code>&lt;script type="module" src="./out/release/hello.core.js"&gt;&lt;/script&gt;</code>.</p>
+</section>

@@ -277,8 +277,13 @@ impl ChunkedOutput {
         };
         let definition = |item: &Item| {
             let kind = &program.exprs[item.expr.0].kind;
-            let global = crate::application::globals(kind)[0];
-            let global = &program.globals[global.0];
+            let mut first = None;
+            crate::application::visit_globals(kind, |global| {
+                if first.is_none() {
+                    first = Some(global);
+                }
+            });
+            let global = &program.globals[first.expect("a moved definition defines a global").0];
             format!("{}/{}", global.namespace, global.name)
         };
         let files = plan
@@ -322,7 +327,7 @@ impl ChunkedOutput {
         Self { files }
     }
 
-    /// The startup file, whose default export is the program's value.
+    /// The startup file, which publishes the module's requested exports.
     pub fn startup(&self) -> &ChunkFile {
         &self.files[0]
     }
@@ -592,15 +597,15 @@ impl ItemGraph {
                     }
                     ExprKind::Def { init: None, .. } => &[],
                     ExprKind::Def { .. } => {
-                        defines.extend(crate::application::globals(kind));
+                        crate::application::visit_globals(kind, |global| defines.push(global));
                         &[]
                     }
                     ExprKind::DefProtocol { .. } => {
-                        defines.extend(crate::application::globals(kind));
+                        crate::application::visit_globals(kind, |global| defines.push(global));
                         &[]
                     }
                     ExprKind::DefType { methods, .. } => {
-                        defines.extend(crate::application::globals(kind));
+                        crate::application::visit_globals(kind, |global| defines.push(global));
                         methods.as_slice()
                     }
                     ExprKind::ExtendType { methods, .. } | ExprKind::Reify { methods, .. } => {
@@ -676,9 +681,10 @@ fn plan_with(
     // The entry is the last source the entry's static closure loads; the
     // sources reached only through lazy references follow it.
     let entry = program
-        .namespace_lazy_only
-        .iter()
-        .rposition(|lazy| !lazy)
+        .module
+        .as_ref()
+        .map(|m| m.source_index)
+        .or_else(|| program.namespace_lazy_only.iter().rposition(|lazy| !lazy))
         .unwrap_or(sources - 1);
 
     // Roots and their reach.
@@ -695,6 +701,19 @@ fn plan_with(
     for (root, &namespace) in root_namespaces.iter().enumerate() {
         visited[namespace] = root;
         pending.push(namespace);
+        if root == STARTUP_ROOT
+            && let Some(module) = &program.module
+        {
+            for name in module.plan.roots() {
+                let Some(&source) = index.get(name) else {
+                    continue;
+                };
+                if visited[source] != root {
+                    visited[source] = root;
+                    pending.push(source);
+                }
+            }
+        }
         while let Some(source) = pending.pop() {
             namespace_signatures[source].insert(root);
             for &required in requires(source) {
@@ -719,6 +738,42 @@ fn plan_with(
         } else {
             forms.push((id, namespace));
         }
+    }
+    // Without lazy roots, every namespace, item and global belongs to the one
+    // startup chunk, so skip building `ItemGraph` and running signature walks.
+    if program.lazy_namespaces.is_empty() {
+        debug_assert!(emitted.lazy_targets.is_empty());
+        let item_count = forms.len();
+        let items = forms
+            .into_iter()
+            .map(|(expr, namespace)| Item {
+                expr,
+                namespace,
+                chunk: STARTUP,
+                movable: false,
+                reached: None,
+            })
+            .collect();
+        return ChunkPlan {
+            roots: vec![Root {
+                namespace: entry,
+                chunk: STARTUP,
+            }],
+            namespace_signatures,
+            namespace_chunks: vec![STARTUP; sources],
+            items,
+            global_chunks: vec![STARTUP; emitted.globals.len()],
+            chunks: vec![Chunk {
+                name: format!("{}.js", names[entry]),
+                signature: Signature::full(1),
+                namespaces: (0..sources).collect(),
+                roots: vec![STARTUP_ROOT],
+                items: (0..item_count).collect(),
+                imports: Vec::new(),
+                setters: Vec::new(),
+                sites: Vec::new(),
+            }],
+        };
     }
     let graph = ItemGraph::new(emitted, &forms);
 
@@ -1122,6 +1177,9 @@ impl ChunkPlan {
                 id != STARTUP.0
                     && chunk.roots.is_empty()
                     && !read[id]
+                    && !program.packages.iter().any(|(source, package)| {
+                        package.side_effect && chunk.namespaces.binary_search(source).is_ok()
+                    })
                     && chunk
                         .items
                         .iter()
@@ -1295,5 +1353,31 @@ mod tests {
         // FNV-1a's published test vectors.
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn single_chunk_fast_path_constructs_startup_plan() {
+        let source = "(def a 1) (defn f [x] (+ a x)) (f 41)";
+        let program = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
+        assert!(program.lazy_namespaces.is_empty());
+        for level in crate::OptimizationLevel::ALL {
+            let prepared =
+                crate::prepare_application(&program, crate::ApplicationOptions::new(level));
+            let p = plan(&program, &prepared);
+            assert_eq!(p.chunks.len(), 1, "{level}");
+            assert_eq!(p.roots.len(), 1, "{level}");
+            assert_eq!(p.roots[0].chunk, STARTUP, "{level}");
+            assert_eq!(p.chunks[0].name, format!("{}.js", program.namespaces[0]));
+            assert_eq!(p.chunks[0].namespaces, vec![0]);
+            assert_eq!(p.chunks[0].roots, vec![STARTUP_ROOT]);
+            assert_eq!(p.chunks[0].items.len(), p.items.len());
+            assert!(p.chunks[0].imports.is_empty());
+            assert!(p.chunks[0].setters.is_empty());
+            assert!(p.chunks[0].sites.is_empty());
+            assert!(!p.moves_definitions());
+            assert!(!p.drops_chunks());
+            assert_eq!(p.global_chunks.len(), prepared.program().globals.len());
+            assert!(p.global_chunks.iter().all(|&c| c == STARTUP));
+        }
     }
 }

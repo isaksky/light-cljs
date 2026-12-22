@@ -2,7 +2,7 @@
 //! "Actions"): a [`DevSession`] owns the incremental compiler of a session,
 //! its macro host and the namespaces it has loaded, and no application heap.
 //! Compiling a form or a source yields [`Action`]s, which a runtime
-//! interprets: [`crate::EvalSession`] over its QuickJS heap, or a client that
+//! interprets: [`crate::EvalSession`] over its V8 isolate, or a client that
 //! sends the units to a browser tab or a Node process.
 //!
 //! The compiler works one top-level form at a time and hands each action to
@@ -22,28 +22,61 @@ use crate::source_map::{SourceFile, SourceMapping, json_string};
 use crate::source_provider::{LoadRequest, Reload, SourceInput, SourceProvider};
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     rc::Rc,
 };
 
 /// One compiled top-level form: an interactive unit, the JavaScript function
 /// expression `(__lightInteractiveRuntime) => ...` of the runtime whose
 /// definitions live in the application registry,
-/// `globalThis.__lightApplicationRoots["ns/name"]` (docs/evaluation.md).
+/// `globalThis.__lightApplicationRoots$LKEY["ns/name"]` (docs/evaluation.md),
+/// whose key placeholder a page's writer replaces with its build's key.
 #[derive(Clone, Debug)]
 pub struct Unit {
     /// The namespace the form was compiled in.
     pub namespace: String,
     /// The unit's JavaScript.
     pub js: String,
-    /// The unit's source map, when the compiler made one; the QuickJS
-    /// session ignores it.
+    /// The unit's source map, when the compiler made one.
     pub source_map: Option<String>,
     /// The form, at which an error the unit throws is located.
     pub location: SourceSpan,
     /// The table of `source_map`, whose source 0 is the form's source, for
     /// a writer that puts units together ([`crate::dev_build::namespace_unit`]).
     pub(crate) mapping: Option<SourceMapping>,
+}
+
+impl Unit {
+    /// Apply `unit_key` to this unit's JavaScript (stripping the default
+    /// `//# sourceURL=` trailer) and return the keyed JS alongside a remapped
+    /// source map JSON embedding `sourcesContent` for virtual/inline files.
+    pub fn apply_key_with_source_map(
+        &self,
+        unit_key: &crate::runtime_key::RuntimeKey,
+    ) -> (String, Option<String>) {
+        let trailer = format!(
+            "\n//# sourceURL={}\n",
+            crate::dev_build::unit_file(&self.namespace)
+        );
+        let raw_js = self.js.strip_suffix(&trailer).unwrap_or(&self.js);
+        match &self.mapping {
+            Some(mapping) => {
+                let mut mapping = mapping.clone();
+                let js = unit_key.apply_mapped(raw_js, &mut mapping);
+                let source = self.location.source();
+                let map_json = mapping.to_json(
+                    None,
+                    &[SourceFile {
+                        url: source.name(),
+                        text: source.text(),
+                    }],
+                    true,
+                );
+                (js, Some(map_json))
+            }
+            None => (unit_key.apply(raw_js), None),
+        }
+    }
 }
 
 /// What a runtime does with the result of compiling one input, in order.
@@ -74,6 +107,108 @@ pub(crate) trait Interpreter {
     }
     /// Apply `action`; an error stops the compilation.
     fn apply(&mut self, action: Action) -> Result<(), EvalDiagnostic>;
+    /// Enter a nested namespace load whose actions commit independently of an
+    /// enclosing buffered reload.
+    fn enter_nested_load(&mut self) {}
+    /// Leave a nested namespace load entered with [`Self::enter_nested_load`].
+    fn exit_nested_load(&mut self) {}
+    /// Record the `(namespace, name)` Vars and source macros defined by the
+    /// unit about to be passed to [`Self::apply`].
+    fn record_defined(&mut self, _names: &[(String, String)], _macros: &[(String, String)]) {}
+}
+
+enum BufferedAction {
+    Other(Action),
+    Load {
+        units: Vec<Unit>,
+        defined: Vec<String>,
+        defined_macros: Vec<String>,
+    },
+}
+
+/// Buffers the actions of one namespace while it is being reloaded so a
+/// mid-file compile error delivers no partial units to the runtime, and a
+/// mid-file runtime error reports exactly which Vars and macros executed.
+/// Nested namespace loads pass straight through to `inner` because they
+/// commit independently.
+struct ReloadBuffer<'a> {
+    inner: &'a mut dyn Interpreter,
+    namespace: String,
+    nested_depth: usize,
+    pending_defined: Vec<String>,
+    pending_macros: Vec<String>,
+    buffered: Vec<BufferedAction>,
+}
+
+impl<'a> ReloadBuffer<'a> {
+    fn new(inner: &'a mut dyn Interpreter, namespace: &str) -> Self {
+        Self {
+            inner,
+            namespace: namespace.to_owned(),
+            nested_depth: 0,
+            pending_defined: Vec::new(),
+            pending_macros: Vec::new(),
+            buffered: Vec::new(),
+        }
+    }
+    fn into_actions(self) -> Vec<BufferedAction> {
+        self.buffered
+    }
+}
+
+impl Interpreter for ReloadBuffer<'_> {
+    fn begin_form(&mut self) -> Result<(), EvalDiagnostic> {
+        if self.nested_depth > 0 {
+            self.inner.begin_form()
+        } else {
+            Ok(())
+        }
+    }
+    fn enter_nested_load(&mut self) {
+        self.nested_depth += 1;
+    }
+    fn exit_nested_load(&mut self) {
+        debug_assert!(self.nested_depth > 0);
+        self.nested_depth -= 1;
+    }
+    fn record_defined(&mut self, names: &[(String, String)], macros: &[(String, String)]) {
+        if self.nested_depth == 0 {
+            self.pending_defined.extend(
+                names
+                    .iter()
+                    .filter(|(ns, _)| ns == &self.namespace)
+                    .map(|(_, name)| name.clone()),
+            );
+            self.pending_macros.extend(
+                macros
+                    .iter()
+                    .filter(|(ns, _)| ns == &self.namespace)
+                    .map(|(_, name)| name.clone()),
+            );
+        } else {
+            self.inner.record_defined(names, macros);
+        }
+    }
+    fn apply(&mut self, action: Action) -> Result<(), EvalDiagnostic> {
+        if self.nested_depth > 0 {
+            return self.inner.apply(action);
+        }
+        match action {
+            Action::Error(_) => self.inner.apply(action),
+            Action::Load(units) => {
+                self.buffered.push(BufferedAction::Load {
+                    units,
+                    defined: std::mem::take(&mut self.pending_defined),
+                    defined_macros: std::mem::take(&mut self.pending_macros),
+                });
+                Ok(())
+            }
+            other => {
+                self.buffered.push(BufferedAction::Other(other));
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The interpreter of the collecting methods: keeps every action, merging
@@ -105,7 +240,7 @@ struct LoadingFile {
     /// each with where the next form starts. The load takes them in turn
     /// instead of reading them again, so each data reader of the file runs
     /// once per occurrence.
-    read: VecDeque<(Form, usize)>,
+    read: VecDeque<(Form, usize, Vec<crate::analyzer::AnalysisWarning>)>,
     /// Where the forms not read yet start.
     cursor: usize,
     /// Whether reading ahead stopped, at a directive, which may change how
@@ -139,9 +274,8 @@ pub struct DevSession {
     /// What the compiler and its macro heap poll: the control of the heap
     /// that interprets the actions in process, or the session's own.
     control: ExecutionControl,
-    /// The limits of each operation when the session owns its control: each
-    /// public method then begins a new deadline and poll budget, as
-    /// `EvalSession` does for its heap's.
+    /// The evaluator limits for each operation when the session owns its
+    /// control.
     operation: Option<EvaluatorOptions>,
     loaded: RefCell<HashSet<String>>,
     loading: RefCell<Vec<String>>,
@@ -158,13 +292,31 @@ pub struct DevSession {
     registering: Cell<bool>,
     /// The file loading, if any, which [`Self::analyze_loaded`] reads ahead.
     ahead: RefCell<Option<LoadingFile>>,
+    /// Var names defined by the source file(s) of each loaded namespace (never
+    /// REPL-only Vars or host-declared bindings).
+    file_vars: RefCell<HashMap<String, HashSet<String>>>,
+    /// File-defined Var names removed from each namespace on reload and not
+    /// currently defined (by file or REPL), emitted as runtime unbinds.
+    unbound_vars: RefCell<HashMap<String, BTreeSet<String>>>,
+    /// The key of the dev build whose page runs the session's units
+    /// ([`Self::page_key`]).
+    page_key: RefCell<crate::runtime_key::RuntimeKey>,
+    /// When true, a top-level `ns` directive tracks its namespace and file-defined
+    /// Vars provisionally and commits them to `loaded` and `file_vars` once that
+    /// namespace section succeeds (either at a subsequent `ns` form or at the end
+    /// of a successful `run_source`), so inline `<script>` definitions can be
+    /// required or reloaded cleanly without leaking failed scripts into `loaded`.
+    mark_ns_loaded: Cell<bool>,
+    /// Active provisional inline `(namespace, defined_vars)` for `mark_ns_loaded`.
+    provisional_ns: RefCell<Option<(String, HashSet<String>)>>,
 }
 
 /// The build [`DevSession::compile_entry`] starts a session from.
 pub struct EntryStart<'a> {
+    pub module: &'a crate::module::Module,
     /// The entry namespace.
     pub entry: &'a str,
-    /// The source roots, as `--source-root` names them.
+    /// The source roots, as `--source-paths` names them.
     pub roots: &'a [std::path::PathBuf],
     /// The persistent cache (`--cache-dir`), if any.
     pub cache: Option<&'a crate::compile_cache::CacheOptions>,
@@ -175,9 +327,9 @@ pub struct EntryStart<'a> {
 }
 
 /// What a unit registers of a namespace with the runtime: its reader
-/// context (aliases, refers, excludes and macros) and its definitions, which
-/// a session only adds to, by their number.
-type Registration = (Option<RuntimeReaderNamespace>, usize);
+/// context (aliases, refers, excludes and macros), its definitions count, and
+/// its declaration version (bumped when an existing GlobalId flips `declared`).
+type Registration = (Option<RuntimeReaderNamespace>, usize, u64);
 
 /// The namespaces a unit registers, each with what it registers of it and,
 /// when the runtime has its reader context as it is and only some of its
@@ -186,6 +338,14 @@ type Registration = (Option<RuntimeReaderNamespace>, usize);
 /// session (light-cljs-366).
 type Registrations = Vec<(String, Registration, Option<usize>)>;
 
+struct AnalyzedForm {
+    unit: Unit,
+    program: crate::Program,
+    registration: Registrations,
+    defined: Vec<(String, String)>,
+    defined_macros: Vec<(String, String)>,
+}
+
 impl DevSession {
     /// A session compiler configured by the compiler fields of `options`:
     /// `namespace`, `aliases`, `compiler`, `engine` (for the macro heap),
@@ -193,9 +353,10 @@ impl DevSession {
     /// `max_source_bytes`, `assertions`, `policy`, `configuration` and
     /// `opaque_packages`. The other fields
     /// configure a heap. Each call of [`Self::form`], [`Self::source`],
-    /// [`Self::load_file`] or [`Self::read_forms`] runs under a new deadline
-    /// and poll budget of `engine`; one that runs out, or a cancelled
-    /// [`Self::control`], leaves the session terminal, as an `EvalSession`.
+    /// [`Self::load_file`] or [`Self::read_forms`] starts the deadline of `engine` anew,
+    /// where an embedder set one. Exhausting it, or cancelling [`Self::control`], leaves
+    /// the session terminal, as an `EvalSession`.
+    /// The V8 macro heap requires a memory limit of at least 16 MiB.
     ///
     /// Analysis is in warning mode, as dev compilation's is
     /// (docs/dev-workflow.md, "Dev-mode contract"), whatever
@@ -206,8 +367,13 @@ impl DevSession {
         session.set_warning_mode(true);
         Ok(session)
     }
+    /// Check the V8 macro heap limit before starting a build or session.
+    #[cfg(light_v8)]
+    pub fn validate_macro_memory_limit(limit: usize) -> Result<(), EvalDiagnostic> {
+        crate::v8_evaluator::V8Evaluator::validate_memory_limit(limit).map_err(EvalDiagnostic::from)
+    }
     /// A session [`Self::new`] makes that has loaded `start.entry` and its
-    /// dependencies from `start.roots`, compiled once as `--compile --entry`
+    /// dependencies from `start.roots`, compiled once as `compile --entry`
     /// compiles them, in the session's own macro host and engine, with the
     /// persistent cache when `start.cache` is given (docs/compiler-cache.md,
     /// "Development sessions and engine boundaries"), and the program and
@@ -217,7 +383,7 @@ impl DevSession {
     /// bindings and macros reach the session's host, and its compile-time
     /// units its compilation session, prepared, to run in the session's
     /// engine when a later expansion demands them, as they do for a
-    /// `--compile` that installs it. The session then takes the build's
+    /// `compile --entry` that installs it. The session then takes the build's
     /// program as its retained program, marks every namespace of it loaded,
     /// and applies each namespace's top-level directives (`ns`, `ns*`,
     /// `require`, `in-ns`) in order, which set
@@ -228,7 +394,7 @@ impl DevSession {
     /// build registers, every namespace's reader context and definitions.
     ///
     /// The build's warnings go to `warnings`; `start.stats`, when given, is
-    /// filled as `--compile --stats` fills it, with
+    /// filled as `compile --stats` fills it, with
     /// [`crate::compile_stats::CompileStats::session_load`] the time taken
     /// to install the session's state; `start.manifest` receives the
     /// build's dependency manifest.
@@ -247,6 +413,7 @@ impl DevSession {
         let session = Self::new(options).map_err(failed)?;
         session.begin().map_err(failed)?;
         let EntryStart {
+            module,
             entry,
             roots,
             cache,
@@ -257,9 +424,8 @@ impl DevSession {
         let built = {
             let mut compiler = session.compiler.borrow_mut();
             let host = &mut compiler.host;
-            let mut store = cache.map(|cache| {
-                crate::compile_cache::CompileCache::open(cache, host, analysis, entry)
-            });
+            let mut store = cache
+                .map(|cache| crate::compile_cache::CompileCache::open(cache, host, analysis, ""));
             let built = crate::compiler::analyze_namespace_entry_recorded(
                 entry,
                 roots,
@@ -267,6 +433,7 @@ impl DevSession {
                 analysis,
                 warnings,
                 crate::compiler::EntryRecorders {
+                    module: Some(module),
                     stats: stats.as_deref_mut(),
                     manifest,
                     control: Some(&session.control),
@@ -314,6 +481,22 @@ impl DevSession {
         // after (the build's entry value is no definition the session keeps).
         let compiler = self.compiler.borrow();
         let definitions = compiler.namespace_globals();
+        {
+            let loaded = self.loaded.borrow();
+            let mut file_vars = self.file_vars.borrow_mut();
+            for global in program.globals.iter() {
+                if global.declared
+                    && !global.name.contains('.')
+                    && global.name != crate::analyzer::ENTRY_VALUE
+                    && loaded.contains(&global.namespace)
+                {
+                    file_vars
+                        .entry(global.namespace.clone())
+                        .or_default()
+                        .insert(global.name.clone());
+                }
+            }
+        }
         self.registered
             .borrow_mut()
             .extend(program.namespaces.iter().map(|namespace| {
@@ -327,6 +510,7 @@ impl DevSession {
                         definitions
                             .get(namespace.as_str())
                             .map_or(0, |ids| ids.len()),
+                        compiler.declaration_version(namespace),
                     ),
                 )
             }));
@@ -337,9 +521,52 @@ impl DevSession {
         // are read: the others are found by syntax alone, so no data reader
         // runs for them.
         let mut ignored = Collect::default();
-        for (namespace, (path, text)) in names.iter().zip(files) {
-            let source = SourceInput::new(path.to_string_lossy(), text.clone());
+        for (index, namespace) in names.iter().enumerate() {
+            let (path, text) = &files[index];
             self.compiler.borrow_mut().set_namespace(namespace);
+            if let Some(cljc_index) = program.compile_half_sources.get(index).copied().flatten() {
+                let (cljc_path, cljc_text) = &files[cljc_index];
+                let cljc_file = cljc_path.to_string_lossy().into_owned();
+                let runtime_file = path.to_string_lossy().into_owned();
+                let warning_mode = self.compiler.borrow().options.warning_mode;
+                let mut probe = |ns: &str, requesting: &str| {
+                    self.hosted(&LoadRequest {
+                        namespace: Name::new(None, ns),
+                        requesting_namespace: Name::new(None, requesting),
+                        requesting_file: Some(runtime_file.clone()),
+                        reload: Reload::None,
+                    })
+                };
+                let staged = {
+                    let compiler = self.compiler.borrow();
+                    crate::compiler::session_two_file_ns(
+                        namespace,
+                        &cljc_file,
+                        cljc_text,
+                        &runtime_file,
+                        text,
+                        warning_mode,
+                        &compiler.host,
+                        &mut probe,
+                    )
+                    .map_err(|error| EvalDiagnostic {
+                        message: error.message,
+                        location: None,
+                        data: None,
+                    })?
+                };
+                self.compiler
+                    .borrow_mut()
+                    .finish_directive(Some(staged))
+                    .map_err(|message| EvalDiagnostic {
+                        message,
+                        location: None,
+                        data: None,
+                    })?;
+                self.compiler.borrow_mut().warnings.clear();
+                continue;
+            }
+            let source = SourceInput::new(path.to_string_lossy(), text.clone());
             let mut cursor = 0;
             loop {
                 let mut parser = crate::Parser::at_offset(text, cursor).retaining_discards();
@@ -376,6 +603,8 @@ impl DevSession {
         options: &EvalOptions,
         control: Option<ExecutionControl>,
     ) -> Result<Self, EvalDiagnostic> {
+        #[cfg(light_v8)]
+        Self::validate_macro_memory_limit(options.engine.memory_limit)?;
         let (control, operation) = match control {
             Some(control) => (control, None),
             None => (
@@ -387,6 +616,9 @@ impl DevSession {
         host.limits = options.compiler;
         host.evaluator_options = options.engine.clone();
         host.engine.interactive_control = Some(control.clone());
+        if let Some(script_host) = &options.script_host {
+            host.set_script_host(script_host.clone());
+        }
         host.set_build_configuration(options.configuration.clone());
         host.opaque_packages = options.opaque_packages;
         for (tag, source) in &options.data_readers {
@@ -425,7 +657,25 @@ impl DevSession {
             registered: RefCell::default(),
             registering: Cell::new(true),
             ahead: RefCell::default(),
+            file_vars: RefCell::default(),
+            unbound_vars: RefCell::default(),
+            page_key: RefCell::new(crate::dev_build::dev_key(None, "")),
+            mark_ns_loaded: Cell::new(false),
+            provisional_ns: RefCell::default(),
         })
+    }
+    /// The key of the dev build whose page runs the units the session
+    /// writes for a page (docs/value-layout.md, section 1): the units of a
+    /// watch step, the forms of a connected REPL. The session's own runtime
+    /// keeps the placeholder. A watch sets it to its build's key
+    /// ([`crate::dev_build::dev_key`]) with [`Self::set_page_key`]; until
+    /// then it is the key of a dev build of no build and no entry.
+    pub fn page_key(&self) -> crate::runtime_key::RuntimeKey {
+        self.page_key.borrow().clone()
+    }
+    /// Write the units for a page with `key` from now on ([`Self::page_key`]).
+    pub fn set_page_key(&self, key: crate::runtime_key::RuntimeKey) {
+        *self.page_key.borrow_mut() = key;
     }
     /// The current namespace.
     pub fn namespace(&self) -> String {
@@ -436,6 +686,17 @@ impl DevSession {
     pub fn loaded(&self, namespace: &str) -> bool {
         self.loaded.borrow().contains(namespace)
     }
+    /// Mark `namespace` as loaded so a subsequent `require` (without `:reload`)
+    /// binds against the definitions already compiled into this session rather
+    /// than fetching it from the source provider.
+    pub fn mark_loaded(&self, namespace: &str) {
+        self.loaded.borrow_mut().insert(namespace.to_owned());
+    }
+    /// When `on`, top-level `ns` directives outside a `require`-triggered load
+    /// mark their namespace loaded automatically.
+    pub fn set_mark_ns_loaded(&self, on: bool) {
+        self.mark_ns_loaded.set(on);
+    }
     /// The namespaces `namespace` requires, in the order its directives
     /// named them, without repeats: what its `ns` form requires, with what
     /// later `require` and `ns*` forms added.
@@ -445,6 +706,12 @@ impl DevSession {
         requires.retain(|required| required != namespace && seen.insert(required.clone()));
         requires
     }
+    /// Recompute the package entry from the current file headers in load order.
+    pub fn packages_module<'a>(&self, namespaces: impl Iterator<Item = &'a str>) -> String {
+        let compiler = self.compiler.borrow();
+        crate::dev_build::package_entry(namespaces.flat_map(|ns| compiler.namespace_packages(ns)))
+    }
+
     /// Whether `namespace` declares macros, so that a change to it must
     /// reach the namespaces that require it, whose units expanded them.
     pub fn declares_macros(&self, namespace: &str) -> bool {
@@ -534,12 +801,10 @@ impl DevSession {
     /// definitions' metadata marks them `^:dev/before-load` and
     /// `^:dev/after-load` (or their `-async` variants), each list in
     /// definition order, with the namespaces ordered as `namespaces`, the
-    /// load order ([`crate::dev_build::program_hooks`]).
+    /// load order ([`crate::dev_build::program_hooks`]). Only the definitions that
+    /// forms changed since the last call are looked at again.
     pub fn hooks(&self, namespaces: &[String]) -> [Vec<crate::dev_build::DevHook>; 2] {
-        let compiler = self.compiler.borrow();
-        compiler.program().map_or_else(Default::default, |program| {
-            crate::dev_build::program_hooks(program, namespaces)
-        })
+        self.compiler.borrow_mut().dev_hooks(namespaces)
     }
     /// Whether the last `ns` form of `namespace` marks it `^:dev/NAME`
     /// (`once` or `always`) with a value other than nil or false.
@@ -560,8 +825,107 @@ impl DevSession {
     pub(crate) fn registration(&self, namespaces: &[&str]) -> String {
         let compiler = self.compiler.borrow();
         compiler.program().map_or_else(String::new, |program| {
-            crate::emitter::emit_namespace_registration(program, Some(namespaces))
+            // From the session's indexes, which name each namespace's
+            // globals: a step visits only the registered namespaces.
+            let indexes = (compiler.namespace_globals(), compiler.namespace_positions());
+            let registration = crate::emitter::emit_namespace_registration(
+                program,
+                Some(namespaces),
+                Some(indexes),
+            );
+            debug_assert_eq!(
+                registration,
+                crate::emitter::emit_namespace_registration(program, Some(namespaces), None),
+                "the indexed registration is not the program's"
+            );
+            registration
         })
+    }
+    /// The sorted file-defined Var names of `namespace`, passed to `dev.define`
+    /// so reloads know which Vars the namespace's unit defined.
+    pub(crate) fn file_vars(&self, namespace: &str) -> Vec<String> {
+        let mut names = self
+            .file_vars
+            .borrow()
+            .get(namespace)
+            .map(|vars| vars.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        names.sort_unstable();
+        names
+    }
+    /// Statements that delete file-defined Vars removed from `namespace` from
+    /// `globalThis.__lightApplicationRoots$LKEY`, empty when none were removed.
+    pub(crate) fn unbinds(&self, namespace: &str) -> String {
+        let unbound = self.unbound_vars.borrow();
+        let Some(names) = unbound.get(namespace) else {
+            return String::new();
+        };
+        if names.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("  if (globalThis.__lightApplicationRoots$LKEY) {\n");
+        for name in names {
+            out.push_str("    delete globalThis.__lightApplicationRoots$LKEY[");
+            json_string(&mut out, &format!("{namespace}/{name}"));
+            out.push_str("];\n");
+        }
+        out.push_str("  }\n");
+        out
+    }
+    /// Build a runtime cleanup unit for a REPL `:reload` / `:reload-all` that
+    /// deleted `deleted` Vars from `namespace`: deletes them from
+    /// `__lightApplicationRoots`, syncs `__lightDev.units[namespace].defined`,
+    /// and refreshes `namespace`'s reader context registration.
+    fn unbind_unit(&self, namespace: &str, deleted: &[String], location: &SourceSpan) -> Unit {
+        let mut js = String::from(
+            "(__lightInteractiveRuntime) => {\n  const rt = __lightInteractiveRuntime;\n",
+        );
+        js.push_str("  if (globalThis.__lightApplicationRoots$LKEY) {\n");
+        for name in deleted {
+            js.push_str("    delete globalThis.__lightApplicationRoots$LKEY[");
+            json_string(&mut js, &format!("{namespace}/{name}"));
+            js.push_str("];\n");
+        }
+        js.push_str("  }\n");
+        js.push_str("  if (globalThis.__lightDev$LKEY?.units?.[");
+        json_string(&mut js, namespace);
+        js.push_str("]) {\n    globalThis.__lightDev$LKEY.units[");
+        json_string(&mut js, namespace);
+        js.push_str("].defined = [");
+        let file_vars = self.file_vars(namespace);
+        for (i, name) in file_vars.iter().enumerate() {
+            if i > 0 {
+                js.push_str(", ");
+            }
+            json_string(&mut js, name);
+        }
+        js.push_str("];\n  }\n");
+        js.push_str(&self.registration(&[namespace]));
+        js.push_str("  return null;\n}\n//# sourceURL=");
+        js.push_str(&crate::dev_build::unit_file(namespace));
+        js.push('\n');
+        let compiler = self.compiler.borrow();
+        if let Some(program) = compiler.program() {
+            let context = program
+                .reader_contexts
+                .get(namespace)
+                .map(|c| (**c).clone());
+            let count = compiler
+                .namespace_globals()
+                .get(namespace)
+                .map_or(0, |ids| ids.len());
+            let version = compiler.declaration_version(namespace);
+            self.registered
+                .borrow_mut()
+                .insert(namespace.to_owned(), (context, count, version));
+        }
+        Unit {
+            namespace: namespace.to_owned(),
+            js,
+            source_map: None,
+            location: location.clone(),
+            mapping: None,
+        }
     }
     /// The actions of one top-level form, as a REPL evaluates it: an `Invoke`
     /// of its unit, or for a directive the `Namespace` and `Load` actions of
@@ -592,19 +956,74 @@ impl DevSession {
         })
     }
     /// [`Self::load_file`] of `source`, the file of `namespace`, read from
-    /// its first form in `namespace`, as `--compile` reads a namespace's
+    /// its first form in `namespace`, as `compile --entry` reads a namespace's
     /// source: a `::` keyword in its `ns` form names `namespace`, whatever
     /// namespace is current before. A watch step compiles a changed file so.
+    /// The step starts the shared budget with [`Self::reset_expansion_budget`]
+    /// before its first file. Each file starts the deadline anew, where an embedder set one.
     /// Its units, and those of the namespaces it loads, register no
     /// namespace: the file of each namespace's units registers it once,
     /// with what all its forms defined ([`crate::dev_build::namespace_unit`]).
     pub fn load_namespace_file(&self, namespace: &str, source: &SourceInput) -> Vec<Action> {
         collect(|to| {
-            self.begin()?;
+            self.begin_control()?;
             self.compiler.borrow_mut().set_namespace(namespace);
+            let prev_file_vars = self
+                .file_vars
+                .borrow()
+                .get(namespace)
+                .cloned()
+                .unwrap_or_default();
+            let (saved_macros, saved_vars) = {
+                let mut compiler = self.compiler.borrow_mut();
+                let saved_macros = compiler.host.take_namespace_macros(namespace);
+                let saved_vars = compiler.take_namespace_vars(namespace, &prev_file_vars);
+                compiler.begin_file_load(namespace);
+                (saved_macros, saved_vars)
+            };
             let registering = self.registering.replace(false);
-            let result = self.run_source(source, Mode::Load, to);
+            let result = if source.compile_half.is_some() {
+                let fallback = crate::compiler_data::Source::new(&source.file, &source.source)
+                    .span(0..0)
+                    .expect("empty span at start of source");
+                self.run_two_file_source(namespace, source, &fallback, to)
+            } else {
+                self.run_source(source, Mode::Load, to)
+            };
             self.registering.set(registering);
+            let defined = self.compiler.borrow_mut().end_file_load();
+            if result.is_err() {
+                let mut compiler = self.compiler.borrow_mut();
+                compiler
+                    .host
+                    .restore_namespace_macros(namespace, saved_macros);
+                compiler.restore_namespace_vars(namespace, saved_vars, &defined, &HashSet::new());
+            } else {
+                let mut deleted: Vec<String> =
+                    prev_file_vars.difference(&defined).cloned().collect();
+                deleted.sort_unstable();
+                {
+                    let mut compiler = self.compiler.borrow_mut();
+                    compiler.commit_namespace_vars(namespace, saved_vars, &deleted);
+                    compiler.sync_reader_macros(namespace);
+                }
+                if !deleted.is_empty() {
+                    self.registered.borrow_mut().remove(namespace);
+                    self.unbound_vars
+                        .borrow_mut()
+                        .entry(namespace.to_owned())
+                        .or_default()
+                        .extend(deleted);
+                }
+                if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(namespace) {
+                    for name in &defined {
+                        unbound.remove(name);
+                    }
+                }
+                self.file_vars
+                    .borrow_mut()
+                    .insert(namespace.to_owned(), defined);
+            }
             result
         })
     }
@@ -654,25 +1073,37 @@ impl DevSession {
     pub fn control(&self) -> ExecutionControl {
         self.control.clone()
     }
-    /// Collect the garbage of the session's compile-time engines in full, so
-    /// that what they still hold ([`crate::compile_stats::live_counts`]) is
-    /// what they can reach, as `--watch --stats` does after each step.
+    /// Request a full collection of the session's compile-time engines, as
+    /// `watch --stats` does before sampling [`crate::compile_stats::live_counts`].
+    /// V8 can hold temporary roots through a collection.
     pub fn collect_garbage(&self) {
         self.compiler.borrow().host.collect_garbage();
     }
     /// The values the session's macro engine roots for their `ValueId`s
     /// until they are released, which the process-wide live counts do not
-    /// see; `--watch --stats` prints them after each step.
+    /// see; `watch --stats` prints them after each step.
     pub fn value_roots(&self) -> Result<usize, EvalDiagnostic> {
         self.begin()?;
         Ok(self.compiler.borrow().host.value_roots()?)
     }
     /// Begin an operation of a session that owns its control.
     fn begin(&self) -> Result<(), EvalDiagnostic> {
+        self.begin_control()?;
+        if self.operation.is_some() {
+            self.reset_expansion_budget();
+        }
+        Ok(())
+    }
+    fn begin_control(&self) -> Result<(), EvalDiagnostic> {
         if let Some(options) = &self.operation {
             self.control.begin(options)?;
         }
         Ok(())
+    }
+    /// Start the expansion and generated-node counts again. A watch step
+    /// calls this once for all the namespace files it compiles.
+    pub fn reset_expansion_budget(&self) {
+        self.compiler.borrow().host.reset_expansion_budget();
     }
     pub(crate) fn compiler(&self) -> Ref<'_, InteractiveCompiler> {
         self.compiler.borrow()
@@ -703,10 +1134,229 @@ impl DevSession {
         cursor: &mut usize,
     ) -> Result<Option<Form>, EvalDiagnostic> {
         self.poll()?;
-        self.compiler
+        let mut warnings = Vec::new();
+        let warning_mode = self.compiler.borrow().options.warning_mode;
+        let form = self
+            .compiler
             .borrow()
-            .next_form(source, cursor)
-            .map_err(EvalDiagnostic::from)
+            .next_form_with_warnings(source, cursor, warning_mode.then_some(&mut warnings))
+            .map_err(EvalDiagnostic::from)?;
+        if form.is_some() && !warnings.is_empty() {
+            self.compiler.borrow_mut().warnings.extend(warnings);
+        }
+        Ok(form)
+    }
+    /// Load a two-file namespace (`foo.cljc` compile-time half followed by
+    /// `foo.lcljs` or `foo.cljs` runtime half) into this session: merge both
+    /// `(ns ...)` headers, load their unioned dependencies, then compile and
+    /// run the compile-time half's body forms followed by the runtime half's
+    /// body forms, rejecting any name defined in both halves.
+    fn run_two_file_source(
+        &self,
+        expected_ns: &str,
+        source: &SourceInput,
+        location: &SourceSpan,
+        to: &mut dyn Interpreter,
+    ) -> Result<(), EvalDiagnostic> {
+        let Some(compile_half) = source.compile_half.as_deref() else {
+            return self.run_source(source, Mode::Load, to);
+        };
+        let cljc_input = SourceInput::new(compile_half.0.clone(), compile_half.1.clone());
+        let runtime_input = SourceInput::new(source.file.clone(), source.source.clone());
+        self.check_source(&cljc_input)?;
+        self.check_source(&runtime_input)?;
+        let warning_mode = self.compiler.borrow().options.warning_mode;
+        let mut probe = |ns: &str, requesting: &str| {
+            self.hosted(&LoadRequest {
+                namespace: Name::new(None, ns),
+                requesting_namespace: Name::new(None, requesting),
+                requesting_file: Some(runtime_input.file.clone()),
+                reload: Reload::None,
+            })
+        };
+        let mut staged = {
+            let compiler = self.compiler.borrow();
+            crate::compiler::session_two_file_ns(
+                expected_ns,
+                &cljc_input.file,
+                &cljc_input.source,
+                &runtime_input.file,
+                &runtime_input.source,
+                warning_mode,
+                &compiler.host,
+                &mut probe,
+            )
+            .map_err(|error| {
+                let err_loc = error
+                    .path
+                    .as_ref()
+                    .and_then(|p| {
+                        let p_str = p.to_string_lossy();
+                        let text = if p_str == cljc_input.file {
+                            &cljc_input.source
+                        } else if p_str == runtime_input.file {
+                            &runtime_input.source
+                        } else {
+                            return None;
+                        };
+                        let src = crate::compiler_data::Source::new(p_str, text);
+                        error
+                            .span
+                            .and_then(|bytes| src.span(bytes))
+                            .or_else(|| src.span(0..0))
+                    })
+                    .unwrap_or_else(|| location.clone());
+                located(error.message, err_loc)
+            })?
+        };
+        // Emit header warnings from both halves, each located in its own file.
+        if !staged.warnings.is_empty() {
+            let cljc_src = crate::compiler_data::Source::new(&cljc_input.file, &cljc_input.source);
+            let rt_src =
+                crate::compiler_data::Source::new(&runtime_input.file, &runtime_input.source);
+            let warnings: Vec<_> = std::mem::take(&mut staged.warnings)
+                .into_iter()
+                .map(|w| {
+                    let src = if w.compile_half { &cljc_src } else { &rt_src };
+                    EvalDiagnostic {
+                        message: format!("{} [{}]", w.message, w.kind),
+                        location: src.span(w.span),
+                        data: None,
+                    }
+                })
+                .collect();
+            to.apply(Action::Warnings(warnings))?;
+        }
+        let requests: Vec<_> = staged
+            .imports
+            .iter()
+            .map(|import| LoadRequest {
+                namespace: Name::new(None, &import.namespace),
+                requesting_namespace: Name::new(None, expected_ns),
+                requesting_file: Some(runtime_input.file.clone()),
+                reload: Reload::None,
+            })
+            .collect();
+        self.compiler.borrow_mut().set_namespace(expected_ns);
+        to.apply(Action::Namespace(expected_ns.to_owned()))?;
+        self.load_requests(requests, location, false, to)?;
+        self.compiler
+            .borrow_mut()
+            .finish_directive(Some(staged))
+            .map_err(|message| located(message, location.clone()))?;
+        self.drain_lazy(to)?;
+
+        // Run the compile-time half's body forms (skipping its first `ns`),
+        // tracking every binding it defines in `expected_ns` through the
+        // analyzer's own two-file state so both direct definitions and
+        // macro-generated definitions across halves are checked uniformly.
+        let mut run_half_body = |input: &SourceInput| -> Result<(), EvalDiagnostic> {
+            let outer = self.ahead.replace(Some(LoadingFile {
+                source: input.clone(),
+                read: VecDeque::new(),
+                cursor: 0,
+                stopped: false,
+                declared: HashSet::new(),
+                defined_ahead: false,
+            }));
+            let mut cursor = 0;
+            // Skip the already-merged leading `(ns ...)` form, flushing any
+            // reader warnings gathered while reading it against this half's
+            // own source.
+            if let Some(ns_form) = self.next_form(input, &mut cursor)? {
+                self.flush_warnings(&ns_form, to)?;
+            }
+            if let Some(file) = self.ahead.borrow_mut().as_mut() {
+                file.cursor = cursor;
+            }
+            let res = (|| {
+                loop {
+                    let read =
+                        (self.ahead.borrow_mut().as_mut()).and_then(|file| file.read.pop_front());
+                    let form = match read {
+                        Some((form, next, warnings)) => {
+                            self.poll()?;
+                            cursor = next;
+                            if !warnings.is_empty() {
+                                self.compiler.borrow_mut().warnings.extend(warnings);
+                            }
+                            form
+                        }
+                        None => match self.next_form(input, &mut cursor)? {
+                            Some(form) => form,
+                            None => break,
+                        },
+                    };
+                    if let Some(file) = self.ahead.borrow_mut().as_mut() {
+                        file.cursor = cursor;
+                        file.stopped &= !file.read.is_empty();
+                        if is_headed_by(&form, &["declare"]) {
+                            file.declared.extend(defined_names(&form));
+                        } else {
+                            for name in defined_names(&form) {
+                                file.declared.remove(&name);
+                            }
+                        }
+                    }
+                    // Top-level directives were already merged by `session_two_file_ns`.
+                    if is_directive_form(&form) {
+                        self.flush_warnings(&form, to)?;
+                        continue;
+                    }
+                    self.run_form(&form, Mode::Load, to)?;
+                }
+                Ok(())
+            })();
+            *self.ahead.borrow_mut() = outer;
+            res
+        };
+
+        let mut combined =
+            String::with_capacity(cljc_input.source.len() + 1 + runtime_input.source.len());
+        combined.push_str(&cljc_input.source);
+        combined.push('\0');
+        combined.push_str(&runtime_input.source);
+        let _names = crate::generated_names::enter_namespace(
+            crate::generated_names::namespace_discriminator(expected_ns, &combined),
+        );
+        let outer_two_file =
+            self.compiler
+                .borrow_mut()
+                .two_file
+                .replace(crate::analyzer::TwoFileState::Compile {
+                    compile_path: cljc_input.file.clone(),
+                    compile_source: std::sync::Arc::new(cljc_input.source.clone()),
+                    runtime_path: runtime_input.file.clone(),
+                    bindings: HashMap::new(),
+                });
+        let result = (|| {
+            run_half_body(&cljc_input)?;
+            {
+                let mut compiler = self.compiler.borrow_mut();
+                if let Some(crate::analyzer::TwoFileState::Compile {
+                    compile_path,
+                    compile_source,
+                    runtime_path,
+                    bindings,
+                }) = compiler.two_file.take()
+                {
+                    compiler.two_file = Some(crate::analyzer::TwoFileState::Runtime {
+                        compile_bindings: std::sync::Arc::new(
+                            crate::analyzer::TwoFileCompileBindings {
+                                compile_path,
+                                compile_source,
+                                runtime_path,
+                                bindings,
+                            },
+                        ),
+                    });
+                }
+            }
+            run_half_body(&runtime_input)?;
+            Ok(())
+        })();
+        self.compiler.borrow_mut().two_file = outer_two_file;
+        result
     }
     /// Compile each top-level form of `source` in turn, each read after the
     /// previous one's actions were applied.
@@ -738,15 +1388,19 @@ impl DevSession {
                 crate::generated_names::namespace_discriminator(&self.namespace(), &source.source),
             )
         });
+        let outer_provisional = self.provisional_ns.replace(None);
         let mut cursor = 0;
         let result = (|| {
             loop {
                 let read =
                     (self.ahead.borrow_mut().as_mut()).and_then(|file| file.read.pop_front());
                 let form = match read {
-                    Some((form, next)) => {
+                    Some((form, next, warnings)) => {
                         self.poll()?;
                         cursor = next;
+                        if !warnings.is_empty() {
+                            self.compiler.borrow_mut().warnings.extend(warnings);
+                        }
                         form
                     }
                     None => match self.next_form(source, &mut cursor)? {
@@ -770,6 +1424,12 @@ impl DevSession {
             }
             Ok(())
         })();
+        let pending_provisional = self.provisional_ns.replace(outer_provisional);
+        if result.is_ok()
+            && let Some((ns, vars)) = pending_provisional
+        {
+            self.commit_provisional_namespace(ns, vars);
+        }
         *self.ahead.borrow_mut() = outer;
         result
     }
@@ -799,6 +1459,19 @@ impl DevSession {
         }
         result
     }
+    fn commit_provisional_namespace(&self, ns: String, vars: HashSet<String>) {
+        if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&ns) {
+            for var in &vars {
+                unbound.remove(var);
+            }
+        }
+        self.file_vars
+            .borrow_mut()
+            .entry(ns.clone())
+            .or_default()
+            .extend(vars);
+        self.loaded.borrow_mut().insert(ns);
+    }
     /// The body of [`Self::run_form`]: a directive's loads, or the form's
     /// unit with the namespaces it loads lazily first. The form's warnings
     /// come before what it loads, whose forms report their own.
@@ -808,6 +1481,15 @@ impl DevSession {
         mode: Mode,
         to: &mut dyn Interpreter,
     ) -> Result<(), EvalDiagnostic> {
+        let top_level_ns = self.mark_ns_loaded.get()
+            && self.loading.borrow().is_empty()
+            && is_headed_by(form, &["ns"]);
+        if top_level_ns && let Some((prev_ns, prev_vars)) = self.provisional_ns.borrow_mut().take()
+        {
+            // All forms of the previous inline namespace in this source succeeded;
+            // commit it before resolving the new `ns` form's requires.
+            self.commit_provisional_namespace(prev_ns, prev_vars);
+        }
         let directive = self
             .compiler
             .borrow_mut()
@@ -820,10 +1502,29 @@ impl DevSession {
                 .borrow_mut()
                 .finish_directive(staged)
                 .map_err(|message| located(message, form.span()))?;
+            if top_level_ns {
+                let ns = self.namespace();
+                *self.provisional_ns.borrow_mut() = Some((ns, HashSet::new()));
+            }
             return self.drain_lazy(to);
         }
         self.poll()?;
-        let (unit, program, registration) = self.analyze_loaded(form)?;
+        let AnalyzedForm {
+            unit,
+            program,
+            registration,
+            defined,
+            defined_macros,
+        } = self.analyze_loaded(form)?;
+        if self.loading.borrow().is_empty()
+            && let Some((prov_ns, prov_vars)) = self.provisional_ns.borrow_mut().as_mut()
+        {
+            for (def_ns, def_name) in &defined {
+                if def_ns == prov_ns {
+                    prov_vars.insert(def_name.clone());
+                }
+            }
+        }
         self.flush_warnings(form, to)?;
         if !program.lazy_targets.is_empty() && !self.loaded.borrow().contains(LAZY_NAMESPACE) {
             // A loadable needs no require of `light.lazy`, but its type must
@@ -852,6 +1553,7 @@ impl DevSession {
             // The registrations are recorded for every namespace touched.
             self.compiler.borrow_mut().clear_touched();
         }
+        to.record_defined(&defined, &defined_macros);
         let applied = to.apply(match mode {
             Mode::Repl => Action::Invoke(unit),
             Mode::Load => Action::Load(vec![unit]),
@@ -871,7 +1573,7 @@ impl DevSession {
     pub(crate) fn analyze_unit(&self, form: &Form) -> Result<Unit, EvalDiagnostic> {
         let result = self.analyze(form, false);
         self.compiler.borrow_mut().warnings.clear();
-        Ok(result?.0)
+        Ok(result?.unit)
     }
     /// Make the next unit register every namespace again: after a unit that
     /// failed, perhaps before its registrations ran, or a unit of
@@ -887,13 +1589,10 @@ impl DevSession {
     /// reached, the session registers ahead the definitions of the rest of
     /// the file, up to its next directive
     /// ([`InteractiveCompiler::define_ahead`]), and analyzes the form again,
-    /// as `--compile` completes a namespace's units at its end
+    /// as `compile --entry` completes a namespace's units at its end
     /// (light-cljs-360). A file that compiles form by form is analyzed once,
     /// as before.
-    fn analyze_loaded(
-        &self,
-        form: &Form,
-    ) -> Result<(Unit, crate::Program, Registrations), EvalDiagnostic> {
+    fn analyze_loaded(&self, form: &Form) -> Result<AnalyzedForm, EvalDiagnostic> {
         if self.uses_macros_ahead_of_declared(form) {
             // Before the form's macros run, so that each runs once; a failure
             // is the form's own again below.
@@ -966,29 +1665,35 @@ impl DevSession {
         else {
             return Ok(Vec::new());
         };
-        let mut next = read.back().map_or(*cursor, |(_, next)| *next);
+        let mut next = read.back().map_or(*cursor, |(_, next, _)| *next);
         // Each form is read as after the forms before it: a syntax quote
         // qualifies what they define as the namespace's own.
         let defined = |compiler: &mut InteractiveCompiler, form: &Form| {
             compiler.defined_ahead.extend(defined_names(form));
         };
         defined(&mut self.compiler.borrow_mut(), form);
-        for (queued, _) in read.iter() {
+        for (queued, _, _) in read.iter() {
             defined(&mut self.compiler.borrow_mut(), queued);
         }
+        let warning_mode = self.compiler.borrow().options.warning_mode;
         while !*stopped {
-            let Ok(Some(form)) = self.compiler.borrow().next_form(source, &mut next) else {
+            let mut form_warnings = Vec::new();
+            let Ok(Some(form)) = self.compiler.borrow().next_form_with_warnings(
+                source,
+                &mut next,
+                warning_mode.then_some(&mut form_warnings),
+            ) else {
                 *stopped = true;
                 break;
             };
             *stopped = is_directive_form(&form) || top_level_do(&form).is_some();
             defined(&mut self.compiler.borrow_mut(), &form);
-            read.push_back((form, next));
+            read.push_back((form, next, form_warnings));
         }
         self.compiler.borrow_mut().defined_ahead.clear();
         let forms = read
             .iter()
-            .map(|(form, _)| form)
+            .map(|(form, _, _)| form)
             .take_while(|form| !is_directive_form(form) && top_level_do(form).is_none())
             .filter(|form| is_definition_form(form))
             .cloned()
@@ -1001,11 +1706,7 @@ impl DevSession {
     /// fragment it was emitted from and what the unit registers
     /// ([`Self::changed_registrations`]): with `adding`, of a namespace
     /// the runtime has the reader context of, only the definitions it adds.
-    fn analyze(
-        &self,
-        form: &Form,
-        adding: bool,
-    ) -> Result<(Unit, crate::Program, Registrations), EvalDiagnostic> {
+    fn analyze(&self, form: &Form, adding: bool) -> Result<AnalyzedForm, EvalDiagnostic> {
         // The session's retained expressions, which the form's program
         // starts with.
         let retained = self
@@ -1026,6 +1727,22 @@ impl DevSession {
                     .span(error.span)
                     .or_else(|| Some(form.span())),
             })?;
+        // A REPL definition of a previously deleted Var stops unbinding it on
+        // subsequent watch steps; file reloads update `unbound_vars` on commit.
+        let (defined, defined_macros) = {
+            let mut compiler = self.compiler.borrow_mut();
+            let defined = compiler.take_last_defined();
+            let defined_macros = compiler.take_last_defined_macros();
+            if !compiler.in_file_load() && !defined.is_empty() {
+                let mut unbound = self.unbound_vars.borrow_mut();
+                for (ns, name) in &defined {
+                    if let Some(names) = unbound.get_mut(ns) {
+                        names.remove(name);
+                    }
+                }
+            }
+            (defined, defined_macros)
+        };
         let namespace = self.namespace();
         let registration = if self.registering.get() {
             self.changed_registrations(&program)
@@ -1071,7 +1788,13 @@ impl DevSession {
             location: form.span(),
             mapping: Some(mapping),
         };
-        Ok((unit, program, registration))
+        Ok(AnalyzedForm {
+            unit,
+            program,
+            registration,
+            defined,
+            defined_macros,
+        })
     }
     /// The namespaces of `program`, a form's fragment, that a unit of it
     /// registers, each with what it registers: those whose reader context or
@@ -1108,49 +1831,62 @@ impl DevSession {
                     .namespace_globals()
                     .get(namespace.as_str())
                     .map_or(0, |globals| globals.len());
-                // Definitions are only added to a namespace's index, so with
-                // the same context the runtime lacks those after the ones it
-                // has.
+                let version = compiler.declaration_version(namespace);
+                // Definitions are only added to a namespace's index while
+                // `version` is unchanged, so with the same context and version
+                // the runtime lacks those after the ones it has.
                 let known = registered
                     .get(namespace)
-                    .filter(|(known, _)| known.as_ref() == context)
-                    .map(|(_, known_count)| *known_count);
+                    .filter(|(known, _, known_version)| {
+                        known.as_ref() == context && *known_version == version
+                    })
+                    .map(|(_, known_count, _)| *known_count);
                 match known {
                     Some(known) if known == count => None,
                     known => Some((
                         namespace.clone(),
-                        (context.cloned(), count),
+                        (context.cloned(), count, version),
                         known.filter(|known| *known < count),
                     )),
                 }
             })
             .collect()
     }
+    /// Take the warnings the compiler gathered since the last call, located in
+    /// the source of `form`.
+    pub fn take_warnings(&self, form: &Form) -> Vec<EvalDiagnostic> {
+        let warnings = std::mem::take(&mut self.compiler.borrow_mut().warnings);
+        // load_namespace_file emits units for a dev build with a package
+        // entry. Interactive forms and plain file loads use the host.
+        let standalone = self.registering.get();
+        warnings
+            .into_iter()
+            .filter(|warning| standalone || warning.applies_to_module())
+            .map(|warning| EvalDiagnostic {
+                message: format!("{} [{}]", warning.message, warning.kind),
+                location: form.span().source().span(warning.span),
+                data: None,
+            })
+            .collect()
+    }
     /// Apply the warnings the compiler gathered since the last call, located
     /// in the source of `form`, as one `Warnings` action.
     fn flush_warnings(&self, form: &Form, to: &mut dyn Interpreter) -> Result<(), EvalDiagnostic> {
-        let warnings = std::mem::take(&mut self.compiler.borrow_mut().warnings);
+        let warnings = self.take_warnings(form);
         if warnings.is_empty() {
             return Ok(());
         }
-        to.apply(Action::Warnings(
-            warnings
-                .into_iter()
-                .map(|warning| EvalDiagnostic {
-                    message: format!("{} [{}]", warning.message, warning.kind),
-                    location: form.span().source().span(warning.span),
-                    data: None,
-                })
-                .collect(),
-        ))
+        to.apply(Action::Warnings(warnings))
     }
-    /// Whether the namespace of `request`, a `goog.*` namespace a directive
-    /// requires, is a JavaScript host namespace: one the session has not
-    /// loaded and the source provider does not provide for this request,
-    /// which `--compile` binds instead of loading
-    /// (`NamespaceSource::bind_host_namespace`). As there, the bundled
-    /// libraries are not asked. A provider that fails answers no, so that
-    /// the load reports its error.
+    /// Whether the namespace of `request`, a `goog.*` or `clojure.*`
+    /// namespace a directive requires, or the `cljs.*` namespace of a
+    /// `clojure.*` one, is one the session has not loaded and the source
+    /// provider does not provide for this request: a `goog.*` one is a
+    /// JavaScript host namespace, which `compile --entry` binds instead of loading
+    /// (`NamespaceSource::bind_host_namespace`), and a `clojure.*` one may
+    /// resolve to its `cljs.*` one (`crate::compiler::clojure_fallback`,
+    /// which asks the bundled libraries itself). A provider that fails
+    /// answers no, so that the load reports its error.
     fn hosted(&self, request: &LoadRequest) -> bool {
         let name = String::from_utf16_lossy(request.namespace.name());
         if self.loaded.borrow().contains(&name) {
@@ -1176,6 +1912,18 @@ impl DevSession {
         lazy: bool,
         to: &mut dyn Interpreter,
     ) -> Result<(), EvalDiagnostic> {
+        to.enter_nested_load();
+        let outcome = self.load_requests_inner(requests, location, lazy, to);
+        to.exit_nested_load();
+        outcome
+    }
+    fn load_requests_inner(
+        &self,
+        requests: Vec<LoadRequest>,
+        location: &SourceSpan,
+        lazy: bool,
+        to: &mut dyn Interpreter,
+    ) -> Result<(), EvalDiagnostic> {
         for request in requests {
             let name = String::from_utf16_lossy(request.namespace.name());
             // Whether a `:reload-all` that is loading has loaded it already.
@@ -1192,7 +1940,7 @@ impl DevSession {
             }
             if request.reload == Reload::All && reloaded.is_none() {
                 *self.reload_all.borrow_mut() = Some(HashSet::new());
-                let result = self.load_requests(vec![request], location, lazy, to);
+                let result = self.load_requests_inner(vec![request], location, lazy, to);
                 *self.reload_all.borrow_mut() = None;
                 result?;
                 continue;
@@ -1213,7 +1961,7 @@ impl DevSession {
                 continue;
             }
             // The source provider first, then the bundled libraries, as
-            // `--compile` looks in its source roots before them: a source
+            // `compile --entry` looks in its source roots before them: a source
             // root may supply its own `clojure.string`.
             let provided = match &self.source_provider {
                 Some(provider) => provider
@@ -1221,9 +1969,12 @@ impl DevSession {
                     .map_err(|error| located(error.to_string(), location.clone()))?,
                 None => None,
             };
-            let source = match (provided, crate::compiler_libraries::source(&name)) {
-                (Some(source), _) => source,
-                (None, Some(source)) => SourceInput::new(format!("<builtin>/{name}.cljs"), source),
+            let (source, bundled) = match (provided, crate::compiler_libraries::source(&name)) {
+                (Some(source), _) => (source, false),
+                (None, Some(source)) => (
+                    SourceInput::new(format!("<builtin>/{name}.cljs"), source),
+                    true,
+                ),
                 (None, None) if self.source_provider.is_none() => {
                     return Err(located(
                         format!("no source provider for {name}"),
@@ -1235,12 +1986,164 @@ impl DevSession {
                 }
             };
             let namespace = self.namespace();
+            let reloading = self.loaded.borrow().contains(&name);
+            let prev_file_vars = if reloading {
+                self.file_vars
+                    .borrow()
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            let saved_reload = if reloading {
+                let mut compiler = self.compiler.borrow_mut();
+                let saved_macros = compiler.host.take_namespace_macros(&name);
+                let saved_vars = compiler.take_namespace_vars(&name, &prev_file_vars);
+                Some((saved_macros, saved_vars))
+            } else {
+                None
+            };
             self.loading.borrow_mut().push(name.clone());
-            let result = self.run_source(&source, Mode::Load, to);
+            let previous_exempt = self.compiler.borrow_mut().host.set_budget_exempt(bundled);
+            self.compiler.borrow_mut().begin_file_load(&name);
+            let (result, buffered) = if reloading {
+                let mut buffer = ReloadBuffer::new(to, &name);
+                let result = if source.compile_half.is_some() {
+                    self.run_two_file_source(&name, &source, location, &mut buffer)
+                } else {
+                    self.run_source(&source, Mode::Load, &mut buffer)
+                };
+                (result, Some(buffer.into_actions()))
+            } else {
+                let result = if source.compile_half.is_some() {
+                    self.run_two_file_source(&name, &source, location, to)
+                } else {
+                    self.run_source(&source, Mode::Load, to)
+                };
+                (result, None)
+            };
+            let defined = self.compiler.borrow_mut().end_file_load();
+            self.compiler
+                .borrow_mut()
+                .host
+                .set_budget_exempt(previous_exempt);
             self.loading.borrow_mut().pop();
+            if result.is_err() {
+                if let Some((saved_macros, saved_vars)) = saved_reload {
+                    // Deliver any warnings gathered before the failure, while
+                    // dropping buffered Load/Namespace actions so the runtime
+                    // stays untouched and matches full compiler rollback.
+                    for item in buffered.unwrap_or_default() {
+                        if let BufferedAction::Other(action @ Action::Warnings(_)) = item {
+                            to.apply(action)?;
+                        }
+                    }
+                    let mut compiler = self.compiler.borrow_mut();
+                    compiler.host.restore_namespace_macros(&name, saved_macros);
+                    compiler.restore_namespace_vars(&name, saved_vars, &defined, &HashSet::new());
+                    drop(compiler);
+                    self.forget_registrations();
+                }
+                self.compiler.borrow_mut().set_namespace(&namespace);
+                to.apply(Action::Namespace(namespace))?;
+                return result;
+            }
+            if let Some((saved_macros, saved_vars)) = saved_reload {
+                let mut ran_defined = HashSet::new();
+                let mut ran_macros = HashSet::new();
+                let mut flush_error = None;
+                for item in buffered.unwrap_or_default() {
+                    match item {
+                        BufferedAction::Other(action) => {
+                            if let Err(err) = to.apply(action) {
+                                flush_error = Some(err);
+                                break;
+                            }
+                        }
+                        BufferedAction::Load {
+                            units,
+                            defined: unit_defined,
+                            defined_macros: unit_macros,
+                        } => {
+                            if let Err(err) =
+                                to.begin_form().and_then(|()| to.apply(Action::Load(units)))
+                            {
+                                flush_error = Some(err);
+                                break;
+                            }
+                            ran_defined.extend(unit_defined);
+                            ran_macros.extend(unit_macros);
+                        }
+                    }
+                }
+                if let Some(err) = flush_error {
+                    // Keep compiler state (Vars and macros) for forms that
+                    // already ran in the runtime; restore untouched old Vars
+                    // and macros and discard forms that never ran.
+                    let not_ran: HashSet<String> =
+                        defined.difference(&ran_defined).cloned().collect();
+                    {
+                        let mut compiler = self.compiler.borrow_mut();
+                        compiler.host.restore_namespace_macros_keeping(
+                            &name,
+                            saved_macros,
+                            &ran_macros,
+                        );
+                        compiler.restore_namespace_vars(&name, saved_vars, &not_ran, &ran_defined);
+                        compiler.sync_reader_macros(&name);
+                    }
+                    if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&name) {
+                        for var in &ran_defined {
+                            unbound.remove(var);
+                        }
+                    }
+                    let mut kept_file_vars = prev_file_vars;
+                    kept_file_vars.extend(ran_defined);
+                    self.file_vars
+                        .borrow_mut()
+                        .insert(name.clone(), kept_file_vars);
+                    self.forget_registrations();
+                    self.compiler.borrow_mut().set_namespace(&namespace);
+                    to.apply(Action::Namespace(namespace))?;
+                    return Err(err);
+                }
+                let mut deleted: Vec<String> =
+                    prev_file_vars.difference(&defined).cloned().collect();
+                deleted.sort_unstable();
+                {
+                    let mut compiler = self.compiler.borrow_mut();
+                    compiler.commit_namespace_vars(&name, saved_vars, &deleted);
+                    compiler.sync_reader_macros(&name);
+                }
+                if !deleted.is_empty() {
+                    self.registered.borrow_mut().remove(&name);
+                    self.unbound_vars
+                        .borrow_mut()
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(deleted.iter().cloned());
+                }
+                if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&name) {
+                    for var in &defined {
+                        unbound.remove(var);
+                    }
+                }
+                self.file_vars.borrow_mut().insert(name.clone(), defined);
+                if !deleted.is_empty() && self.registering.get() {
+                    let unit = self.unbind_unit(&name, &deleted, location);
+                    to.apply(Action::Load(vec![unit]))?;
+                }
+            } else {
+                if let Some(unbound) = self.unbound_vars.borrow_mut().get_mut(&name) {
+                    for var in &defined {
+                        unbound.remove(var);
+                    }
+                }
+                self.file_vars.borrow_mut().insert(name.clone(), defined);
+            }
             self.compiler.borrow_mut().set_namespace(&namespace);
             to.apply(Action::Namespace(namespace))?;
-            result?;
             self.loaded.borrow_mut().insert(name);
         }
         Ok(())
@@ -1358,27 +2261,46 @@ fn has_nsstar_operation(form: &Form) -> bool {
 /// judged from the syntax alone, without reading the form.
 fn is_directive(text: &str, nodes: &[crate::parser::Node], root: crate::parser::NodeId) -> bool {
     use crate::parser::{CollectionKind, NodeKind};
-    let NodeKind::Collection {
-        kind: CollectionKind::List,
-        children,
-    } = &nodes[root.0].kind
-    else {
-        return false;
-    };
-    let Some(head) = children.first().map(|head| &nodes[head.0]) else {
-        return false;
-    };
-    matches!(head.kind, NodeKind::Symbol)
-        && matches!(
-            &text[head.span.clone()],
-            "ns" | "ns*"
-                | "cljs.core/ns*"
-                | "clojure.core/ns*"
-                | "in-ns"
-                | "require"
-                | "cljs.core/require"
-                | "clojure.core/require"
-        )
+    match &nodes[root.0].kind {
+        NodeKind::Conditional { splicing, branches } => {
+            let NodeKind::Collection { children, .. } = &nodes[branches.0].kind else {
+                return false;
+            };
+            children.as_chunks::<2>().0.iter().any(|pair| {
+                let expr = pair[1];
+                if *splicing {
+                    let NodeKind::Collection { children, .. } = &nodes[expr.0].kind else {
+                        return false;
+                    };
+                    children
+                        .iter()
+                        .any(|&child| is_directive(text, nodes, child))
+                } else {
+                    is_directive(text, nodes, expr)
+                }
+            })
+        }
+        NodeKind::Collection {
+            kind: CollectionKind::List,
+            children,
+        } => {
+            let Some(head) = children.first().map(|head| &nodes[head.0]) else {
+                return false;
+            };
+            matches!(head.kind, NodeKind::Symbol)
+                && matches!(
+                    &text[head.span.clone()],
+                    "ns" | "ns*"
+                        | "cljs.core/ns*"
+                        | "clojure.core/ns*"
+                        | "in-ns"
+                        | "require"
+                        | "cljs.core/require"
+                        | "clojure.core/require"
+                )
+        }
+        _ => false,
+    }
 }
 /// [`is_directive`] of a read form.
 fn is_directive_form(form: &Form) -> bool {
@@ -1483,14 +2405,16 @@ fn missing_namespace(name: &str, lazy: bool) -> String {
 }
 
 /// `actions` as a script for a running dev build ([`crate::dev_build`]),
-/// which applies them in order to its runtime, `globalThis.__lightRuntime`,
-/// as the session's heap does: a `Namespace` makes the namespace the
-/// runtime's current one (`*ns*`); each run of consecutive units of one
-/// namespace in a `Load` is one call of the client's
-/// `globalThis.__lightDev.define`, whose unit runs them in order and returns
-/// the last one's value (the session does not track a namespace's requires,
-/// so each call lists none); an `Invoke` runs its unit; an `Error` throws
-/// its message, since nothing after it was compiled. `Warnings` are left out.
+/// which applies them in order to its runtime,
+/// `globalThis.__lightRuntime$KEY`, as the session's heap does: a
+/// `Namespace` makes the namespace the runtime's current one (`*ns*`); each
+/// run of consecutive units of one namespace in a `Load` is one call of the
+/// client's `globalThis.__lightDev$KEY.define`, whose unit runs them in order
+/// and returns the last one's value (the session does not track a
+/// namespace's requires, so each call lists none); an `Invoke` runs its
+/// unit; an `Error` throws its message, since nothing after it was compiled.
+/// `Warnings` are left out. The script holds the key placeholder, for which
+/// its sender writes the build's key ([`DevSession::page_key`]).
 pub fn script(actions: &[Action]) -> String {
     let mut script = String::new();
     for action in actions {
@@ -1498,13 +2422,13 @@ pub fn script(actions: &[Action]) -> String {
             Action::Namespace(name) => {
                 script.push_str("(rt => { rt.core.currentNs = rt.core.createNs(rt.symbol(null, ");
                 json_string(&mut script, name);
-                script.push_str(")); })(globalThis.__lightRuntime);\n");
+                script.push_str(")); })(globalThis.__lightRuntime$LKEY);\n");
             }
             Action::Load(units) => {
                 for run in units.chunk_by(|a, b| a.namespace == b.namespace) {
-                    script.push_str("globalThis.__lightDev.define(");
+                    script.push_str("globalThis.__lightDev$LKEY.define(");
                     json_string(&mut script, &run[0].namespace);
-                    script.push_str(", [], (__lightInteractiveRuntime) => {\n");
+                    script.push_str(", [], ((__lightInteractiveRuntime) => {\n");
                     for (index, unit) in run.iter().enumerate() {
                         script.push_str(if index + 1 == run.len() {
                             "  return ("
@@ -1514,13 +2438,13 @@ pub fn script(actions: &[Action]) -> String {
                         script.push_str(&unit.js);
                         script.push_str(")(__lightInteractiveRuntime);\n");
                     }
-                    script.push_str("});\n");
+                    script.push_str("}));\n");
                 }
             }
             Action::Invoke(unit) => {
                 script.push('(');
                 script.push_str(&unit.js);
-                script.push_str(")(globalThis.__lightRuntime);\n");
+                script.push_str(")(globalThis.__lightRuntime$LKEY);\n");
             }
             Action::Warnings(_) => {}
             Action::Error(error) => {

@@ -16,7 +16,7 @@
 ;;   advanced   --optimize advanced (penpot.bb main-advanced): cache off,
 ;;              populating, then warm
 ;;   advanced-leaf  with advanced, then warm after the leaf edit (named only)
-;;   watch      --watch: populating start, warm start, then STEPS saves of
+;;   watch      watch: populating start, warm start, then STEPS saves of
 ;;              the leaf (LIGHT_CLJS_WATCH_STEPS, default 3) with peak RSS
 ;; Edit scenarios run on an APFS clone of the warm directory, so each round
 ;; starts from the same cache, and the port is restored after every edit.
@@ -37,10 +37,8 @@
 (fs/create-dirs output)
 (def port (if-let [p (System/getenv "PENPOT_PORT")] (fs/absolutize p) (fs/path repo "research/penpot-light")))
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY") (str (fs/path repo "target/release/light-cljs"))))
-(def limits ["--macro-expansions" "100000000" "--macro-nodes" "4000000000"
-             "--macro-timeout-ms" "3600000" "--macro-memory-limit" "4000000000"
-             "--macro-poll-budget" "1000000000000"])
-(def roots (mapcat #(vector "--source-root" (str (fs/path port %)))
+(def limits ["--macro-memory-limit" "4000000000"])
+(def roots (mapcat #(vector "--source-paths" (str (fs/path port %)))
                    ["frontend/src" "common/src" "vendor" "generated" "shims"]))
 (def no-cache (if (str/includes? (:out (process/sh binary "--help")) "--no-cache") ["--no-cache"] []))
 (def scenarios (or (seq (drop 2 *command-line-args*))
@@ -82,12 +80,12 @@
         (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch IllegalStateException _))))))
 
 (defn compile!
-  "One --compile run as `scenario`, recorded."
+  "One compile run as `scenario`, recorded."
   [round scenario {:keys [entry args cache roots-extra]}]
   (let [js (fs/file output (str scenario ".js"))
         err (fs/file output (str scenario ".err.txt"))
         load (load-average)
-        command (concat ["/usr/bin/time" "-l" binary "--compile" "--esm"] limits roots roots-extra
+        command (concat ["/usr/bin/time" "-l" binary "compile" "--esm"] limits roots roots-extra
                         ["--entry" (or entry "app.main") "--stats"]
                         ;; The level is explicit: the compiler's default is prepare.
                         (when-not (some #{"--optimize"} args) ["--optimize" "none"])
@@ -115,7 +113,7 @@
 (defn append-comment [round] (fn [text] (str text "\n;; light-cljs-328 benchmark edit, round " round "\n")))
 
 (defn watch!
-  "A --watch run on `cache`: its startup, then `steps` saves of the leaf,
+  "A watch run on `cache`: its startup, then `steps` saves of the leaf,
   each waited for, with the process's RSS after each."
   [round scenario cache steps]
   (let [out-dir (fs/path output "watch-out")
@@ -124,7 +122,7 @@
         load (load-average)
         started (System/nanoTime)
         proc (apply process/process {:dir (str repo) :out :discard :err err}
-                              (map str (concat [binary "--watch"] limits roots
+                              (map str (concat [binary "watch"] limits roots
                                                ["--entry" "app.main" "--out-dir" out-dir "--stats" "--poll-ms" "100"
                                                 "--cache-dir" cache])))
         pid (.pid (:proc proc))
@@ -188,7 +186,7 @@
     (when (selected "macro")
       (with-edit macro (append-comment round) #(run "macro" {:cache (clone warm edit)})))
     (when (selected "resource")
-      (let [options {:cache (clone warm edit) :entry "light-cljs-bench.main" :roots-extra ["--source-root" fixture]}]
+      (let [options {:cache (clone warm edit) :entry "light-cljs-bench.main" :roots-extra ["--source-paths" fixture]}]
         (write-fixture "first")
         (run "resource-prime" options)
         (write-fixture (str "edited in round " round))

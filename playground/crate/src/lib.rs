@@ -4,13 +4,12 @@
 //! expand in that engine too, through the page's macro host
 //! (playground/macro-host.js): the module embeds no JavaScript engine of its
 //! own (light-cljs-357, docs/browser-macros.md).
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use light_cljs::analyzer::AnalysisOptions;
-use light_cljs::compiler::analyze_namespace_entry_with_provider;
+use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded_with_provider};
 use light_cljs::host_evaluator::ScriptHost;
-use light_cljs::source_provider::{LoadError, LoadRequest, SourceInput, SourceProvider};
+use light_cljs::source_provider::MemorySourceProvider;
 use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, PreparedApplication, prepare_application,
 };
@@ -26,7 +25,7 @@ extern "C" {
 
 // The page's macro host (playground/macro-host.js), looked up when a call is
 // made. A compile when the page has installed none has no engine for its
-// macros, and fails with the build's "embeds no QuickJS" diagnostic.
+// macros, and fails with the build's missing-engine diagnostic.
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(catch, js_namespace = lightCljsMacroHost, js_name = engine)]
@@ -85,7 +84,7 @@ pub fn serve_macro_host(
 /// resolves the import at link time, so the module needs no `env` import
 /// object.
 #[unsafe(no_mangle)]
-pub extern "C" fn __rquickjs_host_now_us() -> f64 {
+pub extern "C" fn __light_cljs_host_now_us() -> f64 {
     now() * 1000.0
 }
 
@@ -98,26 +97,6 @@ fn start() {
 #[wasm_bindgen]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
-}
-
-/// The page's files by path (`demo/main.cljs`), resolved the way source roots
-/// are: dots become directories, hyphens underscores, `.cljs` before `.cljc`.
-struct MemorySources {
-    files: HashMap<String, String>,
-}
-
-impl SourceProvider for MemorySources {
-    fn load(&self, request: &LoadRequest) -> Result<Option<SourceInput>, LoadError> {
-        let name = String::from_utf16_lossy(request.namespace.name());
-        let relative = name.replace('.', "/").replace('-', "_");
-        for extension in ["cljs", "cljc"] {
-            let path = format!("{relative}.{extension}");
-            if let Some(source) = self.files.get(&path) {
-                return Ok(Some(SourceInput::new(path, source.clone())));
-            }
-        }
-        Ok(None)
-    }
 }
 
 /// What one compilation produced. Exactly one of `error` and the output is
@@ -169,6 +148,7 @@ pub fn compile(
         warnings,
         pseudo_names,
         size_report,
+        module: esm,
     };
     prepare(paths, sources, options, |prepared, result| {
         result.js = Some(if esm {
@@ -198,6 +178,7 @@ pub fn compile_chunks(
         warnings,
         pseudo_names,
         size_report,
+        module: true,
     };
     prepare(paths, sources, options, |prepared, result| {
         let output = prepared.emit_chunks();
@@ -216,6 +197,7 @@ struct Options<'a> {
     warnings: bool,
     pseudo_names: bool,
     size_report: bool,
+    module: bool,
 }
 
 /// Analyze and prepare `options.entry` from the files given as parallel
@@ -235,41 +217,59 @@ fn prepare(
             return result;
         }
     };
-    let files = MemorySources {
-        files: paths.into_iter().zip(sources).collect(),
-    };
+    let files = MemorySourceProvider::new(paths.into_iter().zip(sources));
     let analysis = AnalysisOptions {
         warning_mode: options.warnings,
         ..AnalysisOptions::default()
     };
     let mut collected = Vec::new();
     let mut host = MacroHost::new();
+    // A page compiles what a visitor typed, so a compile has a deadline, which
+    // the command line's builds do not: DEADLINE_MS in compiler.js is the
+    // same 10 s, kept by its watchdog while JavaScript runs.
+    host.evaluator_options.timeout = std::time::Duration::from_secs(10);
     if host_engine().is_ok() {
         host.set_script_host(Rc::new(BrowserHost));
     }
-    let program = analyze_namespace_entry_with_provider(
+    let module = options.module.then(|| light_cljs::module::Module {
+        entries: vec![options.entry.to_owned()],
+        ..Default::default()
+    });
+    let program = analyze_namespace_entry_recorded_with_provider(
         options.entry,
         &files,
         &mut host,
         analysis,
         &mut collected,
+        EntryRecorders {
+            module: module.as_ref(),
+            ..Default::default()
+        },
     );
     result.warnings = collected
         .iter()
         .map(|warning| {
-            format!(
-                "{}: {} (source {}, bytes {}..{})",
-                warning.kind,
-                warning.message,
-                warning.source_index,
-                warning.span.start,
-                warning.span.end
-            )
+            if let Some(file) = &warning.file {
+                let (line, column) = warning.line_column.unwrap_or((1, 1));
+                format!(
+                    "WARNING: {file}:{line}:{column}: {} [{}] (bytes {}..{})",
+                    warning.message, warning.kind, warning.span.start, warning.span.end
+                )
+            } else {
+                format!(
+                    "WARNING: {} [{}] (source {}, bytes {}..{})",
+                    warning.message,
+                    warning.kind,
+                    warning.source_index,
+                    warning.span.start,
+                    warning.span.end
+                )
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
     match program {
-        Ok(program) => {
+        Ok((program, _)) => {
             let mut application = ApplicationOptions::new(level);
             application.pseudo_names = options.pseudo_names;
             let prepared = prepare_application(&program, application);

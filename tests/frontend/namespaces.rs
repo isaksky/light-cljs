@@ -28,10 +28,7 @@ impl Sources {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("namespace tests require Node.js");
+    let output = crate::node::eval(js).expect("namespace tests require Node.js");
     assert!(
         output.status.success(),
         "{}",
@@ -53,11 +50,11 @@ fn acceptance_program_prints_four_from_api_and_cli() {
     );
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "demo.main",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(root)
         .output()
@@ -139,9 +136,9 @@ fn namespace_paths_munge_hyphens_and_multiple_roots_are_explicit() {
         "5\n"
     );
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "--no-cache", "--source-root"])
+        .args(["compile", "--no-cache", "--source-paths"])
         .arg(entry.0.path())
-        .args(["--entry", "my-app.main", "--source-root"])
+        .args(["--entry", "my-app.main", "--source-paths"])
         .arg(deps.0.path())
         .output()
         .unwrap();
@@ -174,7 +171,7 @@ fn missing_dependencies_report_the_requiring_file_and_span() {
     );
     let error = sources.compile("demo.main").unwrap_err();
     assert!(error.message.contains("namespace demo.missing not found"));
-    assert!(error.message.contains("demo/missing.cljs"));
+    assert!(error.message.contains("demo/missing.lcljs, .cljs or .cljc"));
     assert!(error.path.unwrap().ends_with("demo/main.cljs"));
     assert_eq!(error.line_column, Some((2, 13)));
 }
@@ -360,18 +357,24 @@ fn lookup_requires_valid_names_and_existing_explicit_directories() {
 #[test]
 fn namespace_cli_rejects_bad_flags_without_partial_javascript() {
     for (args, expected) in [
-        (vec!["--compile", "--entry"], "--entry requires a namespace"),
-        (vec!["--compile", "--entry", "demo"], "explicit source root"),
-        (vec!["--compile", "--source-root", "."], "requires --entry"),
+        (vec!["compile", "--entry"], "--entry requires a namespace"),
+        (vec!["compile", "--entry", "demo"], "explicit source root"),
         (
-            vec!["--compile", "--entry", "demo", "--entry", "other"],
-            "only be specified once",
+            vec!["compile", "--source-paths", "."],
+            "pass --entry NAMESPACE for a flag-defined build",
         ),
         (
-            vec!["--compile", "--entry", "demo", "--source-root"],
+            vec!["compile", "--entry", "demo", "--entry", "other"],
+            "explicit source root",
+        ),
+        (
+            vec!["compile", "--entry", "demo", "--source-paths"],
             "requires a directory",
         ),
-        (vec!["--analyze", "--entry", "demo"], "require --compile"),
+        (
+            vec!["debug", "analyze", "--entry", "demo"],
+            "--entry is a namespace build flag; use compile --entry",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args(&args)
@@ -456,12 +459,17 @@ fn cljs_precedes_cljc_across_roots_but_same_extension_duplicates_remain_ambiguou
         [one.0.to_path_buf(), two.0.to_path_buf()],
         [two.0.to_path_buf(), one.0.to_path_buf()],
     ] {
-        assert_eq!(execute(&compile_namespace("demo", &roots).unwrap()), "2\n");
+        assert_eq!(
+            execute(&compile_namespace("demo", &roots).unwrap()),
+            "1\n2\n"
+        );
     }
     two.write("demo.cljc", "(ns demo) 3");
-    assert_eq!(
-        execute(&compile_namespace("demo", &[one.0.to_path_buf(), two.0.to_path_buf()]).unwrap()),
-        "2\n"
+    assert!(
+        compile_namespace("demo", &[one.0.to_path_buf(), two.0.to_path_buf()])
+            .unwrap_err()
+            .message
+            .contains("ambiguous")
     );
     fs::remove_file(two.0.join("demo.cljs")).unwrap();
     assert!(
@@ -558,21 +566,19 @@ fn shared_primitive_selection_preserves_reader_context_and_matches_cli() {
     s.write("main.cljc", "(ns main) #?(:clj missing-jvm-symbol :cljs 3)");
     let shared = s.compile("main").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "--compile",
-            "--no-cache",
-            "--entry",
-            "main",
-            "--source-root",
-        ])
+        .args(["compile", "--no-cache", "--entry", "main", "--source-paths"])
         .arg(s.0.path())
         .output()
         .unwrap();
     assert!(output.status.success());
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        shared.trim()
+        execute(&format!(
+            "console.log({});",
+            String::from_utf8(output.stdout).unwrap()
+        )),
+        "null\n"
     );
+    fs::remove_file(s.0.path().join("main.cljc")).unwrap();
     s.write("main.cljs", "(ns main) 3");
     assert_eq!(shared, s.compile("main").unwrap());
     assert_eq!(shared.matches("\n  const rt = ").count(), 1);

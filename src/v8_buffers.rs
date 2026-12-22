@@ -7,20 +7,33 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+pub(super) enum BudgetKind {
+    Standalone,
+    Reader,
+    Build { pool: Arc<MemoryPool>, main: bool },
+}
+
 pub(super) struct Budget {
     used: AtomicUsize,
     heap: AtomicUsize,
     /// What the isolate's heap and backing stores may hold together: the
-    /// session's memory limit, or with a build's [`MemoryPool`] its base
-    /// plus the headroom taken from the pool, which is given back when the
-    /// budget is dropped.
+    /// current allowance. A reader grows from V8's startup minimum to its
+    /// own cap. A pooled macro grows past its base using shared headroom,
+    /// which it gives back when the budget is dropped.
     allowance: AtomicUsize,
+    limit: usize,
     /// The build's pool and the isolate's base in it: the main isolate's
     /// or a worker's.
     pool: Option<(Arc<MemoryPool>, usize)>,
     /// The allowance a worker isolate keeps between jobs, its base and
     /// [`MemoryPool::keep`]; unbounded for any other.
     kept: usize,
+    /// The length of the last reservation the budget refused, or 0. V8
+    /// retries a refused allocation after collecting garbage; a retry that
+    /// fits clears it, and one still set when the evaluator next checks
+    /// memory makes the session terminal, so JavaScript cannot catch its
+    /// way past the limit.
+    refused: AtomicUsize,
     control: ExecutionControl,
 }
 
@@ -28,7 +41,6 @@ pub(super) struct Budget {
 struct Callbacks {
     reserve: unsafe extern "C" fn(*const c_void, usize) -> bool,
     release: unsafe extern "C" fn(*const c_void, usize),
-    failed: unsafe extern "C" fn(*const c_void),
     drop: unsafe extern "C" fn(*const c_void),
 }
 
@@ -40,27 +52,24 @@ unsafe extern "C" {
 }
 
 impl Budget {
-    /// The budget of `limit` bytes, or with a build's pool, of the main
-    /// isolate's base in it when `main`, else a worker's.
-    pub(super) fn new(
-        limit: usize,
-        control: ExecutionControl,
-        pool: Option<(Arc<MemoryPool>, bool)>,
-    ) -> Arc<Self> {
-        let kept = match &pool {
-            Some((pool, false)) => pool.base() + pool.keep(),
-            _ => usize::MAX,
+    pub(super) fn new(limit: usize, control: ExecutionControl, kind: BudgetKind) -> Arc<Self> {
+        let (allowance, pool, kept) = match kind {
+            BudgetKind::Standalone => (limit, None, usize::MAX),
+            BudgetKind::Reader => (super::MINIMUM_HEAP_LIMIT, None, usize::MAX),
+            BudgetKind::Build { pool, main } => {
+                let base = if main { pool.main_base() } else { pool.base() };
+                let kept = if main { usize::MAX } else { base + pool.keep() };
+                (base, Some((pool, base)), kept)
+            }
         };
-        let pool = pool.map(|(pool, main)| {
-            let base = if main { pool.main_base() } else { pool.base() };
-            (pool, base)
-        });
         Arc::new(Self {
             used: AtomicUsize::new(0),
             heap: AtomicUsize::new(0),
-            allowance: AtomicUsize::new(pool.as_ref().map_or(limit, |(_, base)| *base)),
+            allowance: AtomicUsize::new(allowance),
+            limit,
             pool,
             kept,
+            refused: AtomicUsize::new(0),
             control,
         })
     }
@@ -70,15 +79,21 @@ impl Budget {
         self.allowance.load(Ordering::Relaxed)
     }
 
-    /// Take up to `wanted` more bytes from the build's pool, but none
-    /// unless `needed` are left: whether any were taken.
+    /// Grow by up to `wanted` bytes, provided at least `needed` are available.
+    #[allow(deprecated)] // fetch_update supports the stable compiler used in CI.
     pub(super) fn grow(&self, wanted: usize, needed: usize) -> bool {
-        let Some((pool, _)) = &self.pool else {
-            return false;
-        };
-        let taken = pool.take(wanted, needed.max(1));
-        self.allowance.fetch_add(taken, Ordering::Relaxed);
-        taken > 0
+        let needed = needed.max(1);
+        if let Some((pool, _)) = &self.pool {
+            let taken = pool.take(wanted, needed);
+            self.allowance.fetch_add(taken, Ordering::Relaxed);
+            return taken > 0;
+        }
+        self.allowance
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |allowance| {
+                let growth = wanted.min(self.limit - allowance);
+                (growth >= needed).then_some(allowance + growth)
+            })
+            .is_ok()
     }
 
     /// The headroom the budget took from its build's pool.
@@ -92,6 +107,11 @@ impl Budget {
     /// ([`MemoryPool::keep`]): it grows toward it before past it.
     pub(super) fn kept(&self) -> usize {
         self.kept
+    }
+
+    /// Whether an allocation was refused and not satisfied by a retry.
+    pub(super) fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed) != 0
     }
 
     pub(super) fn used(&self) -> usize {
@@ -114,7 +134,6 @@ impl Budget {
         static CALLBACKS: Callbacks = Callbacks {
             reserve,
             release,
-            failed,
             drop: drop_budget,
         };
         let state = Arc::into_raw(self.clone()).cast();
@@ -145,20 +164,27 @@ unsafe extern "C" fn reserve(state: *const c_void, length: usize) -> bool {
             .allowance()
             .saturating_sub(state.heap.load(Ordering::Relaxed));
         if next > room {
-            // A build's isolate takes what it lacks from the pool, or V8
-            // may collect garbage and retry. Failure becomes terminal only
-            // through `failed`, after the engine exhausts its allocation
-            // retries.
+            // Try growing the allowance before V8 collects garbage and
+            // retries. Failure becomes terminal only when no retry fits.
             if state.grow(next - room, next - room) {
                 continue;
             }
+            state.refused.store(length.max(1), Ordering::Relaxed);
             return false;
         }
         match state
             .used
             .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
         {
-            Ok(_) => return true,
+            Ok(_) => {
+                let _ = state.refused.compare_exchange(
+                    length.max(1),
+                    0,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                return true;
+            }
             Err(observed) => current = observed,
         }
     }
@@ -170,12 +196,6 @@ unsafe extern "C" fn release(state: *const c_void, length: usize) {
         .fetch_sub(length, Ordering::Relaxed);
 }
 
-unsafe extern "C" fn failed(state: *const c_void) {
-    unsafe { &*state.cast::<Budget>() }
-        .control
-        .memory_exhausted();
-}
-
 unsafe extern "C" fn drop_budget(state: *const c_void) {
     drop(unsafe { Arc::from_raw(state.cast::<Budget>()) });
 }
@@ -185,5 +205,56 @@ impl Drop for Budget {
         if let Some((pool, base)) = &self.pool {
             pool.give(self.allowance().saturating_sub(*base));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evaluator::{EvaluatorOptions, WORKER_SHARE};
+
+    #[test]
+    fn the_macro_limit_and_one_worker_share_per_used_reader_bound_the_total() {
+        let limit = 17 * WORKER_SHARE + (32 << 20);
+        let pool = MemoryPool::new(limit, 17);
+        let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+        let macros: Vec<_> = (0..17)
+            .map(|slot| {
+                Budget::new(
+                    limit,
+                    control.clone(),
+                    BudgetKind::Build {
+                        pool: pool.clone(),
+                        main: slot == 0,
+                    },
+                )
+            })
+            .collect();
+        let headroom = pool.headroom();
+        assert!(headroom > 0);
+        let readers: Vec<_> = (0..17)
+            .map(|_| Budget::new(WORKER_SHARE, control.clone(), BudgetKind::Reader))
+            .collect();
+        for reader in &readers {
+            let initial = super::super::MINIMUM_HEAP_LIMIT;
+            assert_eq!(reader.allowance(), initial);
+            assert!(!reader.grow(WORKER_SHARE, WORKER_SHARE));
+            assert_eq!(reader.allowance(), initial);
+            assert!(reader.grow(WORKER_SHARE, WORKER_SHARE - initial));
+            assert_eq!(reader.allowance(), WORKER_SHARE);
+            assert!(!reader.grow(1, 1));
+        }
+        assert_eq!(pool.headroom(), headroom);
+        assert!(macros[0].grow(headroom, headroom));
+        assert!(!macros[1].grow(1, 1));
+        assert_eq!(macros.iter().map(|m| m.allowance()).sum::<usize>(), limit);
+        assert_eq!(
+            macros
+                .iter()
+                .chain(&readers)
+                .map(|budget| budget.allowance())
+                .sum::<usize>(),
+            limit + readers.len() * WORKER_SHARE
+        );
     }
 }

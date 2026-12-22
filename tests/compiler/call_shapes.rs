@@ -139,10 +139,13 @@ fn known_functions_are_called_through_the_selected_method() {
     ] {
         assert!(text.contains(&call), "{call}: {text}");
     }
-    // The entries are bound once, at the definition; the global is not.
-    assert!(text.contains(&format!("let {multi}_3;")), "{text}");
-    assert!(!text.contains(&format!("let {multi};")), "{text}");
-    assert!(text.contains(&format!("({multi}_0 = ")), "{text}");
+    // The entries are bound once, at the definition, which declares them
+    // there (light-cljs-1051); the global is not.
+    assert!(text.contains(&format!("var {multi}_0 = ")), "{text}");
+    assert!(text.contains(&format!(", {multi}_3 = ")), "{text}");
+    for unbound in [format!("let {multi};"), format!(" {multi} = ")] {
+        assert!(!text.contains(&unbound), "{unbound}: {text}");
+    }
     assert_eq!(stats.dispatchers_removed, 2, "{stats:?}");
     assert!(stats.direct_calls >= 14, "{stats:?}");
 }
@@ -211,13 +214,14 @@ fn escaping_functions_keep_their_dispatcher_over_the_same_entries() {
         (def returned (defn result ([] :result) ([x] x)))
         (pr-str [(apply multi 1 2 [3 4]) (multi 5) (multi 1 2 3) (mapv mapped [1 2]) (mapped 1 2)
                  (v) (held 3) (returned) (result 4)
-                 (try (holes 1) (catch :default e (.-message e))) (under 1 2) (under 1)
+                 (try (holes 1) (catch :default e (.-message e)))
+                 (try (under 1 2) (catch :default e (.-message e))) (under 1)
                  (.-cljs$lang$maxFixedArity multi)])"#;
     let program = program(source);
     let (text, stats) = every_level(
         &program,
         source,
-        "[[1 2 (3 4)] 5 [1 2 (3)] [2 3] 3 :held 3 :result 4 \"Invalid arity: 1\" [1 2 nil nil] [1] 2]",
+        "[[1 2 (3 4)] 5 [1 2 (3)] [2 3] 3 :held 3 :result 4 \"Invalid arity: 1\" \"Invalid arity: 2\" [1] 2]",
     );
     let [multi, mapped, held, holes, under] =
         ["multi", "mapped", "held", "holes", "under"].map(|name| global(&program, name));
@@ -432,13 +436,14 @@ fn variadic_calls_build_the_dispatchers_rest_sequence() {
 fn value_position_do_is_a_comma_expression() {
     let source = r#"
         (def sequence (do (.push js/trace "a") :ignored [1 2] nil (.push js/trace "b") 1))
-        (def single (do 2))
+        (def single (do (.-length "ab")))
         (defn arguments-in-do [a] (let [x (do (js-arguments))] (alength x)))
         (defn this-in-do [a] (let [x (do (js* "this !== 0"))] x))
         (pr-str [sequence single (arguments-in-do 1) (this-in-do 1) (vec js/trace)])"#;
     let (text, _) = source_at_every_level(source, "[1 2 0 true [\"a\" \"b\"]]");
     assert!(text.contains("[\"push\"](\"a\"), ("), "{text}");
-    assert!(text.contains("g1 = 2))"), "{text}");
+    // A literal `(do 2)` would fold into its read (light-cljs-984).
+    assert!(text.contains("g1 = (\"ab\")[\"length\"];"), "{text}");
     assert_eq!(text.matches("(function () {").count(), 2, "{text}");
 }
 
@@ -504,6 +509,7 @@ fn exports_keep_their_dispatcher() {
             no_inlining: false,
             no_folding: false,
             pseudo_names: true,
+            runtime_key: None,
         },
     );
     let text = prepared.emit_js();
@@ -542,7 +548,7 @@ fn unselected_methods_and_unread_aliases_leave_no_entries() {
     for kept in ["READ-ALIAS", "EARLY-ALIAS"] {
         assert!(text.contains(kept), "{kept}: {text}");
     }
-    assert!(text.contains(&format!("let {unused_arity}_1;")), "{text}");
+    assert!(text.contains(&format!(", {unused_arity}_1 = ")), "{text}");
     assert_eq!(stats.dispatchers_removed, 2, "{stats:?}");
 }
 
@@ -706,13 +712,14 @@ fn local_functions_whose_value_escapes_keep_their_dispatcher() {
             (extend-type Box IFn (-invoke ([this n] (extended (+ n (.-v this))))))
             [(mapv mapped [1 2]) (mapped 1 2) (apply applied 1 [2 3]) (applied 4) ((first [returned]) 7)
              (alias) (alias 2) (fn? (self-read)) (self-read 3) (str r) (reified 5) ((Box. 5) 3) (extended)
-             (try (invalid 1) (catch :default e (.-message e))) (invalid) (under 1 2) (under 1)
+             (try (invalid 1) (catch :default e (.-message e))) (invalid)
+             (try (under 1 2) (catch :default e (.-message e))) (under 1)
              ((fn ([] 1) ([x] x)) 2)
              (loop [f (fn ([] 1) ([x] x)) i 0] (if (< i 2) (recur f (inc i)) [(f) (f i)]))]))
         (pr-str (escapes 10))"#;
     let (text, stats) = source_at_every_level(
         source,
-        "[[2 3] 3 6 4 7 1 2 true 3 \"1011\" 15 18 1 \"Invalid arity: 1\" 0 [1 2 nil nil] [1] 2 [1 2]]",
+        "[[2 3] 3 6 4 7 1 2 true 3 \"1011\" 15 18 1 \"Invalid arity: 1\" 0 \"Invalid arity: 2\" [1] 2 [1 2]]",
     );
     assert_eq!(
         text.matches("switch (arguments.length)").count(),
@@ -841,7 +848,7 @@ fn named_functions_call_their_entries_through_the_name() {
     for shape in [
         format!("return {named}_1(l"),
         format!("{named}_0(4)"),
-        format!("({escaping}_0 = "),
+        format!("var {escaping}_0 = "),
         format!("+ {escaping}_0())"),
         format!(", {escaping} = function("),
         format!("({self_value}).call(null, 2)"),
@@ -873,5 +880,259 @@ fn levels_below_advanced_keep_the_generic_shapes() {
         assert!(prepared.call_shapes().is_none(), "{level}");
         assert_eq!(prepared.stats().direct_calls, 0, "{level}");
         assert_eq!(prepared.stats().hoisted_methods, 0, "{level}");
+    }
+}
+
+/// Above the parallel thresholds, `Program::unfreeze_with_slots`,
+/// `compact_expressions_with_slots`, `call_shapes::analyze_for_inlining_with_slots`,
+/// `call_shapes::closed_functions_with_slots`, `rta::analyze_with_slots`, and
+/// `call_shapes::analyze_with_slots` must produce identical `ApplicationStats`
+/// and identical emitted JavaScript at `--jobs 1` and `--jobs 8`.
+#[test]
+fn parallel_call_shapes_rta_and_arena_passes_match_serial_above_threshold() {
+    use light_cljs::prepare_owned_application_with_slots;
+    use light_cljs::scheduler::Slots;
+
+    let mut source = String::from(
+        "(defprotocol Metric (score [m x]) (unused-metric [m]))
+         (defrecord LiveMetric [k] Metric
+           (score [_ x] (+ k x))
+           (unused-metric [_] \"DEAD-METRIC\"))
+         (defrecord DeadMetric [k] Metric
+           (score [_ x] (* k x))
+           (unused-metric [_] \"DEAD-TYPE\"))
+         (defmulti kind-tag :tag)
+         (defmethod kind-tag :a [_] 10)
+         (defmethod kind-tag :b [_] 20)
+         (def counter (atom 0))
+         (defn multi-fn
+           ([] (js/Math.abs 0))
+           ([x] (multi-fn x 1))
+           ([x y] (+ x y)))
+         (def named-rec
+           (fn self ([n] (self n 0))
+                    ([n acc] (if (zero? n) acc (self (dec n) (+ acc n))))))
+         (defn cb-target [x] (+ x 3))\n",
+    );
+    for i in 0..350 {
+        source.push_str(&format!(
+            "(def worker-{i}
+               (fn*
+                 ([x] (worker-{i} x {i}))
+                 ([x y] (let* [loc (fn* ([] (+ x y)) ([z] (+ x y z)))]
+                          (+ (loc) (loc 1))))))
+             (def dead-{i} (+ {i} 1 2 3))\n"
+        ));
+    }
+    source.push_str(
+        r#"
+        (swap! counter + 5)
+        (def s-unicode "café-λ-🚀")
+        (def s-member "first")
+        (pr-str [(score (->LiveMetric 7) 5)
+                 (kind-tag {:tag :a})
+                 @counter
+                 (multi-fn 3)
+                 (named-rec 4)
+                 (mapv cb-target [1 2])
+                 (worker-0 2)
+                 (worker-349 3)
+                 (.-length s-unicode)
+                 s-member])
+        "#,
+    );
+    let mut base = program(&source);
+    assert!(
+        base.exprs.len() >= 8_192,
+        "expected >= 8192 exprs to exercise every parallel pass, got {}",
+        base.exprs.len()
+    );
+    // Freeze in chunks so `Program::unfreeze_with_slots` runs its parallel path.
+    base.freeze();
+    let options = ApplicationOptions::new(OptimizationLevel::Advanced);
+
+    let serial = prepare_owned_application_with_slots(base.clone(), options.clone(), Slots::ONE);
+    let serial_stats = serial.stats().clone();
+    let serial_js = serial.emit_js();
+
+    for slots in [Slots::new(8).unwrap(), Slots::new(1024).unwrap()] {
+        let parallel = prepare_owned_application_with_slots(base.clone(), options.clone(), slots);
+        assert_eq!(parallel.stats(), &serial_stats, "slots={slots:?}");
+        assert_eq!(parallel.emit_js(), serial_js, "slots={slots:?}");
+    }
+    assert!(serial_stats.direct_calls > 0);
+    assert!(serial_stats.dispatchers_removed > 0);
+    assert!(serial_stats.devirtualized_calls > 0);
+    assert!(serial_stats.dropped_methods > 0);
+    assert!(serial_stats.uninstantiated_types > 0);
+    assert_eq!(
+        execute(&format!("console.log({serial_js});")),
+        "[12 10 5 4 10 [4 5] 5 705 9 \"first\"]\n"
+    );
+}
+
+/// Shared subgraphs across top-level forms (or on the top-level `Do` spine)
+/// must fall back cleanly to serial `Scan::new` and produce identical call
+/// shapes and closed functions across `--jobs`.
+#[test]
+fn parallel_call_shapes_handles_shared_subgraphs_identically_to_serial() {
+    use light_cljs::analyzer::ExprKind;
+    use light_cljs::call_shapes::{analyze_with_slots, closed_functions_with_slots};
+    use light_cljs::scheduler::Slots;
+
+    let mut source = String::new();
+    for i in 0..450 {
+        source.push_str(&format!(
+            "(defn f-{i} ([x] (+ x {i})) ([x y] (+ x y {i})))\n"
+        ));
+    }
+    source.push_str("(def shared-fn (fn [x] (+ x 1)))\n");
+    source.push_str("(+ (f-0 1) (f-449 2) (shared-fn 3))\n");
+    let mut base = program(&source);
+    assert!(base.exprs.len() >= 4_096);
+
+    // Duplicate a top-level expression reference inside the root `Do` spine to
+    // trigger the shared-spine fallback, and also construct a cross-form shared
+    // subtree.
+    let mut shared_spine = base.clone();
+    if let ExprKind::Do(items) = &mut shared_spine.exprs[shared_spine.root.0].kind {
+        let first = items[0];
+        items.push(first);
+    }
+    let s1 = analyze_with_slots(&shared_spine, None, &[], Slots::ONE);
+    let s8 = analyze_with_slots(&shared_spine, None, &[], Slots::new(8).unwrap());
+    assert_eq!(s8.direct_calls(), s1.direct_calls());
+    let c1 = closed_functions_with_slots(&shared_spine, &[], Slots::ONE);
+    let c8 = closed_functions_with_slots(&shared_spine, &[], Slots::new(8).unwrap());
+    assert_eq!(c8.len(), c1.len());
+
+    // Cross-slice shared child inside two distinct top-level forms (no duplicate
+    // on the `Do` spine, so the parallel scan runs workers and triggers the
+    // cross-slice overlap check).
+    let shared_fn_expr = base
+        .exprs
+        .iter()
+        .position(|e| matches!(e.kind, ExprKind::Fn { .. }))
+        .map(light_cljs::ExprId)
+        .unwrap();
+    let c1_before = closed_functions_with_slots(&base, &[], Slots::ONE);
+    let c8_before = closed_functions_with_slots(&base, &[], Slots::new(8).unwrap());
+    assert!(
+        c1_before.closed(shared_fn_expr),
+        "first defn should be closed before cross-slice sharing"
+    );
+    assert!(
+        c8_before.closed(shared_fn_expr),
+        "first defn should be closed at j=8 before cross-slice sharing"
+    );
+
+    let copy = light_cljs::analyzer::Expr {
+        kind: ExprKind::Vector(vec![shared_fn_expr]),
+        span: 0..0,
+        context: light_cljs::analyzer::ExprContext::Discard,
+        source_index: 0,
+        compile_half: false,
+    };
+    let copy_id = light_cljs::ExprId(base.exprs.len());
+    base.exprs.push(copy);
+    let new_root = light_cljs::analyzer::Expr {
+        kind: ExprKind::Do(vec![base.root, copy_id]),
+        span: 0..0,
+        context: light_cljs::analyzer::ExprContext::Return,
+        source_index: 0,
+        compile_half: false,
+    };
+    let new_root_id = light_cljs::ExprId(base.exprs.len());
+    base.exprs.push(new_root);
+    base.root = new_root_id;
+
+    let s1 = analyze_with_slots(&base, None, &[], Slots::ONE);
+    let s8 = analyze_with_slots(&base, None, &[], Slots::new(8).unwrap());
+    assert_eq!(s8.direct_calls(), s1.direct_calls());
+    let c1 = closed_functions_with_slots(&base, &[], Slots::ONE);
+    let c8 = closed_functions_with_slots(&base, &[], Slots::new(8).unwrap());
+    assert_eq!(c8.len(), c1.len());
+    assert!(!c1.closed(shared_fn_expr));
+    assert!(!c8.closed(shared_fn_expr));
+}
+
+/// Exact `direct_calls`, `dispatchers_removed`, `dropped_methods`,
+/// `devirtualized_calls`, `uninstantiated_types`, and full `ApplicationStats`
+/// parity between `--jobs 1` and `--jobs 8` on both 200k generated projects.
+#[test]
+#[ignore]
+fn generated_200k_call_shapes_and_rta_stats_match_across_jobs() {
+    use light_cljs::prepare_owned_application_with_slots;
+    use light_cljs::scheduler::Slots;
+    use std::path::PathBuf;
+
+    let projects: &[(&str, &[&str], usize)] = &[
+        ("workload-200k-seed42", &["src", "macros"], 2_147_483_648),
+        (
+            "re-frame-200k-seed42",
+            &[
+                "src",
+                "macros",
+                "lib/light/vendor",
+                "lib/light/compat",
+                "lib/light/re-frame",
+            ],
+            4_000_000_000,
+        ),
+    ];
+
+    for &(name, subdirs, mem_limit) in projects {
+        let root = crate::research::require_dir(format!("shadow-credibility/projects/{name}"));
+        let roots: Vec<PathBuf> = subdirs.iter().map(|s| root.join(s)).collect();
+        let mut host = MacroHost::new();
+        host.opaque_packages = true;
+        host.evaluator_options.memory_limit = mem_limit;
+        let mut warnings = Vec::new();
+        let base = analyze_namespace_entry(
+            "workload.main",
+            &roots,
+            &mut host,
+            AnalysisOptions::default(),
+            &mut warnings,
+        )
+        .expect("analyze 200k project");
+
+        let p1 = prepare_owned_application_with_slots(
+            base.clone(),
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+            Slots::ONE,
+        );
+        let s1 = p1.stats().clone();
+        drop(p1);
+
+        let p8 = prepare_owned_application_with_slots(
+            base,
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+            Slots::new(8).unwrap(),
+        );
+        let s8 = p8.stats().clone();
+        drop(p8);
+
+        eprintln!(
+            "200K_WAVE2C_STATS {name} | j=1: direct={} disp={} dropped={} devirt={} uninst={} hoisted={} typed={} | j=8: direct={} disp={} dropped={} devirt={} uninst={} hoisted={} typed={}",
+            s1.direct_calls,
+            s1.dispatchers_removed,
+            s1.dropped_methods,
+            s1.devirtualized_calls,
+            s1.uninstantiated_types,
+            s1.hoisted_methods,
+            s1.typed_parameters,
+            s8.direct_calls,
+            s8.dispatchers_removed,
+            s8.dropped_methods,
+            s8.devirtualized_calls,
+            s8.uninstantiated_types,
+            s8.hoisted_methods,
+            s8.typed_parameters,
+        );
+        assert_eq!(
+            s8, s1,
+            "{name}: ApplicationStats differ between j=1 and j=8"
+        );
     }
 }

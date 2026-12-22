@@ -1,4 +1,4 @@
-//! Minimal synchronous embedding; no Node process or native evaluation.
+//! Run with `cargo run --example evaluator`. Uses V8 when available.
 use light_cljs::{
     analyze,
     evaluator::{Evaluator, EvaluatorOptions},

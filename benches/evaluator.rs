@@ -39,14 +39,14 @@ fn main() {
     measure("bounded-loop-reset-recovery", iterations, || {
         let mut session = EvalSession::new(EvalOptions {
             engine: EvaluatorOptions {
-                poll_budget: 2000,
+                timeout: std::time::Duration::from_millis(50),
                 ..Default::default()
             },
             ..Default::default()
         })
         .unwrap();
         let failure = session.eval_string("(loop [] (recur))").unwrap_err();
-        assert!(failure.to_string().contains("poll budget"), "{failure}");
+        assert!(failure.to_string().contains("deadline"), "{failure}");
         assert!(
             session.eval_string("42").is_err(),
             "limit must remain sticky"

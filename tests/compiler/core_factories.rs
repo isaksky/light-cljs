@@ -1,13 +1,15 @@
 //! Public positional construction in both canonical execution phases.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 fn both(source: &str, expected: &str) {
     let program = analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new())
         .unwrap_or_else(|e| panic!("{source}: {e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -15,19 +17,27 @@ fn both(source: &str, expected: &str) {
                 .print(evaluator.evaluate(&program).unwrap())
                 .unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
-    let output = Command::new("node")
-        .args([
-            "-e",
-            &format!(
-                "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
-                emit_js_unit(&program)
-            ),
-        ])
-        .output()
+    let script = format!(
+        "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
+        emit_js_unit(&program)
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -91,11 +101,10 @@ fn factory_phase_isolation_diagnostics_and_bounded_repetition() {
             error.contains("Unsupported macro result") && error.contains("bad"),
             "{error}"
         );
-        let source = "(defmacro good [] (str (->UUID \"ABC\" nil))) (good)";
-        let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
+            let source = "(defmacro good [] (str (->UUID \"ABC\" nil))) (good)";
+            let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
             let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(
                 evaluator

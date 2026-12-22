@@ -9,7 +9,9 @@
 use light_cljs::MacroHost;
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::artifact_codec::{self, DecodeLimits, ManifestFields};
-use light_cljs::artifact_store::{Entry, IndexError, Inputs, Publish, ReadError, Retention, Store};
+use light_cljs::artifact_store::{
+    Entry, IndexError, Inputs, Publish, ReadError, Retention, Stage, Store,
+};
 use light_cljs::cache_key::{KeyEnvironment, NamespaceKeys};
 use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
 use light_cljs::dependency_manifest::DependencyManifest;
@@ -123,7 +125,9 @@ fn compile(root: &Path, entry: &str) -> Built {
     .unwrap_or_else(|error| panic!("{entry} compiles: {error:?}"));
     let keys = NamespaceKeys::compute(&environment, &manifest, &files, entry);
     let metadata = light_cljs::cache_policy::source_metadata(&manifest, &host);
-    let provider = FileSourceProvider::new(vec![fs::canonicalize(root).unwrap()]);
+    let provider = FileSourceProvider::new(vec![
+        light_cljs::canonical_path::canonicalize(root).unwrap(),
+    ]);
     Built {
         manifest,
         files,
@@ -156,6 +160,7 @@ fn publish_all(store: &Store, built: &Built) {
                 manifest: &built.manifest,
                 id,
                 text: &built.files[id.0 as usize].1,
+                compile_half_text: None,
                 sources: &built.provider,
             },
         );
@@ -266,6 +271,77 @@ fn child() {
                 // round's artifacts record (light-cljs-332 made a
                 // namespace's own names the same in every round).
                 light_cljs::compile("`x#").unwrap();
+            }
+            if var("TRIM_AFTER") == "1" {
+                println!("trim {:?}", store.trim(&Retention::default(), &[]).is_ok());
+            }
+        }
+        "publish_batch" => {
+            let entry = var("ENTRY");
+            let roots: Vec<PathBuf> = var("ROOTS").split(';').map(PathBuf::from).collect();
+            let builds: Vec<Built> = roots.iter().map(|root| compile(root, &entry)).collect();
+            if let Some(ready) = env_path("READY") {
+                fs::write(ready, "").unwrap();
+            }
+            if let Some(go) = env_path("GO") {
+                wait_for(&go);
+            }
+            let mut staged = Vec::new();
+            let mut staged_names = Vec::new();
+            for built in &builds {
+                for capture in &built.captures {
+                    let artifact = capture.artifact.as_ref().expect("captured");
+                    let id = built
+                        .manifest
+                        .id(&capture.namespace)
+                        .expect("in the manifest");
+                    let fields = ManifestFields::of(
+                        &built.manifest,
+                        id,
+                        built.metadata[id.0 as usize],
+                        built.keys.key(id).clone(),
+                        [0; 32],
+                    );
+                    let namespace = &capture.namespace;
+                    match store.stage(
+                        artifact,
+                        &fields,
+                        Inputs {
+                            manifest: &built.manifest,
+                            id,
+                            text: &built.files[id.0 as usize].1,
+                            compile_half_text: None,
+                            sources: &built.provider,
+                        },
+                    ) {
+                        Stage::Staged(item) => {
+                            staged.push(item);
+                            staged_names.push(namespace.clone());
+                        }
+                        Stage::Refused(mismatch) => println!("refused {namespace} {mismatch}"),
+                        Stage::Unencodable(reason) => println!("unencodable {namespace} {reason}"),
+                        Stage::Unwritable => println!("unwritable {namespace}"),
+                    }
+                }
+            }
+            if let Some(after_stage_ready) = env_path("AFTER_STAGE_READY") {
+                fs::write(after_stage_ready, "").unwrap();
+            }
+            if let Some(commit_go) = env_path("COMMIT_GO") {
+                wait_for(&commit_go);
+            }
+            let outcomes = store.commit_batch(staged);
+            for (namespace, outcome) in staged_names.into_iter().zip(outcomes) {
+                match outcome {
+                    Publish::Published(entry) => println!(
+                        "published {namespace} {} {}",
+                        hex(&entry.artifact),
+                        hex(&entry.key)
+                    ),
+                    Publish::Refused(mismatch) => println!("refused {namespace} {mismatch}"),
+                    Publish::Unencodable(reason) => println!("unencodable {namespace} {reason}"),
+                    Publish::Unwritable => println!("unwritable {namespace}"),
+                }
             }
             if var("TRIM_AFTER") == "1" {
                 println!("trim {:?}", store.trim(&Retention::default(), &[]).is_ok());
@@ -871,6 +947,68 @@ fn a_snapshot_returns_only_the_candidates_whose_names_it_reserved() {
     assert_eq!(all.candidates("snap.main").unwrap().len(), 2);
 }
 
+/// A lookup reads a candidate's manifest to compare its key, and the rest
+/// and its content hash only for the candidate that matches.
+#[test]
+fn a_read_begins_with_the_manifest_and_checks_the_content_hash_last() {
+    let dir = TempDir::new("store-prefix");
+    let cache = dir.join("cache");
+    let root = source_root(&dir, "pre", 1, false);
+    run(
+        "publish",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&root)),
+            ("ENTRY", "pre.main".into()),
+        ],
+    );
+    let store = Store::open(&cache);
+    let entry = store.candidates("pre.n0").remove(0);
+    let file = store.root().join("objects").join(hex(&entry.artifact));
+    let limits = DecodeLimits::default();
+    let bytes = fs::read(&file).unwrap();
+    let end = artifact_codec::manifest_end(&bytes).unwrap() as usize;
+    assert!(end < bytes.len(), "the sections follow the manifest");
+    let reading = store.begin_read(&entry, &limits).unwrap();
+    assert_eq!(reading.prefix(), &bytes[..end]);
+    assert_eq!(reading.length(), entry.bytes);
+    assert_eq!(
+        artifact_codec::read_manifest_prefix(reading.prefix(), reading.length(), &limits),
+        artifact_codec::read_manifest(&bytes, &limits)
+    );
+    assert_eq!(reading.finish(), Ok(bytes.clone()));
+    // A damaged section leaves the manifest readable; finishing the read
+    // finds it.
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&file, &damaged).unwrap();
+    let reading = store.begin_read(&entry, &limits).unwrap();
+    assert!(
+        artifact_codec::read_manifest_prefix(reading.prefix(), reading.length(), &limits).is_ok()
+    );
+    assert_eq!(reading.finish(), Err(ReadError::Integrity));
+    // A header that claims more manifest than the file holds reads what
+    // there is, and the manifest reader names it.
+    let mut claims = bytes.clone();
+    claims[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    fs::write(&file, &claims).unwrap();
+    let reading = store.begin_read(&entry, &limits).unwrap();
+    assert_eq!(reading.prefix(), &claims[..]);
+    assert_eq!(
+        artifact_codec::read_manifest_prefix(reading.prefix(), reading.length(), &limits),
+        Err(artifact_codec::DecodeError::Truncated("manifest"))
+    );
+    // A file shorter than a header is read whole and too short.
+    fs::write(&file, &bytes[..10]).unwrap();
+    assert_eq!(
+        store.begin_read(&entry, &limits).err(),
+        Some(ReadError::Size {
+            expected: entry.bytes,
+            found: 10
+        })
+    );
+}
+
 #[test]
 fn reads_reject_damaged_truncated_over_budget_and_missing_artifacts() {
     let dir = TempDir::new("store-damaged");
@@ -925,4 +1063,505 @@ fn reads_reject_damaged_truncated_over_budget_and_missing_artifacts() {
     for namespace in ["bad.n2", "bad.main"] {
         assert_eq!(check_candidates(&store, namespace), Ok(1), "{namespace}");
     }
+}
+
+#[test]
+fn commit_batch_concurrent_writers_and_reader_coalesce_and_leave_no_temporaries() {
+    let dir = TempDir::new("store-batch-writers");
+    let cache = dir.join("cache");
+    // Writer 0 commits variants 1 and 2 of `shared` in ONE batch (exercising
+    // duplicate-namespace coalescing within a batch); writer 1 concurrently
+    // commits variant 3 of `shared`; writer 2 commits `other`.
+    let shared_1 = source_root(&dir, "shared", 1, false);
+    let shared_2 = source_root(&dir, "shared", 2, false);
+    let shared_3 = source_root(&dir, "shared", 3, false);
+    let other_1 = source_root(&dir, "other", 1, false);
+    let go = dir.join("go");
+    let stop = dir.join("stop");
+    let reader = spawn(
+        "read",
+        &[
+            ("STORE", path(&cache)),
+            (
+                "NAMESPACES",
+                [namespaces("shared", false), namespaces("other", false)]
+                    .concat()
+                    .join(","),
+            ),
+            ("STOP", path(&stop)),
+        ],
+    );
+    let specs = [
+        (roots(&[&shared_1, &shared_2]), "shared"),
+        (path(&shared_3), "shared"),
+        (path(&other_1), "other"),
+    ];
+    let writers: Vec<(Child, PathBuf)> = specs
+        .into_iter()
+        .enumerate()
+        .map(|(at, (root_arg, prefix))| {
+            let ready = dir.join(format!("ready-{at}"));
+            let child = spawn(
+                "publish_batch",
+                &[
+                    ("STORE", path(&cache)),
+                    ("ROOTS", root_arg),
+                    ("ENTRY", format!("{prefix}.main")),
+                    ("READY", path(&ready)),
+                    ("GO", path(&go)),
+                ],
+            );
+            (child, ready)
+        })
+        .collect();
+    for (_, ready) in &writers {
+        wait_for(ready);
+    }
+    fs::write(&go, "").unwrap();
+    let outputs: Vec<String> = writers
+        .into_iter()
+        .map(|(child, _)| finish(child).0)
+        .collect();
+    fs::write(&stop, "").unwrap();
+    let (read, _) = finish(reader);
+
+    assert_eq!(lines(&outputs[0], "published").len(), 2 * (LEAVES + 1));
+    assert_eq!(lines(&outputs[1], "published").len(), LEAVES + 1);
+    assert_eq!(lines(&outputs[2], "published").len(), LEAVES + 1);
+    let summary = lines(&read, "passes")[0];
+    assert!(summary.ends_with(" failures 0"), "{read}");
+
+    let store = Store::open(&cache);
+    for namespace in namespaces("shared", false) {
+        let entries = store.read_candidates(&namespace).unwrap();
+        assert_eq!(entries.len(), 3, "{namespace} keeps all 3 variants");
+        assert_eq!(check_candidates(&store, &namespace), Ok(3));
+    }
+    for namespace in namespaces("other", false) {
+        assert_eq!(check_candidates(&store, &namespace), Ok(1), "{namespace}");
+    }
+    assert_eq!(object_count(&store), 4 * (LEAVES + 1));
+    assert!(temporaries(&store.root().join("objects")).is_empty());
+    assert!(temporaries(&store.root().join("index")).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_batch_read_only_store_warns_once_and_cleans_up_staged_temporaries() {
+    let dir = TempDir::new("store-batch-read-only");
+    let cache = dir.join("cache");
+    let first = source_root(&dir, "bro", 1, false);
+    let second = source_root(&dir, "bro", 2, false);
+    let third = source_root(&dir, "bro", 3, false);
+
+    // Seed the store first.
+    run(
+        "publish_batch",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&first)),
+            ("ENTRY", "bro.main".into()),
+        ],
+    );
+    let store = Store::open(&cache);
+    let before = object_count(&store);
+
+    // Case 1: store is read-only before staging.
+    {
+        let _read_only = ReadOnly::new(vec![
+            store.root().to_path_buf(),
+            store.root().join("objects"),
+            store.root().join("index"),
+        ]);
+        let (stdout, stderr) = run(
+            "publish_batch",
+            &[
+                ("STORE", path(&cache)),
+                ("ROOTS", path(&second)),
+                ("ENTRY", "bro.main".into()),
+                ("TRIM_AFTER", "1".into()),
+            ],
+        );
+        assert_eq!(lines(&stdout, "unwritable").len(), LEAVES + 1, "{stdout}");
+        let warnings = lines(&stderr, "warning:");
+        assert_eq!(warnings.len(), 1, "one warning: {stderr}");
+    }
+    assert!(temporaries(&store.root().join("objects")).is_empty());
+    assert!(temporaries(&store.root().join("index")).is_empty());
+
+    // Case 2: staging succeeds (writing .tmp-* files in objects/), then
+    // `v1/lock` becomes read-only before commit_batch runs. `commit_batch`
+    // fails at lock acquisition with a single warning, leaves existing objects
+    // untouched, and drops all staged .tmp-* files cleanly.
+    let after_stage = dir.join("after-stage");
+    let commit_go = dir.join("commit-go");
+    let child = spawn(
+        "publish_batch",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&third)),
+            ("ENTRY", "bro.main".into()),
+            ("AFTER_STAGE_READY", path(&after_stage)),
+            ("COMMIT_GO", path(&commit_go)),
+        ],
+    );
+    wait_for(&after_stage);
+    assert!(
+        !temporaries(&store.root().join("objects")).is_empty(),
+        "staging wrote temporary object files"
+    );
+    let (stdout, stderr) = {
+        let _read_only = ReadOnly::new(vec![store.root().join("lock"), store.root().join("index")]);
+        fs::write(&commit_go, "").unwrap();
+        finish(child)
+    };
+    assert_eq!(lines(&stdout, "unwritable").len(), LEAVES + 1, "{stdout}");
+    let warnings = lines(&stderr, "warning:");
+    assert_eq!(warnings.len(), 1, "one warning: {stderr}");
+    assert!(
+        temporaries(&store.root().join("objects")).is_empty(),
+        "staged temporaries cleaned up"
+    );
+    assert!(temporaries(&store.root().join("index")).is_empty());
+    for namespace in namespaces("bro", false) {
+        assert_eq!(check_candidates(&store, &namespace), Ok(1), "{namespace}");
+    }
+    assert_eq!(object_count(&store), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_batch_index_write_failure_leaves_no_new_orphans() {
+    let dir = TempDir::new("store-batch-index-ro");
+    let cache = dir.join("cache");
+    let first = source_root(&dir, "idxro", 1, false);
+    let second = source_root(&dir, "idxro", 2, false);
+
+    run(
+        "publish_batch",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&first)),
+            ("ENTRY", "idxro.main".into()),
+        ],
+    );
+    let store = Store::open(&cache);
+    let before = object_count(&store);
+
+    // Keep v1/objects and v1/lock writable while making v1/index read-only.
+    // Staging succeeds, then commit_batch must fail on index temp creation
+    // before renaming any object into objects/, leaving zero new orphans.
+    let after_stage = dir.join("after-stage");
+    let commit_go = dir.join("commit-go");
+    let child = spawn(
+        "publish_batch",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&second)),
+            ("ENTRY", "idxro.main".into()),
+            ("AFTER_STAGE_READY", path(&after_stage)),
+            ("COMMIT_GO", path(&commit_go)),
+        ],
+    );
+    wait_for(&after_stage);
+    let (stdout, stderr) = {
+        let _read_only = ReadOnly::new(vec![store.root().join("index")]);
+        fs::write(&commit_go, "").unwrap();
+        finish(child)
+    };
+    assert_eq!(lines(&stdout, "unwritable").len(), LEAVES + 1, "{stdout}");
+    assert_eq!(lines(&stderr, "warning:").len(), 1, "{stderr}");
+    assert!(temporaries(&store.root().join("objects")).is_empty());
+    assert!(temporaries(&store.root().join("index")).is_empty());
+    assert_eq!(
+        object_count(&store),
+        before,
+        "index write failure must not leave newly introduced object orphans"
+    );
+    for namespace in namespaces("idxro", false) {
+        assert_eq!(check_candidates(&store, &namespace), Ok(1), "{namespace}");
+    }
+}
+
+#[test]
+fn a_required_source_that_becomes_invalid_utf8_refuses_publication() {
+    let dir = TempDir::new("store-invalid-utf8-req");
+    let root = dir.join("src");
+    fs::create_dir_all(root.join("goog")).unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
+    let explicit = root.join("goog/explicit.cljs");
+    fs::write(&explicit, "(ns goog.explicit)\n(def value 42)\n").unwrap();
+    fs::write(
+        root.join("app/main.cljs"),
+        "(ns app.main (:require [goog.explicit :as g]))\ng/value\n",
+    )
+    .unwrap();
+
+    let built = compile(&root, "app.main");
+    let store = Store::open(dir.join("cache"));
+    let main_id = built.manifest.id("app.main").unwrap();
+    let main_capture = built
+        .captures
+        .iter()
+        .find(|c| c.namespace == "app.main")
+        .unwrap();
+    let artifact = main_capture.artifact.as_ref().unwrap();
+    let fields = ManifestFields::of(
+        &built.manifest,
+        main_id,
+        built.metadata[main_id.0 as usize],
+        built.keys.key(main_id).clone(),
+        [0; 32],
+    );
+
+    // Replace the required `goog.explicit` file with invalid UTF-8 at the same
+    // path before publishing `app.main`.
+    fs::write(&explicit, [0xff, 0xfe, 0xfd]).unwrap();
+    let outcome = store.publish(
+        artifact,
+        &fields,
+        Inputs {
+            manifest: &built.manifest,
+            id: main_id,
+            text: &built.files[main_id.0 as usize].1,
+            compile_half_text: None,
+            sources: &built.provider,
+        },
+    );
+    assert_eq!(
+        outcome,
+        Publish::Refused(light_cljs::cache_key::Mismatch::Resolution)
+    );
+}
+
+#[test]
+fn trim_preserves_a_live_staged_batch_and_cleans_up_after_writer_exit() {
+    let dir = TempDir::new("store-batch-trim-lease");
+    let cache = dir.join("cache");
+    let first = source_root(&dir, "leased", 1, false);
+    let second = source_root(&dir, "leased", 2, false);
+    let store = Store::open(&cache);
+    let objects = store.root().join("objects");
+    let trim_zero_grace = || {
+        run(
+            "trim",
+            &[
+                ("STORE", path(&cache)),
+                ("PER_NAMESPACE", "3".into()),
+                ("MAX_BYTES", (1u64 << 30).to_string()),
+                ("GRACE_MS", "0".into()),
+            ],
+        )
+        .0
+    };
+
+    // Part 1: pause a live batch writer after staging, run a zero-grace trim,
+    // and confirm all staged files survive and commit without disabling writes.
+    let after_stage_1 = dir.join("after-stage-1");
+    let commit_go_1 = dir.join("commit-go-1");
+    let writer_1 = spawn(
+        "publish_batch",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&first)),
+            ("ENTRY", "leased.main".into()),
+            ("AFTER_STAGE_READY", path(&after_stage_1)),
+            ("COMMIT_GO", path(&commit_go_1)),
+        ],
+    );
+    wait_for(&after_stage_1);
+    let staged_1 = temporaries(&objects);
+    assert_eq!(
+        staged_1.len(),
+        LEAVES + 1,
+        "staging wrote one temporary per namespace"
+    );
+    std::thread::sleep(Duration::from_millis(20));
+
+    let trim_while_live = trim_zero_grace();
+    assert!(
+        trim_while_live.contains("temporaries: 0,"),
+        "live staged files must not be trimmed: {trim_while_live}"
+    );
+    assert!(
+        staged_1.iter().all(|file| file.exists()),
+        "all live staged files must remain on disk"
+    );
+
+    fs::write(&commit_go_1, "").unwrap();
+    let (stdout, stderr) = finish(writer_1);
+    assert_eq!(
+        lines(&stdout, "published").len(),
+        LEAVES + 1,
+        "resumed writer must commit the entire batch: {stdout}"
+    );
+    assert!(
+        lines(&stdout, "unwritable").is_empty(),
+        "writing must not be disabled: {stdout}"
+    );
+    assert!(
+        lines(&stderr, "warning:").is_empty(),
+        "unexpected cache warning: {stderr}"
+    );
+    assert!(temporaries(&objects).is_empty());
+    assert!(temporaries(&store.root().join("index")).is_empty());
+    for namespace in namespaces("leased", false) {
+        assert_eq!(check_candidates(&store, &namespace), Ok(1), "{namespace}");
+    }
+
+    // Part 2: pause a second batch writer after staging, confirm zero-grace
+    // trim still preserves its staged files while it is alive, then kill it
+    // abruptly and confirm the next zero-grace trim removes the abandoned files.
+    let after_stage_2 = dir.join("after-stage-2");
+    let commit_go_2 = dir.join("commit-go-2");
+    let mut writer_2 = spawn(
+        "publish_batch",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&second)),
+            ("ENTRY", "leased.main".into()),
+            ("AFTER_STAGE_READY", path(&after_stage_2)),
+            ("COMMIT_GO", path(&commit_go_2)),
+        ],
+    );
+    wait_for(&after_stage_2);
+    let staged_2 = temporaries(&objects);
+    assert_eq!(staged_2.len(), LEAVES + 1);
+    std::thread::sleep(Duration::from_millis(20));
+
+    let trim_while_live_2 = trim_zero_grace();
+    assert!(
+        trim_while_live_2.contains("temporaries: 0,"),
+        "second live writer's staged files must not be trimmed: {trim_while_live_2}"
+    );
+    assert!(staged_2.iter().all(|file| file.exists()));
+
+    writer_2.kill().unwrap();
+    writer_2.wait().unwrap();
+    assert!(
+        staged_2.iter().all(|file| file.exists()),
+        "killed writer leaves its staged temporaries behind for trim"
+    );
+
+    let trim_after_exit = trim_zero_grace();
+    assert!(
+        trim_after_exit.contains(&format!("temporaries: {},", staged_2.len())),
+        "trim must remove abandoned staged files after writer exit: {trim_after_exit}"
+    );
+    assert!(temporaries(&objects).is_empty());
+    let lingering_leases: Vec<PathBuf> = fs::read_dir(store.root())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".lease-"))
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        lingering_leases.is_empty(),
+        "dead lease files must be removed by trim: {lingering_leases:?}"
+    );
+    for namespace in namespaces("leased", false) {
+        assert_eq!(check_candidates(&store, &namespace), Ok(1), "{namespace}");
+    }
+    assert_eq!(object_count(&store), LEAVES + 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn large_staged_batch_publishes_under_low_nofile_limit() {
+    let dir = TempDir::new("store-batch-low-nofile");
+    let cache = dir.join("cache");
+    // 10 variants x 7 namespaces = 70 staged artifacts held simultaneously in
+    // one `publish_batch` child under a soft NOFILE cap of 32.
+    let variants: Vec<PathBuf> = (1..=10)
+        .map(|variant| source_root(&dir, "lowfd", variant, false))
+        .collect();
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "ulimit -n 32 && exec \"$0\" \"$@\"",
+            exe.to_str().unwrap(),
+            "child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--quiet",
+        ])
+        .env(CHILD, "publish_batch")
+        .env("STORE", path(&cache))
+        .env("ROOTS", roots(&variants.iter().collect::<Vec<_>>()))
+        .env("ENTRY", "lowfd.main")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (stdout, stderr) = finish(command.spawn().unwrap());
+    assert_eq!(
+        lines(&stdout, "published").len(),
+        10 * (LEAVES + 1),
+        "all 70 staged artifacts must publish under ulimit -n 32: {stdout}\n{stderr}"
+    );
+    assert!(
+        lines(&stderr, "warning:").is_empty(),
+        "unexpected cache warning under low NOFILE: {stderr}"
+    );
+    let store = Store::open(&cache);
+    assert!(temporaries(&store.root().join("objects")).is_empty());
+    assert!(temporaries(&store.root().join("index")).is_empty());
+    for namespace in namespaces("lowfd", false) {
+        assert_eq!(check_candidates(&store, &namespace), Ok(10), "{namespace}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trim_removes_a_stale_fifo_without_blocking() {
+    let dir = TempDir::new("store-trim-fifo");
+    let cache = dir.join("cache");
+    let root = source_root(&dir, "fifo", 1, false);
+    run(
+        "publish_batch",
+        &[
+            ("STORE", path(&cache)),
+            ("ROOTS", path(&root)),
+            ("ENTRY", "fifo.main".into()),
+        ],
+    );
+    let store = Store::open(&cache);
+    let temp_fifo = store.root().join("objects").join(".tmp-stale-fifo");
+    let lease_fifo = store.root().join(".lease-stale-fifo");
+    for fifo in [&temp_fifo, &lease_fifo] {
+        let status = Command::new("mkfifo").arg(fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed for {}", fifo.display());
+    }
+    std::thread::sleep(Duration::from_millis(20));
+
+    let mut trimmer = spawn(
+        "trim",
+        &[
+            ("STORE", path(&cache)),
+            ("PER_NAMESPACE", "3".into()),
+            ("MAX_BYTES", (1u64 << 30).to_string()),
+            ("GRACE_MS", "0".into()),
+        ],
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if trimmer.try_wait().unwrap().is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = trimmer.kill();
+            let _ = trimmer.wait();
+            panic!("trimmer hung on stale FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (stdout, stderr) = finish(trimmer);
+    assert!(
+        stdout.contains("temporaries: 1,"),
+        "stale temporary FIFO must be counted as removed: {stdout}\n{stderr}"
+    );
+    assert!(!temp_fifo.exists(), "stale temporary FIFO must be removed");
+    assert!(!lease_fifo.exists(), "stale lease FIFO must be removed");
 }

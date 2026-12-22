@@ -1,0 +1,53 @@
+<p>light-cljs includes a subset of <code>cljs.core</code> and the namespaces below. They work without a dependency manifest. A source file in your project takes precedence over the bundled library with the same name.</p>
+
+<section id="standard">
+  <h2>Standard libraries</h2>
+  <table>
+    <thead><tr><th>Namespace</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>clojure.string</code></td><td>String operations and regular expressions</td></tr>
+      <tr><td><code>clojure.set</code></td><td>Sets and relational operations</td></tr>
+      <tr><td><code>clojure.data</code></td><td>Structural differences</td></tr>
+      <tr><td><code>clojure.walk</code>, <code>clojure.zip</code></td><td>Tree traversal and editing</td></tr>
+      <tr><td><code>clojure.template</code></td><td>Template substitution and <code>do-template</code></td></tr>
+      <tr><td><code>clojure.edn</code>, <code>cljs.reader</code></td><td>EDN data and ClojureScript reader forms</td></tr>
+      <tr><td><code>clojure.core.protocols</code>, <code>clojure.datafy</code></td><td>Data representation and navigation</td></tr>
+      <tr><td><code>cljs.test</code></td><td><a href="testing/">Tests, assertions, and reports</a></td></tr>
+      <tr><td><code>cljs.pprint</code></td><td>Pretty printing</td></tr>
+      <tr><td><code>cljs.math</code></td><td>Math functions and constants</td></tr>
+    </tbody>
+  </table>
+  <p>Imports of <code>clojure.test</code>, <code>clojure.pprint</code>, and <code>clojure.math</code> can resolve to their <code>cljs</code> counterparts.</p>
+  <p>The compiler does not bundle <code>core.async</code>, <code>test.check</code>, or the Google Closure Library. The <a href="https://github.com/isaksky/light-cljs/tree/master/src/compiler_libraries">bundled source files</a> list the definitions in each namespace.</p>
+</section>
+
+<section id="build">
+  <h2>Compile-time services</h2>
+  <p><code>light.build</code> provides functions for macros, their helpers, and custom data readers. Calling these functions in a running application is an error.</p>
+  <dl>
+    <dt><code>(light.build/resource "banner.txt")</code></dt><dd>Reads a text file under a source root. A path beginning with <code>./</code> resolves relative to the file where the macro expands.</dd>
+    <dt><code>(light.build/resource? "banner.txt")</code></dt><dd>Returns <code>nil</code> if the file is missing. Adding the file invalidates the cached result.</dd>
+    <dt><code>(light.build/config :app/name)</code></dt><dd>Reads a key in the build's <code>:config</code> map.</dd>
+  </dl>
+  <p>The <a href="https://github.com/isaksky/light-cljs/blob/master/src/compiler_libraries/light/build.cljs">light.build source</a> documents the remaining functions.</p>
+</section>
+
+<section id="lazy">
+  <h2>Lazy imports</h2>
+  <p><code>light.lazy/loadable</code> marks a namespace or function for loading on demand. <code>light.lazy/load</code> returns a promise for the target.</p>
+  <pre class="cljs">(ns app.main
+	(:require [light.lazy :as lazy]))
+
+(def editor (lazy/loadable app.editor/start))
+
+(defn open-editor []
+	(.then (lazy/load editor) (fn [start] (start))))</pre>
+  <p>In a release directory, <code>open-editor</code> loads the editor chunk on the first call. A static require of <code>app.editor</code> in the startup code would load it immediately. A single-file build already contains every target.</p>
+  <p>The <a href="https://github.com/isaksky/light-cljs/tree/master/examples/features">code splitting example</a> has two lazy imports with shared dependencies.</p>
+</section>
+
+<section id="language">
+  <h2>Clojure references</h2>
+  <p>The <a href="https://clojure.org/reference/reader">Clojure reader reference</a> describes syntax. The <a href="https://clojure.org/reference/data_structures">data structures reference</a> describes collections. <a href="https://clojuredocs.org/">ClojureDocs</a> has examples for functions such as <a href="https://clojuredocs.org/clojure.core/reduce"><code>reduce</code></a>.</p>
+  <p>Those references also cover JVM behavior. For JavaScript numbers, macro expansion, and source selection, see <a href="differences/">Differences from ClojureScript</a>.</p>
+</section>

@@ -7,14 +7,6 @@ this repository that derive from it. When adapting more upstream material, keep
 the upstream notice in the file, name the pinned revision, and add the path
 here.
 
-## big-boy-pants-js
-
-The engine under `crates/big-boy-pants-js/` was imported with its history from
-commit `7a6e6478469ded185d0eb6bc633eaa7ea6f57033`. Its adapted QuickJS sources,
-fixtures and generated Unicode/locale data retain their original notices.
-The engine's [attribution inventory](crates/big-boy-pants-js/rust/docs/attribution.md)
-records the upstream revisions, derived paths and retained license texts.
-
 ## ClojureScript
 
 - Upstream: <https://github.com/clojure/clojurescript>, pinned at commit
@@ -26,29 +18,69 @@ records the upstream revisions, derived paths and retained license texts.
   - `src/compiler_sequence_macros.cljs` (bootstrap macros adapted from
     `cljs/core.cljc`)
   - `src/compiler_libraries/clojure/set.cljs`
+  - `src/compiler_libraries/clojure/data.cljs` (from
+    `src/main/cljs/clojure/data.cljs`, by Stuart Halloway)
+  - `src/compiler_libraries/clojure/zip.cljs` (from
+    `src/main/cljs/clojure/zip.cljs`)
   - `src/compiler_libraries/clojure/string.cljs`
+  - `src/compiler_libraries/cljs/test.cljs` (from `src/main/cljs/cljs/test.cljs`
+    and `src/main/cljs/cljs/test.cljc`, by Stuart Sierra with contributions
+    by Chas Emerick, Allen Rohner, Stuart Halloway, David Nolen and Leon
+    Grapenthin)
+  - `src/compiler_libraries/cljs/pprint.cljs` (from
+    `src/main/cljs/cljs/pprint.cljs` and `src/main/cljs/cljs/pprint.cljc`)
+  - `src/compiler_libraries/clojure/core/protocols.cljs` (from
+    `src/main/cljs/clojure/core/protocols.cljs`)
+  - `src/compiler_libraries/clojure/datafy.cljs` (from
+    `src/main/cljs/clojure/datafy.cljs`)
+  - `src/compiler_libraries/cljs/math.cljs` (from
+    `src/main/cljs/cljs/math.cljs`, by Paula Gearon; verbatim with the EPL-1.0
+    header notice prepended)
+  - `tests/fixtures/cljs-pprint/cljs/pprint_test.cljs` (adapted from
+    `src/test/cljs/cljs/pprint_test.cljs` and `src/test/cljs/cljs/pprint_test.clj`,
+    origin recorded in `tests/reference/fixture-origins.tsv`)
+  - `tests/fixtures/clojure-data/clojure/data_test.cljs` (adapted from
+    `src/test/cljs/clojure/data_test.cljs`, origin recorded in
+    `tests/reference/fixture-origins.tsv`)
+  - `tests/fixtures/clojure-datafy/clojure/datafy_test.cljs` (adapted from
+    `src/test/cljs/clojure/datafy_test.cljs`, origin recorded in
+    `tests/reference/fixture-origins.tsv`)
+  - `tests/fixtures/cljs-math/clojure/math_test.cljs` (from
+    `src/test/cljs/clojure/math_test.cljs`, origin recorded in
+    `tests/reference/fixture-origins.tsv`)
   - Test fixtures under `tests/fixtures/` whose header carries the ClojureScript
     notice. These hold complete or adapted bodies from the upstream test suite
     (`src/test/cljs/...`), with per-body SHA-256 provenance recorded in the
     fixture files and checked by `tests/provenance.rs`.
   - `tests/reference/generate_core_var_metadata.clj` and the metadata it reads
     from the upstream checkout.
-- Compiled programs that use `clojure.string` or `clojure.set` embed JavaScript
-  compiled from the EPL-1.0 files above. The rest of the emitted runtime
-  (`src/js_runtime.js`) is original MIT-licensed work.
+- Compiled programs that use `clojure.string`, `clojure.set`, `clojure.data`,
+  `clojure.zip`, `cljs.test`, `cljs.pprint`, `clojure.core.protocols`,
+  `clojure.datafy` or `cljs.math` embed JavaScript compiled from the EPL-1.0
+  files above. The rest of the emitted runtime (`src/js_runtime.js`) is
+  original MIT-licensed work.
 
 Some tests additionally read the upstream checkout at run time from the
 gitignored `research/clojurescript` directory. Nothing from that checkout is
 committed beyond the adapted files listed above.
 
-## Cuerdas
+## Clojure
 
-- Upstream: <https://github.com/funcool/cuerdas>, pinned to the Clojars artifact
-  `funcool/cuerdas` version `2026.415` used by the Penpot port.
-- Copyright (c) Andrey Antukh. License: BSD-2-Clause, reproduced in
-  `tests/fixtures/native-reader/cuerdas/core.cljc`.
-- That fixture retains `concat`, `interpolate-ffmt` and `ffmt`, with a reduced
-  string-repeat helper for the native reader integration test.
+- Upstream: <https://github.com/clojure/clojure>, pinned at commit
+  `4278bcea436709ed2869e31b38f1c8e1e3ca5ad7`.
+- Copyright (c) Rich Hickey. All rights reserved.
+- License: Eclipse Public License 1.0, reproduced in [epl-v10.html](epl-v10.html).
+- Files in this repository adapted from Clojure are EPL-1.0 and say so in a
+  header notice that must not be removed:
+  - `src/compiler_libraries/clojure/template.cljs` (from
+    `src/clj/clojure/template.clj`, by Stuart Sierra)
+  - The `UPSTREAM_ASSERTIONS` and `UPSTREAM_FIXTURES` sources in
+    `tests/compiler/cljs_test_conformance.rs` (from
+    `test/clojure/test_clojure/test.clj` and `test_fixtures.clj`, by Stuart
+    Sierra), whose origins are recorded in
+    `tests/reference/fixture-origins.tsv`
+- Compiled programs that use `clojure.template` may embed JavaScript compiled
+  from that file.
 
 ## SCI (Small Clojure Interpreter)
 
@@ -64,22 +96,6 @@ committed beyond the adapted files listed above.
   Rich Hickey, EPL-1.0), is in
   [tests/reference/sci/NOTICE.md](tests/reference/sci/NOTICE.md).
 
-## QuickJS-ng (via rquickjs-sys)
-
-- Upstream: <https://github.com/quickjs-ng/quickjs>, version 0.16.2, as bundled
-  by the `rquickjs-sys` 0.14.0 crate and vendored with one engine patch in
-  `vendor/rquickjs-sys/` (see `vendor/rquickjs-sys/PATCHES.md`).
-- Copyright (c) 2017-2026 Fabrice Bellard, (c) 2017-2024 Charlie Gordon,
-  (c) 2023-2026 Ben Noordhuis, (c) 2023-2026 Saúl Ibarra Corretgé.
-- License: MIT, reproduced in `vendor/rquickjs-sys/quickjs/LICENSE`.
-
-## rquickjs and rquickjs-sys
-
-- Upstream: <https://github.com/DelSkayn/rquickjs>, version 0.14.0. The
-  `rquickjs-sys` crate is vendored in `vendor/rquickjs-sys/`; `rquickjs` is a
-  normal Cargo dependency.
-- License: MIT.
-
 ## mimalloc
 
 - Upstream: <https://github.com/purpleprotocol/mimalloc_rust>, version 0.1.52,
@@ -90,16 +106,13 @@ committed beyond the adapted files listed above.
 
 ## rusty_v8 and V8
 
-- Rust bindings: <https://github.com/denoland/rusty_v8>, published crate 152.2.0,
-  recorded commit `2768994f664e8a6e3aba27503606c58339136e2a`. Copyright the Deno
-  authors. MIT license in `vendor/v8/LICENSE`.
+- Rust bindings: <https://github.com/denoland/rusty_v8>, the published `v8`
+  crate 152.2.0, an unmodified Cargo dependency with its prebuilt engine.
+  Copyright the Deno authors, MIT license.
 - V8 15.2.124.1: <https://chromium.googlesource.com/v8/v8>. Copyright the V8
-  project authors. BSD license and upstream notices in `vendor/v8/LICENSE.v8`.
-- Vendored Rust bindings/build files are in `vendor/v8`; corresponding public
-  C++ headers are in `vendor/v8-headers/include`. `vendor/v8/engine-budget.patch`
-  extends allocator accounting. `vendor/v8/prepare.bb` verifies the published
-  source crate and pinned ICU/Rust inputs; `vendor/v8/README.md` records the
-  source-build recipe and build-script changes.
+  project authors. BSD license in `vendor/v8-headers/LICENSE`.
+- `vendor/v8-headers/include` is an unmodified copy of the crate's public C++
+  headers, used by the small C++ shims in `src/v8_*.cc`.
 
 ## Other Cargo dependencies
 

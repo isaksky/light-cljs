@@ -32,17 +32,24 @@ pub(crate) struct SharedPrefix {
 /// had for the few the fragment added.
 #[derive(Clone, Default)]
 struct SharedTables {
+    reader_contexts: crate::shared::Shared<
+        crate::layered::Layered<
+            String,
+            crate::shared::Shared<crate::analyzer::RuntimeReaderNamespace>,
+        >,
+    >,
     namespace_entries: crate::shared::Shared<crate::layered::Layered<ExprId, String>>,
-    protocols: crate::shared::Shared<HashMap<GlobalId, Vec<ProtocolMethod>>>,
-    record_constructors: crate::shared::Shared<std::collections::HashSet<GlobalId>>,
-    field_bindings: crate::shared::Shared<HashMap<LocalId, (RecurTargetId, bool)>>,
-    type_methods: crate::shared::Shared<std::collections::HashSet<RecurTargetId>>,
-    macro_functions: crate::shared::Shared<std::collections::HashSet<ExprId>>,
+    protocols: crate::shared::Shared<crate::layered::Layered<GlobalId, Vec<ProtocolMethod>>>,
+    record_constructors: crate::shared::Shared<crate::layered::LayeredSet<GlobalId>>,
+    field_bindings: crate::shared::Shared<crate::layered::Layered<LocalId, (RecurTargetId, bool)>>,
+    type_methods: crate::shared::Shared<crate::layered::LayeredSet<RecurTargetId>>,
+    macro_functions: crate::shared::Shared<crate::layered::LayeredSet<ExprId>>,
 }
 
 impl SharedTables {
     fn of(program: &Program) -> Self {
         Self {
+            reader_contexts: program.reader_contexts.clone(),
             namespace_entries: program.namespace_entries.clone(),
             protocols: program.protocols.clone(),
             record_constructors: program.record_constructors.clone(),
@@ -134,7 +141,10 @@ impl SharedPrefix {
             );
         }
         if let Some(last) = self.globals.checked_sub(1) {
-            let published = self.publication.as_ref().map_or(last, |p| p.globals.map(last));
+            let published = self
+                .publication
+                .as_ref()
+                .map_or(last, |p| p.globals.map(last));
             let (a, b) = (&target.globals[published], &fragment.globals[last]);
             assert!(
                 a.namespace == b.namespace && a.name == b.name,
@@ -165,6 +175,8 @@ impl SharedPrefix {
         }
     }
 
+    // Entry point for appending to published program tables.
+    #[allow(dead_code)]
     pub(crate) fn published(mut self, publication: std::sync::Arc<Publication>) -> Self {
         self.publication = Some(publication);
         self
@@ -230,7 +242,11 @@ struct Ids {
 
 impl Ids {
     fn new(shared: usize, start: usize) -> Self {
-        Self { shared, start, prefix: None }
+        Self {
+            shared,
+            start,
+            prefix: None,
+        }
     }
     fn with_prefix(mut self, prefix: Option<&PublishedIds>) -> Self {
         self.prefix = prefix.cloned();
@@ -254,10 +270,17 @@ struct PublishedIds {
 }
 impl PublishedIds {
     fn map(&self, id: usize) -> usize {
-        if id < self.shared { id } else { self.suffix[id - self.shared] }
+        if id < self.shared {
+            id
+        } else {
+            self.suffix[id - self.shared]
+        }
     }
     fn capture(shared: usize, end: usize, map: impl Fn(usize) -> usize) -> Self {
-        Self { shared, suffix: (shared..end).map(map).collect() }
+        Self {
+            shared,
+            suffix: (shared..end).map(map).collect(),
+        }
     }
 }
 
@@ -299,7 +322,15 @@ pub(crate) fn append(
     own_namespace: Option<&str>,
     names: Option<&mut crate::name_index::NameIndex>,
 ) -> ExprId {
-    append_impl(target, fragment, shared, update_shared_globals, own_namespace, names, None)
+    append_impl(
+        target,
+        fragment,
+        shared,
+        update_shared_globals,
+        own_namespace,
+        names,
+        None,
+    )
 }
 
 pub(crate) fn append_published(
@@ -311,7 +342,15 @@ pub(crate) fn append_published(
     changed_globals: &[usize],
 ) -> (ExprId, std::sync::Arc<Publication>) {
     let mut publication = None;
-    let root = append_impl(target, fragment, shared, false, Some(own_namespace), Some(names), Some(&mut publication));
+    let root = append_impl(
+        target,
+        fragment,
+        shared,
+        false,
+        Some(own_namespace),
+        Some(names),
+        Some(&mut publication),
+    );
     let publication = std::sync::Arc::new(publication.unwrap());
     // Top-level analysis may define a global reserved before its namespace
     // loaded. Publish exactly the prefix entries this writer changed, so an
@@ -357,10 +396,14 @@ fn append_impl(
     };
     let mut remap = Remap {
         map_expr: move |id: ExprId| ExprId(exprs.map(id.0)),
-        local: Ids::new(shared.locals, target.locals.len()).with_prefix(previous.map(|p| &p.locals)),
-        recur: Ids::new(shared.recur_targets, target.recur_targets.len()).with_prefix(previous.map(|p| &p.recur)),
-        string: Ids::new(shared.strings, target.strings.len()).with_prefix(previous.map(|p| &p.strings)),
-        named: Ids::new(shared.named_literals, target.named_literals.len()).with_prefix(previous.map(|p| &p.named)),
+        local: Ids::new(shared.locals, target.locals.len())
+            .with_prefix(previous.map(|p| &p.locals)),
+        recur: Ids::new(shared.recur_targets, target.recur_targets.len())
+            .with_prefix(previous.map(|p| &p.recur)),
+        string: Ids::new(shared.strings, target.strings.len())
+            .with_prefix(previous.map(|p| &p.strings)),
+        named: Ids::new(shared.named_literals, target.named_literals.len())
+            .with_prefix(previous.map(|p| &p.named)),
         first_global,
         shared_globals: previous.map(|p| p.globals.clone()),
         globals: Vec::with_capacity(fragment.globals.len() - first_global),
@@ -386,10 +429,17 @@ fn append_impl(
         }
     }
     match own_namespace {
-        // The fragment has only its snapshot's reader contexts, which the
-        // target has too, so only the owned one can change: the others are
-        // not visited (each append would otherwise cost every namespace).
-        Some(own) if fragment.reader_contexts.len() == shared.reader_contexts => {
+        // The fragment has only its snapshot's reader contexts (plus at most
+        // `own` itself when publishing a newly analyzed namespace), so only
+        // `own` can have changed: the others are not visited (each append would
+        // otherwise cost every namespace on compaction).
+        Some(own)
+            if fragment.reader_contexts.len() == shared.reader_contexts
+                || (shared.reader_contexts < usize::MAX
+                    && fragment.reader_contexts.len() == shared.reader_contexts + 1
+                    && fragment.reader_contexts.contains_key(own)
+                    && !shared.tables.reader_contexts.contains_key(own)) =>
+        {
             if let Some(context) = fragment.reader_contexts.get(own)
                 && target.reader_contexts.get(own) != Some(context)
             {
@@ -398,9 +448,26 @@ fn append_impl(
                     .insert(own.to_owned(), context.clone());
             }
         }
+        // A context the fragment and the target both still have as the
+        // snapshot had it needs nothing: only the keys either changed since
+        // are visited, which while they share the snapshot's base are those
+        // of their own small layers, not every namespace of the program.
         _ => {
-            for (namespace, context) in fragment.reader_contexts.iter() {
-                let current = target.reader_contexts.get(namespace);
+            let snapshot = &shared.tables.reader_contexts;
+            let mut changed = fragment
+                .reader_contexts
+                .changed_keys(snapshot)
+                .into_iter()
+                .chain(target.reader_contexts.changed_keys(snapshot))
+                .cloned()
+                .collect::<Vec<_>>();
+            changed.sort_unstable();
+            changed.dedup();
+            for namespace in changed {
+                let Some(context) = fragment.reader_contexts.get(&namespace) else {
+                    continue;
+                };
+                let current = target.reader_contexts.get(&namespace);
                 let owned = own_namespace.is_none_or(|own| own == namespace) || current.is_none();
                 if owned && current != Some(context) {
                     target
@@ -417,13 +484,20 @@ fn append_impl(
     use crate::shared::Shared;
     let tables = &shared.tables;
     if !Shared::ptr_eq(&fragment.namespace_entries, &tables.namespace_entries) {
-        target.namespace_entries.extend(
-            fragment
-                .namespace_entries
-                .iter()
-                .filter(|(id, _)| id.0 >= shared.exprs)
-                .map(|(id, ns)| ((remap.map_expr)(*id), ns.clone())),
+        let added = added_keys(
+            shared.exprs..fragment.exprs.len(),
+            fragment.namespace_entries.len(),
+            fragment.namespace_entries.keys(),
+            |id| id.0,
+            ExprId,
+            |id| fragment.namespace_entries.contains_key(id),
         );
+        target.namespace_entries.extend(added.into_iter().map(|id| {
+            (
+                (remap.map_expr)(id),
+                fragment.namespace_entries[&id].clone(),
+            )
+        }));
     }
     for (index, global) in fragment.globals.iter().enumerate().skip(first_global) {
         let scan = || {
@@ -435,7 +509,7 @@ fn append_impl(
             Some(previous.map_or(index, |p| p.globals.map(index)))
         } else if let Some(names) = names.as_deref() {
             let found = names
-                .get(&(global.namespace.clone(), global.name.clone()))
+                .get_str(&global.namespace, &global.name)
                 .map(|id| id.0);
             debug_assert_eq!(found, scan(), "the name index is the target's");
             found
@@ -446,6 +520,7 @@ fn append_impl(
             let existing = &mut target.globals[index];
             if global.declared {
                 existing.declared = true;
+                existing.unbound = false;
                 existing.type_descriptor = global.type_descriptor;
                 existing.constant = global.constant;
                 existing.define = global.define;
@@ -542,64 +617,86 @@ fn append_impl(
         } else {
             Some(&*fragment.protocols)
         };
-    for (global, methods) in protocols.into_iter().flatten() {
-        if global.0 < first_global {
-            continue;
-        }
-        let mut methods = methods.clone();
+    let added = protocols.map_or_else(Vec::new, |protocols| {
+        added_keys(
+            first_global..fragment.globals.len(),
+            protocols.len(),
+            protocols.keys(),
+            |global| global.0,
+            GlobalId,
+            |global| protocols.contains_key(global),
+        )
+    });
+    for global in added {
+        let mut methods = fragment.protocols[&global].clone();
         for method in &mut methods {
             remap.global(&mut method.global);
         }
         target
             .protocols
-            .insert(remap.mapped_global(*global), methods);
+            .insert(remap.mapped_global(global), methods);
     }
     if update_shared_globals
         || !Shared::ptr_eq(&fragment.record_constructors, &tables.record_constructors)
     {
-        target.record_constructors.extend(
-            fragment
-                .record_constructors
-                .iter()
-                .filter(|g| g.0 >= first_global)
-                .map(|g| remap.mapped_global(*g)),
+        let added = added_keys(
+            first_global..fragment.globals.len(),
+            fragment.record_constructors.len(),
+            fragment.record_constructors.iter(),
+            |global| global.0,
+            GlobalId,
+            |global| fragment.record_constructors.contains(global),
         );
+        target
+            .record_constructors
+            .extend(added.into_iter().map(|g| remap.mapped_global(g)));
     }
     if !Shared::ptr_eq(&fragment.field_bindings, &tables.field_bindings) {
-        target.field_bindings.extend(
-            fragment
-                .field_bindings
-                .iter()
-                .filter(|(local, _)| local.0 >= shared.locals)
-                .map(|(local, (target, b))| {
-                    let (mut local, mut target) = (*local, *target);
-                    remap.local(&mut local);
-                    remap.recur(&mut target);
-                    (local, (target, *b))
-                }),
+        let added = added_keys(
+            shared.locals..fragment.locals.len(),
+            fragment.field_bindings.len(),
+            fragment.field_bindings.keys(),
+            |local| local.0,
+            LocalId,
+            |local| fragment.field_bindings.contains_key(local),
         );
+        target
+            .field_bindings
+            .extend(added.into_iter().map(|mut local| {
+                let (mut target, b) = fragment.field_bindings[&local];
+                remap.local(&mut local);
+                remap.recur(&mut target);
+                (local, (target, b))
+            }));
     }
     if !Shared::ptr_eq(&fragment.type_methods, &tables.type_methods) {
-        target.type_methods.extend(
-            fragment
-                .type_methods
-                .iter()
-                .filter(|target| target.0 >= shared.recur_targets)
-                .map(|target| {
-                    let mut target = *target;
-                    remap.recur(&mut target);
-                    target
-                }),
+        let added = added_keys(
+            shared.recur_targets..fragment.recur_targets.len(),
+            fragment.type_methods.len(),
+            fragment.type_methods.iter(),
+            |target| target.0,
+            RecurTargetId,
+            |target| fragment.type_methods.contains(target),
         );
+        target
+            .type_methods
+            .extend(added.into_iter().map(|mut target| {
+                remap.recur(&mut target);
+                target
+            }));
     }
     if !Shared::ptr_eq(&fragment.macro_functions, &tables.macro_functions) {
-        target.macro_functions.extend(
-            fragment
-                .macro_functions
-                .iter()
-                .filter(|e| e.0 >= shared.exprs)
-                .map(|e| (remap.map_expr)(*e)),
+        let added = added_keys(
+            shared.exprs..fragment.exprs.len(),
+            fragment.macro_functions.len(),
+            fragment.macro_functions.iter(),
+            |expr| expr.0,
+            ExprId,
+            |expr| fragment.macro_functions.contains(expr),
         );
+        target
+            .macro_functions
+            .extend(added.into_iter().map(|e| (remap.map_expr)(e)));
     }
     target.exprs.extend(
         fragment
@@ -612,18 +709,73 @@ fn append_impl(
             }),
     );
     if let Some(publication) = publication {
-        let capture = |shared, end, map: &dyn Fn(usize) -> usize| PublishedIds::capture(shared, end, map);
+        let capture =
+            |shared, end, map: &dyn Fn(usize) -> usize| PublishedIds::capture(shared, end, map);
         *publication = Some(Publication {
-            exprs: capture(previous.map_or(shared.exprs, |p| p.exprs.shared), fragment.exprs.len(), &|id| (remap.map_expr)(ExprId(id)).0),
-            locals: capture(previous.map_or(shared.locals, |p| p.locals.shared), fragment.locals.len(), &|id| remap.local.map(id)),
-            recur: capture(previous.map_or(shared.recur_targets, |p| p.recur.shared), fragment.recur_targets.len(), &|id| remap.recur.map(id)),
-            strings: capture(previous.map_or(shared.strings, |p| p.strings.shared), fragment.strings.len(), &|id| remap.string.map(id)),
-            named: capture(previous.map_or(shared.named_literals, |p| p.named.shared), fragment.named_literals.len(), &|id| remap.named.map(id)),
-            globals: capture(previous.map_or(shared.globals, |p| p.globals.shared), fragment.globals.len(), &|id| remap.mapped_global(GlobalId(id)).0),
-            js: capture(previous.map_or(shared.js_globals, |p| p.js.shared), fragment.js_globals.len(), &|id| remap.js[id].0),
+            exprs: capture(
+                previous.map_or(shared.exprs, |p| p.exprs.shared),
+                fragment.exprs.len(),
+                &|id| (remap.map_expr)(ExprId(id)).0,
+            ),
+            locals: capture(
+                previous.map_or(shared.locals, |p| p.locals.shared),
+                fragment.locals.len(),
+                &|id| remap.local.map(id),
+            ),
+            recur: capture(
+                previous.map_or(shared.recur_targets, |p| p.recur.shared),
+                fragment.recur_targets.len(),
+                &|id| remap.recur.map(id),
+            ),
+            strings: capture(
+                previous.map_or(shared.strings, |p| p.strings.shared),
+                fragment.strings.len(),
+                &|id| remap.string.map(id),
+            ),
+            named: capture(
+                previous.map_or(shared.named_literals, |p| p.named.shared),
+                fragment.named_literals.len(),
+                &|id| remap.named.map(id),
+            ),
+            globals: capture(
+                previous.map_or(shared.globals, |p| p.globals.shared),
+                fragment.globals.len(),
+                &|id| remap.mapped_global(GlobalId(id)).0,
+            ),
+            js: capture(
+                previous.map_or(shared.js_globals, |p| p.js.shared),
+                fragment.js_globals.len(),
+                &|id| remap.js[id].0,
+            ),
         });
     }
     (remap.map_expr)(fragment.root)
+}
+
+/// The keys of a table that a fragment added, those with IDs from `ids` on
+/// (its own, after the shared prefix): looked up one ID at a time when the
+/// fragment added fewer IDs than the table has entries, else found by a
+/// walk of the table. Either way an append costs what the fragment added,
+/// not every entry the program had before it (light-cljs-994). Every key of
+/// a table names an entry of its fragment's arena, below `ids.end`.
+fn added_keys<'a, K: Copy + 'a>(
+    ids: std::ops::Range<usize>,
+    entries: usize,
+    keys: impl Iterator<Item = &'a K>,
+    id: impl Fn(K) -> usize,
+    key: impl Fn(usize) -> K,
+    present: impl Fn(&K) -> bool,
+) -> Vec<K> {
+    if ids.len() < entries {
+        ids.map(key).filter(|k| present(k)).collect()
+    } else {
+        keys.copied()
+            .filter(|k| {
+                debug_assert!(id(*k) < ids.end, "a table key outside its arena");
+                id(*k) >= ids.start
+            })
+            .collect()
+    }
 }
 
 /// A deferred unit's view of `program`: the program itself, frozen so the
@@ -656,6 +808,7 @@ fn compact_resolution_snapshot(program: &Program) -> Program {
         span: 0..0,
         context: ExprContext::Value,
         source_index: 0,
+        compile_half: false,
     });
     snapshot
 }
@@ -685,11 +838,12 @@ pub(crate) fn interactive_resolution_snapshot(program: &Program) -> Program {
 /// expressions that metadata the form replaced reached; the second value
 /// counts them, with the previous root, so that the caller can compact
 /// once they make up a large share; the third is whether the analysis
-/// changed any of `previous`'s expressions in place.
+/// changed any of `previous`'s expressions in place; the fourth, the IDs of
+/// `previous`'s globals whose metadata it replaced, ascending.
 pub(crate) fn extend_interactive_snapshot(
     previous: &Program,
     program: &Program,
-) -> (Program, usize, bool) {
+) -> (Program, usize, bool, Vec<usize>) {
     use std::collections::HashSet;
     let old_exprs = previous.exprs.len();
     let old_globals = previous.globals.len();
@@ -839,7 +993,8 @@ pub(crate) fn extend_interactive_snapshot(
     }
     let mut globals = program.globals.clone();
     for i in changed_globals
-        .into_iter()
+        .iter()
+        .copied()
         .chain(old_globals..program.globals.len())
     {
         remap.optional(&mut globals.get_mut(i).expect("global").metadata);
@@ -864,6 +1019,7 @@ pub(crate) fn extend_interactive_snapshot(
         span: 0..0,
         context: ExprContext::Value,
         source_index: 0,
+        compile_half: false,
     });
     let mut snapshot = Program {
         namespaces: program.namespaces.clone(),
@@ -884,8 +1040,11 @@ pub(crate) fn extend_interactive_snapshot(
         named_literals,
         lazy_targets,
         lazy_namespaces: program.lazy_namespaces.clone(),
+        packages: program.packages.clone(),
         namespace_requires: program.namespace_requires.clone(),
+        module: program.module.clone(),
         namespace_lazy_only: program.namespace_lazy_only.clone(),
+        compile_half_sources: Vec::new(),
         root,
     };
     if executable {
@@ -895,7 +1054,12 @@ pub(crate) fn extend_interactive_snapshot(
         snapshot.type_methods = program.type_methods.clone();
     }
     snapshot.freeze();
-    (snapshot, released, !changed_exprs.is_empty())
+    (
+        snapshot,
+        released,
+        !changed_exprs.is_empty(),
+        changed_globals,
+    )
 }
 
 /// A snapshot of `program`'s resolution tables and of the expressions reachable
@@ -973,8 +1137,11 @@ fn retain(program: &Program, root: Option<ExprId>) -> (Program, Vec<usize>) {
         named_literals: Default::default(),
         lazy_targets: lazy_targets.into(),
         lazy_namespaces: program.lazy_namespaces.clone(),
+        packages: program.packages.clone(),
         namespace_requires: program.namespace_requires.clone(),
+        module: program.module.clone(),
         namespace_lazy_only: program.namespace_lazy_only.clone(),
+        compile_half_sources: Vec::new(),
         root: root.map_or(ExprId(0), |root| ids[&root.0]),
     };
     (snapshot, origins)
@@ -1227,7 +1394,21 @@ pub(crate) fn visit_children(kind: &ExprKind, mut visit: impl FnMut(ExprId)) {
 /// Return the old ID of each remaining expression, in arena order. All other
 /// tables retain their IDs; expression references in those tables are remapped.
 /// This is for owned application preparation, after analysis/linkage has ended.
+#[cfg(test)]
 pub(crate) fn compact_expressions(program: &mut Program) -> Option<Vec<usize>> {
+    compact_expressions_with_slots(program, crate::scheduler::Slots::ONE)
+}
+
+/// [`compact_expressions`] on `slots` CPU work slots (`--jobs N`), running
+/// expression remapping and dead-expression teardown in parallel across
+/// mutable slices via [`crate::scheduler::map`]. With
+/// [`crate::scheduler::Slots::ONE`] or small arenas, runs inline.
+pub(crate) fn compact_expressions_with_slots(
+    program: &mut Program,
+    slots: crate::scheduler::Slots,
+) -> Option<Vec<usize>> {
+    const PARALLEL_COMPACT_THRESHOLD: usize = 8_192;
+
     let mut pending = vec![program.root];
     pending.extend(program.globals.iter().filter_map(|global| global.metadata));
     pending.extend(program.namespace_entries.keys().copied());
@@ -1258,15 +1439,47 @@ pub(crate) fn compact_expressions(program: &mut Program) -> Option<Vec<usize>> {
     });
     // Compact the existing allocation rather than allocating another arena.
     let mut exprs = std::mem::take(&mut program.exprs).into_vec();
-    let mut old = 0;
-    exprs.retain_mut(|expr| {
-        let keep = live[old];
-        old += 1;
-        if keep {
-            remap.kind(&mut expr.kind);
-        }
-        keep
-    });
+    if slots == crate::scheduler::Slots::ONE || exprs.len() < PARALLEL_COMPACT_THRESHOLD {
+        let mut old = 0;
+        exprs.retain_mut(|expr| {
+            let keep = live[old];
+            old += 1;
+            if keep {
+                remap.kind(&mut expr.kind);
+            }
+            keep
+        });
+    } else {
+        let chunks = slots.get().saturating_mul(4).min(exprs.len()).max(1);
+        let chunk_size = exprs.len().div_ceil(chunks);
+        let jobs: Vec<(u64, (usize, &mut [Expr]))> = exprs
+            .chunks_mut(chunk_size)
+            .enumerate()
+            .map(|(index, chunk)| {
+                let start = index * chunk_size;
+                (chunk.len() as u64, (start, chunk))
+            })
+            .collect();
+        let remap_ref = &remap;
+        let live_slice = live.as_slice();
+        crate::scheduler::map(slots, jobs, |(start, chunk)| {
+            for (offset, expr) in chunk.iter_mut().enumerate() {
+                if live_slice[start + offset] {
+                    remap_ref.kind(&mut expr.kind);
+                } else {
+                    // Release dead inner heap allocations in parallel before
+                    // the serial in-place compaction pass shifts live entries.
+                    expr.kind = ExprKind::Nil;
+                }
+            }
+        });
+        let mut old = 0;
+        exprs.retain(|_| {
+            let keep = live[old];
+            old += 1;
+            keep
+        });
+    }
     program.exprs = exprs.into();
     remap.expr(&mut program.root);
     for global in &mut program.globals {
@@ -1326,9 +1539,11 @@ impl<F: Fn(ExprId) -> ExprId> Remap<F> {
         // changed some since the fragment's snapshot was taken, such as a
         // deferred initializer's placeholder it has since filled in, or a
         // declaration's metadata it has since extended; the snapshot keeps its
-        // own copy of those.
+        // own copy of those. Without publication remapping, shared IDs are the
+        // identity, so length alone establishes bounds.
         let exprs = target.exprs.len() >= shared.exprs
-            && (0..shared.exprs).all(|id| (self.map_expr)(ExprId(id)).0 < target.exprs.len());
+            && (shared.publication.is_none()
+                || (0..shared.exprs).all(|id| (self.map_expr)(ExprId(id)).0 < target.exprs.len()));
         let strings = fragment
             .strings
             .shares_prefix(&target.strings, shared.strings)
@@ -1351,17 +1566,40 @@ impl<F: Fn(ExprId) -> ExprId> Remap<F> {
         // Recur targets are marked used and given argument slots in place, so
         // they are checked by ID bounds as well.
         let recur_targets = target.recur_targets.len() >= shared.recur_targets
-            && (0..shared.recur_targets).all(|id| self.recur.map(id) < target.recur_targets.len());
+            && (self.recur.prefix.is_none()
+                || (0..shared.recur_targets)
+                    .all(|id| self.recur.map(id) < target.recur_targets.len()));
         let globals = target.globals.len() >= shared.globals
             && (fragment
                 .globals
                 .shares_prefix(&target.globals, shared.globals)
-                || fragment.globals.range(0..shared.globals).enumerate().all(|(id, a)| {
-                    let b = &target.globals[self.mapped_global(GlobalId(id)).0];
-                    a.namespace == b.namespace && a.name == b.name
-                }));
+                || if self.shared_globals.is_none() && self.first_global >= shared.globals {
+                    target
+                        .globals
+                        .changed_entries(&fragment.globals, shared.globals)
+                        .into_iter()
+                        .all(|id| {
+                            let a = &fragment.globals[id];
+                            let b = &target.globals[id];
+                            a.namespace == b.namespace && a.name == b.name
+                        })
+                } else {
+                    fragment
+                        .globals
+                        .range(0..shared.globals)
+                        .enumerate()
+                        .all(|(id, a)| {
+                            let b = &target.globals[self.mapped_global(GlobalId(id)).0];
+                            a.namespace == b.namespace && a.name == b.name
+                        })
+                });
         let js_globals = target.js_globals.len() >= shared.js_globals
-            && (0..shared.js_globals).all(|id| target.js_globals[self.js[id].0] == fragment.js_globals[id]);
+            && ((shared.publication.is_none()
+                && fragment
+                    .js_globals
+                    .shares_prefix(&target.js_globals, shared.js_globals))
+                || (0..shared.js_globals)
+                    .all(|id| target.js_globals[self.js[id].0] == fragment.js_globals[id]));
         exprs && strings && named && locals && recur_targets && globals && js_globals
     }
     fn expr(&self, id: &mut ExprId) {
@@ -1736,6 +1974,48 @@ mod tests {
     }
 
     #[test]
+    fn parallel_compact_expressions_matches_serial_above_threshold() {
+        use crate::scheduler::Slots;
+
+        let mut source = String::new();
+        for i in 0..1_200 {
+            source.push_str(&format!(
+                "(def keep-{i} (+ {i} (inc {i}) (* 2 {i}))) (def drop-{i} (+ {i} 99 100 101))\n"
+            ));
+        }
+        source.push_str("(+ keep-0 keep-1199)\n");
+        let mut base = analyze(&source);
+        assert!(
+            base.exprs.len() >= 8_192,
+            "need >= 8192 exprs to exercise parallel compaction, got {}",
+            base.exprs.len()
+        );
+        // Drop every `drop-*` top-level form by replacing its `Def` expression
+        // with `Nil` so its initializer subtree becomes unreachable.
+        let mut dead_roots = 0;
+        for expr in base.exprs.iter_mut() {
+            if let ExprKind::Def { global, .. } = expr.kind
+                && base.globals[global.0].name.starts_with("drop-")
+            {
+                expr.kind = ExprKind::Nil;
+                dead_roots += 1;
+            }
+        }
+        assert!(dead_roots > 100);
+
+        let mut serial = base.clone();
+        let origins_serial = compact_expressions_with_slots(&mut serial, Slots::ONE).unwrap();
+        assert!(origins_serial.len() < base.exprs.len());
+
+        for slots in [Slots::new(4).unwrap(), Slots::new(1024).unwrap()] {
+            let mut parallel = base.clone();
+            let origins_parallel = compact_expressions_with_slots(&mut parallel, slots).unwrap();
+            assert_eq!(origins_parallel, origins_serial);
+            assert_eq!(parallel, serial);
+        }
+    }
+
+    #[test]
     fn borrowed_children_match_linker_edges_and_order_for_every_expression_kind() {
         use crate::compiler_data::CompilerLiteralKind;
         use ExprKind::*;
@@ -2020,16 +2300,24 @@ mod tests {
             span: 0..0,
             context: ExprContext::Value,
             source_index: 0,
+            compile_half: false,
         });
         target.root = ExprId(target.exprs.len() - 1);
-        let output =
+        // The program goes in on stdin: Windows caps a command line at 32 KiB.
+        let mut node =
             std::process::Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-                .args([
-                    "--eval",
-                    &format!("console.log({});", crate::emit_js(&target)),
-                ])
-                .output()
+                .arg("-")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .expect("fragment execution requires Node");
+        std::io::Write::write_all(
+            &mut node.stdin.take().unwrap(),
+            format!("console.log({});", crate::emit_js(&target)).as_bytes(),
+        )
+        .unwrap();
+        let output = node.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -2087,16 +2375,58 @@ mod tests {
             span: 0..0,
             context: ExprContext::Value,
             source_index: 0,
+            compile_half: false,
         });
         target.root = ExprId(target.exprs.len() - 1);
-        #[cfg(light_quickjs)]
+        #[cfg(light_v8)]
         {
-            let runtime = rquickjs::Runtime::new().unwrap();
-            let context = rquickjs::Context::full(&runtime).unwrap();
-            context.with(|ctx| {
-                let value: String = ctx.eval(crate::emit_js(&target)).unwrap();
-                assert_eq!(value, "1-body");
-            });
+            let evaluator = crate::evaluator::Evaluator::new(Default::default()).unwrap();
+            let value = evaluator.evaluate_js(&crate::emit_js(&target)).unwrap();
+            assert_eq!(evaluator.string(value).unwrap(), "1-body");
+        }
+    }
+
+    /// The keys [`added_keys`] finds, by looking up IDs or by walking the
+    /// table, are those a filter of every key finds: for empty, sparse and
+    /// full tables, keys at both ends of the fragment's IDs, and ranges
+    /// shorter than, as long as and longer than the table.
+    #[test]
+    fn added_keys_are_the_keys_a_complete_filter_finds() {
+        let tables: [&[usize]; 6] = [
+            &[],
+            &[0, 1, 2],
+            &[3, 9],
+            &[5, 6, 7, 8, 9],
+            &[0, 2, 4, 6, 8, 10, 12],
+            &[1, 3, 4, 7, 9, 11, 12, 13, 14, 15],
+        ];
+        for keys in tables {
+            let table = keys
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            for start in 0..=16 {
+                for end in start..=16 {
+                    if keys.iter().any(|key| *key >= end) {
+                        continue;
+                    }
+                    let mut found = added_keys(
+                        start..end,
+                        table.len(),
+                        table.iter(),
+                        |key| key,
+                        |id| id,
+                        |key| table.contains(key),
+                    );
+                    found.sort_unstable();
+                    let expected = keys
+                        .iter()
+                        .copied()
+                        .filter(|key| *key >= start)
+                        .collect::<Vec<_>>();
+                    assert_eq!(found, expected, "{keys:?} {start}..{end}");
+                }
+            }
         }
     }
 
@@ -2175,6 +2505,64 @@ mod tests {
         }
     }
 
+    /// Of the reader contexts, [`append`] visits only those the fragment or
+    /// the target changed since the snapshot, and takes the same ones as a
+    /// walk of every context of the fragment: with no own namespace, each
+    /// that differs from the target's; with one, that one and those the
+    /// target lacks (light-cljs-1001).
+    #[test]
+    fn appends_take_the_reader_contexts_a_walk_of_every_one_takes() {
+        let context = |alias: &str| {
+            crate::shared::Shared::new(crate::analyzer::RuntimeReaderNamespace {
+                aliases: vec![(alias.to_owned(), "cljs.core".to_owned())],
+                refers: Vec::new(),
+                excludes: Vec::new(),
+                macros: Vec::new(),
+            })
+        };
+        for own in [None, Some("app.both"), Some("app.fragment")] {
+            let mut target = analyze("(def x 1)");
+            for namespace in ["app.both", "app.fragment", "app.target", "app.same"] {
+                target
+                    .reader_contexts
+                    .insert(namespace.to_owned(), context("old"));
+            }
+            let (mut fragment, shared) = resolution_snapshot(&mut target);
+            for namespace in ["app.both", "app.fragment", "app.new"] {
+                fragment
+                    .reader_contexts
+                    .insert(namespace.to_owned(), context(namespace));
+            }
+            for namespace in ["app.both", "app.target"] {
+                target.reader_contexts.insert(
+                    namespace.to_owned(),
+                    context(&format!("{namespace}.target")),
+                );
+            }
+            let mut expected = target.clone();
+            for (namespace, context) in fragment.reader_contexts.iter() {
+                let current = expected.reader_contexts.get(namespace);
+                let owned = own.is_none_or(|own| own == namespace) || current.is_none();
+                if owned && current != Some(context) {
+                    expected
+                        .reader_contexts
+                        .insert(namespace.clone(), context.clone());
+                }
+            }
+            append(&mut target, &fragment, &shared, false, own, None);
+            let contexts = |program: &Program| {
+                let mut contexts = program
+                    .reader_contexts
+                    .iter()
+                    .map(|(namespace, context)| (namespace.clone(), context.aliases.clone()))
+                    .collect::<Vec<_>>();
+                contexts.sort();
+                contexts
+            };
+            assert_eq!(contexts(&target), contexts(&expected), "{own:?}");
+        }
+    }
+
     #[test]
     #[should_panic(expected = "was not analyzed from a prefix of that program")]
     fn a_fragment_of_another_program_is_refused() {
@@ -2241,19 +2629,16 @@ mod tests {
         original.root = old_metadata;
         let mut copied = snapshot.clone();
         copied.root = new_metadata;
-        #[cfg(light_quickjs)]
+        #[cfg(light_v8)]
         {
-            let runtime = rquickjs::Runtime::new().unwrap();
-            let context = rquickjs::Context::full(&runtime).unwrap();
-            context.with(|ctx| {
-                let old: String = ctx
-                    .eval(format!("JSON.stringify({})", crate::emit_js(&original)))
+            let evaluator = crate::evaluator::Evaluator::new(Default::default()).unwrap();
+            let snapshot = |program| {
+                let value = evaluator
+                    .evaluate_js(&format!("JSON.stringify({})", crate::emit_js(program)))
                     .unwrap();
-                let new: String = ctx
-                    .eval(format!("JSON.stringify({})", crate::emit_js(&copied)))
-                    .unwrap();
-                assert_eq!(old, new);
-            });
+                evaluator.string(value).unwrap()
+            };
+            assert_eq!(snapshot(&original), snapshot(&copied));
         }
     }
 
@@ -2327,20 +2712,14 @@ mod tests {
     /// A unit's references to snapshot metadata resolve to the metadata the
     /// target already holds, and its own code and literals are appended.
     #[test]
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn deferred_definitions_share_snapshot_metadata() {
         let program = analyze(
             "(def ^{:doc \"kept\"} x 1) (def k (case 1 1 2 3)) (def y (str (:doc (meta (var x))) \"-\" k)) y",
         );
-        #[cfg(light_quickjs)]
-        {
-            let runtime = rquickjs::Runtime::new().unwrap();
-            let context = rquickjs::Context::full(&runtime).unwrap();
-            context.with(|ctx| {
-                let value: String = ctx.eval(crate::emit_js(&program)).unwrap();
-                assert_eq!(value, "kept-2");
-            });
-        }
+        let evaluator = crate::evaluator::Evaluator::new(Default::default()).unwrap();
+        let value = evaluator.evaluate_js(&crate::emit_js(&program)).unwrap();
+        assert_eq!(evaluator.string(value).unwrap(), "kept-2");
     }
     #[test]
     fn deferred_prefix_allows_patched_initializers() {

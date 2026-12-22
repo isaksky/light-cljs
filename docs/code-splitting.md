@@ -1,5 +1,10 @@
 # Code splitting design
 
+For the current public API see [module startup](module-startup.md).
+The historical measurements below used the former implicit default export.
+Today `examples/features` exports `start` explicitly. The startup chunk runs
+a configured initializer once, and lazy chunks execute only on demand.
+
 Add chunk splitting and lazy loading to light-cljs: a program names the
 features it wants to load on demand, and the compiler emits a startup file plus
 one file per feature (and per group of features sharing code), each holding
@@ -61,7 +66,7 @@ the `advanced` output as `--size-report` counts it. A variant without a
 feature is generated into a temporary directory: the feature's file is left
 out, its libspec is dropped, and each form naming it (a `lazy/loadable` site,
 or before light-cljs-271 a direct call) becomes `nil`. A feature as its own
-entry is `--entry app.editor`, whose value is its last form, `start`. Measured
+entry now uses `--export start=app.editor/start`. Measured
 on October 15, 2026 at `6804bfb`, with `app.main` still calling both features
 directly:
 
@@ -339,7 +344,10 @@ and the grouping runs over definitions and runtime units, not files.
   (`src/runtime_slice.rs:283`) keeps the units reachable from the roots the
   emitter recorded, and the output destructures the bindings it reads from
   the factory expression: `const [rt$keyword, rt$assoc, ...] = (() => {...;
-  return [keyword, assoc, ...]})()`. Roots are recorded per emitted site
+  return [keyword, assoc, ...]})()`. (Since light-cljs-1051 a single
+  file's `Advanced` output declares each top-level global where it
+  defines it rather than up front: docs/advanced-optimization.md,
+  "Declarations where they are defined".) Roots are recorded per emitted site
   (`RuntimeRoots`, with the demanding expression), so what each top-level
   form demands is known.
 - **Constants are a table.** `Advanced` output declares each distinct keyword,
@@ -491,14 +499,14 @@ most and thousands of items.
 - A chunk imports the chunks holding the items it reads, by name:
   `import { a, b, c } from "./app.main.js";`. Names are the same in the
   exporting and importing module (one terse renaming over the whole build),
-  so no `as` clauses are needed. A chunk exports exactly the names dependents
-  import.
+  with `as` clauses when a private name collides with a public export.
+  Each chunk exports the internal names its dependents import.
 - A `loadable` site in chunk `S` whose target has signature `T` emits
   `import("./<T>.js")`. When the target lies in `S` itself or in a chunk `S`
   already imports, the loadable is *resident*: no import, `loaded?` is true
   from the start, and `load` resolves on the next microtask.
-- The entry namespace's final value stays the default export of the startup
-  chunk, as `--esm` emits today.
+- The startup chunk publishes the explicitly configured exports and calls
+  the initializer once. Exported Vars and the initializer are eager roots.
 - A chunk that would write no code is not a file (light-cljs-299): at
   `advanced`, one that is no root's chunk, owns no global another chunk
   reads, and holds only forms that emit nothing there. Its importers
@@ -658,8 +666,8 @@ Scope: fix the semantics and get numbers before writing compiler code.
   empty for a program that never calls it). `tests/support/chunked_execution.rs` (`run_modules`)
   writes the files to a fresh temporary directory and runs the driver;
   `tests/compiler/features_example.rs` runs the example at every level. By
-  hand, into an empty directory `DIR`: `cargo run --quiet -- --compile --entry
-  app.main --source-root examples/features --esm > DIR/app.main.js`, then
+  hand, into an empty directory `DIR`: `cargo run --quiet -- release --entry
+  app.main --source-paths examples/features --esm > DIR/app.main.js`, then
   `node tests/support/chunked_execution.mjs DIR app.main.js`. Each feature
   logs its own result line. Until `light.lazy` existed, `app.main/start`
   called both features directly; since light-cljs-271 it holds
@@ -705,15 +713,14 @@ output.
     one literal symbol naming a Var or a namespace", "lazy target app.main/f
     is in the current namespace app.main", "lazy target namespace cljs.core is
     not a source namespace" (also `js`), "lazy target namespace app.nope not
-    found: expected app/nope.cljs or .cljc in explicit source roots" (from the
-    loader) and, once every namespace is analyzed, "lazy target
+    found: expected app/nope.lcljs, .cljs or .cljc in explicit source roots"
+    (from the loader) and, once every namespace is analyzed, "lazy target
     app.editor/start is not defined".
   - Sources reached only through lazy edges follow the entry
     (`Program::namespace_lazy_only`), so they run after it, as their chunks
-    would. The program's value stays the entry's: its last top-level form
-    stores its value in a global no symbol names (`<entry value>`) and the
-    program returns that global after the lazy sources run. Programs without
-    such sources are unchanged.
+    would. Only expression evaluation saves the entry's final result across
+    those sources in a private global (`<entry value>`). Module builds use
+    statement context for every namespace.
   - `analyze_namespaces` over a fixed slice of sources reports a lazy target
     whose namespace is not among them as "lazy target namespace app.nope not
     found".
@@ -764,7 +771,7 @@ output.
   - A target namespace only lazy references reach runs after the entry, so
     `@l` during the synchronous startup reads a Var not yet defined (`nil`)
     where a chunked build would throw; `load` resolves after it either way.
-    Under `--eval` and `--repl` the session runs promise jobs after each
+    In scripts and `repl` the session runs promise jobs after each
     top-level form (light-cljs-295), so there a `load` Promise's reactions
     have run by the next form.
 - **As built (light-cljs-272).** The Preparation bullet below, the stubs'
@@ -931,13 +938,13 @@ Phase 3 splits them.
     is a link error; and each name an import line names is in the export
     lines of the chunk it names, after terse renaming too.
 - **As built (light-cljs-275): `--out-dir` and `chunks.json`.**
-  `--compile --entry NS --out-dir DIR` writes the files of `emit_chunks`
+  `release --entry NS --out-dir DIR` writes the files of `emit_chunks`
   and `chunks.json` into `DIR` (docs/compiler.md, "Chunked builds", which
   documents the manifest's shape and the loading API):
   - `--out-dir` implies `--esm`, creates `DIR` and writes only the files
     the manifest names. It works at every level; `--size-report` prints the
     single file's one report, and the source map flags are refused. With
-    `--reloadable` it names the dev build's directory instead
+    `compile --entry`, `--out-dir` names the dev build's directory instead
     (light-cljs-282).
   - The manifest is a method, `ChunkedOutput::manifest()`, rather than a
     stored field, so it always describes the files. `ChunkFile` gained
@@ -1032,8 +1039,8 @@ Phase 3 splits them.
 - **Output.** `PreparedApplication::emit_chunks() -> ChunkedOutput { files:
   Vec<ChunkFile { name, source, imports, namespaces, roots }>, manifest }`,
   with the manifest as JSON (chunks, files, imports, member namespaces, root
-  namespaces, loadable sites, bytes). CLI: `--out-dir DIR` after `--compile
-  --entry`, which implies `--esm`, writes the files and `chunks.json`; without
+  namespaces, loadable sites, bytes). CLI: `release --entry NS --out-dir DIR`,
+  which implies `--esm`, writes the files and `chunks.json`; without
   it the output stays one file with every loadable resident, so nothing
   existing changes. Library callers and the playground get the files as
   values.
@@ -1588,8 +1595,8 @@ runtime units toward their first readers; per-chunk runtime factories.
     within the 99 bytes the user accepted for this pellet. The readable
     runtime, which `none` and `prepare` embed, is 266 bytes smaller.
   - examples/features at `advanced`, terse, raw / `gzip -9 -n` bytes, with
-    `light-cljs --compile --optimize advanced --entry app.main
-    --source-root examples/features --out-dir OUT`, on master `26027d0`
+    `light-cljs release --entry app.main
+    --source-paths examples/features --out-dir OUT`, on master `26027d0`
     and after:
 
     | File | Before | After |
@@ -1876,8 +1883,8 @@ without changing `site/build.bb`:
 test ! -e site/dist   # with a built site/dist, stage under it and remove only the staged files
 mkdir -p site/dist && cp site/index.html site/dist/
 for level in none prepare advanced; do
-  cargo run --quiet -- --compile --optimize $level --entry app.main \
-    --source-root examples/features --out-dir site/dist/features/$level
+  cargo run --quiet -- release --optimize $level --export start=app.main/start \
+    --source-paths examples/features --out-dir site/dist/features/$level
   cp examples/features/index.html site/dist/features/$level/
 done
 bb -e '(require (quote org.httpkit.server))
@@ -1903,8 +1910,8 @@ throwaway server on 127.0.0.1 that sends `.js` as `text/javascript`, as
 ```sh
 dir=$(mktemp -d)
 for level in none prepare advanced; do
-  cargo run --quiet -- --compile --optimize $level --entry app.main \
-    --source-root examples/features --out-dir "$dir/$level"
+  cargo run --quiet -- release --optimize $level --export start=app.main/start \
+    --source-paths examples/features --out-dir "$dir/$level"
   cp examples/features/index.html "$dir/$level/"
 done
 (cd "$dir" && npm init -y >/dev/null && npm install --prefer-offline --silent vite@8.0.8 &&

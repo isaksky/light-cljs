@@ -1,5 +1,5 @@
 // Checks a built playground/dist from Node: loads the wasm package, checks
-// that it embeds no QuickJS, compiles every example in examples.js at every
+// its imports, compiles every example in examples.js at every
 // optimization level, runs the output and compares the program's value, and
 // checks that `compile_chunks` writes each of them as one file, its `--esm`
 // module. Then it compiles a program
@@ -29,7 +29,8 @@ const driver = path.join(here, "..", "tests", "support", "chunked_execution.mjs"
 const { default: init, compile, compile_chunks, serve_macro_host, version } = await import(path.join(pkg, "light_cljs_playground.js"));
 const { EXAMPLES } = await import(path.join(dist, "examples.js"));
 const wasmBytes = fs.readFileSync(path.join(pkg, "light_cljs_playground_bg.wasm"));
-await init({ module_or_path: wasmBytes });
+const wasmModule = await WebAssembly.compile(wasmBytes);
+await init({ module_or_path: wasmModule });
 // The module runs every macro through the page's macro host, here in Node's
 // engine as compiler-worker.js does in a browser's.
 const { createMacroHost } = await import(path.join(dist, "macro-host.js"));
@@ -43,10 +44,12 @@ function check(condition, message) {
   }
 }
 
-// The module embeds no QuickJS (light-cljs-357): none of the engine's own
-// texts, which its atom table and parser carry, are in it.
+// The host clock is linked by the playground crate. The package needs no
+// ambient `env` imports. Catch accidental interpreter linkage as well.
+check(WebAssembly.Module.imports(wasmModule).every(entry => entry.module !== "env"),
+  "the module needs an env import");
 for (const text of ["InternalError", "out of memory in regexp execution"]) {
-  check(!wasmBytes.includes(text), `the module contains QuickJS's "${text}"`);
+  check(!wasmBytes.includes(text), `the module contains an interpreter diagnostic "${text}"`);
 }
 
 // Runs a compiled program, returning its value and what it logged.
@@ -171,7 +174,7 @@ for (const example of EXAMPLES) {
 // Two lazy features sharing a namespace that startup does not require, so a
 // chunked build is startup, the shared chunk and one chunk per feature. The
 // shared namespace is a .cljc file, which the in-memory provider finds after
-// .cljs. The default export loads both features and resolves to a string.
+// .cljs. The module loads both features and logs the result.
 const LAZY = [
   {
     path: "app/main.cljs",
@@ -191,7 +194,7 @@ const LAZY = [
       (.then (fn [start-reports]
                (str "loaded " (lazy/loaded? editor) ": " (start-reports))))))
 
-start
+(.then (start) (fn [result] (js/console.log result)))
 `,
   },
   {
@@ -234,9 +237,9 @@ start
 ];
 const LAZY_RECORD = {
   id: "app.main.js",
-  outcome: { status: "returned", value: 'loaded true: #{"A" "B" "C"}' },
+  outcome: { status: "returned", value: { $value: "undefined" } },
   trace: [],
-  stdout: "menu: Editor | Reports\neditor: 3 words\n",
+  stdout: 'menu: Editor | Reports\neditor: 3 words\nloaded true: #{"A" "B" "C"}\n',
 };
 const lazyPaths = LAZY.map((file) => file.path);
 const lazySources = LAZY.map((file) => file.source);
@@ -321,9 +324,7 @@ for (const [name, build] of [
 // lean on macro semantics (a helper the compiler emits on demand, recursion,
 // gensyms, &form and &env, a form returned unchanged keeping its location,
 // special numbers, unpaired surrogates) and a macro's failures give, at
-// every level, what the embedded QuickJS gave before light-cljs-357 (the
-// prototype compared every field of both engines' results, its output
-// included), less the stack trace QuickJS appended to a macro's error.
+// every level, the values and diagnostics asserted below.
 const SEMANTICS = `(ns demo.main)
 (defn helper [x] (list 'inc x))
 (defmacro via-helper [x] (helper x))
@@ -348,8 +349,7 @@ const FAILURES = [
 ];
 // Programs checked by their value: a helper keeps the macro generation and
 // values it was defined against (22, not 112); a compiler service that fails
-// under a JavaScript catch still fails the compile with its own diagnostic
-// (the embedded QuickJS reported only that the session was invalidated); a
+// under a JavaScript catch still fails the compile with its own diagnostic. A
 // literal a macro mutates is not restored from the compiler's original.
 const SNAPSHOTS = `(ns demo.main)
 (def factor 2)
@@ -369,7 +369,7 @@ let macroCompiles = 0;
 for (const level of ["none", "prepare", "advanced"]) {
   const semantics = compile(["demo/main.cljs"], [SEMANTICS], "demo.main", level, true, false, false, false);
   check(
-    semantics.error == null && semantics.warnings === "undeclared-var: Use of undeclared Var demo.main/undeclared-thing (source 0, bytes 782..798)",
+    semantics.error == null && semantics.warnings === "WARNING: demo/main.cljs:14:9: Use of undeclared Var demo.main/undeclared-thing [undeclared-var] (bytes 782..798)",
     `macro semantics @ ${level}: ${semantics.error ?? semantics.warnings}`,
   );
   check(typeof semantics.js === "string" && semantics.js.length > 0, `macro semantics @ ${level}: no output`);
@@ -405,6 +405,316 @@ for (const level of ["none", "prepare", "advanced"]) {
 // A macro sees the engine it runs in, which has `process` or `navigator`.
 const ENGINE = ["(ns demo.main)\n(defmacro hosted? [] (boolean (or (exists? js/process) (exists? js/navigator))))\n(hosted?)\n"];
 check(hosted(compile(["demo/main.cljs"], ENGINE, "demo.main", "none", true, false, false, false).js) === "true", "macros did not run in this engine");
+// `.cljc` sources select `:lcljs` ahead of `:cljs` when written first, and warn
+// when `:lcljs` is written after `:cljs` or `:default`.
+const LCLJS_OK = "(ns demo.portable)\n(defmacro picked [] #?(:clj :jvm :lcljs :light :cljs :upstream))\n(pr-str [(picked) #?(:clj :jvm :lcljs :light :cljs :upstream)])\n";
+const lcljsOk = compile(["demo/portable.cljc"], [LCLJS_OK], "demo.portable", "prepare", true, false, false, false);
+check(
+  lcljsOk.error == null && lcljsOk.warnings === "" && hosted(lcljsOk.js) === "[:light :light]",
+  `cljc :lcljs selection: error=${lcljsOk.error} warnings=${lcljsOk.warnings} value=${hosted(lcljsOk.js)}`,
+);
+const LCLJS_WARN = "(ns demo.portable)\n(pr-str #?(:cljs :upstream :lcljs :light))\n";
+const lcljsWarn = compile(["demo/portable.cljc"], [LCLJS_WARN], "demo.portable", "prepare", true, false, false, false);
+check(
+  lcljsWarn.error == null
+    && lcljsWarn.warnings === "WARNING: demo/portable.cljc:2:28: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 46..52)"
+    && hosted(lcljsWarn.js) === ":upstream",
+  `cljc unreachable :lcljs warning: error=${lcljsWarn.error} warnings=${lcljsWarn.warnings} value=${hosted(lcljsWarn.js)}`,
+);
+
+// `.lcljs` resolution, `.lcljs` shadowing `.cljs`, `.clj` exclusion, and
+// two-file namespaces (`.cljc` compile-time half paired with `.cljs`/`.lcljs`).
+{
+  // 1. `.lcljs` entry file with reader conditionals at all optimization levels.
+  const lcljsOnlyPaths = ["demo/entry_lcljs.lcljs"];
+  const lcljsOnlySources = [
+    "(ns demo.entry-lcljs)\n" +
+    "(defmacro tag [] #?(:clj :jvm :lcljs :from-lcljs :cljs :from-cljs))\n" +
+    "(pr-str [(tag) #?(:lcljs 42 :cljs 0 :default -1)])\n",
+  ];
+  for (const level of ["none", "prepare", "advanced"]) {
+    const res = compile(lcljsOnlyPaths, lcljsOnlySources, "demo.entry-lcljs", level, true, false, false, false);
+    check(
+      res.error == null && res.warnings === "" && hosted(res.js) === "[:from-lcljs 42]",
+      `lcljs entry @ ${level}: error=${res.error} warnings=${res.warnings} value=${hosted(res.js)}`,
+    );
+    const esm = compile(lcljsOnlyPaths, lcljsOnlySources, "demo.entry-lcljs", level, true, false, false, true);
+    const chunked = compile_chunks(lcljsOnlyPaths, lcljsOnlySources, "demo.entry-lcljs", level, true, false, false);
+    check(
+      chunked.error == null && isDeepStrictEqual(chunked.files, ["demo.entry-lcljs.js"]) && chunked.chunks[0] === esm.js,
+      `lcljs entry chunked @ ${level}: ${chunked.error ?? chunked.files}`,
+    );
+  }
+
+  // 2. `.lcljs` shadows `.cljs` (broken `.cljs` proves it is never read), both
+  // standalone and when paired with a sibling `.cljc` compile-time half.
+  const shadowPaths = ["demo/main.cljs", "demo/override.lcljs", "demo/override.cljs"];
+  const shadowSources = [
+    "(ns demo.main (:require [demo.override :as o]))\n(pr-str [o/who (o/val-of)])\n",
+    "(ns demo.override)\n(def who #?(:lcljs :lcljs-won :cljs :cljs-won))\n(defn val-of [] 7)\n",
+    "(((syntax error in shadowed cljs proves it is never read",
+  ];
+  const shadowRes = compile(shadowPaths, shadowSources, "demo.main", "prepare", true, false, false, false);
+  check(
+    shadowRes.error == null && shadowRes.warnings === "" && hosted(shadowRes.js) === "[:lcljs-won 7]",
+    `lcljs shadows cljs: error=${shadowRes.error} warnings=${shadowRes.warnings} value=${hosted(shadowRes.js)}`,
+  );
+
+  // 3. `.clj` files are never read: neither as a sole namespace nor as a
+  // compile-time half beside `.cljs` or `.lcljs`.
+  const onlyClj = compile(["demo/only.clj"], ["(ns demo.only)\n(def x 1)\n"], "demo.only", "prepare", true, false, false, false);
+  check(
+    onlyClj.error === 'namespace demo.only not found: expected demo/only.lcljs, .cljs or .cljc in explicit source roots; if demo.only is a JavaScript package, require it as a string: ["demo.only" :as ...]'
+      && (onlyClj.error_file ?? null) === null
+      && onlyClj.error_line === 0
+      && onlyClj.error_column === 0,
+    `sole .clj ignored: ${JSON.stringify([onlyClj.error, onlyClj.error_file ?? null, onlyClj.error_line, onlyClj.error_column])}`,
+  );
+  checkNoOutput("sole .clj ignored", onlyClj);
+
+  for (const ext of ["cljs", "lcljs"]) {
+    const cljIgnored = compile(
+      [`demo/with_clj.${ext}`, "demo/with_clj.clj"],
+      [`(ns demo.with-clj)\n(pr-str :from-${ext})\n`, "(((broken clj must never be read"],
+      "demo.with-clj",
+      "prepare",
+      true,
+      false,
+      false,
+      false,
+    );
+    check(
+      cljIgnored.error == null && cljIgnored.warnings === "" && hosted(cljIgnored.js) === `:from-${ext}`,
+      `.clj ignored beside .${ext}: error=${cljIgnored.error} value=${hosted(cljIgnored.js)}`,
+    );
+  }
+
+  // 4. Two-file namespaces: `.cljc` + `.cljs` and `.cljc` + `.lcljs` (with a
+  // broken `.cljs` proving `.lcljs` wins and pairs with `.cljc`), whose macros
+  // and runtime vars are used from another namespace, with Var `:file` metadata
+  // naming each definition's half.
+  const twoFilePaths = [
+    "app/util.cljc",
+    "app/util.cljs",
+    "app/fast.cljc",
+    "app/fast.lcljs",
+    "app/fast.cljs",
+    "app/main.cljs",
+  ];
+  const twoFileSources = [
+    "(ns app.util)\n" +
+    "(defn scale [x] (* x 2))\n" +
+    "(defmacro twice [x] `(+ ~x ~x))\n",
+    "(ns app.util)\n" +
+    "(defn compute [n] (twice n))\n",
+    "(ns app.fast)\n" +
+    "(defmacro wrap [x] `[#?(:lcljs :wrapped :cljs :wrong) ~x])\n",
+    "(ns app.fast)\n" +
+    "(defn run [n] #?(:lcljs (wrap (inc n)) :cljs (never-reached)))\n",
+    "(((broken shadowed cljs in two-file lcljs namespace",
+    "(ns app.main (:require [app.util :as u :refer [twice compute]] [app.fast :as f :refer [wrap run]]))\n" +
+    "(pr-str [(twice 3) (compute 4) (u/scale 5) (wrap :ok) (run 9)\n" +
+    "         (:file (meta #'u/scale)) (:file (meta #'u/compute)) (:file (meta #'f/run))])\n",
+  ];
+  const twoFileExpected = '[6 8 10 [:wrapped :ok] [:wrapped 10] "app/util.cljc" "app/util.cljs" "app/fast.lcljs"]';
+  for (const level of ["none", "prepare", "advanced"]) {
+    const res = compile(twoFilePaths, twoFileSources, "app.main", level, true, false, false, false);
+    check(
+      res.error == null && res.warnings === "" && hosted(res.js) === twoFileExpected,
+      `two-file namespaces @ ${level}: error=${res.error} warnings=${res.warnings} value=${hosted(res.js)}`,
+    );
+    const esm = compile(twoFilePaths, twoFileSources, "app.main", level, true, false, false, true);
+    const chunked = compile_chunks(twoFilePaths, twoFileSources, "app.main", level, true, false, false);
+    check(
+      chunked.error == null && isDeepStrictEqual(chunked.files, ["app.main.js"]) && chunked.chunks[0] === esm.js,
+      `two-file chunked @ ${level}: ${chunked.error ?? chunked.files}`,
+    );
+  }
+
+  // 5. Lazy chunked build with a `.lcljs` entry and a lazy two-file `.cljc` +
+  // `.lcljs` feature module.
+  const lazyTwoPaths = [
+    "app/lazy_main.lcljs",
+    "app/lazy_feat.cljc",
+    "app/lazy_feat.lcljs",
+  ];
+  const lazyTwoSources = [
+    "(ns app.lazy-main (:require [light.lazy :as lazy]))\n" +
+    "(def feat (lazy/loadable app.lazy-feat/run))\n" +
+    "(defn start [] (.then (lazy/load feat) (fn [f] (str #?(:lcljs \"ok:\" :cljs \"no:\") (f 20)))))\n" +
+    "(.then (start) (fn [result] (js/console.log result)))\n",
+    "(ns app.lazy-feat)\n" +
+    "(defmacro double-plus [x] `(+ ~x ~x 2))\n",
+    "(ns app.lazy-feat)\n" +
+    "(defn run [n] #?(:lcljs (double-plus n) :cljs 0))\n",
+  ];
+  const lazyTwoChunked = compile_chunks(lazyTwoPaths, lazyTwoSources, "app.lazy-main", "advanced", true, false, false);
+  check(lazyTwoChunked.error == null && lazyTwoChunked.warnings === "", `lazy two-file chunked: ${lazyTwoChunked.error ?? lazyTwoChunked.warnings}`);
+  const lazyTwoManifest = checkManifest("lazy two-file chunked", lazyTwoChunked);
+  if (lazyTwoManifest != null) {
+    const record = runModules(lazyTwoChunked.files, lazyTwoChunked.chunks, lazyTwoManifest.startup);
+    check(
+      isDeepStrictEqual(record, { id: "app.lazy-main.js", outcome: { status: "returned", value: { $value: "undefined" } }, trace: [], stdout: "ok:42\n" }),
+      `lazy two-file chunked run: ${JSON.stringify(record)}`,
+    );
+  }
+
+  // 6. Warnings from BOTH halves of a two-file namespace match CLI format with
+  // each half's exact virtual path, 1-based line, 1-based column, and byte span.
+  const twoWarnPaths = ["app/foo.cljc", "app/foo.lcljs", "app/main.cljs"];
+  const twoWarnSources = [
+    "(ns app.foo)\n" +
+    "(def from-cljc #?(:cljs 1 :lcljs 2))\n" +
+    "(defn warn-cljc [] missing-in-cljc)\n" +
+    "(defmacro make-var [sym v] `(def ~sym ~v))\n",
+    "(ns app.foo)\n" +
+    "(def from-lcljs #?(:cljs 10 :lcljs 20))\n" +
+    "(make-var from-macro 30)\n" +
+    "(defn warn-lcljs [] missing-in-lcljs)\n",
+    "(ns app.main (:require [app.foo :as foo]))\n" +
+    "(pr-str [foo/from-cljc foo/from-lcljs foo/from-macro])\n",
+  ];
+  const expectedTwoWarnings = [
+    "WARNING: app/foo.cljc:2:27: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 39..45)",
+    "WARNING: app/foo.cljc:3:20: Use of undeclared Var app.foo/missing-in-cljc [undeclared-var] (bytes 69..84)",
+    "WARNING: app/foo.lcljs:2:29: :lcljs reader conditional branch after :cljs is never read; place :lcljs before :cljs [unreachable-reader-branch] (bytes 41..47)",
+    "WARNING: app/foo.lcljs:4:21: Use of undeclared Var app.foo/missing-in-lcljs [undeclared-var] (bytes 98..114)",
+  ].join("\n");
+  const twoWarnRes = compile(twoWarnPaths, twoWarnSources, "app.main", "prepare", true, false, false, false);
+  check(
+    twoWarnRes.error == null && twoWarnRes.warnings === expectedTwoWarnings && hosted(twoWarnRes.js) === "[1 10 30]",
+    `two-file per-half warnings: error=${twoWarnRes.error}\nactual:\n${twoWarnRes.warnings}\nexpected:\n${expectedTwoWarnings}`,
+  );
+
+  // 7. Two-file conflict diagnostics, located errors in either half, and
+  // duplicate virtual path ambiguity errors match the CLI's exact text.
+  const conflictCases = [
+    [
+      "duplicate def across halves",
+      ["app/foo.cljc", "app/foo.cljs", "app/main.cljs"],
+      ["(ns app.foo)\n(def x 1)\n", "(ns app.foo)\n(def x 2)\n", "(ns app.main (:require [app.foo]))\n"],
+      "app.main",
+      "app/foo.cljs",
+      2,
+      6,
+      "app/foo.cljs:2:6: app.foo/x is defined in both halves: at app/foo.cljc:2:6 and at app/foo.cljs:2:6 (bytes 18..19)",
+    ],
+    [
+      "phase conflict macro vs var",
+      ["app/foo.cljc", "app/foo.cljs", "app/main.cljs"],
+      ["(ns app.foo)\n(defmacro clash [x] x)\n", "(ns app.foo)\n(defn clash [x] x)\n", "(ns app.main (:require [app.foo]))\n"],
+      "app.main",
+      "app/foo.cljs",
+      2,
+      1,
+      "app/foo.cljs:2:1: macro expansion: binding app.foo/clash cannot change between an ordinary Var and a compile-time macro; use distinct names for the two phases (at app/foo.cljc:2:11 and at app/foo.cljs:2:1) (bytes 13..31)",
+    ],
+    [
+      "conflicting alias across halves",
+      ["app/a.cljs", "app/b.cljs", "app/foo.cljc", "app/foo.cljs", "app/main.cljs"],
+      [
+        "(ns app.a) (def x 1)",
+        "(ns app.b) (def x 2)",
+        "(ns app.foo\n  (:require [app.a :as dep]))\n",
+        "(ns app.foo\n  (:require [app.b :as dep]))\n",
+        "(ns app.main (:require [app.foo]))\n",
+      ],
+      "app.main",
+      "app/foo.cljs",
+      2,
+      24,
+      "app/foo.cljs:2:24: conflicting namespace alias dep: bound to app.a at app/foo.cljc:2:24 and to app.b at app/foo.cljs:2:24 (bytes 35..38)",
+    ],
+    [
+      "conflicting refer across halves",
+      ["app/a.cljs", "app/b.cljs", "app/foo.cljc", "app/foo.cljs", "app/main.cljs"],
+      [
+        "(ns app.a) (def x 1)",
+        "(ns app.b) (def x 2)",
+        "(ns app.foo\n  (:require [app.a :refer [x]]))\n",
+        "(ns app.foo\n  (:require [app.b :refer [x]]))\n",
+        "(ns app.main (:require [app.foo]))\n",
+      ],
+      "app.main",
+      "app/foo.cljs",
+      2,
+      14,
+      "app/foo.cljs:2:14: conflicting refer x: refers to app.a/x at app/foo.cljc:2:14 and to app.b/x at app/foo.cljs:2:14 (bytes 25..30)",
+    ],
+    [
+      "namespace mismatch in cljc half",
+      ["app/bad.cljc", "app/bad.lcljs", "app/main.cljs"],
+      ["(ns app.wrong)\n", "(ns app.bad)\n", "(ns app.main (:require [app.bad]))\n"],
+      "app.main",
+      "app/bad.cljc",
+      1,
+      5,
+      "app/bad.cljc:1:5: declared namespace app.wrong does not match requested namespace app.bad (bytes 4..13)",
+    ],
+    [
+      "namespace mismatch in lcljs half",
+      ["app/bad.cljc", "app/bad.lcljs", "app/main.cljs"],
+      ["(ns app.bad)\n", "(ns app.wrong)\n", "(ns app.main (:require [app.bad]))\n"],
+      "app.main",
+      "app/bad.lcljs",
+      1,
+      5,
+      "app/bad.lcljs:1:5: declared namespace app.wrong does not match requested namespace app.bad (bytes 4..13)",
+    ],
+    [
+      "compile error in cljc half",
+      ["app/err.cljc", "app/err.lcljs", "app/main.cljs"],
+      ["(ns app.err)\n(def x (let [a]))\n", "(ns app.err)\n(def y 1)\n", "(ns app.main (:require [app.err]))\n"],
+      "app.main",
+      "app/err.cljc",
+      2,
+      8,
+      "app/err.cljc:2:8: macro expansion: while expanding let: binding vector requires binding/initializer pairs (bytes 20..29)",
+    ],
+    [
+      "compile error in lcljs half",
+      ["app/err.cljc", "app/err.lcljs", "app/main.cljs"],
+      ["(ns app.err)\n(def x 1)\n", "(ns app.err)\n(def y (let [a]))\n", "(ns app.main (:require [app.err]))\n"],
+      "app.main",
+      "app/err.lcljs",
+      2,
+      8,
+      "app/err.lcljs:2:8: macro expansion: while expanding let: binding vector requires binding/initializer pairs (bytes 20..29)",
+    ],
+    [
+      "ambiguous duplicate lcljs path",
+      ["app/dup.lcljs", "app/dup.lcljs"],
+      ["(ns app.dup)\n1\n", "(ns app.dup)\n2\n"],
+      "app.dup",
+      null,
+      0,
+      0,
+      "ambiguous namespace app.dup: app/dup.lcljs, app/dup.lcljs",
+    ],
+    [
+      "ambiguous duplicate cljc compile half",
+      ["app/dup.cljs", "app/dup.cljc", "app/dup.cljc"],
+      ["(ns app.dup)\n1\n", "(ns app.dup)\n", "(ns app.dup)\n"],
+      "app.dup",
+      null,
+      0,
+      0,
+      "ambiguous namespace app.dup: app/dup.cljc, app/dup.cljc",
+    ],
+  ];
+  for (const [label, paths, sources, entry, expectedFile, expectedLine, expectedColumn, expectedError] of conflictCases) {
+    const res = compile(paths, sources, entry, "prepare", true, false, false, false);
+    check(
+      res.error === expectedError
+        && (res.error_file ?? null) === expectedFile
+        && res.error_line === expectedLine
+        && res.error_column === expectedColumn,
+      `${label}:\n  got:      ${JSON.stringify([res.error, res.error_file ?? null, res.error_line, res.error_column])}\n  expected: ${JSON.stringify([expectedError, expectedFile, expectedLine, expectedColumn])}`,
+    );
+    checkNoOutput(label, res);
+  }
+  console.log("lcljs and two-file namespaces: checked");
+}
 // Compiles share this realm, but a global one compile's macros define is gone
 // when the next one starts, even beside one they made non-configurable.
 const LEAK = ['(ns demo.main)\n(defmacro leak [] (.defineProperty js/Object js/globalThis "leakedFixed" #js {:value 1}) (set! js/globalThis.leaked 42) nil)\n(leak)\n'];
@@ -412,33 +722,66 @@ const PEEK = ["(ns demo.main)\n(defmacro peek [] (js/String (.-leaked js/globalT
 check(compile(["demo/main.cljs"], LEAK, "demo.main", "none", true, false, false, false).error == null, "macros: the leaking compile failed");
 const peeked = compile(["demo/main.cljs"], PEEK, "demo.main", "none", true, false, false, false);
 check(hosted(peeked.js) === "undefined", `macros: a global leaked into the next compile: ${peeked.error ?? hosted(peeked.js)}`);
-// Without the page's macro host the module has no engine for macros, which
-// every program needs (`when` is one): the compile fails with the build's
-// diagnostic and leaves the module usable.
+// Without the page's macro host the module has no engine for the macros a
+// program defines itself (core macros such as `when` expand natively): the
+// compile fails with the build's diagnostic and leaves the module usable.
 {
   const pageHost = globalThis.lightCljsMacroHost;
   delete globalThis.lightCljsMacroHost;
   let hostless;
   try {
-    hostless = compile(["demo/main.cljs"], ["(ns demo.main)\n(when true 1)\n"], "demo.main", "none", true, false, false, false);
+    hostless = compile(["demo/main.cljs"], ["(ns demo.main)\n(defmacro one [] 1)\n(one)\n"], "demo.main", "none", true, false, false, false);
   } finally {
     globalThis.lightCljsMacroHost = pageHost;
   }
   check(
-    hostless.js == null && String(hostless.error).includes("this light-cljs build embeds no QuickJS: run compiler macros through a ScriptHost"),
+    hostless.js == null && String(hostless.error).includes("this light-cljs build embeds no JavaScript engine; use a V8 build or supply a ScriptHost for compiler macros"),
     `macros without a macro host: ${hostless.error ?? hostless.js?.slice(0, 100)}`,
   );
-  const again = compile(["demo/main.cljs"], ["(ns demo.main)\n(when true 1)\n"], "demo.main", "none", true, false, false, false);
+  const again = compile(["demo/main.cljs"], ["(ns demo.main)\n(defmacro one [] 1)\n(one)\n"], "demo.main", "none", true, false, false, false);
   check(hosted(again.js) === "1", `macros after a compile without a macro host: ${again.error ?? hosted(again.js)}`);
 }
-console.log(`macros in this engine: ${macroCompiles} compiles as the embedded QuickJS gave them`);
+console.log(`macros in this engine: ${macroCompiles} compiles checked`);
 
 // The page compiles in compiler-worker.js through compiler.js. Here both run
 // in a worker_threads worker behind an adapter that gives it the web worker
 // globals it uses: its results are the direct compile's, a superseded request
 // resolves stale, and stopping a compile that spins in a macro leaves a fresh
 // worker that compiles correctly, while this thread keeps running.
-const { createCompiler, DEADLINE_MS, ALLOWANCE_MS } = await import(path.join(dist, "compiler.js"));
+const { createCompiler, namespaceFromPath, DEADLINE_MS, ALLOWANCE_MS } = await import(path.join(dist, "compiler.js"));
+for (const [virtualPath, expected] of [
+  ["demo/my_util.lcljs", { ok: true, namespace: "demo.my-util" }],
+  ["demo/my_util.cljs", { ok: true, namespace: "demo.my-util" }],
+  ["demo/my_util.cljc", { ok: true, namespace: "demo.my-util" }],
+  ["core.lcljs", { ok: true, namespace: "core" }],
+  [
+    "demo/my_util.clj",
+    {
+      ok: false,
+      error: 'Unsupported file path "demo/my_util.clj": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)',
+    },
+  ],
+  [
+    "demo/notes.txt",
+    {
+      ok: false,
+      error: 'Unsupported file path "demo/notes.txt": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)',
+    },
+  ],
+  [
+    ".cljs",
+    {
+      ok: false,
+      error: 'Unsupported file path ".cljs": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)',
+    },
+  ],
+]) {
+  const actual = namespaceFromPath(virtualPath);
+  check(
+    isDeepStrictEqual(actual, expected),
+    `namespaceFromPath(${JSON.stringify(virtualPath)}) = ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
+  );
+}
 const ADAPTER = `
 const { parentPort, workerData } = require("node:worker_threads");
 globalThis.self = globalThis;
@@ -465,7 +808,6 @@ function spawnWorker(observe) {
   thread.on("error", (error) => handle.onerror?.({ message: String(error) }));
   return handle;
 }
-const wasmModule = await WebAssembly.compile(fs.readFileSync(path.join(pkg, "light_cljs_playground_bg.wasm")));
 const compiler = createCompiler({ spawn: spawnWorker, module: wasmModule });
 const workerVersion = await compiler.ready;
 check(workerVersion === version(), `worker version ${workerVersion}, page ${version()}`);
@@ -501,6 +843,19 @@ for (const example of EXAMPLES) {
 const hostedOutcome = await compiler.compile(request(["demo/main.cljs"], ENGINE, "demo.main", "none"));
 check(hostedOutcome.status === "done" && hosted(hostedOutcome.result.js) === "true", `worker: macros did not run in this engine: ${JSON.stringify(hostedOutcome).slice(0, 200)}`);
 await checkWorkerCompile("located error", request(["demo/main.cljs"], ["(ns demo.main)\n(defn f [x] (g x)"], "demo.main", "prepare"));
+await checkWorkerCompile(
+  "two-file lcljs + cljc",
+  request(
+    ["app/two.cljc", "app/two.lcljs", "app/main.cljs"],
+    [
+      "(ns app.two)\n(defmacro inc2 [x] `(+ ~x 2))\n",
+      "(ns app.two)\n(defn run [n] #?(:lcljs (inc2 n) :cljs 0))\n",
+      "(ns app.main (:require [app.two :refer [inc2 run]]))\n(pr-str [(inc2 1) (run 10)])\n",
+    ],
+    "app.main",
+    "prepare",
+  ),
+);
 const warned = await checkWorkerCompile("warning", request(["demo/main.cljs"], ["(ns demo.main)\n(defn f [x] (g x))\n1"], "demo.main", "prepare"));
 check(warned.result?.warnings.includes("undeclared"), `worker warning: ${JSON.stringify(warned.result?.warnings)}`);
 check(!compiler.cancel(), "worker: cancel with nothing pending reports a cancelled compile");
@@ -540,8 +895,7 @@ let ticks = 0;
 
 // compiler.js's watchdog ends a spinning compile on its own after the 10 s
 // deadline (light-cljs-356), with the located diagnostic an engine that
-// checks the deadline itself gives (the embedded QuickJS gave exactly these
-// before light-cljs-357, and the native compiler's still does): a macro
+// checks the deadline itself gives. The cases exercise a macro
 // that spins, a macro whose helper (a unit the macro's call registers
 // through the compiler) spins, and a newer compile queued behind a spinning
 // one, which then runs. They run at once, each in its own worker, while this

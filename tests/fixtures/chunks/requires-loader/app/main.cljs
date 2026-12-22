@@ -16,5 +16,3 @@
   (-> (lazy/load twice)
       (.then (fn [f] (js/console.log (f "ab")) (lazy/load editor)))
       (.then (fn [f] (js/console.log (f)) nil))))
-
-start

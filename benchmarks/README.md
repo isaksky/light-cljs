@@ -5,6 +5,130 @@
 with an independent model interpreter and mandatory, classified unused code for
 elimination checks.
 
+[re-frame's example apps](re-frame-vs-shadow.md) compare light-cljs's ports of
+TodoMVC and simple with shadow-cljs's builds of the unmodified originals:
+release size raw, gzip and brotli with React counted apart, build time, and
+every port edit by cause (`bb benchmarks/re-frame.bb`).
+
+[The edit-to-reload loop](watch-vs-shadow.md) times `light-cljs watch` against
+`shadow-cljs watch` on TodoMVC and the generated 200k re-frame app: from a
+save to the output written, the reload message and the new code running in
+headless Chromium, with startup and peak memory
+(`bb benchmarks/watch-vs-shadow.bb`).
+
+[The unified gap benchmark](gap-bench/README.md) combines compiler performance,
+cold/warm cache behavior, scaling canary, watch/hot-reload, output size,
+startup phase breakdown, Node/Chromium runtime & memory, `core-ops`, and
+`extend-type`-active `extend-ops` into one ≤ 8 minute head-to-head scorecard
+with ranked remaining gaps and `--baseline` diffing (`bb benchmarks/gap-bench/run.bb`).
+
+[Persistent collection edit benchmarks](persistent-edits/README.md) time short
+and long persistent collection edit chains against handwritten variadics,
+transients, and shadow-cljs, recording compressed bundle bytes (including a
+no-edits slicing canary), startup latency, uninstrumented throughput, and
+separate V8 allocation-proxy and structural copy-count passes
+(`bb benchmarks/persistent-edits/run.bb`).
+
+[Persistent B+ tree experiment](bplus-tree/README.md) compares sorted map
+and set operations, retained heap and version history against the runtime's
+red-black trees on Node (`node --expose-gc benchmarks/bplus-tree/run.mjs`).
+
+## The shadow-cljs head-to-head
+
+`generated-project/compare.bb` is the one kit for light-cljs against shadow-cljs.
+It takes any directory with a `light-cljs.edn`, and a `shadow-cljs.edn` there
+or in `--shadow-dir`, and runs release builds of both:
+
+- three scenarios: a **clean build** (light `--no-cache`, shadow with
+  `.shadow-cljs` removed), a **rebuild, nothing changed** (one untimed build
+  fills each cache first) and, with `--leaf FILE`, a **rebuild after a one-file
+  edit**, where each round appends a different unused `defn` to FILE, restored
+  afterwards;
+- `--runs N` rounds of each (default 5), the compilers alternated: each round
+  reverses the previous round's order, so neither always goes first;
+- before every build it waits until the 1-minute load average is at most
+  `--max-load` (default 2, giving up after `--load-wait` seconds, default 900),
+  records it, and repeats a round in which a build started above it (at most
+  `--max-repeats` times, default 3; a round still above is kept and marked);
+- medians and ranges of wall time, user CPU, system CPU and peak memory, from
+  `/usr/bin/time`;
+- `--warm-jvm N` adds N shadow release builds in one JVM, as a running
+  shadow-cljs server does (wall time and CPU per build);
+- the light-cljs commit (`--light-commit`, or read from a `light-cljs-SHA`
+  binary name) and the binary's SHA-256, shadow-cljs, JDK, Node, Clojure CLI
+  and Babashka versions, the machine and the operating system.
+
+It writes `OUT.edn` (every sample, including discarded rounds) and `OUT.md`
+(the tables to paste into a dated report section); `--out OUT` defaults to
+`PROJECT/compare-result`. A generated project's outputs are also checked
+against its oracle and `check-waste.bb --strict`; any other project's report
+gives the bytes and gzip size of the `.js` files each build wrote.
+
+```sh
+# Generated projects: build an immutable binary and name it by commit first.
+cargo build --locked --release
+cp target/release/light-cljs /some/dir/light-cljs-$(git rev-parse --short=8 HEAD)
+bb benchmarks/generated-project/generate.bb /tmp/g200k --seed 42 --lines 200k
+bb benchmarks/generated-project/compare.bb /tmp/g200k --light /some/dir/light-cljs-SHA \
+  --leaf src/workload/babomhol.cljs --warm-jvm 4
+
+# Any other project: name the builds when a file has several, and where shadow lives.
+bb benchmarks/generated-project/compare.bb PORT-DIR --light BIN --shadow-dir UPSTREAM-DIR \
+  --light-build client --shadow-build client --shadow-cmd "npx shadow-cljs" --leaf src/app/core.cljs
+```
+
+Run it with no other heavy work on the machine. Allow for the load gate: a
+shadow-cljs build leaves the 1-minute load average at 4 to 6 on the 24-CPU Mac,
+and it takes 2 to 3 minutes to fall back to 2, so 5 rounds of the three
+scenarios take about an hour at 200k and nearly two at 800k. Another job using
+even one core keeps the load above 2: the run then waits `--load-wait` seconds
+per build and repeats rounds, which is the gate working, not a hang. When the
+machine cannot be had to itself, do not wait for it: pass `--max-load 1000`
+so the gate never blocks, and label the results unreserved with the load range
+the report records before every build (the 5-round baseline of November 13,
+2026 ran this way).
+
+`--shadow-heaps 1g,1536m,2g,...` sweeps shadow-cljs's maximum heap instead:
+clean builds only, one shadow build per size in each round (alternated with
+light-cljs like the compilers above), its JVM given `-J-Xmx` after the
+`:shadow` alias's own `-Xmx8g` (the later flag wins, so the project stays
+unedited), `-XX:+ExitOnOutOfMemoryError` and a garbage-collection log. A failed
+build is recorded (with whether it ran out of memory), not fatal; every build
+that succeeds has its output checked. `--light-memory-limits N,...` adds light
+builds at each `--macro-memory-limit`. The report gives each configuration's
+medians and stop-the-world GC pauses, shadow's smallest heap with no failed
+build within 10% of its best median wall time, and light-cljs's peak memory
+against shadow's there:
+
+```sh
+bb benchmarks/generated-project/compare.bb $R/projects/workload-200k-seed42 --light $R/bin/light-cljs-SHA \
+  --runs 3 --max-load 1000 --shadow-heaps 1g,1536m,2g,3g,4g,8g --light-memory-limits 67108864
+```
+
+`--light-only` times light-cljs
+alone; `--skip-unchanged` leaves out the timed rebuild with nothing changed
+(its untimed cache-filling build still precedes the one-file edit); `bb
+compare.bb` with no arguments lists every option. Results:
+[generated-shadow-vs-light.md](generated-shadow-vs-light.md).
+
+How fast the output runs: `--runtime 1,10,40` also runs a generated project's
+two outputs in Node at each iteration count (input 42), alternated, every run's
+checksum checked against the oracle, and `--runtime-only` skips the builds.
+`bb benchmarks/re-frame.bb runtime todomvc` times re-frame TodoMVC's two builds
+in headless Chromium. Results: [runtime-vs-shadow.md](runtime-vs-shadow.md).
+
+`generated-project/growth.bb` reads `compare.bb` results of the same generated
+project at several sizes, in either shape, and optionally the output of
+`light-cljs release ID --no-cache --stats` builds of them, and fits how each
+compiler's wall time, CPU time and peak memory, and each `--stats` counter,
+grow with nonblank lines: the exponent of a log-log fit (1 is linear) and the
+ratio and exponent between consecutive sizes. It writes `OUT.edn`, plot-ready
+points and fits, and `OUT.md`:
+
+```sh
+bb benchmarks/generated-project/growth.bb --out $R/growth/growth $R/growth/*-seed42*.edn $R/growth/stats/*.txt
+```
+
 [Compiler collection measurements](compiler.md) separate parse/analyze/emit/total
 compilation, output bytes, fresh CLI/Node costs, and validated resident immutable
 operations. The standard-library `run_compiler.py` driver retains nine-sample
@@ -12,7 +136,7 @@ distributions, allocation counts and an unchanged primitive baseline.
 The later [language integration measurement](compiler.md#language-integration-october-10-2026)
 records expanded runtime size and validated parse/initialize/execute timings.
 [Startup and steady state by optimization level](compiler.md#startup-and-steady-state-by-optimization-level--october-13-2026)
-times the size-ratchet programs at every `--optimize` level in Node and QuickJS,
+times the size-ratchet programs at every `--optimize` level in Node,
 with upstream ClojureScript's `:advanced` sizes beside them.
 
 Archived native runtime measurements are documented in [interpreter.md](interpreter.md).
@@ -20,7 +144,7 @@ The interpreter, its benchmark harnesses and four Python runner scripts have bee
 removed. Retained results and fixtures describe historical native semantics and
 are not current evaluator coverage or performance claims.
 Use [evaluator measurements](../docs/evaluator.md#verification-and-measurements)
-for the compiler-backed QuickJS path. Run
+for the embedded V8 path. Run
 `cargo bench --locked --bench evaluator -- --iterations 20` for validated fresh,
 reused and bounded-loop/reset/recovery scenarios.
 

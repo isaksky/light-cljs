@@ -9,13 +9,62 @@
 
 use light_cljs::evaluator::RUNTIME_SOURCE;
 use light_cljs::runtime_manifest::{
-    ANNOTATED_RUNTIME, ECMASCRIPT_GLOBALS, ENGINE_INTRINSICS, RUNTIME, RootUse, RuntimeManifest,
-    SHARED_ANNOTATED_RUNTIME, SHARED_PROFILE, SHARED_RUNTIME, UnitId, is_header_line,
+    ANNOTATED_RUNTIME, ECMASCRIPT_GLOBALS, RUNTIME, RootUse, RuntimeManifest, UnitId,
+    is_header_line,
 };
+use light_cljs::runtime_slice::{TYPE_STATICS, UPSTREAM_MEMBERS};
 
 fn manifest() -> &'static RuntimeManifest<'static> {
     RuntimeManifest::embedded()
 }
+
+#[test]
+fn export_wrapper_is_validated_and_preserved() {
+    assert_eq!(manifest().exports.wrapper, None);
+    let source = ANNOTATED_RUNTIME
+        .replace(
+            "  //@exports\n  return Object.freeze({",
+            "  //@unit wrapExports\n  function wrapExports(exports) { return exports; }\n  //@exports\n  return wrapExports(Object.freeze({",
+        )
+        .replace("});\n})()\n", "}));\n})()\n");
+    let wrapped = RuntimeManifest::parse(&source).unwrap();
+    wrapped.validate().unwrap();
+    assert_eq!(wrapped.exports.wrapper, Some("wrapExports"));
+    let wrapper = wrapped.unit_named("wrapExports").unwrap();
+    assert!(wrapped.export_roots().contains(&wrapper));
+    let mut kept = vec![true; wrapped.units.len()];
+    assert_eq!(
+        wrapped.sliced_text(&kept, &wrapped.exports.names),
+        wrapped.runtime_text()
+    );
+    assert!(wrapped.runtime_text().ends_with("}));\n})()\n"));
+    kept[wrapper.0] = false;
+    assert!(
+        wrapped
+            .sliced_text(&kept, &[])
+            .ends_with("  return Object.freeze({});\n})()\n")
+    );
+    let missing = source.replace("return wrapExports(", "return missingBoot(");
+    let errors = RuntimeManifest::parse(&missing)
+        .unwrap()
+        .validate()
+        .unwrap_err();
+    assert_eq!(
+        errors
+            .iter()
+            .map(|error| error.message.as_str())
+            .collect::<Vec<_>>(),
+        ["returns the exports through `missingBoot`, which no unit declares"]
+    );
+}
+
+/// A kind test of a value that may be a host object at compile time, and
+/// the compile-time runtime's text in its place (build.rs `STAMPED_MARKER`).
+const STAMPED_MARKER: &str = "/*@stamped*/";
+const STAMPED_TEST: &str = "stamped(value) && ";
+const EXCEPTION_MESSAGE_MARKER: &str = "/*@exmsg*/";
+const EXCEPTION_MESSAGE_RECORD: &str =
+    "if (typeof message === \"string\") exceptionMessages.set(target, message);";
 
 #[test]
 fn every_unit_declares_exactly_the_runtime_bindings_it_references() {
@@ -53,342 +102,6 @@ fn every_unit_declares_exactly_the_runtime_bindings_it_references() {
     }
 }
 
-/// The shared-heap profile (`src/js_shared_profile.js`, light-cljs-647) is
-/// the runtime with its representation units swapped by name: the profile
-/// parses as a manifest whose every unit either replaces a runtime unit of
-/// the same name (declaring the same bindings) or is placed first; the
-/// assembled annotated runtime validates like the runtime itself, with the
-/// engine's `__rt` as its one extra global; every unit the profile does not
-/// name restores exactly to the V8 profile after removing the marked scalar
-/// reads and runtime-owned allocation adapters inserted by shared assembly;
-/// the export list is the
-/// runtime's, returned through the boot function; and the runtime to boot
-/// is that text without headers, with `coreCells.X` and the per-task
-/// bindings read through the task's cells and the compile-time hooks added.
-#[test]
-fn shared_profile_swaps_units_by_name_and_keeps_every_other_unit_verbatim() {
-    // Strip only marked adapters, retaining the full canonical algorithm.
-    // Dependency validation above still checks every adapted body's actual reads.
-    let restore_scalars = |text: &str| {
-        let mut text = text
-            .replace("sharedScalar(/*scalar*/", "")
-            .replace("/*scalar*/)", "")
-            .replace(
-                "/*public-constructor*/sharedOwnedMap/*public-constructor*/",
-                "makeMap",
-            )
-            .replace(
-                "/*public-constructor*/sharedOwnedSet/*public-constructor*/",
-                "makeSet",
-            )
-            .replace(
-                "/*public-constructor*/sharedTreeEntry/*public-constructor*/",
-                "mapEntry",
-            )
-            .replace(
-                "/*updated-map*/sharedUpdatedMapFromEntries(original, entries,/*end-updated-map*/",
-                "mapFromEntries(entries,",
-            );
-        while let Some(start) = text.find("/*persistent-update*/") {
-            let end = start
-                + text[start..].find("/*end-persistent-update*/").unwrap()
-                + "/*end-persistent-update*/".len();
-            text.replace_range(start..end, "");
-        }
-        while let Some(start) = text.find("/*scalar-inputs*/") {
-            let end = start
-                + text[start..].find("/*end-scalar-inputs*/").unwrap()
-                + "/*end-scalar-inputs*/".len();
-            text.replace_range(start..end, "");
-        }
-        text
-    };
-    let base = manifest();
-    let profile = RuntimeManifest::parse(SHARED_PROFILE).unwrap_or_else(|errors| {
-        panic!(
-            "src/js_shared_profile.js:\n{}",
-            errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    });
-    let shared = RuntimeManifest::parse(SHARED_ANNOTATED_RUNTIME).unwrap_or_else(|errors| {
-        panic!(
-            "the assembled shared-heap runtime:\n{}",
-            errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    });
-    if let Err(errors) = shared.validate_allowing(ENGINE_INTRINSICS) {
-        panic!(
-            "the assembled shared-heap runtime's manifest is invalid:\n{}",
-            errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-    }
-    assert_eq!(shared.exports.names, base.exports.names);
-    assert!(shared.unit_named("sharedProfileBoot").is_some());
-    let swapped = profile
-        .units
-        .iter()
-        .map(|unit| unit.name)
-        .collect::<std::collections::HashSet<_>>();
-    // Profile-only units come first, in profile order; then the runtime's
-    // units in runtime order, each the profile's when it names it.
-    let own = profile
-        .units
-        .iter()
-        .filter(|unit| base.unit_named(unit.name).is_none())
-        .map(|unit| unit.name)
-        .collect::<Vec<_>>();
-    let expected = own
-        .iter()
-        .copied()
-        .chain(base.units.iter().map(|unit| unit.name))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        shared
-            .units
-            .iter()
-            .map(|unit| unit.name)
-            .collect::<Vec<_>>(),
-        expected
-    );
-    for unit in &shared.units {
-        let text = &SHARED_ANNOTATED_RUNTIME[unit.body_range.clone()];
-        if unit.name == "sharedProfileBoot" {
-            // Generated from the profile's unit: the list of every other
-            // top-level binding, in declaration order, at the placeholder.
-            let source = profile.unit(profile.unit_named(unit.name).unwrap());
-            let source = &SHARED_PROFILE[source.body_range.clone()];
-            let (head, rest) = source.split_once("/* SHARED_BINDINGS */").unwrap();
-            let (middle, tail) = rest.split_once("/* SHARED_BINDING_NAMES */").unwrap();
-            assert!(
-                text.starts_with(head) && text.ends_with(tail),
-                "{}",
-                unit.name
-            );
-            let lists = &text[head.len()..text.len() - tail.len()];
-            let (list, quoted) = lists.split_once(middle).unwrap();
-            let split = |list: &str| {
-                list.split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            };
-            let names = split(list);
-            // The names, quoted, in the same order.
-            assert_eq!(
-                split(quoted),
-                names
-                    .iter()
-                    .map(|name| format!("\"{name}\""))
-                    .collect::<Vec<_>>()
-            );
-            let expected = shared
-                .units
-                .iter()
-                .filter(|other| other.name != unit.name)
-                .flat_map(|other| other.declares.iter().copied())
-                .filter(|name| *name != "coreMethod")
-                .collect::<Vec<_>>();
-            assert_eq!(names, expected);
-            assert_eq!(unit.requires, expected);
-            continue;
-        }
-        if swapped.contains(unit.name) {
-            let source = profile.unit(profile.unit_named(unit.name).unwrap());
-            assert_eq!(
-                text,
-                &SHARED_PROFILE[source.body_range.clone()],
-                "{}",
-                unit.name
-            );
-            if let Some(original) = base.unit_named(unit.name) {
-                let original = base.unit(original);
-                // The same contract: the bindings it declares.
-                assert_eq!(unit.declares, original.declares, "unit `{}`", unit.name);
-            }
-        } else {
-            let original = base.unit(base.unit_named(unit.name).unwrap());
-            assert_eq!(
-                restore_scalars(text),
-                &ANNOTATED_RUNTIME[original.body_range.clone()],
-                "{}",
-                unit.name
-            );
-            assert_eq!(
-                SHARED_ANNOTATED_RUNTIME[unit.header_range.clone()]
-                    .replace("requires: sharedScalar,", "requires:")
-                    .replace(" requires: sharedScalar", "")
-                    .replace("sharedOwnedMap", "makeMap")
-                    .replace("sharedOwnedSet", "makeSet")
-                    .replace("sharedTreeEntry", "mapEntry")
-                    .replace("requires: sharedUpdates,", "requires:")
-                    .replace("sharedUpdatedMapFromEntries", "mapFromEntries"),
-                &ANNOTATED_RUNTIME[original.header_range.clone()],
-                "{}",
-                unit.name
-            );
-        }
-    }
-    // The runtime to boot: the assembled units without headers, every read
-    // of a cell or a per-task binding through the task's cells (which the
-    // inverse rewrite restores exactly), plus the compile-time hooks (whole
-    // lines; the hooks' own `let`s are not declared, their defaults are the
-    // profile's).
-    let cells = "globalThis.__lightSharedCells.";
-    let per_task = [
-        "gensymCounter",
-        "generatedNames",
-        "gensymLog",
-        "gensymScope",
-        "gensymScopes",
-        "gensymFrame",
-        "macroexpandServices",
-        "declarationJournal",
-        "demandProtocol",
-        "demandMethod",
-        "demandMulti",
-        "demandGate",
-        "demandHost",
-        "patchDeclaration",
-        "setDeclaration",
-        "identityCounter",
-        "globalHierarchy",
-        "tapListeners",
-        "tapQueue",
-        "tapDraining",
-        "tapDelivered",
-        "tapPending",
-        "tapLimit",
-        "protocolSlots",
-        "coreDispatchers",
-        "nativeMethods",
-        "protocolValues",
-        "protocolFunctions",
-        "protocolVariables",
-        "protocolGetters",
-        "reifySites",
-        "namespaces",
-        // The reader's own state, declared at the top of its function
-        // (`SHARED_READER_STATE` in build.rs).
-        "streams",
-        "readerMaps",
-        "tags",
-        "builtinTags",
-        "defaultTag",
-        "activeDepth",
-    ];
-    // The objects the reader's functions capture that no binding reaches,
-    // sealed where they are built (`SHARED_READER_REWRITES` in build.rs).
-    let reader_seals = [
-        (
-            "  const builtinLocation = __rt.seal({name: '<tag-parser>', line: 1, column: 1, offset: 0});",
-            "  const builtinLocation = {name: '<tag-parser>', line: 1, column: 1, offset: 0};",
-        ),
-        (
-            "  })(__rt.seal({keyword: freshKeyword, ",
-            "  })({keyword: freshKeyword, ",
-        ),
-        (
-            "value instanceof Date ? 'instant' : null}));",
-            "value instanceof Date ? 'instant' : null});",
-        ),
-        (
-            "  const absent = __rt.seal({}), discarded = __rt.seal({});",
-            "  const absent = Object.freeze({}), discarded = Object.freeze({});",
-        ),
-    ];
-    for (sealed, _) in reader_seals {
-        assert_eq!(SHARED_RUNTIME.matches(sealed).count(), 1, "{sealed}");
-    }
-    let defaults = profile.unit(profile.unit_named("sharedTaskDefaults").unwrap());
-    let defaults = &SHARED_PROFILE[defaults.body_range.clone()];
-    for name in per_task {
-        assert!(
-            defaults.contains(&format!("{name}:")) || defaults.contains(&format!("\"{name}\"")),
-            "sharedTaskDefaults lacks a default for `{name}`"
-        );
-    }
-    assert!(!ANNOTATED_RUNTIME.contains(cells));
-    // The hook lines are those of the compile-time runtime that the
-    // embedded runtime lacks, read through the task's cells in the shared
-    // profile; a line restores to the V8 text by the inverse rewrite.
-    let runtime_lines = RUNTIME.lines().collect::<std::collections::HashSet<_>>();
-    let hook_lines = RUNTIME_SOURCE
-        .lines()
-        .filter(|line| !runtime_lines.contains(line))
-        .collect::<std::collections::HashSet<_>>();
-    let restore = |line: &str| {
-        let mut line = line.to_owned();
-        for name in per_task {
-            line = line.replace(&format!("{cells}{name}"), name);
-        }
-        for name in ["reservedNames", "readerCoreNames", "specialSymbols"] {
-            line = line.replace(
-                &format!("const {name} = sharedWords("),
-                &format!("const {name} = new Set("),
-            );
-        }
-        for (sealed, plain) in reader_seals {
-            line = line.replace(sealed, plain);
-        }
-        line.replace(cells, "coreCells.")
-            .replace("globalThis.__lightSharedCells[", "coreCells[")
-    };
-    let restored = SHARED_RUNTIME
-        .split_inclusive('\n')
-        .map(|line| {
-            let (text, end) = match line.strip_suffix('\n') {
-                Some(text) => (text, "\n"),
-                None => (line, ""),
-            };
-            (restore(text), end)
-        })
-        .filter(|(text, _)| !hook_lines.contains(text.as_str()))
-        .map(|(text, end)| text + end)
-        .collect::<String>();
-    let expected = shared.runtime_text();
-    if restored != expected {
-        let at = restored
-            .bytes()
-            .zip(expected.bytes())
-            .position(|(a, b)| a != b)
-            .unwrap_or(restored.len().min(expected.len()));
-        let context = |text: &str| {
-            let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-            let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-            text[start..end].to_owned()
-        };
-        panic!(
-            "the shared-heap runtime differs from its annotated units at byte {at}:\n  booted:   {}\n  expected: {}",
-            context(&restored),
-            context(&expected)
-        );
-    }
-    for name in [
-        "let gensymLog = null",
-        "let gensymScope = null",
-        "let demandGate = null",
-    ] {
-        assert!(!SHARED_RUNTIME.contains(name), "{name}");
-    }
-    assert!(SHARED_RUNTIME.contains(&format!("{cells}gensymLog")));
-    assert!(!SHARED_RUNTIME.contains("//@"));
-    // The V8 profile is untouched.
-    assert_eq!(manifest().runtime_text(), RUNTIME);
-}
-
 #[test]
 fn hidden_edges_and_stale_requires_in_the_runtime_fail_validation() {
     let messages = |source: &str| {
@@ -400,26 +113,23 @@ fn hidden_edges_and_stale_requires_in_the_runtime_fail_validation() {
             .map(|error| error.message)
             .collect::<Vec<_>>()
     };
-    let unit = "  //@unit transient requires: asTransientProtocol\n  function transient(value) { return asTransientProtocol(value); }\n";
+    let unit = "  //@unit popBang requires: popBangProtocol\n  function popBang(value) { return popBangProtocol(value); }\n";
     assert!(ANNOTATED_RUNTIME.contains(unit));
     // A new reference to the printer is a hidden edge until it is declared.
     let hidden = ANNOTATED_RUNTIME.replace(
         unit,
-        &unit.replace(
-            "return asTransientProtocol",
-            "print; return asTransientProtocol",
-        ),
+        &unit.replace("return popBangProtocol", "print; return popBangProtocol"),
     );
     assert_eq!(
         messages(&hidden),
-        ["unit `transient`: references `print` (declared by unit `print`) but does not require it"]
+        ["unit `popBang`: references `print` (declared by unit `print`) but does not require it"]
     );
     // A local that shadows a runtime binding is not an edge.
     let shadowed = ANNOTATED_RUNTIME.replace(
         unit,
         &unit.replace(
-            "return asTransientProtocol",
-            "const print = 1; return print && asTransientProtocol",
+            "return popBangProtocol",
+            "const print = 1; return print && popBangProtocol",
         ),
     );
     RuntimeManifest::parse(&shadowed)
@@ -427,11 +137,68 @@ fn hidden_edges_and_stale_requires_in_the_runtime_fail_validation() {
         .validate()
         .unwrap();
     // Dropping a reference leaves a stale require.
-    let stale =
-        ANNOTATED_RUNTIME.replace(unit, &unit.replace("asTransientProtocol(value)", "value"));
+    let stale = ANNOTATED_RUNTIME.replace(unit, &unit.replace("popBangProtocol(value)", "value"));
     assert_eq!(
         messages(&stale),
-        ["unit `transient`: requires `asTransientProtocol` but never references it"]
+        ["unit `popBang`: requires `popBangProtocol` but never references it"]
+    );
+}
+
+/// The runtime key's placeholders (docs/value-layout.md, section 1), which
+/// the output writer replaces: the key's ends a keyed name wherever the
+/// runtime text holds it (`value.store$LKEY`, `stem + "$LKEY"`), and the
+/// hash's is one string literal, which only the `runtimeKey` unit holds.
+#[test]
+fn runtime_key_placeholders_end_keyed_names() {
+    let manifest = manifest();
+    let unit = &manifest.units[manifest.unit_named("runtimeKey").unwrap().0];
+    assert_eq!(ANNOTATED_RUNTIME.matches("$LHASH").count(), 1);
+    assert!(ANNOTATED_RUNTIME[unit.body_range.clone()].contains("})(\"$LKEY\", \"$LHASH\");"));
+    assert!(ANNOTATED_RUNTIME.matches("$LKEY").count() > 50);
+    let messages = |source: &str| {
+        RuntimeManifest::parse(source)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .into_iter()
+            .map(|error| error.message)
+            .collect::<Vec<_>>()
+    };
+    let unit = "  function mungeMember(name) { return name.replace(/[-:+><=~!@#'\"%^&*|{}[\\]\\/\\\\?]/g, c => memberMunging[c]); }\n";
+    assert!(ANNOTATED_RUNTIME.contains(unit));
+    // Each text is a member call on the unit's result (light-cljs-1017).
+    let with = |text: &str| {
+        let changed = unit.replace(
+            "memberMunging[c]); }",
+            &format!("memberMunging[c]).{text}; }}"),
+        );
+        ANNOTATED_RUNTIME.replace(unit, &changed)
+    };
+    let misplaced = "`$LKEY` appears other than as a keyed name's suffix";
+    for text in [
+        "join(\"\") + \" $LKEY\"",
+        "join(\"\") + \"$LKEYS\"",
+        "join(\"$LKEY_\")",
+        "join(\"\") /* the `$LKEY` */",
+    ] {
+        assert_eq!(messages(&with(text)), [misplaced], "{text}");
+    }
+    for text in ["join(\"\") + \"$LKEY\"", "join(\"\") + \"$$LKEY\""] {
+        RuntimeManifest::parse(&with(text))
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+    assert_eq!(
+        messages(&with("join(\"$LHASH\")")),
+        ["`$LHASH` appears again: only the `runtimeKey` unit holds it"]
+    );
+    assert_eq!(
+        messages(&with("join(\"\") + \"x$LHASH\"")),
+        [
+            "`$LHASH` appears other than as a whole string literal",
+            "`$LHASH` appears again: only the `runtimeKey` unit holds it"
+        ]
     );
 }
 
@@ -457,11 +224,13 @@ fn undeclared_load_time_effects_fail_validation() {
         ["unit `write`: calls mutator `coreMethod` while loading but is not marked `effect`"]
     );
     // Calling a mutator inside a function body is not a load-time effect.
-    let unit = "  //@unit transient requires: asTransientProtocol\n  function transient(value) { return asTransientProtocol(value); }\n";
+    let unit = "  //@unit popBang requires: popBangProtocol\n  function popBang(value) { return popBangProtocol(value); }\n";
+    assert!(ANNOTATED_RUNTIME.contains(unit));
     let deferred = ANNOTATED_RUNTIME.replace(
         unit,
-        "  //@unit transient requires: asTransientProtocol, installMethods\n  function transient(value) { installMethods(value, []); return asTransientProtocol(value); }\n",
+        "  //@unit popBang requires: installMethods, popBangProtocol\n  function popBang(value) { installMethods(value, []); return popBangProtocol(value); }\n",
     );
+    assert_ne!(deferred, ANNOTATED_RUNTIME);
     RuntimeManifest::parse(&deferred)
         .unwrap()
         .validate()
@@ -520,6 +289,7 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
             "readerViews",
             "environmentExtensions",
             "interpreterDispatch",
+            "namespaceLog",
         ]
         .iter()
         .any(|hook| line.contains(hook))
@@ -532,17 +302,44 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
         "readerViews",
         "environmentExtensions",
         "interpreterDispatch",
+        "namespaceLog",
     ] {
         assert!(
             RUNTIME_SOURCE.contains(name) && !RUNTIME.contains(name),
             "{name}"
         );
     }
+    // ... and with each runtime class constructor's brand marker as the
+    // compile-time stamp (docs/value-layout.md, section 4), and each marked
+    // vector test (`inspect`) testing the stamp first.
+    assert!(RUNTIME.contains("/*@brand*/") && !RUNTIME.contains("stamp(this);"));
+    assert!(!RUNTIME_SOURCE.contains("/*@brand*/"));
+    assert!(RUNTIME.contains(STAMPED_MARKER) && !RUNTIME.contains(STAMPED_TEST));
+    assert!(!RUNTIME_SOURCE.contains(STAMPED_MARKER));
+    assert!(
+        RUNTIME.contains(EXCEPTION_MESSAGE_MARKER) && !RUNTIME.contains(EXCEPTION_MESSAGE_RECORD)
+    );
+    assert!(!RUNTIME_SOURCE.contains(EXCEPTION_MESSAGE_MARKER));
+    assert!(!RUNTIME.contains("lazyRealizationDetail"));
+    let (before_lazy_detail, lazy_detail_and_rest) = RUNTIME_SOURCE
+        .split_once("    const isNativeError = Error.isError;\n")
+        .unwrap();
+    let after_lazy_detail = lazy_detail_and_rest
+        .find("    let terminal = null;\n")
+        .unwrap();
     assert_eq!(
-        RUNTIME_SOURCE
-            .split_inclusive('\n')
-            .filter(|line| !hook(line))
-            .collect::<String>(),
+        [
+            before_lazy_detail,
+            &lazy_detail_and_rest[after_lazy_detail..]
+        ]
+        .concat()
+        .split_inclusive('\n')
+        .filter(|line| !hook(line))
+        .collect::<String>()
+        .replace("stamp(this);", "/*@brand*/")
+        .replace(STAMPED_TEST, STAMPED_MARKER)
+        .replace(EXCEPTION_MESSAGE_RECORD, EXCEPTION_MESSAGE_MARKER)
+        .replace(" + lazyRealizationDetail(error)", ""),
         RUNTIME
     );
     assert!(!RUNTIME.contains("//@"));
@@ -620,14 +417,50 @@ fn slices_keep_units_in_runtime_order_and_attribute_them_to_the_first_root() {
     assert_eq!(sliced, expected);
 }
 
+/// The names of `names` ([`UPSTREAM_MEMBERS`], or [`TYPE_STATICS`] but
+/// `EMPTY`) that a unit's text defines, each named as a
+/// string (`"has-nil?"` in a field list), an object key (`first: "..."`),
+/// an accessor or method of an object literal (`get xform()`, `sval() {`)
+/// or an assigned property (`.forceChunk = `, `.fromArray = `).
+fn defined_members(body: &str, names: &[&'static str]) -> Vec<&'static str> {
+    names
+        .iter()
+        .copied()
+        .filter(|&name| name != "EMPTY")
+        .filter(|name| {
+            let written = name.replace("_QMARK_", "?");
+            let written = if name.starts_with('_') {
+                written
+            } else {
+                written.replace('_', "-")
+            };
+            [
+                format!("\"{written}\""),
+                format!("{name}: \""),
+                format!("get {name}()"),
+                format!("\n    {name}("),
+                format!(".{name} = "),
+            ]
+            .iter()
+            .any(|pattern| {
+                let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                body.match_indices(pattern.as_str()).any(|(at, _)| {
+                    // `meta: "` within `_meta: "` is not the key `meta`.
+                    !pattern.starts_with(word) || !body[..at].ends_with(word)
+                })
+            })
+        })
+        .collect()
+}
+
 /// Units the export list does not reach; any other unreached unit is dead
 /// code. The compiler, macro host and REPL reach the `compile-time` units
 /// through the shared runtime's exports (`compilerForms`, `compilerFormBridge`,
 /// `setDeclarationDemand`, ...), and `core` reaches the reader and the
 /// namespace registry; a pellet that stops exporting compile-time machinery
-/// lists its units here. `upstreamMembers` is the condition of the types'
-/// `.fields` effects, which only an `Advanced` program that names one of
-/// `UPSTREAM_MEMBERS` roots (light-cljs-238). (`defineType`, which decorates the
+/// lists its units here. The flags of `UPSTREAM_MEMBERS` are the conditions
+/// of the types' `.fields` effects, which only an `Advanced` program that
+/// names the member roots (light-cljs-238, light-cljs-1077). (`defineType`, which decorates the
 /// constructors only `Advanced` emission writes, is reached through
 /// `Loadable.type` since light-cljs-272.) `mapEntry.lean`, `entryPrototype`,
 /// `MapEntryType.lean` and `mapEntry.equiv` build map entries and give them
@@ -635,31 +468,138 @@ fn slices_keep_units_in_runtime_order_and_attribute_them_to_the_first_root() {
 /// makeVector`, light-cljs-247), which the export list builds. `typeStatics`
 /// is the condition of the types' `.statics` effects, which only an
 /// `Advanced` program that names one of `TYPE_STATICS` or reads an empty
-/// literal roots (light-cljs-247); the reader keeps the queue's.
+/// literal roots (light-cljs-247); the reader keeps the queue's. It and the
+/// flags of the members and the other statics count as roots here.
 /// `multiTables` is a condition of `MultiFn.tables`, which only an
 /// `Advanced` program that could see the tables of its multimethods
 /// otherwise roots, and `addMethodDirect` is `-add-method` where only
 /// multimethods implement `IMultiFn`, which only `Advanced` output calls
-/// (light-cljs-239). `ClassBrand`, its `TypeBrand.type` extension and
-/// `defineClass` brand the types only `Advanced` emission writes as classes
-/// (light-cljs-346).
+/// (light-cljs-239). `TypeBrand`, `ClassBrand`, its `TypeBrand.type`
+/// extension and `defineClass` brand no type the emitter writes since
+/// light-cljs-1037; they stay compile-time units (docs/value-layout.md,
+/// section 4). `stamp` brands the runtime's class values at compile
+/// time only: build.rs (`compiler_runtime`) turns each class constructor's
+/// `/*@brand*/` into a call of it (docs/value-layout.md, section 4).
+/// `mapValueAt` is the entry lookup of a map literal that only
+/// `Advanced` output reads (light-cljs-221, light-cljs-1034).
 const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
+    "stamp",
+    "hostExtEscaped",
+    "hostExtEscaped.on",
+    "hostExtSeqEscaped",
+    "hostExtSeqEscaped.on",
+    "hostExtPrintEscaped",
+    "hostExtPrintEscaped.on",
+    // Direct odd-trailing merge for `seqToMap` when `into` is not kept
+    // (`unless: into`, light-cljs-1210).
+    "seqToMap.direct",
+    "mapValueAt",
+    // The constructor of map literals of at most 8 distinct constant keys
+    // that only `Advanced` output calls (light-cljs-1080).
+    "arrayMapOfLiteral",
     "entryPrototype",
     "MapEntryType.lean",
+    // The constructor of vector literals that only `Advanced` output calls
+    // (light-cljs-1023).
+    "vectorOfTail",
+    // The call-site entries that `:advanced` output calls (light-cljs-1016).
+    "countSite",
+    "nthSite",
+    "nthSite3",
+    "nthProtocolSite2",
+    "getSite",
+    "getSite3",
+    "firstSite",
+    "restSite",
+    "nextSite",
+    "seqSite",
+    "peekSite",
+    "conjSite",
+    "assocSite",
+    "assocKeywords",
+    "updateSite3",
+    "updateSite4",
+    "reduceSite3",
+    "dissocSite",
+    "condAssocOwn",
+    "condDissocOwn",
+    "condUpdateOwn",
+    "containsSite",
+    "derefSite",
+    "isCollSite",
+    "isSeqSite",
+    "isListSite",
+    "isSequentialSite",
+    "isVectorSite",
+    "isMapSite",
+    "isSetSite",
+    "isRecordSite",
+    "isDerefSite",
     "mapEntry.equiv",
+    // The lookups' own paths where a program writes a core protocol
+    // method's member by name (light-cljs-1066), and the seq walk's
+    // (light-cljs-1071).
+    "slotWrites",
+    "slotWrites.count",
+    "slotWrites.nth",
+    "slotWrites.get",
+    "slotWrites.contains",
+    "slotWrites.peek",
+    "slotWrites.conj",
+    "slotWrites.conjOwn",
+    "slotWrites.entryNth",
+    "slotWrites.assoc",
+    "slotWrites.dissoc",
+    "slotWrites.disj",
+    "slotWrites.pop",
+    "slotWrites.seq",
+    "slotWrites.first",
+    "slotWrites.rest",
+    "slotWrites.next",
+    "slotWrites.reduce",
+    "slotWrites.reduceKv",
+    "slotWrites.equalPair",
+    "slotWrites.hash",
+    "slotWrites.objectEquiv",
+    "slotWrites.hostExt",
+    "protocolFallback",
     "multiTables",
     "addMethodDirect",
+    // Rooted directly at repeated unary updates on a map literal.
+    "repeatUpdateLiteral",
+    // Direct-root Var constructor for immutable top-level definitions at
+    // `Advanced` (light-cljs-1223).
+    "constVar",
+    // Non-definition Var metadata reader, omitted when `definitionVar` or
+    // `constVar` is live (`unless: constVar, definitionVar`, light-cljs-1222/1223).
+    "VarCell.meta",
+    // Direct vector-building `vec` helper and its map/set kind hooks that only
+    // `Advanced` output calls (light-cljs-1203).
+    "vecDirect",
+    "makeMap.vec",
+    "makeSet.vec",
+    // The runtime class test of `slotWrites` alone since the protocol
+    // lookup reads the keyed kind once itself (light-cljs-1075).
+    "runtimeKind",
+    // Program-protocol-only extension helpers that only `Advanced` output calls
+    // (light-cljs-1201).
+    "installUserMethods",
+    "extendUserType",
     "mapEntry.lean",
+    // Direct plain-map conversion for declared-field record `dissoc` when
+    // `into` is not kept (`unless: into`, light-cljs-1214).
+    "recordDissoc.direct",
+    "TypeBrand",
     "ClassBrand",
     "ClassBrand.types",
     "defineClass",
-    "upstreamMembers",
-    "typeStatics",
-    "ListValue.statics",
-    "PersistentHashSetValue.statics",
-    "PersistentVectorValue.statics",
-    "PersistentArrayMapValue.statics",
-    "PersistentHashMapValue.statics",
+    // Direct 2-arity `filter`/`remove` helpers that only `Advanced` output
+    // calls when full `filter`/`remove` are not already kept (light-cljs-1205).
+    "filterSeq",
+    "filterSeq.unchunked",
+    "filterSeq.chunked",
+    "filterSeq.filter",
+    "removeSeq",
 ];
 
 /// The string-literal protocol method keys of `text` (`"IHash/-hash"`), each
@@ -726,6 +666,22 @@ const HOOK_TABLES: [&str; 7] = [
 ];
 
 /// The `<table>.<key>` hooks a unit body fills in.
+/// The keyed protocol slots a unit body assigns on a prototype
+/// (`T.prototype.cljs$core$ICounted$_count$arity$1$LKEY = ...`), as `.name`.
+/// Include slots installed via the shared KeySeqCell prototype binding.
+fn installed_slots(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|line| line.trim().split_once(" = ").map(|(target, _)| target))
+        .filter_map(|target| {
+            target
+                .split_once(".prototype")
+                .map(|(_, slot)| slot)
+                .or_else(|| target.strip_prefix("projectionProto"))
+        })
+        .filter(|slot| slot.contains("$arity$") && slot.ends_with("$LKEY"))
+        .collect()
+}
+
 fn installed_hooks(text: &str) -> Vec<&str> {
     text.lines()
         .filter_map(|line| line.trim().split_once(" = ").map(|(hook, _)| hook))
@@ -895,6 +851,34 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
                     }
                 })
                 .collect()
+        } else if unit.name.ends_with(".fields")
+            || unit.name.ends_with(".metaField")
+            || [
+                "PersistentArrayMapValue.threshold",
+                "PersistentHashMapValue.fromArrays",
+            ]
+            .contains(&unit.name)
+        {
+            // A type's upstream fields and methods, and its statics other than
+            // `EMPTY`, each of which only code naming it reads: the flag of
+            // each member the unit defines (`member_unit`, light-cljs-1077),
+            // and `resetMeta` where it defines `meta`, which `reset-meta!`
+            // assigns.
+            let members = defined_members(
+                body(id),
+                if unit.name.ends_with(".fields") || unit.name.ends_with(".metaField") {
+                    UPSTREAM_MEMBERS
+                } else {
+                    TYPE_STATICS
+                },
+            );
+            members
+                .iter()
+                .filter(|&&member| member == "meta")
+                .map(|_| "resetMeta".to_string())
+                .chain(members.iter().map(|member| format!("member_{member}")))
+                .map(|binding| manifest.unit_of(&binding).expect("a member's flag"))
+                .collect()
         } else if unit.name.ends_with(".statics") {
             // A type's statics, which only code naming them or an empty
             // literal reads (`typeStatics`, light-cljs-247), and the
@@ -904,6 +888,42 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
                 readers.push(manifest.unit_of("reader").unwrap());
             }
             readers
+        } else if !installed_slots(body(id)).is_empty() {
+            // A runtime class's keyed slot (docs/value-layout.md, section 3)
+            // is needed where the slot-first wrapper reading it is: wherever
+            // the operation it wraps is; or where a function that reads it
+            // first is (the chunk operations' `chunkFirst` and the others,
+            // light-cljs-1029); or where an upstream-shaped path names it for
+            // the shared step that reads a class's slot (`fallbackMethod`,
+            // light-cljs-1078).
+            let slots = installed_slots(body(id));
+            (0..manifest.units.len())
+                .map(UnitId)
+                .filter(|&other| {
+                    other != id
+                        && installed_slots(body(other)).is_empty()
+                        && slots.iter().any(|slot| {
+                            body(other).contains(slot)
+                                || body(other).contains(&format!("\"{}\"", &slot[1..]))
+                        })
+                })
+                .flat_map(|user| {
+                    if wrapped_binding(body(user)).is_some() {
+                        manifest.conditions(user).to_vec()
+                    } else {
+                        vec![user]
+                    }
+                })
+                .collect()
+        } else if unit.name.starts_with("operationPaths.") {
+            // A unit putting an operation's own path in front of its
+            // upstream-shaped path (`operationPaths.count`, light-cljs-1078)
+            // is needed only where a compiler session can set that path.
+            vec![
+                manifest
+                    .unit_of("setDeclarationDemand")
+                    .expect("the declaration demand"),
+            ]
         } else if let Some(wrapped) = wrapped_binding(body(id)) {
             // A unit wrapping an operation (`seq = behindProtocol(seq, ...)`)
             // is needed wherever the operation is.
@@ -927,18 +947,45 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
                     branches_wrapper(body(other)).is_some_and(|(_, index)| entries.contains(&index))
                 })
                 .collect()
-        } else if unit.name.ends_with(".fields") {
-            // A type's upstream fields and methods, which only code naming
-            // them reads (`upstreamMembers`) or `reset-meta!` assigns.
-            ["resetMeta", "upstreamMembers"]
-                .map(|binding| manifest.unit_of(binding).unwrap())
-                .to_vec()
         } else if unit.name == "MapEntryType.vector" || unit.name == "mapEntry.vector" {
             // Map entries are vectors with the vectors' members where
             // vectors can be built, and else stores of two items with members
             // of their own (`mapEntry.lean`, `MapEntryType.lean`,
             // light-cljs-247).
             vec![manifest.unit_of("makeVector").unwrap()]
+        } else if unit.name == "seqToMap.into" {
+            // `seqToMap` delegates odd trailing collections to `into` when the
+            // slice already keeps `into`, and otherwise uses `seqToMap.direct`
+            // without pulling `into` or transients (light-cljs-1210).
+            vec![manifest.unit_of("into").unwrap()]
+        } else if unit.name == "recordDissoc.into" {
+            // `recordMethods.dissoc` delegates declared-field record->map
+            // conversion to `into` when the slice already keeps `into`, and
+            // otherwise uses `recordDissoc.direct` without pulling `into` or
+            // transients (light-cljs-1214).
+            vec![manifest.unit_of("into").unwrap()]
+        } else if unit.name == "filterSeq.chunked" {
+            // `filterSeq` takes its chunked step when a chunked seq, range,
+            // vector, `IChunkedSeq` implementation, or core protocol extension
+            // can exist, and otherwise uses `filterSeq.unchunked` without chunk
+            // or range machinery (light-cljs-1205).
+            [
+                "ChunkedCons",
+                "ChunkedSeqValue",
+                "IChunkedSeq",
+                "extendInstance",
+                "extendType",
+                "makeVector",
+                "rangeNode",
+            ]
+            .into_iter()
+            .map(|name| manifest.unit_of(name).unwrap())
+            .collect()
+        } else if unit.name == "filterSeq.filter" {
+            // `filterSeq` delegates to `filter` when `filter` is already kept
+            // in the slice (e.g. 1-arity `filter` + 2-arity `remove`,
+            // light-cljs-1205).
+            vec![manifest.unit_of("filter").unwrap()]
         } else if unit.name == "MultiFn.tables" {
             // Multimethods keep their tables in their atoms where a unit other
             // than `addMethod` and `getMethod`, which this one fills in, reads
@@ -1045,8 +1092,98 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // their trie search, and of `seq`, `count`, `nth` and `get` for map entries
     // (light-cljs-373), and the 12 branches of `first` and `rest` for vectors,
     // maps, sets, queues and map entries and of `next` for vectors and map
-    // entries (light-cljs-375).
-    assert_eq!(checked, 324);
+    // entries (light-cljs-375), the seq type of hash maps (light-cljs-983),
+    // and the slot read of a keyword key's array-map search (light-cljs-989),
+    // and the six keyed slots of persistent vectors with the six slot-first
+    // wrappers reading them (light-cljs-1009), and the ten keyed slots of
+    // indexed and chunked seqs and a vector's `-seq` with the four
+    // slot-first wrappers of `first`, `rest`, `next` and `seq`, less the
+    // removed hook of a chunked seq's `vec` field (light-cljs-1010), and a
+    // symbol's metadata copy (light-cljs-1011), and the 17 keyed slots of
+    // lazy seqs, chunked conses, chunks and the chunk protocols of chunked
+    // seqs with the chunked conses' two hooks of `firstSeq` and `restSeq`
+    // (light-cljs-1029), and the 47 keyed slots of lists, conses, ranges,
+    // repeats, iterates, cycles, key and value seqs, `re-seq`'s conses and
+    // sorted maps' seqs (light-cljs-1030), and the 17 keyed slot units of
+    // subvectors, map entries (seven each) and transient vectors (three)
+    // (light-cljs-1028), and the 17 keyed slots of array, hash and sorted
+    // maps with the slot-first wrappers of `dissoc` and `contains?` reading
+    // two of them (light-cljs-1012), and the three hooks of the maps' fields
+    // that `maps` and `lookup` read (light-cljs-1034), and less those two of
+    // `maps`, a hash map's lookup hook and the four map transient units of
+    // their own fields (light-cljs-1036), less the brand readers of
+    // `typeFields` and `recordTypes` and the record wrappers of `maps` and
+    // `mapKinds`, as records are told by their kinds (light-cljs-1037), and
+    // the five hooks of a sorted set's tree map and a var's copy
+    // (light-cljs-1038), and the 30 `-equiv` and `-hash` slots of the runtime's
+    // classes with the slot-first wrappers of `=` and `hash` (light-cljs-1014),
+    // and the keywords' and symbols' `-equiv` slots (light-cljs-1040), less
+    // the kind tables' 55 branch and wrapper units and the five protocol
+    // wrappers of `seq`, `first`, `rest`, `next` and `count` (light-cljs-1015),
+    // and the seven `-count`, `-seq`, `-conj` and `-lookup` slots of the hash
+    // sets and queues and the three `-contains-key?` slots of the vectors,
+    // subvectors and map entries (light-cljs-1046), and the nine `-reduce` and
+    // `-kv-reduce` slot units of the vectors, subvectors and maps
+    // with the slot-first wrappers of `reduce` and `reduce-kv`
+    // (light-cljs-1055), and the `-reduce` slot units of the hash and array
+    // sets and the indexed seqs (light-cljs-1059), and the 13 `-first`,
+    // `-rest`, `-next`, `-seq` and `-count` slot units of the map seqs
+    // (light-cljs-1064), and the 11 `-conj!`, `-assoc!` and `-persistent!`
+    // slot units of the transient vectors, maps and sets (light-cljs-1065),
+    // less the slot-first wrappers of `seq`, `first`, `rest` and `next`, and
+    // the `-seq` slots of the three maps and the sorted set, the queue's and
+    // a chunk's `-first`, the iterator seq's and RSeq's slots, and the hooks
+    // of `firstSeq` and `restSeq` for `extend-type` (light-cljs-1054), and the
+    // 21 `-count`, `-nth`, `-lookup` and `-peek` slot units light-cljs-1066 gave
+    // the views, the sorted map seq and set, chunk buffers, transients, integer
+    // ranges, lists and queues, less the five slot-first wrappers of `count`,
+    // `nth`, `get`, `contains?` and `peek`, and the five `slotWrites`
+    // effects that set their own paths where a program writes a core
+    // protocol method's member by name; and the 11 `-conj`, `-disjoin` and
+    // `-pop` slot units light-cljs-1068 gave the lists, the sets, the
+    // vectors, a map entry and the queue, less the three slot-first wrappers
+    // of `conj`, `assoc` and `dissoc`, and its five `slotWrites` effects; the
+    // four `slotWrites` effects that set `seq`'s, `first`'s, `rest`'s and
+    // `next`'s (light-cljs-1071); the eight `-reduce` slot units
+    // light-cljs-1072 gave the classes the old path walked with walks of their
+    // own and its two `slotWrites` effects, less the slot-first wrappers of
+    // `reduce` and `reduce-kv`; the 29 `-meta` slot units of the
+    // collections and seqs (light-cljs-1070); light-cljs-1074's hash of
+    // the UUIDs and vars (`uuidValue.hash`) and its three `slotWrites`
+    // effects, less the slot-first wrappers of `=` and `hash`; and the four
+    // `-as-transient` and four `-with-meta` slot units of the editable
+    // collections (light-cljs-1067); and the two `slotWrites` effects of
+    // `into`'s `-conj` and a map entry's `-nth` (light-cljs-1076); and the 16
+    // effects that put the operations' own paths in front of their
+    // upstream-shaped paths where `setDeclarationDemand` is kept
+    // (`operationPaths.count` and the others, light-cljs-1078); and the 20
+    // `.metaField` effects that define the types' `meta` apart from their
+    // other fields, the array map's `HASHMAP_THRESHOLD` and the hash map's
+    // `fromArray` and `fromArrays` apart from their `EMPTY`, each waiting for
+    // its members' flags (light-cljs-1077); plus the six `hostExt` effects
+    // (`hostExt.core`, `hostExtEscaped.on`, `hostExtSeqEscaped.on`,
+    // `hostExtPrintEscaped.on`, `hostExt.hook`, `slotWrites.hostExt`),
+    // `Atom.deref`, and the two printer hook units (`printSeq.hook`,
+    // `printWriter.hook`); and the three map seqs' `-reduce` slot units and
+    // the array map seq's `seq` and `drop` hooks (light-cljs-1081);
+    // `makeVector.toArray` and `makeVector.apply` (light-cljs-1084);
+    // `makeMap.intoMap` (light-cljs-1109); `protocolHooks.clearMeta`
+    // (light-cljs-1202); `makeMap.vec`, `makeSet.vec` (light-cljs-1203);
+    // `seqToMap.into` (light-cljs-1210); `recordDissoc.into`
+    // (light-cljs-1214); `filterSeq.chunked`, `filterSeq.filter`
+    // (light-cljs-1205); `PersistentHashSetValue.disjPath`,
+    // `treeSetConstructor.disjPath`, `makeReify.meta`, `vectorCellCopy`,
+    // `mapCellCopy`, `setQueueCopy` (light-cljs-1207); `fnWithMeta.print`
+    // (light-cljs-1217); `VarCell.meta`, `extendInstance.varCopy` (light-cljs-1222);
+    // `VarCell.apply`, `MetaFnCell.apply` (light-cljs-1230);
+    // `VarCell.deref` (light-cljs-1223); `MultiFn.apply`,
+    // `installMethods.apply` (light-cljs-1236) and `VectorCell.copy`.
+    // B+ edits, deletion repair, empty, reverse, seek and backing map overrides.
+    // `PersistentHashMapValue.assocBatch` (light-cljs-1277).
+    // `PersistentVectorValue.conjBatch` (light-cljs-1268).
+    // `PersistentArrayMapValue.assocBatch` (light-cljs-1266).
+    // `PersistentArrayMapValue.dissocBatch` (light-cljs-1267).
+    assert_eq!(checked, 670);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1192,18 +1329,92 @@ enum Kind {
 /// Every `kindHooks` entry and its kind. A hook that several units install,
 /// each for its own kind, has an entry per unit, `<hook>/<unit>`.
 const KIND_HOOKS: &[(&str, Kind)] = &[
-    ("seqLazy", Kind::Stores(&["lazyValues"])),
-    ("realizeLazy", Kind::Stores(&["lazyValues"])),
+    // Lazy seqs (`LazySeqCell`), which only `LazySeq` builds.
+    ("seqLazy", Kind::Units(&["LazySeq"])),
     ("seqQueue", Kind::Stores(&["queues"])),
     ("seqVector", Kind::Stores(&["vectors"])),
     ("seqMap", Kind::Stores(&["maps"])),
-    // Maps with a `tree` slot and sorted maps.
+    // An array map's seq, its index cell (light-cljs-1081).
+    (
+        "seqArrayMap",
+        Kind::Units(&["ArrayMapCell", "makeMap", "PersistentArrayMapValue"]),
+    ),
+    // Sorted maps' seqs, of their trees (light-cljs-1035).
     ("seqTree", Kind::Units(&["treeMapConstructor"])),
-    ("sortedMapSeq", Kind::Units(&["treeMapConstructor"])),
     ("seqSet", Kind::Stores(&["sets"])),
     // Hash maps' tries, which `get.maps` (light-cljs-358) and `lookup`
     // (light-cljs-302) search.
     ("trieValue", Kind::Units(&["PersistentHashMapValue"])),
+    // An array map's and a hash map's lookup, which `lookup` reads of the
+    // maps' fields (light-cljs-1034, light-cljs-1036), and their `assoc` and
+    // `dissoc`, the operations' own paths, and a hash map's traversal.
+    ("arrayMapLookup", Kind::Units(&["ArrayMapCell"])),
+    ("hashMapLookup", Kind::Units(&["HashMapCell"])),
+    ("assocArrayMap", Kind::Units(&["PersistentArrayMapValue"])),
+    (
+        "assocArrayMapBatch",
+        Kind::Units(&["PersistentArrayMapValue"]),
+    ),
+    ("assocHashMap", Kind::Units(&["PersistentHashMapValue"])),
+    (
+        "assocHashMapBatch",
+        Kind::Units(&["PersistentHashMapValue"]),
+    ),
+    ("dissocArrayMap", Kind::Units(&["PersistentArrayMapValue"])),
+    (
+        "dissocArrayMapBatch",
+        Kind::Units(&["PersistentArrayMapValue"]),
+    ),
+    ("dissocHashMap", Kind::Units(&["PersistentHashMapValue"])),
+    ("hashMapTraversal", Kind::Units(&["PersistentHashMapValue"])),
+    // A sorted map's lookup, `assoc`, `dissoc`, `find`, `reduce-kv` and
+    // traversal, and its tree of entries for `makeMap`, of its fields
+    // (light-cljs-1035).
+    ("treeMapLookup", Kind::Units(&["TreeMapCell"])),
+    ("treeOfEntries", Kind::Units(&["TreeMapCell"])),
+    ("treeMapPairs", Kind::Units(&["TreeMapCell"])),
+    ("treeMapEntries", Kind::Units(&["TreeMapCell"])),
+    ("treeEntryAt", Kind::Units(&["TreeMapCell"])),
+    ("treeKvReduce", Kind::Units(&["TreeMapCell"])),
+    // A sorted set's members, seq, comparator, count and lookup, of its tree
+    // map (light-cljs-1038).
+    ("treeSetMembers", Kind::Units(&["TreeSetCell"])),
+    ("setBacking", Kind::Units(&["TreeSetCell"])),
+    ("bSetEdit", Kind::Units(&["buildSortedSet"])),
+    ("bSetRemove", Kind::Units(&["buildSortedSet"])),
+    ("bSetEmpty", Kind::Units(&["buildSortedSet"])),
+    ("bSetReverse", Kind::Units(&["buildSortedSet"])),
+    ("bSetFrom", Kind::Units(&["buildSortedSet"])),
+    ("treeSetSeq", Kind::Units(&["TreeSetCell"])),
+    // Fast plain-`VectorCell` copy and `with-meta` without `Reflect.construct`.
+    ("vectorCellCopy", Kind::Units(&["VectorCell"])),
+    ("vectorWithMeta", Kind::Units(&["VectorCell"])),
+    // A var's copy for `with-meta`, which any `VarCell` can reach (light-cljs-1038, light-cljs-1223).
+    ("varCopy", Kind::Units(&["VarCell"])),
+    // Copying `specify! IFn` slots onto a `with-meta` Var copy (light-cljs-1222).
+    ("varSpecify", Kind::Units(&["extendInstance"])),
+    // A var's metadata read (`metaOf`), installed directly by `definitionVar.meta`
+    // or by `VarCell.meta` when `definitionVar` and `constVar` are absent
+    // (light-cljs-1222, light-cljs-1223).
+    ("varMeta/VarCell.meta", Kind::Units(&["VarCell"])),
+    (
+        "varMeta/definitionVar.meta",
+        Kind::Units(&["constVar", "definitionVar"]),
+    ),
+    // Var deref hook for `derefProtocol`, installed when `VarCell` is live
+    // (light-cljs-1223).
+    ("varDeref", Kind::Units(&["VarCell"])),
+    // Lazy-tail `apply` unwrap hooks for Vars (kind 45) and MetaFns (kind 46) (light-cljs-1230).
+    ("unwrapVar", Kind::Units(&["VarCell"])),
+    ("unwrapMeta", Kind::Units(&["MetaFnCell"])),
+    // Lazy-tail `apply` hooks for MultiFn (kind 41) and variadic IFn types (light-cljs-1236).
+    ("applyMulti", Kind::Units(&["MultiFn"])),
+    ("applyIFn", Kind::Units(&["installMethods"])),
+    ("treeSetComparator", Kind::Units(&["TreeSetCell"])),
+    ("treeSetCount", Kind::Units(&["TreeSetCell"])),
+    ("treeSetLookup", Kind::Units(&["TreeSetCell"])),
+    ("assocTreeMap", Kind::Units(&["treeMapConstructor"])),
+    ("dissocTreeMap", Kind::Units(&["treeMapConstructor"])),
     // Hash sets' tries, which `get.sets` (light-cljs-373) and `lookup.sets`
     // (light-cljs-302) search.
     ("trieMember", Kind::Units(&["publicHashSet", "putMember"])),
@@ -1255,7 +1466,7 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         Kind::Stores(&["cells", "views", "queues", "lazyValues"]),
     ),
     ("equivNamed", Kind::Stores(&["uuids", "vars"])),
-    ("metaDeferred", Kind::Stores(&["deferredVarMetadata"])),
+    ("hashNamed", Kind::Stores(&["uuids", "vars"])),
     ("conjQueue", Kind::Stores(&["queues"])),
     ("conjVector", Kind::Stores(&["vectors"])),
     // Vectors with slots and a source, which the public Subvec constructor
@@ -1272,23 +1483,25 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("assocVector", Kind::Stores(&["vectors"])),
     ("withMetaFn", Kind::Stores(&["metaFunctions"])),
     ("entryVector", Kind::Stores(&["mapEntries"])),
-    ("withMetaLazy", Kind::Stores(&["lazyValues"])),
+    ("withMetaLazy", Kind::Units(&["LazySeq"])),
     // Cells of one kind, each built only by the listed unit.
     ("withMetaRange", Kind::Units(&["rangeNode"])),
     ("withMetaChunkedCons", Kind::Units(&["ChunkedCons"])),
+    ("chunkedConsFirst", Kind::Units(&["ChunkedCons"])),
+    ("chunkedConsRest", Kind::Units(&["ChunkedCons"])),
     ("withMetaRepeat", Kind::Units(&["RepeatValue"])),
     ("withMetaIterate", Kind::Units(&["iterateNode"])),
     ("withMetaCycle", Kind::Units(&["cycleNode"])),
     ("withMetaChunkedSeq", Kind::Units(&["ChunkedSeqValue"])),
-    ("withMetaRecord", Kind::Stores(&["recordTypes"])),
-    ("updatedRecord", Kind::Stores(&["recordTypes"])),
+    // Records, told by their prototypes' kind since light-cljs-1037, which
+    // only a program that keeps `recordMethods` defines.
+    ("withMetaRecord", Kind::Units(&["recordMethods"])),
     ("lookupTransient", Kind::Stores(&["transients"])),
     // Vectors other than map entries, whose lookup reads their tail.
     ("nthVector", Kind::Units(&["makeVector"])),
     // Vectors other than map entries, whose tail holds the items `isa?`
     // compares.
     ("isaItems", Kind::Units(&["makeVector"])),
-    ("lookupTree", Kind::Units(&["treeMapConstructor"])),
     ("entryIndex", Kind::Maps(&["maps", "sets"])),
     // Sorted maps and sets, which only their constructors build.
     (
@@ -1300,6 +1513,16 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     // constructor (`publicHashSet`) took its map's kind (light-cljs-231).
     (
         "hashTraversal",
+        Kind::Units(&["PersistentHashMapValue", "publicHashSet", "putMember"]),
+    ),
+    // The seq type of a hash-map kind map, which `seqMap` reads beside
+    // `hashTraversal` (light-cljs-983).
+    (
+        "hashMapSeqType",
+        Kind::Units(&["PersistentHashMapValue", "publicHashSet", "putMember"]),
+    ),
+    (
+        "seqHashMap",
         Kind::Units(&["PersistentHashMapValue", "publicHashSet", "putMember"]),
     ),
     (
@@ -1337,23 +1560,27 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("disjTrie", Kind::Units(&["publicHashSet", "putMember"])),
     // The map of a set of another kind than array-map.
     ("hashSetMap", Kind::Units(&["publicHashSet", "putMember"])),
-    // Sets with public slots, which only the public constructors build.
-    (
-        "countPublicSet",
-        Kind::Units(&["publicHashSet", "treeSetConstructor"]),
-    ),
+    // Hash sets with public slots, which only their public constructor
+    // builds; a sorted set holds its tree map in a field (light-cljs-1038).
+    ("countPublicSet", Kind::Units(&["publicHashSet"])),
     ("nthChunk", Kind::Stores(&["chunks"])),
     ("nthTransient", Kind::Stores(&["transients"])),
     // A transient of a kind comes from a persistent value of that kind.
     ("persistVector", Kind::Stores(&["vectors"])),
     ("persistMap", Kind::Stores(&["maps"])),
+    // The map transients' operations (light-cljs-1036).
+    ("transientMap", Kind::Stores(&["maps"])),
+    ("transientMapLookup", Kind::Stores(&["maps"])),
+    ("assocTransientMap", Kind::Stores(&["maps"])),
+    ("dissocTransientMap", Kind::Stores(&["maps"])),
+    ("intoMap", Kind::Stores(&["maps"])),
     ("persistSet", Kind::Stores(&["sets"])),
     ("transientVector", Kind::Stores(&["vectors"])),
     ("conjTransientVector", Kind::Stores(&["vectors"])),
     ("assocTransientVector", Kind::Stores(&["vectors"])),
     ("conjTransientMap", Kind::Stores(&["maps"])),
     ("conjTransientSet", Kind::Stores(&["sets"])),
-    ("transientEntryIndex", Kind::Stores(&["maps", "sets"])),
+    ("transientEntryIndex", Kind::Stores(&["sets"])),
     ("countTransient", Kind::Stores(&["transients"])),
     // Values `count` walks: cells (those without a count), lazy seqs and host
     // iterators' seqs.
@@ -1377,6 +1604,7 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         Kind::Stores(&["keywords", "symbols", "vars"]),
     ),
     ("print/uuidValue.print", Kind::Stores(&["uuids"])),
+    ("print/fnWithMeta.print", Kind::Stores(&["metaFunctions"])),
     ("print/makeVector.print", Kind::Stores(&["vectors"])),
     (
         "print/cons.print",
@@ -1407,9 +1635,9 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
         Kind::Units(&["PersistentArrayMapValue"]),
     ),
     ("iteratorVector", Kind::Stores(&["vectors"])),
-    // A chunked seq that its public constructor did not build is a vector's
-    // of more than 32 items, which `makeVector` builds: a map entry has two.
-    ("vectorOfItems", Kind::Units(&["makeVector"])),
+    ("vectorToArray", Kind::Stores(&["vectors"])),
+    ("applyVector", Kind::Stores(&["vectors"])),
+    ("dropArrayMapSeq", Kind::Units(&["ArrayMapIndexCell"])),
     ("dropChunkedSeq", Kind::Units(&["ChunkedSeqValue"])),
     ("dropVector", Kind::Stores(&["vectors"])),
     ("chunkedVectorRest", Kind::Units(&["ChunkedSeqValue"])),
@@ -1417,7 +1645,23 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("reduceCycle", Kind::Units(&["cycleNode"])),
     // Keys of these kinds lift a namespace out of a printed map.
     ("namespaceOf", Kind::Stores(&["keywords", "symbols"])),
+    // A symbol's metadata copy (light-cljs-1011).
+    ("symbolCopy", Kind::Stores(&["symbols"])),
     ("unqualified", Kind::Stores(&["keywords", "symbols"])),
+    ("vecMap", Kind::Maps(&["maps"])),
+    (
+        "vecSet",
+        Kind::Units(&["HashSetCell", "makeSet", "PersistentHashSetValue"]),
+    ),
+    ("disjHashSet", Kind::Units(&["PersistentHashSetValue"])),
+    ("disjTreeSet", Kind::Units(&["treeSetConstructor"])),
+    ("isMetaFn", Kind::Stores(&["metaFunctions"])),
+    ("reifyCopy", Kind::Units(&["ReifyCell"])),
+    ("vectorCopy", Kind::Stores(&["vectors"])),
+    ("mapCopy", Kind::Maps(&["maps"])),
+    ("setQueueCopy", Kind::Stores(&["sets", "queues"])),
+    ("vecConj", Kind::Units(&["PersistentVectorValue"])),
+    ("vecConjBatch", Kind::Units(&["PersistentVectorValue"])),
 ];
 
 /// A kind hook is the branch of a generic operation for one kind of value,
@@ -1432,7 +1676,34 @@ fn kind_hooks_are_installed_wherever_their_kind_can_be_built() {
     let manifest = manifest();
     let body = |unit: usize| &ANNOTATED_RUNTIME[manifest.units[unit].body_range.clone()];
     let writers = |store: &str| -> Vec<&str> {
-        let calls = [format!("{store}.set("), format!("{store}.add(")];
+        // Keywords and symbols are classes, with no store: their builders
+        // construct the class (docs/value-layout.md, light-cljs-1011); so
+        // are the cells, lists, conses and the other seqs of `cellOf`
+        // (light-cljs-1030).
+        let classes: &[&str] = match store {
+            "keywords" => &["KeywordCell"],
+            "symbols" => &["SymbolCell"],
+            "cells" => &[
+                "ListCell",
+                "EmptyListCell",
+                "ConsCell",
+                "ReSeqCell",
+                "IntegerRangeCell",
+                "RangeCell",
+                "RepeatCell",
+                "IterateCell",
+                "CycleCell",
+                "KeySeqCell",
+                "BSetSeq",
+                "TreeMapStackCell",
+                "ArrayMapIndexCell",
+                "NodeSeqCell",
+                "ArrayNodeSeqCell",
+            ],
+            _ => &[],
+        };
+        let mut calls = vec![format!("{store}.set("), format!("{store}.add(")];
+        calls.extend(classes.iter().map(|class| format!("new {class}(")));
         // A unit declaring a binding, or an effect defining one of its targets
         // (`mapEntry = ...` in `mapEntry.lean`, light-cljs-247), which is
         // then the writer.
@@ -1472,11 +1743,12 @@ fn kind_hooks_are_installed_wherever_their_kind_can_be_built() {
         }
         writers
     };
-    // Only a record's brand holds a record type, so those effects target
-    // `recordMethods`, which emission keeps for every record type, and a
-    // hook for records waits for that unit (light-cljs-251).
-    let make_type = body(manifest.unit_named("makeType").unwrap().0);
-    assert!(make_type.contains("new TypeBrand(this, record === true ? Type : null)"));
+    // Only a record's prototype holds the record kind (light-cljs-1037;
+    // its brand did since light-cljs-251), which `decorateType` gives where
+    // `recordMethods` decorates a record type, so a hook for records waits
+    // for that unit.
+    let decorate_type = body(manifest.unit_named("decorateType").unwrap().0);
+    assert!(decorate_type.contains("Type.prototype.cljs$lang$kind$$LKEY = record ? 65 : 64;"));
     // So the hooks a record reaches (`makeMap.seq`, `makeMap.print`,
     // `str.collections`, ...) wait for `recordMethods`, which only a program
     // with records keeps; none waits for `makeType`, which every `deftype`
@@ -1534,203 +1806,17 @@ fn kind_hooks_are_installed_wherever_their_kind_can_be_built() {
     assert_eq!(seen, listed);
 }
 
-/// A kind table entry is the branch of a generic operation for the values of
-/// the types whose prototypes hold the kind's number (`builtinType(Cons,
-/// sequencePrototype).prototype[kindOps] = 2`, light-cljs-237). The unit
-/// installing it is an effect of exactly those types, so a program keeps the
-/// branches of the kinds it builds, and no type of the kind can build a value
-/// whose branch is missing. Each kind's entry for an operation is installed
-/// once, and the operations' wrappers, which read the entries, are effects of
-/// every type of the kinds with an entry for their operation: lazy seqs (1),
-/// cells (2), vectors (4), maps (5), sets (6), queues (7) and map entries
-/// (8), light-cljs-358 adding kinds 4 to 7 and the wrappers of `nth`, `get`,
-/// `conj` and `assoc`, light-cljs-373 map entries, light-cljs-375 the entries
-/// of `first` and `rest` for kinds 4 to 8 and of `next` for kinds 4 and 8.
-/// The types of kind 3
-/// (views) take their number only where a wrapper of an operation with a
-/// kind 3 entry is kept, so a program that builds views and no lazy seq or
-/// cell keeps no wrapper.
-#[test]
-fn kind_table_entries_are_installed_by_the_types_of_their_kind() {
-    let manifest = manifest();
-    let body = |unit: usize| &ANNOTATED_RUNTIME[manifest.units[unit].body_range.clone()];
-    let mut types: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
-    let mut riding: Vec<(&str, Vec<&str>)> = Vec::new();
-    for (index, unit) in manifest.units.iter().enumerate() {
-        let text = body(index);
-        // `builtinType(Cons, sequencePrototype).prototype[kindOps] = 2` or
-        // `IndexedSeqValue.prototype[kindOps] = 3`.
-        for (start, _) in text.match_indices(".prototype[kindOps] = ") {
-            let after = &text[start + ".prototype[kindOps] = ".len()..];
-            let kind = after[..after.find(';').unwrap()].parse::<u32>().unwrap();
-            let before = &text[..start];
-            let binding = match before.strip_suffix(')') {
-                Some(call) => {
-                    let arguments =
-                        &call[call.rfind("builtinType(").unwrap() + "builtinType(".len()..];
-                    arguments.split(", ").next().unwrap()
-                }
-                None => before
-                    .rsplit(|c: char| !c.is_ascii_alphanumeric())
-                    .next()
-                    .unwrap(),
-            };
-            assert!(
-                manifest.unit_of(binding).is_some(),
-                "`{binding}` in `{}`",
-                unit.name
-            );
-            let effect = unit.effect.as_ref().expect("a kind number is an effect");
-            assert_eq!(effect.targets, [binding], "targets of `{}`", unit.name);
-            assert_eq!(
-                effect.when.is_empty(),
-                kind != 3,
-                "`when:` of `{}`",
-                unit.name
-            );
-            if kind == 3 {
-                let mut when = effect.when.clone();
-                when.sort_unstable();
-                riding.push((unit.name, when));
-            }
-            types.entry(kind).or_default().push(binding);
-        }
-    }
-    assert_eq!(
-        types.keys().copied().collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8]
-    );
-    let mut wrapped = Vec::new();
-    let mut seen = Vec::new();
-    for (index, unit) in manifest.units.iter().enumerate() {
-        if let Some((operation, entry)) = branches_wrapper(body(index)) {
-            let mut targets = unit
-                .effect
-                .as_ref()
-                .expect("a wrapper is an effect")
-                .targets
-                .clone();
-            targets.sort_unstable();
-            wrapped.push((entry, operation, unit.name, targets));
-        }
-        for (kind, operation) in installed_kind_entries(body(index)) {
-            let effect = unit
-                .effect
-                .as_ref()
-                .expect("a kind table entry install is an effect");
-            assert!(!effect.when.is_empty(), "`{}` needs `when:`", unit.name);
-            let mut targets = effect.targets.clone();
-            let mut expected = types[&kind].clone();
-            targets.sort_unstable();
-            expected.sort_unstable();
-            assert_eq!(targets, expected, "targets of `{}`", unit.name);
-            assert!(
-                !seen.contains(&(kind, operation)),
-                "`kindTables[{kind}][{operation}]` twice"
-            );
-            seen.push((kind, operation));
-        }
-    }
-    // A wrapper is an effect of every type of the kinds with types of their
-    // own (all but views) that have an entry for its operation.
-    for (entry, operation, name, targets) in &wrapped {
-        let mut building: Vec<&str> = types
-            .iter()
-            .filter(|(kind, _)| **kind != 3 && seen.contains(&(**kind, *entry)))
-            .flat_map(|(_, bindings)| bindings.clone())
-            .collect();
-        building.sort_unstable();
-        assert_eq!(targets, &building, "targets of `{name}` ({operation})");
-    }
-    wrapped.sort_unstable();
-    assert_eq!(
-        wrapped
-            .iter()
-            .map(|(entry, operation, _, _)| (*entry, *operation))
-            .collect::<Vec<_>>(),
-        [
-            (0, "seq"),
-            (1, "first"),
-            (2, "rest"),
-            (3, "next"),
-            (4, "count"),
-            (5, "nth"),
-            (6, "get"),
-            (7, "conj"),
-            (8, "assoc")
-        ]
-    );
-    seen.sort_unstable();
-    assert_eq!(
-        seen,
-        [
-            (1, 0),
-            (1, 1),
-            (1, 2),
-            (1, 3),
-            (1, 4),
-            (2, 0),
-            (2, 1),
-            (2, 2),
-            (2, 3),
-            (2, 4),
-            (3, 1),
-            (4, 0),
-            (4, 1),
-            (4, 2),
-            (4, 3),
-            (4, 4),
-            (4, 5),
-            (4, 6),
-            (4, 7),
-            (4, 8),
-            (5, 0),
-            (5, 1),
-            (5, 2),
-            (5, 4),
-            (5, 6),
-            (5, 7),
-            (5, 8),
-            (6, 0),
-            (6, 1),
-            (6, 2),
-            (6, 4),
-            (6, 6),
-            (6, 7),
-            (7, 0),
-            (7, 1),
-            (7, 2),
-            (7, 4),
-            (7, 7),
-            (8, 0),
-            (8, 1),
-            (8, 2),
-            (8, 3),
-            (8, 4),
-            (8, 5),
-            (8, 6),
-        ]
-    );
-    // A view's number waits for the wrappers that read a kind 3 entry.
-    let mut readers: Vec<&str> = wrapped
-        .iter()
-        .filter(|(entry, _, _, _)| seen.contains(&(3, *entry)))
-        .map(|(_, _, name, _)| *name)
-        .collect();
-    readers.sort_unstable();
-    for (name, when) in riding {
-        assert_eq!(when, readers, "`when:` of `{name}`");
-    }
-}
-
 /// A record is in the `maps` store, but the hooks of `Kind::Maps` need not
 /// wait for `makeType` (light-cljs-246): wherever an operation could pass a
 /// record to them, the record answers through its own method first.
-/// Equality reaches `kindHooks.equivMap` only from `equalPair` and
-/// `objectEquiv`, which dispatch `IEquiv` through `protocolHooks.builtin`;
-/// `recordMethods.equiv` and that hook wait for `equalPair`, which
-/// `structuralEqualPair` requires. `kindHooks.entryIndex` is read by `lookup`,
-/// which a record reaches only from `get`, after `protocolHooks.publicMethod`
+/// Equality reaches `kindHooks.equivMap` only from the old path
+/// (`equalPairPath`, `structuralEqualPair`), which dispatches `IEquiv`
+/// through `protocolHooks.builtin` first, from a map's `-equiv` slot
+/// (`mapEquiv`, light-cljs-1014), which passes no record to it, and from
+/// `selfEquiv`, which passes it a map (light-cljs-1074);
+/// `recordMethods.equiv` and that hook wait for `equalPairOf` and
+/// `equalPairPath`, which keeps `structuralEqualPair`. `kindHooks.entryIndex` is read by `lookup`,
+/// which a record reaches only from `get`, after `protocolHooks.programMethod`
 /// finds `recordMethods.lookup`: both wait for `get`. The other callers of
 /// `lookup` take maps and sets: their own prototypes' methods, set
 /// equality, whose other value implements `ISet`, and `get.maps`, the branch
@@ -1748,18 +1834,22 @@ fn kind_hooks_skip_records() {
         );
     };
     for effect in ["recordMethods.equiv", "protocolHooks.builtin"] {
-        waits_for(effect, "equalPair");
+        waits_for(effect, "equalPairOf");
+        waits_for(effect, "equalPairPath");
     }
-    // Every unit keeping `structuralEqualPair` keeps `equalPair`, but for
-    // the effects waiting for it, which wrap it (`structuralEqualPair.symbols`).
+    // Every unit keeping `structuralEqualPair` is the old path
+    // (`equalPairPath`), but for the effects waiting for it, which wrap it
+    // (`structuralEqualPair.symbols`).
     let structural = unit("structuralEqualPair");
     for requirer in manifest.units.iter().filter(|other| {
         other.requires.contains(&"structuralEqualPair")
             && !manifest.conditions(unit(other.name)).contains(&structural)
     }) {
+        // `slotWrites.objectEquiv` passes it only a runtime class's value
+        // (`slotWrites` tests a kind below 64), never a record.
         assert!(
-            requirer.name == "equalPair" || requirer.requires.contains(&"equalPair"),
-            "`{}` keeps `structuralEqualPair` without `equalPair`",
+            requirer.name == "equalPairPath" || requirer.name == "slotWrites.objectEquiv",
+            "`{}` keeps `structuralEqualPair` without `equalPairPath`",
             requirer.name
         );
     }
@@ -1780,7 +1870,11 @@ fn kind_hooks_skip_records() {
     };
     assert_eq!(
         callers("structuralEqualPair"),
-        ["objectEquiv", "equalPair", "structuralEqualPair"]
+        [
+            "equalPairPath",
+            "structuralEqualPair",
+            "slotWrites.objectEquiv"
+        ]
     );
     assert_eq!(
         callers("lookup"),
@@ -1788,23 +1882,22 @@ fn kind_hooks_skip_records() {
             "mapPrototype",
             "setPrototype",
             "lookup",
-            "get",
-            "get.maps",
+            "getPath",
             "makeSet.equiv"
         ]
     );
     for effect in [
         "recordMethods.lookup",
         "protocolHooks.ownMethod",
-        "protocolHooks.publicMethod",
+        "protocolHooks.programMethod",
     ] {
-        waits_for(effect, "get");
+        waits_for(effect, "getOf");
     }
     assert!(
         body("installMethods.ILookupLookupKey")
             .contains("methodKeys[30] = methodKey(\"ILookup/-lookup\");")
     );
-    assert!(body("get").contains("protocolHooks.publicMethod?.(value, methodKeys[30]"));
+    assert!(body("getOf").contains("protocolHooks.programMethod?.(value, methodKeys[30]"));
 }
 
 /// `PROTOCOL_ROOTS` are exactly the core protocols that conditional effects
@@ -1822,7 +1915,12 @@ fn protocol_roots_are_the_protocols_effects_wait_for() {
         let Some(effect) = effect_unit.effect.as_ref().filter(|e| !e.when.is_empty()) else {
             continue;
         };
-        for &protocol in effect.targets.iter().filter(|t| protocols.contains(t)) {
+        for &protocol in effect
+            .targets
+            .iter()
+            .chain(&effect.when)
+            .filter(|t| protocols.contains(t))
+        {
             targeted.push(protocol);
             let marker = format!("[\"{protocol}\", 0, null]");
             for installer in &manifest.units {
@@ -1835,8 +1933,10 @@ fn protocol_roots_are_the_protocols_effects_wait_for() {
                     _ => installer.declares.clone(),
                 };
                 assert!(
-                    owners.iter().any(|owner| effect.targets.contains(owner)),
-                    "`{}` implements `{protocol}`, so `{}` targets one of {owners:?}",
+                    owners
+                        .iter()
+                        .any(|owner| effect.targets.contains(owner) || effect.when.contains(owner)),
+                    "`{}` implements `{protocol}`, so `{}` targets or waits on one of {owners:?}",
                     installer.name,
                     manifest.units[index].name
                 );
@@ -1846,10 +1946,14 @@ fn protocol_roots_are_the_protocols_effects_wait_for() {
     targeted.sort_unstable();
     targeted.dedup();
     assert_eq!(targeted, PROTOCOL_ROOTS);
-    let record = &ANNOTATED_RUNTIME[manifest.units
-        [manifest.unit_named("recordMethods").unwrap().0]
-        .body_range
-        .clone()];
+    // The record protocols' markers are a unit of their own (light-cljs-1017).
+    let record = ["recordMarkers", "recordMethods"]
+        .map(|name| {
+            &ANNOTATED_RUNTIME[manifest.units[manifest.unit_named(name).unwrap().0]
+                .body_range
+                .clone()]
+        })
+        .concat();
     let unit = |name: &str| manifest.unit_named(name).unwrap();
     let implements = |protocol: &str| {
         record
@@ -1863,9 +1967,9 @@ fn protocol_roots_are_the_protocols_effects_wait_for() {
             continue;
         }
         // `count.seqs` installs the branch of `count` for values implementing
-        // `ISeqable` without `ICounted`; `count.protocol` asks a value's
-        // `ICounted` method first, which `recordMethods.count` gives a record
-        // wherever `count` is kept.
+        // `ISeqable` without `ICounted`; `count` asks a value's `ICounted`
+        // method first (light-cljs-1015; its protocol wrapper before), which
+        // `recordMethods.count` gives a record wherever `count` is kept.
         assert!(implemented);
         let effects: Vec<&str> = manifest
             .units
@@ -1879,13 +1983,16 @@ fn protocol_roots_are_the_protocols_effects_wait_for() {
             .map(|other| other.name)
             .collect();
         assert_eq!(effects, ["count.seqs"]);
-        for effect in ["count.seqs", "count.protocol", "recordMethods.count"] {
+        for effect in ["count.seqs", "recordMethods.count"] {
             assert!(
-                manifest.conditions(unit(effect)).contains(&unit("count")),
-                "`{effect}` waits for `count`"
+                manifest.conditions(unit(effect)).contains(&unit("countOf")),
+                "`{effect}` waits for `countOf`"
             );
         }
-        assert_eq!(manifest.conditions(unit("count.seqs")), [unit("count")]);
+        assert_eq!(
+            manifest.conditions(unit("count.seqs")),
+            [unit("countOf"), unit("countPath")]
+        );
         assert!(implements("ICounted"));
     }
 }
@@ -1970,8 +2077,14 @@ fn conditional_effects_wait_for_a_condition() {
 /// definitions of `mapEntry` and `MapEntryType` (light-cljs-247). The hash
 /// tries' and `Loadable`'s wrappers install hooks instead since
 /// light-cljs-302, so that they go with the values they handle; the seven
-/// protocol wrappers stay (light-cljs-355). A new one moves no unit out of
-/// its binding's chunk.
+/// protocol wrappers stay (light-cljs-355), and the five `slotWrites`
+/// wrappers of the lookups' upstream-shaped paths join them (light-cljs-1066), and
+/// the updates' five (light-cljs-1068) and the seq walk's four (light-cljs-1071),
+/// and the effects kept with `setDeclarationDemand` that put the operations' own paths in front
+/// of sixteen of them (`operationPaths.count` and the others, light-cljs-1078).
+/// `builtin` reads the demand itself, as `keyMethod` does, since
+/// light-cljs-1075 tells a runtime class's slot method from its read.
+/// A new one moves no unit out of its binding's chunk.
 #[test]
 fn units_assigning_a_binding_share_its_unit() {
     let manifest = manifest();
@@ -1987,52 +2100,80 @@ fn units_assigning_a_binding_share_its_unit() {
         [
             "MapEntryType <- MapEntryType.lean",
             "MapEntryType <- MapEntryType.vector",
-            "assoc <- assoc.branches",
-            "conj <- conj.branches",
-            "contains <- contains.own",
-            "count <- count.branches",
-            "count <- count.protocol",
+            "Var <- Var.ctor",
+            "assocOf <- operationPaths.assoc",
+            "assocOf <- slotWrites.assoc",
+            "conjOf <- operationPaths.conj",
+            "conjOf <- slotWrites.conj",
+            "conjOwn <- slotWrites.conjOwn",
+            "containsOf <- operationPaths.contains",
+            "containsOf <- slotWrites.contains",
+            "containsPath <- contains.own",
+            "countOf <- operationPaths.count",
+            "countOf <- slotWrites.count",
             "declarationJournal <- MultiFn.tables",
             "declarationJournal <- declarationTransaction",
             "declarationJournal <- installMethods",
             "declarationJournal <- multiState",
             "demandProtocol <- MultiFn.tables",
+            "demandProtocol <- builtin",
             "demandProtocol <- declarationReceiver",
             "demandProtocol <- demandKey",
             "demandProtocol <- directMethod",
+            "demandProtocol <- extendedMethod",
             "demandProtocol <- keyMarker",
             "demandProtocol <- keyMethod",
             "demandProtocol <- methods",
             "demandProtocol <- preferMethod",
             "demandProtocol <- prefers",
+            "demandProtocol <- protocolHooks.implements",
+            "demandProtocol <- protocolHooks.satisfies",
             "demandProtocol <- protocolMethod",
             "demandProtocol <- protocolPredicate",
-            "demandProtocol <- publicMethod",
             "demandProtocol <- removeMethod",
             "demandProtocol <- resetMulti",
             "demandProtocol <- satisfies",
             "demandProtocol <- setDeclarationDemand",
-            "first <- first.branches",
-            "first <- first.protocol",
+            "disjOf <- operationPaths.disj",
+            "disjOf <- slotWrites.disj",
+            "dissocOf <- operationPaths.dissoc",
+            "dissocOf <- slotWrites.dissoc",
+            "equalPairOf <- slotWrites.equalPair",
+            "filterSeq <- filterSeq.chunked",
+            "filterSeq <- filterSeq.filter",
+            "filterSeq <- filterSeq.unchunked",
+            "firstOf <- operationPaths.first",
+            "firstOf <- slotWrites.first",
             "gensymCounter <- gensym",
-            "get <- get.branches",
-            "get <- get.own",
+            "getOf <- operationPaths.get",
+            "getOf <- slotWrites.get",
+            "getPath <- get.own",
             "globalHierarchy <- getGlobalHierarchy",
-            "identityCounter <- hash",
+            "hashOf <- slotWrites.hash",
+            "identityCounter <- objectHash",
             "lookup <- lookup.sets",
             "lookup <- lookup.transients",
             "lookup <- lookup.tree",
             "macroexpandServices <- expansionService",
             "macroexpandServices <- setMacroexpandServices",
+            "mapConj <- slotWrites.entryNth",
             "mapEntry <- mapEntry.lean",
             "mapEntry <- mapEntry.vector",
-            "next <- next.branches",
-            "next <- next.protocol",
-            "nth <- nth.branches",
-            "nth <- nth.protocol",
+            "nextOf <- operationPaths.next",
+            "nextOf <- slotWrites.next",
+            "nthOf <- operationPaths.nth",
+            "nthOf <- slotWrites.nth",
+            "nthPath <- nth.protocol",
+            "objectEquiv <- slotWrites.objectEquiv",
             "patchDeclaration <- declarationTransaction",
             "patchDeclaration <- extendType",
             "patchDeclaration <- installMethods",
+            "peekOf <- operationPaths.peek",
+            "peekOf <- slotWrites.peek",
+            "popOf <- operationPaths.pop",
+            "popOf <- slotWrites.pop",
+            "recordDissoc <- recordDissoc.direct",
+            "recordDissoc <- recordDissoc.into",
             "recordMethodTable <- recordMethods.assoc",
             "recordMethodTable <- recordMethods.clone",
             "recordMethodTable <- recordMethods.conj",
@@ -2048,11 +2189,17 @@ fn units_assigning_a_binding_share_its_unit() {
             "recordMethodTable <- recordMethods.print",
             "recordMethodTable <- recordMethods.seq",
             "recordMethodTable <- recordMethods.withMeta",
-            "reduce <- reduce.protocol",
-            "rest <- rest.branches",
-            "rest <- rest.protocol",
-            "seq <- seq.branches",
-            "seq <- seq.protocol",
+            "reduceKvOf <- operationPaths.reduceKv",
+            "reduceKvOf <- slotWrites.reduceKv",
+            "reduceOf <- operationPaths.reduce",
+            "reduceOf <- slotWrites.reduce",
+            "reducePath <- reduce.protocol",
+            "restOf <- operationPaths.rest",
+            "restOf <- slotWrites.rest",
+            "seqOf <- operationPaths.seq",
+            "seqOf <- slotWrites.seq",
+            "seqToMap <- seqToMap.direct",
+            "seqToMap <- seqToMap.into",
             "setDeclaration <- declarationTransaction",
             "setDeclaration <- extendType",
             "setDeclaration <- protocol",
@@ -2063,6 +2210,7 @@ fn units_assigning_a_binding_share_its_unit() {
             "tapLimit <- configureHostHooks",
             "tapLimit <- drainTaps",
             "tapLimit <- tapGreater",
+            "treeSetBacking <- treeSetBacking.overrides",
         ]
     );
 }
@@ -2072,7 +2220,7 @@ fn units_assigning_a_binding_share_its_unit() {
 /// (`multi_names` in src/rta.rs), whose `name` differs, so a unit that calls
 /// them must never pass them a multimethod or be reached only through `name`,
 /// `namespace`, `-name` or `-namespace`, which keep the symbol: the ident
-/// predicates, `derive`, `definitionVar`, `makeKeyword.namespaceOf` and
+/// predicates, `derive`, `definitionVar`, `printMap`, `makeKeyword.namespaceOf` and
 /// `cljToJs` call them on keywords and symbols only, `nameProtocol` and
 /// `namespaceProtocol` are `-name` and `-namespace`, and the others are
 /// compile-time or the core table that reflection reads. A new caller fails
@@ -2097,8 +2245,9 @@ fn units_calling_name_or_namespace_are_known() {
             "isQualifiedSymbol",
             "compilerFormBridge",
             "derive",
-            "definitionVar",
+            "definitionVar.meta",
             "compilerMacroVar",
+            "printMap",
             "makeKeyword.namespaceOf",
             "cljToJs",
             "nameProtocol",
@@ -2110,8 +2259,15 @@ fn units_calling_name_or_namespace_are_known() {
 
 #[test]
 fn every_unit_is_reachable_from_the_export_list() {
+    // Or from the flags an `Advanced` program roots where it names an
+    // upstream member or a static of the runtime's types (light-cljs-1077).
     let manifest = manifest();
-    let reachable = manifest.reachable(manifest.export_roots());
+    let flags = UPSTREAM_MEMBERS
+        .iter()
+        .chain(TYPE_STATICS)
+        .map(|&name| light_cljs::runtime_slice::member_unit(name).unwrap())
+        .map(|flag| manifest.unit_of(flag).expect("a member's flag"));
+    let reachable = manifest.reachable(manifest.export_roots().into_iter().chain(flags));
     let unreachable = manifest
         .units
         .iter()
@@ -2155,37 +2311,55 @@ fn names_bindings_and_effect_targets_resolve_to_units() {
         manifest.attached_effects(unit("ListValue")),
         [
             unit("ListValue.type"),
-            unit("seq.branches"),
-            unit("seq.cells"),
-            unit("first.branches"),
-            unit("first.cells"),
-            unit("rest.branches"),
-            unit("rest.cells"),
-            unit("next.branches"),
-            unit("next.cells"),
-            unit("count.branches"),
             unit("count.seqs"),
-            unit("count.cells"),
+            unit("ListValue.firstSlot"),
+            unit("ListValue.restSlot"),
+            unit("ListValue.nextSlot"),
+            unit("ListValue.seqSlot"),
+            unit("ListValue.countSlot"),
+            unit("ListValue.peekSlot"),
+            unit("ListValue.conjSlot"),
+            unit("ListValue.popSlot"),
             unit("cons.equiv"),
             unit("cons.compared"),
             unit("makeVector.hash"),
+            unit("ListValue.equivSlot"),
+            unit("ListValue.hashSlot"),
+            unit("ListValue.masks"),
+            unit("ListValue.metaSlot"),
             unit("printsMeta.print"),
             unit("cons.print"),
             unit("printSequential.seq"),
             unit("str.collections"),
             unit("ListValue.fields"),
+            unit("ListValue.metaField"),
             unit("ListValue.members"),
             unit("ListValue.statics")
         ]
     );
     let list = manifest.reachable([unit("ListValue")]);
     assert!(list[unit("ListValue.members").0] && !list[unit("Eduction.members").0]);
-    // A type's upstream fields wait for a program that names one, or assigns
-    // `meta` through `reset-meta!`.
-    assert!(!list[unit("ListValue.fields").0]);
-    for condition in ["upstreamMembers", "resetMeta"] {
+    // A type's upstream fields wait for a program that names one, each its
+    // own flag; `meta` also for one that assigns it through `reset-meta!`
+    // (light-cljs-1077).
+    assert!(!list[unit("ListValue.fields").0] && !list[unit("ListValue.metaField").0]);
+    for (condition, fields, meta) in [
+        ("member_first", true, false),
+        ("member___hash", true, false),
+        ("member_meta", false, true),
+        ("resetMeta", false, true),
+        ("member_cnt", false, false),
+    ] {
         let kept = manifest.reachable([unit("ListValue"), unit(condition)]);
-        assert!(kept[unit("ListValue.fields").0] && !kept[unit("Cons.fields").0]);
+        assert_eq!(
+            (
+                kept[unit("ListValue.fields").0],
+                kept[unit("ListValue.metaField").0]
+            ),
+            (fields, meta),
+            "{condition}"
+        );
+        assert!(!kept[unit("Cons.fields").0] && !kept[unit("Cons.metaField").0]);
     }
     // Installs travel with a binding whose value escapes: a value root or a
     // kept unit that requires it. A root the program only calls keeps none.
@@ -2206,7 +2380,7 @@ fn names_bindings_and_effect_targets_resolve_to_units() {
         (unit("uncheckedAdd"), RootUse::Call),
     ]);
     assert_eq!(escaped[unit("add.variadic").0], Some(1));
-    assert!(!manifest.reachable([unit("keywords")])[unit("add.variadic").0]);
+    assert!(!manifest.reachable([unit("keywordOf")])[unit("add.variadic").0]);
     // The core hub reaches every operation; its cells reach none of the hub.
     let core = manifest.reachable([unit("core")]);
     for kept in ["reader", "coreCells", "core.seal", "namespaces.cljsUser"] {
@@ -2263,23 +2437,33 @@ fn print_runtime_unit_sizes() {
     }
 }
 
-/// `Advanced` output brands the instances of a type's own constructor only
-/// where its slice keeps a unit that reads a brand (light-cljs-262), so the
-/// list of those units is every unit that requires `TypeBrand` except
-/// `makeType`, which writes the brand of its own instances.
+/// No type the emitter writes brands its instances since light-cljs-1037:
+/// a program's types, records and `reify` values are told by their
+/// prototypes' keyed kinds (`decorateType`), so `TypeBrand`, `ClassBrand`
+/// and `defineClass` are compile-time units that only each other require,
+/// and no release or dev output keeps them (docs/value-layout.md, section 4).
 #[test]
-fn brand_readers_are_the_units_that_require_type_brand() {
-    let readers = manifest()
+fn type_brands_are_compile_time_units_no_other_unit_requires() {
+    let manifest = manifest();
+    for name in ["TypeBrand", "ClassBrand", "ClassBrand.types", "defineClass"] {
+        let unit = &manifest.units[manifest.unit_named(name).expect("brand unit").0];
+        assert!(unit.compile_time, "`{name}` is a compile-time unit");
+    }
+    let readers = manifest
         .units
         .iter()
-        .filter(|unit| unit.name != "makeType" && unit.requires.contains(&"TypeBrand"))
+        .filter(|unit| {
+            unit.requires
+                .iter()
+                .any(|name| ["TypeBrand", "ClassBrand"].contains(name))
+        })
         .map(|unit| unit.name)
         .collect::<Vec<_>>();
-    assert_eq!(readers, light_cljs::runtime_slice::BRAND_READERS);
+    assert_eq!(readers, ["ClassBrand.types", "defineClass"]);
 }
 
 /// The generic operations pass the protocol lookups (`ownMethod`,
-/// `publicMethod`, `builtin`, `ownProtocol` and the `satisfies` hooks) a key
+/// `extendedMethod`, `builtin`, `ownProtocol` and the `satisfies` hooks) a key
 /// resolved where the runtime loads, read by number (`methodKeys[30]`), never
 /// a key's text, which the lookups sliced and looked up in maps on every call
 /// wherever `installMethods` is kept (light-cljs-358). Every number read has
@@ -2305,7 +2489,7 @@ fn protocol_lookups_take_keys_resolved_at_load() {
     for unit in 0..manifest.units.len() {
         let text = body(unit);
         for lookup in [
-            "protocolHooks.publicMethod?.(",
+            "protocolHooks.programMethod?.(",
             "protocolHooks.builtin?.(",
             "protocolHooks.satisfies?.(",
             "protocolHooks.implements?.(",
@@ -2343,8 +2527,8 @@ fn protocol_lookups_take_keys_resolved_at_load() {
         "ownMethod",
         "ownProtocol",
         "builtin",
-        "publicMethod",
-        "publicDeclared",
+        "extendedMethod",
+        "extendedDeclared",
         "externalMethod",
     ] {
         let text = body(manifest.unit_of(lookup).unwrap().0);
@@ -2360,47 +2544,48 @@ fn protocol_lookups_take_keys_resolved_at_load() {
     }
 }
 
-/// The export wrapper (`return sharedProfileBoot(Object.freeze({...}));`
-/// in the shared-heap profile) is a runtime binding the manifest
-/// validates, an export root, and kept by a slice that keeps its unit; the
-/// V8 profile has none.
+/// `installMethods.apply` invokes `typeHooks.applyTo` rather than requiring
+/// `fnApplyTo` directly so programs with `installMethods` + `apply` and no
+/// variadic methods do not pull `fnApplyTo` in. Compiled variadic methods
+/// always root `fnApplyTo`, which activates `fnApplyTo.install` whenever
+/// `installMethods.apply` is selected (light-cljs-1236).
 #[test]
-fn export_wrapper_is_validated_and_preserved() {
-    assert_eq!(manifest().exports.wrapper, None);
-    let shared = RuntimeManifest::parse(SHARED_ANNOTATED_RUNTIME).unwrap();
-    assert_eq!(shared.exports.wrapper, Some("sharedProfileBoot"));
-    let boot = shared.unit_named("sharedProfileBoot").unwrap();
-    assert!(shared.export_roots().contains(&boot));
-    // A full slice round-trips, boot call included.
-    let kept = vec![true; shared.units.len()];
-    assert_eq!(
-        shared.sliced_text(&kept, &shared.exports.names),
-        shared.runtime_text()
-    );
-    assert!(shared.runtime_text().ends_with("}));\n})()\n"));
-    // A slice without the wrapper's unit returns the exports unwrapped.
-    let mut without = kept.clone();
-    without[boot.0] = false;
+fn install_methods_apply_relies_on_fn_apply_to_install() {
+    let manifest = manifest();
+    let unit = |name: &str| {
+        UnitId(
+            manifest
+                .units
+                .iter()
+                .position(|u| u.name == name)
+                .unwrap_or_else(|| panic!("unit `{name}`")),
+        )
+    };
+    let install_apply = unit("installMethods.apply");
+    let fn_apply_to = unit("fnApplyTo");
+    let fn_apply_to_install = unit("fnApplyTo.install");
+    let body = &ANNOTATED_RUNTIME[manifest.units[install_apply.0].body_range.clone()];
     assert!(
-        shared
-            .sliced_text(&without, &[])
-            .ends_with("  return Object.freeze({});\n})()\n")
+        reads_hook(body, "typeHooks.applyTo"),
+        "`installMethods.apply` should dispatch through `typeHooks.applyTo`"
     );
-    // A wrapper no unit declares fails validation.
-    let missing = SHARED_ANNOTATED_RUNTIME.replace(
-        "return sharedProfileBoot(Object.freeze({",
-        "return missingBoot(Object.freeze({",
+    assert!(
+        !manifest.dependencies(install_apply).contains(&fn_apply_to),
+        "`installMethods.apply` must not require `fnApplyTo` directly"
     );
-    assert_ne!(missing, SHARED_ANNOTATED_RUNTIME);
-    let errors = RuntimeManifest::parse(&missing)
-        .unwrap()
-        .validate_allowing(ENGINE_INTRINSICS)
-        .unwrap_err();
-    assert_eq!(
-        errors
-            .iter()
-            .map(|error| error.message.as_str())
-            .collect::<Vec<_>>(),
-        ["returns the exports through `missingBoot`, which no unit declares"]
+    assert!(
+        manifest
+            .conditions(fn_apply_to_install)
+            .contains(&install_apply),
+        "`fnApplyTo.install` must wait on `installMethods.apply`"
     );
+
+    let with_variadic = manifest.reachable([unit("installMethods"), unit("apply"), fn_apply_to]);
+    assert!(with_variadic[install_apply.0]);
+    assert!(with_variadic[fn_apply_to_install.0]);
+
+    let fixed_only = manifest.reachable([unit("installMethods"), unit("apply")]);
+    assert!(fixed_only[install_apply.0]);
+    assert!(!fixed_only[fn_apply_to.0]);
+    assert!(!fixed_only[fn_apply_to_install.0]);
 }

@@ -1,0 +1,12 @@
+{
+  "name": "light-cljs-react-example",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "react": "18.2.0",
+    "react-dom": "18.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

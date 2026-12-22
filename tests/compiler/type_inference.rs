@@ -64,17 +64,19 @@ fn every_level(source: &str, expected: &str) -> String {
     }
     let advanced =
         prepare_application(&program, readable_options(OptimizationLevel::Advanced)).emit_js();
-    program_text(&advanced).to_owned()
+    program_text(&advanced)
 }
 
 /// The program part of `Advanced` output: what follows the runtime slice.
 /// Runtime units are indented, so the slice ends at its first unindented
 /// closing line.
-fn program_text(js: &str) -> &str {
+/// Keyed names are written with the placeholder (the key normalised).
+fn program_text(js: &str) -> String {
+    let js = light_cljs::runtime_key::unkeyed(js);
     match js.find("  const [") {
         Some(start) => {
             let end = start + js[start..].find("\n})();\n").expect("the slice ends");
-            &js[end..]
+            js[end..].to_owned()
         }
         None => js,
     }
@@ -248,10 +250,10 @@ fn truth_tests_drop_truth_when_javascript_truthiness_agrees() {
         "[:lt :ge :ge :none :none :some :none :kw :not :counted :counted :text :text [:truthy :truthy :truthy :truthy :falsy :falsy :falsy :truthy :truthy :truthy :truthy :truthy :truthy]]",
     );
     assert!(js.contains("if ((l"), "{js}");
-    for test in ["rt$seq(l", "rt$keywordCore(l"] {
+    for test in ["rt$seqSite(l", "rt$keywordCore(l"] {
         assert!(js.contains(&format!("if ({test}")), "{test}: {js}");
     }
-    for kept in ["truth(rt$count(l", "truth(rt$str(l", "truth(l"] {
+    for kept in ["truth(rt$countSite(l", "truth(rt$strOne(l", "truth(l"] {
         assert!(js.contains(kept), "{kept}: {js}");
     }
     // A program that tests only booleans declares no `truth`.
@@ -292,6 +294,28 @@ fn and_or_become_short_circuits_when_the_first_operand_tests_as_it_is() {
          (defn g [x] (and true (aget (js-arguments) 0)))
          (pr-str [(f 5) (g 6)])",
         "[[nil] 6]",
+    );
+    // An operand whose tail recurs to an enclosing loop stays a statement
+    // (reagent.ratom's arr-eq panicked the emitter at advanced).
+    every_level(
+        "(defn same [x y]
+           (let [n (alength x)]
+             (and (== n (alength y))
+                  (loop [i 0]
+                    (or (== i n)
+                        (if (identical? (aget x i) (aget y i)) (recur (inc i)) false))))))
+         (pr-str [(same #js [1 2] #js [1 2]) (same #js [1 2] #js [1 3]) (same #js [] #js [1])])",
+        "[true false false]",
+    );
+    // An `or` or `and` directly in a loop's tail whose other operand recurs
+    // stays a statement too: `recur` has no value form to sit in `||` or `&&`.
+    every_level(
+        "(defn all-ones? [xs n]
+           (loop [i 0] (or (== i n) (if (== 1 (aget xs i)) (recur (inc i)) false))))
+         (defn count-up [n]
+           (loop [i 0] (and (< i n) (if (< i 3) (recur (inc i)) i))))
+         (pr-str [(all-ones? #js [1 1] 2) (all-ones? #js [1 0] 2) (count-up 5) (count-up 2)])",
+        "[true false 3 false]",
     );
 }
 
@@ -344,6 +368,152 @@ fn arithmetic_comparisons_and_predicates_are_operators_for_every_operand() {
     for call in ["rt$add(", "rt$less(", "rt$inc(", "rt$isNil("] {
         assert!(!js.contains(call), "{call}: {js}");
     }
+}
+
+#[test]
+fn bit_operations_are_operators_for_every_operand() {
+    // light-cljs-1020: each bit operation is the JavaScript operator its
+    // runtime definition uses, as upstream's macros emit, so a lowered call
+    // (left) agrees with the runtime's (`apply`, right) on every operand,
+    // BigInts that throw when mixed and objects with `valueOf` included.
+    let source = r#"
+      (def values [nil true false 0 -0.0 1 1.5 -2 3 31 32 33 -1 4294967295 2147483648 js/NaN
+                   js/Infinity "" "7" "a" :k [1] {} #js [5] #js {"valueOf" (fn [] 6)}
+                   (js/BigInt 3)])
+      (defn run [f] (try [:ok (f)] (catch :default e [:throws (.-message e)])))
+      (defn same? [f g]
+        (let [[a x] (run f) [b y] (run g)]
+          (and (= a b) (if (= a :ok) (js/Object.is x y) (= x y)))))
+      (defn unary [a] [(same? #(bit-not a) #(apply bit-not [a]))])
+      (defn binary [x y]
+        ;; Locals that nothing assigns, unlike parameters, may follow a
+        ;; coercion in a wider chain.
+        (let [a x b y]
+        [(same? #(bit-and a b) #(apply bit-and [a b])) (same? #(bit-or a b) #(apply bit-or [a b]))
+         (same? #(bit-xor a b) #(apply bit-xor [a b]))
+         (same? #(bit-and-not a b) #(apply bit-and-not [a b]))
+         (same? #(bit-and a b a) #(apply bit-and [a b a]))
+         (same? #(bit-or b a 9) #(apply bit-or [b a 9]))
+         (same? #(bit-xor a b a b) #(apply bit-xor [a b a b]))
+         (same? #(bit-and-not a b 1) #(apply bit-and-not [a b 1]))
+         (same? #(bit-shift-left a b) #(apply bit-shift-left [a b]))
+         (same? #(bit-shift-right a b) #(apply bit-shift-right [a b]))
+         (same? #(unsigned-bit-shift-right a b) #(apply unsigned-bit-shift-right [a b]))
+         (same? #(bit-shift-right-zero-fill a b) #(apply bit-shift-right-zero-fill [a b]))
+         (same? #(bit-clear a b) #(apply bit-clear [a b])) (same? #(bit-flip a b) #(apply bit-flip [a b]))
+         (same? #(bit-set a b) #(apply bit-set [a b])) (same? #(bit-test a b) #(apply bit-test [a b]))]))
+      (pr-str [(vec (keep-indexed (fn [i a] (when-not (every? true? (unary a)) [i (unary a)]))
+                                  values))
+               (vec (for [a values b values :when (not (every? true? (binary a b)))]
+                      [a b (binary a b)]))
+               (reduce bit-and [7 6 5]) (reduce bit-or 0 [1 2 4]) (map bit-not [0 -1])])"#;
+    let js = every_level(source, "[[] [] 4 7 (-1 0)]");
+    for operator in [
+        " & ",
+        " | ",
+        " ^ ",
+        " & ~",
+        "(~",
+        " << ",
+        " >> ",
+        " >>> ",
+        " & ~(1 << ",
+        " ^ (1 << ",
+        " | (1 << ",
+        ")) !== 0)",
+    ] {
+        assert!(js.contains(operator), "{operator}: {js}");
+    }
+    // Higher-order uses keep the runtime's functions.
+    for value in ["rt$bitAnd", "rt$bitOr", "rt$bitNot"] {
+        assert!(js.contains(value), "{value}: {js}");
+    }
+    for call in [
+        "rt$bitAnd(",
+        "rt$bitOr(",
+        "rt$bitXor(",
+        "rt$bitAndNot(",
+        "rt$bitNot(",
+        "rt$bitShiftLeft(",
+        "rt$bitShiftRight(",
+        "rt$unsignedBitShiftRight(",
+        "rt$bitShiftRightZeroFill(",
+        "rt$bitClear(",
+        "rt$bitFlip(",
+        "rt$bitSet(",
+        "rt$bitTest(",
+    ] {
+        assert!(!js.contains(call), "{call}: {js}");
+    }
+}
+
+#[test]
+fn bit_operation_chains_keep_the_runtime_evaluation_order() {
+    // The runtime reads every operand before it coerces any. A chain whose
+    // later operands run code, or read a parameter or a local that a `js*`
+    // hole may assign (here from an earlier operand's `valueOf`), keeps the
+    // call; one whose later operands are literals is the operators.
+    let js = every_level(
+        r#"(def log (atom []))
+           (defn f [x] (swap! log conj x) x)
+           (defn noisy [n] #js {"valueOf" (fn [] (swap! log conj [:value n]) n)})
+           (defn chains [a b]
+             [(bit-and a b 6) (bit-or (f a) (f b) (f 8)) (bit-xor (noisy 1) (noisy 2) (f 4))
+              (bit-and-not a (f b))])
+           (defn assigned-parameter [c]
+             (let [a (js* "({valueOf(){~{} = 8; return 1;}})" c)] (bit-or a 2 c)))
+           (defn assigned-local [n]
+             (let [c (inc n) a (js* "({valueOf(){~{} = 8; return 1;}})" c)] (bit-xor a 2 c)))
+           (pr-str [(chains 15 3) @log (assigned-parameter 4) (assigned-local 3)])"#,
+        "[[2 15 7 12] [15 3 8 4 [:value 1] [:value 2] 3] 7 7]",
+    );
+    assert!(js.contains(" & 6)"), "{js}");
+    assert!(js.contains(" & ~"), "{js}");
+    for call in ["rt$bitOr(", "rt$bitXor("] {
+        assert!(js.contains(call), "{call}: {js}");
+    }
+}
+
+#[test]
+fn array_calls_are_array_literals() {
+    // light-cljs-1021: the runtime's `array` is `(...args) => args`, a fresh
+    // array of the evaluated arguments in order, which is what upstream's
+    // macro writes as a literal. A lowered call (left) agrees with the
+    // runtime's (`apply`, right), makes a fresh array each time it runs, and
+    // evaluates its arguments in order, in value and statement position.
+    let js = every_level(
+        r#"(def log (atom []))
+           (defn f [x] (swap! log conj x) x)
+           (defn pair [a b] (array a b))
+           (defn effect [x] (array (f x)) nil)
+           (defn same? [x y]
+             (and (array? x) (array? y) (= (.-length x) (.-length y)) (= (vec x) (vec y))
+                  (identical? (js/Object.getPrototypeOf x) (js/Object.getPrototypeOf y))))
+           (let [one (pair 1 2) two (pair 1 2) made (mapv (fn [_] (array)) (range 2))
+                 ordered (array (f 1) (do (f 2) (f 3)) (array (f 4)) (effect 5))]
+             (aset one 0 9)
+             (pr-str [(identical? one two) (vec one) (vec two)
+                      (identical? (first made) (second made)) (.-length (first made))
+                      (vec (array 7 8 9))
+                      (same? (array) (apply array []))
+                      (same? (array nil js/undefined) (apply array [nil js/undefined]))
+                      (same? (array 1 :a "s" [2]) (apply array [1 :a "s" [2]]))
+                      (same? (array 1 2) #js [1 2])
+                      (update (vec ordered) 2 vec) @log
+                      (mapv vec (map array [1 2])) (vec (apply array 1 [2 3]))]))"#,
+        "[false [9 2] [1 2] false 0 [7 8 9] true true true true \
+         [1 3 [4] nil] [1 2 3 4 5] [[1] [2]] [1 2 3]]",
+    );
+    assert!(js.contains("[7, 8, 9]"), "{js}");
+    assert!(!js.contains("rt$array("), "{js}");
+    // Higher-order uses keep the runtime's function.
+    assert!(js.contains("rt$array"), "{js}");
+    // A program that replaces `array` keeps the call.
+    let js = every_level(
+        "(set! cljs.core/array (fn [& xs] (count xs))) (pr-str (array 1 2 3))",
+        "3",
+    );
+    assert!(!js.contains("[1, 2, 3]"), "{js}");
 }
 
 #[test]
@@ -403,7 +573,7 @@ fn equality_lowers_to_identity_for_primitives_and_spelling_for_keyword_literals(
         "(\"a\" !== l",
         // An operand that cannot be read twice is tested by its spelling only;
         // `(:type m)` is a `get` (light-cljs-370).
-        "(rt$keywordFqn(rt$get(l",
+        "(rt$keywordFqn(rt$getSite(l",
     ] {
         assert!(js.contains(lowered), "{lowered}: {js}");
     }
@@ -431,6 +601,104 @@ fn equality_lowers_to_identity_for_primitives_and_spelling_for_keyword_literals(
 }
 
 #[test]
+fn equality_with_a_keyword_constant_calls_a_program_equiv_at_every_level() {
+    // light-cljs-1061: `(= k :a)` and `(= :a k)` call the `-equiv` method a
+    // program gave the operand `=` dispatches on, at every level, as
+    // upstream's `=` does after its identity test: shadow-cljs 3.5.3's
+    // release builds of these programs print the same answers, but for the
+    // sets' searches (below). `extend-type` of `IEquiv` on `Keyword` and
+    // `specify!` keep core protocols from being intact, which keeps
+    // `Advanced`'s lowering off. A method written by name, with `set!` or in
+    // raw text, did not: `Advanced` compared by identity and spelling, which
+    // read no method, and folded `=` of two constants. A program without
+    // such a method keeps the lowering.
+    let locals = r#"x (js/String "x") k (keyword x "a") j (keyword (js/String "a"))"#;
+    let tests = "(= k :a) (= :a k) (not= k :a) (not= :a k) (= j :a) (= :a j) (= k :b) (= :b k) \
+                 (if (= k :a) :then :else)";
+    let js = every_level(
+        &format!("(let [{locals}] (pr-str [{tests}]))"),
+        "[false false true true true true false false :else]",
+    );
+    assert!(js.contains(" || rt$keywordFqn(l"), "{js}");
+    assert!(
+        !js.contains("rt$equal(") && !js.contains("rt$notEqual("),
+        "{js}"
+    );
+    // Keywords equal by name, whatever their namespaces.
+    let js = every_level(
+        &format!(
+            "(extend-type Keyword IEquiv (-equiv [this other] (and (keyword? other) (= (name this) (name other)))))
+             (let [{locals}] (pr-str [{tests} (= :x/a :a)]))"
+        ),
+        "[true true false false true true false false :then true]",
+    );
+    assert!(!js.contains(" || rt$keywordFqn(l"), "{js}");
+    // `k`'s own method answers every keyword, so `=` is true where `k` is
+    // first and compares spellings where the constant is. Each way of
+    // writing the member that `ProgramFacts` recognises: a property, a `js/`
+    // path, a raw text's spelling and a raw text's hole, and `binding` of a
+    // `js/` path.
+    let own = "(fn [this other] (keyword? other))";
+    let by_name = "[true false false true true true true false :then]";
+    let global = "(set! (.-kw1061 js/globalThis) k)";
+    let path = "js/globalThis.kw1061.cljs$core$IEquiv$_equiv$arity$2";
+    for (give, body) in [
+        (
+            "(specify! k IEquiv (-equiv [this other] (keyword? other)))".to_owned(),
+            format!("[{tests}]"),
+        ),
+        (
+            format!("(set! (.-cljs$core$IEquiv$_equiv$arity$2 k) {own})"),
+            format!("[{tests}]"),
+        ),
+        (
+            format!("{global} (set! {path} {own})"),
+            format!("[{tests}]"),
+        ),
+        (
+            format!("(js* \"~{{}}.cljs$core$IEquiv$_equiv$arity$2$LKEY = ~{{}}\" k {own})"),
+            format!("[{tests}]"),
+        ),
+        (
+            format!("(js* \"~{{}} = ~{{}}\" (.-cljs$core$IEquiv$_equiv$arity$2 k) {own})"),
+            format!("[{tests}]"),
+        ),
+        (
+            global.to_owned(),
+            format!("(binding [{path} {own}] [{tests}])"),
+        ),
+    ] {
+        let js = every_level(&format!("(let [{locals}] {give} (pr-str {body}))"), by_name);
+        assert!(!js.contains(" || rt$keywordFqn(l"), "{give}: {js}");
+    }
+    // A method written by name on a keyword constant and on a host object,
+    // which a primitive or keyword operand second compared by identity. An
+    // array set's search calls a keyword's method too, as `get` of an array
+    // map does since light-cljs-1040, where upstream's compares spellings
+    // (`array-index-of-keyword?`: nil, false, nil); keyword `case` compares
+    // spellings at every level, as upstream's does.
+    let js = every_level(
+        r#"(let [x (js/String "x") q (keyword x "q") o (js-obj) k (keyword x "a") m {:a 1}]
+             (set! (.-cljs$core$IEquiv$_equiv$arity$2 :c) (fn [this other] true))
+             (set! (.-cljs$core$IEquiv$_equiv$arity$2 o) (fn [this other] true))
+             (set! (.-cljs$core$IEquiv$_equiv$arity$2 k) (fn [this other] (keyword? other)))
+             (set! (.-cljs$core$IEquiv$_equiv$arity$2 m) (fn [this other] true))
+             (pr-str [(= :c q) (= q :c) (= :c 1) (not= :c :d) (= :c (keyword x "z"))
+                      (= o :a) (= o "s") (= o 1) (not= o :a) (= o nil) (= o true)
+                      (#{:a :b} k) (contains? #{:a :b} k) (case k :a 1 2) (= k :a :a) (= m :z)]))"#,
+        "[true false true false true true true true false true true :b true 2 true true]",
+    );
+    assert!(js.contains("rt$equal("), "{js}");
+    // On a runtime class's prototype: `=` of a map constant does not fold.
+    let js = every_level(
+        r#"(set! (.-cljs$core$IEquiv$_equiv$arity$2 (.-prototype (type {:a 1}))) (fn [this other] true))
+           (let [m {:a (js/parseInt "1")}] (pr-str [(= m :z) (= {:b 2} :z)]))"#,
+        "[true true]",
+    );
+    assert_eq!(js.matches("rt$equal(").count(), 2, "{js}");
+}
+
+#[test]
 fn count_reads_the_length_of_strings_arrays_and_flat_vectors() {
     let js = every_level(
         r#"(defn size [x] (if (string? x) (count x) -1))
@@ -440,11 +708,11 @@ fn count_reads_the_length_of_strings_arrays_and_flat_vectors() {
                     (count (first {:a 1})) (count (subvec [1 2 3] 1)) (count nil)])"#,
         "[2 3 3 0 2 0 3 [0 3 -1 -1 -1] 2 2 2 0]",
     );
-    for lowered in [").length", "rt$vectors.get("] {
+    for lowered in [").length", "rt$vectorStore("] {
         assert!(js.contains(lowered), "{lowered}: {js}");
     }
-    // Map entries, subvectors and nil keep the runtime's `count`.
-    assert!(js.contains("rt$count("), "{js}");
+    // Map entries, subvectors and nil keep the runtime's `count`, through its call-site entry.
+    assert!(js.contains("rt$countSite("), "{js}");
     // An extension of `ICounted` to strings turns it off.
     let js = every_level(
         r#"(extend-type string ICounted (-count [_] 42))
@@ -467,10 +735,129 @@ fn nth_on_flat_vectors_uses_the_direct_index_path() {
                       (nth (subvec v 1) 0) (nth #js [1 2] -0.5)]))"#,
         r#"[10 30 20 :nf :nf :nf 10 "Index out of bounds" "Index out of bounds" "Index argument to nth must be a number" "Index argument to nth must be a number" 30 2 1 "Index out of bounds" 20 1]"#,
     );
-    assert!(js.contains("rt$vectorNth(rt$vectors.get(l"), "{js}");
+    assert!(js.contains("rt$vectorNth(rt$vectorStore(l"), "{js}");
     assert!(js.contains(", rt$missing)"), "{js}");
-    // A string index, map entries, subvectors and arrays keep `nth`.
-    assert!(js.contains("rt$nth("), "{js}");
+    // A string index, map entries, subvectors and arrays keep `nth`, through its call-site entry.
+    assert!(js.contains("rt$nthSite("), "{js}");
+}
+
+/// At `Advanced` the slot-first core operations call their call-site entries
+/// (light-cljs-1016), which call a value's keyed slot and take the operation
+/// for every other value: each operation answers as at every other level for
+/// nil, strings, arrays, host objects, the runtime's collections, seqs and
+/// transients, records, a program type and `reify`, errors included.
+/// `(:k m)` is one call, of `getSite`. (A value made by reflection from a
+/// vector's prototype is left out: on master its `count` already overflows
+/// the stack at `Advanced` alone, with or without the entries.)
+#[test]
+fn core_operations_call_their_site_entries() {
+    let source = r#"
+      (defrecord R [a])
+      (deftype C [] ICounted (-count [_] 7) ILookup (-lookup [_ k] [:l k]) (-lookup [_ k nf] [:l k nf]))
+      (defn safe [f] (try (f) (catch :default e (str "threw: " (.-message e)))))
+      (defn reads [x]
+        (mapv safe [#(count x) #(get x :a) #(get x 0 :nf) #(:a x) #(:a x :d) #(first x)
+                    #(rest x) #(next x) #(seq x) #(nth x 0) #(nth x 9 :nf) #(nth x "0") #(peek x)
+                    #(contains? x :a)]))
+      (defn writes [x] (mapv safe [#(conj x :c) #(assoc x 0 :z) #(dissoc x :a)]))
+      (do
+        (pr-str (mapv (juxt reads writes)
+                      [nil [1 2] {:a 1} "ab" (array 1 2) (js-obj "a" 1) (->R 1) (C.)
+                       (reify ILookup (-lookup [_ k] [:r k]) (-lookup [_ k nf] [:r k nf]))
+                       '(1 2) () (lazy-seq [1]) (range 3) #{:a} (first {:a 1}) (subvec [1 2 3] 1)
+                       (sorted-map :a 1) (sorted-set 1) (transient [1])])))"#;
+    let program = program(source);
+    let expected = execute(&format!(
+        "console.log({});",
+        prepare_application(&program, options(OptimizationLevel::None)).emit_js()
+    ));
+    let js = every_level(source, expected.trim_end());
+    for call in [
+        "rt$countSite(",
+        "rt$getSite(",
+        "rt$getSite3(",
+        "rt$nthSite(",
+        "rt$nthSite3(",
+        "rt$firstSite(",
+        "rt$restSite(",
+        "rt$nextSite(",
+        "rt$seqSite(",
+        "rt$peekSite(",
+        "rt$containsSite(",
+        "rt$conjSite(",
+        "rt$assocSite(",
+        "rt$dissocSite(",
+    ] {
+        assert!(js.contains(call), "{call}: {js}");
+    }
+    // `(:a x)` is one call, of the lookup's entry.
+    assert!(
+        js.contains("return __light0_rt$getSite(__light0_l14, __light0_k1);"),
+        "{js}"
+    );
+    // `R`'s own `-lookup` kit delegates extmap lookups to `rt$get` (light-cljs-1082);
+    // no user-level operation falls back to `rt$get`.
+    let without_record_extmap_get = js.replace("rt$get(this[\"__extmap\"]", "");
+    for call in ["rt$count(", "rt$get(", "rt$nth(", "rt$first(", "rt$seq("] {
+        assert!(!without_record_extmap_get.contains(call), "{call}: {js}");
+    }
+    // A program that can give a host object a core protocol slot keeps the
+    // operations' own calls, which read a value's keyed kind first:
+    // `specify!`, and a member written by name, which the operations ignore
+    // on a host object.
+    for source in [
+        r#"(defn size [x] (count x))
+           (pr-str [(size [1 2]) (size (specify! (js-obj) ICounted (-count [_] 5)))])"#,
+        r#"(defn size [x] (get x "k"))
+           (let [o (js-obj)]
+             (set! (.-cljs$core$ILookup$_lookup$arity$2 o) (fn [_ k] 7))
+             (pr-str [(size {"k" 5}) (size o)]))"#,
+        // The member as a component of a `js/` path, and in a raw text's
+        // hole (the Sol review of light-cljs-1016).
+        r#"(defn size [x] (get x "k"))
+           (set! js/globalThis.reviewHost (js-obj))
+           (set! js/globalThis.reviewHost.cljs$core$ILookup$_lookup$arity$2 (fn [_ k] 7))
+           (pr-str [(size {"k" 5}) (size js/globalThis.reviewHost)])"#,
+        r#"(defn size [x] (get x "k"))
+           (let [o (js-obj)]
+             (js* "~{} = ~{}" (.-cljs$core$ILookup$_lookup$arity$2 o) (fn [_ k] 7))
+             (pr-str [(size {"k" 5}) (size o)]))"#,
+    ] {
+        let (expected, call) = if source.contains("specify!") {
+            ("[2 5]", "rt$count(")
+        } else {
+            ("[5 nil]", "rt$get(")
+        };
+        let js = every_level(source, expected);
+        assert!(js.contains(call) && !js.contains("Site("), "{js}");
+    }
+    // `deref` uses `derefSite` when core slots are runtime-only (even when
+    // program protocols are extended), and falls back to `deref` when `IDeref`
+    // is extended or written by name.
+    let deref_js = every_level(
+        r#"(defprotocol P (-p [this]))
+           (deftype Box [v] IDeref (-deref [_] v) P (-p [_] v))
+           (extend-type Atom P (-p [this] @this))
+           (defn read-v [x] @x)
+           (pr-str [(read-v (atom 1)) (read-v (atom nil)) (read-v (Box. 2))
+                    (read-v (volatile! 3)) (read-v (delay 4)) (read-v (reduced 5))
+                    (try (read-v (js/Object.create (.-prototype Atom))) (catch :default _ :err))])"#,
+        "[1 nil 2 3 4 5 :err]",
+    );
+    assert!(
+        deref_js.contains("rt$derefSite(") && !deref_js.contains("rt$deref("),
+        "{deref_js}"
+    );
+    let deref_ext = every_level(
+        r#"(extend-type Atom IDeref (-deref [_] :ext))
+           (defn read-v [x] @x)
+           (pr-str [(read-v (atom 1)) (read-v (volatile! 2))])"#,
+        "[:ext 2]",
+    );
+    assert!(
+        deref_ext.contains("rt$deref(") && !deref_ext.contains("rt$derefSite("),
+        "{deref_ext}"
+    );
 }
 
 #[test]
@@ -682,6 +1069,59 @@ fn parameters_of_closed_functions_join_the_arguments_of_their_calls() {
     }
 }
 
+/// Forward-declared globals keep sound types across reads before and after the
+/// sole initializing `def`, when `declare` appears after a read, and when a
+/// `declare` is never defined (light-cljs-1175).
+#[test]
+fn forward_declared_globals_preserve_inference_soundness() {
+    let nil = Inferred::of(Type::NIL);
+    let number = Inferred::of(Type::NUMBER);
+    let number_or_nil = Inferred::of(Type::NUMBER.union(Type::NIL));
+    // A `declare` that is never defined stays `nil`.
+    assert_eq!(last("(declare x) x"), nil);
+    // Reading before the sole `def` includes `nil`.
+    assert_eq!(last("(declare x) (def y x) (def x 1) y"), number_or_nil);
+    assert_eq!(
+        last("(declare x) (defn get-x [] x) (def before (get-x)) (def x 1) before"),
+        number_or_nil
+    );
+    // Reading after the sole `def` sees its initialized type, even with a
+    // trailing `declare` after the read.
+    assert_eq!(last("(declare x) (def x 1) x"), number);
+    assert_eq!(last("(def x 1) (def y x) (declare x) y"), number);
+    // Runtime execution agrees across `none`, `prepare`, and `advanced`.
+    every_level(
+        "(declare x) (defn get-x [] x) (def before (get-x)) (def x 1) (pr-str [before (get-x)])",
+        "[nil 1]",
+    );
+    every_level("(def x 1) (def y x) (declare x) (pr-str [x y])", "[1 1]");
+    every_level("(declare x) (pr-str x)", "nil");
+    // Textual-before-`defn` function case: `g` calls `f` before `f`'s `defn`
+    // runs, so `r` catches `TypeError` at every level and the `f` read inside
+    // `g` keeps `nil` in its inferred type.
+    let fn_before_defn = "(declare f) (defn g [] (f 1)) (def r (try (g) (catch js/TypeError _ :te))) (defn f [x] x) (pr-str r)";
+    every_level(fn_before_defn, ":te");
+    let app = prepared(fn_before_defn, OptimizationLevel::Advanced);
+    let inference = app.inference().expect("advanced inference");
+    let f_global = GlobalId(
+        app.program()
+            .globals
+            .iter()
+            .position(|g| g.name == "f")
+            .expect("global f"),
+    );
+    let f_read = light_cljs::ExprId(
+        app.program()
+            .exprs
+            .iter()
+            .position(
+                |e| matches!(e.kind, light_cljs::analyzer::ExprKind::Global(g) if g == f_global),
+            )
+            .expect("read of f inside g"),
+    );
+    assert_eq!(inference.ty(f_read), Type::FN.union(Type::NIL));
+}
+
 /// `(defn f0 [x] x) (defn f1 [x] (f0 x)) ... (fN "abc")`, or the same chain in
 /// one `letfn` followed by `(+ 1 2)`.
 fn chain(links: usize, letfn: bool) -> String {
@@ -770,7 +1210,7 @@ fn typed_lowerings_apply_to_the_parameters_of_closed_functions() {
     for lowered in [
         "(l",
         ").length",
-        "rt$vectorNth(rt$vectors.get(l",
+        "rt$vectorNth(rt$vectorStore(l",
         ", rt$missing)",
         " === ",
         " !== ",
@@ -785,7 +1225,9 @@ fn typed_lowerings_apply_to_the_parameters_of_closed_functions() {
     }
     for call in [
         "rt$count(",
+        "rt$countSite(",
         "rt$nth(",
+        "rt$nthSite",
         "rt$equal(",
         "rt$notEqual(",
         "truth(",
@@ -821,12 +1263,16 @@ fn parameters_with_unseen_or_mixed_callers_keep_the_runtime_operations() {
         "[3 2 0 2 3 2 [1 2 1] true true 1 9 2 2 \"Index argument to nth must be a number\" \
          :yes :yes :yes 2 [3]]",
     );
-    for kept in ["rt$count(", "rt$equal(", "rt$nth(", "truth("] {
+    for kept in ["rt$countSite(", "rt$equal(", "rt$nthSite(", "truth("] {
         assert!(js.contains(kept), "{kept}: {js}");
     }
-    // `P`'s own `-equiv` compares constructors with `===`, as the shared
-    // method does (light-cljs-388); no `=` is lowered to one.
-    let js = js.replace("this.constructor === a1.constructor", "");
+    // `P`'s own `-equiv`, `-lookup`, and `-assoc` kits compare constructors and
+    // field keywords with `===` (light-cljs-388, light-cljs-1082); no `=` is
+    // lowered to one.
+    let js = js
+        .replace("this.constructor === a1.constructor", "")
+        .replace("a1 === k0", "")
+        .replace("rt$keywordFqn(a1) === \"x\"", "");
     for lowered in [").length", "rt$vectorNth(", ")[\"x\"]", " === "] {
         assert!(!js.contains(lowered), "{lowered}: {js}");
     }
@@ -1008,7 +1454,7 @@ fn swap_callback_parameters_join_atom_contents() {
         "(let [a (atom 0) v [a]] (reset! (first v) \"s\") (swap! a (fn [n] n)))",
         "(loop [a (atom 0) i 0] (if (< i 1) (recur (atom \"s\") (inc i)) (swap! a (fn [n] n))))",
         "(def a (atom 0)) (def b a) (reset! b \"s\") (swap! a (fn [n] n))",
-        "(def a (atom 0)) (reset! @#'a \"s\") (swap! a (fn [n] n))",
+        "(def a (atom 0)) (let [v #'a] (reset! @v \"s\")) (swap! a (fn [n] n))",
         "(def ^:dynamic *a* (atom 0)) (binding [*a* (atom \"s\")] (swap! *a* (fn [n] n)))",
         "(let [a (atom 0) r (reify Object (toString [_] \"r\"))] (swap! a (fn [n] n)))",
         "(let [a (atom 0)] (js* \"~{}.state = 's'\" a) (swap! a (fn [n] n)))",
@@ -1026,6 +1472,14 @@ fn swap_callback_parameters_join_atom_contents() {
     ] {
         assert_eq!(local(source, "n"), Inferred::ANY, "{source}");
     }
+    // Non-escaping `@#'a` lowers to `a` before inference (light-cljs-1228), so
+    // the reset is visible to atom inference and joins `number|string`.
+    let lowered_var_deref = "(def a (atom 0)) (reset! @#'a \"s\") (swap! a (fn [n] n))";
+    assert_eq!(
+        local(lowered_var_deref, "n"),
+        Inferred::of(Type::NUMBER.union(Type::STRING)),
+        "{lowered_var_deref}"
+    );
     // A program type implementing `ISwap` receives the function `swap!` is
     // given when it is the target, but an atom the program makes every use of
     // is the runtime's.
@@ -1098,7 +1552,10 @@ fn typed_lowerings_apply_to_atom_states_and_keep_the_results() {
     for lowered in ["if (l", ").length", ")[\"x\"]", "truth("] {
         assert!(js.contains(lowered), "{lowered}: {js}");
     }
-    assert!(!js.contains("rt$count("), "{js}");
+    assert!(
+        !js.contains("rt$count(") && !js.contains("rt$countSite("),
+        "{js}"
+    );
 }
 
 /// On a closed atom (light-cljs-256), `deref` returns what the atom holds,
@@ -1217,7 +1674,10 @@ fn typed_lowerings_apply_to_closed_atom_results_and_keep_the_results() {
     for lowered in ["truth(", ").length", "if (l"] {
         assert!(js.contains(lowered), "{lowered}: {js}");
     }
-    assert!(!js.contains("rt$count("), "{js}");
+    assert!(
+        !js.contains("rt$count(") && !js.contains("rt$countSite("),
+        "{js}"
+    );
     // A replaced `atom` makes a program type whose `-reset!` and `-swap!`
     // return `""` where an atom would return `false`.
     every_level(
@@ -1373,7 +1833,10 @@ fn protocol_calls_on_parameters_of_one_program_type_are_devirtualized() {
        (pr-str [(twice (->Rect 2 3)) (any-twice (->Rect 1 1))
                 (any-twice (reify Area (area [_] 5)))])"#;
     let js = every_level(source, "[12 2 10]");
-    assert!(js.contains(")[\"cljs$user$Area$area$arity$1\"](l"), "{js}");
+    assert!(
+        js.contains(")[\"cljs$user$Area$area$arity$1$LKEY\"](l"),
+        "{js}"
+    );
     let stats = prepared(source, OptimizationLevel::Advanced)
         .stats()
         .clone();
@@ -1485,8 +1948,8 @@ fn protocol_method_parameters_join_visible_calls() {
         format!("{protocol} (mapv m [(T.)])"),
         format!("{protocol} (def g m)"),
         format!("{protocol} (.cljs$user$P$m$arity$2 (T.) (T.) \"a\")"),
-        format!("{protocol} (aget (T.) \"cljs$user$P$m$arity$2\")"),
-        format!("{protocol} (js* \"~{{}}.cljs$user$P$m$arity$2(~{{}}, 'a')\" (T.) (T.))"),
+        format!("{protocol} (.-cljs$user$P$m$arity$2 (T.))"),
+        format!("{protocol} (js* \"~{{}}.cljs$user$P$m$arity$2$LKEY(~{{}}, 'a')\" (T.) (T.))"),
         format!("{protocol} (with-redefs [m (fn [_ x] x)] (m (T.) 1))"),
         "(defprotocol P (m [this x])) (deftype T [])
          (def e (extend-type T P (m [_ x] x))) (m (T.) 1)"
@@ -1568,7 +2031,7 @@ fn typed_lowerings_apply_inside_protocol_methods_and_keep_the_results() {
             r#"(deftype W [] P (m [_ flag] (if flag :yes :no)))
                (def w (W.))
                (pr-str [(m w false) (.cljs$user$P$m$arity$2 w w "")
-                        ((aget w "cljs$user$P$m$arity$2") w 0)])"#,
+                        ((.-cljs$user$P$m$arity$2 w) w 0)])"#,
             "[:no :yes :yes]",
         ),
         (
@@ -1632,7 +2095,7 @@ fn protocol_method_parameters_keep_hidden_callers() {
         (
             r#"(defprotocol P (m😀 [this flag]))
                (deftype T [] P (m😀 [_ flag] (if flag :yes :no)))
-               (let [t (T.)] (pr-str [(m😀 t false) ((aget t "cljs$user$P$m😀$arity$2") t "")]))"#,
+               (let [t (T.)] (pr-str [(m😀 t false) ((.-cljs$user$P$m😀$arity$2 t) t "")]))"#,
             "flag",
             "[:no :yes]",
         ),
@@ -1640,7 +2103,7 @@ fn protocol_method_parameters_keep_hidden_callers() {
             "(defprotocol P (m\u{301} [this flag]))
              (deftype T [] P (m\u{301} [_ flag] (if flag :yes :no)))
              (let [t (T.)]
-               (pr-str [(m\u{301} t false) ((aget t \"cljs$user$P$m\u{301}$arity$2\") t \"\")]))",
+               (pr-str [(m\u{301} t false) ((.-cljs$user$P$m\u{301}$arity$2 t) t \"\")]))",
             "flag",
             "[:no :yes]",
         ),
@@ -1867,10 +2330,7 @@ fn same_at_every_level(source: &str) -> (String, ApplicationStats) {
         assert_eq!(output, &printed[0], "at {level}:\n{source}");
     }
     let advanced = prepare_application(&program, readable(OptimizationLevel::Advanced));
-    (
-        program_text(&advanced.emit_js()).to_owned(),
-        advanced.stats().clone(),
-    )
+    (program_text(&advanced.emit_js()), advanced.stats().clone())
 }
 
 #[test]
@@ -1894,7 +2354,7 @@ fn generated_closed_functions_print_the_same_at_every_level() {
         " === ",
         "rt$keywordFqn(l",
         ")[\"x\"]",
-        ")[\"cljs$user$Pm$pm$arity$1\"](l",
+        ")[\"cljs$user$Pm$pm$arity$1$LKEY\"](l",
     ] {
         assert!(texts.contains(lowered), "{lowered}");
     }
@@ -1932,4 +2392,167 @@ fn function_parameters_are_called_directly_unless_they_may_be_nil() {
     );
     assert!(!js.contains(".call(null, (l"), "{js}");
     assert!(js.contains(".call(null, 1)"), "{js}");
+}
+
+#[test]
+fn wide_swap_callback_preserves_all_inferred_arguments() {
+    // Nine callback arguments (atom state + eight extra arguments) cross the
+    // inline argument buffer boundary (8) during callback argument assembly.
+    let source = r#"(def a (atom 10))
+        (defn combine [st a1 a2 a3 a4 a5 a6 a7 a8]
+          (if (and (number? st)
+                   (string? a1)
+                   (keyword? a2)
+                   (boolean? a3)
+                   (vector? a4)
+                   (map? a5)
+                   (set? a6)
+                   (symbol? a7)
+                   (number? a8))
+            (+ st a8)
+            0))
+        (pr-str (swap! a combine "s" :k true [1] {:a 1} #{2} 'sym 5))"#;
+    assert_eq!(local(source, "st"), Inferred::of(Type::NUMBER));
+    assert_eq!(local(source, "a1"), Inferred::of(Type::STRING));
+    assert_eq!(local(source, "a7"), Inferred::of(Type::SYMBOL));
+    assert_eq!(local(source, "a8"), Inferred::of(Type::NUMBER));
+    every_level(source, "15");
+}
+
+#[test]
+#[ignore = "200k acceptance check: set LIGHT_CLJS_200K_DIR=<project-dir> and run with --ignored --nocapture"]
+fn typed_parameter_parity_200k() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("LIGHT_CLJS_200K_DIR")
+            .expect("set LIGHT_CLJS_200K_DIR to a 200k benchmark project directory"),
+    );
+    let roots: Vec<std::path::PathBuf> = [
+        "src",
+        "macros",
+        "lib/light/vendor",
+        "lib/light/compat",
+        "lib/light/re-frame",
+    ]
+    .into_iter()
+    .map(|rel| dir.join(rel))
+    .filter(|path| path.is_dir())
+    .collect();
+    assert!(!roots.is_empty(), "no source roots under {}", dir.display());
+    let mut host = light_cljs::MacroHost::new();
+    host.opaque_packages = true;
+    host.evaluator_options.memory_limit = 4_000_000_000;
+    let mut warnings = Vec::new();
+    let program = light_cljs::compiler::analyze_namespace_entry(
+        "workload.main",
+        &roots,
+        &mut host,
+        light_cljs::analyzer::AnalysisOptions::default(),
+        &mut warnings,
+    )
+    .expect("analyze 200k project");
+    let exprs = program.exprs.len();
+    let locals = program.locals.len();
+    let j1 = light_cljs::prepare_owned_application_with_slots(
+        program.clone(),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+        light_cljs::scheduler::Slots::ONE,
+    );
+    let j8 = light_cljs::prepare_owned_application_with_slots(
+        program,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+        light_cljs::scheduler::Slots::new(8).unwrap(),
+    );
+    let t1 = j1.stats().typed_parameters;
+    let t8 = j8.stats().typed_parameters;
+    eprintln!(
+        "200k_parity dir={} exprs={} locals={} sizeof_Inferred={} typed_parameters_j1={} typed_parameters_j8={}",
+        dir.display(),
+        exprs,
+        locals,
+        std::mem::size_of::<Inferred>(),
+        t1,
+        t8,
+    );
+    assert_eq!(t8, t1, "typed_parameters diverged between j=1 and j=8");
+    if let Ok(expected) = std::env::var("LIGHT_CLJS_200K_EXPECTED_TYPED") {
+        let expected: usize = expected.parse().expect("expected typed_parameters count");
+        assert_eq!(t1, expected, "typed_parameters diverged from base at j=1");
+        assert_eq!(t8, expected, "typed_parameters diverged from base at j=8");
+    }
+}
+
+/// light-cljs-1202: `vec`, `set`, and `with-meta` preserve non-function result
+/// types when core protocols are intact and no custom `IVector`/`ISet`/
+/// `ITransientCollection`/`IWithMeta` implementation exists, and fall back to
+/// `Type::ANY` as soon as one does.
+#[test]
+fn vec_set_and_with_meta_preserve_non_function_types_when_protocols_are_intact() {
+    let intact = prepared(
+        "(let [x (js* \"globalThis.__x\")]
+           (with-meta (vec x) {:a 1}))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        intact.inference().unwrap().ty(intact.program().root),
+        Type::VECTOR
+    );
+
+    let set_intact = prepared(
+        "(let [x (js* \"globalThis.__x\")]
+           (with-meta (set x) {:a 1}))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        set_intact
+            .inference()
+            .unwrap()
+            .ty(set_intact.program().root),
+        Type::SET
+    );
+
+    let nested_meta = prepared(
+        "(let [v (with-meta [1 2] {:a 1})]
+           (with-meta v {:b 2}))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        nested_meta
+            .inference()
+            .unwrap()
+            .ty(nested_meta.program().root),
+        Type::VECTOR
+    );
+
+    let custom_vec = prepared(
+        "(deftype CustomVec []
+           IVector
+           (-assoc-n [this _ _] this)
+           IWithMeta
+           (-with-meta [_ _] (fn [] 1)))
+         (let [x (js* \"globalThis.__x\")]
+           (vec x))",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        custom_vec
+            .inference()
+            .unwrap()
+            .ty(custom_vec.program().root),
+        Type::ANY
+    );
+
+    let custom_meta = prepared(
+        "(deftype CustomMeta []
+           IWithMeta
+           (-with-meta [_ _] (fn [] 1)))
+         (with-meta (CustomMeta.) {:a 1})",
+        OptimizationLevel::Advanced,
+    );
+    assert_eq!(
+        custom_meta
+            .inference()
+            .unwrap()
+            .ty(custom_meta.program().root),
+        Type::ANY
+    );
 }

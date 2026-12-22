@@ -13,7 +13,7 @@
    :output-dir "out/app"
    :modules {:main {:entries [app.main]}}
    :config {:app/api-origin "https://api.example.org"}
-   :compiler-options {:macro-timeout-ms 30000}
+   :compiler-options {:macro-memory-limit 134217728}
    :devtools {:reload-strategy :full}
    :dev {:config {:app/api-origin "http://127.0.0.1:8080"}}
    :release {:closure-defines {app.config/DEBUG false

@@ -19,5 +19,3 @@
       (.then (fn [f] (f) (lazy/load reports)))
       (.then (fn [f] (f) (lazy/load settings)))
       (.then (fn [f] (f) nil))))
-
-start

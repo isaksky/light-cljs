@@ -1,8 +1,9 @@
 //! Complete pinned promised library bodies in canonical applications and macros.
+use crate::optimization::execute;
 use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
-use std::process::Command;
 
 fn both(source: &str, expected: &str) {
     let root = TempDir::new("library-bodies");
@@ -25,8 +26,7 @@ fn both(source: &str, expected: &str) {
         &mut MacroHost::new(),
     )
     .unwrap_or_else(|e| panic!("{source}: {e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -34,23 +34,11 @@ fn both(source: &str, expected: &str) {
                 .print(evaluator.evaluate_js(&javascript).unwrap())
                 .unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
-    let output = Command::new("node")
-        .args(["-e", &format!("console.log({javascript});")])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    let stdout = execute(&format!("console.log({javascript});"));
+    assert_eq!(stdout.trim(), expected, "Node: {source}");
 }
 
 #[test]
@@ -70,7 +58,7 @@ fn complete_promised_library_bodies_execute_in_both_phases() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

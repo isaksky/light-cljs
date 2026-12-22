@@ -1,6 +1,8 @@
 //! Printing controls, writer options and output scopes in both canonical engines.
 use crate::temp_dir::TempDir;
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::process::Command;
 
@@ -15,16 +17,27 @@ fn both(source: &str, expected: &str) {
             &mut MacroHost::new(),
         )
         .unwrap();
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(e.print(e.evaluate_js(&js).unwrap()).unwrap(), expected);
         }
-        let out = Command::new("node")
-            .args(["-e", &format!("console.log({js});")])
-            .output()
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let script = format!("console.log({js});");
+        let mut child = Command::new("node")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -35,26 +48,34 @@ fn both(source: &str, expected: &str) {
     }
     let p = analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new())
         .unwrap_or_else(|e| panic!("{source}: {e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             e.print(e.evaluate(&p).unwrap()).unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
-    let out = Command::new("node")
-        .args([
-            "-e",
-            &format!(
-                "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
-                emit_js_unit(&p)
-            ),
-        ])
-        .output()
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let script = format!(
+        "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
+        emit_js_unit(&p)
+    );
+    let mut child = Command::new("node")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -148,8 +169,7 @@ fn javascript_object_prefixes_survive_depth_limits_in_both_phases_and_sessions()
     let expected = format!("[{OBSERVATIONS} 0 {OBSERVATIONS} 1]");
     both(SOURCE, &expected);
 
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let mut session = light_cljs::EvalSession::new(light_cljs::EvalOptions::default()).unwrap();
         for iteration in 0..2 {
@@ -211,6 +231,41 @@ fn alternative_printers_receive_fallback_and_recurse_with_options() {
 }
 
 #[test]
+fn pr_writer_prints_nested_values_from_print_methods_as_upstream() {
+    // Upstream's private `pr-writer`, which libraries' `-pr-writer` methods
+    // call: it applies `:alt-impl`, metadata, the protocol and the depth and
+    // length limits, unqualified and qualified.
+    both(
+        r##"
+      (deftype Box [v]
+        IPrintWithWriter
+        (-pr-writer [_ writer opts]
+          (-write writer "#box ")
+          (pr-writer v writer opts)))
+      (deftype QualifiedBox [v]
+        IPrintWithWriter
+        (-pr-writer [_ writer opts]
+          (-write writer "#q ")
+          (cljs.core/pr-writer v writer opts)))
+      (defn pr-writer-witness []
+        [(pr-str (Box. [1 "a" (Box. :k) nil]))
+         (binding [*print-meta* true *print-length* 1] (pr-str (Box. (with-meta [1 2] {:m 1}))))
+         (binding [*print-level* 1] (pr-str [(Box. [[1]]) (QualifiedBox. 2)]))
+         (pr-str-with-opts [(Box. [:k "s"])]
+           {:readably false
+            :alt-impl (fn [o w opts] (if (keyword? o) (-write w "K") ((:fallback-impl opts) o w opts)))})
+         (let [out (atom [])
+               w (reify IWriter (-write [_ s] (swap! out conj s)) (-flush [_] nil))]
+           (pr-writer {:a [1]} w nil)
+           (apply str @out))
+         (:private (meta #'cljs.core/pr-writer))])
+      (defmacro pr-writer-macro-witness [] (pr-writer-witness))
+      [(pr-writer-witness) (pr-writer-macro-witness)]"##,
+        r##"[["#box [1 \"a\" #box :k nil]" "#box ^{:m 1} [1 ...]" "[#box # #q 2]" "#box [K s]" "{:a [1]}" true] ["#box [1 \"a\" #box :k nil]" "#box ^{:m 1} [1 ...]" "[#box # #q 2]" "#box [K s]" "{:a [1]}" true]]"##,
+    );
+}
+
+#[test]
 fn output_sinks_capture_nesting_flush_and_restoration() {
     both(
         r##"
@@ -263,8 +318,7 @@ fn utf16_strings_preserve_code_units_in_printing_and_captured_output() {
     );
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn configured_host_output_and_error_sinks_remain_independent_after_failure() {
     use light_cljs::{EvalOptions, EvalSession};
@@ -363,8 +417,8 @@ fn public_writer_helpers_and_console_hooks_execute_in_both_phases() {
     );
 }
 
-// Printing of QuickJS evaluator values is the subject.
-#[cfg(feature = "quickjs")]
+// Printing of embedded evaluator values is the subject.
+#[cfg(light_v8)]
 #[test]
 fn rust_display_escapes_isolated_surrogates_and_preserves_valid_pairs() {
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
@@ -377,7 +431,7 @@ fn rust_display_escapes_isolated_surrogates_and_preserves_valid_pairs() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

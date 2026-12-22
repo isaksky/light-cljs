@@ -5,25 +5,25 @@
 //! The runtime keeps the hash of every persistent vector, map, set, list and
 //! queue once computed. At `Advanced` each composite constant of the pool is
 //! declared with the hash `src/value_hash.rs` computes for it,
-//! `rt$hashed(rt$vectorFromArray([1, 2]), 1185709346)`, so its first hash is a
+//! `rt$vectorFromArray([1, 2], 1185709346)` or `rt$hashed(rt$listFromArray([1, 2]), 1185709346)`, so its first hash is a
 //! lookup too. The embedded hashes must be the runtime's own, bit for bit:
 //! [`checks`] rewrites the output's `hashed` to compare the embedded hash with
 //! the one the runtime computes instead of storing it, and runs the output in
-//! Node and in QuickJS. That covers hand-picked edge cases, seeded random
+//! Node and in the embedded engine. That covers hand-picked edge cases, seeded random
 //! scalars, every constant literal of the language and execution corpora and
 //! the generated programs of light-cljs-217. The generator's literal reads
 //! also check that `=` implies equal hashes across pooled and built values.
 use super::generated::{namespace_program, seeds};
 use super::generated_optimization::analyze;
 use super::optimization::{execute, readable};
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{
-    ApplicationOptions, OptimizationLevel, Program, analyze as analyze_source, parse,
-    prepare_application,
+    ApplicationOptions, MacroHost, OptimizationLevel, Program, analyze as analyze_source,
+    analyze_with_macros, parse, prepare_application,
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 fn program(source: &str) -> Program {
     analyze_source(source, &parse(source).unwrap())
@@ -53,6 +53,70 @@ fn every_level(source: &str, expected: &str) {
     }
 }
 
+#[test]
+fn public_hash_helpers_match_clojurescript_in_both_phases() {
+    let probe = r#"
+        (defn hash-probe []
+          [(hash-combine 0 0)
+           (cljs.core/hash-combine -17 -23)
+           (vec (map hash-combine [2147483647 -2147483648 4294967297]
+                                  [2147483647 -2147483649 -4294967297]))
+           (mix-collection-hash 0 0)
+           (cljs.core/mix-collection-hash -17 -23)
+           (vec (map cljs.core/mix-collection-hash [2147483647 -2147483648 4294967297]
+                                                  [2147483647 -2147483649 -4294967297]))
+           (mix-collection-hash 994 2)
+           (mix-collection-hash 3 2)
+           (hash []) (hash [1 2]) (hash (list 1 2)) (hash #{1 2}) (hash {:a 1 :b 2})
+           (hash (symbol "item")) (hash (symbol "demo" "item"))
+           (hash (keyword "item")) (hash (keyword "demo" "item"))])
+    "#;
+    // Printed by (prn (hash-probe)) on ClojureScript 1.12.134.
+    let expected = concat!(
+        "[-1640531527 1640532658 [1103660680 2117564856 -1640531463] ",
+        "-15128758 409828307 [1997171797 -116053376 1763518737] ",
+        "1185709346 -1751407317 -2017569654 1185709346 1185709346 -1751407317 ",
+        "-1374557948 1889905329 1895081106 249373802 254549579]",
+    );
+    let source = format!(
+        "{probe}\n(defmacro hash-snapshot [] (hash-probe))\n(pr-str [(hash-probe) (hash-snapshot)])"
+    );
+    let program =
+        analyze_with_macros(&source, &parse(&source).unwrap(), &mut MacroHost::new()).unwrap();
+    for level in OptimizationLevel::ALL {
+        let js = emit(&program, level);
+        assert_eq!(
+            execute(&format!("console.log({js});")),
+            format!("[{expected} {expected}]\n"),
+            "at {level}"
+        );
+    }
+}
+
+#[test]
+fn unused_public_hash_helpers_drop_at_advanced() {
+    for (name, used, unused, expected) in [
+        (
+            "hash-combine",
+            "hashCombine",
+            "mixCollectionHash",
+            "-1640531527\n",
+        ),
+        (
+            "mix-collection-hash",
+            "mixCollectionHash",
+            "hashCombine",
+            "-15128758\n",
+        ),
+    ] {
+        let source = format!(r#"(js/console.log ({name} (js/Number "0") 0))"#);
+        let js = emit_readable(&program(&source), OptimizationLevel::Advanced);
+        assert!(js.contains(used), "missing {used}");
+        assert!(!js.contains(unused), "retained {unused}");
+        assert_eq!(execute(&js), expected);
+    }
+}
+
 /// Run a Node script given on stdin, which, unlike `--eval`, has no size limit.
 fn node(script: &str) -> String {
     let mut child = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
@@ -78,13 +142,11 @@ fn node(script: &str) -> String {
 }
 
 /// The value of the JavaScript string expression `expression` in a fresh
-/// QuickJS evaluator.
-#[cfg(feature = "quickjs")]
-fn quickjs(expression: &str) -> String {
+/// embedded evaluator.
+#[cfg(light_v8)]
+fn embedded(expression: &str) -> String {
     let evaluator = Evaluator::new(EvaluatorOptions {
         memory_limit: 1 << 30,
-        poll_budget: u64::MAX,
-        timeout: Duration::from_secs(300),
         ..EvaluatorOptions::default()
     })
     .unwrap();
@@ -116,6 +178,29 @@ const SHAPE_CHECK: &str = "keys.forEach((key, i) => { const actual = hash(key); 
      globalThis.lightHashed.checked++; if (actual !== hashes[i]) \
      globalThis.lightHashed.mismatches.push(hashes[i] + \" != \" + actual + \" (a shape key)\"); }); ";
 
+/// The check that replaces the body of `vectorFromArray` when checking
+/// embedded vector hashes: builds the vector without seeding its hash, hashes
+/// it with the runtime's `hash`, and compares with `cached` when supplied.
+const VECTOR_CHECK: &str = "const value = makeVector(Array.isArray(items) ? items.slice() : Array.from(items), null, null); \
+     if (h !== undefined) { const actual = hash(value); globalThis.lightHashed.checked++; \
+     if (actual !== h) globalThis.lightHashed.mismatches.push(h + \" != \" + actual); } \
+     return value; ";
+
+/// The number of embedded hashes passed directly to `rt$vectorFromArray([...], hash)`.
+fn vector_hashes(js: &str) -> usize {
+    js.lines()
+        .filter(|line| {
+            let trimmed = line.trim_end();
+            trimmed.contains("rt$vectorFromArray([")
+                && trimmed.ends_with(");")
+                && trimmed.rsplit_once("], ").is_some_and(|(_, tail)| {
+                    tail.strip_suffix(");")
+                        .is_some_and(|h| h.parse::<i32>().is_ok())
+                })
+        })
+        .count()
+}
+
 /// The map key shape constructors whose embedded hashes [`SHAPE_CHECK`] checks.
 const SHAPES: [&str; 2] = [
     "  function mapShape(keys, hashes) {",
@@ -132,7 +217,7 @@ fn shape_hashes(js: &str) -> usize {
 }
 
 /// Run `Advanced` output `js` with its `hashed` rewritten by [`CHECK`] and its
-/// map key shape constructors by [`SHAPE_CHECK`], in Node and in QuickJS, and
+/// map key shape constructors by [`SHAPE_CHECK`], in Node and in the embedded engine, and
 /// return what each saw. Whatever the program does after building its
 /// constants (it may throw) is ignored.
 fn checks(js: &str) -> Vec<Checks> {
@@ -146,6 +231,15 @@ fn checks(js: &str) -> Vec<Checks> {
         let header = "  function hashed(value, cached) { ";
         assert_eq!(js.matches(header).count(), 1, "the output embeds `hashed`");
         js = js.replacen(header, &format!("{header}{CHECK}"), 1);
+    }
+    if vector_hashes(&js) > 0 {
+        let header = "  function vectorFromArray(items, h) { ";
+        assert_eq!(
+            js.matches(header).count(),
+            1,
+            "the output embeds `vectorFromArray`"
+        );
+        js = js.replacen(header, &format!("{header}{VECTOR_CHECK}"), 1);
     }
     for header in SHAPES {
         assert!(js.matches(header).count() <= 1, "{header}");
@@ -164,11 +258,11 @@ fn checks(js: &str) -> Vec<Checks> {
             mismatches: lines.map(str::to_owned).collect(),
         }
     };
-    let mut seen = vec![parse(&node(&format!("console.log({expression});")))];
-    // The Pants build embeds no QuickJS; Node's check above still runs.
-    #[cfg(feature = "quickjs")]
-    seen.push(parse(&quickjs(&expression)));
-    seen
+    vec![
+        parse(&node(&format!("console.log({expression});"))),
+        #[cfg(light_v8)]
+        parse(&embedded(&expression)),
+    ]
 }
 
 /// Check every embedded hash of `Advanced` output `js` in both engines and
@@ -176,11 +270,11 @@ fn checks(js: &str) -> Vec<Checks> {
 /// mismatch names its declaration. Since light-cljs-220 the key hashes of map
 /// key shapes count too.
 pub(crate) fn agrees(js: &str, context: &str) -> usize {
-    let embedded = js.matches("rt$hashed(").count() + shape_hashes(js);
+    let embedded = js.matches("rt$hashed(").count() + vector_hashes(js) + shape_hashes(js);
     if embedded == 0 {
         return 0;
     }
-    for (engine, checks) in ["Node", "QuickJS"].into_iter().zip(checks(js)) {
+    for (engine, checks) in ["Node", "embedded engine"].into_iter().zip(checks(js)) {
         let declarations: Vec<_> = checks
             .mismatches
             .iter()
@@ -244,10 +338,80 @@ fn edge_case_constants_embed_the_runtime_hash() {
    [[7 8 9] {big}]]"##
     );
     let js = emit_readable(&kept(&items), OptimizationLevel::Advanced);
-    // The lazy cell is hashed too.
-    assert!(js.contains("??= rt$hashed(rt$vectorFromArray([k"));
+    // The lazy cell is hashed too (passed directly to `vectorFromArray`).
+    assert!(js.contains("??= rt$vectorFromArray([k"));
     let checked = agrees(&js, "edge cases");
     assert!(checked > 100, "{checked}");
+}
+
+/// A keyword constant carries no hash, at `Advanced` either (light-cljs-1050,
+/// which undid light-cljs-1011's): its first `hash` computes it and caches it
+/// in the keyword's field, as upstream's `-hash` does. The hash is the one
+/// the runtime gives a keyword it builds with the same namespace and name,
+/// and the one the compiler's port computes (`value_hash::keyword`), so
+/// hash maps and sets of keywords keep their order.
+#[test]
+fn keyword_constants_are_hashed_on_first_use() {
+    let keywords = [
+        (None, "a"),
+        (Some("a"), "b"),
+        (Some("ns.x"), "name-y"),
+        (Some("é"), "λ"),
+        (Some("日本"), "語"),
+        (None, "😀"),
+        (Some("x"), "😀y"),
+        (None, "-"),
+        (Some("a.b.c"), "d"),
+    ];
+    let literals = keywords
+        .iter()
+        .map(|(namespace, name)| match namespace {
+            Some(namespace) => format!(":{namespace}/{name}"),
+            None => format!(":{name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `_hash` is read before the first `hash`, then after it.
+    let source = format!(
+        "(pr-str (map (fn [k] (let [before (.-_hash k) h (hash k)]
+                               [before (= h (hash (keyword (namespace k) (name k))))
+                                (= h (.-_hash k)) h]))
+                      [{literals}]))"
+    );
+    let expected = keywords
+        .iter()
+        .map(|(namespace, name)| {
+            let namespace: Option<Vec<u16>> = namespace.map(|n| n.encode_utf16().collect());
+            let name: Vec<u16> = name.encode_utf16().collect();
+            let hash = light_cljs::value_hash::keyword(namespace.as_deref(), &name);
+            format!("[nil true true {hash}]")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let program = program(&source);
+    for level in OptimizationLevel::ALL {
+        assert_eq!(
+            execute(&format!("console.log({});", emit(&program, level))),
+            format!("({expected})\n"),
+            "at {level}"
+        );
+    }
+    let js = emit_readable(&program, OptimizationLevel::Advanced);
+    let constants: Vec<&str> = js
+        .lines()
+        .filter(|line| line.contains("= rt$keyword("))
+        .collect();
+    // The nine keywords, each of a namespace (or null) and a name alone.
+    assert_eq!(constants.len(), 9, "{constants:#?}");
+    for line in constants {
+        let arguments = &line[line.find("rt$keyword(").unwrap()..];
+        let last = arguments
+            .trim_end_matches(");")
+            .rsplit(", ")
+            .next()
+            .unwrap();
+        assert!(last.starts_with('"') && last.ends_with('"'), "{line}");
+    }
 }
 
 /// A deterministic xorshift generator for the random scalars.
@@ -550,11 +714,11 @@ fn hashes_are_embedded_only_at_advanced_with_intact_core_protocols() {
             "  const k1 = rt$hashed(rt$arraySetFromArray([2]), -2073014043);",
             "  const k2 = rt$hashed(rt$arrayMapFromArray([k0, k1]), -689938007);",
             "  const k3 = rt$hashed(rt$listFromArray([3]), -1025653387);",
-            "  const k4 = rt$hashed(rt$vectorFromArray([4]), 385458271);",
+            "  const k4 = rt$vectorFromArray([4], 385458271);",
             "  const k5 = rt$keyword(null, \"m\");",
             "  const k6 = rt$hashed(rt$arrayMapFromArray([k5, true]), 1882657429);",
-            "  const k7 = rt$withMeta(k4, k6);",
-            "  const k8 = rt$hashed(rt$vectorFromArray([1, k2, k3, k7]), 318764438);",
+            "  const k7 = rt$collectionWithMeta(k4, k6);",
+            "  const k8 = rt$vectorFromArray([1, k2, k3, k7], 318764438);",
         ]
     );
     // The hash of the pooled vector is the one every level computes.

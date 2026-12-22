@@ -1,24 +1,26 @@
-//! `--repl --connect HOST:PORT`, the connected REPL's terminal client
+//! `light-cljs cljs-repl`, the connected REPL's terminal client
 //! (docs/dev-workflow.md, "The connected REPL"): it reads forms from stdin as
-//! the embedded REPL does, posts the text of each to the dev server of
-//! `--watch --serve` (`POST /repl`), which compiles it with the watch's
-//! session and runs it in a connected runtime, and prints what comes back:
-//! the value as the runtime printed it on stdout, warnings and errors on
-//! stderr. Reader errors are found here; analysis errors come from the
-//! server, runtime errors from the runtime with their stacks mapped to the
-//! sources.
+//! the embedded REPL does, posts the text of each to a running watch's dev
+//! server (`POST /repl`), which compiles it with the watch's session and runs
+//! it in a connected runtime, and prints what comes back: the value as the
+//! runtime printed it on stdout, warnings and errors on stderr. Reader errors
+//! are found here; analysis errors come from the server, runtime errors from
+//! the runtime with their stacks mapped to the sources.
 //!
-//! `light-cljs cljs-repl ID` runs the same client on the port of a running
-//! `light-cljs watch`, with its session bound to build ID before the first
-//! form is read, as if that form were `(light.dev/repl :ID)`
+//! `light-cljs cljs-repl ID` connects on the port of a running `light-cljs
+//! watch` from `light-cljs.edn`, binding its session to build ID before the
+//! first form is read, as if that form were `(light.dev/repl :ID)`
 //! (docs/build-configuration.md, "Commands").
+//! `light-cljs cljs-repl [ID] --connect HOST:PORT` connects directly to a
+//! watch serving at `HOST:PORT` without reading `light-cljs.edn`.
 use light_cljs::dev_server::Json;
 use light_cljs::eval_session::PrintOptions;
 use light_cljs::{ErrorKind, LexError, ParseError, Parser};
 use std::{
     error::Error,
     io::{self, BufRead, IsTerminal, Read, Write},
-    net::TcpStream,
+    net::{TcpStream, ToSocketAddrs},
+    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -26,14 +28,22 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// The name the forms are read under, as the embedded REPL names stdin.
 const FILE: &str = "<stdin>.cljc";
 
+/// Timeout for establishing the TCP connection when opening a REPL session.
+const OPEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for reading the server's answer to `{"op":"open"}`.
+const OPEN_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The dev server at `address` and the REPL session it gave this client.
 pub(crate) struct Connection {
     address: String,
     session: String,
     namespace: String,
+    /// The named build ids the server reported when opening the session
+    /// (empty for a flag-defined watch).
+    builds: Vec<String>,
     /// The build `(light.dev/repl :ID)` bound the session to, which a
     /// session opened again is bound to as well; `None` for the server's
-    /// first build, where `--repl --connect` starts.
+    /// sole build.
     build: Option<String>,
 }
 
@@ -41,6 +51,8 @@ pub(crate) struct Connection {
 pub(crate) enum OpenError {
     /// No answer: the connection failed.
     Io(io::Error),
+    /// Connecting or reading the server's answer timed out.
+    Timeout(String),
     /// The server's answer, which opened no session.
     Answer(String),
 }
@@ -49,6 +61,7 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
+            Self::Timeout(address) => write!(f, "no light-cljs dev server answered at {address}"),
             Self::Answer(text) => f.write_str(text),
         }
     }
@@ -120,12 +133,6 @@ impl Pending {
     }
 }
 
-pub fn run(address: &str, print: &PrintOptions) -> Result<()> {
-    let connection = Connection::open(address)
-        .map_err(|error| format!("cannot open a REPL session at {address}: {error}"))?;
-    repl(connection, print)
-}
-
 /// Read forms from stdin and evaluate each on `connection`'s session until
 /// the input ends, which closes the session.
 pub(crate) fn repl(mut connection: Connection, print: &PrintOptions) -> Result<()> {
@@ -191,7 +198,22 @@ pub(crate) fn repl(mut connection: Connection, print: &PrintOptions) -> Result<(
 
 impl Connection {
     pub(crate) fn open(address: &str) -> std::result::Result<Self, OpenError> {
-        let (status, body) = post(address, r#"{"op":"open"}"#).map_err(OpenError::Io)?;
+        let (status, body) = post_with_timeouts(
+            address,
+            r#"{"op":"open"}"#,
+            Some(OPEN_CONNECT_TIMEOUT),
+            Some(OPEN_READ_TIMEOUT),
+        )
+        .map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                OpenError::Timeout(address.to_owned())
+            } else {
+                OpenError::Io(error)
+            }
+        })?;
         let json = response(status, &body).map_err(OpenError::Answer)?;
         let field = |key: &str| {
             json.get(key)
@@ -201,12 +223,26 @@ impl Connection {
                     OpenError::Answer(format!("the server's answer has no {key}: {body}"))
                 })
         };
+        let builds = match json.get("builds") {
+            Some(Json::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(Self {
             address: address.to_owned(),
             session: field("session")?,
             namespace: field("namespace")?,
+            builds,
             build: None,
         })
+    }
+
+    /// The named build ids the server runs, in watch order (empty for a
+    /// flag-defined watch).
+    pub(crate) fn builds(&self) -> &[String] {
+        &self.builds
     }
 
     /// Bind the session to `build`, as `(light.dev/repl :BUILD)` typed as
@@ -395,11 +431,49 @@ fn response(status: u16, body: &str) -> std::result::Result<Json, String> {
     Json::parse(body).map_err(|error| format!("the dev server's answer is not JSON: {error}"))
 }
 
+/// Connect to `address`, trying each resolved socket address with `timeout`
+/// when given.
+fn connect(address: &str, timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let Some(timeout) = timeout else {
+        return TcpStream::connect(address);
+    };
+    let mut last_error = None;
+    for addr in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any addresses",
+        )
+    }))
+}
+
 /// `POST /repl` of `body` to `address`: the status and the body of the
 /// answer, which the server ends by closing the connection.
 fn post(address: &str, body: &str) -> io::Result<(u16, String)> {
-    let mut stream = TcpStream::connect(address)?;
+    post_with_timeouts(address, body, None, None)
+}
+
+/// `POST /repl` of `body` to `address`, optionally bounding connect and
+/// read/write timeouts (used by [`Connection::open`] so connecting to a
+/// non-HTTP listener such as an nREPL port does not hang forever, while
+/// `eval` stays unbounded).
+fn post_with_timeouts(
+    address: &str,
+    body: &str,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> io::Result<(u16, String)> {
+    let mut stream = connect(address, connect_timeout)?;
     stream.set_nodelay(true)?;
+    if let Some(timeout) = read_timeout {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+    }
     stream.write_all(
         format!(
             "POST /repl HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

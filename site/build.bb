@@ -1,5 +1,5 @@
 #!/usr/bin/env bb
-;; Assemble and serve the GitHub Pages site: the landing page in site/ plus the
+;; Assemble and serve the GitHub Pages site: the documentation and the
 ;; browser playground at playground/.
 ;;
 ;;   bb site/build.bb build                     build the playground, then
@@ -14,16 +14,20 @@
 ;; playground first, then runs `build --reuse-playground` and publishes
 ;; site/dist. Every link in the site is relative, so the same files work at
 ;; https://isaksky.github.io/light-cljs/ and locally.
-(ns site
-  (:require [babashka.fs :as fs]
+(ns build
+  (:require [babashka.classpath :as cp]
+            [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]))
 
 (def site-dir (-> *file* fs/parent fs/absolutize fs/normalize))
+(cp/add-classpath (str site-dir))
+(require '[docs :as docs])
+
 (def repo-dir (fs/parent site-dir))
 (def dist-dir (fs/path site-dir "dist"))
 (def playground-dist (fs/path repo-dir "playground" "dist"))
-(def static-files ["index.html" "style.css"])
+(def static-files ["theme.css" "theme.js" "style.css" "docs.js" "example.js" "logo.svg"])
 ;; The path GitHub Pages serves the project site under.
 (def base-path "/light-cljs/")
 
@@ -42,6 +46,7 @@
   (fs/create-dirs dist-dir)
   (doseq [file static-files]
     (fs/copy (fs/path site-dir file) (fs/path dist-dir file)))
+  (docs/generate site-dir dist-dir)
   (fs/copy-tree playground-dist (fs/path dist-dir "playground"))
   (let [files (filter fs/regular-file? (file-seq (fs/file dist-dir)))]
     (println (format "assembled %s: %d files, %.1f MB" dist-dir (count files)
@@ -51,6 +56,7 @@
   {"html" "text/html; charset=utf-8"
    "js" "text/javascript; charset=utf-8"
    "css" "text/css; charset=utf-8"
+   "svg" "image/svg+xml"
    "wasm" "application/wasm"
    "json" "application/json"
    "map" "application/json"})

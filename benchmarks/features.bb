@@ -8,8 +8,7 @@
 ;;   - the whole application, entry app.main;
 ;;   - the application with each feature removed, and with both removed: the
 ;;     last is the lower bound for the startup chunk;
-;;   - each feature compiled as its own entry, whose value is its last form
-;;     (`start`, the loadable target): the upper bound for its chunk.
+;;   - each feature compiled as its own entry with an explicit `start` export: the upper bound for its chunk.
 ;;
 ;; A variant without a feature is generated into a temporary directory from
 ;; the sources: the feature's file is left out, its libspec is dropped from
@@ -120,8 +119,8 @@
                     :let [file (str (fs/path out (str ns "." level ".js")))
                           {:keys [err]} (process/shell
                                          {:out (fs/file file) :err :string :dir (str root)}
-                                         binary "--compile" "--no-cache" "--optimize" level "--size-report"
-                                         "--entry" (str ns) "--source-root" (str source-root)
+                                         binary "compile" "--no-cache" "--optimize" level "--size-report"
+                                         "--export" (str "start=" ns "/start") "--source-paths" (str source-root)
                                          "--esm")
                           gzip (:out (process/shell {:out :bytes} "gzip" "-9" "-n" "-c" file))]]
                 {:bytes (fs/size file)
@@ -161,8 +160,8 @@
   [binary out]
   (let [dir (fs/create-dirs (fs/path out "chunks"))
         report (:err (process/shell {:dir (str root) :err :string}
-                                    binary "--compile" "--optimize" "advanced" "--entry" (str entry)
-                                    "--source-root" (str sources) "--out-dir" (str dir)
+                                    binary "release" "--optimize" "advanced" "--no-elide-asserts" "--load-tests" "--export" (str "start=" entry "/start")
+                                    "--source-paths" (str sources) "--out-dir" (str dir)
                                     "--size-report"))
         chunks (for [chunk (:chunks (json/parse-string (slurp (str (fs/path dir "chunks.json"))) true))
                      :let [file (fs/path dir (:file chunk))]]

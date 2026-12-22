@@ -11,8 +11,8 @@
 use super::optimization::{execute, readable};
 use super::size_ratchet::ratchet_fixtures::FIXTURES;
 use light_cljs::{
-    ApplicationOptions, ApplicationStats, Define, DefineError, DefineValue, OptimizationLevel,
-    Program, analyze, parse, prepare_application,
+    ApplicationOptions, ApplicationStats, Define, DefineError, DefineValue, NamespaceInput,
+    OptimizationLevel, Program, analyze, analyze_namespaces, parse, prepare_application,
 };
 
 fn program(source: &str) -> Program {
@@ -41,11 +41,20 @@ fn defined_at_every_level(
     defines: &[Define],
     expected: &str,
 ) -> (String, ApplicationStats) {
-    let program = program(source);
+    program_at_every_level(&program(source), source, defines, expected)
+}
+
+/// [`defined_at_every_level`] for an analyzed `program` of `source`.
+fn program_at_every_level(
+    program: &Program,
+    source: &str,
+    defines: &[Define],
+    expected: &str,
+) -> (String, ApplicationStats) {
     for level in OptimizationLevel::ALL {
         for strict in [false, true] {
             assert_eq!(
-                execute(&script(&program, options(level, defines), strict)),
+                execute(&script(program, options(level, defines), strict)),
                 format!("{expected}\n"),
                 "at {level}, strict {strict}: {source}"
             );
@@ -53,7 +62,7 @@ fn defined_at_every_level(
     }
     let mut advanced = options(OptimizationLevel::Advanced, defines);
     advanced.pseudo_names = true;
-    let prepared = prepare_application(&program, advanced);
+    let prepared = prepare_application(program, advanced);
     assert!(prepared.rejected_defines().is_empty(), "{source}");
     (
         program_text(&prepared.emit_js()).to_owned(),
@@ -141,7 +150,7 @@ fn calls_outside_the_domain_or_of_replaceable_operations_stay() {
         r#"["1a" 1 ":k"]"#,
     );
     assert!(text.contains("\"a\""), "{text}");
-    assert!(text.contains("rt$str("), "{text}");
+    assert!(text.contains("rt$strOne("), "{text}");
     let (text, _) = every_level(
         "(set! cljs.core/inc (fn [x] (- x 1))) (pr-str [(inc 1) (+ 1 2)])",
         "[0 3]",
@@ -198,6 +207,85 @@ fn constant_tests_select_their_branch_and_drop_what_only_the_other_reads() {
     assert!(stats.removed_definitions >= 1, "{stats:?}");
 }
 
+/// `str` at `Advanced` is its operands' texts joined with `+`, as upstream's
+/// `str` macro writes it (light-cljs-1023): a string, number or boolean
+/// operand as it is, any other one through `rt$strOne`. An operand
+/// evaluated after one whose text may run code must be pure, or the call
+/// stays the runtime's, which evaluates every operand before it takes any
+/// one's text.
+#[test]
+fn str_calls_join_their_operands_texts() {
+    let source = r#"
+        (defn t [x] (.push js/trace x) x)
+        (deftype T [n] Object (toString [_] (.push js/trace (+ 10 n)) (str "T" n)))
+        (defn label [i s] (str "a" (inc i) "b" s))
+        (defn one [x] (str x))
+        (defn texts [v] (str "<" v ">"))
+        (defn ordered [x] (str (T. x) (t x)))
+        (pr-str [(label 1 :k) (label 2 nil) (one nil) (one [1 "a"]) (one 1.5) (one false)
+                 (texts {:a 1}) (texts (T. 3)) (ordered 4) (vec js/trace)])"#;
+    let (text, _) = every_level(
+        source,
+        r#"["a2b:k" "a3b" "" "[1 \"a\"]" "1.5" "false" "<{:a 1}>" "<T3>" "T44" [13 4 14]]"#,
+    );
+    for joined in ["\"b\" + rt$strOne(", "\"<\" + rt$strOne(", ") + \">\")"] {
+        assert!(text.contains(joined), "{joined}: {text}");
+    }
+    // `ordered` reads its second operand after the first one's `toString`.
+    assert_eq!(text.matches("rt$str(").count(), 1, "{text}");
+}
+
+/// At `Advanced` a vector literal of at most 32 items built at its site is a
+/// vector of its new array as the tail (light-cljs-1023); one of 33 is built
+/// as before. Both behave as any vector across the tail's end.
+#[test]
+fn vector_literals_of_at_most_32_items_are_their_tail() {
+    let items = |n: usize| {
+        (0..n)
+            .map(|i| format!("(+ x {i})"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let source = format!(
+        r#"
+        (defn small [x] [{}])
+        (defn large [x] [{}])
+        (defn check [v]
+          [(count v) (nth v 31) (count (conj v :a)) (nth (conj v :a) 32) (count (pop v))
+           (peek (assoc v 0 :z)) (first (assoc v 0 :z)) (count (persistent! (conj! (transient v) 1)))
+           (reduce + (seq v)) (= v (vec (seq v)))])
+        (pr-str [(check (small 1)) (check (large 1))])"#,
+        items(32),
+        items(33)
+    );
+    let (text, _) = every_level(
+        &source,
+        "[[32 32 33 :a 31 32 :z 33 528 true] [33 32 34 33 32 33 :z 34 561 true]]",
+    );
+    for constructor in ["rt$vectorOfTail([", "rt$vectorFromArray(["] {
+        assert!(text.contains(constructor), "{constructor}: {text}");
+    }
+}
+
+/// `group-by` gathers its groups in a transient map, as upstream's does
+/// (light-cljs-1023): the groups keep their items' order, more than 8 groups
+/// make a hash map, any key works, nil and false too, and the result is a
+/// persistent map that later updates do not reach.
+#[test]
+fn group_by_gathers_in_a_transient_map() {
+    let source = r#"
+        (def few (group-by odd? (range 6)))
+        (def many (group-by #(mod % 11) (range 30)))
+        (def odd-keys (group-by #(case (mod % 3) 0 nil 1 false :k) (range 7)))
+        (pr-str [few (count many) (get many 3) (get many 10) (map? many)
+                 (sort-by str (keys odd-keys)) (get odd-keys nil) (get odd-keys false) (get odd-keys :k)
+                 (count (assoc few :x 1)) (count few) (group-by identity []) (group-by first nil)])"#;
+    every_level(
+        source,
+        "[{false [0 2 4], true [1 3 5]} 11 [3 14 25] [10 21] true (nil :k false) [0 3 6] [1 4] [2 5] 3 2 {} {}]",
+    );
+}
+
 /// A `let` binding of a constant is substituted and dropped, and so is an
 /// unread binding without an effect; a binding with an effect stays.
 #[test]
@@ -245,14 +333,16 @@ fn const_reads_are_their_value_after_the_definition_runs() {
         (pr-str [before (early) (later) (+ LATE 1)])"#;
     let (text, _) = every_level(source, r#"[nil 5 [5 "label" :kind nil 7] 6]"#);
     assert!(text.contains("\"label\""), "{text}");
-    // `plain` is no constant and `early` reads `LATE` before it is defined.
+    // `early` reads `LATE` before it is defined. `plain` is no `^:const`,
+    // but nothing reassigns it, so it folds too (light-cljs-984).
     assert!(text.contains("[5, \"label\", k"), "{text}");
+    assert!(text.contains(", null, 7]"), "{text}");
     // A constant defined outside the top level is read as a global.
     let (text, _) = every_level(
         "(when (some? js/globalThis) (def ^:const INNER 1)) (pr-str [INNER])",
         "[1]",
     );
-    assert!(text.contains("rt$vectorFromArray([g"), "{text}");
+    assert!(text.contains("rt$vectorOfTail([g"), "{text}");
 }
 
 /// `goog-define` defines a constant whose literal default a build replaces
@@ -367,6 +457,214 @@ fn defines_and_goog_define_reject_what_does_not_fit() {
     }
 }
 
+/// A def that nothing reassigns and whose value is known, `^:const`,
+/// `goog-define` or a plain literal, is that value at `Advanced` when read
+/// directly, through another such def or through a function of no
+/// parameters that returns it, also along chains of them; the branch it
+/// rules out is gone (light-cljs-984).
+#[test]
+fn known_defs_fold_through_other_defs_and_functions_without_parameters() {
+    let source = r#"
+        (def ^:const enabled? false)
+        (goog-define defined? false)
+        (def plain? false)
+        (defn ^boolean on? [] enabled?)
+        (defn ^boolean defined-on? [] ^boolean defined?)
+        (defn plain-on? [] plain?)
+        (def ^boolean alias? enabled?)
+        (def ^boolean defined-alias? "@define {boolean}" ^boolean defined?)
+        (def alias-of-alias? alias?)
+        (def called? (on?))
+        (defn through-call? [] (plain-on?))
+        (def level 3)
+        (def label "short")
+        (def kind :release)
+        (pr-str [(if (on?) :dead-call :off) (if (defined-on?) :dead-define-call :off)
+                 (if (plain-on?) :dead-plain-call :off) (if alias? :dead-alias :off)
+                 (if defined-alias? :dead-define-alias :off) (if plain? :dead-plain :off)
+                 (if alias-of-alias? :dead-chain :off) (if called? :dead-called :off)
+                 (if (through-call?) :dead-through :off)
+                 (when (= kind :debug) :dead-kind) (* level 2) (str label "!")])"#;
+    let (text, _) = every_level(
+        source,
+        r#"[:off :off :off :off :off :off :off :off :off nil 6 "short!"]"#,
+    );
+    for dead in [
+        "dead-call",
+        "dead-define-call",
+        "dead-plain-call",
+        "dead-alias",
+        "dead-define-alias",
+        "dead-plain",
+        "dead-chain",
+        "dead-called",
+        "dead-through",
+        "dead-kind",
+    ] {
+        assert!(!text.contains(dead), "{dead}: {text}");
+    }
+    // The values folded into the vector, so no definition is left.
+    assert!(text.contains("\"short!\""), "{text}");
+    assert!(!text.contains("function"), "{text}");
+}
+
+/// The pellet's probe: flags defined in one namespace and read in another
+/// through a function of no parameters and through another def fold, and
+/// so does a build-time define that replaces a `goog-define` default.
+#[test]
+fn flags_read_through_functions_and_defs_of_another_namespace_fold() {
+    let flags = r#"(ns app.flags)
+        (def ^:const enabled? false)
+        (goog-define DEBUG false)
+        (defn ^boolean on? [] enabled?)
+        (def ^boolean alias? enabled?)
+        (defn ^boolean debug? [] DEBUG)
+        (def ^boolean debug-alias? DEBUG)"#;
+    let main = r#"(ns app.main (:require [app.flags :as flags]))
+        (pr-str [(if (flags/on?) :dead-on :off) (if flags/alias? :dead-alias :off)
+                 (if (flags/debug?) :debug-on :debug-off)
+                 (if flags/debug-alias? :debug-alias-on :debug-alias-off)])"#;
+    let syntax = [parse(flags).unwrap(), parse(main).unwrap()];
+    let aliases = [("flags".to_owned(), "app.flags".to_owned())];
+    let requires = ["app.flags".to_owned()];
+    let program = analyze_namespaces(&[
+        NamespaceInput {
+            name: "app.flags",
+            source: flags,
+            syntax: &syntax[0],
+            aliases: &[],
+            requires: &[],
+        },
+        NamespaceInput {
+            name: "app.main",
+            source: main,
+            syntax: &syntax[1],
+            aliases: &aliases,
+            requires: &requires,
+        },
+    ])
+    .unwrap_or_else(|(_, error)| panic!("{error}"));
+    let source = main;
+    let (text, _) = program_at_every_level(
+        &program,
+        source,
+        &[],
+        "[:off :off :debug-off :debug-alias-off]",
+    );
+    for dead in ["dead-on", "dead-alias", "debug-on", "debug-alias-on"] {
+        assert!(!text.contains(dead), "{dead}: {text}");
+    }
+    let (text, _) = program_at_every_level(
+        &program,
+        source,
+        &[define("app.flags/DEBUG", DefineValue::Boolean(true))],
+        "[:off :off :debug-on :debug-alias-on]",
+    );
+    for dead in ["dead-on", "dead-alias", "debug-off", "debug-alias-off"] {
+        assert!(!text.contains(dead), "{dead}: {text}");
+    }
+}
+
+/// A def that may change is never folded, nor are reads of it through other
+/// defs or functions: one assigned by `set!` or raw JavaScript, defined
+/// twice, redefined by `with-redefs`, bound by `binding`, or a function so
+/// changed. Each program prints what `None` prints, so a fold would show.
+#[test]
+fn defs_that_may_change_never_fold() {
+    for (source, expected) in [
+        (
+            "(def flag false) (defn on? [] flag) (def alias flag) (set! flag true)
+             (pr-str [(if flag :yes :no) (if (on?) :yes :no) (if alias :yes :no)])",
+            "[:yes :yes :no]",
+        ),
+        (
+            "(def flag false) (defn on? [] flag) (def first-read (on?)) (def flag true)
+             (pr-str [first-read flag (on?)])",
+            "[false true true]",
+        ),
+        (
+            "(def flag false) (defn on? [] flag)
+             (pr-str [(with-redefs [flag true] [flag (on?)]) [flag (on?)]])",
+            "[[true true] [false false]]",
+        ),
+        (
+            "(def ^:dynamic *flag* false) (defn on? [] *flag*)
+             (pr-str [(binding [*flag* true] [*flag* (on?)]) [*flag* (on?)]])",
+            "[[true true] [false false]]",
+        ),
+        (
+            "(def flag false) (defn on? [] flag)
+             (pr-str [(with-redefs [on? (fn [] :redefined)] (on?)) (on?)])",
+            "[:redefined false]",
+        ),
+        (
+            "(defn on? [] false) (def before (on?)) (defn on? [] true) (pr-str [before (on?)])",
+            "[false true]",
+        ),
+        (
+            "(def flag false) (defn on? [] flag) (defn flip! [] (set! flag true))
+             (flip!) (pr-str [flag (on?)])",
+            "[true true]",
+        ),
+        (
+            "(def flag false) (defn on? [] flag) (js* \"~{} = true\" flag) (pr-str [flag (on?)])",
+            "[true true]",
+        ),
+        (
+            "(def ^boolean flag false) (defn on? [] flag) (js* \"~{} = true\" flag) (pr-str [flag (on?)])",
+            "[true true]",
+        ),
+        (
+            "(def flag false) (defn reset [] (def flag true)) (reset) (pr-str [flag])",
+            "[true]",
+        ),
+    ] {
+        let (text, _) = every_level(source, expected);
+        assert!(text.contains("true"), "{source}: {text}");
+    }
+}
+
+/// What a fold could change stays: a long string that is not `^:const` is
+/// read from its one definition, a function with parameters or a body that
+/// is not known stays a call, and a read in a function defined before the
+/// def stays a read. A `^boolean` def or function whose value is not a
+/// boolean is not folded either: tests trust the tag and read JavaScript
+/// truth, so `Advanced` prints what it printed without folding. (Below
+/// `Advanced` a call of such a function is tested by Clojure truth; that
+/// difference between levels predates folding and is not checked here.)
+#[test]
+fn folds_that_would_copy_text_or_change_tagged_tests_stay_reads() {
+    let source = r#"
+        (def long-text "a string longer than sixteen")
+        (def ^boolean zero 0)
+        (declare late)
+        (defn early [] late)
+        (def late false)
+        (defn takes [x] false)
+        (defn computes [] (> (count long-text) 3))
+        (pr-str [long-text (count long-text) (if zero :t :f)
+                 (if (early) :t :f) (if (takes 1) :t :f) (if (computes) :t :f)])"#;
+    let (text, _) = every_level(source, r#"["a string longer than sixteen" 28 :f :f :f :t]"#);
+    assert_eq!(text.matches("a string longer").count(), 1, "{text}");
+    // Explicitly hinted reads of untagged defs whose JavaScript truth is not
+    // their Clojure truth keep the hint too, `^:const` ones included.
+    let tagged = program(
+        "(defn ^boolean zero-fn [] 0) (def ^boolean zero 0) (def ^boolean empty \"\")
+         (def n 0) (def s \"\") (def ^:const c 0) (def nan js/NaN) (defn hinted [] ^boolean n)
+         (pr-str [(if (zero-fn) :t :f) (if zero :t :f) (if empty :t :f) (if ^boolean n :t :f)
+                  (if ^boolean s :t :f) (if ^boolean c :t :f) (if (hinted) :t :f) [^boolean n]])",
+    );
+    let run = |no_folding| {
+        let mut options = options(OptimizationLevel::Advanced, &[]);
+        options.no_folding = no_folding;
+        execute(&format!(
+            "console.log({})",
+            prepare_application(&tagged, options).emit_js()
+        ))
+    };
+    assert_eq!(run(false), run(true));
+}
+
 /// The ratchet fixture `debug-logging`: with `DEBUG` false the logging path
 /// vanishes completely at `Advanced`, so the output is exactly that of the
 /// program written without it; with `DEBUG` true it logs at every level.
@@ -468,7 +766,7 @@ fn inlined_arguments_run_once_and_in_order() {
         (defn twice [x] [x x])
         (pr-str [(wrap (t 1)) (later (t 2)) (twice (t 3)) (wrap (t 4)) (vec js/trace)])"#;
     let (text, stats) = every_level(source, r#"["<1>" 2 [3 3] "<4>" [1 2 :later 3 4]]"#);
-    assert!(text.contains("rt$str(\"<\", g"), "{text}");
+    assert!(text.contains("(\"<\" + `${g"), "{text}");
     assert_eq!(stats.inlined_calls, 2, "{stats:?}");
 }
 
@@ -556,8 +854,9 @@ fn built_literals_stay_built_and_keys_stay_as_written() {
     );
     assert!(stats.inlined_calls >= 4, "{stats:?}");
     assert!(stats.folded_expressions >= 2, "{stats:?}");
-    // The source constants are one pooled value; the built ones are not.
-    assert!(text.contains("(k"), "{text}");
+    // The source constants are one pooled value; the built ones are not,
+    // and read their pooled keys (light-cljs-1080, before it a key shape).
+    assert!(text.contains("rt$arrayMapOfLiteral([k"), "{text}");
 }
 
 /// Recursive and mutually recursive functions inline to a fixed point within
@@ -572,4 +871,320 @@ fn recursion_reaches_a_fixed_point() {
         (defn once [n] (fact n))
         (pr-str [(even-step 10) (odd-step 7) (once 5)])"#;
     every_level(source, "[true true 120]");
+}
+
+/// Multi-arg and primitive 1-arg `str` lower to JavaScript template literals,
+/// escaping template syntax, controls, compiler-looking names, and runtime-key
+/// placeholders while preserving `nil`, `or`/`and`, and nested calls.
+#[test]
+fn str_lowers_to_template_literals_across_edge_cases() {
+    let source = r#"
+        (defn fmt [i s] (str "a" i "b" s))
+        (defn opt [flag] (str "x=" (if flag 42 nil) ",y=" (or (when flag "hi") nil)))
+        (defn tricky [x]
+          (let [nul (str "r\r\n\u0000" "0" x)]
+            [(str "`\\${x}" x)
+             (str "$" "{x}" x)
+             (str "$" x)
+             [(.charCodeAt nul 1) (.charCodeAt nul 2) (.charCodeAt nul 3) (.charCodeAt nul 4) (count nul)]
+             (str "rt$bogus core$fake l$0 " x)
+             (str "$LKEY " "$L" "KEY " "$LHASH " x)
+             (str "outer:" (str "inner:" x))]))
+        (pr-str [(fmt 3 :k) (fmt 4 7) (opt true) (opt false) (tricky 9)])"#;
+    let (text, _) = every_level(
+        source,
+        r#"["a3b:k" "a4b7" "x=42,y=hi" "x=,y=" ["`\\${x}9" "${x}9" "$9" [13 10 0 48 6] "rt$bogus core$fake l$0 9" "$LKEY $LKEY $LHASH 9" "outer:inner:9"]]"#,
+    );
+    assert!(text.contains('`'), "{text}");
+}
+
+/// An unused inert function whose body mutates a core var or extends a core
+/// protocol is removed by `retain` and compacted before folding; `ProgramFacts`
+/// refreshes so constant folding still fires in Round 0.
+#[test]
+fn dead_function_with_core_mutation_does_not_block_folding_after_compaction() {
+    let source = r#"
+        (defn unused-mutator [] (set! cljs.core/+ (fn [a b] 0)))
+        (defn unused-extender [] (extend-type number IEquiv (-equiv [_ _] false)))
+        (pr-str [(+ 1 2) (= 1 1)])"#;
+    let (text, stats) = every_level(source, "[3 true]");
+    assert!(stats.folded_expressions >= 2, "{stats:?}");
+    assert!(!text.contains("rt$add"), "{text}");
+    assert!(!text.contains("rt$equal"), "{text}");
+}
+
+/// Inlining a call that sits in a property-assignment receiver can expose a
+/// core replacement (`PersistentVector.EMPTY`); facts must refresh before the
+/// next fold so `(count [])` is not folded to `0`.
+#[test]
+fn inlining_exposes_core_empty_replacement_before_folding() {
+    let source = r#"
+        (defn vector-type [] cljs.core/PersistentVector)
+        (defn size [xs] (count xs))
+        (set! (.-EMPTY (vector-type)) [1])
+        (size [])"#;
+    every_level(source, "1");
+}
+
+/// An unused inert function that assigns a `deftype` constructor is dropped by
+/// initial retention and compaction; refreshing facts lets `core_protocols_intact`
+/// recover so constant folding still fires.
+#[test]
+fn dead_type_assignment_does_not_block_folding_after_compaction() {
+    let source = r#"
+        (deftype T [x])
+        (defn dead [] (set! T nil))
+        (extend-type T IHash (-hash [_] 0))
+        (count [1 2])"#;
+    let (text, stats) = every_level(source, "2");
+    assert!(stats.folded_expressions >= 1, "{stats:?}");
+    assert!(!text.contains("rt$count"), "{text}");
+}
+
+/// Parallel `prepare_owned_application_with_slots` (folding delta rewrites,
+/// inlining pre-scans with cached body measurement + multi-overload mutation
+/// invalidation, and `entry_lookups`) matches `Slots::ONE` in stats and
+/// runtime execution across `--jobs 1, 2, 4, 8`.
+#[test]
+fn parallel_prepare_folding_inlining_and_entry_lookups_match_serial() {
+    use light_cljs::prepare_owned_application_with_slots;
+    use light_cljs::scheduler::Slots;
+
+    let mut source = String::from(
+        "(def ^:const CFG {:base (+ 40 2) :tag (str \"v\" 3) :items [10 (+ 10 10)]})\n\
+         (defn leaf [x] (+ x 1))\n\
+         (defn multi\n\
+           ([x] (+ (leaf x) 10))\n\
+           ([x y] (+ (leaf x) (leaf y))))\n",
+    );
+    for i in 0..160 {
+        source.push_str(&format!(
+            "(defn h{i} [x] (+ x {i}))\n\
+             (defn u{i} [x]\n\
+               (let [m {{:a x :b (+ {i} 2)}}\n\
+                     dead [x]\n\
+                     a m]\n\
+                 [(h{i} x) (multi x) (multi x 2) (:a a) (get m :b) (:base CFG) (:tag CFG) (nth (:items CFG) 1) (+ 1 2 x) (str \"k\" {i})]))\n"
+        ));
+    }
+    source.push_str("(pr-str [");
+    for i in 0..160 {
+        source.push_str(&format!("(u{i} {i}) "));
+    }
+    source.push_str("])\n");
+
+    let base = program(&source);
+    assert!(
+        base.exprs.len() >= 2048,
+        "test program should trigger parallel passes: {} exprs",
+        base.exprs.len()
+    );
+
+    let serial = prepare_owned_application_with_slots(
+        base.clone(),
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+        Slots::ONE,
+    );
+    let serial_stats = serial.stats().clone();
+    let serial_out = execute(&format!("console.log({});", serial.emit_js()));
+    assert!(serial_stats.folded_expressions > 300, "{serial_stats:?}");
+    assert!(serial_stats.inlined_calls > 150, "{serial_stats:?}");
+
+    for jobs in [2, 4, 8] {
+        let slots = Slots::new(jobs).unwrap();
+        let parallel = prepare_owned_application_with_slots(
+            base.clone(),
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+            slots,
+        );
+        let stats = parallel.stats();
+        assert_eq!(
+            stats.folded_expressions, serial_stats.folded_expressions,
+            "folded_expressions mismatch at jobs={jobs}"
+        );
+        assert_eq!(
+            stats.inlined_calls, serial_stats.inlined_calls,
+            "inlined_calls mismatch at jobs={jobs}"
+        );
+        assert_eq!(
+            stats.removed_definitions, serial_stats.removed_definitions,
+            "removed_definitions mismatch at jobs={jobs}"
+        );
+        let out = execute(&format!(
+            "console.log({});",
+            parallel.emit_js_with_slots(slots)
+        ));
+        assert_eq!(out, serial_out, "runtime output mismatch at jobs={jobs}");
+    }
+}
+
+/// When the inlining growth budget runs out mid-pass, parallel pre-scans and
+/// candidate measurement must rewrite the exact same earlier multi-use call
+/// sites (and leave the same remaining budget) as `Slots::ONE`.
+#[test]
+fn parallel_inline_growth_budget_preserves_call_order() {
+    use light_cljs::analyzer::{ExprId, ExprKind};
+    use light_cljs::call_shapes;
+    use light_cljs::folding::built_literals;
+    use light_cljs::inference::ProgramFacts;
+    use light_cljs::inlining::inline_with_facts_with_slots;
+    use light_cljs::scheduler::Slots;
+
+    // 160 multi-use pure functions (each called twice so they spend growth
+    // budget) plus enough nodes to cross the 2,048-expr parallel threshold.
+    let mut source = String::new();
+    for i in 0..160 {
+        source.push_str(&format!("(defn m{i} [x] (+ x {i}))\n"));
+    }
+    for i in 0..160 {
+        source.push_str(&format!("(def r{i} [(m{i} 1) (m{i} 2)])\n"));
+    }
+    source.push_str("r0\n");
+
+    let base = program(&source);
+    assert!(
+        base.exprs.len() >= 2048,
+        "fixture must exceed parallel threshold: {}",
+        base.exprs.len()
+    );
+
+    // Record all Call ExprIds before inlining so we can assert the exact set
+    // of rewritten call sites when the budget runs out.
+    let initial_calls: Vec<ExprId> = base
+        .exprs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e.kind, ExprKind::Call { .. }).then_some(ExprId(i)))
+        .collect();
+
+    // Each `(+ x i)` body has 4 nodes; budget of 9 allows exactly 2 multi-use
+    // calls (spending 8, leaving 1), forcing the 3rd..320th calls to lose.
+    let tight_budget = 9usize;
+
+    let run = |jobs: usize| {
+        let mut p = base.clone();
+        let mut built = built_literals(&p);
+        let top = match &p.exprs[p.root.0].kind {
+            ExprKind::Do(items) => items.clone(),
+            _ => vec![p.root],
+        };
+        let facts = ProgramFacts::new(&p, &top);
+        let shapes = call_shapes::analyze(&p, None, &[]);
+        let mut growth = tight_budget;
+        let inlined = inline_with_facts_with_slots(
+            &mut p,
+            &shapes,
+            &mut growth,
+            &mut built,
+            &facts,
+            Slots::new(jobs).unwrap(),
+        );
+        let rewritten: Vec<ExprId> = initial_calls
+            .iter()
+            .copied()
+            .filter(|id| !matches!(p.exprs[id.0].kind, ExprKind::Call { .. }))
+            .collect();
+        (inlined, growth, rewritten)
+    };
+
+    let (inlined1, growth1, rewritten1) = run(1);
+    assert!(
+        (1..10).contains(&inlined1) && growth1 < tight_budget,
+        "tight budget should exhaust early: inlined={inlined1}, remaining={growth1}"
+    );
+    assert!(!rewritten1.is_empty());
+
+    for jobs in [2, 4, 8] {
+        let (inlinedn, growthn, rewrittenn) = run(jobs);
+        assert_eq!(inlinedn, inlined1, "inlined count mismatch at jobs={jobs}");
+        assert_eq!(growthn, growth1, "remaining growth mismatch at jobs={jobs}");
+        assert_eq!(
+            rewrittenn, rewritten1,
+            "rewritten call site order mismatch at jobs={jobs}"
+        );
+    }
+}
+
+/// Ignored benchmark parity check: verifies `folded_expressions` and
+/// `inlined_calls` from `PreparedApplication::stats()` match between `--jobs 1`
+/// and `--jobs 8` on both 200k generated projects when `research/shadow-credibility`
+/// is present.
+#[test]
+#[ignore]
+fn generated_200k_simplifier_stats_match_across_jobs() {
+    use light_cljs::analyzer::AnalysisOptions;
+    use light_cljs::compiler::analyze_namespace_entry;
+    use light_cljs::scheduler::Slots;
+    use light_cljs::{MacroHost, prepare_owned_application_with_slots};
+    use std::path::PathBuf;
+
+    let projects: &[(&str, &[&str], usize)] = &[
+        ("workload-200k-seed42", &["src", "macros"], 2_147_483_648),
+        (
+            "re-frame-200k-seed42",
+            &[
+                "src",
+                "macros",
+                "lib/light/vendor",
+                "lib/light/compat",
+                "lib/light/re-frame",
+            ],
+            4_000_000_000,
+        ),
+    ];
+
+    for &(name, subdirs, mem_limit) in projects {
+        let root = crate::research::require_dir(format!("shadow-credibility/projects/{name}"));
+        let roots: Vec<PathBuf> = subdirs.iter().map(|s| root.join(s)).collect();
+        let mut host = MacroHost::new();
+        host.opaque_packages = true;
+        host.evaluator_options.memory_limit = mem_limit;
+        let mut warnings = Vec::new();
+        let base = analyze_namespace_entry(
+            "workload.main",
+            &roots,
+            &mut host,
+            AnalysisOptions::default(),
+            &mut warnings,
+        )
+        .expect("analyze 200k project");
+
+        let p1 = prepare_owned_application_with_slots(
+            base.clone(),
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+            Slots::ONE,
+        );
+        let s1 = p1.stats().clone();
+        drop(p1);
+
+        let p8 = prepare_owned_application_with_slots(
+            base,
+            ApplicationOptions::new(OptimizationLevel::Advanced),
+            Slots::new(8).unwrap(),
+        );
+        let s8 = p8.stats().clone();
+        drop(p8);
+
+        eprintln!(
+            "200K_STATS {name} | j=1: folded={} inlined={} removed={} | j=8: folded={} inlined={} removed={}",
+            s1.folded_expressions,
+            s1.inlined_calls,
+            s1.removed_definitions,
+            s8.folded_expressions,
+            s8.inlined_calls,
+            s8.removed_definitions
+        );
+        assert_eq!(
+            s8.folded_expressions, s1.folded_expressions,
+            "{name} folded_expressions mismatch"
+        );
+        assert_eq!(
+            s8.inlined_calls, s1.inlined_calls,
+            "{name} inlined_calls mismatch"
+        );
+        assert_eq!(
+            s8.removed_definitions, s1.removed_definitions,
+            "{name} removed_definitions mismatch"
+        );
+    }
 }

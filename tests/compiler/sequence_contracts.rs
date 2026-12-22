@@ -1,15 +1,15 @@
 //! Canonical sequence ABI, shared macro/application execution, cancellation and GC.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn program(source: &str) -> light_cljs::Program {
     analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new()).unwrap()
 }
 fn both(source: &str, expected: &str) {
     let p = program(source);
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(e.print(e.evaluate(&p).unwrap()).unwrap(), expected);
@@ -18,7 +18,7 @@ fn both(source: &str, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let out = crate::node::eval(&script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -70,8 +70,8 @@ fn user_iterators_and_callable_transforms_preserve_source_order() {
     );
 }
 
-// Cancellation of the QuickJS evaluator is the subject.
-#[cfg(feature = "quickjs")]
+// Cancellation of the embedded evaluator is the subject.
+#[cfg(light_v8)]
 #[test]
 fn cancellation_in_sequence_construction_demand_and_completion_is_terminal() {
     use std::sync::{Arc, Mutex};
@@ -114,8 +114,8 @@ fn cancellation_in_sequence_construction_demand_and_completion_is_terminal() {
     }
 }
 
-// The QuickJS evaluator's heap retention is the subject.
-#[cfg(feature = "quickjs")]
+// The embedded evaluator's heap retention is the subject.
+#[cfg(light_v8)]
 #[test]
 fn abandoned_prefixes_and_reducer_cycles_are_collected_in_both_engines() {
     let batch = r#"(() => {
@@ -134,30 +134,32 @@ fn abandoned_prefixes_and_reducer_cycles_are_collected_in_both_engines() {
       gc(); return 42;
     })()"#;
     let e = Evaluator::new(EvaluatorOptions {
-        memory_limit: 8 * 1024 * 1024,
-        timeout: std::time::Duration::from_secs(60),
+        memory_limit: 16 << 20,
         ..EvaluatorOptions::default()
     })
     .unwrap();
     e.install_gc_callback("gc").unwrap();
-    e.collect_garbage();
-    let before = e.memory_usage_bytes();
-    for _ in 0..3 {
+    let run_batch = || {
         let result = e.evaluate_js(batch).unwrap();
         assert_eq!(e.number(result).unwrap(), 42.0);
         e.release(result).unwrap();
         e.collect_garbage();
-        let after = e.memory_usage_bytes();
+    };
+    // Warm the V8 code paths before measuring retained JS object memory across
+    // batches; excluding V8's JIT code/trusted spaces avoids asynchronous
+    // tier-up and bytecode-flush swings under shared platform load.
+    run_batch();
+    let before = e.object_memory_usage_bytes();
+    for _ in 0..3 {
+        run_batch();
+        let after = e.object_memory_usage_bytes();
         assert!(
             after < before + 128 * 1024,
             "retained JS heap: {before} -> {after}"
         );
     }
     let script = format!("const rt = {RUNTIME_SOURCE}; for(let i=0;i<3;i++) console.log({batch});");
-    let out = Command::new("node")
-        .args(["--expose-gc", "--max-old-space-size=32", "-e", &script])
-        .output()
-        .unwrap();
+    let out = crate::node::run(&["--expose-gc", "--max-old-space-size=32", "-"], &script).unwrap();
     assert!(
         out.status.success(),
         "{}",

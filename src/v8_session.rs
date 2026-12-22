@@ -1,9 +1,9 @@
-//! The V8 heap of an interactive session (`EvalSession`, `--eval`, `--repl`):
+//! The V8 heap of an interactive session (`EvalSession`, `-e`/`-m`/scripts, `repl`):
 //! host functions, an input provider, promise jobs and rejection tracking on
-//! top of the macro evaluator's isolate, with QuickJS's interactive contract.
-use super::{Active, State, V8Evaluator, bridge, invoke};
+//! top of the macro evaluator's isolate, with the interactive session contract.
+use super::{Active, INITIAL_HEAP_LIMIT, State, V8Evaluator, bridge, buffers::BudgetKind, invoke};
 use crate::{
-    compiler_data::{Datum, DatumKind},
+    compiler_data::{Datum, DatumKind, ExpansionOrigin, Form},
     eval_session::{HostCallback, Input},
     evaluator::{
         EvalError, EvaluatorOptions, ExecutionControl, HostArity, HostCall, HostScope,
@@ -22,9 +22,18 @@ pub(super) struct HostEntry {
     callback: HostCallback,
 }
 
+type ExpandForm = dyn Fn(ExecutionControl, Form, bool) -> Result<Form, EvalError>;
+
+#[derive(Clone)]
+pub(super) struct FormService {
+    call: Form,
+    origin: ExpansionOrigin,
+    limits: ConversionLimits,
+    expand: Rc<ExpandForm>,
+}
+
 /// `queueMicrotask` for the session's heap: bare V8 has none, and a job's
-/// exception must reach `run_jobs` as QuickJS reports it, not be swallowed by
-/// the microtask checkpoint.
+/// exception must survive the microtask checkpoint and reach `run_jobs`.
 const QUEUE_MICROTASK: &str = r#"rt => {
   const services = __lightEvaluator, resolved = Promise.resolve(), then = Promise.prototype.then;
   const queueMicrotask = function queueMicrotask(callback) {
@@ -36,12 +45,30 @@ const QUEUE_MICROTASK: &str = r#"rt => {
 }"#;
 
 impl V8Evaluator {
+    /// Create an interactive macro heap with the session's control. Language
+    /// exceptions leave the heap usable, while limits and cancellation end
+    /// the whole session.
+    pub(crate) fn interactive_with_control(
+        options: EvaluatorOptions,
+        control: ExecutionControl,
+    ) -> Result<Self, EvalError> {
+        let evaluator = Self::create(
+            options,
+            control,
+            BudgetKind::Standalone,
+            INITIAL_HEAP_LIMIT,
+            Self::startup_source,
+        )?;
+        evaluator.state.interactive.set(true);
+        Ok(evaluator)
+    }
+
     /// A heap for an interactive session: language exceptions leave it
     /// usable, promise rejections with no handler are tracked, and the
     /// session's jobs run in [`SessionEvaluator::run_jobs`].
-    pub(crate) fn interactive(options: EvaluatorOptions) -> Result<Self, EvalError> {
-        let evaluator = Self::new(options)?;
-        evaluator.state.interactive.set(true);
+    pub fn interactive(options: EvaluatorOptions) -> Result<Self, EvalError> {
+        let control = ExecutionControl::new(&options)?;
+        let evaluator = Self::interactive_with_control(options, control)?;
         evaluator
             .isolate
             .borrow_mut()
@@ -53,6 +80,134 @@ impl V8Evaluator {
         let done = MacroEvaluator::evaluate_unit(&evaluator, QUEUE_MICROTASK)?;
         MacroEvaluator::release(&evaluator, done)?;
         Ok(evaluator)
+    }
+
+    pub fn export_data(&self, id: ValueId, limits: ConversionLimits) -> Result<Datum, EvalError> {
+        self.with_active(|e| e.export_data(id, limits))
+    }
+
+    pub fn number(&self, id: ValueId) -> Result<f64, EvalError> {
+        self.with_active(|e| e.number(id))
+    }
+
+    pub fn string(&self, id: ValueId) -> Result<String, EvalError> {
+        self.with_active(|e| e.string(id))
+    }
+
+    pub fn print(&self, id: ValueId) -> Result<String, EvalError> {
+        self.with_active(|e| e.print(id))
+    }
+
+    /// Make a collection request callable from JavaScript while the isolate
+    /// is already active.
+    pub fn install_gc_callback(&self, name: &str) -> Result<(), EvalError> {
+        self.with_active(|e| {
+            e.enter(|scope| {
+                let collect = v8::Function::new(scope, collect_garbage)
+                    .ok_or_else(|| bridge::error("V8 callback allocation failed"))?;
+                let name = bridge::string(scope, name)?;
+                let global = scope.get_current_context().global(scope);
+                global
+                    .set(scope, name.into(), collect.into())
+                    .ok_or_else(|| bridge::error("V8 callback installation failed"))?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Install both macroexpansion callbacks. The Rust service shares this
+    /// heap's control and only receives and returns owned compiler forms.
+    pub fn install_form_services(
+        &self,
+        call: Form,
+        origin: ExpansionOrigin,
+        limits: ConversionLimits,
+        service: impl Fn(ExecutionControl, Form, bool) -> Result<Form, EvalError> + 'static,
+    ) -> Result<(), EvalError> {
+        self.with_active(|e| {
+            e.enter(|scope| {
+                let one = native(scope, expand_form, 0)?;
+                let all = native(scope, expand_form, 1)?;
+                let nodes = v8::Number::new(scope, limits.nodes as f64);
+                let depth = v8::Number::new(scope, limits.depth as f64);
+                invoke(
+                    scope,
+                    e.state,
+                    "formServices",
+                    &[one.into(), all.into(), nodes.into(), depth.into()],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.state.form_service.replace(Some(FormService {
+            call,
+            origin,
+            limits,
+            expand: Rc::new(service),
+        }));
+        Ok(())
+    }
+
+    /// Create an explicit synchronous input capability. Providers return
+    /// nonempty chunks or `None` at EOF.
+    pub fn input_provider(
+        &self,
+        name: &str,
+        provider: impl Fn(ExecutionControl) -> Result<Option<String>, EvalError> + 'static,
+    ) -> Result<ValueId, EvalError> {
+        SessionEvaluator::input_provider(self, name, Rc::new(provider))
+    }
+
+    /// Live V8 heap bytes and charged buffer backing storage.
+    pub fn memory_usage_bytes(&self) -> i64 {
+        let used = self
+            .isolate
+            .borrow_mut()
+            .get_heap_statistics()
+            .used_heap_size();
+        i64::try_from(used.saturating_add(self.state.buffers.used())).unwrap_or(i64::MAX)
+    }
+
+    /// Live V8 JS-object heap bytes and charged buffer backing storage,
+    /// excluding V8's JIT code and trusted bytecode/metadata spaces, which
+    /// flush on [`Self::collect_garbage`] and tier up asynchronously on
+    /// shared V8 platform threads.
+    #[doc(hidden)]
+    pub fn object_memory_usage_bytes(&self) -> i64 {
+        let mut isolate = self.isolate.borrow_mut();
+        let used = isolate.get_heap_statistics().used_heap_size();
+        let mut code_and_trusted = 0usize;
+        for index in 0..isolate.number_of_heap_spaces() {
+            if let Some(space) = isolate.get_heap_space_statistics(index) {
+                let name = space.space_name().to_bytes();
+                if name.starts_with(b"code_")
+                    || name.starts_with(b"trusted_")
+                    || name.starts_with(b"shared_trusted_")
+                {
+                    code_and_trusted = code_and_trusted.saturating_add(space.space_used_size());
+                }
+            }
+        }
+        let objects = used.saturating_sub(code_and_trusted);
+        i64::try_from(objects.saturating_add(self.state.buffers.used())).unwrap_or(i64::MAX)
+    }
+
+    /// Begin an operation with a fresh deadline from `options`
+    /// unless this session is cancelled or terminal, first emptying V8's
+    /// compilation caches when the heap holds more than half the limit. A
+    /// session evaluates a new source per form, and V8 keeps what `eval`
+    /// compiles until a low-memory collection: 6,000 REPL forms reached the
+    /// 64 MB limit with 2.6 MB live.
+    #[doc(hidden)]
+    pub fn begin_operation(&self, options: &EvaluatorOptions) -> Result<(), EvalError> {
+        self.state.control.begin(options)?;
+        let mut isolate = self.isolate.borrow_mut();
+        let entered = super::Entered::new(&mut isolate);
+        let used = entered.0.get_heap_statistics().used_heap_size();
+        if used.saturating_add(self.state.buffers.used()) > self.memory.maximum / 2 {
+            entered.0.low_memory_notification();
+        }
+        Ok(())
     }
 }
 
@@ -99,16 +254,8 @@ impl Active<'_, '_, '_> {
         })
     }
     fn string(&self, id: ValueId) -> Result<String, EvalError> {
-        // Rust text has no lone surrogates: reject them, as QuickJS does,
-        // rather than replace them.
         self.service("string", &[self.of(id)?], |scope, value| {
-            let text: Local<v8::String> = value
-                .try_into()
-                .map_err(|_| bridge::error("Expected string"))?;
-            let mut units = vec![0; text.length()];
-            text.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
-            String::from_utf16(&units)
-                .map_err(|_| bridge::error("string is not valid UTF-16: it has a lone surrogate"))
+            bridge::rust_string(scope, value)
         })
     }
     fn print(&self, id: ValueId) -> Result<String, EvalError> {
@@ -138,45 +285,34 @@ impl Active<'_, '_, '_> {
 
 impl SessionEvaluator for V8Evaluator {
     fn control(&self) -> ExecutionControl {
-        self.state.control.clone()
+        self.control()
     }
-    /// Begin an operation, first emptying V8's compilation caches when the
-    /// heap holds more than half the limit. A session evaluates a new source
-    /// per form, and V8 keeps what `eval` compiles until a low-memory
-    /// collection: 6,000 REPL forms reached the 64 MB limit with 2.6 MB live.
     fn begin_operation(&self, options: &EvaluatorOptions) -> Result<(), EvalError> {
-        self.state.control.begin(options)?;
-        let mut isolate = self.isolate.borrow_mut();
-        let entered = super::Entered::new(&mut isolate);
-        let used = entered.0.get_heap_statistics().used_heap_size();
-        if used.saturating_add(self.state.buffers.used()) > self.memory.maximum / 2 {
-            entered.0.low_memory_notification();
-        }
-        Ok(())
+        self.begin_operation(options)
     }
     fn evaluate_unit(&self, source: &str) -> Result<ValueId, EvalError> {
-        MacroEvaluator::evaluate_unit(self, source)
+        self.evaluate_unit(source)
     }
     fn call(&self, function: ValueId, arguments: &[ValueId]) -> Result<ValueId, EvalError> {
-        MacroEvaluator::call(self, function, arguments)
+        self.call(function, arguments)
     }
     fn number(&self, id: ValueId) -> Result<f64, EvalError> {
-        self.with_active(|e| e.number(id))
+        self.number(id)
     }
     fn string(&self, id: ValueId) -> Result<String, EvalError> {
-        self.with_active(|e| e.string(id))
+        self.string(id)
     }
     fn print(&self, id: ValueId) -> Result<String, EvalError> {
-        self.with_active(|e| e.print(id))
+        self.print(id)
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
-        MacroEvaluator::release(self, id)
+        self.release(id)
     }
     fn import_data(&self, data: &Datum, limits: ConversionLimits) -> Result<ValueId, EvalError> {
-        MacroEvaluator::import_data(self, data, limits)
+        self.import_data(data, limits)
     }
     fn export_data(&self, id: ValueId, limits: ConversionLimits) -> Result<Datum, EvalError> {
-        self.with_active(|e| e.export_data(id, limits))
+        self.export_data(id, limits)
     }
     fn validate(&self, id: ValueId) -> Result<(), EvalError> {
         self.with_active(|e| e.service("validate", &[e.of(id)?], |_, _| Ok(())))
@@ -291,12 +427,7 @@ impl SessionEvaluator for V8Evaluator {
         })
     }
     fn memory_usage_bytes(&self) -> i64 {
-        let used = self
-            .isolate
-            .borrow_mut()
-            .get_heap_statistics()
-            .used_heap_size();
-        i64::try_from(used.saturating_add(self.state.buffers.used())).unwrap_or(i64::MAX)
+        self.memory_usage_bytes()
     }
 }
 
@@ -324,6 +455,64 @@ fn throw(scope: &mut PinScope<'_, '_>, message: &str) {
         None => {
             scope.terminate_execution();
         }
+    }
+}
+
+fn collect_garbage(
+    scope: &mut PinScope<'_, '_>,
+    _: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    scope.low_memory_notification();
+}
+
+fn expand_form<'s>(
+    scope: &mut PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut result: v8::ReturnValue<'s>,
+) {
+    let Some((state, all)) = entry(scope, args.data()) else {
+        scope.terminate_execution();
+        return;
+    };
+    let Some(service) = state.form_service.borrow().clone() else {
+        return throw(scope, "macroexpansion service is unavailable");
+    };
+    let value = (|| {
+        let descriptor = bridge::array(args.get(0))?;
+        let data = state.bridge.borrow_mut().decode(
+            scope,
+            descriptor,
+            &state.control,
+            service.limits,
+            false,
+        )?;
+        let form = Form::from_bridge_expansion(
+            data,
+            &service.call,
+            service.origin,
+            &state.bridge.borrow().forms,
+        );
+        let expanded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (service.expand)(state.control.clone(), form, all != 0)
+        }))
+        .unwrap_or_else(|_| {
+            state.control.invalidate();
+            Err(bridge::error("compiler macro service panicked"))
+        })?;
+        let active = Active {
+            scope: RefCell::new(&mut *scope),
+            state: &state,
+        };
+        active.import_form(&expanded, service.limits)
+    })();
+    match value {
+        Ok(id) => result.set(v8::Number::new(scope, id.index as f64).into()),
+        Err(error) if state.control.check().is_err() => {
+            state.remember_error(&error);
+            scope.terminate_execution();
+        }
+        Err(error) => throw(scope, &error.0),
     }
 }
 
@@ -530,7 +719,7 @@ fn input_chunk(
 
 /// V8's report of a promise rejected with no handler, or of a handler
 /// attached to one later, for `trackRejection`. A record it cannot make is
-/// dropped, as QuickJS's tracker drops one.
+/// dropped.
 extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
     let handled = match message.get_event() {
         v8::PromiseRejectEvent::PromiseRejectWithNoHandler => false,
@@ -556,8 +745,8 @@ extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
 }
 
 /// V8's hook before each promise reaction job (a `.then` callback, the rest
-/// of an async function after an `await`): each job costs a poll, as each
-/// QuickJS job does, so the poll budget ends an endless chain of them.
+/// of an async function after an `await`): each job is a poll, so a
+/// deadline or cancellation ends an endless chain of them.
 extern "C" fn promise_hook(
     kind: v8::PromiseHookType,
     promise: Local<'_, v8::Promise>,
@@ -586,6 +775,20 @@ mod tests {
             memory_limit: 32 * 1024 * 1024,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_invalid_macro_heap_limit_leaves_the_shared_control_usable() {
+        let options = EvaluatorOptions {
+            memory_limit: 4 * 1024 * 1024,
+            ..Default::default()
+        };
+        let control = ExecutionControl::new(&options).unwrap();
+        let Err(error) = V8Evaluator::interactive_with_control(options, control.clone()) else {
+            panic!("V8 macro heap accepted a 4 MiB limit");
+        };
+        assert!(error.0.contains("16 MiB"), "{error}");
+        control.poll().unwrap();
     }
 
     #[test]

@@ -13,22 +13,25 @@ pub struct MacroImport {
     pub refers: Vec<String>,
 }
 
-/// Per-compilation expansion bounds, in addition to evaluator resource limits.
+/// How deep macro expansions may nest, which ends an expansion that
+/// recurses without end. Nothing limits how many expansions a compilation
+/// runs or how many form nodes they generate: a correct project reaches any
+/// such count by growing, and the engine's memory limit ends a runaway one.
 #[derive(Clone, Copy, Debug)]
 pub struct MacroLimits {
-    pub expansions: usize,
-    pub generated_nodes: usize,
     pub expansion_depth: usize,
 }
 impl Default for MacroLimits {
     fn default() -> Self {
         Self {
-            expansions: 1024,
-            generated_nodes: 100_000,
             expansion_depth: 64,
         }
     }
 }
+
+/// The most form nodes one conversion between the compiler and the engine
+/// takes: the engine's 32-bit integer bound.
+pub(crate) const CONVERSION_NODE_LIMIT: usize = i32::MAX as usize;
 
 /// The analysis nesting allowed under a macro expansion: deeper generated
 /// runtime forms are an error.
@@ -50,6 +53,10 @@ pub(crate) struct NativeExpansion {
     pub nodes: usize,
     pub operator: String,
     pub span: std::ops::Range<usize>,
+    /// Whether this expansion ran while compiling a compiler-owned bundled
+    /// library and is therefore exempt from `--macro-expansions` and
+    /// `--macro-nodes` while still counting in `--stats`.
+    pub exempt: bool,
 }
 
 /// What a macro-free unit's analysis would have charged to the
@@ -68,6 +75,7 @@ pub(crate) enum UnitEvent {
         nodes: usize,
         span: std::ops::Range<usize>,
         site: Option<(String, std::ops::Range<usize>)>,
+        exempt: bool,
     },
     /// While artifacts are captured (light-cljs-374): the namespace's node
     /// budget had to leave room for this many nodes beyond those generated
@@ -111,12 +119,16 @@ struct MacroFreeAnalysis {
     polls: bool,
     /// What the analysis observed, while a manifest is recorded.
     observations: Option<crate::dependency_manifest::ObservationLog>,
+    /// Shared catalog unit IDs whose compile-time JS this recorded analysis
+    /// emitted on demand, applied when its charges land in canonical order.
+    emitted: Vec<usize>,
 }
 
 /// What a recorded unit's analysis recorded, in order ([`MacroFreeUnit::finish`]).
 pub(crate) struct RecordedUnit {
     pub events: Vec<UnitEvent>,
     pub observations: Option<Box<crate::dependency_manifest::ObservationLog>>,
+    pub emitted: Vec<usize>,
 }
 
 /// While alive, the analysis on this thread is of a unit found macro-free
@@ -146,6 +158,7 @@ impl MacroFreeUnit {
                 site: None,
                 capture: recording.capture,
                 observations: recording.observe.then(Default::default),
+                emitted: Vec::new(),
             }))
         })))
     }
@@ -158,11 +171,12 @@ impl MacroFreeUnit {
     pub(crate) fn finish(mut self) -> RecordedUnit {
         let previous = self.0.take().flatten();
         let analysis = MACRO_FREE_UNIT.with(|unit| unit.replace(previous));
-        let (events, observations) =
-            analysis.map_or_else(Default::default, |a| (a.events, a.observations));
+        let (events, observations, emitted) =
+            analysis.map_or_else(Default::default, |a| (a.events, a.observations, a.emitted));
         RecordedUnit {
             events,
             observations: observations.map(Box::new),
+            emitted,
         }
     }
     /// Whether this thread records a unit's analysis for a compilation that
@@ -199,6 +213,20 @@ pub(crate) fn record_observations(log: crate::dependency_manifest::ObservationLo
         }
     });
 }
+/// Record that this recorded analysis emitted deferred unit `id` at compile
+/// time, deferring `Unit::emitted` until the analysis is charged in canonical
+/// order. Returns `false` when no unit/overlay recording is active.
+pub(crate) fn record_emitted(id: usize) -> bool {
+    MACRO_FREE_UNIT.with(|unit| match &mut *unit.borrow_mut() {
+        Some(analysis) => {
+            if !analysis.emitted.contains(&id) {
+                analysis.emitted.push(id);
+            }
+            true
+        }
+        None => false,
+    })
+}
 /// Record `event`, one of the capture's, in the unit this thread records
 /// for a capturing compilation: whether this thread records a unit.
 fn record_capture(event: impl FnOnce() -> UnitEvent) -> bool {
@@ -217,21 +245,6 @@ impl Drop for MacroFreeUnit {
         if let Some(previous) = self.0.take() {
             MACRO_FREE_UNIT.with(|unit| *unit.borrow_mut() = previous);
         }
-    }
-}
-/// [`MacroHost::refused_engine`] of the host or environment with `tables`.
-fn refused_engine(tables: &MacroTables) -> &'static str {
-    #[cfg(feature = "bbp-macros")]
-    let native = tables.native_macros;
-    #[cfg(not(feature = "bbp-macros"))]
-    let native = {
-        let _ = tables;
-        false
-    };
-    if native {
-        "a Pants runtime"
-    } else {
-        crate::compiler_bootstrap::BUILD_ENGINE
     }
 }
 /// Panic if this thread analyzes a macro-free unit: `what` reached the
@@ -325,13 +338,18 @@ pub(crate) fn record_native_expansion(expansion: impl FnOnce() -> NativeExpansio
 }
 /// Record a JavaScript macro's expansion if this thread records a unit's
 /// analysis.
-pub(crate) fn record_script_expansion(nodes: usize, span: impl FnOnce() -> std::ops::Range<usize>) {
+pub(crate) fn record_script_expansion(
+    nodes: usize,
+    exempt: bool,
+    span: impl FnOnce() -> std::ops::Range<usize>,
+) {
     MACRO_FREE_UNIT.with(|unit| {
         if let Some(analysis) = &mut *unit.borrow_mut() {
             analysis.events.push(UnitEvent::Script {
                 nodes,
                 span: span(),
                 site: analysis.site.clone(),
+                exempt,
             });
         }
     });
@@ -407,11 +425,145 @@ pub(crate) struct WorkMarks {
     /// A measurement failed, so the namespace's accounting is not recorded
     /// and its artifact is never installed.
     pub unmeasured: std::cell::Cell<bool>,
+}
+
+/// Maximum number of large environment entries whose node counts are kept
+/// across units on one isolate ([`WorkCache::environment_nodes`]).
+const WORK_SIZE_CACHE_CAP: usize = 16;
+
+/// Pending per-unit capture preparation executed lazily on the unit's first
+/// entry into the compile-time macro engine, so units that never enter the
+/// engine perform zero engine round-trips for gensym or namespace capture.
+pub(crate) struct PendingUnitCapture {
+    pub(crate) on_worker: bool,
+    pub(crate) logs_gensyms: bool,
+    pub(crate) logs_namespaces: bool,
+    pub(crate) pooled: bool,
+    pub(crate) session: Option<std::rc::Rc<crate::compilation_session::CompilationSession>>,
+    pub(crate) gensym_error: bool,
+    pub(crate) namespace_error: bool,
+    pub(crate) entered: bool,
+}
+
+/// Persistent per-engine/per-isolate caches kept across units while per-unit
+/// [`WorkMarks`] counters reset (light-cljs-1102).
+#[derive(Default)]
+pub(crate) struct WorkCache {
     /// The macro evaluator's `takeEncodePeak` ([`take_encode_peak`]).
-    encode_peak: std::cell::Cell<Option<crate::evaluator::ValueId>>,
-    /// The node counts of recent large environment entries, by identity;
-    /// holding the datum keeps its address from being reused.
-    sizes: std::cell::RefCell<Vec<(crate::compiler_data::Datum, usize)>>,
+    pub(crate) encode_peak: std::cell::Cell<Option<crate::evaluator::ValueId>>,
+    /// Whether `encode.peak` on this isolate is already `<= 1` (left by the
+    /// last outermost `take_encode_peak` or an empty `takeNamespaces` export),
+    /// so the next outermost expansion can skip pre-resetting it.
+    pub(crate) encode_peak_clean: std::cell::Cell<bool>,
+    /// Cached per-isolate `takeNamespaces(true)` / `takeNamespaces()` wrapper
+    /// handles returning `null` when empty.
+    pub(crate) take_namespaces_pooled: std::cell::Cell<Option<crate::evaluator::ValueId>>,
+    pub(crate) take_namespaces_unpooled: std::cell::Cell<Option<crate::evaluator::ValueId>>,
+    /// The node counts of recent large environment entries, by identity, most
+    /// recently used last; holding the datum keeps its address from being
+    /// reused.
+    sizes: std::cell::RefCell<Vec<(usize, crate::compiler_data::Datum, usize)>>,
+    /// Whether this isolate's runtime has already enabled permanent
+    /// `__lightGensym` logging via a one-time `takeGensyms()` call.
+    pub(crate) gensym_log_enabled: std::cell::Cell<bool>,
+    /// The `pooled` mode currently active on this isolate's `namespaceLog`
+    /// (`None` until initialized or after an error/reset).
+    pub(crate) namespace_pool_mode: std::cell::Cell<Option<bool>>,
+    /// Lazy pre-entry capture hook for the currently executing recorded unit.
+    pub(crate) pending_capture: std::cell::RefCell<Option<PendingUnitCapture>>,
+}
+
+/// RAII guard for [`WorkCache::pending_capture`]: clears the pending slot on
+/// drop and invalidates `namespace_pool_mode` if unwinding after engine entry.
+pub(crate) struct PendingCaptureGuard {
+    cache: std::rc::Rc<WorkCache>,
+    active: bool,
+}
+
+impl PendingCaptureGuard {
+    pub(crate) fn install(cache: std::rc::Rc<WorkCache>, pending: PendingUnitCapture) -> Self {
+        *cache.pending_capture.borrow_mut() = Some(pending);
+        Self {
+            cache,
+            active: true,
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Option<PendingUnitCapture> {
+        self.active = false;
+        self.cache.pending_capture.borrow_mut().take()
+    }
+}
+
+impl Drop for PendingCaptureGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Some(pending) = self.cache.pending_capture.borrow_mut().take()
+            && pending.entered
+        {
+            self.cache.namespace_pool_mode.set(None);
+        }
+    }
+}
+
+impl WorkCache {
+    pub(crate) fn environment_nodes(&self, environment: &crate::compiler_data::Datum) -> usize {
+        use crate::compiler_data::DatumKind;
+        let DatumKind::Collection { children, .. } = environment.kind() else {
+            return WorkMarks::nodes(environment);
+        };
+        if environment.metadata().is_some() {
+            return WorkMarks::nodes(environment);
+        }
+        let mut sizes = self.sizes.borrow_mut();
+        let mut count = 1;
+        for child in children {
+            let identity = child.identity();
+            let hit = sizes.iter().rposition(|(id, _, _)| *id == identity);
+            count += match hit {
+                Some(pos) => {
+                    let size = sizes[pos].2;
+                    let last = sizes.len() - 1;
+                    if pos != last {
+                        let entry = sizes.remove(pos);
+                        sizes.push(entry);
+                    }
+                    size
+                }
+                None => {
+                    let size = WorkMarks::nodes(child);
+                    if size >= 64 {
+                        if sizes.len() == WORK_SIZE_CACHE_CAP {
+                            sizes.remove(0);
+                        }
+                        sizes.push((identity, child.clone(), size));
+                    }
+                    size
+                }
+            };
+        }
+        count
+    }
+
+    pub(crate) fn clear_engine_state(&self) {
+        self.encode_peak.set(None);
+        self.encode_peak_clean.set(false);
+        self.take_namespaces_pooled.set(None);
+        self.take_namespaces_unpooled.set(None);
+        self.gensym_log_enabled.set(false);
+        self.namespace_pool_mode.set(None);
+    }
+
+    pub(crate) fn take_namespaces_handle(
+        &self,
+        pooled: bool,
+    ) -> &std::cell::Cell<Option<crate::evaluator::ValueId>> {
+        if pooled {
+            &self.take_namespaces_pooled
+        } else {
+            &self.take_namespaces_unpooled
+        }
+    }
 }
 
 /// The compilation's counters where a namespace's work began
@@ -422,8 +574,31 @@ pub(crate) struct WorkStart {
     pub generated_nodes: usize,
 }
 
+/// Reset the JavaScript side's `encode.peak` before an outermost expansion
+/// without decoding the discarded return value through `export_form`.
+fn reset_encode_peak(
+    evaluator: &dyn crate::evaluator::MacroEvaluator,
+    cached: &std::cell::Cell<Option<crate::evaluator::ValueId>>,
+) -> bool {
+    let reset = |function| -> Result<(), crate::evaluator::EvalError> {
+        let value = evaluator.call(function, &[])?;
+        let _ = evaluator.release(value);
+        Ok(())
+    };
+    if let Some(function) = cached.get()
+        && reset(function).is_ok()
+    {
+        return true;
+    }
+    let Ok(function) = evaluator.evaluate_unit("rt => rt.compilerForms.takeEncodePeak") else {
+        return false;
+    };
+    cached.set(Some(function));
+    reset(function).is_ok()
+}
+
 /// The most nodes that any encoding of compile-time data on `evaluator`
-/// charged its node limit since the last call, which the JavaScript side of
+/// counted since the last call, which the JavaScript side of
 /// a conversion counts per sequence cell and lazy realization step, so a
 /// lazy or wide result costs more than the nodes it exports (the
 /// compile-time runtime's `takeEncodePeak`, written by build.rs). The
@@ -433,11 +608,6 @@ fn take_encode_peak(
     evaluator: &dyn crate::evaluator::MacroEvaluator,
     cached: &std::cell::Cell<Option<crate::evaluator::ValueId>>,
 ) -> Option<usize> {
-    // Native forms have no descriptor encoder. Input and output nodes are
-    // accounted by the host, without adding a fictitious bridge export.
-    if evaluator.has_native_bridge() {
-        return Some(0);
-    }
     use crate::compiler_data::{Datum, DatumKind};
     let read = |function| -> Result<Option<usize>, crate::evaluator::EvalError> {
         let value = evaluator.call(function, &[])?;
@@ -527,35 +697,6 @@ impl WorkMarks {
             })
             .unwrap_or(0)
     }
-
-    fn environment_nodes(&self, environment: &crate::compiler_data::Datum) -> usize {
-        use crate::compiler_data::DatumKind;
-        let DatumKind::Collection { children, .. } = environment.kind() else {
-            return Self::nodes(environment);
-        };
-        if environment.metadata().is_some() {
-            return Self::nodes(environment);
-        }
-        let mut sizes = self.sizes.borrow_mut();
-        let mut count = 1;
-        for child in children {
-            let identity = child.identity();
-            count += match sizes.iter().find(|(data, _)| data.identity() == identity) {
-                Some(&(_, size)) => size,
-                None => {
-                    let size = Self::nodes(child);
-                    if size >= 64 {
-                        if sizes.len() == 16 {
-                            sizes.remove(0);
-                        }
-                        sizes.push((child.clone(), size));
-                    }
-                    size
-                }
-            };
-        }
-        count
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -611,7 +752,7 @@ struct ReaderEnvironment {
 }
 
 /// Macro configuration and compiler metadata. Each clean compilation owns a fresh
-/// QuickJS bootstrap session; reusing this host never reuses JavaScript macro roots.
+/// macro bootstrap session; reusing this host never reuses JavaScript macro roots.
 ///
 /// A host has two parts (docs/compiler-concurrency.md, "Thread safety
 /// today"). Its settings and [`MacroTables`] are sendable data, which a
@@ -640,39 +781,12 @@ pub struct MacroHost {
 /// ([`MacroHost::environment`]).
 #[derive(Clone)]
 pub(crate) struct MacroEnvironment {
-    #[cfg(feature = "goose-macros")]
-    goose: Option<std::sync::Arc<crate::goose_evaluator::GooseSession>>,
     limits: MacroLimits,
     evaluator_options: crate::evaluator::EvaluatorOptions,
     opaque_packages: bool,
     tables: MacroTables,
 }
 impl MacroEnvironment {
-    /// As [`MacroHost::native_macro_backend`]: never on the Goose compiler
-    /// path.
-    #[cfg(feature = "bbp-macros")]
-    pub(crate) fn native_macro_backend(&self) -> bool {
-        (self.tables.native_macros || !cfg!(any(light_quickjs, light_v8)))
-            && !self.tables.interactive
-            && !self.goose_path()
-    }
-    /// As [`MacroHost::refused_engine`].
-    #[cfg_attr(not(feature = "goose-macros"), allow(dead_code))]
-    pub(crate) fn refused_engine(&self) -> &'static str {
-        refused_engine(&self.tables)
-    }
-    /// Whether the environment serves the Goose compiler path
-    /// ([`MacroHost::goose_path`]).
-    pub(crate) fn goose_path(&self) -> bool {
-        #[cfg(feature = "goose-macros")]
-        {
-            self.goose.is_some()
-        }
-        #[cfg(not(feature = "goose-macros"))]
-        {
-            false
-        }
-    }
     /// The options a worker's own engine is made with.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evaluator_options(&self) -> &crate::evaluator::EvaluatorOptions {
@@ -691,33 +805,36 @@ impl MacroEnvironment {
 /// refuses.
 #[derive(Clone, Default)]
 pub(crate) struct MacroTables {
-    #[cfg(feature = "bbp-macros")]
-    pub(crate) native_macros: bool,
-    /// Whether the host serves the Goose compiler path, which expands every
-    /// core macro in Rust and runs no bootstrap engine (light-cljs-777):
-    /// set with the host's Goose session ([`MacroHost::use_goose_source_macros`]).
-    #[cfg(feature = "goose-macros")]
-    pub(crate) goose_core_macros: bool,
-    #[cfg(feature = "bbp-macros")]
-    pub(crate) native_helpers: std::sync::Arc<Vec<(String, String)>>,
     data_readers: std::sync::Arc<DataReaderSources>,
     imports: crate::layered::Layered<String, Vec<MacroImport>>,
     renames: crate::layered::Layered<String, Vec<(String, String, String)>>,
     namespace_symbols: crate::layered::Layered<String, crate::compiler_data::Datum>,
     namespace_docs: crate::layered::Layered<String, crate::compiler_data::Datum>,
-    /// By `namespace/name`, whether the Var is private.
-    runtime_vars: crate::layered::Layered<String, bool>,
+    /// By `namespace/name`, whether the Var is private and whether its
+    /// definition is a function ([`RuntimeVar`]).
+    runtime_vars: crate::layered::Layered<String, RuntimeVar>,
     namespace_imports: crate::layered::Layered<String, Vec<(String, String)>>,
     assertions_disabled: bool,
     pub(crate) interactive: bool,
     pub(crate) name_policy: Option<crate::eval_compiler::NamePolicy>,
     pub(crate) bootstrap_seed: bool,
+    /// Whether the namespace or unit currently being compiled comes from a
+    /// compiler-owned bundled library (`src/compiler_libraries.rs`) and is
+    /// therefore exempt from `--macro-expansions` and `--macro-nodes`.
+    pub(crate) budget_exempt: bool,
     pub(crate) javascript_macros:
         crate::layered::QualifiedNames<crate::compiler_bootstrap::CompiledMacro>,
     /// The names of `javascript_macros` by namespace, sorted
     /// ([`MacroHost::source_macro_names`]); change both through
     /// [`MacroHost::insert_javascript_macro`].
     macro_names: crate::layered::Layered<String, Vec<String>>,
+    /// The reader bindings of `javascript_macros` by qualified name, which
+    /// every reader view shares a snapshot of
+    /// ([`MacroHost::register_macro_view`]); changed with both above.
+    macro_bindings: crate::layered::Layered<Name, crate::compiler_reader::ResolvedBinding>,
+    /// Monotonic counter for `macro_bindings` IDs so removing and re-declaring
+    /// macros during watch recompiles never reuses an ID.
+    next_macro_binding: usize,
     pub(crate) source_bindings: crate::layered::QualifiedNames<SourceBindingKind>,
     /// Which inventory of `javascript_macros` this is, unique in the
     /// process ([`next_macro_version`]), which a macro environment cache
@@ -730,16 +847,40 @@ pub(crate) struct MacroTables {
     pub(crate) configuration: std::sync::Arc<crate::build_services::BuildConfiguration>,
 }
 
+/// One macro removed by [`MacroHost::take_namespace_macros`].
+struct SavedMacroEntry {
+    name: String,
+    declaration: Option<crate::compiler_bootstrap::CompiledMacro>,
+    binding: Option<crate::compiler_reader::ResolvedBinding>,
+    source_kind: Option<SourceBindingKind>,
+}
+
+/// Macros removed from one namespace by [`MacroHost::take_namespace_macros`]
+/// while a watch step recompiles it from source, kept for rollback on error.
+#[derive(Default)]
+pub(crate) struct SavedNamespaceMacros(Vec<SavedMacroEntry>);
+
+/// One runtime Var removed from `MacroHost` by [`MacroHost::take_namespace_vars`].
+struct SavedVarEntry {
+    name: String,
+    source_kind: Option<SourceBindingKind>,
+    runtime_var: Option<RuntimeVar>,
+}
+
+/// Runtime Vars removed from one namespace by [`MacroHost::take_namespace_vars`]
+/// while a watch or REPL reload recompiles it from source, kept for rollback on error.
+#[derive(Default)]
+pub(crate) struct SavedNamespaceVars {
+    entries: Vec<SavedVarEntry>,
+    stash: crate::compilation_session::SavedRootStash,
+}
+
 /// The per-thread part of a [`MacroHost`]: its compile-time engines, the
 /// session they serve, and the caches and counters its analysis frames
 /// share. Neither `Send` nor `Sync`: it is made, used and dropped on one
 /// thread.
 #[derive(Default)]
 pub(crate) struct EngineBinding {
-    #[cfg(feature = "goose-macros")]
-    pub(crate) goose: Option<std::rc::Rc<crate::goose_evaluator::GooseEvaluator>>,
-    native_macro_calls:
-        std::rc::Rc<std::cell::RefCell<Vec<crate::compile_stats::NativeBridgeCall>>>,
     /// The data-reader engine and the reader functions evaluated in it.
     data_readers: std::rc::Rc<std::cell::RefCell<DataReaderEngine>>,
     pub(crate) interactive_control: Option<crate::evaluator::ExecutionControl>,
@@ -755,12 +896,22 @@ pub(crate) struct EngineBinding {
     /// last checked for elision, by identity (`crate::compiler_bootstrap`).
     pub(crate) elidable_sizes: std::rc::Rc<crate::compiler_bootstrap::ElidableSizes>,
     pub(crate) session: Option<std::rc::Rc<crate::compilation_session::CompilationSession>>,
+    /// When `Some`, records `(namespace, name)` of every source macro declared
+    /// during the current interactive form analysis (for reload rollback).
+    recorded_macros: Option<Vec<(String, String)>>,
     pub(crate) session_ref: std::rc::Weak<crate::compilation_session::CompilationSession>,
     pub(crate) expansions: std::rc::Rc<std::cell::Cell<usize>>,
     pub(crate) generated_nodes: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Macro expansions and generated form nodes executed in compiler-owned
+    /// bundled libraries, which `--stats` counts apart from user source's.
+    pub(crate) exempt_expansions: std::rc::Rc<std::cell::Cell<usize>>,
+    pub(crate) exempt_nodes: std::rc::Rc<std::cell::Cell<usize>>,
     /// The compilation's high-water marks and charges, shared like the
     /// counters ([`WorkMarks`]).
     pub(crate) work: std::rc::Rc<WorkMarks>,
+    /// Persistent per-isolate caches (`takeEncodePeak`, environment sizes,
+    /// and lazy capture state) kept across per-unit [`WorkMarks`] resets.
+    pub(crate) work_cache: std::rc::Rc<WorkCache>,
     /// The engine clean compilations run their macros in instead of the
     /// built-in ones ([`MacroHost::set_script_host`]).
     pub(crate) script_host: Option<std::rc::Rc<dyn crate::host_evaluator::ScriptHost>>,
@@ -792,9 +943,20 @@ pub(crate) struct EngineBinding {
     /// A worker's view, through which a definition's `:test` unit is
     /// analyzed there ([`crate::compilation_session::analyze_definition_test`]).
     pub(crate) worker: Option<std::rc::Weak<crate::compilation_session::WorkerView>>,
+    /// Set on engine-less namespace workers so any unexpected engine boot
+    /// fails immediately with [`NEEDS_ENGINE_SENTINEL`] for re-dispatch.
+    pub(crate) forbid_engine_boot: std::cell::Cell<bool>,
+    /// Set when any JavaScript macro or engine evaluation runs in this frame.
+    pub(crate) entered_engine: std::rc::Rc<std::cell::Cell<bool>>,
+    /// External namespaces reflected via `ns-publics`/`ns-interns`/`ns-imports`/`ns-refers`.
+    pub(crate) reflected_namespaces: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// Keeps the binding on its thread whatever its fields become.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
+
+/// Sentinel error returned when a pure-Rust engine-less namespace worker hits
+/// a form that requires a compile-time JS engine.
+pub(crate) const NEEDS_ENGINE_SENTINEL: &str = "__light_cljs_namespace_needs_engine__";
 
 // A worker receives a `MacroEnvironment`; an `EngineBinding` never moves
 // (docs/compiler-concurrency.md, "Thread safety today"). Both hold in every
@@ -827,9 +989,6 @@ impl EngineBinding {
     /// reaches weakly.
     pub(crate) fn frame(&self) -> Self {
         Self {
-            #[cfg(feature = "goose-macros")]
-            goose: self.goose.clone(),
-            native_macro_calls: self.native_macro_calls.clone(),
             data_readers: self.data_readers.clone(),
             interactive_control: self.interactive_control.clone(),
             bootstrap: self.bootstrap.clone(),
@@ -839,12 +998,16 @@ impl EngineBinding {
             reader_environment: self.reader_environment.clone(),
             elidable_sizes: self.elidable_sizes.clone(),
             session: None,
+            recorded_macros: None,
             session_ref: self
                 .session_handle()
                 .map_or_else(std::rc::Weak::new, |s| std::rc::Rc::downgrade(&s)),
             expansions: self.expansions.clone(),
             generated_nodes: self.generated_nodes.clone(),
+            exempt_expansions: self.exempt_expansions.clone(),
+            exempt_nodes: self.exempt_nodes.clone(),
             work: self.work.clone(),
+            work_cache: self.work_cache.clone(),
             script_host: self.script_host.clone(),
             reader_declared: self.reader_declared.clone(),
             dependency_log: self.dependency_log.clone(),
@@ -853,6 +1016,9 @@ impl EngineBinding {
             foreign_macros: self.foreign_macros.clone(),
             catalog: self.catalog.clone(),
             worker: self.worker.clone(),
+            forbid_engine_boot: std::cell::Cell::new(self.forbid_engine_boot.get()),
+            entered_engine: self.entered_engine.clone(),
+            reflected_namespaces: self.reflected_namespaces.clone(),
             _thread: std::marker::PhantomData,
         }
     }
@@ -860,37 +1026,6 @@ impl EngineBinding {
         &self,
     ) -> Option<std::rc::Rc<crate::compilation_session::CompilationSession>> {
         self.session.clone().or_else(|| self.session_ref.upgrade())
-    }
-    /// Whether the binding serves the Goose compiler path: it has the
-    /// session's Goose evaluator, and never a bootstrap engine.
-    pub(crate) fn goose_path(&self) -> bool {
-        #[cfg(feature = "goose-macros")]
-        {
-            self.goose.is_some()
-        }
-        #[cfg(not(feature = "goose-macros"))]
-        {
-            false
-        }
-    }
-    /// The compile-time engine an analysis that is given none falls back
-    /// to, for its control polls, frontier and gensym scope: on the Goose
-    /// compiler path the Goose evaluator, whose frontier and gensym-scope
-    /// calls do nothing, else the bootstrap's evaluator, if it has started.
-    pub(crate) fn compile_time_engine(
-        &self,
-    ) -> Option<std::rc::Rc<dyn crate::evaluator::MacroEvaluator>> {
-        #[cfg(feature = "goose-macros")]
-        if let Some(goose) = &self.goose {
-            return Some(goose.clone());
-        }
-        self.bootstrap
-            .as_ref()
-            .map(|b| b.evaluator.clone() as std::rc::Rc<dyn crate::evaluator::MacroEvaluator>)
-    }
-    /// The execution control of [`Self::compile_time_engine`].
-    pub(crate) fn compile_time_control(&self) -> Option<crate::evaluator::ExecutionControl> {
-        self.compile_time_engine().map(|engine| engine.control())
     }
     /// How many extension bundles the compilation registered, from its
     /// session or, on a worker, its catalog; 0 outside a compilation.
@@ -910,6 +1045,104 @@ impl EngineBinding {
             (_, Some(session)) => session.environment_bundles(),
             (Some(catalog), None) => catalog.environment_bundles(),
             (None, None) => 0,
+        }
+    }
+    /// Count one macro expansion call.
+    pub(crate) fn charge_expansion_call(&self, exempt: bool) {
+        let counter = if exempt {
+            &self.exempt_expansions
+        } else {
+            &self.expansions
+        };
+        counter.set(counter.get() + 1);
+    }
+    /// Count generated form nodes.
+    pub(crate) fn charge_nodes(&self, exempt: bool, nodes: usize) {
+        let counter = if exempt {
+            &self.exempt_nodes
+        } else {
+            &self.generated_nodes
+        };
+        counter.set(counter.get().saturating_add(nodes));
+    }
+    /// Count one macro expansion and its generated nodes.
+    pub(crate) fn charge_expansion(&self, exempt: bool, nodes: usize) {
+        self.charge_expansion_call(exempt);
+        self.charge_nodes(exempt, nodes);
+    }
+    /// Record that this analysis frame entered the compile-time macro engine
+    /// and, on a recorded unit's first engine entry, lazily initialize capture
+    /// logging on `engine` (one-time gensym-log enable and namespace-log
+    /// flush/mode switch).
+    pub(crate) fn on_engine_entry(&self, engine: &dyn crate::evaluator::MacroEvaluator) {
+        self.entered_engine.set(true);
+        let action = {
+            let mut slot = self.work_cache.pending_capture.borrow_mut();
+            match slot.as_mut() {
+                Some(pending) if !pending.entered => {
+                    pending.entered = true;
+                    Some((
+                        pending.on_worker,
+                        pending.logs_gensyms,
+                        pending.logs_namespaces,
+                        pending.pooled,
+                        pending.session.clone(),
+                    ))
+                }
+                _ => None,
+            }
+        };
+        let Some((on_worker, logs_gensyms, logs_namespaces, pooled, session)) = action else {
+            return;
+        };
+        let mut gensym_error = false;
+        if logs_gensyms && !self.work_cache.gensym_log_enabled.get() {
+            if crate::compilation_session::CompilationSession::enable_gensym_log(engine).is_ok() {
+                self.work_cache.gensym_log_enabled.set(true);
+            } else {
+                gensym_error = true;
+            }
+        }
+        let mut namespace_error = false;
+        if logs_namespaces {
+            if let Some(session) = session {
+                match session.flush_namespaces(engine, pooled) {
+                    Ok(()) => {
+                        self.work_cache.namespace_pool_mode.set(Some(pooled));
+                        self.work_cache.encode_peak_clean.set(false);
+                    }
+                    Err(_) => {
+                        self.work_cache.namespace_pool_mode.set(None);
+                        self.work_cache.encode_peak_clean.set(false);
+                        namespace_error = true;
+                    }
+                }
+            } else if on_worker && self.work_cache.namespace_pool_mode.get() != Some(pooled) {
+                match crate::compilation_session::CompilationSession::take_namespaces_from_cached(
+                    engine,
+                    pooled,
+                    self.work_cache.take_namespaces_handle(pooled),
+                ) {
+                    Ok(entries) => {
+                        self.work_cache.namespace_pool_mode.set(Some(pooled));
+                        if !entries.is_empty() {
+                            self.work_cache.encode_peak_clean.set(false);
+                        }
+                    }
+                    Err(_) => {
+                        self.work_cache.namespace_pool_mode.set(None);
+                        self.work_cache.encode_peak_clean.set(false);
+                        namespace_error = true;
+                    }
+                }
+            }
+        }
+        if gensym_error || namespace_error {
+            let mut slot = self.work_cache.pending_capture.borrow_mut();
+            if let Some(pending) = slot.as_mut() {
+                pending.gensym_error |= gensym_error;
+                pending.namespace_error |= namespace_error;
+            }
         }
     }
 }
@@ -932,8 +1165,162 @@ pub(crate) struct NamespaceMetadata {
     symbol: Option<crate::compiler_data::Datum>,
     doc: Option<crate::compiler_data::Datum>,
     bindings: Vec<(String, SourceBindingKind)>,
-    runtime_vars: Vec<(String, bool)>,
+    runtime_vars: Vec<(String, RuntimeVar)>,
     macros: Vec<(String, crate::compiler_bootstrap::CompiledMacro)>,
+}
+
+/// A Var of the compile-time session: whether it is private, and whether
+/// its last definition with a value bound a function (`defn`, a `def` of
+/// a `fn`, a protocol method or a type's factory), which upstream's
+/// analyzer calls `:fn-var` and `light.build/classify` answers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RuntimeVar {
+    pub(crate) private: bool,
+    pub(crate) function: bool,
+}
+
+/// What `light.build/classify` reads while a source macro expands on this
+/// thread: the caller's namespace and the macro host's declarations as the
+/// expansion sees them, shared by reference ([`ClassifyScope`]).
+struct Classifier {
+    namespace: String,
+    runtime_vars: crate::layered::Layered<String, RuntimeVar>,
+    source_bindings: crate::layered::QualifiedNames<SourceBindingKind>,
+    javascript_macros: crate::layered::QualifiedNames<crate::compiler_bootstrap::CompiledMacro>,
+    log: crate::build_services::SharedLog,
+    /// The namespaces the expansion reflected on, which a parallel
+    /// top-level pass checks its snapshot against, as for `ns-interns`.
+    reflected: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+thread_local! {
+    static CLASSIFIER: std::cell::RefCell<Option<Classifier>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, `light.build/classify` answers for a source macro that
+/// `namespace` expands on this thread; dropping it restores the scope it
+/// replaced, so a nested expansion answers for its own caller.
+pub(crate) struct ClassifyScope(Option<Classifier>);
+impl ClassifyScope {
+    pub(crate) fn enter(host: &MacroHost, namespace: &str) -> Self {
+        let classifier = Classifier {
+            namespace: namespace.to_owned(),
+            runtime_vars: host.tables.runtime_vars.clone(),
+            source_bindings: host.tables.source_bindings.clone(),
+            javascript_macros: host.tables.javascript_macros.clone(),
+            log: host.engine.dependency_log.clone(),
+            reflected: host.engine.reflected_namespaces.clone(),
+        };
+        Self(CLASSIFIER.with(|slot| slot.borrow_mut().replace(classifier)))
+    }
+}
+impl Drop for ClassifyScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        CLASSIFIER.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// What the qualified name `target` names for a macro expanding in the
+/// current [`ClassifyScope`]: `fn-var`, `var`, `macro` or `unresolved`
+/// (docs/compiler.md, "Compile-time services: light.build"). A name of
+/// another namespace than the caller's and `cljs.core` is an observed
+/// dependency on that namespace, as reflecting it with `ns-interns` is.
+pub(crate) fn classify_name(target: &str) -> Result<&'static str, String> {
+    let Some((namespace, name)) = target
+        .split_once('/')
+        .filter(|(namespace, name)| !namespace.is_empty() && !name.is_empty())
+    else {
+        return Err(format!(
+            "light.build/classify: expected a qualified name, got {target}"
+        ));
+    };
+    let answer = CLASSIFIER.with(|slot| {
+        let slot = slot.borrow();
+        let classifier = slot.as_ref()?;
+        if matches!(namespace, "cljs.core" | "clojure.core") {
+            return Some((core_kind(name), None));
+        }
+        let kind = if classifier
+            .javascript_macros
+            .get_parts(namespace, name)
+            .is_some()
+            || classifier.source_bindings.get_parts(namespace, name)
+                == Some(&SourceBindingKind::Macro)
+        {
+            "macro"
+        } else if let Some(var) = classifier.runtime_vars.get(target) {
+            if var.function { "fn-var" } else { "var" }
+        } else if classifier.source_bindings.get_parts(namespace, name)
+            == Some(&SourceBindingKind::Value)
+        {
+            "var"
+        } else {
+            "unresolved"
+        };
+        let observed = (namespace != classifier.namespace).then(|| {
+            classifier.reflected.borrow_mut().push(namespace.to_owned());
+            classifier.log.clone()
+        });
+        Some((kind, observed))
+    });
+    let Some((kind, observed)) = answer else {
+        return Err(
+            "light.build/classify is only available while a macro expands: \
+                    call it from a macro or the helper code it runs"
+                .into(),
+        );
+    };
+    // Another namespace's declarations decide the answer, which a unit this
+    // thread records keeps in its record ([`record_observation`]).
+    if let Some(log) = observed
+        && let Some(record) =
+            record_observation(|log: &mut crate::dependency_manifest::ObservationLog| {
+                log.named(namespace, crate::dependency_manifest::EdgeKinds::OBSERVED)
+            })
+        && let Some(log) = log.borrow_mut().as_mut()
+    {
+        record(log);
+    }
+    Ok(kind)
+}
+
+/// What `cljs.core/name` names: a function the runtime provides whose
+/// pinned upstream metadata gives arglists is a `fn-var`, as upstream's
+/// analyzer marks it, even where a macro of the same name inlines its
+/// calls (`+`, `pos?`, `str`); a compiler macro or special form of the
+/// core namespace is a `macro`; another value the runtime provides is a
+/// `var`.
+fn core_kind(name: &str) -> &'static str {
+    static FUNCTIONS: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    let functions = FUNCTIONS.get_or_init(|| {
+        include_str!("core_var_metadata.tsv")
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, metadata)| metadata.contains(":arglists (["))
+            .map(|(name, _)| name)
+            .collect()
+    });
+    let provided = crate::CoreFnId::resolve(name).is_some();
+    if provided && functions.contains(name) {
+        "fn-var"
+    } else if core_macro(name)
+        || crate::compiler_names::is_declaration_macro(name)
+        || is_definition_macro("cljs.core", name)
+    {
+        "macro"
+    } else if provided {
+        "var"
+    } else {
+        "unresolved"
+    }
+}
+
+impl NamespaceMetadata {
+    pub(crate) fn defines_macros(&self) -> bool {
+        !self.macros.is_empty()
+    }
 }
 
 /// A name's namespace and name as text, for a cache key.
@@ -971,10 +1358,11 @@ pub(crate) struct ReaderRegistration {
 struct DataReaderSources {
     units: HashMap<Name, String>,
     default_unit: Option<String>,
-    #[cfg(feature = "bbp-macros")]
-    native_units: HashMap<Name, String>,
-    #[cfg(feature = "bbp-macros")]
-    native_default_unit: Option<String>,
+}
+impl DataReaderSources {
+    fn len(&self) -> usize {
+        self.units.len() + usize::from(self.default_unit.is_some())
+    }
 }
 /// The data-reader heap of one binding and the functions evaluated in it.
 #[derive(Default)]
@@ -1042,91 +1430,84 @@ impl MacroHost {
         std::rc::Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
         crate::evaluator::EvalError,
     > {
-        // Every bootstrap engine is made here: none on the Goose compiler
-        // path (light-cljs-778).
-        if self.goose_path() {
+        self.new_compile_time_evaluator(false)
+    }
+    fn new_compile_time_evaluator(
+        &self,
+        data_reader: bool,
+    ) -> Result<
+        std::rc::Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
+        crate::evaluator::EvalError,
+    > {
+        if self.engine.forbid_engine_boot.get() {
             return Err(crate::evaluator::EvalError(
-                crate::compiler_bootstrap::goose_engine_error(
-                    "a compile-time engine",
-                    self.refused_engine(),
-                ),
+                NEEDS_ENGINE_SENTINEL.to_owned(),
             ));
         }
-        #[cfg(feature = "goose-macros")]
-        let _probe = crate::compiler_probe::scope(|| "bootstrap/new-compiler-evaluator".into());
-        #[cfg(feature = "bbp-macros")]
-        if self.native_macro_backend() {
-            let evaluator = match self.session_handle() {
-                Some(session) => session
-                    .shared()
-                    .native_runtime(&self.evaluator_options)?
-                    .evaluator()?,
-                None => crate::bbp_evaluator::BbpEvaluator::new(self.evaluator_options.clone())?,
+        self.engine.entered_engine.set(true);
+        if !data_reader && let Some(host) = &self.engine.script_host {
+            let evaluator = if self.tables.interactive {
+                let control = match &self.engine.interactive_control {
+                    Some(control) => control.clone(),
+                    None => crate::evaluator::ExecutionControl::new(&self.evaluator_options)?,
+                };
+                crate::host_evaluator::HostEvaluator::interactive_with_control(
+                    host.clone(),
+                    control,
+                )?
+            } else {
+                crate::host_evaluator::HostEvaluator::new(host.clone(), &self.evaluator_options)?
             };
-            for (name, source) in self.tables.native_helpers.iter() {
-                let mut seed = MacroHost::new();
-                seed.use_native_macros();
-                seed.tables.bootstrap_seed = true;
-                let syntax =
-                    crate::parse(source).map_err(|e| crate::evaluator::EvalError(e.to_string()))?;
-                let program = crate::analyze_with_macros(source, &syntax, &mut seed)
-                    .map_err(|e| crate::evaluator::EvalError(e.to_string()))?;
-                evaluator.preload(
-                    name,
-                    &crate::emitter::emit_native_macro_unit(
-                        &program,
-                        false,
-                        &self.session_handle().map_or_else(Vec::new, |session| {
-                            session.shared().native_replaced_core()
-                        }),
-                    ),
-                )?;
-            }
-            self.prepare_compiler_evaluator(&evaluator)?;
-            return Ok(std::rc::Rc::new(evaluator));
-        }
-        if let Some(host) = &self.engine.script_host
-            && !self.tables.interactive
-        {
-            let evaluator =
-                crate::host_evaluator::HostEvaluator::new(host.clone(), &self.evaluator_options)?;
             self.prepare_compiler_evaluator(&evaluator)?;
             return Ok(std::rc::Rc::new(evaluator));
         }
         #[cfg(light_v8)]
-        if !self.tables.interactive {
-            // The main isolate of a build with several unit slots shares
-            // the build's deadline and memory with its workers.
-            let session = self.session_handle();
-            let evaluator = match session.as_ref().and_then(|s| s.shared().resources()) {
-                Some(resources) => crate::v8_evaluator::V8Evaluator::new_for_build(
-                    self.evaluator_options.clone(),
-                    resources,
-                    true,
-                )?,
-                None => crate::v8_evaluator::V8Evaluator::new(self.evaluator_options.clone())?,
+        {
+            use crate::{evaluator::ExecutionControl, v8_evaluator::V8Evaluator};
+
+            let options = self.evaluator_options.clone();
+            let evaluator = if data_reader {
+                let interactive = self.tables.interactive;
+                let resources = if interactive {
+                    None
+                } else {
+                    self.v8_build_resources()?
+                };
+                let parent = if interactive {
+                    self.engine.interactive_control.as_ref()
+                } else {
+                    resources.as_ref().map(|resources| {
+                        if self.engine.catalog.is_some() {
+                            &resources.workers
+                        } else {
+                            &resources.control
+                        }
+                    })
+                };
+                V8Evaluator::new_data_reader(options, parent, interactive)?
+            } else if self.tables.interactive {
+                let control = match &self.engine.interactive_control {
+                    Some(control) => control.clone(),
+                    None => ExecutionControl::new(&options)?,
+                };
+                V8Evaluator::interactive_with_control(options, control)?
+            } else if let Some(resources) = self.v8_build_resources()? {
+                V8Evaluator::new_for_build(options, &resources, true)?
+            } else {
+                V8Evaluator::new(options)?
             };
             self.prepare_compiler_evaluator(&evaluator)?;
-            return Ok(std::rc::Rc::new(evaluator));
+            Ok(std::rc::Rc::new(evaluator))
         }
-        // QuickJS-only builds: the main runtime of a build with worker
-        // runtimes shares the build's deadline and memory with them, as a
-        // main V8 isolate does (light-cljs-436).
-        #[cfg(all(light_quickjs, not(light_v8)))]
-        if !self.tables.interactive
-            && self.engine.interactive_control.is_none()
-            && let Some(session) = self.session_handle()
-            && let Some(resources) = session.shared().resources()
+        #[cfg(not(light_v8))]
         {
-            let evaluator = crate::evaluator::Evaluator::new_for_build(
-                self.evaluator_options.clone(),
-                resources,
-                true,
-            )?;
-            self.prepare_compiler_evaluator(&evaluator)?;
-            return Ok(std::rc::Rc::new(evaluator));
+            if data_reader {
+                return Err(crate::evaluator::EvalError(
+                    "compiler data readers require a V8 build of light-cljs".into(),
+                ));
+            }
+            Ok(std::rc::Rc::new(self.new_evaluator()?))
         }
-        Ok(std::rc::Rc::new(self.new_evaluator()?))
     }
     /// Give a fresh compile-time engine this host's settings: its
     /// `*assert*` and, with [`MacroEnvironment::opaque_packages`], the
@@ -1146,31 +1527,22 @@ impl MacroHost {
         }
         Ok(())
     }
-    /// Allocate a fresh synchronous heap for a clean compilation. Its dynamic
+    /// Allocate a fresh V8 isolate. Its dynamic
     /// `*assert*` follows [`Self::set_assertions`], so the macros, functions and
     /// data readers it runs read the setting, as upstream's `:elide-asserts`
-    /// binds `clojure.core/*assert*` while compiling. The Goose compiler
-    /// path makes none and refuses with a named error.
+    /// binds `clojure.core/*assert*` while compiling.
     pub fn new_evaluator(
         &self,
     ) -> Result<crate::evaluator::Evaluator, crate::evaluator::EvalError> {
-        if self.goose_path() {
-            return Err(crate::evaluator::EvalError(
-                crate::compiler_bootstrap::goose_engine_error(
-                    "a synchronous macro heap",
-                    "a QuickJS runtime",
-                ),
-            ));
-        }
+        use crate::evaluator::Evaluator;
+
+        let options = self.evaluator_options.clone();
         let evaluator = if let Some(control) = &self.engine.interactive_control {
-            crate::evaluator::Evaluator::interactive_with_control(
-                self.evaluator_options.clone(),
-                control.clone(),
-            )
+            Evaluator::interactive_with_control(options, control.clone())
         } else if self.tables.interactive {
-            crate::evaluator::Evaluator::interactive(self.evaluator_options.clone())
+            Evaluator::interactive(options)
         } else {
-            crate::evaluator::Evaluator::new(self.evaluator_options.clone())
+            Evaluator::new(options)
         }?;
         self.prepare_compiler_evaluator(&evaluator)?;
         Ok(evaluator)
@@ -1186,40 +1558,19 @@ impl MacroHost {
         environment: &crate::compiler_data::Datum,
         origin: crate::compiler_data::ExpansionOrigin,
     ) -> Result<Form, String> {
-        self.expand_javascript_arguments::<true>(
+        self.expand_javascript_arguments::<true, false>(
             evaluator,
             function,
             call,
             environment,
-            None,
             origin,
         )
     }
-    /// [`Self::expand_javascript`] given `view` in place of `environment`
-    /// ([`crate::compiler_bootstrap`]'s reader view), which the engine
-    /// imports knowing both ([`crate::evaluator::MacroEvaluator::import_environment_view`]).
-    pub(crate) fn expand_javascript_view(
-        &mut self,
-        evaluator: &dyn crate::evaluator::MacroEvaluator,
-        function: crate::evaluator::ValueId,
-        call: &Form,
-        view: &crate::compiler_data::Datum,
-        environment: &crate::compiler_data::Datum,
-        origin: crate::compiler_data::ExpansionOrigin,
-    ) -> Result<Form, String> {
-        self.expand_javascript_arguments::<true>(
-            evaluator,
-            function,
-            call,
-            view,
-            Some(environment),
-            origin,
-        )
-    }
-    /// Native bootstrap builders consume the rooted &form directly. Do not
-    /// also spread its operands into a call frame with a bounded VM stack.
-    #[cfg(feature = "bbp-macros")]
-    pub(crate) fn expand_form_javascript(
+    /// Like [`Self::expand_javascript`], when the caller (`reader_view` or
+    /// core-macro elision) has already charged the full `&env`'s sound node
+    /// room (`2 * (nodes + declared)`), avoiding a redundant walk of the
+    /// projected environment.
+    pub(crate) fn expand_javascript_with_measured_env(
         &mut self,
         evaluator: &dyn crate::evaluator::MacroEvaluator,
         function: crate::evaluator::ValueId,
@@ -1227,75 +1578,70 @@ impl MacroHost {
         environment: &crate::compiler_data::Datum,
         origin: crate::compiler_data::ExpansionOrigin,
     ) -> Result<Form, String> {
-        self.expand_javascript_arguments::<false>(
+        self.expand_javascript_arguments::<true, true>(
             evaluator,
             function,
             call,
             environment,
-            None,
             origin,
         )
     }
-    fn expand_javascript_arguments<const ARGUMENTS: bool>(
+    fn expand_javascript_arguments<const ARGUMENTS: bool, const ENV_MEASURED: bool>(
         &mut self,
         evaluator: &dyn crate::evaluator::MacroEvaluator,
         function: crate::evaluator::ValueId,
         call: &Form,
         environment: &crate::compiler_data::Datum,
-        whole: Option<&crate::compiler_data::Datum>,
         origin: crate::compiler_data::ExpansionOrigin,
     ) -> Result<Form, String> {
-        #[cfg(feature = "goose-macros")]
-        let _probe = crate::compiler_probe::scope(|| {
-            format!(
-                "expanded/{}/{}",
-                String::from_utf16_lossy(origin.macro_name.namespace().unwrap_or_default()),
-                String::from_utf16_lossy(origin.macro_name.name())
-            )
-        });
-        let native_before = evaluator.native_bridge_stats();
-        if self.engine.expansions.get() >= self.limits.expansions {
-            return Err("compiler macro expansion limit exceeded".into());
-        }
-        self.engine.expansions.set(self.engine.expansions.get() + 1);
-        // The conversions below take at most the node limit each, not
-        // what the compilation has left of it, so that whether they fit
-        // depends on the expansion alone and not on the units charged
-        // before it, wherever it runs (docs/compiler-concurrency.md, "As
-        // built (light-cljs-341)"); what they generate is charged after.
-        // The cache's accounting keeps the stricter measure: a namespace
-        // needs room for the largest of its inputs too.
-        let measuring = self.measures_work();
+        let exempt = self.budget_exempt();
+        self.engine.on_engine_entry(evaluator);
+        self.engine.charge_expansion_call(exempt);
+        let measuring = self.measures_work() && !exempt;
         if measuring {
-            let input = WorkMarks::nodes(&call.data()).max(
-                self.engine.work.environment_nodes(environment)
-                    + WorkMarks::declared_elsewhere(environment),
-            );
+            let input = if ENV_MEASURED {
+                WorkMarks::nodes(&call.data())
+            } else {
+                WorkMarks::nodes(&call.data()).max(
+                    self.engine.work_cache.environment_nodes(environment)
+                        + WorkMarks::declared_elsewhere(environment),
+                )
+            };
             self.note_node_room(input);
             // What the engine's conversions charged before this expansion,
             // outside every other one, is not its own: the engine's history,
             // which differs by isolate (light-cljs-374).
             if EXPANDING.get() == 0
-                && take_encode_peak(evaluator, &self.engine.work.encode_peak).is_none()
+                && !self.engine.work_cache.encode_peak_clean.get()
+                && !reset_encode_peak(evaluator, &self.engine.work_cache.encode_peak)
             {
                 self.note_unmeasured();
             }
         }
+        // Any engine conversion updates JS-side `encode.peak`, including
+        // exempt expansions, so a later measured expansion must reset it.
+        if EXPANDING.get() == 0 {
+            self.engine.work_cache.encode_peak_clean.set(false);
+        }
         let limits = crate::form_bridge::ConversionLimits {
-            nodes: self.limits.generated_nodes,
+            nodes: self.conversion_node_limit(),
             depth: 128,
         };
         let run = || -> Result<Form, crate::evaluator::EvalError> {
+            // Ensure the coordinator's engine sees the latest catalog cursor
+            // and extended-protocol set before decoding macro arguments/env.
+            if let Some(session) = self.session_handle() {
+                session
+                    .sync_catalog(Some(evaluator))
+                    .map_err(crate::evaluator::EvalError)?;
+            }
             // Its `gensym` names belong to the unit that expands it.
             crate::generated_names::sync_gensym_scope(evaluator)?;
             let mut args = Vec::new();
             let mut result = None;
             let expanded = (|| {
                 args.push(evaluator.import_macro_form(call, limits)?);
-                args.push(match whole {
-                    Some(whole) => evaluator.import_environment_view(environment, whole, limits)?,
-                    None => evaluator.import_environment(environment, limits)?,
-                });
+                args.push(evaluator.import_environment(environment, limits)?);
                 if ARGUMENTS {
                     args.extend(evaluator.macro_arguments(args[0], call, limits)?);
                 }
@@ -1320,166 +1666,36 @@ impl MacroHost {
             EXPANDING.set(EXPANDING.get() - 1);
             expanded
         };
-        if let (Some(before), Some(after)) = (native_before, evaluator.native_bridge_stats()) {
-            self.engine.native_macro_calls.borrow_mut().push(
-                crate::compile_stats::NativeBridgeCall {
-                    imported: after.imported - before.imported,
-                    exported: after.exported - before.exported,
-                    reused: after.reused - before.reused,
-                    nanos: after.nanos - before.nanos,
-                    collections: after.collections - before.collections,
-                    gc_pause_nanos: after.gc_pause_nanos - before.gc_pause_nanos,
-                    gc_pause_max_nanos: after.gc_pause_max_nanos,
-                    gc_live_objects: after.gc_live_objects,
-                    gc_managed_bytes: after.gc_managed_bytes,
-                    gc_peak_managed_bytes: after.gc_peak_managed_bytes,
-                    gc_live_bytes: after.gc_live_bytes,
-                    gc_admitted_bytes: after.gc_admitted_bytes - before.gc_admitted_bytes,
-                    gc_byte_limit: after.gc_byte_limit,
-                    helper_compiled: after.helper_compiled - before.helper_compiled,
-                    helper_published: after.helper_published - before.helper_published,
-                    helper_per_task: after.helper_per_task - before.helper_per_task,
-                    helper_waits: after.helper_waits - before.helper_waits,
-                },
-            );
-        }
         // What the conversions charged on the JavaScript side, which bounds
         // them by the same remaining budget.
         if measuring && expanded.is_ok() {
-            match take_encode_peak(evaluator, &self.engine.work.encode_peak) {
-                Some(peak) => self.note_node_room(peak),
+            match take_encode_peak(evaluator, &self.engine.work_cache.encode_peak) {
+                Some(peak) => {
+                    self.note_node_room(peak);
+                    if EXPANDING.get() == 0 {
+                        self.engine.work_cache.encode_peak_clean.set(true);
+                    }
+                }
                 None => self.note_unmeasured(),
             }
         }
         let expanded = expanded.map_err(|e| expansion_failure(&origin, e))?;
-        #[cfg(all(test, feature = "bbp-macros", any(light_v8, feature = "goose-macros")))]
-        crate::compiler_bootstrap::goose_capture::record(call, environment, &expanded, &origin);
-        record_script_expansion(expanded.nodes().len(), || origin.call.bytes());
-        self.engine.generated_nodes.set(
-            self.engine
-                .generated_nodes
-                .get()
-                .saturating_add(expanded.nodes().len()),
-        );
-        if self.engine.generated_nodes.get() > self.limits.generated_nodes {
-            return Err("compiler macro generated-node limit exceeded".into());
-        }
+        let nodes = expanded.nodes().len();
+        record_script_expansion(nodes, exempt, || origin.call.bytes());
+        self.engine.charge_nodes(exempt, nodes);
         Ok(expanded)
     }
 
     pub fn new() -> Self {
         Self::default()
     }
-    /// Execute compiler-emitted user source macros in one experimental Goose
-    /// session: the Goose compiler path ([`Self::goose_path`]). Core macros
-    /// expand in Rust ([`Self::goose_core_macros`]), and the compilation and
-    /// its pool workers analyze with the Goose evaluator as their
-    /// compile-time engine: no bootstrap engine, V8 isolate, V8 platform,
-    /// QuickJS runtime or Pants runtime is made (light-cljs-778).
-    #[cfg(feature = "goose-macros")]
-    pub fn use_goose_source_macros(
-        &mut self,
-        session: std::sync::Arc<crate::goose_evaluator::GooseSession>,
-    ) -> Result<(), crate::evaluator::EvalError> {
-        session.claim_compilation()?;
-        self.tables.goose_core_macros = true;
-        self.engine.goose = Some(std::rc::Rc::new(
-            crate::goose_evaluator::GooseEvaluator::new(session, &self.evaluator_options)?,
-        ));
-        Ok(())
-    }
-    /// Serve the Goose compiler path's core macros as a host with a Goose
-    /// session does ([`Self::goose_core_macros`]), without a Goose runner.
-    #[cfg(all(test, feature = "goose-macros"))]
-    pub(crate) fn use_goose_core_macros(&mut self) {
-        self.tables.goose_core_macros = true;
-    }
-    /// Whether core macros take the Goose compiler path's routing: every
-    /// one expands in Rust, with the Pants build's semantics, and a call no
-    /// Rust expansion applies to fails with V8's diagnostic or a named error,
-    /// never entering a bootstrap engine (light-cljs-777).
-    pub(crate) fn goose_core_macros(&self) -> bool {
-        #[cfg(feature = "goose-macros")]
-        {
-            self.tables.goose_core_macros
-        }
-        #[cfg(not(feature = "goose-macros"))]
-        {
-            false
-        }
-    }
-    /// Whether the host serves the Goose compiler path: it has a Goose
-    /// session ([`Self::use_goose_source_macros`]), so it and every worker
-    /// bound to its environment analyze with the Goose evaluator and never
-    /// make a bootstrap engine (light-cljs-778).
-    pub(crate) fn goose_path(&self) -> bool {
-        self.engine.goose_path()
-    }
-    /// The engine a compile-time engine of this host would be, for the
-    /// Goose compiler path's refusals to name: the Pants runtime with
-    /// native macros, else the build's engine.
-    pub(crate) fn refused_engine(&self) -> &'static str {
-        refused_engine(&self.tables)
-    }
-    /// Which core macros expand in Rust, and with which semantics.
-    pub(crate) fn core_routing(&self) -> crate::native_core_macros::CoreRouting {
-        use crate::native_core_macros::CoreRouting;
-        if self.goose_core_macros() {
-            CoreRouting::Goose
-        } else if self.native_macro_backend() {
-            CoreRouting::Pants
-        } else {
-            CoreRouting::Engine
-        }
-    }
-    /// One entry per expansion executed by the native backend, in call order.
-    pub fn native_macro_calls(&self) -> Vec<crate::compile_stats::NativeBridgeCall> {
-        self.engine.native_macro_calls.borrow().clone()
-    }
-    /// Whether the host's compile-time engine is the Pants runtime: with
-    /// native macros, or in a build without V8 or QuickJS; never on the
-    /// Goose compiler path, whatever the build (light-cljs-778).
-    pub(crate) fn native_macro_backend(&self) -> bool {
-        #[cfg(feature = "bbp-macros")]
-        {
-            (self.tables.native_macros || !cfg!(any(light_quickjs, light_v8)))
-                && !self.tables.interactive
-                && self.engine.script_host.is_none()
-                && !self.goose_path()
-        }
-        #[cfg(not(feature = "bbp-macros"))]
-        {
-            false
-        }
-    }
-    /// Run the macros of clean compilations in `host`'s engine instead of
-    /// the built-in one (light-cljs-307, a prototype for the browser
-    /// playground; docs/browser-macros.md). Interactive sessions and data
-    /// readers keep the built-in QuickJS.
+    /// Run compiler macros in `host`'s engine instead of the built-in V8
+    /// engine (used by the browser playground and Scittle runner;
+    /// docs/browser-macros.md). Compiler data readers still require a V8 build.
     pub fn set_script_host(&mut self, host: std::rc::Rc<dyn crate::host_evaluator::ScriptHost>) {
         self.engine.script_host = Some(host);
     }
 
-    /// Select the experimental serial native-form macro backend for this host.
-    #[cfg(feature = "bbp-macros")]
-    pub fn use_native_macros(&mut self) {
-        self.tables.native_macros = true;
-        self.engine.script_host = None;
-    }
-
-    /// Preload a self-contained ClojureScript helper expression in each fresh
-    /// native macro session, compiled by the normal analyzer and emitter.
-    /// Declare its qualified binding in source before calling it from a macro.
-    #[cfg(feature = "bbp-macros")]
-    pub fn preload_native_helper(&mut self, name: &str, source: &str) -> Result<(), String> {
-        name.rsplit_once('/')
-            .ok_or("helper name must be qualified")?;
-        crate::parse(source).map_err(|e| e.to_string())?;
-        self.use_native_macros();
-        std::sync::Arc::make_mut(&mut self.tables.native_helpers)
-            .push((name.to_owned(), source.to_owned()));
-        Ok(())
-    }
     /// Control assertion emission for this host (enabled by default). Disabled
     /// assertions omit both condition and message, including function pre/post checks.
     pub fn set_assertions(&mut self, enabled: bool) {
@@ -1561,31 +1777,36 @@ impl MacroHost {
         std::rc::Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
         crate::evaluator::EvalError,
     > {
-        // [`Self::call_compiler_data_reader`] refuses first on the Goose
-        // compiler path; this is the engine decision point.
-        if self.goose_path() {
-            return Err(crate::evaluator::EvalError(
-                crate::compiler_bootstrap::goose_engine_error(
-                    "a compiler data reader's engine",
-                    "a QuickJS runtime",
-                ),
-            ));
+        self.new_compile_time_evaluator(true)
+    }
+    #[cfg(light_v8)]
+    fn v8_build_resources(
+        &self,
+    ) -> Result<Option<crate::evaluator::BuildResources>, crate::evaluator::EvalError> {
+        if let Some(catalog) = &self.engine.catalog {
+            return Ok(catalog.resources().cloned());
         }
-        #[cfg(feature = "bbp-macros")]
-        if self.native_macro_backend() {
-            // Share the build's budget, with a private reader task and no
-            // macro/helper registrations, just as the other reader heap does.
-            let evaluator = match self.session_handle() {
-                Some(session) => session
-                    .shared()
-                    .native_runtime(&self.evaluator_options)?
-                    .data_reader_evaluator()?,
-                None => crate::bbp_evaluator::BbpEvaluator::new(self.evaluator_options.clone())?,
-            };
-            self.prepare_compiler_evaluator(&evaluator)?;
-            return Ok(std::rc::Rc::new(evaluator));
+        let Some(session) = self.session_handle() else {
+            return Ok(None);
+        };
+        let catalog = session.shared();
+        if let Some(resources) = catalog.resources() {
+            return Ok(Some(resources.clone()));
         }
-        Ok(std::rc::Rc::new(self.new_evaluator()?))
+        let isolates = session.v8_isolate_count();
+        if isolates > 1 {
+            // The coordinator can start before a cache miss starts the pool.
+            // Prepare the bootstrap before the shared deadline starts.
+            crate::compiler_bootstrap::prepare(self).map_err(crate::evaluator::EvalError)?;
+        }
+        catalog
+            .initialize_resources(
+                &self.evaluator_options,
+                isolates,
+                session.reserves_v8_worker_shares(),
+            )
+            .cloned()
+            .map(Some)
     }
     /// Register an explicit compiler-emitted function over immutable reader data.
     /// It executes in canonical JavaScript; only finite form-domain results cross
@@ -1602,11 +1823,6 @@ impl MacroHost {
         let program = crate::analyze(function_source, &syntax).map_err(|e| e.to_string())?;
         let unit = crate::emitter::emit_js_unit(&program);
         let sources = std::sync::Arc::make_mut(&mut self.tables.data_readers);
-        #[cfg(feature = "bbp-macros")]
-        sources.native_units.insert(
-            tag.clone(),
-            crate::emitter::emit_native_macro_unit(&program, true, &[]),
-        );
         sources.units.insert(tag.clone(), unit);
         let mut readers = self.engine.data_readers.borrow_mut();
         if let Some(id) = readers.functions.remove(&tag)
@@ -1626,11 +1842,6 @@ impl MacroHost {
         let program = crate::analyze(function_source, &syntax).map_err(|e| e.to_string())?;
         let sources = std::sync::Arc::make_mut(&mut self.tables.data_readers);
         sources.default_unit = Some(crate::emitter::emit_js_unit(&program));
-        #[cfg(feature = "bbp-macros")]
-        {
-            sources.native_default_unit =
-                Some(crate::emitter::emit_native_macro_unit(&program, true, &[]));
-        }
         let mut readers = self.engine.data_readers.borrow_mut();
         if let Some(id) = readers.default_function.take()
             && let Some(evaluator) = &readers.evaluator
@@ -1710,33 +1921,9 @@ impl MacroHost {
                         sources.units.get(tag).cloned()
                     };
                     let definition_unit = unit.clone();
-                    #[cfg(feature = "bbp-macros")]
-                    let unit = if self.native_macro_backend() {
-                        if fallback {
-                            sources.native_default_unit.clone()
-                        } else {
-                            sources.native_units.get(tag).cloned()
-                        }
-                    } else {
-                        unit
-                    };
                     let Some(unit) = unit else {
                         return Ok(None);
                     };
-                    // A reader function needs a JavaScript engine, which the
-                    // Goose compiler path does not run: it fails here, before
-                    // any engine is touched, until Goose runs reader
-                    // functions (light-cljs-779). Built-in tags returned above.
-                    if self.goose_path() {
-                        let tag = match name_parts(tag) {
-                            (Some(namespace), name) => format!("{namespace}/{name}"),
-                            (None, name) => name,
-                        };
-                        return Err(crate::compiler_bootstrap::goose_engine_error(
-                            &format!("compiler data reader #{tag}"),
-                            "a QuickJS runtime",
-                        ));
-                    }
                     if readers.evaluator.is_none() {
                         let evaluator = self
                             .new_data_reader_evaluator()
@@ -1781,12 +1968,11 @@ impl MacroHost {
                     (evaluator, function, fallback)
                 };
                 let limits = crate::form_bridge::ConversionLimits {
-                    nodes: self.limits.generated_nodes,
+                    nodes: self.conversion_node_limit(),
                     depth: 128,
                 };
-                // Each conversion takes at most the node limit itself, so a
-                // namespace needs a limit of at least its largest.
-                let measuring = self.measures_work();
+                // Each conversion takes at most the conversion node limit itself.
+                let measuring = self.measures_work() && !self.budget_exempt();
                 if measuring {
                     self.note_conversion(WorkMarks::nodes(value));
                 }
@@ -1862,11 +2048,7 @@ impl MacroHost {
                 )
                 .nodes()
                 .len();
-                let generated = self.engine.generated_nodes.get().saturating_add(size);
-                if generated > self.limits.generated_nodes {
-                    return Err("compiler reader generated-node limit exceeded".into());
-                }
-                self.engine.generated_nodes.set(generated);
+                self.engine.charge_nodes(self.budget_exempt(), size);
             }
             Ok(value)
         };
@@ -2051,7 +2233,7 @@ impl MacroHost {
             .tables
             .runtime_vars
             .iter()
-            .filter_map(|(key, private)| Some((key.strip_prefix(&prefix)?.to_owned(), *private)))
+            .filter_map(|(key, var)| Some((key.strip_prefix(&prefix)?.to_owned(), *var)))
             .collect();
         runtime_vars.sort_by(|a, b| a.0.cmp(&b.0));
         let macros = self
@@ -2075,11 +2257,116 @@ impl MacroHost {
             macros,
         }
     }
+    /// O(own_bindings) incremental variant of [`Self::namespace_metadata`]:
+    /// extracts only the entries added or updated since `before` (the wave
+    /// snapshot environment) and reports whether any key outside `namespace/`
+    /// was mutated in `source_bindings`, `runtime_vars`, or `javascript_macros`.
+    pub(crate) fn namespace_metadata_since(
+        &self,
+        namespace: &str,
+        before: &MacroEnvironment,
+    ) -> (NamespaceMetadata, bool) {
+        let declarations = self.namespace_declarations(namespace);
+        let prefix = format!("{namespace}/");
+        let mut mutated_foreign = false;
+
+        let mut bindings = Vec::new();
+        let mut seen_bindings = std::collections::HashSet::new();
+        for key in self
+            .tables
+            .source_bindings
+            .changed_keys(&before.tables.source_bindings)
+        {
+            if !seen_bindings.insert(key.as_str()) {
+                continue;
+            }
+            let current = self.tables.source_bindings.get(key);
+            if current == before.tables.source_bindings.get(key) {
+                continue;
+            }
+            if let Some(member) = key.strip_prefix(&prefix) {
+                if let Some(&kind) = current {
+                    bindings.push((member.to_owned(), kind));
+                }
+            } else {
+                mutated_foreign = true;
+            }
+        }
+        bindings.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut runtime_vars = Vec::new();
+        let mut seen_vars = std::collections::HashSet::new();
+        for key in self
+            .tables
+            .runtime_vars
+            .changed_keys(&before.tables.runtime_vars)
+        {
+            if !seen_vars.insert(key.as_str()) {
+                continue;
+            }
+            let current = self.tables.runtime_vars.get(key);
+            if current == before.tables.runtime_vars.get(key) {
+                continue;
+            }
+            if let Some(member) = key.strip_prefix(&prefix) {
+                if let Some(&var) = current {
+                    runtime_vars.push((member.to_owned(), var));
+                }
+            } else {
+                mutated_foreign = true;
+            }
+        }
+        runtime_vars.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut macros = Vec::new();
+        let mut seen_macros = std::collections::HashSet::new();
+        for key in self
+            .tables
+            .javascript_macros
+            .changed_keys(&before.tables.javascript_macros)
+        {
+            if !seen_macros.insert(key.as_str()) {
+                continue;
+            }
+            let current = self.tables.javascript_macros.get(key);
+            let prev = before.tables.javascript_macros.get(key);
+            let same = match (current, prev) {
+                (Some(a), Some(b)) => a.generation() == b.generation(),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                continue;
+            }
+            if let Some(member) = key.strip_prefix(&prefix) {
+                if let Some(declaration) = current {
+                    macros.push((member.to_owned(), declaration.published()));
+                }
+            } else {
+                mutated_foreign = true;
+            }
+        }
+        macros.sort_by(|a, b| a.0.cmp(&b.0));
+
+        (
+            NamespaceMetadata {
+                namespace: namespace.to_owned(),
+                imports: declarations.imports.to_vec(),
+                renames: declarations.renames.to_vec(),
+                namespace_imports: declarations.namespace_imports.to_vec(),
+                symbol: self.namespace_symbol(namespace).cloned(),
+                doc: declarations.doc.cloned(),
+                bindings,
+                runtime_vars,
+                macros,
+            },
+            mutated_foreign,
+        )
+    }
     /// Publish only this namespace's tables, retaining all other namespaces
     /// and the receiving host's engine, configuration and analysis counters.
     /// Published macro code binds lazily to the receiver's evaluator; no
     /// callable handle from the declaring thread is installed here.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn publish_namespace_metadata(
         &mut self,
         metadata: &NamespaceMetadata,
@@ -2110,8 +2397,8 @@ impl MacroHost {
         for (name, kind) in &metadata.bindings {
             self.register_source_binding(namespace, name, *kind)?;
         }
-        for (name, private) in &metadata.runtime_vars {
-            self.register_runtime_var(namespace, name, *private)?;
+        for (name, var) in &metadata.runtime_vars {
+            self.register_runtime_var(namespace, name, var.private, var.function)?;
         }
         for (name, declaration) in &metadata.macros {
             self.install_javascript_macro(format!("{namespace}/{name}"), declaration.published());
@@ -2162,7 +2449,18 @@ impl MacroHost {
     /// Whether `namespace/name` is a Var of the compile-time session, and
     /// whether it is private.
     pub(crate) fn runtime_var(&self, key: &str) -> Option<bool> {
-        self.tables.runtime_vars.get(key).copied()
+        self.tables.runtime_vars.get(key).map(|var| var.private)
+    }
+    /// Whether `namespace/name` is a Var of the compile-time session whose
+    /// definition is a function ([`RuntimeVar::function`]).
+    pub(crate) fn runtime_function(&self, key: &str) -> bool {
+        self.tables
+            .runtime_vars
+            .get(key)
+            .is_some_and(|var| var.function)
+    }
+    pub(crate) fn data_reader_count(&self) -> usize {
+        self.tables.data_readers.len()
     }
     pub(crate) fn set_renames(&mut self, caller: &str, renames: Vec<(String, String, String)>) {
         self.tables.renames.insert(caller.to_owned(), renames);
@@ -2178,8 +2476,6 @@ impl MacroHost {
     /// an engine of its own ([`Self::bind`]).
     pub(crate) fn environment(&self) -> MacroEnvironment {
         MacroEnvironment {
-            #[cfg(feature = "goose-macros")]
-            goose: self.engine.goose.as_ref().map(|e| e.session()),
             limits: self.limits,
             evaluator_options: self.evaluator_options.clone(),
             opaque_packages: self.opaque_packages,
@@ -2203,8 +2499,6 @@ impl MacroHost {
             engine,
         } = self;
         let environment = MacroEnvironment {
-            #[cfg(feature = "goose-macros")]
-            goose: engine.goose.as_ref().map(|e| e.session()),
             limits,
             evaluator_options,
             opaque_packages,
@@ -2214,24 +2508,11 @@ impl MacroHost {
     }
     pub(crate) fn from_parts(environment: MacroEnvironment, engine: EngineBinding) -> Self {
         let MacroEnvironment {
-            #[cfg(feature = "goose-macros")]
-            goose,
             limits,
             evaluator_options,
             opaque_packages,
             tables,
         } = environment;
-        #[cfg(feature = "goose-macros")]
-        let mut engine = engine;
-        #[cfg(feature = "goose-macros")]
-        if engine.goose.is_none()
-            && let Some(session) = goose
-        {
-            engine.goose = Some(std::rc::Rc::new(
-                crate::goose_evaluator::GooseEvaluator::new(session, &evaluator_options)
-                    .expect("validated Goose compilation options"),
-            ));
-        }
         Self {
             limits,
             evaluator_options,
@@ -2245,10 +2526,7 @@ impl MacroHost {
     /// engine made on this thread. The evaluator gets the host's settings
     /// and the process-wide bootstrap units, which no thread compiles a
     /// second time, as the engine of a fresh compilation would; without
-    /// one, the host analyzes only what runs no macro in an engine, unless
-    /// `environment` serves the Goose compiler path: then the host analyzes
-    /// with an evaluator of the environment's Goose session, made here,
-    /// and is never given a bootstrap engine (light-cljs-778).
+    /// one, the host analyzes only what runs no macro in an engine.
     ///
     /// The binding starts with no session, empty environment caches and
     /// zero counters. Source macros declared in another engine are not
@@ -2268,23 +2546,9 @@ impl MacroHost {
                 ..Default::default()
             },
         );
-        if evaluator.is_some() && host.goose_path() {
-            return Err(crate::compiler_bootstrap::goose_engine_error(
-                "a worker's compile-time engine",
-                host.refused_engine(),
-            ));
-        }
         if let Some(evaluator) = evaluator {
-            // A native task context another pool slot parked holds these
-            // settings already ([`crate::bbp_evaluator::TaskContext`]).
-            #[cfg(feature = "bbp-macros")]
-            let prepared = evaluator.native_shell().is_some_and(|e| e.prepared());
-            #[cfg(not(feature = "bbp-macros"))]
-            let prepared = false;
-            if !prepared {
-                host.prepare_compiler_evaluator(evaluator.as_ref())
-                    .map_err(|e| e.to_string())?;
-            }
+            host.prepare_compiler_evaluator(evaluator.as_ref())
+                .map_err(|e| e.to_string())?;
             host.engine.bootstrap = Some(crate::compiler_bootstrap::bind(evaluator)?);
         }
         Ok(host)
@@ -2323,10 +2587,28 @@ impl MacroHost {
     pub(crate) fn measures_work(&self) -> bool {
         MacroFreeUnit::captures().unwrap_or_else(|| self.engine.work.measuring.get())
     }
-    /// Note that the namespace's node budget had to leave room for `extra`
+    /// Whether this analysis frame compiles a compiler-owned bundled library,
+    /// whose expansions do not count against `--macro-expansions` or
+    /// `--macro-nodes`.
+    pub(crate) fn budget_exempt(&self) -> bool {
+        self.tables.budget_exempt
+    }
+    /// Set whether this host is compiling a compiler-owned bundled library,
+    /// returning the previous value.
+    pub(crate) fn set_budget_exempt(&mut self, exempt: bool) -> bool {
+        std::mem::replace(&mut self.tables.budget_exempt, exempt)
+    }
+    /// The per-conversion node bound ([`CONVERSION_NODE_LIMIT`]).
+    pub(crate) fn conversion_node_limit(&self) -> usize {
+        CONVERSION_NODE_LIMIT
+    }
+    /// Note that the namespace generated room for `extra`
     /// nodes beyond those generated so far ([`WorkMarks::node_peak`]), or
     /// record it in the unit this thread records, where it is charged.
     pub(crate) fn note_node_room(&self, extra: usize) {
+        if self.budget_exempt() {
+            return;
+        }
         if !record_capture(|| UnitEvent::Room(extra)) {
             WorkMarks::note(
                 &self.engine.work.node_peak,
@@ -2336,6 +2618,9 @@ impl MacroHost {
     }
     /// [`WorkMarks::conversion_peak`], as [`Self::note_node_room`].
     pub(crate) fn note_conversion(&self, nodes: usize) {
+        if self.budget_exempt() {
+            return;
+        }
         if !record_capture(|| UnitEvent::Conversion(nodes)) {
             WorkMarks::note(&self.engine.work.conversion_peak, nodes);
         }
@@ -2369,6 +2654,22 @@ impl MacroHost {
     pub(crate) fn defers_source_units(&self) -> bool {
         !self.tables.bootstrap_seed
     }
+    /// Reset only this analysis frame's per-unit [`WorkMarks`] counters while
+    /// preserving persistent per-isolate caches ([`WorkCache`]).
+    pub(crate) fn reset_unit_work(&mut self) {
+        self.engine.work = Default::default();
+    }
+    /// Start a new session operation's logical budget in the shared counters.
+    pub(crate) fn reset_expansion_budget(&self) {
+        self.engine.expansions.set(0);
+        self.engine.generated_nodes.set(0);
+        self.engine.exempt_expansions.set(0);
+        self.engine.exempt_nodes.set(0);
+        self.engine.work.charged_expansions.set(0);
+        if let Some(session) = self.session_handle() {
+            session.reset_charged();
+        }
+    }
     /// Begin measuring the next namespace's logical work
     /// ([`WorkMarks`]): its counts start here, and its marks from nothing.
     pub(crate) fn begin_namespace_work(&self) -> WorkStart {
@@ -2380,28 +2681,32 @@ impl MacroHost {
         work.unit_depth.set(0);
         work.conversion_peak.set(0);
         work.unmeasured.set(false);
+        self.engine.work_cache.encode_peak_clean.set(false);
         WorkStart {
             expansions: self.engine.expansions.get(),
             generated_nodes: self.engine.generated_nodes.get(),
         }
     }
-    /// The macro calls the compilation executed: its expansions less those
-    /// installed artifacts charged.
+    /// The macro calls the compilation executed: its charged expansions less
+    /// those installed artifacts charged, plus its exempt bundled-library
+    /// expansions.
     pub(crate) fn executed_expansions(&self) -> usize {
-        self.engine.expansions.get() - self.engine.work.charged_expansions.get()
+        (self.engine.expansions.get() - self.engine.work.charged_expansions.get())
+            + self.engine.exempt_expansions.get()
     }
     /// Why the compilation's compile-time work cannot go on: its session's
     /// execution control, or `control`, is cancelled or terminal. Checked
-    /// without spending the poll budget ([`crate::evaluator::ExecutionControl::check`]).
+    /// with [`crate::evaluator::ExecutionControl::check`].
     pub(crate) fn halted(
         &self,
         control: Option<&crate::evaluator::ExecutionControl>,
     ) -> Option<String> {
-        let session = self
-            .engine
-            .interactive_control
-            .clone()
-            .or_else(|| self.engine.compile_time_control());
+        let session = self.engine.interactive_control.clone().or_else(|| {
+            self.engine
+                .bootstrap
+                .as_ref()
+                .map(|b| b.evaluator.control())
+        });
         control
             .into_iter()
             .chain(session.as_ref())
@@ -2418,10 +2723,6 @@ impl MacroHost {
     }
     pub(crate) fn begin_compilation(&mut self) {
         if !self.tables.bootstrap_seed {
-            #[cfg(feature = "goose-macros")]
-            if let Some(goose) = &self.engine.goose {
-                goose.session().begin_compilation();
-            }
             let mut readers = self.engine.data_readers.borrow_mut();
             readers.evaluator = None;
             readers.functions.clear();
@@ -2431,47 +2732,24 @@ impl MacroHost {
             self.tables.javascript_macros.clear();
             self.tables.macro_version = next_macro_version();
             self.tables.macro_names.clear();
+            self.tables.macro_bindings.clear();
+            self.tables.next_macro_binding = 0;
             self.engine.macro_environment = Default::default();
             self.engine.namespace_environment = Default::default();
             self.engine.local_environment = Default::default();
             self.engine.reader_environment = Default::default();
             self.engine.elidable_sizes = Default::default();
+            self.engine.work_cache = Default::default();
             self.tables.source_bindings.clear();
             self.engine.session = Some(crate::compilation_session::CompilationSession::new());
-            #[cfg(feature = "goose-macros")]
-            if self.goose_path() {
-                self.engine
-                    .session
-                    .as_ref()
-                    .unwrap()
-                    .shared()
-                    .select_goose();
-            }
-            #[cfg(feature = "bbp-macros")]
-            if self.native_macro_backend() {
-                self.engine
-                    .session
-                    .as_ref()
-                    .unwrap()
-                    .shared()
-                    .select_native();
-                for (_, source) in self.tables.native_helpers.iter() {
-                    let syntax =
-                        crate::parse(source).expect("preloaded helper syntax was validated");
-                    self.engine
-                        .session
-                        .as_ref()
-                        .unwrap()
-                        .shared()
-                        .index_native_core_writes(source, &syntax);
-                }
-            }
             self.engine.session_ref = std::rc::Weak::new();
         }
         self.engine.expansions = Default::default();
-        self.engine.native_macro_calls = Default::default();
         self.engine.generated_nodes = Default::default();
+        self.engine.exempt_expansions = Default::default();
+        self.engine.exempt_nodes = Default::default();
         self.engine.work = Default::default();
+        self.tables.budget_exempt = false;
         self.engine.reader_declared = Default::default();
         self.tables.reader_generation =
             READER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2503,12 +2781,14 @@ impl MacroHost {
         namespace: &str,
         name: &str,
         private: bool,
+        function: bool,
     ) -> Result<(), String> {
         forbid_definition();
         self.register_source_binding(namespace, name, SourceBindingKind::Value)?;
-        self.tables
-            .runtime_vars
-            .insert(format!("{namespace}/{name}"), private);
+        self.tables.runtime_vars.insert(
+            format!("{namespace}/{name}"),
+            RuntimeVar { private, function },
+        );
         Ok(())
     }
     pub(crate) fn source_namespace<'a>(
@@ -2532,8 +2812,7 @@ impl MacroHost {
             .tables
             .runtime_vars
             .get(&format!("{namespace}/{name}"))
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|var| var.private)
         {
             return true;
         }
@@ -2692,7 +2971,7 @@ impl MacroHost {
         form: &Form,
         name: &Name,
         site: Option<(&str, &std::ops::Range<usize>)>,
-        runtime_reflection: bool,
+        _runtime_reflection: bool,
     ) -> Result<Option<Form>, String> {
         let builder = crate::compiler_data::DataBuilder;
         let extended = crate::compiler_destructuring::expand(&builder, form, name)?;
@@ -2750,29 +3029,20 @@ impl MacroHost {
         };
         let expanded = match expanded {
             Some(form) => Some(form),
-            None => self.expand_namespace_reflection(form, name, runtime_reflection)?,
+            None => self.expand_namespace_reflection(form, name)?,
         };
         if let Some(expanded) = &expanded {
+            let exempt = self.budget_exempt();
+            let nodes = expanded.nodes().len();
             if let Some((operator, span)) = site {
                 record_native_expansion(|| NativeExpansion {
-                    nodes: expanded.nodes().len(),
+                    nodes,
                     operator: operator.to_owned(),
                     span: span.clone(),
+                    exempt,
                 });
             }
-            if self.engine.expansions.get() >= self.limits.expansions {
-                return Err("compiler macro expansion limit exceeded".into());
-            }
-            self.engine.expansions.set(self.engine.expansions.get() + 1);
-            self.engine.generated_nodes.set(
-                self.engine
-                    .generated_nodes
-                    .get()
-                    .saturating_add(expanded.nodes().len()),
-            );
-            if self.engine.generated_nodes.get() > self.limits.generated_nodes {
-                return Err("compiler macro generated-node limit exceeded".into());
-            }
+            self.engine.charge_expansion(exempt, nodes);
         }
         Ok(expanded)
     }
@@ -2804,7 +3074,6 @@ impl MacroHost {
         &self,
         form: &Form,
         name: &Name,
-        runtime_reflection: bool,
     ) -> Result<Option<Form>, String> {
         let operation = String::from_utf16_lossy(name.name());
         let operation = operation.strip_prefix("compiler-").unwrap_or(&operation);
@@ -2834,19 +3103,12 @@ impl MacroHost {
                 unreachable!()
             };
             let namespace = String::from_utf16(namespace.name())?;
-            let guarded = self.native_macro_backend();
             let c = crate::compiler_data::DataBuilder;
-            // Dynamic macroexpand requests use the live consumer immediately.
-            // Compiled helper bodies retain a guard evaluated by each caller.
-            if guarded
-                && runtime_reflection
-                && self
-                    .session_handle()
-                    .is_some_and(|session| !session.shared().lanes().sees_here(&namespace))
-            {
-                return Ok(Form::from_expansion(c.map(&[])?, form, name.clone()));
-            }
             if !matches!(namespace.as_str(), "cljs.core" | "clojure.core") {
+                self.engine
+                    .reflected_namespaces
+                    .borrow_mut()
+                    .push(namespace.clone());
                 self.observe(|log| {
                     log.named(&namespace, crate::dependency_manifest::EdgeKinds::OBSERVED)
                 });
@@ -2866,9 +3128,9 @@ impl MacroHost {
                 self.tables
                     .runtime_vars
                     .iter()
-                    .filter_map(|(key, private)| {
+                    .filter_map(|(key, var)| {
                         let (owner, local) = key.split_once('/')?;
-                        (owner == namespace && (operation == "ns-interns" || !*private))
+                        (owner == namespace && (operation == "ns-interns" || !var.private))
                             .then(|| (local.to_owned(), key.clone()))
                     })
                     .collect()
@@ -2910,40 +3172,56 @@ impl MacroHost {
                 entries.push((key, value));
             }
             let view = c.map(&entries)?;
-            let view = if guarded && !runtime_reflection {
-                c.list(&[
-                    symbol("compiler-namespace-view*"),
-                    c.string(namespace.encode_utf16().collect::<Vec<_>>()),
-                    view,
-                ])?
-            } else {
-                view
-            };
             Ok(Form::from_expansion(view, form, name.clone()))
         };
         run().map(Some).map_err(|e| e.to_string())
     }
+    /// Give a reader view every macro of the compilation by its qualified
+    /// name, and by its local name those of the view's namespace and those
+    /// it refers. The qualified bindings are a snapshot of the table the host
+    /// keeps as macros are declared, so a view costs its own namespace's
+    /// macros and refers, not every macro declared before it
+    /// (light-cljs-994).
     pub(crate) fn register_macro_view(&self, view: &mut crate::compiler_reader::NamespaceView) {
-        let mut names = self.tables.javascript_macros.keys().collect::<Vec<_>>();
-        names.sort();
-        for (index, key) in names.into_iter().enumerate() {
-            let (namespace, local) = key.split_once('/').unwrap();
-            let name = Name::new(Some(namespace), local);
-            let binding = crate::compiler_reader::ResolvedBinding {
-                id: crate::compiler_reader::BindingId(usize::MAX / 2 - index),
-                kind: crate::compiler_reader::BindingKind::Macro,
-                name: name.clone(),
-            };
-            view.bindings.insert(name.clone(), binding.clone());
-            if view.namespace == Name::new(None, namespace) {
-                view.bindings
-                    .insert(Name::new(None, local), binding.clone());
+        let macros = &self.tables.macro_bindings;
+        view.macro_bindings = macros.clone();
+        let namespace = String::from_utf16_lossy(view.namespace.name());
+        let mut locals = HashMap::<Name, &crate::compiler_reader::ResolvedBinding>::new();
+        for local in self
+            .tables
+            .macro_names
+            .get(&namespace)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(binding) = macros.get(&Name::new(Some(&namespace), local)) {
+                locals.insert(Name::new(None, local), binding);
             }
-            for (local, target) in &view.refers {
-                if target == &name {
-                    view.bindings.insert(local.clone(), binding.clone());
+        }
+        // A local name the view's namespace and a refer both bind as macros
+        // takes the macro whose qualified name sorts later, as when every
+        // view registered every macro in that order.
+        let key = |name: &Name| {
+            let namespace = name.namespace().map(String::from_utf16_lossy);
+            format!(
+                "{}/{}",
+                namespace.unwrap_or_default(),
+                String::from_utf16_lossy(name.name())
+            )
+        };
+        for (local, target) in &view.refers {
+            let Some(binding) = macros.get(target) else {
+                continue;
+            };
+            match locals.get(local) {
+                Some(own) if key(&own.name) > key(&binding.name) => {}
+                _ => {
+                    locals.insert(local.clone(), binding);
                 }
             }
+        }
+        for (local, binding) in locals {
+            view.bindings.insert(local, binding.clone());
         }
     }
     pub(crate) fn reader_refers(&self, namespace: &str) -> Vec<(String, String, String)> {
@@ -3009,12 +3287,29 @@ impl MacroHost {
             .is_some_and(|names| !names.is_empty())
     }
 
+    /// Start recording `(namespace, name)` of every source macro declared
+    /// until [`Self::take_recorded_macros`].
+    pub(crate) fn begin_recording_macros(&mut self) {
+        self.engine.recorded_macros = Some(Vec::new());
+    }
+
+    /// Stop recording source macros and return those declared since
+    /// [`Self::begin_recording_macros`].
+    pub(crate) fn take_recorded_macros(&mut self) -> Vec<(String, String)> {
+        self.engine.recorded_macros.take().unwrap_or_default()
+    }
+
     /// Declare the source macro `key` (`namespace/name`).
     pub(crate) fn insert_javascript_macro(
         &mut self,
         key: String,
         declaration: crate::compiler_bootstrap::CompiledMacro,
     ) {
+        if let Some(recorded) = &mut self.engine.recorded_macros
+            && let Some((namespace, name)) = key.split_once('/')
+        {
+            recorded.push((namespace.to_owned(), name.to_owned()));
+        }
         if !self.tables.javascript_macros.contains_key(&key)
             && let Some((namespace, name)) = key.split_once('/')
         {
@@ -3025,9 +3320,237 @@ impl MacroHost {
             if let Err(position) = names.binary_search_by(|old| old.as_str().cmp(name)) {
                 names.insert(position, name.to_owned());
             }
+            let qualified = Name::new(Some(namespace), name);
+            let id = self.tables.next_macro_binding;
+            self.tables.next_macro_binding += 1;
+            let binding = crate::compiler_reader::ResolvedBinding {
+                id: crate::compiler_reader::BindingId(usize::MAX / 2 - id),
+                kind: crate::compiler_reader::BindingKind::Macro,
+                name: qualified.clone(),
+            };
+            self.tables.macro_bindings.insert(qualified, binding);
         }
         self.tables.javascript_macros.insert(key, declaration);
         self.tables.macro_version = next_macro_version();
+    }
+
+    /// Temporarily remove every source macro declared in `namespace`, returning
+    /// them so a failed whole-namespace recompile in `watch` can restore them.
+    /// Does nothing (and allocates nothing) when `namespace` declares no macros.
+    pub(crate) fn take_namespace_macros(&mut self, namespace: &str) -> SavedNamespaceMacros {
+        let Some(names) = self.tables.macro_names.remove(namespace) else {
+            return SavedNamespaceMacros::default();
+        };
+        if names.is_empty() {
+            return SavedNamespaceMacros::default();
+        }
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let key = format!("{namespace}/{name}");
+            let declaration = self.tables.javascript_macros.remove(&key);
+            let qualified = Name::new(Some(namespace), &name);
+            let binding = self.tables.macro_bindings.remove(&qualified);
+            let source_kind =
+                if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Macro) {
+                    self.tables.source_bindings.remove(&key)
+                } else {
+                    None
+                };
+            entries.push(SavedMacroEntry {
+                name,
+                declaration,
+                binding,
+                source_kind,
+            });
+        }
+        self.tables.macro_version = next_macro_version();
+        SavedNamespaceMacros(entries)
+    }
+
+    /// Restore macros previously taken by [`Self::take_namespace_macros`],
+    /// discarding any macros registered in `namespace` during a failed compile.
+    pub(crate) fn restore_namespace_macros(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceMacros,
+    ) {
+        self.restore_namespace_macros_keeping(namespace, saved, &std::collections::HashSet::new());
+    }
+
+    /// Restore macros previously taken by [`Self::take_namespace_macros`] while
+    /// keeping the newly declared definitions of macros in `keep` (from forms
+    /// that already executed before a runtime throw). Macros declared after the
+    /// throw are discarded, and macros not in `keep` (including those deleted
+    /// by the new file) keep their saved definitions.
+    pub(crate) fn restore_namespace_macros_keeping(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceMacros,
+        keep: &std::collections::HashSet<String>,
+    ) {
+        let current = self.take_namespace_macros(namespace);
+        let mut entries: Vec<SavedMacroEntry> = current
+            .0
+            .into_iter()
+            .filter(|entry| keep.contains(&entry.name))
+            .collect();
+        entries.extend(
+            saved
+                .0
+                .into_iter()
+                .filter(|entry| !keep.contains(&entry.name)),
+        );
+        if entries.is_empty() {
+            return;
+        }
+        let mut names = Vec::with_capacity(entries.len());
+        for SavedMacroEntry {
+            name,
+            declaration,
+            binding,
+            source_kind,
+        } in entries
+        {
+            let key = format!("{namespace}/{name}");
+            if let Some(declaration) = declaration {
+                self.tables
+                    .javascript_macros
+                    .insert(key.clone(), declaration);
+            }
+            if let Some(binding) = binding {
+                self.tables
+                    .macro_bindings
+                    .insert(Name::new(Some(namespace), &name), binding);
+            }
+            if let Some(kind) = source_kind {
+                self.tables.source_bindings.insert(key, kind);
+            }
+            names.push(name);
+        }
+        names.sort();
+        self.tables.macro_names.insert(namespace.to_owned(), names);
+        self.tables.macro_version = next_macro_version();
+    }
+
+    /// Force the next macro reader environment to send a fresh declaration list
+    /// to the compile-time JS engine (after Vars are unbound or re-declared in
+    /// place).
+    pub(crate) fn invalidate_reader_declarations(&mut self) {
+        self.engine.reader_declared.borrow_mut().clear();
+        *self.engine.reader_environment.borrow_mut() = None;
+        self.tables.reader_generation =
+            READER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Temporarily remove the file-defined runtime Vars `names` of `namespace`
+    /// from `source_bindings` and `runtime_vars`, returning them so a failed
+    /// reload can restore them.
+    pub(crate) fn take_namespace_vars(
+        &mut self,
+        namespace: &str,
+        names: &std::collections::HashSet<String>,
+    ) -> SavedNamespaceVars {
+        if names.is_empty() {
+            return SavedNamespaceVars::default();
+        }
+        let mut entries = Vec::with_capacity(names.len());
+        let mut qualified = Vec::with_capacity(names.len());
+        for name in names {
+            let key = format!("{namespace}/{name}");
+            let source_kind =
+                if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Value) {
+                    self.tables.source_bindings.remove(&key)
+                } else {
+                    None
+                };
+            let runtime_var = self.tables.runtime_vars.remove(&key);
+            entries.push(SavedVarEntry {
+                name: name.clone(),
+                source_kind,
+                runtime_var,
+            });
+            qualified.push(key);
+        }
+        let stash = self
+            .session_handle()
+            .map(|session| session.stash_roots(&qualified))
+            .unwrap_or_default();
+        self.invalidate_reader_declarations();
+        SavedNamespaceVars { entries, stash }
+    }
+
+    /// Restore runtime Vars previously taken by [`Self::take_namespace_vars`],
+    /// discarding any Vars in `discard` registered in `namespace` during a
+    /// failed reload, while leaving any Vars in `keep` (from forms that
+    /// already executed at runtime) untouched.
+    pub(crate) fn restore_namespace_vars(
+        &mut self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        discard: &std::collections::HashSet<String>,
+        keep: &std::collections::HashSet<String>,
+    ) {
+        let mut discard_qualified = Vec::with_capacity(discard.len());
+        for name in discard {
+            if keep.contains(name) {
+                continue;
+            }
+            let key = format!("{namespace}/{name}");
+            if self.tables.source_bindings.get(&key) == Some(&SourceBindingKind::Value) {
+                self.tables.source_bindings.remove(&key);
+            }
+            self.tables.runtime_vars.remove(&key);
+            discard_qualified.push(key);
+        }
+        for SavedVarEntry {
+            name,
+            source_kind,
+            runtime_var,
+        } in saved.entries
+        {
+            if keep.contains(&name) {
+                continue;
+            }
+            let key = format!("{namespace}/{name}");
+            if let Some(kind) = source_kind {
+                self.tables.source_bindings.insert(key.clone(), kind);
+            }
+            if let Some(var) = runtime_var {
+                self.tables.runtime_vars.insert(key, var);
+            }
+        }
+        if let Some(session) = self.session_handle() {
+            let keep_qualified = if keep.is_empty() {
+                Vec::new()
+            } else {
+                keep.iter()
+                    .map(|name| format!("{namespace}/{name}"))
+                    .collect()
+            };
+            session.restore_root_stash(saved.stash, &discard_qualified, &keep_qualified);
+        }
+        self.invalidate_reader_declarations();
+    }
+
+    /// Commit a successful reload: drop the compile-time root stash and record
+    /// catalog unbinds for `deleted` Vars in `namespace`.
+    pub(crate) fn commit_namespace_vars(
+        &self,
+        namespace: &str,
+        saved: SavedNamespaceVars,
+        deleted: &[String],
+    ) {
+        if let Some(session) = self.session_handle() {
+            if deleted.is_empty() {
+                session.commit_root_stash(saved.stash, &[]);
+            } else {
+                let qualified = deleted
+                    .iter()
+                    .map(|name| format!("{namespace}/{name}"))
+                    .collect::<Vec<_>>();
+                session.commit_root_stash(saved.stash, &qualified);
+            }
+        }
     }
 
     /// Add the reader context of `namespace` to a macro's environment. The
@@ -3057,7 +3580,7 @@ impl MacroHost {
             .copied()
             .unwrap_or((0, 0));
         let mut names = Vec::new();
-        if position <= shared {
+        if position <= shared && count <= visible {
             names = namespace_globals
                 .range(count..visible)
                 .map(|id| globals[id.0].name.clone())
@@ -3078,12 +3601,14 @@ impl MacroHost {
                 .collect(),
             excludes: resolution.excludes.clone(),
             generation: self.tables.reader_generation,
-            from: count,
+            // The isolate may have seen newer declarations than this snapshot.
+            // Only this view's prefix counts toward the environment's node count.
+            from: count.min(visible),
             names,
             visible,
             bindings: globals
                 .range(shared..globals.len())
-                .filter(|g| g.namespace == namespace)
+                .filter(|g| g.namespace == namespace && !g.unbound)
                 .map(|g| g.name.clone())
                 .chain(self.source_macro_names(namespace))
                 .collect(),
@@ -3386,6 +3911,60 @@ mod compiler_pure_tests {
     use crate::compiler_data::{DataBuilder, Datum, DatumKind};
 
     #[test]
+    fn a_reader_view_binds_its_own_and_referred_macros_over_a_shared_snapshot_of_the_rest() {
+        use crate::compiler_reader::{BindingKind, NamespaceView};
+        let mut host = MacroHost::new();
+        crate::compile_with_macros("(defmacro b [x] x) (defmacro a [x] x)", &mut host).unwrap();
+        let source = crate::compiler_data::Source::new("view.cljs", "");
+        let resolved = |view: &NamespaceView, name: &Name| {
+            view.binding(name)
+                .map(|binding| (binding.kind, binding.name.clone()))
+        };
+        let local = |name: &str| Name::new(None, name);
+        let qualified = |name: &str| Name::new(Some("cljs.user"), name);
+        let has_macro = |view: &NamespaceView, name: &str| {
+            resolved(view, &qualified(name)) == Some((BindingKind::Macro, qualified(name)))
+        };
+        let mut own = NamespaceView::new("cljs.user", &source);
+        host.register_macro_view(&mut own);
+        assert_eq!(own.bindings.len(), 2);
+        assert_eq!(
+            resolved(&own, &local("a")),
+            Some((BindingKind::Macro, qualified("a")))
+        );
+        assert!(has_macro(&own, "b"));
+        // Another namespace's view holds only the locals it refers; every
+        // macro still resolves by its qualified name.
+        let mut other = NamespaceView::new("other", &source);
+        other.refers.insert(local("m"), qualified("a"));
+        other.refers.insert(local("n"), qualified("absent"));
+        host.register_macro_view(&mut other);
+        assert_eq!(other.bindings.len(), 1);
+        assert_eq!(
+            resolved(&other, &local("m")),
+            Some((BindingKind::Macro, qualified("a")))
+        );
+        assert!(has_macro(&other, "a") && has_macro(&other, "b"));
+        assert_eq!(other.qualify(&local("b")), Name::new(Some("other"), "b"));
+        assert_eq!(other.qualify(&qualified("b")), qualified("b"));
+        // A local both the namespace and a refer bind takes the macro whose
+        // qualified name sorts later, whichever of the two binds it.
+        let mut both = NamespaceView::new("cljs.user", &source);
+        both.refers.insert(local("a"), qualified("b"));
+        both.refers.insert(local("b"), qualified("a"));
+        host.register_macro_view(&mut both);
+        assert_eq!(both.qualify(&local("a")), qualified("b"));
+        assert_eq!(both.qualify(&local("b")), qualified("b"));
+        // A view keeps the macros of when it was made.
+        let declaration = host.tables.javascript_macros.get("cljs.user/a").cloned();
+        host.install_javascript_macro("cljs.user/c".into(), declaration.unwrap());
+        let mut later = NamespaceView::new("cljs.user", &source);
+        host.register_macro_view(&mut later);
+        assert!(has_macro(&later, "c") && !has_macro(&own, "c"));
+        assert_eq!(later.qualify(&local("c")), qualified("c"));
+    }
+
+    #[test]
     fn namespace_metadata_crosses_threads_and_rebinds_macros_without_importing_other_namespaces() {
         let metadata = std::thread::spawn(|| {
             let mut writer = MacroHost::new();
@@ -3395,7 +3974,7 @@ mod compiler_pure_tests {
             )
             .unwrap();
             writer
-                .register_runtime_var("other", "leaked", false)
+                .register_runtime_var("other", "leaked", false, false)
                 .unwrap();
             writer.restore_namespace_declarations(
                 "cljs.user",
@@ -3418,13 +3997,13 @@ mod compiler_pure_tests {
         let mut receiver = MacroHost::new();
         assert!(receiver.engine.bootstrap.is_none());
         receiver
-            .register_runtime_var("keep", "value", false)
+            .register_runtime_var("keep", "value", false, false)
             .unwrap();
         receiver.engine.expansions.set(17);
-        receiver.limits.generated_nodes = 99_999;
+        receiver.limits.expansion_depth = 99;
         receiver.publish_namespace_metadata(&metadata).unwrap();
         assert_eq!(receiver.engine.expansions.get(), 17);
-        assert_eq!(receiver.limits.generated_nodes, 99_999);
+        assert_eq!(receiver.limits.expansion_depth, 99);
         assert_eq!(receiver.runtime_var("cljs.user/secret"), Some(true));
         assert_eq!(receiver.runtime_var("keep/value"), Some(false));
         assert_eq!(receiver.runtime_var("other/leaked"), None);
@@ -3588,6 +4167,7 @@ mod compiler_pure_tests {
                 name: name.into(),
                 type_descriptor: false,
                 declared: true,
+                unbound: false,
                 constant: false,
                 define: false,
                 boolean_tag: false,
@@ -3647,6 +4227,10 @@ mod compiler_pure_tests {
             field(&older, "visible").kind(),
             DatumKind::Integer(1)
         ));
+        assert!(matches!(
+            field(&field(&older, "declared"), "from").kind(),
+            DatumKind::Integer(1)
+        ));
         assert_eq!(field(&older, "bindings").elements().unwrap().len(), 2);
         resolution
             .refers
@@ -3702,6 +4286,187 @@ mod compiler_pure_tests {
         assert_eq!(form.children()[0].span().text(), ":z");
         assert!(form.metadata().is_some());
     }
+
+    #[test]
+    fn work_cache_persists_across_reset_unit_work_and_evicts_lru() {
+        use crate::compiler_data::{DataBuilder, Datum};
+        let c = DataBuilder;
+        let big_vec = |seed: i64| -> Datum {
+            let items: Vec<Datum> = (0..70).map(|i| c.integer(seed * 100 + i)).collect();
+            c.vector(&items).unwrap()
+        };
+        let mut host = MacroHost::new();
+        host.engine.work.node_peak.set(999);
+        host.engine.work.macro_depth.set(4);
+        host.engine.work.analysis_depth.set(7);
+        host.engine.work.unmeasured.set(true);
+        host.engine.work_cache.gensym_log_enabled.set(true);
+        host.engine.work_cache.namespace_pool_mode.set(Some(true));
+        let hot = big_vec(0);
+        let env = c
+            .map(&[(c.keyword(Name::new(None, "hot")), hot.clone())])
+            .unwrap();
+        let expected = WorkMarks::nodes(&env);
+        assert_eq!(host.engine.work_cache.environment_nodes(&env), expected);
+        assert_eq!(host.engine.work_cache.sizes.borrow().len(), 1);
+
+        // Per-unit reset clears WorkMarks counters without wiping WorkCache.
+        host.reset_unit_work();
+        assert_eq!(host.engine.work.node_peak.get(), 0);
+        assert_eq!(host.engine.work.macro_depth.get(), 0);
+        assert_eq!(host.engine.work.analysis_depth.get(), 0);
+        assert!(!host.engine.work.unmeasured.get());
+        assert!(host.engine.work_cache.gensym_log_enabled.get());
+        assert_eq!(host.engine.work_cache.namespace_pool_mode.get(), Some(true));
+        assert_eq!(host.engine.work_cache.sizes.borrow().len(), 1);
+
+        // LRU cap bounds memory while keeping hot shared entries resident.
+        let hot_id = hot.identity();
+        for i in 1..=(WORK_SIZE_CACHE_CAP as i64 + 10) {
+            let transient = big_vec(i);
+            let map = c
+                .map(&[
+                    (c.keyword(Name::new(None, "hot")), hot.clone()),
+                    (c.keyword(Name::new(None, "tmp")), transient),
+                ])
+                .unwrap();
+            assert_eq!(
+                host.engine.work_cache.environment_nodes(&map),
+                WorkMarks::nodes(&map)
+            );
+        }
+        let sizes = host.engine.work_cache.sizes.borrow();
+        assert_eq!(sizes.len(), WORK_SIZE_CACHE_CAP);
+        assert!(sizes.iter().any(|(id, _, _)| *id == hot_id));
+        drop(sizes);
+
+        // Starting a fresh compilation clears WorkCache cleanly.
+        host.begin_compilation();
+        assert!(!host.engine.work_cache.gensym_log_enabled.get());
+        assert_eq!(host.engine.work_cache.namespace_pool_mode.get(), None);
+        assert!(host.engine.work_cache.sizes.borrow().is_empty());
+    }
+
+    #[test]
+    fn encode_peak_cache_reuses_handle_and_excludes_prior_registry_drain() {
+        use crate::compiler_data::{DataBuilder, DatumKind, ExpansionOrigin, Source};
+
+        let mut host = MacroHost::new();
+        // Materialize an evaluator on `host`.
+        crate::compile_with_macros("(defmacro seed [] 1) (def a (seed))", &mut host).unwrap();
+        let evaluator = host
+            .engine
+            .bootstrap
+            .as_ref()
+            .expect("evaluator materialized")
+            .evaluator
+            .clone();
+        let tiny_fn = evaluator
+            .evaluate_unit("rt => (_form, _env) => \"ok\"")
+            .unwrap();
+        let call = host
+            .read_compiler_form(&Source::new("call.cljs", "(peak/tiny)"))
+            .unwrap()
+            .unwrap();
+        let env = DataBuilder.map(&[]).unwrap();
+        let origin = ExpansionOrigin {
+            macro_name: Name::new(Some("peak"), "tiny"),
+            call: call.span(),
+            definition: None,
+            helpers: Vec::new(),
+        };
+
+        // First measured unit: populates the cached takeEncodePeak handle and leaves
+        // encode_peak_clean = true after taking the peak.
+        host.begin_namespace_work();
+        host.reset_unit_work();
+        host.engine.work.measuring.set(true);
+        host.engine.generated_nodes.set(0);
+        let expanded1 = host
+            .expand_javascript(evaluator.as_ref(), tiny_fn, &call, &env, origin.clone())
+            .unwrap();
+        assert!(matches!(expanded1.data().kind(), DatumKind::String(_)));
+        let handle_after_first = host
+            .engine
+            .work_cache
+            .encode_peak
+            .get()
+            .expect("takeEncodePeak handle cached");
+        assert!(host.engine.work_cache.encode_peak_clean.get());
+        let first_peak = host.engine.work.node_peak.get();
+        assert!(
+            first_peak > 0 && first_peak < 20,
+            "first peak should be small: {first_peak}"
+        );
+
+        // Enable namespace logging via the cached wrapper, create 40 namespaces on the
+        // same evaluator, drain them (reusing the cached wrapper), and mark encode_peak
+        // dirty as analyze_unit does after a non-empty drain.
+        let _ = crate::compilation_session::CompilationSession::take_namespaces_from_cached(
+            evaluator.as_ref(),
+            true,
+            host.engine.work_cache.take_namespaces_handle(true),
+        )
+        .unwrap();
+        let created = evaluator
+            .evaluate_unit(
+                "rt => { for (let i = 0; i < 40; i++) rt.core.createNs(rt.symbol(null, 'peak.extra-' + i)); return null; }",
+            )
+            .unwrap();
+        let _ = evaluator.release(created);
+        let entries = crate::compilation_session::CompilationSession::take_namespaces_from_cached(
+            evaluator.as_ref(),
+            true,
+            host.engine.work_cache.take_namespaces_handle(true),
+        )
+        .unwrap();
+        assert!(
+            entries.len() >= 40,
+            "expected >= 40 registry entries, got {}",
+            entries.len()
+        );
+        host.engine.work_cache.encode_peak_clean.set(false);
+
+        // Second measured unit: reset_unit_work preserves the cached handle, and
+        // the pre-expansion reset clears the large prior registry export's peak.
+        host.reset_unit_work();
+        host.engine.work.measuring.set(true);
+        host.engine.generated_nodes.set(0);
+        assert_eq!(
+            host.engine.work_cache.encode_peak.get(),
+            Some(handle_after_first)
+        );
+        let expanded2 = host
+            .expand_javascript(evaluator.as_ref(), tiny_fn, &call, &env, origin.clone())
+            .unwrap();
+        assert!(matches!(expanded2.data().kind(), DatumKind::String(_)));
+        assert_eq!(
+            host.engine.work_cache.encode_peak.get(),
+            Some(handle_after_first)
+        );
+        assert!(host.engine.work_cache.encode_peak_clean.get());
+        let second_peak = host.engine.work.node_peak.get();
+        assert!(
+            second_peak < 20,
+            "second unit peak ({second_peak}) must exclude the 40-entry prior registry drain"
+        );
+
+        // Third measured unit with clean encode_peak: exercises the clean-reset
+        // shortcut and keeps the same cached handle and small peak.
+        host.reset_unit_work();
+        host.engine.work.measuring.set(true);
+        host.engine.generated_nodes.set(0);
+        let expanded3 = host
+            .expand_javascript(evaluator.as_ref(), tiny_fn, &call, &env, origin)
+            .unwrap();
+        assert!(matches!(expanded3.data().kind(), DatumKind::String(_)));
+        assert_eq!(
+            host.engine.work_cache.encode_peak.get(),
+            Some(handle_after_first)
+        );
+        assert_eq!(host.engine.work.node_peak.get(), second_peak);
+        let _ = evaluator.release(tiny_fn);
+    }
 }
 
 impl MacroHost {
@@ -3732,6 +4497,480 @@ impl MacroHost {
 mod compiler_default_reader_tests {
     use super::*;
     use crate::compiler_data::{DatumKind, Source};
+
+    #[cfg(light_v8)]
+    const SIZE_READER: &str = "(fn [mib] (.-byteLength (js/ArrayBuffer. (* mib 1024 1024))))";
+
+    #[cfg(light_v8)]
+    #[test]
+    fn a_grown_coordinator_keeps_all_planned_worker_engines() {
+        use crate::{compilation_session::PoolEngines, scheduler::Slots};
+
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 256 << 20;
+        host.begin_compilation();
+        let session = host.session_handle().unwrap();
+        session.plan_v8_pool(3);
+
+        let coordinator = host.new_compiler_evaluator().unwrap();
+        assert!(session.pool_policy().is_none());
+        let buffer = coordinator
+            .evaluate_js("new ArrayBuffer(100 * 1024 * 1024)")
+            .unwrap();
+        assert!(coordinator.headroom_held() >= 36 << 20);
+        // Even with the unit pool deferred, this allocation must leave the
+        // planned worker shares available for a later cache miss.
+        let resources = session.shared().resources().unwrap();
+        let remaining = resources.memory.headroom();
+        session
+            .start_pool(
+                Slots::new(3).unwrap(),
+                PoolEngines::Persistent,
+                3,
+                host.environment(),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(session.pool_policy().unwrap().engine_workers, 2);
+        assert_eq!(resources.memory.headroom(), remaining);
+        assert!(remaining < 28 << 20);
+        coordinator.release(buffer).unwrap();
+        session.finish_pool();
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn a_fully_cached_build_can_expand_a_large_restored_macro_on_its_coordinator() {
+        use crate::{
+            compile_cache::CacheOptions, compile_stats::CompileStats,
+            compiler::analyze_namespace_entry_cached, compiler_data::DataBuilder, scheduler::Slots,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "light-cljs-cached-coordinator-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("main.cljs"),
+            "(ns main)
+             (defmacro allocate [] (.-byteLength (js/ArrayBuffer. (* 100 1024 1024))))
+             (js/console.log (allocate))",
+        )
+        .unwrap();
+        let cache = CacheOptions {
+            dir: root.join("cache"),
+            ..Default::default()
+        };
+        let compile = |host: &mut MacroHost, jobs, stats: &mut CompileStats| {
+            host.evaluator_options.memory_limit = 192 << 20;
+            analyze_namespace_entry_cached(
+                "main",
+                std::slice::from_ref(&root),
+                host,
+                Default::default(),
+                &mut Vec::new(),
+                &cache,
+                Some(stats),
+                Slots::new(jobs).unwrap(),
+            )
+            .unwrap()
+            .0
+        };
+        let mut stats = CompileStats::default();
+        let cold = compile(&mut MacroHost::new(), 1, &mut stats);
+        assert_eq!(stats.macro_calls, 2);
+        let mut host = MacroHost::new();
+        let warm = compile(&mut host, 3, &mut stats);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(crate::emit_js(&warm), crate::emit_js(&cold));
+        assert_eq!(stats.install.unwrap().installed, ["main"]);
+        assert_eq!(stats.deferred_units.pool_workers, 0);
+        assert_eq!(stats.macro_calls, 0);
+        assert!(host.engine.bootstrap.is_none());
+
+        // Artifact installation leaves the macro unevaluated. Exercise the
+        // restored declaration on the same coordinator and in the same session.
+        let call = host
+            .read_compiler_form(&Source::new("main.cljs", "(allocate)"))
+            .unwrap()
+            .unwrap();
+        let result = host
+            .expand_source_javascript(
+                "main",
+                "allocate",
+                &call,
+                &DataBuilder.map(&[]).unwrap(),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            result.data().kind(),
+            DatumKind::Integer(104_857_600) | DatumKind::Double(104_857_600.0)
+        ));
+        let session = host.session_handle().unwrap();
+        assert!(session.pool_policy().is_none());
+        let coordinator = host.engine.bootstrap.as_ref().unwrap();
+        assert!(coordinator.evaluator.headroom_held() >= 36 << 20);
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn coordinator_data_reader_allocates_40_mib_with_and_without_worker_engines() {
+        use crate::{
+            compile_stats::CompileStats,
+            compiler::{EntryRecorders, analyze_namespace_entry_recorded_with_provider},
+            scheduler::Slots,
+            source_provider::{LoadRequest, SourceInput},
+            v8_evaluator::V8Evaluator,
+        };
+
+        let sources = |_: &LoadRequest| {
+            Ok(Some(SourceInput::new(
+                "reader.cljs",
+                "(ns reader) #size 40",
+            )))
+        };
+        // At the default 64 MiB, no worker gets an engine. At 192 MiB, the
+        // three reserved macro shares leave no shared macro headroom.
+        for (jobs, limit, workers) in [(1, None, 0), (3, None, 0), (3, Some(192 << 20), 2)] {
+            let mut host = MacroHost::new();
+            if let Some(limit) = limit {
+                host.evaluator_options.memory_limit = limit;
+            }
+            host.register_compiler_data_reader(Name::new(None, "size"), SIZE_READER)
+                .unwrap();
+            let mut stats = CompileStats::default();
+            let (program, _) = analyze_namespace_entry_recorded_with_provider(
+                "reader",
+                &sources,
+                &mut host,
+                Default::default(),
+                &mut Vec::new(),
+                EntryRecorders {
+                    stats: Some(&mut stats),
+                    slots: Slots::new(jobs).unwrap(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("{jobs} jobs at {limit:?}: {error}"));
+            assert_eq!(stats.deferred_units.pool_engine_workers, workers);
+            let evaluator = V8Evaluator::new(Default::default()).unwrap();
+            let result = evaluator.evaluate(&program).unwrap();
+            assert_eq!(evaluator.number(result).unwrap(), (40 << 20) as f64);
+        }
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn reader_memory_limit_errors_name_the_tag_in_serial_and_parallel_builds() {
+        for (jobs, limit, cap, size) in [
+            (1, 192 << 20, "192", 193),
+            (3, 192 << 20, "192", 193),
+            (1, 49 << 19, "24.5", 25),
+        ] {
+            let mut host = MacroHost::new();
+            host.evaluator_options.memory_limit = limit;
+            host.register_compiler_data_reader(Name::new(None, "size"), SIZE_READER)
+                .unwrap();
+            host.begin_compilation();
+            host.session_handle().unwrap().plan_v8_pool(jobs);
+            let literal = format!("#size {size}");
+            let error = host
+                .read_compiler_form(&Source::new("reader.cljs", literal.as_str()))
+                .unwrap_err();
+            assert!(error.message.contains("#size"), "{error}");
+            assert!(
+                error.message.contains(&format!(
+                    "data reader exceeded its own {cap} MiB memory allowance. Raise the macro memory limit"
+                )),
+                "{error}"
+            );
+            assert_eq!(error.span.text(), literal);
+        }
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn parallel_macro_heap_starts_at_the_same_limit_with_an_unused_reader() {
+        let start = |register_reader| {
+            let mut host = MacroHost::new();
+            assert_eq!(host.data_reader_count(), 0);
+            host.evaluator_options.memory_limit = 192 << 20;
+            if register_reader {
+                host.register_compiler_data_reader(Name::new(None, "size"), SIZE_READER)
+                    .unwrap();
+            }
+            host.begin_compilation();
+            host.session_handle().unwrap().plan_v8_pool(3);
+            let macro_heap = host.new_compiler_evaluator().unwrap();
+            host.read_compiler_form(&Source::new(
+                "reader.cljs",
+                r#"#uuid "550e8400-e29b-41d4-a716-446655440000""#,
+            ))
+            .unwrap();
+            assert!(host.engine.data_readers.borrow().evaluator.is_none());
+            let session = host.session_handle().unwrap();
+            let memory = &session.shared().resources().unwrap().memory;
+            assert_eq!(memory.main_base(), 64 << 20);
+            let heap_limit = macro_heap.v8_heap_limit();
+            let buffer = macro_heap
+                .evaluate_js("new ArrayBuffer(56 * 1024 * 1024)")
+                .unwrap();
+            assert_eq!(macro_heap.headroom_held(), 0);
+            macro_heap.release(buffer).unwrap();
+            heap_limit
+        };
+        let without_reader = start(false);
+        assert!(without_reader >= 64 << 20);
+        assert_eq!(start(true), without_reader);
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn engine_worker_data_reader_allocates_40_mib_without_shared_headroom() {
+        use crate::{compilation_session::PoolEngines, scheduler::Slots};
+
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 192 << 20;
+        host.register_compiler_data_reader(Name::new(None, "size"), SIZE_READER)
+            .unwrap();
+        host.begin_compilation();
+        crate::compiler_bootstrap::prepare(&host).unwrap();
+        let session = host.session_handle().unwrap();
+        session.plan_v8_pool(3);
+        let environment = host.environment();
+        session
+            .start_pool(
+                Slots::new(3).unwrap(),
+                PoolEngines::Persistent,
+                3,
+                environment.clone(),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(session.shared().resources().unwrap().memory.headroom(), 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        assert!(session.submit_namespace(
+            0,
+            true,
+            Box::new(move |context| {
+                let context = context.expect("engine worker");
+                assert!(context.has_engine);
+                let mut worker = MacroHost::from_parts(environment, context.view.engine_frame());
+                let result = worker.read_compiler_form(&Source::new("reader.cljs", "#size 40"));
+                let macro_heap = &worker.engine.bootstrap.as_ref().unwrap().evaluator;
+                let allocation = macro_heap
+                    .evaluate_js("new ArrayBuffer(56 * 1024 * 1024)")
+                    .and_then(|id| macro_heap.release(id));
+                send.send((result, allocation)).unwrap();
+                false
+            }),
+        ));
+        let (form, allocation) = receive.recv().unwrap();
+        let form = form.unwrap().unwrap();
+        assert!(matches!(
+            form.data().kind(),
+            DatumKind::Integer(41_943_040) | DatumKind::Double(41_943_040.0)
+        ));
+        allocation.unwrap();
+        session.finish_pool();
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn a_reader_can_keep_live_memory_while_macros_use_their_full_share() {
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 192 << 20;
+        host.register_compiler_data_reader(
+            Name::new(None, "held"),
+            "(fn [mib]
+               (if (pos? mib)
+                 (do (set! (.-held js/globalThis) (js/ArrayBuffer. (* mib 1024 1024))) mib)
+                 (let [bytes (.-byteLength (.-held js/globalThis))]
+                   (set! (.-held js/globalThis) nil)
+                   bytes)))",
+        )
+        .unwrap();
+        host.begin_compilation();
+        host.session_handle().unwrap().plan_v8_pool(3);
+        let macro_heap = host.new_compiler_evaluator().unwrap();
+        host.engine.bootstrap = Some(crate::compiler_bootstrap::bind(macro_heap.clone()).unwrap());
+        let initial_limit = macro_heap.v8_heap_limit();
+
+        let buffer_before = macro_heap
+            .evaluate_js("new ArrayBuffer(48 * 1024 * 1024)")
+            .unwrap();
+        host.read_compiler_form(&Source::new("reader.cljs", "#held 40"))
+            .unwrap();
+        assert_eq!(macro_heap.v8_heap_limit(), initial_limit);
+        macro_heap.release(buffer_before).unwrap();
+        macro_heap.collect_garbage();
+        let buffer = macro_heap
+            .evaluate_js("new ArrayBuffer(56 * 1024 * 1024)")
+            .unwrap();
+
+        let form = host
+            .read_compiler_form(&Source::new("reader.cljs", "#held 0"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            form.data().kind(),
+            DatumKind::Integer(41_943_040) | DatumKind::Double(41_943_040.0)
+        ));
+        macro_heap.release(buffer).unwrap();
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn starting_the_pool_after_the_coordinator_engine_preserves_worker_resources() {
+        use crate::{compilation_session::PoolEngines, scheduler::Slots};
+
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 192 << 20;
+        host.register_compiler_default_data_reader("(fn [tag value] value)")
+            .unwrap();
+        host.begin_compilation();
+        let session = host.session_handle().unwrap();
+        session.plan_v8_pool(3);
+        let coordinator = host.new_compiler_evaluator().unwrap();
+        session
+            .start_pool(
+                Slots::new(3).unwrap(),
+                PoolEngines::Persistent,
+                3,
+                host.environment(),
+                Default::default(),
+            )
+            .unwrap();
+        let resources = session.shared().resources().unwrap();
+        assert_eq!(resources.memory.main_base(), 64 << 20);
+        assert_eq!(resources.memory.base(), 64 << 20);
+        assert_eq!(resources.memory.headroom(), 0);
+
+        let worker_macro = crate::v8_evaluator::V8Evaluator::new_for_build(
+            host.evaluator_options.clone(),
+            resources,
+            false,
+        )
+        .unwrap();
+        let mut worker = MacroHost::bind(host.environment(), None).unwrap();
+        worker.engine.catalog = Some(session.shared().clone());
+        let worker_reader = worker.new_data_reader_evaluator().unwrap();
+        session.cancel_pool();
+        for control in [
+            crate::evaluator::MacroEvaluator::control(&worker_macro),
+            worker_reader.control(),
+        ] {
+            assert!(control.check().unwrap_err().0.contains("cancelled"));
+        }
+        assert!(coordinator.control().check().is_ok());
+        session.finish_pool();
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn a_reader_loop_obeys_the_build_or_interactive_deadline() {
+        use crate::evaluator::{EvaluatorOptions, ExecutionControl};
+        use std::time::{Duration, Instant};
+
+        for interactive in [false, true] {
+            let mut host = MacroHost::new();
+            host.register_compiler_default_data_reader("(fn [tag x] (if x (loop [] (recur)) 42))")
+                .unwrap();
+            if interactive {
+                host.tables.interactive = true;
+                host.engine.interactive_control =
+                    Some(ExecutionControl::new(&host.evaluator_options).unwrap());
+            } else {
+                host.begin_compilation();
+            }
+            let macro_heap = host.new_compiler_evaluator().unwrap();
+            host.read_compiler_form(&Source::new("reader.cljs", "#reader false"))
+                .unwrap();
+            let control = macro_heap.control();
+            let started = Instant::now();
+            control
+                .begin(&EvaluatorOptions {
+                    timeout: Duration::from_millis(100),
+                    ..host.evaluator_options.clone()
+                })
+                .unwrap();
+            let error = host
+                .read_compiler_form(&Source::new("reader.cljs", "#reader true"))
+                .unwrap_err();
+            assert!(error.message.contains("deadline exceeded"), "{error}");
+            assert_eq!(error.span.text(), "#reader true");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(control.poll().unwrap_err().0.contains("deadline exceeded"));
+        }
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn a_reader_exception_leaves_the_compilation_control_usable() {
+        let mut host = MacroHost::new();
+        host.register_compiler_default_data_reader(
+            "(fn [tag x] (if x (throw (js/Error. \"reader failed\")) 42))",
+        )
+        .unwrap();
+        host.begin_compilation();
+        let macro_heap = host.new_compiler_evaluator().unwrap();
+        let error = host
+            .read_compiler_form(&Source::new("reader.cljs", "#reader true"))
+            .unwrap_err();
+        assert!(error.message.contains("reader failed"), "{error}");
+        assert!(macro_heap.control().poll().is_ok());
+        let value = macro_heap.evaluate_js("42").unwrap();
+        macro_heap.release(value).unwrap();
+        assert!(matches!(
+            host.read_compiler_form(&Source::new("reader.cljs", "#reader false"))
+                .unwrap()
+                .unwrap()
+                .data()
+                .kind(),
+            DatumKind::Integer(42) | DatumKind::Double(42.0)
+        ));
+    }
+
+    #[cfg(light_v8)]
+    #[test]
+    fn compiler_reader_has_its_own_memory_allowance_and_namespace_registry() {
+        let mut host = MacroHost::new();
+        host.register_compiler_default_data_reader("(fn [tag value] value)")
+            .unwrap();
+        host.begin_compilation();
+
+        let macro_heap = host.new_compiler_evaluator().unwrap();
+        let reader_heap = host.new_data_reader_evaluator().unwrap();
+        let macro_registry = macro_heap.reader_namespaces().unwrap();
+        let reader_registry = reader_heap.reader_namespaces().unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&macro_registry, &reader_registry));
+
+        // Live double arrays grow the V8 heap itself beyond its 16 MiB
+        // startup threshold independently of the backing-store allocator.
+        let value = reader_heap
+            .evaluate_js(
+                "(() => {
+                    const arrays = [];
+                    for (let i = 0; i < 20; i++) arrays.push(new Array(262144).fill(1.5));
+                    return arrays[0][0] + arrays[19][262143];
+                })()",
+            )
+            .unwrap();
+        assert_eq!(reader_heap.number(value).unwrap(), 3.0);
+        reader_heap.release(value).unwrap();
+        let error = reader_heap
+            .evaluate_js("new ArrayBuffer(65 * 1024 * 1024)")
+            .unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("data reader exceeded its own 64 MiB memory allowance"),
+            "{error}"
+        );
+        assert!(macro_heap.control().poll().is_ok());
+    }
 
     #[test]
     fn default_reader_is_compiled_typed_and_preserves_reader_precedence() {
@@ -3769,139 +5008,5 @@ mod compiler_default_reader_tests {
         host.register_compiler_default_data_reader("(fn [tag value] 42)")
             .unwrap();
         assert_eq!(number(&read(&mut host, "#unknown 9")), 42.0);
-    }
-}
-
-/// The Goose compiler path refuses every compile-time engine at its
-/// decision point with a named error and makes none (light-cljs-779). A
-/// detached Goose session selects the path without a runner.
-#[cfg(all(test, feature = "goose-macros"))]
-mod goose_refusal_tests {
-    use super::*;
-    use crate::compiler_data::Source;
-    use crate::engine_census::EngineCensus;
-
-    fn goose_host() -> MacroHost {
-        let mut host = MacroHost::new();
-        host.use_goose_source_macros(crate::goose_evaluator::GooseSession::detached())
-            .unwrap();
-        host
-    }
-    /// `message` is the named error of `responsibility` starting `engine`.
-    fn assert_refused(message: &str, responsibility: &str, engine: &str) {
-        assert_eq!(
-            message,
-            crate::compiler_bootstrap::goose_engine_error(responsibility, engine),
-        );
-        assert!(message.starts_with("goose compiler path: "), "{message}");
-    }
-
-    #[test]
-    fn goose_compiler_refuses_every_macro_host_engine() {
-        let mut host = goose_host();
-        host.begin_compilation();
-        assert!(host.goose_path());
-        let census = EngineCensus::on_this_thread();
-        let engine = crate::compiler_bootstrap::BUILD_ENGINE;
-        let refused = |result: Result<(), crate::evaluator::EvalError>| result.unwrap_err().0;
-        assert_refused(
-            &refused(host.new_compiler_evaluator().map(drop)),
-            "a compile-time engine",
-            engine,
-        );
-        assert_refused(
-            &refused(host.new_evaluator().map(drop)),
-            "a synchronous macro heap",
-            "a QuickJS runtime",
-        );
-        assert_refused(
-            &refused(host.new_data_reader_evaluator().map(drop)),
-            "a compiler data reader's engine",
-            "a QuickJS runtime",
-        );
-        assert_refused(
-            &crate::compiler_bootstrap::build(&host, true)
-                .map(drop)
-                .unwrap_err(),
-            "the bootstrap engine",
-            engine,
-        );
-        assert_refused(
-            &crate::compiler_bootstrap::prepare(&host).unwrap_err(),
-            "the bootstrap units' preparation",
-            engine,
-        );
-        // The compilation's native runtime, which its shared catalog makes.
-        assert_refused(
-            &host
-                .session_handle()
-                .unwrap()
-                .shared()
-                .native_runtime(&Default::default())
-                .map(drop)
-                .unwrap_err()
-                .0,
-            "the compilation's native runtime",
-            "a Pants runtime",
-        );
-        assert!(EngineCensus::on_this_thread().since(census).is_empty());
-        // A worker host bound to an engine, which its caller would have
-        // made (the pool's workers refuse before: `worker_view`).
-        #[cfg(light_v8)]
-        {
-            let evaluator: std::rc::Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
-                std::rc::Rc::new(
-                    crate::v8_evaluator::V8Evaluator::new(Default::default()).unwrap(),
-                );
-            let made = EngineCensus::on_this_thread();
-            assert_refused(
-                &MacroHost::bind(host.environment(), Some(evaluator))
-                    .map(drop)
-                    .unwrap_err(),
-                "a worker's compile-time engine",
-                engine,
-            );
-            assert!(EngineCensus::on_this_thread().since(made).is_empty());
-        }
-    }
-
-    #[test]
-    fn goose_compiler_data_readers_fail_by_name_and_built_in_tags_read() {
-        let mut host = goose_host();
-        host.register_compiler_data_reader(Name::new(Some("demo"), "named"), "(fn [v] v)")
-            .unwrap();
-        host.begin_compilation();
-        let census = EngineCensus::on_this_thread();
-        let read = |host: &mut MacroHost, text: &str| {
-            host.read_compiler_form(&Source::new("reader.cljs", text))
-                .map(|form| form.unwrap())
-                .map_err(|e| e.to_string())
-        };
-        let message = read(&mut host, "#demo/named 7").unwrap_err();
-        let expected = crate::compiler_bootstrap::goose_engine_error(
-            "compiler data reader #demo/named",
-            "a QuickJS runtime",
-        );
-        assert!(message.contains(&expected), "{message}");
-        // The default reader too; the built-in tags keep their readers.
-        host.register_compiler_default_data_reader("(fn [tag v] v)")
-            .unwrap();
-        let message = read(&mut host, "#demo/missing 7").unwrap_err();
-        assert!(
-            message.contains(
-                "goose compiler path: compiler data reader #demo/missing would start a QuickJS runtime"
-            ),
-            "{message}"
-        );
-        for text in [
-            "#inst \"2020-01-01\"",
-            "#uuid \"00000000-0000-0000-0000-000000000000\"",
-            "#js [1]",
-            "#queue [1]",
-        ] {
-            read(&mut host, text).unwrap();
-        }
-        assert!(host.engine.data_readers.borrow().evaluator.is_none());
-        assert!(EngineCensus::on_this_thread().since(census).is_empty());
     }
 }

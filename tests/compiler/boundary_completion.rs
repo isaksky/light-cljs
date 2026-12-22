@@ -1,7 +1,6 @@
 //! Public spellings accepted by both pinned compilers, plus selected warning APIs.
 use light_cljs::analyzer::{AnalysisOptions, analyze_with_warnings};
 use light_cljs::{compile, emit_js, parse};
-use std::process::Command;
 fn run(source: &str, warning_mode: bool) {
     let js = if warning_mode {
         emit_js(
@@ -20,10 +19,7 @@ fn run(source: &str, warning_mode: bool) {
     } else {
         compile(source).unwrap()
     };
-    let result = Command::new("node")
-        .args(["-e", &format!("console.log({js});")])
-        .output()
-        .unwrap();
+    let result = crate::node::eval(&format!("console.log({js});")).unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -162,12 +158,12 @@ fn dotted_host_var_metadata_reports_both_test_reference_resolutions() {
         [
             (
                 "undeclared-ns",
-                "No such namespace: hostDefs, could not locate hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
+                "No such namespace: hostDefs, could not locate hostDefs.lcljs, hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
             ),
             ("undeclared-var", "Use of undeclared Var hostDefs/answer"),
             (
                 "undeclared-ns",
-                "No such namespace: hostDefs, could not locate hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
+                "No such namespace: hostDefs, could not locate hostDefs.lcljs, hostDefs.cljs, hostDefs.cljc, or JavaScript source providing \"hostDefs\""
             ),
             ("undeclared-var", "Use of undeclared Var hostDefs/answer"),
         ]

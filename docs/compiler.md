@@ -4,27 +4,27 @@ This is the reference for the light-cljs compiler: how source becomes JavaScript
 which forms and core functions are supported, and where behavior deliberately
 differs from upstream ClojureScript. It describes the current implementation.
 
-The compiler reads `.cljs`/`.cljc` source, analyzes it in Rust and emits one
-self-contained JavaScript expression. Macros (both first-party core macros and
-user `defmacro`s) are compiled by the same pipeline and executed in an embedded
-JavaScript heap. Native clean compilations use V8 by default; interactive
-sessions and builds without the `v8-macros` feature use QuickJS. WebAssembly
-builds embed no engine: the embedder runs macros through a
-`host_evaluator::ScriptHost` (docs/browser-macros.md).
-Both engines execute the same emitted functions and runtime. Evaluation
-sessions and the `--eval`/`--repl` commands use QuickJS; see
+The compiler reads `.lcljs`/`.cljs`/`.cljc` source, analyzes it in Rust and
+emits one self-contained JavaScript expression. Macros (both first-party core
+macros and user `defmacro`s) are compiled by the same pipeline. The V8 build
+runs them in a JavaScript isolate. In WebAssembly, the embedder runs macros
+through a `host_evaluator::ScriptHost` ([browser macros](browser-macros.md)).
+Evaluation sessions, scripts (`-e`/`-m`/`FILE`/`-`), and `repl` require V8. See
 [evaluation](evaluation.md) and the [synchronous evaluator](evaluator.md).
 
 Supported today: lexical closures, multi-arity/variadic functions, mutable
 globals and Vars, source namespaces, JavaScript interop, immutable
 vectors/lists/maps/sets (hash and sorted), transients, lazy sequences,
 transducers, protocols/types/records, multimethods and a large part of
-`cljs.core`, plus first-party `clojure.string`, `clojure.set`, `clojure.walk`,
-`cljs.reader` and `clojure.edn`. Coverage of the full ClojureScript language
-and core library is **partial**: core functions the compiler does not implement
-are reported as unresolved symbols. No general third-party standard library is
-bundled; caller-supplied library sources compile through the same language
-surface. Package resolution and bundling are out of scope.
+`cljs.core`, plus first-party `clojure.string`, `clojure.set`, `clojure.data`,
+`clojure.walk`, `clojure.zip`, `clojure.template`, `cljs.reader`, `clojure.edn`,
+`cljs.test`, `cljs.pprint`, `clojure.core.protocols`, `clojure.datafy` and
+`cljs.math` (also required as `clojure.math`). Coverage of the full
+ClojureScript language and core library is **partial**: core functions the
+compiler does not implement are reported as unresolved symbols. No general
+third-party standard library is bundled; caller-supplied library sources compile
+through the same language surface. Package resolution and bundling are out of
+scope.
 
 The [compiler cost report](../benchmarks/compiler.md) measures compiler phases,
 emitted bytes and runtime operation costs.
@@ -35,9 +35,9 @@ emitted bytes and runtime operation costs.
 constructs a separate `Program`; `emit_js(&program)` prepares an application in
 Rust, then recursively writes one JavaScript expression into a `String`.
 `compile(source)` composes these stages and distinguishes parser errors from
-analysis errors. `--compile` accepts files, stdin, or `--text`, and
+analysis errors. `debug compile` accepts files, stdin, or `-e EXPR`, and
 `--optimize none|prepare|advanced` selects the [application
-preparation](#application-preparation) level; `--analyze` prints the resolved
+preparation](#application-preparation) level; `debug analyze` prints the resolved
 representation.
 
 `Program` owns an `Arena<Expr>`, lexical/global binding records, JavaScript paths, and
@@ -88,12 +88,12 @@ Protocol/type/record analysis is compiler-owned; method forms use the same seed.
 Reading, seed expansion and namespace/core metadata inspection need no JavaScript
 runtime. `source_provider` owns the load request, input and error contracts.
 
-Macros use a structured compiler/engine form bridge (`form_bridge`, `v8_bridge`); configured
-compiler readers execute JavaScript functions over immutable data. Filesystem
-imports use the same `.cljs`/`.cljc` namespace loader for both phases and never
-read `.clj` companions. Compile-time emission uses the same semantic IR and
-runtime operations as application emission; it may add deferred-root access and
-bypass optional application optimization. See
+Macros use a structured compiler/engine form bridge (`form_bridge`, `v8_bridge`);
+configured compiler readers execute JavaScript functions over immutable data.
+Filesystem imports use the same `.lcljs`/`.cljs`/`.cljc` namespace loader for
+both phases and never read `.clj` files. Compile-time emission uses the
+same semantic IR and runtime operations as application emission; it may add
+deferred-root access and bypass optional application optimization. See
 [deferred compiler units](evaluator.md#deferred-compiler-units).
 
 ### Work scheduler
@@ -165,6 +165,24 @@ declaration costs what it adds rather than the program (light-cljs-423,
 each namespace it names in full, as a macro's reader view may restore the
 earlier context when the macro returns, and the next registration names
 those namespaces in full again.
+
+At compile time, `all-ns`, `find-ns` and `the-ns` read the registry of the
+engine the macro runs in, which follows evaluation rather than source order.
+It holds `cljs.user` and `cljs.core`; every namespace of the program of each
+macro declaration and compile-time unit the engine registered, which is
+every namespace loaded before that definition; the namespace of each source
+macro call made in it; and those `create-ns` made, in the order they were
+added. So a namespace loaded earlier that no registration, call or
+`create-ns` since has named is not listed. With the compiler cache, a
+namespace installed from its artifact adds what its analysis added, in
+order, so a later macro lists what the uncached build lists whichever
+earlier namespaces were hits (light-cljs-1004). With `--jobs` and worker
+engines, a unit a worker analyzes adds to that worker's registry, not to
+the one the top-level macro calls read; a definition with `:test` metadata
+is analyzed on the coordinator, and so are declaration bundles (`defmethod`,
+`deftype`, `extend-type` and the like) when the pool has one worker with an
+engine, and what they add is in the coordinator's registry.
+
 Creating an existing named namespace reuses its identity. `create-ns` accepts
 an optional host object for `.findInternedVar`; no browser global namespace
 traversal is assumed. On source symbols retained in
@@ -205,10 +223,11 @@ repeatedly without rerunning the pass. `ApplicationOptions::optimize` is an
 the former boolean (`false` is `None`, `true` is `Prepare`).
 `exports: Vec<GlobalId>` explicitly keeps runtime binding identities and their
 source generations. Exports are retention roots; this API does not add a
-JavaScript module export wrapper. For namespaces,
-`compiler::analyze_namespace_entry` returns the combined program to prepare at a
-chosen level; the CLI's `--compile --entry` (with or without `--esm`) and
-single-file `--compile` both accept `--optimize LEVEL`. The REPL, `--eval`,
+JavaScript module export wrapper. Use `compiler::analyze_module` with a
+`module::Module` for startup and public ESM names. Use
+`compiler::analyze_namespace_entry` or `compile_namespace` to evaluate a
+namespace and obtain its final expression result. The CLI's `compile --entry` and
+`debug compile` both accept `--optimize LEVEL`. `repl`, scripts (`-e`/`-m`/`FILE`/`-`),
 macro expansion and deferred units never enter this boundary and always share
 the full runtime.
 
@@ -233,11 +252,90 @@ prototype members and `EMPTY` constants are embedded with its constructor, a
 core function the program only calls (`rt$add(1, 2)`) is embedded without the
 variadic arity properties that `apply` reads, which a value use such as
 `(apply + xs)` keeps, and an `extend-type` of a core protocol keeps the
-protocol method's dispatcher. A generic operation's branch for one kind of
-value is embedded only with a unit that builds that kind, and its protocol
-dispatch only with `installMethods`, which every protocol implementation goes
-through, so a program keeps of the runtime's collection, keyword and seq types
-only those it can build (see "Phase 2 builtin types extension points" in
+protocol method's dispatcher. An `extend-type`, `extend-protocol`, or `specify!`
+that extends only program-defined protocols emits `extendUserHost`,
+`extendUserType`, or `installUserMethods` instead of `extendType` or
+`extendInstance`, so it does not keep core-protocol patching, `hostExt`, or
+`installMethods` (`light-cljs-1201`). Likewise, when `with-meta` is not
+replaced, `with-meta` calls, reader metadata forms (`^{...}`), and
+constant-pooled `WithMeta` composites whose target is provably not a
+JavaScript function (its inferred type contains neither `fn` nor `host`,
+including `vec` and `set` results when core protocols are intact and no
+program type implements `IVector`/`ITransientCollection` or `ISet`) route
+through `collectionWithMeta` instead of `withMeta`, and `vec`/`set` strip
+metadata through `collectionWithMeta` (deferring function targets to
+`protocolHooks.clearMeta` only when `extendType` or `extendInstance` is
+kept), so non-function metadata sites do not retain `fnWithMeta` or `apply`
+(`light-cljs-1202`). When `vary-meta`, `with-meta`, and `meta` are not
+replaced, `vary-meta` does not escape as a value or appear outside `2..=21`
+arguments, lowering eliminates `withMeta` (and `apply` when nothing else
+reaches it), and per-site expansion stays below the dropped runtime size (see
+[advanced-optimization.md](advanced-optimization.md)), fixed-arity
+`(vary-meta x f a1 ... an)` calls lower at `advanced` to single-evaluation
+`with-meta` plus a direct call `(f (meta x) a1 ... an)` (preserving exact
+left-to-right single evaluation, omitting temporaries for
+single-evaluation-safe operands and bare collection `nil` metadata, and
+evaluating `(meta x)` before invoking an arbitrary `f`; a `nil` callee fails at
+the same point with direct-call `TypeError` wording `reading 'call'` instead of
+`reading 'cljs$lang$applyTo'`), keeping immutable `f` in callee position rather
+than escaping as a value root and dropping `rt$varyMeta` / `withMeta` /
+`apply`; when lowering is active, gate and emitter share one predicate over
+immutable locals guarded by `(implements? IWithMeta local)` when core protocol
+slots are runtime-only so those sites also route `with-meta` through
+`collectionWithMeta` (`light-cljs-1204`). For non-escaping literal Var
+invocations (`(#'f ...)`, `(@#'f ...)` / `(deref #'f)`, and `(apply #'f ...)`),
+at `advanced` only (never dev builds, watch, REPL, `none`, or `prepare`), the
+compiler rewrites those sites directly to live-binding reads and calls before
+inference and call-shape analysis while preserving live
+`set!`/`with-redefs`/`binding` updates, argument evaluation order, 0..25+
+argument counts, callable non-function roots, and unbound/nullish error text
+(for a non-callable non-null root, the `TypeError` message at `advanced`
+differs only in the minified callee name). The whole-program gate (including
+code-split and `light.lazy` chunks) turns lowering off on: `extend-type`,
+`extend-protocol`, or `specify`/`specify!` extending `IFn` or `IDeref` (or
+`Object/call`, `Object/apply`, `Object/cljs$lang$applyTo`,
+`Object/cljs$core$IFn*`, `Object/cljs$core$IDeref*`) on `Var`, `Object`,
+`object`, `default`, or any target not provably disjoint from `Var`; escaped
+or replaced `Var`; core slot writes or `set!`/`binding` on `call`, `apply`,
+`cljs$lang$applyTo`, `cljs$core$IFn$*`, `cljs$core$IDeref$*`, or `.prototype`
+indexing; spelled `Object.prototype`, `Object.getPrototypeOf`,
+`Object.defineProperty`, `Object.defineProperties`, `Object.setPrototypeOf`,
+`Reflect.getPrototypeOf`, `Reflect.defineProperty`, `Reflect.setPrototypeOf`,
+`Reflect.set`, `Reflect.deleteProperty`, `.__proto__`, `(aget js/Object ...)`,
+or `.prototype` from a `def` or `let` of `(type x)` / `(.-constructor x)`
+where `x` may be a `Var`;
+and dynamic code loading (`eval`, `load-file`, `js/eval`, `.eval`,
+`js/Function`, or `js*` containing `eval`, `Function`, `import(`, `prototype`,
+`Reflect.set`, `Reflect.deleteProperty`, `cljs$core$IFn`, `cljs$core$IDeref`,
+or `cljs$lang$applyTo`). The gate is all-or-nothing per program, so one such
+form in any required library disables lowering everywhere (for example, a
+library calling `Object.defineProperty` disables it for a `re-frame`/`reagent`
+program). The lowering assumes no code deletes or overwrites a Var's hidden
+runtime fields or its prototype's own methods by reflection: a Var's prototype
+reached through a function parameter or through any data flow other than a
+`def` or `let` of `(type x)`/`(.-constructor x)` is not caught (for example,
+`(defn nuke [c] (let [p (.-prototype c)] (doseq [k (js/Object.getOwnPropertyNames p)] (js-delete p k)))) (nuke (type #'f))`
+followed by `(@#'f 5)` throws at `none` and returns normally at `advanced`),
+and external JavaScript or unspelled reflection is likewise not caught; such a
+program may behave differently at `advanced` than at `none` (`light-cljs-1228`).
+Similarly, when `vec` is not
+replaced, core protocol slots are runtime-only, and no emitted program code
+implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable`, constructs an
+`Eduction` or `ArrayChunk`, calls `-chunked-first`/`-drop-first`/`.chunk`/
+`.-chunk`, or lets a `chunk-first`/`chunk` value escape, single-argument
+`(vec x)` calls route through `vecDirect`, which returns unannotated vectors/
+subvectors directly, collects items into a packed array via its own walk
+(map-entry/JS-array `for..of`, conditional `makeMap.vec` and `makeSet.vec`
+hooks, direct `IntegerRange`/`ChunkedCons`/`ArrayChunk` loops, and `seq`/
+`first`/`next`), and builds a `VectorCell` with an unfrozen packed 32-way trie
+(matching `into`/transients' unfrozen leaves without modifying shared
+`vectorTrie`, calling shared `reduce`, or retaining `into`, `transduce`,
+`transient`, `persistent!`, or map/set transient machinery; `light-cljs-1203`).
+A generic operation's branch for one kind of value is embedded only with a unit
+that builds that kind, and its protocol dispatch only with `installMethods`,
+which every protocol implementation goes through, so a program keeps of the
+runtime's collection, keyword and seq types only those it can build (see "Phase
+2 builtin types extension points" in
 [advanced-optimization.md](advanced-optimization.md)). Core protocol
 dispatchers and protocol tests answer natively without protocol
 implementations, vectors, maps and sets answer their host-facing methods
@@ -264,8 +362,10 @@ keyword `case` switches on
 [advanced-optimization.md](advanced-optimization.md)). The same table holds
 each distinct constant collection literal, reader metadata on one and `#uuid`
 literal, built once from the entries of its parts, with the hash the runtime
-would compute for it: `const k1 = rt$hashed(rt$vectorFromArray([1, k0]),
--1713415597);` (`src/value_hash.rs` ports the runtime's hashing; a program
+would compute for it: `const k1 = rt$vectorFromArray([1, k0], -1713415597);`
+for vectors (passed directly into `VectorCell` to avoid a post-construction
+field write) and `rt$hashed(..., hash)` for lists, maps and sets
+(`src/value_hash.rs` ports the runtime's hashing; a program
 that extends a core protocol beyond its own types embeds no hashes). Equal
 literals at different sites are therefore one value, which the advanced-mode
 contract allows. A constant
@@ -275,16 +375,55 @@ local, global or call inside, a set literal whose members are not all
 scalars, keywords or symbols, `#js`, regexes and `#inst` are built where they
 are evaluated, as at every other level (see "Constant collection literals"
 in [advanced-optimization.md](advanced-optimization.md)). A map literal whose
-keys are distinct constants is built there from a key shape in the table,
-`const k3 = rt$mapShape([k0, k1, k2], [1174270348, 2099068185, -1757859776]);`,
-and its site passes only the values, `rt$mapFromShape(k3, [k4, l0, l1])`, so
-no evaluation looks up, compares or hashes its keys; past 8 entries the shape
-also holds the hash trie. A set literal whose first members in reader order
+keys are distinct constants is built there of one array of its pooled keys
+and its values in turn, which the map keeps, `rt$arrayMapOfLiteral([k0, k4,
+k1, l0, k2, l1])`, so no evaluation looks up, compares or hashes its keys;
+past 8 entries the keys come from a key shape in the table,
+`const k3 = rt$hashMapShape([k0, k1, ...], [1174270348, 2099068185, ...]);`,
+which also holds the hash trie, and the site passes only the values,
+`rt$hashMapFromShape(k3, [...])`. A set literal whose first members in reader order
 are distinct scalars, keywords or symbols adds its other members to a shape
 of those, with the same duplicate check. The maps and sets are the ones the
 builders make, down to their entries and trie nodes. At every level,
 empty `[]`, `{}`, `#{}` and `()` literals are the runtime's `EMPTY`
 singletons, as upstream, so `(identical? [] [])` is true.
+
+At `Advanced`, a chain such as
+`(-> {:a x} (update :a f) (update :a g) (assoc :a y))` can build just
+the final map. The compiler still calls `f` with `x`, calls `g` with that
+result and then evaluates `y`. It tracks the latest value for each literal
+key in insertion order. Removing and reinserting a key moves it to the end.
+The same optimization applies to adjacent single-use `let` bindings.
+It requires a private array map or `nil` and ordinary core dispatch.
+Shared map literals, including `{}`, and unknown receivers keep ordinary
+calls. A dynamic key or a ninth live entry ends fusion before the whole
+call, even if a later edit would bring the count back to eight.
+Each unary update still looks up the updater’s `.call` method after the
+preceding update completes. Even for `inc`, coercing a JavaScript object
+can change the method inherited from `Function.prototype`.
+For nested calls with the same unreplaced core updater and an existing
+literal key, a loop carries the latest value and stores it once in the new
+array. Other fused updates use ordered local bindings.
+
+At `Advanced`, nested calls such as
+`(-> {:a x} (assoc :b y) (assoc :c z))` can become one variadic
+`assocKeywords` call. The compiler starts at `nil`, a fresh map literal
+or a direct, ordinary map constructor. It follows single-use receiver
+links and checks the whole chain, up to 128 pairs. Keys must be distinct
+literal keywords and values must be scalar literals or effect-free local
+reads. Reads in later calls must also be stable. For example, coercing
+a cached keyword hash during promotion can change a parameter through
+`js-arguments` in non-module output. Such reads, pooled maps, unknown
+dispatch, reflective writes and effectful operands keep the original
+calls at their original evaluation points.
+
+The runtime copies an array map once, promotes it on the ninth distinct
+insertion and uses the persistent trie insertion code with a fresh private
+edit token for hash maps. The compiler checks for observable key hashing
+and equality even when it knows the representation. A hash collision
+can also compare old and new *values*. When the chain could reach a
+hash map, the compiler requires scalar values throughout or keys absent
+from the input. It never assumes the input owns its trie nodes.
 
 Compiler machinery in the runtime (the compiler form bridge, declaration
 demand and transactions, the namespace registry, the macro reader context,
@@ -345,14 +484,14 @@ compiler names inside one of its comments), or whose raw text the lexer may
 read otherwise than an engine (a byte outside ASCII outside its string
 literals, an HTML-like comment, a `/` after `}`), keeps its layout, with
 names after the hygiene prefix.
-`ApplicationOptions::pseudo_names` (`--compile --pseudo-names`) keeps the
+`ApplicationOptions::pseudo_names` (`--pseudo-names`) keeps the
 readable output instead. Terse output changes engine-generated error
 messages and function names, as the Advanced-mode contract says.
 
 `PreparedApplication::retention()` reports what was embedded: each
 runtime name the output reads with the expression (source index and byte span)
 that first demanded it, and each embedded unit with its byte size and the first
-of those names whose dependencies reach it. `--compile --size-report` prints
+of those names whose dependencies reach it. `--size-report` prints
 that report as a table on stderr, for single files and `--entry` builds, at any
 level; a root the output only calls prints as `rt$add(...)`, and a dispatcher
 kept for an `extend-type` prints in parentheses. At `Advanced` the line under
@@ -360,7 +499,8 @@ the summary gives the constant table's entries, how many are collections and
 lazy cells, and its bytes, and a unit's bytes are its terse bytes in the
 slice.
 
-The entry result, all standalone expressions, unknown or effectful initializers,
+Explicit startup calls and exports, expression evaluation results, all
+standalone expressions, unknown or effectful initializers,
 throws, definition tests, and protocol/type/extension declarations retain their
 source/dependency order. Discarded top-level definitions are removable only when
 their initializers are proven inert (primitive literals, function construction,
@@ -376,8 +516,16 @@ not a general optimizer.
 branches, adds metadata, calls core operations that the core operation table
 (`src/core_operations.tsv`) marks `pure` or `allocates` for the argument types
 without running code the arguments supply (`(str "n" (+ 1 2))`,
-`(hash-map :a 1)`, `(count [1 2])`), or constructs a program type with `new`
-or its positional factory after the type's only definition. `mapv`, `filterv`,
+`(hash-map :a 1)`, `(count [1 2])`), constructs a program type with `new`
+or its positional factory after the type's only definition, reads standard
+immutable ECMAScript `Math`/`Number` constants or earlier single-definition
+scalar top-level `def`/`defonce` values, constructs fresh `ArrayBuffer` or
+numeric TypedArray views with provably valid sizes/offsets and performs local
+numeric `aset`/`aget` operations that do not escape (assuming the host's
+built-in `Math`, `Number`, `ArrayBuffer`, and TypedArray globals are
+unmodified), or makes bounded non-recursive calls to earlier pure top-level
+helper functions (including `assert` guards whose condition is proven truthy
+for the call's constant arguments). `mapv`, `filterv`,
 `every?`, `not-every?`, `not-any?`, `some`, `group-by` and `run!` over literal
 collections of plain data are removable when their function, a `fn` literal or a
 core operation, is itself inert on the elements (`(mapv inc [1 2])`). Operations
@@ -468,6 +616,11 @@ following:
   `instance?` or `extend-type` names it, its definition.
 - A `defprotocol` defines only the protocol value and the dispatchers the
   program reads.
+- A discarded `extend-type` or `extend-protocol` whose methods are all dropped
+  is also removed when it targets a host type name, an earlier top-level
+  program type, an unreplaced runtime constructor (`Var`, `Atom`,
+  `ExceptionInfo`, etc.), or a standard ECMAScript built-in constructor
+  (`js/Error`, `js/Map`, etc., assuming unmodified host globals at `Advanced`).
 - A call whose receiver inference types as an instance of one program type
   reads the method from the receiver's slot instead of calling the
   dispatcher. An argument it cannot read twice, and a local read before
@@ -646,7 +799,7 @@ as a Source Map v3 (ECMA-426) against the program's sources by source index;
 `compiler::analyze_namespace_entry_with_sources` returns those for a namespace
 build (paths and texts in dependency order), and `source_map::data_url` makes
 an inline `sourceMappingURL`. Generated and original columns count UTF-16 code
-units. `--compile` writes the map with `--source-map PATH` or
+units. `compile`/`release` writes the map with `--source-map PATH` or
 `--source-map-inline`, and `--source-map-include-sources` adds
 `sourcesContent` (see the README's "Compile to JavaScript").
 
@@ -734,10 +887,18 @@ receive JavaScript `undefined`, and extra arguments still evaluate before the
 body, which ignores them. This matches upstream runtime behavior; upstream warns
 about known local/global arity mismatches at compile time, while the light-cljs
 strict analyzer does not. Multiple fixed methods throw `Error("Invalid arity: N")`
-for unmatched counts. When a variadic method is present it supplies the default
-branch, including underfilled calls: missing fixed parameters receive `undefined`,
-and an absent rest receives nil. Direct rest arguments are immutable indexed
-sequences, not JavaScript arrays; `apply` can retain its existing sequence tail.
+for unmatched counts. When a multi-arity function also has a variadic method,
+counts matching no fixed arity and below the variadic arm's fixed prefix throw
+`Error("Invalid arity: N")` (including a gap at 0 such as `(fn ([a] ...) ([a & xs] ...))`
+called with no arguments, which throws `Invalid arity: 0`); counts at or above
+the fixed prefix enter the variadic method with an absent rest bound to `nil`
+(`null`). A single-arity variadic function (`(fn [a b & xs] ...)`) still
+receives underfilled calls without throwing: missing fixed parameters receive
+JavaScript `undefined` (both `(nil? x)` and `(undefined? x)` are `true`,
+`(identical? x js/undefined)` is `true`), and an absent rest receives `nil`
+(`null`, `(nil? xs)` is `true` and `(undefined? xs)` is `false`). Direct rest arguments are indexed sequences
+over one fresh array of the arguments (`IndexedSeq` class values, neither
+frozen nor copied twice, light-cljs-1010), not JavaScript arrays; `apply` can retain its existing sequence tail.
 Prefix lengths are unrestricted. Upstream's `apply` helper has a separate
 20-argument limit when it selects the bounded fixed-call path of a variadic
 function; direct calls and the variadic sequence entry support larger prefixes
@@ -746,7 +907,12 @@ and rests.
 The emitter exposes `cljs$core$IFn$_invoke$arity$N`, the variadic delegate,
 `cljs$lang$maxFixedArity`, and `cljs$lang$applyTo` where ClojureScript does.
 Metadata functions use callable-object entries that invoke their wrapped function
-with upstream receiver rules. Duplicate fixed methods, multiple variadic methods,
+with upstream receiver rules. **Dialect difference:** calling protocol `-invoke`
+on a `Var` or `MetaFn` (including with 21 arguments, such as `(-invoke #'f a1 ... a20 tail)`)
+routes through `.call` and passes all arguments literally, matching a plain
+call `(f a1 ... a20 tail)` rather than spreading the 21st argument as a rest
+sequence (direct `cljs$core$IFn$_invoke$arity$21` calls still unpack the 21st
+argument as a rest sequence). Duplicate fixed methods, multiple variadic methods,
 and a fixed method wider than the variadic prefix produce located declaration
 errors. (Upstream only warns for duplicate/incompatible signatures and can emit
 invalid JavaScript for multiple variadics.)
@@ -768,7 +934,94 @@ distinct.
 ### Callables and dispatch
 
 Vector, keyword, symbol, map and set calls support `.call`, `.apply` and language
-`apply`. Fixed `reify IFn` methods supply custom callable receivers. Declared
+`apply`. `reify`, `deftype`, `defrecord`, `specify!`, and `extend-type` `IFn`
+implementations supply custom callable receivers for both fixed and variadic
+`-invoke` arities. When an `IFn` implementation defines both fixed and variadic
+`-invoke` arities, calling the variadic arm preserves the instance receiver
+(`this` and instance fields), and calling with an argument count that matches no
+fixed arity and is below the variadic arm's fixed prefix throws
+`Invalid arity: N` (for example, `([_ a] ...)` and `([_ a b c & xs] ...)` called
+with 2 arguments throws `Invalid arity: 2`), matching plain multi-arity variadic
+functions such as `(fn ([a b] ...) ([a b c & xs] ...))` and `(fn ([a] ...) ([a &
+xs] ...))` (where a 0-argument call hits the gap at 0 and throws `Invalid arity:
+0`). By contrast, a single-arity variadic function (`(fn [a b c & xs] ...)`) and
+a variadic-only `IFn` (including a single variadic `IFn` arity on a host type or
+JavaScript class) called below their fixed prefix still enter the variadic arm
+without throwing: missing fixed parameters receive JavaScript `undefined` (both
+`(nil? x)` and `(undefined? x)` are `true`, `(identical? x js/undefined)` is
+`true`), and an absent rest receives `nil` (`null`, `(undefined? xs)` is
+`false`). A host type (`array`, `string`, `number`, `boolean`, `nil`, `object`,
+`default`, `function`, `symbol`, `bigint`, or a JavaScript class) extended via
+`extend-type` or `extend-protocol` with a single fixed `IFn` `-invoke` arity
+throws `Invalid arity: N` (counting caller arguments, excluding the receiver)
+when called with any other argument count, both as `(-invoke x ...)` and, when
+the host value is callable directly (such as a JavaScript class), as `(x ...)`,
+through `apply`, `partial`, and `map`. Subclasses of an extended JavaScript
+class (across multi-level prototype chains, including `Object.create(proto)`
+chains, null-prototype classes, instances created before extension, and
+subclasses of `Array`, `Date`, `Map`, `Error`, and `Function`) inherit its
+`IFn` dispatch across direct call, `-invoke`, `apply`, `partial`, `map`,
+`ifn?`, `satisfies?`, and `implements?` (with `fn?` remaining `false` unless
+`Fn` is extended or the value is a JavaScript function). Nearest-prototype
+overrides win regardless of extension order (including all six orders of a
+three-level chain, `specify!` before or after `extend-type`, re-extension on
+reload, and `Object.setPrototypeOf` after extension). A subclass with its own
+`extend-type ... IFn` replaces its parent's `IFn` arities rather than merging
+them: for example, with `A` defining arities 1 and 2 and `B` (`extends A`)
+defining only arity 1, `(b 1 2)`, `(-invoke b 1 2)`, and `(apply b [1 2])` all
+throw `Invalid arity: 2` (previously `apply` returned `A`'s arity-2 result
+while a direct call threw). To enforce this, `extend-type` installs a
+non-enumerable `ifn$LKEY` dispatch table, a per-prototype `call` function
+(`variadic` itself for variadic-only extensions, or a per-prototype closure for
+fixed and overloaded extensions), and `this.call === call`-guarded
+`cljs$core$IFn$_invoke$arity$N` entries on the target prototype (all journaled
+via `patchDeclaration` for exact transaction rollback), so any subclass
+override, `specify!` override, or reload defers inherited arity slots to
+`this.call` without writing shadow properties or retaining a descendant
+registry. `specify!`, `reify`, and `makeReify` keep their exact own keys and
+shared `ifnPrototype.call` with no per-instance tracking. `extend-type js/Object IFn` omits `cljs$core$IFn$_invoke$arity$N` on
+`Object.prototype` (installing only four non-enumerable keys: the `IFn` marker,
+`ifn$LKEY`, `call`, and `apply`), so `apply` and `-invoke` on plain functions,
+maps, sets, and vectors continue to dispatch to the value itself while values
+without their own `IFn` — including plain `deftype`s, `js/Error`, numbers, and
+strings (where numbers and strings previously crashed) — dispatch to `Object`'s
+`IFn`. Limits: (1) inline `deftype` and `defrecord` `IFn`
+definitions keep unguarded `arity$N` slots and shared `ifnPrototype.call`, so
+`specify!` dropping an arity on an instance of a multi-arity inline `deftype`
+still dispatches that dropped arity to the `deftype`'s slot under `apply`
+(classes and types extended via `extend-type` guard their slots and agree);
+(2) `ifnMethods` checks `ifnValues.get(v)` and then reads `ifnValues.get(p) ?? p?.ifn$LKEY`
+on `p = Object.getPrototypeOf(v)`, so `specify!` on a prototype (such as `Var.prototype`
+or `Object.create(specified)`) continues to dispatch on direct instances, a value
+`Proxy`'s `get` trap is never invoked with `ifn$LKEY`, whereas an object whose
+*prototype* is a `Proxy` invokes that `Proxy`'s `get` trap (without crashing; a
+wildcard `Proxy` prototype returning truthy values for arbitrary keys can
+appear callable to `ifn?`), and null-prototype objects (`Object.create(null)`)
+inherit no prototype `IFn` (including `Object.prototype`); (3) because
+`Object.prototype` omits `arity$N` (including `arity$21`), a 21-arity fixed
+`extend-type js/Object IFn` does not pack arguments 21..N into a 21st array
+argument under `apply` (throwing `Invalid arity: N`; variadic
+`extend-type js/Object IFn` handles 21+ arguments normally), and direct JS
+`.apply` on a `Var` holding a non-variadic 21-arity `deftype` after a non-21-arity
+`extend-type js/Object IFn` dispatches through `varPrototype.call` rather than
+`arity$21` (ClojureScript `apply` unwraps the `Var` in `applySlow` and still packs);
+(4) re-extending a class with fewer
+`IFn` arities leaves the old guarded `arity$N` own property on the prototype, where it
+defers to the new `call` and throws `Invalid arity: N`. By contrast, `deftype`, `defrecord`,
+`reify`, `specify!`, and `extend-type` on a `deftype` keep the unchecked
+single-arity rule; a JavaScript class that subclasses a `deftype` therefore
+stays unchecked too, because the check tests for an inherited `cljs$lang$kind`.
+Single-arity implementations of other protocols on host types keep the unchecked
+fast path. A variadic
+`IFn` method on `extend-type` or `specify!` takes its receiver from `this`, as
+`deftype` methods already do, so a JS-level detached call (`(let [f (.-call o)]
+(f o 1 2 3))`) no longer sees the instance fields. Calling protocol `-invoke`
+directly (`(-invoke x a1 ... an)`) gives the same result as calling the value
+`(x a1 ... an)` for callable values across arbitrary argument counts (including
+21+ arguments), supports fixed, variadic, and overloaded host-type `extend-type`
+`IFn` implementations, and throws `No protocol method IFn/-invoke defined for
+this value` for plain functions and non-callable values without an `IFn`
+extension. Declared
 `defprotocol` methods and `reify` implementations dispatch fixed and overloaded
 methods with stable namespace-qualified keys. Marker and partial implementations
 retain protocol membership independently of method availability. Declarations
@@ -802,7 +1055,17 @@ a nullish callee fails before argument effects, while numbers, booleans, and pla
 host objects evaluate arguments before the invocation fails. Explicit `recur` is
 stack-safe; ordinary self-calls continue to use JavaScript calls.
 
-`apply` supports all fixed prefixes and a sequence tail. The standard function
+`apply` supports all fixed prefixes and a sequence tail. **Dialect difference:**
+`apply` through a `Var` reads the Var's root before realizing the tail sequence
+(preserving lazy tails on variadic roots), so a `set!` executed while realizing
+the tail does not redirect the in-flight `apply` (matching `apply` on the
+function value). `apply` on variadic `IFn` values (`reify`, `deftype`,
+`defrecord`, `extend-type`, `specify!`) and `MultiFn`s likewise realizes only
+as much of a lazy tail as dispatch and body consume, matching plain variadic
+functions (a `MultiFn` whose dispatch function is fixed-arity — including a
+keyword, map, or `Var` holding a fixed-arity function — still consumes the whole
+tail, matching ClojureScript; an `IFn` whose largest fixed arity exceeds its
+variadic prefix is malformed). The standard function
 combinators `identity`, `constantly`, `complement`, `comp`, `partial`, `juxt`, and
 `fnil` retain their public arities, evaluation order, and lazy variadic tails.
 `this-as`, `js-arguments`, and `copy-arguments` preserve receiver and argument
@@ -839,7 +1102,7 @@ it. It emits JavaScript `(await x)`.
 function boundary clears that, as upstream's `fn*` sets `:async` from its own
 metadata: a plain `fn`, `#()`, the thunks of `delay`, `lazy-seq` and `for`,
 and `reify`, `deftype`, `defrecord` and `extend-type` methods. Elsewhere,
-including at the top level of a file, `--eval` and `--repl` (upstream has no
+including at the top level of a file, `-e` and `repl` (upstream has no
 top-level `await` either), it is upstream's failed assertion, a located
 analysis error: `Assert failed: await can only be used in async contexts`.
 A source macro expanded in an `^:async` body sees `:async true` in `&env`, as
@@ -874,12 +1137,12 @@ inlined body: other code runs while it waits, and could change what the body
 reads first. Folding treats `await` as an effect. Terse emission renames
 names only and keeps `async`/`await` as written.
 
-Under `--eval` and `--repl` the session runs promise jobs after each
+In scripts (`-e`, `-m`, `FILE`, `-`) and `repl` the session runs promise jobs after each
 top-level form ([evaluation](evaluation.md#script-and-repl-commands)), so by
 the next form an async call has run the rest of its body after each `await`
 and its Promise's reactions have run; a call whose Promise then stays
-rejected with no handler is a warning under `--repl` and the script's error
-under `--eval`. Compiled output runs in the host's
+rejected with no handler is a warning under `repl` and the script's error
+in scripts. Compiled output runs in the host's
 event loop at every level and with `--esm`. `tests/compiler/async_await.rs` runs upstream's
 `async_await_test.cljs` there, with `clojure.test`'s `deftest`/`is` and
 `goog.object/equals` supplied as small sources, and its `cljs.test`
@@ -948,34 +1211,261 @@ metadata while definition metadata remains available to macros and Vars.
 
 Embedding handlers registered with
 `MacroHost::register_compiler_data_reader(tag, function_source)` execute compiled
-JavaScript over immutable compiler-owned reader data. Only finite form-domain
-results cross the typed boundary; functions, mutable references, opaque host
-objects and cycles are rejected at the original tag span. Handler closures keep
-state within a compilation and reset before the next compilation. Unknown tags
+JavaScript over immutable compiler-owned reader data in a separate V8 isolate.
+The isolate owns its reader registry and has access to the reader build services.
+Only finite form-domain results cross the typed boundary. Functions, mutable
+references, opaque host objects and cycles produce errors at the original tag
+span. Handler closures keep state within a compilation and reset before the
+next compilation. Unknown tags
 fail without dynamic class, filesystem or namespace lookup. Handlers read resources only through `light.build` ("Compile-time services: light.build"). Reader handlers run
 once in source order, including discarded forms and unselected runtime branches.
 Evaluation sessions can instead register source data readers (see
 [evaluation](evaluation.md)). Compiler-only opaque values keep regex/Date/UUID/
 JavaScript literals intact through macro expansion; they are never printed and
-reparsed. Reader evaluation (`#=`) is always disabled.
+reparsed. Selected reader evaluation (`#=`) forms are folded purely in the Rust
+reader for a fixed allowlist of integer arithmetic calls — `+` (0+ args,
+identity `0`), `*` (0+ args, identity `1`), `-` (1+ args, unary negation or
+left-to-right subtraction), `inc` (1 arg) and `dec` (1 arg) — where the head is
+unqualified or explicitly `cljs.core`-qualified (matched by spelling without
+resolving aliases, bindings or Vars) and every argument is an ordinary integer
+literal (including supported radix spellings, without `N`/`M` suffixes or
+ratios/floats) or a recursively supported `#=` form. All arithmetic uses checked
+integer operations; every operand, intermediate and result must lie in the safe
+integer range `[-9007199254740991, 9007199254740991]`, rejecting overflow even
+when a later operation would return to range. All other selected `#=` forms fail
+during lowering before general argument lowering can invoke data readers, and
+configuration EDN (`light-cljs.edn`) rejects every selected `#=`. `#=` forms
+inside suppressed regions (unselected `#?` / `#?@` branches or under `#_`) are
+skipped without evaluating.
 
-Runtime `.cljc` namespace files select `:cljs` or `:default` reader branches,
-including collection splicing, before dependency discovery. `.cljs` and standalone
-`compile(source)` input reject reader conditionals.
+`.lcljs` and `.cljc` namespace files select `:lcljs`, `:cljs` or `:default`
+reader branches, including collection splicing, before dependency discovery.
+`.cljs` files and standalone `compile(source)` input reject reader conditionals.
+
+`:lcljs` is light-cljs's own reader feature, read beside ClojureScript's `:cljs`
+as babashka reads `:bb` beside `:clj`. A conditional selects the first branch in
+source order whose feature is one of the three, so there is no ranking between
+them: a `:lcljs` branch must come before the `:cljs` branch it replaces, and one
+written after an earlier selected branch (`:lcljs`, `:cljs` or `:default`) is
+never read (under `--warnings` and in dev builds, that emits an
+`unreachable-reader-branch` warning).
+
+```clojure
+#?(:clj (format "%02d" n) :lcljs (.padStart (str n) 2 "0") :cljs (gstring/format "%02d" n))
+#?(:clj (defmacro twice [x] `(do ~x ~x)) :lcljs (defmacro twice [x] `(do ~x ~x)))
+```
+
+It is for the places where a shared source's `:cljs` branch cannot work here:
+Closure Library calls, `:require-macros` clauses, and macros a library defines
+only for the JVM (`#?(:clj (defmacro ...))`), which ClojureScript reads as
+Clojure and light-cljs, whose macros run as JavaScript, never reads. Code that
+works on both compilers stays in the `:cljs` branch.
 
 ## Compiler-owned standard libraries and stream reading
 
-`clojure.string`, `clojure.set`, `clojure.walk`, `cljs.reader`, `clojure.edn`,
-`light.lazy` and `light.build` are embedded first-party sources (`src/compiler_libraries/`) compiled by the
-ordinary namespace resolver. Explicit source roots take precedence, as for other
-namespaces. Runtime imports, aliases, refers and unmarked macro helpers use the
-same sources and JavaScript runtime.
+`clojure.string`, `clojure.set`, `clojure.data`, `clojure.walk`, `clojure.zip`,
+`clojure.template`, `cljs.reader`, `clojure.edn`, `cljs.test`, `cljs.pprint`,
+`clojure.core.protocols`, `clojure.datafy`, `cljs.math`, `light.lazy` and
+`light.build` are embedded first-party sources (`src/compiler_libraries/`)
+compiled by the ordinary namespace resolver. Explicit source roots take
+precedence, as for other namespaces. Runtime imports, aliases, refers and
+unmarked macro helpers use the same sources and JavaScript runtime.
 
 `clojure.string` includes all 20 public functions, with UTF-16 text and JavaScript
 regular expressions. Set projection drops relation metadata, retains row metadata
 and uses the requested equivalent keys, matching `select-keys`. Walks preserve
 metadata, map entries and records, visit callbacks in order and use bounded
 iterative traversal state through callback reentry.
+
+`clojure.template` holds `apply-template` and the `do-template` macro in one
+source, so a user macro can call `apply-template` while it expands.
+
+`cljs.test` (`src/compiler_libraries/cljs/test.cljs`, adapted from upstream's
+`cljs/test.cljs` and `cljs/test.cljc`) holds the runtime and the macros in one
+source, and a `clojure.test` require loads it through the `clojure.*` fallback
+above. It has the environment and reporting functions (`empty-env`,
+`*current-env*`, `set-env!`, `report` and its `::default` methods,
+`do-report`, `successful?`), `is`, `are` (through `clojure.template/do-template`),
+`testing`, `assert-expr` with `instance?`, `thrown?` and `thrown-with-msg?`,
+`deftest` (also `^:async`), `async`, `use-fixtures`, `compose-fixtures`,
+`join-fixtures`, and the runners `test-var`, `test-vars`, `test-all-vars`,
+`test-ns`, `run-tests`, `run-test`, `run-all-tests` with their `-block`
+forms. Where upstream asks `cljs.analyzer.api` while a macro expands, it uses
+general capabilities:
+
+- `test-ns`, `test-all-vars` and `run-tests` expand to `(ns-interns 'the.ns)`
+  and choose at run time the Vars with `:test` metadata, in `:line` and
+  `:column` order,
+  and the namespace's `test-ns-hook`, `cljs-test-once-fixtures` and
+  `cljs-test-each-fixtures` Vars, so the namespace must be loaded where the
+  call expands. `(run-tests)` names the calling namespace.
+- `is` chooses between applying a predicate and evaluating the form with
+  `light.build/classify` (`:fn-var`), and `run-test` resolves its symbol the
+  same way.
+- `run-all-tests` takes a regular expression literal or nil and lists, while
+  it expands, the namespaces `all-ns` holds there except `cljs.core`. It
+  declares `(light.build/depend-on! :namespaces)`, so a compiler cache never
+  reuses the calling namespace and a test namespace added to the build is
+  found.
+- Assertions report the `:file`, `:line` and `:column` of the asserted form's
+  metadata, or else of the `is` call from `&env`, and an exception outside an
+  assertion reports the test's definition; `do-report` reads no JavaScript
+  stack, so an event a custom method reports without a location prints none.
+  `:formatter` defaults to `pr-str`. Unlike upstream, `cljs.test` does not
+  require `cljs.pprint` unconditionally: `(empty-env :cljs.test/pprint)` sets
+  `:formatter` to `cljs.pprint/pprint` (through `(resolve 'cljs.pprint/pprint)`)
+  when the program also requires `cljs.pprint`, and falls back to `pr-str`
+  otherwise, so a suite wanting pretty-printed failure reports requires
+  `cljs.pprint`. `print-comparison` matches upstream's
+  `(println "expected:" (formatter-fn ...))` and
+  `(println "  actual:" (formatter-fn ...))` calls.
+- `deftest` defines a function that calls `(test-var (var name))`. When
+  `(light.build/config :light-cljs/load-tests)` is `false`, which
+  `:compiler-options {:load-tests false}`, `--no-load-tests` and `release`'s
+  default set (docs/build-configuration.md), `deftest` expands to `nil`, as
+  upstream's does when `:load-tests` is false. Otherwise, at `advanced`, a
+  test nothing reads (no `run-tests`, `test-ns` or `ns-interns` of its
+  namespace, no `(var name)`) is removed with its body, and the methods of a
+  multimethod nothing else reads, such as `report` and the compile-time
+  `assert-expr`, are removed with it, so a program that only requires
+  `cljs.test` keeps none of it.
+- An `async` body runs as an `^:async` function, so it may `await`. An
+  exception it throws or a rejection it awaits before it calls `done` is
+  reported as an error at the `async` form and the run continues as if
+  `done` had been called, where an unhandled rejection would otherwise stop
+  the run; after `done`, which may run the rest of the run inside the body,
+  it propagates as before. Calling `done` a second time prints upstream's
+  warning.
+
+Reports print with `println`, so a compiled program needs a print function
+such as `enable-console-print!`, which light-cljs does not install by itself
+(upstream's core enables console printing when it loads). **Phase boundary:** an
+`assert-expr` method runs while `is` expands, in the compile-time runtime. A
+top-level `(defmethod cljs.test/assert-expr ...)` analyzed before the `is`
+call, in a namespace the test namespace requires or earlier in the same one,
+extends it; a method declared after the call or added by code that runs only in
+the application does not.
+
+`cljs.pprint` (`src/compiler_libraries/cljs/pprint.cljs`, adapted from upstream's
+`cljs/pprint.cljs` and `cljs/pprint.cljc`) holds the runtime and macros in one
+source, and a `clojure.pprint` require loads it through the `clojure.*` fallback
+above. It exposes `pprint`, `write`, `write-out`, `cl-format`, `print-table`,
+`pprint-newline`, `pprint-indent`, `pprint-tab` (which throws "not yet
+implemented", as upstream), `set-pprint-dispatch`, `get-pretty-writer`,
+`fresh-line`, `float?`, `char-code`, `simple-dispatch`, `code-dispatch`, the
+macros `pprint-logical-block`, `print-length-loop`, `formatter`, `formatter-out`,
+`with-pprint-dispatch` and `pp`, and the dynamic printer control Vars
+(`*print-pretty*`, `*print-pprint-dispatch*`, `*print-right-margin*`,
+`*print-miser-width*`, `*print-lines*`, `*print-circle*`, `*print-shared*`,
+`*print-suppress-namespaces*`, `*print-radix*`, `*print-base*`), binding
+`cljs.core/*out*` and printing through `*print-fn*` (so compiled programs need
+`enable-console-print!` or a bound `*print-fn*` when not printing to a string or
+explicit writer). Departures from upstream ClojureScript:
+
+- Macros live in the same namespace and load through ordinary `:require` rather
+  than `:require-macros` or `:refer-macros`.
+- `pprint-logical-block` runs its body in a closure through `run-logical-block`
+  instead of expanding inline.
+- `run-logical-block`, `cached-compile`, `init-navigator` and `execute-format`
+  are public implementation-detail functions (marked `:skip-wiki true`) so
+  expansions of `pprint-logical-block`, `formatter` and `formatter-out` call
+  them directly without private-var warnings or runtime `Var` allocation.
+- `print-length-loop` counts iterations in a local `volatile!` cell instead of
+  macroexpanding its body to rewrite `recur`, so it needs no compile-time
+  `macroexpand` service and still truncates at `*print-length*` when `recur`
+  appears inside a nested macro call.
+- The identity number in `#<Atom@N: ...>` (and other `IDeref` values printed
+  under `code-dispatch`) is assigned on first use by a per-program `WeakMap`
+  counter instead of `goog/getUid`. In addition, `pprint-ideref` reads
+  `(.-name (type o))`: upstream ClojureScript emits anonymous constructor
+  functions for `Atom`, `Delay` and `Volatile`, leaving the type name empty
+  (`#<@N: ...>`), whereas `light-cljs` emits named JavaScript classes and prints
+  `#<Atom@N: ...>`, `#<Delay@N: ...>` and `#<Volatile@N: ...>`.
+- Upstream's internal record-defining helper macro is kept private under a
+  non-shadowing name rather than exported as `cljs.pprint/deftype`;
+  `with-pretty-writer`, `getf` and `setf` (public macros in upstream's
+  `cljs/pprint.cljc`) are also private here; and the Closure Library
+  string/buffer helpers and private `lift-ns` are replaced by small private
+  helpers in the same file.
+- `pprint-set`, `pprint-array` and `pprint-pqueue` are hand-written functions
+  built from `pprint-logical-block`, `print-length-loop`, `write-out` and
+  `pprint-newline` instead of load-time `formatter-out` definitions, with the
+  same output.
+- `simple-dispatch` and `code-dispatch` install their methods with `defmethod`
+  rather than `use-method` so unread `code-dispatch` and its methods are
+  removed at `advanced`; each registered method is a `defmethod` wrapper
+  function rather than identical to the underlying handler (for example,
+  `(identical? (get-method simple-dispatch :set) pprint-set)` is `false`).
+- `cl-format` and `code-dispatch` tables and helpers initialize on first use
+  rather than at namespace load so data-only `advanced` builds drop them: the
+  private directive table is built on first `cl-format` compilation
+  (`directive-table-cache` / `get-directive-table` instead of an eager
+  `directive-table` Var), `cached-compile` is a `defn` that lazily memoizes
+  `compile-format`, `pprint-hold-first` and `pprint-if` compile their format
+  strings on first call, and the private dynamic Var `*code-table*` starts as
+  `nil` and populates on first `code-dispatch` list print (no code path binds
+  `*code-table*`, and only `pprint-code-list` reads it).
+
+Upstream `cljs.pprint` quirks preserved as expected output (verified against
+ClojureScript 1.12.134 in `tests/compiler/cljs_pprint_conformance.rs`):
+
+- **Trailing spaces before line breaks in broken forms:** once a logical block
+  breaks across lines and the pretty writer switches from `:buffering` to
+  `:writing` mode, buffered trailing whitespace is emitted before `\n` on later
+  broken lines—visible after the comma of entries near the end of a broken map
+  (for example `{:alpha 1,\n :beta 2,\n :delta 4, \n :gamma 3}` at margin 20),
+  after the second-to-last element of a broken vector (`[100\n ...\n 500 \n 600]`),
+  after `(let ` or `(defn ` when the following form wraps, before the final
+  clause or argument of broken `cond`/`case`/call forms, and after `:` when an
+  `IDeref` value wraps under `code-dispatch`.
+- **Printer controls and `pprint-tab`:** `:lines` in `write` does not truncate
+  lines; `write` accepts `:base` and `:radix` without changing integer output
+  (`255` still prints as `"255"`), whereas `cl-format` `~a` and `~s` apply
+  `*print-base*` and `*print-radix*` (`"#xff"` for `255` in base 16 with radix,
+  while `~d` remains decimal); and `pprint-tab` throws
+  `"pprint-tab is not yet implemented"`.
+- **`code-dispatch` reader-macro shortening:** `(quote x)` prints as `'x` and
+  `(var x)` prints as `#'x`, while `(deref x)` and `(meta x)` stay in list
+  syntax.
+
+`clojure.data` (`src/compiler_libraries/clojure/data.cljs`, ported from
+upstream's `clojure/data.cljs`) provides `diff`, `EqualityPartition`
+(`equality-partition`), and `Diff` (`diff-similar`). Departure from upstream
+ClojureScript (source only; behaviour and printed output are identical to
+upstream): `diff-associative` combines `(keys a)` and `(keys b)` directly with
+upstream `clojure.set/union`'s
+`(if (< (count ka) (count kb)) (reduce conj kb ka) (reduce conj ka kb))` rather
+than calling `clojure.set/union` on two `KeySeq`s, because the bundled
+`clojure.set/union` rejects non-set seq arguments; this preserves upstream's
+key iteration and printed array-map key order.
+
+`clojure.core.protocols` (`src/compiler_libraries/clojure/core/protocols.cljs`)
+and `clojure.datafy` (`src/compiler_libraries/clojure/datafy.cljs`) are ported
+verbatim from upstream ClojureScript. `clojure.core.protocols` defines the
+`:extend-via-metadata` protocols `Datafiable` (defaulting `nil` to `nil` and
+other values to themselves) and `Navigable` (defaulting `nav` to returning `v`).
+`clojure.datafy` exposes `datafy` (attaching `:clojure.datafy/obj` when the
+returned value is not `identical?` to the input and implements `IWithMeta`) and
+`nav`, and extends `Datafiable` to `js/Error`, `ExceptionInfo`, `Var`,
+`Reduced`, `Atom`, `Volatile` and `Delay`.
+
+`clojure.zip` (`src/compiler_libraries/clojure/zip.cljs`, ported verbatim from
+upstream's `clojure/zip.cljs`) provides `zipper`, `seq-zip`, `vector-zip`,
+`xml-zip`, navigation (`node`, `branch?`, `children`, `make-node`, `path`,
+`lefts`, `rights`, `down`, `up`, `root`, `right`, `rightmost`, `left`,
+`leftmost`, `next`, `prev`, `end?`), and editing (`insert-left`,
+`insert-right`, `replace`, `edit`, `insert-child`, `append-child`, `remove`),
+with no departures from upstream ClojureScript.
+
+`cljs.math` (`src/compiler_libraries/cljs/math.cljs`) is ported verbatim from
+upstream ClojureScript (with the repository's EPL-1.0 header notice added; no
+code changes), and a `clojure.math` require loads it through the `clojure.*`
+fallback above so both qualifiers name the same namespace and Vars. It provides
+`E`, `PI`, trigonometric, hyperbolic, logarithmic, rounding, exact-arithmetic,
+`floor-div`/`floor-mod`, and IEEE-754 bit-level functions (`IEEE-remainder`,
+`copy-sign`, `get-exponent`, `ulp`, `next-after`, `next-up`, `next-down`,
+`scalb`) using standard JavaScript `Math`, `Number` and typed arrays with no
+Closure Library dependencies.
 
 **Dialect difference:** `clojure.string` follows the documented contracts where
 the pinned upstream implementation has JavaScript-level quirks:
@@ -993,7 +1483,10 @@ the pinned upstream implementation has JavaScript-level quirks:
 
 `clojure.edn/read` and `read-string` implement a strict data profile.
 `cljs.reader` exposes code-data reading, built-in tags and compiler-emitted tag
-parser registration. Reader cursors live in JavaScript. `cljs.reader/input-provider`
+parser registration. Its tag handlers can return `defrecord` and `deftype`
+instances directly or inside collections. The reader preserves each instance
+and leaves its fields and protocols to the application. Reader cursors live
+in JavaScript. `cljs.reader/input-provider`
 and `Evaluator::input_provider` accept explicit synchronous chunk providers;
 `string-push-back-reader` needs no host capability. Core `read`, `read-string`,
 `read-line` and `with-in-str` share those cursors. There is no ambient stdin or
@@ -1001,13 +1494,25 @@ filesystem. Provider failures, malformed input and same-cursor reentry are
 located; input, node, depth and execution limits bound reading and tag handlers.
 Nested input scopes restore and close their streams after success or failure.
 
+### Bundled standard-namespace differential comparison
+
+`tests/fixtures/standard-namespaces/differential-corpus.tsv` (captured on
+2026-12-05 from Maven ClojureScript 1.12.134 on Node via
+`tests/fixtures/standard-namespaces/capture_reference.bb` and checked across
+`none`, `prepare`, and `advanced` in
+`tests/compiler/standard_namespaces_differential.rs`) compares 116 expressions
+across `clojure.data`, `clojure.zip`, `cljs.math` (including `clojure.math`),
+`clojure.datafy`, and `clojure.core.protocols`. All 116 expressions match
+ClojureScript 1.12.134 `pr-str` output verbatim with no runtime departures.
+
 ## Numeric operations and fundamental predicates
 
 The resolved core includes arithmetic and variadic comparisons, `inc`/`dec`,
 `max`/`min`/`abs`, integer/floating/character and unchecked coercions, quotient,
 remainder, modulo and every public bit operation. Boolean, nil, number, string,
 named-value, function and collection predicates are first-class functions.
-They preserve JavaScript Number, UTF-16 and private collection-brand semantics.
+They preserve JavaScript Number and UTF-16 semantics and recognise only
+values of this runtime's classes (docs/value-layout.md).
 `int` wraps to 32 bits; `long` truncates without wrapping.
 
 Numbers are JavaScript Numbers everywhere — in applications and during macro
@@ -1015,7 +1520,10 @@ expansion. For example, `(/ 1 2)` returns `0.5`, `(= 1 1.0)` is true, and
 `(inc 9007199254740992)` stays `9007199254740992`. Rounding, overflow, NaN,
 infinities and signed zero follow the host. Reader integer/decimal distinctions
 remain source data for diagnostics and duplicate checks; wide radix integers
-round once at execution. Non-integral ratio literals are rejected; ordinary
+round once at execution. Undiscarded non-integral ratio literals are rejected
+(matching upstream ClojureScript, where `clojure.lang.Ratio` is not a valid
+constant); integral ratio literals reduce to Numbers, and ratio literals inside
+`#_` discards or inactive reader conditional branches are not lowered. Ordinary
 division produces fractional Numbers. There is no exact integer or ratio
 arithmetic.
 
@@ -1041,6 +1549,11 @@ and `clojure.core/F`, or an alias for `cljs.core`, select the core
 implementation. Same-named members of user namespaces remain ordinary globals.
 Saved core references retain their function identity after shadowing.
 
+`hash-combine` combines a numeric seed with a supplied numeric hash.
+`mix-collection-hash` takes a collection's accumulated hash and element count
+and applies the same final Murmur3 mix used by the built-in collections. Both
+functions are available in application and macro code.
+
 Keyword conversion is bounded to strings/keywords/symbols and a nil namespace;
 two-argument inputs outside that domain fail with `Error`, even where upstream
 permits arbitrary values. Keyword literals own UTF-16 namespace/name information.
@@ -1057,19 +1570,20 @@ Primitive-only output omits it. The source file is partitioned into units by
 `//@unit` header comments that declare each unit's runtime dependencies;
 `src/runtime_manifest.rs` documents the format and validates the headers
 against the code, and `build.rs` removes the header lines, so the embedded
-runtime is the file without them. Owned arrays/cells and base callable storage are
-frozen; per-type extension prototypes and public value wrappers remain extensible
-for protocol and JavaScript property writes. Those properties do not replace the
-private collection payloads; private brands prevent host arrays or objects from
-impersonating language values. Nested immutable values and opaque host
+runtime is the file without them. A runtime value is an instance of its kind's
+class: its data are own fields, its protocol methods, masks and kind are
+properties of the class prototype, and every such name ends in the build's
+secret key (docs/value-layout.md), so no host array or object is a language
+value by accident. A value is not frozen; the shared bases holding `call`,
+`toString` and `equiv` are. Nested immutable values and opaque host
 references are shared; caller-owned host objects are never frozen or converted
 into collections.
 
 A vector is upstream's persistent 32-way trie with a tail of up to 32 items:
 `count` is O(1); `nth`, `get`, `assoc` at an index and `pop` are O(log32 n),
 with the tail read and copied directly; `conj` is amortized O(1). Constructing
-a vector of n items is O(n). Its brand and store are a private class field
-rather than a WeakMap entry, which no host object can have or copy either, and
+a vector of n items is O(n). Its store (count, shift, root and tail) is its own
+field, whose name ends in the build's key (docs/value-layout.md), and
 its trie nodes stay private: `.-root` of a vector is an opaque token, and
 `.-tail` a copy. `subvec` is O(1), as upstream's Subvec: its store is a view of
 the vector's (a subvec of a subvec views the first vector), which `nth`, `get`,
@@ -1098,7 +1612,7 @@ calls are rejected with a located analysis diagnostic (upstream's invalid-call
 inlining artifacts are not reproduced). A valid one, `(:k m)` or `(:k m d)`, is
 emitted at every level as the runtime's own `get(m, :k)` or `get(m, :k, d)`
 (`rt.get`, `rt$get` at `advanced`), which is what the keyword's `.call` does
-after its brand test and argument count; upstream likewise calls the keyword's
+after its kind test and argument count; upstream likewise calls the keyword's
 `IFn` arity method, which is `get` (light-cljs-370). It is not `cljs.core/get`, so a program that
 replaces that still gets the lookup from a keyword call; a keyword called
 through a local or passed to `map` or `apply` keeps `.call`.
@@ -1149,58 +1663,44 @@ copy the tail, or the trie's path to one leaf; list prepend, first and tail are
 O(1), and list construction/indexing are O(n).
 
 `seq` of an empty value is nil; nonempty lists can reuse their identity, and
-vectors/strings produce views with frozen private offset/storage descriptors.
+vectors, arrays and strings produce views: class values whose storage, offset
+and kind are their own keyed fields (light-cljs-1010, docs/value-layout.md).
 A vector of more than 32 items gives upstream's ChunkedSeq over its trie's
-leaves and tail, which a seq shares frozen. Cons cells, views, lazy seqs and
-chunks keep their payloads in class-private fields, as vectors do, rather than
-in `WeakMap` entries (light-cljs-259): each step of a lazy pipeline builds new
-values, and their entries, which the collector traces as ephemerons, cost more
-than the step. A lazy seq or chunked cons built with nil metadata stores none;
-`meta` and its `meta` field read nil either way. The other values that an
-operation builds one per call keep theirs in private fields too
-(light-cljs-291): `reduced` markers, transients, queues, iterator seqs, and the
-array maps and sets ([Hash maps](#hash-maps)). A step of `repeat` stores no nil
-metadata or hash, and no positional constructor stores a null hash; the compiler
-form bridge reads a repeat as having nil metadata, as it does a lazy seq.
-A host that states `globalThis.lightCljsWeakMapStores` before a runtime loads,
-as the evaluator does in its QuickJS sessions (macro expansion there, and
-`--eval` or `--repl` with `--engine quickjs`), gets all of these stores as
-`WeakMap`s instead (light-cljs-292), as unforgeable a brand: QuickJS frees
-short-lived values by reference counting, so an entry costs it less than
-adding a private field, which runs a class's constructors. The runtime reads
-the statement once when it loads and never sniffs the engine; vectors and the
-hash tries keep their private fields in every host.
+leaves and tail, which a seq shares frozen. Lazy seqs, chunked conses, chunks
+and chunk buffers are class values too, with upstream's fields as their own
+keyed fields and keyed slots for their operations (light-cljs-1029): a step of
+a lazy pipeline builds one object. Lists, conses, ranges and the other seq
+cells hold upstream's fields as their own keyed fields too (light-cljs-1030),
+as `reduced` markers, transients, queues, iterator seqs and the array maps and
+sets hold theirs (light-cljs-1013, light-cljs-1034), so a step builds no store
+entry. A lazy seq or chunked cons built with nil metadata stores none;
+`meta` and its `meta` field read nil either way. A step of `repeat` stores no
+nil metadata or hash, and no positional constructor stores a null hash; the
+compiler form bridge reads a repeat as having nil metadata, as it does a lazy
+seq. The compile-time runtime brands values with a private field so the form
+bridge can reject host objects before reading their properties.
+
+A kind test reads the value's keyed kind, one property of its prototype (and
+for most kinds an own field the class always holds). A map entry is a value
+of its own class.
+
+No host value is a language value by accident: every kind test reads a
+property whose name ends in the build's secret key, which no host object holds
+or inherits, and copying a value's own fields onto a plain object copies no
+kind. Deliberate reflection can forge a value (`Object.create` of a runtime
+prototype, reading the prototype's keys); as in upstream ClojureScript, that
+is outside the guarantee (docs/value-layout.md, section 5;
+`builtin_types::value_kind_predicates_answer_as_the_brand_stores_did`).
 `rest` at the end (including nil) is the empty list, while `next` is nil. Each tail
 is O(1), so complete traversal is linear. String traversal produces UTF-16
 one-unit strings. `conj` of a generic seq produces a seq-cons, distinct from a list.
 
-`seq`, `first`, `rest`, `next` and `count` read a value's kind once, instead of
-probing each payload store in turn (light-cljs-237). The prototypes of the lazy
-seq type and of the cell types (`List`, `Cons`, `ChunkedCons` and the two range
-types) hold a kind number under a private symbol, which picks the kind's
-branches from a table that only the runtime can reach. Each operation is
-wrapped, inside its protocol wrapper, by a function that calls its kind's branch
-and else the operation; a value with no kind number calls no branch. A branch
-takes the value apart from its store and payload and gives a private `missing`
-for anything it leaves to the operation, so a host object that inherits a
-prototype or holds a kind number is still no language value. A lazy seq's
-branches realize it and answer with the cell branch of what it realized. Where
-protocol implementations exist, the branches of `first`, `rest` and `next`
-leave every value to the operation, whose path finds an `ISeqable` slot
-JavaScript gave a value where it did before; `extend-type` of a type with a kind
-or of `Object`, and `specify!` of a value with one, empty the tables. The views
-of vectors and arrays (`IndexedSeq`, `ChunkedSeq`) are a third kind with a
-branch of `first` only, and take their number only where a program keeps the
-wrappers. At `Advanced` the wrappers and branches are effects of the kinds'
-types that wait for their operations, so a program that builds no lazy seq or
-cell keeps none of them. The same pellet made a step of a seq cheaper: a
-range's cell is a class instance instead of a frozen literal with a getter
-closure, a chunked cons's cell is its own hash holder, list and cons cells are
-not frozen (their payloads are private and never written), a store's `set`
-assumes a new value (`reset` replaces a payload), and where no protocol
-implementation exists a chunked cons and `map`, `filter` and the indexed
-sequence functions read a runtime chunk's store instead of calling `nth` and
-`count`.
+`seq`, `first`, `rest`, `next` and `count` call the value's keyed slot;
+`extend-type` and `specify!` overwrite slots. A value without the slot takes
+the operation's own path: its nil, string and array cases, a program's
+implementation where protocol implementations exist, the host tables, then
+the error (docs/value-layout.md, section 3; light-cljs-1015 removed the kind
+tables and protocol wrappers that stood in front of the operations).
 
 List `nth` requires an exact reachable integer; fractions default or throw.
 Indexed seq views (strings and vectors of at most 32 elements) instead use
@@ -1211,9 +1711,10 @@ supplied default (nil when omitted), and `contains?` returns false.
 
 ### Hash maps
 
-An array map (at most 8 keys) stores a frozen entry array, and its kind, in two
-class-private fields that one construction adds (`kindedStore`,
-light-cljs-291), as an array set does its members. A hash map, which an
+An array map (at most 8 keys) holds its count and upstream's flat key, value
+array (`[k0, v0, k1, v1, ...]`) in keyed fields of its class, unfrozen and never
+written once built (light-cljs-1012, light-cljs-1034, docs/value-layout.md); its
+kind is its class's. A hash map, which an
 array map becomes at its ninth distinct key and which `hash-map`, larger literals
 and transients build, stores upstream's structure (light-cljs-235): a hash array
 mapped trie of its entries (bitmap nodes, array nodes past 16 children, collision
@@ -1239,9 +1740,11 @@ node's packing. That array node gets new slots, as upstream's, so a key whose
 hash throws during it leaves the transient as it was. `assoc!` and `dissoc!`
 change the transient's root, nil entry and count in place. Builders (`hash-map`, larger literals) edit their
 unpublished trie the same way. New versions retain the first equivalent key and share
-unchanged entry cells, trie nodes and nested immutable values. A hash map keeps
-its trie in a class-private field rather than a `WeakMap` entry: as unforgeable
-a brand, without a `WeakMap` registration per version. `seq`, printing and
+unchanged entry cells, trie nodes and nested immutable values. A hash map holds
+its count, its trie's root, its nil entry and a builder's entries in keyed
+fields of its class, without a `WeakMap` registration per version
+(light-cljs-1012) and without a trie object (light-cljs-1034); its leaf entries
+are not frozen. `seq`, printing and
 reduction walk the trie in upstream's order (nil first, then by hash bits), and
 a builder's map also keeps its entries in literal order, which advanced
 constant lookups read.
@@ -1265,17 +1768,16 @@ nil; `rest {}` is the empty list. Hash-map and array-map traversal order is
 unspecified. Sorted maps traverse in comparator order; see
 [sorted collections](#sorted-collections).
 
-Literal duplicate reader data is rejected at the repeated key's source span.
-Reader identity distinguishes integer from floating tokens and equates list/vector
-contents. Lowering then uses JavaScript Number equality: `{1 :int 1.0 :float}`
-has one runtime entry whose value is `:float`. All literal key/value expressions
-run once in their original order, including dynamically duplicate keys.
+The reader rejects duplicate keys at the repeated key's source span. It
+distinguishes integer and floating-point tokens. The small map literal
+`{1 :int 1.0 :float}` keeps both entries, even though `(= 1 1.0)` returns
+`true` at runtime. Looking up either key returns the first value, `:int`.
+The call `(hash-map 1 :int 1.0 :float)` has one entry with the value
+`:float`. The [numeric literal tests](../tests/compiler/literal_numeric.rs)
+cover both forms.
 
-**Dialect differences:** two upstream compiler optimizations are deliberately not
-reproduced: direct `hash-map` calls can evaluate all keys before values, and
-unchecked literal construction can retain duplicate JavaScript Number keys that
-were reader-distinct (`1` versus `1.0`). light-cljs consistently uses ordinary
-call order and checked map construction.
+In a direct `hash-map` call, the compiler can evaluate all keys before the
+values. A small map literal evaluates each key followed by its value.
 
 `PersistentHashMap.fromArrays` constructs a hash map from separate JavaScript key
 and value arrays in both application and macro phases. A missing value throws
@@ -1302,7 +1804,7 @@ A set of at most 8 members stores a frozen member array, as an array map. At its
 ninth distinct member it becomes a hash set, which stores what upstream's
 PersistentHashSet does through its PersistentHashMap (light-cljs-236): the hash
 map's trie of its members (each with a nil value), its nil member beside the
-trie, and its count, in a class-private field of its own as a hash map's (see
+trie, and its count, in keyed fields of its own as a hash map's (see
 [Hash maps](#hash-maps)). The members go into the trie as upstream's transient
 array map promotes to a transient hash map, so traversal order and the calls
 that hash members are as before. Set count is O(1). Hash-set lookup (`get`,
@@ -1321,15 +1823,16 @@ a hash set walks its trie as a hash map does (nil first, then by hash bits).
 A set the public `PersistentHashSet` constructor builds from a map copies the
 map's keys, O(n), at that and each later update.
 
-Duplicate readable set member forms report the repeated member's source span,
-including executable forms such as `#{(observe 1) (observe 1)}`. Dynamic distinct
-forms evaluate once in source order; structurally equal results then throw Error,
-matching the pinned ClojureScript checkout (the Maven 1.12.134 release instead
-deduplicates them). `hash-set` and `set` deduplicate structural members. No-op
-`conj`/`disj` preserve the original set, metadata, and stored equal member.
-**Dialect differences:** upstream set literal storage can reorder operand effects,
-and direct `hash-set` inlining can retain reader-distinct but Number-equal members
-(`1` and `1.0`); light-cljs preserves source operand order and deduplicates.
+The reader rejects repeated set members, including identical forms such as
+`#{(observe 1) (observe 1)}`. Reader traversal can change the order of
+effects in a set literal. If distinct expressions produce equal members,
+the literal throws an error. For example, `(let [a 1 b 1.0] #{a b})`
+reports a duplicate key.
+
+The literal `#{1 1.0}` and the direct call `(hash-set 1 1.0)` each retain
+both numeric spellings. The runtime call `(set [1 1.0])` returns a set with
+one member. When `conj` or `disj` leaves the set unchanged, it preserves the
+original set, its metadata, and the stored member.
 
 ### Delays and lazy sequence values
 
@@ -1374,6 +1877,43 @@ exactly, including nested markers.
 Traversal is iterative, uses direct immutable storage offsets and allocates no
 closure or seq wrapper per step. `reduce-kv` dispatches `IKVReduce` and supports
 owned maps, vectors and reducible map-entry sequences.
+
+**Dialect differences (`ArrayChunk` reduction, `light-cljs-1213`):** upstream
+ClojureScript's `ArrayChunk.-reduce` (`cljs/core.cljs:3719-3723`) calls
+`array-reduce` without passing `end`, ignoring the chunk's upper bound.
+`light-cljs` deliberately respects both `off` and `end` in `chunkReduce`
+(matching Clojure's `reduce`/`vec` semantics):
+
+- `reduce`, `vec`, and `into` over `(array-chunk a off end)` stop at `end`
+  (for example, `(vec (array-chunk #js [1 2 3 4 5] 1 3))` returns `[2 3]`,
+  whereas upstream ClojureScript returns `[2 3 4 5]`).
+- Reducing an empty `ArrayChunk` (`off >= end`) with no initial value calls
+  `(rf)` (for example, `(reduce + (array-chunk #js [1 2 3] 2 2))` returns `0`,
+  whereas upstream ClojureScript returns `arr[off]` reduced with the rest of
+  the backing array).
+- `(chunk (chunk-buffer 32))` holding 2 appended items reduces to those 2 items
+  (for example, `(vec (chunk b))` returns `[1 2]`, whereas upstream
+  ClojureScript pads the result to capacity 32 with `nil`).
+
+**Why these differences are kept (decided 2026-12-06):** we treat the upstream
+behaviour as a bug in ClojureScript, not as a design to follow. Upstream's
+`ArrayChunk` is inconsistent with itself: its `-count` returns `end - off` and
+its bounds-checked `-nth` refuses indexes past `end`, while its `-reduce`
+calls `(array-reduce arr f start off)`, which walks to the end of the whole
+backing array and never reads `end`. So a chunk that counts 2 elements reduces
+over 4, and a chunk taken from a 32-slot chunk buffer holding 2 items reduces
+over 32. Upstream's own chunked sequence walks go through `count` and `nth`,
+so the mismatch only shows when a chunk is reduced directly, which is rare.
+
+The upstream comparison tests record this behaviour for the pinned 1.12.134
+release, and it was re-checked on 2026-12-06 against upstream `master` at
+`0e692e66` (2026-11-30) by reading the source, not by running it
+(`src/main/cljs/cljs/core.cljs`: `ArrayChunk` at lines 3701-3723 and
+`array-reduce` from line 1570); `-reduce` still ignores `end` there. The upstream issue tracker was not searched for an existing
+report. If upstream fixes `-reduce` to respect `end`, the three differences
+disappear and the known-difference entries in the upstream comparison tests
+(`reference_case_envelope` in `tests/execution.rs` and the override in
+`tests/compiler/sequence_bodies.rs`) should be removed.
 
 ### Transducers
 
@@ -1489,7 +2029,7 @@ avoids hoisting expressions out of branches or call arguments.
 The generated unit has a local truth helper, testing `value != null && value !==
 false`. Thus `0`, negative zero, and empty strings are true. The nullish check
 also handles `undefined` when a compiled function is invoked by a host harness.
-Evaluating output produces the program's value; explicit host calls such as
+Expression evaluation produces the program's value. Explicit host calls such as
 `js/console.log` can print.
 
 List analysis dispatches primitive special forms before touching binding vectors
@@ -1544,19 +2084,21 @@ other level. `(goog-define name default)` defines such a constant whose
 default is a string, number or boolean literal and whose value a build may
 replace, at every level: `ApplicationOptions::defines` takes `Define { name:
 "ns/name", value }` with a `DefineValue` of the default's kind, and
-`--define ns/name=value` after `--compile` reads `true`/`false`, a number or
+`--define ns/name=value` on `compile`/`release`/`debug compile` reads `true`/`false`, a number or
 the text as written, by the default's kind. A define that names no
 `goog-define` of the program or has another kind is an error at the CLI and
 is listed by `PreparedApplication::rejected_defines()` in the API, which
 ignores it.
 
-Resolution is source ordered: a definition is visible to its own initializer
-and later analyzed forms. The default API rejects undeclared/forward references,
-including inside functions and unselected branches. The warning API (`--warnings`)
-reproduces the standard compiler's warn-and-emit behavior for these forms. An
-explicit preceding `(def name)` or `declare` permits a later assignment to that
-identity. No namespace/global state survives across separate calls to `compile`
-or `compile_namespace`.
+Resolution follows source order. A definition is visible to its own initializer
+and later analyzed forms. Strict analysis rejects undeclared Vars at their use,
+including inside functions, unselected branches, and `deftype` and `defrecord`
+methods. Those methods can use their fields and parameters, their type's generated
+factories, and visible namespace Vars. Named types isolate their methods from
+enclosing lexical bindings. A preceding `(def name)` or `declare` permits a
+forward reference. Warning mode (`--warnings`) reports
+undeclared Vars and still emits JavaScript. No namespace or global state survives
+across separate calls to `compile` or `compile_namespace`.
 
 ### Dynamic binding and Vars
 
@@ -1580,7 +2122,14 @@ getter while replacing metadata. `cljs.core/Var.`, its public fields and
 `isMacro`, `var?`, `hash`, `deref`, invocation and `test` are supported.
 `resolve` requires a quoted symbol and handles namespaces, aliases and locals;
 its runtime existence check can observe later definitions. Unknown-at-analysis
-names retain nil metadata. Core argument lists and docs come from the pinned data
+names retain nil metadata. Both `exists?` and `resolve` are quiet binding
+probes that suppress `undeclared-ns`, `undeclared-var`, and `private-var-access`
+warnings for the probed symbol (matching upstream `exists?`, `resolve`, and Var
+literals `#'ns/private`), while keeping non-probe warnings such as
+`js-shadowed-by-local` and preserving warnings on other uses of the same symbol
+outside the probe. Under `--warnings`, `exists?` still falls back to a host
+global for an unloaded namespace (as ordinary references do), whereas `resolve`
+never falls back to a host global. Core argument lists and docs come from the pinned data
 table and do not load an external cljs.core in generated programs. Unused
 definition metadata does not pull the collection runtime into primitive-only
 output.
@@ -1588,26 +2137,148 @@ output.
 ## Namespace loading
 
 ```sh
-cargo run --quiet -- --compile --entry demo.main \
-  --source-root examples/namespaces > /tmp/light-demo.js
+cargo run --quiet -- compile --entry demo.main \
+  --source-paths examples/namespaces > /tmp/light-demo.js
 node /tmp/light-demo.js
 # 4
 ```
 
-The library entry point is
-`compile_namespace(entry: &str, source_roots: &[PathBuf])`. At least one explicit
-root is required; CLI `--source-root DIR` may be repeated after `--entry NS`.
-Every root must exist as a directory. Namespace dots become directories and
-hyphens become underscores. `.cljs` takes precedence over `.cljc` across all
-explicit roots, matching upstream extension precedence. Canonical duplicate
-roots/files are deduplicated. **Dialect difference:** two distinct files at the
-winning extension are an ambiguity error; root order never silently selects one
-(upstream uses classpath first-match).
+Use `compile_namespace(entry: &str, source_roots: &[PathBuf])` for expression
+evaluation and `compiler::analyze_module` for a build with explicit roots.
+The compiler core itself performs no dependency resolution or network I/O: it
+reads only explicit source root directories. At the CLI boundary, pass
+`--source-paths DIR` (repeatable) and/or opt into `deps.edn` source dependency
+resolution (`:deps true` / `:deps {:aliases [...]}` in `light-cljs.edn`, or
+`--deps`, `--deps-file PATH`, `--deps-alias ALIAS`), which resolves
+`:local/root`, pinned Git checkouts, and extracted Maven JARs into ordinary
+source root directories before invoking the compiler
+([cli.md](cli.md#source-dependencies-depsedn-and-light-cljs-deps)). Every root
+must exist as a directory. Namespace dots become directories and hyphens become
+underscores.
+
+### Source resolution and two-file namespaces
+
+Every source-root lookup site in light-cljs (`compile`, `release`, `watch`,
+`test`, `-e`/`-m`/`FILE`/`-`, `repl`, and `EvalSession` with
+`FileSourceProvider`) resolves a namespace `foo` by the same rule:
+
+- **Runtime half:** the first of `foo.lcljs`, `foo.cljs`, searching one
+  extension across every source root before trying the next. When `foo.lcljs`
+  exists, `foo.cljs` is not read at all.
+- **Compile-time half:** `foo.cljc`, probed across every source root when a
+  runtime half exists. If found, it is loaded first, into the same namespace,
+  before the runtime half.
+- **Whole namespace:** `foo.cljc` loaded alone when no runtime half exists.
+- **`.clj` files are never read**, in any role (neither standalone, nor as a
+  namespace source, nor as the macro half of a `.cljs` file).
+
+```mermaid
+flowchart TD
+  A[namespace foo] --> B{foo.lcljs?}
+  B -->|yes| R[runtime half = foo.lcljs]
+  B -->|no| C{foo.cljs?}
+  C -->|yes| R2[runtime half = foo.cljs]
+  C -->|no| D{foo.cljc?}
+  D -->|yes| W[foo.cljc is the whole namespace]
+  D -->|no| N[namespace not found]
+  R --> E{foo.cljc?}
+  R2 --> E
+  E -->|yes| T[load foo.cljc first, then the runtime half, as one namespace]
+  E -->|no| O[runtime half alone]
+```
+
+Because each extension is searched across every source root before the next, an
+override file `overrides/foo.lcljs` in one root beats `vendor/foo.cljs` in
+another with no ambiguity error, and `vendor/foo.cljc` (if present) still pairs
+as its compile-time half. The same rule governs roots produced by opt-in
+`deps.edn` resolution (local directories, pinned Git checkouts, and extracted
+Maven JARs): a compatibility library's `foo.lcljs` replaces an upstream Maven
+JAR's `foo.cljs` regardless of root order while still pairing with the upstream
+JAR's `foo.cljc` loaded first. Extracted Maven JAR roots materialize only
+`.lcljs`, `.cljs`, `.cljc` sources and supported UTF-8 text resources (for
+`light.build/resource` and `light.build/resource?`); `.clj`, `.class`, `.java`,
+native libraries, nested archives, `META-INF/**`, and `WEB-INF/**` are excluded
+and never loaded. Source availability in a JAR does not guarantee compatibility
+(JVM-only features, `.clj` macros, `:require-macros`, and `goog.*` remain
+unsupported). Canonical duplicate roots or files are deduplicated.
+**Dialect difference:** two distinct files at the winning extension for either
+half are an ambiguity error (`ambiguous namespace foo: <path1>, <path2>`); root
+order never silently selects one (upstream ClojureScript uses classpath
+first-match). When no candidate exists in any root, lookup fails with
+`namespace foo not found: expected foo.lcljs, .cljs or .cljc in explicit source
+roots; if foo is a JavaScript package, require it as a string: ["foo" :as ...]`.
+A JavaScript package is only recognised when its libspec name is a string (see
+"JavaScript packages" below); a symbol such as `[react :as react]` is always
+looked up as a namespace, and this hint points at the string form.
+
+`.lcljs` and `.cljc` files allow reader conditionals (`#?` and `#?@`) selecting
+the first matching `:lcljs`, `:cljs`, or `:default` branch in source order
+(see [Reader forms and runtime literals](#reader-forms-and-runtime-literals)).
+`.cljs` files reject reader conditionals.
+
+In a two-file namespace, both halves must begin with `(ns foo ...)` declaring
+the same namespace. The compiler merges both `ns` forms into one namespace:
+
+- Self-requires of `foo` in either half are dropped.
+- The runtime half's docstring and namespace metadata win when present.
+- Requires, aliases, refers, renames, `:refer-clojure`, `:import`, and
+  `:require-global` clauses from both halves combine; repeated identical imports
+  coalesce.
+- Conflicts across the two `ns` forms are located errors naming both files and
+  positions: an alias bound to two targets (`conflicting namespace alias <alias>:
+  bound to <first-target> at <file1>:<line1>:<col1> and to <second-target> at
+  <file2>:<line2>:<col2>`), an alias colliding with a required or current full
+  namespace qualifier (`namespace alias <alias> conflicts with namespace
+  qualifier <alias>: alias at <file1>:<line1>:<col1>, require at
+  <file2>:<line2>:<col2>`), or a referred name bound to two targets
+  (`conflicting refer <local>: refers to <target1> at <file1>:<line1>:<col1> and
+  to <target2> at <file2>:<line2>:<col2>`, and similarly for conflicting global
+  refers).
+- Defining the same name in both halves is an error naming both files and
+  positions: `<ns>/<name> is defined in both halves: at <compile-file>:<l1>:<c1>
+  and at <runtime-file>:<l2>:<c2>` for two Vars or two macros, or `binding
+  <ns>/<name> cannot change between an ordinary Var and a compile-time macro;
+  use distinct names for the two phases (at <compile-file>:<l1>:<c1> and at
+  <runtime-file>:<l2>:<c2>)` when one half defines a macro and the other an
+  ordinary Var.
+
+There is no separate compile-time-only emission mode for the `.cljc` half: its
+forms are ordinary top-level forms of the same namespace, ordered before the
+runtime half. Under `--optimize advanced`, macro-only helpers, inert pure `def`
+initializers, constants, and runtime units reached only by macro bodies are
+dropped, producing release output byte-identical to the equivalent single-file
+`.cljc` namespace except in two cases: runtime code that reads source-location
+metadata such as `(meta #'var)` (`:file` names the half that defined the Var),
+or code that embeds a source-hashed `gensym` literal (because the per-build
+runtime key in `src/runtime_key.rs` hashes the emitted text, any such differing
+literal also changes the runtime key substituted across the output). Under
+`--optimize prepare`, unused inert definitions are dropped as in a one-file
+namespace. Top-level forms in the compile-time half with observable side
+effects—such as a `def` with an impure initializer or a standalone top-level
+call—are retained and run once at namespace load time in source order
+(compile-time half before runtime half), matching one-file semantics.
+
+In chunked builds (`--out-dir`), both halves belong to one namespace and are
+placed together (for example in a lazy chunk when reached only through
+`light.lazy/loadable`). Source maps list each half's file separately in
+`"sources"` and map positions from each half to its own file and line.
+`--size-report` attributes chunk bytes to the namespace and attributes each
+demanded runtime unit or definition to its originating half's source index and
+byte span (`source N, bytes start..end`, mapped to that half's file by
+`analyze_namespace_entry_with_sources`). Persistent caching hashes both halves
+and every resolution candidate probed for both halves, so editing the `.cljc`
+half invalidates the namespace and its compilation dependents (see
+[compiler-cache.md](compiler-cache.md)). In `watch`, both halves are tracked
+together as one unit (see [dev-workflow.md](dev-workflow.md)); for porting
+patterns using `.lcljs`, `:lcljs`, and two-file namespaces, see
+[porting.md](porting.md) and [examples/portable](../examples/portable).
+
 `compiler::analyze_namespace_entry_with_dependencies` also returns the
-compilation's dependency manifest. It records each namespace's dependencies by
-kind and every candidate file each lookup tried, present or absent
-([compiler cache design](compiler-cache.md), "Conservative keys and
-invalidation").
+compilation's dependency manifest (`src/dependency_manifest.rs`, which records
+compiler cache inputs rather than `deps.edn` library declarations). It records
+each namespace's dependencies by kind and every candidate file each lookup
+tried, present or absent ([compiler cache design](compiler-cache.md),
+"Conservative keys and invalidation").
 
 Each file must begin with `(ns NAME ...)` and declare exactly its requested
 namespace. Names and aliases contain dot-separated ASCII components matching
@@ -1630,7 +2301,8 @@ aliases that conflict with another target or redirect a required/current full
 namespace name are rejected. `cljs.core` is a virtual dependency:
 `(:require [cljs.core :as c])` never reads `cljs/core.cljs`. Reserved `cljs.core`
 and `clojure.core` qualifiers cannot be redirected to user libraries. Ordinary
-`:require` imports both macros and values from the same `.cljs` or `.cljc` source.
+`:require` imports both macros and values from the same `.lcljs`, `.cljs` or
+`.cljc` source.
 `:refer` and `:rename` retain the original namespace identity, including saved
 values and syntax quotes; lexical bindings and own definitions can shadow
 unqualified imported values. `:refer-clojure` exclusions and renames affect both
@@ -1641,8 +2313,12 @@ required.
 
 Namespace metadata merges symbol metadata with the optional attribute map;
 docstrings are available separately at `&env :ns :doc`. `:as-alias` is a
-reader-only alias and does not load a source. A missing `clojure.*` runtime source
-can resolve an existing `cljs.*` source while preserving both qualifiers.
+reader-only alias and does not load a source. A `clojure.X` require that no source
+provides resolves to `cljs.X` when a source provides it, or when `cljs.X` is a
+bundled library and `clojure.X` is not (so `clojure.reader` loads the bundled
+`cljs.reader`); both qualifiers then name `cljs.X`. An explicit `clojure.X`
+source on a root always wins. `compile`/`release`, cached builds, scripts (`-e`/`-m`/`FILE`/`-`), `repl`
+and `watch` resolve it alike, in `ns`, `ns*` and `require`.
 `:import` binds actual host constructors and `:require-global` binds supplied host
 globals; string libspecs bind host-supplied [JavaScript packages](#javascript-packages). Top-level quoted require/use/import and macro equivalents,
 `refer-clojure`, and `refer-global` retain their namespace effects. Explicit
@@ -1664,9 +2340,10 @@ including shared dependencies. Source forms execute in order within each
 file. Loading an already-Loading namespace reports the cycle path. Missing
 sources, mismatched declarations, analysis errors, and parse errors include the
 originating file/location when available. No output is emitted on failure.
-The result is one combined JavaScript expression whose value is the entry
-namespace's final form (with `--esm`, an ES module whose default export it is; with `--out-dir`, a directory of ES modules, below). There is no package manager or parallel
-scheduler. Builds use the persistent compiler cache by default
+Namespace builds execute top-level effects, followed by any `--init-fn`.
+Only explicit `--export` bindings are published as JavaScript exports.
+See [module startup](module-startup.md) for how this differs from expression
+evaluation and which embedding API to use. Builds use the persistent compiler cache by default
 (light-cljs-328), in `.light-cljs/cache` under the current directory or in
 `--cache-dir DIR`, and are fresh with `--no-cache`: each namespace whose
 conservative key (its source and resolution, the keys of every namespace its compilation depends on, its
@@ -1696,9 +2373,8 @@ worklist: after a source is analyzed, the loader visits each namespace its
 lazy references name, which appends that namespace's unvisited dependencies
 and then the namespace itself; a namespace already loaded is resident, and a
 target may require the namespace that names it. Sources reached only that way
-follow the entry and run after it, and the program's value is still the entry
-namespace's final form, which then stores its value in a global the program
-returns at the end. Once every namespace is analyzed, a Var target its
+follow the eager roots. In single-file output they run before the initializer.
+Expression evaluation saves its entry result across these later sources. Once every namespace is analyzed, a Var target its
 namespace never defines is an error at the site ("lazy target app.editor/start
 is not defined"), as are a non-literal argument, a namespace no source
 provides, a target in the site's own namespace and `cljs.core`. The `Program`
@@ -1737,7 +2413,7 @@ its parameters take any argument. A namespace target needs no root, since a
 namespace's top-level forms are roots however the namespace is reached. A target namespace that only lazy
 references reach runs after the entry, so during that synchronous startup
 `@l` reads its Var before the definition has run (`nil`); `load` always
-resolves after it. Under `--eval` and `--repl` the session runs promise jobs
+resolves after it. In scripts and `repl` the session runs promise jobs
 after each top-level form, so a `load` Promise's reactions have run by the
 next form.
 
@@ -1747,9 +2423,12 @@ Standalone file/stdin/text modes accept `def` and interop, but a standalone
 
 ### JavaScript packages
 
-String libspecs name JavaScript (npm) packages. The compiler never reads
-`node_modules` or `package.json`; package resolution, CommonJS conversion and
-tree-shaking belong to the bundler or to the embedding host.
+String libspecs name JavaScript (npm) packages. Neither the compiler nor
+`deps.edn` source dependency resolution ever reads `node_modules` or
+`package.json` or installs npm packages; package installation, resolution,
+CommonJS conversion, and tree-shaking belong to the bundler or to the embedding
+host. If a ClojureScript source library requires a string package, the
+consuming application supplies that npm package separately.
 
 ```clojure
 (ns app.main
@@ -1776,25 +2455,29 @@ earlier, including REPL definitions. A missing registry or package throws a
 
 The host fills the registry before the program runs, for example from an ES
 module (`import * as react from "react"; globalThis.lightCljsPackages = {react};`)
-or, in an `EvalSession`, QuickJS runner or REPL, from a prelude such as
+or, in an `EvalSession`, script runner or REPL, from a prelude such as
 `(set! js/lightCljsPackages (js-obj "react" react-object))`. The REPL accepts the
 same libspecs in `require` and `ns`; there a later binding of the same name
 replaces an earlier package or namespace alias.
 
-A string libspec without `:as`, `:refer` or `:default` binds nothing. It compiles,
-and the warning APIs (`--warnings`, `compile_namespace_with_warnings`) report
-`package-require-no-effect`, because the host rather than the compiler loads
-packages. `:as-alias` on a string is reader-only, as for symbols. Package aliases
+A runtime string libspec without bindings, such as `["some-polyfill"]`,
+emits a side-effect import in ES modules and the dev `packages.mjs` entry.
+A lazy namespace keeps its import in its own chunk, even if optimization
+removes all its definitions. Plain registry expressions and the embedded
+REPL leave loading to the host and still report `package-require-no-effect`.
+See [dev and release package loading](cli.md#javascript-packages-and---esm).
+
+`:as-alias` on a string is reader-only, as for symbols. Package aliases
 cannot reuse a namespace alias and package refers cannot conflict. `:default` on
 a namespace symbol, and package strings in `:use` or `:require-global`, are
 rejected.
 
 #### Bundler ES modules
 
-Add `--esm` to `--compile --entry NS` (library: `compiler::compile_namespace_esm`
+Add `--esm` to `compile --entry NS` (library: `compiler::compile_namespace_esm`
 or `emitter::emit_esm`) to emit one ES module for Vite, esbuild, Rollup or
-webpack instead of the bare expression. Without the flag the output is
-unchanged.
+webpack. The example below also requests `--export default=app.main/view`.
+Omit that flag to load the module for its effects alone.
 
 ```js
 import { createElement as $react$createElement, useState as $react$useState } from "react";
@@ -1811,13 +2494,13 @@ itself is used as a value (passed around, `(.-x r)`, `aget`, `exists?` or
 `set!`), that package also gets a namespace import (`import * as $react from
 "react"`) that the reference uses directly. Imports are collected after
 application preparation, so packages and exports referenced only by removed
-definitions are not imported, and a string libspec without bindings imports
-nothing. Binding names are `$`, the package name, `$` and the export, where
+definitions are omitted unless explicitly required for side effects.
+Binding names are `$`, the package name, `$` and the export, where
 ASCII letters and digits are kept and every other byte is written as `_xx` hex:
 distinct package names always get distinct bindings, and emitter locals never
-begin with `$`. Declarations follow first-reference order; ES module evaluation
-order loads every package before the program runs. The entry namespace's value
-is the default export.
+begin with `$`. Imports follow first-reference order by default. With explicit
+side effects, each module orders its declared packages by source dependency
+and libspec order. They evaluate before the module body. Only `--export default=NS/VAR` declares a default export.
 
 CommonJS packages are the bundler's concern. When Vite or esbuild cannot detect
 a CommonJS package's named exports statically, `import * as p from "cjs-pkg"`
@@ -1827,13 +2510,13 @@ That is bundler behavior, not compiler behavior; bind such a package with
 
 ### Chunked builds
 
-Add `--out-dir DIR` to `--compile --entry NS --source-root DIR` (library:
+Add `--out-dir DIR` to `release --entry NS --source-paths DIR` (library:
 `PreparedApplication::emit_chunks`) to write a chunked build into `DIR`
 instead of printing one module: one ES module per chunk, which
 `light.lazy/loadable` sites load with `import()`, and `chunks.json`, which
 describes them (docs/code-splitting.md, "Phase 2"). `--out-dir` implies
-`--esm`, so packages are static imports and the startup chunk's default
-export is the entry namespace's value. It creates `DIR` when missing and
+`--esm`, so packages are static imports and the startup chunk publishes
+the configured exports. It creates `DIR` when missing and
 writes only the files the manifest names, so other files there, those of an
 earlier build included, stay as they are. It works at `none`, `prepare` and
 `advanced`, with `--pseudo-names`, `--define` and `--elide-asserts`. At
@@ -1849,13 +2532,13 @@ it; any of these may name another chunk's file; below
 `advanced` startup embeds the whole runtime and `--size-report` prints the
 single file's report. The source map flags are refused, since chunks have no
 source maps yet. Without `--out-dir` the output stays one file in which every
-loadable is resident. With `--reloadable`, `--out-dir` names the directory of
+loadable is resident. With `compile --entry`, `--out-dir` names the directory of
 a dev build instead (Dev builds, below).
 
 ```sh
-cargo run --quiet -- --compile --optimize advanced --entry app.main \
-  --source-root examples/features --out-dir /tmp/light-features
-node -e 'import("/tmp/light-features/app.main.js").then(m => m.default())'
+cargo run --quiet -- release --export start=app.main/start \
+  --source-paths examples/features --out-dir /tmp/light-features
+node -e 'import("/tmp/light-features/app.main.js").then(m => m.start())'
 # menu: Editor | Reports
 # editor: 4 documents, first Introduction, ids #{:api :faq :intro :setup}
 # reports: tags Draft, Guide, Reference; drafts FAQ, INTRO; 1050 words
@@ -1949,8 +2632,7 @@ examples/features at `advanced`:
 }
 ```
 
-- `startup`: the file to load first, whose default export is the program's
-  value.
+- `startup`: the file to load first. Import it to run the initializer.
 - `name`: the chunk's name, its file name without `.js`.
 - `file`: the file, which the other chunks import as `./FILE`, so the files
   stay together in one directory.
@@ -2020,16 +2702,16 @@ listed under [Code-splitting contract](#code-splitting-contract).
 
 ### Dev builds
 
-Add `--reloadable --out-dir DIR` to `--compile --entry NS --source-root DIR`
+Add `--out-dir DIR` to `compile --entry NS --source-paths DIR`
 (library: `dev_build::emit_dev_build`) to write a dev build into `DIR` instead
 of printing one expression: a directory whose namespaces a running
 application can replace one at a time (docs/dev-workflow.md, "The dev build").
 
 ```text
 DIR/
-  runtime.js           globalThis.__lightRuntime = (factory)(); the whole runtime, once
-  client.js            the dev client: globalThis.__lightDev.define, and in a page
-                         served by --watch --serve the reader of its event stream
+  runtime.js           globalThis.__lightRuntime$KEY = (factory)(); the whole runtime, once
+  client.js            the dev client: globalThis.__lightDev$KEY.define, and in a page
+                         served by watch --serve the reader of its event stream
   app.state.js         one unit per namespace, in dependency order,
   app.state.js.map       each with its source map
   ...
@@ -2037,27 +2719,36 @@ DIR/
   index.js             loads runtime.js, client.js and the units in manifest order
 ```
 
+`KEY` is the build's runtime key (docs/value-layout.md, section 1), eight
+characters derived from the runtime and the build's identity, its build of
+light-cljs.edn (`compile ID`, `watch ID`; none for the flags) and its entry
+namespace (`dev_build::dev_key`). Every global of a dev build ends in it, so
+two dev builds of different builds keep apart on one page; the client is
+also `globalThis.__lightDev`, and `index.js`'s promise also
+`globalThis.__lightDevLoaded`, of the dev build that loaded last, and the
+client's `runtime` and `roots` are its build's runtime and definitions.
+
 A unit's file is `NAMESPACE.js`, except that the namespaces `runtime`,
 `client` and `index` get `runtime$.js`, `client$.js` and `index$.js`, since
 no namespace name contains a `$`.
 
 A unit is the namespace's forms emitted as an interactive unit, the storage
 model of the session (docs/evaluation.md): every definition is
-`globalThis.__lightApplicationRoots["ns/name"]`, read at each use, and nothing
-is sealed in a closure. The unit is wrapped in a registration call,
+`globalThis.__lightApplicationRoots$KEY["ns/name"]`, read at each use, and
+nothing is sealed in a closure. The unit is wrapped in a registration call,
 
 ```js
-globalThis.__lightDev.define("app.view", ["app.macros", "app.state"], (__lightInteractiveRuntime) => { globalThis.__lightApplicationRoots ??= Object.create(null); return (() => {
+globalThis.__lightDev$KEY.define("app.view", ["app.macros", "app.state"], ((__lightInteractiveRuntime) => { globalThis.__lightApplicationRoots$KEY ??= Object.create(null); return (() => {
   /* the namespace's registration and forms */
 })()
-; });
+; }));
 //# sourceMappingURL=app.view.js.map
 ```
 
 whose second argument lists the namespace's source requires. The client's
-`define` records the unit by namespace in `__lightDev.units` and runs it
-against `globalThis.__lightRuntime` at once, keeping its value in
-`__lightDev.values`. Evaluating a unit again replaces its namespace's
+`define` records the unit by namespace in `__lightDev$KEY.units` and runs it
+against `globalThis.__lightRuntime$KEY` at once, keeping its value in
+`__lightDev$KEY.values`. Evaluating a unit again replaces its namespace's
 definitions for every caller, with the session's semantics: `def` values are
 reinitialized and `defonce` values kept, a redefined record or type gets a new
 constructor while old instances keep their fields and methods, and functions
@@ -2101,8 +2792,9 @@ continuation), in definition order:
 
 `index.js` loads the files in that order, as script elements after its own
 in a page and with `require` in Node (CommonJS), and sets
-`globalThis.__lightDevLoaded` to a promise of the entry namespace's value,
-the value of the single-file output. A file that throws while it runs
+`globalThis.__lightDevLoaded$KEY` and `globalThis.__lightDevLoaded` to a
+readiness promise that resolves to `undefined` after initialization.
+For explicit exports, `index.mjs` loads the build and publishes the bindings. A file that throws while it runs
 rejects the promise with that error and leaves the later files unloaded; in a
 page the error is the page's next `error` event before the script's `load`.
 Hooks are listed by namespace in load order, and within a namespace in the
@@ -2112,23 +2804,22 @@ reach load after the entry, and their loadables are resident, as in a single
 file.
 
 ```sh
-cargo run --quiet -- --compile --entry app.main --source-root examples/dev \
-  --reloadable --out-dir /tmp/light-dev
-node -e 'require("/tmp/light-dev/index.js"); __lightDevLoaded.then(start => start())'
+cargo run --quiet -- compile --init-fn app.main/start --source-paths examples/dev \
+  --out-dir /tmp/light-dev
+node -e 'require("/tmp/light-dev/index.js")'
 # start
 # clicks: [1]
 ```
 
 A dev build takes none of `--esm`, `--optimize`, `--size-report`,
-`--pseudo-names`, `--define` and the source map flags, and `--reloadable`
-requires `--out-dir` (which without `--reloadable` writes a chunked build,
-above). The Node driver `tests/support/dev_execution.mjs`
+`--pseudo-names`, `--runtime-key`, `--define` and the source map flags (use
+`release --entry ... --out-dir` for a chunked build, above). The Node driver `tests/support/dev_execution.mjs`
 runs a dev build or a single-file build, calls a start function, and applies
 replacement units with the hook protocol (the before-load functions in
 reverse order, the units, then the after-load functions); the dev builds of
 the phase oracles, the size ratchet fixtures, examples/dev and
 examples/features print through it what their `--optimize none` builds print
-(`tests/compiler/dev_build.rs`). `--watch` writes the same build and then
+(`tests/compiler/dev_build.rs`). `watch` writes the same build and then
 rewrites a saved namespace's unit, its map and the manifest, whose hook lists
 each step that succeeds finds again in the program it compiled
 ([Watch](evaluation.md#watch)); a rewritten unit is
@@ -2136,7 +2827,7 @@ each step that succeeds finds again in the program it compiled
 the same `define` call around an interactive unit that registers the
 namespace once (the first in load order every namespace of the build), makes
 it current and runs each form's statements in turn, each in a scope of its
-own. `--watch --serve PORT` also serves the build and pushes the units of each
+own. `watch --serve PORT` also serves the build and pushes the units of each
 step's reload set (its namespaces, which include the `^:dev/always` ones and
 their compilation consumers that every step recompiles, never `^:dev/once`
 ones, and with `--reload-dependents` those downstream) to the pages running
@@ -2153,8 +2844,8 @@ exactly once. The macro-generated map prints `data`, followed by the `ops` and
 runtime is initialized before all three.
 
 ```sh
-cargo run --locked --quiet -- --compile --entry batch.main \
-  --source-root examples/collections > /tmp/light-cljs-collections.js
+cargo run --locked --quiet -- compile --entry batch.main \
+  --source-paths examples/collections > /tmp/light-cljs-collections.js
 node --check /tmp/light-cljs-collections.js
 node -e 'const run=eval(require("fs").readFileSync("/tmp/light-cljs-collections.js","utf8")); const result=run(x=>x); if(result==null) throw Error("missing result");'
 ```
@@ -2175,14 +2866,21 @@ brands/globals even when compiled with one reused `MacroHost`.
 
 ### Macro phase contract
 
-Macros are compile-time bindings in `.cljs`/`.cljc`, imported alongside runtime
-functions through ordinary `:require`. Unmarked helpers initialize only on actual
-compile-time execution demand, including higher-order and Var paths. Both phases
-select `:cljs` and use JavaScript Number operations, with separate roots and
-state. Ordinary ECMAScript operations are available during expansion; external
-host facilities remain explicit. A reused host starts each clean compilation with
-fresh source-defined mutable roots. Macro declarations and helpers live in
-`.cljs`/`.cljc`; compiler source lookup never loads `.clj` companions.
+Macros are compile-time bindings in `.lcljs`, `.cljs`, or `.cljc` sources,
+imported alongside runtime functions through ordinary `:require` (see
+[Source resolution and two-file namespaces](#source-resolution-and-two-file-namespaces)
+for how single-file and two-file namespaces load). Unmarked helpers initialize
+only on actual compile-time execution demand, including higher-order and Var
+paths. Both phases share the selected reader-conditional branches (see
+[Reader forms and runtime literals](#reader-forms-and-runtime-literals)) and
+use JavaScript Number operations, with separate roots and mutable state.
+Ordinary ECMAScript operations are available during expansion; external host
+facilities remain explicit. A reused host starts each clean compilation with
+fresh source-defined mutable roots. `.clj` files are never read, in any role.
+
+The compiler realizes lazy macro results while converting them to forms. If
+realization throws, the diagnostic gives the path in the result and includes
+the exception message when it can be read without invoking user code.
 
 ### Compiled core bootstrap
 
@@ -2193,8 +2891,9 @@ each clean compilation; only immutable emitted unit strings are reused in memory
 Pure binding/destructuring, syntax quote, declarations and namespace reflection
 remain compiler services.
 
-Same-file source `defmacro` bodies in `.cljs` and selected `:cljs` branches of
-`.cljc` execute compiler-emitted functions in that session. They can call core
+Same-file source `defmacro` bodies in `.cljs` and selected `:lcljs`/`:cljs`/
+`:default` branches of `.lcljs`/`.cljc` execute compiler-emitted functions in
+that session. They can call core
 operations and ECMAScript intrinsics. Fixed, multiple, variadic and destructured
 methods receive hidden `&form` and `&env` before user arguments; docs and
 name/leading/trailing metadata are retained. A declaration returns nil and emits
@@ -2218,7 +2917,7 @@ expansion, `&env :light-cljs/macros` maps qualified symbols to descriptive
 declaration metadata, including user `:arglists` and `:light-cljs/generation`; it
 provides no callable macro or runtime Var. A clean compile refreshes source macro
 state even when its `MacroHost` is reused; assertion settings, evaluator options
-and expansion limits persist.
+and the expansion depth limit persist.
 
 ### Helper demand
 
@@ -2334,7 +3033,7 @@ silently call the core implementation from a macro body.
 ### Shared source namespace imports
 
 ```clojure
-;; demo/macros.cljs (or .cljc, selecting the :cljs reader feature)
+;; demo/macros.cljs (or .lcljs/.cljc, selecting :lcljs, :cljs, or :default)
 (ns demo.macros)
 (defmacro twice [x]
   `(let [value# ~x] (js/Math.imul value# 2)))
@@ -2344,29 +3043,34 @@ silently call the core implementation from a macro body.
 (defn scale [x] (m/twice (twice x)))
 ```
 
-Run the complete two-runtime-namespace example:
+Run the complete example:
 
 ```sh
-cargo run --quiet -- --compile --entry demo.main --source-root examples/macros > /tmp/macros.js
+cargo run --quiet -- compile --entry demo.main --source-paths examples/macros > /tmp/macros.js
 node /tmp/macros.js
 # 12
 ```
 
-Each ordinary `:require` library may be a bare symbol or a vector with
-`:as`, `:refer [simple-names...]`, and `:rename {original local}`. Aliases and full
+Each ordinary `:require` library may be a bare symbol or a vector with `:as`,
+`:refer [simple-names...]`, and `:rename {original local}`. Aliases and full
 imported namespace names qualify both values and macros. A referred or renamed
 macro retains its declaration identity, and a namespace can export macros beside
-ordinary runtime definitions. Macro bodies can require and call ordinary helpers
-from their own or another namespace; helpers initialize only when compilation
-actually demands their values.
+ordinary runtime definitions—either in one file or as a two-file namespace
+(`foo.cljc` compile-time half loaded before `foo.lcljs` or `foo.cljs` runtime
+half; see [Source resolution and two-file namespaces](#source-resolution-and-two-file-namespaces)
+and [examples/portable](../examples/portable)). Macro bodies can require and
+call ordinary helpers from their own or another namespace; helpers initialize
+only when compilation actually demands their values.
 
-Both phases select `:cljs` and the usual `:default` branch before loading
-dependencies. Inactive `:clj` branches cannot add dependencies. Same-name `.clj`
-companions are never consulted, and no companion self-import or macro inference
-syntax is needed. Dependency namespaces are analyzed before their dependents.
-Their shared semantic IR supplies compile-time demand units and application
-emission. Macro and application heaps keep separate roots, mutations and dispatch
-tables.
+Reader conditionals are selected before dependency discovery (see
+[Reader forms and runtime literals](#reader-forms-and-runtime-literals)), so
+inactive `:clj` branches cannot add dependencies. `.clj` files are never read,
+and legacy `:require-macros`, `:use-macros`, `:refer-macros`, and
+`:include-macros` clauses are retired errors (see
+[Porting ClojureScript libraries](porting.md) for how to adapt libraries that
+use them). Dependency namespaces are analyzed before their dependents. Their
+shared semantic IR supplies compile-time demand units and application emission.
+Macro and application heaps keep separate roots, mutations, and dispatch tables.
 
 ### Core macros, destructuring and assertions
 
@@ -2409,7 +3113,7 @@ decimals, through `*print-fn*`, so compiled output needs
 `enable-console-print!` or `set-print-fn!` as upstream's does) and returns the
 value. It reads the clock through `system-time`: the session's
 `EvalOptions::clock` when one is set, otherwise `performance.now` where the host
-has it and `Date.now` where it does not (the embedded QuickJS).
+has it and `Date.now` otherwise.
 `simple-benchmark` binds its bindings, runs its expression the given number of
 times and calls `:print-fn` (default `println`, resolved where the macro is
 used) with the bindings and expression as printed at expansion time, the count
@@ -2450,7 +3154,7 @@ functions they call while expanding and configured data readers can choose
 whether to generate checks. It is a compilation setting, not an emitted runtime
 toggle.
 The default CLI and convenience compilation functions enable it. The CLI's
-`--elide-asserts` (after `--compile`, or with `--eval`/`--repl`, where it sets
+`--elide-asserts` (on `compile`/`release`/`watch`/`debug compile`, or with `-e`/`-m`/`FILE`/`-`/`repl`, where it sets
 `EvalOptions::assertions`) disables it for the whole build, at every
 optimization level, as upstream's `:elide-asserts` does. An omitted assertion
 analyzes to `nil`, which `none` and `prepare` emit as a `null;` statement and
@@ -2476,8 +3180,9 @@ function is created.
 Collections, keywords, quoted forms, and semantic reader constructs may be passed
 as unevaluated macro data. Auto-resolved keywords and qualified syntax-quote
 symbols use the shared namespace alias view. `.cljs` reader conditionals are
-rejected, including inside macro calls; `.cljc` branches select `:cljs`/`:default`
-before macro lowering in both phases. Syntax quote resolves current runtime
+rejected, including inside macro calls; `.lcljs` and `.cljc` branches select
+`:lcljs`/`:cljs`/`:default` before macro lowering in both phases. Syntax quote
+resolves current runtime
 globals, refers, renames, exclusions and macro imports through the compiler's
 namespace view.
 
@@ -2506,6 +3211,7 @@ The compiler's supported `&env` map follows the upstream CLJS analyzer:
 | `:context` | `:expr`, `:statement`, or `:return`. Fn bodies and value-position let bodies return; a multi-form value-position `do` also has a returning tail. |
 | `:ns` | `:name` caller symbol and `:doc`; `:requires` maps ordinary required namespaces and aliases to their namespace identities; `:uses` maps referred and renamed macro names to their declaring namespaces. `:require-macros` and `:use-macros` are empty compatibility entries, not accepted import syntax. |
 | `:line`, `:column` | One-based call-site location; `&form` also retains original metadata and compiler source provenance. |
+| `:file` | The calling source's name, as definitions record it in `:file` metadata: a file's path, `<text>.cljc` / `<stdin>.cljc` for CLI input, or the namespace's name for a source that has none. Upstream's analyzer environment has no such key. |
 | `:light-cljs/unchecked-arrays` | Boolean compiler setting for the calling source file. |
 
 This is a bounded environment contract, not the entire upstream analyzer AST:
@@ -2514,18 +3220,20 @@ other keys are absent. Because this compiler emits an expression with a returnin
 final form, standalone/entry tails have `:return` context rather than CLJS's usual
 top-level statement context.
 
-Default `MacroLimits` allow 1,024 expansions and 100,000 generated form nodes per
-compilation, with 64 nested macro expansions (also the hard cap). Generated
+Default `MacroLimits` allow 64 nested macro expansions (also the hard cap).
+Nothing limits how many expansions a compilation runs or how many form nodes
+they generate, and a compilation has no deadline; `--stats` still reports every
+executed expansion and the peak generated node count. Generated
 runtime analysis has a 128-frame nesting bound. `evaluator_options` configures
-engine memory, stack, timeout and polling bounds. V8 starts with a collection
+engine memory and stack bounds and an optional deadline, which no command sets. V8 starts with a collection
 threshold of at most 256 MiB and allows live heaps to grow toward the configured
-budget. Its cooperative storage budget combines JavaScript heap and buffer
-backing stores, including resizable/shared buffers and Wasm memory; it is not a
-process-RSS ceiling. V8 sessions require at least 16 MiB for startup. Failures discard the
-JavaScript bootstrap session and produce no partial application output. A caught
-host cancellation or terminal limit still aborts the compilation. Later clean
-compilations allocate fresh roots, heaps and dispatch tables while retaining host
-configuration.
+budget. The budget combines the JavaScript heap and fixed-length buffer backing
+stores, including shared buffers. The macro realm restricts resizable buffers
+and WebAssembly memory. V8 sessions require at least 16 MiB for startup.
+Failures discard the JavaScript bootstrap session and produce no partial
+application output. A caught host cancellation or terminal limit still aborts
+the compilation. Later clean compilations allocate fresh roots, heaps and
+dispatch tables while retaining host configuration.
 
 ### Compile-time services: light.build
 
@@ -2569,7 +3277,7 @@ explicit inputs that a compiler cache can key on
   the application also loads can test `(exists? js/lightCljsBuild)`.
 - **Build configuration.** `(b/config :app/flavor)` returns the value the
   build gave the key with `--config app/flavor=:dev` (repeatable, with
-  `--compile --entry`, `--reloadable` and `--watch`), or nil when the key is
+  `compile`, `release`, and `watch`), or nil when the key is
   unset. KEY is a keyword written without its colon. EDN is read with the
   compiler's reader and must be keywords, decimal integer and floating-point
   numbers, strings, booleans, nil and lists, vectors, maps and sets of them;
@@ -2590,6 +3298,42 @@ explicit inputs that a compiler cache can key on
   fingerprint. They are deliberately coarse: a finer view, such as the
   declarations of the namespaces a macro actually lists, is a later
   optimization. Any other view is an error.
+- **Symbol classification.** `(b/classify &env sym)` says what `sym` names
+  where the macro expands, the question upstream `cljs.test` asks
+  `cljs.analyzer.api/resolve` (`:fn-var`) to choose between
+  `(apply pred args)` and evaluating the form as a whole:
+
+  ```clojure
+  (defn function? [env form]
+    (and (symbol? form) (= :fn-var (b/classify env form))))
+  ```
+
+  | Answer | Meaning |
+  | --- | --- |
+  | `:fn-var` | A Var whose last definition with a value is a function: `defn`, `defn-`, a `def` whose initializer is written as a `fn*` or core `fn` form (the check reads the form before expansion, so a user macro that expands to `fn` gives `:var`), a protocol method, the `->T`/`map->T` factory of a top-level type or record, or a core function (`=`, `pos?`, `string?`, `str`), including those a core macro of the same name inlines. |
+  | `:var` | Any other Var: a `def` of a value, a multimethod, a type, a core value such as `*print-fn*`. |
+  | `:macro` | A `defmacro` of any namespace, or a core macro or analyzer-lowered core form (`and`, `when`, `defn`, `binding`). |
+  | `:special-form` | `if`, `def`, `do`, `let*`, `loop*`, `letfn*`, `fn*`, `recur`, `quote`, `var`, `throw`, `try`, `catch`, `finally`, `new`, `set!`, `.`, `js*`, `case*`, `deftype*`, `defrecord*`, `ns`, `ns*`, `&`, and constructor sugar `T.`. |
+  | `:local` | A name in `(:locals env)`. |
+  | `:js` | Host interop: a `js/` name (`js/isNaN`, `js/Array.isArray`), a `.method` or `.-field` member. |
+  | `:unresolved` | Anything else, such as an undefined name or an unknown alias. |
+
+  The checks run in the order of the table's rows from special forms down,
+  then a name resolves as analysis resolves it: a qualifier through the
+  caller's aliases (`clojure.core` is `cljs.core`); an unqualified name to
+  the caller's own Var or macro, then its refers, then `cljs.core` unless
+  `:refer-clojure :exclude`d. It reads the declarations of the expansion
+  running on the calling thread, so a pool worker, a REPL or watch session
+  and an artifact installed from the compiler cache answer alike (an
+  artifact keeps which of its Vars are functions). An answer about another
+  namespace's name is an observed dependency on that namespace
+  (`EdgeKinds::OBSERVED`), as reflecting it with `ns-interns` is, so
+  editing it recompiles the caller; the caller's own names and `cljs.core`
+  are covered by its own source and the compiler. A non-symbol is an error,
+  and so is a call outside a macro expansion (code that runs during one,
+  such as a helper it initializes, answers for that expansion's caller).
+  The host object answers `.classify(qualifiedName)` with `"fn-var"`,
+  `"var"`, `"macro"` or `"unresolved"`.
 - **Data readers.** A handler registered with
   `MacroHost::register_compiler_data_reader` calls the same services through
   the host object `js/lightCljsBuild`: `.resource`, `.optionalResource`,
@@ -2658,7 +3402,7 @@ and a new value recompiles what uses it:
 ```
 
 ```sh
-light-cljs --compile --entry app.main --source-root src \
+light-cljs compile --entry app.main --source-paths src \
   --config "app/built-at=\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
 ```
 
@@ -2670,7 +3414,7 @@ only a build that passes the same time can reuse its artifacts.
 
 Syntax-quote `x#`, `#()` parameters, `binding` and destructuring locals and
 `gensym` give fresh names, which a macro may rely on being distinct, never on
-their numbers. In a `--compile --entry` build each namespace, and each unit
+their numbers. In a `compile --entry` build each namespace, and each unit
 it registers, numbers in a scope of its own: a name spells a digest of the
 namespace's name and source, the unit, and a count of the scope's own
 (`x__D_N__auto__`, `G__D_K_N`; docs/compiler-concurrency.md, "Generated
@@ -2833,35 +3577,40 @@ property writes follow JavaScript interop. Parameters and lexical bindings can
 shadow fields. Field reads and writes inside returned functions remain attached
 to the method's actual receiver and observe later mutation.
 
+An immutable collection's `IHash` method can use
+`(caching-hash this hash-unordered-coll _hash)` with a mutable `_hash` field.
+Initialize the field to `nil` to compute the hash on first use. The macro
+stores the result after the hash function returns and returns any cached
+non-nil value, including zero.
+
 As upstream's constructor does, an instance holds each field as an own data
 property under its munged name (a record's `__meta`, `__extmap` and `__hash`
 slots follow), then its two protocol masks. The emitter writes the assignments
 once per type and the positional factory passes its arguments on, so a
-construction munges no name and writes no `WeakMap`: what makes the instance a
-type instance, and a record's type, is a class private field set by
-`TypeBrand` in `src/js_runtime.js`, which copying fields or inheriting the
-prototype cannot forge. The `typeFields` and `recordTypes` stores read it, and
-`maps` and `mapKinds` answer for a record from it until an update gives the
-record entries of its own (light-cljs-258). Below `Advanced` the runtime's
-`makeType` makes the constructor, one function for every type, around the
-emitter's assignments. At `Advanced` the emitter writes each type's
-constructor as a function of its own, `function Type(a0, a1) { this.x = a0;
-this.y = a1; new TypeBrand(this); }`, which `defineType` decorates with the
-methods, and the masks are properties of the type's prototype instead of each
+construction munges no name and writes no `WeakMap`. What makes the instance a
+type instance, a record or a `reify` value is its prototype's keyed kind (64,
+65 and 66, docs/value-layout.md), which `decorateType` in `src/js_runtime.js`
+gives the prototype with a record's type (`recordTypeOf`), as the runtime's own
+classes are told (light-cljs-1037; before, a class private field set by
+`TypeBrand` was, light-cljs-258). The compile-time runtime also stamps each
+instance (`/*@brand*/`), which the compiler form bridge tests before it reads
+the kind. A record is no map to `maps`: its methods answer, and the native
+protocol tests answer it by its kind (`recordCells`). Below `Advanced` the
+runtime's `makeType` makes the constructor, one function for every type,
+around the emitter's assignments. At `Advanced` the emitter writes each
+type's constructor as a function of its own, `function Type(a0, a1) { this.x
+= a0; this.y = a1; }`, which `defineType` decorates with the methods and the
+kind, and the masks are properties of the type's prototype instead of each
 instance (light-cljs-264): V8 then keeps every type's construction
 monomorphic, where the shared constructor's inline caches go megamorphic as a
 program adds types, and a type costs about its own text (benchmarks/compiler.md,
-"Per-type output"). Where the output keeps no runtime unit that reads a brand
-and reads no type other than in a `new`, that constructor writes none
-and the output has no `TypeBrand` (light-cljs-262). Where it reads brands but
-still reads no type other than in a `new`, each type is instead a class whose
-brand is a private field of its own, which its prototype's `ClassBrand`
-checks, cheaper in V8's mid tier and monomorphic per type (light-cljs-346;
-docs/advanced-optimization.md, "Own brands"). An instance takes the brand
-once, so calling a constructor as a plain function on an existing instance
-(`(.call T t 2)`), which upstream and earlier light-cljs allowed, throws a
-`TypeError`; a class constructor throws it before assigning any field, and
-an instance of one moved to another prototype loses its brand. A field named `__proto__` is an own field like any other. A
+"Per-type output"). No constructor writes a brand, so calling one as a plain
+function on an existing instance (`(.call T t 2)`) assigns its fields again,
+as upstream's does (light-cljs-262 to light-cljs-1037 threw a `TypeError`
+there), and calling it on a host object makes no instance: the object keeps
+its own prototype, which holds no kind. Code that reflects over a type's
+prototype (`Object.create(R.prototype)`) can make one, as for the runtime's
+classes (docs/value-layout.md, section 5). A field named `__proto__` is an own field like any other. A
 saved positional `deftype` factory passes all its arguments to the type's
 current definition, and a record factory its declared fields. An instance
 calls through its type's current `IFn` table, so an extension of `IFn`, even
@@ -2931,8 +3680,8 @@ only the methods supplied by its body. `pr-str` prints tagged record data; defau
 `extend-type` and `extend-protocol` extend named types and records, JavaScript
 constructors, built-in collection/named-value types, `nil`, `object`, `boolean`,
 `number`, `string`, `array`, `function`, `symbol`, `bigint`, and `default`.
-Built-in types have distinct public extension prototypes while their immutable
-payloads and private brands remain protected. Extensions affect existing instances.
+Built-in types are classes whose prototypes hold their protocol methods;
+`extend-type` replaces a method in place. Extensions affect existing instances.
 
 `specify!` evaluates its target once and installs instance methods, returning that
 same value. `specify` clones through `ICloneable` before installing methods. The
@@ -3049,11 +3798,20 @@ Sorted collections require an explicit editable protocol extension for transient
 collection's comparator and map/set entry distinction. Empty sorted-map traversals
 are nil; sorted-set protocol traversals retain the upstream lazy-sequence result.
 
-Sorted storage uses private immutable arrays with binary comparator search:
-lookup is O(log n), updates copy O(n) entries, and traversal materialization is
-O(n). This is not a red/black tree. `PersistentTreeMap`, `PersistentTreeSet`, and
-`PersistentTreeMapSeq` retain public type identities and constructor arities;
-opaque upstream node storage is not exposed.
+Sorted maps use persistent red-black trees. Built-in sorted sets use persistent
+B+ trees with up to 32 keys per leaf. Lookup, edits and seeking a range boundary
+take O(log n) time. Walking a range of k elements after the seek takes O(k)
+amortized time. Bulk set construction sorts the input stably and packs the
+first representative of each comparator class into leaves. Use a consistent
+comparator. Its invocation order and call count can differ from repeated
+`conj`.
+
+`PersistentTreeMap`, `PersistentTreeSet` and `PersistentTreeMapSeq` retain their
+public types and constructor arities. A set created with the positional
+constructor keeps the supplied map. Reading `.-tree-map` on a built-in set
+materializes and caches a sorted map of its keys with nil values in O(n)
+time and space. Relevant protocol overrides on that map or its type route
+operations through the map. See [value layout](value-layout.md#sorted-set-storage).
 
 ### Positional factories for implemented core types
 
@@ -3088,21 +3846,31 @@ rules.
 
 Core printing supports `*print-length*`, `*print-level*`, `*print-meta*`,
 `*print-readably*`, configurable output/error sinks and nested capture through
-`with-out-str`. Public `pr-str*`, `StringBufferWriter`, and `->StringBufferWriter`
-execute in applications and macro computations; `pr-str*` calls the printing
-protocol with nil options.
+`with-out-str`. The dynamic Var `*out*` has a `nil` root value in applications
+and macro computations, is rebindable with `binding` and assignable with `set!`,
+and is reachable as `(var *out*)`; core `print`, `println`, `pr`, `prn`, and
+`with-out-str` ignore `*out*` and continue to go through `*print-fn*`, matching
+upstream ClojureScript. Public `pr-str*`, `StringBufferWriter`, and
+`->StringBufferWriter` execute in applications and macro computations;
+`pr-str*` calls the printing protocol with nil options. Custom
+`IPrintWithWriter` implementations can call `(print-map coll print-one writer opts)`
+in either phase. It sends each key and value to `print-one` with the supplied
+writer and options. When `*print-namespace-maps*` is true, it lifts a shared
+namespace from keyword and symbol keys. `print-prefix-map` takes an explicit
+prefix as its first argument and preserves key namespaces. Functions with metadata
+(`MetaFnCell`, `light-cljs-1217`) print via their wrapped function's `#object[...]` form (with `^{...}` when `*print-meta*` is on) instead of an object with 22 arity keys, and because those arity slots live on `MetaFnCell.prototype`, `Object.keys` returns `[]` and `js->clj` returns `{}`.
 
 ## Compiler warnings
 
-Prefix a compiler command with `--warnings` to emit located warnings on stderr,
-for example `light-cljs --warnings --compile source.cljs`. This mode permits
+Pass `--warnings` to `debug compile`, `debug analyze`, `compile`, `release`, or `watch` to emit located warnings on stderr,
+for example `light-cljs debug compile --warnings source.cljs`. This mode permits
 undeclared Vars/namespaces and diagnosed function overloads to proceed through
 analysis; ordinary commands retain their strict unresolved-symbol and
 invalid-overload errors. `--checked-arrays-warn` also enables receiver/index
 diagnostics and runtime validation for direct `aget` and `aset` calls. Invalid
 runtime accesses report through `*print-err-fn*` and continue.
 `--checked-arrays-error` throws instead. These flags work with namespace
-compilation through `--entry` and `--source-root`.
+compilation through `--entry` and `--source-paths`.
 
 Embedding callers can use `analyzer::analyze_with_warnings`,
 `analyzer::analyze_with_macro_warnings`, or
@@ -3110,14 +3878,32 @@ Embedding callers can use `analyzer::analyze_with_warnings`,
 and a mutable `Vec<analyzer::AnalysisWarning>`. `checked_arrays: true` retains
 static operand diagnostics; `array_checks: analyzer::CheckedArrays::Warn` or
 `Error` additionally selects runtime validation. Each diagnostic contains a kind,
-message, source index, and byte span. Diagnostics already collected remain
+message, source index, byte span, and (when known) its originating file path
+(`file`) and 1-based `(line, byte_column)` (`line_column`). The CLI prints each
+warning as `WARNING: <file>:<line>:<column>: <message> [<kind>] (bytes <start>..<end>)`
+(prefixed with `[:ID] ` for named watched builds). Namespace builds (`compile`,
+`release`, `watch`) print each file's absolute canonical path while direct
+single-file invocations (`light-cljs --warnings FILE`, `debug analyze`/`compile FILE`)
+print the path as typed (or `<stdin>.cljc`/`<text>.cljc` for stdin and `-e`),
+and columns are 1-based byte columns, the same as error positions. Diagnostics already collected remain
 available when a later error stops compilation. Warning collection includes
-undeclared Vars, private Var access (Var literals bypass that warning),
-JavaScript local shadowing, declared/defined argument lists, function and record
+undeclared Vars and namespaces (`exists?` and `resolve` suppress `undeclared-ns`
+and `undeclared-var` as quiet binding probes, matching upstream; under
+`--warnings`, `exists?` still falls back to host globals for unloaded namespaces
+whereas `resolve` does not), private Var access (Var literals, `exists?`, and
+`resolve` bypass that warning),
+JavaScript local shadowing (including in `exists?` and `resolve`), declared/defined argument lists, function and record
 arities, non-dynamic earmuffed names, arithmetic operand types, checked array
-access, single-segment namespaces, the reserved `js` namespace alias, and
+access, single-segment namespaces, the reserved `js` namespace alias,
+`extend-type`, `extend-protocol` and `specify!` methods named again under their
+protocol (`extend-type-invalid-method-shape`, upstream's: a method's arities go
+in one form, `(m ([x] ...) ([x y] ...))`, and in forms of their own a host
+type's table keeps the last one, as upstream's does), and
 JavaScript package libspecs that bind nothing (`package-require-no-effect`, also
-collected without `warning_mode`). Type
+collected without `warning_mode`), and unreachable `:lcljs` reader-conditional
+branches written after an earlier selected branch (`:lcljs`, `:cljs` or
+`:default`) in the same `.lcljs`/`.cljc` conditional
+(`unreachable-reader-branch`). Type
 diagnostics use bounded inference over analyzed expressions.
 
 The public `*unchecked-arrays*` Var has a false runtime root. In compiled files,
@@ -3142,7 +3928,7 @@ node tests/support/js_core_helpers.test.js
 
 Compiler execution tests run emitted JavaScript in Node.js; it must be on `PATH`,
 or `NODE` must name its executable. Evaluator tests (`--test evaluation`) need
-only Rust, since they run QuickJS in-process. README "Testing" lists the test
+only Rust and the embedded V8 engine. README "Testing" lists the test
 binaries and how to run one suite or test.
 
 `tests/fixtures/execution.tsv` contains shared tiny programs and their expected

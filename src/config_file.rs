@@ -35,6 +35,7 @@ use crate::parser::{
     CollectionKind, LineIndex, Node, NodeId, NodeKind, NumberKind, Parser, PrefixKind,
     SymbolicValue,
 };
+use crate::source_deps::DepsConfig;
 
 /// The configuration file's name, after the tool, as `shadow-cljs.edn` is.
 pub const FILE_NAME: &str = "light-cljs.edn";
@@ -98,6 +99,9 @@ impl BuildMode {
 pub enum Setting {
     /// `:source-paths`, top level.
     SourcePaths,
+    /// `:deps`, top level or per-build: opt in to `deps.edn` source dependency
+    /// resolution (`true`, `false`, or `{:aliases [:dev ...]}`).
+    Deps,
     /// `:cache-root`, top level.
     CacheRoot,
     /// `:cache-blockers`, top level.
@@ -133,40 +137,44 @@ pub enum Setting {
     Optimizations,
     /// `:compiler-options :pseudo-names`.
     PseudoNames,
+    /// `:compiler-options :runtime-key`, release only.
+    RuntimeKey,
     /// `:compiler-options :elide-asserts`.
     ElideAsserts,
+    /// `:compiler-options :load-tests`: whether `cljs.test/deftest` defines
+    /// its test, as upstream's `:load-tests` (false in release).
+    LoadTests,
     /// `:compiler-options :checked-arrays`.
     CheckedArrays,
     /// `:compiler-options :cljs-warnings`.
     CljsWarnings,
     /// `:compiler-options :closure-defines`, under the build's own.
     CompilerClosureDefines,
-    /// `:compiler-options :macro-expansions`.
-    MacroExpansions,
-    /// `:compiler-options :macro-nodes`.
-    MacroNodes,
-    /// `:compiler-options :macro-timeout-ms`.
-    MacroTimeoutMs,
     /// `:compiler-options :macro-memory-limit`.
     MacroMemoryLimit,
-    /// `:compiler-options :macro-poll-budget`.
-    MacroPollBudget,
-    /// `:compiler-options :macro-core`, the Pants build's cljs.core.
-    MacroCore,
     /// `:build-options :cache-level`.
     CacheLevel,
     /// `:build-options :cache-blockers`.
     BuildCacheBlockers,
     /// `:devtools :reload-strategy`.
     ReloadStrategy,
+    /// A test build's `:ns-regexp`: the JavaScript regular expression that
+    /// selects its test namespaces, `-test$` by default.
+    NsRegexp,
+    /// A `:node-test` build's `:autorun`: run the tests in Node after each
+    /// build.
+    Autorun,
+    /// Select the external browser bundler.
+    Bundler,
 }
 
 impl Setting {
     pub const COUNT: usize = Self::ALL.len();
 
     /// Every setting, in discriminant order.
-    pub const ALL: [Setting; 31] = [
+    pub const ALL: [Setting; 32] = [
         Self::SourcePaths,
+        Self::Deps,
         Self::CacheRoot,
         Self::CacheBlockers,
         Self::CompileThreads,
@@ -184,19 +192,19 @@ impl Setting {
         Self::ClosureDefines,
         Self::Optimizations,
         Self::PseudoNames,
+        Self::RuntimeKey,
         Self::ElideAsserts,
+        Self::LoadTests,
         Self::CheckedArrays,
         Self::CljsWarnings,
         Self::CompilerClosureDefines,
-        Self::MacroExpansions,
-        Self::MacroNodes,
-        Self::MacroTimeoutMs,
         Self::MacroMemoryLimit,
-        Self::MacroPollBudget,
-        Self::MacroCore,
         Self::CacheLevel,
         Self::BuildCacheBlockers,
         Self::ReloadStrategy,
+        Self::NsRegexp,
+        Self::Autorun,
+        Self::Bundler,
     ];
 
     /// The slot index.
@@ -208,6 +216,7 @@ impl Setting {
     pub fn key(self) -> &'static str {
         match self {
             Self::SourcePaths => "source-paths",
+            Self::Deps => "deps",
             Self::CacheRoot => "cache-root",
             Self::CacheBlockers | Self::BuildCacheBlockers => "cache-blockers",
             Self::CompileThreads => "compile-threads",
@@ -225,17 +234,17 @@ impl Setting {
             Self::ClosureDefines | Self::CompilerClosureDefines => "closure-defines",
             Self::Optimizations => "optimizations",
             Self::PseudoNames => "pseudo-names",
+            Self::RuntimeKey => "runtime-key",
             Self::ElideAsserts => "elide-asserts",
+            Self::LoadTests => "load-tests",
             Self::CheckedArrays => "checked-arrays",
             Self::CljsWarnings => "cljs-warnings",
-            Self::MacroExpansions => "macro-expansions",
-            Self::MacroNodes => "macro-nodes",
-            Self::MacroTimeoutMs => "macro-timeout-ms",
             Self::MacroMemoryLimit => "macro-memory-limit",
-            Self::MacroPollBudget => "macro-poll-budget",
-            Self::MacroCore => "macro-core",
             Self::CacheLevel => "cache-level",
             Self::ReloadStrategy => "reload-strategy",
+            Self::NsRegexp => "ns-regexp",
+            Self::Autorun => "autorun",
+            Self::Bundler => "bundler",
         }
     }
 }
@@ -565,19 +574,44 @@ impl BuildDefinition {
         self.layer(mode).get(setting).map(|entry| &entry.value)
     }
 
+    /// Whether the build's `:target` in `mode`, its mode map's or its own,
+    /// is a test target, `:node-test` or `:browser-test`, whose entry is a
+    /// generated runner instead of `:modules`.
+    pub fn test_target(&self, mode: BuildMode) -> bool {
+        self.setting(Some(mode), Setting::Target)
+            .or_else(|| self.setting(None, Setting::Target))
+            .and_then(Value::as_keyword)
+            .is_some_and(|target| target == "node-test" || target == "browser-test")
+    }
+
     /// The module id and entry namespace a layer's `:modules` names.
     pub fn entry(&self, mode: Option<BuildMode>) -> Option<(&str, &str)> {
         let ValueKind::Map(modules) = &self.setting(mode, Setting::Modules)?.kind else {
             return None;
         };
         let (id, module) = modules.first()?;
-        let ValueKind::Vector(entries) = &module.get("entries")?.kind else {
-            return None;
+        let ns = if let Some(Value {
+            kind: ValueKind::Vector(entries),
+            ..
+        }) = module.get("entries")
+        {
+            let ValueKind::Symbol(ns) = &entries.first()?.kind else {
+                return None;
+            };
+            ns.as_str()
+        } else {
+            let var = module.get("init-fn").or_else(|| {
+                let ValueKind::Map(exports) = &module.get("exports")?.kind else {
+                    return None;
+                };
+                Some(&exports.first()?.1)
+            })?;
+            let ValueKind::Symbol(sym) = &var.kind else {
+                return None;
+            };
+            sym.split_once('/')?.0
         };
-        match (&id.kind, &entries.first()?.kind) {
-            (ValueKind::Keyword(id), ValueKind::Symbol(namespace)) => Some((id, namespace)),
-            _ => None,
-        }
+        Some((id.as_keyword()?, ns))
     }
 }
 
@@ -718,6 +752,18 @@ impl ConfigFile {
             top: merged.top,
             builds: merged.builds,
         })
+    }
+
+    /// Top-level `:deps` configuration (`enabled` and explicitly selected
+    /// `:aliases`, in deterministic order).
+    pub fn deps_config(&self) -> DepsConfig {
+        deps_config_from_value(self.setting(Setting::Deps))
+    }
+
+    /// Whether top-level `:deps` is enabled (`:deps true` or `:deps {...}`)
+    /// in the configuration.
+    pub fn deps_enabled(&self) -> bool {
+        self.deps_config().enabled
     }
 
     /// `LIGHT_CLJS`'s text, when it was merged over the file.
@@ -1047,6 +1093,12 @@ impl Reader<'_> {
                     format!("the configuration file is EDN, which has no {name} form"),
                 ));
             }
+            NodeKind::ReadEval { .. } => {
+                return Err(at(
+                    &span,
+                    "#=: the configuration file is EDN, which has no reader evaluation".into(),
+                ));
+            }
             NodeKind::Discard { .. } | NodeKind::Argument { .. } => {
                 ValueKind::Other(spelled.to_owned())
             }
@@ -1320,6 +1372,7 @@ fn single_node(text: &str) -> Option<NodeKind> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MapKind {
     Top,
+    Deps,
     Http,
     FsWatch,
     Nrepl,
@@ -1351,11 +1404,13 @@ const TOP: Table = &[
     ("cache-retention", Key::Setting(Setting::CacheRetention)),
     ("cache-root", Key::Setting(Setting::CacheRoot)),
     ("compile-threads", Key::Setting(Setting::CompileThreads)),
+    ("deps", Key::Setting(Setting::Deps)),
     ("fs-watch", Key::Map(MapKind::FsWatch)),
     ("http", Key::Map(MapKind::Http)),
     ("nrepl", Key::Setting(Setting::Nrepl)),
     ("source-paths", Key::Setting(Setting::SourcePaths)),
 ];
+const DEPS: Table = &[("aliases", Key::Field)];
 const HTTP: Table = &[
     ("host", Key::Setting(Setting::HttpHost)),
     ("port", Key::Setting(Setting::HttpPort)),
@@ -1367,13 +1422,17 @@ const FS_WATCH: Table = &[
 ];
 const NREPL: Table = &[("port", Key::Field)];
 const BUILD: Table = &[
+    ("autorun", Key::Setting(Setting::Autorun)),
     ("build-options", Key::Map(MapKind::BuildOptions)),
+    ("bundler", Key::Setting(Setting::Bundler)),
     ("closure-defines", Key::Setting(Setting::ClosureDefines)),
     ("compiler-options", Key::Map(MapKind::CompilerOptions)),
     ("config", Key::Setting(Setting::Config)),
+    ("deps", Key::Setting(Setting::Deps)),
     ("dev", Key::Mode(BuildMode::Dev)),
     ("devtools", Key::Map(MapKind::Devtools)),
     ("modules", Key::Setting(Setting::Modules)),
+    ("ns-regexp", Key::Setting(Setting::NsRegexp)),
     ("output-dir", Key::Setting(Setting::OutputDir)),
     ("release", Key::Mode(BuildMode::Release)),
     ("target", Key::Setting(Setting::Target)),
@@ -1386,29 +1445,31 @@ const COMPILER_OPTIONS: Table = &[
         Key::Setting(Setting::CompilerClosureDefines),
     ),
     ("elide-asserts", Key::Setting(Setting::ElideAsserts)),
-    ("macro-core", Key::Setting(Setting::MacroCore)),
-    ("macro-expansions", Key::Setting(Setting::MacroExpansions)),
+    ("load-tests", Key::Setting(Setting::LoadTests)),
     (
         "macro-memory-limit",
         Key::Setting(Setting::MacroMemoryLimit),
     ),
-    ("macro-nodes", Key::Setting(Setting::MacroNodes)),
-    ("macro-poll-budget", Key::Setting(Setting::MacroPollBudget)),
-    ("macro-timeout-ms", Key::Setting(Setting::MacroTimeoutMs)),
     ("optimizations", Key::Setting(Setting::Optimizations)),
     ("pseudo-names", Key::Setting(Setting::PseudoNames)),
+    ("runtime-key", Key::Setting(Setting::RuntimeKey)),
 ];
 const BUILD_OPTIONS: Table = &[
     ("cache-blockers", Key::Setting(Setting::BuildCacheBlockers)),
     ("cache-level", Key::Setting(Setting::CacheLevel)),
 ];
 const DEVTOOLS: Table = &[("reload-strategy", Key::Setting(Setting::ReloadStrategy))];
-const MODULE: Table = &[("entries", Key::Field)];
+const MODULE: Table = &[
+    ("entries", Key::Field),
+    ("exports", Key::Field),
+    ("init-fn", Key::Field),
+];
 
 impl MapKind {
     fn table(self) -> Table {
         match self {
             Self::Top => TOP,
+            Self::Deps => DEPS,
             Self::Http => HTTP,
             Self::FsWatch => FS_WATCH,
             Self::Nrepl => NREPL,
@@ -1432,6 +1493,7 @@ impl MapKind {
     fn key(self) -> &'static str {
         match self {
             Self::Top | Self::Build => "",
+            Self::Deps => "deps",
             Self::Http => "http",
             Self::FsWatch => "fs-watch",
             Self::Nrepl => "nrepl",
@@ -1445,6 +1507,8 @@ impl MapKind {
 
 /// Shadow-cljs keys with no light-cljs equivalent, sorted, with the reason
 /// and what to use instead ("Deviations from shadow-cljs").
+/// Why a macro limit light-cljs once had is not a key.
+const REMOVED_MACRO_LIMIT: &str = "this limit was removed, so remove the key: a build has no deadline and no cap on macro expansions or the forms they generate, only :macro-memory-limit";
 const NO_EQUIVALENT: &[(&str, &str)] = &[
     (
         "after-load",
@@ -1470,8 +1534,9 @@ const NO_EQUIVALENT: &[(&str, &str)] = &[
     ),
     (
         "dependencies",
-        "light-cljs resolves no dependencies; put library sources in :source-paths, and let \
-         the host or a bundler supply JavaScript packages",
+        "light-cljs uses deps.edn with :deps true instead of Leiningen :dependencies; put \
+         library sources in deps.edn or :source-paths, and let the host or a bundler supply \
+         JavaScript packages",
     ),
     (
         "depends-on",
@@ -1479,17 +1544,8 @@ const NO_EQUIVALENT: &[(&str, &str)] = &[
          (docs/code-splitting.md), and named chunks arrive with its Phase 4",
     ),
     (
-        "deps",
-        "light-cljs reads no deps.edn and resolves no dependencies; put library sources in \
-         :source-paths, and let the host or a bundler supply JavaScript packages",
-    ),
-    (
         "dev-http",
         "the :http dev server serves each build's :output-dir; use :http {:port N}",
-    ),
-    (
-        "exports",
-        "the startup chunk's default export is the entry's value; there are no named exports",
     ),
     (
         "externs",
@@ -1504,15 +1560,14 @@ const NO_EQUIVALENT: &[(&str, &str)] = &[
         "light-cljs runs no Closure Compiler, so there are no externs to infer",
     ),
     (
-        "init-fn",
-        "the entry's value is the startup chunk's default export, and the entry namespace \
-         runs when it loads; call the function from there",
-    ),
-    (
         "js-options",
         "light-cljs resolves no JavaScript packages; let the host or a bundler supply them",
     ),
     ("jvm-opts", "light-cljs runs no JVM"),
+    ("macro-expansions", REMOVED_MACRO_LIMIT),
+    ("macro-nodes", REMOVED_MACRO_LIMIT),
+    ("macro-poll-budget", REMOVED_MACRO_LIMIT),
+    ("macro-timeout-ms", REMOVED_MACRO_LIMIT),
     (
         "output-feature-set",
         "light-cljs writes one kind of output, ES modules, so there is no feature set to choose",
@@ -1592,6 +1647,13 @@ impl Place {
     fn in_phrase(&self) -> String {
         match self.map {
             MapKind::Top => "at the top level".into(),
+            MapKind::Deps => {
+                if self.build.is_some() || self.merge {
+                    format!("in :deps of {}", self.build_phrase())
+                } else {
+                    "in :deps".into()
+                }
+            }
             MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
                 format!("in :{}", self.map.key())
             }
@@ -1609,6 +1671,13 @@ impl Place {
     fn owner_phrase(&self) -> String {
         match self.map {
             MapKind::Top => String::new(),
+            MapKind::Deps => {
+                if self.build.is_some() || self.merge {
+                    format!(" of :deps of {}", self.build_phrase())
+                } else {
+                    " of :deps".into()
+                }
+            }
             MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
                 format!(" of :{}", self.map.key())
             }
@@ -1657,6 +1726,7 @@ fn unknown_key(name: &str, place: &Place) -> String {
     let order: &[MapKind] = if in_build {
         &[
             MapKind::Build,
+            MapKind::Deps,
             MapKind::CompilerOptions,
             MapKind::BuildOptions,
             MapKind::Devtools,
@@ -1668,6 +1738,7 @@ fn unknown_key(name: &str, place: &Place) -> String {
     } else {
         &[
             MapKind::Top,
+            MapKind::Deps,
             MapKind::Http,
             MapKind::FsWatch,
             MapKind::Build,
@@ -1684,7 +1755,7 @@ fn unknown_key(name: &str, place: &Place) -> String {
         let belongs = match home {
             MapKind::Top => "is a top-level key".to_owned(),
             MapKind::Build => "is a build key".to_owned(),
-            MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
+            MapKind::Deps | MapKind::Http | MapKind::FsWatch | MapKind::Nrepl => {
                 format!("belongs under :{}", home.key())
             }
             MapKind::Module => "belongs in a module under :modules".to_owned(),
@@ -2119,18 +2190,23 @@ impl Validator {
             Setting::CompileThreads
             | Setting::CacheRetention
             | Setting::FsWatchLoopWait
-            | Setting::MacroExpansions
-            | Setting::MacroNodes
-            | Setting::MacroTimeoutMs
-            | Setting::MacroMemoryLimit
-            | Setting::MacroPollBudget => {
+            | Setting::MacroMemoryLimit => {
                 expect(positive_integer(value).is_some(), "a positive integer")
             }
             Setting::HttpPort => expect(port(value).is_some(), "a port number, 0 to 65535"),
             Setting::HttpHost => expect(nonempty_string(value), "a host name string"),
+            Setting::RuntimeKey => expect(nonempty_string(value), "a nonempty string"),
+            Setting::NsRegexp => expect(
+                nonempty_string(value),
+                "a JavaScript regular expression string, such as \"-test$\"",
+            ),
+            Setting::Bundler => expect(keyword_in(&["esbuild"]), ":esbuild"),
+            Setting::Deps => self.deps(value, place),
             Setting::HttpStrict
             | Setting::PseudoNames
             | Setting::ElideAsserts
+            | Setting::LoadTests
+            | Setting::Autorun
             | Setting::CljsWarnings => {
                 expect(matches!(value.kind, ValueKind::Boolean(_)), "true or false")
             }
@@ -2140,14 +2216,14 @@ impl Validator {
                 ":polling, the one watcher light-cljs has",
             ),
             Setting::Target => {
-                if keyword_in(&["esm"]) {
+                if keyword_in(&["esm", "node-test", "browser-test"]) {
                     return Ok(());
                 }
                 Err(place.error(
                     &value.span,
                     format!(
-                        ":target{} must be :esm: light-cljs writes ES modules, which run in \
-                         browsers, Node and bundlers",
+                        ":target{} must be :esm, :node-test or :browser-test: light-cljs \
+                         writes ES modules, which run in browsers, Node and bundlers",
                         place.owner_phrase()
                     ),
                 ))
@@ -2161,11 +2237,6 @@ impl Validator {
             Setting::CheckedArrays => {
                 expect(keyword_in(&["warn", "error"]), ":warn or :error")?;
                 self.release_only(name, "checks no array accesses", key, place)
-            }
-            Setting::MacroCore => {
-                expect(keyword_in(&["port", "real"]), ":port or :real")?;
-                crate::evaluator::MacroCore::check_available(":macro-core")
-                    .map_err(|message| place.error(&value.span, message))
             }
             Setting::Optimizations => expect(
                 keyword_in(&["none", "prepare", "advanced"]),
@@ -2211,6 +2282,53 @@ impl Validator {
                 ),
             )
         })
+    }
+
+    fn deps(&self, value: &Value, place: &Place) -> Result<(), Located> {
+        match &value.kind {
+            ValueKind::Boolean(_) => Ok(()),
+            ValueKind::Map(_) => {
+                let inner = place.within(MapKind::Deps);
+                for (_, name, _, field_value) in self.entries(value, &inner)? {
+                    if field_value.is_unset_environment() {
+                        continue;
+                    }
+                    match name {
+                        "aliases" => match &field_value.kind {
+                            ValueKind::Vector(items) => {
+                                for item in items {
+                                    if !item.is_unset_environment() && item.as_keyword().is_none() {
+                                        return Err(inner.error(
+                                            &item.span,
+                                            format!(
+                                                "each of :aliases{} must be an alias keyword, \
+                                                 such as :dev, got {}",
+                                                inner.owner_phrase(),
+                                                item.to_edn()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(inner.bad_value(
+                                    name,
+                                    field_value,
+                                    "a vector of alias keywords, such as [:dev]",
+                                ));
+                            }
+                        },
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(place.bad_value(
+                "deps",
+                value,
+                "true, false or a map such as {:aliases [:dev]}",
+            )),
+        }
     }
 
     fn nrepl(&self, value: &Value, place: &Place) -> Result<(), Located> {
@@ -2275,41 +2393,71 @@ impl Validator {
                 ),
             ));
         }
-        let mut entries_value = None;
-        for (_, _, _, value) in self.entries(module, &inner)? {
-            entries_value = Some(value);
-        }
-        let Some(entries) = entries_value else {
+        let fields = self.entries(module, &inner)?;
+        if fields.is_empty() {
             return Err(place.error(
                 &module.span,
-                format!(
-                    "module :{id_name} of {build} has no :entries; give its namespace, such as \
-                     {{:entries [app.main]}}"
-                ),
+                format!("module :{id_name} of {build} has no :entries, :init-fn or :exports"),
             ));
-        };
-        let expected = "a vector of one namespace symbol, such as [app.main]";
-        if entries.is_unset_environment() {
-            return Ok(());
         }
-        let ValueKind::Vector(namespaces) = &entries.kind else {
-            return Err(inner.bad_value("entries", entries, expected));
-        };
-        match &namespaces[..] {
-            [] => Err(inner.bad_value("entries", entries, expected)),
-            [namespace] if namespace.is_unset_environment() || namespace_symbol(namespace) => {
-                Ok(())
+        let qualified = |v: &Value| matches!(&v.kind, ValueKind::Symbol(name) if crate::module::qualified(name));
+        for (_, key, _, value) in fields {
+            if value.is_unset_environment() {
+                continue;
             }
-            [namespace] => Err(inner.bad_value("entries", namespace, "a namespace symbol")),
-            [_, second, ..] => Err(place.error(
-                &second.span,
-                format!(
-                    "module :{id_name} of {build} has {} entries; give one namespace: \
-                     {CODE_SPLITTING}",
-                    count_word(namespaces.len())
-                ),
-            )),
+            match (key, &value.kind) {
+                ("entries", ValueKind::Vector(names)) if !names.is_empty() => {
+                    for name in names {
+                        if !namespace_symbol(name) && !name.is_unset_environment() {
+                            return Err(inner.bad_value(key, name, "a namespace symbol"));
+                        }
+                    }
+                }
+                ("entries", _) => {
+                    return Err(inner.bad_value(
+                        key,
+                        value,
+                        "a nonempty vector of namespace symbols, such as [app.main]",
+                    ));
+                }
+                ("init-fn", _) if qualified(value) => (),
+                ("init-fn", _) => {
+                    return Err(inner.bad_value(
+                        key,
+                        value,
+                        "a qualified symbol, such as app.main/init",
+                    ));
+                }
+                ("exports", ValueKind::Map(exports)) if !exports.is_empty() => {
+                    let mut seen = HashSet::new();
+                    for (name, var) in exports {
+                        match &name.kind {
+                            ValueKind::Symbol(n) | ValueKind::Keyword(n)
+                                if crate::module::export_name(n) && seen.insert(n) => {}
+                            _ => {
+                                return Err(inner.bad_value(
+                                    key,
+                                    name,
+                                    "a distinct JavaScript export name",
+                                ));
+                            }
+                        }
+                        if !qualified(var) && !var.is_unset_environment() {
+                            return Err(inner.bad_value(key, var, "a qualified symbol"));
+                        }
+                    }
+                }
+                ("exports", _) => {
+                    return Err(inner.bad_value(
+                        key,
+                        value,
+                        "a nonempty map such as {default app.main/start}",
+                    ));
+                }
+                _ => unreachable!(),
+            }
         }
+        Ok(())
     }
 
     /// `:config` follows `--config`: each value's EDN text is handed to
@@ -2400,11 +2548,63 @@ fn no_builds(span: &Range<usize>) -> Located {
     )
 }
 
+fn deps_config_from_value(value: Option<&Value>) -> DepsConfig {
+    let Some(value) = value else {
+        return DepsConfig::disabled();
+    };
+    match &value.kind {
+        ValueKind::Boolean(true) => DepsConfig::enabled(),
+        ValueKind::Map(_) => {
+            let mut aliases = Vec::new();
+            if let Some(Value {
+                kind: ValueKind::Vector(items),
+                ..
+            }) = value.get("aliases")
+            {
+                for item in items {
+                    if let Some(name) = item.as_keyword()
+                        && !aliases.iter().any(|existing| existing == name)
+                    {
+                        aliases.push(name.to_owned());
+                    }
+                }
+            }
+            DepsConfig::with_aliases(aliases)
+        }
+        _ => DepsConfig::disabled(),
+    }
+}
+
+fn value_enables_deps(value: &Value) -> bool {
+    matches!(value.kind, ValueKind::Boolean(true) | ValueKind::Map(_))
+}
+
+fn build_enables_deps_in_mode(build: &BuildDefinition, mode: BuildMode) -> bool {
+    match build.setting(Some(mode), Setting::Deps) {
+        Some(value) if !matches!(value.kind, ValueKind::Nil) => value_enables_deps(value),
+        _ => build
+            .setting(None, Setting::Deps)
+            .is_some_and(value_enables_deps),
+    }
+}
+
 /// What a whole configuration must hold, which an overlay may leave to the
 /// text under or over it: `:source-paths` and a build. `span` is the file's
 /// map.
 fn complete(document: &Document, span: &Range<usize>) -> Result<(), Located> {
-    if document.top.get(Setting::SourcePaths).is_none() {
+    let top_deps_enabled = document
+        .top
+        .get(Setting::Deps)
+        .is_some_and(|entry| value_enables_deps(&entry.value));
+    let all_builds_enable_deps = !document.builds.is_empty()
+        && document.builds.iter().all(|build| {
+            build_enables_deps_in_mode(build, BuildMode::Dev)
+                && build_enables_deps_in_mode(build, BuildMode::Release)
+        });
+    if document.top.get(Setting::SourcePaths).is_none()
+        && !top_deps_enabled
+        && !all_builds_enable_deps
+    {
         return Err(at(
             span,
             "the configuration file has no :source-paths, the directories its builds \
@@ -2441,6 +2641,8 @@ fn required(build: &BuildDefinition) -> Result<(), Located> {
                 build.layers[0].get(setting).is_none()
                     && build.layers[mode.layer()].get(setting).is_none()
             })
+            // A test target's entry is its generated runner.
+            .filter(|mode| setting != Setting::Modules || !build.test_target(*mode))
             .collect();
         let key = setting.key();
         match missing[..] {
@@ -2777,6 +2979,12 @@ impl BuildSettings {
         self.slot(setting).map(|slot| &slot.origin)
     }
 
+    /// Merged `:deps` configuration for this build and mode (`enabled` and
+    /// explicitly selected `:aliases`, in deterministic order).
+    pub fn deps_config(&self) -> DepsConfig {
+        deps_config_from_value(self.get(Setting::Deps))
+    }
+
     /// The settings whose values differ from `other`'s, slot by slot in
     /// [`Setting`] order, by value alone: origins, spans, layout, comments
     /// and environment variables are left out, and values compare by their
@@ -2927,7 +3135,10 @@ impl BuildSettings {
     fn over(&self, setting: Setting, lower: &SettingValue) -> String {
         if lower.origin.source == ConfigSource::Default {
             let mode = match setting {
-                Setting::Optimizations | Setting::CljsWarnings => {
+                Setting::Optimizations
+                | Setting::ElideAsserts
+                | Setting::LoadTests
+                | Setting::CljsWarnings => {
                     format!("{} ", self.mode.name())
                 }
                 _ => String::new(),
@@ -3012,11 +3223,11 @@ fn combine(lower: Option<Slot>, upper: Option<Slot>) -> Option<Slot> {
 }
 
 /// Layer 1, the built-in defaults: today's flag defaults, with release's
-/// `:optimizations :advanced` and the watch's `:http`, `:fs-watch` and cache
+/// `:optimizations :advanced`, `:elide-asserts true` and `:load-tests false`
+/// (as shadow-cljs's release mode) and the watch's `:http`, `:fs-watch` and cache
 /// root ("Schema"). Dev builds run at none semantics and with ClojureScript's
 /// warnings, so dev's `:optimizations` is `:none` and `:cljs-warnings` true.
 fn defaults(mode: BuildMode) -> Slots {
-    let limits = crate::MacroLimits::default();
     let evaluator = crate::evaluator::EvaluatorOptions::default();
     let cache_root = Path::new(crate::compile_cache::DEFAULT_DIR)
         .parent()
@@ -3029,6 +3240,7 @@ fn defaults(mode: BuildMode) -> Slots {
     let keyword = |name: &str| ValueKind::Keyword(name.to_owned());
     let release = mode == BuildMode::Release;
     let values = [
+        (Setting::Deps, ValueKind::Boolean(false)),
         (Setting::CacheRoot, ValueKind::String(cache_root.to_owned())),
         (Setting::CacheBlockers, ValueKind::Set(Vec::new())),
         (Setting::CompileThreads, integer(1)),
@@ -3044,23 +3256,13 @@ fn defaults(mode: BuildMode) -> Slots {
             keyword(if release { "advanced" } else { "none" }),
         ),
         (Setting::PseudoNames, ValueKind::Boolean(false)),
-        (Setting::ElideAsserts, ValueKind::Boolean(false)),
+        (Setting::ElideAsserts, ValueKind::Boolean(release)),
+        (Setting::LoadTests, ValueKind::Boolean(!release)),
         (Setting::CljsWarnings, ValueKind::Boolean(!release)),
-        (Setting::MacroExpansions, integer(limits.expansions as u128)),
-        (Setting::MacroNodes, integer(limits.generated_nodes as u128)),
-        (
-            Setting::MacroTimeoutMs,
-            integer(evaluator.timeout.as_millis()),
-        ),
         (
             Setting::MacroMemoryLimit,
             integer(evaluator.memory_limit as u128),
         ),
-        (
-            Setting::MacroPollBudget,
-            integer(u128::from(evaluator.poll_budget)),
-        ),
-        (Setting::MacroCore, keyword(evaluator.macro_core.name())),
         (Setting::CacheLevel, keyword("all")),
         (Setting::BuildCacheBlockers, ValueKind::Set(Vec::new())),
     ];
@@ -3168,6 +3370,17 @@ impl ConfigFile {
         let compiler = slots[Setting::CompilerClosureDefines.index()].take();
         let own = slots[Setting::ClosureDefines.index()].take();
         slots[Setting::ClosureDefines.index()] = combine(compiler, own);
+        // A test build loads its tests in release too, as its whole point.
+        let test_target = slots[Setting::Target.index()]
+            .as_ref()
+            .and_then(|slot| slot.value.as_keyword())
+            .is_some_and(|target| target == "node-test" || target == "browser-test");
+        if let Some(slot) = &mut slots[Setting::LoadTests.index()]
+            && test_target
+            && slot.value.source == ConfigSource::Default
+        {
+            slot.value = Value::default_of(ValueKind::Boolean(true));
+        }
         let top_blockers = slots[Setting::CacheBlockers.index()].clone();
         let own = slots[Setting::BuildCacheBlockers.index()].take();
         slots[Setting::BuildCacheBlockers.index()] = combine(top_blockers, own);
@@ -3320,7 +3533,7 @@ fn ordered<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-/// Merged `:modules` with a second module or a second `:entries` namespace.
+/// Reject multiple modules after merging. A module can have multiple roots.
 fn check_modules(modules: Option<&Value>, build: &str, mode: BuildMode) -> Result<(), Located> {
     let Some(Value {
         kind: ValueKind::Map(modules),
@@ -3337,31 +3550,6 @@ fn check_modules(modules: Option<&Value>, build: &str, mode: BuildMode) -> Resul
                 format!(
                     "{phrase} has {} modules; {CODE_SPLITTING}",
                     count_word(modules.len())
-                ),
-            ),
-            build,
-            mode,
-        ));
-    }
-    let Some((id, module)) = modules.first() else {
-        return Ok(());
-    };
-    // An unset variable's nil is no namespace: check_unset reports it.
-    let entries: Vec<&Value> = match module.get("entries").map(|entries| &entries.kind) {
-        Some(ValueKind::Vector(entries)) => entries
-            .iter()
-            .filter(|entry| !entry.is_unset_environment())
-            .collect(),
-        _ => Vec::new(),
-    };
-    if let [_, second, ..] = &entries[..] {
-        return Err(scoped(
-            at_value(
-                second,
-                format!(
-                    "module {} of {phrase} has {} entries; give one namespace: {CODE_SPLITTING}",
-                    id.to_edn(),
-                    count_word(entries.len())
                 ),
             ),
             build,
@@ -3430,6 +3618,20 @@ fn check_unset(slots: &mut Slots, build: &str, mode: BuildMode) -> Result<(), Lo
                     if module.is_unset_environment() {
                         return Err(unset(module, format!("module {id}")));
                     }
+                    for key in ["init-fn", "exports"] {
+                        if let Some(field) = module.get(key) {
+                            if field.is_unset_environment() {
+                                return Err(unset(field, format!(":{key} of module {id}")));
+                            }
+                            if let ValueKind::Map(exports) = &field.kind {
+                                for (_, v) in exports {
+                                    if v.is_unset_environment() {
+                                        return Err(unset(v, format!("an export of module {id}")));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let Some(entries) = module.get("entries") else {
                         continue;
                     };
@@ -3447,6 +3649,18 @@ fn check_unset(slots: &mut Slots, build: &str, mode: BuildMode) -> Result<(), Lo
                 for (key, define) in defines {
                     if define.is_unset_environment() {
                         return Err(unset(define, format!(":closure-defines {}", key.to_edn())));
+                    }
+                }
+            }
+            (Setting::Deps, ValueKind::Map(_)) => {
+                if let Some(aliases) = value.get("aliases") {
+                    if aliases.is_unset_environment() {
+                        return Err(unset(aliases, ":deps :aliases".into()));
+                    }
+                    if let ValueKind::Vector(items) = &aliases.kind
+                        && let Some(item) = first_unset(items)
+                    {
+                        return Err(unset(item, "a :deps alias".into()));
                     }
                 }
             }

@@ -100,6 +100,16 @@ pub struct NamespaceArtifact {
     /// The logical work the namespace charged. An artifact without it is
     /// never installed.
     pub accounting: Option<Accounting>,
+    /// The namespaces the analysis, deferred units included, added to the
+    /// compile-time registry that `all-ns` and `find-ns` read, in the order
+    /// it added them: its own when it ran a source macro, those a unit or
+    /// macro it registered named, those `create-ns` made. A macro declaration
+    /// also records the end of its registration even if the namespace
+    /// already existed, so installation can replay the current prefix.
+    /// A worker's unit adds to the registry where it is charged, as a serial
+    /// build's does. Installing the first part adds them, so that later
+    /// namespaces list what they would after the analysis (light-cljs-1004).
+    pub registry: Vec<RegistryEntry>,
     /// What merging the namespace's deferred units added, which installs
     /// after the next namespace's top-level pass, as the merge appends it
     /// (docs/compiler-concurrency.md, "Stage A"); `None` when it has no
@@ -178,6 +188,40 @@ pub struct Bodies {
     pub charges: Vec<UnitCharge>,
 }
 
+/// A compile-time namespace registry entry to replay at installation
+/// ([`NamespaceArtifact::registry`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistryEntry {
+    pub namespace: String,
+    /// A unit or macro registration adds all missing program namespaces
+    /// through this one in program order. A source macro call or explicit
+    /// `create-ns` adds only the named namespace and sets this to false.
+    pub registered: bool,
+    /// The deferred unit whose analysis added it, by the rule that places
+    /// that analysis in a build with a unit pool, or `None` for the
+    /// namespace's own analysis. A build whose pool workers have engines
+    /// analyzes some units in a worker's registry instead of the
+    /// coordinator's, and installing adds theirs to none (light-cljs-1004,
+    /// light-cljs-1005).
+    pub unit: Option<UnitDispatch>,
+}
+
+/// The rule that places a deferred unit's analysis, which the unit's
+/// registration decides at every `--jobs`
+/// ([`crate::compilation_session::CompilationSession::pools`]). A unit that
+/// adds to the compile-time registry is never macro-free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitDispatch {
+    /// A definition's initializer: a pool with engines analyzes it.
+    Definition,
+    /// A declaration bundle: a pool with more than one engine worker
+    /// analyzes it ([`crate::compilation_session::CompilationSession::pools_bundle`]).
+    Bundle,
+    /// One the coordinator analyzes whatever the pool: a definition with
+    /// `:test` metadata, analyzed with it, or its `:test` form.
+    Coordinator,
+}
+
 /// One unit's charges at its namespace's drain point ([`Bodies::charges`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitCharge {
@@ -203,15 +247,50 @@ pub struct ChargedExpansion {
     pub nodes: u64,
 }
 
+/// The file extension kind of a namespace source half.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SourceExtension {
+    #[default]
+    Cljs,
+    Cljc,
+    Lcljs,
+}
+
+impl SourceExtension {
+    pub fn from_path(path: &str) -> Self {
+        if path.ends_with(".lcljs") {
+            Self::Lcljs
+        } else if path.ends_with(".cljc") {
+            Self::Cljc
+        } else {
+            Self::Cljs
+        }
+    }
+}
+
+/// The compile-time `.cljc` half of a two-file namespace in [`Header`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileHalfHeader {
+    pub path: String,
+    pub source_length: u32,
+    pub extension: SourceExtension,
+}
+
 /// Source identity and the shape of the namespace's body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Header {
     pub namespace: String,
-    /// The file the loader read, as it named it.
+    /// The file the loader read, as it named it (the runtime half for a
+    /// two-file namespace).
     pub path: String,
     pub source_length: u32,
-    /// Read as `.cljc`, with the `:cljs` branches selected.
-    pub cljc: bool,
+    /// Extension of the primary file (`.cljs`, `.cljc`, or `.lcljs`).
+    pub extension: SourceExtension,
+    /// Read with reader conditionals allowed (`.lcljs` or `.cljc`).
+    pub reader_conditionals: bool,
+    /// Present only for two-file namespaces (compile-time `.cljc` half plus
+    /// runtime half).
+    pub compile_half: Option<Box<CompileHalfHeader>>,
     /// The file name analysis reports, when it is not the path.
     pub source_name: Option<String>,
     /// Whether this was the entry namespace, whose body returns the program's
@@ -264,6 +343,9 @@ pub struct ExternalGlobal {
     /// Its visibility in the compile-time session: `Some(true)` for a private
     /// Var, `None` when no Var registered it.
     pub private: Option<bool>,
+    /// Whether the registered Var's definition is a function
+    /// (`light.build/classify`'s `:fn-var`).
+    pub function: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -342,6 +424,9 @@ pub struct Global {
     pub source: SourceRef,
     /// Registered as a Var in the compile-time session, and whether private.
     pub private: Option<bool>,
+    /// Whether the registered Var's definition is a function
+    /// (`light.build/classify`'s `:fn-var`).
+    pub function: bool,
     /// Its kind in the compile-time session, when one is registered.
     pub binding: Option<BindingKind>,
 }
@@ -443,6 +528,9 @@ pub struct Expr {
     pub span: Bytes,
     pub context: ExprContext,
     pub source: SourceRef,
+    /// True when this expression came from the compile-time `.cljc` half of a
+    /// two-file namespace.
+    pub compile_half: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -720,11 +808,6 @@ pub struct Unit {
     /// The extensions visible where it was defined: how many bundles this
     /// namespace had registered before it.
     pub extension_frontier: u32,
-    /// The prefix of the scope of generated names it was analyzed in
-    /// (`D_K`), from which its initializer's frozen `gensym` scope is
-    /// spelled (`crate::generated_names::initializer_gensym_prefix`), or
-    /// `None` if it was registered outside every scope.
-    pub names: Option<String>,
 }
 
 /// A unit's catalog name. Declaration bundles and `:test` metadata units are
@@ -811,6 +894,9 @@ pub struct Warning {
     pub message: String,
     pub span: Bytes,
     pub source: SourceRef,
+    /// True when this warning originated in the compile-time `.cljc` half of a
+    /// two-file namespace.
+    pub compile_half: bool,
 }
 
 /// The names an artifact's analysis generated ([`crate::generated_names`]).
@@ -916,8 +1002,7 @@ pub struct Accounting {
     /// depth limit also bounds.
     pub unit_depth: u32,
     /// The largest conversion of a compiler data reader's input or result,
-    /// which the node limit bounds by itself: a limit of at least this
-    /// admits them.
+    /// kept for the build statistics.
     pub conversion_peak: u64,
 }
 
@@ -1215,7 +1300,8 @@ fn validate_tables(
     patches: &[GlobalPatch],
     units: usize,
     roots: &[ExprRef],
-) -> Result<(), String> {
+    has_compile_half: bool,
+) -> Result<u32, String> {
     let fits = |what: &str, index: u32, len: usize| {
         if (index as usize) < len {
             Ok(())
@@ -1239,6 +1325,11 @@ fn validate_tables(
     let mut error = None;
     for (index, entry) in ir.exprs.iter().enumerate() {
         source(entry.source)?;
+        if entry.compile_half && (!has_compile_half || entry.source != SourceRef::Own) {
+            return Err(format!(
+                "expression {index} names a compile-time half the artifact lacks"
+            ));
+        }
         kind_references(&entry.kind, &mut |reference| {
             let checked = match reference {
                 Reference::Expr(id) => expr(id),
@@ -1270,7 +1361,7 @@ fn validate_tables(
         string(literal.name)?;
     }
     roots.iter().try_for_each(|&root| expr(root))?;
-    ir_depth(&ir.exprs)?;
+    let depth = ir_depth(&ir.exprs)?;
     for entry in &declarations.globals {
         source(entry.source)?;
         entry.metadata.iter().try_for_each(|&id| expr(id))?;
@@ -1305,7 +1396,7 @@ fn validate_tables(
         global(patch.global)?;
         patch.metadata.iter().try_for_each(|&id| expr(id))?;
     }
-    Ok(())
+    Ok(depth)
 }
 
 impl NamespaceArtifact {
@@ -1322,7 +1413,27 @@ impl NamespaceArtifact {
             references: Default::default(),
             names: Default::default(),
             accounting: None,
+            registry: Vec::new(),
             bodies: self.bodies.clone(),
+            live: Live::default(),
+        }
+    }
+
+    /// Consuming counterpart of [`Self::bodies_only`], moving `header` and
+    /// `bodies` without cloning.
+    pub(crate) fn into_bodies_only(self) -> Self {
+        Self {
+            header: self.header,
+            declarations: Default::default(),
+            ir: Default::default(),
+            patches: Vec::new(),
+            units: Default::default(),
+            diagnostics: Default::default(),
+            references: Default::default(),
+            names: Default::default(),
+            accounting: None,
+            registry: Vec::new(),
+            bodies: self.bodies,
             live: Live::default(),
         }
     }
@@ -1414,18 +1525,27 @@ impl NamespaceArtifact {
     /// own tables, and that its expressions form no cycle, so installing it
     /// needs nothing but the artifact and the identities it names.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_depth().map(|_| ())
+    }
+
+    /// [`Self::validate`], also returning the exact expression depth
+    /// ([`Self::ir_depth`]) computed during the validation walk so callers
+    /// do not walk the IR a second time.
+    pub fn validate_with_depth(&self) -> Result<u32, String> {
         self.names.validate()?;
         let ir = &self.ir;
         let units = self.units.units.len();
-        validate_tables(
+        let has_compile_half = self.header.compile_half.is_some();
+        let top_depth = validate_tables(
             ir,
             &self.declarations,
             &self.references,
             &self.patches,
             units,
             &[self.header.root],
+            has_compile_half,
         )?;
-        if let Some(bodies) = &self.bodies {
+        let body_depth = if let Some(bodies) = &self.bodies {
             let roots = bodies
                 .placeholders
                 .iter()
@@ -1447,8 +1567,11 @@ impl NamespaceArtifact {
                 &bodies.patches,
                 units,
                 &roots,
-            )?;
-        }
+                has_compile_half,
+            )?
+        } else {
+            0
+        };
         let fits = |what: &str, index: u32, len: usize| {
             if (index as usize) < len {
                 Ok(())
@@ -1539,7 +1662,8 @@ impl NamespaceArtifact {
                 return Err("its bodies charge more than its accounting".into());
             }
         }
-        self.bounds()
+        self.bounds()?;
+        Ok(top_depth.saturating_add(body_depth))
     }
 
     /// The expansions and generated nodes of [`Self::accounting`] outside
@@ -1609,7 +1733,15 @@ impl NamespaceArtifact {
             if warning.source != SourceRef::Own {
                 return Err("a warning is about another source".into());
             }
-            if start > end || end > self.header.source_length {
+            let limit = if warning.compile_half {
+                let Some(half) = &self.header.compile_half else {
+                    return Err("a warning names a compile-time half the artifact lacks".into());
+                };
+                half.source_length
+            } else {
+                self.header.source_length
+            };
+            if start > end || end > limit {
                 return Err(format!("warning span {start}..{end} is outside its source"));
             }
         }
@@ -1628,6 +1760,11 @@ impl NamespaceArtifact {
             |c: &RelocatableCode| c.text.len() + c.units.len() * size_of::<(Bytes, UnitRef)>();
         let ir = &self.ir;
         let mut bytes = size_of::<Self>()
+            + self
+                .header
+                .compile_half
+                .as_deref()
+                .map_or(0, |half| size_of::<CompileHalfHeader>() + half.path.len())
             + self
                 .names
                 .gensyms
@@ -1691,10 +1828,18 @@ impl NamespaceArtifact {
         writeln!(out, "[header]").unwrap();
         writeln!(
             out,
-            "path {} length {} cljc {} entry {} root {}",
-            h.path, h.source_length, h.cljc, h.entry, h.root.0
+            "path {} length {} extension {:?} reader-conditionals {} entry {} root {}",
+            h.path, h.source_length, h.extension, h.reader_conditionals, h.entry, h.root.0
         )
         .unwrap();
+        if let Some(half) = &h.compile_half {
+            writeln!(
+                out,
+                "compile-half {} length {} extension {:?}",
+                half.path, half.source_length, half.extension
+            )
+            .unwrap();
+        }
         writeln!(out, "policy {:?}", h.policy).unwrap();
         if let Some(name) = &h.source_name {
             writeln!(out, "source-name {name}").unwrap();
@@ -1704,7 +1849,7 @@ impl NamespaceArtifact {
         for (index, global) in d.globals.iter().enumerate() {
             writeln!(
                 out,
-                "global {index} {}/{} {:?} metadata {:?} span {:?} source {:?} private {:?} binding {:?}",
+                "global {index} {}/{} {:?} metadata {:?} span {:?} source {:?} private {:?} function {} binding {:?}",
                 global.namespace,
                 global.name,
                 global.flags,
@@ -1712,6 +1857,7 @@ impl NamespaceArtifact {
                 global.span,
                 global.source,
                 global.private,
+                global.function,
                 global.binding
             )
             .unwrap();
@@ -1865,8 +2011,8 @@ impl NamespaceArtifact {
         for (index, global) in self.references.globals.iter().enumerate() {
             writeln!(
                 out,
-                "external {index} {}/{} declared {} private {:?}",
-                global.namespace, global.name, global.declared, global.private
+                "external {index} {}/{} declared {} private {:?} function {}",
+                global.namespace, global.name, global.declared, global.private, global.function
             )
             .unwrap();
         }

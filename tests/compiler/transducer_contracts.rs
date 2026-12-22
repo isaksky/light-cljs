@@ -1,8 +1,9 @@
 //! Canonical ABI, compile-time execution and engine lifetime contracts for eager
 //! transduction. CLJS value/effect oracle cases live in compiler_transducers.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn program(source: &str) -> light_cljs::Program {
     let mut host = MacroHost::new();
@@ -10,21 +11,20 @@ fn program(source: &str) -> light_cljs::Program {
 }
 fn both(source: &str, expected: &str) {
     let p = program(source);
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             e.print(e.evaluate(&p).unwrap()).unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
     let script = format!(
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let out = crate::node::eval(&script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -105,8 +105,7 @@ fn state_and_captures_survive_collection_and_failed_reentrant_completion() {
       aa = a(aa, 2); bb = b(bb);
       return c.vector(c.first(c.first(aa))(), c.nth(c.first(aa), 1), bb);
     })()"#;
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -115,10 +114,7 @@ fn state_and_captures_survive_collection_and_failed_reentrant_completion() {
         );
     }
     let script = format!("const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr({js}));");
-    let out = Command::new("node")
-        .args(["--expose-gc", "-e", &script])
-        .output()
-        .unwrap();
+    let out = crate::node::run(&["--expose-gc", "-"], &script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -130,8 +126,8 @@ fn state_and_captures_survive_collection_and_failed_reentrant_completion() {
     );
 }
 
-// Cancellation of the QuickJS evaluator is the subject.
-#[cfg(feature = "quickjs")]
+// Cancellation of the embedded evaluator is the subject.
+#[cfg(light_v8)]
 #[test]
 fn cancellation_at_each_boundary_stops_exactly_and_keeps_session_terminal() {
     use std::sync::{Arc, Mutex};

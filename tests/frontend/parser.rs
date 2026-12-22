@@ -34,6 +34,7 @@ fn check_tree(source: &str, tree: &SyntaxTree) {
             N::Prefix { form, .. } => vec![*form],
             N::Metadata { metadata, target } => vec![*metadata, *target],
             N::Tagged { tag, form } => vec![*tag, *form],
+            N::ReadEval { form } => vec![*form],
             N::Conditional { branches, .. } => vec![*branches],
             N::NamespacedMap { map, .. } => vec![*map],
             N::Argument {
@@ -280,7 +281,66 @@ fn prefixes_metadata_tags_namespaces_and_specials() {
     error("#:a/b {}", E::InvalidNamespace);
     error("#::a []", E::InvalidNamespace);
     error("##Other", E::InvalidSymbolicValue);
-    error("#=(+ 1 2)", E::ReadEvalDisabled);
+    assert!(matches!(root_kind("#=(+ 1 2)"), N::ReadEval { .. }));
+}
+
+#[test]
+fn read_eval_parses_structurally_everywhere_and_keeps_syntax_and_nesting_checks() {
+    for source in [
+        "#=(+ 1 2)",
+        "#=(* 1000 60 60 24 365)",
+        "#=(* 2 #=(+ 3 4))",
+        "#=foo",
+        "(def x #=(+ 1 2))",
+        "[#=(+ 1 2)]",
+        "'#=(+ 1 2)",
+        "`[#=(+ 1 2)]",
+        "#_ 1 #=(+ 1 2)",
+        "#?(:clj #=(+ 1 2) :cljs 3) #=(+ 4 5)",
+        "#?(:clj #=(+ 1 2) :cljs 3)",
+        "#?(:clj (do (foo #=(+ 1 2))) :cljs 3)",
+        "[#?@(:clj [#=(+ 1 2)] :cljs [3])]",
+        "#?(:clj 1 :cljs #=(+ 1 2))",
+        "#?(:clj #_ #=(+ 1 2) 1 :cljs 3)",
+        "#?(:clj ^:meta #=(+ 1 2) :cljs 3)",
+    ] {
+        let tree = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        check_tree(source, &tree);
+    }
+
+    let tree = parse("#=(+ 1 2)").unwrap();
+    assert_eq!(tree.roots.len(), 1);
+    assert_eq!(tree.nodes[tree.roots[0].0].span, 0..9);
+    assert!(matches!(
+        tree.nodes[tree.roots[0].0].kind,
+        N::ReadEval { .. }
+    ));
+
+    for source in [
+        "#_ #=(+ 1 2) :kept",
+        "#_ (foo #=(+ 1 2)) :kept",
+        "#_ #_ #=(+ 1 2) x :kept",
+        "#_ #=(+ 1 #=(+ 2 3)) :kept",
+        "#_ #= #_ 1 2 :kept",
+        "## #_ #=(+ 1 2) Inf",
+    ] {
+        let tree = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(tree.nodes.len(), 1, "{source}");
+        if source.ends_with(":kept") {
+            assert_eq!(&source[tree.nodes[0].span.clone()], ":kept");
+        }
+    }
+
+    error("#=", E::UnexpectedEof("a form"));
+    error("[#=]", E::UnexpectedDelimiter(']'));
+    error("#=(+ 1", E::UnexpectedEof("a closing delimiter"));
+    error("#_ #=", E::UnexpectedEof("a form"));
+    error("[#_ #=]", E::UnexpectedDelimiter(']'));
+    error("#_ #=(+ 1", E::UnexpectedEof("a closing delimiter"));
+    error("#? #=(+ 1 2)", E::InvalidConditional);
+    error("#?(#=(+ 1 2) 1)", E::InvalidConditional);
+    error(&format!("{}x", "#=".repeat(1000)), E::NestingLimit);
+    error(&format!("#_ {}x", "#=".repeat(1000)), E::NestingLimit);
 }
 
 #[test]
@@ -369,17 +429,80 @@ fn conditionals_preserve_branches_and_defer_collection_arity() {
         let tree = parse(source).unwrap();
         check_tree(source, &tree);
     }
+    for source in ["#?@(:cljs [])", "#?[]", "#?(:cljs)", "#?(x 1)"] {
+        error(source, E::InvalidConditional);
+    }
+    error("#?(:else 1)", E::ReservedConditionalFeature(":else"));
+    error("#?(:none 1)", E::ReservedConditionalFeature(":none"));
+    error("{:a}", E::OddMap);
+    error("#:a{:b}", E::OddMap);
+}
+
+#[test]
+fn conditionals_skip_feature_validation_after_selected_branch() {
+    // Issue #5 and related forms: pairs after the selected branch skip feature
+    // key validation for both `#?` and `#?@`.
     for source in [
-        "#?@(:cljs [])",
-        "#?[]",
-        "#?(:cljs)",
-        "#?(x 1)",
-        "#?(:else 1)",
+        "(ns a.core)\n(def x #?(:clj 1 :cljs 2 :jank (cpp/== 1 2) :else false))",
+        "#?(:clj 1 :cljs 2 :none false)",
+        "#?(:lcljs 1 :else 2 :none 3)",
+        "#?(:default 1 :else 2)",
+        "#?(:default 1 :none 2)",
+        "#?(:cljs 1 x 2)",
+        "#?(:cljs 1 ::foo 2)",
+        "#?(:cljs 1 #=(+ 1 2) 2)",
+        "[#?@(:clj [1] :cljs [2 3] :jank [(cpp/== 1 2)] :else [false])]",
+        "[#?@(:clj [1] :cljs [2 3] :none [false])]",
+        "[#?@(:lcljs [1] :else [2])]",
+        "[#?@(:default [1] :none [2])]",
+        "#?(:clj #?(:jank 1 :else 2) :cljs 3)",
+        "#?(:cljs 1 :jank #?(:other 2 :else 3))",
+        "#?(:clj #_ #?(:jank 1 :else 2) 1 :cljs 3)",
+        "#?(:cljs 1 #_ #?(:jank 2 :else 3))",
+        "#?(:clj 1 :cljs 2 :lcljs 3)",
+        "#?(:cljs 1 :else 2 :lcljs 3)",
+    ] {
+        let tree = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        check_tree(source, &tree);
+    }
+
+    // Reached reserved features error with a message naming the feature and
+    // suggesting `:default`, pointing directly at the reserved keyword.
+    for (source, feature) in [
+        ("#?(:clj 1 :else 2)", ":else"),
+        ("#?(:clj 1 :none 2)", ":none"),
+        ("#?(:else 1)", ":else"),
+        ("#?(:none 1)", ":none"),
+        ("[#?@(:clj [1] :else [2])]", ":else"),
+        ("[#?@(:clj [1] :none [2])]", ":none"),
+        ("#?(:cljs #?(:clj 1 :else 2))", ":else"),
+        ("#?(:cljs #_ #?(:clj 1 :else 2) 1)", ":else"),
+    ] {
+        let err = parse(source).unwrap_err();
+        assert_eq!(err.kind, E::ReservedConditionalFeature(feature), "{source}");
+        assert_eq!(&source[err.span.clone()], feature, "{source}");
+        let message = err.to_string();
+        assert!(
+            message.contains(feature)
+                && message.contains(":default")
+                && !message.contains("InvalidConditional"),
+            "{source}: {message}"
+        );
+    }
+
+    // Odd forms (including after the selected branch) and non-keyword features
+    // before the selected branch still error with `InvalidConditional`.
+    for source in [
+        "#?(:cljs 1 :else)",
+        "#?(:cljs 1 :jank)",
+        "#?(:clj 1 :cljs)",
+        "#?(:clj 1 x 2 :cljs 3)",
+        "#?(::cljs 1)",
+        "[#?@(:cljs [1] :else)]",
+        "[#?@(:clj [1] x [2] :cljs [3])]",
     ] {
         error(source, E::InvalidConditional);
     }
-    error("{:a}", E::OddMap);
-    error("#:a{:b}", E::OddMap);
 }
 
 #[test]
@@ -493,6 +616,9 @@ fn every_reader_family_truncation_preserves_incremental_progress_and_fused_failu
         "[#_ #unknown/tag 1 2]",
         "[#?@(:cljs [λ] :default [2])]",
         "#?(:cljs 1 :clj [2])",
+        "#?(:clj 1 :cljs 2 :jank (cpp/== 1 2) :else false)",
+        "#?(:clj #=(+ 1 2) :cljs 3)",
+        "[#_ #=(+ 1 2) 3]",
         "{1 2 1N 3}",
         "#{1 1.0}",
     ];
