@@ -18,6 +18,7 @@
      ["packages" "Use npm packages" "box"]
      ["dependencies" "Add source libraries" "layers"]
      ["testing" "Run tests" "flask"]
+     ["script-tags" "Run in script tags" "code"]
      ["porting" "Port a library" "branch"]]]
    ["Reference"
     [["cli" "Command line" "terminal"]

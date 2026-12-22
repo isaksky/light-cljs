@@ -1,0 +1,74 @@
+<p>Run ClojureScript directly in static HTML pages with <strong>light-cljs-scripter</strong> and <code>&lt;script type="application/x-light-cljs"&gt;</code> tags—inspired by <a href="https://github.com/babashka/scittle">Scittle</a>, but compiled to JavaScript in a Web Worker so user <code>defmacro</code>s work and code runs at browser JIT speed with inline source maps.</p>
+
+<section id="build">
+  <h2>Build and serve the bundle</h2>
+  <p><code>light-cljs-scripter</code> lives in <a href="https://github.com/isaksky/light-cljs/tree/master/scripter"><code>scripter/</code></a> and uses the same <code>wasm32-unknown-unknown</code> Rust toolchain, <code>wasm-bindgen</code>, and Babashka setup as the playground.</p>
+  <pre>bb scripter/build.bb build   # compile scripter/crate into scripter/dist
+bb scripter/build.bb check   # run Node integration checks against scripter/dist
+bb scripter/build.bb serve   # serve scripter/dist at http://localhost:8788</pre>
+  <p>Serve the resulting <code>scripter/dist</code> directory over HTTP (ES modules and Web Workers do not load from <code>file:</code> URLs) with <code>application/wasm</code> for <code>.wasm</code> files.</p>
+</section>
+
+<section id="tags">
+  <h2>Load inline and external scripts</h2>
+  <p>Include <code>light-cljs-scripter.js</code> as a module script, then add external or inline <code>&lt;script type="application/x-light-cljs"&gt;</code> tags. Eager tags compile and execute in document order.</p>
+  <pre>&lt;script type="module" src="light-cljs-scripter.js"&gt;&lt;/script&gt;
+
+&lt;script type="application/x-light-cljs" src="examples/macros.cljs"&gt;&lt;/script&gt;
+&lt;script type="application/x-light-cljs" src="examples/counter.cljs"&gt;&lt;/script&gt;
+&lt;script type="application/x-light-cljs"&gt;
+  (ns demo.page
+    (:require [demo.counter :as counter]))
+
+  (counter/mount! "counter-root")
+&lt;/script&gt;</pre>
+  <p>To register a <code>.cljs</code>, <code>.lcljs</code>, or <code>.cljc</code> file without evaluating it eagerly—so another script's <code>(:require [...])</code> loads it on demand—add <code>data-path</code> and <code>data-lazy</code>:</p>
+  <pre>&lt;script type="application/x-light-cljs"
+        src="app/math.cljs"
+        data-path="app/math.cljs"
+        data-lazy&gt;&lt;/script&gt;</pre>
+  <p>If an eager tag also sets <code>data-path</code>, its source is registered after execution so <code>:reload</code> can re-evaluate it without duplicating the initial run.</p>
+</section>
+
+<section id="packages">
+  <h2>Register JavaScript ES modules</h2>
+  <p>When your page needs async ES module imports before script tags run, disable automatic <code>DOMContentLoaded</code> evaluation, bind each module with <code>registerPackage</code>, and call <code>evalScriptTags()</code>:</p>
+  <pre>&lt;script&gt;window.LIGHT_CLJS_DISABLE_AUTO_EVAL = true;&lt;/script&gt;
+&lt;script type="module"&gt;
+  import * as scripter from "./light-cljs-scripter.js";
+  import * as myLib from "https://esm.sh/some-lib";
+
+  scripter.registerPackage("some-lib", myLib);
+  await scripter.evalScriptTags();
+&lt;/script&gt;</pre>
+  <p>Inside ClojureScript, require the registered package by string name: <code>(:require ["some-lib" :as lib])</code>. <code>registerPackage</code> writes to the page-wide <code>globalThis.lightCljsPackages</code> registry shared by dev runtimes on the page.</p>
+</section>
+
+<section id="api">
+  <h2>Evaluate and manage sessions from JavaScript</h2>
+  <p><code>light-cljs-scripter.js</code> exports its API as ES module functions and also exposes the default session on <code>window.lightCljs</code>:</p>
+  <dl>
+    <dt><code>ready()</code></dt><dd>Resolves once the WebAssembly compiler worker and shared page runtime finish booting.</dd>
+    <dt><code>evalString(code, opts)</code></dt><dd>Incrementally compiles and runs ClojureScript (<code>{ file, namespace, mode, restoreNamespace }</code>), returning the last form's value.</dd>
+    <dt><code>loadFile(url, opts)</code></dt><dd>Fetches a <code>.cljs</code>, <code>.lcljs</code>, or <code>.cljc</code> URL and loads it into the session.</dd>
+    <dt><code>evalScriptTags(root)</code></dt><dd>Evaluates any unevaluated <code>script[type="application/x-light-cljs"]</code> elements under <code>root</code> (default <code>document</code>) in document order.</dd>
+    <dt><code>registerSource(path, code)</code></dt><dd>Registers or replaces a virtual <code>.lcljs</code>, <code>.cljs</code>, or <code>.cljc</code> file for <code>(:require [...])</code>.</dd>
+    <dt><code>registerPackage(name, mod)</code></dt><dd>Binds a JavaScript module for string <code>(:require ["name" :as alias])</code>.</dd>
+    <dt><code>setWarningMode(on)</code> / <code>warningMode()</code></dt><dd>Toggles dev warning mode (enabled by default, matching <code>watch</code>, where undeclared Vars warn instead of failing) vs. strict analysis.</dd>
+    <dt><code>prStr(value)</code></dt><dd>Formats a ClojureScript value with the page's runtime printer.</dd>
+    <dt><code>isTerminal()</code> / <code>reset()</code></dt><dd>Syntax errors, analysis errors, throwing macros, and single-form runtime exceptions leave the session usable. Worker crashes, watchdog timeouts, or mid-script runtime aborts mark the session terminal; call <code>await reset()</code> to reboot a clean worker and runtime.</dd>
+    <dt><code>createSession(options)</code> / <code>destroy()</code></dt><dd>Creates an isolated session (<code>{ identity, warningMode, timeoutMs, sourceMaps, onWarning }</code>) without touching <code>document</code>, and terminates its worker when done.</dd>
+  </dl>
+</section>
+
+<section id="boundaries">
+  <h2>Architecture and boundaries</h2>
+  <p>Compilation and macro expansion run inside a dedicated Web Worker (<code>compiler-worker.js</code> and <code>macro-host.js</code>) over light-cljs's incremental <code>DevSession</code>. That keeps compilation off the UI thread and isolates compile-time macro state from page globals. Compiled units execute on the main thread against a shared runtime with remapped inline source maps (including <code>sourcesContent</code>).</p>
+  <ul>
+    <li><strong>CSP requirement:</strong> Running emitted JavaScript units requires <code>eval</code> (<code>unsafe-eval</code> under Content Security Policy).</li>
+    <li><strong>Language boundary:</strong> Same rules as light-cljs on the CLI—no <code>.clj</code> JVM macros and no <code>goog.*</code> Closure Library namespaces.</li>
+    <li><strong>Bundle footprint:</strong> Because <code>light-cljs-scripter</code> ships the WebAssembly compiler and unsliced dev runtime, use it for documentation, prototypes, scratchpads, and internal tools—use <code>light-cljs release</code> for size-sensitive production apps.</li>
+    <li><strong>Long-lived macro sessions:</strong> The browser macro bridge retains form provenance for the life of a session; call <code>reset()</code> periodically in long-running macro-heavy scratchpads to reclaim worker memory.</li>
+  </ul>
+  <p>See <a href="https://github.com/isaksky/light-cljs/blob/master/scripter/README.md"><code>scripter/README.md</code></a> and the <a href="https://github.com/isaksky/light-cljs/blob/master/scripter/index.html">live counter and scratchpad demo</a> for a complete working example.</p>
+</section>

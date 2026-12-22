@@ -11,7 +11,7 @@
 <section id="tools">
   <h2>Build tools and testing</h2>
   <p>Thank you to <a href="https://github.com/thheller">Thomas Heller</a> for <a href="https://github.com/thheller/shadow-cljs">shadow-cljs</a>. We modeled our build commands and <a href="configuration/#startup">module configuration</a> on his work. His design also shaped our <a href="libraries/#lazy">lazy loading API</a>, npm support, hot reload hooks, and much more.</p>
-  <p><a href="https://github.com/borkdude">Michiel Borkent</a> created <a href="https://github.com/babashka/sci">SCI</a> and <a href="https://babashka.org/">Babashka</a>. We use examples from SCI's test suite to check the evaluator. Babashka runs the project scripts and builds this site.</p>
+  <p><a href="https://github.com/borkdude">Michiel Borkent</a> created <a href="https://github.com/babashka/sci">SCI</a>, <a href="https://github.com/babashka/scittle">Scittle</a>, and <a href="https://babashka.org/">Babashka</a>. We use examples from SCI's test suite to check the evaluator, built <a href="script-tags/"><code>light-cljs-scripter</code></a> inspired by Scittle, and use Babashka for project scripts and building this site.</p>
   <p>The V8 team and the Deno authors made it possible to run JavaScript inside the compiler. The command-line tool uses <a href="https://github.com/denoland/rusty_v8">Deno’s V8 bindings</a>.</p>
 </section>
 
