@@ -1,0 +1,356 @@
+import std;
+import .source_vm;
+import .compiler_intrinsics;
+import .numeric_calls;
+import .export_schema;
+import .realm;
+
+namespace calls;
+
+// Compile a path through ordinary JS calls. Each row is defined once. Its
+// sample is used only while recording. Generated code receives fresh
+// arguments, closures and table bases on every invocation. No sample row
+// number in a collectible table may be embedded in the code.
+enum Type { Any, Literal, Number, Boolean, Constant }
+struct Row { value: source::Value, kind: Type = Type.Any }
+enum Action {
+    Literal, Constant, CheckNumber, CheckWord, CheckObject, CheckClosure,
+    Capture, Cell, Field, Parent, DefaultParent, Absent, Element, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind,
+}
+struct Step {
+    action: Action, out: i64 = -1, left: i64 = -1, right: i64 = -1,
+    index:  i64              = 0, word: u64 = 0,
+}
+let max_rows = 128;
+let max_steps = 192;
+let max_args = 6;
+let max_frames = 6;
+struct Plan {
+    rows:   Row[..128] = [], code: Step[..192] = [],
+    result: i64        = -1, cost: i64 = 0, work: i64 = 0, calls: i64 = 0, reads: i64 = 0,
+}
+struct Activation {
+    callee: i64, receiver: i64, row: source::Function,
+    pc:     i64, base: i64, operands: i64, count: i64, arguments: i64 = -1,
+}
+struct State {
+    frames:  Activation[..6] = [],
+    slots:   i64[..128]      = [], stack: i64[..128] = [],
+    missing: i64             = -1,
+}
+fn input(plan: Plan&, value: source::Value) -> i64 {
+    let n = plan.rows.len; plan.rows.push(Row { value: value }); return n;
+}
+fn emit(plan: Plan&, value: source::Value, kind: Type, action: Action, left: i64 = -1, right: i64 = -1, index: i64 = 0, word: u64 = 0) -> i64 {
+    let n = plan.rows.len;
+    plan.rows.push(Row { value: value, kind: kind });
+    plan.code.push(Step { action: action, out: n, left: left, right: right, index: index, word: word });
+    return n;
+}
+fn literal(plan: Plan&, value: source::Value) -> i64 {
+    assert(value.is_number() || value.is_undefined() || value.is_null() || value.is_bool());
+    return emit(plan, value, Type.Literal, Action.Literal, -1, -1, 0, value.word);
+}
+fn numeric(plan: Plan&, i: i64) -> bool {
+    if !plan.rows[i].value.is_number() { return false; }
+    if plan.rows[i].kind == Type.Any {
+        plan.code.push(Step { action: Action.CheckNumber, left: i });
+        plan.rows[i].kind = Type.Number;
+    }
+    return true;
+}
+// A branch is guarded before its chosen successor. If the path changes,
+// the original Call instruction is still completely intact.
+fn guard_truth(plan: Plan&, i: i64) -> bool {
+    let r = plan.rows[i];
+    if r.kind == Type.Literal || r.kind == Type.Constant { return true; }
+    if r.value.is_bool() || r.value.is_null() || r.value.is_undefined() {
+        plan.code.push(Step { action: Action.CheckWord, left: i, word: r.value.word }); return true;
+    }
+    if r.value.is_object() { plan.code.push(Step { action: Action.CheckObject, left: i }); return true; }
+    return false;
+}
+inline fn closure(h: const source::Heap&, v: source::Value, nested: bool = false) -> i64 {
+    if !v.is_object() || v.id() >= h.nodes.len { return -1; }
+    let n .= source::node(h, v.id());
+    if n.kind != node_kind::Closure { return -1; }
+    if v.id() < h.intrinsics.len {
+        // These predicates have ordinary bytecode definitions. A nested
+        // call may follow that definition with an identity guard. Never
+        // follow a service stub whose implementation is a host operation.
+        match h.intrinsics[v.id()] {
+            None => {},
+            KeywordOf, SymbolOf, MapOf, HoldsVector, VectorStore, IsCell, CellOf, IsLazy, LazyOf, IsView, ViewOf => { if !nested { return -1; } },
+            _ => { return -1; },
+        }
+    }
+    return n.function;
+}
+fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, receiver: i64, args: const i64[:], depth: i64) -> bool {
+    let fid = closure(h, plan.rows[callee].value, s.frames.len > 0);
+    if fid < 0 || fid >= h.code.functions.len || fid < h.code.cold.len && h.code.cold[fid] != 0 || s.frames.len >= max_frames { return false; }
+    let row = h.code.functions[fid];
+    if row.asynchronous || row.generator || row.kind >= constructor::BaseClass || row.eval || row.locals + s.slots.len > max_rows { return false; }
+    if s.frames.len > 0 {
+        // The same bytecode can belong to many closures. Check the
+        // function ID and the identity of any service binding.
+        let id = plan.rows[callee].value.id();
+        let fixed = if id < h.intrinsics.len { id as i64 } else { -1 };
+        plan.code.push(Step { action: Action.CheckClosure, left: callee, right: fixed, index: fid, word: h.intrinsics.len as u64 });
+    }
+    s.frames.push(Activation { callee: callee, receiver: receiver, row: row, pc: row.start, base: s.slots.len, operands: depth, count: args.len });
+    for i in row.locals { s.slots.push(if i < row.params && i < args.len { args[i] } else { s.missing }); }
+    plan.calls += 1; plan.work += row.locals + args.len;
+    return true;
+}
+// Read through at most two prototype links. A negative lookup requires
+// reaching null through verified shapes. Never infer absence from a
+// dictionary length, and never depend on yesterday's property value.
+fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Value) -> i64 {
+    var a = source_row;
+    let receiver = plan.rows[a].value;
+    if !receiver.is_object() || receiver.id() >= h.nodes.len { return -1; }
+    if source::node(h, receiver.id()).kind == node_kind::Array {
+        if narrow(h, name) == "length" {
+            plan.reads += 1;
+            return emit(plan, source::number(source::node(h, receiver.id()).length), Type.Number, Action.Length, a);
+        }
+        if !name.is_number() || name.num() < 0 || !(name.num() < 4096) { return -1; }
+        let offset = name.num() as i64;
+        if name.num() != offset { return -1; }
+        let v = source::dense_slot(h, receiver, offset);
+        if v.is_accessor() || v.is_hole() { return -1; }
+        plan.reads += 1; return emit(plan, v, Type.Any, Action.Element, a, -1, offset);
+    }
+    let key = source::trace_key(h, name);
+    if !key.is_string() { return -1; }
+    for _ in 3 {
+        let object = plan.rows[a].value;
+        if !object.is_object() || object.id() >= h.nodes.len { return -1; }
+        let n .= source::node(h, object.id());
+        if n.kind != node_kind::Object || n.count != 0 || n.initialized { return -1; }
+        var shape = n.shape;
+        for _ in 128 {
+            if shape == 0 { break; }
+            let entry .= source::shape_row(h, shape);
+            if entry.key == key {
+                let pos = entry.count - 1;
+                let v = source::shaped_value(h, n, pos);
+                if v.is_hole() || v.is_accessor() { return -1; }
+                plan.reads += 1;
+                return emit(plan, v, Type.Any, Action.Field, a, pos, n.shape);
+            }
+            shape = entry.parent;
+        }
+        if shape != 0 { return -1; }
+        if n.proto().is_null() {
+            plan.reads += 1;
+            return emit(plan, source::js_undefined(), Type.Literal, Action.Absent, a, -1, n.shape);
+        }
+        let parent = source::prototype(h, object.id());
+        if !parent.is_object() { return -1; }
+        a = emit(plan, parent, Type.Any, if n.proto().is_hole() { Action.DefaultParent } else { Action.Parent }, a, -1, n.shape);
+    }
+    return -1;
+}
+
+// Primitive comparisons only. Object equality can compare keyword
+// contents and string equality can compare distinct character runs.
+fn binary_step(plan: Plan&, code: u8, x: i64, y: i64) -> i64 {
+    let a = plan.rows[x]; let b = plan.rows[y];
+    if code == opcode::StrictEq || code == opcode::LooseEq {
+        let i = if a.kind == Type.Literal { x } else { y };
+        let j = if i == x { y } else { x };
+        let marker = plan.rows[i]; let v = plan.rows[j].value;
+        if marker.kind == Type.Literal {
+            if code == opcode::LooseEq && (marker.value.is_undefined() || marker.value.is_null()) {
+                return emit(plan, source::boolean(v.is_undefined() || v.is_null()), Type.Boolean, Action.Nullish, j);
+            }
+            if code == opcode::StrictEq && (marker.value.is_bool() || marker.value.is_null() || marker.value.is_undefined()) {
+                return emit(plan, source::boolean(marker.value == v), Type.Boolean, Action.Identical, x, y);
+            }
+        }
+        if a.kind == Type.Boolean && b.kind == Type.Boolean {
+            return emit(plan, source::boolean(a.value == b.value), Type.Boolean, Action.Identical, x, y);
+        }
+    }
+    if !numeric(plan, x) || !numeric(plan, y) { return -1; }
+    let l = a.value.num(); let r = b.value.num();
+    if code == opcode::Add || code == opcode::Plus || code == opcode::Sub || code == opcode::Mul || code == opcode::Div {
+        let n = match code { opcode::Add, opcode::Plus => l + r, opcode::Sub => l - r, opcode::Mul => l * r, _ => l / r };
+        return emit(plan, source::number(n), Type.Number, Action.Arithmetic, x, y, code);
+    }
+    let hit = match code {
+        opcode::StrictEq, opcode::LooseEq => l == r,
+        opcode::CompareLt, opcode::Lt => l < r, opcode::CompareLe, opcode::Le => l <= r,
+        opcode::CompareGt, opcode::Gt => l > r, opcode::CompareGe, opcode::Ge => l >= r,
+        _ => { return -1; },
+    };
+    return emit(plan, source::boolean(hit), Type.Boolean, Action.Compare, x, y, code);
+}
+fn narrow(h: const source::Heap&, v: source::Value) -> const u8[:] {
+    if v.is_string() {
+        let text = source::header(h, v.sid());
+        if !text.wide { return source::narrow_run(h, text); }
+    }
+    return "";
+}
+// Primitive typeof tests need just the number range or a single tag.
+// Callable proxies and ordinary objects stay on the general path.
+fn type_test(plan: Plan&, h: const source::Heap&, x: i64, name: source::Value) -> i64 {
+    let key = narrow(h, name);
+    let v = plan.rows[x].value;
+    if key == "number" { return emit(plan, source::boolean(v.is_number()), Type.Boolean, Action.IsNumber, x); }
+    var kind: i64 = -1;
+    if key == "string" { kind = high_word::String; }
+    else if key == "boolean" { kind = high_word::Bool; }
+    else if key == "undefined" { kind = high_word::Undefined; }
+    else if key == "symbol" { kind = high_word::Symbol; }
+    else if key == "bigint" { kind = high_word::BigInt; }
+    else { return -1; }
+    return emit(plan, source::boolean((v.word >> 32) == (kind as u64)), Type.Boolean, Action.IsKind, x, -1, kind);
+}
+// No interpreter state changes while recording. Validated operand depths
+// also bound all pops, even across an inlined invocation.
+fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: source::Value, args: const source::Value[:]) -> bool {
+    if args.len > max_args { return false; }
+    var s = State {};
+    let callee = input(plan, target); let this_value = input(plan, receiver);
+    var initial: i64[..6] = [];
+    for v in args { initial.push(input(plan, v)); }
+    s.missing = literal(plan, source::js_undefined());
+    if !push_frame(plan, s, h, callee, this_value, initial, 0) { return false; }
+    while plan.cost < max_steps && plan.rows.len + 3 < max_rows && plan.code.len + 4 < max_steps && s.stack.len < max_rows {
+        let top = s.frames.len - 1;
+        let frame = s.frames[top]; let f = frame.row; let pc = frame.pc;
+        if pc < f.start || pc >= f.start + f.count { return false; }
+        let ins = h.code.ops[pc]; let a = ins.arg;
+        if ins.depth != s.stack.len - frame.operands { return false; }
+        s.frames[top].pc += 1; plan.cost += 1;
+        match ins.code {
+            opcode::Const => {
+                let at = f.constants + a;
+                let v = h.constants[at];
+                if v.is_undefined() || v.is_null() || v.is_bool() || v.is_number() { s.stack.push(literal(plan, v)); }
+                else if v.is_string() || v.is_symbol() || v.is_bigint() { s.stack.push(emit(plan, v, Type.Constant, Action.Constant, -1, -1, at)); }
+                else { return false; }
+            },
+            opcode::Undefined => { s.stack.push(s.missing); },
+            opcode::GetGlobal, opcode::GetGlobalOrUndefined => {
+                // The application realm installs these three global data
+                // properties as non-writable and non-configurable. A global
+                // lexical declaration over any of them is rejected.
+                if h.global != source::object(source::global_row()) { return false; }
+                let name = narrow(h, h.constants[f.constants + a]);
+                if name == "undefined" { s.stack.push(s.missing); }
+                else if name == "NaN" { s.stack.push(literal(plan, source::number(0.0 / 0.0))); }
+                else if name == "Infinity" { s.stack.push(literal(plan, source::number(1.0 / 0.0))); }
+                else { return false; }
+            },
+            opcode::CurrentFunction => { s.stack.push(frame.callee); },
+            opcode::GetRawThis => { s.stack.push(frame.receiver); },
+            opcode::NewArguments => {
+                if !f.strict || pc != f.start || pc + 1 >= f.start + f.count { return false; }
+                let next = h.code.ops[pc + 1];
+                if next.code != opcode::SetLocal { return false; }
+                s.frames[top].arguments = next.arg;
+                s.frames[top].pc += 1; plan.cost += 1;
+            },
+            opcode::GetLocal => {
+                if frame.arguments == a {
+                    if pc + 1 >= f.start + f.count { return false; }
+                    let next = h.code.ops[pc + 1];
+                    if next.code != opcode::GetField || narrow(h, h.constants[f.constants + next.arg]) != "length" { return false; }
+                    s.stack.push(literal(plan, source::number(frame.count)));
+                    s.frames[top].pc += 1; plan.cost += 1;
+                } else { s.stack.push(s.slots[frame.base + a]); }
+            },
+            opcode::SetLocal => {
+                if frame.arguments == a { return false; }
+                s.slots[frame.base + a] = s.stack.pop();
+            },
+            opcode::Typeof => {
+                if pc + 2 >= f.start + f.count { return false; }
+                let next = h.code.ops[pc + 1];
+                if next.code != opcode::Const || h.code.ops[pc + 2].code != opcode::StrictEq { return false; }
+                let n = type_test(plan, h, s.stack.pop(), h.constants[f.constants + next.arg]);
+                if n < 0 { return false; }
+                s.stack.push(n); s.frames[top].pc += 2; plan.cost += 2;
+            },
+            opcode::Pop => { s.stack.pop(); },
+            opcode::Dup => { let last = s.stack[s.stack.len - 1]; s.stack.push(last); },
+            opcode::GetCapture => {
+                let n .= source::node(h, plan.rows[frame.callee].value.id());
+                if a >= n.count { return false; }
+                let v = source::slot(h, n.start + a);
+                if v.is_hole() || v.is_accessor() { return false; }
+                s.stack.push(emit(plan, v, Type.Any, Action.Capture, frame.callee, -1, a));
+            },
+            opcode::CellGet => {
+                let x = s.stack.pop(); let binding = plan.rows[x].value;
+                if !binding.is_object() || binding.id() >= h.nodes.len { return false; }
+                let cell .= source::node(h, binding.id());
+                if cell.kind != node_kind::Binding || !cell.initialized || cell.value.is_hole() || cell.value.is_accessor() { return false; }
+                s.stack.push(emit(plan, cell.value, Type.Any, Action.Cell, x));
+            },
+            opcode::GetField, opcode::GetElem => {
+                var name = source::js_undefined();
+                if ins.code == opcode::GetField { name = h.constants[f.constants + a]; }
+                else {
+                    let key = plan.rows[s.stack.pop()];
+                    if !(key.kind == Type.Constant && key.value.is_string() || key.kind == Type.Literal && key.value.is_number()) { return false; }
+                    name = key.value;
+                }
+                let id = field(plan, h, s.stack.pop(), name);
+                if id < 0 { return false; }
+                s.stack.push(id);
+            },
+            opcode::ToNumberPair => {
+                if !numeric(plan, s.stack[s.stack.len - 1]) || !numeric(plan, s.stack[s.stack.len - 2]) { return false; }
+            },
+            opcode::ToNumber, opcode::ToNumeric => { if !numeric(plan, s.stack[s.stack.len - 1]) { return false; } },
+            opcode::Plus, opcode::Add, opcode::Sub, opcode::Mul, opcode::Div,
+            opcode::StrictEq, opcode::LooseEq, opcode::Lt, opcode::Le, opcode::Gt, opcode::Ge,
+            opcode::CompareLt, opcode::CompareLe, opcode::CompareGt, opcode::CompareGe => {
+                let y = s.stack.pop(); let x = s.stack.pop();
+                let z = binary_step(plan, ins.code, x, y);
+                if z < 0 { return false; }
+                s.stack.push(z);
+            },
+            opcode::Not => {
+                let i = s.stack.pop(); let v = source::boolean(!source::truthy(h, plan.rows[i].value));
+                if plan.rows[i].kind == Type.Boolean { s.stack.push(emit(plan, v, Type.Boolean, Action.Invert, i)); }
+                else {
+                    if !guard_truth(plan, i) { return false; }
+                    s.stack.push(literal(plan, v));
+                }
+            },
+            opcode::JumpIfFalse => {
+                let i = s.stack.pop();
+                if !guard_truth(plan, i) { return false; }
+                if !source::truthy(h, plan.rows[i].value) {
+                    if a <= pc { return false; }
+                    s.frames[top].pc = a;
+                }
+            },
+            opcode::Jump => { if a <= pc { return false; } s.frames[top].pc = a; },
+            opcode::Call, opcode::CallMethod => {
+                if ins.direct_eval || a > max_args { return false; }
+                let first = s.stack.len - a; let method = ins.code == opcode::CallMethod;
+                let base = first - (if method { 2 } else { 1 });
+                if base < frame.operands { return false; }
+                let target_row = s.stack[first - 1];
+                let this_row = if method { s.stack[base] } else { s.missing };
+                if !push_frame(plan, s, h, target_row, this_row, s.stack[first..], base) { return false; }
+                s.stack.resize(base);
+            },
+            opcode::Return => {
+                if s.stack.len != frame.operands + 1 { return false; }
+                if top == 0 { plan.result = s.stack.pop(); return true; }
+                s.slots.resize(frame.base); s.frames.pop();
+            },
+            _ => { return false; },
+        }
+    }
+    return false;
+}

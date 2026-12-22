@@ -1552,6 +1552,82 @@ mod engine_tests {
     }
 
     #[test]
+    fn hot_calls_observe_closure_mutation_getters_and_replaced_methods() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                'use strict';
+                let gets = 0, calls = 0;
+                let scale = 2;
+                let inner = (o, n) => o.data.x * scale + n - o.bias;
+                function score(o, n) { return o == null || o.ok === false ? 0 : inner(o, n); }
+                function truth(x) { return x != null && x !== false; }
+                function older(x, y) { return x >= y; }
+                function method(x) { return this.data.x + x; }
+                function classify(x) { return x != null && x.ok !== false ? "yes" : "no"; }
+                const a = {ok:true, bias:1, data:{x:3}, m:method};
+                const b = {ok:true, bias:3, data:{x:4}, m:method};
+                const values = [a, b];
+                let total = 0, count = 0;
+                for(let i=0; i<3200; i++) {
+                    const o = values[i & 1];
+                    if(i===1500) { a.data.x=9; scale=3; }
+                    if(i===1700) { b.ok=false; }
+                    if(i===1900) { b.ok=true; b.bias=5; }
+                    if(i===2100) { Object.defineProperty(a.data,"x",{get(){gets++;return 4}}); }
+                    if(i===2300) { inner = (o, n) => { calls++; return o.bias + n; }; }
+                    if(i===2500) { Object.defineProperty(b,"bias",{get(){gets++;return 7}}); }
+                    total += score(o,i) + score.call(null,o,i);
+                    total += o.m(2);
+                    count += truth(i===2400 ? null : o) && older(i===2401 ? NaN : i, 3) && classify(o)==="yes" ? 1 : 0;
+                }
+                return [total,count,gets,calls,score(null,1),truth(false),truth(0),older(-0,0)].join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "9940950,3095,1450,1800,0,false,true,true"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hot_reads_follow_prototype_changes_holes_and_array_lengths() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                'use strict';
+                const one={v:3}, two={v:5}, obj = Object.create(one);
+                let gets=0, sum=0, missing=0;
+                function read(o) { return o.v; }
+                function empty(o) { return o.optional === undefined; }
+                function data(a) { return a.length + a[1]; }
+                function len(a) { return a.length; }
+                const ar = [4,5,6], marker=Object.create(null);
+                const alt = {get v(){gets++;return 7;}};
+                const over = {get 1(){gets++;return 11;}};
+                for(let i=0;i<4000;i++) {
+                    if(i===1100){Object.setPrototypeOf(obj,two);ar[1]=9;marker.optional=9;}
+                    if(i===1300){two.v=2;ar.length=2;delete marker.optional;}
+                    if(i===1500){Object.setPrototypeOf(obj,alt);Object.setPrototypeOf(ar, over);delete ar[1];}
+                    if(i===1800){Object.setPrototypeOf(obj,one);one.v=6;Object.defineProperty(ar,"1",{value:13,configurable:true});}
+                    if(i===2400){Object.defineProperty(ar,"1",{get(){gets++;return 2;}});}
+                    sum+=read(obj)+data(ar)+len(ar);
+                    if(empty(marker))missing++;
+                }
+                let a=[];a.length=70001;
+                return [sum,gets,missing,len(a)].join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "62000,2200,3800,70001");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn js_values_keep_numeric_nan_and_signed_zero_distinct_from_links() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator
