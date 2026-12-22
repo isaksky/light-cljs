@@ -189,6 +189,38 @@ fn load_u32(e: Emitter&, at: i64) {
     if e.arm { arm64::emit(e.bytes, 0xb8400129 | (at << 12)); }
     else { e.bytes.append([0x8b, 0x40, at as u8]); }
 }
+// A is an already guarded dense array node. Round-trip the index
+// through a signed 32-bit integer and back as unsigned. Fractional,
+// negative, NaN and tagged words miss. Both signs of zero address 0.
+// Keep the checked index in x11/r11 until the bounds are proved.
+fn indexed_element(e: Emitter&, index: i64) {
+    if e.arm {
+        arm64::emit(e.bytes, arm64::load | (index << 10));
+        arm64::operation(e.bytes, arm64::fcvtzs_w, 11, 0);
+        arm64::operation(e.bytes, arm64::ucvtf_w, 1, 11);
+        arm64::operation(e.bytes, arm64::fcmp, 0, 0, 1);
+        exit_if(e, arm64::ne);
+    } else {
+        x64::access(e.bytes, x64::load, 0, index);
+        e.bytes.append([0xf2, 0x44, 0x0f, 0x2c, 0xd8, 0xf2, 0x49, 0x0f, 0x2a, 0xcb]); // cvttsd2si r11d,xmm0; cvtsi2sd xmm1,r11
+        e.bytes.append([0xf2, 0x0f, 0xc2, 0xc8, 0, 0x66, 0x41, 0x0f, 0x7e, 0xca]); // cmpeqsd xmm1,xmm0; movd r10d,xmm1
+        check_u32(e, 0, arm64::eq);
+        // CVTTSD2SI also returns 0x80000000 for positive overflow.
+        e.bytes.append([0x45, 0x85, 0xdb]); // test r11d,r11d
+        let edge = x64::branch(e.bytes, 0x88); // js
+        e.exits.push(Exit { at: edge });
+    }
+    for at in [layout::Count, layout::Length] {
+        if e.arm {
+            arm64::emit(e.bytes, 0xb840012a | (at << 12));
+            arm64::emit(e.bytes, 0x6b0b015f); // cmp w10,w11
+        } else { e.bytes.append([0x44, 0x8b, 0x50, at as u8, 0x45, 0x39, 0xda]); }
+        exit_if(e, arm64::ls);
+    }
+    load_u32(e, layout::Start);
+    if e.arm { arm64::emit(e.bytes, 0x8b0b0129); } else { e.bytes.append([0x4c, 0x01, 0xd8]); }
+    indexed_value(e, 0);
+}
 fn read(e: Emitter&, op: Step) -> bool {
     if e.locals > 0 && op.action == Action.Capture && op.left == 0 {
         if op.index >= 4096 { return false; }
@@ -236,6 +268,10 @@ fn read(e: Emitter&, op: Step) -> bool {
                 arm64::operation(e.bytes, arm64::ucvtf_w, 0, 9);
                 arm64::operation(e.bytes, arm64::fmov_to_x, 9, 0);
             } else { e.bytes.append([0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc0]); }
+        },
+        Indexed => {
+            node_address(e, node_kind::Array); check_byte(e, layout::Initialized, 0);
+            indexed_element(e, op.right);
         },
         Element => {
             node_address(e, node_kind::Array); check_byte(e, layout::Initialized, 0);
@@ -368,7 +404,7 @@ fn lower(e: Emitter&, p: const Plan&, capacity: i64) -> bool {
     for w in e.writes { e.uses[w.row] += 1; }
     for op in p.code {
         if op.left >= 0 { e.uses[op.left] += 1; }
-        if op.action == Action.Identical || op.action == Action.Arithmetic || op.action == Action.Compare { e.uses[op.right] += 1; }
+        if op.action == Action.Indexed || op.action == Action.Identical || op.action == Action.Arithmetic || op.action == Action.Compare { e.uses[op.right] += 1; }
     }
     if e.arm { arm64::emit(e.bytes, arm64::bti_c); } else { e.bytes.append(x64::endbr64); }
     for i in e.locals + e.depth {
@@ -394,7 +430,7 @@ fn lower(e: Emitter&, p: const Plan&, capacity: i64) -> bool {
             CheckReference => { load(e, op.left); node_address(e, op.index); },
             CheckObject => { load(e, op.left); guard_object(e); },
             CheckNumber => { load(e, op.left); guard_number(e); },
-            FunctionMember, FunctionParent, CheckCall, CheckClosure, Cell, Capture, Field, Parent, DefaultParent, Absent, Length, Element => { if !read(e, op) { return false; } },
+            FunctionMember, FunctionParent, CheckCall, CheckClosure, Cell, Capture, Field, Parent, DefaultParent, Absent, Length, Element, Indexed => { if !read(e, op) { return false; } },
             Identical => { load(e, op.left); load(e, op.right, true); compare(e); set_if(e, arm64::eq); save(e, op.out); },
             IsNumber => {
                 load(e, op.left); immediate(e, (high_word::First as u64) << 32, true);

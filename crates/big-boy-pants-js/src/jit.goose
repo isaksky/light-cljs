@@ -40,7 +40,7 @@ let route_count = 8192;
 struct Fragment {
     address: u64 = 0, function: i64, pc: i64, next: i64, steps: i64, work: i64,
     nested:  i64, constants: i64, locals: i64, depth: i64, end: i64,
-    hits:    i64 = 0, misses: i64 = 0,
+    hits:    i64 = 0, misses: i64 = 0, alternate: i64 = -1,
 }
 root struct Cache {
     fragments_enabled: bool             = false, sites: u16[>..] = [], fragments: Fragment[>..] = [],

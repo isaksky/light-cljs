@@ -100,12 +100,19 @@ original call intact. The interpreter then executes it with the original
 arguments. No generated path can call user code with uncommitted state.
 
 When only part of a function can run natively, BBP can compile a
-[fragment](src/jit_fragments.goose) at a hot frame entry or after a call.
-For example, it can compute arguments for a callback, let the interpreter
-invoke it, then run another fragment with the returned value. A fragment
-can inline nested calls that return along the recorded path. It commits
-locals and operands only after the final guard succeeds. On a miss, the
-interpreter resumes at the fragment's first instruction.
+[fragment](src/jit_fragments.goose) at a hot frame entry, after a call,
+or at a loop header the numeric tier leaves to the interpreter. For
+example, one fragment can compute arguments for a callback. The
+interpreter invokes it and another fragment uses the returned value.
+If recording stops inside the callback, BBP can still compile the
+instructions before the call.
+
+A fragment can inline nested calls, cross one loop backedge, and read
+a dense array at a variable index. It checks the index and bounds on
+every read. A hole or an accessor sends the read back to the interpreter.
+A frequently missed site can record a second path. Neither path commits
+locals or operands until all its checks pass. If both miss, the interpreter
+resumes at the fragment's first instruction.
 
 [The call cache](src/jit_calls.goose) shares identical machine code across
 functions in a single realm, up to 24 pages and 256 entries. A separate

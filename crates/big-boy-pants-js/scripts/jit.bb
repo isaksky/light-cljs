@@ -132,7 +132,31 @@
   const point={x:17};
   let total=0;
   for (let i=0;i<800;i++) total+=forward(Math.max,point,1);
-  return [sum,calls,gets,caught,total].join();
+  // Vary a dynamic index, then force misses on non-integers, a hole
+  // and an accessor. Materialize strict arguments after the prefix.
+  function read(xs,k,x,cb) {
+    const v=xs[k], n=x+4, m=n+7, t=x+m;
+    return cb(v===undefined ? -7 : v,t,arguments.length);
+  }
+  const xs=[1,3,5,7,9,11,13,15];
+  const bad=[1.25,-1,NaN,Infinity,'0',2147483648,4294967296,null,undefined,{},-0];
+  let indexed=0, reads=0;
+  for (let i=0;i<3200;i++) {
+    if (i===900) globalThis.collectNow();
+    if (i===2300) delete xs[2];
+    if (i===2600) Object.defineProperty(xs,'3',{get(){reads++;return 42;}});
+    const k=i>=1700 && i<1711 ? bad[i-1700] : i%8;
+    indexed+=read(xs,k,i,(a,b,c)=>a+b+c);
+  }
+  const arr=[], out=[];
+  for (let i=0;i<5000;i++) arr.push({a:i+1,b:i*2});
+  for (let i=0;i<arr.length;i++) {
+    const q=arr[i], x=q.a+q.b, t=x-1;
+    out[i]=t;
+  }
+  let acc=0;
+  for (let i=0;i<out.length;i++) acc+=out[i]+arr[i].a;
+  return [sum,calls,gets,caught,total,indexed,reads,acc].join();
 }")
 
 (defn fragment-input [image]
@@ -146,7 +170,7 @@
     (java.io.ByteArrayInputStream. (.toByteArray out))))
 
 (defn check-fragments [runner image flag]
-  (let [expected (json/generate-string (json/generate-string "11823689,1200,1391,15,13600"))]
+  (let [expected (json/generate-string (json/generate-string "11823689,1200,1391,15,13600,10311523,75,49995000"))]
     (doseq [[mode fragments] [["off" "off"] ["verify" "off"] ["verify" "on"]]]
       (let [{:keys [exit out err]} (process/shell {:extra-env {"BBP_JIT" mode "BBP_JIT_FRAGMENTS" fragments}
                                                    :in (fragment-input image) :continue true
